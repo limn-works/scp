@@ -131,7 +131,12 @@ async fn sqlite_storage_creates_database_file() {
         "scp.db must not exist before SqliteStorage::new"
     );
 
-    let storage = SqliteStorage::new(tmpdir.path(), &SQLITE_KEY).unwrap();
+    let storage = SqliteStorage::new(
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection fence should construct"),
+        tmpdir.path(),
+        &SQLITE_KEY,
+    )
+    .unwrap();
 
     assert!(
         db_path.exists(),
@@ -142,7 +147,12 @@ async fn sqlite_storage_creates_database_file() {
     // Opening the same path with the same key must succeed (schema is
     // idempotent — `CREATE TABLE IF NOT EXISTS`).
     drop(storage);
-    let _reopened = SqliteStorage::new(tmpdir.path(), &SQLITE_KEY).unwrap();
+    let _reopened = SqliteStorage::new(
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection fence should construct"),
+        tmpdir.path(),
+        &SQLITE_KEY,
+    )
+    .unwrap();
 }
 
 /// Opening the same path with a different key must fail.
@@ -155,11 +165,20 @@ async fn sqlite_storage_creates_database_file() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_storage_rejects_mismatched_key() {
     let tmpdir = tempfile::tempdir().unwrap();
-    let storage = SqliteStorage::new(tmpdir.path(), &SQLITE_KEY).unwrap();
+    let storage = SqliteStorage::new(
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection fence should construct"),
+        tmpdir.path(),
+        &SQLITE_KEY,
+    )
+    .unwrap();
     drop(storage);
 
     let wrong_key = [0x11; 32];
-    let result = SqliteStorage::new(tmpdir.path(), &wrong_key);
+    let result = SqliteStorage::new(
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection fence should construct"),
+        tmpdir.path(),
+        &wrong_key,
+    );
     assert!(
         result.is_err(),
         "SqliteStorage::new with wrong key must fail, not silently return a fresh DB"
@@ -196,7 +215,13 @@ async fn context_create_persists_membership_to_sqlite() {
 
     // Phase 1: create + flush.
     {
-        let storage = SqliteStorage::new(tmpdir.path(), &SQLITE_KEY).unwrap();
+        let storage = SqliteStorage::new(
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection fence should construct"),
+            tmpdir.path(),
+            &SQLITE_KEY,
+        )
+        .unwrap();
         let repo = Arc::new(ProtocolRepository::new(storage));
         let persistence = Box::new(ProtocolRepositoryContextBridge::new(Arc::clone(&repo)));
 
@@ -252,7 +277,13 @@ async fn context_create_persists_membership_to_sqlite() {
     // exercised by `ContextManager`'s snapshot path — we assert against
     // the snapshot.
     {
-        let storage = SqliteStorage::new(tmpdir.path(), &SQLITE_KEY).unwrap();
+        let storage = SqliteStorage::new(
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection fence should construct"),
+            tmpdir.path(),
+            &SQLITE_KEY,
+        )
+        .unwrap();
         let repo = ProtocolRepository::new(storage);
         let snapshot = repo
             .load_full_snapshot(ctx_id)
@@ -307,7 +338,13 @@ async fn full_lifecycle_suspend_restore_roundtrip() {
 
     // ---- Phase 1: First "process" creates state and flushes. ----
     {
-        let storage = SqliteStorage::new(tmpdir.path(), &SQLITE_KEY).unwrap();
+        let storage = SqliteStorage::new(
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection fence should construct"),
+            tmpdir.path(),
+            &SQLITE_KEY,
+        )
+        .unwrap();
         let repo = Arc::new(ProtocolRepository::new(storage));
         let persistence = Box::new(ProtocolRepositoryContextBridge::new(Arc::clone(&repo)));
 
@@ -362,7 +399,12 @@ async fn full_lifecycle_suspend_restore_roundtrip() {
     }
 
     // ---- Phase 2: Reopen the same database in a second "process". ----
-    let storage = SqliteStorage::new(tmpdir.path(), &SQLITE_KEY).unwrap();
+    let storage = SqliteStorage::new(
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection fence should construct"),
+        tmpdir.path(),
+        &SQLITE_KEY,
+    )
+    .unwrap();
 
     // Sanity: the persisted snapshot should be readable through
     // `ProtocolRepository` without going through `ContextManager` first.
@@ -385,7 +427,12 @@ async fn full_lifecycle_suspend_restore_roundtrip() {
     }
 
     // ---- Phase 3: Build a fresh supervisor + persistence + call restore. ----
-    let storage2 = SqliteStorage::new(tmpdir.path(), &SQLITE_KEY).unwrap();
+    let storage2 = SqliteStorage::new(
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection fence should construct"),
+        tmpdir.path(),
+        &SQLITE_KEY,
+    )
+    .unwrap();
     let repo2 = Arc::new(ProtocolRepository::new(storage2));
     let persistence = Box::new(ProtocolRepositoryContextBridge::new(Arc::clone(&repo2)));
 
@@ -493,7 +540,15 @@ async fn close_then_reopen_same_path_is_deterministic() {
     let alice = DID::from(ALICE_DID);
 
     // ---- Process 1: the owner's drop releases the store. ----
-    let storage = Arc::new(SqliteStorage::new(tmpdir.path(), &SQLITE_KEY).unwrap());
+    let storage = Arc::new(
+        SqliteStorage::new(
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection fence should construct"),
+            tmpdir.path(),
+            &SQLITE_KEY,
+        )
+        .unwrap(),
+    );
     {
         let manager = supervisor_over(Arc::clone(&storage));
         manager.register_local_did(alice.clone()).await;
@@ -519,8 +574,13 @@ async fn close_then_reopen_same_path_is_deterministic() {
 
     // ---- Process 2: first-try reopen, then explicit close. ----
     let storage = Arc::new(
-        SqliteStorage::new(tmpdir.path(), &SQLITE_KEY)
-            .expect("the first reopen after a drained shutdown must succeed"),
+        SqliteStorage::new(
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection fence should construct"),
+            tmpdir.path(),
+            &SQLITE_KEY,
+        )
+        .expect("the first reopen after a drained shutdown must succeed"),
     );
     let manager = supervisor_over(Arc::clone(&storage));
     manager.register_local_did(alice.clone()).await;
@@ -541,8 +601,12 @@ async fn close_then_reopen_same_path_is_deterministic() {
         .expect("close releases the connection and the lock");
 
     // ---- Process 3: first-try reopen while the old handles still exist. ----
-    let reopened = SqliteStorage::new(tmpdir.path(), &SQLITE_KEY)
-        .expect("the first reopen after close must succeed while old handles exist");
+    let reopened = SqliteStorage::new(
+        &scp_sqlite_pools::ConnectionFence::new().expect("the connection fence should construct"),
+        tmpdir.path(),
+        &SQLITE_KEY,
+    )
+    .expect("the first reopen after close must succeed while old handles exist");
     assert!(
         matches!(
             storage

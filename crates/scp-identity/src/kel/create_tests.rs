@@ -852,7 +852,12 @@ impl Drop for TempDir {
 
 fn sqlite(dir: &TempDir) -> Result<Arc<EncryptingAdapter<SqliteStorage>>, PlatformError> {
     Ok(Arc::new(EncryptingAdapter::new(
-        SqliteStorage::new(&dir.0, &[9; 32])?,
+        SqliteStorage::new(
+            &scp_sqlite_pools::ConnectionFence::new()
+                .map_err(|e| PlatformError::StorageError(e.to_string()))?,
+            &dir.0,
+            &[9; 32],
+        )?,
         Zeroizing::new([4; 32]),
     )))
 }

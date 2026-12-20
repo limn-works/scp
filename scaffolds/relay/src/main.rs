@@ -17,15 +17,35 @@ use scp_alloc as _;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 
+use scp_sqlite_pools::ConnectionFence;
 use scp_transport::native::server::{RelayConfig, RelayServer};
 use scp_transport::native::storage::BlobStorageBackend;
 use scp_transport::relay::push_gate::{LiveRelayUrl, PushReservation};
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// Runs the relay through [`scp_sqlite_pools::run_executable`], which builds
+/// the runtime and the `SQLCipher` connection fence, shuts the runtime down,
+/// and fences before `main` returns, so no blob-store connection is still in
+/// use when `SQLCipher` tears down at exit (persistence spec §17.6,
+/// Connections at Process Exit). No path calls `std::process::exit`.
+fn main() -> ExitCode {
+    scp_sqlite_pools::run_executable(|fence| async move {
+        match run(&fence).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    })
+}
+
+/// Runs the relay until Ctrl+C or SIGTERM, opening its `SQLite` blob store
+/// under `fence`.
+async fn run(fence: &ConnectionFence) -> Result<(), Box<dyn std::error::Error>> {
     // ── 1. Initialize tracing ────────────────────────────────────
     //
     // Reads RUST_LOG for filter level (e.g., RUST_LOG=debug).
@@ -66,8 +86,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     //   In-memory (all data lost on restart):
     //     BlobStorageBackend::in_memory()
     //
-    //   SQLite (persistent, single-file):
-    //     BlobStorageBackend::sqlite(&PathBuf::from("./scp-relay.db")).await?
+    //   SQLite (persistent, single-file, under the executable's fence):
+    //     BlobStorageBackend::sqlite(fence, &PathBuf::from("./scp-relay.db")).await?
     //
     //   redb (persistent, embedded):
     //     BlobStorageBackend::redb(&PathBuf::from("./scp-relay.redb")).await?
@@ -78,7 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     //
     //   S3-compatible (requires "s3-blob" feature):
     //     S3BlobStore::open("bucket", "blobs/").await?
-    let storage = BlobStorageBackend::sqlite(&PathBuf::from("./scp-relay.db")).await?;
+    let storage = BlobStorageBackend::sqlite(fence, &PathBuf::from("./scp-relay.db")).await?;
 
     // ── 4. Start the relay server ────────────────────────────────
     //
@@ -141,20 +161,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //
 //   scp-relay --health
 
-/// Waits for Ctrl+C or SIGTERM (Unix).
+/// Waits for Ctrl+C or SIGTERM (Unix). Without a SIGTERM handler it waits
+/// for Ctrl+C alone.
 async fn shutdown_signal() {
     let ctrl_c = tokio::signal::ctrl_c();
 
     #[cfg(unix)]
     {
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .unwrap_or_else(|_| {
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                    .unwrap_or_else(|_| std::process::exit(1))
-            });
-        tokio::select! {
-            _ = ctrl_c => {}
-            _ = sigterm.recv() => {}
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = ctrl_c => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no SIGTERM handler; stopping on Ctrl+C only");
+                let _ = ctrl_c.await;
+            }
         }
     }
 

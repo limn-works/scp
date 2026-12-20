@@ -1,0 +1,4 @@
+mod inner {
+    #[path = "../../../outside.rs"]
+    mod outside;
+}

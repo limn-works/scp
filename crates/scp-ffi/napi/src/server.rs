@@ -151,6 +151,33 @@ impl Drop for NapiRelayHandle {
 /// only the relay is bound.
 #[napi]
 pub struct NapiNodeHandle {
+    /// The handle's state, shared with every clone an in-flight async export
+    /// owns. An async export clones the handle on the JS thread before it spawns its
+    /// future, so the future never reads the JS-owned object, which the host
+    /// may finalize while the future runs (persistence spec §17.6).
+    shared: Arc<NapiNodeHandleShared>,
+}
+
+impl Clone for NapiNodeHandle {
+    /// Shares the state; the state's own `Drop` runs once, when the last
+    /// clone drops.
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl std::ops::Deref for NapiNodeHandle {
+    type Target = NapiNodeHandleShared;
+
+    fn deref(&self) -> &NapiNodeHandleShared {
+        &self.shared
+    }
+}
+
+/// The state of a [`NapiNodeHandle`].
+pub struct NapiNodeHandleShared {
     /// Shared with this instance's borrower registry, which holds a `Weak` to
     /// this same node so `SCP.shutdown()` stops it before releasing storage
     /// (see `scp_ffi_common::bridge_instance::InstanceBorrower`).
@@ -165,6 +192,12 @@ pub struct NapiNodeHandle {
     pub(crate) instance_id: u64,
 }
 
+// Each `#[napi]` method below that carries `js_name` and calls a method of
+// the plain `impl` block after this one is that method's JS entry point: it
+// clones what the call reads on the JS thread, checks the handles it was
+// passed, and returns `env.spawn_future` over a future that owns the
+// clones, so the future never reads an object the host finalizes at exit
+// (persistence spec §17.6).
 #[napi]
 #[allow(clippy::must_use_candidate, clippy::missing_const_for_fn)]
 impl NapiNodeHandle {
@@ -207,6 +240,99 @@ impl NapiNodeHandle {
         server::stop_node(&self.bi.core, &self.inner);
     }
 
+    /// The JS entry point of [`Self::run_enable_site_projection`].
+    #[allow(clippy::too_many_arguments)]
+    #[napi(js_name = "enableSiteProjection")]
+    pub fn enable_site_projection<'env>(
+        &self,
+        env: &'env napi::Env,
+        context_id: String,
+        admission: String,
+        hostname: String,
+        broadcast_key_hex: Option<String>,
+        author_did: Option<String>,
+        index_path: Option<String>,
+        max_assets_per_deploy: Option<u32>,
+        max_deploy_size_bytes: Option<i64>,
+        deploy_retention_count: Option<u32>,
+        csp_override: Option<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.run_enable_site_projection(
+                context_id,
+                admission,
+                hostname,
+                broadcast_key_hex,
+                author_did,
+                index_path,
+                max_assets_per_deploy,
+                max_deploy_size_bytes,
+                deploy_retention_count,
+                csp_override,
+            )
+            .await
+        })
+    }
+
+    /// The JS entry point of [`Self::run_commit_deploy`].
+    #[napi(js_name = "commitDeploy")]
+    pub fn commit_deploy<'env>(
+        &self,
+        env: &'env napi::Env,
+        context_id: String,
+        deploy_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, u32>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.run_commit_deploy(context_id, deploy_id).await })
+    }
+
+    /// The JS entry point of [`Self::run_rollback_deploy`].
+    #[napi(js_name = "rollbackDeploy")]
+    pub fn rollback_deploy<'env>(
+        &self,
+        env: &'env napi::Env,
+        context_id: String,
+        deploy_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.run_rollback_deploy(context_id, deploy_id).await })
+    }
+
+    /// The JS entry point of [`Self::run_disable_site_projection`].
+    #[napi(js_name = "disableSiteProjection")]
+    pub fn disable_site_projection<'env>(
+        &self,
+        env: &'env napi::Env,
+        context_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.run_disable_site_projection(context_id).await })
+    }
+
+    /// The JS entry point of [`Self::run_serve`].
+    #[napi(js_name = "serve")]
+    pub fn serve<'env>(
+        &self,
+        env: &'env napi::Env,
+        bind_addr: Option<String>,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.run_serve(bind_addr).await })
+    }
+
+    /// The JS entry point of [`Self::run_http_url`].
+    #[napi(js_name = "httpUrl")]
+    pub fn http_url<'env>(
+        &self,
+        env: &'env napi::Env,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Option<String>>> {
+        let this = self.clone();
+        env.spawn_future(async move { Ok(this.run_http_url().await) })
+    }
+}
+
+impl NapiNodeHandle {
     /// Activates HTTP broadcast projection with site configuration.
     ///
     /// Three resolution modes:
@@ -228,9 +354,8 @@ impl NapiNodeHandle {
     /// - `maxDeploySizeBytes`: max total deploy size in bytes (default 536870912).
     /// - `deployRetentionCount`: deploys to retain (default 2, max 8).
     /// - `cspOverride`: optional Content-Security-Policy override.
-    #[napi]
     #[allow(clippy::too_many_arguments)]
-    pub async fn enable_site_projection(
+    pub async fn run_enable_site_projection(
         &self,
         context_id: String,
         admission: String,
@@ -309,8 +434,11 @@ impl NapiNodeHandle {
     /// Commits a deploy for a projected context (section 18.11.11).
     ///
     /// Returns the number of assets in the committed deploy.
-    #[napi]
-    pub async fn commit_deploy(&self, context_id: String, deploy_id: String) -> napi::Result<u32> {
+    pub async fn run_commit_deploy(
+        &self,
+        context_id: String,
+        deploy_id: String,
+    ) -> napi::Result<u32> {
         validate_context_id(&context_id).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
         validate_deploy_id(&deploy_id).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
         let count = self
@@ -323,8 +451,11 @@ impl NapiNodeHandle {
     }
 
     /// Rolls back to a previous deploy for a projected context (section 18.11.11).
-    #[napi]
-    pub async fn rollback_deploy(&self, context_id: String, deploy_id: String) -> napi::Result<()> {
+    pub async fn run_rollback_deploy(
+        &self,
+        context_id: String,
+        deploy_id: String,
+    ) -> napi::Result<()> {
         validate_context_id(&context_id).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
         validate_deploy_id(&deploy_id).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
         self.inner
@@ -334,8 +465,7 @@ impl NapiNodeHandle {
     }
 
     /// Deactivates HTTP broadcast projection for the given context.
-    #[napi]
-    pub async fn disable_site_projection(&self, context_id: String) -> napi::Result<()> {
+    pub async fn run_disable_site_projection(&self, context_id: String) -> napi::Result<()> {
         validate_context_id(&context_id).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
         self.inner.disable_broadcast_projection(&context_id).await;
         Ok(())
@@ -353,8 +483,7 @@ impl NapiNodeHandle {
     /// with TLS configuration.
     ///
     /// Throws if the server is already running or binding fails.
-    #[napi]
-    pub async fn serve(&self, bind_addr: Option<String>) -> napi::Result<String> {
+    pub async fn run_serve(&self, bind_addr: Option<String>) -> napi::Result<String> {
         let addr = bind_addr
             .map(|s| {
                 s.parse::<std::net::SocketAddr>().map_err(|e| {
@@ -378,13 +507,12 @@ impl NapiNodeHandle {
     ///
     /// Returns the literal bind address, which may contain `0.0.0.0` if the
     /// server was bound to the unspecified address.
-    #[napi]
-    pub async fn http_url(&self) -> Option<String> {
+    pub async fn run_http_url(&self) -> Option<String> {
         self.inner.http_url().await
     }
 }
 
-impl Drop for NapiNodeHandle {
+impl Drop for NapiNodeHandleShared {
     fn drop(&mut self) {
         server::stop_node(&self.bi.core, &self.inner);
         decrement_handle_count();
@@ -525,9 +653,11 @@ pub(crate) async fn node_start_on(
     auto_wire_context_manager(bi, &inner, &inner.internal_relay_url()).await?;
     increment_handle_count();
     Ok(NapiNodeHandle {
-        inner,
-        bi: Arc::clone(bi),
-        instance_id: bi.instance_id(),
+        shared: Arc::new(NapiNodeHandleShared {
+            inner,
+            bi: Arc::clone(bi),
+            instance_id: bi.instance_id(),
+        }),
     })
 }
 
@@ -624,9 +754,11 @@ pub(crate) async fn node_start_in_memory_on(
 
     increment_handle_count();
     Ok(NapiNodeHandle {
-        inner,
-        bi: Arc::clone(bi),
-        instance_id: bi.instance_id(),
+        shared: Arc::new(NapiNodeHandleShared {
+            inner,
+            bi: Arc::clone(bi),
+            instance_id: bi.instance_id(),
+        }),
     })
 }
 
@@ -693,9 +825,11 @@ pub(crate) async fn node_start_local_on(
 
     increment_handle_count();
     Ok(NapiNodeHandle {
-        inner,
-        bi: Arc::clone(bi),
-        instance_id: bi.instance_id(),
+        shared: Arc::new(NapiNodeHandleShared {
+            inner,
+            bi: Arc::clone(bi),
+            instance_id: bi.instance_id(),
+        }),
     })
 }
 
@@ -715,7 +849,7 @@ mod tests {
     #[test]
     fn relay_in_memory_starts_and_returns_url() {
         let relay = rt()
-            .block_on(crate::scp::Scp::new_in_memory_for_test().relay_start_in_memory())
+            .block_on(crate::scp::Scp::new_in_memory_for_test().run_relay_start_in_memory())
             .unwrap();
         assert!(
             relay.relay_url().starts_with("ws://127.0.0.1:"),
@@ -739,7 +873,7 @@ mod tests {
         let relay = rt()
             .block_on(
                 crate::scp::Scp::new_in_memory_for_test()
-                    .relay_start_local(tmp.to_string_lossy().into_owned()),
+                    .run_relay_start_local(tmp.to_string_lossy().into_owned()),
             )
             .unwrap();
         assert!(
@@ -756,7 +890,7 @@ mod tests {
     #[cfg(feature = "testing")]
     fn node_in_memory_starts_and_returns_did() {
         let node = rt()
-            .block_on(crate::scp::Scp::new_in_memory_for_test().node_start_in_memory(None))
+            .block_on(crate::scp::Scp::new_in_memory_for_test().run_node_start_in_memory(None))
             .unwrap();
         let url = node.relay_url();
         assert!(
@@ -784,7 +918,7 @@ mod tests {
     #[cfg(feature = "testing")]
     fn node_startup_enables_context_event_channel() {
         let scp = crate::scp::Scp::new_in_memory_for_test();
-        let node = rt().block_on(scp.node_start_in_memory(None)).unwrap();
+        let node = rt().block_on(scp.run_node_start_in_memory(None)).unwrap();
 
         let supervisor = crate::runtime::supervisor(&scp.inner)
             .expect("Supervisor must be attached after node startup");
@@ -801,11 +935,13 @@ mod tests {
     fn node_local_starts_and_returns_did() {
         let tmp = std::env::temp_dir().join(format!("scp-napi-node-test-{}", std::process::id()));
         let node = rt()
-            .block_on(crate::scp::Scp::new_in_memory_for_test().node_start_local(
-                tmp.to_string_lossy().into_owned(),
-                None,
-                Some("test-passphrase".to_owned()),
-            ))
+            .block_on(
+                crate::scp::Scp::new_in_memory_for_test().run_node_start_local(
+                    tmp.to_string_lossy().into_owned(),
+                    None,
+                    Some("test-passphrase".to_owned()),
+                ),
+            )
             .unwrap();
         let url = node.relay_url();
         assert!(
@@ -826,7 +962,7 @@ mod tests {
     #[test]
     fn relay_shutdown_is_idempotent() {
         let relay = rt()
-            .block_on(crate::scp::Scp::new_in_memory_for_test().relay_start_in_memory())
+            .block_on(crate::scp::Scp::new_in_memory_for_test().run_relay_start_in_memory())
             .unwrap();
         relay.shutdown();
         // Second shutdown should not panic.
@@ -837,7 +973,7 @@ mod tests {
     #[cfg(feature = "testing")]
     fn node_shutdown_is_idempotent() {
         let node = rt()
-            .block_on(crate::scp::Scp::new_in_memory_for_test().node_start_in_memory(None))
+            .block_on(crate::scp::Scp::new_in_memory_for_test().run_node_start_in_memory(None))
             .unwrap();
         node.shutdown();
         // Second shutdown should not panic.
@@ -967,7 +1103,7 @@ mod tests {
         let handle = external_identity(&scp, probe);
         let json = start_json(probe, |_| {});
         let reason = start_error(
-            rt().block_on(scp.node_start(json, &handle)),
+            rt().block_on(node_start_on(&scp.inner, json, &handle.did())),
             "unregistered operator",
         );
         assert_coded(
@@ -987,7 +1123,10 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         for identity in [None, Some("did:dht:z6MkDevStartProbe".to_owned())] {
             let label = format!("node_start_in_memory({identity:?})");
-            let reason = start_error(rt().block_on(scp.node_start_in_memory(identity)), &label);
+            let reason = start_error(
+                rt().block_on(scp.run_node_start_in_memory(identity)),
+                &label,
+            );
             assert_coded(&reason, "transport", codes::TRANS_5055, &label);
         }
     }
@@ -1002,7 +1141,7 @@ mod tests {
             std::env::temp_dir().join(format!("scp-napi-shipped-dev-start-{}", std::process::id()));
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let reason = start_error(
-            rt().block_on(scp.node_start_local(
+            rt().block_on(scp.run_node_start_local(
                 tmp.to_string_lossy().into_owned(),
                 None,
                 Some("test-passphrase".to_owned()),
@@ -1017,26 +1156,39 @@ mod tests {
     }
 
     /// An operator handle another `SCP` minted fails the ADR-048 handle check
-    /// with `SCP-PERM-3030` before the config is read, so even a config that
-    /// cannot parse returns `SCP-PERM-3030`.
+    /// with `SCP-PERM-3030`. `nodeStart`'s entry point runs this check before
+    /// it calls [`crate::scp::Scp::node_start`], which reads the config;
+    /// `scripts/check-handle-affinity.sh` fails when that entry point does not
+    /// invoke the macro. A Rust test has no `Env` to call the entry point, so
+    /// this test runs the check the entry point runs, on the same handles.
     #[test]
     fn node_start_refuses_another_instances_identity_with_perm_3030() {
         let minting = crate::scp::Scp::new_in_memory_for_test();
         let other = crate::scp::Scp::new_in_memory_for_test();
-        let did = "did:dht:z6MkNodeStartForeignProbe";
-        let foreign = external_identity(&minting, did);
-        for json in [start_json(did, |_| {}), "{not json".to_owned()] {
-            let reason = start_error(
-                rt().block_on(other.node_start(json, &foreign)),
-                "foreign operator handle",
-            );
-            assert_coded(
-                &reason,
-                "permission",
-                codes::PERM_3030,
-                "foreign operator handle",
-            );
-        }
+        let foreign = external_identity(&minting, "did:dht:z6MkNodeStartForeignProbe");
+        let check = || -> napi::Result<()> {
+            crate::napi_check_handle!(&other.inner.core, &foreign);
+            Ok(())
+        };
+        let reason = match check() {
+            Ok(()) => panic!("foreign operator handle: the handle check must refuse"),
+            Err(e) => e.reason.clone(),
+        };
+        assert_coded(
+            &reason,
+            "permission",
+            codes::PERM_3030,
+            "foreign operator handle",
+        );
+        let own = external_identity(&other, "did:dht:z6MkNodeStartOwnProbe");
+        let check_own = || -> napi::Result<()> {
+            crate::napi_check_handle!(&other.inner.core, &own);
+            Ok(())
+        };
+        assert!(
+            check_own().is_ok(),
+            "a handle the same SCP minted passes the handle check"
+        );
     }
 
     /// A config naming a DID other than the operator handle's returns
@@ -1047,13 +1199,17 @@ mod tests {
     fn node_start_refuses_a_config_naming_another_operator_with_ident_1063() {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let named = rt()
-            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .block_on(scp.run_identity_create("in_memory".to_owned(), None))
             .unwrap();
         let passed = rt()
-            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .block_on(scp.run_identity_create("in_memory".to_owned(), None))
             .unwrap();
         let reason = start_error(
-            rt().block_on(scp.node_start(start_json(&named.did(), |_| {}), &passed)),
+            rt().block_on(node_start_on(
+                &scp.inner,
+                start_json(&named.did(), |_| {}),
+                &passed.did(),
+            )),
             "config names another operator",
         );
         assert_coded(
@@ -1135,11 +1291,15 @@ mod tests {
     fn node_start_runs_a_node_under_the_operator_identity() {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let identity = rt()
-            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .block_on(scp.run_identity_create("in_memory".to_owned(), None))
             .unwrap();
         let did = identity.did();
         let node = rt()
-            .block_on(scp.node_start(start_json(&did, |_| {}), &identity))
+            .block_on(node_start_on(
+                &scp.inner,
+                start_json(&did, |_| {}),
+                &identity.did(),
+            ))
             .unwrap();
 
         assert_eq!(node.did(), did);
@@ -1174,7 +1334,7 @@ mod tests {
     #[cfg(feature = "testing")]
     fn node_start_wiring_failure_returns_trans_5056_and_unregisters_the_node() {
         let scp = crate::scp::Scp::new_in_memory_for_test();
-        let relay = rt().block_on(scp.relay_start_in_memory()).unwrap();
+        let relay = rt().block_on(scp.run_relay_start_in_memory()).unwrap();
         let sourced = scp_transport::relay::connection::SourcedRelayUrl {
             url: relay.relay_url(),
             source: scp_transport::relay::connection::RelayUrlSource::Explicit,
@@ -1193,7 +1353,7 @@ mod tests {
             )))
             .unwrap();
         let identity = rt()
-            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .block_on(scp.run_identity_create("in_memory".to_owned(), None))
             .unwrap();
         let did = identity.did();
         let cfg = NodeStartConfig::from_json(&start_json(&did, |_| {})).unwrap();
@@ -1236,17 +1396,29 @@ mod tests {
         );
 
         let node = rt()
-            .block_on(scp.node_start(start_json(&did, |_| {}), &identity))
+            .block_on(node_start_on(
+                &scp.inner,
+                start_json(&did, |_| {}),
+                &identity.did(),
+            ))
             .unwrap();
         assert!(server::supervisor_wired_to(&scp.inner.core, &node.inner));
         let reason = start_error(
-            rt().block_on(scp.node_start(start_json(&did, |_| {}), &identity)),
+            rt().block_on(node_start_on(
+                &scp.inner,
+                start_json(&did, |_| {}),
+                &identity.did(),
+            )),
             "second node start",
         );
         assert_coded(&reason, "transport", codes::TRANS_5056, "second node start");
         node.shutdown();
         let restarted = rt()
-            .block_on(scp.node_start(start_json(&did, |_| {}), &identity))
+            .block_on(node_start_on(
+                &scp.inner,
+                start_json(&did, |_| {}),
+                &identity.did(),
+            ))
             .expect("a start after the bound node stops binds again");
         assert!(server::supervisor_wired_to(
             &scp.inner.core,
@@ -1281,7 +1453,7 @@ mod tests {
 
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let identity = rt()
-            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .block_on(scp.run_identity_create("in_memory".to_owned(), None))
             .unwrap();
         let did = identity.did();
 
@@ -1348,7 +1520,10 @@ mod tests {
             ),
         ];
         for (label, json, class, code) in cases {
-            let reason = start_error(rt().block_on(scp.node_start(json, &identity)), label);
+            let reason = start_error(
+                rt().block_on(node_start_on(&scp.inner, json, &identity.did())),
+                label,
+            );
             assert_coded(&reason, class, code, label);
         }
         drop(taken);
@@ -1386,7 +1561,7 @@ mod tests {
     fn node_start_in_memory_binds_after_context_create_and_fails_closed_while_bound() {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let identity = rt()
-            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .block_on(scp.run_identity_create("in_memory".to_owned(), None))
             .unwrap();
         let did = identity.did();
         let params_json = serde_json::json!({
@@ -1408,7 +1583,7 @@ mod tests {
         );
 
         let first = rt()
-            .block_on(scp.node_start_in_memory(Some(did.clone())))
+            .block_on(scp.run_node_start_in_memory(Some(did.clone())))
             .expect("a start after context_create binds the attached Supervisor");
         assert!(
             Arc::ptr_eq(core.try_supervisor().unwrap(), &attached),
@@ -1418,7 +1593,7 @@ mod tests {
 
         let borrowers = core.borrower_count();
         assert_refused_while_bound(
-            rt().block_on(scp.node_start_in_memory(Some(did.clone()))),
+            rt().block_on(scp.run_node_start_in_memory(Some(did.clone()))),
             "node_start_in_memory",
         );
         assert_eq!(
@@ -1434,7 +1609,7 @@ mod tests {
             "dropping the handle unbinds its node"
         );
         let second = rt()
-            .block_on(scp.node_start_in_memory(Some(did)))
+            .block_on(scp.run_node_start_in_memory(Some(did)))
             .expect("a start after the bound node's handle drops binds again");
         assert!(Arc::ptr_eq(core.try_supervisor().unwrap(), &attached));
         assert!(server::supervisor_wired_to(core, &second.inner));
@@ -1452,7 +1627,7 @@ mod tests {
         let dir = |name: &str| tmp.path().join(name).display().to_string();
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let identity = rt()
-            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .block_on(scp.run_identity_create("in_memory".to_owned(), None))
             .unwrap();
         let did = identity.did();
         scp.configure_local_transport(did.clone()).unwrap();
@@ -1463,14 +1638,14 @@ mod tests {
         );
 
         let first = rt()
-            .block_on(scp.node_start_local(dir("first"), Some(did.clone()), None))
+            .block_on(scp.run_node_start_local(dir("first"), Some(did.clone()), None))
             .expect("a start after configure_local_transport binds the attached Supervisor");
         assert!(Arc::ptr_eq(core.try_supervisor().unwrap(), &attached));
         assert!(server::supervisor_wired_to(core, &first.inner));
 
         let borrowers = core.borrower_count();
         assert_refused_while_bound(
-            rt().block_on(scp.node_start_local(dir("second"), Some(did.clone()), None)),
+            rt().block_on(scp.run_node_start_local(dir("second"), Some(did.clone()), None)),
             "node_start_local",
         );
         assert_eq!(core.borrower_count(), borrowers);
@@ -1479,7 +1654,7 @@ mod tests {
         first.shutdown();
         assert!(!server::supervisor_wired_to(core, &first.inner));
         let third = rt()
-            .block_on(scp.node_start_local(dir("third"), Some(did), None))
+            .block_on(scp.run_node_start_local(dir("third"), Some(did), None))
             .expect("a start after shutdown binds again");
         assert!(server::supervisor_wired_to(core, &third.inner));
         third.shutdown();

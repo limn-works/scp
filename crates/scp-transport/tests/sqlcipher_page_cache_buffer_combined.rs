@@ -26,13 +26,14 @@ const KEY: &[u8; 32] = b"SCP page-cache buffer test key!!";
 #[test]
 fn combined_node_storage_refuses_a_page_cache_buffer() {
     // `SQLite`'s largest page size, so every page fits a slot.
-    page_cache_buffer::install(65_536);
+    let fence = page_cache_buffer::install(65_536);
 
     let dir = tempfile::tempdir().expect("tempdir should succeed");
     let database = dir.path().join("node.db");
-    let e = CombinedNodeStorage::open(dir.path(), KEY)
+    let e = CombinedNodeStorage::open(&fence, dir.path(), KEY)
         .expect_err("CombinedNodeStorage::open must refuse a process whose SQLite serves pages from a page-cache buffer");
     page_cache_buffer::assert_refused_before_open(
+        &fence,
         "CombinedNodeStorage::open",
         &e.to_string(),
         &database,

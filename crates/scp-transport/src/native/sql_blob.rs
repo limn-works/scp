@@ -10,7 +10,7 @@
 //! (`stored_at`, `blob_id`) order, resume after a [`QueryCursor`], and apply
 //! a [`LifetimeFilter`] in the `WHERE` clause.
 
-use rusqlite::{Connection, OptionalExtension};
+use scp_sqlite_pools::{Connection, OptionalExtension};
 
 use super::storage::{
     LifetimeFilter, QueryCursor, StorageError, StoredBlob, StoredLifetime, lifetime_predicate,
@@ -37,21 +37,29 @@ const COLUMNS: &str = "routing_id, blob_id, recipient_hint, blob_ttl, admission,
 /// The live-row predicate over `?2 = now`: a retained row never expires.
 const LIVE: &str = "(expires_at IS NULL OR expires_at > ?2)";
 
-fn internal(op: &str, e: &rusqlite::Error) -> StorageError {
+fn internal(op: &str, e: &scp_sqlite_pools::SqliteError) -> StorageError {
     StorageError::Internal(format!("sqlite {op}: {e}"))
 }
 
 /// Reads a 32-byte column, failing the row on any other width.
-fn column32(row: &rusqlite::Row<'_>, index: usize, name: &str) -> rusqlite::Result<[u8; 32]> {
+fn column32(
+    row: &scp_sqlite_pools::Row<'_>,
+    index: usize,
+    name: &str,
+) -> Result<[u8; 32], scp_sqlite_pools::SqliteError> {
     let bytes: Vec<u8> = row.get(index)?;
     bytes.as_slice().try_into().map_err(|_| {
-        rusqlite::Error::InvalidColumnType(index, name.to_owned(), rusqlite::types::Type::Blob)
+        scp_sqlite_pools::SqliteError::InvalidColumnType(
+            index,
+            name.to_owned(),
+            scp_sqlite_pools::types::Type::Blob,
+        )
     })
 }
 
 /// Reads a row of [`COLUMNS`]. A row carrying both a TTL and an admission
 /// counter, or neither, fails as a conversion error.
-fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBlob> {
+fn read_row(row: &scp_sqlite_pools::Row<'_>) -> Result<StoredBlob, scp_sqlite_pools::SqliteError> {
     let recipient_hint = match row.get::<_, Option<Vec<u8>>>(2)? {
         Some(_) => Some(column32(row, 2, "recipient_hint")?),
         None => None,
@@ -61,7 +69,11 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBlob> {
         blob_id: column32(row, 1, "blob_id")?,
         recipient_hint,
         lifetime: StoredLifetime::from_columns(row.get(3)?, row.get(4)?).map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Integer, e.into())
+            scp_sqlite_pools::SqliteError::FromSqlConversionFailure(
+                4,
+                scp_sqlite_pools::types::Type::Integer,
+                e.into(),
+            )
         })?,
         stored_at: row.get(5)?,
         blob: row.get(6)?,
@@ -74,7 +86,7 @@ pub(super) fn store(conn: &Connection, stored: StoredBlob) -> Result<StoredBlob,
         "INSERT OR REPLACE INTO blobs
             (blob_id, routing_id, recipient_hint, blob_ttl, admission, stored_at, expires_at, blob)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        rusqlite::params![
+        scp_sqlite_pools::params![
             stored.blob_id.as_slice(),
             stored.routing_id.as_slice(),
             stored.recipient_hint.map(|h| h.to_vec()),
@@ -99,7 +111,7 @@ pub(super) fn get(
         "SELECT {COLUMNS} FROM blobs WHERE blob_id = ?1 AND {LIVE}"
     ))
     .map_err(|e| internal("prepare", &e))?
-    .query_row(rusqlite::params![blob_id.as_slice(), now], read_row)
+    .query_row(scp_sqlite_pools::params![blob_id.as_slice(), now], read_row)
     .optional()
     .map_err(|e| internal("get", &e))
 }
@@ -129,7 +141,7 @@ pub(super) fn query(
         .map_err(|e| internal("prepare", &e))?;
     let rows = stmt
         .query_map(
-            rusqlite::params![
+            scp_sqlite_pools::params![
                 routing_id.as_slice(),
                 now,
                 cursor.floor(),
@@ -148,7 +160,7 @@ pub(super) fn query(
 pub(super) fn delete(conn: &Connection, blob_id: &[u8; 32]) -> Result<bool, StorageError> {
     conn.execute(
         "DELETE FROM blobs WHERE blob_id = ?1",
-        rusqlite::params![blob_id.as_slice()],
+        scp_sqlite_pools::params![blob_id.as_slice()],
     )
     .map(|n| n > 0)
     .map_err(|e| internal("delete", &e))
@@ -158,7 +170,7 @@ pub(super) fn delete(conn: &Connection, blob_id: &[u8; 32]) -> Result<bool, Stor
 pub(super) fn purge_expired(conn: &Connection, now: u64) -> Result<usize, StorageError> {
     conn.execute(
         "DELETE FROM blobs WHERE expires_at IS NOT NULL AND expires_at <= ?1",
-        rusqlite::params![now],
+        scp_sqlite_pools::params![now],
     )
     .map_err(|e| internal("purge", &e))
 }

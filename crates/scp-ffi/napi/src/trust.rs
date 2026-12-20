@@ -1121,7 +1121,7 @@ mod tests {
                         signature: vec![0u8; 64],
                         renewed_at: None,
                     };
-                    let first = scp.trust_verify_attestation(
+                    let first = scp.run_trust_verify_attestation(
                         "ctx-pool".to_owned(),
                         serde_json::to_string(&attestation).unwrap(),
                     );
@@ -1134,7 +1134,7 @@ mod tests {
                     // The first call is parked in the lookup; a second call on
                     // this same thread still runs to completion.
                     let second = scp
-                        .trust_verify_attestation("ctx-pool".to_owned(), "not json".to_owned())
+                        .run_trust_verify_attestation("ctx-pool".to_owned(), "not json".to_owned())
                         .await;
                     assert!(second.is_err(), "malformed JSON is refused");
                     done_tx.send(()).unwrap();
@@ -1181,7 +1181,7 @@ mod tests {
         }
 
         async fn identity(scp: &crate::scp::Scp) -> crate::identity::NapiIdentity {
-            scp.identity_create("in_memory".to_owned(), None)
+            scp.run_identity_create("in_memory".to_owned(), None)
                 .await
                 .unwrap()
         }
@@ -1661,7 +1661,8 @@ mod tests {
                 .await
                 .unwrap();
             let modify = |requirements: serde_json::Value| {
-                scp.context_governance_modify_capability_requirements(
+                crate::context::context_governance_modify_capability_requirements_on(
+                    &scp.inner,
                     &handle,
                     requirements.to_string(),
                     creator.inner.did.clone(),

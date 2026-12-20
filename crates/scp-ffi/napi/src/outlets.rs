@@ -1370,8 +1370,7 @@ pub(crate) async fn outlet_session_invoke_on(
 /// this bridge instance holds no session, so the call reports
 /// `SCP-OUTLET-6021`, and a call after `context_close_on` released the state
 /// does not rebuild it.
-#[allow(clippy::unused_async)] // preserves signature symmetry with the async free function
-pub(crate) async fn outlet_session_close_on(
+pub(crate) fn outlet_session_close_on(
     bi: &crate::runtime::NapiBridgeInstance,
     handle: &NapiContextHandle,
     session_id: String,
@@ -1540,8 +1539,7 @@ pub(crate) async fn outlet_interface_accept_on(
 /// Carries no lifecycle gate: this one reads no context state and grants
 /// nothing. It builds an `InterfaceRevoked` event and hands it back for the
 /// caller to distribute.
-#[allow(clippy::unused_async)] // preserves signature symmetry with the async free function
-pub(crate) async fn outlet_interface_revoke_on(
+pub(crate) fn outlet_interface_revoke_on(
     bi: &crate::runtime::NapiBridgeInstance,
     handle: &NapiContextHandle,
     interface_id_hex: String,
@@ -2245,7 +2243,7 @@ mod tests {
             // context_create (which lazily builds the supervisor + snapshots the
             // resolver installed above).
             let owner_identity = scp
-                .identity_create("in_memory".to_owned(), None)
+                .run_identity_create("in_memory".to_owned(), None)
                 .await
                 .expect("identity_create should succeed");
             let owner = owner_identity.inner.did.clone();
@@ -2457,7 +2455,7 @@ mod tests {
             let bi = std::sync::Arc::clone(&scp.inner);
 
             let owner_identity = scp
-                .identity_create("in_memory".to_owned(), None)
+                .run_identity_create("in_memory".to_owned(), None)
                 .await
                 .expect("identity_create should succeed");
 
@@ -2521,13 +2519,13 @@ mod tests {
             let bi = std::sync::Arc::clone(&scp.inner);
 
             let owner_identity = scp
-                .identity_create("in_memory".to_owned(), None)
+                .run_identity_create("in_memory".to_owned(), None)
                 .await
                 .expect("identity_create should succeed");
 
             // A SECOND hosted identity that is NOT a member of the caller context.
             let stranger_identity = scp
-                .identity_create("in_memory".to_owned(), None)
+                .run_identity_create("in_memory".to_owned(), None)
                 .await
                 .expect("identity_create should succeed");
             let stranger = stranger_identity.inner.did.clone();
@@ -2604,7 +2602,7 @@ mod tests {
 
             // `owner` is a hosted identity used only to create the contexts.
             let owner_identity = scp
-                .identity_create("in_memory".to_owned(), None)
+                .run_identity_create("in_memory".to_owned(), None)
                 .await
                 .expect("identity_create should succeed");
 

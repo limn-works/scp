@@ -97,6 +97,9 @@ scp-mcp = { path = "../scp-mcp" }
 # (that would ship the in-memory custody/attestation/pre-rotation nullifiers).
 # The `testing` crate-feature adds `scp-platform/testing` on top for test builds.
 scp-platform = { path = "../scp-platform", features = ["software_platform", "file", "in-memory-storage", "encrypting", "sqlite"] }
+# The pool a `StorageConfig::Sqlite` instance opens its store under (spec
+# §17.6, Connections at Process Exit).
+scp-sqlite-pools = { path = "../scp-sqlite-pools" }
 scp-media = { path = "../scp-media" }
 scp-testing = { path = "../scp-testing", optional = true }
 scp-transport = { path = "../scp-transport" }

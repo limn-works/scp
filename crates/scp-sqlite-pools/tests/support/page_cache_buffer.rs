@@ -8,9 +8,10 @@
 //! security never wipes it. The first `scp_sqlite_pools` open configures no
 //! buffer and so discards one configured before it, so a buffer reaches
 //! `SQLite` only through code that reconfigures `SQLite` after that open:
-//! [`install`] opens and closes one in-memory connection through the crate,
-//! shuts `SQLite` down, and configures the buffer. Each including test binary
-//! installs the buffer once, calls the constructor under test next, and runs
+//! [`install`] constructs a `ConnectionFence`, whose probe connection runs the
+//! crate's configuration call and closes, shuts `SQLite` down, configures the
+//! buffer, and returns the fence. Each including test binary installs the
+//! buffer once, calls the constructor under test next with that fence, and runs
 //! one test. The first open configured no buffer, so its probe left the
 //! high-water mark at 0, and nothing reads a page between the shutdown and the
 //! constructor: only the constructor's own probe can raise the high-water mark
@@ -19,7 +20,26 @@
 use std::ffi::{c_int, c_void};
 use std::path::Path;
 
-use rusqlite::ffi;
+use scp_sqlite_pools::ConnectionFence;
+
+/// The `SQLite` C declarations this file calls, written out so that a crate
+/// including it by path needs no `SQLite` dependency of its own: only
+/// `scp-sqlite-pools` depends on rusqlite (spec §17.6, Connections at Process
+/// Exit). The symbols resolve against the `SQLCipher` that `scp-sqlite-pools`
+/// links; the crate's `page_cache_buffer` test checks the values against
+/// `rusqlite::ffi` when it compiles.
+pub mod ffi {
+    use std::ffi::c_int;
+
+    pub const SQLITE_OK: c_int = 0;
+    pub const SQLITE_CONFIG_PAGECACHE: c_int = 7;
+    pub const SQLITE_CONFIG_PCACHE_HDRSZ: c_int = 24;
+
+    unsafe extern "C" {
+        pub fn sqlite3_config(op: c_int, ...) -> c_int;
+        pub fn sqlite3_shutdown() -> c_int;
+    }
+}
 
 /// Slots in the buffer: enough for the first statements of a constructor.
 const SLOTS: c_int = 16;
@@ -27,16 +47,19 @@ const SLOTS: c_int = 16;
 const REFUSAL: &str = "SQLITE_CONFIG_PAGECACHE buffer has held pages in this process \
                        (high-water mark ";
 
-/// Runs the crate's page-cache configuration through one in-memory open,
-/// shuts `SQLite` down, and installs a buffer as [`configure_buffer`] does.
-/// Must run before anything else in the process uses `SQLite`.
-pub fn install(page: c_int) {
-    drop(scp_sqlite_pools::open_in_memory().expect("the first open configures the page cache"));
-    // SAFETY: `sqlite3_shutdown` takes no arguments; the only connection this
-    // process opened is closed, and no other thread uses `SQLite`.
+/// Constructs a fence, whose probe runs the crate's page-cache configuration
+/// and closes its connection, shuts `SQLite` down, installs a buffer as
+/// [`configure_buffer`] does, and returns the fence for the constructor under
+/// test. Must run before anything else in the process uses `SQLite`.
+pub fn install(page: c_int) -> ConnectionFence {
+    let fence = ConnectionFence::new().expect("the fence's probe configures the page cache");
+    // SAFETY: `sqlite3_shutdown` takes no arguments; the fence's probe
+    // connection is closed, no other connection is open, and no other thread
+    // uses `SQLite`.
     let code = unsafe { ffi::sqlite3_shutdown() };
     assert_eq!(code, ffi::SQLITE_OK, "SQLite must shut down");
     configure_buffer(page);
+    fence
 }
 
 /// Configures a leaked, 8-byte-aligned buffer of [`SLOTS`] slots, each large
@@ -76,8 +99,13 @@ pub fn refused_high_water(message: &str) -> Option<i64> {
 /// refusal with a high-water mark above 0, and that `database` does not exist,
 /// so the refusal came before the constructor opened its connection. Then,
 /// as a control after the refusal, asserts that `scp_sqlite_pools` itself
-/// refuses an in-memory open with the same structured error.
-pub fn assert_refused_before_open(constructor: &str, message: &str, database: &Path) {
+/// refuses an in-memory open through `fence` with the same structured error.
+pub fn assert_refused_before_open(
+    fence: &ConnectionFence,
+    constructor: &str,
+    message: &str,
+    database: &Path,
+) {
     let refused = refused_high_water(message);
     assert!(
         matches!(refused, Some(h) if h > 0),
@@ -90,12 +118,16 @@ pub fn assert_refused_before_open(constructor: &str, message: &str, database: &P
         "{constructor} must refuse before it opens {}",
         database.display()
     );
-    let control = scp_sqlite_pools::open_in_memory();
+    let control = scp_sqlite_pools::open(scp_sqlite_pools::OpenConfig {
+        fence,
+        location: scp_sqlite_pools::Location::Memory,
+        at_rest: scp_sqlite_pools::AtRest::Unkeyed,
+    });
     assert!(
         matches!(
             control,
             Err(scp_sqlite_pools::PoolsError::PageCacheBufferUsed { high_water: h }) if h >= high_water
         ),
-        "scp_sqlite_pools::open_in_memory must refuse the same buffer, got {control:?}"
+        "scp_sqlite_pools::open at Location::Memory must refuse the same buffer, got {control:?}"
     );
 }

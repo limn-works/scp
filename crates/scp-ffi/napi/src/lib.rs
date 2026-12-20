@@ -44,15 +44,22 @@
 //!
 //! # Shutdown ordering
 //!
-//! napi-rs registered cleanup hooks block the Node.js process from exiting
-//! until all outstanding JavaScript references to Rust objects are released.
-//! A global `HANDLE_COUNT` tracks live opaque handle objects; all four
-//! opaque types (`NapiIdentity`, `NapiContextHandle`, `NapiUcanToken`,
-//! `NapiTransportManager`) decrement it in their `Drop` impl.
+//! A global `HANDLE_COUNT` counts live opaque handle objects. Eight types
+//! decrement it in their `Drop` impl: `NapiIdentity`, `NapiContextHandleInner`
+//! (shared by every clone of a `NapiContextHandle`), `NapiUcanToken`,
+//! `NapiTransportManager`, `NapiMcpServerHandle`, `NapiMcpClientHandle`,
+//! `NapiRelayHandle` and `NapiNodeHandleShared`. Nothing waits on it at exit.
 //!
-//! `scp_shutdown` waits (with a configurable timeout, default 5 seconds)
-//! for `HANDLE_COUNT` to reach zero before allowing the tokio runtime to
-//! be dropped. See `sdk-common.md` "FFI Async Bridging Risks" rule 4.
+//! SCP registers no exit hook for `RUNTIME`, and Rust never drops a `static`,
+//! so the runtime's worker threads can still be running SCP code when the
+//! process exits. napi-rs 3.8.3's cleanup hook calls `shutdown_background()`
+//! on napi-rs's own runtime, which waits for nothing. An instance shut down
+//! with `shutdown(timeoutMillis)` has drained its contexts first; an instance
+//! that is not keeps its stores open through exit, and its
+//! `ConnectionFence`'s exit handler fences their `SQLCipher` connections
+//! before `SQLCipher`'s teardown runs (spec 17 §17.6, Connections at Process
+//! Exit; ADR-022 item 11, amended 2026-12-19; `sdk-common.md` "FFI Async
+//! Bridging Risks" rule 4).
 //!
 //! # Direct `scp-core` calls
 //!
@@ -74,7 +81,6 @@ use scp_alloc as _;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use napi_derive::napi;
 
@@ -119,7 +125,7 @@ macro_rules! napi_check_handle {
         $(
             __core
                 .check_handle($crate::runtime::HandleInstance::instance_id($handle))
-                .map_err(|e| ::napi::Error::from($crate::error::ScpNapiError::from(e)))?;
+                .map_err($crate::error::ScpNapiError::from)?;
         )+
     }};
 }
@@ -169,11 +175,6 @@ pub mod testing;
 /// Stored in a `OnceLock` for thread-safe lazy initialization. All async
 /// bridge functions access this runtime via [`runtime()`].
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-
-/// Grace period for in-flight tasks during process exit.
-/// 5 seconds per ADR-022 acceptance criterion 7.
-#[allow(dead_code)]
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// Returns a handle to the shared tokio runtime, initializing it on first call.
 ///
@@ -438,29 +439,29 @@ mod tests {
         );
 
         // Case 1: suspend / resume must round-trip.
-        scp.suspend(napi::bindgen_prelude::BigInt::from(10_000_u64))
+        scp.run_suspend(napi::bindgen_prelude::BigInt::from(10_000_u64))
             .await
             .expect("Scp::suspend must succeed");
         assert!(
             scp.inner.core.is_suspended(),
             "instance must report suspended after suspend()"
         );
-        scp.resume().await.expect("Scp::resume must succeed");
+        scp.run_resume().await.expect("Scp::resume must succeed");
         assert!(
             !scp.inner.core.is_suspended(),
             "instance must not report suspended after resume()"
         );
 
         // Case 2: double-suspend / double-resume are idempotent.
-        scp.suspend(napi::bindgen_prelude::BigInt::from(10_000_u64))
+        scp.run_suspend(napi::bindgen_prelude::BigInt::from(10_000_u64))
             .await
             .expect("double suspend must succeed");
-        scp.suspend(napi::bindgen_prelude::BigInt::from(10_000_u64))
+        scp.run_suspend(napi::bindgen_prelude::BigInt::from(10_000_u64))
             .await
             .expect("double suspend must succeed");
         assert!(scp.inner.core.is_suspended());
-        scp.resume().await.expect("double resume must succeed");
-        scp.resume().await.expect("double resume must succeed");
+        scp.run_resume().await.expect("double resume must succeed");
+        scp.run_resume().await.expect("double resume must succeed");
         assert!(!scp.inner.core.is_suspended());
 
         // Case 3: Phase D (#1695) — the legacy default bridge is gone, so
@@ -483,7 +484,7 @@ mod tests {
         // (u64 on the wire). Build a zero-valued BigInt directly for
         // the test — in production callers pass a JS `bigint` literal.
         let scp = crate::scp::Scp::new_in_memory_for_test();
-        scp.shutdown(napi::bindgen_prelude::BigInt {
+        scp.run_shutdown(napi::bindgen_prelude::BigInt {
             sign_bit: false,
             words: vec![0],
         })

@@ -18,7 +18,10 @@ Rules live in ``.docs/standards/sdk-capability-matrix.json`` under the
   the matching function body.
 * ``scope``: ``same-function`` (default) or
   ``same-function-or-direct-callee`` (allow one hop into a private helper
-  defined in the same file).
+  defined in the same file). The hop reads a helper only when the file
+  defines its name once: two definitions, such as two ``cfg`` variants, give
+  the hop no single body to read, so neither counts, and a rule that needed
+  one fails with a message naming every definition's line.
 * ``min_occurrences``: optional integer; the callee must appear at least
   N times (default 1).
 * ``applies_to``: list drawn from ``BRIDGE_ROOTS`` keys.
@@ -914,10 +917,13 @@ def _check_rule_in_bridge(
     min_occ = int(pattern.get("min_occurrences", 1))
 
     # Index helpers by (path, name) so scope="same-function-or-direct-callee"
-    # can look up a private helper defined in the same file.
-    by_path_name: dict[tuple[Path, str], FnRecord] = {
-        (fn.path, fn.name): fn for fn in fns
-    }
+    # can look up a private helper defined in the same file. Every definition
+    # of a name is kept: a build compiles one of two `cfg` variants, and the
+    # hop cannot tell which, so it reads a helper only when the file defines
+    # the name once.
+    by_path_name: dict[tuple[Path, str], list[FnRecord]] = {}
+    for record in fns:
+        by_path_name.setdefault((record.path, record.name), []).append(record)
 
     violations: list[Violation] = []
     for fn in fns:
@@ -931,15 +937,35 @@ def _check_rule_in_bridge(
         direct_hits = sum(1 for name, _ in direct_calls if name == required)
 
         total_hits = direct_hits
+        # Helpers the hop refused because the file defines them more than
+        # once and at least one definition calls the required callee.
+        refused: list[str] = []
         if scope == "same-function-or-direct-callee" and total_hits < min_occ:
             # Allow one hop: if this function calls a private helper
-            # defined in the same file, sum the helper's direct hits too.
-            for name, _ in direct_calls:
-                helper = by_path_name.get((fn.path, name))
-                if helper is None or helper is fn:
+            # defined once in the same file, sum the helper's direct hits too.
+            for name in dict.fromkeys(name for name, _ in direct_calls):
+                helpers = [
+                    h for h in by_path_name.get((fn.path, name), []) if h is not fn
+                ]
+                if not helpers:
                     continue
-                helper_calls = _collect_calls(helper.body, helper.source)
-                total_hits += sum(1 for hn, _ in helper_calls if hn == required)
+                hits = [
+                    sum(
+                        1
+                        for hn, _ in _collect_calls(h.body, h.source)
+                        if hn == required
+                    )
+                    for h in helpers
+                ]
+                if len(helpers) > 1:
+                    if any(hits):
+                        lines = ", ".join(str(h.line) for h in helpers)
+                        refused.append(
+                            f"helper '{name}' has {len(helpers)} definitions in this "
+                            f"file (lines {lines}), so the one-hop scope reads none of them"
+                        )
+                    continue
+                total_hits += hits[0]
                 if total_hits >= min_occ:
                     break
 
@@ -952,6 +978,8 @@ def _check_rule_in_bridge(
                 f"required callee '{required}' appears {total_hits} "
                 f"time(s); rule requires >= {min_occ} (scope={scope})"
             )
+            if refused:
+                reason += "; " + "; ".join(refused)
             violations.append(
                 Violation(
                     bridge=bridge,

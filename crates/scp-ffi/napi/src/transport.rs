@@ -130,7 +130,7 @@ pub struct NapiTransportStatus {
 #[napi]
 pub struct NapiTransportManager {
     /// Current connection state.
-    status: std::sync::Mutex<NapiTransportStatus>,
+    status: Arc<std::sync::Mutex<NapiTransportStatus>>,
     /// `NapiBridgeInstance` id that minted this handle — used for handle
     /// affinity checks at every FFI entry point. Mismatches are rejected
     /// with `SCP-PERM-3030`.
@@ -169,6 +169,19 @@ impl NapiTransportManager {
     #[must_use]
     pub fn relay_url(&self) -> Option<String> {
         self.status.lock().ok().and_then(|s| s.relay_url.clone())
+    }
+}
+
+impl Clone for NapiTransportManager {
+    /// Shares the state an in-flight async export reads, and counts the new
+    /// handle as every constructor does, because each handle's `Drop`
+    /// decrements the count (persistence spec §17.6).
+    fn clone(&self) -> Self {
+        increment_handle_count();
+        Self {
+            status: Arc::clone(&self.status),
+            instance_id: self.instance_id,
+        }
     }
 }
 
@@ -255,11 +268,11 @@ pub(crate) async fn transport_connect_on(
             }
 
             let handle = NapiTransportManager {
-                status: std::sync::Mutex::new(NapiTransportStatus {
+                status: Arc::new(std::sync::Mutex::new(NapiTransportStatus {
                     connected: true,
                     relay_url: Some(relay_url),
                     latency_ms: Some(latency),
-                }),
+                })),
                 instance_id: bi.instance_id(),
             };
             increment_handle_count();
@@ -286,8 +299,7 @@ pub(crate) async fn transport_connect_on(
 /// so callers can observe the disconnected shape before ever calling
 /// `transportConnect`, without needing to construct a
 /// `NapiTransportManager` handle.
-#[allow(clippy::unused_async)] // napi-rs requires async for Promise return
-pub(crate) async fn transport_status_on(
+pub(crate) fn transport_status_on(
     bi: &NapiBridgeInstance,
     manager: Option<&NapiTransportManager>,
 ) -> napi::Result<NapiTransportStatus> {
@@ -318,8 +330,7 @@ pub(crate) async fn transport_status_on(
 }
 
 /// Per-bridge-instance implementation of [`Scp::transport_disconnect`](crate::scp::Scp::transport_disconnect).
-#[allow(clippy::unused_async)] // napi-rs requires async for Promise return
-pub(crate) async fn transport_disconnect_on(
+pub(crate) fn transport_disconnect_on(
     bi: &NapiBridgeInstance,
     manager: &NapiTransportManager,
 ) -> napi::Result<()> {
@@ -757,11 +768,11 @@ mod tests {
     fn make_connected_manager() -> NapiTransportManager {
         increment_handle_count();
         NapiTransportManager {
-            status: std::sync::Mutex::new(NapiTransportStatus {
+            status: Arc::new(std::sync::Mutex::new(NapiTransportStatus {
                 connected: true,
                 relay_url: Some("wss://relay.example.com".to_owned()),
                 latency_ms: Some(42.0),
-            }),
+            })),
             instance_id: scp_ffi_common::bridge_instance::UNSET_INSTANCE_ID,
         }
     }

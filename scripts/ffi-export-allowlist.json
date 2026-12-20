@@ -346,12 +346,6 @@
       "reason": "Reports whether the PyO3 runtime is initialized; lifecycle introspection, not a parity operation."
     },
     {
-      "name": "shutdown_runtime",
-      "path": "crates/scp-ffi/src/lib.rs",
-      "kind": "lifecycle",
-      "reason": "Tears down the PyO3 runtime; process/instance lifecycle, not a parity operation."
-    },
-    {
       "name": "version",
       "path": "crates/scp-ffi/src/lib.rs",
       "kind": "getter",

@@ -32,7 +32,27 @@ for the example.
 
 What changes between deployments is **not the code** — it's a few `HostSiteConfig` fields plus
 the surrounding network plumbing. The same `host_site` call powers all three recipes below; each
-recipe lists only the option deltas and the external infrastructure.
+recipe lists only the option deltas and the external infrastructure. Each recipe's call runs
+inside the body of `scp_node::run_executable`, which `main` returns, as
+`crates/scp-node/examples/website.rs` does:
+
+```rust
+fn main() -> std::process::ExitCode {
+    scp_node::run_executable(|fence| async move {
+        match host_site(HostSiteConfig { /* the recipe's fields */
+            ..HostSiteConfig::defaults(Reach::Local, fence) }).await {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => std::process::ExitCode::FAILURE,
+        }
+    })
+}
+```
+
+`run_executable` builds the runtime and a connection fence, passes the fence to the body, shuts
+the runtime down with a bounded wait, and fences before `main` returns. `host_site` opens every
+SQLCipher store of the site under the fence `HostSiteConfig` carries and closes those stores
+itself when the site stops; it never fences the fence, because a fence enters its fenced state
+only when the process is ending (persistence spec §17.6, Connections at Process Exit).
 
 The three knobs that matter:
 
@@ -45,11 +65,13 @@ The three knobs that matter:
 ---
 
 > **Annotation, 2026-09-13.** Everything below is the record as its author wrote it on the
-> date this file carries, restored unedited except for one later rename: four lines
+> date this file carries, restored unedited except for two later edits. Four lines
 > below (Recipe 1's IP-exposure trade-off, the Recipe 2 and Recipe 3 code comments, and the
 > `dht` row of the At a glance table) replaced `DhtMode::Memory` with `DhtMode::Disabled`,
 > because `Disabled` is now the no-publish default and `Memory` compiles only under
-> `testing`. The identity model it reads — the Mainline distributed hash table and the identifier written as a `did:` string — was
+> `testing`. On 2026-12-20 each recipe's `HostSiteConfig::defaults` call gained the `fence`
+> argument, because `HostSiteConfig` now requires the connection fence that
+> `run_executable` passes to the body (persistence spec §17.6). The identity model it reads — the Mainline distributed hash table and the identifier written as a `did:` string — was
 > replaced on 2026-08-30 by ADR-063, the inception-derived key-event-log identity substrate,
 > whose rules `.docs/specs/09-security-model.md` §9.7.4.2 and `.docs/specs/03-identity.md`
 > §3.10 carry, and whose curve Alec settled on 2026-09-10 as ECDSA on NIST P-256
@@ -67,7 +89,7 @@ host_site(HostSiteConfig {
     storage_path: Some("./data".into()),
     dht: DhtMode::Production,    // publish address->DID so the site is DID-discoverable
     // tls defaults to TlsMode::SelfSigned — self-signed HTTPS (be your own CA)
-    ..HostSiteConfig::defaults(Reach::NatTraversal)  // probe + open a router port via NAT-PMP/UPnP
+    ..HostSiteConfig::defaults(Reach::NatTraversal, fence)  // probe + open a router port via NAT-PMP/UPnP
 })
 ```
 
@@ -119,7 +141,7 @@ host_site(HostSiteConfig {
     // dht defaults to DhtMode::Disabled — don't publish; the tunnel hostname is the address
     ..HostSiteConfig::defaults(Reach::Tunnel {
         public_url: "https://example.com".into(),  // the tunnel provides reachability; no NAT probe
-    })
+    }, fence)
 })
 ```
 
@@ -166,7 +188,7 @@ host_site(HostSiteConfig {
     // dht defaults to DhtMode::Disabled
     ..HostSiteConfig::defaults(Reach::Tunnel {
         public_url: "https://example.com".into(),  // the proxy faces the internet, not the node
-    })
+    }, fence)
 })
 ```
 

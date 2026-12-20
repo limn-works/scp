@@ -711,6 +711,7 @@ Implement the FFI bridge as the `crates/scp-ffi/uniffi/` crate using UniFFI proc
   - Kotlin: `NativeLib.kt` — imported by the `scp-kt` module (bindings/kotlin/)
   - C headers + module map for XCFramework packaging
 - **Async runtime:** A single tokio `Runtime` is created at library initialization (via `uniffi::setup_scaffolding!()` init hook) and stored in a `OnceLock<Runtime>`. All async bridge functions run on this runtime. Runtime shutdown occurs on library unload with a 5-second grace period for in-flight tasks.
+  - **Amendment (2026-12-19, process exit without a completed shutdown).** Rust never drops a `static`, so the runtime in its `OnceLock` is never dropped, library unload does not shut it down, and no grace period waits for in-flight tasks; the process exits with those tasks still running. An SDK instance's store is therefore protected at exit by the instance's `ConnectionFence`, not by the runtime (ADR-048, SCP as a first-class multi-instance SDK object, §5 amendment 2026-12-19; §17.6 of the persistence and storage spec, Connections at Process Exit).
 - **Platform libraries:** The Rust shared library is compiled for each target:
   - iOS: `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios` (combined into XCFramework per scaffold/swift.md)
   - macOS: `aarch64-apple-darwin`, `x86_64-apple-darwin` (universal2 fat library)
@@ -731,6 +732,7 @@ Implement the FFI bridge as the `crates/scp-ffi/uniffi/` crate using UniFFI proc
    - The runtime is multi-threaded (default thread count) and stored in a `OnceLock<Runtime>`.
    - All async bridge functions use UniFFI's native async support. The tokio runtime runs in background threads; async calls bridge automatically between the runtime and the caller's concurrency context (Swift structured concurrency / Kotlin coroutine dispatchers).
    - Runtime shutdown is handled on library unload. The `Runtime` is dropped, which waits for in-flight tasks to complete (with a 5-second timeout).
+     - **Amendment (2026-12-19, process exit without a completed shutdown).** Rust never drops a `static`, so the runtime in its `OnceLock` is never dropped, library unload does not shut it down, and no grace period waits for in-flight tasks; the process exits with those tasks still running. An SDK instance's store is therefore protected at exit by the instance's `ConnectionFence`, not by the runtime (ADR-048, SCP as a first-class multi-instance SDK object, §5 amendment 2026-12-19; §17.6 of the persistence and storage spec, Connections at Process Exit).
 
 2. **Identity bridge functions:**
 
@@ -1397,6 +1399,7 @@ Rust errors from both bridge crates are mapped to these classes via the bridge l
     - If the package resolves and requiring it fails (a `dlopen` error, an ABI or architecture mismatch, a missing shared library), or the loaded addon lacks an export the SDK calls, the SDK throws `ValidationError` with code `SCP-VALID-7082`. A caller must not treat this code as absence. `.docs/standards/sdk-common.md` registers both codes with one meaning for every SDK that loads a native bridge.
     - Async bridge functions run on a multi-threaded tokio runtime. The runtime is created once at addon load time via `OnceLock<Runtime>` and shared across all calls.
     - The tokio runtime is shut down cleanly when the Node.js process exits (via napi-rs cleanup hook).
+    - **Amendment (2026-12-19, process exit without a completed shutdown).** The bullet above does not hold. The napi-rs 3.8.3 cleanup hook calls `shutdown_background()` on napi-rs's own runtime, which waits for no task, and the bridge registers no exit hook for its own `OnceLock<Runtime>`; Rust never drops a `static`, so the process exits with both runtimes' tasks still running. An SDK instance's store is therefore protected at exit by the instance's `ConnectionFence`, not by either runtime (ADR-048, SCP as a first-class multi-instance SDK object, §5 amendment 2026-12-19; §17.6 of the persistence and storage spec, Connections at Process Exit).
 
 12. **Streaming — `AsyncIterable<Message>`:**
     - `ctx.receive()` is a generator method returning `AsyncIterable<Message>`.

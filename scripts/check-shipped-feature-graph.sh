@@ -624,6 +624,10 @@ NULLIFIER_CONTROL_FEATURES=(
   "scp-client-wasm/testing"
   "scp-event-log/testing"
   "scp-identity/testing"
+  # `fence_for_testing` fences a connection fence while the process continues,
+  # which leaks every connection the fence tracks with its key in memory; spec
+  # §17.6 (Connections at Process Exit) allows a fence to fence only at exit.
+  "scp-sqlite-pools/testing"
   "scp-testing"
   # A root package's own `testing` feature. The feature-EDGE rendering never
   # names one (see "TWO RENDERINGS" in the header), so until the per-package

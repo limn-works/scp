@@ -11,14 +11,17 @@ keywords = ["transport", "relay", "websocket", "adapter"]
 categories = ["network-programming", "asynchronous"]
 
 [features]
-sqlite-blob = ["dep:rusqlite", "dep:scp-sqlite-pools"]
+sqlite-blob = ["dep:scp-sqlite-pools"]
 redb-blob = ["dep:redb"]
 local-cache = []
-combined = ["dep:rusqlite", "dep:scp-sqlite-pools", "dep:scp-platform"]
+# `scp-platform?/sqlite` brings `From<PoolsError> for PlatformError`, which maps
+# the fence to the typed closed-store error (spec §17.6, Connections at Process
+# Exit).
+combined = ["dep:scp-sqlite-pools", "dep:scp-platform", "scp-platform?/sqlite"]
 relay-persistence = ["dep:scp-platform"]
 # The relay push registration store (spec §10.7.1, PUSH-006). Its one shipped
 # arm is SQLite through scp-sqlite-pools.
-push-store = ["dep:rusqlite", "dep:scp-sqlite-pools"]
+push-store = ["dep:scp-sqlite-pools"]
 # The `WebPush` sender (PUSH-022), `PushRole::start_with_webpush`, and the
 # full-node push loader that builds the sender (PUSH-023). Only a relay that
 # publishes its VAPID key in a `.well-known/scp` document may wake browsers
@@ -97,9 +100,10 @@ tokio-util = { workspace = true }
 lru = { workspace = true }
 rand = { workspace = true }
 subtle = "2"
-rusqlite = { workspace = true, optional = true }
 # Opens this crate's SQLCipher connections with SQLite's lookaside pool and page-cache
-# bulk block off (spec section 17.6).
+# bulk block off, and fences them at process exit (spec section 17.6). No other
+# SQLite crate is a dependency: `scp-sqlite-pools` is the one crate that opens a
+# connection (spec §17.6, Connections at Process Exit).
 scp-sqlite-pools = { path = "../scp-sqlite-pools", version = "=0.1.0-beta.2", optional = true }
 redb = { workspace = true, optional = true }
 zeroize = { workspace = true }
@@ -204,6 +208,10 @@ scp-core = { path = "../scp-core", features = ["testing"] }
 ed25519-dalek = { workspace = true }
 scp-platform = { path = "../scp-platform", features = ["testing"] }
 scp-testing = { path = "../scp-testing" }
+# `testing` compiles `scp_sqlite_pools::fence_for_testing`, which the
+# post-fence tests use to reach a store whose fence has fenced (spec §17.6,
+# Connections at Process Exit). Dev-only, so no shipped build contains it.
+scp-sqlite-pools = { path = "../scp-sqlite-pools", features = ["testing"] }
 # The BEP44 signable payload / verify helpers (scp-dht) are now a NORMAL
 # dependency (validating-relay path, SCP-RELAYRES-003).
 # The push gate tests (PUSH-007) wire `TestPushVerifier`, which checks a real

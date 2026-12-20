@@ -335,6 +335,10 @@ jobs:
       # criterion. It guards the three native-c-* jobs, which compile those sources for
       # the targets no other job of this workflow compiles them for.
       native-c: ${{ steps.native-c.outputs.changed == 'true' || steps.filter.outputs.toolchain == 'true' }}
+      # True when a change reaches what job sqlite-exit-windows compiles: the
+      # scp-sqlite-pools crate and its dependency closure, which the `sqlite-exit` filter
+      # below lists.
+      sqlite-exit: ${{ steps.filter.outputs.sqlite-exit == 'true' || steps.filter.outputs.toolchain == 'true' }}
     steps:
       # Depth 2: a pull_request run checks out the merge commit, whose first parent is
       # the base branch's head, and step native-c reads the base's Cargo.lock from it.
@@ -419,6 +423,16 @@ jobs:
               # The step every Rust job restores its cargo cache through: it decides
               # the key every Rust lane restores and saves under.
               - '.github/actions/rust-cache/**'
+            # What job sqlite-exit-windows compiles: scp-sqlite-pools has no workspace
+            # dependency, so its own directory, the workspace manifest (the rusqlite
+            # version and features, the `ci-bridge` profile) and the lockfile decide
+            # its build, with the files the `toolchain` filter lists. NASM, which the
+            # job installs, comes from the pinned-tool action.
+            sqlite-exit:
+              - 'crates/scp-sqlite-pools/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/actions/pinned-tool/**'
             rust:
               - 'crates/**'
               - 'Cargo.toml'
@@ -428,6 +442,8 @@ jobs:
               # its cases, so a change to either must trigger the job that runs it.
               - 'scripts/check-examples-compile.sh'
               - 'scripts/tests/examples-compile/**'
+              # The rust-deny job runs these cases against deny.toml.
+              - 'scripts/tests/deny-bans/**'
               # The rust-test job runs scripts/check-test-shard-features.py over
               # its own shard commands, so a change to that script must trigger it.
               - 'scripts/check-test-shard-features.py'
@@ -1549,6 +1565,12 @@ jobs:
       - run: bash scripts/check-deleted-primitives.sh
       - name: Run deleted-primitives fixture tests
         run: bash scripts/tests/deleted-primitives/run-tests.sh
+      # check-runtime-clippy-config.sh reads each clippy configuration with
+      # Python's TOML parser.
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
       - run: bash scripts/check-runtime-clippy-config.sh --self-test
       - run: bash scripts/check-runtime-clippy-config.sh
 
@@ -2547,6 +2569,11 @@ jobs:
           # Every other scp-platform test, unit and integration, under the same
           # features, so the build above serves this run too.
           cargo nextest run --no-tests=fail -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing -E 'not (test(/^apple::/) | test(/^syncable::tests::/))'
+          # The exit-fence tests (spec §17.6, Connections at Process Exit). Three of
+          # their failures show only on Apple: the exit handler's thread token, a
+          # handler on a main thread whose thread-locals were destroyed, and the order
+          # of the fence's handler against SQLCipher's.
+          cargo nextest run --no-tests=fail -p scp-sqlite-pools
 
   # Exercises the napi bridge in its PRODUCTION configuration: default features
   # (`server` on) but WITHOUT `testing` / `scp-core/testing` /
@@ -3222,6 +3249,14 @@ jobs:
       - name: Fetch the advisory database
         run: cargo deny --manifest-path ./Cargo.toml fetch db
       - run: cargo deny --log-level warn --manifest-path ./Cargo.toml --all-features --offline check
+      # deny.toml lets only scp-sqlite-pools depend on rusqlite, only rusqlite and
+      # scp-platform on libsqlite3-sys, and only scp-ffi-napi on napi-derive (spec 17
+      # §17.6). This workspace has no other crate that would trip those entries, so the
+      # check above passes with any of them deleted. The script builds a workspace in
+      # which a second crate depends on all three, from packages the fetch step above
+      # already put on disk, and fails unless bans refuses each one.
+      - name: Check the wrapper bans refuse a second crate
+        run: bash scripts/tests/deny-bans/run-tests.sh
       # deny.toml ignores RUSTSEC-2023-0071 for every rsa version, and its rsa ban checks
       # which crate depends on rsa, not the kind of edge. This step fails when rsa is
       # reachable from any workspace crate over a normal or build edge on any target.
@@ -5448,10 +5483,13 @@ jobs:
 
   # Builds in the pypa manylinux_2_28 aarch64 image build-matrix.yml's
   # python-wheels-linux job names, with the same mounts; that job's comment states
-  # what each input is and why the mounts are read-only.
+  # what each input is and why the mounts are read-only. The `rust` output also
+  # selects it: any crate linked into the extension can call a newer C library
+  # function and raise the wheel's glibc floor, which only loading the wheel in
+  # this image detects.
   native-c-manylinux-aarch64:
     needs: changes
-    if: github.event_name == 'pull_request' && needs.changes.outputs.native-c == 'true'
+    if: github.event_name == 'pull_request' && (needs.changes.outputs.native-c == 'true' || needs.changes.outputs.rust == 'true')
     name: Native C / Python wheel (manylinux_2_28 aarch64)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
@@ -5501,6 +5539,68 @@ jobs:
             -e IN_CONTAINER \
             "$IMAGE" \
             bash -euo pipefail -c "$IN_CONTAINER"
+
+      # The wheel's extension loads on the oldest glibc its manylinux_2_28 tag claims:
+      # each wheel runs under its own interpreter inside the image it was built in, so
+      # an extension that needs a newer glibc symbol fails to load here.
+      - name: Load the wheel's extension in the manylinux image
+        env:
+          IMAGE: quay.io/pypa/manylinux_2_28_aarch64:2026.10.31-1@sha256:724b504247662e1cf122590957c857211ec2d16b113ec134f92c570a2d01250f
+          IN_CONTAINER: |
+            for wheel in dist/*.whl; do
+              tag="$(basename "$wheel" | sed -E 's/.*-(cp3[0-9]+)-.*/\1/')"
+              "/opt/python/$tag-$tag/bin/python" /io/scripts/check-wheel-loads.py "$wheel"
+            done
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/io:ro" \
+            -w /io/bindings/python \
+            -e IN_CONTAINER \
+            "$IMAGE" \
+            bash -euo pipefail -c "$IN_CONTAINER"
+
+  # Persistence spec §17.6, Connections at Process Exit. On Windows a connection fence
+  # registers no exit handler: an executable fences its fence before it returns from
+  # `main` through `scp_sqlite_pools::run_executable`, and test
+  # windows_executable_fences_then_returns asserts that over 100 child runs with
+  # writers in flight. The test builds scp-sqlite-pools alone, OpenSSL and SQLCipher
+  # from source included, so the `sqlite-exit` output selects it. The cargo cache
+  # group `sqlite-exit-windows` is warmed by the job of that name in cache-warm.yml.
+  # The timeout comes from measured runs of this job's steps on 2026-12-19: on an
+  # empty cache the job took 639 s, 522 s of it compiling OpenSSL, SQLCipher and the
+  # crate; restoring the warmed group it took 93 s, 5 s of it compiling. The test
+  # itself takes 11 to 13 s. A run finds no cache only when the group's key prefix
+  # changed and cache-warm.yml has not yet written the new entry: the key carries the
+  # root Cargo.toml's digest, the toolchain, and cache-warm.yml's digest. The cold
+  # run builds the OpenSSL whose exit behaviour the test proves, so it stays inside
+  # the 15-minute timeout rather than being skipped.
+  sqlite-exit-windows:
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.sqlite-exit == 'true'
+    name: SQLCipher exit fence (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      # NASM keeps the vendored OpenSSL's assembly routines, as in native-c-windows.
+      - uses: ./.github/actions/pinned-tool
+        with:
+          tool: nasm
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: sqlite-exit-windows
+          save-if: false
+      - uses: ./.github/actions/cargo-fetch
+      # pwsh for the reason native-c-windows states: under Git Bash, MSYS perl comes
+      # first on PATH and openssl-src's Configure exits 2. SQLCipher links the
+      # OpenSSL built from source, as the Windows wheel's `vendored-openssl` does,
+      # because a Windows runner has no OpenSSL for libsqlite3-sys to find.
+      - name: Test the executable exit fence
+        shell: pwsh
+        run: cargo test -p scp-sqlite-pools --profile ci-bridge --features rusqlite/bundled-sqlcipher-vendored-openssl --test exit_windows
 
   # ── Fuzz build check ─────────────────────────────────────────────────
   # Fast compilation check for the fuzz crate on every PR. Does not run
@@ -6110,6 +6210,7 @@ jobs:
       - native-c-windows
       - native-c-universal2
       - native-c-manylinux-aarch64
+      - sqlite-exit-windows
       - fuzz-build
       - bridge-parity
       - bridge-parity-kotlin

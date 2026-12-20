@@ -65,6 +65,12 @@ pub use self_host::{
     deploy_site, embedded_assets, host_site, host_site_until, routing_id_hex,
 };
 
+// An executable that depends only on scp-node writes its `main` through
+// `run_executable` and passes the `ConnectionFence` it receives to
+// `HostSiteConfig` (spec §17.6, Connections at Process Exit; ADR-048 §5
+// amendment 2026-12-19).
+pub use scp_sqlite_pools::{ConnectionFence, run_executable};
+
 // `IdentitySource` / `ExplicitIdentity` now live in `config` (ADR-052 Phase
 // B-P1 name reconciliation). They are consumed by `Node::start`'s identity
 // lowering in `config`; the `pub use` brings them into crate-root scope for
@@ -4194,10 +4200,11 @@ mod tests {
     /// A push slot whose only sender is a `WebPush` sender with an unresolved
     /// own-address set, over a SQLite store at `dir/push.sqlite`.
     async fn webpush_slot(dir: &std::path::Path) -> crate::config::PushSlot {
+        use scp_sqlite_pools::AtRest;
         use scp_transport::relay::push::{VapidSubject, WebPushConfig, WebPushSender};
         use scp_transport::relay::push_endpoint::{Nat64Prefixes, OwnAddresses};
         use scp_transport::relay::push_gate::PushSenders;
-        use scp_transport::relay::push_store::{PushRegistrationStore, PushStoreAtRest};
+        use scp_transport::relay::push_store::PushRegistrationStore;
 
         let sender = WebPushSender::new(WebPushConfig {
             vapid_key: scp_crypto::p256::P256SecretKey::random(&mut rand::rngs::OsRng),
@@ -4208,8 +4215,10 @@ mod tests {
         .unwrap();
         crate::config::PushSlot::Enabled(Box::new(crate::NodePushProviders {
             store: PushRegistrationStore::open_sqlite(
+                &scp_sqlite_pools::ConnectionFence::new()
+                    .expect("the connection fence should construct"),
                 &dir.join("push.sqlite"),
-                PushStoreAtRest::Unkeyed,
+                AtRest::Unkeyed,
             )
             .await
             .unwrap(),

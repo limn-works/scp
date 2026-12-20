@@ -350,6 +350,25 @@ jobs:
             "$IMAGE" \
             bash -euo pipefail -c "$IN_CONTAINER"
 
+      # The wheel's extension loads on the oldest glibc its manylinux_2_28 tag claims:
+      # each wheel runs under its own interpreter inside the image it was built in, so
+      # an extension that needs a newer glibc symbol fails to load here.
+      - name: Load the wheel's extension in the manylinux image
+        env:
+          IMAGE: ${{ matrix.image }}
+          IN_CONTAINER: |
+            for wheel in dist/*.whl; do
+              tag="$(basename "$wheel" | sed -E 's/.*-(cp3[0-9]+)-.*/\1/')"
+              "/opt/python/$tag-$tag/bin/python" /io/scripts/check-wheel-loads.py "$wheel"
+            done
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/io:ro" \
+            -w /io/bindings/python \
+            -e IN_CONTAINER \
+            "$IMAGE" \
+            bash -euo pipefail -c "$IN_CONTAINER"
+
       - name: Upload Python wheel
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

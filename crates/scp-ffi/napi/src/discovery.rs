@@ -160,9 +160,8 @@ use scp_ffi_common::discovery::discovery_result_to_json;
 /// `metadata_summary`.
 ///
 /// See §5.14.11, §18.2.2, §18.4.
-#[napi]
 #[allow(clippy::needless_pass_by_value)]
-pub async fn context_discover(query: String) -> napi::Result<String> {
+pub async fn run_context_discover(query: String) -> napi::Result<String> {
     if query.starts_with("scp://") {
         // Parse scp:// URI — synchronous, no network I/O.
         let result = scp_core::discovery::resolve_context_uri(&query).map_err(|e| {
@@ -228,6 +227,19 @@ pub async fn context_discover(query: String) -> napi::Result<String> {
             code: codes::VALID_7027.to_owned(),
         }))
     }
+}
+
+/// The JS entry point of [`run_context_discover`].
+///
+/// Clones what the call reads on the JS thread and spawns a future that
+/// owns the clones, so the future never reads an object the host
+/// finalizes at exit (persistence spec §17.6).
+#[napi(js_name = "contextDiscover")]
+pub fn context_discover(
+    env: &napi::Env,
+    query: String,
+) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'_, String>> {
+    env.spawn_future(async move { run_context_discover(query).await })
 }
 
 // ---------------------------------------------------------------------------

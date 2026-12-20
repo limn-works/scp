@@ -24,6 +24,7 @@ use scp_alloc as _;
 
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use axum::response::IntoResponse;
@@ -35,6 +36,7 @@ use scp_node::self_host::{
 };
 use scp_node::{DhtMode, IdentitySource, Node, NodeConfig, Reach, TlsMode, TlsProvider};
 use scp_platform::sqlite::{SqliteKeyCustody, SqliteStorage};
+use scp_sqlite_pools::ConnectionFence;
 use scp_transport::native::storage::BlobStorageBackend;
 use tracing_subscriber::EnvFilter;
 use zeroize::Zeroizing;
@@ -95,16 +97,16 @@ async fn resolve_storage_key(
     Ok(key)
 }
 
-/// Opens an encrypted SQLite database on the blocking pool, exiting on
-/// failure.
-async fn open_sqlite_or_exit(dir: &std::path::Path, key: &Zeroizing<[u8; 32]>) -> SqliteStorage {
-    match open_sqlite(dir, key).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!(error = %e, path = %dir.display(), "failed to open SQLite storage");
-            std::process::exit(1);
-        }
-    }
+/// Opens an encrypted SQLite database under `fence` on the blocking pool.
+async fn open_store(
+    fence: &ConnectionFence,
+    dir: &std::path::Path,
+    key: &Zeroizing<[u8; 32]>,
+) -> Result<SqliteStorage, Failed> {
+    open_sqlite(fence, dir, key).await.map_err(|e| {
+        tracing::error!(error = %e, path = %dir.display(), "failed to open SQLite storage");
+        Failed
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -152,20 +154,24 @@ fn app_router() -> axum::Router {
 // Shutdown signal
 // ---------------------------------------------------------------------------
 
-/// Waits for SIGINT (Ctrl+C) or SIGTERM for graceful shutdown.
+/// Waits for SIGINT (Ctrl+C) or SIGTERM for graceful shutdown. Without a
+/// SIGTERM handler it waits for Ctrl+C alone.
 async fn shutdown_signal() {
     let ctrl_c = tokio::signal::ctrl_c();
 
     #[cfg(unix)]
     {
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .unwrap_or_else(|_| {
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                    .unwrap_or_else(|_| std::process::exit(1))
-            });
-        tokio::select! {
-            _ = ctrl_c => {}
-            _ = sigterm.recv() => {}
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = ctrl_c => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no SIGTERM handler; stopping on Ctrl+C only");
+                let _ = ctrl_c.await;
+            }
         }
     }
 
@@ -179,12 +185,12 @@ async fn shutdown_signal() {
 // CLI health probe
 // ---------------------------------------------------------------------------
 
-/// TCP health probe: connect to the bind address and exit 0/1.
-async fn health_probe(addr: SocketAddr) {
-    match tokio::net::TcpStream::connect(addr).await {
-        Ok(_) => std::process::exit(0),
-        Err(_) => std::process::exit(1),
-    }
+/// TCP health probe: connects to the bind address; [`main`] exits 0 or 1.
+async fn health_probe(addr: SocketAddr) -> Result<(), Failed> {
+    tokio::net::TcpStream::connect(addr)
+        .await
+        .map(drop)
+        .map_err(|_| Failed)
 }
 
 // ---------------------------------------------------------------------------
@@ -354,14 +360,34 @@ async fn load_manual_certificate(
 // Entry point
 // ---------------------------------------------------------------------------
 
-#[tokio::main]
-async fn main() {
+/// A run that stopped on a failure it already logged; [`main`] exits 1 on it.
+struct Failed;
+
+/// Runs the relay through [`scp_sqlite_pools::run_executable`], which builds
+/// the runtime and the connection fence, catches a panic, shuts the runtime
+/// down, and fences before `main` returns (persistence spec §17.6,
+/// Connections at Process Exit).
+///
+/// No path calls `std::process::exit`: a failure returns [`Failed`], so the
+/// fence runs on every exit path. A connection still held when the fence's
+/// limit passes ends the process with status 70.
+fn main() -> ExitCode {
+    scp_sqlite_pools::run_executable(|fence| async move {
+        match run(&fence).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(Failed) => ExitCode::FAILURE,
+        }
+    })
+}
+
+/// Runs the relay until SIGINT or SIGTERM, opening every `SQLCipher` store
+/// under `fence`.
+async fn run(fence: &ConnectionFence) -> Result<(), Failed> {
     // Handle --health before initializing tracing (keep probe quiet).
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--health") {
         let config = Config::from_env();
-        health_probe(config.bind_addr).await;
-        return;
+        return health_probe(config.bind_addr).await;
     }
 
     let config = Config::from_env();
@@ -379,70 +405,63 @@ async fn main() {
         self_signed: config.tls_self_signed,
         acme_email: config.acme_email.as_deref(),
     };
-    let tls = match tls_mode(&tls_settings, &reach).await {
-        Ok(tls) => tls,
-        Err(e) => {
-            tracing::error!(error = %e, "invalid TLS configuration");
-            std::process::exit(1);
-        }
-    };
+    let tls = tls_mode(&tls_settings, &reach).await.map_err(|e| {
+        tracing::error!(error = %e, "invalid TLS configuration");
+        Failed
+    })?;
 
     // Create the storage directory and check that it is writable.
-    if let Err(e) = validate_storage_path(&config.storage_path).await {
-        tracing::error!(
-            error = %e,
-            path = %config.storage_path.display(),
-            "cannot use storage directory"
-        );
-        std::process::exit(1);
-    }
+    validate_storage_path(&config.storage_path)
+        .await
+        .map_err(|e| {
+            tracing::error!(
+                error = %e,
+                path = %config.storage_path.display(),
+                "cannot use storage directory"
+            );
+            Failed
+        })?;
 
     // Resolve encryption key and open storage.
-    let storage_key = match resolve_storage_key(&config, &config.storage_path).await {
-        Ok(k) => k,
-        Err(e) => {
+    let storage_key = resolve_storage_key(&config, &config.storage_path)
+        .await
+        .map_err(|e| {
             tracing::error!(error = %e, "failed to resolve storage encryption key");
-            std::process::exit(1);
-        }
-    };
+            Failed
+        })?;
 
-    let node_storage = Arc::new(open_sqlite_or_exit(&config.storage_path, &storage_key).await);
+    let node_storage = Arc::new(open_store(fence, &config.storage_path, &storage_key).await?);
     let custody_storage =
-        open_sqlite_or_exit(&config.storage_path.join("custody"), &storage_key).await;
+        open_store(fence, &config.storage_path.join("custody"), &storage_key).await?;
 
-    let custody = match SqliteKeyCustody::new(custody_storage).await {
-        Ok(c) => Arc::new(c),
-        Err(e) => {
-            tracing::error!(error = %e, "failed to initialize key custody");
-            std::process::exit(1);
-        }
-    };
+    let custody = Arc::new(SqliteKeyCustody::new(custody_storage).await.map_err(|e| {
+        tracing::error!(error = %e, "failed to initialize key custody");
+        Failed
+    })?);
 
     // Build the DID method: BEP44 sequence numbers persist in node storage,
     // so DID document updates stay monotonic across restarts.
     let sequence_store: Arc<dyn SequenceStore> =
         Arc::new(StorageSequenceStore::new(Arc::clone(&node_storage)));
-    let did_method = match build_production_did_method(
+    let did_method = build_production_did_method(
         Arc::clone(&custody),
         Arc::new(DidCache::new()),
         sequence_store,
         &config.dht_gateways,
-    ) {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::error!(error = %e, "failed to create DHT client");
-            std::process::exit(1);
-        }
-    };
+    )
+    .map_err(|e| {
+        tracing::error!(error = %e, "failed to create DHT client");
+        Failed
+    })?;
 
     // Build the blob storage backend (SQLite by default).
     let blob_db_path = config.storage_path.join("blobs.db");
-    let blob_storage = BlobStorageBackend::sqlite(&blob_db_path)
+    let blob_storage = BlobStorageBackend::sqlite(fence, &blob_db_path)
         .await
-        .unwrap_or_else(|e| {
+        .map_err(|e| {
             tracing::error!(error = %e, "failed to open blob storage");
-            std::process::exit(1);
-        });
+            Failed
+        })?;
 
     tracing::info!(
         reach = ?reach,
@@ -468,13 +487,10 @@ async fn main() {
         )
     };
 
-    let node = match Node::start(node_config).await {
-        Ok(n) => n,
-        Err(e) => {
-            tracing::error!(error = %e, "failed to start application node");
-            std::process::exit(1);
-        }
-    };
+    let node = Node::start(node_config).await.map_err(|e| {
+        tracing::error!(error = %e, "failed to start application node");
+        Failed
+    })?;
 
     // `Node::start` bootstraps the BEP44 publish-sequence counter before its
     // startup publish, so no sequence initialization is needed here.
@@ -485,12 +501,15 @@ async fn main() {
         "personal relay identity ready -- DID published to DHT"
     );
 
-    if let Err(e) = node.serve(app_router(), shutdown_signal()).await {
-        tracing::error!(error = %e, "relay exited with error");
-        std::process::exit(1);
-    }
+    node.serve(app_router(), shutdown_signal())
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "relay exited with error");
+            Failed
+        })?;
 
     tracing::info!("personal relay stopped");
+    Ok(())
 }
 
 #[cfg(test)]

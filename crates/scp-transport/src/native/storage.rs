@@ -282,6 +282,25 @@ pub enum StorageError {
     /// An internal storage error occurred.
     #[error("internal error: {0}")]
     Internal(String),
+
+    /// The store refuses every operation: its connection fence has fenced at
+    /// process exit, or its connection is closed (spec §17.6, Connections at
+    /// Process Exit).
+    #[error("storage closed: the store's connection is fenced or closed")]
+    Closed,
+}
+
+#[cfg(any(feature = "sqlite-blob", feature = "combined"))]
+impl From<scp_sqlite_pools::PoolsError> for StorageError {
+    /// The fence and a closed connection are [`StorageError::Closed`]; every
+    /// other error is [`StorageError::Internal`] carrying its text.
+    fn from(e: scp_sqlite_pools::PoolsError) -> Self {
+        use scp_sqlite_pools::PoolsError;
+        match e {
+            PoolsError::ProcessExiting | PoolsError::Closed => Self::Closed,
+            other => Self::Internal(other.to_string()),
+        }
+    }
 }
 
 /// Blob metadata without the body. Returned by streaming operations
@@ -752,7 +771,8 @@ impl BlobStorageBackend {
         Self::InMemory(InMemoryBlobStorage::with_capacity(max_blobs))
     }
 
-    /// Opens an SQLite-backed blob storage at `path`.
+    /// Opens an SQLite-backed blob storage at `path`, with its connection
+    /// tracked by `fence` (spec §17.6, Connections at Process Exit).
     ///
     /// The open runs on tokio's blocking pool, so it does not stall the
     /// calling worker thread.
@@ -761,11 +781,15 @@ impl BlobStorageBackend {
     ///
     /// Returns [`StorageError`] if the database cannot be opened.
     #[cfg(feature = "sqlite-blob")]
-    pub async fn sqlite(path: &std::path::Path) -> Result<Self, StorageError> {
+    pub async fn sqlite(
+        fence: &scp_sqlite_pools::ConnectionFence,
+        path: &std::path::Path,
+    ) -> Result<Self, StorageError> {
         let path = path.to_path_buf();
+        let fence = fence.clone();
         open_on_blocking_pool(move || {
             Ok(Self::Sqlite(super::sqlite_blob::SqliteBlobStore::open(
-                &path,
+                &fence, &path,
             )?))
         })
         .await
@@ -786,7 +810,9 @@ impl BlobStorageBackend {
             .await
     }
 
-    /// Opens a combined SQLCipher-backed node storage at `dir/node.db`.
+    /// Opens a combined SQLCipher-backed node storage at `dir/node.db`, with
+    /// its connection tracked by `fence` (spec §17.6, Connections at Process
+    /// Exit).
     ///
     /// The open runs on tokio's blocking pool, so it does not stall the
     /// calling worker thread.
@@ -795,12 +821,17 @@ impl BlobStorageBackend {
     ///
     /// Returns [`StorageError`] if the database cannot be opened.
     #[cfg(feature = "combined")]
-    pub async fn combined(dir: &std::path::Path, key: &[u8]) -> Result<Self, StorageError> {
+    pub async fn combined(
+        fence: &scp_sqlite_pools::ConnectionFence,
+        dir: &std::path::Path,
+        key: &[u8; 32],
+    ) -> Result<Self, StorageError> {
         let dir = dir.to_path_buf();
-        let key = zeroize::Zeroizing::new(key.to_vec());
+        let key = zeroize::Zeroizing::new(*key);
+        let fence = fence.clone();
         open_on_blocking_pool(move || {
             Ok(Self::Combined(super::combined::CombinedNodeStorage::open(
-                &dir, &key,
+                &fence, &dir, &key,
             )?))
         })
         .await
@@ -1484,7 +1515,15 @@ mod tests {
     fn sqlite_blob_store_opens_on_the_blocking_pool() {
         let dir = tempfile::tempdir().expect("create a temporary directory");
         let path = dir.path().join("blobs.db");
-        assert_opens_on_the_blocking_pool("sqlite", BlobStorageBackend::sqlite(&path), &path);
+        assert_opens_on_the_blocking_pool(
+            "sqlite",
+            BlobStorageBackend::sqlite(
+                &scp_sqlite_pools::ConnectionFence::new()
+                    .expect("the connection fence should construct"),
+                &path,
+            ),
+            &path,
+        );
     }
 
     /// `BlobStorageBackend::redb` opens on the blocking pool.
@@ -1505,7 +1544,12 @@ mod tests {
         let node_dir = dir.path().join("node");
         assert_opens_on_the_blocking_pool(
             "combined",
-            BlobStorageBackend::combined(&node_dir, &[0x5A; 32]),
+            BlobStorageBackend::combined(
+                &scp_sqlite_pools::ConnectionFence::new()
+                    .expect("the connection fence should construct"),
+                &node_dir,
+                &[0x5A; 32],
+            ),
             &node_dir,
         );
     }

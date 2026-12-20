@@ -30,20 +30,46 @@ the connection's first statement:
   `sqlite3_db_config(db, SQLITE_DBCONFIG_LOOKASIDE, NULL, 0, 0)` and fails
   unless that returns `SQLITE_OK`.
 
-`open(path)` and `open_in_memory()` are the only ways SCP's Rust crates open a
-SQLCipher connection; each SQLCipher constructor in `scp-platform` and
-`scp-transport` calls one and maps `PoolsError` into its own storage error.
+`open(OpenConfig { fence, location, at_rest })` is the only way SCP's Rust
+crates open a SQLCipher connection. `location` is `Location::File(path)` or
+`Location::Memory`, and `at_rest` is `AtRest::Keyed(&[u8; 32])` or
+`AtRest::Unkeyed`. Each SQLCipher store constructor in `scp-platform` and
+`scp-transport` calls it and maps `PoolsError` into its own storage error.
 The connections that the Android and Swift SDKs open in host code do not go
 through this crate.
 
-Each constructor runs `PRAGMA cipher_memory_security = ON` alone and then
-calls `require_memory_security`, which reads the pragma back and fails with
-`PoolsError::MemorySecurityOff` unless it returns `1`, before its
-`PRAGMA key` statement, or, on a connection with no key, before any statement
-that reads a page. SQLCipher wipes only blocks freed after the pragma takes
-effect, so a refusal after the key statement would come after SQLite had freed
-the key's hex text unwiped. A plain SQLite returns no row, so the readback also
-shows SQLCipher is the linked engine.
+`open` runs `PRAGMA cipher_memory_security = ON` alone and reads it back,
+failing with `PoolsError::MemorySecurityOff` unless it returns `1`. It does
+this before the `PRAGMA key` statement of a keyed connection, and before any
+statement that reads a page on a connection with no key. SQLCipher wipes only
+blocks freed after the pragma takes effect, so a refusal after the key
+statement would come after SQLite had freed the key's hex text unwiped. A
+plain SQLite returns no row, so the readback also shows SQLCipher is the
+linked engine. A keyed open then reads one page, so a wrong key fails with
+`PoolsError::Key` inside `open`.
+
+The `ConnectionFence` in `OpenConfig` tracks every connection opened under
+it, and fences them when the process exits (spec §17.6, Connections at
+Process Exit):
+- It sets the fence's `exiting` flag. From then on, every open and every
+  `GuardedConnection::lock` under the fence fails with
+  `PoolsError::ProcessExiting` without running SQLCipher code, and a
+  connection that drops or closes leaks instead of closing.
+- It waits `EXIT_GRACE` for opens in flight and for each connection's lock.
+- It interrupts every statement still running, and waits until `EXIT_LIMIT`
+  in total.
+- If a lock is still held then, it ends the process with `_exit(70)`.
+
+SQLCipher's and libcrypto's exit teardown therefore never runs under a live
+statement. On Linux, Android and Apple, `ConnectionFence::new` registers the
+fence's exit handler with `__cxa_atexit`. An executable's `main` returns
+`run_executable`, which builds the Tokio runtime and the fence, passes the
+fence to the body, and fences it after the runtime has shut down. Windows
+registers no handler, so there only the fence `run_executable` built is
+fenced. A library that a host process loads, such as an SDK bridge,
+constructs its fence with `ConnectionFence::new`. A fence enters its fenced
+state only when the process is ending, because a fenced store's connections
+leak and their keys stay in memory while the process continues.
 
 A page-cache buffer that a process hands SQLite with
 `sqlite3_config(SQLITE_CONFIG_PAGECACHE, ...)` before it starts reuses its

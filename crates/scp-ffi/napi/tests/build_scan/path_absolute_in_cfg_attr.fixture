@@ -1,0 +1,2 @@
+#[cfg_attr(unix, path = "/etc/outside.rs")]
+mod outside;

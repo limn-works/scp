@@ -85,14 +85,14 @@ impl PublicRecordRefusal {
     }
 
     /// The refusal for a failed storage `operation`: `5001` when the backend
-    /// is full, `5000` for every other failure. Like [`Self::internal`], the
+    /// is full, `5000` for every other failure, a closed store included. Like [`Self::internal`], the
     /// `ERR` carries the code and `operation` only, and the backend's message
     /// is logged.
     #[must_use]
     pub fn storage(operation: &str, err: &StorageError) -> Self {
         let code = match err {
             StorageError::StorageFull => code::STORAGE_FULL,
-            StorageError::Internal(_) => code::INTERNAL_ERROR,
+            StorageError::Internal(_) | StorageError::Closed => code::INTERNAL_ERROR,
         };
         Self::failed(code, operation, err)
     }

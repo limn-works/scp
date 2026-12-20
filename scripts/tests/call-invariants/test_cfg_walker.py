@@ -386,5 +386,66 @@ def test_rule_caller_pattern_skips_test_only_functions() -> None:
     assert len(_MOD._rules_matching_no_caller([_rule("^absent$")], bridge_fns)) == 1
 
 
+# ---------------------------------------------------------------------------
+# _check_rule_in_bridge — the one-hop scope reads a helper defined once
+# ---------------------------------------------------------------------------
+
+
+def _hop_rule() -> dict:
+    return {
+        "rule_id": "fixture-hop",
+        "applies_to": ["runtime"],
+        "pattern": {
+            "caller_matches": "^entry$",
+            "required_callee": "rewrite",
+            "scope": "same-function-or-direct-callee",
+        },
+    }
+
+
+_ONE_HELPER = """
+fn entry() { helper(); }
+fn helper() { rewrite(); }
+"""
+
+
+def test_one_hop_reads_a_helper_defined_once() -> None:
+    """The positive control: the entry calls a helper whose one body calls the callee."""
+    assert (
+        _MOD._check_rule_in_bridge(_hop_rule(), "runtime", _records(_ONE_HELPER)) == []
+    )
+
+
+def test_one_hop_refuses_a_helper_defined_twice() -> None:
+    """Two ``cfg`` variants of the helper give the hop no single body to read.
+
+    The gate reads neither variant, so a fail-closed variant that drops the
+    callee cannot hide behind a variant that calls it, and the message names
+    both definitions' lines.
+    """
+    src = """
+fn entry() { helper(); }
+#[cfg(not(feature = "testing"))]
+fn helper() { fail_closed(); }
+#[cfg(feature = "testing")]
+fn helper() { rewrite(); }
+"""
+    violations = _MOD._check_rule_in_bridge(_hop_rule(), "runtime", _records(src))
+    assert len(violations) == 1
+    assert violations[0].fn_name == "entry"
+    assert (
+        "helper 'helper' has 2 definitions in this file (lines 4, 6)"
+        in violations[0].reason
+    )
+
+
+def test_one_hop_fails_when_the_one_helper_drops_the_callee() -> None:
+    """Removing the callee from the helper's one definition fails the rule."""
+    src = _ONE_HELPER.replace("rewrite();", "other();")
+    violations = _MOD._check_rule_in_bridge(_hop_rule(), "runtime", _records(src))
+    assert len(violations) == 1
+    assert "appears 0 time(s)" in violations[0].reason
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

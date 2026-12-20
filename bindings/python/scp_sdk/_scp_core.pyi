@@ -973,10 +973,6 @@ def version() -> str:
     """Return the bridge version string."""
     ...
 
-def shutdown_runtime(_timeout_millis: int) -> None:
-    """Shut down the shared tokio runtime (drain for ``timeout_millis`` ms)."""
-    ...
-
 # Phase 4 PR 4 (#1549, ADR-048) deleted the ``scp_suspend`` / ``scp_resume``
 # free functions along with the process-wide default bridge they operated
 # against. Lifecycle is now driven per-instance via :meth:`SCP.suspend` /

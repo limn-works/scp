@@ -6,9 +6,11 @@
 //!
 //! See ADR-021 in `.docs/adrs/phase-4.md`.
 
-fn main() {
-    uniffi::generate_scaffolding("src/scp.udl").unwrap_or_else(|e| {
-        eprintln!("cargo:error=UDL scaffolding generation failed: {e}");
-        std::process::exit(1);
-    });
+// A build script whose `main` returns an error fails the build;
+// `std::process::exit` is banned workspace-wide (spec §17.6, Connections at
+// Process Exit).
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    uniffi::generate_scaffolding("src/scp.udl")
+        .map_err(|e| format!("UDL scaffolding generation failed: {e}"))?;
+    Ok(())
 }

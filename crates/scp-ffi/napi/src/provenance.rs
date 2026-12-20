@@ -27,9 +27,8 @@ use crate::runtime::NapiBridgeInstance;
 // ---------------------------------------------------------------------------
 
 /// Per-bridge-instance implementation of `evaluate_provenance_quality`.
-#[allow(clippy::unused_async)]
 #[allow(clippy::needless_pass_by_value)]
-pub(crate) async fn evaluate_provenance_quality_on(
+pub(crate) fn evaluate_provenance_quality_on(
     _bi: &NapiBridgeInstance,
     source_context: Option<String>,
     source_type: String,

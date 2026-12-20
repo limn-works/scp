@@ -1,0 +1,34 @@
+use napi::bindgen_prelude::*;
+use napi_derive::napi;
+
+#[napi]
+pub fn export() {}
+
+struct Handle;
+
+#[napi]
+impl Handle {
+    #[napi(js_name = "method")]
+    pub fn method(&self) {}
+
+    pub async fn inner(&self) {}
+}
+
+#[cfg_attr(test, allow(dead_code))]
+mod inner {
+    #[tokio::test]
+    async fn runs() {
+        tracing::info!("ran");
+        assert_eq!(1, 1);
+    }
+}
+
+macro_rules! count {
+    () => {
+        0
+    };
+}
+
+fn values() -> Vec<u8> {
+    vec![1]
+}

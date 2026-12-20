@@ -1,0 +1,7 @@
+fn wrapped() {
+    assert!({
+        #[napi]
+        pub async fn export() {}
+        true
+    });
+}

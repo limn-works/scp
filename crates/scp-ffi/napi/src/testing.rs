@@ -468,7 +468,43 @@ pub(crate) fn fullstack_seed_peer_pseudonym_on(
 /// each host failure to a typed error.
 #[napi]
 pub struct TestingCallbackCustody {
-    /// The live adapter; `None` once [`reopen`](Self::reopen) closed it.
+    /// The handle's state, shared with every clone an in-flight async export
+    /// owns. An async export clones the handle on the JS thread before it spawns its
+    /// future, so the future never reads the JS-owned object, which the host
+    /// may finalize while the future runs (persistence spec §17.6).
+    shared: Arc<TestingCallbackCustodyShared>,
+}
+
+impl Clone for TestingCallbackCustody {
+    /// Shares the state; the state's own `Drop` runs once, when the last
+    /// clone drops.
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl std::ops::Deref for TestingCallbackCustody {
+    type Target = TestingCallbackCustodyShared;
+
+    fn deref(&self) -> &TestingCallbackCustodyShared {
+        &self.shared
+    }
+}
+
+impl TestingCallbackCustody {
+    /// Wraps freshly built handle state.
+    fn from_shared(shared: TestingCallbackCustodyShared) -> Self {
+        Self {
+            shared: Arc::new(shared),
+        }
+    }
+}
+
+/// The state of a [`TestingCallbackCustody`].
+pub struct TestingCallbackCustodyShared {
+    /// The live adapter; `None` once [`reopen`](TestingCallbackCustody::reopen) closed it.
     inner: std::sync::Mutex<Option<std::sync::Arc<crate::custody::NapiCallbackKeyCustody>>>,
     /// The storage the adapter's records live in, and the namespace table
     /// they open through, shared with every adapter `reopen` builds.
@@ -502,7 +538,7 @@ impl TestingCallbackCustody {
         storage: std::sync::Arc<scp_platform::in_memory::InMemoryStorage>,
         table: scp_ffi_common::custody_namespace::CustodyNamespaces,
     ) -> Self {
-        Self {
+        Self::from_shared(TestingCallbackCustodyShared {
             inner: std::sync::Mutex::new(Some(std::sync::Arc::new(
                 crate::custody::CallbackAdapter::over(
                     host,
@@ -511,7 +547,7 @@ impl TestingCallbackCustody {
             ))),
             storage,
             table,
-        }
+        })
     }
 
     /// The live adapter.
@@ -533,6 +569,12 @@ fn testing_handle(key_id: &str) -> napi::Result<scp_platform::KeyHandle> {
     scp_ffi_common::custody_parse::parse_handle("testing", key_id).map_err(custody_err)
 }
 
+// Each `#[napi]` method below that carries `js_name` and calls a method of
+// the plain `impl` block after this one is that method's JS entry point: it
+// clones what the call reads on the JS thread, checks the handles it was
+// passed, and returns `env.spawn_future` over a future that owns the
+// clones, so the future never reads an object the host finalizes at exit
+// (persistence spec §17.6).
 #[napi]
 impl TestingCallbackCustody {
     /// Wraps `provider` in a fresh callback custody adapter.
@@ -591,14 +633,101 @@ impl TestingCallbackCustody {
         ))
     }
 
+    /// The JS entry point of [`Self::run_generate_keypair`].
+    #[napi(js_name = "generateKeypair")]
+    pub fn generate_keypair<'env>(
+        &self,
+        env: &'env napi::Env,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.run_generate_keypair().await })
+    }
+
+    /// The JS entry point of [`Self::run_generate_operational_keypair`].
+    #[napi(js_name = "generateOperationalKeypair")]
+    pub fn generate_operational_keypair<'env>(
+        &self,
+        env: &'env napi::Env,
+        key_type: crate::custody::NapiCustodyKeyType,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.run_generate_operational_keypair(key_type).await })
+    }
+
+    /// The JS entry point of [`Self::run_derive_pseudonym`].
+    #[napi(js_name = "derivePseudonym")]
+    pub fn derive_pseudonym<'env>(
+        &self,
+        env: &'env napi::Env,
+        identity_key_id: String,
+        context_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Buffer>> {
+        let this = self.clone();
+        env.spawn_future(
+            async move { this.run_derive_pseudonym(identity_key_id, context_id).await },
+        )
+    }
+
+    /// The JS entry point of [`Self::run_derive_rotatable_pseudonym`].
+    #[napi(js_name = "deriveRotatablePseudonym")]
+    pub fn derive_rotatable_pseudonym<'env>(
+        &self,
+        env: &'env napi::Env,
+        identity_key_id: String,
+        context_id: String,
+        epoch: napi::bindgen_prelude::BigInt,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Buffer>> {
+        let this = self.clone();
+        env.spawn_future(async move {
+            this.run_derive_rotatable_pseudonym(identity_key_id, context_id, epoch)
+                .await
+        })
+    }
+
+    /// The JS entry point of [`Self::run_sign`].
+    #[napi(js_name = "sign")]
+    pub fn sign<'env>(
+        &self,
+        env: &'env napi::Env,
+        key_id: String,
+        data: Buffer,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Buffer>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.run_sign(key_id, data).await })
+    }
+
+    /// The JS entry point of [`Self::run_dh_agree`].
+    #[napi(js_name = "dhAgree")]
+    pub fn dh_agree<'env>(
+        &self,
+        env: &'env napi::Env,
+        key_id: String,
+        peer_public: Buffer,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Buffer>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.run_dh_agree(key_id, peer_public).await })
+    }
+
+    /// The JS entry point of [`Self::run_destroy_key`].
+    #[napi(js_name = "destroyKey")]
+    pub fn destroy_key<'env>(
+        &self,
+        env: &'env napi::Env,
+        key_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+        let this = self.clone();
+        env.spawn_future(async move { this.run_destroy_key(key_id).await })
+    }
+}
+
+impl TestingCallbackCustody {
     /// Generates an Ed25519 identity key through the provider.
     ///
     /// # Errors
     ///
     /// The code [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code)
     /// assigns to the custody error, as production reports it.
-    #[napi(js_name = "generateKeypair")]
-    pub async fn generate_keypair(&self) -> napi::Result<String> {
+    pub async fn run_generate_keypair(&self) -> napi::Result<String> {
         use scp_platform::KeyCustody;
         self.adapter()?
             .generate_identity_keypair()
@@ -614,8 +743,7 @@ impl TestingCallbackCustody {
     ///
     /// The code [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code)
     /// assigns to the custody error, as production reports it.
-    #[napi(js_name = "generateOperationalKeypair")]
-    pub async fn generate_operational_keypair(
+    pub async fn run_generate_operational_keypair(
         &self,
         key_type: crate::custody::NapiCustodyKeyType,
     ) -> napi::Result<String> {
@@ -635,8 +763,7 @@ impl TestingCallbackCustody {
     ///
     /// The adapter's custody error coded as production derivation reports it,
     /// by [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code).
-    #[napi(js_name = "derivePseudonym")]
-    pub async fn derive_pseudonym(
+    pub async fn run_derive_pseudonym(
         &self,
         identity_key_id: String,
         context_id: String,
@@ -659,8 +786,7 @@ impl TestingCallbackCustody {
     /// `SCP-VALID-7001` for an `epoch` that is negative or does not fit in a
     /// `u64`; otherwise the adapter's custody error coded as production
     /// derivation reports it (as for `derivePseudonym`).
-    #[napi(js_name = "deriveRotatablePseudonym")]
-    pub async fn derive_rotatable_pseudonym(
+    pub async fn run_derive_rotatable_pseudonym(
         &self,
         identity_key_id: String,
         context_id: String,
@@ -683,8 +809,7 @@ impl TestingCallbackCustody {
     ///
     /// The code [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code)
     /// assigns to the custody error, as production reports it.
-    #[napi]
-    pub async fn sign(&self, key_id: String, data: Buffer) -> napi::Result<Buffer> {
+    pub async fn run_sign(&self, key_id: String, data: Buffer) -> napi::Result<Buffer> {
         use scp_platform::KeyCustody;
         let key = testing_handle(&key_id)?;
         self.adapter()?
@@ -706,8 +831,7 @@ impl TestingCallbackCustody {
     /// The code
     /// [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code)
     /// assigns to the custody error, as production reports it.
-    #[napi(js_name = "dhAgree")]
-    pub async fn dh_agree(&self, key_id: String, peer_public: Buffer) -> napi::Result<Buffer> {
+    pub async fn run_dh_agree(&self, key_id: String, peer_public: Buffer) -> napi::Result<Buffer> {
         use scp_platform::KeyCustody;
         let key = testing_handle(&key_id)?;
         self.adapter()?
@@ -723,8 +847,7 @@ impl TestingCallbackCustody {
     ///
     /// The code [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code)
     /// assigns to the custody error, as production reports it.
-    #[napi(js_name = "destroyKey")]
-    pub async fn destroy_key(&self, key_id: String) -> napi::Result<()> {
+    pub async fn run_destroy_key(&self, key_id: String) -> napi::Result<()> {
         use scp_platform::KeyCustody;
         let key = testing_handle(&key_id)?;
         self.adapter()?.destroy_key(&key).await.map_err(custody_err)
@@ -791,8 +914,7 @@ pub(crate) fn capture_context_sends_on(
 ///
 /// A context error when either supervisor is missing, `inviter` holds no key
 /// for `memberDid`, or an actor refuses.
-#[napi(js_name = "testingAdmitJoinedMember")]
-pub async fn testing_admit_joined_member(
+pub async fn run_testing_admit_joined_member(
     joiner: &crate::scp::Scp,
     inviter: &crate::scp::Scp,
     context_id: String,
@@ -801,7 +923,27 @@ pub async fn testing_admit_joined_member(
     admit_joined_member_on(&joiner.inner, &inviter.inner, context_id, member_did).await
 }
 
-/// Implementation of [`testing_admit_joined_member`], through
+/// The JS entry point of [`run_testing_admit_joined_member`].
+///
+/// Clones what the call reads on the JS thread and spawns a future that
+/// owns the clones, so the future never reads an object the host
+/// finalizes at exit (persistence spec §17.6).
+#[napi(js_name = "testingAdmitJoinedMember")]
+pub fn testing_admit_joined_member<'env>(
+    env: &'env napi::Env,
+    joiner: &crate::scp::Scp,
+    inviter: &crate::scp::Scp,
+    context_id: String,
+    member_did: String,
+) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, ()>> {
+    let joiner = joiner.clone();
+    let inviter = inviter.clone();
+    env.spawn_future(async move {
+        run_testing_admit_joined_member(&joiner, &inviter, context_id, member_did).await
+    })
+}
+
+/// Implementation of [`run_testing_admit_joined_member`], through
 /// `Supervisor::test_admit_joined_member`, which says why no production path
 /// does this yet.
 ///

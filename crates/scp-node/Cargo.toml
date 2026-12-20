@@ -65,6 +65,9 @@ scp-transport = { path = "../scp-transport", version = "=0.1.0-beta.2", features
 # storage affordance. `ApplicationNode::dev` / `start_for_testing` re-add
 # `scp-platform/testing` via this crate's own `testing` feature only.
 scp-platform = { path = "../scp-platform", version = "=0.1.0-beta.2", features = ["software_platform", "in-memory-storage", "sqlite", "file", "encrypting"] }
+# The pool every SQLCipher store of the node opens under, which fences their
+# connections at process exit (spec §17.6, Connections at Process Exit).
+scp-sqlite-pools = { path = "../scp-sqlite-pools", version = "=0.1.0-beta.2" }
 # The public-record store (`09-security-model.md` §9.10.12) decodes the node
 # record frames, validates key-event chains and replays key state, and answers
 # with ADR-004's codes.
@@ -148,6 +151,11 @@ tempfile = "3"
 # `FixedAnswers` and `OwnAddressLookup::fixed`, which let the node's tests make a
 # relay host resolve only after TLS provisioning, without real DNS.
 scp-transport = { path = "../scp-transport", features = ["testing"] }
+# `Supervisor::spawn_tracked_for_test`, with which the `host_site_until` drain
+# test holds a store clone in a task the drain does not stop (spec §17.6,
+# Connections at Process Exit). The assembly crate's `testing` forwards to every
+# runtime crate, whose test-only command variants must compile together.
+scp-runtime = { path = "../scp-runtime", features = ["testing"] }
 
 [features]
 # `default` holds only `node-bin`, so a shipped `scp-node` binary enables

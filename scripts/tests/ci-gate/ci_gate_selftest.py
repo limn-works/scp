@@ -585,6 +585,8 @@ EXPRESSION = re.compile(r"\$\{\{[^}]*\}\}")
 PATH_DEP_CLOSURE_FILTERS = {
     "fuzz": "fuzz/Cargo.toml",
     "typescript-wasm": "crates/scp-client-wasm/Cargo.toml",
+    # Job sqlite-exit-windows compiles scp-sqlite-pools and its exit tests.
+    "sqlite-exit": "crates/scp-sqlite-pools/Cargo.toml",
 }
 
 # CRITERION for check_workspace_scoped_filters: a cargo command carrying
@@ -840,6 +842,7 @@ RUST_ONLY = {
     "code": "true",
     "rust-prose": "false",
     "native-c": "false",
+    "sqlite-exit": "false",
 }
 DOCS_ONLY = dict.fromkeys(RUST_ONLY, "false")
 
@@ -882,6 +885,16 @@ PULL_REQUEST_ONLY_FILTER_JOBS = ("fix-round-check-selftest",)
 # needs that.
 NATIVE_C_JOBS = ("native-c-manylinux-aarch64", "native-c-universal2", "native-c-windows")
 PULL_REQUEST_ONLY_FILTER_JOBS += NATIVE_C_JOBS
+# The native-c job the `rust` output also selects: loading the wheel in the
+# manylinux_2_28 image is what detects a crate raising the wheel's glibc floor,
+# and any crate linked into the extension can.
+RUST_NATIVE_C_JOBS = ("native-c-manylinux-aarch64",)
+
+# The job the `sqlite-exit` output selects, with `if: github.event_name != 'push' &&
+# needs.changes.outputs.sqlite-exit == 'true'`: it runs the Windows exit-fence test,
+# which builds scp-sqlite-pools alone, so only a change to what that build reads
+# selects it.
+SQLITE_EXIT_JOBS = ("sqlite-exit-windows",)
 
 # Jobs a `changes` filter output selects whose `if:` also reads
 # `github.event_name == 'push' && …`.
@@ -955,6 +968,7 @@ NOT_ON_PUSH_FILTER_JOBS = (
     "rust-test-prose",
     "scaffold-typescript-web-check",
     "shipped-feature-graph",
+    "sqlite-exit-windows",
     "standalone-crates",
     "swift-build-test",
     "swift-lint",
@@ -1022,7 +1036,9 @@ RUST_ONLY_RUNS = {
     "typescript-wasm-check": False,
     "uniffi-cdylib-linux": True,
     "xcframework": True,
-} | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys(NATIVE_C_JOBS, False)
+} | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys(NATIVE_C_JOBS, False) | dict.fromkeys(
+    RUST_NATIVE_C_JOBS, True
+) | dict.fromkeys(SQLITE_EXIT_JOBS, False)
 DOCS_ONLY_RUNS = dict.fromkeys(RUST_ONLY_RUNS, False)
 # A Rust-only pull request skips the four macOS bridge jobs, while a Rust-only
 # merge_group run runs all four and a Rust-only push runs the two producers among
@@ -1107,6 +1123,11 @@ NATIVE_C_ONLY = DOCS_ONLY | {"native-c": "true", "code": "true"}
 NATIVE_C_ONLY_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys(
     NATIVE_C_JOBS, True
 )
+# A change to scp-sqlite-pools: `crates/**` sets `rust` as well, so every Rust job runs,
+# and `sqlite-exit` adds the Windows exit-fence job. RUST_ONLY leaves `sqlite-exit`
+# false, so dropping that clause from the job's `if:` changes one of the two answers.
+SQLITE_EXIT_ONLY = RUST_ONLY | {"sqlite-exit": "true"}
+SQLITE_EXIT_JOB_RUNS = dict.fromkeys(SQLITE_EXIT_JOBS, True)
 
 SCENARIOS = {
     "rust-only, pull_request": Scenario(
@@ -1177,6 +1198,18 @@ SCENARIOS = {
         filters=RUST_PROSE_ONLY,
         event=event,
         runs=on_event(RUST_PROSE_ONLY_RUNS, event),
+    )
+    for event in ("pull_request", "merge_group", "push")
+} | {
+    f"sqlite-exit, {event}": Scenario(
+        name=f"sqlite-exit, {event}",
+        filters=SQLITE_EXIT_ONLY,
+        event=event,
+        runs=on_event(
+            (RUST_ONLY_PR_RUNS if event == "pull_request" else RUST_ONLY_RUNS)
+            | SQLITE_EXIT_JOB_RUNS,
+            event,
+        ),
     )
     for event in ("pull_request", "merge_group", "push")
 } | {
@@ -5350,7 +5383,9 @@ def pyo3_purge_behavior_gaps(manifest_step: dict, purge_step: dict) -> list[str]
       CR or LF followed by a command, and for a `lib_dir` holding one;
     - reads the target directory a `workspaces` line names after `->`;
     - exits 0 and deletes nothing when PYO3_PYTHON names no command or nothing was
-      restored, and exits non-zero and deletes nothing on Windows.
+      restored, exits non-zero and deletes nothing on Windows when a restored
+      target holds a pyo3 build configuration, and exits 0 on Windows when none
+      does.
     """
     import sysconfig
 
@@ -5479,6 +5514,11 @@ def pyo3_purge_behavior_gaps(manifest_step: dict, purge_step: dict) -> list[str]
         code, out = run_pyo3_purge_step(purge_step, Path(scratch), "./target", sys.executable)
         if code != 0:
             gaps.append(f"exits {code} when no target directory was restored: {out}")
+        code, out = run_pyo3_purge_step(
+            purge_step, Path(scratch), "./target", sys.executable, runner_os="Windows"
+        )
+        if code != 0:
+            gaps.append(f"on Windows, exits {code} when no pyo3 run was restored: {out}")
     return gaps
 
 
@@ -9105,6 +9145,7 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
                 f"{NEXTEST} -p scp-platform --features {APPLE_FEATURES} "
                 "-E 'not (test(/^apple::/) | test(/^syncable::tests::/))'"
             ),
+            f"{NEXTEST} -p scp-sqlite-pools",
         ),
     ),
     (

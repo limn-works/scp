@@ -1,0 +1,6 @@
+fn wrapped() {
+    assert!({
+        #![napi]
+        true
+    });
+}

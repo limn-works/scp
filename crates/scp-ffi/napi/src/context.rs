@@ -49,6 +49,50 @@ use crate::{decrement_handle_count, increment_handle_count};
 /// ```
 #[napi]
 pub struct NapiContextHandle {
+    /// The handle's state, shared with every clone an in-flight async export
+    /// owns. An async export clones the handle on the JS thread before it
+    /// spawns its future, so the future never reads the JS-owned object, which
+    /// the host may finalize while the future runs (persistence spec §17.6).
+    inner: Arc<NapiContextHandleInner>,
+}
+
+impl Clone for NapiContextHandle {
+    /// Shares the state; the handle count and the subscription teardown
+    /// belong to [`NapiContextHandleInner`], so they run once, when the last
+    /// clone drops.
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl std::ops::Deref for NapiContextHandle {
+    type Target = NapiContextHandleInner;
+
+    fn deref(&self) -> &NapiContextHandleInner {
+        &self.inner
+    }
+}
+
+impl NapiContextHandle {
+    /// Wraps freshly built handle state.
+    pub(crate) fn from_inner(inner: NapiContextHandleInner) -> Self {
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// The state of a handle no clone shares, for a test that edits a field
+    /// after building the handle; `None` once a clone exists.
+    #[cfg(all(test, feature = "testing"))]
+    pub(crate) fn inner_mut(&mut self) -> Option<&mut NapiContextHandleInner> {
+        Arc::get_mut(&mut self.inner)
+    }
+}
+
+/// The state of a [`NapiContextHandle`].
+pub struct NapiContextHandleInner {
     /// Unique identifier for this context.
     context_id: String,
     /// Current lifecycle state (guarded by a Mutex for interior mutability).
@@ -236,7 +280,7 @@ impl NapiContextHandle {
     }
 }
 
-impl Drop for NapiContextHandle {
+impl Drop for NapiContextHandleInner {
     fn drop(&mut self) {
         if let Ok(token) = self.subscription_cancel.lock() {
             token.cancel();
@@ -258,7 +302,7 @@ impl NapiContextHandle {
     ) -> Self {
         increment_handle_count();
         let instance_id = bi.instance_id();
-        let handle = Self {
+        let handle = Self::from_inner(NapiContextHandleInner {
             context_id,
             state: std::sync::Mutex::new(ContextState::Active),
             creator_did,
@@ -276,7 +320,7 @@ impl NapiContextHandle {
             subscription_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bi: Arc::clone(bi),
             instance_id,
-        };
+        });
         crate::runtime::track_context_handle(&handle.bi, &handle.context_id);
         handle
     }
@@ -888,7 +932,7 @@ pub(crate) async fn context_create_on(
     // no-op announcement; not replicating it here is intentional. Converging
     // the reference bridge is tracked separately.
 
-    let handle = NapiContextHandle {
+    let handle = NapiContextHandle::from_inner(NapiContextHandleInner {
         context_id,
         state: std::sync::Mutex::new(ContextState::Active),
         creator_did,
@@ -912,7 +956,7 @@ pub(crate) async fn context_create_on(
         subscription_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         bi: Arc::clone(bi),
         instance_id: bi.instance_id(),
-    };
+    });
     crate::runtime::track_context_handle(&handle.bi, &handle.context_id);
     increment_handle_count();
     Ok(handle)
@@ -1503,7 +1547,7 @@ pub(crate) async fn context_join_from_welcome_on(
     // actually signed. The custody + `#active` KeyHandle resolved above are
     // retained so the handle can sign subsequent context ops (send / export).
     let fields = handle_fields_from_core_params(core_handle.params());
-    let handle = NapiContextHandle {
+    let handle = NapiContextHandle::from_inner(NapiContextHandleInner {
         context_id: sealed.context_id,
         state: std::sync::Mutex::new(ContextState::Active),
         creator_did: sealed.creator_did,
@@ -1521,7 +1565,7 @@ pub(crate) async fn context_join_from_welcome_on(
         subscription_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         bi: Arc::clone(bi),
         instance_id: bi.instance_id(),
-    };
+    });
     crate::runtime::track_context_handle(&handle.bi, &handle.context_id);
     increment_handle_count();
     Ok(handle)
@@ -5763,7 +5807,7 @@ mod tests {
         );
         // Balances the decrement `NapiContextHandle`'s `Drop` runs.
         crate::increment_handle_count();
-        let handle = super::NapiContextHandle {
+        let handle = super::NapiContextHandle::from_inner(super::NapiContextHandleInner {
             context_id: format!("persona-test-{}", uuid::Uuid::new_v4()),
             state: std::sync::Mutex::new(super::ContextState::Active),
             creator_did: did.clone(),
@@ -5781,7 +5825,7 @@ mod tests {
             subscription_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bi: Arc::clone(bi),
             instance_id: bi.instance_id(),
-        };
+        });
         crate::runtime::track_context_handle(&handle.bi, &handle.context_id);
         (did, active_key, agent_key, handle)
     }
@@ -5917,7 +5961,7 @@ mod tests {
         )));
         // Balances the decrement `NapiContextHandle`'s `Drop` runs.
         crate::increment_handle_count();
-        let handle = super::NapiContextHandle {
+        let handle = super::NapiContextHandle::from_inner(super::NapiContextHandleInner {
             context_id: format!("persona-regress-{}", uuid::Uuid::new_v4()),
             state: std::sync::Mutex::new(super::ContextState::Active),
             creator_did: did.clone(),
@@ -5935,7 +5979,7 @@ mod tests {
             subscription_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bi: Arc::clone(&bi),
             instance_id: bi.instance_id(),
-        };
+        });
         crate::runtime::track_context_handle(&handle.bi, &handle.context_id);
 
         let signer =
@@ -6383,7 +6427,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = Arc::clone(&scp.inner);
         let joiner_did = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create succeeds")
             .inner
@@ -6441,7 +6485,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = Arc::clone(&scp.inner);
         let did = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create succeeds")
             .inner
@@ -6478,7 +6522,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = Arc::clone(&scp.inner);
         let did = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create succeeds")
             .inner
@@ -6518,7 +6562,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = Arc::clone(&scp.inner);
         let did = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create succeeds")
             .inner
@@ -6605,7 +6649,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = std::sync::Arc::clone(&scp.inner);
         let creator = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
@@ -6851,7 +6895,6 @@ mod tests {
         let handle =
             super::NapiContextHandle::test_active_on(&bi, ctx_id.clone(), creator.to_owned());
         let events = crate::event_log::event_log_query_on(&bi, &handle, None)
-            .await
             .expect("manager-path query succeeds");
         assert!(
             !events.is_empty(),
@@ -6923,7 +6966,6 @@ mod tests {
             super::NapiContextHandle::test_active_on(&bi, ctx_id.clone(), creator.to_owned());
         let filter = serde_json::json!({ "event_type": "RoleAssigned" }).to_string();
         let events = crate::event_log::event_log_query_on(&bi, &handle, Some(filter))
-            .await
             .expect("manager-path query succeeds");
         assert_eq!(
             events.len(),
@@ -6959,7 +7001,7 @@ mod tests {
 
         // Balances the decrement `NapiContextHandle`'s `Drop` runs.
         crate::increment_handle_count();
-        let mut handle = NapiContextHandle {
+        let mut handle = NapiContextHandle::from_inner(NapiContextHandleInner {
             context_id: "test-ctx-econ".to_owned(),
             state: Mutex::new(ContextState::Active),
             creator_did: "did:key:z6MkTest".to_owned(),
@@ -6977,7 +7019,7 @@ mod tests {
             subscription_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bi: std::sync::Arc::clone(&bi),
             instance_id,
-        };
+        });
         crate::runtime::track_context_handle(&handle.bi, &handle.context_id);
 
         // Initially None.
@@ -7088,7 +7130,10 @@ mod tests {
         creator_did: &str,
     ) -> super::NapiContextHandle {
         let mut handle = active_handle_for(bi, context_id, creator_did);
-        handle.ceiling = scp_core::context::roles::default_ceiling()
+        handle
+            .inner_mut()
+            .expect("no clone shares a fresh handle")
+            .ceiling = scp_core::context::roles::default_ceiling()
             .to_ucan_string_set()
             .into_iter()
             .collect();
@@ -7219,14 +7264,14 @@ mod tests {
     ) {
         let bi = Arc::clone(&scp.inner);
         let owner_did = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed")
             .inner
             .did
             .clone();
         let holder_did = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed")
             .inner
@@ -7380,7 +7425,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = Arc::clone(&scp.inner);
         let owner_did = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed")
             .inner
@@ -7697,21 +7742,21 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = Arc::clone(&scp.inner);
         let owner_did = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed")
             .inner
             .did
             .clone();
         let holder_did = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed")
             .inner
             .did
             .clone();
         let stranger = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let ctx_id = format!("napi-mint-live-custody-{}", uuid::Uuid::new_v4());
@@ -7725,8 +7770,9 @@ mod tests {
         .expect("test supervisor context creation must succeed");
         crate::runtime::register_test_context(&bi, &ctx_id);
         let mut handle = active_handle_for(&bi, &ctx_id, &owner_did);
-        handle.custody.clone_from(&stranger.inner.custody);
-        handle.signing_key = stranger
+        let fields = handle.inner_mut().expect("no clone shares a fresh handle");
+        fields.custody.clone_from(&stranger.inner.custody);
+        fields.signing_key = stranger
             .inner
             .scp_identity
             .as_ref()
@@ -8094,7 +8140,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = std::sync::Arc::clone(&scp.inner);
         let owner = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let handle = super::context_create_on(
@@ -8141,7 +8187,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = std::sync::Arc::clone(&scp.inner);
         let owner = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         crate::runtime::init_supervisor(&bi, &owner.inner.did);
@@ -8183,7 +8229,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = std::sync::Arc::clone(&scp.inner);
         let owner = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -8480,7 +8526,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = Arc::clone(&scp.inner);
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
@@ -8810,7 +8856,7 @@ mod tests {
         let bi = std::sync::Arc::clone(&scp.inner);
 
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -8862,7 +8908,7 @@ mod tests {
         let bi = std::sync::Arc::clone(&scp.inner);
 
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -8901,7 +8947,7 @@ mod tests {
         let bi = std::sync::Arc::clone(&scp.inner);
 
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -8943,7 +8989,7 @@ mod tests {
         let bi = std::sync::Arc::clone(&scp.inner);
 
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -8990,11 +9036,11 @@ mod tests {
         let bi = std::sync::Arc::clone(&scp.inner);
 
         let creator = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let joiner = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -9045,7 +9091,7 @@ mod tests {
         let bi = std::sync::Arc::clone(&scp.inner);
 
         let creator = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -9293,7 +9339,7 @@ mod tests {
         let bi = std::sync::Arc::clone(&scp.inner);
 
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -9345,7 +9391,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = std::sync::Arc::clone(&scp.inner);
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
@@ -9387,7 +9433,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = std::sync::Arc::clone(&scp.inner);
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
@@ -9436,7 +9482,7 @@ mod tests {
         let bi = std::sync::Arc::clone(&scp.inner);
 
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
 
@@ -9647,7 +9693,7 @@ mod tests {
         // Build a handle with NO retained custody — the externally-loaded shape.
         // Balances the decrement `NapiContextHandle`'s `Drop` runs.
         crate::increment_handle_count();
-        let handle = NapiContextHandle {
+        let handle = NapiContextHandle::from_inner(NapiContextHandleInner {
             context_id: ctx_id.clone(),
             state: std::sync::Mutex::new(ContextState::Active),
             creator_did: creator.0.clone(),
@@ -9665,7 +9711,7 @@ mod tests {
             subscription_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bi: std::sync::Arc::clone(&bi),
             instance_id: bi.instance_id(),
-        };
+        });
         crate::runtime::track_context_handle(&handle.bi, &handle.context_id);
 
         let err = super::context_export_on(&bi, &handle)
@@ -9803,7 +9849,7 @@ mod tests {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = std::sync::Arc::clone(&scp.inner);
         let creator = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let params = serde_json::json!({
@@ -10524,7 +10570,6 @@ mod tests {
 
         let err =
             crate::outlets::outlet_session_close_on(&bi, &handle, "napi-no-session".to_owned())
-                .await
                 .expect_err("a context with no bridge state holds no session");
         assert!(
             err.to_string().contains(codes::OUTLET_6021),
@@ -10563,7 +10608,7 @@ mod tests {
         };
         let bi = Arc::clone(&scp.inner);
         let identity = rt
-            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .block_on(scp.run_identity_create("in_memory".to_owned(), None))
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
             "ceiling": ["messages:read", "messages:write"],
@@ -10589,7 +10634,7 @@ mod tests {
             "precondition: the store holds no snapshot of the context"
         );
 
-        rt.block_on(scp.suspend(napi::bindgen_prelude::BigInt::from(10_000_u64)))
+        rt.block_on(scp.run_suspend(napi::bindgen_prelude::BigInt::from(10_000_u64)))
             .expect("suspend must flush and succeed");
 
         assert!(
@@ -10632,7 +10677,7 @@ mod tests {
         };
         let bi = Arc::clone(&scp.inner);
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let did = identity.inner.did.clone();
@@ -10707,7 +10752,7 @@ mod tests {
         };
         let bi = Arc::clone(&scp.inner);
         let identity = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed");
         let did = identity.inner.did.clone();
@@ -10722,7 +10767,7 @@ mod tests {
             .expect("context_create should succeed");
         let ctx_id = handle.context_id.clone();
         let member = scp
-            .identity_create("in_memory".to_owned(), None)
+            .run_identity_create("in_memory".to_owned(), None)
             .await
             .expect("identity_create should succeed")
             .inner
@@ -10838,5 +10883,138 @@ mod tests {
             .shutdown(std::time::Duration::from_secs(10))
             .await
             .expect("B's shutdown must release the store");
+    }
+
+    /// Process exit without a completed shutdown (spec §17.6, Connections at
+    /// Process Exit). Each test re-runs itself in child processes of this
+    /// test binary; a child builds an instance whose context actors write
+    /// through its `SQLCipher` store, leaves them running, and returns from its
+    /// test, so the process exits while they write. The instance's
+    /// connection fence must fence every connection before `SQLCipher`'s and
+    /// libcrypto's exit teardown, so every child exits 0.
+    #[cfg(feature = "testing")]
+    mod exit_without_shutdown {
+        use scp_ffi_common::bridge_instance::BridgeInstanceCore as _;
+        use std::sync::Arc;
+
+        /// Carries the case into a child process.
+        const CASE_VAR: &str = "SCP_NAPI_EXIT_CASE";
+        /// Carries the parent's temporary directory into a child process.
+        const DIR_VAR: &str = "SCP_NAPI_EXIT_DIR";
+        /// Child processes per case.
+        const RUNS: usize = 200;
+        /// Child processes that run at once.
+        const PARALLEL: usize = 8;
+
+        /// An instance over a `SQLCipher` store in a fresh directory under
+        /// `parent`, with two contexts created, flushed, despawned, and
+        /// restored, so their actors run and write through the store.
+        fn instance_with_restored_contexts(
+            parent: &std::path::Path,
+        ) -> Arc<crate::runtime::NapiBridgeInstance> {
+            use crate::runtime::{NapiBridgeInstance, SqliteKeyMaterial, StorageConfig};
+            let rt = crate::runtime();
+            let dir = tempfile::tempdir_in(parent).expect("tempdir");
+            let scp = crate::scp::Scp {
+                inner: Arc::new(
+                    NapiBridgeInstance::with_storage_napi(StorageConfig::Sqlite {
+                        path: dir.keep(),
+                        key: SqliteKeyMaterial::Raw(zeroize::Zeroizing::new(vec![0x5Cu8; 32])),
+                    })
+                    .expect("SQLCipher open must succeed"),
+                ),
+            };
+            let bi = Arc::clone(&scp.inner);
+            let identity = rt
+                .block_on(scp.run_identity_create("in_memory".to_owned(), None))
+                .expect("identity_create should succeed");
+            let params_json = serde_json::json!({
+                "ceiling": ["messages:read", "messages:write"],
+                "memoryScope": "full",
+                "governance": "single_admin",
+            })
+            .to_string();
+            for _ in 0..2 {
+                let handle = rt
+                    .block_on(super::super::context_create_on(
+                        &bi,
+                        &identity,
+                        params_json.clone(),
+                    ))
+                    .expect("context_create should succeed");
+                // The instance attaches its supervisor on its first context.
+                let sup = Arc::clone(crate::runtime::supervisor(&bi).expect("supervisor"));
+                rt.block_on(sup.flush_all_contexts())
+                    .expect("flush_all_contexts must succeed");
+                rt.block_on(sup.despawn_actor(&handle.context_id));
+            }
+            let restored = rt
+                .block_on(super::super::context_restore_all_on(&bi))
+                .expect("restore_all must succeed");
+            assert_ne!(restored, "[]", "the contexts must restore");
+            drop(identity);
+            drop(scp);
+            bi
+        }
+
+        /// Runs `test_fn` of this module `RUNS` times in child processes with
+        /// `CASE_VAR` set to `case`, and asserts that every child ran the one
+        /// test, passed it, and exited 0 with no signal.
+        fn run_children(test_fn: &str, case: &str) {
+            let module = module_path!().split_once("::").map_or("", |(_, rest)| rest);
+            let name = format!("{module}::{test_fn}");
+            let exe = std::env::current_exe().expect("current_exe");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut failures = Vec::new();
+            for first in (0..RUNS).step_by(PARALLEL) {
+                let mut children = Vec::new();
+                for _ in first..(first + PARALLEL).min(RUNS) {
+                    children.push(
+                        std::process::Command::new(&exe)
+                            .args([name.as_str(), "--exact", "--test-threads=1"])
+                            .env(CASE_VAR, case)
+                            .env(DIR_VAR, dir.path())
+                            .stdout(std::process::Stdio::piped())
+                            .stderr(std::process::Stdio::piped())
+                            .spawn()
+                            .expect("spawn the test binary"),
+                    );
+                }
+                for child in children {
+                    let out = child.wait_with_output().expect("wait for the child");
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if !(out.status.success() && stdout.contains("test result: ok. 1 passed;")) {
+                        failures.push(format!(
+                            "{:?}\n{stdout}\n{}",
+                            out.status,
+                            String::from_utf8_lossy(&out.stderr)
+                        ));
+                    }
+                }
+            }
+            assert!(
+                failures.is_empty(),
+                "{} of {RUNS} children of case {case} failed; the first:\n{}",
+                failures.len(),
+                failures.first().map_or("", String::as_str)
+            );
+        }
+
+        /// A child whose `shutdown` runs out of its 1 ms timeout exits 0.
+        #[test]
+        fn exit_after_a_shutdown_that_ran_out_of_time_exits_cleanly() {
+            if std::env::var(CASE_VAR).is_ok() {
+                let parent = std::env::var_os(DIR_VAR).expect("the parent's directory");
+                let bi = instance_with_restored_contexts(std::path::Path::new(&parent));
+                let outcome =
+                    crate::runtime().block_on(bi.shutdown(std::time::Duration::from_millis(1)));
+                drop(outcome);
+                return;
+            }
+            run_children(
+                "exit_after_a_shutdown_that_ran_out_of_time_exits_cleanly",
+                "shutdown",
+            );
+        }
     }
 }

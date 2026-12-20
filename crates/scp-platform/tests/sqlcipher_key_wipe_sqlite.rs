@@ -29,9 +29,18 @@
 #[path = "../../scp-sqlite-pools/tests/support/freed_blocks.rs"]
 mod freed_blocks;
 
+use std::ffi::{c_int, c_void};
 use std::fmt::Write as _;
 
 use scp_platform::sqlite::SqliteStorage;
+
+/// `SQLITE_DBCONFIG_LOOKASIDE` from `sqlite3.h`.
+const SQLITE_DBCONFIG_LOOKASIDE: c_int = 1001;
+
+unsafe extern "C" {
+    /// `sqlite3_db_config` of the `SQLCipher` that `scp-sqlite-pools` links.
+    fn sqlite3_db_config(db: *mut c_void, op: c_int, ...) -> c_int;
+}
 
 /// A key whose hex text appears nowhere else in the process.
 const KEY: &[u8; 32] = b"SCP freed-key wipe test key 32B!";
@@ -47,7 +56,32 @@ fn sqlite_storage_frees_no_block_holding_the_key() {
     // Positive control: before anything turns memory security on, a
     // statement holding the hex text frees blocks that still hold it, so the
     // recorder can see the key when a wipe is missing.
-    let control = scp_sqlite_pools::open_in_memory().expect("control connection should open");
+    // Every fenced open turns memory security on, so the control opens its
+    // connection unfenced, after the fence's construction made the process's
+    // configuration call; it closes before the test ends. It turns lookaside
+    // off as a fenced open does: a lookaside buffer holding the hex text,
+    // freed unwiped when the control closes, leaves the text in memory a
+    // later allocation of `SqliteStorage::new` can reuse and free, so the
+    // recorder would count a block the constructor never wrote the key into.
+    let fence =
+        scp_sqlite_pools::ConnectionFence::new().expect("the connection fence should construct");
+    #[expect(clippy::disallowed_methods)]
+    let control =
+        scp_sqlite_pools::Connection::open_in_memory().expect("control connection should open");
+    // SAFETY: `SQLITE_DBCONFIG_LOOKASIDE` takes a `void*` buffer and two
+    // `int`s, and these are exactly those types; a null buffer with a zero
+    // size and count turns lookaside off. `control` is a live connection on
+    // this thread that has run no statement, so no lookaside slot is in use.
+    let code = unsafe {
+        sqlite3_db_config(
+            control.handle().cast(),
+            SQLITE_DBCONFIG_LOOKASIDE,
+            std::ptr::null_mut::<c_void>(),
+            0 as c_int,
+            0 as c_int,
+        )
+    };
+    assert_eq!(code, 0, "the control connection should turn lookaside off");
     control
         .execute_batch(&format!("SELECT '{hex_key}';"))
         .expect("control statement should run");
@@ -58,7 +92,7 @@ fn sqlite_storage_frees_no_block_holding_the_key() {
     );
 
     let dir = tempfile::tempdir().expect("tempdir should succeed");
-    let opened = SqliteStorage::new(dir.path(), KEY);
+    let opened = SqliteStorage::new(&fence, dir.path(), KEY);
     let refusal = opened.as_ref().err().map(|e| format!("{e:?}"));
     drop(opened);
 

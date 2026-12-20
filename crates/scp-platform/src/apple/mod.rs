@@ -20,7 +20,7 @@
 //!
 //! ```toml
 //! [features]
-//! apple = ["dep:rusqlite", "dep:hex"]
+//! apple = ["dep:scp-sqlite-pools", "dep:hex"]
 //! ```
 //!
 //! # References

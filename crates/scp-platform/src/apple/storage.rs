@@ -1,7 +1,7 @@
 //! ``SQLCipher`` [`Storage`] adapter for Apple platforms (iOS, macOS).
 //!
-//! [`AppleStorage`] wraps `rusqlite` with `bundled-sqlcipher` to provide an
-//! encrypted key-value store. The encryption key is supplied by the caller --
+//! [`AppleStorage`] wraps a `SQLCipher` connection from `scp-sqlite-pools` to
+//! provide an encrypted key-value store. The encryption key is supplied by the caller --
 //! on Apple platforms the 32-byte AES-256 key is generated and managed by the
 //! Keychain in the Swift `AppleStorage` actor.
 //!
@@ -32,10 +32,10 @@
 
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension};
-use tokio::sync::Mutex;
-
-use zeroize::Zeroize;
+use scp_sqlite_pools::{
+    AtRest, ConnectionFence, ConnectionGuard, GuardedConnection, Location, OpenConfig,
+    OptionalExtension,
+};
 
 use crate::error::PlatformError;
 use crate::traits::Storage;
@@ -48,84 +48,71 @@ use crate::traits::Storage;
 ///
 /// # Thread Safety
 ///
-/// The inner `rusqlite::Connection` is protected by a `tokio::sync::Mutex`.
-/// All database operations acquire the lock, execute synchronous ``SQLite`` calls,
-/// and release it. This is safe because `SQLite` operations are fast (< 1ms for
-/// typical KV operations) and the mutex prevents concurrent writes.
+/// The connection's lock is the `std::sync::Mutex` of its fence slot. Every
+/// database operation first waits on the store's async gate, so concurrent
+/// tasks queue without blocking a runtime worker on the connection's lock,
+/// then takes the lock, runs synchronous ``SQLite`` calls with no `.await`
+/// while it holds it, and releases it. This is safe because `SQLite`
+/// operations are fast (< 1ms for typical KV operations) and the lock
+/// prevents concurrent writes. The fence that opened the connection fences it
+/// at process exit, after which every operation returns
+/// [`PlatformError::StorageClosed`] (spec §17.6, Connections at Process Exit).
 pub struct AppleStorage {
-    conn: Mutex<Connection>,
+    /// Serializes this store's operations before they take the connection's
+    /// lock, so a waiting task parks instead of blocking its worker thread.
+    gate: tokio::sync::Mutex<()>,
+    conn: GuardedConnection,
 }
 
 impl AppleStorage {
-    /// Open (or create) an encrypted `SQLite` database in `dir`.
+    /// Open (or create) an encrypted `SQLite` database in `dir`, with its
+    /// connection tracked by `fence`.
     ///
-    /// The database file is named `scp.db` inside `dir`. The encryption key
-    /// must be exactly 32 bytes (AES-256); it is hex-encoded and passed to
-    /// `SQLCipher` via `PRAGMA key`.
-    ///
-    /// # `SQLCipher` Configuration (spec section 17.5)
-    ///
-    /// After setting the key, the following pragmas are applied:
-    /// - `cipher_page_size = 4096`
-    /// - `kdf_iter = 256000`
-    /// - `cipher_hmac_algorithm = HMAC_SHA512`
-    /// - `cipher_kdf_algorithm = PBKDF2_HMAC_SHA512`
-    /// - `journal_mode = WAL`
+    /// The database file is named `scp.db` inside `dir`, encrypted with the
+    /// 32-byte `encryption_key` (AES-256). [`scp_sqlite_pools::open`] turns
+    /// memory security on, reads it back, and keys the connection with
+    /// 4096-byte pages, 256,000 PBKDF2-HMAC-SHA512 iterations and
+    /// HMAC-SHA512 (spec §17.6, `SQLCipher` configuration); this constructor
+    /// then sets `journal_mode = WAL`.
     ///
     /// # Errors
     ///
     /// Returns [`PlatformError::StorageError`] if:
-    /// - The encryption key is not exactly 32 bytes.
     /// - The database file cannot be opened or created.
-    /// - Any `SQLCipher` pragma fails to apply.
-    pub fn open(dir: &Path, encryption_key: &[u8]) -> Result<Self, PlatformError> {
-        if encryption_key.len() != 32 {
-            return Err(PlatformError::StorageError(format!(
-                "encryption key must be exactly 32 bytes, got {}",
-                encryption_key.len()
-            )));
-        }
-
+    /// - Memory security is not on, or the key does not open the database.
+    /// - WAL mode or the schema fails to apply.
+    ///
+    /// Returns [`PlatformError::StorageClosed`] once `fence` has begun
+    /// fencing.
+    ///
+    /// A key of any other length does not compile:
+    ///
+    /// ```compile_fail,E0308
+    /// # fn open(fence: &scp_sqlite_pools::ConnectionFence) {
+    /// let _ = scp_platform::apple::AppleStorage::open(fence, std::path::Path::new("db"), &[0u8; 16]);
+    /// # }
+    /// ```
+    pub fn open(
+        fence: &ConnectionFence,
+        dir: &Path,
+        encryption_key: &[u8; 32],
+    ) -> Result<Self, PlatformError> {
         let db_path = dir.join("scp.db");
-        // Refuses, before it opens the file, unless SQLite's page-cache bulk
-        // block is absent and no page-cache buffer has held a page, and then
-        // unless this connection's lookaside pool is off (spec section 17.6).
-        let conn = scp_sqlite_pools::open(&db_path).map_err(|e| {
-            PlatformError::StorageError(format!("{e} (database {})", db_path.display()))
+        // The open refuses unless SQLite's reuse paths are off, turns memory
+        // security on and reads it back before the key statement, and keys
+        // the connection (spec §17.6, `SQLCipher` configuration).
+        let guarded = scp_sqlite_pools::open(OpenConfig {
+            fence,
+            location: Location::File(&db_path),
+            at_rest: AtRest::Keyed(encryption_key),
+        })
+        .map_err(|e| match PlatformError::from(e) {
+            PlatformError::StorageError(text) => {
+                PlatformError::StorageError(format!("{text} (database {})", db_path.display()))
+            }
+            other => other,
         })?;
-
-        // `cipher_memory_security` runs alone and is read back before the key
-        // statement, so `SQLCipher` wipes every block its allocator frees from
-        // then on and a refusal comes before `SQLite` frees a block holding the
-        // key's hex text; its `malloc` heap is outside the wiping global
-        // allocator. While no code in the process reconfigures `SQLite`, `1`
-        // shows memory security is on and that `SQLCipher` is the linked
-        // engine. The key statement's blocks and the decrypted pages reach
-        // that allocator only because `SQLite`'s reuse paths are off (checked
-        // by the open above) (spec §17.6, and §9.15 of the security-model
-        // spec, freed heap memory).
-        conn.execute_batch("PRAGMA cipher_memory_security = ON;")
-            .map_err(|e| {
-                PlatformError::StorageError(format!("failed to set `cipher_memory_security`: {e}"))
-            })?;
-        scp_sqlite_pools::require_memory_security(&conn)
-            .map_err(|e| PlatformError::StorageError(e.to_string()))?;
-
-        // Apply `SQLCipher` encryption key as hex-encoded PRAGMA.
-        let mut hex_key = hex::encode(encryption_key);
-        let mut pragma_sql = format!(
-            "PRAGMA key = \"x'{hex_key}'\";\
-             PRAGMA cipher_page_size = 4096;\
-             PRAGMA kdf_iter = 256000;\
-             PRAGMA cipher_hmac_algorithm = HMAC_SHA512;\
-             PRAGMA cipher_kdf_algorithm = PBKDF2_HMAC_SHA512;"
-        );
-        hex_key.zeroize();
-        let result = conn.execute_batch(&pragma_sql);
-        pragma_sql.zeroize();
-        result.map_err(|e| {
-            PlatformError::StorageError(format!("failed to apply `SQLCipher` pragmas: {e}"))
-        })?;
+        let conn = lock_conn(&guarded)?;
 
         // Enable WAL mode for concurrent read access.
         conn.execute_batch("PRAGMA journal_mode = WAL;")
@@ -139,11 +126,18 @@ impl AppleStorage {
              ) WITHOUT ROWID;",
         )
         .map_err(|e| PlatformError::StorageError(format!("failed to create kv table: {e}")))?;
+        drop(conn);
 
         Ok(Self {
-            conn: Mutex::new(conn),
+            gate: tokio::sync::Mutex::new(()),
+            conn: guarded,
         })
     }
+}
+
+/// Takes the connection's lock, mapping a refusal to its [`PlatformError`].
+fn lock_conn(conn: &GuardedConnection) -> Result<ConnectionGuard<'_>, PlatformError> {
+    conn.lock().map_err(PlatformError::from)
 }
 
 /// Compute the exclusive upper bound for a B-tree range scan on `prefix`.
@@ -200,10 +194,11 @@ impl Storage for AppleStorage {
         let key = key.to_owned();
         let data = data.to_vec();
         async move {
-            let conn = self.conn.lock().await;
+            let _gate = self.gate.lock().await;
+            let conn = lock_conn(&self.conn)?;
             conn.execute(
                 "INSERT OR REPLACE INTO kv (key, value) VALUES (?1, ?2)",
-                rusqlite::params![key, data],
+                scp_sqlite_pools::params![key, data],
             )
             .map_err(|e| PlatformError::StorageError(format!("store failed: {e}")))?;
             Ok(())
@@ -216,14 +211,17 @@ impl Storage for AppleStorage {
     ) -> impl Future<Output = Result<Option<Vec<u8>>, PlatformError>> + Send {
         let key = key.to_owned();
         async move {
-            let conn = self.conn.lock().await;
+            let _gate = self.gate.lock().await;
+            let conn = lock_conn(&self.conn)?;
             let mut stmt = conn
                 .prepare_cached("SELECT value FROM kv WHERE key = ?1")
                 .map_err(|e| {
                     PlatformError::StorageError(format!("retrieve prepare failed: {e}"))
                 })?;
             let result = stmt
-                .query_row(rusqlite::params![key], |row| row.get::<_, Vec<u8>>(0))
+                .query_row(scp_sqlite_pools::params![key], |row| {
+                    row.get::<_, Vec<u8>>(0)
+                })
                 .optional()
                 .map_err(|e| PlatformError::StorageError(format!("retrieve failed: {e}")))?;
             Ok(result)
@@ -233,9 +231,13 @@ impl Storage for AppleStorage {
     fn delete(&self, key: &str) -> impl Future<Output = Result<(), PlatformError>> + Send {
         let key = key.to_owned();
         async move {
-            let conn = self.conn.lock().await;
-            conn.execute("DELETE FROM kv WHERE key = ?1", rusqlite::params![key])
-                .map_err(|e| PlatformError::StorageError(format!("delete failed: {e}")))?;
+            let _gate = self.gate.lock().await;
+            let conn = lock_conn(&self.conn)?;
+            conn.execute(
+                "DELETE FROM kv WHERE key = ?1",
+                scp_sqlite_pools::params![key],
+            )
+            .map_err(|e| PlatformError::StorageError(format!("delete failed: {e}")))?;
             Ok(())
         }
     }
@@ -246,7 +248,8 @@ impl Storage for AppleStorage {
     ) -> impl Future<Output = Result<Vec<String>, PlatformError>> + Send {
         let prefix = prefix.to_owned();
         async move {
-            let conn = self.conn.lock().await;
+            let _gate = self.gate.lock().await;
+            let conn = lock_conn(&self.conn)?;
 
             let keys = match prefix_successor(&prefix) {
                 Some(upper) => {
@@ -258,7 +261,7 @@ impl Storage for AppleStorage {
                             PlatformError::StorageError(format!("list_keys prepare failed: {e}"))
                         })?;
                     let rows = stmt
-                        .query_map(rusqlite::params![prefix, upper], |row| {
+                        .query_map(scp_sqlite_pools::params![prefix, upper], |row| {
                             row.get::<_, String>(0)
                         })
                         .map_err(|e| {
@@ -276,7 +279,9 @@ impl Storage for AppleStorage {
                             PlatformError::StorageError(format!("list_keys prepare failed: {e}"))
                         })?;
                     let rows = stmt
-                        .query_map(rusqlite::params![prefix], |row| row.get::<_, String>(0))
+                        .query_map(scp_sqlite_pools::params![prefix], |row| {
+                            row.get::<_, String>(0)
+                        })
                         .map_err(|e| {
                             PlatformError::StorageError(format!("list_keys query failed: {e}"))
                         })?;
@@ -296,19 +301,23 @@ impl Storage for AppleStorage {
     ) -> impl Future<Output = Result<u64, PlatformError>> + Send {
         let prefix = prefix.to_owned();
         async move {
-            let conn = self.conn.lock().await;
+            let _gate = self.gate.lock().await;
+            let conn = lock_conn(&self.conn)?;
 
             let deleted = match prefix_successor(&prefix) {
                 Some(upper) => conn
                     .execute(
                         "DELETE FROM kv WHERE key >= ?1 AND key < ?2",
-                        rusqlite::params![prefix, upper],
+                        scp_sqlite_pools::params![prefix, upper],
                     )
                     .map_err(|e| {
                         PlatformError::StorageError(format!("delete_prefix failed: {e}"))
                     })?,
                 None => conn
-                    .execute("DELETE FROM kv WHERE key >= ?1", rusqlite::params![prefix])
+                    .execute(
+                        "DELETE FROM kv WHERE key >= ?1",
+                        scp_sqlite_pools::params![prefix],
+                    )
                     .map_err(|e| {
                         PlatformError::StorageError(format!("delete_prefix failed: {e}"))
                     })?,
@@ -321,12 +330,13 @@ impl Storage for AppleStorage {
     fn exists(&self, key: &str) -> impl Future<Output = Result<bool, PlatformError>> + Send {
         let key = key.to_owned();
         async move {
-            let conn = self.conn.lock().await;
+            let _gate = self.gate.lock().await;
+            let conn = lock_conn(&self.conn)?;
             let mut stmt = conn
                 .prepare_cached("SELECT 1 FROM kv WHERE key = ?1 LIMIT 1")
                 .map_err(|e| PlatformError::StorageError(format!("exists prepare failed: {e}")))?;
             let found = stmt
-                .query_row(rusqlite::params![key], |_row| Ok(true))
+                .query_row(scp_sqlite_pools::params![key], |_row| Ok(true))
                 .optional()
                 .map_err(|e| PlatformError::StorageError(format!("exists failed: {e}")))?;
             Ok(found.unwrap_or(false))
@@ -344,11 +354,78 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// A fence for one store; each registers its own exit handler.
+    fn test_fence() -> ConnectionFence {
+        ConnectionFence::new().expect("the connection fence should construct")
+    }
+
+    /// Once the store's fence has fenced, every operation reports the typed
+    /// closed-store error without running `SQLCipher` code (spec §17.6,
+    /// Connections at Process Exit).
+    #[tokio::test]
+    async fn operations_after_the_exit_fence_report_storage_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let fence = scp_sqlite_pools::ConnectionFence::new().expect("the fence constructs");
+        let store = AppleStorage::open(&fence, &path, &[0x42u8; 32]).unwrap();
+        store
+            .store("k", b"v")
+            .await
+            .expect("store before the fence");
+        scp_sqlite_pools::fence_for_testing(&fence).expect("the fence returns");
+        assert!(matches!(
+            store.store("k", b"w").await,
+            Err(PlatformError::StorageClosed)
+        ));
+        assert!(matches!(
+            store.retrieve("k").await,
+            Err(PlatformError::StorageClosed)
+        ));
+        assert!(matches!(
+            store.list_keys("").await,
+            Err(PlatformError::StorageClosed)
+        ));
+    }
+
+    /// While another operation of the store holds its gate and its
+    /// connection, a waiting operation parks on the gate instead of blocking
+    /// its runtime worker on the connection's lock: the worker's other task,
+    /// a 10 ms sleep, finishes first.
+    #[test]
+    fn a_waiting_operation_parks_on_the_gate() {
+        let (store, _dir) = test_storage();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("the runtime builds");
+        let (held, wait_held) = std::sync::mpsc::channel();
+        let parked = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _gate = store.gate.blocking_lock();
+                let _conn = store.conn.lock();
+                let _ = held.send(());
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            });
+            wait_held.recv().expect("the holder takes the gate");
+            runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = store.retrieve("k") => false,
+                    () = tokio::time::sleep(std::time::Duration::from_millis(10)) => true,
+                }
+            })
+        });
+        assert!(
+            parked,
+            "the operation blocked its worker on the connection's lock"
+        );
+    }
+
     /// Create a temporary directory and a deterministic 32-byte key for testing.
     fn test_storage() -> (AppleStorage, PathBuf) {
         let dir = tempfile::tempdir().unwrap().keep();
         let key = [0x42u8; 32];
-        let storage = AppleStorage::open(&dir, &key).unwrap();
+        let storage = AppleStorage::open(&test_fence(), &dir, &key).unwrap();
         (storage, dir)
     }
 
@@ -358,12 +435,12 @@ mod tests {
     #[test]
     fn connection_serves_nothing_from_lookaside() {
         let (storage, _dir) = test_storage();
-        let conn = storage.conn.blocking_lock();
+        let conn = storage.conn.lock().expect("the connection should lock");
         conn.execute_batch("CREATE TABLE lookaside_probe (k TEXT NOT NULL, v BLOB NOT NULL)")
             .expect("probe table should be created");
         conn.execute(
             "INSERT INTO lookaside_probe (k, v) VALUES (?1, ?2)",
-            rusqlite::params!["a-key", vec![0x5A_u8; 64]],
+            scp_sqlite_pools::params!["a-key", vec![0x5A_u8; 64]],
         )
         .expect("insert should run");
         let used = scp_sqlite_pools::lookaside_use(&conn).expect("lookaside status should read");
@@ -506,27 +583,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_wrong_key_length() {
-        let dir = tempfile::tempdir().unwrap();
-        let short_key = [0u8; 16];
-        let result = AppleStorage::open(dir.path(), &short_key);
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
     async fn reopen_persists_data() {
         let dir = tempfile::tempdir().unwrap().keep();
         let key = [0xABu8; 32];
 
         // Write with one instance.
         {
-            let storage = AppleStorage::open(&dir, &key).unwrap();
+            let storage = AppleStorage::open(&test_fence(), &dir, &key).unwrap();
             storage.store("persist", b"across restarts").await.unwrap();
         }
 
         // Read with a new instance.
         {
-            let storage = AppleStorage::open(&dir, &key).unwrap();
+            let storage = AppleStorage::open(&test_fence(), &dir, &key).unwrap();
             let result = storage.retrieve("persist").await.unwrap();
             assert_eq!(result, Some(b"across restarts".to_vec()));
         }

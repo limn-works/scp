@@ -12,9 +12,43 @@ categories = ["database", "cryptography"]
 
 [dependencies]
 rusqlite = { workspace = true }
+# The exit fence's C library calls (`getpid`, `gettid`, `pthread_threadid_np`,
+# `dladdr`, `dlopen`, `dl_iterate_phdr`, `_dyld_get_image_header`, `write`,
+# `_exit`); spec §17.6, Connections at Process Exit.
+libc = "0.2.191"
+# `run_executable` builds an executable's multi-thread runtime (spec §17.6,
+# Connections at Process Exit).
+tokio = { workspace = true }
+# Wipes the key statement's hex text when it drops (spec §17.6, SQLCipher
+# configuration).
+zeroize = { workspace = true }
+
+[features]
+# `fence_for_testing`, which fences a fence while the process continues, so a
+# test can reach a fenced store. scripts/check-shipped-feature-graph.sh rejects
+# this feature in every shipped graph (spec §17.6, Connections at Process
+# Exit).
+testing = []
 
 [dev-dependencies]
 tempfile = "3"
+# tests/fencing_reach.rs reads src/lib.rs's call graph.
+proc-macro2 = "1"
+syn = { version = "2", features = ["full", "visit"] }
+
+# Runs its case on the process's main thread, which libtest never uses for a
+# test (spec §17.6, Connections at Process Exit).
+[[test]]
+name = "exit_on_main_thread"
+harness = false
+
+# A shared library that links this crate, which tests/handler_image.rs loads
+# and closes to check that a fence's exit-handler pin holds (spec §17.6,
+# Connections at Process Exit). `cargo test` builds every example.
+[[example]]
+name = "handler_image_fixture"
+path = "tests/fixtures/handler_image_fixture.rs"
+crate-type = ["cdylib"]
 
 [lints]
 workspace = true

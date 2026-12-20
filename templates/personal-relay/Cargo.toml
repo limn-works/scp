@@ -11,6 +11,7 @@ scp-dht = { path = "../../crates/scp-dht", features = ["production-dht"] }
 scp-identity = { path = "../../crates/scp-identity", features = ["production-dht"] }
 scp-node = { path = "../../crates/scp-node" }
 scp-platform = { path = "../../crates/scp-platform", features = ["sqlite"] }
+scp-sqlite-pools = { path = "../../crates/scp-sqlite-pools" }
 scp-transport = { path = "../../crates/scp-transport", features = ["sqlite-blob"] }
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }

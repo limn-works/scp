@@ -1,0 +1,39 @@
+# Clippy configuration for scp-sqlite-pools: the workspace `.clippy.toml`
+# without the eight `rusqlite::Connection` constructor bans, because this crate
+# is the one that calls them, inside the connection fence that fences every
+# connection at process exit (spec §17.6, Connections at Process Exit). Clippy
+# reads only the configuration file nearest the crate, so every other entry
+# repeats the workspace file; `scripts/check-runtime-clippy-config.sh` checks it.
+cognitive-complexity-threshold = 25
+# The auto-generated test harness for scp-core allocates ~700 KiB on the
+# stack for the TestDescAndFn array (~3600 tests). This exceeds the default
+# 512 KiB threshold but is safe — test binaries run on threads with ample
+# stack space. Raising the threshold avoids a false positive on generated code.
+# Increased from 750000 to 800000 after app sandboxing tests (#595) added ~100
+# new test functions to scp-core.
+# Increased from 800000 to 900000 after broadcast content tests (SCP-287)
+# added ~68 new test functions to scp-core.
+stack-size-threshold = 900000
+# Default large_futures threshold is 16384. Adding `local_pseudonym: Option<[u8; 32]>`
+# to create_context/join_context pushed test futures to 16416 bytes. Raise the
+# threshold slightly to accommodate. Production code is unaffected.
+future-size-threshold = 16512
+
+# ----- Disallowed methods -----
+# now_secs/now_millis are private to scp-clock — the compiler enforces
+# this directly, so they need no entry here.
+disallowed-methods = [
+  { path = "openmls_basic_credential::SignatureKeyPair::store", reason = "writes the MLS signer's private key into provider storage, which snapshots persist and restores re-inject; every openmls operation SCP calls takes the signer as an argument, so it is never stored (security model spec §9.15)" },
+  { path = "openmls_traits::storage::StorageProvider::write_signature_key_pair", reason = "stores the MLS signer's private key in provider storage (the trait method `SignatureKeyPair::store` calls), which snapshots persist and restores re-inject; every openmls operation SCP calls takes the signer as an argument, so it is never stored (security model spec §9.15)" },
+  { path = "openmls_traits::crypto::OpenMlsCrypto::signature_key_gen", reason = "draws the key pair from the one `ChaCha20Rng` that openmls_rust_crypto's `RustCrypto` seeds once for the provider's life and never reseeds or zeroizes, so anyone who reads that long-lived seed from memory regenerates the signing key; create signers with `openmls_basic_credential::SignatureKeyPair::new`, which draws from `OsRng` (security model spec §9.15)" },
+  { path = "libsqlite3_sys::sqlite3_open", reason = "opens a SQLite connection no connection fence tracks, so nothing fences it at process exit; open through `scp_sqlite_pools::open` (spec §17.6, Connections at Process Exit)" },
+  { path = "libsqlite3_sys::sqlite3_open_v2", reason = "opens a SQLite connection no connection fence tracks, so nothing fences it at process exit; open through `scp_sqlite_pools::open` (spec §17.6, Connections at Process Exit)" },
+  { path = "std::process::exit", reason = "runs the C exit handlers while other threads may still run SQLCipher code; return from `main` through `scp_sqlite_pools::run_executable`, which fences every connection first, or return an error (spec §17.6, Connections at Process Exit)" },
+  { path = "libc::exit", reason = "calls C `exit`, which runs the exit handlers while other threads may still run SQLCipher code; return from `main` through `scp_sqlite_pools::run_executable`, which fences every connection first, or return an error (spec §17.6, Connections at Process Exit)" },
+]
+# A `ConnectionGuard` holds its connection's lock; the exit fence waits for every
+# held lock (spec §17.6, Connections at Process Exit).
+await-holding-invalid-types = [
+  { path = "scp_sqlite_pools::ConnectionGuard", reason = "a guard held across an await keeps the connection lock while the task is parked, so the exit fence waits for it and ends the process with status 70 (spec §17.6, Connections at Process Exit)" },
+]
+

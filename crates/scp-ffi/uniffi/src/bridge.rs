@@ -22735,10 +22735,9 @@ mod tests {
         // The restored actors run on the process-wide runtime, which no exit
         // path drops, and write through the SQLCipher connection. Dropping
         // `scp` only signals cancellation, so without this awaited shutdown
-        // the actors' final drains and the connection's close race process
-        // exit. On Linux, SQLCipher links libcrypto, whose atexit handler
-        // `OPENSSL_cleanup` frees the state SQLCipher is still using, and the
-        // process dies of SIGSEGV after the test reports `ok`.
+        // the actors' final drains race process exit, where the instance's
+        // connection fence fences them and a drain loses the writes it had not
+        // committed (spec §17.6, Connections at Process Exit).
         drop(sup);
         let outcome =
             rt.block_on(Arc::clone(&scp.inner).shutdown(std::time::Duration::from_secs(10)));
@@ -31156,10 +31155,14 @@ mod tests {
         let Ok(dir) = tempfile::tempdir() else {
             panic!("create a tempdir");
         };
-        let storage = match scp_platform::sqlite::SqliteStorage::new(dir.path(), &[0x5a; 32]) {
-            Ok(storage) => storage,
-            Err(e) => panic!("open the store: {e}"),
+        let Ok(fence) = scp_sqlite_pools::ConnectionFence::new() else {
+            panic!("construct the connection fence");
         };
+        let storage =
+            match scp_platform::sqlite::SqliteStorage::new(&fence, dir.path(), &[0x5a; 32]) {
+                Ok(storage) => storage,
+                Err(e) => panic!("open the store: {e}"),
+            };
         if let Err(e) = storage.close() {
             panic!("close the store: {e}");
         }
@@ -35773,5 +35776,144 @@ mod tests {
                  publishes at neither #active nor #agent must not verify (spec §3.5.4 step 1)"
             );
         });
+    }
+
+    /// Process exit without a completed shutdown (spec §17.6, Connections at
+    /// Process Exit). Each test re-runs itself in child processes of this
+    /// test binary; a child builds an instance whose context actors write
+    /// through its `SQLCipher` store, leaves them running, and returns from its
+    /// test, so the process exits while they write. The instance's
+    /// connection fence must fence every connection before `SQLCipher`'s and
+    /// libcrypto's exit teardown, so every child exits 0.
+    #[cfg(feature = "testing")]
+    mod exit_without_shutdown {
+        use super::*;
+        use scp_ffi_common::bridge_instance::BridgeInstanceCore as _;
+
+        /// Carries the case into a child process.
+        const CASE_VAR: &str = "SCP_UNIFFI_EXIT_CASE";
+        /// Carries the parent's temporary directory into a child process.
+        const DIR_VAR: &str = "SCP_UNIFFI_EXIT_DIR";
+        /// Child processes per case.
+        const RUNS: usize = 200;
+        /// Child processes that run at once.
+        const PARALLEL: usize = 8;
+
+        /// An instance over a `SQLCipher` store in a fresh directory under
+        /// `parent`, with two contexts created, flushed, despawned, and
+        /// restored, so their actors run and write through the store.
+        fn instance_with_restored_contexts(parent: &std::path::Path) -> Arc<crate::scp::Scp> {
+            let rt = runtime();
+            let dir = tempfile::tempdir_in(parent).expect("tempdir");
+            let scp = crate::scp::Scp::with_storage(crate::StorageConfig::Sqlite {
+                path: dir.keep().to_string_lossy().into_owned(),
+                key: crate::runtime::SqliteKeyMaterial::Raw {
+                    key: vec![0x11u8; 32],
+                },
+            })
+            .expect("sqlite storage must construct");
+            let identity = rt
+                .block_on(scp.identity_create("in_memory".to_owned(), None))
+                .expect("identity_create failed");
+            for _ in 0..2 {
+                let id = rt
+                    .block_on(
+                        scp.context_create(Arc::clone(&identity), encrypted_join_test_params()),
+                    )
+                    .expect("context_create should succeed")
+                    .context_id();
+                // The instance attaches its supervisor on its first context.
+                let sup = Arc::clone(
+                    scp.inner
+                        .context_manager_or_error()
+                        .expect("test supervisor must be attached"),
+                );
+                rt.block_on(sup.flush_all_contexts())
+                    .expect("flush_all_contexts must succeed");
+                rt.block_on(sup.despawn_actor(&id));
+                scp.inner.release_ucan_state(&id);
+            }
+            let restored = rt
+                .block_on(scp.restore_all_contexts())
+                .expect("restore_all_contexts should succeed");
+            assert!(!restored.is_empty(), "the contexts must restore");
+            scp
+        }
+
+        /// Runs `test_fn` of this module `RUNS` times in child processes with
+        /// `CASE_VAR` set to `case`, and asserts that every child ran the one
+        /// test, passed it, and exited 0 with no signal.
+        fn run_children(test_fn: &str, case: &str) {
+            let module = module_path!().split_once("::").map_or("", |(_, rest)| rest);
+            let name = format!("{module}::{test_fn}");
+            let exe = std::env::current_exe().expect("current_exe");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut failures = Vec::new();
+            for first in (0..RUNS).step_by(PARALLEL) {
+                let mut children = Vec::new();
+                for _ in first..(first + PARALLEL).min(RUNS) {
+                    children.push(
+                        std::process::Command::new(&exe)
+                            .args([name.as_str(), "--exact", "--test-threads=1"])
+                            .env(CASE_VAR, case)
+                            .env(DIR_VAR, dir.path())
+                            .stdout(std::process::Stdio::piped())
+                            .stderr(std::process::Stdio::piped())
+                            .spawn()
+                            .expect("spawn the test binary"),
+                    );
+                }
+                for child in children {
+                    let out = child.wait_with_output().expect("wait for the child");
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if !(out.status.success() && stdout.contains("test result: ok. 1 passed;")) {
+                        failures.push(format!(
+                            "{:?}\n{stdout}\n{}",
+                            out.status,
+                            String::from_utf8_lossy(&out.stderr)
+                        ));
+                    }
+                }
+            }
+            assert!(
+                failures.is_empty(),
+                "{} of {RUNS} children of case {case} failed; the first:\n{}",
+                failures.len(),
+                failures.first().map_or("", String::as_str)
+            );
+        }
+
+        /// A child that drops its instance without `shutdown` exits 0.
+        #[test]
+        fn exit_after_dropping_an_instance_without_shutdown_exits_cleanly() {
+            if std::env::var(CASE_VAR).is_ok() {
+                let parent = std::env::var_os(DIR_VAR).expect("the parent's directory");
+                drop(instance_with_restored_contexts(std::path::Path::new(
+                    &parent,
+                )));
+                return;
+            }
+            run_children(
+                "exit_after_dropping_an_instance_without_shutdown_exits_cleanly",
+                "drop",
+            );
+        }
+
+        /// A child whose `shutdown` runs out of its 1 ms timeout exits 0.
+        #[test]
+        fn exit_after_a_shutdown_that_ran_out_of_time_exits_cleanly() {
+            if std::env::var(CASE_VAR).is_ok() {
+                let parent = std::env::var_os(DIR_VAR).expect("the parent's directory");
+                let scp = instance_with_restored_contexts(std::path::Path::new(&parent));
+                let outcome = runtime()
+                    .block_on(Arc::clone(&scp.inner).shutdown(std::time::Duration::from_millis(1)));
+                drop(outcome);
+                return;
+            }
+            run_children(
+                "exit_after_a_shutdown_that_ran_out_of_time_exits_cleanly",
+                "shutdown",
+            );
+        }
     }
 }

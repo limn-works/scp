@@ -506,13 +506,32 @@ impl NapiBridgeInstance {
                 // Open the database ONCE — the same `Arc<SqliteStorage>` is
                 // shared across persistence, event log, and `mls_storage` (a
                 // second open would hit `SQLITE_BUSY` on first write).
+                // The instance's fence tracks every SQLCipher connection the
+                // instance opens and fences them at process exit (spec §17.6,
+                // Connections at Process Exit); the store keeps it. The SDK's
+                // raw key bytes become the typed 32-byte key first, so a
+                // malformed key constructs no fence.
                 let open_result = match &key {
-                    SqliteKeyMaterial::Raw(bytes) => {
-                        scp_platform::sqlite::SqliteStorage::new(&path, bytes)
-                    }
-                    SqliteKeyMaterial::Passphrase(pass) => {
-                        scp_platform::sqlite::SqliteStorage::with_passphrase(&path, pass.as_bytes())
-                    }
+                    SqliteKeyMaterial::Raw(bytes) => <&[u8; 32]>::try_from(bytes.as_slice())
+                        .map_err(|_| {
+                            scp_platform::PlatformError::StorageError(format!(
+                                "the SQLCipher key must be 32 bytes, got {}",
+                                bytes.len()
+                            ))
+                        })
+                        .and_then(|raw| {
+                            let fence = scp_sqlite_pools::ConnectionFence::new()?;
+                            scp_platform::sqlite::SqliteStorage::new(&fence, &path, raw)
+                        }),
+                    SqliteKeyMaterial::Passphrase(pass) => scp_sqlite_pools::ConnectionFence::new()
+                        .map_err(scp_platform::PlatformError::from)
+                        .and_then(|fence| {
+                            scp_platform::sqlite::SqliteStorage::with_passphrase(
+                                &fence,
+                                &path,
+                                pass.as_bytes(),
+                            )
+                        }),
                 };
                 // Zero our copy of the raw key / passphrase regardless of
                 // outcome. The error message never carries key bytes.
@@ -3177,6 +3196,31 @@ mod tests {
             "{other:?}"
         );
         assert_eq!(other.code(), scp_ffi_common::error_codes::STORAGE_8004);
+    }
+
+    /// A raw key that is not 32 bytes fails the open with `SqliteOpen`
+    /// naming the length, before any database file exists (spec §17.6,
+    /// `SQLCipher` configuration).
+    #[test]
+    fn a_raw_key_that_is_not_32_bytes_fails_the_open() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let opened = NapiBridgeInstance::with_storage_napi(StorageConfig::Sqlite {
+            path: tmp.path().to_path_buf(),
+            key: SqliteKeyMaterial::Raw(zeroize::Zeroizing::new(vec![0x33u8; 31])),
+        });
+        let error = opened.err();
+        assert!(
+            matches!(
+                &error,
+                Some(StorageInitError::SqliteOpen { message, .. })
+                    if message.contains("the SQLCipher key must be 32 bytes, got 31")
+            ),
+            "a 31-byte raw key must fail with SqliteOpen naming the length, got {error:?}"
+        );
+        assert!(
+            !tmp.path().join("scp.db").exists(),
+            "a malformed key must open no database"
+        );
     }
 
     /// Spec §17.6 "One Opener per Durable Directory": a second open of a

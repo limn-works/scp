@@ -51,7 +51,10 @@
       "stories": [
         "SCP-PERSIST-030",
         "SCP-PERSIST-031",
-        "SCP-PERSIST-032"
+        "SCP-PERSIST-032",
+        "SCP-PERSIST-073",
+        "SCP-PERSIST-074",
+        "SCP-PERSIST-075"
       ]
     },
     {
@@ -1678,6 +1681,175 @@
       "details": {
         "phase": 2,
         "crate": "scp-testing"
+      }
+    },
+    {
+      "id": "SCP-PERSIST-073",
+      "title": "Fence every SQLCipher connection an instance, node, or relay opens at process exit",
+      "gate": "gate-persist-3",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "done",
+      "files": [
+        ".clippy.toml",
+        "crates/scp-ffi/common/src/server.rs",
+        "crates/scp-ffi/napi/src/runtime.rs",
+        "crates/scp-ffi/src/runtime.rs",
+        "crates/scp-ffi/uniffi/src/runtime.rs",
+        "crates/scp-node/examples/website.rs",
+        "crates/scp-node/src/main.rs",
+        "crates/scp-node/src/self_host.rs",
+        "crates/scp-platform/src/apple/storage.rs",
+        "crates/scp-platform/src/error.rs",
+        "crates/scp-platform/src/sqlite/mod.rs",
+        "crates/scp-relay/src/main.rs",
+        "crates/scp-sqlite-pools/Cargo.toml",
+        "crates/scp-sqlite-pools/clippy.toml",
+        "crates/scp-sqlite-pools/src/lib.rs",
+        "crates/scp-sqlite-pools/tests/exit_fence.rs",
+        "crates/scp-sqlite-pools/tests/support/mod.rs",
+        "crates/scp-transport/src/native/combined.rs",
+        "crates/scp-transport/src/native/sqlite_blob.rs",
+        "crates/scp-transport/src/native/storage.rs",
+        "crates/scp-transport/src/relay/push_store.rs",
+        "crates/scp-transport/src/startup.rs",
+        "deny.toml",
+        "scripts/check-runtime-clippy-config.sh",
+        "templates/personal-relay/src/main.rs"
+      ],
+      "description": "SQLCipher frees its crypto provider, private heap, and mutexes in an exit handler it registers when SQLite starts and in a static finalizer, and on the OpenSSL provider libcrypto frees its state in an exit handler it registers on first use. A host that exits without a completed shutdown (ADR-048 section 5), or after a timed-out one, leaves tokio tasks that still run SQLCipher code while that teardown frees its memory, and the process crashes reading freed memory. Per section 17.6 Connections at Process Exit, once that teardown begins no thread runs SQLCipher code on a connection an SDK instance, a node, or a relay opened, and every later operation fails with the store's typed closed-store error. The ADR-048 section 5 amendment of 2026-12-19 decides the mechanism: scp-sqlite-pools defines ConnectionFence; each bridge instance constructs one for its store after its cheap checks, the store keeps it, a node the instance starts opens its blob backend under it, and a server started by an instance with no store fence constructs its own. scp_sqlite_pools::open takes the fence, the location, and the at-rest choice in one OpenConfig and turns memory security on, reads it back, and keys the connection before it returns a GuardedConnection the fence tracks. On Linux, Android and Apple each fence registers one __cxa_atexit handler holding a weak reference to its state, which fences its connections, waits one second, interrupts, waits until ten seconds in total, and ends the process with _exit(70) when a connection lock is still held. A fence enters its fenced state only when the process is ending: in its exit handler, and at the end of run_executable, the one entry function of scp-node, scp-relay, the personal-relay template, and the website example. host_site and host_site_until open every store under the fence their caller supplies in HostSiteConfig and close those stores themselves, and scp-node re-exports ConnectionFence and run_executable. No process-global state holds a fence. The limits are those section 17.6 states: a fence constructed or under construction when exit begins, a second concurrent exit on Apple and glibc, a lock holder blocked on the exiting thread, the Swift SDK's AppleStorage and the host application's own connections, Kotlin Android's separate SQLCipher copy, Windows library hosts, and Windows executable paths that bypass the entry function.",
+      "acceptanceCriteria": [
+        "scp_sqlite_pools::open(OpenConfig { fence, location, at_rest }) is the only way to open a tracked connection: it runs PRAGMA cipher_memory_security = ON alone, reads it back, and for AtRest::Keyed runs the key statement and reads one page, and returns a GuardedConnection only after every step succeeds; require_memory_security is private, and the five store owners (SqliteStorage, Rust AppleStorage, CombinedNodeStorage, SqliteBlobStore, SqlitePushStore) run none of those statements themselves",
+        "scp-sqlite-pools re-exports rusqlite's Connection and its error type as SqliteError, and re-exports neither rusqlite::ffi nor rusqlite::Error; no store names Connection through a Deref projection",
+        "ConnectionFence::new is the fence's only constructor, ConnectionFence has private fields and no Default, and on Linux, Android and Apple new registers the fence's exit handler with a weak reference before it returns; a build for any other Unix target fails with compile_error!; once the last clone and every connection drop, the fence's state is freed (unit test a_dropped_fence_frees_its_state)",
+        "The fence closes no connection; GuardedConnection::close and Drop close only while holding the slot mutex and leak the connection with mem::forget once exiting is set, Drop calls close and leaks a connection whose close SQLite refuses, and a refused close returns PoolsError::Close",
+        "Fencing is crate-private: no public item of a non-test build of scp-sqlite-pools fences a fence except run_executable, which fences the fence it built after its runtime shut down; a test of scp-sqlite-pools fails when another public item can fence, and a test reaches a fenced store only through an item compiled for tests",
+        "After the fence, an open through the fence and a lock on its connections return PoolsError::ProcessExiting (test operations_after_the_fence_fail)",
+        "After the fence, every store reports its closed-store error: SqliteStorage, Rust AppleStorage and CombinedNodeStorage return PlatformError::StorageClosed through the one public From<PoolsError> for PlatformError, SqliteBlobStore and BlobStorageBackend return StorageError::Closed, and SqlitePushStore returns PushStoreError::Closed; one post-fence test per store asserts the variant",
+        "The fence waits for a lock another thread holds and for an open in flight before it returns (unit tests the_fence_waits_for_a_lock_another_thread_holds and the_fence_waits_for_an_open_in_flight, each forcing the order with a flag)",
+        "The fence's exit handler runs before SQLCipher's exit teardown: a child whose holder thread writes a marker when the fence's wait releases it prints that marker before SQLCipher's sqlcipher_atexit log line (test the_exit_handler_runs_before_sqlcipher_teardown)",
+        "A child process with 4 writer threads on one fence returns from main and exits 0 with no signal in 200 of 200 runs (test exit_while_writers_run_exits_cleanly)",
+        "A guard held past the bound ends the process with status 70 no earlier than 10 s after exit begins (test exit_with_a_guard_held_past_the_limit_ends_with_70)",
+        "A fork child's handler returns at once, and a handler on a main thread whose thread-locals were destroyed exits 0 (tests a_fork_child_handler_does_nothing, exit_on_a_main_thread_holding_a_guard)",
+        "Every construction site of SqliteStorage, Rust AppleStorage, CombinedNodeStorage, SqliteBlobStore, BlobStorageBackend::sqlite, and PushRegistrationStore passes a fence; each bridge instance constructs one fence for its store after its cheap checks and the store keeps it; no static was added (scripts/check-no-mutable-globals.sh and scripts/check-no-bridge-globals.sh pass unchanged)",
+        "SqliteBlobStore and AppleStorage take an async gate before the connection's lock, and SqlitePushStore takes its gate before it spawns the blocking task and moves it into that task, so a store operation waiting for its connection parks no async worker thread",
+        "cargo deny check bans rejects a rusqlite dependency in any crate except scp-sqlite-pools; clippy disallowed-methods rejects the eight rusqlite::Connection constructors, libsqlite3_sys::sqlite3_open and sqlite3_open_v2, std::process::exit, and libc::exit; scripts/check-runtime-clippy-config.sh fails when the root .clippy.toml lacks an entry of the script's fixed exit-fence list (std::process::exit, libc::exit, the eight rusqlite::Connection constructors, sqlite3_open and sqlite3_open_v2, and the ConnectionGuard await-holding entry), and when any clippy.toml or .clippy.toml that git tracks, at any depth, lacks a disallowed-methods or await-holding-invalid-types entry of .clippy.toml, except that crates/scp-sqlite-pools/clippy.toml omits exactly the eight rusqlite::Connection entries; its self-test plants a root entry removed, a nested configuration file, a dot-file configuration, and a new configuration file, and fails on each; one #[expect] control per configuration family fails when its entry is removed",
+        "scp-node, scp-relay, the personal-relay template, and the website example run through scp_sqlite_pools::run_executable and contain no std::process::exit; HostSiteConfig has a required fence field that HostSiteConfig::defaults takes beside reach; scp-node re-exports ConnectionFence and run_executable; a test of host_site_until that returns a drain error while a task holds a store clone shows that the process continues, the clone keeps working, and the clone's drop closes the connection",
+        "Each bridge's child-process test runs 200 children whose instance, holding written contexts, runs out of a 1 ms shutdown, and the UniFFI bridge's test runs 200 children that drop such an instance without shutdown; every child exits 0 with no signal; on Linux each of the four tests fails when the fence registers no exit handler (the three shutdown tests in 4 of 4 runs, the UniFFI drop test in 2 of 4), and no other bridge exit test exists, because the NAPI drop test failed in 0 of 4 such runs",
+        "On Linux the thread token comes from the SYS_gettid system call, and CI imports the built wheel inside the manylinux_2_28 image"
+      ],
+      "actionItems": [
+        "Add ConnectionFence, OpenConfig, GuardedConnection, ConnectionGuard, the fence, run_executable, and the exit handler to scp-sqlite-pools",
+        "Thread the fence through the five store owners, the three bridges, FfiBlobBackend::Sqlite, startup, self_host, and the binaries",
+        "Map the fence's refusal to each store's closed-store error through one conversion per error type",
+        "Run scp-node, scp-relay, the personal-relay template, and the website example through run_executable",
+        "Add the deny.toml bans, the clippy disallowed-methods entries, the clippy.toml coverage check, and the #[expect] controls",
+        "Write the exit_fence.rs child-process tests, the unit tests, and one child-process test per bridge"
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/specs/17-persistence-and-storage.md",
+          "section": "### Connections at Process Exit"
+        },
+        {
+          "file": ".docs/adrs/ADR-048-scp-multi-instance.md",
+          "section": "### 5. `shutdown(timeout: Duration)` replaces terminal infallible shutdown"
+        }
+      ],
+      "details": {
+        "crate": "scp-sqlite-pools"
+      }
+    },
+    {
+      "id": "SCP-PERSIST-074",
+      "title": "Every NAPI async export owns the objects its future reads",
+      "gate": "gate-persist-3",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "done",
+      "files": [
+        "bindings/typescript/tests/exit-without-shutdown.test.ts",
+        "crates/scp-ffi/napi/Cargo.toml",
+        "crates/scp-ffi/napi/build.rs",
+        "crates/scp-ffi/napi/build_scan.rs",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/napi/src/discovery.rs",
+        "crates/scp-ffi/napi/src/identity.rs",
+        "crates/scp-ffi/napi/src/mcp.rs",
+        "crates/scp-ffi/napi/src/scp.rs",
+        "crates/scp-ffi/napi/src/server.rs",
+        "crates/scp-ffi/napi/src/testing.rs",
+        "crates/scp-ffi/napi/src/transport.rs",
+        "crates/scp-ffi/napi/tests/build_scan.rs",
+        "deny.toml"
+      ],
+      "description": "napi-rs compiles #[napi] async fn into a future that reads the receiver and every class argument through a pointer whose lifetime the macro widens to 'static. Bun and Node free each wrapped object when their environment tears down at process exit, whether or not a call still uses it, so a host that exits with SDK calls in flight reads freed memory: a Bun child exiting with eight contextCreate calls in flight crashed in about half its runs, with or without the SQLCipher fence of SCP-PERSIST-073. The ADR-048 section 5 amendment of 2026-12-19 requires each call to run on state it owns, and sdk-common.md rule 5 under FFI Async Bridging Risks states how: a NAPI export that returns a promise is a synchronous #[napi] function that clones what it reads on the JS thread and returns Env::spawn_future, whose 'static bound rejects a borrowing future, and build.rs refuses the async form because the macro launders the borrow where no type or lint can see it. UniFFI and PyO3 already own their objects across an await, as rule 5 states.",
+      "acceptanceCriteria": [
+        "No #[napi] item under crates/scp-ffi/napi/src is an async fn, and crates/scp-ffi/napi/build.rs fails the build on #[napi], #[<path>::napi], or a cfg_attr holding either over an async fn, on a use that renames napi, on a macro_rules! whose body contains the identifier napi, on a #[path] attribute that leaves src/, and on a source file that does not parse; the scan also accepts an attribute on an item only when its path is on the scan's fixed attribute list, with the attributes inside a cfg_attr checked the same way, and a macro invocation in item position only when its path is on the scan's fixed macro list, and include! is on neither list; a committed test feeds the scan one fixture of each refused form, including both include! forms, an attribute macro, and cfg_attr(..., napi) on an async fn, and asserts each is refused, and a synchronous #[napi] fn is accepted",
+        "Every NAPI export that returns a promise is a synchronous #[napi] function that clones its receiver and each class argument before it calls Env::spawn_future, and a future that borrows the receiver fails to compile with E0521",
+        "The functions each export's future calls sit in plain impl blocks outside every #[napi] impl block, check no handle themselves, and carry one doc comment per block; none carries #[allow(clippy::unused_async)], and a function that awaits nothing is synchronous",
+        "NapiContextHandle, NapiNodeHandle, and TestingCallbackCustody keep their state behind an Arc whose Drop runs once, and Scp, NapiIdentity, NapiMcpServerHandle, NapiMcpClientHandle, and NapiTransportManager implement Clone; a clone of a handle whose Drop decrements the handle count increments it",
+        "Every NAPI export that takes a handle argument checks handle affinity once, inside its future, so a handle from another instance rejects the promise with SCP-PERM-3030 (scripts/check-handle-affinity.sh passes)",
+        "cargo deny check bans rejects a napi-derive dependency in any crate except scp-ffi-napi",
+        "A bun child with eight contextCreate calls in flight that calls process.exit(0) at once exits 0 with no signal in 100 of 100 runs (bindings/typescript/tests/exit-without-shutdown.test.ts, the one case the file holds); CI runs it on Linux, where 8 of 100 children died of SIGILL against an addon whose exports borrowed what they read"
+      ],
+      "actionItems": [
+        "Split each #[napi] async fn into a borrowing core and a synchronous #[napi] shell that clones and spawns",
+        "Move the state of the handles whose Drop has an effect behind an Arc, and add Clone to the rest",
+        "Add the syn scan to crates/scp-ffi/napi/build.rs",
+        "Rewrite the TypeScript exit test to exit with calls in flight"
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-048-scp-multi-instance.md",
+          "section": "### 5. `shutdown(timeout: Duration)` replaces terminal infallible shutdown"
+        },
+        {
+          "file": ".docs/standards/sdk-common.md",
+          "section": "### 5. An async NAPI export owns what its future reads"
+        }
+      ],
+      "details": {
+        "crate": "scp-ffi-napi"
+      }
+    },
+    {
+      "id": "SCP-PERSIST-075",
+      "title": "libcrypto runs no exit teardown in a process whose first connection fence initialized it",
+      "gate": "gate-persist-3",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "done",
+      "files": [
+        "crates/scp-sqlite-pools/src/lib.rs",
+        "crates/scp-sqlite-pools/tests/exit_fence.rs"
+      ],
+      "description": "libcrypto's exit handler (OPENSSL_cleanup) frees the thread-event state of every thread that used libcrypto without taking a lock, and a thread that ends while it runs frees the same memory from its thread-specific-data destructor, so glibc aborts with a double free. SQLCipher's OpenSSL provider gives every writer thread that state. After the fence of SCP-PERSIST-073 refuses a writer, the writer returns and its thread ends during exit; on Linux glibc 1 of 4000 such children aborted, and core dumps showed the exiting thread in libcrypto's destructor while the main thread ran OPENSSL_cleanup or had just finished it. Section 17.6 requires that libcrypto run no exit teardown in a process whose SDK instance, node, or relay opened a connection: before SQLite starts, the first connection fence initializes libcrypto with OPENSSL_INIT_NO_ATEXIT, which registers no exit handler. The option takes effect only on libcrypto's first initialization; section 17.6 states that limit and the Apple-target build that makes no call.",
+      "acceptanceCriteria": [
+        "On every target other than Apple, ConnectionFence::new calls OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, NULL) before it makes its page-cache configuration call or opens its probe connection, and returns PoolsError::CryptoInit when the call returns 0",
+        "A child process that registers an exit handler before its first pool, runs keyed writers, and returns reads OPENSSL_init_crypto(0, NULL) == 1 in that handler in 10 of 10 runs, and reads 0 when the option bit is cleared (test libcrypto_runs_no_exit_teardown)",
+        "On Linux glibc, a child with 4 keyed writer threads on one fence exits 0 with no signal in 200 of 200 runs (test exit_while_writers_run_exits_cleanly in CI's Linux rust-test job)",
+        "Persistence spec section 17.6 states the requirement, the limit when other code initialized the same libcrypto copy first, and the limit for a build that links libcrypto for an Apple target"
+      ],
+      "actionItems": [
+        "Add the libcrypto initialization to ConnectionFence::new and PoolsError::CryptoInit",
+        "Add the libcrypto_runs_no_exit_teardown child-process test"
+      ],
+      "blockedBy": [],
+      "sources": [
+        {
+          "file": ".docs/specs/17-persistence-and-storage.md",
+          "section": "### Connections at Process Exit"
+        },
+        {
+          "file": ".docs/adrs/ADR-048-scp-multi-instance.md",
+          "section": "### 5. `shutdown(timeout: Duration)` replaces terminal infallible shutdown"
+        }
+      ],
+      "details": {
+        "crate": "scp-sqlite-pools"
       }
     }
   ]

@@ -994,8 +994,9 @@ async fn check_webpush_addresses(
 pub(crate) async fn kel_service_for_tests(dir: &std::path::Path) -> PushService {
     PushService::start(PushServiceConfig {
         store: PushRegistrationStore::open_sqlite(
+            &scp_sqlite_pools::ConnectionFence::new().unwrap(),
             &dir.join("push.db"),
-            crate::relay::push_store::PushStoreAtRest::Unkeyed,
+            scp_sqlite_pools::AtRest::Unkeyed,
         )
         .await
         .unwrap(),
@@ -1101,8 +1102,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let store = PushRegistrationStore::open_sqlite(
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection fence should construct"),
             &dir.path().join("push.sqlite"),
-            crate::relay::push_store::PushStoreAtRest::Unkeyed,
+            scp_sqlite_pools::AtRest::Unkeyed,
         )
         .await
         .unwrap();
@@ -1157,8 +1160,10 @@ mod tests {
         let role = PushRole::start_with_webpush(
             PushProviders {
                 store: PushRegistrationStore::open_sqlite(
+                    &scp_sqlite_pools::ConnectionFence::new()
+                        .expect("the connection fence should construct"),
                     &dir.path().join("push.sqlite"),
-                    crate::relay::push_store::PushStoreAtRest::Unkeyed,
+                    scp_sqlite_pools::AtRest::Unkeyed,
                 )
                 .await
                 .unwrap(),
@@ -1192,8 +1197,10 @@ mod tests {
             .build()
             .unwrap()
             .block_on(PushRegistrationStore::open_sqlite(
+                &scp_sqlite_pools::ConnectionFence::new()
+                    .expect("the connection fence should construct"),
                 &dir.path().join("push.sqlite"),
-                crate::relay::push_store::PushStoreAtRest::Unkeyed,
+                scp_sqlite_pools::AtRest::Unkeyed,
             ))
             .unwrap();
         let result = PushRole::start(PushProviders {
@@ -1414,8 +1421,10 @@ mod tests {
         .unwrap();
         PushServiceConfig {
             store: PushRegistrationStore::open_sqlite(
+                &scp_sqlite_pools::ConnectionFence::new()
+                    .expect("the connection fence should construct"),
                 &dir.join("push.db"),
-                crate::relay::push_store::PushStoreAtRest::Unkeyed,
+                scp_sqlite_pools::AtRest::Unkeyed,
             )
             .await
             .unwrap(),
@@ -1825,8 +1834,10 @@ mod tests {
             let sender = sender_for(&server, allow_loopback, Arc::new(scp_clock::SystemClock))?;
             let config = PushServiceConfig {
                 store: PushRegistrationStore::open_sqlite(
+                    &scp_sqlite_pools::ConnectionFence::new()
+                        .expect("the connection fence should construct"),
                     &dir.join("push.db"),
-                    crate::relay::push_store::PushStoreAtRest::Unkeyed,
+                    scp_sqlite_pools::AtRest::Unkeyed,
                 )
                 .await?,
                 verifier: Arc::new(scp_identity::push_verify::TestPushVerifier::new([(
@@ -1984,8 +1995,10 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let role = PushRole::start(PushProviders {
                 store: PushRegistrationStore::open_sqlite(
+                    &scp_sqlite_pools::ConnectionFence::new()
+                        .expect("the connection fence should construct"),
                     &dir.path().join("push.db"),
-                    crate::relay::push_store::PushStoreAtRest::Unkeyed,
+                    scp_sqlite_pools::AtRest::Unkeyed,
                 )
                 .await?,
                 senders: PushSenders {

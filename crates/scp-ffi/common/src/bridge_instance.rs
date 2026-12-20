@@ -7532,7 +7532,13 @@ pub(crate) mod tests {
                 .expect("the expiry turn reaches its event-log append");
         }
         let storage = Arc::new(
-            scp_platform::sqlite::SqliteStorage::new(dir, &SQLITE_TEST_KEY).expect("open store"),
+            scp_platform::sqlite::SqliteStorage::new(
+                &scp_sqlite_pools::ConnectionFence::new()
+                    .expect("the connection fence should construct"),
+                dir,
+                &SQLITE_TEST_KEY,
+            )
+            .expect("open store"),
         );
         SqliteBackedBridge {
             core: CoreFields::with_supervisor(supervisor),
@@ -7580,7 +7586,15 @@ pub(crate) mod tests {
             "the drain must not wait on a writer that release_streams frees, got {outcome:?}"
         );
         assert!(sdk_shutdown_result(Ok(outcome)).is_ok());
-        drop(scp_platform::sqlite::SqliteStorage::new(&dir, &SQLITE_TEST_KEY).expect("reopen"));
+        drop(
+            scp_platform::sqlite::SqliteStorage::new(
+                &scp_sqlite_pools::ConnectionFence::new()
+                    .expect("the connection fence should construct"),
+                &dir,
+                &SQLITE_TEST_KEY,
+            )
+            .expect("reopen"),
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7616,7 +7630,12 @@ pub(crate) mod tests {
             "an SDK shutdown must not report success while the store keeps its lock"
         );
 
-        let reopen = scp_platform::sqlite::SqliteStorage::new(&dir, &SQLITE_TEST_KEY);
+        let reopen = scp_platform::sqlite::SqliteStorage::new(
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection fence should construct"),
+            &dir,
+            &SQLITE_TEST_KEY,
+        );
         assert!(
             matches!(
                 reopen,
@@ -7630,7 +7649,12 @@ pub(crate) mod tests {
         gate.add_permits(1);
         let deadline = crate::deadline::deadline_after(Duration::from_secs(10));
         let reopen = loop {
-            match scp_platform::sqlite::SqliteStorage::new(&dir, &SQLITE_TEST_KEY) {
+            match scp_platform::sqlite::SqliteStorage::new(
+                &scp_sqlite_pools::ConnectionFence::new()
+                    .expect("the connection fence should construct"),
+                &dir,
+                &SQLITE_TEST_KEY,
+            ) {
                 Err(scp_platform::PlatformError::StorageLockHeld { .. })
                     if tokio::time::Instant::now() < deadline =>
                 {
@@ -7663,8 +7687,13 @@ pub(crate) mod tests {
             matches!(outcome, ShutdownOutcome::GracefulWithin { .. }),
             "an unwedged drain must finish in time, got {outcome:?}"
         );
-        let reopened = scp_platform::sqlite::SqliteStorage::new(&dir, &SQLITE_TEST_KEY)
-            .expect("the store closed before shutdown returned, so the first reopen succeeds");
+        let reopened = scp_platform::sqlite::SqliteStorage::new(
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection fence should construct"),
+            &dir,
+            &SQLITE_TEST_KEY,
+        )
+        .expect("the store closed before shutdown returned, so the first reopen succeeds");
         reopened.close().expect("close the reopened store");
         drop(std::fs::remove_dir_all(&dir));
     }

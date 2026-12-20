@@ -1,6 +1,6 @@
 //! `SQLite`-backed blob storage for the SCP native relay.
 //!
-//! Implements [`BlobStorage`] using `rusqlite` with `bundled-sqlcipher`. Schema
+//! Implements [`BlobStorage`] on a `SQLCipher` connection from `scp-sqlite-pools`. Schema
 //! matches spec section 17.7 (`SqliteBlobStore` Schema): blobs table `WITHOUT
 //! ROWID`, routing index, and expiry index. WAL mode is enabled for concurrent
 //! reader/writer access.
@@ -12,8 +12,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use rusqlite::Connection;
-use tokio::sync::Mutex;
+use scp_sqlite_pools::{
+    AtRest, ConnectionFence, ConnectionGuard, GuardedConnection, Location, OpenConfig,
+};
 
 use super::sql_blob;
 use super::storage::{
@@ -47,9 +48,15 @@ use super::storage::{
 /// ```
 ///
 /// WAL mode is enabled for concurrent reader/writer access.
+///
+/// Every operation first waits on the store's async gate, so concurrent tasks
+/// queue without blocking a runtime worker on the connection's lock.
 #[derive(Clone)]
 pub struct SqliteBlobStore {
-    conn: Arc<Mutex<Connection>>,
+    /// Serializes the operations of this store and its clones before they
+    /// take the connection's lock.
+    gate: Arc<tokio::sync::Mutex<()>>,
+    conn: Arc<GuardedConnection>,
     clock: ClockFn,
 }
 
@@ -62,7 +69,9 @@ impl std::fmt::Debug for SqliteBlobStore {
 }
 
 impl SqliteBlobStore {
-    /// Opens (or creates) an `SQLite` blob store at the given file path.
+    /// Opens (or creates) an `SQLite` blob store at the given file path, with
+    /// its connection tracked by `fence`, which fences it at process exit
+    /// (spec §17.6, Connections at Process Exit).
     ///
     /// The database is created with WAL mode and the required schema if it
     /// does not already exist.
@@ -70,9 +79,9 @@ impl SqliteBlobStore {
     /// # Errors
     ///
     /// Returns [`StorageError::Internal`] if the database cannot be opened or
-    /// the schema cannot be applied.
-    pub fn open(path: &Path) -> Result<Self, StorageError> {
-        Self::open_with_clock(path, system_clock())
+    /// the schema cannot be applied, or once `fence`'s exit fence has begun.
+    pub fn open(fence: &ConnectionFence, path: &Path) -> Result<Self, StorageError> {
+        Self::open_with_clock(fence, path, system_clock())
     }
 
     /// Opens an `SQLite` blob store with a controllable clock.
@@ -82,10 +91,12 @@ impl SqliteBlobStore {
     /// # Errors
     ///
     /// Returns [`StorageError::Internal`] if the database cannot be opened.
-    pub fn open_with_clock(path: &Path, clock: ClockFn) -> Result<Self, StorageError> {
-        let conn =
-            scp_sqlite_pools::open(path).map_err(|e| StorageError::Internal(e.to_string()))?;
-        Self::init_connection(conn, clock)
+    pub fn open_with_clock(
+        fence: &ConnectionFence,
+        path: &Path,
+        clock: ClockFn,
+    ) -> Result<Self, StorageError> {
+        Self::open_location(fence, Location::File(path), clock)
     }
 
     /// Creates an in-memory `SQLite` blob store (useful for testing without
@@ -94,8 +105,8 @@ impl SqliteBlobStore {
     /// # Errors
     ///
     /// Returns [`StorageError::Internal`] if the database cannot be opened.
-    pub fn in_memory() -> Result<Self, StorageError> {
-        Self::in_memory_with_clock(system_clock())
+    pub fn in_memory(fence: &ConnectionFence) -> Result<Self, StorageError> {
+        Self::in_memory_with_clock(fence, system_clock())
     }
 
     /// Creates an in-memory `SQLite` blob store with a controllable clock.
@@ -103,38 +114,36 @@ impl SqliteBlobStore {
     /// # Errors
     ///
     /// Returns [`StorageError::Internal`] if the database cannot be opened.
-    pub fn in_memory_with_clock(clock: ClockFn) -> Result<Self, StorageError> {
-        let conn = scp_sqlite_pools::open_in_memory()
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
-        Self::init_connection(conn, clock)
+    pub fn in_memory_with_clock(
+        fence: &ConnectionFence,
+        clock: ClockFn,
+    ) -> Result<Self, StorageError> {
+        Self::open_location(fence, Location::Memory, clock)
     }
 
-    /// Initializes the connection with WAL mode and schema.
-    fn init_connection(conn: Connection, clock: ClockFn) -> Result<Self, StorageError> {
+    /// Opens `location` unkeyed under `fence`, then sets WAL mode and the
+    /// schema.
+    fn open_location(
+        fence: &ConnectionFence,
+        location: Location<'_>,
+        clock: ClockFn,
+    ) -> Result<Self, StorageError> {
+        // The open refuses unless SQLite's reuse paths are off and turns
+        // memory security on and reads it back before this constructor's first
+        // statement that reads a page (spec §17.6, `SQLCipher` configuration).
+        // The store is unkeyed: it holds MLS ciphertexts and broadcast
+        // payloads already encrypted.
+        let guarded = scp_sqlite_pools::open(OpenConfig {
+            fence,
+            location,
+            at_rest: AtRest::Unkeyed,
+        })?;
+        let conn = guarded.lock()?;
         // PRAGMA synchronous = NORMAL with WAL mode: the last transaction
         // before a power failure may be lost, but the database will not be
         // corrupted. This is acceptable for relay blob storage because
         // messages can always be retransmitted by senders. The performance
         // benefit (fewer fsyncs) outweighs the minor durability trade-off.
-        //
-        // rusqlite is built with `bundled-sqlcipher`, so this connection is a
-        // SQLCipher connection too. `cipher_memory_security` makes SQLCipher
-        // wipe every block its allocator frees; its `malloc` heap is outside
-        // the wiping global allocator. A block reaches that allocator only
-        // because SQLite's page-cache bulk block is absent, no page-cache
-        // buffer has held a page, and the connection's lookaside pool is off,
-        // which `scp_sqlite_pools` checked before handing the connection over;
-        // that holds while no code in the process reconfigures SQLite (spec
-        // §17.6, and §9.15 of the security-model spec, freed heap memory).
-        //
-        // The pragma runs alone and is read back before `journal_mode = WAL`,
-        // the connection's first statement that reads a page: while no code in
-        // the process reconfigures SQLite, `1` shows memory security is on and
-        // that SQLCipher is the linked engine.
-        conn.execute_batch("PRAGMA cipher_memory_security = ON;")
-            .map_err(|e| StorageError::Internal(format!("sqlite pragma: {e}")))?;
-        scp_sqlite_pools::require_memory_security(&conn)
-            .map_err(|e| StorageError::Internal(e.to_string()))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;",
@@ -143,11 +152,19 @@ impl SqliteBlobStore {
 
         conn.execute_batch(sql_blob::SCHEMA)
             .map_err(|e| StorageError::Internal(format!("sqlite schema: {e}")))?;
+        drop(conn);
 
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+            conn: Arc::new(guarded),
             clock,
         })
+    }
+
+    /// Takes the connection's lock; it refuses with [`StorageError::Closed`]
+    /// once the store's fence has begun. The caller holds the store's gate.
+    fn lock_conn(&self) -> Result<ConnectionGuard<'_>, StorageError> {
+        Ok(self.conn.lock()?)
     }
 }
 
@@ -170,12 +187,14 @@ impl BlobStorage for SqliteBlobStore {
             stored_at: (self.clock)(),
             blob,
         };
-        sql_blob::store(&*self.conn.lock().await, stored)
+        let _gate = self.gate.lock().await;
+        sql_blob::store(&*self.lock_conn()?, stored)
     }
 
     async fn get(&self, blob_id: &[u8; 32]) -> Result<Option<StoredBlob>, StorageError> {
         let now = (self.clock)();
-        sql_blob::get(&*self.conn.lock().await, blob_id, now)
+        let _gate = self.gate.lock().await;
+        sql_blob::get(&*self.lock_conn()?, blob_id, now)
     }
 
     async fn query(
@@ -186,27 +205,24 @@ impl BlobStorage for SqliteBlobStore {
         limit: u32,
     ) -> Result<Vec<StoredBlob>, StorageError> {
         let now = (self.clock)();
-        sql_blob::query(
-            &*self.conn.lock().await,
-            routing_id,
-            cursor,
-            filter,
-            limit,
-            now,
-        )
+        let _gate = self.gate.lock().await;
+        sql_blob::query(&*self.lock_conn()?, routing_id, cursor, filter, limit, now)
     }
 
     async fn delete(&self, blob_id: &[u8; 32]) -> Result<bool, StorageError> {
-        sql_blob::delete(&*self.conn.lock().await, blob_id)
+        let _gate = self.gate.lock().await;
+        sql_blob::delete(&*self.lock_conn()?, blob_id)
     }
 
     async fn purge_expired(&self) -> Result<usize, StorageError> {
         let now = (self.clock)();
-        sql_blob::purge_expired(&*self.conn.lock().await, now)
+        let _gate = self.gate.lock().await;
+        sql_blob::purge_expired(&*self.lock_conn()?, now)
     }
 
     async fn count(&self) -> Result<usize, StorageError> {
-        sql_blob::count(&*self.conn.lock().await)
+        let _gate = self.gate.lock().await;
+        sql_blob::count(&*self.lock_conn()?)
     }
 }
 
@@ -214,17 +230,74 @@ impl BlobStorage for SqliteBlobStore {
 mod tests {
     use super::*;
 
+    /// Once the store's fence has fenced, every operation reports
+    /// [`StorageError::Closed`] without running `SQLCipher` code (spec §17.6,
+    /// Connections at Process Exit).
+    #[tokio::test]
+    async fn operations_after_the_exit_fence_report_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fence = scp_sqlite_pools::ConnectionFence::new()?;
+        let store = SqliteBlobStore::in_memory(&fence)?;
+        store.count().await?;
+        scp_sqlite_pools::fence_for_testing(&fence)?;
+        assert!(matches!(store.count().await, Err(StorageError::Closed)));
+        assert!(matches!(
+            store.get(&[1; 32]).await,
+            Err(StorageError::Closed)
+        ));
+        assert!(matches!(
+            store.purge_expired().await,
+            Err(StorageError::Closed)
+        ));
+        Ok(())
+    }
+
+    /// While another operation of the store holds its gate and its
+    /// connection, a waiting operation parks on the gate instead of blocking
+    /// its runtime worker on the connection's lock: the worker's other task,
+    /// a 10 ms sleep, finishes first.
+    #[test]
+    fn a_waiting_operation_parks_on_the_gate() -> Result<(), Box<dyn std::error::Error>> {
+        let fence = ConnectionFence::new()?;
+        let store = SqliteBlobStore::in_memory(&fence)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let (held, wait_held) = std::sync::mpsc::channel();
+        let parked = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _gate = store.gate.blocking_lock();
+                let _conn = store.conn.lock();
+                let _ = held.send(());
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            });
+            wait_held.recv()?;
+            Ok::<_, Box<dyn std::error::Error>>(runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = store.count() => false,
+                    () = tokio::time::sleep(std::time::Duration::from_millis(10)) => true,
+                }
+            }))
+        })?;
+        assert!(
+            parked,
+            "the operation blocked its worker on the connection's lock"
+        );
+        Ok(())
+    }
+
     /// Each constructor's own connection serves nothing from `SQLite`'s
     /// lookaside pool after its pragmas and an insert with bound values
     /// (spec §17.6, `SQLCipher` configuration).
     fn assert_serves_nothing_from_lookaside(
         store: &SqliteBlobStore,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let conn = store.conn.blocking_lock();
+        let conn = store.conn.lock()?;
         conn.execute_batch("CREATE TABLE lookaside_probe (k TEXT NOT NULL, v BLOB NOT NULL)")?;
         conn.execute(
             "INSERT INTO lookaside_probe (k, v) VALUES (?1, ?2)",
-            rusqlite::params!["a-key", vec![0x5A_u8; 64]],
+            scp_sqlite_pools::params!["a-key", vec![0x5A_u8; 64]],
         )?;
         let used = scp_sqlite_pools::lookaside_use(&conn)?;
         drop(conn);
@@ -242,14 +315,16 @@ mod tests {
     #[test]
     fn file_connection_serves_nothing_from_lookaside() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let store = SqliteBlobStore::open(&dir.path().join("blobs.db"))?;
+        let fence = ConnectionFence::new()?;
+        let store = SqliteBlobStore::open(&fence, &dir.path().join("blobs.db"))?;
         assert_serves_nothing_from_lookaside(&store)
     }
 
     #[test]
     fn in_memory_connection_serves_nothing_from_lookaside() -> Result<(), Box<dyn std::error::Error>>
     {
-        let store = SqliteBlobStore::in_memory()?;
+        let fence = ConnectionFence::new()?;
+        let store = SqliteBlobStore::in_memory(&fence)?;
         assert_serves_nothing_from_lookaside(&store)
     }
 }

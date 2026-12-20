@@ -59,10 +59,29 @@
 //! (which publishes the host's address bound to its DID to the DHT — a location
 //! disclosure). See the guide: `.docs/guides/self-hosting-a-website-on-scp.md`.
 
-use scp_node::{DhtMode, HostSiteConfig, Reach, TlsMode, host_site};
+use std::process::ExitCode;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+use scp_node::{ConnectionFence, DhtMode, HostSiteConfig, Reach, TlsMode, host_site};
+
+/// Runs the example through `scp_node::run_executable`, which builds the
+/// runtime and the connection fence, passes the fence to the body, catches a
+/// panic, shuts the runtime down, fences, and returns the exit code from
+/// `main`, so every exit runs the same order (spec §17.6, Connections at
+/// Process Exit). `host_site` opens the site's stores under that fence and
+/// closes them when the site stops.
+fn main() -> ExitCode {
+    scp_node::run_executable(|fence| async move {
+        match run(fence).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    })
+}
+
+async fn run(fence: ConnectionFence) -> Result<(), Box<dyn std::error::Error>> {
     // Use 8080 (not the 8443 HostSiteConfig default) to avoid colliding with a real node.
     let port: u16 = std::env::var("PORT").map_or(8080, |raw| {
         raw.parse::<u16>().unwrap_or_else(|_| {
@@ -71,7 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     });
     // A new, owner-only, randomly named directory per run, removed when
-    // `storage` drops at the end of `main`. See the doc comment for why this
+    // `storage` drops at the end of `run`. See the doc comment for why this
     // example never uses the default storage directory the binary shares.
     // `tempfile` creates a directory with the process default mode (0755 under
     // umask 022) unless `permissions` is set, so the mode is set and then checked.
@@ -108,7 +127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let scheme = if ready.plaintext { "http" } else { "https" };
             println!("Site is live — open: {scheme}://localhost:{}/", ready.port);
         })),
-        ..HostSiteConfig::defaults(Reach::Local)
+        ..HostSiteConfig::defaults(Reach::Local, fence)
     })
     .await?;
     Ok(())

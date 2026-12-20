@@ -53,32 +53,54 @@
 use scp_alloc as _;
 
 use std::net::SocketAddr;
+use std::process::ExitCode;
 
+use scp_sqlite_pools::ConnectionFence;
 use scp_transport::{shutdown, startup};
 
-#[tokio::main]
-async fn main() {
+/// Runs the relay through [`scp_sqlite_pools::run_executable`], which builds
+/// the runtime and the connection fence, catches a panic, shuts the runtime
+/// down, and fences before `main` returns (spec §17.6, Connections at Process
+/// Exit).
+///
+/// No path in this binary calls `std::process::exit`: a failure returns
+/// [`Failed`], so the fence runs on every exit path. A connection still held
+/// when the fence's limit passes ends the process with status 70.
+fn main() -> ExitCode {
+    scp_sqlite_pools::run_executable(|fence| async move {
+        match run(&fence).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(Failed) => ExitCode::FAILURE,
+        }
+    })
+}
+
+/// Runs the relay until SIGINT or SIGTERM, opening every `SQLCipher` store
+/// under `fence`.
+async fn run(fence: &ConnectionFence) -> Result<(), Failed> {
     // Check for --health before initializing tracing (keep probe quiet).
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--health") {
-        let addr: SocketAddr = or_exit(startup::env_or(
+        let addr: SocketAddr = logged(startup::env_or(
             "SCP_RELAY_BIND_ADDR",
             SocketAddr::from(([127, 0, 0, 1], 9000)),
-        ));
-        if startup::health_check(addr).await {
-            return;
-        }
-        std::process::exit(1);
+        ))?;
+        return if startup::health_check(addr).await {
+            Ok(())
+        } else {
+            Err(Failed)
+        };
     }
 
-    or_exit(startup::init_tracing());
+    logged(startup::init_tracing())?;
 
-    let backend = or_exit(startup::backend_choice_from_env("cloud-blobs"));
-    let shutdown = or_exit(shutdown::shutdown_signal().map_err(startup::StartupError::from));
-    let (handle, _local_addr, _storage) = or_exit(startup::start_relay_from_env(backend).await);
+    let backend = logged(startup::backend_choice_from_env("cloud-blobs"))?;
+    let shutdown = logged(shutdown::shutdown_signal().map_err(startup::StartupError::from))?;
+    let (handle, _local_addr, _storage) =
+        logged(startup::start_relay_from_env(fence, backend).await)?;
 
     // Start Prometheus metrics HTTP server on a separate port (#1467).
-    let metrics_port = or_exit(startup::env_or("SCP_RELAY_METRICS_PORT", 9001u16));
+    let metrics_port = logged(startup::env_or("SCP_RELAY_METRICS_PORT", 9001u16))?;
     let metrics_addr: SocketAddr = SocketAddr::from(([0, 0, 0, 0], metrics_port));
     let metrics_handle = spawn_metrics_server(metrics_addr).await;
 
@@ -91,18 +113,22 @@ async fn main() {
     }
     handle.shutdown();
     tracing::info!("relay stopped");
+    Ok(())
 }
 
+/// A run that stopped on a failure it already printed; [`main`] exits 1 on it.
+struct Failed;
+
 /// Returns the value inside `result`, or prints its [`startup::StartupError`]
-/// to stderr and exits 1.
+/// to stderr and returns [`Failed`].
 ///
 /// The `startup` library returns every failure to this binary, and this
-/// function is where a failure becomes an exit code. The error goes to stderr
+/// function is where a failure becomes [`Failed`]. The error goes to stderr
 /// because tracing may not be installed yet, or may write elsewhere.
-fn or_exit<T>(result: Result<T, startup::StartupError>) -> T {
-    result.unwrap_or_else(|e| {
+fn logged<T>(result: Result<T, startup::StartupError>) -> Result<T, Failed> {
+    result.map_err(|e| {
         eprintln!("error: {e}");
-        std::process::exit(1);
+        Failed
     })
 }
 

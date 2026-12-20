@@ -36,7 +36,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -70,17 +70,14 @@ async fn main() {
             scp_transport::native::adapter::CoverTraffic::FromProfile,
         )
         .await
-        .unwrap_or_else(|e| {
-            eprintln!("connection failed: {e}");
-            std::process::exit(1);
-        }),
+        .map_err(|e| format!("connection failed: {e}"))?,
     );
 
     eprintln!("Subscribing to routing_id {}...", hex(&routing_id));
-    let mut stream = adapter.subscribe(&rid, None).await.unwrap_or_else(|e| {
-        eprintln!("subscribe failed: {e}");
-        std::process::exit(1);
-    });
+    let mut stream = adapter
+        .subscribe(&rid, None)
+        .await
+        .map_err(|e| format!("subscribe failed: {e}"))?;
 
     eprintln!("Ready. Type a message and press Enter to send. Ctrl-C to quit.\n");
 
@@ -120,10 +117,7 @@ async fn main() {
         }
 
         let envelope = create_outer_envelope(&routing_id, None, 60, text.as_bytes().to_vec())
-            .unwrap_or_else(|e| {
-                eprintln!("[envelope error: {e}]");
-                std::process::exit(1);
-            });
+            .map_err(|e| format!("[envelope error: {e}]"))?;
 
         match adapter.send(&envelope).await {
             Ok(_) => {}
@@ -135,4 +129,5 @@ async fn main() {
     }
 
     recv_handle.abort();
+    Ok(())
 }

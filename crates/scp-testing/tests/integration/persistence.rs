@@ -729,7 +729,15 @@ persistence_tests!(sqlite, {
     let key = [0xABu8; 32];
     let dir_path = dir.path().to_path_buf();
     let _ = Box::leak(Box::new(dir));
-    ProtocolRepository::new(SqliteStorage::new(&dir_path, &key).unwrap())
+    ProtocolRepository::new(
+        SqliteStorage::new(
+            &scp_sqlite_pools::ConnectionFence::new()
+                .expect("the connection fence should construct"),
+            &dir_path,
+            &key,
+        )
+        .unwrap(),
+    )
 });
 
 // FilesystemStorage -- gated behind `filesystem` feature.

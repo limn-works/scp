@@ -226,6 +226,15 @@ public final class SCP: @unchecked Sendable {
     ///   → `UInt64.max` (effectively unbounded).
     /// - Finite values in range → rounded to the nearest millisecond.
     ///
+    /// A process that exits without a completed `shutdown` loses what the
+    /// instance had not persisted. At exit the instance's connection fence
+    /// refuses every later store operation, waits for an operation already
+    /// running (interrupting it after 1 s), and when one is still running
+    /// 10 s after exit began ends the process with status 70; the
+    /// transaction that operation had in progress is lost. ``AppleStorage``
+    /// connections are outside the fence (persistence spec §17.6,
+    /// Connections at Process Exit).
+    ///
     /// - Parameter timeout: Maximum wall-clock duration to wait for
     ///   in-flight tasks, expressed as a ``Foundation/TimeInterval``
     ///   (`Double` seconds). Defaults to `5.0`.

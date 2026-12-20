@@ -1,0 +1,2 @@
+#[cfg_attr(feature = "x", napi)]
+pub async fn export() {}
