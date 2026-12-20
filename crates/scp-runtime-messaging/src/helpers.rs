@@ -218,6 +218,66 @@ pub async fn build_broadcast_envelope(
 }
 
 // ---------------------------------------------------------------------------
+// Receive route
+// ---------------------------------------------------------------------------
+
+/// How the receive path handles a verified inner envelope, chosen from its
+/// [`MessageType`] by [`receive_route`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiveRoute {
+    /// `Content`, `Signaling` or `KeyDistribution`: access-key unwrapped and
+    /// delivered through the anti-replay and reorder machinery.
+    Application,
+    /// `Recovery`: delivered without an access-key layer, and only from a
+    /// sender holding `ContextClose`.
+    Recovery {
+        /// Whether the sender holds `ContextClose` in the receiver's role
+        /// state.
+        sender_is_admin: bool,
+    },
+    /// `ConsistencyCheckpoint` (§9.9.3): compared for equivocation, never
+    /// delivered as content.
+    ConsistencyCheckpoint,
+    /// `Heartbeat` (§9.9.2): a liveness beacon, never delivered as content.
+    Heartbeat,
+}
+
+/// Chooses the receive route for `message_type`, the one place the receive
+/// path branches on it. The match names every [`MessageType`], so a new type
+/// fails to compile here until it has a route.
+///
+/// `sender_is_admin` is evaluated only for `Recovery`.
+///
+/// # Errors
+///
+/// [`ContextError::GovernanceFailed`] for `GovernanceProposal` (0x06) and
+/// `GovernanceVote` (0x07): `05-contexts.md` §5.9.1 "Receive path" hands
+/// them to the governance engine, which no receive path reaches yet, so the
+/// receiver refuses them before verifying or delivering anything.
+fn receive_route(
+    message_type: MessageType,
+    sender_is_admin: impl FnOnce() -> bool,
+) -> Result<ReceiveRoute, ContextError> {
+    match message_type {
+        MessageType::Content | MessageType::Signaling | MessageType::KeyDistribution => {
+            Ok(ReceiveRoute::Application)
+        }
+        MessageType::Recovery => Ok(ReceiveRoute::Recovery {
+            sender_is_admin: sender_is_admin(),
+        }),
+        MessageType::ConsistencyCheckpoint => Ok(ReceiveRoute::ConsistencyCheckpoint),
+        MessageType::Heartbeat => Ok(ReceiveRoute::Heartbeat),
+        // Stub — see SCP-332
+        MessageType::GovernanceProposal | MessageType::GovernanceVote => {
+            Err(ContextError::GovernanceFailed(format!(
+                "no governance intake receives message type {:#04x}",
+                message_type.as_discriminator_byte()
+            )))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 4. verify_and_unwrap
 // ---------------------------------------------------------------------------
 
@@ -244,7 +304,7 @@ pub fn verify_and_unwrap(
     context_id: &str,
     local_member_did: &str,
     access_key: &AccessKey,
-    sender_is_admin: bool,
+    route: ReceiveRoute,
 ) -> Result<Vec<u8>, ContextError> {
     // §9.8.1: the MLS leaf credential authenticates the sender. An inner
     // envelope that names anyone else is rejected before any key lookup, so a
@@ -283,7 +343,7 @@ pub fn verify_and_unwrap(
         ));
     }
 
-    if inner.message_type == MessageType::Recovery {
+    if let ReceiveRoute::Recovery { sender_is_admin } = route {
         if !sender_is_admin {
             return Err(ContextError::PermissionDenied(
                 "only admins can send Recovery-type messages".into(),
@@ -1351,13 +1411,12 @@ pub async fn deliver_incoming(
         )));
     }
 
-    // Recovery admin gate (only evaluated when message_type == Recovery).
-    let sender_is_admin = if inner.message_type == MessageType::Recovery {
+    // The one branch on the message type; the Recovery admin gate is read
+    // only for a Recovery message.
+    let route = receive_route(inner.message_type, || {
         view.role_state_class_c_mut()
             .member_has_capability(&sender_did, &Capability::ContextClose)
-    } else {
-        false
-    };
+    })?;
 
     let ak = access_key.ok_or_else(|| {
         ContextError::CryptoFailed(format!(
@@ -1371,7 +1430,7 @@ pub async fn deliver_incoming(
         context_id,
         &local_member_did,
         &ak,
-        sender_is_admin,
+        route,
     )?;
 
     // Anti-replay floor (§9.8.2): advance the per-sender `(epoch, sequence)`
@@ -1391,7 +1450,7 @@ pub async fn deliver_incoming(
     // MUST NOT advance the per-sender application sequence, so it is handled
     // here — after signature/integrity verification, before the anti-replay /
     // reorder sequence machinery — and returns `Handled`.
-    if inner.message_type == MessageType::ConsistencyCheckpoint {
+    if route == ReceiveRoute::ConsistencyCheckpoint {
         return deliver_checkpoint_message(view, deps, context_id, &sender_did, &plaintext);
     }
 
@@ -1403,7 +1462,7 @@ pub async fn deliver_incoming(
     // sequence. The bridge maps `Heartbeat` to a `record_heartbeat_received`
     // call against the transport-layer monitor so the gap-detection baseline
     // stays fresh. The verified plaintext is intentionally discarded.
-    if inner.message_type == MessageType::Heartbeat {
+    if route == ReceiveRoute::Heartbeat {
         return Ok(DeliverOutcome::Heartbeat);
     }
 
