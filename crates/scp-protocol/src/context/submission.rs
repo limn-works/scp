@@ -25,10 +25,13 @@ use sha2::{Digest, Sha256};
 
 use super::refusal_reason::RefusalReason;
 
+mod kind;
 mod mls_header;
 mod side;
 mod subscriber;
 
+pub use kind::{AdKind, CommitClass, ItemKind, SubmissionKind};
+use kind::{ItemPairing, SubmissionPairing};
 pub use mls_header::{MlsContentType, MlsHeaderError, MlsMessageHeader, MlsWireFormat};
 pub use side::{CommitSide, RejoinProof, ReseatRequest, SideError, SideField};
 pub use subscriber::{SUBSCRIBER_SUBMIT_TAG, SubscriberEnvelope, SubscriberSignatureError};
@@ -45,82 +48,6 @@ const _: () = assert!(SUBMIT_AD_TAG.len() + 1 + 1 + 8 + 32 + 8 + 32 == SUBMIT_AD
 /// The `version` byte every submission opens with.
 pub const SUBMISSION_VERSION: u8 = 1;
 
-/// The kind of a submission a member client sends (§5.16.5 "Submission").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SubmissionKind {
-    /// 0x01: a member's Commit.
-    Commit,
-    /// 0x02: an application message, a subscriber's submission included.
-    ApplicationMessage,
-    /// 0x03: a governance proposal or vote.
-    Governance,
-    /// 0x04: a recovered device's re-seat request (§5.16.7).
-    ReseatRequest,
-    /// 0x05: a resubmission of another member's submission (§5.16.7).
-    Resubmission,
-}
-
-impl SubmissionKind {
-    /// The `kind` byte.
-    #[must_use]
-    pub const fn byte(self) -> u8 {
-        match self {
-            Self::Commit => 0x01,
-            Self::ApplicationMessage => 0x02,
-            Self::Governance => 0x03,
-            Self::ReseatRequest => 0x04,
-            Self::Resubmission => 0x05,
-        }
-    }
-}
-
-impl TryFrom<u8> for SubmissionKind {
-    type Error = SubmissionError;
-
-    fn try_from(byte: u8) -> Result<Self, Self::Error> {
-        Ok(match byte {
-            0x01 => Self::Commit,
-            0x02 => Self::ApplicationMessage,
-            0x03 => Self::Governance,
-            0x04 => Self::ReseatRequest,
-            0x05 => Self::Resubmission,
-            other => return Err(SubmissionError::UnknownKind(other)),
-        })
-    }
-}
-
-/// The kind of an item a context leaf authors (§5.16.5 "Submission").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ItemKind {
-    /// 0x10: a context Commit.
-    ContextCommit,
-    /// 0x11: a context record.
-    ContextRecord,
-}
-
-impl ItemKind {
-    /// The `kind` byte.
-    #[must_use]
-    pub const fn byte(self) -> u8 {
-        match self {
-            Self::ContextCommit => 0x10,
-            Self::ContextRecord => 0x11,
-        }
-    }
-}
-
-impl TryFrom<u8> for ItemKind {
-    type Error = SubmissionError;
-
-    fn try_from(byte: u8) -> Result<Self, Self::Error> {
-        match byte {
-            0x10 => Ok(Self::ContextCommit),
-            0x11 => Ok(Self::ContextRecord),
-            other => Err(SubmissionError::UnknownKind(other)),
-        }
-    }
-}
-
 /// The length of a Commit's governance leaf block
 /// (`07-trust-validation-and-capabilities.md` §7.3.1.1, "Wire placement"):
 /// 4 + 1 + 12 + 4 + 32,784 bytes.
@@ -128,16 +55,6 @@ pub const GOVERNANCE_LEAF_BLOCK_LEN: usize = 32_805;
 
 /// The `authenticated_data` a member Commit carries: `ad ‖ block`.
 pub const MEMBER_COMMIT_AAD_LEN: usize = SUBMIT_AD_LEN + GOVERNANCE_LEAF_BLOCK_LEN;
-
-/// Which leaf committed a Commit, the fact that decides the form of its
-/// `authenticated_data` (§7.3.1.1 "Canonical encoding").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Committer {
-    /// The context's context leaf (§5.16.3).
-    ContextLeaf,
-    /// A member's leaf.
-    Member,
-}
 
 /// The three forms of an `MLSMessage`'s `authenticated_data` (§5.16.5
 /// "Submission"; §7.3.1.1 "Wire placement").
@@ -160,41 +77,6 @@ impl AadForm {
             Self::MemberCommit => MEMBER_COMMIT_AAD_LEN,
             Self::ContextLeafCommit => GOVERNANCE_LEAF_BLOCK_LEN,
             Self::MemberApplication => SUBMIT_AD_LEN,
-        }
-    }
-
-    /// The form of a Commit's `authenticated_data`, for a receiver that
-    /// knows only which leaf committed it.
-    #[must_use]
-    pub const fn for_commit(committer: Committer) -> Self {
-        match committer {
-            Committer::ContextLeaf => Self::ContextLeafCommit,
-            Committer::Member => Self::MemberCommit,
-        }
-    }
-}
-
-impl SubmissionKind {
-    /// The form of this kind's `authenticated_data`, or `None` for kinds
-    /// 0x04 and 0x05, which carry no `MLSMessage`.
-    #[must_use]
-    pub const fn aad_form(self) -> Option<AadForm> {
-        match self {
-            Self::Commit => Some(AadForm::MemberCommit),
-            Self::ApplicationMessage | Self::Governance => Some(AadForm::MemberApplication),
-            Self::ReseatRequest | Self::Resubmission => None,
-        }
-    }
-}
-
-impl ItemKind {
-    /// The form of this kind's `authenticated_data`, or `None` for a
-    /// context record, which carries no `MLSMessage`.
-    #[must_use]
-    pub const fn aad_form(self) -> Option<AadForm> {
-        match self {
-            Self::ContextCommit => Some(AadForm::ContextLeafCommit),
-            Self::ContextRecord => None,
         }
     }
 }
@@ -331,9 +213,22 @@ pub enum SubmissionError {
     /// The version byte is not 1.
     #[error("submission version {0} is not 1")]
     UnsupportedVersion(u8),
-    /// A kind byte names no kind (§5.16.5 lists 0x01 to 0x05, 0x10 and 0x11).
-    #[error("kind byte {0:#04x} names no kind")]
+    /// A submission's kind byte names no submission kind (§5.16.5 lists
+    /// 0x01 to 0x05).
+    #[error("kind byte {0:#04x} names no submission kind")]
     UnknownKind(u8),
+    /// An item's kind byte names no item kind (§5.16.5 lists 0x10 and 0x11).
+    #[error("kind byte {0:#04x} names no item kind")]
+    UnknownItemKind(u8),
+    /// The class byte is not one its kind allows: 1 to 3 on a Commit of
+    /// kind 0x01 or 0x10, and 0 on every other kind.
+    #[error("kind {kind:#04x} does not carry class {class}")]
+    KindClass {
+        /// The kind byte.
+        kind: u8,
+        /// The class byte.
+        class: u8,
+    },
     /// A field is too long for its `BE32` length prefix.
     #[error("{0:?} is longer than a BE32 length holds")]
     FieldTooLong(SubmissionField),
@@ -357,15 +252,6 @@ pub enum SubmissionError {
     /// `mls` does not open with an `MLSMessage` header the reader accepts.
     #[error("mls header: {0}")]
     Mls(#[from] MlsHeaderError),
-    /// `class` is outside the range its kind allows: 1 to 3 on a Commit of
-    /// kind 0x01 or 0x10, and 0 on every other item.
-    #[error("class {class} is not allowed on kind {kind_byte:#04x}")]
-    ClassOutOfRange {
-        /// The item's kind byte.
-        kind_byte: u8,
-        /// The item's class.
-        class: u8,
-    },
     /// The `MLSMessage`'s `content_type` is not the one the kind pairs with.
     #[error("kind {kind_byte:#04x} does not carry {content_type:?}")]
     ContentType {
@@ -379,7 +265,7 @@ pub enum SubmissionError {
     /// submission's.
     #[error("{0:?} differs between the submission and the field it must equal")]
     HeaderMismatch(HeaderField),
-    /// A field that kinds 0x04 and 0x05 carry as 0 is not 0.
+    /// `sender_seq`, which kinds 0x04 and 0x05 carry as 0, is not 0.
     #[error("{0:?} is not 0")]
     NotZero(HeaderField),
     /// A kind that carries no `MLSMessage` (0x04 or 0x05) carries `mls`.
@@ -407,10 +293,8 @@ pub enum SubmissionError {
 /// [`SubmissionError::HeaderMismatch`] and [`SubmissionError::NotZero`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HeaderField {
-    /// `kind`.
+    /// `kind`, with a Commit's `class`.
     Kind,
-    /// `class`.
-    Class,
     /// `sender_seq`.
     SenderSeq,
     /// `side_hash` against SHA-256(`side`).
@@ -451,10 +335,6 @@ pub enum CheckedHeader {
     },
 }
 
-/// The class range a Commit allows: 1 for a Remove, 2 for a re-join, 3 for
-/// an arrival (§5.16.2 item 1).
-const COMMIT_CLASSES: std::ops::RangeInclusive<u8> = 1..=3;
-
 /// Reads `mls`'s clear header, checks that its `content_type` is `expected`,
 /// and splits its `authenticated_data` in `form`.
 fn read_paired_mls(
@@ -471,6 +351,21 @@ fn read_paired_mls(
         });
     }
     split_authenticated_data(form, header.authenticated_data)
+}
+
+/// The rules a member's Commit (kind 0x01) and a context leaf's Commit
+/// (kind 0x10) share: `mls` is an `MLSMessage` of `content_type` whose
+/// `authenticated_data` has `form`'s length, and `side` takes the Commit
+/// form.
+fn check_commit<'a>(
+    kind_byte: u8,
+    mls: &'a [u8],
+    content_type: MlsContentType,
+    form: AadForm,
+    side: &[u8],
+) -> Result<(AadParts<'a>, CommitSide), SubmissionError> {
+    let parts = read_paired_mls(kind_byte, mls, content_type, form)?;
+    Ok((parts, CommitSide::decode(side)?))
 }
 
 impl SubmissionError {
@@ -555,10 +450,9 @@ pub(crate) fn put_prefixed<E>(
 /// subscriber envelope carries first (§5.16.5 "Submission").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubmitAd {
-    /// The submission's `kind`: 0x01, 0x02 or 0x03.
-    pub kind: SubmissionKind,
-    /// The submission's `class` (§5.16.2 item 1).
-    pub class: u8,
+    /// The submission's `kind` (0x01, 0x02 or 0x03), with a Commit's
+    /// `class`.
+    pub kind: AdKind,
     /// The position of the last chain entry its sender verified.
     pub head_position: u64,
     /// The `entry_digest` at `head_position`.
@@ -577,9 +471,9 @@ impl SubmitAd {
         let (tag, rest) = out.split_at_mut(SUBMIT_AD_TAG.len());
         tag.copy_from_slice(SUBMIT_AD_TAG);
         let (kind, rest) = rest.split_at_mut(1);
-        kind[0] = self.kind.byte();
+        kind[0] = self.kind.kind().byte();
         let (class, rest) = rest.split_at_mut(1);
-        class[0] = self.class;
+        class[0] = self.kind.kind().class_byte();
         let (head_position, rest) = rest.split_at_mut(8);
         head_position.copy_from_slice(&self.head_position.to_be_bytes());
         let (head_entry_digest, rest) = rest.split_at_mut(32);
@@ -597,6 +491,7 @@ impl SubmitAd {
     /// [`SubmissionError::AdLength`] when `bytes` is not 99 bytes,
     /// [`SubmissionError::AdTag`] when it does not open with the separator,
     /// [`SubmissionError::UnknownKind`] for a kind byte outside 0x01 to 0x05,
+    /// [`SubmissionError::KindClass`] for a class its kind does not carry,
     /// and [`SubmissionError::KindCarriesNoAd`] for kind 0x04 or 0x05.
     pub fn decode(bytes: &[u8]) -> Result<Self, SubmissionError> {
         if bytes.len() != SUBMIT_AD_LEN {
@@ -607,16 +502,10 @@ impl SubmitAd {
         if reader.take(SUBMIT_AD_TAG.len()) != Some(SUBMIT_AD_TAG.as_slice()) {
             return Err(SubmissionError::AdTag);
         }
-        let kind = SubmissionKind::try_from(reader.u8().ok_or_else(|| truncated.clone())?)?;
-        if matches!(
-            kind,
-            SubmissionKind::ReseatRequest | SubmissionKind::Resubmission
-        ) {
-            return Err(SubmissionError::KindCarriesNoAd(kind));
-        }
+        let kind = reader.u8().ok_or_else(|| truncated.clone())?;
+        let class = reader.u8().ok_or_else(|| truncated.clone())?;
         Ok(Self {
-            kind,
-            class: reader.u8().ok_or_else(|| truncated.clone())?,
+            kind: AdKind::try_from(SubmissionKind::decode(kind, class)?)?,
             head_position: reader.u64().ok_or_else(|| truncated.clone())?,
             head_entry_digest: reader.array().ok_or_else(|| truncated.clone())?,
             sender_seq: reader.u64().ok_or_else(|| truncated.clone())?,
@@ -631,10 +520,8 @@ impl SubmitAd {
 /// a kind's `mls`, `side` and `ad` are [`Self::check`]'s.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Submission {
-    /// The submission's kind.
+    /// The submission's kind, with a Commit's class (§5.16.2 item 1).
     pub kind: SubmissionKind,
-    /// The submission's class (§5.16.2 item 1).
-    pub class: u8,
     /// The `genesis_hash` of the context it is sent to.
     pub genesis_hash: [u8; 32],
     /// The identifier of the submitting leaf's identity, or of a subscriber.
@@ -660,7 +547,7 @@ impl Submission {
         let mut out = Vec::with_capacity(83 + 8 + self.side.len() + self.mls.len());
         out.push(SUBMISSION_VERSION);
         out.push(self.kind.byte());
-        out.push(self.class);
+        out.push(self.kind.class_byte());
         out.extend_from_slice(&self.genesis_hash);
         out.extend_from_slice(self.sender.as_bytes());
         out.extend_from_slice(&self.leaf_index.to_be_bytes());
@@ -681,6 +568,7 @@ impl Submission {
     /// [`SubmissionError::Truncated`] naming the first field the bytes end
     /// inside, [`SubmissionError::UnsupportedVersion`],
     /// [`SubmissionError::UnknownKind`] for a kind byte outside 0x01 to 0x05,
+    /// [`SubmissionError::KindClass`] for a class its kind does not carry,
     /// and [`SubmissionError::TrailingBytes`].
     pub fn decode(bytes: &[u8]) -> Result<Self, SubmissionError> {
         use SubmissionError::Truncated as Cut;
@@ -690,8 +578,9 @@ impl Submission {
         if version != SUBMISSION_VERSION {
             return Err(SubmissionError::UnsupportedVersion(version));
         }
-        let kind = SubmissionKind::try_from(reader.u8().ok_or(Cut(F::Kind))?)?;
+        let kind = reader.u8().ok_or(Cut(F::Kind))?;
         let class = reader.u8().ok_or(Cut(F::Class))?;
+        let kind = SubmissionKind::decode(kind, class)?;
         let genesis_hash = reader.array().ok_or(Cut(F::GenesisHash))?;
         let sender = Identifier::from_bytes(reader.array().ok_or(Cut(F::Sender))?);
         let leaf_index = reader.u32().ok_or(Cut(F::LeafIndex))?;
@@ -707,7 +596,6 @@ impl Submission {
         }
         Ok(Self {
             kind,
-            class,
             genesis_hash,
             sender,
             leaf_index,
@@ -743,42 +631,30 @@ impl Submission {
     /// context refuses each with reason 11.
     pub fn check_header(&self) -> Result<CheckedHeader, SubmissionError> {
         let kind_byte = self.kind.byte();
-        match self.kind {
-            SubmissionKind::Commit => {
-                if !COMMIT_CLASSES.contains(&self.class) {
-                    return Err(SubmissionError::ClassOutOfRange {
-                        kind_byte,
-                        class: self.class,
-                    });
-                }
-                let parts = read_paired_mls(
+        match self.kind.pairing() {
+            SubmissionPairing::Commit { content_type } => {
+                let (parts, side) = check_commit(
                     kind_byte,
                     &self.mls,
-                    MlsContentType::Commit,
+                    content_type,
                     AadForm::MemberCommit,
+                    &self.side,
                 )?;
                 let ad = self.check_ad(parts)?;
-                let side = CommitSide::decode(&self.side)?;
                 Ok(CheckedHeader::Commit { ad, side })
             }
-            SubmissionKind::ApplicationMessage | SubmissionKind::Governance => {
-                if self.class != 0 {
-                    return Err(SubmissionError::ClassOutOfRange {
-                        kind_byte,
-                        class: self.class,
-                    });
-                }
+            SubmissionPairing::Message { content_type } => {
                 let parts = read_paired_mls(
                     kind_byte,
                     &self.mls,
-                    MlsContentType::Application,
+                    content_type,
                     AadForm::MemberApplication,
                 )?;
                 Ok(CheckedHeader::Message {
                     ad: self.check_ad(parts)?,
                 })
             }
-            SubmissionKind::ReseatRequest => {
+            SubmissionPairing::NoMls => {
                 self.check_carries_no_mls()?;
                 let request = ReseatRequest::decode(&self.side)?;
                 if self.sender != request.identifier {
@@ -789,16 +665,11 @@ impl Submission {
                 }
                 Ok(CheckedHeader::Reseat { request })
             }
-            SubmissionKind::Resubmission => {
+            SubmissionPairing::Inner => {
                 self.check_carries_no_mls()?;
                 let inner = Self::decode(&self.side)
                     .map_err(|error| SubmissionError::Inner(Box::new(error)))?;
-                if !matches!(
-                    inner.kind,
-                    SubmissionKind::Commit
-                        | SubmissionKind::ApplicationMessage
-                        | SubmissionKind::Governance
-                ) {
+                if !inner.kind.pairing().carries_ad() {
                     return Err(SubmissionError::InnerKind(inner.kind));
                 }
                 let header = inner
@@ -812,12 +683,9 @@ impl Submission {
         }
     }
 
-    /// Kinds 0x04 and 0x05: `class` and `sender_seq` are 0 and `mls` is
-    /// empty.
+    /// Kinds 0x04 and 0x05: `sender_seq` is 0 and `mls` is empty. Their
+    /// class is 0 by decoding.
     const fn check_carries_no_mls(&self) -> Result<(), SubmissionError> {
-        if self.class != 0 {
-            return Err(SubmissionError::NotZero(HeaderField::Class));
-        }
         if self.sender_seq != 0 {
             return Err(SubmissionError::NotZero(HeaderField::SenderSeq));
         }
@@ -837,11 +705,8 @@ impl Submission {
 
     /// The `ad` comparison of §5.16.5, shared with the subscriber envelope.
     pub(crate) fn compare_ad(&self, ad: &SubmitAd) -> Result<(), SubmissionError> {
-        if ad.kind != self.kind {
+        if ad.kind.kind() != self.kind {
             return Err(SubmissionError::HeaderMismatch(HeaderField::Kind));
-        }
-        if ad.class != self.class {
-            return Err(SubmissionError::HeaderMismatch(HeaderField::Class));
         }
         if ad.sender_seq != self.sender_seq {
             return Err(SubmissionError::HeaderMismatch(HeaderField::SenderSeq));
@@ -870,12 +735,11 @@ impl Submission {
     ///
     /// [`SubmissionError::FieldTooLong`], as [`Self::encode`] returns it.
     pub fn receipt_hash(&self) -> Result<[u8; 32], SubmissionError> {
-        match self.kind {
-            SubmissionKind::Resubmission => Ok(Sha256::digest(&self.side).into()),
-            SubmissionKind::Commit
-            | SubmissionKind::ApplicationMessage
-            | SubmissionKind::Governance
-            | SubmissionKind::ReseatRequest => self.submission_hash(),
+        match self.kind.pairing() {
+            SubmissionPairing::Inner => Ok(Sha256::digest(&self.side).into()),
+            SubmissionPairing::Commit { .. }
+            | SubmissionPairing::Message { .. }
+            | SubmissionPairing::NoMls => self.submission_hash(),
         }
     }
 
@@ -897,7 +761,7 @@ impl Submission {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ContextCommitItem {
     /// The Commit's class (§5.16.2 item 1).
-    pub class: u8,
+    pub class: CommitClass,
     /// The Commit's `side`.
     pub side: Vec<u8>,
     /// The Commit's `MLSMessage`.
@@ -913,7 +777,7 @@ impl ContextCommitItem {
     /// a `BE32` length holds.
     pub fn encode(&self) -> Result<Vec<u8>, SubmissionError> {
         let mut out = Vec::with_capacity(9 + self.side.len() + self.mls.len());
-        out.push(self.class);
+        out.push(self.class.code());
         put_prefixed(&mut out, &self.side, || {
             SubmissionError::FieldTooLong(SubmissionField::Side)
         })?;
@@ -928,12 +792,17 @@ impl ContextCommitItem {
     /// # Errors
     ///
     /// [`SubmissionError::Truncated`] naming the field the bytes end inside,
-    /// and [`SubmissionError::TrailingBytes`].
+    /// [`SubmissionError::KindClass`] for a class outside 1 to 3, and
+    /// [`SubmissionError::TrailingBytes`].
     pub fn decode(bytes: &[u8]) -> Result<Self, SubmissionError> {
         use SubmissionError::Truncated as Cut;
         use SubmissionField as F;
         let mut reader = Reader::new(bytes);
         let class = reader.u8().ok_or(Cut(F::Class))?;
+        let class = CommitClass::from_code(class).ok_or(SubmissionError::KindClass {
+            kind: ItemKind::ContextCommit.byte(),
+            class,
+        })?;
         let side = reader
             .prefixed()
             .map_err(|in_prefix| Cut(if in_prefix { F::SideLength } else { F::Side }))?;
@@ -951,28 +820,26 @@ impl ContextCommitItem {
     }
 
     /// Checks the rules §5.16.5 gives kind 0x10 that read the item alone:
-    /// `class` is 1 to 3, `mls` is an `MLSMessage` whose `content_type` is
-    /// `commit` and whose `authenticated_data` is the 32,805-byte block
-    /// alone, and `side` takes the Commit form.
+    /// `mls` is an `MLSMessage` whose `content_type` is `commit` and whose
+    /// `authenticated_data` is the 32,805-byte block alone, and `side` takes
+    /// the Commit form. Its class is 1 to 3 by decoding.
     ///
     /// # Errors
     ///
     /// The [`SubmissionError`] of the first rule that fails.
     pub fn check_header(&self) -> Result<CommitSide, SubmissionError> {
-        let kind_byte = ItemKind::ContextCommit.byte();
-        if !COMMIT_CLASSES.contains(&self.class) {
-            return Err(SubmissionError::ClassOutOfRange {
-                kind_byte,
-                class: self.class,
-            });
-        }
-        read_paired_mls(
-            kind_byte,
+        let kind = ItemKind::ContextCommit;
+        let ItemPairing::ContextLeafCommit { content_type } = kind.pairing() else {
+            return Err(SubmissionError::UnknownItemKind(kind.byte()));
+        };
+        let (_, side) = check_commit(
+            kind.byte(),
             &self.mls,
-            MlsContentType::Commit,
+            content_type,
             AadForm::ContextLeafCommit,
+            &self.side,
         )?;
-        Ok(CommitSide::decode(&self.side)?)
+        Ok(side)
     }
 }
 
