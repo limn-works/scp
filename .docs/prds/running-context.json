@@ -2914,7 +2914,7 @@
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-protocol/src/context/governance/state.rs",
         "crates/scp-protocol/src/context/governance/mod.rs",
@@ -2932,7 +2932,8 @@
         "crates/scp-event-log/src/payload.rs",
         "scripts/gen-test-vectors-p256.py",
         ".docs/specs/25-test-vectors.md",
-        "Cargo.lock"
+        "Cargo.lock",
+        "fuzz/Cargo.lock"
       ],
       "description": "`07-trust-validation-and-capabilities.md` §7.3.1.1 'Governance state every member holds identically' and 'Conflicts', and `05-contexts.md` §5.13.3 'Governance state' and 'Economic policy': `scp-protocol`'s `GovernanceState` is the governance state every member holds identically. It holds the membership and roles, `member_since` (each member's join point: the `sequence` of the `MemberJoined` leaf that added it as a non-member; a `MemberReset` leaf leaves it unchanged), `change_seq` per `GovernanceConflictKey` (`role:X`, `access:X`, `ceiling`, and `member:X` from SCP-361), the executed-proposal set, `reset_counter_floor` per member (0 when a `MemberJoined` leaf adds it, set to the `reset_counter` of a `MemberReset` leaf that executes its request, unchanged by a `MemberReset` a `ResetMember` action derives, dropped when it leaves), `ttl_deadline` (given at genesis; none after a promotion's `GovernanceActionExecuted` leaf, and a `TtlExtended` leaf's `new_deadline_unix` after an extension), the genesis role definitions, `economic_policy`, `outlet_policy` and `outlets` (ADR-066 decisions 25, 28, 29 and 31). One function applies a commit-ordered `scp_event_log::leaf::Event` to it and reads only the leaf's `event_type`, `sequence` and `payload`; `economic_policy_hash` and `governance_state_hash` compute the two hashes SCP-338 writes into the `0xFF02` extension. SCP-335's Commit check reads the state, builds it from genesis `ContextParams`, and fills `recorded_proposals` and `ucan_revocations` from the leaves SCP-335 adds; RCTX-058 and SCP-330 apply each appended Commit's leaves to it. SCP-335 held this work until it was split out, because SCP-338 calls the state's hashes while SCP-335's check reads the TTL and promotion policy SCP-338 commits, so one story could not stand both before and after SCP-338. The state is internal to `scp-protocol`, so no FFI, SDK or matrix item applies. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
