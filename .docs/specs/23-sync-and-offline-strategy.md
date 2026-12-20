@@ -370,7 +370,7 @@ Sent as plaintext, because the member cannot encrypt at the current epoch; how i
 | `timestamp` | u64 | Unix seconds |
 | `signature` | bytes (64) | P-256 signature under `"SCP-RESET-REQUEST-V2:"` over the `ResetRequest` preimage of `09-security-model.md` §9.5.2 |
 
-`ResetReason` is a tagged enum: `ExtendedOffline` carrying the offline duration in seconds, and `CatchUpFailed` carrying the non-empty set of §23.4.1 sources the member attempted: running-context catch-up and Welcome-based fast-forward, named `relay-backfill` and `welcome-fast-forward` in the text form `09-security-model.md` §9.5.2 defines. That text form still admits `peer-request`, the name of the deleted source 2, until `00-open-questions.md` "ResetRequest delivery" settles the text forms. A reset that governance orders is a `ResetMember` action and carries no request, so no request carries a governance reason.
+`ResetReason` is a tagged enum that carries exactly what its text form (`09-security-model.md` §9.5.2) holds: `ExtendedOffline` carrying the offline duration in whole days (seconds divided by 86,400, rounded down), and `CatchUpFailed` carrying the non-empty set of §23.4.1 sources the member attempted: running-context catch-up and Welcome-based fast-forward, named `relay-backfill` and `welcome-fast-forward` in that text form. The text form still admits `peer-request`, the name of the deleted source 2, until `00-open-questions.md` "ResetRequest delivery" settles the text forms, so the type parses all three source names of §9.5.2. A reset that governance orders is a `ResetMember` action and carries no request, so no request carries a governance reason.
 
 ### 23.16.8 Signed Context Export — deleted 2026-12-19
 
