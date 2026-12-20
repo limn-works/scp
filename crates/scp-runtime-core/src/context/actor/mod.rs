@@ -662,9 +662,10 @@ impl ContextActor {
         // for Class-S transitions, and the airtight `class_c_view()` /
         // `commit_class_c_best_effort` for Class-C / structural state. There is
         // no `state_mut()` escape hatch (deleted), and the broadcast member-
-        // removal in `unsubscribe_broadcast` routes through the restricted
-        // `MembershipClassCMut::remove_subscriber` (a public-content subscriber
-        // unsubscribe is best-effort-acceptable; see its doc, ADR-049 §9).
+        // removal in `unsubscribe_broadcast` routes through
+        // `ClassCMut::remove_subscriber`, which also drops the subscriber's
+        // votes (a public-content subscriber unsubscribe is
+        // best-effort-acceptable; see its doc, ADR-049 §9).
         //
         // `state` and `deps` are disjoint fields of `self`, so the
         // borrow checker permits the simultaneous `&mut`/`&` borrows.
