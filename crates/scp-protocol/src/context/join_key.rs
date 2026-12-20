@@ -75,8 +75,10 @@ const HEAD_ROUTE_SEPARATOR: &[u8] = b"SCP-CONTEXT-HEADS-V1:";
 /// A running context's join-time key.
 ///
 /// The key bytes live in a [`Zeroizing`] buffer, so dropping a `JoinKey`
-/// wipes them. The type is not `Clone`, its `Debug` prints no key byte, and no
-/// method returns the key bytes.
+/// wipes them. The type is not `Clone`, its `Debug` prints no key byte, and
+/// one method, [`JoinKey::to_stored_bytes`], returns the key bytes, in a
+/// wiping buffer, for the holder's encrypted store; [`JoinKey::restore`]
+/// rebuilds the key from them (`05-contexts.md` §5.16.7, "What it keeps").
 pub struct JoinKey(Zeroizing<[u8; JOIN_KEY_LEN]>);
 
 impl JoinKey {
@@ -95,8 +97,36 @@ impl JoinKey {
         Ok(Self(bytes))
     }
 
-    /// Wraps key bytes this crate holds: the key a grant opens, or a test's
-    /// fixture key.
+    /// Rebuilds a kept join-time key from its bytes, only when their
+    /// `join_key_hash` equals `join_key_hash`, compared in constant time.
+    ///
+    /// # Errors
+    ///
+    /// [`JoinKeyError::KeyHashMismatch`] when the bytes hash to another
+    /// `join_key_hash`; the bytes are wiped.
+    pub fn restore(
+        bytes: Zeroizing<[u8; JOIN_KEY_LEN]>,
+        join_key_hash: &[u8; 32],
+    ) -> Result<Self, JoinKeyError> {
+        let key = Self(bytes);
+        if bool::from(key.hash().ct_eq(join_key_hash)) {
+            Ok(key)
+        } else {
+            Err(JoinKeyError::KeyHashMismatch)
+        }
+    }
+
+    /// The key bytes in a wiping buffer, for the holder to keep in its
+    /// encrypted store and pass back to [`JoinKey::restore`] after a restart.
+    #[must_use]
+    pub fn to_stored_bytes(&self) -> Zeroizing<[u8; JOIN_KEY_LEN]> {
+        let mut out = Zeroizing::new([0u8; JOIN_KEY_LEN]);
+        out.copy_from_slice(self.0.as_ref());
+        out
+    }
+
+    /// Wraps key bytes this crate holds: a test's fixture key.
+    #[cfg(test)]
     pub(crate) const fn from_secret(bytes: Zeroizing<[u8; JOIN_KEY_LEN]>) -> Self {
         Self(bytes)
     }
@@ -202,9 +232,11 @@ pub enum JoinKeyError {
     /// or `joiner`, or altered bytes.
     #[error("join-key grant does not open for this joiner, context and position")]
     GrantOpen,
-    /// The opened key's hash differs from `join_key_hash` (§5.16.6 check 8).
-    #[error("join-key grant opened to a key whose hash is not join_key_hash")]
-    GrantKeyMismatch,
+    /// The key's hash differs from the `join_key_hash` it was given: a grant
+    /// that opened to another key (§5.16.6 check 8), or stored bytes of
+    /// another key.
+    #[error("join-time key's hash is not join_key_hash")]
+    KeyHashMismatch,
 }
 
 /// What a join-key grant binds: the context, the Add that placed the joiner,
@@ -337,7 +369,7 @@ pub fn join_key_grant_enc(grant: &[u8]) -> Result<ValidatedEnc, JoinKeyError> {
 /// [`JoinKeyError::GrantKey`] for an invalid `enc` or scalar,
 /// [`JoinKeyError::GrantOpen`] for a seal that does not open under this
 /// recipient and `info`, and
-/// [`JoinKeyError::GrantKeyMismatch`] for a key that fails check 8.
+/// [`JoinKeyError::KeyHashMismatch`] for a key that fails check 8.
 pub fn open_join_key_grant(
     grant: &[u8],
     recipient: GrantRecipient<'_>,
@@ -363,12 +395,7 @@ pub fn open_join_key_grant(
         return Err(JoinKeyError::GrantOpen);
     }
     bytes.copy_from_slice(&opened);
-    let key = JoinKey::from_secret(bytes);
-    if bool::from(key.hash().ct_eq(join_key_hash)) {
-        Ok(key)
-    } else {
-        Err(JoinKeyError::GrantKeyMismatch)
-    }
+    JoinKey::restore(bytes, join_key_hash)
 }
 
 /// A context's join-time key with its genesis hash: every input of a seal
@@ -801,7 +828,7 @@ mod tests {
                 &real.hash()
             )
             .map(|_| ()),
-            Err(JoinKeyError::GrantKeyMismatch)
+            Err(JoinKeyError::KeyHashMismatch)
         );
         Ok(())
     }
@@ -933,6 +960,41 @@ mod tests {
             &key.hash(),
         )?;
         assert_eq!(*opened.0, *key.0);
+        Ok(())
+    }
+
+    #[test]
+    fn stored_key_restores_and_opens_its_seals() -> TestResult {
+        let key = JoinKey::generate()?;
+        let genesis_hash = fixture("restore genesis");
+        let sealed = JoinKeySeal::new(&key, genesis_hash).seal(SealLabel::Head, b"head")?;
+        let restored = JoinKey::restore(key.to_stored_bytes(), &key.hash())?;
+        assert_eq!(restored.hash(), key.hash());
+        assert_eq!(
+            JoinKeySeal::new(&restored, genesis_hash).open(SealLabel::Head, &sealed)?,
+            b"head"
+        );
+        assert_eq!(
+            restored.head_route(&genesis_hash),
+            key.head_route(&genesis_hash)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restore_refuses_bytes_of_another_key() -> TestResult {
+        let key = fixture_key();
+        let mut flipped = key.to_stored_bytes();
+        flipped[31] ^= 0x01;
+        assert_eq!(
+            JoinKey::restore(flipped, &key.hash()).map(|_| ()),
+            Err(JoinKeyError::KeyHashMismatch)
+        );
+        let other = JoinKey::generate()?;
+        assert_eq!(
+            JoinKey::restore(key.to_stored_bytes(), &other.hash()).map(|_| ()),
+            Err(JoinKeyError::KeyHashMismatch)
+        );
         Ok(())
     }
 
