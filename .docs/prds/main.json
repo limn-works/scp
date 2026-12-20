@@ -12768,7 +12768,8 @@
         "SCP-332",
         "SCP-335",
         "RCTX-017",
-        "RCTX-021"
+        "RCTX-021",
+        "RCTX-058"
       ],
       "sources": [
         {
@@ -12792,31 +12793,28 @@
     },
     {
       "id": "SCP-330",
-      "title": "Verify, authorize and append each chain Commit's governance leaves in the member client and the running context",
+      "title": "Verify, authorize and append each chain Commit's governance leaves in the member client",
       "gate": "gate-gov-commit",
       "priority": "P0",
       "severity": "critical",
       "status": "pending",
       "files": [
         "crates/scp-client/src/member.rs",
-        "crates/scp-runtime-governance/src/handler.rs",
-        "crates/scp-runtime-governance/src/helpers.rs",
         "crates/scp-testing/tests/integration/pipeline_wiring.rs"
       ],
-      "description": "`05-contexts.md` §5.16.7 \"What it verifies\" check 5 and `07-trust-validation-and-capabilities.md` §7.3.1.1 \"Receiver processing\": a member client verifies each Commit in its verified chain in three steps, verify, authorize and append, running the first two before it merges against its own state as it stood before the Commit, reading no clock and no leaf timestamp. The running context runs the same checks before it appends (07 \"Commit order\"). SCP-335 is the pure check this story wires and verifies a member's leaves, RCTX-060 verifies a context's own leaves, SCP-336 signs the member's leaves, and RCTX-032 runs chain checks 1 to 4. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.7 \"What it verifies\" check 5 and `07-trust-validation-and-capabilities.md` §7.3.1.1 \"Receiver processing\": a member client verifies each Commit in its verified chain in three steps, verify, authorize and append, running the first two before it merges against its own state as it stood before the Commit, reading no clock and no leaf timestamp. RCTX-058 runs the same checks in the running context before it appends (07 \"Commit order\"). SCP-335 is the pure check this story wires and verifies a member's leaves, RCTX-060 verifies a context's own leaves, SCP-336 signs the member's leaves, and RCTX-032 runs chain checks 1 to 4. The member-side `ContextActor` never runs this check; RCTX-043 deletes it. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "A table test of step 1 rejections shows each is rejected before merge with the receiver's state unchanged.",
         "Step 2 authorization rejections (capability, role registry, threshold) each reject the Commit, one test each.",
         "Leaf timestamps read no clock.",
         "A duplicate leaf that arrives through replication leaves the log unchanged, and a different leaf at a held sequence is rejected.",
         "A crash between merge and append leaves the old state or the new state, never a mix.",
-        "The running context runs the same checks before it appends.",
         "`receive_commit` reads a Commit's `authenticated_data` through RCTX-007's per-form readers, the context-leaf Commit form when the committer's leaf is the context leaf and the member Commit form otherwise, fails closed with a typed error when a Commit whose committer is not the context leaf carries `authenticated_data` of other than 99 + 21 + `ciphertext_len` bytes (32,904 bytes, the 99-byte `ad` followed by the block), reads the block as the last 32,805 bytes, hands only the block to the block decoder, and returns a member Commit's `ad`, one test per form and one for a wrong length.",
         "The member client rejects a member Commit whose `ad`, as `receive_commit` returns it, differs from its chain entry's header, one test per mismatched field.",
         "Context-leaf Commits (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6 \"Author fields of a context leaf's leaves\" and step 2): a body whose committer is the context leaf and whose leaves carry `signing_key_id` `\"#ctx\"`, a zero `key_state_head` and a zero signature is authorized; under `SingleAdmin` it is authorized only when the proposer holds the capability §5.5.1 names for the act, and an executed `ResetMember` only when the proposer holds `member:invite` and `member:remove`, one test each, whatever the context leaf holds (moved from SCP-335)"
       ],
       "actionItems": [
-        "Wire the SCP-335 check into the member client's chain processing and into the running context's append path.",
+        "Wire the SCP-335 check into the member client's chain processing.",
         "Make merge and append crash-atomic.",
         "Add the `pipeline_wiring.rs` assertions and the tests the criteria name."
       ],
@@ -13507,7 +13505,8 @@
         "SCP-329",
         "SCP-330",
         "SCP-335",
-        "SCP-OUT-040"
+        "SCP-OUT-040",
+        "RCTX-058"
       ],
       "sources": [
         {
@@ -13656,7 +13655,8 @@
         "SCP-329",
         "SCP-330",
         "SCP-338",
-        "SCP-348"
+        "SCP-348",
+        "RCTX-058"
       ],
       "gate": "gate-gov-commit",
       "priority": "P0",
