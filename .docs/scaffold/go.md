@@ -212,9 +212,13 @@ type ToolDefinition struct {
     Description        string
     InputSchema        map[string]any
     OutputSchema       map[string]any
-    Operator           []byte // identifier
-    TestVectors        []TestVector
-    ImplementationHash []byte
+    Operator             string // identifier text (03-identity.md §3.1)
+    Kind                 OutletKind // Query or Action (§5.4.2)
+    ReadsContext         []OutletReadArea // areas the executor reads (§5.4.1)
+    DeclaredCapabilities []string // §5.3.1 names, no repeats
+    MessageCatalog       []OutletMessageTemplate
+    ImplementationHash   [32]byte // SHA-256 (§5.4.1)
+    TestVectors          []TestVector
 }
 ```
 

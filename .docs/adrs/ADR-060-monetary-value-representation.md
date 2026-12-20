@@ -36,7 +36,7 @@ This is a deliberate adoption of the standard enterprise money-representation di
 
 - **Enforcement: closed by construction, no gate.** Enforcement is entirely structural: the custom `Serialize`/`Deserialize` (with the `is_human_readable` split) live ON the `Amount` and `Coefficient` newtypes, and every monetary field is typed `Amount`/`Coefficient` — including `OutletCost.amount`, which is retyped from `u64` to `Amount`. Every monetary field therefore inherits the exact same encoding-class split — decimal string in JSON, native integer in MessagePack — with no per-field freedom to diverge. No source-scanning or AST gate is added (that would be a redundant, non-convergent denylist re-checking a property the type system already enforces soundly — see the over-engineering tenet).
 
-The OUTLET-REGISTRATION canonical preimage (`compute_outlet_registration_canonical_bytes`) continues to hash `OutletCost.amount` as its raw `u64` big-endian bytes (via `amount.0.to_be_bytes()`), NOT the wire string, so that signature preimage — and its KAT — is byte-identical to the pre-ADR-060 preimage.
+The outlet registration's V3 preimage hashes `OutletCost` in the MessagePack form spec 05 §5.4.1 fixes, with `amount` an unsigned integer in its shortest form, not the wire string (`cost_hash`, `05-contexts.md` §5.4.1, "The MessagePack form of each hashed term").
 
 ## Alternatives Considered
 

@@ -343,11 +343,15 @@ Implement the Python SDK as the `scp_sdk` package in `bindings/python/scp_sdk/`.
    class OutletDefinition:
        name: str
        description: str
+       kind: OutletKind                           # Query or Action (§5.4.2)
+       reads_context: frozenset[OutletReadArea]   # areas the executor reads (§5.4.1)
+       declared_capabilities: list[str]           # §5.3.1 names, no repeats
+       message_catalog: list[OutletMessageTemplate]
        input_schema: dict       # JSON Schema
        output_schema: dict      # JSON Schema
-       operator: Identity | bytes # identifier bytes or Identity object
+       implementation_hash: bytes                 # 32-byte SHA-256 (§5.4.1)
+       operator: str            # the operator's identifier text (03-identity.md §3.1)
        test_vectors: list[TestVector] | None = None
-       implementation_hash: bytes | None = None
    ```
 
 4. **`Message` dataclass:**
