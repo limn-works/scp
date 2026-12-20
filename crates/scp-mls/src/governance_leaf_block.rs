@@ -1126,8 +1126,8 @@ mod tests {
     /// Commit sent in epoch 1 from leaf 0: the key is the first 16 bytes of
     /// SHA-256(`SCP test vector governance leaf key`) in place of the
     /// exporter output, the nonce the first 12 bytes of SHA-256(`SCP test
-    /// vector governance leaf nonce`), and the 271-byte body is
-    /// `[nil, [], [leaf], []]` (§7.3.1.1 "Body") around the vector's 263-byte
+    /// vector governance leaf nonce`), and the 265-byte body is
+    /// `[nil, [], [leaf], []]` (§7.3.1.1 "Body") around the vector's 257-byte
     /// leaf. The group id, the additional data, and the block's SHA-256 are
     /// the vector's literals, so a change to the layout, the AAD's field
     /// order, widths, or byte order, or the AEAD turns this test red.
@@ -1140,22 +1140,22 @@ mod tests {
             .try_into()
             .unwrap();
         let group_id =
-            hex::decode("790c1b078b3404ac66ee4ae3f496b15af8fa2742f42fe4672e52f2c2fe422c79")
+            hex::decode("62c9672a28a6af3bacd020de4c703a0afd078e3cfa2d3e9ee8cf46e1cfa2101e")
                 .unwrap();
         let leaf = hex::decode(concat!(
-                "99ae436f6e7465787445787069726564d9446374782d633866316437383930363338313537386538313835313739316364393231626630373531393932653466",
-                "31396433346535326139366137323562386237386663ce6553ff100491c40691ce6553ff10dc00203cccdfccabcc96ccc3cccacce3cccdccf464ccd6ccfc30cc",
-                "92cc98cc98cceecc9eccb70f3a6033563476ccfcccb2ccaeccdcccf4ccfac4400000000000000000000000000000000000000000000000000000000000000000",
-                "0000000000000000000000000000000000000000000000000000000000000000a423637478c42000000000000000000000000000000000000000000000000000",
-                "00000000000000",
+                "99ae436f6e7465787445787069726564d9446374782d643963363236373765626232303263633063333266366364353930313266386130323164653333356231",
+                "62643138663831356562653930373334343638303938ce6553ff100491c40691ce6553ff10dc0020436262ccdecc9accf6ccaa3fccd31f5fcc82cce4ccb5cceb",
+                "5c31ccf00919ccff48787260cc81cc9b59cca3cc8137cc8bc4400000000000000000000000000000000000000000000000000000000000000000000000000000",
+                "0000000000000000000000000000000000000000000000000000a423637478c42000000000000000000000000000000000000000000000000000000000000000",
+                "00",
             ))
         .unwrap();
-        assert_eq!(leaf.len(), 263);
-        // fixarray(4), nil, fixarray(0), fixarray(1), bin16(263), leaf, fixarray(0).
-        let mut b = vec![0x94, 0xc0, 0x90, 0x91, 0xc5, 0x01, 0x07];
+        assert_eq!(leaf.len(), 257);
+        // fixarray(4), nil, fixarray(0), fixarray(1), bin16(257), leaf, fixarray(0).
+        let mut b = vec![0x94, 0xc0, 0x90, 0x91, 0xc5, 0x01, 0x01];
         b.extend_from_slice(&leaf);
         b.push(0x90);
-        assert_eq!(b.len(), 271);
+        assert_eq!(b.len(), 265);
         let binding = BlockBinding {
             group_id: &group_id,
             epoch: 1,
@@ -1163,7 +1163,7 @@ mod tests {
         };
         assert_eq!(
             hex::encode(additional_data(&binding).unwrap()),
-            "534350470100000020790c1b078b3404ac66ee4ae3f496b15af8fa2742f42fe4672e52f2c2fe422c79000000000000000100000000"
+            "53435047010000002062c9672a28a6af3bacd020de4c703a0afd078e3cfa2d3e9ee8cf46e1cfa2101e000000000000000100000000"
         );
 
         let provider = InMemoryMlsProvider::default();
@@ -1172,7 +1172,7 @@ mod tests {
         assert_eq!(block.len(), 32_805);
         assert_eq!(
             hex::encode(sha256(&block)),
-            "189f5d13ef9e51a7ef8399ed9c6ee310865213968f5138c01e8de2d25ff35330"
+            "228eecbd75cb26afaeb940bd64fcc8baab15620be4faf75135ce52c9205419d4"
         );
         assert_eq!(
             decode_block(provider.crypto(), &key, &binding, &block)

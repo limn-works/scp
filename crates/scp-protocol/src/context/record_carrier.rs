@@ -1881,11 +1881,11 @@ mod tests {
 
     /// Vector 120's founding evidence.
     fn vector_120_evidence() -> TestResult<FoundingEvidence> {
-        let g = hex::decode(spec_block("genesis record (g, 469 bytes):")?)?;
+        let g = hex::decode(spec_block("genesis record (g, 446 bytes):")?)?;
         let c = spec_block("c (2253 bytes):")?.into_bytes();
-        assert_eq!((g.len(), c.len()), (469, 2253));
+        assert_eq!((g.len(), c.len()), (446, 2253));
         let fixtures = evidence_head();
-        evidence(&[&g, &c, &fixtures[2], &fixtures[3], &fixtures[4]], 258_186)
+        evidence(&[&g, &c, &fixtures[2], &fixtures[3], &fixtures[4]], 258_209)
     }
 
     /// Spec 25 Vector 120: founding evidence one byte past one chunk, posted
@@ -1898,7 +1898,7 @@ mod tests {
         assert_eq!(record.len(), 261_121);
         assert_eq!(
             hex::encode(Evidence::Founding(evidence.clone()).hash()?),
-            "ad1ecd22cc3442347479dcc9d924cc811f5fb827d524fd6e5010e2f82513ce67"
+            "2a67c05d1386c77a6651540447f8f8989be26f8fd45ab1d059d517c1929a2ac4"
         );
 
         let key = fixture_key();
@@ -1922,21 +1922,21 @@ mod tests {
         else {
             return Err("Vector 120's record was posted whole".into());
         };
-        assert_eq!(first_blob.len(), 2967);
+        assert_eq!(first_blob.len(), 2944);
         assert_eq!(
             sha256_hex(&first_blob),
-            "d453107ac0e98e7b6003d3bb2b2b35d38f6f06c45c58cc3030b0f7758974bff4"
+            "19ee45dfbcd84ea051407b2020d85e1460baffb1317212324c5c7a1fbb72d000"
         );
         let expected_chunks = [
             (
-                "7baed21dbe1565df3f06cf6a5d6849555dd12bbf75b40057c76b218cef1ba27a",
+                "7ae8079182e8771ac252486ebcff2ea7808482f2bf0d8318727a736c9f1e54e6",
                 261_168,
-                "4575bf0ea5ef7c8547cf9b2fbe5aea40ea6cabef9b6b2b0ad56dd143a4cd8d4e",
+                "924a35f9db3a908900fffaaa2b787941cf1f91a34e871e2398b6a60252c24a2c",
             ),
             (
-                "ca9623b6da900cf1effc81913f397921989490d8e4b94d75609ccc04e50937e5",
+                "c15929a2763a07a393a490910c9255fa5d26ec48769a77bcd7603fbfa1bca257",
                 49,
-                "5b9f3311af7d6f5317a500d6cc319b96735d018bf3585bc138753fd0e95db922",
+                "574bebb93013af24c6a677fd4b55f4511d19ccdd28868b6b3ef7402b67faa894",
             ),
         ];
         assert_eq!(chunks.len(), expected_chunks.len());
@@ -1950,22 +1950,22 @@ mod tests {
 
         let seal = EvidenceSeal::new(&key, genesis_hash);
         let opened = seal.0.open(SealLabel::Evidence, &first_blob)?;
-        assert_eq!(opened.len(), 2919);
+        assert_eq!(opened.len(), 2896);
         assert_eq!(
             sha256_hex(&opened),
-            "1e2759397ed64e003b56d13ad71b168f74ed4243fe42321ac87ccd28f90c627b"
+            "3b9395507bf46a4a4bfbc5b072d531a4dc084038b1e1f5496c855dd3c3ee6fa1"
         );
         let ReadPost::First(first) = evidence_read(&seal).read(&first_blob)? else {
             return Err("Vector 120's first blob read as a single blob".into());
         };
         assert_eq!(
             hex::encode(&opened[opened.len() - 76..]),
-            "000000000003fc01000000024575bf0ea5ef7c8547cf9b2fbe5aea40ea6cabef9b6b2b0ad56dd143a4cd8d4e\
-             5b9f3311af7d6f5317a500d6cc319b96735d018bf3585bc138753fd0e95db922"
+            "000000000003fc0100000002924a35f9db3a908900fffaaa2b787941cf1f91a34e871e2398b6a60252c24a2c\
+             574bebb93013af24c6a677fd4b55f4511d19ccdd28868b6b3ef7402b67faa894"
         );
         assert_eq!(
             hex::encode(first.manifest_hash),
-            "693e1cf5425fd730351783c909d6117326e5954dca56b0a7a7c9bccb705c90d3"
+            "2819d56659c63474faf2e69ca502529c87259de05610b037a2de91a001944209"
         );
         let head: Vec<Vec<u8>> = evidence.head_fields().iter().map(|f| f.to_vec()).collect();
         assert_eq!(first.head_fields(), head.as_slice());
