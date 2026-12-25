@@ -1432,10 +1432,13 @@ run_gate() {
   assert_every_permitted_crate_is_reached "$reached_union" "$PERMITTED_CRATES" \
     || failures=$((failures + 1))
 
-  # A bare workspace build — one `.github/workflows/build-matrix.yml` runs
-  # and uploads bridge cdylibs from. Resolver 2 unifies normal-dependency
-  # features across every default member, so this union can carry a nullifier no
-  # per-artifact check above would see.
+  # The union a bare `cargo build` at the workspace root compiles. Resolver 2
+  # unifies normal-dependency features across every default member, so this
+  # union can carry a nullifier no per-artifact check above would see. The only
+  # such line in a shipping file is the "Build all crates" compile-coverage step
+  # of `.github/workflows/build-matrix.yml`, which DECLARED_NON_SHIPPING_PACKAGE_LINES
+  # declares; that step uploads nothing, and the grammar fails every other bare
+  # build a shipping file adds.
   echo ">> default-members  (bare \`cargo build\` at this workspace root)"
   local dm_resolved dm_offenders dm_testing
   if ! dm_resolved="$(resolve_default_members_features)" \
@@ -2014,9 +2017,9 @@ packages_built_by_shipping_lines() {
 # (`-Fx`, `-pscp-x`), and a shell operator (`&&`, `;`, `|`). A token before
 # `cargo` other than a prefix fails the line, so a `cd … &&` prefix and a `for`
 # loop fail, and a subcommand outside the productions (`test`, `rustc`, `nextest`)
-# fails it. A line that DECLARED_SHIPPING_FEATURE_FLAG_LINES or
-# DECLARED_NON_SHIPPING_PACKAGE_LINES carries verbatim keeps its declared meaning
-# and is not held to this grammar.
+# fails it. A line that an entry of DECLARED_SHIPPING_FEATURE_FLAG_LINES or
+# DECLARED_NON_SHIPPING_PACKAGE_LINES names, in the one file the entry names,
+# keeps its declared meaning and is not held to this grammar.
 #
 # THE EXPANSIONS TWO VALUE POSITIONS ADMIT, AND WHY. `--target` accepts
 # `${{ matrix.target }}` and `"$target"`, the two forms the shipping files use
@@ -2620,18 +2623,22 @@ assert_maturin_project_files_are_complete() {
 #   configuration written here and printing OK.
 #
 #   CRITERION (two halves, each decidable over the shipping files):
-#     1. Every SCP package a shipping file names after `-p`, or lists in the
-#        `for pkg in …` loop that builds the uploaded bridge cdylibs, is a
-#        package this gate resolves — an ARTIFACTS entry, or a node of the
-#        default-members tree the default-members check resolves — unless the
-#        line naming it appears verbatim in DECLARED_NON_SHIPPING_PACKAGE_LINES,
-#        where a human wrote why that line compiles no shipped artifact. A
-#        package built alone resolves a SUBSET of what the default-members
+#     1. Every SCP package a shipping file names after `-p`, or lists in a
+#        `for pkg in …` loop (no shipping file holds one; half 2 fails one
+#        through the grammar), is a package this gate resolves — an ARTIFACTS
+#        entry, or a node of the default-members tree the default-members
+#        check resolves — unless the line naming it is the one line of its
+#        file that an entry of DECLARED_NON_SHIPPING_PACKAGE_LINES names, where
+#        a human wrote why that line compiles no shipped artifact. A package
+#        built alone resolves a SUBSET of what the default-members
 #        invocation unifies, so a package inside that clean tree cannot carry a
 #        feature the allowlist rejects.
+#     Each declaration entry names one shipping file and exempts its line only
+#     there, and only when that file holds the line exactly once
+#     (declaration_placement_failures).
 #     2. Every line of a shipping file carrying a cargo feature-selection flag
 #        appears verbatim in DECLARED_SHIPPING_FEATURE_FLAG_LINES, and every
-#        cargo line (is_cargo_line) appears verbatim in one of the two
+#        line lines_judged_by_grammar emits appears verbatim in one of the two
 #        declaration lists, or else belongs to the closed cargo-line grammar
 #        above cargo_line_verdict and, when it selects a feature, derives
 #        (cargo_line_artifact_entry) a configuration ARTIFACTS carries exactly,
