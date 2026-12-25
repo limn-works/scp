@@ -1,6 +1,6 @@
 //! The SDK's own store-set member and the one-writer lease
 //! (`09-security-model.md` §9.7.4.2 R10, `17-persistence-and-storage.md`
-//! §17.3 and §17.8; SCP-311).
+//! §17.3 and §17.8; SCP-392 criterion 2).
 //!
 //! The store set itself — the value types, the codecs, the member traits and
 //! [`StoreSet`](scp_kel::recovery_store::StoreSet) — lives in

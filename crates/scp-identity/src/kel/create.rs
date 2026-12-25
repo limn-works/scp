@@ -17,8 +17,9 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use scp_did::{
-    CommitmentEntry, CustodyOffer, CustodyProfile, CustodyType, EntryRole, FixedCommitment,
-    Identifier, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole,
+    CommitmentEntry, CustodyProfile, CustodyType, EntryRole, FixedCommitment, HeadlessNextSetError,
+    Identifier, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole, check_headless_next_set,
+    quorums_overlap,
 };
 use scp_kel::{
     CheckStep, Continuation, CustodyProbe, EncodedPreimage, EventPreimage, InceptionFields,
@@ -116,10 +117,11 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
     ///
     /// Before any key exists, `create` refuses a next-set custody whose
     /// method the config's profile does not admit as the next set's one
-    /// member (§9.7.4.1 item 4), then a plan other than one `installed_root`
-    /// member at root index 0. It then generates the next-set member, confirms the member signs
-    /// (§9.7.4.1 item 5(d)), mints `#0` and `#active`, composes the
-    /// inception, and writes the device record. A creation record names each
+    /// member (§9.7.4.1 item 4; on `Headless`, the floor rule of "The
+    /// headless floor in a set"), then a plan other than one `installed_root`
+    /// member at root index 0. It then generates the next-set member, confirms
+    /// the member signs (§9.7.4.1 item 5(d)), mints `#0` and `#active`,
+    /// composes the inception, and writes the device record. A creation record names each
     /// key before the next is generated, and `create` deletes it once the
     /// device record names every key.
     ///
@@ -139,10 +141,16 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
     /// # Errors
     ///
     /// [`CreateError::error`] is:
-    /// - [`IdentityError::MethodNotOfferedOnProfile`] where the next-set
-    ///   custody's method is not admitted on `config.profile` and another
-    ///   method is offered there; [`IdentityError::NoIndependentSubstrate`]
-    ///   where no method is offered there.
+    /// - On `Headless`: [`IdentityError::MethodNotOfferedOnProfile`] where
+    ///   the next-set custody declares no method, or one the table does not
+    ///   offer on `Headless`; [`IdentityError::NoIndependentSubstrate`] where
+    ///   its method is offered there only beside the floor, so the one member
+    ///   is not the floor.
+    /// - On another profile: [`IdentityError::MethodNotOfferedOnProfile`]
+    ///   where the next-set custody's method is not admitted on
+    ///   `config.profile` and another method is admitted there, shipped or
+    ///   caller-supplied; [`IdentityError::NoIndependentSubstrate`] where no
+    ///   method is admitted there.
     /// - [`IdentityError::SignatureSetIncomplete`] for a plan other than one
     ///   `installed_root` member at index 0, and for `SignerPlan::ThisSdk`.
     /// - [`IdentityError::ThresholdAdmitsDisjointQuorums`] for an
@@ -242,51 +250,88 @@ fn check_plan(signers: SignerPlan) -> Result<SignatureForm, IdentityError> {
     }
     match installed_root.members.as_slice() {
         [(0, form)] => Ok(*form),
-        [] | [_] => Err(IdentityError::SignatureSetIncomplete),
-        [_, _, ..] => Err(IdentityError::ThresholdAdmitsDisjointQuorums),
+        members if !quorums_overlap(members.len(), 1) => {
+            Err(IdentityError::ThresholdAdmitsDisjointQuorums)
+        }
+        _ => Err(IdentityError::SignatureSetIncomplete),
     }
 }
 
 /// The method-by-profile check (§9.7.4.1 item 4): the custody's declared
-/// method must be admitted on `profile` as the next set's one member, which
-/// is the floor on `Headless`. Returns the method the commitment entry
-/// declares. `CustodyType::ALL` is the type's own variant list, so a method
-/// added to the type is weighed here.
+/// method must be admitted on `profile` as the next set's one member.
+/// Returns the method the commitment entry declares.
+///
+/// On `Headless` the one member is the floor, so the check is the floor
+/// rule of "The headless floor in a set" over a set of one at threshold 1,
+/// and a kind that declares no method names no method the table offers
+/// there. On another profile, [`check_offer_off_headless`] runs under
+/// [`admitted_as_sole_member`], this build's admission table.
 fn check_offer(
     kind: PreRotationCustodyKind,
     profile: &CustodyProfile,
 ) -> Result<CustodyType, IdentityError> {
+    if matches!(profile, CustodyProfile::Headless) {
+        let custody_type = kind
+            .declared_custody_type()
+            .ok_or(IdentityError::MethodNotOfferedOnProfile)?;
+        check_headless_next_set(&[custody_type], 1).map_err(headless_refusal)?;
+        return Ok(custody_type);
+    }
+    check_offer_off_headless(kind, profile, admitted_as_sole_member)
+}
+
+/// The method-by-profile check on a profile other than `Headless`, under the
+/// admission table `admits` (`03-identity.md` §3.10.10, SCP-IDENT-1121).
+///
+/// `admits` answers both whether the kind's method is admitted and whether
+/// another method is, over `CustodyType::ALL`, the type's own variant list,
+/// so a method added to the type is weighed here. A refused method gives
+/// `MethodNotOfferedOnProfile` where another method is admitted and
+/// `NoIndependentSubstrate` where none is. The table is an argument so that
+/// a test reaches the second answer, which no profile gives under this
+/// build's table, since a caller-supplied `Fido2Token` conforms everywhere.
+fn check_offer_off_headless(
+    kind: PreRotationCustodyKind,
+    profile: &CustodyProfile,
+    admits: impl Fn(CustodyType, &CustodyProfile) -> bool,
+) -> Result<CustodyType, IdentityError> {
     if let Some(custody_type) = kind.declared_custody_type()
-        && admitted_as_sole_member(custody_type, profile)
+        && admits(custody_type, profile)
     {
         return Ok(custody_type);
     }
-    let offered_elsewhere = CustodyType::ALL
-        .iter()
-        .any(|other| other.offered_on(profile) == CustodyOffer::Offered);
-    Err(if offered_elsewhere {
+    let admitted_elsewhere = CustodyType::ALL.iter().any(|&other| admits(other, profile));
+    Err(if admitted_elsewhere {
         IdentityError::MethodNotOfferedOnProfile
     } else {
         IdentityError::NoIndependentSubstrate
     })
 }
 
-/// Whether `custody_type` may hold the next set's one member on `profile`.
-///
-/// A method that does not conform there is refused, and so is a copyable
-/// method this build ships no custody for. A conforming `Fido2Token` or
-/// `Hsm` is admitted while this build ships none, because the caller
-/// supplied the custody. On `Headless` the one member is the floor, and only
-/// `Hsm` there is a method the table admits as the floor (§9.7.4.1 item 4,
-/// "never as the floor").
-fn admitted_as_sole_member(custody_type: CustodyType, profile: &CustodyProfile) -> bool {
-    let meets_floor =
-        !matches!(profile, CustodyProfile::Headless) || custody_type == CustodyType::Hsm;
-    meets_floor
-        && match custody_type.offered_on(profile) {
-            CustodyOffer::Offered | CustodyOffer::HardwareCustodyAwaitingRuling => true,
-            CustodyOffer::NotConforming | CustodyOffer::ServerFloorAwaitingRuling => false,
+/// The `IdentityError` each refusal of the headless floor rule maps to
+/// (`09-security-model.md` §9.7.4.1 item 4, "The headless floor in a set").
+fn headless_refusal(refusal: HeadlessNextSetError) -> IdentityError {
+    tracing::error!(%refusal, "the next set does not meet the headless floor");
+    match refusal {
+        HeadlessNextSetError::NotOffered { .. } => IdentityError::MethodNotOfferedOnProfile,
+        HeadlessNextSetError::QuorumsCanBeDisjoint { .. } => {
+            IdentityError::ThresholdAdmitsDisjointQuorums
         }
+        HeadlessNextSetError::NoFloorMember
+        | HeadlessNextSetError::NonFloorMembersMeetThreshold { .. } => {
+            IdentityError::NoIndependentSubstrate
+        }
+        HeadlessNextSetError::ThresholdOutOfRange { .. } => IdentityError::IllegalKeyEvent {
+            stage: CheckStep::Content,
+        },
+    }
+}
+
+/// Whether `custody_type` may hold the next set's one member on `profile`,
+/// a profile other than `Headless`: the SDK admits it, shipped or
+/// caller-supplied (`CustodyOffer::admits`).
+fn admitted_as_sole_member(custody_type: CustodyType, profile: &CustodyProfile) -> bool {
+    custody_type.offered_on(profile).admits()
 }
 
 /// The keys a composition minted so far, shared with the cleanup so a

@@ -2797,6 +2797,11 @@ fn identity_create_refuses_before_any_key() {
         check.contains("check_plan(") && check.contains("check_offer("),
         "check_create must run the plan-shape and method-by-profile checks"
     );
+    assert!(
+        body_of(IDENTITY_CREATE_SRC, "check_offer").contains("check_headless_next_set("),
+        "check_offer must apply the headless floor rule of 09-security-model.md \
+         §9.7.4.1 item 4, \"The headless floor in a set\""
+    );
     let plan = body_of(IDENTITY_CREATE_SRC, "check_plan");
     assert!(
         plan.contains("ThresholdAdmitsDisjointQuorums"),

@@ -5,6 +5,8 @@
 //!
 //! [`CustodyType::offered_on`] encodes the method-by-profile table, then the
 //! build state of the methods whose custody this build does not yet ship.
+//! [`check_headless_next_set`] applies the floor rule of §9.7.4.1 item 4,
+//! "The headless floor in a set", to a `Headless` next set of any size.
 //! [`CustodyDisclosure::at_selection`] states the four-cell table's columns
 //! for a selection, the root and pre-rotation co-residence, and the
 //! separations the SDK offers.
@@ -19,8 +21,10 @@
 //!   `Browser { origin }`.
 //! - `RpOrigin` has private fields and getters, so it exists only through
 //!   [`RpOrigin::new`], which validates both names.
-//! - `RpOriginError` and `CustodyDisclosureError` carry payloads:
-//!   each `RpOriginError` variant wraps an `RpDomainRefusal`.
+//! - `RpOriginError`, `HeadlessNextSetError` and `CustodyDisclosureError`
+//!   carry payloads: each `RpOriginError` variant wraps an `RpDomainRefusal`,
+//!   and two `HeadlessNextSetError` variants carry counts and one a
+//!   `CustodyType`.
 //!   `CustodyDisclosureError::NotOffered` names a `CustodyType` and a
 //!   `CustodyOffer`, and `NotUnderPlatformAccount` names a
 //!   `CustodyType`.
@@ -256,17 +260,28 @@ pub enum CustodyOffer {
     /// it there (`09-security-model.md` §9.7.4.1 item 4, "Method by
     /// profile").
     NotConforming,
-    /// `Fido2Token` or `Hsm` conforms on the profile, and this build ships no
-    /// custody for it while Alec's ruling on hardware custody is open
-    /// (`00-open-questions.md` §Identity and Custody, "Whether hardware
-    /// next-set custody ships with SCP-311's software and callback
-    /// custodies").
-    HardwareCustodyAwaitingRuling,
+    /// `Fido2Token` or `Hsm` conforms on the profile, this build ships no
+    /// custody for it, and the caller supplies one. The SDK admits it, as it
+    /// admits an `Offered` method.
+    ///
+    /// On `Headless`, [`CustodyOffer::admits`] answering true for a method
+    /// other than the floor means "admitted beside a floor member", not
+    /// admitted alone. [`check_headless_next_set`] decides `Headless`
+    /// admission, never `admits()` alone.
+    CallerSupplied,
     /// A copyable method conforms on the profile, and this build ships no
-    /// custody for it while Alec's ruling on the headless floor is open
-    /// (`00-open-questions.md` §Identity and Custody, "The headless
-    /// pre-rotation floor").
-    ServerFloorAwaitingRuling,
+    /// custody for it.
+    NotBuilt,
+}
+
+impl CustodyOffer {
+    /// Whether the SDK admits the method: [`Offered`](Self::Offered) or
+    /// [`CallerSupplied`](Self::CallerSupplied). Every reader of an offer
+    /// asks this one question, so no refusal variant admits anywhere.
+    #[must_use]
+    pub const fn admits(self) -> bool {
+        matches!(self, Self::Offered | Self::CallerSupplied)
+    }
 }
 
 /// Which gated custodies a build ships, each `true` when it does. The crate
@@ -285,11 +300,16 @@ pub struct CustodyBuilds {
     pub headless_backup: bool,
 }
 
-/// What this build ships: none of the gated custodies.
-// Stub — see SCP-311: the headless-backup custody adds a cargo feature on
-// scp-did that sets `headless_backup`, and the FIDO2 and HSM
-// custodies set their fields when Alec's hardware-custody ruling lets them
-// ship. The state is scp-did's own, so no caller can assert it.
+/// What this build ships: none of the gated custodies. The state is
+/// scp-did's own, so no caller can assert it. `fido2_token` and `hsm` are
+/// each `false` until SCP ships a custody for that method, which waits on
+/// `00-open-questions.md` §Identity and Custody, "Whether hardware next-set
+/// custody ships with the software and callback custodies"; until then each
+/// answers [`CustodyOffer::CallerSupplied`], so a custody the caller supplies
+/// is admitted, the `Headless` floor among them.
+// Stub — see SCP-390: the headless copyable custody sets `headless_backup`.
+// Stub — see SCP-393: the FIDO2 custody sets `fido2_token` once Alec's
+// hardware-custody ruling lets it ship.
 pub const THIS_BUILD: CustodyBuilds = CustodyBuilds {
     fido2_token: false,
     hsm: false,
@@ -305,9 +325,10 @@ impl CustodyType {
     /// is [`CustodyOffer::NotConforming`] whatever this build ships. A
     /// `Passkey` on [`CustodyProfile::Browser`] conforms only when its
     /// origin's relying-party identifier is the effective domain or a
-    /// registrable-domain suffix of it. A conforming `Fido2Token`, `Hsm` or
-    /// copyable method is then refused with the open ruling its custody
-    /// waits on when this build does not ship that custody.
+    /// registrable-domain suffix of it. When this build ships no custody for
+    /// a conforming method, a `Fido2Token` or `Hsm` is
+    /// [`CustodyOffer::CallerSupplied`] and a copyable method is
+    /// [`CustodyOffer::NotBuilt`].
     #[must_use]
     pub fn offered_on(self, profile: &CustodyProfile) -> CustodyOffer {
         self.offer_under(profile, THIS_BUILD)
@@ -319,8 +340,32 @@ impl CustodyType {
         profile: &CustodyProfile,
         builds: CustodyBuilds,
     ) -> CustodyOffer {
+        if !self.conforms_on(profile) {
+            return CustodyOffer::NotConforming;
+        }
+        let (built, refusal) = match self {
+            Self::Fido2Token => (builds.fido2_token, CustodyOffer::CallerSupplied),
+            Self::Hsm => (builds.hsm, CustodyOffer::CallerSupplied),
+            Self::EncryptedOfflineBackup | Self::ShamirShares | Self::PaperBackup => {
+                (builds.headless_backup, CustodyOffer::NotBuilt)
+            }
+            Self::Passkey | Self::SecureEnclave | Self::AndroidKeystore | Self::Software => {
+                return CustodyOffer::Offered;
+            }
+        };
+        if built {
+            CustodyOffer::Offered
+        } else {
+            refusal
+        }
+    }
+
+    /// Whether the method-by-profile table marks this method as conforming on
+    /// `profile`, whatever this build ships (`09-security-model.md` §9.7.4.1
+    /// item 4, "Method by profile").
+    pub(crate) fn conforms_on(self, profile: &CustodyProfile) -> bool {
         use CustodyProfile::{Browser, Desktop, Headless, Mobile};
-        let conforms = match self {
+        match self {
             Self::Passkey => match profile {
                 Headless => false,
                 Desktop | Mobile => true,
@@ -338,30 +383,135 @@ impl CustodyType {
                 }
             }
             Self::SecureEnclave | Self::AndroidKeystore | Self::Software => false,
-        };
-        if !conforms {
-            return CustodyOffer::NotConforming;
-        }
-        let (built, refusal) = match self {
-            Self::Fido2Token => (
-                builds.fido2_token,
-                CustodyOffer::HardwareCustodyAwaitingRuling,
-            ),
-            Self::Hsm => (builds.hsm, CustodyOffer::HardwareCustodyAwaitingRuling),
-            Self::EncryptedOfflineBackup | Self::ShamirShares | Self::PaperBackup => (
-                builds.headless_backup,
-                CustodyOffer::ServerFloorAwaitingRuling,
-            ),
-            Self::Passkey | Self::SecureEnclave | Self::AndroidKeystore | Self::Software => {
-                return CustodyOffer::Offered;
-            }
-        };
-        if built {
-            CustodyOffer::Offered
-        } else {
-            refusal
         }
     }
+}
+
+/// Whether every two quorums of `threshold` members share a member.
+///
+/// They do when `threshold` is above half `member_count`
+/// (`09-security-model.md` §9.7.4.1 item 4, "Quorum overlap"). Under a
+/// threshold at or below half, two disjoint quorums can each sign.
+///
+/// The predicate checks only that two quorums of the set share a member. It
+/// does not check `threshold <= member_count`, so `quorums_overlap(1,
+/// u32::MAX)` is true; a caller checks the range first, as
+/// [`check_headless_next_set`] does.
+#[must_use]
+pub fn quorums_overlap(member_count: usize, threshold: u32) -> bool {
+    // In `u64`, so every `u32` threshold doubles and every `usize` count
+    // fits on any pointer width this crate compiles for, with no fallible
+    // branch.
+    u64::from(threshold) * 2 > member_count as u64
+}
+
+/// Why [`check_headless_next_set`] refused a `Headless` next set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum HeadlessNextSetError {
+    /// The next threshold lies outside 1 to the member count. The caller
+    /// maps it to `IdentityError::IllegalKeyEvent { stage: Content }`.
+    #[error("next threshold {next_threshold} lies outside 1 to the {member_count} members")]
+    ThresholdOutOfRange {
+        /// The next threshold the caller passed.
+        next_threshold: u32,
+        /// The number of members the caller passed.
+        member_count: usize,
+    },
+    /// The next threshold is at or below half the member count, so two
+    /// disjoint sets of members can each sign a reveal ([`quorums_overlap`]).
+    /// The caller maps it to `IdentityError::ThresholdAdmitsDisjointQuorums`,
+    /// SCP-IDENT-1115.
+    #[error("next threshold {next_threshold} over {member_count} members admits disjoint quorums")]
+    QuorumsCanBeDisjoint {
+        /// The next threshold the caller passed.
+        next_threshold: u32,
+        /// The number of members the caller passed.
+        member_count: usize,
+    },
+    /// A member's method does not conform on `Headless`. The caller maps it
+    /// to `IdentityError::MethodNotOfferedOnProfile`, SCP-IDENT-1121.
+    #[error("{custody} is not offered on Headless")]
+    NotOffered {
+        /// The first member, in list order, whose method is not offered.
+        custody: CustodyType,
+    },
+    /// No member is `Hsm`. The caller maps it to
+    /// `IdentityError::NoIndependentSubstrate`, SCP-IDENT-1100.
+    #[error("no next-set member is the independent-principal floor")]
+    NoFloorMember,
+    /// The members that are not `Hsm` reach the next threshold, so a quorum
+    /// of them can sign a reveal with no floor member. The caller maps it to
+    /// `IdentityError::NoIndependentSubstrate`, SCP-IDENT-1100.
+    #[error("{non_floor} non-floor members reach the next threshold {next_threshold}")]
+    NonFloorMembersMeetThreshold {
+        /// The number of members that are not `Hsm`.
+        non_floor: usize,
+        /// The next threshold.
+        next_threshold: u32,
+    },
+}
+
+/// The headless floor rule over a next set's methods and its threshold.
+///
+/// The rule is `09-security-model.md` §9.7.4.1 item 4, "The headless floor
+/// in a set", over the members' methods in list order, after the
+/// quorum-overlap rule over that threshold.
+///
+/// The set passes when the threshold lies in 1 to the member count and
+/// above half of it, every member is a method the methods table offers on
+/// `Headless`, at least one member is `Hsm`, and the members that are not
+/// `Hsm` number fewer than `next_threshold`, so every quorum that can sign a
+/// reveal holds an `Hsm` member. It reads no build state, because the floor
+/// is a custody the caller supplies. The set's size bound,
+/// `MAX_NEXT_SET_SIZE`, is the caller's check, since scp-did cannot name it.
+///
+/// # Errors
+///
+/// In this order, each refusal before the next is checked:
+/// [`HeadlessNextSetError::ThresholdOutOfRange`], then
+/// [`HeadlessNextSetError::QuorumsCanBeDisjoint`], then
+/// [`HeadlessNextSetError::NotOffered`] for the first member not offered on
+/// `Headless`, then [`HeadlessNextSetError::NoFloorMember`], then
+/// [`HeadlessNextSetError::NonFloorMembersMeetThreshold`].
+pub fn check_headless_next_set(
+    members: &[CustodyType],
+    next_threshold: u32,
+) -> Result<(), HeadlessNextSetError> {
+    let member_count = members.len();
+    let Some(threshold) = usize::try_from(next_threshold)
+        .ok()
+        .filter(|threshold| (1..=member_count).contains(threshold))
+    else {
+        return Err(HeadlessNextSetError::ThresholdOutOfRange {
+            next_threshold,
+            member_count,
+        });
+    };
+    if !quorums_overlap(member_count, next_threshold) {
+        return Err(HeadlessNextSetError::QuorumsCanBeDisjoint {
+            next_threshold,
+            member_count,
+        });
+    }
+    let mut non_floor = 0usize;
+    for &custody in members {
+        if !custody.conforms_on(&CustodyProfile::Headless) {
+            return Err(HeadlessNextSetError::NotOffered { custody });
+        }
+        if custody != CustodyType::Hsm {
+            non_floor += 1;
+        }
+    }
+    if non_floor == member_count {
+        return Err(HeadlessNextSetError::NoFloorMember);
+    }
+    if non_floor >= threshold {
+        return Err(HeadlessNextSetError::NonFloorMembersMeetThreshold {
+            non_floor,
+            next_threshold,
+        });
+    }
+    Ok(())
 }
 
 /// Where a pre-rotation credential lives relative to the platform account
@@ -471,7 +621,7 @@ pub struct CustodyDisclosure {
     /// account.
     pub co_residence: CustodyCoResidence,
     /// The separations the SDK offers: when the credentials share one
-    /// platform account, each separation whose method the SDK offers on the
+    /// platform account, each separation whose method the SDK admits on the
     /// profile; none otherwise.
     pub separations: Vec<CustodySeparation>,
 }
@@ -482,7 +632,8 @@ impl CustodyDisclosure {
     /// # Errors
     ///
     /// - [`CustodyDisclosureError::NotOffered`] when
-    ///   [`CustodyType::offered_on`] does not offer `custody` on `profile`.
+    ///   [`CustodyType::offered_on`] does not admit `custody` on `profile`
+    ///   ([`CustodyOffer::admits`]).
     /// - [`CustodyDisclosureError::PasskeyOutsidePlatformAccount`] for a
     ///   passkey at [`PreRotationResidence::OutsidePlatformAccount`].
     /// - [`CustodyDisclosureError::NotUnderPlatformAccount`] for any
@@ -504,7 +655,7 @@ impl CustodyDisclosure {
     ) -> Result<Self, CustodyDisclosureError> {
         use CustodyCopyHolder::{HoldsNoRoot, HoldsRoot};
         let offer = custody.offer_under(profile, builds);
-        if offer != CustodyOffer::Offered {
+        if !offer.admits() {
             return Err(CustodyDisclosureError::NotOffered { custody, offer });
         }
         let (copy_holders, co_residence): (&[CustodyCopyHolder], _) = match (custody, residence) {
@@ -554,7 +705,7 @@ impl CustodyDisclosure {
                 ),
             ]
             .into_iter()
-            .filter(|(_, method)| method.offer_under(profile, builds) == CustodyOffer::Offered)
+            .filter(|(_, method)| method.offer_under(profile, builds).admits())
             .map(|(separation, _)| separation)
             .collect(),
             CustodyCoResidence::Separate => Vec::new(),
@@ -604,8 +755,8 @@ mod tests {
 
     const YES: CustodyOffer = CustodyOffer::Offered;
     const NO: CustodyOffer = CustodyOffer::NotConforming;
-    const HARDWARE: CustodyOffer = CustodyOffer::HardwareCustodyAwaitingRuling;
-    const FLOOR: CustodyOffer = CustodyOffer::ServerFloorAwaitingRuling;
+    const CALLER: CustodyOffer = CustodyOffer::CallerSupplied;
+    const NOT_BUILT: CustodyOffer = CustodyOffer::NotBuilt;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -641,57 +792,84 @@ mod tests {
         Ok(profiles()?.map(|profile| custody.offer_under(&profile, builds)))
     }
 
-    #[test]
-    fn every_cell_with_every_custody_built() -> TestResult {
-        for (custody, expected) in [
-            (CustodyType::Passkey, [NO, YES, YES, YES]),
-            (CustodyType::Fido2Token, [YES, YES, YES, YES]),
-            (CustodyType::Hsm, [YES, YES, YES, NO]),
-            (CustodyType::EncryptedOfflineBackup, [YES, NO, NO, NO]),
-            (CustodyType::ShamirShares, [YES, NO, NO, NO]),
-            (CustodyType::PaperBackup, [YES, NO, NO, NO]),
-            (CustodyType::SecureEnclave, [NO, NO, NO, NO]),
-            (CustodyType::AndroidKeystore, [NO, NO, NO, NO]),
-            (CustodyType::Software, [NO, NO, NO, NO]),
-        ] {
-            assert_eq!(row(custody, ALL_BUILT)?, expected, "{custody}");
-        }
+    /// One row of the method-by-profile table (`09-security-model.md`
+    /// §9.7.4.1 item 4) across Headless, Desktop, Mobile and Browser, with
+    /// every gated custody built and with none built. A conforming gated cell
+    /// answers its refusal when its custody is not built, and a
+    /// non-conforming cell answers `NotConforming` in both states.
+    fn assert_row(
+        custody: CustodyType,
+        built: [CustodyOffer; 4],
+        not_built: [CustodyOffer; 4],
+    ) -> TestResult {
+        assert_eq!(row(custody, ALL_BUILT)?, built, "{custody} built");
+        assert_eq!(row(custody, NONE_BUILT)?, not_built, "{custody} not built");
         Ok(())
     }
 
-    /// Every gated method on every profile, in both build states: a
-    /// conforming cell answers the open ruling when its custody is not built
-    /// and `Offered` when it is, and a non-conforming cell answers
-    /// `NotConforming` in both.
     #[test]
-    fn every_gated_cell_in_both_build_states() -> TestResult {
-        for (custody, built, not_built) in [
-            (CustodyType::Fido2Token, [YES, YES, YES, YES], [HARDWARE; 4]),
-            (
-                CustodyType::Hsm,
-                [YES, YES, YES, NO],
-                [HARDWARE, HARDWARE, HARDWARE, NO],
-            ),
-            (
-                CustodyType::EncryptedOfflineBackup,
-                [YES, NO, NO, NO],
-                [FLOOR, NO, NO, NO],
-            ),
-            (
-                CustodyType::ShamirShares,
-                [YES, NO, NO, NO],
-                [FLOOR, NO, NO, NO],
-            ),
-            (
-                CustodyType::PaperBackup,
-                [YES, NO, NO, NO],
-                [FLOOR, NO, NO, NO],
-            ),
-        ] {
-            assert_eq!(row(custody, ALL_BUILT)?, built, "{custody} built");
-            assert_eq!(row(custody, NONE_BUILT)?, not_built, "{custody} not built");
-        }
-        Ok(())
+    fn offer_row_passkey() -> TestResult {
+        assert_row(
+            CustodyType::Passkey,
+            [NO, YES, YES, YES],
+            [NO, YES, YES, YES],
+        )
+    }
+
+    #[test]
+    fn offer_row_fido2_token() -> TestResult {
+        assert_row(CustodyType::Fido2Token, [YES; 4], [CALLER; 4])
+    }
+
+    #[test]
+    fn offer_row_hsm() -> TestResult {
+        assert_row(
+            CustodyType::Hsm,
+            [YES, YES, YES, NO],
+            [CALLER, CALLER, CALLER, NO],
+        )
+    }
+
+    #[test]
+    fn offer_row_encrypted_offline_backup() -> TestResult {
+        assert_row(
+            CustodyType::EncryptedOfflineBackup,
+            [YES, NO, NO, NO],
+            [NOT_BUILT, NO, NO, NO],
+        )
+    }
+
+    #[test]
+    fn offer_row_shamir_shares() -> TestResult {
+        assert_row(
+            CustodyType::ShamirShares,
+            [YES, NO, NO, NO],
+            [NOT_BUILT, NO, NO, NO],
+        )
+    }
+
+    #[test]
+    fn offer_row_paper_backup() -> TestResult {
+        assert_row(
+            CustodyType::PaperBackup,
+            [YES, NO, NO, NO],
+            [NOT_BUILT, NO, NO, NO],
+        )
+    }
+
+    #[test]
+    fn offer_row_secure_enclave() -> TestResult {
+        assert_row(CustodyType::SecureEnclave, [NO; 4], [NO; 4])
+    }
+
+    #[test]
+    fn offer_row_android_keystore() -> TestResult {
+        assert_row(CustodyType::AndroidKeystore, [NO; 4], [NO; 4])
+    }
+
+    #[test]
+    fn offer_row_software() -> TestResult {
+        assert_row(CustodyType::Software, [NO; 4], [NO; 4])
     }
 
     // `CustodyType::ALL` comes from the macro's variant list, so every byte
@@ -755,7 +933,7 @@ mod tests {
             for &custody in CustodyType::ALL {
                 let offer = custody.offer_under(&CustodyProfile::Headless, builds);
                 if gated.contains(&custody) {
-                    assert!(matches!(offer, HARDWARE | FLOOR), "{custody}: {offer:?}");
+                    assert!(matches!(offer, CALLER | NOT_BUILT), "{custody}: {offer:?}");
                 } else {
                     assert_eq!(
                         offer,
@@ -914,10 +1092,11 @@ mod tests {
         Ok(())
     }
 
-    /// A separation whose method this build does not offer is not offered:
-    /// with no FIDO2 custody built, only the second platform account is.
+    /// A separation whose method the caller supplies is offered: with no
+    /// FIDO2 custody built, the FIDO2 separation is listed beside the second
+    /// platform account.
     #[test]
-    fn separations_list_only_offered_methods() -> TestResult {
+    fn separations_list_caller_supplied_methods() -> TestResult {
         for profile in [
             CustodyProfile::Desktop,
             CustodyProfile::Mobile,
@@ -930,7 +1109,10 @@ mod tests {
             )?;
             assert_eq!(
                 disclosure.separations,
-                vec![CustodySeparation::SecondPlatformAccount],
+                vec![
+                    CustodySeparation::Fido2Token,
+                    CustodySeparation::SecondPlatformAccount
+                ],
                 "{profile}"
             );
         }
@@ -996,13 +1178,23 @@ mod tests {
     }
 
     #[test]
-    fn disclosure_refuses_a_method_not_offered_on_the_profile() {
+    fn disclosure_refuses_a_method_not_offered_on_the_profile() -> TestResult {
         for (custody, profile, offer) in [
             (CustodyType::SecureEnclave, CustodyProfile::Mobile, NO),
             (CustodyType::Software, CustodyProfile::Headless, NO),
             (CustodyType::Passkey, CustodyProfile::Headless, NO),
-            (CustodyType::PaperBackup, CustodyProfile::Headless, FLOOR),
-            (CustodyType::Hsm, CustodyProfile::Desktop, HARDWARE),
+            (
+                CustodyType::PaperBackup,
+                CustodyProfile::Headless,
+                NOT_BUILT,
+            ),
+            (
+                CustodyType::Hsm,
+                CustodyProfile::Browser {
+                    origin: origin("login.example.com", "example.com")?,
+                },
+                NO,
+            ),
         ] {
             assert_eq!(
                 CustodyDisclosure::at_selection(
@@ -1014,6 +1206,47 @@ mod tests {
                 "{custody} on {profile}"
             );
         }
+        Ok(())
+    }
+
+    /// The `Headless` floor and a FIDO2 token are admitted at selection in
+    /// this build, which ships no custody for either: the caller supplies it.
+    #[test]
+    fn disclosure_admits_a_caller_supplied_method() -> TestResult {
+        for (custody, profile) in [
+            (CustodyType::Hsm, CustodyProfile::Headless),
+            (CustodyType::Hsm, CustodyProfile::Desktop),
+            (CustodyType::Fido2Token, CustodyProfile::Mobile),
+        ] {
+            assert_eq!(
+                custody.offered_on(&profile),
+                CALLER,
+                "{custody} on {profile}"
+            );
+            let disclosure = CustodyDisclosure::at_selection(
+                custody,
+                PreRotationResidence::OutsidePlatformAccount,
+                &profile,
+            )?;
+            assert_eq!(
+                disclosure,
+                CustodyDisclosure {
+                    copy_holder_column: Vec::new(),
+                    co_residence: CustodyCoResidence::Separate,
+                    separations: Vec::new(),
+                },
+                "{custody} on {profile}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_offered_and_caller_supplied_admit() {
+        assert!(YES.admits());
+        assert!(CALLER.admits());
+        assert!(!NO.admits());
+        assert!(!NOT_BUILT.admits());
     }
 
     #[test]
@@ -1040,5 +1273,309 @@ mod tests {
                 );
             }
         }
+    }
+
+    use CustodyType::{
+        EncryptedOfflineBackup, Fido2Token, Hsm, PaperBackup, Passkey, ShamirShares, Software,
+    };
+
+    /// A method that conforms on `Headless` only "never as the floor" is
+    /// refused as the set's one member (`09-security-model.md` §9.7.4.1
+    /// item 4, "Method by profile").
+    fn refused_as_standalone_floor(custody: CustodyType) {
+        assert_eq!(
+            check_headless_next_set(&[custody], 1),
+            Err(HeadlessNextSetError::NoFloorMember),
+            "{custody}"
+        );
+    }
+
+    #[test]
+    fn headless_floor_refuses_standalone_fido2_token() {
+        refused_as_standalone_floor(Fido2Token);
+    }
+
+    // Also SCP-311 criterion 4's case `[EncryptedOfflineBackup]` at 1.
+    #[test]
+    fn headless_floor_refuses_standalone_encrypted_offline_backup() {
+        refused_as_standalone_floor(EncryptedOfflineBackup);
+    }
+
+    #[test]
+    fn headless_floor_refuses_standalone_shamir_shares() {
+        refused_as_standalone_floor(ShamirShares);
+    }
+
+    #[test]
+    fn headless_floor_refuses_standalone_paper_backup() {
+        refused_as_standalone_floor(PaperBackup);
+    }
+
+    // Also SCP-311 criterion 4's case `[Hsm]` at 1.
+    #[test]
+    fn headless_floor_admits_independent_principal_backend() {
+        assert_eq!(check_headless_next_set(&[Hsm], 1), Ok(()));
+    }
+
+    #[test]
+    fn headless_floor_accepts_two_hsm_and_an_encrypted_backup_at_2() {
+        assert_eq!(
+            check_headless_next_set(&[Hsm, Hsm, EncryptedOfflineBackup], 2),
+            Ok(())
+        );
+    }
+
+    /// The floor member alone cannot reach 3, so every reveal also restores a
+    /// copy, and the rule still admits the set.
+    #[test]
+    fn headless_floor_accepts_hsm_encrypted_and_shamir_at_3() {
+        assert_eq!(
+            check_headless_next_set(&[Hsm, EncryptedOfflineBackup, ShamirShares], 3),
+            Ok(())
+        );
+    }
+
+    /// Two copies reach the threshold of 2 and sign a reveal with no floor
+    /// member.
+    #[test]
+    fn headless_floor_refuses_hsm_encrypted_and_shamir_at_2() {
+        assert_eq!(
+            check_headless_next_set(&[Hsm, EncryptedOfflineBackup, ShamirShares], 2),
+            Err(HeadlessNextSetError::NonFloorMembersMeetThreshold {
+                non_floor: 2,
+                next_threshold: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn headless_floor_refuses_two_fido2_tokens_and_hsm_at_2() {
+        assert_eq!(
+            check_headless_next_set(&[Fido2Token, Fido2Token, Hsm], 2),
+            Err(HeadlessNextSetError::NonFloorMembersMeetThreshold {
+                non_floor: 2,
+                next_threshold: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn headless_floor_refuses_hsm_and_passkey_at_2_as_not_offered() {
+        assert_eq!(
+            check_headless_next_set(&[Hsm, Passkey], 2),
+            Err(HeadlessNextSetError::NotOffered { custody: Passkey })
+        );
+    }
+
+    /// Two floor members at threshold 1 can each sign alone, so the two
+    /// quorums are disjoint (`09-security-model.md` §9.7.4.1 item 4, "Quorum
+    /// overlap").
+    #[test]
+    fn headless_floor_refuses_two_hsm_at_1_as_disjoint_quorums() {
+        assert_eq!(
+            check_headless_next_set(&[Hsm, Hsm], 1),
+            Err(HeadlessNextSetError::QuorumsCanBeDisjoint {
+                next_threshold: 1,
+                member_count: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn quorums_overlap_above_half() {
+        for (member_count, threshold, expected) in [
+            (1, 1, true),
+            (2, 1, false),
+            (2, 2, true),
+            (3, 1, false),
+            (3, 2, true),
+            (4, 2, false),
+            (4, 3, true),
+            (16, 8, false),
+            (16, 9, true),
+            (0, 0, false),
+            (1, u32::MAX, true),
+        ] {
+            assert_eq!(
+                quorums_overlap(member_count, threshold),
+                expected,
+                "{threshold} of {member_count}"
+            );
+        }
+        // The row (1 << 32, 1, false), which only a 64-bit `usize` holds: a
+        // count narrowed to `u32` reads it as 0 and answers true.
+        #[cfg(target_pointer_width = "64")]
+        assert!(!quorums_overlap(1 << 32, 1), "1 of 2^32");
+    }
+
+    #[test]
+    fn headless_floor_refuses_empty_and_out_of_range() {
+        for (members, next_threshold) in [
+            (&[][..], 0),
+            (&[][..], 1),
+            (&[Hsm][..], 0),
+            (&[Hsm][..], 2),
+            (&[Hsm, Hsm, Hsm][..], 4),
+            (&[Hsm][..], u32::MAX),
+        ] {
+            assert_eq!(
+                check_headless_next_set(members, next_threshold),
+                Err(HeadlessNextSetError::ThresholdOutOfRange {
+                    next_threshold,
+                    member_count: members.len(),
+                }),
+                "{members:?} at {next_threshold}"
+            );
+        }
+    }
+
+    /// An input that breaks two checks gets the earlier refusal: the
+    /// threshold range, then an unoffered member, then the missing floor,
+    /// then the non-floor count.
+    #[test]
+    fn headless_floor_error_order() {
+        assert_eq!(
+            check_headless_next_set(&[Passkey], 2),
+            Err(HeadlessNextSetError::ThresholdOutOfRange {
+                next_threshold: 2,
+                member_count: 1,
+            })
+        );
+        assert_eq!(
+            check_headless_next_set(&[Software, Passkey], 1),
+            Err(HeadlessNextSetError::QuorumsCanBeDisjoint {
+                next_threshold: 1,
+                member_count: 2,
+            })
+        );
+        assert_eq!(
+            check_headless_next_set(&[EncryptedOfflineBackup, Software], 2),
+            Err(HeadlessNextSetError::NotOffered { custody: Software })
+        );
+        // The first member not offered, in list order.
+        assert_eq!(
+            check_headless_next_set(&[Software, Passkey, Hsm], 2),
+            Err(HeadlessNextSetError::NotOffered { custody: Software })
+        );
+        assert_eq!(
+            check_headless_next_set(&[EncryptedOfflineBackup, ShamirShares], 2),
+            Err(HeadlessNextSetError::NoFloorMember)
+        );
+    }
+
+    /// The methods the table offers on `Headless`, written from the
+    /// `Headless` column of `09-security-model.md` §9.7.4.1 item 4's table and
+    /// not read from the code under test.
+    const OFFERED_ON_HEADLESS: [CustodyType; 5] = [
+        Fido2Token,
+        Hsm,
+        EncryptedOfflineBackup,
+        ShamirShares,
+        PaperBackup,
+    ];
+
+    /// `MAX_NEXT_SET_SIZE` (`09-security-model.md` §9.18.17), which scp-kel
+    /// declares and scp-did, below it, cannot name.
+    const MAX_NEXT_SET_SIZE: usize = 16;
+
+    /// Calls `visit` with every multiset of `n` members over `types`, each in
+    /// ascending order of `types`.
+    fn each_multiset(
+        types: &[CustodyType],
+        n: usize,
+        start: usize,
+        set: &mut Vec<CustodyType>,
+        visit: &mut dyn FnMut(&[CustodyType]),
+    ) {
+        if set.len() == n {
+            visit(set);
+            return;
+        }
+        for index in start..types.len() {
+            set.push(types[index]);
+            each_multiset(types, n, index, set, visit);
+            set.pop();
+        }
+    }
+
+    /// The largest set size at which the oracle enumerates every quorum.
+    const QUORUM_ENUMERATION_MAX: usize = 6;
+
+    /// Whether every set of `threshold` members, chosen by position from
+    /// `members`, holds an `Hsm`: the purpose of the floor rule
+    /// (`09-security-model.md` §9.7.4.1 item 4, "every set of members that
+    /// can sign a reveal holds an `Hsm` member"), checked by enumeration and
+    /// not by the rule's count.
+    fn every_quorum_holds_hsm(members: &[CustodyType], threshold: usize) -> bool {
+        fn walk(members: &[CustodyType], start: usize, left: usize, has_hsm: bool) -> bool {
+            if left == 0 {
+                return has_hsm;
+            }
+            (start..members.len()).all(|index| {
+                members.len() - index < left
+                    || walk(
+                        members,
+                        index + 1,
+                        left - 1,
+                        has_hsm || members[index] == Hsm,
+                    )
+            })
+        }
+        walk(members, 0, threshold, false)
+    }
+
+    fn binomial(n: u64, k: u64) -> u64 {
+        (1..=k).fold(1, |acc, i| acc * (n - k + i) / i)
+    }
+
+    /// SCP-311 criterion 4: for every set size from 1 to `MAX_NEXT_SET_SIZE`,
+    /// every multiset of the nine methods, and every threshold from 0 to one
+    /// above the size, the rule accepts exactly when the threshold is above
+    /// half the size and at most the size, every member is offered on
+    /// `Headless`, and every quorum holds an `Hsm` member. Up to
+    /// `QUORUM_ENUMERATION_MAX` members the oracle enumerates the quorums;
+    /// above it, it uses the closed form, one `Hsm` and fewer non-`Hsm`
+    /// members than the threshold, which the enumeration checks at the
+    /// smaller sizes.
+    #[test]
+    fn headless_floor_matches_rule_at_every_size() {
+        let types = CustodyType::ALL;
+        assert_eq!(types.len(), 9);
+        let mut checked = 0u64;
+        let mut accepted = 0u64;
+        for n in 1..=MAX_NEXT_SET_SIZE {
+            let mut set = Vec::with_capacity(n);
+            each_multiset(types, n, 0, &mut set, &mut |members| {
+                let offered = members.iter().all(|m| OFFERED_ON_HEADLESS.contains(m));
+                let hsm = members.iter().filter(|m| **m == Hsm).count();
+                let non_hsm = members.len() - hsm;
+                for threshold in 0..=n + 1 {
+                    let shape = threshold >= 1 && threshold <= n && 2 * threshold > n;
+                    let floor = if n <= QUORUM_ENUMERATION_MAX {
+                        shape && every_quorum_holds_hsm(members, threshold)
+                    } else {
+                        hsm >= 1 && non_hsm < threshold
+                    };
+                    let expected = shape && offered && floor;
+                    let next_threshold = u32::try_from(threshold).unwrap_or(u32::MAX);
+                    let result = check_headless_next_set(members, next_threshold);
+                    assert_eq!(
+                        result.is_ok(),
+                        expected,
+                        "{members:?} at {threshold}: {result:?}"
+                    );
+                    checked += 1;
+                    accepted += u64::from(expected);
+                }
+            });
+        }
+        // C(n + 8, 8) multisets of size n over nine types, each at n + 2
+        // thresholds: the loop visited every one, and both outcomes occurred.
+        let expected_checks: u64 = (1..=16u64).map(|n| binomial(n + 8, 8) * (n + 2)).sum();
+        assert_eq!(checked, expected_checks);
+        assert!(
+            accepted > 0 && accepted < checked,
+            "{accepted} of {checked}"
+        );
     }
 }

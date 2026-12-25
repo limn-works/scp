@@ -37,7 +37,7 @@ hex = { workspace = true }
 # Round-trips encode and decode over generated preimages of all four kinds.
 # Without the default `fork` and `timeout` features, which pull in process
 # APIs that do not build for wasm32: the crate's tests compile for the browser
-# target too (`17-persistence-and-storage.md` §17.8; SCP-311).
+# target too (`17-persistence-and-storage.md` §17.8; SCP-392 criterion 2).
 proptest = { version = "1", default-features = false, features = ["std", "bit-set"] }
 # Compile-time proof that no Default, Deserialize or From impl builds a
 # ValidatedChain or a ReplayedState (tests/kel/construction.rs).

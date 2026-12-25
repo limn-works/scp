@@ -89,7 +89,7 @@ const WRONG_KEY_TYPE_CODE = "SCP-CRYPTO-4060";
 /**
  * Thrown by {@link WebCryptoCustody.generateKeypair} for `"p256-key-event"`: the
  * browser client never mints a key-event key through `generateKeypair`, and that
- * type is not a `CustodyKeyType`. SCP-311 and SCP-312 own the browser's
+ * type is not a `CustodyKeyType`. SCP-392 criterion 1 and SCP-312 own the browser's
  * key-event signer (SCP-345 AC19). It is a {@link CryptoError} with code
  * `SCP-CRYPTO-4060`, the code the native SDKs report for a wrong key type.
  */

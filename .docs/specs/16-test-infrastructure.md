@@ -1310,6 +1310,9 @@ macro_rules! next_set_custody_conformance {
 
             #[tokio::test]
             async fn restore_refuses_commitment_mismatch() {
+                // `restore` takes the artifact, the expected commitment and a
+                // `RestorePurpose`, `Rotation` or `Probe`, and each branch
+                // below runs under both purposes.
                 // On a headless custody, `restore` of a Shamir or paper
                 // artifact against an expected commitment other than the one
                 // its key derives returns `NextSetCustodyError::CommitmentMismatch`.

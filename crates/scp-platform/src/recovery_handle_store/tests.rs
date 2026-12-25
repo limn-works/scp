@@ -1,6 +1,6 @@
 //! Tests for the SDK's local store-set member and the one-writer lease
 //! (`09-security-model.md` §9.7.4.2 R10, `17-persistence-and-storage.md`
-//! §17.3 and §17.8; SCP-311). The store set's own rules are tested in
+//! §17.3 and §17.8; SCP-392 criterion 2). The store set's own rules are tested in
 //! `scp_kel::recovery_store`.
 
 use std::collections::HashMap;

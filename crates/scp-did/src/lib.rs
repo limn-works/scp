@@ -32,8 +32,8 @@ mod node_url;
 pub use custody_offer::{
     CustodyCoResidence, CustodyColumn, CustodyCopyHolder, CustodyDisclosure,
     CustodyDisclosureError, CustodyFourCellOutcome, CustodyOffer, CustodyProfile,
-    CustodySeparation, PreRotationResidence, RpDomainRefusal, RpOrigin, RpOriginConfig,
-    RpOriginError,
+    CustodySeparation, HeadlessNextSetError, PreRotationResidence, RpDomainRefusal, RpOrigin,
+    RpOriginConfig, RpOriginError, check_headless_next_set, quorums_overlap,
 };
 pub use document::{
     ABSENT_BRIDGE_TARGET, BridgeTarget, DidDocument, DidError, DidRotationEvent, MigrationProof,

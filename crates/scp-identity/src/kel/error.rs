@@ -194,14 +194,16 @@ pub enum IdentityError {
     },
 
     /// SCP-IDENT-1121. The method of the next-set custody `create` was handed
-    /// does not conform on the config's `CustodyProfile`, while another
-    /// method is offered on that profile, so `create` generated no key
-    /// (`09-security-model.md` §9.7.4.1 item 4). Where no method is offered
-    /// on the profile, `create` returns
-    /// [`NoIndependentSubstrate`](Self::NoIndependentSubstrate) instead.
+    /// is not admitted on the config's `CustodyProfile`, while another method
+    /// is admitted on that profile, shipped or caller-supplied, so `create`
+    /// generated no key (`09-security-model.md` §9.7.4.1 item 4). On
+    /// `Headless` the floor rule of §9.7.4.1 item 4, "The headless floor in a
+    /// set", decides the code. Where no method is admitted on the profile,
+    /// `create` returns [`NoIndependentSubstrate`](Self::NoIndependentSubstrate)
+    /// instead.
     #[error(
-        "the next-set custody's method does not conform on this custody profile, \
-         and another method is offered there"
+        "the next-set custody's method is not admitted on this custody profile, \
+         and another method is admitted there"
     )]
     MethodNotOfferedOnProfile,
 

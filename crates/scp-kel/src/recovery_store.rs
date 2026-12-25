@@ -1,6 +1,6 @@
 //! The store set a pending recovery handle lives in
 //! (`09-security-model.md` §9.7.4.2 R10, `17-persistence-and-storage.md`
-//! §17.3 and §17.8; SCP-311).
+//! §17.3 and §17.8; SCP-392 criterion 2).
 //!
 //! A pre-rotation credential keys one store set. Its possible members are the
 //! platform-account synced store, the credential's `WebAuthn` `largeBlob`
