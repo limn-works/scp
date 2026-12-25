@@ -2401,7 +2401,7 @@ mod tests {
                 .iter()
                 .cloned()
                 .collect(),
-            ..scp_core::context::ContextParams::for_test()
+            ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(creator))
         };
         crate::runtime()
             .block_on(supervisor.create_context(
@@ -2865,7 +2865,7 @@ mod tests {
                 scp_core::context::params::Capability::new("messages:read")
                     .expect("known capability"),
             ],
-            ..scp_core::context::ContextParams::for_test()
+            ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(actor_creator.to_owned()))
         };
         crate::runtime()
             .block_on(supervisor.create_context(
@@ -3014,7 +3014,7 @@ mod tests {
                 scp_core::context::params::Capability::new("messages:read")
                     .expect("known capability"),
             ],
-            ..scp_core::context::ContextParams::for_test()
+            ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(agent.to_owned()))
         };
         crate::runtime()
             .block_on(supervisor.create_context(

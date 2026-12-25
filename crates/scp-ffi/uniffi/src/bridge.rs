@@ -2106,17 +2106,63 @@ pub enum MemoryScope {
     Full,
 }
 
-/// Governance model for context administration.
+/// A context's governance policy (spec 05 §5.13.3, "Governance policy").
 ///
-/// See spec §5.3 (Capability Ceiling Governance).
+/// Every field is required. A `SingleAdmin` context's admin is its creator,
+/// so the variant names none. The `Majority` and `Unanimity` voters are the
+/// members holding `governance:vote`, so the policy names no voter list.
 #[derive(Debug, Clone, uniffi::Enum)]
-pub enum GovernanceModel {
-    /// Single admin with unilateral control over governance decisions.
+pub enum GovernancePolicy {
+    /// The creator governs alone.
     SingleAdmin,
-    /// N-of-M multisig governance (threshold defined in context params).
-    Multisig,
-    /// Token-weighted voting governance.
-    TokenVoting,
+    /// `threshold` of `signers` approve.
+    Threshold {
+        /// The signer DIDs. Creation sorts them and refuses a repeat.
+        signers: Vec<String>,
+        /// Approvals required, `1..=signers.len()`.
+        threshold: u32,
+        /// Voting window in seconds, `300..=604_800`.
+        voting_window_secs: u64,
+    },
+    /// A majority of the members holding `governance:vote` approve.
+    Majority {
+        /// Voting window in seconds, `300..=604_800`.
+        voting_window_secs: u64,
+        /// Minimum participation in basis points, `1..=10_000`.
+        min_participation_bps: u32,
+    },
+    /// Every member holding `governance:vote` approves.
+    Unanimity {
+        /// Voting window in seconds, `300..=604_800`.
+        voting_window_secs: u64,
+    },
+}
+
+impl From<GovernancePolicy> for scp_ffi_common::context_params::GovernanceInput {
+    fn from(policy: GovernancePolicy) -> Self {
+        match policy {
+            GovernancePolicy::SingleAdmin => Self::SingleAdmin,
+            GovernancePolicy::Threshold {
+                signers,
+                threshold,
+                voting_window_secs,
+            } => Self::Threshold {
+                signers,
+                threshold,
+                voting_window_secs,
+            },
+            GovernancePolicy::Majority {
+                voting_window_secs,
+                min_participation_bps,
+            } => Self::Majority {
+                voting_window_secs,
+                min_participation_bps,
+            },
+            GovernancePolicy::Unanimity { voting_window_secs } => {
+                Self::Unanimity { voting_window_secs }
+            }
+        }
+    }
 }
 
 /// Context processing mode. Immutable after creation.
@@ -2226,8 +2272,8 @@ pub struct ContextParams {
     /// Ceiling mutability policy — `Immutable` (default) or `Governed`.
     /// See spec §5.3.
     pub ceiling_policy: CeilingPolicy,
-    /// Governance model for this context.
-    pub governance: GovernanceModel,
+    /// Governance policy for this context (spec 05 §5.13.3). Required.
+    pub governance: GovernancePolicy,
     /// Memory scope governing key destruction on close.
     pub memory_scope: MemoryScope,
     /// Optional time-to-live in seconds (0 = no TTL).
@@ -7420,9 +7466,12 @@ pub struct BatchPublishResult {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Converts bridge `ContextParams` to scp-core `ContextParams`.
+/// Converts bridge `ContextParams` to scp-core `ContextParams` for a
+/// context `creator` creates: a `SingleAdmin` policy names `creator` as its
+/// admin (spec 05 §5.13.3).
 fn bridge_params_to_core(
     params: &ContextParams,
+    creator: &scp_did::DID,
 ) -> Result<scp_core::context::ContextParams, ScpError> {
     // Convert UniFFI bridge enums/fields to canonical string values for the
     // shared context-params builder (#1447).
@@ -7440,12 +7489,6 @@ fn bridge_params_to_core(
         MemoryScope::Ephemeral => "ephemeral",
         MemoryScope::Summary => "summary",
         MemoryScope::Full => "full",
-    };
-
-    let governance_str = match params.governance {
-        GovernanceModel::SingleAdmin => "single_admin",
-        GovernanceModel::Multisig => "multisig",
-        GovernanceModel::TokenVoting => "token_voting",
     };
 
     let promotion_policy_str = if params.promotable {
@@ -7474,7 +7517,7 @@ fn bridge_params_to_core(
         ceiling_policy: ceiling_policy_str.to_owned(),
         promotion_policy: promotion_policy_str.to_owned(),
         memory_scope: memory_scope_str.to_owned(),
-        governance: governance_str.to_owned(),
+        governance: params.governance.clone().into(),
         ttl,
         min_protocol_version,
         max_chain_depth: params.max_chain_depth,
@@ -7487,15 +7530,12 @@ fn bridge_params_to_core(
         pseudonym_rotation: params.pseudonym_rotation.map(Into::into),
         // Named so a new common field does not compile until this bridge
         // reads it.
-        governance_threshold: None,
-        governance_signers: None,
-        governance_voters: None,
         roles: Vec::new(),
         outlets: Vec::new(),
         template_id: None,
     };
 
-    scp_ffi_common::context_params::build_context_params(&common).map_err(|e| {
+    scp_ffi_common::context_params::build_context_params(&common, creator).map_err(|e| {
         ScpError::Validation {
             msg: e.to_string(),
             code: e.code().to_owned(),
@@ -9951,13 +9991,18 @@ pub fn metadata_record_from_json(json_str: String) -> Result<String, ScpError> {
 // Context template inspection (§5.14, #615)
 // ---------------------------------------------------------------------------
 
-/// Returns the canonical `ContextParams` for a given template ID as JSON.
+/// Returns the canonical `ContextParams` for a given template ID as JSON,
+/// for a context `creator_did` creates.
+///
+/// Every template governs under
+/// `SingleAdmin`, whose admin at creation is the creator (spec 05 §5.13.3).
 #[uniffi::export]
-pub fn template_get_params(template_id: String) -> Result<String, ScpError> {
+pub fn template_get_params(template_id: String, creator_did: String) -> Result<String, ScpError> {
     use scp_core::context::templates::template_params;
 
     let tid = parse_template_id_uniffi(&template_id)?;
-    let params = template_params(&tid);
+    validate_did(&creator_did)?;
+    let params = template_params(&tid, &scp_did::DID(creator_did));
     serde_json::to_string(&params).map_err(|e| ScpError::Validation {
         msg: format!("failed to serialize template params: {e}"),
         code: codes::VALID_7001.to_owned(),
@@ -10902,7 +10947,8 @@ impl Scp {
                 let context_id = scp_ffi_common::generate_context_id();
 
                 // Convert bridge ContextParams to scp-core ContextParams.
-                let core_params = bridge_params_to_core(&params)?;
+                let core_params =
+                    bridge_params_to_core(&params, &scp_did::DID(identity.did.clone()))?;
                 // Retain a clone for the FFI handle — finalize_close needs the real
                 // memory_scope to decide key destruction behavior.
                 let retained_core_params = core_params.clone();
@@ -20268,7 +20314,7 @@ mod tests {
             // A create must declare a non-empty ceiling (construction.md M2).
             ceiling: vec!["messages:read".to_owned()],
             ceiling_policy: CeilingPolicy::Immutable,
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernancePolicy::SingleAdmin,
             memory_scope: MemoryScope::Ephemeral,
             ttl_seconds: 0,
             promotable: false,
@@ -20292,7 +20338,9 @@ mod tests {
     fn bridge_params_carry_pseudonym_rotation_policy() {
         let mut params = encrypted_join_test_params();
         assert_eq!(
-            bridge_params_to_core(&params).unwrap().pseudonym_rotation,
+            bridge_params_to_core(&params, &scp_did::DID::from("did:dht:creator"))
+                .unwrap()
+                .pseudonym_rotation,
             None
         );
 
@@ -20301,7 +20349,9 @@ mod tests {
             on_membership_change: true,
         });
         assert_eq!(
-            bridge_params_to_core(&params).unwrap().pseudonym_rotation,
+            bridge_params_to_core(&params, &scp_did::DID::from("did:dht:creator"))
+                .unwrap()
+                .pseudonym_rotation,
             Some(scp_core::context::PseudonymRotationPolicy {
                 interval_secs: Some(3600),
                 on_membership_change: true,
@@ -20319,7 +20369,7 @@ mod tests {
             },
         ] {
             params.pseudonym_rotation = Some(invalid);
-            match bridge_params_to_core(&params) {
+            match bridge_params_to_core(&params, &scp_did::DID::from("did:dht:creator")) {
                 Err(ScpError::Validation { code, .. }) => assert_eq!(code, codes::VALID_7000),
                 other => panic!("expected SCP-VALID-7000 for {invalid:?}, got {other:?}"),
             }
@@ -27744,7 +27794,7 @@ mod tests {
                 "ctx-events-resource".to_owned(),
                 scp_core::context::ContextParams {
                     ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-                    ..scp_core::context::ContextParams::for_test()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(creator))
                 },
                 scp_did::DID(creator.to_owned()),
                 None,
@@ -29170,7 +29220,9 @@ mod tests {
                 "ctx-denial".to_owned(),
                 scp_core::context::ContextParams {
                     ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-                    ..scp_core::context::ContextParams::for_test()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(
+                        "did:dht:z6MkDenialCreator".to_owned(),
+                    ))
                 },
                 scp_did::DID("did:dht:z6MkDenialCreator".to_owned()),
                 None,
@@ -29262,7 +29314,7 @@ mod tests {
                         scp_core::context::roles::Capability::MessagesRead,
                         scp_core::context::roles::Capability::OutletCallAll,
                     ],
-                    ..scp_core::context::ContextParams::for_test()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(issuer.clone()))
                 },
                 scp_did::DID(issuer.clone()),
                 None,
@@ -29409,7 +29461,7 @@ mod tests {
                         scp_core::context::roles::Capability::MessagesRead,
                         scp_core::context::roles::Capability::OutletCallAll,
                     ],
-                    ..scp_core::context::ContextParams::for_test()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(issuer.clone()))
                 },
                 scp_did::DID(issuer.clone()),
                 None,
@@ -29558,7 +29610,7 @@ mod tests {
                         scp_core::context::roles::Capability::OutletCallAll,
                         scp_core::context::roles::Capability::ContextClose,
                     ],
-                    ..scp_core::context::ContextParams::for_test()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(issuer.clone()))
                 },
                 scp_did::DID(issuer.clone()),
                 None,
@@ -30168,7 +30220,9 @@ mod tests {
                         scp_core::context::roles::Capability::MessagesRead,
                         scp_core::context::roles::Capability::MessagesWrite,
                     ],
-                    ..scp_core::context::ContextParams::for_test()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(
+                        "did:dht:z6MkSubscriber".to_owned(),
+                    ))
                 },
                 scp_did::DID("did:dht:z6MkSubscriber".to_owned()),
                 None,
@@ -30312,7 +30366,9 @@ mod tests {
                         scp_core::context::roles::Capability::OutletCallAll,
                         scp_core::context::roles::Capability::OutletRegister,
                     ],
-                    ..scp_core::context::ContextParams::for_test()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(
+                        "did:dht:z6MkSubscriber".to_owned(),
+                    ))
                 },
                 scp_did::DID("did:dht:z6MkSubscriber".to_owned()),
                 None,
@@ -32671,7 +32727,7 @@ mod tests {
                         .unwrap_or_else(|| panic!("test ceiling entry {entry:?} must parse"))
                 })
                 .collect(),
-            ..scp_core::context::ContextParams::for_test()
+            ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(creator_did))
         };
         // `scp_test()` attaches no supervisor, so a fixture that never calls
         // `context_create` has no actor to answer the live reads. Attach one
@@ -33672,7 +33728,7 @@ mod tests {
                     scp_core::context::roles::Capability::new("messages:read")
                         .expect("messages:read parses"),
                 ],
-                ..scp_core::context::ContextParams::for_test()
+                ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(owner.did()))
             },
             scp_did::DID(owner.did()),
             None,
@@ -33814,7 +33870,7 @@ mod tests {
                     scp_core::context::roles::Capability::MessagesRead,
                     scp_core::context::roles::Capability::OutletRegister,
                 ],
-                ..scp_core::context::ContextParams::for_test()
+                ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(owner.did()))
             },
             scp_did::DID(owner.did()),
             None,
@@ -34448,7 +34504,7 @@ mod tests {
                 mode: ContextMode::Encrypted,
                 ceiling: ceiling.iter().map(|s| (*s).to_owned()).collect(),
                 ceiling_policy: CeilingPolicy::Immutable,
-                governance: GovernanceModel::SingleAdmin,
+                governance: GovernancePolicy::SingleAdmin,
                 memory_scope: MemoryScope::Ephemeral,
                 ttl_seconds: 0,
                 promotable: false,

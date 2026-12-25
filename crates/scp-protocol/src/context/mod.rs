@@ -45,10 +45,10 @@ pub use export::{EXPORT_SCOPE_TAG_FULL, EXPORT_SCOPE_TAG_PUBLIC};
 pub use governance::{
     AccessScope, CheckpointAttestationStatus, ConflictResolution, CosignedCheckpoint,
     GovernanceAction, GovernanceContext, GovernanceEngine, GovernanceError, GovernanceEvent,
-    GovernanceModelConfig, GovernanceProposal, GovernanceReconfigAction, KeyResolver, ProposalId,
-    ProposalStatus, ProposeIntent, RejectionReason, SignedVote, VoteIntent, VoteType,
-    actions_conflict, compute_proposal_id, signed_vote, verify_proposal_votes, verify_vote,
-    vote_signing_digest,
+    GovernanceModelConfig, GovernancePolicyError, GovernanceProposal, GovernanceReconfigAction,
+    KeyResolver, ProposalId, ProposalStatus, ProposeIntent, RejectionReason, SignedVote,
+    VoteIntent, VoteType, actions_conflict, compute_proposal_id, signed_vote,
+    verify_proposal_votes, verify_vote, vote_signing_digest,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use governance::{GovernanceEngineRawKey, sign_vote};
@@ -66,11 +66,11 @@ pub use metadata::{
 pub use nesting::{compute_ceiling_intersection, validate_child_ttl, validate_nesting_depth};
 pub use node_address::{NODE_BRIDGE_LEN, NodeAddress, NodeAddressError, NodeBridge};
 pub use params::{
-    Capability, CeilingPolicy, ContextMode, ContextParams, FieldVisibility, GovernanceModel,
-    MemoryScope, MetadataVisibilityPolicy, OutletRegistration,
-    PSEUDONYM_MIN_ROTATION_INTERVAL_SECS, ProjectionOverride, ProjectionPolicy, ProjectionRule,
-    PromotionPolicy, PseudonymRotationPolicy, PseudonymRotationPolicyError, PublicMetadata,
-    RoleDefinition, RuntimeMetadata, TemplateId, decode_protocol_version, encode_protocol_version,
+    Capability, CeilingPolicy, ContextMode, ContextParams, FieldVisibility, MemoryScope,
+    MetadataVisibilityPolicy, OutletRegistration, PSEUDONYM_MIN_ROTATION_INTERVAL_SECS,
+    ProjectionOverride, ProjectionPolicy, ProjectionRule, PromotionPolicy, PseudonymRotationPolicy,
+    PseudonymRotationPolicyError, PublicGovernanceModel, PublicMetadata, RoleDefinition,
+    RuntimeMetadata, TemplateId, decode_protocol_version, encode_protocol_version,
 };
 pub use roles::{
     CapabilityCeiling, ContextRoleState, RoleAssignment, RoleError, UcanAttestation, UcanToken,

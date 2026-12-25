@@ -740,7 +740,7 @@ pub async fn close_context_with_key(
     // Gate: multi-admin models must use governance path (SCP-270, ADR-031).
     if !matches!(
         cell.handle.params().governance,
-        scp_protocol::context::params::GovernanceModel::SingleAdmin
+        scp_protocol::context::governance::GovernanceModelConfig::SingleAdmin { .. }
     ) {
         return Err(ContextError::PermissionDenied(
             "multi-admin contexts must close through governance \
@@ -1671,12 +1671,17 @@ fn rollback_join_economy_ticket(
 pub async fn create_context(
     deps: &ActorDeps,
     context_id: String,
-    params: ContextParams,
+    mut params: ContextParams,
     creator_did: DID,
     local_pseudonym: Option<[u8; 32]>,
     relay_urls: Vec<String>,
     first_state: &FirstStateRollback,
 ) -> Result<SpawnedContext, ContextCreationError> {
+    // Spec 05 §5.13.3: a policy's signers are in ascending order of their
+    // text forms' UTF-8 bytes. Creation writes them in that order, so the
+    // genesis params, the `governance_policy_hash` and every member's decode
+    // agree; a repeated signer stays repeated, for validation to refuse.
+    params.governance.sort_signers();
     // Every check that reads only `params` (construction.md M2's non-empty
     // ceiling, the §5.3.1.1 ceiling grammar, `min_protocol_version`, the
     // governance model, consequence rules, economic-policy metrics,
@@ -3719,13 +3724,13 @@ mod restore_reconcile_tests {
                 // Broadcast contexts only support `MemoryScope::Full`.
                 memory_scope: scp_protocol::context::params::MemoryScope::Full,
                 ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                ..ContextParams::for_test()
+                ..ContextParams::for_test_by(&scp_did::DID::from("did:dht:z6MkHarvestCreator"))
             }
         } else {
             ContextParams {
                 mode: ContextMode::Encrypted,
                 ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                ..ContextParams::for_test()
+                ..ContextParams::for_test_by(&scp_did::DID::from("did:dht:z6MkHarvestCreator"))
             }
         };
         let pseudonym = if is_broadcast { None } else { Some([7u8; 32]) };
@@ -3767,7 +3772,9 @@ mod restore_reconcile_tests {
                 ContextParams {
                     mode: ContextMode::Encrypted,
                     ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                    ..ContextParams::for_test()
+                    ..ContextParams::for_test_by(&scp_did::DID::from(
+                        "did:dht:z6MkPersistFailureCreator",
+                    ))
                 },
                 DID("did:dht:z6MkPersistFailureCreator".to_owned()),
                 Some([7u8; 32]),
@@ -3836,7 +3843,8 @@ mod restore_reconcile_tests {
     /// `GovernanceVote`.)
     #[tokio::test]
     async fn self_service_join_admits_named_signer_under_proposeless_ceiling() {
-        use scp_protocol::context::params::{CeilingPolicy, GovernanceModel};
+        use scp_protocol::context::governance::GovernanceModelConfig;
+        use scp_protocol::context::params::CeilingPolicy;
         use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
 
         let supervisor = build_supervisor(Box::new(SharedCapture(Arc::new(
@@ -3855,15 +3863,18 @@ mod restore_reconcile_tests {
             Capability::GovernancePropose,
             Capability::GovernanceVote,
         ];
-        let params = ContextParams {
+        let mut params = ContextParams {
             ceiling: full.clone(),
             ceiling_policy: CeilingPolicy::Governed,
-            governance: GovernanceModel::Threshold {
+            governance: GovernanceModelConfig::Threshold {
                 threshold: 1,
                 signers: vec![owner.clone(), joiner.clone()],
+                voting_window_secs: 86_400,
             },
             ..ContextParams::for_test()
         };
+        // Creation writes the signers in ascending order (spec 05 §5.13.3).
+        params.governance.sort_signers();
         let mut state =
             scp_runtime_core::context::actor::state::PerContextState::new_for_test_encrypted(
                 [0x4Eu8; 32],
@@ -4023,7 +4034,7 @@ mod restore_reconcile_tests {
         let params = || ContextParams {
             mode: ContextMode::Encrypted,
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ..ContextParams::for_test()
+            ..ContextParams::for_test_by(&scp_did::DID::from("did:dht:z6MkShutdownCreate"))
         };
         let creator = || DID("did:dht:z6MkShutdownCreate".to_owned());
 
@@ -4174,7 +4185,7 @@ mod restore_reconcile_tests {
         let params = || ContextParams {
             mode: ContextMode::Encrypted,
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ..ContextParams::for_test()
+            ..ContextParams::for_test_by(&scp_did::DID::from("did:dht:z6MkDuplicateCreate"))
         };
         let creator = || DID("did:dht:z6MkDuplicateCreate".to_owned());
         let deps = supervisor
@@ -4502,7 +4513,9 @@ mod restore_reconcile_tests {
                 ContextParams {
                     mode: ContextMode::Encrypted,
                     ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                    ..ContextParams::for_test()
+                    ..ContextParams::for_test_by(&scp_did::DID::from(
+                        "did:dht:z6MkShutdownKeepsLog",
+                    ))
                 },
                 DID("did:dht:z6MkShutdownKeepsLog".to_owned()),
                 Some([7u8; 32]),
@@ -4576,7 +4589,7 @@ mod restore_reconcile_tests {
                 ContextParams {
                     mode: ContextMode::Encrypted,
                     ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                    ..ContextParams::for_test()
+                    ..ContextParams::for_test_by(&owner)
                 },
                 owner.clone(),
                 Some([7u8; 32]),
@@ -5683,7 +5696,7 @@ mod restore_reconcile_tests {
                 ContextParams {
                     mode: ContextMode::Encrypted,
                     ceiling: vec![Capability::MessagesRead, Capability::GovernancePropose],
-                    ..ContextParams::for_test()
+                    ..ContextParams::for_test_by(&admin)
                 },
                 admin.clone(),
                 Some([7u8; 32]),
@@ -5873,7 +5886,7 @@ mod restore_reconcile_tests {
                             Capability::GovernancePropose,
                             Capability::MemberRemove,
                         ],
-                        ..ContextParams::for_test()
+                        ..ContextParams::for_test_by(&admin)
                     },
                     admin.clone(),
                     Some([7u8; 32]),
@@ -5928,7 +5941,7 @@ mod restore_reconcile_tests {
 
             if departs {
                 supervisor
-                    .leave_context(&handle, &bob, &bob)
+                    .leave_context(handle.context_id(), &bob, &bob)
                     .await
                     .expect("bob departs");
             } else {

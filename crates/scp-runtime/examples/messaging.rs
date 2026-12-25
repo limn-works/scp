@@ -89,7 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mls_key_package_bytes: Some(manager.mint_attested_key_package(&bob, &bob_signer).await?),
     };
     manager
-        .join_context(&handle, bob_key_package, None, None)
+        .join_context(handle.context_id(), bob_key_package, None, None)
         .await?;
     println!("Bob joined the context.");
 
@@ -133,7 +133,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 8. Bob leaves the context.
-    manager.leave_context(&handle, &bob, &bob).await?;
+    manager
+        .leave_context(handle.context_id(), &bob, &bob)
+        .await?;
     println!("\nBob left the context.");
 
     let members = manager.member_dids("chat-demo").await;

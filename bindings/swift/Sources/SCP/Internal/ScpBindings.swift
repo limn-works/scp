@@ -10075,9 +10075,9 @@ public struct ContextParams {
      */
     public var ceilingPolicy: CeilingPolicy
     /**
-     * Governance model for this context.
+     * Governance policy for this context (spec 05 §5.13.3). Required.
      */
-    public var governance: GovernanceModel
+    public var governance: GovernancePolicy
     /**
      * Memory scope governing key destruction on close.
      */
@@ -10163,8 +10163,8 @@ public struct ContextParams {
          * See spec §5.3.
          */ceilingPolicy: CeilingPolicy, 
         /**
-         * Governance model for this context.
-         */governance: GovernanceModel, 
+         * Governance policy for this context (spec 05 §5.13.3). Required.
+         */governance: GovernancePolicy, 
         /**
          * Memory scope governing key destruction on close.
          */memoryScope: MemoryScope, 
@@ -10329,7 +10329,7 @@ public struct FfiConverterTypeContextParams: FfiConverterRustBuffer {
                 mode: FfiConverterTypeContextMode.read(from: &buf), 
                 ceiling: FfiConverterSequenceString.read(from: &buf), 
                 ceilingPolicy: FfiConverterTypeCeilingPolicy.read(from: &buf), 
-                governance: FfiConverterTypeGovernanceModel.read(from: &buf), 
+                governance: FfiConverterTypeGovernancePolicy.read(from: &buf), 
                 memoryScope: FfiConverterTypeMemoryScope.read(from: &buf), 
                 ttlSeconds: FfiConverterUInt64.read(from: &buf), 
                 promotable: FfiConverterBool.read(from: &buf), 
@@ -10349,7 +10349,7 @@ public struct FfiConverterTypeContextParams: FfiConverterRustBuffer {
         FfiConverterTypeContextMode.write(value.mode, into: &buf)
         FfiConverterSequenceString.write(value.ceiling, into: &buf)
         FfiConverterTypeCeilingPolicy.write(value.ceilingPolicy, into: &buf)
-        FfiConverterTypeGovernanceModel.write(value.governance, into: &buf)
+        FfiConverterTypeGovernancePolicy.write(value.governance, into: &buf)
         FfiConverterTypeMemoryScope.write(value.memoryScope, into: &buf)
         FfiConverterUInt64.write(value.ttlSeconds, into: &buf)
         FfiConverterBool.write(value.promotable, into: &buf)
@@ -16555,53 +16555,85 @@ extension FfiTlsMode: Equatable, Hashable {}
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 /**
- * Governance model for context administration.
+ * A context's governance policy (spec 05 §5.13.3, "Governance policy").
  *
- * See spec §5.3 (Capability Ceiling Governance).
+ * Every field is required. A `SingleAdmin` context's admin is its creator,
+ * so the variant names none. The `Majority` and `Unanimity` voters are the
+ * members holding `governance:vote`, so the policy names no voter list.
  */
 
-public enum GovernanceModel {
+public enum GovernancePolicy {
     
     /**
-     * Single admin with unilateral control over governance decisions.
+     * The creator governs alone.
      */
     case singleAdmin
     /**
-     * N-of-M multisig governance (threshold defined in context params).
+     * `threshold` of `signers` approve.
      */
-    case multisig
+    case threshold(
+        /**
+         * The signer DIDs. Creation sorts them and refuses a repeat.
+         */signers: [String], 
+        /**
+         * Approvals required, `1..=signers.len()`.
+         */threshold: UInt32, 
+        /**
+         * Voting window in seconds, `300..=604_800`.
+         */votingWindowSecs: UInt64
+    )
     /**
-     * Token-weighted voting governance.
+     * A majority of the members holding `governance:vote` approve.
      */
-    case tokenVoting
+    case majority(
+        /**
+         * Voting window in seconds, `300..=604_800`.
+         */votingWindowSecs: UInt64, 
+        /**
+         * Minimum participation in basis points, `1..=10_000`.
+         */minParticipationBps: UInt32
+    )
+    /**
+     * Every member holding `governance:vote` approves.
+     */
+    case unanimity(
+        /**
+         * Voting window in seconds, `300..=604_800`.
+         */votingWindowSecs: UInt64
+    )
 }
 
 
 #if compiler(>=6)
-extension GovernanceModel: Sendable {}
+extension GovernancePolicy: Sendable {}
 #endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeGovernanceModel: FfiConverterRustBuffer {
-    typealias SwiftType = GovernanceModel
+public struct FfiConverterTypeGovernancePolicy: FfiConverterRustBuffer {
+    typealias SwiftType = GovernancePolicy
 
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> GovernanceModel {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> GovernancePolicy {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         
         case 1: return .singleAdmin
         
-        case 2: return .multisig
+        case 2: return .threshold(signers: try FfiConverterSequenceString.read(from: &buf), threshold: try FfiConverterUInt32.read(from: &buf), votingWindowSecs: try FfiConverterUInt64.read(from: &buf)
+        )
         
-        case 3: return .tokenVoting
+        case 3: return .majority(votingWindowSecs: try FfiConverterUInt64.read(from: &buf), minParticipationBps: try FfiConverterUInt32.read(from: &buf)
+        )
+        
+        case 4: return .unanimity(votingWindowSecs: try FfiConverterUInt64.read(from: &buf)
+        )
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
 
-    public static func write(_ value: GovernanceModel, into buf: inout [UInt8]) {
+    public static func write(_ value: GovernancePolicy, into buf: inout [UInt8]) {
         switch value {
         
         
@@ -16609,13 +16641,23 @@ public struct FfiConverterTypeGovernanceModel: FfiConverterRustBuffer {
             writeInt(&buf, Int32(1))
         
         
-        case .multisig:
+        case let .threshold(signers,threshold,votingWindowSecs):
             writeInt(&buf, Int32(2))
+            FfiConverterSequenceString.write(signers, into: &buf)
+            FfiConverterUInt32.write(threshold, into: &buf)
+            FfiConverterUInt64.write(votingWindowSecs, into: &buf)
+            
         
-        
-        case .tokenVoting:
+        case let .majority(votingWindowSecs,minParticipationBps):
             writeInt(&buf, Int32(3))
+            FfiConverterUInt64.write(votingWindowSecs, into: &buf)
+            FfiConverterUInt32.write(minParticipationBps, into: &buf)
+            
         
+        case let .unanimity(votingWindowSecs):
+            writeInt(&buf, Int32(4))
+            FfiConverterUInt64.write(votingWindowSecs, into: &buf)
+            
         }
     }
 }
@@ -16624,19 +16666,19 @@ public struct FfiConverterTypeGovernanceModel: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeGovernanceModel_lift(_ buf: RustBuffer) throws -> GovernanceModel {
-    return try FfiConverterTypeGovernanceModel.lift(buf)
+public func FfiConverterTypeGovernancePolicy_lift(_ buf: RustBuffer) throws -> GovernancePolicy {
+    return try FfiConverterTypeGovernancePolicy.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeGovernanceModel_lower(_ value: GovernanceModel) -> RustBuffer {
-    return FfiConverterTypeGovernanceModel.lower(value)
+public func FfiConverterTypeGovernancePolicy_lower(_ value: GovernancePolicy) -> RustBuffer {
+    return FfiConverterTypeGovernancePolicy.lower(value)
 }
 
 
-extension GovernanceModel: Equatable, Hashable {}
+extension GovernancePolicy: Equatable, Hashable {}
 
 
 
@@ -21241,12 +21283,15 @@ public func syncGetPolicy() -> SyncPolicyResult  {
 })
 }
 /**
- * Returns the canonical `ContextParams` for a given template ID as JSON.
+ * Returns the canonical `ContextParams` for a given template ID as JSON,
+ * for a context `creator_did` creates: every template governs under
+ * `SingleAdmin`, whose admin at creation is the creator (spec 05 §5.13.3).
  */
-public func templateGetParams(templateId: String)throws  -> String  {
+public func templateGetParams(templateId: String, creatorDid: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeScpError_lift) {
     uniffi_scp_ffi_uniffi_fn_func_template_get_params(
-        FfiConverterString.lower(templateId),$0
+        FfiConverterString.lower(templateId),
+        FfiConverterString.lower(creatorDid),$0
     )
 })
 }
@@ -21521,7 +21566,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_func_sync_get_policy() != 57484) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_func_template_get_params() != 28014) {
+    if (uniffi_scp_ffi_uniffi_checksum_func_template_get_params() != 54056) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_func_testing_p256_ecdh() != 58120) {

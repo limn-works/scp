@@ -1912,6 +1912,12 @@ mod tests {
             let params = PyDict::new(py);
             params.set_item("ceiling", vec!["messages:read"]).unwrap();
             params
+                .set_item(
+                    "governance",
+                    crate::runtime::single_admin_governance_for_test(py),
+                )
+                .unwrap();
+            params
                 .set_item("capability_requirements", requirements.to_string())
                 .unwrap();
             let handle = scp.context_create(py, creator, &params)?;
@@ -2098,6 +2104,12 @@ mod tests {
                 let params = PyDict::new(py);
                 params
                     .set_item("ceiling", vec!["messages:read", "governance:propose"])
+                    .unwrap();
+                params
+                    .set_item(
+                        "governance",
+                        crate::runtime::single_admin_governance_for_test(py),
+                    )
                     .unwrap();
                 let handle =
                     Py::new(py, scp.context_create(py, &creator, &params).unwrap()).unwrap();

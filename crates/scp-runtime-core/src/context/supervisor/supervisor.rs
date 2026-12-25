@@ -13428,6 +13428,7 @@ impl Supervisor {
         let crash_window = self.begin_bootstrap_window(&context_id);
         let params = scp_protocol::context::templates::template_params(
             &scp_protocol::context::TemplateId::BilateralPersistent,
+            local_did,
         );
         let (create_result, first_state) = match self.build_actor_deps(local_did).await {
             Ok(deps) => {
@@ -16638,7 +16639,7 @@ impl Supervisor {
         // `InviteMemberOutcome` variant carrying the tracked proposal id.
         if !matches!(
             params.governance,
-            scp_protocol::context::params::GovernanceModel::SingleAdmin
+            scp_protocol::context::governance::GovernanceModelConfig::SingleAdmin { .. }
         ) {
             return Err(ContextError::InvalidState(
                 "invite_member: governed-context invitations are not yet implemented; only \
@@ -17909,7 +17910,7 @@ impl Supervisor {
         // delivery lives in a higher SDK layer. `into_params` carries the peer
         // out so callers that own the invitation path can lower the config
         // themselves; this engine entry rejects it instead of dropping it.
-        let (params, peer) = config.into_params();
+        let (params, peer) = config.into_params(&creator_did);
         if peer.is_some() {
             return Err(
                 scp_protocol::context::builder::ContextCreationError::BilateralPeerNotSupported,
@@ -17933,14 +17934,14 @@ impl Supervisor {
     /// Propagates [`ContextError`] from the handler.
     pub async fn join_context(
         self: &Arc<Self>,
-        handle: &crate::context::ContextHandle,
+        context_id: &str,
         key_package: scp_protocol::context::membership::KeyPackage,
         spending_ucan: Option<&scp_protocol::crypto::ucan::UcanToken>,
         local_pseudonym: Option<[u8; 32]>,
     ) -> Result<(), ContextError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let payload = Box::new(crate::context::actor::commands::JoinContextPayload {
-            context_id: handle.context_id().to_owned(),
+            context_id: context_id.to_owned(),
             key_package,
             spending_ucan: spending_ucan.cloned(),
             local_pseudonym,
@@ -17966,13 +17967,13 @@ impl Supervisor {
     /// Propagates [`ContextError`] from the handler.
     pub async fn leave_context(
         self: &Arc<Self>,
-        handle: &crate::context::ContextHandle,
+        context_id: &str,
         caller_did: &DID,
         member_did: &DID,
     ) -> Result<(), ContextError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let payload = Box::new(crate::context::actor::commands::LeaveContextPayload {
-            context_id: handle.context_id().to_owned(),
+            context_id: context_id.to_owned(),
             caller_did: caller_did.clone(),
             member_did: member_did.clone(),
         });

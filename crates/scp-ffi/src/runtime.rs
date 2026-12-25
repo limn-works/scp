@@ -2546,6 +2546,21 @@ pub fn remove_ffi_state(bi: &PyBridgeInstance, context_id: &str) {
 /// Panics when a `ceiling` entry fails the §5.4.2.1 capability parser, when the
 /// tokio runtime is unavailable, or when `create_context` rejects the request —
 /// each one is a broken test fixture rather than a condition under test.
+/// The `single_admin` governance policy a create call's params dict names
+/// (spec 05 §5.13.3): the bridge writes the creator as its admin.
+#[cfg(test)]
+#[allow(clippy::panic)] // A broken test fixture panics; production paths keep the deny.
+pub(crate) fn single_admin_governance_for_test(
+    py: pyo3::Python<'_>,
+) -> pyo3::Bound<'_, pyo3::types::PyDict> {
+    use pyo3::types::PyDictMethods as _;
+    let governance = pyo3::types::PyDict::new(py);
+    governance
+        .set_item("model", "single_admin")
+        .unwrap_or_else(|err| panic!("a str key and value convert: {err}"));
+    governance
+}
+
 #[cfg(test)]
 #[allow(clippy::panic)] // A broken test fixture panics; production paths keep the deny.
 pub(crate) fn create_supervisor_context_for_test(
@@ -2563,7 +2578,7 @@ pub(crate) fn create_supervisor_context_for_test(
         .collect();
     let params = scp_core::context::ContextParams {
         ceiling: capabilities,
-        ..scp_core::context::ContextParams::for_test()
+        ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(creator_did))
     };
     create_supervisor_context_with_params_for_test(bi, context_id, creator_did, params);
 }

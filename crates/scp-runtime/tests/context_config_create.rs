@@ -15,10 +15,8 @@ use std::time::Duration;
 
 use scp_did::DID;
 use scp_protocol::context::builder::ContextCreationError;
-use scp_protocol::context::governance::KeyResolver;
-use scp_protocol::context::params::{
-    Capability, ContextParams, GovernanceModel, MemoryScope, TemplateId,
-};
+use scp_protocol::context::governance::{GovernanceModelConfig, KeyResolver};
+use scp_protocol::context::params::{Capability, ContextParams, MemoryScope, TemplateId};
 use scp_protocol::context::{CeilingDeclaration, ContextError, ContextState};
 use scp_runtime_core::context::builder::{ContextEventLogProvider, ContextTransportProvider};
 use scp_runtime_core::context::supervisor::Supervisor;
@@ -162,7 +160,7 @@ async fn create_with_template_config_returns_active_handle() {
 
     // The handle's params must match the equivalent `from_template` path with
     // the TTL applied — proving `create` is a front-end over the same engine.
-    let mut expected = ContextParams::from_template(TemplateId::BilateralEphemeral);
+    let mut expected = ContextParams::from_template(TemplateId::BilateralEphemeral, &alice());
     expected.ttl = Some(Duration::from_mins(5));
     assert_eq!(handle.params(), &expected);
 }
@@ -180,7 +178,7 @@ async fn create_matches_create_context_for_equivalent_inputs() {
             peer: None,
         })
     };
-    let (lowered_params, _peer) = config.clone().into_params();
+    let (lowered_params, _peer) = config.clone().into_params(&alice());
 
     let via_create = manager
         .create("ctx-via-create".into(), config, alice(), None, Vec::new())
@@ -260,11 +258,11 @@ async fn create_without_peer_succeeds() {
     assert_eq!(handle.state(), ContextState::Active);
 }
 
-const fn explicit_config(ceiling: Vec<Capability>) -> ContextConfig {
+fn explicit_config(ceiling: Vec<Capability>) -> ContextConfig {
     ContextConfig::defaults(ContextCreation::Explicit {
         ceiling,
         roles: Vec::new(),
-        governance: GovernanceModel::SingleAdmin,
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
         memory_scope: MemoryScope::Ephemeral,
     })
 }
@@ -343,8 +341,7 @@ async fn create_with_non_empty_explicit_ceiling_succeeds() {
 fn params_with_ceiling(ceiling: Vec<Capability>) -> ContextParams {
     ContextParams {
         ceiling,
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     }
 }
 
@@ -490,5 +487,60 @@ async fn create_context_rejects_unsatisfiable_version_with_non_empty_ceiling() {
             ))
         ),
         "an unsatisfiable min_protocol_version must fail the version check; got {result:?}"
+    );
+}
+
+/// Creation sorts a `Threshold` policy's signers and refuses a repeated one
+/// (spec 05 §5.13.3), creating no context; the same signers listed out of
+/// order and without the repeat create a context whose stored policy holds
+/// them sorted.
+#[tokio::test]
+async fn create_rejects_threshold_with_repeated_signer() {
+    let manager = new_manager();
+    let threshold = |signers: Vec<DID>| ContextParams {
+        governance: GovernanceModelConfig::Threshold {
+            signers,
+            threshold: 1,
+            voting_window_secs: 86_400,
+        },
+        ..params_with_ceiling(vec![
+            Capability::MessagesRead,
+            Capability::GovernancePropose,
+            Capability::GovernanceVote,
+        ])
+    };
+    let bob = DID::from("did:dht:z6MkBob");
+
+    let repeated = manager
+        .create_context(
+            "ctx-repeated-signer".into(),
+            threshold(vec![bob.clone(), alice(), bob.clone()]),
+            alice(),
+            None,
+            Vec::new(),
+        )
+        .await;
+    let err = repeated.expect_err("a repeated signer must be refused");
+    assert!(err.to_string().contains("more than once"), "{err}");
+    assert!(matches!(
+        manager
+            .read_context_state_checked("ctx-repeated-signer")
+            .await,
+        Ok(None)
+    ));
+
+    let handle = manager
+        .create_context(
+            "ctx-sorted-signers".into(),
+            threshold(vec![bob.clone(), alice()]),
+            alice(),
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("distinct signers create");
+    assert_eq!(
+        handle.params().governance.signers(),
+        [alice(), bob].as_slice()
     );
 }

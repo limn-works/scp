@@ -37,7 +37,6 @@ use scp_protocol::context::membership::{
     ContextEvent, MembershipState, ReceiveBuffer, RedactedBytes,
 };
 use scp_protocol::context::outlets::interface::OutletInterface;
-use scp_protocol::context::params::GovernanceModel;
 use scp_protocol::context::params::OutletRegistration;
 use scp_protocol::context::roles::{Capability, ContextRoleState, RoleStateError};
 use scp_protocol::context::{ContextError, ContextParams, ContextState};
@@ -1988,18 +1987,20 @@ pub fn strip_event_payload(event: &ContextEvent) -> ContextEvent {
     }
 }
 
-/// Creates a governance engine from a [`GovernanceModel`] selector. The
-/// engine stores no admin and no signer set; it reads both from the role state.
+/// Creates a governance engine from a context's [`GovernanceModelConfig`]
+/// (spec 05 §5.13.3).
 ///
-/// This maps the creation-time `GovernanceModel` (which lives in
-/// `ContextParams`) to the runtime `GovernanceEngine` implementation.
+/// The engine stores no admin, no signer set and no voter
+/// list; it reads them from the role state's roster on every call, and takes
+/// its voting window and participation floor from the policy.
 ///
 /// # Errors
 ///
-/// Returns [`ContextCreationError`] if the governance model parameters are
-/// invalid (e.g., threshold > signers, empty voter sets).
+/// Returns [`ContextCreationError`] if the policy's parameters are out of
+/// range (a voting window outside `[300, 604_800]`, a participation floor
+/// outside `(0, 10_000]`).
 pub fn create_governance_engine(
-    model: &GovernanceModel,
+    model: &GovernanceModelConfig,
     key_resolver: KeyResolver,
 ) -> Result<GovernanceEngines, ContextCreationError> {
     let failed = |e: GovernanceError| ContextCreationError::CreationFailed(e.to_string());
@@ -2007,34 +2008,41 @@ pub fn create_governance_engine(
         // The admin lives in the role state, which every engine call reads
         // (ADR-031 §6). A `SingleAdmin` policy carries no voting window, so an
         // every-member proposal takes the protocol's (spec 05 §5.9.1).
-        GovernanceModel::SingleAdmin => (
+        GovernanceModelConfig::SingleAdmin { .. } => (
             Box::new(SingleAdminEngine::new(key_resolver.clone())),
             SINGLE_ADMIN_VOTING_WINDOW_SECS,
         ),
         // The signers and threshold live in the role state and the stored
         // threshold, which every engine call reads (ADR-031 §6).
-        GovernanceModel::Threshold { .. } => (
-            Box::new(ThresholdEngine::new(86_400, key_resolver.clone()).map_err(failed)?),
-            86_400,
+        GovernanceModelConfig::Threshold {
+            voting_window_secs, ..
+        } => (
+            Box::new(
+                ThresholdEngine::new(*voting_window_secs, key_resolver.clone()).map_err(failed)?,
+            ),
+            *voting_window_secs,
         ),
-        GovernanceModel::Majority { eligible_voters } => (
+        // The voters are the members holding `GovernanceVote`, which every
+        // engine call reads from the roster (spec 05 §5.13.3).
+        GovernanceModelConfig::Majority {
+            voting_window_secs,
+            min_participation_bps,
+        } => (
             Box::new(
                 MajorityVoteEngine::new(
-                    eligible_voters.clone(),
-                    86_400,
-                    5000,
+                    *voting_window_secs,
+                    *min_participation_bps,
                     key_resolver.clone(),
                 )
                 .map_err(failed)?,
             ),
-            86_400,
+            *voting_window_secs,
         ),
-        GovernanceModel::Unanimity { eligible_voters } => (
+        GovernanceModelConfig::Unanimity { voting_window_secs } => (
             Box::new(
-                UnanimityEngine::new(eligible_voters.clone(), 172_800, key_resolver.clone())
-                    .map_err(failed)?,
+                UnanimityEngine::new(*voting_window_secs, key_resolver.clone()).map_err(failed)?,
             ),
-            172_800,
+            *voting_window_secs,
         ),
     };
     Ok(GovernanceEngines::new(engine, window, key_resolver))
@@ -2265,10 +2273,7 @@ pub fn fresh_governance_state(
     clock: Arc<dyn Clock>,
     outlet_seed: OutletRegistrySeed,
 ) -> GovernanceState {
-    let threshold_value = match &params.governance {
-        GovernanceModel::Threshold { threshold, .. } => *threshold,
-        _ => 0,
-    };
+    let threshold_value = params.governance.threshold();
     GovernanceState {
         engine,
         approved_proposals: HashMap::new(),
@@ -2426,7 +2431,10 @@ pub fn restore_governance_engine_from_snapshot(
             .map_err(|e| ContextError::CreationFailed(e.to_string()));
     };
     match (&snapshot.context_params.governance, config) {
-        (GovernanceModel::SingleAdmin, GovernanceModelConfig::SingleAdmin { admin_did }) => {
+        (
+            GovernanceModelConfig::SingleAdmin { .. },
+            GovernanceModelConfig::SingleAdmin { admin_did },
+        ) => {
             if admin_did.as_ref() != snapshot.role_state.admin {
                 return Err(differs("admin"));
             }
@@ -2437,7 +2445,7 @@ pub fn restore_governance_engine_from_snapshot(
             ))
         }
         (
-            GovernanceModel::Threshold { .. },
+            GovernanceModelConfig::Threshold { .. },
             GovernanceModelConfig::Threshold {
                 signers,
                 threshold,
@@ -2468,7 +2476,7 @@ pub fn restore_governance_engine_from_snapshot(
             ))
         }
         (
-            GovernanceModel::Majority { eligible_voters },
+            GovernanceModelConfig::Majority { .. },
             GovernanceModelConfig::Majority {
                 voting_window_secs,
                 min_participation_bps,
@@ -2476,7 +2484,6 @@ pub fn restore_governance_engine_from_snapshot(
         ) => Ok(GovernanceEngines::new(
             Box::new(
                 MajorityVoteEngine::new(
-                    eligible_voters.clone(),
                     voting_window_secs,
                     min_participation_bps,
                     key_resolver.clone(),
@@ -2487,69 +2494,48 @@ pub fn restore_governance_engine_from_snapshot(
             key_resolver,
         )),
         (
-            GovernanceModel::Unanimity { eligible_voters },
+            GovernanceModelConfig::Unanimity { .. },
             GovernanceModelConfig::Unanimity { voting_window_secs },
         ) => Ok(GovernanceEngines::new(
             Box::new(
-                UnanimityEngine::new(
-                    eligible_voters.clone(),
-                    voting_window_secs,
-                    key_resolver.clone(),
-                )
-                .map_err(built)?,
+                UnanimityEngine::new(voting_window_secs, key_resolver.clone()).map_err(built)?,
             ),
             voting_window_secs,
             key_resolver,
         )),
         (
-            GovernanceModel::SingleAdmin
-            | GovernanceModel::Threshold { .. }
-            | GovernanceModel::Majority { .. }
-            | GovernanceModel::Unanimity { .. },
+            GovernanceModelConfig::SingleAdmin { .. }
+            | GovernanceModelConfig::Threshold { .. }
+            | GovernanceModelConfig::Majority { .. }
+            | GovernanceModelConfig::Unanimity { .. },
             _,
         ) => Err(differs("model")),
     }
 }
 
-/// Validates governance model parameters at context creation time.
+/// Validates a governance policy at context creation time.
 ///
-/// Rejects configurations that would make governance impossible or that a
-/// later restore would refuse:
-/// - `Threshold` signers and threshold that break
-///   [`ContextRoleState::check_genesis_signers`], the rule set import and
-///   restore apply: a repeated signer, no signer or more than
-///   [`MAX_SIGNERS`](scp_protocol::context::roles::MAX_SIGNERS), or a
-///   threshold outside `1..=` the signer count.
-/// - `Majority` with empty `eligible_voters`.
-/// - `Unanimity` with empty `eligible_voters`.
+/// Rejects policies that would make governance impossible or that a later
+/// restore would refuse: `Threshold` signers and threshold that break
+/// [`ContextRoleState::check_genesis_signers`], the rule set import and
+/// restore apply (a repeated signer, no signer or more than
+/// [`MAX_SIGNERS`](scp_protocol::context::roles::MAX_SIGNERS), or a threshold
+/// outside `1..=` the signer count), and signers out of the ascending order
+/// spec 05 §5.13.3 fixes. A voting window or participation floor out of range
+/// fails when the engine is built. `Majority` and `Unanimity` name no voters:
+/// the voters are the members holding `GovernanceVote` (§5.13.3).
 ///
 /// # Errors
 ///
 /// Returns [`ContextCreationError::CreationFailed`] with a descriptive message.
 pub(crate) fn validate_governance_model(
-    model: &GovernanceModel,
+    model: &GovernanceModelConfig,
 ) -> Result<(), ContextCreationError> {
-    match model {
-        GovernanceModel::SingleAdmin => Ok(()),
-        GovernanceModel::Threshold { .. } => ContextRoleState::check_genesis_signers(model)
-            .map_err(|e| ContextCreationError::CreationFailed(e.to_string())),
-        GovernanceModel::Majority { eligible_voters } => {
-            if eligible_voters.is_empty() {
-                return Err(ContextCreationError::CreationFailed(
-                    "Majority governance requires non-empty eligible_voters".into(),
-                ));
-            }
-            Ok(())
-        }
-        GovernanceModel::Unanimity { eligible_voters } => {
-            if eligible_voters.is_empty() {
-                return Err(ContextCreationError::CreationFailed(
-                    "Unanimity governance requires non-empty eligible_voters".into(),
-                ));
-            }
-            Ok(())
-        }
-    }
+    ContextRoleState::check_genesis_signers(model)
+        .map_err(|e| ContextCreationError::CreationFailed(e.to_string()))?;
+    model
+        .check_signer_order()
+        .map_err(|e| ContextCreationError::CreationFailed(e.to_string()))
 }
 
 /// Returns [`ContextError::ContextNotActive`] unless the handle's cached

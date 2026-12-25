@@ -39,6 +39,7 @@ use ed25519_dalek::Signer;
 use scp_did::DID;
 use scp_protocol::context::builder::ContextCreationError;
 use scp_protocol::context::governance::GovernanceEngineRawKey as _;
+use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::context::governance::majority::MajorityVoteEngine;
 use scp_protocol::context::governance::multisig::ThresholdEngine;
 use scp_protocol::context::governance::unanimity::UnanimityEngine;
@@ -47,9 +48,7 @@ use scp_protocol::context::governance::{
     GovernanceContext, GovernanceEngine, GovernanceEvent, KeyResolver, ProposalStatus,
     SingleAdminEngine, VoteType, actions_conflict, sign_vote,
 };
-use scp_protocol::context::params::{
-    Capability, ContextMode, ContextParams, GovernanceModel, MemoryScope,
-};
+use scp_protocol::context::params::{Capability, ContextMode, ContextParams, MemoryScope};
 use scp_protocol::context::{ContextError, ContextState};
 use scp_runtime_core::context::actor::commands::{
     BroadcastBlockPayload, BroadcastCommand, SubscribeBroadcastPayload, UnsubscribeBroadcastPayload,
@@ -209,6 +208,31 @@ fn governance_ceiling() -> Vec<Capability> {
     ]
 }
 
+/// A custom role holding `governance:vote`: the voters of a `Majority` or
+/// `Unanimity` context are the members holding that capability (spec 05
+/// §5.13.3), so a test names its voters by giving them this role.
+fn voter_role() -> scp_protocol::context::roles::RoleDefinition {
+    let ceiling = scp_protocol::context::roles::CapabilityCeiling::new(governance_ceiling());
+    scp_protocol::context::roles::RoleDefinition::new(
+        "voter",
+        std::collections::HashSet::from([
+            Capability::new("messages:read").expect("known capability"),
+            Capability::new("governance:vote").expect("known capability"),
+        ]),
+        &ceiling,
+    )
+    .expect("the voter role fits the governance ceiling")
+}
+
+/// Makes each of `voters` a member holding the [`voter_role`], so it votes.
+async fn insert_voters(sup: &Supervisor, ctx_id: &str, voters: &[DID]) {
+    for voter in voters {
+        sup.test_insert_member(ctx_id, voter.clone(), "voter")
+            .await
+            .expect("insert a voter");
+    }
+}
+
 // =========================================================================
 // AC-1: Context creation with each governance model
 // =========================================================================
@@ -218,8 +242,8 @@ async fn ac1_create_single_admin_context() {
     let manager = new_manager();
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     let handle = manager
         .create_context("ctx-single-admin".into(), params, alice(), None, Vec::new())
@@ -233,11 +257,12 @@ async fn ac1_create_threshold_context() {
     let manager = new_manager();
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob(), carol()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     let handle = manager
         .create_context("ctx-threshold".into(), params, alice(), None, Vec::new())
@@ -251,10 +276,11 @@ async fn ac1_create_majority_context() {
     let manager = new_manager();
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Majority {
-            eligible_voters: vec![alice(), bob(), carol()],
+        governance: GovernanceModelConfig::Majority {
+            voting_window_secs: 86_400,
+            min_participation_bps: 5_000,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     let handle = manager
         .create_context("ctx-majority".into(), params, alice(), None, Vec::new())
@@ -268,10 +294,10 @@ async fn ac1_create_unanimity_context() {
     let manager = new_manager();
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Unanimity {
-            eligible_voters: vec![alice(), bob(), carol()],
+        governance: GovernanceModelConfig::Unanimity {
+            voting_window_secs: 172_800,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     let handle = manager
         .create_context("ctx-unanimity".into(), params, alice(), None, Vec::new())
@@ -290,8 +316,8 @@ async fn ac2_single_admin_auto_approve_and_execute() {
     let ctx_id = "ctx-sa-auto";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -342,8 +368,8 @@ async fn ac2_single_admin_checked_returns_execution_result() {
     let ctx_id = "ctx-sa-checked";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -387,11 +413,12 @@ async fn ac3_threshold_propose_approve_execute() {
     let ctx_id = "ctx-thresh-vote";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob(), carol()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -469,16 +496,19 @@ async fn ac4_majority_propose_approve_execute() {
     let manager = new_manager();
     let ctx_id = "ctx-majority-vote";
     let params = ContextParams {
+        roles: vec![voter_role()],
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Majority {
-            eligible_voters: vec![alice(), bob(), carol()],
+        governance: GovernanceModelConfig::Majority {
+            voting_window_secs: 86_400,
+            min_participation_bps: 5_000,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
         .await
         .unwrap();
+    insert_voters(&manager, ctx_id, &[bob(), carol()]).await;
 
     let action = GovernanceAction::ChangeRole {
         did: alice(),
@@ -560,16 +590,19 @@ async fn governance_action_executed_leaf_stamps_executor_not_proposer() {
     let manager = new_manager_with_real_event_log();
     let ctx_id = "ctx-majority-executor-leaf";
     let params = ContextParams {
+        roles: vec![voter_role()],
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Majority {
-            eligible_voters: vec![alice(), bob(), carol()],
+        governance: GovernanceModelConfig::Majority {
+            voting_window_secs: 86_400,
+            min_participation_bps: 5_000,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
         .await
         .unwrap();
+    insert_voters(&manager, ctx_id, &[bob(), carol()]).await;
 
     // The action target is irrelevant to the leaf actor_did, which is the
     // EXECUTOR. `alice` is the sole member at this point (eligible_voters is
@@ -663,16 +696,19 @@ async fn governance_quorum_voter_without_action_capability_mints_one_leaf() {
     let manager = new_manager_with_real_event_log();
     let ctx_id = "ctx-majority-voter-no-action-cap";
     let params = ContextParams {
+        roles: vec![voter_role()],
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Majority {
-            eligible_voters: vec![alice(), bob(), carol()],
+        governance: GovernanceModelConfig::Majority {
+            voting_window_secs: 86_400,
+            min_participation_bps: 5_000,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
         .await
         .unwrap();
+    insert_voters(&manager, ctx_id, &[bob(), carol()]).await;
 
     // ChangeRole has NO native per-action ceiling gate; `role:assign` is in the
     // ceiling. `bob` is an eligible voter who is NOT a member and holds no
@@ -761,8 +797,8 @@ async fn governance_out_of_ceiling_action_rejected_native() {
     ];
     let params = ContextParams {
         ceiling,
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -828,8 +864,8 @@ async fn governance_out_of_ceiling_create_child_context_rejected_native() {
     ];
     let params = ContextParams {
         ceiling,
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -841,7 +877,7 @@ async fn governance_out_of_ceiling_create_child_context_rejected_native() {
         "CreateChildContext": {"params": {
             "mode": "Encrypted", "ceiling": [], "ceiling_policy": "Immutable",
             "promotion_policy": "NoPromotion", "roles": [], "outlets": [],
-            "ttl": null, "memory_scope": "Ephemeral", "governance": "SingleAdmin",
+            "ttl": null, "memory_scope": "Ephemeral", "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkAlice"}},
             "template_id": null
         }}
     }))
@@ -900,8 +936,8 @@ async fn governance_out_of_ceiling_establish_outlet_interface_rejected_native() 
     ];
     let params = ContextParams {
         ceiling,
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -958,16 +994,18 @@ async fn ac5_unanimity_all_approve_execute() {
     let manager = new_manager();
     let ctx_id = "ctx-unanimity-vote";
     let params = ContextParams {
+        roles: vec![voter_role()],
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Unanimity {
-            eligible_voters: vec![alice(), bob(), carol()],
+        governance: GovernanceModelConfig::Unanimity {
+            voting_window_secs: 172_800,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
         .await
         .unwrap();
+    insert_voters(&manager, ctx_id, &[bob(), carol()]).await;
 
     let action = GovernanceAction::CloseContext {
         reason: Some("test".into()),
@@ -1024,16 +1062,18 @@ async fn ac6_rejected_proposal_not_executed_unanimity() {
     let manager = new_manager();
     let ctx_id = "ctx-unanimity-reject";
     let params = ContextParams {
+        roles: vec![voter_role()],
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Unanimity {
-            eligible_voters: vec![alice(), bob(), carol()],
+        governance: GovernanceModelConfig::Unanimity {
+            voting_window_secs: 172_800,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
         .await
         .unwrap();
+    insert_voters(&manager, ctx_id, &[bob(), carol()]).await;
 
     let action = GovernanceAction::ChangeRole {
         did: alice(),
@@ -1091,11 +1131,12 @@ async fn ac6_rejected_threshold_proposal() {
     let ctx_id = "ctx-thresh-reject";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob(), carol()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1300,11 +1341,12 @@ async fn ac8_vote_withdrawn_event_via_manager() {
     let ctx_id = "ctx-withdraw-test";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob(), carol()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1344,8 +1386,8 @@ async fn ac9_non_admin_cannot_propose_in_single_admin() {
     let ctx_id = "ctx-bypass-test";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1379,8 +1421,8 @@ async fn ac9_checked_propose_requires_capability() {
             Capability::new("messages:read").expect("known capability"),
             Capability::new("messages:write").expect("known capability"),
         ],
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1415,8 +1457,8 @@ async fn ac10_remove_member_action() {
     let ctx_id = "ctx-remove-member";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1476,8 +1518,8 @@ async fn ctx_with_alice_admin_bob_member_on(
 ) -> std::sync::Arc<Supervisor> {
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1701,8 +1743,8 @@ async fn leave_context_clears_suspension() {
     let manager = new_manager();
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     let handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1744,7 +1786,7 @@ async fn leave_context_clears_suspension() {
 
     // Bob self-leaves.
     manager
-        .leave_context(&handle, &bob(), &bob())
+        .leave_context(handle.context_id(), &bob(), &bob())
         .await
         .unwrap();
 
@@ -1764,8 +1806,8 @@ async fn ac10_change_role_action() {
     let ctx_id = "ctx-change-role";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1794,8 +1836,8 @@ async fn ac10_close_context_action() {
     let ctx_id = "ctx-close";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1823,11 +1865,12 @@ async fn ac10_add_signer_action() {
     let ctx_id = "ctx-add-signer";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob(), carol()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1918,11 +1961,12 @@ async fn threshold_creator_named_as_signer_is_in_signer_set_at_creation() {
         let manager = new_manager();
         let params = ContextParams {
             ceiling: governance_ceiling(),
-            governance: GovernanceModel::Threshold {
+            governance: GovernanceModelConfig::Threshold {
                 threshold: 1,
                 signers,
+                voting_window_secs: 86_400,
             },
-            ..ContextParams::for_test()
+            ..ContextParams::for_test_by(&alice())
         };
         manager
             .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1957,11 +2001,12 @@ async fn created_context_holds_genesis_custom_roles() {
     let params = ContextParams {
         ceiling,
         roles: vec![reviewer],
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 1,
             signers: vec![alice(), bob()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params.clone(), alice(), None, Vec::new())
@@ -1992,11 +2037,12 @@ async fn threshold_signer_admitted_by_add_member_holds_signer_capabilities() {
     let ctx_id = "ctx-admit-signer";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 1,
             signers: vec![alice(), bob()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -2040,11 +2086,12 @@ async fn threshold_creation_rejected_when_ceiling_lacks_governance_vote() {
         .collect();
     let params = ContextParams {
         ceiling,
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 1,
             signers: vec![alice()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     let err = manager
         .create_context("ctx-voteless".into(), params, alice(), None, Vec::new())
@@ -2081,9 +2128,9 @@ async fn ac10_extend_ttl_action() {
     let ctx_id = "ctx-extend-ttl";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
         ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -2118,8 +2165,8 @@ async fn ac10_revoke_write_access_action() {
     let ctx_id = "ctx-revoke-write";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -2163,8 +2210,8 @@ async fn ac10_restore_write_access_action() {
     let ctx_id = "ctx-restore-write";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -2227,12 +2274,13 @@ async fn ac11_extend_ttl_requires_unanimity_in_threshold() {
     let ctx_id = "ctx-ttl-unanimity";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob(), carol()],
+            voting_window_secs: 86_400,
         },
         ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -2311,97 +2359,26 @@ async fn ac12_promote_context_requires_unanimity_in_majority() {
     let manager = new_manager_with_real_event_log();
     let ctx_id = "ctx-promote-unanimity";
     let params = ContextParams {
+        roles: vec![voter_role()],
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Majority {
-            eligible_voters: vec![alice(), bob(), carol()],
+        governance: GovernanceModelConfig::Majority {
+            voting_window_secs: 86_400,
+            min_participation_bps: 5_000,
         },
         promotion_policy: PromotionPolicy::Promotable,
         ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
         .await
         .unwrap();
+    insert_voters(&manager, ctx_id, &[bob(), carol()]).await;
 
+    // Alice, Bob and Carol hold governance:vote, so they are the voters
+    // (spec 05 §5.13.3) and every member.
     let sk_alice = signing_key_for_did(&alice());
-
-    // Add Bob and Carol as members so they can participate and the unanimity
-    // check (which counts all members, not just eligible_voters) can pass.
-    // Use a SingleAdmin-style direct propose (alice is creator/admin).
-    // However, the governance model is Majority, so we need majority approval.
-    // Alice proposes adding Bob, then explicitly approves + gets majority.
-    let (add_bob, _, _) = manager
-        .propose_governance_action(
-            ctx_id,
-            &alice(),
-            GovernanceAction::AddMember {
-                did: bob(),
-                role: "member".into(),
-            },
-            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
-        )
-        .await
-        .unwrap();
-    // Majority of 3 voters: Alice must explicitly approve.
-    let (_, _) = manager
-        .vote_on_proposal(
-            ctx_id,
-            &add_bob.proposal_id,
-            &alice(),
-            true,
-            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
-        )
-        .await
-        .unwrap();
-    // Bob approves -> 2/3 majority.
     let sk_bob = signing_key_for_did(&bob());
-    let (add_bob_status, _) = manager
-        .vote_on_proposal(
-            ctx_id,
-            &add_bob.proposal_id,
-            &bob(),
-            true,
-            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_bob.clone()),
-        )
-        .await
-        .unwrap();
-    assert_eq!(add_bob_status, ProposalStatus::Approved);
-
-    // Add Carol.
-    let (add_carol, _, _) = manager
-        .propose_governance_action(
-            ctx_id,
-            &alice(),
-            GovernanceAction::AddMember {
-                did: carol(),
-                role: "member".into(),
-            },
-            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
-        )
-        .await
-        .unwrap();
-    let (_, _) = manager
-        .vote_on_proposal(
-            ctx_id,
-            &add_carol.proposal_id,
-            &alice(),
-            true,
-            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
-        )
-        .await
-        .unwrap();
-    let (add_carol_status, _) = manager
-        .vote_on_proposal(
-            ctx_id,
-            &add_carol.proposal_id,
-            &bob(),
-            true,
-            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_bob.clone()),
-        )
-        .await
-        .unwrap();
-    assert_eq!(add_carol_status, ProposalStatus::Approved);
 
     // Now propose PromoteContext: it waits for every member, the model's
     // majority of 2 included.
@@ -2630,11 +2607,11 @@ fn ac14_majority_deadlock_unresponsive_voters() {
     use scp_runtime_types::context::governance::timeout::detect_deadlock;
 
     let voters = vec![alice(), bob(), carol(), dave()];
-    let engine = MajorityVoteEngine::new(voters, 300, 7500, mock_key_resolver()).unwrap();
+    let engine = MajorityVoteEngine::new(300, 7500, mock_key_resolver()).unwrap();
 
     let now = 1_000_000;
     let ctx = GovernanceContext {
-        quorum: scp_protocol::context::governance::GovernanceRoster::single_admin(alice()),
+        quorum: scp_protocol::context::governance::GovernanceRoster::vote_holders(&voters),
         context_id: "ctx-majority-deadlock".into(),
         members: vec![
             (alice(), "member".into()),
@@ -2667,11 +2644,11 @@ fn ac14_unanimity_deadlock_voter_offline_7_days() {
     use scp_runtime_types::context::governance::timeout::detect_deadlock;
 
     let voters = vec![alice(), bob(), carol()];
-    let engine = UnanimityEngine::new(voters, 300, mock_key_resolver()).unwrap();
+    let engine = UnanimityEngine::new(300, mock_key_resolver()).unwrap();
 
     let now = 1_000_000;
     let ctx = GovernanceContext {
-        quorum: scp_protocol::context::governance::GovernanceRoster::single_admin(alice()),
+        quorum: scp_protocol::context::governance::GovernanceRoster::vote_holders(&voters),
         context_id: "ctx-unanimity-deadlock".into(),
         members: vec![
             (alice(), "member".into()),
@@ -2843,11 +2820,10 @@ fn ac15_single_admin_no_cosignatures_needed() {
 #[test]
 fn ac15_majority_checkpoint_requirements() {
     let voters = vec![alice(), bob(), carol(), dave(), eve()];
-    let engine =
-        MajorityVoteEngine::new(voters.clone(), 86_400, 5000, mock_key_resolver()).unwrap();
+    let engine = MajorityVoteEngine::new(86_400, 5000, mock_key_resolver()).unwrap();
 
     let (required, minimum) = engine.checkpoint_cosignature_requirements(
-        &scp_protocol::context::governance::GovernanceRoster::default(),
+        &scp_protocol::context::governance::GovernanceRoster::vote_holders(&voters),
     );
     assert_eq!(required, voters);
     // ceil(5/2) + 1 = 3 + 1 = 4? Let's verify: (5/2)+1 = 3
@@ -2858,10 +2834,10 @@ fn ac15_majority_checkpoint_requirements() {
 #[test]
 fn ac15_unanimity_checkpoint_requirements() {
     let voters = vec![alice(), bob(), carol()];
-    let engine = UnanimityEngine::new(voters.clone(), 86_400, mock_key_resolver()).unwrap();
+    let engine = UnanimityEngine::new(86_400, mock_key_resolver()).unwrap();
 
     let (required, minimum) = engine.checkpoint_cosignature_requirements(
-        &scp_protocol::context::governance::GovernanceRoster::default(),
+        &scp_protocol::context::governance::GovernanceRoster::vote_holders(&voters),
     );
     assert_eq!(required, voters);
     assert_eq!(minimum, 3); // All voters required.
@@ -2877,11 +2853,12 @@ async fn list_proposals_returns_all_proposals() {
     let ctx_id = "ctx-list-proposals";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob(), carol()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -2933,11 +2910,12 @@ async fn full_threshold_lifecycle_add_signer_then_change_role() {
     let ctx_id = "ctx-full-lifecycle";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob(), carol()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -3165,11 +3143,12 @@ async fn multi_party_threshold_propose_approve_verify() {
     // Create a Threshold(2-of-3) context with Alice, Bob, Carol as signers.
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob(), carol()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -3303,8 +3282,8 @@ async fn direct_execute_rejects_untracked_proposal_id() {
     let ctx_id = "ctx-direct-forgery";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -3332,8 +3311,8 @@ async fn direct_execute_forgery_applies_no_state_change() {
     let ctx_id = "ctx-direct-forgery-state";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -3371,16 +3350,19 @@ async fn direct_execute_of_genuine_proposal_runs_once_then_replay_rejected() {
     let manager = new_manager();
     let ctx_id = "ctx-direct-genuine";
     let params = ContextParams {
+        roles: vec![voter_role()],
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Majority {
-            eligible_voters: vec![alice(), bob(), carol()],
+        governance: GovernanceModelConfig::Majority {
+            voting_window_secs: 86_400,
+            min_participation_bps: 5_000,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
         .await
         .unwrap();
+    insert_voters(&manager, ctx_id, &[bob(), carol()]).await;
 
     let sk_alice = signing_key_for_did(&alice());
     let sk_bob = signing_key_for_did(&bob());
@@ -3467,11 +3449,12 @@ async fn governance_deadlock_recovery_appends_both_event_leaves() {
     // threshold so ReconfigureGovernance executes inline without a second voter.
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 1,
             signers: vec![alice(), bob()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -3588,11 +3571,12 @@ async fn reconfigure_governance_bumps_checkpoint_counter_by_exactly_two() {
 
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 1,
             signers: vec![alice(), bob()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -3701,7 +3685,7 @@ async fn rotate_content_keys_broadcast_kea_governance_integration() {
         mode: ContextMode::Broadcast,
         memory_scope: MemoryScope::Full,
         ceiling: governance_ceiling(),
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -3773,7 +3757,7 @@ async fn rotate_content_keys_counter_multi_author() {
         mode: ContextMode::Broadcast,
         memory_scope: MemoryScope::Full,
         ceiling: governance_ceiling(),
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -3880,8 +3864,8 @@ async fn governance_ban_subscriber_bumps_counter_per_kea() {
         mode: ContextMode::Broadcast,
         memory_scope: MemoryScope::Full,
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -4011,8 +3995,8 @@ async fn block_broadcast_subscriber_counter() {
         mode: ContextMode::Broadcast,
         memory_scope: MemoryScope::Full,
         ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -4130,7 +4114,7 @@ async fn unsubscribe_broadcast_counter_with_kea() {
         mode: ContextMode::Broadcast,
         memory_scope: MemoryScope::Full,
         ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -4326,8 +4310,8 @@ async fn two_author_broadcast_with_subscriber(manager: &Arc<Supervisor>, ctx_id:
         mode: ContextMode::Broadcast,
         memory_scope: MemoryScope::Full,
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -4718,8 +4702,8 @@ async fn a_migration_alongside_a_create_finishes_without_waiting_on_its_own_turn
     let manager = new_manager();
     let params = || ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::for_test()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
     };
     let source = "ctx-migration-source";
     manager
@@ -4886,11 +4870,12 @@ async fn suspend_access_then_add_signer_and_promotion_stay_denied() {
     let ctx_id = "ctx-block-later-rights";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 1,
             signers: vec![alice()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -5093,7 +5078,7 @@ async fn add_member_persist_failure_keeps_role_state_and_membership_together() {
     let manager = new_manager_with(Box::new(persistence.clone()));
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -5146,7 +5131,7 @@ async fn join_persist_failure_keeps_role_state_and_membership_together() {
     let manager = new_manager_with(Box::new(persistence.clone()));
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     let handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -5158,7 +5143,7 @@ async fn join_persist_failure_keeps_role_state_and_membership_together() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let refused = manager
         .join_context(
-            &handle,
+            handle.context_id(),
             scp_protocol::context::membership::KeyPackage::mock(dave()),
             None,
             None,
@@ -5195,7 +5180,7 @@ async fn transfer_admin_moves_single_admin_authority_live_and_after_restore() {
     let manager = new_manager_with_persistence();
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -5274,11 +5259,12 @@ async fn threshold_abc(ctx_id: &str) -> Arc<Supervisor> {
     let params = ContextParams {
         ceiling: governance_ceiling(),
         ceiling_policy: scp_protocol::context::params::CeilingPolicy::Governed,
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob(), carol()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -5504,11 +5490,12 @@ async fn threshold_context_after(
     let manager = new_manager_with_persistence();
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob(), carol()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -5661,11 +5648,12 @@ async fn remove_signer_drops_the_removed_signers_pending_votes() {
     let manager = new_manager_with_persistence();
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob(), carol()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -5736,10 +5724,11 @@ async fn threshold_only_action_refused_at_proposal_under_majority() {
     let ctx_id = "ctx-model-table-at-proposal";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Majority {
-            eligible_voters: vec![alice(), bob(), carol()],
+        governance: GovernanceModelConfig::Majority {
+            voting_window_secs: 86_400,
+            min_participation_bps: 5_000,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -5783,8 +5772,12 @@ async fn threshold_creation_refuses_a_repeated_signer_and_65_signers() {
     ] {
         let params = ContextParams {
             ceiling: governance_ceiling(),
-            governance: GovernanceModel::Threshold { threshold, signers },
-            ..ContextParams::for_test()
+            governance: GovernanceModelConfig::Threshold {
+                threshold,
+                signers,
+                voting_window_secs: 86_400,
+            },
+            ..ContextParams::for_test_by(&alice())
         };
         let refused = manager
             .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -6002,7 +5995,7 @@ impl EveryMember {
     async fn create(
         &self,
         ctx_id: &str,
-        governance: GovernanceModel,
+        governance: GovernanceModelConfig,
         ttl: bool,
         promotion: scp_protocol::context::params::PromotionPolicy,
         others: &[(DID, &str)],
@@ -6016,7 +6009,7 @@ impl EveryMember {
                     governance,
                     promotion_policy: promotion,
                     ttl: ttl.then(|| std::time::Duration::from_secs(EM_TTL_SECS)),
-                    ..ContextParams::for_test()
+                    ..ContextParams::for_test_by(&alice())
                 },
                 alice(),
                 None,
@@ -6257,7 +6250,7 @@ impl EveryMember {
 /// Alice with their roles, and a setup step that runs before the proposal.
 struct Row {
     name: &'static str,
-    governance: GovernanceModel,
+    governance: GovernanceModelConfig,
     others: Vec<(DID, &'static str)>,
     suspend_carol_vote: bool,
 }
@@ -6266,53 +6259,56 @@ fn every_member_rows() -> Vec<Row> {
     vec![
         Row {
             name: "SingleAdmin A, B",
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
             others: vec![(bob(), "member")],
             suspend_carol_vote: false,
         },
         Row {
             name: "SingleAdmin A, B, C",
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
             others: vec![(bob(), "member"), (carol(), "member")],
             suspend_carol_vote: false,
         },
         Row {
             name: "Threshold 2 of A, B, C",
-            governance: GovernanceModel::Threshold {
+            governance: GovernanceModelConfig::Threshold {
                 threshold: 2,
                 signers: vec![alice(), bob(), carol()],
+                voting_window_secs: 86_400,
             },
             others: vec![(bob(), "member"), (carol(), "member")],
             suspend_carol_vote: false,
         },
         Row {
             name: "Majority A, B, C",
-            governance: GovernanceModel::Majority {
-                eligible_voters: vec![alice(), bob(), carol()],
+            governance: GovernanceModelConfig::Majority {
+                voting_window_secs: 86_400,
+                min_participation_bps: 5_000,
             },
             others: vec![(bob(), "member"), (carol(), "member")],
             suspend_carol_vote: false,
         },
         Row {
             name: "Unanimity A, B, C",
-            governance: GovernanceModel::Unanimity {
-                eligible_voters: vec![alice(), bob(), carol()],
+            governance: GovernanceModelConfig::Unanimity {
+                voting_window_secs: 172_800,
             },
             others: vec![(bob(), "member"), (carol(), "member")],
             suspend_carol_vote: false,
         },
         Row {
             name: "Majority A, B; C without GovernanceVote",
-            governance: GovernanceModel::Majority {
-                eligible_voters: vec![alice(), bob()],
+            governance: GovernanceModelConfig::Majority {
+                voting_window_secs: 86_400,
+                min_participation_bps: 5_000,
             },
             others: vec![(bob(), "member"), (carol(), "member")],
             suspend_carol_vote: false,
         },
         Row {
             name: "Unanimity A, B; C's GovernanceVote suspended",
-            governance: GovernanceModel::Unanimity {
-                eligible_voters: vec![alice(), bob()],
+            governance: GovernanceModelConfig::Unanimity {
+                voting_window_secs: 172_800,
             },
             // Bob approves the suspension through the checked vote path,
             // which needs his GovernanceVote; an admin holds it.
@@ -6321,14 +6317,14 @@ fn every_member_rows() -> Vec<Row> {
         },
         Row {
             name: "SingleAdmin, one member",
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
             others: vec![],
             suspend_carol_vote: false,
         },
         Row {
             name: "Unanimity, one member",
-            governance: GovernanceModel::Unanimity {
-                eligible_voters: vec![alice()],
+            governance: GovernanceModelConfig::Unanimity {
+                voting_window_secs: 172_800,
             },
             others: vec![],
             suspend_carol_vote: false,
@@ -6367,7 +6363,15 @@ async fn run_every_member_table(subject: Subject) {
                 )
                 .await
                 .expect("propose the suspension");
-            let suspended = h.approve(&ctx_id, &suspend.proposal_id, &bob()).await;
+            // The voters are the members holding GovernanceVote (spec 05
+            // §5.13.3), Carol among them until the suspension executes, so
+            // under Unanimity her approval is needed too.
+            assert_eq!(
+                h.approve(&ctx_id, &suspend.proposal_id, &bob()).await.ok(),
+                Some(ProposalStatus::Pending),
+                "{case}: Bob's approval leaves Carol's outstanding"
+            );
+            let suspended = h.approve(&ctx_id, &suspend.proposal_id, &carol()).await;
             assert!(
                 matches!(suspended, Ok(ProposalStatus::Approved)),
                 "{case}: the suspension executes, got {suspended:?}"
@@ -6512,7 +6516,7 @@ async fn three_member_extension(
     let handle = h
         .create(
             ctx_id,
-            GovernanceModel::SingleAdmin,
+            GovernanceModelConfig::SingleAdmin { admin_did: alice() },
             true,
             PromotionPolicy::NoPromotion,
             &[(bob(), "member"), (carol(), "member")],
@@ -6550,7 +6554,7 @@ async fn a_member_added_while_pending_must_approve_too() {
     let ctx_id = "ctx-every-member-added";
     h.create(
         ctx_id,
-        GovernanceModel::SingleAdmin,
+        GovernanceModelConfig::SingleAdmin { admin_did: alice() },
         true,
         PromotionPolicy::NoPromotion,
         &[(bob(), "member")],
@@ -6597,7 +6601,7 @@ async fn a_member_who_leaves_while_pending_no_longer_counts() {
     let ctx_id = "ctx-every-member-removed";
     let (handle, id, before) = three_member_extension(&h, ctx_id, &[bob()]).await;
     h.sup
-        .leave_context(&handle, &carol(), &carol())
+        .leave_context(handle.context_id(), &carol(), &carol())
         .await
         .expect("Carol leaves");
     assert_eq!(h.status(ctx_id, &id).await, ProposalStatus::Pending);
@@ -6667,7 +6671,7 @@ async fn a_member_removed_and_readmitted_approves_again() {
     let ctx_id = "ctx-every-member-readmitted";
     let (handle, id, before) = three_member_extension(&h, ctx_id, &[carol()]).await;
     h.sup
-        .leave_context(&handle, &carol(), &carol())
+        .leave_context(handle.context_id(), &carol(), &carol())
         .await
         .expect("Carol leaves");
     h.sup
@@ -6760,7 +6764,7 @@ async fn a_refused_extension_never_executes_later() {
     );
     assert!(h.new_leaves(ctx_id, &before).is_empty());
     h.sup
-        .leave_context(&handle, &carol(), &carol())
+        .leave_context(handle.context_id(), &carol(), &carol())
         .await
         .expect("Carol leaves");
     h.sup
@@ -6791,7 +6795,7 @@ async fn a_refused_extension_never_executes_later() {
     );
 
     h.sup
-        .leave_context(&handle, &carol(), &carol())
+        .leave_context(handle.context_id(), &carol(), &carol())
         .await
         .expect("Carol leaves again");
     let again = h.execute(ctx_id, &id).await;
@@ -6838,8 +6842,14 @@ async fn an_action_the_context_can_never_execute_is_refused_at_proposal() {
     ];
     for (i, (case, ttl, promotion, subject, says)) in cases.into_iter().enumerate() {
         let ctx_id = format!("ctx-every-member-refused-{i}");
-        h.create(&ctx_id, GovernanceModel::SingleAdmin, ttl, promotion, &[])
-            .await;
+        h.create(
+            &ctx_id,
+            GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+            ttl,
+            promotion,
+            &[],
+        )
+        .await;
         let deadline = h.snapshot(&ctx_id).await.ttl_deadline_secs;
         let refused = h.propose(&ctx_id, &alice(), subject.action()).await;
         assert!(
@@ -6918,16 +6928,17 @@ async fn a_member_the_model_does_not_admit_cannot_propose_either_action() {
     let cases = [
         (
             "SingleAdmin, Bob not the admin",
-            GovernanceModel::SingleAdmin,
+            GovernanceModelConfig::SingleAdmin { admin_did: alice() },
             vec![(bob(), "admin")],
             bob(),
             "not the admin",
         ),
         (
             "Threshold, Carol not a signer",
-            GovernanceModel::Threshold {
+            GovernanceModelConfig::Threshold {
                 threshold: 2,
                 signers: vec![alice(), bob()],
+                voting_window_secs: 86_400,
             },
             vec![(bob(), "member"), (carol(), "admin")],
             carol(),
@@ -6975,9 +6986,10 @@ async fn a_signer_removed_from_the_signer_set_keeps_its_extension_approval() {
     let ctx_id = "ctx-every-member-remove-signer";
     h.create(
         ctx_id,
-        GovernanceModel::Threshold {
+        GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob(), carol()],
+            voting_window_secs: 86_400,
         },
         true,
         PromotionPolicy::NoPromotion,
@@ -7044,7 +7056,7 @@ async fn an_executed_extension_stays_executed_when_a_member_joins() {
     let ctx_id = "ctx-every-member-replay";
     h.create(
         ctx_id,
-        GovernanceModel::SingleAdmin,
+        GovernanceModelConfig::SingleAdmin { admin_did: alice() },
         true,
         PromotionPolicy::NoPromotion,
         &[],
@@ -7090,21 +7102,19 @@ async fn an_executed_extension_stays_executed_when_a_member_joins() {
 const EM_MAJORITY_WINDOW_SECS: u64 = 86_400;
 
 /// A `Majority` context of Alice and `others`, each holding `GovernanceVote`
-/// through the `admin` role, whose engine names every one an eligible voter.
+/// through the `admin` role, so every one is a voter (spec 05 §5.13.3).
 async fn majority_context(
     h: &EveryMember,
     ctx_id: &str,
     others: &[DID],
 ) -> scp_runtime_core::context::ContextHandle {
     use scp_protocol::context::params::PromotionPolicy;
-    let voters: Vec<DID> = std::iter::once(alice())
-        .chain(others.iter().cloned())
-        .collect();
     let roles: Vec<(DID, &str)> = others.iter().map(|d| (d.clone(), "admin")).collect();
     h.create(
         ctx_id,
-        GovernanceModel::Majority {
-            eligible_voters: voters,
+        GovernanceModelConfig::Majority {
+            voting_window_secs: 86_400,
+            min_participation_bps: 5_000,
         },
         false,
         PromotionPolicy::NoPromotion,
@@ -7280,7 +7290,7 @@ async fn a_departure_that_brings_a_majority_proposal_to_the_floor_executes_on_th
     fire_governance_tick().await;
     assert_eq!(h.status(ctx_id, &id).await, ProposalStatus::Pending);
     h.sup
-        .leave_context(&handle, &dave(), &dave())
+        .leave_context(handle.context_id(), &dave(), &dave())
         .await
         .expect("Dave leaves");
     let before = h.before(ctx_id).await;
@@ -7300,12 +7310,12 @@ async fn a_departure_that_brings_a_majority_proposal_to_the_floor_executes_on_th
     );
 }
 
-/// `ExtendTtl` keeps its own row under `Majority`: in a context whose ceiling
-/// holds no `governance:vote`, no member is an eligible voter, so the
-/// `Majority` floor of one could never be met, and the extension still waits
-/// for, then executes on, every member's approval.
+/// `ExtendTtl` keeps its own row under `Majority`: Alice is the one member
+/// holding `governance:vote`, so her approval is a majority of the voters
+/// (spec 05 §5.13.3), and the extension still waits for Bob, a member
+/// without the vote, then executes on every member's approval.
 #[tokio::test]
-async fn an_extension_under_majority_needs_every_member_and_no_majority_floor() {
+async fn an_extension_under_majority_waits_for_every_member_past_a_voter_majority() {
     use scp_protocol::context::params::PromotionPolicy;
     let h = EveryMember::new();
     let ctx_id = "ctx-majority-extension";
@@ -7314,16 +7324,14 @@ async fn an_extension_under_majority_needs_every_member_and_no_majority_floor() 
         .create_context(
             ctx_id.into(),
             ContextParams {
-                ceiling: governance_ceiling()
-                    .into_iter()
-                    .filter(|c| c.to_string() != "governance:vote")
-                    .collect(),
-                governance: GovernanceModel::Majority {
-                    eligible_voters: vec![alice(), bob()],
+                ceiling: governance_ceiling(),
+                governance: GovernanceModelConfig::Majority {
+                    voting_window_secs: 86_400,
+                    min_participation_bps: 5_000,
                 },
                 promotion_policy: PromotionPolicy::NoPromotion,
                 ttl: Some(std::time::Duration::from_secs(EM_TTL_SECS)),
-                ..ContextParams::for_test()
+                ..ContextParams::for_test_by(&alice())
             },
             alice(),
             None,
@@ -7333,9 +7341,16 @@ async fn an_extension_under_majority_needs_every_member_and_no_majority_floor() 
         .expect("create the context");
     drop(handle);
     h.sup
-        .test_insert_member(ctx_id, bob(), "admin")
+        .test_insert_member(ctx_id, bob(), "member")
         .await
         .expect("insert Bob");
+    let roles = h.sup.get_role_state(ctx_id).await.expect("role state");
+    assert!(
+        !roles
+            .effective_capabilities(bob().as_ref())
+            .contains(&Capability::GovernanceVote),
+        "Bob holds no governance:vote"
+    );
     let before = h.before(ctx_id).await;
     let id = h
         .propose(ctx_id, &alice(), Subject::ExtendTtl.action())
@@ -7357,28 +7372,29 @@ async fn an_extension_under_majority_needs_every_member_and_no_majority_floor() 
     .await;
 }
 
-/// The tick executes a model-engine action its deadline resolves (spec 07
-/// §7.3.1.1, ADR-031 §4c and §5). The engine names four eligible voters, of
-/// whom Dave holds no `governance:vote`, so the floor counts three and needs
-/// two. Alice and Bob approve: two of the engine's four is not a majority, so
-/// no vote resolves the proposal. At the deadline, participation is half and
-/// approvals exceed rejections, so the tick resolves it `Approved` and
-/// executes it at the floor: Carol becomes an observer and one
-/// `GovernanceActionExecuted` leaf lands.
+/// The tick resolves a `Majority` action at its deadline, and the floor of
+/// spec 07 §7.3.1.1 holds it back (ADR-031 §4c and §5). The voters are the
+/// four members holding `governance:vote` (spec 05 §5.13.3), so the floor
+/// needs three. Alice and Bob approve: two of four is not a majority, so no
+/// vote resolves the proposal. At the deadline, participation is half and
+/// approvals exceed rejections, so the tick resolves it `Approved`; two
+/// approvals are below the floor, so nothing executes: Carol stays an admin
+/// and no `GovernanceActionExecuted` leaf lands.
 #[tokio::test(start_paused = true)]
-async fn the_tick_executes_a_majority_action_its_deadline_approves() {
+async fn the_tick_resolves_a_majority_deadline_approval_and_the_floor_holds_it() {
     use scp_protocol::context::params::PromotionPolicy;
     let h = EveryMember::new();
     let ctx_id = "ctx-majority-deadline-tick";
     let _handle = h
         .create(
             ctx_id,
-            GovernanceModel::Majority {
-                eligible_voters: vec![alice(), bob(), carol(), dave()],
+            GovernanceModelConfig::Majority {
+                voting_window_secs: 86_400,
+                min_participation_bps: 5_000,
             },
             false,
             PromotionPolicy::NoPromotion,
-            &[(bob(), "admin"), (carol(), "admin"), (dave(), "member")],
+            &[(bob(), "admin"), (carol(), "admin"), (dave(), "admin")],
         )
         .await;
     let id = h
@@ -7406,16 +7422,22 @@ async fn the_tick_executes_a_majority_action_its_deadline_approves() {
     fire_governance_tick().await;
     let snapshot = h.snapshot(ctx_id).await;
     assert!(
-        snapshot.executed_proposals.contains(&id),
-        "the tick executed it"
+        !snapshot.executed_proposals.contains(&id),
+        "the floor holds the action back"
     );
-    assert_eq!(
-        h.new_leaves(ctx_id, &before)
+    assert!(
+        !h.new_leaves(ctx_id, &before)
             .iter()
-            .map(|e| e.event_type)
-            .collect::<Vec<_>>(),
-        vec![scp_event_log::EventType::GovernanceActionExecuted]
+            .any(|e| e.event_type == scp_event_log::EventType::GovernanceActionExecuted),
+        "no GovernanceActionExecuted leaf lands"
     );
+    let status = h
+        .sup
+        .get_proposal(ctx_id, &id)
+        .await
+        .expect("the proposal")
+        .status;
+    assert_eq!(status, ProposalStatus::Approved, "the tick resolved it");
     let carol_role = h
         .sup
         .get_role_state(ctx_id)
@@ -7423,7 +7445,7 @@ async fn the_tick_executes_a_majority_action_its_deadline_approves() {
         .expect("role state")
         .assignment(carol().as_ref())
         .map(|a| a.role_name.clone());
-    assert_eq!(carol_role.as_deref(), Some("observer"));
+    assert_eq!(carol_role.as_deref(), Some("admin"));
 }
 
 /// A member removed and admitted again carries no earlier vote on a
@@ -7454,7 +7476,7 @@ async fn a_member_removed_and_readmitted_votes_again_on_a_majority_action() {
         );
     }
     h.sup
-        .leave_context(&handle, &bob(), &bob())
+        .leave_context(handle.context_id(), &bob(), &bob())
         .await
         .expect("Bob leaves");
     h.sup
@@ -7616,7 +7638,7 @@ async fn a_late_vote_below_the_floor_returns_approved_and_never_blocks_the_tick(
     fire_governance_tick().await;
     for leaver in [carol(), dave()] {
         h.sup
-            .leave_context(&handle, &leaver, &leaver)
+            .leave_context(handle.context_id(), &leaver, &leaver)
             .await
             .expect("leave");
     }
@@ -7709,7 +7731,7 @@ async fn a_conflict_loser_the_tick_approves_does_not_execute() {
     fire_governance_tick().await;
     for leaver in [carol(), dave()] {
         h.sup
-            .leave_context(&handle, &leaver, &leaver)
+            .leave_context(handle.context_id(), &leaver, &leaver)
             .await
             .expect("leave");
     }

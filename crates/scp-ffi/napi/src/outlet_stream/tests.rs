@@ -248,8 +248,8 @@ async fn live_poll_next_drains_to_terminal() {
     // used to read carried `default_ceiling()` and admitted the call whatever
     // this list said.
     let params = serde_json::json!({
+        "governance": {"model": "single_admin"},
         "ceiling": ["outlet:register", "outlet:call:*", "messages:read", "messages:write", "governance:propose"],
-        "governance": "single_admin",
         "memoryScope": "ephemeral",
     })
     .to_string();
@@ -932,8 +932,8 @@ mod streaming_vectors_live {
         // `outlet_register_on` reads it off the supervisor actor, so a
         // capability this list omits is one the registration no longer has.
         let params = serde_json::json!({
+            "governance": {"model": "single_admin"},
             "ceiling": ["outlet:register", "outlet:call:*", "messages:read", "messages:write", "governance:propose"],
-            "governance": "single_admin",
             "memoryScope": "ephemeral",
         })
         .to_string();
@@ -1213,6 +1213,7 @@ mod xctx_streaming_saga_tests {
         owner_identity: &crate::identity::NapiIdentity,
     ) -> NapiContextHandle {
         let params = serde_json::json!({
+            "governance": {"model": "single_admin"},
             "ceiling": [
                 "governance:propose",
                 "outlet:interface",
@@ -1221,7 +1222,6 @@ mod xctx_streaming_saga_tests {
                 "messages:read",
                 "messages:write"
             ],
-            "governance": "single_admin",
             "memoryScope": "ephemeral",
         })
         .to_string();
@@ -1374,6 +1374,7 @@ mod xctx_streaming_saga_tests {
         owner_identity: &crate::identity::NapiIdentity,
     ) -> NapiContextHandle {
         let params = serde_json::json!({
+            "governance": {"model": "single_admin"},
             "ceiling": [
                 "context:close",
                 "governance:propose",
@@ -1383,7 +1384,6 @@ mod xctx_streaming_saga_tests {
                 "messages:read",
                 "messages:write"
             ],
-            "governance": "single_admin",
             "memoryScope": "ephemeral",
         })
         .to_string();

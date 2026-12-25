@@ -8,7 +8,7 @@ package works.limn.scp.quickstart
 import uniffi.scp.CeilingPolicy
 import uniffi.scp.ContextMode
 import uniffi.scp.ContextParams
-import uniffi.scp.GovernanceModel
+import uniffi.scp.GovernancePolicy
 import uniffi.scp.MemoryScope
 import uniffi.scp.StorageConfig
 import works.limn.scp.CustodyType
@@ -32,7 +32,7 @@ suspend fun main() {
                     mode = ContextMode.ENCRYPTED,
                     ceiling = listOf("messages:read", "messages:write", "context:close"),
                     ceilingPolicy = CeilingPolicy.IMMUTABLE,
-                    governance = GovernanceModel.SINGLE_ADMIN,
+                    governance = GovernancePolicy.SingleAdmin,
                     memoryScope = MemoryScope.EPHEMERAL,
                     ttlSeconds = 3600uL,
                     promotable = false,

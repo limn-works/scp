@@ -29,6 +29,14 @@ use _scp_core::context::PyContextHandle;
 use _scp_core::custody::FfiKeyCustody;
 use _scp_core::runtime::{self, IdentityEntry, PyBridgeInstance};
 
+/// The `single_admin` governance policy a create call's params dict names.
+fn single_admin_governance(py: pyo3::Python<'_>) -> pyo3::Bound<'_, pyo3::types::PyDict> {
+    let governance = pyo3::types::PyDict::new(py);
+    pyo3::types::PyDictMethods::set_item(&governance, "model", "single_admin")
+        .expect("a str key and value convert");
+    governance
+}
+
 static INIT: Once = Once::new();
 
 /// Ensures the Python interpreter and the crate-internal tokio runtime are
@@ -156,7 +164,7 @@ fn create_test_context(bi: &PyBridgeInstance, creator_did: &str) -> String {
                 .iter()
                 .cloned()
                 .collect(),
-            ..scp_core::context::ContextParams::for_test()
+            ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(creator_did))
         };
         supervisor
             .create_context(ctx_id.clone(), params, creator.clone(), None, Vec::new())
@@ -342,6 +350,9 @@ fn single_admin_owner_and_context(
     )
     .unwrap();
     params.set_item("ceiling", ceiling).unwrap();
+    params
+        .set_item("governance", single_admin_governance(py))
+        .unwrap();
     let handle = scp
         .context_create(py, &owner, &params.as_borrowed())
         .unwrap();
@@ -1660,7 +1671,7 @@ fn create_test_context_with_id(bi: &PyBridgeInstance, creator_did: &str, context
                 .iter()
                 .cloned()
                 .collect(),
-            ..scp_core::context::ContextParams::for_test()
+            ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(creator_did))
         };
         supervisor
             .create_context(ctx_id.clone(), params, creator.clone(), None, Vec::new())
@@ -2549,6 +2560,9 @@ fn establish_xctx_saga_commit_preconditions(
     )
     .unwrap();
     params_a.set_item("ceiling", ceiling_a).unwrap();
+    params_a
+        .set_item("governance", single_admin_governance(py))
+        .unwrap();
     let handle_a = scp
         .context_create(py, &owner, &params_a.as_borrowed())
         .unwrap();
@@ -2561,6 +2575,9 @@ fn establish_xctx_saga_commit_preconditions(
     let params_b = PyDict::new(py);
     let ceiling_b = PyList::new(py, ["governance:propose", "outlet:register"]).unwrap();
     params_b.set_item("ceiling", ceiling_b).unwrap();
+    params_b
+        .set_item("governance", single_admin_governance(py))
+        .unwrap();
     let handle_b = scp
         .context_create(py, &owner, &params_b.as_borrowed())
         .unwrap();
@@ -2818,6 +2835,9 @@ fn establish_xctx_streaming_saga_preconditions(
     )
     .unwrap();
     params_a.set_item("ceiling", ceiling_a).unwrap();
+    params_a
+        .set_item("governance", single_admin_governance(py))
+        .unwrap();
     let handle_a = scp
         .context_create(py, &owner, &params_a.as_borrowed())
         .unwrap();
@@ -2834,6 +2854,9 @@ fn establish_xctx_streaming_saga_preconditions(
     )
     .unwrap();
     params_b.set_item("ceiling", ceiling_b).unwrap();
+    params_b
+        .set_item("governance", single_admin_governance(py))
+        .unwrap();
     let handle_b = scp
         .context_create(py, &owner, &params_b.as_borrowed())
         .unwrap();
@@ -3099,6 +3122,9 @@ fn outlet_stream_open_path_wired_and_control_plane_not_found() {
                 .map(|cap| cap.name().into_owned())
                 .collect();
             params.set_item("ceiling", ceiling).unwrap();
+            params
+                .set_item("governance", single_admin_governance(py))
+                .unwrap();
             let handle = scp
                 .context_create(py, &creator, &params.as_borrowed())
                 .unwrap();
@@ -3287,6 +3313,9 @@ fn outlet_stream_live_poll_next_drains_to_terminal_without_gil_deadlock() {
                 .map(|cap| cap.name().into_owned())
                 .collect();
             params.set_item("ceiling", ceiling).unwrap();
+            params
+                .set_item("governance", single_admin_governance(py))
+                .unwrap();
             let handle = scp
                 .context_create(py, &creator, &params.as_borrowed())
                 .unwrap();
@@ -3554,7 +3583,7 @@ fn ucan_validate_evaluate_and_delegate_compare_against_the_supervisor_ceiling() 
                     .iter()
                     .map(|c| scp_core::context::roles::Capability::new(c).unwrap())
                     .collect(),
-                ..scp_core::context::ContextParams::for_test()
+                ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(owner.clone()))
             };
             let (sup, id, creator) = (supervisor.clone(), ctx.clone(), scp_did::DID(owner.clone()));
             rt.block_on(async move {
@@ -3649,7 +3678,9 @@ fn ucan_validate_and_evaluate_anchor_on_the_supervisor_creator() {
                     .iter()
                     .map(|c| scp_core::context::roles::Capability::new(c).unwrap())
                     .collect(),
-                ..scp_core::context::ContextParams::for_test()
+                ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(
+                    supervisor_creator.clone(),
+                ))
             };
             let (sup, id, creator) = (
                 supervisor.clone(),
@@ -3769,6 +3800,9 @@ fn nb_fixture(py: Python<'_>) -> NbFixture {
             .map(|cap| cap.name().into_owned())
             .collect();
         params.set_item("ceiling", ceiling).unwrap();
+        params
+            .set_item("governance", single_admin_governance(py))
+            .unwrap();
         let handle = scp
             .context_create(py, &creator, &params.as_borrowed())
             .unwrap();
@@ -3943,7 +3977,7 @@ fn ucan_mint_enforces_the_supervisor_ceiling_not_the_registration_ceiling() {
                     scp_core::context::roles::Capability::new("messages:read").unwrap(),
                     scp_core::context::roles::Capability::new("messages:write").unwrap(),
                 ],
-                ..scp_core::context::ContextParams::for_test()
+                ..scp_core::context::ContextParams::for_test_by(&creator)
             };
             supervisor
                 .create_context(narrow_ctx, params, creator.clone(), None, Vec::new())
@@ -4085,6 +4119,9 @@ fn supervisor_only_member_context(
     )
     .unwrap();
     params.set_item("ceiling", ceiling).unwrap();
+    params
+        .set_item("governance", single_admin_governance(py))
+        .unwrap();
     let handle = scp
         .context_create(py, owner, &params.as_borrowed())
         .unwrap();
@@ -4337,7 +4374,7 @@ fn session_invoke_validates_the_ucan_against_the_supervisor_ceiling() {
                     .iter()
                     .map(|c| scp_core::context::roles::Capability::new(c).unwrap())
                     .collect(),
-                ..scp_core::context::ContextParams::for_test()
+                ..scp_core::context::ContextParams::for_test_by(&creator)
             };
             supervisor
                 .create_context(supervisor_ctx, params, creator.clone(), None, Vec::new())

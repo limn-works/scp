@@ -1,8 +1,8 @@
 //! Context parameter types for SCP context creation and governance.
 //!
 //! Defines [`ContextParams`] and its constituent types: [`ContextMode`],
-//! [`CeilingPolicy`], [`PromotionPolicy`], [`MemoryScope`], [`GovernanceModel`],
-//! [`TemplateId`], [`FieldVisibility`], [`MetadataVisibilityPolicy`],
+//! [`CeilingPolicy`], [`PromotionPolicy`], [`MemoryScope`],
+//! [`TemplateId`], [`PublicGovernanceModel`], [`FieldVisibility`], [`MetadataVisibilityPolicy`],
 //! [`ProjectionRule`], [`ProjectionOverride`], [`ProjectionPolicy`],
 //! [`PublicMetadata`], and [`RuntimeMetadata`].
 //! These types capture the full configuration surface of an SCP context at
@@ -15,6 +15,7 @@ use std::time::Duration;
 use scp_did::DID;
 use serde::{Deserialize, Serialize};
 
+use super::governance::GovernanceModelConfig;
 use crate::economy::EconomicPolicy;
 use crate::provenance::CounterpartyPolicy;
 use crate::trust::{CapabilityRequirements, RequireParticipation};
@@ -172,64 +173,6 @@ impl std::fmt::Display for MemoryScope {
 }
 
 // ---------------------------------------------------------------------------
-// GovernanceModel
-// ---------------------------------------------------------------------------
-
-/// Governance model for a context, controlling how administrative decisions
-/// are made.
-///
-/// Four concrete models are supported (ADR-031, spec §5.9):
-/// - `SingleAdmin` — single admin authority, proposals auto-execute.
-/// - `Threshold` — M-of-N approval from designated signers.
-/// - `Majority` — >50% approval from eligible voters.
-/// - `Unanimity` — all eligible voters must approve.
-///
-/// The model is declared at creation and immutable thereafter. Changing the
-/// governance model requires creating a new context.
-///
-/// Note: this enum is a *selector* — it carries the creation-time parameters
-/// needed to instantiate a [`GovernanceEngine`](super::governance::GovernanceEngine).
-/// The richer [`GovernanceModelConfig`](super::governance::GovernanceModelConfig)
-/// carries runtime state (e.g., `admin_did`) and is not suitable for
-/// `ContextParams` (templates cannot know `admin_did` at definition time).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum GovernanceModel {
-    /// A single administrator controls all governance decisions. The context
-    /// creator is the admin by default.
-    SingleAdmin,
-
-    /// M-of-N threshold approval. A fixed set of designated signers;
-    /// a proposal passes when at least `threshold` of them approve.
-    ///
-    /// Validation: `threshold` must be in `[1, signers.len()]`.
-    /// `signers` must be non-empty.
-    Threshold {
-        /// Minimum number of approvals required.
-        threshold: u32,
-        /// The set of DIDs authorized to vote.
-        signers: Vec<DID>,
-    },
-
-    /// Majority vote among eligible voters. Proposal passes when
-    /// approvals > 50% of `eligible_voters`.
-    ///
-    /// `eligible_voters` must be non-empty.
-    Majority {
-        /// The set of DIDs eligible to vote.
-        eligible_voters: Vec<DID>,
-    },
-
-    /// Unanimity among eligible voters. Every voter must approve;
-    /// a single rejection defeats the proposal immediately.
-    ///
-    /// `eligible_voters` must be non-empty.
-    Unanimity {
-        /// The set of DIDs that must all approve.
-        eligible_voters: Vec<DID>,
-    },
-}
-
-// ---------------------------------------------------------------------------
 // TemplateId
 // ---------------------------------------------------------------------------
 
@@ -369,6 +312,73 @@ pub struct ProjectionPolicy {
 }
 
 // ---------------------------------------------------------------------------
+// PublicGovernanceModel
+// ---------------------------------------------------------------------------
+
+/// The governance model as pre-join metadata shows it (spec 05 §5.7,
+/// "Governance model", a structural field): the context's
+/// [`GovernanceModelConfig`] without the `SingleAdmin` admin.
+///
+/// At creation the admin is the creator (§5.13.3), and §5.7 lists creator
+/// identity among the operational fields that `MetadataVisibilityPolicy`
+/// governs, so the always-visible model names no admin; the policy's
+/// `creator_identity` field decides whether an observer sees the creator.
+/// The other three models carry their policy unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PublicGovernanceModel {
+    /// One admin decides.
+    SingleAdmin,
+    /// `threshold` of the named signers decide.
+    Threshold {
+        /// The signers, in ascending order of their text forms' UTF-8 bytes.
+        signers: Vec<DID>,
+        /// Approvals required.
+        threshold: u32,
+        /// Voting window in seconds.
+        voting_window_secs: u64,
+    },
+    /// A majority of the members holding `GovernanceVote` decide.
+    Majority {
+        /// Voting window in seconds.
+        voting_window_secs: u64,
+        /// Minimum participation in basis points.
+        min_participation_bps: u32,
+    },
+    /// Every member holding `GovernanceVote` must approve.
+    Unanimity {
+        /// Voting window in seconds.
+        voting_window_secs: u64,
+    },
+}
+
+impl From<&GovernanceModelConfig> for PublicGovernanceModel {
+    fn from(config: &GovernanceModelConfig) -> Self {
+        match config {
+            GovernanceModelConfig::SingleAdmin { admin_did: _ } => Self::SingleAdmin,
+            GovernanceModelConfig::Threshold {
+                signers,
+                threshold,
+                voting_window_secs,
+            } => Self::Threshold {
+                signers: signers.clone(),
+                threshold: *threshold,
+                voting_window_secs: *voting_window_secs,
+            },
+            GovernanceModelConfig::Majority {
+                voting_window_secs,
+                min_participation_bps,
+            } => Self::Majority {
+                voting_window_secs: *voting_window_secs,
+                min_participation_bps: *min_participation_bps,
+            },
+            GovernanceModelConfig::Unanimity { voting_window_secs } => Self::Unanimity {
+                voting_window_secs: *voting_window_secs,
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // PublicMetadata
 // ---------------------------------------------------------------------------
 
@@ -392,8 +402,8 @@ pub struct PublicMetadata {
     pub ceiling_policy: CeilingPolicy,
     /// Role definitions.
     pub roles: Vec<RoleDefinition>,
-    /// Governance model.
-    pub governance: GovernanceModel,
+    /// Governance model, without the `SingleAdmin` admin (spec 05 §5.7).
+    pub governance: PublicGovernanceModel,
     /// Context processing mode.
     pub mode: ContextMode,
     /// Time-to-live, if set.
@@ -589,8 +599,9 @@ pub struct ContextParams {
     /// Memory scope controlling data retention after context closure.
     pub memory_scope: MemoryScope,
 
-    /// Governance model controlling administrative decisions.
-    pub governance: GovernanceModel,
+    /// The genesis governance policy (spec 05 §5.12.3.5, §5.13.3), in the
+    /// form "Governance policy" gives it.
+    pub governance: GovernanceModelConfig,
 
     /// Well-known template identifier, if this context was created from a
     /// template. When present, all other fields must match the template
@@ -824,13 +835,29 @@ pub const fn default_max_concurrent_inbound_streams_per_outlet() -> u32 {
 
 #[cfg(any(test, feature = "testing"))]
 impl ContextParams {
-    /// Params for a test fixture: an encrypted, ephemeral, single-admin
-    /// context with an empty ceiling and every optional member absent.
-    /// Compiled only under `test` or the `testing` feature; production
-    /// names every member, because `ContextParams` has no default (spec 05
-    /// §5.12.3.5).
+    /// The admin [`Self::for_test`] names: a canonical `scp:` identifier
+    /// (spec 25 Vector 111's admin), so the params pass the §5.9.1
+    /// identifier check a proposal's child params undergo.
+    pub const TEST_ADMIN: &'static str = "scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq";
+
+    /// [`Self::for_test_by`] for the creator [`Self::TEST_ADMIN`], for a
+    /// fixture whose creator does not matter. Creation refuses these params
+    /// from any other creator (spec 05 §5.13.3: "At creation, `admin_did` is
+    /// the `creator_did`"). Compiled only under `test` or the `testing`
+    /// feature.
     #[must_use]
     pub fn for_test() -> Self {
+        Self::for_test_by(&DID::from(Self::TEST_ADMIN))
+    }
+
+    /// Params for a test fixture: an encrypted, ephemeral, single-admin
+    /// context with an empty ceiling and every optional member absent, whose
+    /// admin is `creator` (spec 05 §5.13.3: "At creation, `admin_did` is the
+    /// `creator_did`"). Compiled only under `test` or the `testing` feature;
+    /// production names every member, because `ContextParams` has no default
+    /// (spec 05 §5.12.3.5).
+    #[must_use]
+    pub fn for_test_by(creator: &DID) -> Self {
         Self {
             mode: ContextMode::default(),
             ceiling: Vec::new(),
@@ -840,7 +867,9 @@ impl ContextParams {
             outlets: Vec::new(),
             ttl: None,
             memory_scope: MemoryScope::Ephemeral,
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernanceModelConfig::SingleAdmin {
+                admin_did: creator.clone(),
+            },
             template_id: None,
             economic_policy: None,
             metadata_visibility: MetadataVisibilityPolicy::default(),
@@ -954,7 +983,7 @@ impl ContextParams {
             ceiling: self.ceiling.clone(),
             ceiling_policy: self.ceiling_policy,
             roles: self.roles.clone(),
-            governance: self.governance.clone(),
+            governance: PublicGovernanceModel::from(&self.governance),
             mode: self.mode,
             ttl: self.ttl,
             promotion_policy: self.promotion_policy,
@@ -992,6 +1021,11 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    /// The creator the template and governance fixtures name.
+    fn creator() -> DID {
+        DID::from("did:dht:z6MkTemplateCreator")
+    }
     use crate::context::outlets::OutletSchema;
 
     #[test]
@@ -1015,7 +1049,12 @@ mod tests {
         assert!(params.outlets.is_empty());
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Ephemeral);
-        assert_eq!(params.governance, GovernanceModel::SingleAdmin);
+        assert_eq!(
+            params.governance,
+            GovernanceModelConfig::SingleAdmin {
+                admin_did: DID::from(ContextParams::TEST_ADMIN)
+            }
+        );
         assert!(params.template_id.is_none());
         assert!(params.economic_policy.is_none());
         assert_eq!(
@@ -1078,7 +1117,9 @@ mod tests {
             }],
             ttl: Some(Duration::from_hours(1)),
             memory_scope: MemoryScope::Full,
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernanceModelConfig::SingleAdmin {
+                admin_did: creator(),
+            },
             template_id: Some(TemplateId::PublicBroadcast),
             economic_policy: None,
             metadata_visibility: MetadataVisibilityPolicy::default(),
@@ -1309,7 +1350,9 @@ mod tests {
             outlets: vec![],
             ttl: Some(Duration::from_mins(5)),
             memory_scope: MemoryScope::Summary,
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernanceModelConfig::SingleAdmin {
+                admin_did: creator(),
+            },
             template_id: Some(TemplateId::BilateralEphemeral),
             economic_policy: None,
             metadata_visibility: MetadataVisibilityPolicy::default(),
@@ -1349,7 +1392,9 @@ mod tests {
             outlets: vec![],
             ttl: None,
             memory_scope: MemoryScope::Full,
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernanceModelConfig::SingleAdmin {
+                admin_did: creator(),
+            },
             template_id: None,
             economic_policy: Some(EconomicPolicy {
                 locked: false,
@@ -1406,7 +1451,7 @@ mod tests {
             "outlets": [],
             "ttl": null,
             "memory_scope": "Ephemeral",
-            "governance": "SingleAdmin",
+            "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkParamsJsonAdmin"}},
             "template_id": null
         }"#;
         let params: ContextParams = serde_json::from_str(json).unwrap();
@@ -1557,7 +1602,7 @@ mod tests {
         assert_eq!(meta.mode, ContextMode::Encrypted);
         assert_eq!(meta.promotion_policy, PromotionPolicy::NoPromotion);
         assert_eq!(meta.memory_scope, MemoryScope::Ephemeral);
-        assert_eq!(meta.governance, GovernanceModel::SingleAdmin);
+        assert_eq!(meta.governance, PublicGovernanceModel::SingleAdmin);
         assert!(meta.template_id.is_none());
         assert!(meta.ttl.is_none());
         assert!(meta.roles.is_empty());
@@ -1636,7 +1681,9 @@ mod tests {
             ttl: Some(Duration::from_hours(2)),
             promotion_policy: PromotionPolicy::Promotable,
             memory_scope: MemoryScope::Full,
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernanceModelConfig::SingleAdmin {
+                admin_did: creator(),
+            },
             template_id: Some(TemplateId::PublicBroadcast),
             roles: vec![RoleDefinition {
                 name: "admin".to_owned(),
@@ -1664,7 +1711,7 @@ mod tests {
         assert_eq!(meta.ttl, Some(Duration::from_hours(2)));
         assert_eq!(meta.promotion_policy, PromotionPolicy::Promotable);
         assert_eq!(meta.memory_scope, MemoryScope::Full);
-        assert_eq!(meta.governance, GovernanceModel::SingleAdmin);
+        assert_eq!(meta.governance, PublicGovernanceModel::SingleAdmin);
         assert_eq!(meta.template_id, Some(TemplateId::PublicBroadcast));
         assert_eq!(meta.roles.len(), 1);
         assert_eq!(
@@ -1775,7 +1822,7 @@ mod tests {
     #[test]
     fn public_metadata_gated_broadcast_template_hides_member_count() {
         use crate::context::templates::template_params;
-        let params = template_params(&TemplateId::GatedBroadcast);
+        let params = template_params(&TemplateId::GatedBroadcast, &creator());
         let runtime = full_runtime();
         let meta = params.public_metadata(&runtime);
 
@@ -1791,7 +1838,7 @@ mod tests {
     #[test]
     fn public_metadata_bilateral_ephemeral_template_hides_private_fields() {
         use crate::context::templates::template_params;
-        let params = template_params(&TemplateId::BilateralEphemeral);
+        let params = template_params(&TemplateId::BilateralEphemeral, &creator());
         let runtime = full_runtime();
         let meta = params.public_metadata(&runtime);
 
@@ -1872,7 +1919,7 @@ mod tests {
             "outlets": [],
             "ttl": null,
             "memory_scope": "Ephemeral",
-            "governance": "SingleAdmin",
+            "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkParamsJsonAdmin"}},
             "template_id": null
         }"#;
         let params: ContextParams = serde_json::from_str(json).unwrap();
@@ -1934,7 +1981,7 @@ mod tests {
             "outlets": [],
             "ttl": null,
             "memory_scope": "Ephemeral",
-            "governance": "SingleAdmin",
+            "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkParamsJsonAdmin"}},
             "template_id": null
         }"#;
         let params: ContextParams = serde_json::from_str(json).unwrap();
@@ -2072,7 +2119,7 @@ mod tests {
             "outlets": [],
             "ttl": null,
             "memory_scope": "Ephemeral",
-            "governance": "SingleAdmin",
+            "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkParamsJsonAdmin"}},
             "template_id": null
         }"#;
         let params: ContextParams = serde_json::from_str(json).unwrap();

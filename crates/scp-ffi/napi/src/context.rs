@@ -548,7 +548,7 @@ struct ParsedContextParams {
 /// - `SCP-VALID-7000` if the JSON is malformed or is not an object, if
 ///   `ceiling` is neither `null` nor an array, if a `ceiling` entry is not a
 ///   string, or if the parameters fail the common builder's validation.
-fn parse_context_params(params_json: &str) -> napi::Result<ParsedContextParams> {
+fn parse_context_params(params_json: &str, creator: &DID) -> napi::Result<ParsedContextParams> {
     let params: serde_json::Value = serde_json::from_str(params_json).map_err(|e| {
         NapiError::from(ScpNapiError::Validation {
             message: format!(
@@ -626,10 +626,26 @@ fn parse_context_params(params_json: &str) -> napi::Result<ParsedContextParams> 
         .to_owned();
     let ttl_seconds = params["ttlSeconds"].as_u64();
     let promotion_policy = params["promotionPolicy"].as_str().map(str::to_owned);
-    let governance = params["governance"]
-        .as_str()
-        .unwrap_or("single_admin")
-        .to_owned();
+    // The governance policy (spec 05 §5.13.3) is a required choice: no
+    // default model is substituted (construction.md).
+    if params["governance"].is_null() {
+        return Err(NapiError::from(ScpNapiError::Validation {
+            message: "governance is required: { model: \"single_admin\" | \"threshold\" | \
+                      \"majority\" | \"unanimity\", ... }"
+                .to_owned(),
+            code: codes::VALID_7000.to_owned(),
+        }));
+    }
+    let governance_input = scp_ffi_common::context_params::GovernanceInput::from_json(
+        &params["governance"],
+        scp_ffi_common::context_params::KeyCase::Camel,
+    )
+    .map_err(|e| {
+        NapiError::from(ScpNapiError::Validation {
+            message: e.to_string(),
+            code: e.code().to_owned(),
+        })
+    })?;
     let economic_policy = params["economicPolicy"].as_str().map(str::to_owned);
 
     // Parse consequence_rules from params (ADR-017, #1531). Accepts either a
@@ -707,7 +723,7 @@ fn parse_context_params(params_json: &str) -> napi::Result<ParsedContextParams> 
         ceiling_policy: ceiling_policy.clone(),
         promotion_policy: promotion_policy.clone().unwrap_or_default(),
         memory_scope: memory_scope_str,
-        governance: governance.clone(),
+        governance: governance_input,
         ttl: ttl_seconds.map(std::time::Duration::from_secs),
         min_protocol_version,
         max_chain_depth,
@@ -720,21 +736,21 @@ fn parse_context_params(params_json: &str) -> napi::Result<ParsedContextParams> 
         pseudonym_rotation,
         // Named so a new common field does not compile until this bridge
         // reads it.
-        governance_threshold: None,
-        governance_signers: None,
-        governance_voters: None,
         roles: Vec::new(),
         outlets: Vec::new(),
         template_id: None,
     };
 
-    let core = scp_ffi_common::context_params::build_context_params(&common).map_err(|e| {
-        NapiError::from(ScpNapiError::Validation {
-            message: e.to_string(),
-            code: e.code().to_owned(),
-        })
-    })?;
+    let core =
+        scp_ffi_common::context_params::build_context_params(&common, creator).map_err(|e| {
+            NapiError::from(ScpNapiError::Validation {
+                message: e.to_string(),
+                code: e.code().to_owned(),
+            })
+        })?;
 
+    let governance =
+        scp_ffi_common::context_params::governance_model_name(&core.governance).to_owned();
     Ok(ParsedContextParams {
         core,
         mode: mode_str,
@@ -813,7 +829,7 @@ pub(crate) async fn context_create_on(
 
     // Parse the legible params once via the shared helper (also used by the
     // Welcome-join path) so the two entry points cannot drift.
-    let parsed = parse_context_params(&params_json)?;
+    let parsed = parse_context_params(&params_json, &DID(identity.inner.did.clone()))?;
     let context_params = parsed.core;
 
     // Extract key custody and signing key from the identity handle.
@@ -1215,7 +1231,7 @@ struct CoreParamHandleFields {
 fn handle_fields_from_core_params(
     params: &scp_core::context::ContextParams,
 ) -> CoreParamHandleFields {
-    use scp_core::context::params::{CeilingPolicy, ContextMode, GovernanceModel, PromotionPolicy};
+    use scp_core::context::params::{CeilingPolicy, ContextMode, PromotionPolicy};
 
     let mode = match params.mode {
         ContextMode::Encrypted => "Encrypted",
@@ -1234,13 +1250,8 @@ fn handle_fields_from_core_params(
         }
         .to_owned(),
     );
-    let governance = match params.governance {
-        GovernanceModel::SingleAdmin => "single_admin",
-        GovernanceModel::Threshold { .. } => "threshold",
-        GovernanceModel::Majority { .. } => "majority",
-        GovernanceModel::Unanimity { .. } => "unanimity",
-    }
-    .to_owned();
+    let governance =
+        scp_ffi_common::context_params::governance_model_name(&params.governance).to_owned();
     let ceiling: Vec<String> = params
         .ceiling
         .iter()
@@ -5337,12 +5348,17 @@ pub fn metadata_record_from_json(json_str: String) -> napi::Result<String> {
 ///
 /// Touches no per-instance state, so it is a top-level free function per ADR-048 §1
 /// ("Pure protocol helpers stay free functions at the FFI Rust layer").
+///
+/// `creator_did` is the creator the params are for: every template governs
+/// under `SingleAdmin`, whose admin at creation is the creator (spec 05
+/// §5.13.3).
 #[napi(js_name = "templateGetParams")]
-pub fn template_get_params(template_id: String) -> napi::Result<String> {
+pub fn template_get_params(template_id: String, creator_did: String) -> napi::Result<String> {
     use scp_core::context::templates::template_params;
 
     let tid = parse_template_id_napi(&template_id)?;
-    let params = template_params(&tid);
+    validate_did(&creator_did).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
+    let params = template_params(&tid, &DID(creator_did));
     serde_json::to_string(&params).map_err(|e| {
         NapiError::from(ScpNapiError::Validation {
             message: format!("failed to serialize template params: {e}"),
@@ -6533,9 +6549,9 @@ mod tests {
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
             "mode": "encrypted",
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:read", "member:invite"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &creator, params_json)
@@ -6732,7 +6748,7 @@ mod tests {
 
         let params = ContextParams {
             ceiling: vec![Capability::new("role:assign").expect("known capability")],
-            ..ContextParams::for_test()
+            ..ContextParams::for_test_by(&creator)
         };
 
         let handle = test_dispatch_create_context(&bi, &ctx_id, params, creator).await;
@@ -6766,7 +6782,7 @@ mod tests {
         let creator = "did:key:z6MkNapiProjection";
         let params = ContextParams {
             ceiling: vec![Capability::new("role:assign").expect("known capability")],
-            ..ContextParams::for_test()
+            ..ContextParams::for_test_by(&scp_did::DID::from(creator))
         };
         test_dispatch_create_context(&bi, &ctx_id, params, DID(creator.to_owned())).await;
         crate::runtime::register_test_context(&bi, &ctx_id);
@@ -6815,7 +6831,7 @@ mod tests {
         let subject_did = "did:key:z6MkNapiSubjectMember";
         let params = ContextParams {
             ceiling: vec![Capability::new("role:assign").expect("known capability")],
-            ..ContextParams::for_test()
+            ..ContextParams::for_test_by(&scp_did::DID::from(creator))
         };
         test_dispatch_create_context(&bi, &ctx_id, params, DID(creator.to_owned())).await;
         crate::runtime::register_test_context(&bi, &ctx_id);
@@ -6950,7 +6966,7 @@ mod tests {
         let creator = "did:key:z6MkNapiForgery1";
         let params = ContextParams {
             ceiling: vec![Capability::new("role:assign").expect("known capability")],
-            ..ContextParams::for_test()
+            ..ContextParams::for_test_by(&scp_did::DID::from(creator))
         };
         test_dispatch_create_context(&bi, &ctx_id, params, DID(creator.to_owned())).await;
         crate::runtime::register_test_context(&bi, &ctx_id);
@@ -7798,7 +7814,7 @@ mod tests {
         let ctx_id = format!("napi-closing-{}", uuid::Uuid::new_v4());
         let creator = "did:key:z6MkNapiClosingCreator";
         // The creator needs `context:close` for the supervisor's close to run.
-        let mut params = ContextParams::for_test();
+        let mut params = ContextParams::for_test_by(&scp_did::DID::from(creator));
         params.ceiling.push(
             scp_core::context::roles::Capability::new("context:close")
                 .expect("context:close parses"),
@@ -8022,7 +8038,7 @@ mod tests {
         let handle = super::context_create_on(
             &bi,
             &owner,
-            r#"{"memoryScope":"ephemeral","ceiling":["messages:read"]}"#.to_owned(),
+            r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"ceiling":["messages:read"]}"#.to_owned(),
         )
         .await
         .expect("context_create should succeed");
@@ -8063,7 +8079,7 @@ mod tests {
         let create = super::context_create_on(
             &bi,
             &owner,
-            r#"{"memoryScope":"ephemeral","ceiling":["messages:read"]}"#.to_owned(),
+            r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"ceiling":["messages:read"]}"#.to_owned(),
         )
         .await
         .err()
@@ -8098,11 +8114,11 @@ mod tests {
         for (params_json, code) in [
             (r#"{"memoryScope":"ephemeral"}"#, codes::VALID_7004),
             (
-                r#"{"memoryScope":"ephemeral","ceiling":null}"#,
+                r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"ceiling":null}"#,
                 codes::VALID_7004,
             ),
             (
-                r#"{"memoryScope":"ephemeral","ceiling":[]}"#,
+                r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"ceiling":[]}"#,
                 codes::VALID_7005,
             ),
         ] {
@@ -8120,7 +8136,7 @@ mod tests {
         let handle = super::context_create_on(
             &bi,
             &owner,
-            r#"{"memoryScope":"ephemeral","ceiling":["messages:write"]}"#.to_owned(),
+            r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"ceiling":["messages:write"]}"#.to_owned(),
         )
         .await
         .expect("a non-empty ceiling creates the context");
@@ -8149,7 +8165,7 @@ mod tests {
 
     /// The capability names a parsed ceiling carries.
     fn parsed_ceiling_names(params_json: &str) -> std::collections::HashSet<String> {
-        super::parse_context_params(params_json)
+        super::parse_context_params(params_json, &scp_did::DID::from("did:dht:creator"))
             .expect("params must parse")
             .core
             .ceiling
@@ -8161,7 +8177,7 @@ mod tests {
     /// Asserts `params_json` fails to parse with `code` and a message naming
     /// `detail`.
     fn assert_ceiling_required(params_json: &str, code: &str, detail: &str) {
-        let err = super::parse_context_params(params_json)
+        let err = super::parse_context_params(params_json, &scp_did::DID::from("did:dht:creator"))
             .err()
             .unwrap_or_else(|| panic!("{params_json} must not parse"));
         assert!(
@@ -8193,7 +8209,7 @@ mod tests {
     #[test]
     fn parse_context_params_rejects_a_null_ceiling() {
         assert_ceiling_required(
-            r#"{"mode":"Encrypted","ceiling":null}"#,
+            r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"ceiling":null}"#,
             codes::VALID_7004,
             "`ceiling` is null",
         );
@@ -8204,7 +8220,7 @@ mod tests {
     #[test]
     fn parse_context_params_rejects_an_empty_ceiling() {
         assert_ceiling_required(
-            r#"{"mode":"Encrypted","ceiling":[]}"#,
+            r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"ceiling":[]}"#,
             codes::VALID_7005,
             "`ceiling` is an empty list",
         );
@@ -8213,7 +8229,9 @@ mod tests {
     /// A supplied `ceiling` array stands as written, with no default merged in.
     #[test]
     fn parse_context_params_keeps_a_supplied_ceiling_as_written() {
-        let actual = parsed_ceiling_names(r#"{"mode":"Encrypted","ceiling":["messages:write"]}"#);
+        let actual = parsed_ceiling_names(
+            r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"ceiling":["messages:write"]}"#,
+        );
         assert_eq!(
             actual,
             std::iter::once("messages:write".to_owned()).collect::<std::collections::HashSet<_>>()
@@ -8225,7 +8243,7 @@ mod tests {
     /// reading it as absent.
     #[test]
     fn parse_context_params_rejects_a_non_array_ceiling() {
-        let err = super::parse_context_params(r#"{"mode":"Encrypted","ceiling":"messages:write"}"#)
+        let err = super::parse_context_params(r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"ceiling":"messages:write"}"#, &scp_did::DID::from("did:dht:creator"))
             .err()
             .expect("a string ceiling must not parse");
         assert!(
@@ -8245,7 +8263,7 @@ mod tests {
     #[test]
     fn parse_context_params_rejects_a_non_string_ceiling_entry() {
         let err =
-            super::parse_context_params(r#"{"mode":"Encrypted","ceiling":["messages:write",7]}"#)
+            super::parse_context_params(r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"ceiling":["messages:write",7]}"#, &scp_did::DID::from("did:dht:creator"))
                 .err()
                 .expect("a numeric ceiling entry must not parse");
         assert!(
@@ -8271,9 +8289,10 @@ mod tests {
             r#"["messages:write"]"#,
             r#""{\"ceiling\":[]}""#,
         ] {
-            let err = super::parse_context_params(params_json)
-                .err()
-                .unwrap_or_else(|| panic!("{params_json} must not parse"));
+            let err =
+                super::parse_context_params(params_json, &scp_did::DID::from("did:dht:creator"))
+                    .err()
+                    .unwrap_or_else(|| panic!("{params_json} must not parse"));
             assert!(
                 err.reason.starts_with(&format!("[{}] ", codes::VALID_7000)),
                 "{params_json} must reject with {}, got: {}",
@@ -8287,7 +8306,9 @@ mod tests {
             );
         }
         assert_eq!(
-            parsed_ceiling_names(r#"{"ceiling":["messages:write"]}"#),
+            parsed_ceiling_names(
+                r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"]}"#
+            ),
             std::iter::once("messages:write".to_owned()).collect::<std::collections::HashSet<_>>()
         );
     }
@@ -8299,18 +8320,23 @@ mod tests {
     #[test]
     fn parse_context_params_carries_and_validates_pseudonym_rotation() {
         let rotation = |json: &str| {
-            super::parse_context_params(json)
+            super::parse_context_params(json, &scp_did::DID::from("did:dht:creator"))
                 .map(|p| p.core.pseudonym_rotation)
                 .map_err(|e| e.reason.clone())
         };
-        assert_eq!(rotation(r#"{"ceiling":["messages:write"]}"#), Ok(None));
         assert_eq!(
-            rotation(r#"{"ceiling":["messages:write"],"pseudonymRotation":null}"#),
+            rotation(r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"]}"#),
             Ok(None)
         );
         assert_eq!(
             rotation(
-                r#"{"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":3600,"onMembershipChange":false}}"#
+                r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"],"pseudonymRotation":null}"#
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            rotation(
+                r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":3600,"onMembershipChange":false}}"#
             ),
             Ok(Some(scp_core::context::PseudonymRotationPolicy {
                 interval_secs: Some(3600),
@@ -8319,7 +8345,7 @@ mod tests {
         );
         assert_eq!(
             rotation(
-                r#"{"ceiling":["messages:write"],"pseudonymRotation":{"onMembershipChange":true}}"#
+                r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"],"pseudonymRotation":{"onMembershipChange":true}}"#
             ),
             Ok(Some(scp_core::context::PseudonymRotationPolicy {
                 interval_secs: None,
@@ -8327,12 +8353,12 @@ mod tests {
             }))
         );
         for bad in [
-            r#"{"ceiling":["messages:write"],"pseudonymRotation":true}"#,
-            r#"{"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":3600}}"#,
-            r#"{"ceiling":["messages:write"],"pseudonymRotation":{"intervalSec":3600,"onMembershipChange":false}}"#,
-            r#"{"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":-1,"onMembershipChange":true}}"#,
-            r#"{"ceiling":["messages:write"],"pseudonymRotation":{"onMembershipChange":false}}"#,
-            r#"{"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":599,"onMembershipChange":true}}"#,
+            r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"],"pseudonymRotation":true}"#,
+            r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":3600}}"#,
+            r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSec":3600,"onMembershipChange":false}}"#,
+            r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":-1,"onMembershipChange":true}}"#,
+            r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"],"pseudonymRotation":{"onMembershipChange":false}}"#,
+            r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":599,"onMembershipChange":true}}"#,
         ] {
             let reason = rotation(bad).expect_err(bad);
             assert!(
@@ -8392,9 +8418,9 @@ mod tests {
             .await
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:read", "messages:write", "context:close"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &identity, params_json)
@@ -8585,7 +8611,7 @@ mod tests {
         let victim = "did:key:z6MkNapiVictimNeverAdded";
         let params = ContextParams {
             ceiling: vec![Capability::new("role:assign").expect("known capability")],
-            ..ContextParams::for_test()
+            ..ContextParams::for_test_by(&scp_did::DID::from(creator))
         };
         test_dispatch_create_context(&bi, &ctx_id, params, DID(creator.to_owned())).await;
         crate::runtime::register_test_context(&bi, &ctx_id);
@@ -8723,10 +8749,10 @@ mod tests {
             .expect("identity_create should succeed");
 
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:read", "messages:write"],
             "ceilingPolicy": "immutable",
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
             "allowAutomaticAccessRevocation": true,
             "consequenceRules": [
                 {
@@ -8775,9 +8801,9 @@ mod tests {
             .expect("identity_create should succeed");
 
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:read"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
             // allowAutomaticAccessRevocation omitted -> false -> RevokeAccess illegal.
             "consequenceRules": [
                 {
@@ -8814,9 +8840,9 @@ mod tests {
             .expect("identity_create should succeed");
 
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:read"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &identity, params_json)
@@ -8856,9 +8882,9 @@ mod tests {
             .expect("identity_create should succeed");
 
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:read"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &identity, params_json)
@@ -8908,9 +8934,9 @@ mod tests {
 
         let params_json = serde_json::json!({
             "mode": "encrypted",
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:read"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &creator, params_json)
@@ -8960,9 +8986,9 @@ mod tests {
         // Encrypted: routing_id is the creator's derived §9.10.4 pseudonym.
         let enc_params = serde_json::json!({
             "mode": "encrypted",
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:read"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         let enc_handle = super::context_create_on(&bi, &creator, enc_params)
@@ -8974,9 +9000,9 @@ mod tests {
         // Broadcast contexts require MemoryScope::Full (spec §5.14).
         let bcast_params = serde_json::json!({
             "mode": "broadcast",
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:read"],
             "memoryScope": "full",
-            "governance": "single_admin",
         })
         .to_string();
         let bcast_handle = super::context_create_on(&bi, &creator, bcast_params)
@@ -9208,9 +9234,9 @@ mod tests {
         let params_json = serde_json::json!({
             // `context:close` is required so the creator can close the context
             // before reimport (import_context needs a terminal state).
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:read", "messages:write", "context:close"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
 
@@ -9257,9 +9283,9 @@ mod tests {
             .await
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:read", "context:close"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &identity, params_json)
@@ -9299,9 +9325,9 @@ mod tests {
             .await
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:read", "messages:write", "governance:propose", "member:ban"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &identity, params_json)
@@ -9349,9 +9375,9 @@ mod tests {
             .expect("identity_create should succeed");
 
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:read", "context:close"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &identity, params_json)
@@ -9466,7 +9492,7 @@ mod tests {
         // before reimport (import needs a terminal state).
         let params = ContextParams {
             ceiling: vec![Capability::new("context:close").expect("known capability")],
-            ..ContextParams::for_test()
+            ..ContextParams::for_test_by(&creator)
         };
         let handle = test_dispatch_create_context(&bi, &ctx_id, params, creator.clone()).await;
 
@@ -9548,7 +9574,7 @@ mod tests {
         let ctx_id = format!("no-custody-export-{}", uuid::Uuid::new_v4());
         let params = ContextParams {
             ceiling: vec![Capability::new("context:close").expect("known capability")],
-            ..ContextParams::for_test()
+            ..ContextParams::for_test_by(&creator)
         };
         let core_handle = test_dispatch_create_context(&bi, &ctx_id, params, creator.clone()).await;
 
@@ -9716,9 +9742,9 @@ mod tests {
             .expect("identity_create should succeed");
         let params = serde_json::json!({
             "mode": "broadcast",
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:read"],
             "memoryScope": "full",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &creator, params)
@@ -10472,9 +10498,9 @@ mod tests {
             .block_on(scp.run_identity_create("in_memory".to_owned(), None))
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:read", "messages:write"],
             "memoryScope": "full",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = rt
@@ -10543,9 +10569,9 @@ mod tests {
             .expect("identity_create should succeed");
         let did = identity.inner.did.clone();
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:read", "messages:write"],
             "memoryScope": "full",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &identity, params_json)
@@ -10618,9 +10644,9 @@ mod tests {
             .expect("identity_create should succeed");
         let did = identity.inner.did.clone();
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:read", "messages:write"],
             "memoryScope": "full",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &identity, params_json)
@@ -10790,9 +10816,9 @@ mod tests {
                 .block_on(scp.run_identity_create("in_memory".to_owned(), None))
                 .expect("identity_create should succeed");
             let params_json = serde_json::json!({
+                "governance": {"model": "single_admin"},
                 "ceiling": ["messages:read", "messages:write"],
                 "memoryScope": "full",
-                "governance": "single_admin",
             })
             .to_string();
             for _ in 0..2 {

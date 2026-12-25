@@ -64,6 +64,14 @@ fn mock_resolver() -> KeyResolver {
     })
 }
 
+/// `ctx` whose members holding `GovernanceVote` are `voters`, the voters
+/// the `Majority` and `Unanimity` engines count (spec 05 §5.13.3).
+fn with_vote_holders(mut ctx: GovernanceContext, voters: &[scp_did::DID]) -> GovernanceContext {
+    ctx.quorum.vote_holders =
+        scp_core::context::governance::GovernanceRoster::vote_holders(voters).vote_holders;
+    ctx
+}
+
 fn governance_context_for_members(
     ctx_id: &str,
     members: &[(DID, &str)],
@@ -522,14 +530,17 @@ async fn single_admin_non_admin_rejects() {
 #[tokio::test]
 async fn majority_approval() {
     let voters = vec![alice(), bob(), carol()];
-    let mut engine = MajorityVoteEngine::new(voters, 86_400, 5000, mock_resolver()).unwrap();
+    let mut engine = MajorityVoteEngine::new(86_400, 5000, mock_resolver()).unwrap();
 
     let now = 1_700_000_000;
-    let ctx = governance_context_for_members(
-        "ctx-maj-approve",
-        &[(alice(), "member"), (bob(), "member"), (carol(), "member")],
-        &[alice()],
-        now,
+    let ctx = with_vote_holders(
+        governance_context_for_members(
+            "ctx-maj-approve",
+            &[(alice(), "member"), (bob(), "member"), (carol(), "member")],
+            &[alice()],
+            now,
+        ),
+        &voters,
     );
 
     // Alice proposes (does NOT auto-approve in Majority model).
@@ -566,14 +577,17 @@ async fn majority_approval() {
 #[tokio::test]
 async fn majority_rejection() {
     let voters = vec![alice(), bob(), carol()];
-    let mut engine = MajorityVoteEngine::new(voters, 86_400, 5000, mock_resolver()).unwrap();
+    let mut engine = MajorityVoteEngine::new(86_400, 5000, mock_resolver()).unwrap();
 
     let now = 1_700_000_000;
-    let ctx = governance_context_for_members(
-        "ctx-maj-reject",
-        &[(alice(), "member"), (bob(), "member"), (carol(), "member")],
-        &[alice()],
-        now,
+    let ctx = with_vote_holders(
+        governance_context_for_members(
+            "ctx-maj-reject",
+            &[(alice(), "member"), (bob(), "member"), (carol(), "member")],
+            &[alice()],
+            now,
+        ),
+        &voters,
     );
 
     let (proposal, _) = engine
@@ -607,19 +621,22 @@ async fn majority_rejection() {
 async fn majority_min_participation() {
     // 4 voters, min_participation_bps=7500 (75%). Need 3 votes.
     let voters = vec![alice(), bob(), carol(), dave()];
-    let mut engine = MajorityVoteEngine::new(voters, 300, 7500, mock_resolver()).unwrap();
+    let mut engine = MajorityVoteEngine::new(300, 7500, mock_resolver()).unwrap();
 
     let now = 1_700_000_000;
-    let ctx = governance_context_for_members(
-        "ctx-maj-participation",
-        &[
-            (alice(), "member"),
-            (bob(), "member"),
-            (carol(), "member"),
-            (dave(), "member"),
-        ],
-        &[alice()],
-        now,
+    let ctx = with_vote_holders(
+        governance_context_for_members(
+            "ctx-maj-participation",
+            &[
+                (alice(), "member"),
+                (bob(), "member"),
+                (carol(), "member"),
+                (dave(), "member"),
+            ],
+            &[alice()],
+            now,
+        ),
+        &voters,
     );
 
     let (proposal, _) = engine
@@ -695,14 +712,17 @@ async fn threshold_m_of_n() {
 #[tokio::test]
 async fn unanimity_all_approve() {
     let voters = vec![alice(), bob(), carol()];
-    let mut engine = UnanimityEngine::new(voters, 86_400, mock_resolver()).unwrap();
+    let mut engine = UnanimityEngine::new(86_400, mock_resolver()).unwrap();
 
     let now = 1_700_000_000;
-    let ctx = governance_context_for_members(
-        "ctx-unanimity-approve",
-        &[(alice(), "member"), (bob(), "member"), (carol(), "member")],
-        &[alice()],
-        now,
+    let ctx = with_vote_holders(
+        governance_context_for_members(
+            "ctx-unanimity-approve",
+            &[(alice(), "member"), (bob(), "member"), (carol(), "member")],
+            &[alice()],
+            now,
+        ),
+        &voters,
     );
 
     let (proposal, _) = engine
@@ -737,14 +757,17 @@ async fn unanimity_all_approve() {
 #[tokio::test]
 async fn unanimity_single_reject() {
     let voters = vec![alice(), bob(), carol()];
-    let mut engine = UnanimityEngine::new(voters, 86_400, mock_resolver()).unwrap();
+    let mut engine = UnanimityEngine::new(86_400, mock_resolver()).unwrap();
 
     let now = 1_700_000_000;
-    let ctx = governance_context_for_members(
-        "ctx-unanimity-reject",
-        &[(alice(), "member"), (bob(), "member"), (carol(), "member")],
-        &[alice()],
-        now,
+    let ctx = with_vote_holders(
+        governance_context_for_members(
+            "ctx-unanimity-reject",
+            &[(alice(), "member"), (bob(), "member"), (carol(), "member")],
+            &[alice()],
+            now,
+        ),
+        &voters,
     );
 
     let (proposal, _) = engine

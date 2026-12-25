@@ -60,9 +60,7 @@ use sha2::{Digest, Sha256};
 use super::ContextError;
 use super::outlets::OutletId;
 use super::outlets::interface::OutletInterface;
-use super::params::{
-    Capability, ContextParams, GovernanceModel, OutletRegistration, PseudonymRotationPolicy,
-};
+use super::params::{Capability, ContextParams, OutletRegistration, PseudonymRotationPolicy};
 use crate::economy::antispam::HardRateLimitConfig;
 use crate::economy::types::{Amount, EconomicPolicy};
 use scp_did::{DID, SigningKeyId};
@@ -1058,7 +1056,7 @@ impl GovernanceAction {
     /// [`ContextError::GovernanceModelForbidsAction`] naming the action and
     /// the model, or [`ContextError::CeilingExcludesSignerCapability`] for a
     /// `Threshold` `ModifyCeiling` whose ceiling lacks `governance:vote`.
-    pub fn check_model(&self, model: &GovernanceModel) -> Result<(), ContextError> {
+    pub fn check_model(&self, model: &GovernanceModelConfig) -> Result<(), ContextError> {
         let threshold_only = match self {
             Self::AddSigner { .. }
             | Self::RemoveSigner { .. }
@@ -1094,7 +1092,7 @@ impl GovernanceAction {
             | Self::ModifyPseudonymRotationPolicy { .. } => false,
         };
         let model_name = match model {
-            GovernanceModel::Threshold { .. } => {
+            GovernanceModelConfig::Threshold { .. } => {
                 // A Threshold context always holds signers, so the ceiling
                 // it would move to must meet the signer-ceiling rule.
                 return match self {
@@ -1109,9 +1107,9 @@ impl GovernanceAction {
                     _ => Ok(()),
                 };
             }
-            GovernanceModel::SingleAdmin => "SingleAdmin",
-            GovernanceModel::Majority { .. } => "Majority",
-            GovernanceModel::Unanimity { .. } => "Unanimity",
+            GovernanceModelConfig::SingleAdmin { .. }
+            | GovernanceModelConfig::Majority { .. }
+            | GovernanceModelConfig::Unanimity { .. } => model.model_name(),
         };
         if threshold_only {
             Err(ContextError::GovernanceModelForbidsAction {
@@ -1650,18 +1648,27 @@ pub fn executed_payload_fixture(
 // GovernanceModelConfig
 // ---------------------------------------------------------------------------
 
-/// Governance model selection. Set at context creation, immutable thereafter.
+/// A context's governance policy (spec 05 §5.13.3, "Governance policy";
+/// ADR-031 §2): the `governance` member of its genesis params and the
+/// configuration its governance engine decides under.
 ///
 /// Included in context metadata (spec section 5.7) -- visible before opt-in.
-/// Changing the governance model requires creating a new context.
+/// Its RFC 8785 form is what `governance_policy_hash` commits. It holds no
+/// list that membership determines: the voters of `Majority` and
+/// `Unanimity` are the members that hold `GovernanceVote`.
+///
+/// Decoding rejects a `Threshold` policy whose `signers` repeat an
+/// identifier or are not in ascending order of their text forms' UTF-8
+/// bytes ([`GovernancePolicyError`]); [`Self::sort_signers`] puts a policy
+/// built in code into that order.
 ///
 /// Uses `u32` basis points for `min_participation_bps` (ADR-031) so this
 /// type derives `Eq`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "GovernanceModelConfigFields")]
 pub enum GovernanceModelConfig {
-    /// Single admin holds all governance authority. Phase 2 baseline.
-    /// The creator is the initial (and only) admin. Admin transfer is
-    /// a governance action that replaces the admin DID.
+    /// Single admin holds all governance authority. At creation the admin
+    /// is the creator; a `TransferAdmin` names another.
     SingleAdmin {
         /// The DID of the sole administrator.
         admin_did: DID,
@@ -1697,6 +1704,149 @@ pub enum GovernanceModelConfig {
     },
 }
 
+/// The decoded fields of a [`GovernanceModelConfig`] before the signer rule
+/// of spec 05 §5.13.3 is checked.
+#[derive(Deserialize)]
+enum GovernanceModelConfigFields {
+    SingleAdmin {
+        admin_did: DID,
+    },
+    Threshold {
+        signers: Vec<DID>,
+        threshold: u32,
+        voting_window_secs: u64,
+    },
+    Majority {
+        voting_window_secs: u64,
+        min_participation_bps: u32,
+    },
+    Unanimity {
+        voting_window_secs: u64,
+    },
+}
+
+/// A governance policy that breaks the signer rule of spec 05 §5.13.3:
+/// `signers` names each signer once, in ascending order of the UTF-8 bytes
+/// of their text forms.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GovernancePolicyError {
+    /// `signers` names `did` more than once.
+    #[error("the governance policy names signer {did} more than once")]
+    RepeatedSigner {
+        /// The repeated signer.
+        did: String,
+    },
+    /// `signers` is not in ascending order; `did` follows a signer that
+    /// sorts after it.
+    #[error("the governance policy lists signer {did} out of ascending order")]
+    UnsortedSigners {
+        /// The first signer out of order.
+        did: String,
+    },
+}
+
+impl TryFrom<GovernanceModelConfigFields> for GovernanceModelConfig {
+    type Error = GovernancePolicyError;
+
+    fn try_from(fields: GovernanceModelConfigFields) -> Result<Self, Self::Error> {
+        let config = match fields {
+            GovernanceModelConfigFields::SingleAdmin { admin_did } => {
+                Self::SingleAdmin { admin_did }
+            }
+            GovernanceModelConfigFields::Threshold {
+                signers,
+                threshold,
+                voting_window_secs,
+            } => Self::Threshold {
+                signers,
+                threshold,
+                voting_window_secs,
+            },
+            GovernanceModelConfigFields::Majority {
+                voting_window_secs,
+                min_participation_bps,
+            } => Self::Majority {
+                voting_window_secs,
+                min_participation_bps,
+            },
+            GovernanceModelConfigFields::Unanimity { voting_window_secs } => {
+                Self::Unanimity { voting_window_secs }
+            }
+        };
+        config.check_signer_order()?;
+        Ok(config)
+    }
+}
+
+impl GovernanceModelConfig {
+    /// The signers of a `Threshold` policy; empty under every other model.
+    #[must_use]
+    pub fn signers(&self) -> &[DID] {
+        match self {
+            Self::Threshold { signers, .. } => signers,
+            Self::SingleAdmin { .. } | Self::Majority { .. } | Self::Unanimity { .. } => &[],
+        }
+    }
+
+    /// The approvals a `Threshold` policy requires; zero under every other
+    /// model.
+    #[must_use]
+    pub const fn threshold(&self) -> u32 {
+        match self {
+            Self::Threshold { threshold, .. } => *threshold,
+            Self::SingleAdmin { .. } | Self::Majority { .. } | Self::Unanimity { .. } => 0,
+        }
+    }
+
+    /// The model's name, as `GovernanceModelForbidsAction` reports it.
+    #[must_use]
+    pub const fn model_name(&self) -> &'static str {
+        match self {
+            Self::SingleAdmin { .. } => "SingleAdmin",
+            Self::Threshold { .. } => "Threshold",
+            Self::Majority { .. } => "Majority",
+            Self::Unanimity { .. } => "Unanimity",
+        }
+    }
+
+    /// Checks the signer rule of spec 05 §5.13.3: each signer once, in
+    /// ascending order of the UTF-8 bytes of their text forms.
+    ///
+    /// # Errors
+    ///
+    /// [`GovernancePolicyError::RepeatedSigner`] or
+    /// [`GovernancePolicyError::UnsortedSigners`] for the first signer that
+    /// breaks it.
+    pub fn check_signer_order(&self) -> Result<(), GovernancePolicyError> {
+        for pair in self.signers().windows(2) {
+            let (before, after) = (pair[0].as_ref().as_bytes(), pair[1].as_ref().as_bytes());
+            match before.cmp(after) {
+                std::cmp::Ordering::Less => {}
+                std::cmp::Ordering::Equal => {
+                    return Err(GovernancePolicyError::RepeatedSigner {
+                        did: pair[1].as_ref().to_owned(),
+                    });
+                }
+                std::cmp::Ordering::Greater => {
+                    return Err(GovernancePolicyError::UnsortedSigners {
+                        did: pair[1].as_ref().to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sorts a `Threshold` policy's signers into ascending order of the
+    /// UTF-8 bytes of their text forms, the order creation writes. A
+    /// repeated signer stays repeated, for creation to reject.
+    pub fn sort_signers(&mut self) {
+        if let Self::Threshold { signers, .. } = self {
+            signers.sort_by(|a, b| a.as_ref().as_bytes().cmp(b.as_ref().as_bytes()));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GovernanceContext
 // ---------------------------------------------------------------------------
@@ -1725,15 +1875,20 @@ pub struct GovernanceContext {
 // GovernanceRoster
 // ---------------------------------------------------------------------------
 
-/// The admin of a `SingleAdmin` model and the signer set and threshold of a
-/// `Threshold` model, as a governance engine reads them (ADR-031 §2, §4b, §6).
+/// The governance parties a governance engine reads.
 ///
-/// The context's role state holds the one stored admin and signer set, and
-/// the runtime stores the one threshold; `ContextRoleState::governance_roster`
-/// builds this value from them for each call, so no engine keeps a copy that a
-/// `TransferAdmin`, a signer change or a threshold change could leave stale.
-/// Under every model but `Threshold` both signer lists are empty and the
-/// threshold is zero.
+/// They are the admin of a `SingleAdmin` model, the signer set and threshold
+/// of a `Threshold` model, and the vote holders of a `Majority` or
+/// `Unanimity` model (ADR-031 §2, §4b, §6; spec 05 §5.13.3, "Governance
+/// policy").
+///
+/// The context's role state holds the one stored admin, signer set and
+/// membership, and the runtime stores the one threshold;
+/// `ContextRoleState::governance_roster` builds this value from them for each
+/// call, so no engine keeps a copy that a `TransferAdmin`, a signer change, a
+/// threshold change, a membership change or a `GovernanceVote` grant could
+/// leave stale. Under every model but `Threshold` both signer lists are empty
+/// and the threshold is zero.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GovernanceRoster {
     /// The context's admin, member or not: the `admin_did` of a `SingleAdmin`
@@ -1750,6 +1905,11 @@ pub struct GovernanceRoster {
     /// whose proposal, vote, withdrawal or checkpoint cosignature counts
     /// (`07-trust-validation-and-capabilities.md` §7.3.1.1).
     pub voting: Vec<DID>,
+    /// The members that hold `GovernanceVote` (a member whose vote no
+    /// suspension, block or ceiling denies), in sorted order: the voters of a
+    /// `Majority` or `Unanimity` model. An epoch reset leaves a member here
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1).
+    pub vote_holders: Vec<DID>,
     /// Approvals required. A zero threshold approves nothing.
     pub threshold: u32,
 }
@@ -1781,6 +1941,21 @@ impl GovernanceRoster {
             voting: signers.clone(),
             signers,
             threshold,
+            ..Self::default()
+        }
+    }
+
+    /// A roster whose vote holders are `holders`, for a `Majority` or
+    /// `Unanimity` test fixture. Compiled only under `test` or the `testing`
+    /// feature.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn vote_holders(holders: &[DID]) -> Self {
+        let mut vote_holders = holders.to_vec();
+        vote_holders.sort();
+        vote_holders.dedup();
+        Self {
+            vote_holders,
             ..Self::default()
         }
     }
@@ -4490,11 +4665,10 @@ mod tests {
     #[test]
     fn majority_checkpoint_cosignature_requirements() {
         let voters = vec![alice(), bob(), charlie(), david(), eve()]; // 5 voters
-        let engine =
-            MajorityVoteEngine::new(voters.clone(), 86_400, 5000, mock_resolver()).unwrap();
+        let engine = MajorityVoteEngine::new(86_400, 5000, mock_resolver()).unwrap();
 
         let (required_signers, minimum_count) =
-            engine.checkpoint_cosignature_requirements(&GovernanceRoster::default());
+            engine.checkpoint_cosignature_requirements(&GovernanceRoster::vote_holders(&voters));
         assert_eq!(required_signers, voters);
         assert_eq!(minimum_count, 3); // (5 / 2) + 1 = 3
     }
@@ -4502,7 +4676,7 @@ mod tests {
     #[test]
     fn majority_checkpoint_fully_attested() {
         let voters = vec![alice(), bob(), charlie(), david(), eve()];
-        let engine = MajorityVoteEngine::new(voters, 86_400, 5000, mock_resolver()).unwrap();
+        let engine = MajorityVoteEngine::new(86_400, 5000, mock_resolver()).unwrap();
 
         let checkpoint_hash = [1u8; 32];
         let cosignatures = vec![
@@ -4522,7 +4696,7 @@ mod tests {
 
         let status = engine
             .validate_checkpoint_cosignatures(
-                &GovernanceRoster::default(),
+                &GovernanceRoster::vote_holders(&voters),
                 &cosignatures,
                 &checkpoint_hash,
             )
@@ -4533,7 +4707,7 @@ mod tests {
     #[test]
     fn majority_checkpoint_partially_attested() {
         let voters = vec![alice(), bob(), charlie(), david(), eve()];
-        let engine = MajorityVoteEngine::new(voters, 86_400, 5000, mock_resolver()).unwrap();
+        let engine = MajorityVoteEngine::new(86_400, 5000, mock_resolver()).unwrap();
 
         let checkpoint_hash = [1u8; 32];
         let cosignatures = vec![
@@ -4549,7 +4723,7 @@ mod tests {
 
         let status = engine
             .validate_checkpoint_cosignatures(
-                &GovernanceRoster::default(),
+                &GovernanceRoster::vote_holders(&voters),
                 &cosignatures,
                 &checkpoint_hash,
             )
@@ -4560,10 +4734,10 @@ mod tests {
     #[test]
     fn unanimity_checkpoint_cosignature_requirements() {
         let voters = vec![alice(), bob(), charlie()];
-        let engine = UnanimityEngine::new(voters.clone(), 172_800, mock_resolver()).unwrap();
+        let engine = UnanimityEngine::new(172_800, mock_resolver()).unwrap();
 
         let (required_signers, minimum_count) =
-            engine.checkpoint_cosignature_requirements(&GovernanceRoster::default());
+            engine.checkpoint_cosignature_requirements(&GovernanceRoster::vote_holders(&voters));
         assert_eq!(required_signers, voters);
         assert_eq!(minimum_count, 3); // All voters
     }
@@ -4571,7 +4745,7 @@ mod tests {
     #[test]
     fn unanimity_checkpoint_fully_attested() {
         let voters = vec![alice(), bob(), charlie()];
-        let engine = UnanimityEngine::new(voters, 172_800, mock_resolver()).unwrap();
+        let engine = UnanimityEngine::new(172_800, mock_resolver()).unwrap();
 
         let checkpoint_hash = [1u8; 32];
         let cosignatures = vec![
@@ -4591,7 +4765,7 @@ mod tests {
 
         let status = engine
             .validate_checkpoint_cosignatures(
-                &GovernanceRoster::default(),
+                &GovernanceRoster::vote_holders(&voters),
                 &cosignatures,
                 &checkpoint_hash,
             )
@@ -4602,7 +4776,7 @@ mod tests {
     #[test]
     fn unanimity_checkpoint_partially_attested() {
         let voters = vec![alice(), bob(), charlie()];
-        let engine = UnanimityEngine::new(voters, 172_800, mock_resolver()).unwrap();
+        let engine = UnanimityEngine::new(172_800, mock_resolver()).unwrap();
 
         let checkpoint_hash = [1u8; 32];
         let cosignatures = vec![
@@ -4619,7 +4793,7 @@ mod tests {
 
         let status = engine
             .validate_checkpoint_cosignatures(
-                &GovernanceRoster::default(),
+                &GovernanceRoster::vote_holders(&voters),
                 &cosignatures,
                 &checkpoint_hash,
             )
@@ -4728,6 +4902,7 @@ mod tests {
                 quorum: GovernanceRoster {
                     admin: Some(did(1)),
                     admin_is_member: true,
+                    vote_holders: GovernanceRoster::vote_holders(&voters()).vote_holders,
                     ..GovernanceRoster::all_members(&voters(), 3)
                 },
                 context_id: "ctx-signature-in".to_owned(),
@@ -4748,11 +4923,9 @@ mod tests {
                 Model::SingleAdmin => Box::new(SingleAdminEngine::new(resolver())),
                 Model::Threshold => Box::new(ThresholdEngine::new(WINDOW, resolver()).unwrap()),
                 Model::Majority => {
-                    Box::new(MajorityVoteEngine::new(voters(), WINDOW, 5000, resolver()).unwrap())
+                    Box::new(MajorityVoteEngine::new(WINDOW, 5000, resolver()).unwrap())
                 }
-                Model::Unanimity => {
-                    Box::new(UnanimityEngine::new(voters(), WINDOW, resolver()).unwrap())
-                }
+                Model::Unanimity => Box::new(UnanimityEngine::new(WINDOW, resolver()).unwrap()),
             }
         }
 
@@ -5340,5 +5513,64 @@ mod tests {
             proposal.action_bytes(),
             Err(GovernanceError::ProposalIdMismatch { .. })
         ));
+    }
+
+    // -----------------------------------------------------------------------
+    // GovernanceModelConfig signer rule (spec 05 §5.13.3)
+    // -----------------------------------------------------------------------
+
+    /// Every decode of a `Threshold` policy refuses repeated or out-of-order
+    /// signers, so a bundle's `c` and a restored snapshot meet one rule; a
+    /// policy in order decodes and re-encodes to the same JSON.
+    #[test]
+    fn governance_config_decode_refuses_repeated_and_unsorted_signers() {
+        let policy = |signers: &str| {
+            format!(
+                r#"{{"Threshold":{{"signers":{signers},"threshold":1,"voting_window_secs":86400}}}}"#
+            )
+        };
+        let sorted = policy(r#"["did:dht:a","did:dht:b"]"#);
+        let decoded: GovernanceModelConfig = serde_json::from_str(&sorted).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), sorted);
+        for (signers, says) in [
+            (r#"["did:dht:a","did:dht:a"]"#, "more than once"),
+            (r#"["did:dht:b","did:dht:a"]"#, "ascending"),
+        ] {
+            let err = serde_json::from_str::<GovernanceModelConfig>(&policy(signers)).unwrap_err();
+            assert!(err.to_string().contains(says), "{signers}: {err}");
+        }
+    }
+
+    /// Creation's sort puts any caller order into the decoder's order, and a
+    /// repeat survives the sort for `check_signer_order` to refuse.
+    #[test]
+    fn sort_signers_orders_and_keeps_repeats() {
+        let mut gov = GovernanceModelConfig::Threshold {
+            signers: vec![DID::from("did:dht:b"), DID::from("did:dht:a")],
+            threshold: 1,
+            voting_window_secs: 86_400,
+        };
+        assert!(matches!(
+            gov.check_signer_order(),
+            Err(GovernancePolicyError::UnsortedSigners { .. })
+        ));
+        gov.sort_signers();
+        assert_eq!(gov.check_signer_order(), Ok(()));
+        let mut repeated = GovernanceModelConfig::Threshold {
+            signers: vec![
+                DID::from("did:dht:b"),
+                DID::from("did:dht:a"),
+                DID::from("did:dht:b"),
+            ],
+            threshold: 1,
+            voting_window_secs: 86_400,
+        };
+        repeated.sort_signers();
+        assert_eq!(
+            repeated.check_signer_order(),
+            Err(GovernancePolicyError::RepeatedSigner {
+                did: "did:dht:b".to_owned()
+            })
+        );
     }
 }

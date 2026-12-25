@@ -33,10 +33,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use scp_did::DID;
 use scp_protocol::context::ContextError;
 use scp_protocol::context::builder::ContextCreationError;
+use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::context::governance::KeyResolver;
-use scp_protocol::context::params::{
-    Capability, ContextMode, ContextParams, GovernanceModel, MemoryScope,
-};
+use scp_protocol::context::params::{Capability, ContextMode, ContextParams, MemoryScope};
 use scp_runtime_core::context::ContextHandle;
 use scp_runtime_core::context::builder::{ContextEventLogProvider, ContextTransportProvider};
 use scp_runtime_core::context::supervisor::{MessageSigner, Supervisor};
@@ -200,13 +199,14 @@ impl ContextTransportProvider for TransportShim {
 fn encrypted_params() -> ContextParams {
     ContextParams {
         ceiling: ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             // Alice alone signs, so her AddMember proposal executes at once:
             // a signer votes only once it is a member (ADR-031 §6).
             threshold: 1,
             signers: vec![alice()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     }
 }
 
@@ -502,7 +502,7 @@ async fn local_pseudonym_query_on_broadcast_is_not_pseudonymous() {
         // Broadcast contexts only support full memory scope (no MLS group to
         // deliver key-destruction semantics for ephemeral/summary).
         memory_scope: MemoryScope::Full,
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())

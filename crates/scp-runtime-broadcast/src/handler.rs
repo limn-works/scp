@@ -3121,15 +3121,15 @@ mod tests {
         |e| matches!(e, ContextError::VersionIncompatible { .. })
     );
     proposal_refuses!(
-        migration_refuses_voterless_governance,
+        migration_refuses_repeated_signer_governance,
         ProposedArm::Migration,
-        scp_runtime_core::context::params_validation::failing::voterless_governance,
+        scp_runtime_core::context::params_validation::failing::repeated_signer_governance,
         |e| names("governance invalid")(e)
     );
     proposal_refuses!(
-        child_refuses_voterless_governance,
+        child_refuses_repeated_signer_governance,
         ProposedArm::Child,
-        scp_runtime_core::context::params_validation::failing::voterless_governance,
+        scp_runtime_core::context::params_validation::failing::repeated_signer_governance,
         |e| names("governance invalid")(e)
     );
     proposal_refuses!(
@@ -3868,7 +3868,7 @@ mod tests {
     fn two_member_governed_state() -> (PerContextState, String) {
         let (mut state, ctx_hex) = two_member_ttl_state();
         state.governance_mut().engine = scp_runtime_core::context::state::create_governance_engine(
-            &scp_protocol::context::params::GovernanceModel::SingleAdmin,
+            &state.handle.params().governance,
             two_member_resolver(),
         )
         .expect("single-admin engine");

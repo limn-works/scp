@@ -15,7 +15,8 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::context::governance::DeadlockJustification;
-use crate::context::params::{ContextParams, GovernanceModel};
+use crate::context::governance::GovernanceModelConfig;
+use crate::context::params::ContextParams;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -2028,15 +2029,13 @@ fn params_with(site: &str, did: &str) -> ContextParams {
     let at = |name: &str| if name == site { did } else { PROPOSER };
     ContextParams {
         governance: match site {
-            "eligible_voters" => GovernanceModel::Majority {
-                eligible_voters: vec![DID::from(at("eligible_voters"))],
+            "admin_did" => GovernanceModelConfig::SingleAdmin {
+                admin_did: DID::from(at("admin_did")),
             },
-            "unanimity" => GovernanceModel::Unanimity {
-                eligible_voters: vec![DID::from(at("unanimity"))],
-            },
-            _ => GovernanceModel::Threshold {
-                threshold: 1,
+            _ => GovernanceModelConfig::Threshold {
                 signers: vec![DID::from(at("signers"))],
+                threshold: 1,
+                voting_window_secs: 86_400,
             },
         },
         projection_policy: Some(crate::context::params::ProjectionPolicy {
@@ -2143,7 +2142,7 @@ fn action_identifier_sites() -> [SiteRow; 11] {
 
 /// The sites inside `ContextParams`, reached through `CreateChildContext`
 /// and `ProposeContextMigration`.
-fn params_identifier_sites() -> [SiteRow; 10] {
+fn params_identifier_sites() -> [SiteRow; 9] {
     [
         (
             "child signers",
@@ -2151,14 +2150,9 @@ fn params_identifier_sites() -> [SiteRow; 10] {
             "signers",
         ),
         (
-            "child majority voters",
-            |d| child(&params_with("eligible_voters", d)),
-            "eligible_voters",
-        ),
-        (
-            "child unanimity voters",
-            |d| child(&params_with("unanimity", d)),
-            "eligible_voters",
+            "child single admin",
+            |d| child(&params_with("admin_did", d)),
+            "admin_did",
         ),
         (
             "child projection override",
@@ -2220,7 +2214,7 @@ fn every_action_identifier_site_is_checked() -> TestResult {
     let sites = action_identifier_sites()
         .into_iter()
         .chain(params_identifier_sites());
-    assert_eq!(sites.clone().count(), 21);
+    assert_eq!(sites.clone().count(), 20);
     for (site, build, member) in sites {
         encode_action(&build(NEW_MEMBER)).map_err(|e| format!("{site}: valid: {e}"))?;
         let invalid = build(INVALID_56);

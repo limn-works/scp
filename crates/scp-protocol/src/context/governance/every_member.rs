@@ -784,12 +784,14 @@ mod tests {
     }
 
     /// A context of `members` at `now`, whose roster names Alice as admin and
-    /// every member as a voting signer, so each model lets Alice propose.
+    /// every member as a voting signer and a vote holder, so each model lets
+    /// Alice propose.
     fn context(members: &[DID], now: u64) -> GovernanceContext {
         GovernanceContext {
             quorum: GovernanceRoster {
                 admin: Some(alice()),
                 admin_is_member: true,
+                vote_holders: GovernanceRoster::vote_holders(members).vote_holders,
                 ..GovernanceRoster::all_members(members, 2)
             },
             context_id: "ctx-every-member".to_owned(),
@@ -845,11 +847,11 @@ mod tests {
             ),
             (
                 "Majority",
-                Box::new(MajorityVoteEngine::new(abc(), WINDOW, 10_000, resolver())?),
+                Box::new(MajorityVoteEngine::new(WINDOW, 10_000, resolver())?),
             ),
             (
                 "Unanimity",
-                Box::new(UnanimityEngine::new(abc(), WINDOW, resolver())?),
+                Box::new(UnanimityEngine::new(WINDOW, resolver())?),
             ),
         ];
         let ctx = context(&abc(), NOW);

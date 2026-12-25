@@ -517,7 +517,7 @@ mod tests {
 
     fn majority_context(now: u64) -> GovernanceContext {
         GovernanceContext {
-            quorum: GovernanceRoster::single_admin(alice()),
+            quorum: GovernanceRoster::vote_holders(&[alice(), bob(), carol(), dave()]),
             context_id: "ctx-majority-test".to_owned(),
             members: vec![
                 (alice(), "member".to_owned()),
@@ -532,7 +532,7 @@ mod tests {
 
     fn unanimity_context(now: u64) -> GovernanceContext {
         GovernanceContext {
-            quorum: GovernanceRoster::single_admin(alice()),
+            quorum: GovernanceRoster::vote_holders(&[alice(), bob(), carol()]),
             context_id: "ctx-unanimity-test".to_owned(),
             members: vec![
                 (alice(), "member".to_owned()),
@@ -587,13 +587,7 @@ mod tests {
 
     #[test]
     fn majority_proposal_expires_insufficient_participation() {
-        let mut engine = MajorityVoteEngine::new(
-            vec![alice(), bob(), carol(), dave()],
-            300,
-            5000,
-            mock_resolver(),
-        )
-        .unwrap();
+        let mut engine = MajorityVoteEngine::new(300, 5000, mock_resolver()).unwrap();
 
         let now = 1_000_000;
         let ctx = majority_context(now);
@@ -632,8 +626,7 @@ mod tests {
 
     #[test]
     fn unanimity_proposal_expires_after_deadline() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 300, mock_resolver()).unwrap();
+        let mut engine = UnanimityEngine::new(300, mock_resolver()).unwrap();
 
         let now = 1_000_000;
         let ctx = unanimity_context(now);
@@ -806,8 +799,7 @@ mod tests {
 
     #[test]
     fn unanimity_deadlock_detected_when_voter_offline_7_days() {
-        let engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 300, mock_resolver()).unwrap();
+        let engine = UnanimityEngine::new(300, mock_resolver()).unwrap();
 
         let now = 1_000_000;
         let ctx = unanimity_context(now);
@@ -832,13 +824,7 @@ mod tests {
 
     #[test]
     fn majority_deadlock_detected_when_insufficient_responsive() {
-        let engine = MajorityVoteEngine::new(
-            vec![alice(), bob(), carol(), dave()],
-            300,
-            7500,
-            mock_resolver(),
-        )
-        .unwrap();
+        let engine = MajorityVoteEngine::new(300, 7500, mock_resolver()).unwrap();
 
         let now = 1_000_000;
         let ctx = majority_context(now);
@@ -905,9 +891,7 @@ mod tests {
 
     #[test]
     fn update_detection_state_tracks_missed_windows() {
-        let engine =
-            MajorityVoteEngine::new(vec![alice(), bob(), carol()], 300, 5000, mock_resolver())
-                .unwrap();
+        let engine = MajorityVoteEngine::new(300, 5000, mock_resolver()).unwrap();
 
         let now = 1_000_000;
         let ctx = majority_context(now);
@@ -1037,5 +1021,61 @@ mod tests {
     #[test]
     fn recovery_voting_window_is_48_hours() {
         assert_eq!(DEADLOCK_RECOVERY_VOTING_WINDOW_SECS, 48 * 60 * 60);
+    }
+
+    // -----------------------------------------------------------------------
+    // An epoch reset changes no voter set (spec 07 §7.3.1.1)
+    // -----------------------------------------------------------------------
+
+    /// The governance tick's epoch-reset step drops Bob's vote and leaves
+    /// him a voter, under `Majority` and `Unanimity` alike: his approval
+    /// after the reset is counted, where removing him from the voter set
+    /// would refuse it as ineligible.
+    #[test]
+    fn epoch_reset_leaves_the_reset_member_a_voter_in_every_voting_engine() {
+        let now = 1_000_000;
+        let engines: Vec<(&str, Box<dyn GovernanceEngine>, GovernanceContext)> = vec![
+            (
+                "Majority",
+                Box::new(MajorityVoteEngine::new(300, 5000, mock_resolver()).unwrap()),
+                majority_context(now),
+            ),
+            (
+                "Unanimity",
+                Box::new(UnanimityEngine::new(300, mock_resolver()).unwrap()),
+                unanimity_context(now),
+            ),
+        ];
+        for (name, mut engine, ctx) in engines {
+            let (proposal, _) = engine
+                .propose(
+                    &alice(),
+                    GovernanceAction::CloseContext { reason: None },
+                    &ctx,
+                    &test_signing_key(),
+                )
+                .unwrap();
+            let pid = proposal.proposal_id;
+            engine
+                .approve(&pid, &bob(), &ctx, &test_signing_key_2())
+                .unwrap();
+
+            process_pending_proposals(engine.as_mut(), &ctx, &[], &[bob()]);
+
+            let after = engine.get_proposal(&pid).unwrap();
+            assert!(
+                after.approvals.iter().all(|v| v.voter_did != bob()),
+                "{name}: the reset drops Bob's vote"
+            );
+            assert!(engine.eligible_voters(&ctx).contains(&bob()), "{name}");
+            engine
+                .approve(&pid, &bob(), &ctx, &test_signing_key_2())
+                .unwrap_or_else(|e| panic!("{name}: Bob's later vote: {e:?}"));
+            let counted = engine.get_proposal(&pid).unwrap();
+            assert!(
+                counted.approvals.iter().any(|v| v.voter_did == bob()),
+                "{name}: Bob's later vote is counted"
+            );
+        }
     }
 }

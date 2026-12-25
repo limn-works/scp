@@ -314,6 +314,14 @@ fn sequence_gap_receiver_tracker_cancels_with_6131() {
 
 #[cfg(all(feature = "testing", feature = "outlet-capability-test-grant"))]
 mod live {
+    /// The `single_admin` governance policy a create call's params dict names.
+    fn single_admin_governance(py: pyo3::Python<'_>) -> pyo3::Bound<'_, pyo3::types::PyDict> {
+        let governance = pyo3::types::PyDict::new(py);
+        pyo3::types::PyDictMethods::set_item(&governance, "model", "single_admin")
+            .expect("a str key and value convert");
+        governance
+    }
+
     use std::sync::Once;
 
     use pyo3::prelude::*;
@@ -438,6 +446,9 @@ mod live {
                 .map(|cap| cap.name().into_owned())
                 .collect();
             params.set_item("ceiling", ceiling).unwrap();
+            params
+                .set_item("governance", single_admin_governance(py))
+                .unwrap();
             let handle = scp
                 .context_create(py, &creator, &params.as_borrowed())
                 .unwrap();

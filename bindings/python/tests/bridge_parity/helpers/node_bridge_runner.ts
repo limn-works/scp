@@ -418,6 +418,7 @@ async function opContextCreate(
 ): Promise<Record<string, unknown>> {
   requireNapi(req.bridgeMode);
   const params = (req.args.params as Record<string, unknown>) ?? {
+    governance: { model: "single_admin" },
     name: "parity-test",
     mode: "encrypted",
     ceiling: PARITY_CEILING,
@@ -518,7 +519,7 @@ async function opEventLogAppend(
   const identity = await scp.identityCreate("in_memory");
   const handle = await scp.contextCreate(
     identity,
-    JSON.stringify({ name: "parity-elog", mode: "encrypted", ceiling: PARITY_CEILING }),
+    JSON.stringify({ governance: { model: "single_admin" }, name: "parity-elog", mode: "encrypted", ceiling: PARITY_CEILING }),
   );
   const events = await scp.eventLogQuery(handle, undefined);
   const first = events[0];
@@ -563,7 +564,7 @@ async function opOutletRegister(
 ): Promise<Record<string, unknown>> {
   requireNapi(req.bridgeMode);
   const ceiling = (req.args.ceiling as string[]) ?? PARITY_OUTLET_CEILING;
-  const params = { name: "parity-outlets", mode: "encrypted", ceiling };
+  const params = { governance: { model: "single_admin" }, name: "parity-outlets", mode: "encrypted", ceiling };
   const scp = await newNapiScp();
   const identity = await scp.identityCreate("in_memory");
   const handle = await scp.contextCreate(identity, JSON.stringify(params));
@@ -594,7 +595,7 @@ async function opUcanMint(req: BridgeRequest): Promise<Record<string, unknown>> 
   const memberDid = String(req.args.member_did);
   const capabilities = (req.args.capabilities as string[]) ?? ["messages:read"];
   const ceiling = (req.args.ceiling as string[]) ?? ["messages:read"];
-  const params = { name: "parity-ucan", mode: "encrypted", ceiling };
+  const params = { governance: { model: "single_admin" }, name: "parity-ucan", mode: "encrypted", ceiling };
   const scp = await newNapiScp();
   const identity = await scp.identityCreate("in_memory");
   const handle = await scp.contextCreate(identity, JSON.stringify(params));
@@ -611,7 +612,7 @@ async function opUcanValidateMalformed(
 ): Promise<Record<string, unknown>> {
   requireNapi(req.bridgeMode);
   const ceiling = (req.args.ceiling as string[]) ?? ["messages:read"];
-  const params = { name: "parity-ucan-v", mode: "encrypted", ceiling };
+  const params = { governance: { model: "single_admin" }, name: "parity-ucan-v", mode: "encrypted", ceiling };
   const badToken = "not.a.jwt";
   const capability = "scp:ctx:any/messages:read";
   try {
@@ -644,7 +645,7 @@ async function opUcanEvaluateMalformed(
 ): Promise<Record<string, unknown>> {
   requireNapi(req.bridgeMode);
   const ceiling = (req.args.ceiling as string[]) ?? ["messages:read"];
-  const params = { name: "parity-ucan-e", mode: "encrypted", ceiling };
+  const params = { governance: { model: "single_admin" }, name: "parity-ucan-e", mode: "encrypted", ceiling };
   const badToken = "not.a.jwt";
   const capability = "scp:ctx:any/messages:read";
   try {
@@ -685,7 +686,7 @@ async function opUcanEvaluateStructured(
   const capabilities = (req.args.capabilities as string[]) ?? ["messages:read"];
   const requiredCap = String(req.args.required_capability ?? "messages:write");
   const ceiling = (req.args.ceiling as string[]) ?? ["messages:read"];
-  const params = { name: "parity-ucan-es", mode: "encrypted", ceiling };
+  const params = { governance: { model: "single_admin" }, name: "parity-ucan-es", mode: "encrypted", ceiling };
   const scp = await newNapiScp();
   const identity = await scp.identityCreate("in_memory");
   const handle = await scp.contextCreate(identity, JSON.stringify(params));
@@ -728,7 +729,7 @@ async function opEventLogQueryFiltered(
   const filter = (req.args.filter as Record<string, unknown>) ?? {
     event_type: "ContextCreated",
   };
-  const params = { name: "parity-elog-f", mode: "encrypted", ceiling: PARITY_CEILING };
+  const params = { governance: { model: "single_admin" }, name: "parity-elog-f", mode: "encrypted", ceiling: PARITY_CEILING };
   const scp = await newNapiScp();
   const identity = await scp.identityCreate("in_memory");
   const handle = await scp.contextCreate(identity, JSON.stringify(params));
