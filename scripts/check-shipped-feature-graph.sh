@@ -554,13 +554,16 @@ MATURIN_PROJECT_FILES=(
 # Every line of a SHIPPING_FILES file that lines_carrying_cargo_feature_selection
 # reads as carrying a cargo feature-selection flag (`--features`, `-F`,
 # `--all-features`, `--no-default-features`, in every spelling cargo's option
-# grammar admits), normalized to single spaces with leading and trailing
-# whitespace removed. A command the file splits with a trailing backslash is
+# grammar admits), as `<shipping file><TAB><line>`, the line normalized to
+# single spaces with leading and trailing whitespace removed. A command the file splits with a trailing backslash is
 # declared as the one line join_continued_lines makes of it, one space where
 # each break was, because that joined line is what the assertion reads.
 #
 # assert_shipping_invocations_are_gated compares the shipping files against this
-# list and FAILS on any difference, in either direction. The two `cargo test`
+# list and FAILS on any difference, in either direction. An entry exempts its
+# line in the file it names only: declaration_placement_failures FAILS the gate
+# when that file holds the line other than exactly once, and when another
+# shipping file holds the line with no entry naming that file. The two `cargo test`
 # lines below compile no shipped artifact, so neither one changes what ARTIFACTS
 # must gate. Both are test runs, and every feature they select is a test feature;
 # both name the feature list of ci.yml's workspace clippy leg. The three PowerShell lines below carry no cargo flag at all: a
@@ -578,22 +581,24 @@ MATURIN_PROJECT_FILES=(
 # honours the quoted heredoc, so that spelling failed to parse. `read -d ''`
 # returns 1 at end of input, hence `|| true` under `set -e`.
 IFS= read -r -d '' DECLARED_SHIPPING_FEATURE_FLAG_LINES <<'EOF' || true
-run: cargo test --workspace --release --target ${{ matrix.target }} --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
-run: cargo test --workspace --release --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
-$cert = Import-PfxCertificate -FilePath $certPath `
--Password (ConvertTo-SecureString -String $env:WINDOWS_SIGN_PWD -AsPlainText -Force)
-New-Item -ItemType Directory -Force napi-out | Out-Null
+.github/workflows/build-matrix.yml	run: cargo test --workspace --release --target ${{ matrix.target }} --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
+.github/workflows/release.yml	run: cargo test --workspace --release --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
+.github/workflows/release.yml	$cert = Import-PfxCertificate -FilePath $certPath `
+.github/workflows/release.yml	-Password (ConvertTo-SecureString -String $env:WINDOWS_SIGN_PWD -AsPlainText -Force)
+.github/workflows/build-matrix.yml	New-Item -ItemType Directory -Force napi-out | Out-Null
 EOF
 
 # Every line of a SHIPPING_FILES file that compiles no shipped artifact and
-# either names an SCP package after `-p` or is a cargo line the closed grammar
-# above cargo_line_verdict rejects, normalized the same way, and joined the same
-# way when the file splits the command with a trailing backslash.
+# either names an SCP package after `-p` or is a line the closed grammar above
+# cargo_line_verdict judges and rejects, as `<shipping file><TAB><line>`,
+# normalized the same way, and joined the same way when the file splits the
+# command with a trailing backslash.
 #
 # assert_shipping_invocations_are_gated drops these lines before it reads
-# package names and before it holds cargo lines to the grammar, and FAILS when a
-# declared line no longer appears in any shipping file
-# (declared_lines_no_shipping_line_holds). The first line below runs the
+# package names and before it holds lines to the grammar, and FAILS when the
+# file an entry names holds its line other than exactly once, or when another
+# shipping file holds the line with no entry naming that file
+# (declaration_placement_failures). The first line below runs the
 # conformance suite as a release precondition: `cargo nextest run` compiles a
 # test binary,
 # `.github/workflows/release.yml` publishes no `scp-testing` crate and uploads
@@ -610,10 +615,15 @@ EOF
 # either adds the configuration it builds to ARTIFACTS or declares here why that
 # line ships nothing, and so does a compiling line that names no package.
 DECLARED_NON_SHIPPING_PACKAGE_LINES="$(cat <<'EOF'
-cargo nextest run --no-tests=fail --release -p scp-testing -E 'test(conformance)'
-run: cargo build --release --target ${{ matrix.target }}
+.github/workflows/release.yml	cargo nextest run --no-tests=fail --release -p scp-testing -E 'test(conformance)'
+.github/workflows/build-matrix.yml	run: cargo build --release --target ${{ matrix.target }}
 EOF
 )"
+
+# The declared lines alone, for the readers that drop a declared line from what
+# they read; declaration_placement_failures confines each entry to its file.
+DECLARED_SHIPPING_FEATURE_FLAG_TEXTS="$(printf '%s\n' "$DECLARED_SHIPPING_FEATURE_FLAG_LINES" | cut -f2-)"
+DECLARED_NON_SHIPPING_PACKAGE_TEXTS="$(printf '%s\n' "$DECLARED_NON_SHIPPING_PACKAGE_LINES" | cut -f2-)"
 
 # Nullifier features / crates used ONLY as positive-control fixture inputs and by
 # the allowlist-hygiene self-test. NEVER the gate mechanism.
@@ -1657,7 +1667,7 @@ assert_print_modes_emit_what_this_gate_holds() {
   expect "(print-modes) its output names each maturin project file and the entry maturin_artifact_entry derives from it" "PASS" "$rc"
 
   expected="$(shipping_build_entries "$(join_continued_lines "$(cat "${SHIPPING_FILES[@]}")")" \
-    "$DECLARED_SHIPPING_FEATURE_FLAG_LINES" "$DECLARED_NON_SHIPPING_PACKAGE_LINES")"
+    "$DECLARED_SHIPPING_FEATURE_FLAG_TEXTS" "$DECLARED_NON_SHIPPING_PACKAGE_TEXTS")"
   printed="$(bash "$self" --print-shipping-entries)"; rc=$?
   expect "(print-modes) --print-shipping-entries exits 0" "PASS" "$rc"
   same_string "$printed" "$expected"; rc=$?
@@ -2276,13 +2286,54 @@ shipping_build_entries() {
       | comm -23 - <(normalize_shipping_lines "$3"))" | sort -u
 }
 
-# declared_lines_no_shipping_line_holds <shipping-lines> <declared-lines>
-#   Pure. Emit, sorted unique, each line of <declared-lines> that no line of
-#   <shipping-lines> equals once both pass through normalize_shipping_lines: a
-#   declaration that describes no build and would suppress the next edit to the
-#   line it once described.
-declared_lines_no_shipping_line_holds() {
-  comm -13 <(normalize_shipping_lines "$1") <(normalize_shipping_lines "$2")
+# tagged_shipping_lines <file>...
+#   Emit `<file><TAB><line>` for each line join_continued_lines makes of each
+#   <file>, in order, duplicates kept.
+tagged_shipping_lines() {
+  local file line
+  for file in "$@"; do
+    while IFS= read -r line; do
+      printf '%s\t%s\n' "$file" "$line"
+    done <<<"$(join_continued_lines "$(cat "$file")")"
+  done
+}
+
+# declaration_placement_failures <tagged-lines> <declarations>
+#   Pure. <tagged-lines> holds `<file><TAB><line>` (tagged_shipping_lines);
+#   <declarations> holds the `<file><TAB><line>` entries of one declaration
+#   list. For each declared line and each file either argument names, count the
+#   lines of that file equal to it once both are normalized as
+#   normalize_shipping_lines normalizes a line. The count must be 1 when an
+#   entry names that file and 0 when none does. Emit, sorted,
+#   `<file><TAB><count><TAB><line>` for each pair whose count differs: a stale
+#   entry (0), a second copy in the declared file (2 or more), or a copy in a
+#   file no entry names. A declaration therefore exempts exactly one line of
+#   exactly the file it names. awk reads both inputs from process substitutions,
+#   not from a pipe, and its program holds no `exit`, so it reads each to end of
+#   file (assert_every_pipeline_reader_consumes_its_input).
+declaration_placement_failures() {
+  awk -F'\t' -v OFS='\t' '
+    function body(line) {
+      sub(/^[^\t]*\t/, "", line); gsub(/[[:space:]]+/, " ", line)
+      sub(/^ /, "", line); sub(/ $/, "", line); return line
+    }
+    FILENAME == ARGV[1] {
+      if (NF < 2) next
+      t = body($0); if (t == "") next
+      want[$1 SUBSEP t] = 1; declared[t] = 1; files[$1] = 1; next
+    }
+    {
+      if (NF < 2) next
+      t = body($0); files[$1] = 1
+      if (t in declared) count[$1 SUBSEP t]++
+    }
+    END {
+      for (t in declared) for (f in files) {
+        c = count[f SUBSEP t] + 0; w = ((f SUBSEP t) in want) ? 1 : 0
+        if (c != w) print f, c, t
+      }
+    }
+  ' <(printf '%s\n' "$2") <(printf '%s\n' "$1") | sort
 }
 
 # ---------------------------------------------------------------------------
@@ -2301,7 +2352,7 @@ packages_built_by_shipping_files() {
     fi
   done
   packages_built_by_shipping_lines "$(join_continued_lines "$(cat "${SHIPPING_FILES[@]}")")" \
-    "$DECLARED_NON_SHIPPING_PACKAGE_LINES"
+    "$DECLARED_NON_SHIPPING_PACKAGE_TEXTS"
 }
 
 # ---------------------------------------------------------------------------
@@ -2629,7 +2680,7 @@ ${spec%%|*}"
 $(printf '%s\n' "$dm_tree" | sed -E -n 's/^(scp-[a-z0-9-]+) v[0-9].*/\1/p')"
   gated_packages="$(printf '%s\n' "$gated_packages" | sed -E '/^$/d' | sort -u)"
 
-  local shipping_lines built_packages ungated="" stale_pkg_lines
+  local shipping_lines built_packages ungated=""
   # Joined once here, so half 1, half 2, and both stale-declaration checks read
   # the same command the shell runs, whatever line breaks the file spells it with.
   shipping_lines="$(join_continued_lines "$(cat "${SHIPPING_FILES[@]}")")"
@@ -2647,19 +2698,27 @@ $(printf '%s\n' "$dm_tree" | sed -E -n 's/^(scp-[a-z0-9-]+) v[0-9].*/\1/p')"
     fixture_failures=$((fixture_failures + 1))
     return
   fi
-  stale_pkg_lines="$(declared_lines_no_shipping_line_holds "$shipping_lines" "$DECLARED_NON_SHIPPING_PACKAGE_LINES")"
-  if [[ -n "$stale_pkg_lines" ]]; then
-    echo "   FAIL — DECLARED_NON_SHIPPING_PACKAGE_LINES declares line(s) no shipping file carries:"
-    printf '%s\n' "$stale_pkg_lines" | sed 's/^/       x /'
-    echo "          A stale declaration suppresses the next edit to the line it once described."
-    fixture_failures=$((fixture_failures + 1))
-    return
-  fi
+  local tagged list misplaced p_file p_count p_line
+  tagged="$(tagged_shipping_lines "${SHIPPING_FILES[@]}")"
+  for list in DECLARED_NON_SHIPPING_PACKAGE_LINES DECLARED_SHIPPING_FEATURE_FLAG_LINES; do
+    misplaced="$(declaration_placement_failures "$tagged" "${!list}")"
+    if [[ -n "$misplaced" ]]; then
+      echo "   FAIL — $list exempts a line that its file holds other than once, or that another shipping file holds:"
+      while IFS=$'\t' read -r p_file p_count p_line; do
+        echo "       x $p_file holds $p_count time(s): $p_line"
+      done <<<"$misplaced"
+      echo "          An entry exempts exactly one line of the one file it names. A stale entry"
+      echo "          suppresses the next edit to the line it once described, and a copy in"
+      echo "          another file or step would ship under an exemption written for this one."
+      fixture_failures=$((fixture_failures + 1))
+      return
+    fi
+  done
 
   # Half 2 — feature-selection flags in a shipping file.
   flag_lines="$(normalize_shipping_lines "$(lines_carrying_cargo_feature_selection "$shipping_lines")")"
   undeclared="$(shipping_lines_outside_grammar "$shipping_lines" "$(printf '%s\n' "${ARTIFACTS[@]}")" \
-                  "$DECLARED_SHIPPING_FEATURE_FLAG_LINES" "$DECLARED_NON_SHIPPING_PACKAGE_LINES")"
+                  "$DECLARED_SHIPPING_FEATURE_FLAG_TEXTS" "$DECLARED_NON_SHIPPING_PACKAGE_TEXTS")"
   if [[ -n "$undeclared" ]]; then
     echo "   FAIL — a shipping file carries a cargo line outside the closed grammar, or a feature-selection flag this gate never declared:"
     printf '%s\n' "$undeclared" | sed 's/^/       x /'
@@ -2679,7 +2738,7 @@ $(printf '%s\n' "$dm_tree" | sed -E -n 's/^(scp-[a-z0-9-]+) v[0-9].*/\1/p')"
   fi
   local stale
   stale="$(comm -13 <(printf '%s\n' "$flag_lines" | sed -E '/^$/d' | sort -u) \
-                    <(printf '%s\n' "$DECLARED_SHIPPING_FEATURE_FLAG_LINES" | sed -E '/^$/d' | sort -u))"
+                    <(printf '%s\n' "$DECLARED_SHIPPING_FEATURE_FLAG_TEXTS" | sed -E '/^$/d' | sort -u))"
   if [[ -n "$stale" ]]; then
     echo "   FAIL — DECLARED_SHIPPING_FEATURE_FLAG_LINES declares line(s) no shipping file carries:"
     printf '%s\n' "$stale" | sed 's/^/       x /'
@@ -3371,15 +3430,45 @@ ROWS
   # DECLARED_NON_SHIPPING_PACKAGE_LINES, and that declaration fails once no
   # shipping file holds the line it names.
   g_row='run: cargo build --release --target ${{ matrix.target }}'
-  g_out="$(shipping_lines_outside_grammar "$g_row" "$g_specs" "$g_declared_flag" "$DECLARED_NON_SHIPPING_PACKAGE_LINES")"
+  g_out="$(shipping_lines_outside_grammar "$g_row" "$g_specs" "$g_declared_flag" "$DECLARED_NON_SHIPPING_PACKAGE_TEXTS")"
   same_string "$g_out" ""; rc=$?
   expect "(shipping-drift, grammar) ACCEPT the build-matrix compile-coverage line DECLARED_NON_SHIPPING_PACKAGE_LINES declares" "PASS" "$rc"
-  g_out="$(declared_lines_no_shipping_line_holds "$(printf '%s\n' "$g_good" "$g_declared_pkg")" "$DECLARED_NON_SHIPPING_PACKAGE_LINES")"
-  same_string "$g_out" "$g_row"; rc=$?
-  expect "(shipping-drift, stale declaration) REJECT the declared build-matrix line once no shipping line holds it" "PASS" "$rc"
-  g_out="$(declared_lines_no_shipping_line_holds "$(printf '%s\n' "  $g_row" "$g_declared_pkg")" "$DECLARED_NON_SHIPPING_PACKAGE_LINES")"
+
+  # (shipping-drift, placement) a declaration exempts exactly one line of the
+  #     one file it names. Each row builds its declarations and its tagged
+  #     shipping lines from the literals below, so a row tests
+  #     declaration_placement_failures and not today's lists.
+  local p_bm p_rl p_df p_decl p_tagged
+  p_bm='.github/workflows/build-matrix.yml'
+  p_rl='.github/workflows/release.yml'
+  p_df='Dockerfile'
+  p_decl="$(printf '%s\t%s\n' "$p_bm" "$g_row" "$p_rl" "$g_declared_pkg")"
+  p_tagged="$(printf '%s\t%s\n' "$p_bm" "        $g_row" "$p_rl" "            $g_declared_pkg" "$p_df" "RUN cargo build --release --offline -p scp-relay")"
+  g_out="$(declaration_placement_failures "$p_tagged" "$p_decl")"
   same_string "$g_out" ""; rc=$?
-  expect "(shipping-drift, stale declaration) ACCEPT both declarations while an indented shipping line holds each" "PASS" "$rc"
+  expect "(shipping-drift, placement) ACCEPT each declaration while its own file holds its line once, indented" "PASS" "$rc"
+  g_out="$(declaration_placement_failures "$p_tagged"$'\n'"$p_rl"$'\t'"        $g_row"$'\n'"$p_rl"$'\t'"        run: gh release upload \"\$TAG\" target/\${{ matrix.target }}/release/scp-relay" "$p_decl")"
+  same_string "$g_out" "$p_rl"$'\t'"1"$'\t'"$g_row"; rc=$?
+  expect "(shipping-drift, placement) REJECT the declared bare build copied into release.yml before a gh release upload step" "PASS" "$rc"
+  g_out="$(declaration_placement_failures "$p_tagged"$'\n'"$p_bm"$'\t'"          $g_row" "$p_decl")"
+  same_string "$g_out" "$p_bm"$'\t'"2"$'\t'"$g_row"; rc=$?
+  expect "(shipping-drift, placement) REJECT a second copy of the declared bare build in build-matrix.yml" "PASS" "$rc"
+  g_out="$(declaration_placement_failures "$(printf '%s\n' "$p_tagged" | grep -vF "$g_row")" "$p_decl")"
+  same_string "$g_out" "$p_bm"$'\t'"0"$'\t'"$g_row"; rc=$?
+  expect "(shipping-drift, placement) REJECT a declaration whose file no longer holds its line (stale)" "PASS" "$rc"
+  g_out="$(declaration_placement_failures "$p_tagged" "$p_decl"$'\n'"$p_df"$'\t'"$g_row")"
+  same_string "$g_out" "$p_df"$'\t'"0"$'\t'"$g_row"; rc=$?
+  expect "(shipping-drift, placement) REJECT an entry naming a file that does not hold its line, though another file does" "PASS" "$rc"
+
+  # (shipping-drift, placement, real tree) every entry of both lists matches
+  #     exactly one line of the shipping file it names.
+  local p_real p_list
+  p_real="$(tagged_shipping_lines "${SHIPPING_FILES[@]}")"
+  for p_list in DECLARED_NON_SHIPPING_PACKAGE_LINES DECLARED_SHIPPING_FEATURE_FLAG_LINES; do
+    g_out="$(declaration_placement_failures "$p_real" "${!p_list}")"
+    same_string "$g_out" ""; rc=$?
+    expect "(shipping-drift, placement, real tree) every $p_list entry matches one line of its own file and no other file" "PASS" "$rc"
+  done
 
   # Two spellings of one selection derive one string.
   local g_a g_b
@@ -3708,7 +3797,7 @@ main() {
         [[ -f "$file" ]] || { echo "--print-shipping-entries: shipping file '$file' does not exist" >&2; exit 1; }
       done
       entries="$(shipping_build_entries "$(join_continued_lines "$(cat "${SHIPPING_FILES[@]}")")" \
-        "$DECLARED_SHIPPING_FEATURE_FLAG_LINES" "$DECLARED_NON_SHIPPING_PACKAGE_LINES")"
+        "$DECLARED_SHIPPING_FEATURE_FLAG_TEXTS" "$DECLARED_NON_SHIPPING_PACKAGE_TEXTS")"
       [[ -n "$entries" ]] || { echo "--print-shipping-entries: no shipping line builds a package" >&2; exit 1; }
       printf '%s\n' "$entries"
       exit 0
