@@ -61,9 +61,12 @@ saga-witness-test-mint = []
 outlet-capability-test-grant = ["scp-protocol/testing"]
 # Compiles `context::store`, a running context's sealed store
 # (`05-contexts.md` §5.16.2 items 8 and 9): one SQLite file opened through
-# `scp-sqlite-pools`, per-object AES-256-GCM, and keys derived by HMAC-SHA-256.
-# Only a crate that hosts a running context enables it, so no other crate that
-# depends on this one compiles SQLCipher for it.
+# `scp-sqlite-pools`, per-object AES-256-GCM, and keys derived by HMAC-SHA-256;
+# and `context::host`, the context host that runs each running context over
+# its store. No crate's normal dependency declaration enables it, so no normal
+# build of a crate that depends on this one compiles SQLCipher for it. The
+# `testing` features of `scp-runtime-lifecycle` and `scp-runtime` enable it,
+# so a test build of a crate that takes either of them with `testing` does.
 context-store = ["dep:scp-sqlite-pools", "dep:aes-gcm", "dep:aes", "dep:polyval", "dep:hmac-zeroize", "dep:sha2-zeroize"]
 
 [dependencies]

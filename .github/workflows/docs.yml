@@ -188,8 +188,11 @@ jobs:
         # Without them this job uploads a `docs-rust` artifact with no page for
         # the PostgreSQL or S3 blob store.
         # `scp-runtime-core/context-store` compiles a running context's sealed
-        # store (`scp_runtime_core::context::store`), which no workspace member
-        # enables yet.
+        # store (`scp_runtime_core::context::store`) and the context host
+        # (`scp_runtime_core::context::host`). No crate's normal dependency
+        # declaration enables it; `scp-runtime/testing` and
+        # `scp-runtime-lifecycle/testing` enable it, and the flag names it so
+        # this job does not rest on either.
         run: |
           cargo doc --workspace --no-deps --document-private-items \
             --features scp-runtime-core/context-store,scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-node/cloud-blobs,scp-relay/cloud-blobs
