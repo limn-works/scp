@@ -9,6 +9,7 @@ pub mod broadcast_content;
 pub mod builder;
 pub mod close;
 pub mod export;
+pub mod genesis;
 pub mod governance;
 pub mod group_context_extension;
 pub mod invitation;

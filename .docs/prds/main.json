@@ -15359,7 +15359,7 @@
         "scripts/gen-test-vectors-p256.py",
         ".docs/specs/25-test-vectors.md"
       ],
-      "description": "The node-list record of `09-security-model.md` §9.6.3 carries the operator set and genesis commitment that RCTX-004 encodes and the host assignments that RCTX-006 encodes, so this story waits on both codecs. SCP-394 deletes the node-list record that carries a node binding, and no type encodes a node-list record from SCP-394 until this story lands. This story encodes the §9.6.3 layout under the existing `SCP-NODE-LIST-V1:` separator and `0x06` frame, re-derives Vector 49, and admits a `0x06` frame at a node as §9.10.12 states. File locations and function names are indicators.",
+      "description": "The node-list record of `09-security-model.md` §9.6.3 carries the operator set and genesis commitment that RCTX-064 encodes and the host assignments that RCTX-006 encodes, so this story waits on both codecs. SCP-394 deletes the node-list record that carries a node binding, and no type encodes a node-list record from SCP-394 until this story lands. This story encodes the §9.6.3 layout under the existing `SCP-NODE-LIST-V1:` separator and `0x06` frame, re-derives Vector 49, and admits a `0x06` frame at a node as §9.10.12 states. File locations and function names are indicators.",
       "acceptanceCriteria": [
         "`NodeListRecord` takes the `09-security-model.md` §9.6.3 layout under its existing `SCP-NODE-LIST-V1:` separator and `0x06` frame, with no `NodeListEntry` binding, and its decoder refuses a record carrying a node binding (indicator name `node_list_record_rejects_node_binding`); Vector 49 is re-derived for it; and a node admits a `0x06` frame only as §9.10.12's `scp:nls:` row states: one node test per refusal that row names",
         "`25-test-vectors.md` §25.27 holds Vector 49",
@@ -15376,7 +15376,6 @@
       ],
       "blockedBy": [
         "SCP-394",
-        "RCTX-004",
         "RCTX-006"
       ],
       "sources": [
