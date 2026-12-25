@@ -42,8 +42,30 @@ pub enum HostEvent {
         /// Whether the store's file lock is released.
         lock: StoreLock,
     },
-    /// A running context's actor exited without a stop: it panicked, or
-    /// every handle to it dropped and it ended its store.
+    /// A started running context's actor panicked with no stop sent and no
+    /// drain begun: a crash (ADR-049 Decision 10). Below the threshold the
+    /// host respawns it through a `Resume` start; `poisoned` means the crash
+    /// reached the threshold and the host respawns it no more.
+    Crashed {
+        /// The running context's genesis hash.
+        genesis_hash: [u8; 32],
+        /// Whether the crash poisoned the context.
+        poisoned: bool,
+    },
+    /// A respawn after a crash failed: the reopen refused, the reopened
+    /// store named another context, or the respawned start was refused or
+    /// panicked. It counts as a crash; `poisoned` means it reached the
+    /// threshold.
+    RespawnFailed {
+        /// The running context's genesis hash.
+        genesis_hash: [u8; 32],
+        /// Whether the failed respawn poisoned the context.
+        poisoned: bool,
+    },
+    /// A running context's actor exited without completing a stop, and no
+    /// respawn followed: it panicked before its start completed, after a
+    /// stop was sent, or after the drain began, or every handle to it
+    /// dropped and it ended its store.
     ActorExited {
         /// The running context's genesis hash.
         genesis_hash: [u8; 32],

@@ -28,6 +28,14 @@ pub enum HostStartError<R> {
     #[error("the context host is draining and starts no context")]
     HostShutDown,
 
+    /// A respawn of this context is running (ADR-049 Decision 10). The
+    /// refused store closed; a start after the respawn ends can succeed.
+    #[error("context {} is respawning after a crash", hex::encode(genesis_hash))]
+    ActorCrashed {
+        /// The store's genesis hash.
+        genesis_hash: [u8; 32],
+    },
+
     /// The actor took the start and reported no outcome within the reply
     /// timeout. Its outcome arrives as an event: `Started`, or
     /// `StartRefused`.
@@ -68,6 +76,12 @@ pub enum Refusal<R> {
     /// As [`HostStartError::HostShutDown`].
     #[error("the context host is draining")]
     HostShutDown,
+    /// As [`HostStartError::ActorCrashed`].
+    #[error("context {} is respawning after a crash", hex::encode(genesis_hash))]
+    ActorCrashed {
+        /// The store's genesis hash.
+        genesis_hash: [u8; 32],
+    },
     /// As [`HostStartError::Refused`].
     #[error("{0}")]
     Domain(R),
@@ -88,6 +102,30 @@ pub enum HostError {
     /// No running context with this genesis hash is registered.
     #[error("context {} is not running", hex::encode(genesis_hash))]
     NotRunning {
+        /// The genesis hash asked for.
+        genesis_hash: [u8; 32],
+    },
+
+    /// The context's actor crashed and its respawn is running, or its last
+    /// respawn failed below the crash threshold (ADR-049 Decision 10). A
+    /// stop during a respawn can be retried once the respawn ends.
+    #[error(
+        "context {} crashed and is respawning or failed to respawn",
+        hex::encode(genesis_hash)
+    )]
+    ActorCrashed {
+        /// The genesis hash asked for.
+        genesis_hash: [u8; 32],
+    },
+
+    /// The context crashed three times within 60 seconds and is poisoned:
+    /// the host respawns it no more, and only a start brings it back
+    /// (ADR-049 Decision 10).
+    #[error(
+        "context {} is poisoned after repeated crashes",
+        hex::encode(genesis_hash)
+    )]
+    ContextPoisoned {
         /// The genesis hash asked for.
         genesis_hash: [u8; 32],
     },

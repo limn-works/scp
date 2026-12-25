@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use scp_runtime_core::context::host::testing::TestStoreHost;
+use scp_runtime_core::context::host::testing::{TestReopen, TestStoreHost};
 use scp_runtime_core::context::host::{
-    ContextHostSupervisor, ContextHostSupervisorConfig, HostEvent, RunningContextStart,
-    StartedContext,
+    ContextHostSupervisor, ContextHostSupervisorConfig, HostEvent, RunningContextReopen,
+    RunningContextStart, StartedContext,
 };
 use scp_runtime_core::context::store::ProbeClose;
 use scp_sqlite_pools::ConnectionFence;
@@ -21,14 +21,20 @@ type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 const GENESIS_A: [u8; 32] = [0xa1; 32];
 
-fn host() -> (
+/// A host over the handler whose respawn reopens `custody`'s stores.
+fn host(
+    custody: &Arc<TestStoreHost>,
+) -> (
     Arc<ContextHostSupervisor<RunningContextHandler>>,
     broadcast::Receiver<HostEvent>,
 ) {
     let (events, heard) = broadcast::channel(16);
+    let reopen: Arc<dyn RunningContextReopen<RunningContextHandler>> =
+        Arc::new(TestReopen::new(Arc::clone(custody), |_| ()));
     let host = ContextHostSupervisor::new(ContextHostSupervisorConfig {
         clock: Arc::new(scp_clock::SystemClock),
         domain: Arc::new(RunningContextHandler),
+        reopen,
         events,
     });
     (host, heard)
@@ -44,8 +50,8 @@ fn wal(path: &Path) -> PathBuf {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn running_start_and_stop_close_the_store() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = TestStoreHost::new(ConnectionFence::new()?).await?;
-    let (host, mut events) = host();
+    let custody = Arc::new(TestStoreHost::new(ConnectionFence::new()?).await?);
+    let (host, mut events) = host(&custody);
     let mut store = custody.create(&dir.path().join("a.db"), GENESIS_A).await?;
     let mut probe = store.probe_for_test(ProbeClose::Real);
     let started = host
@@ -79,8 +85,8 @@ async fn running_start_and_stop_close_the_store() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn running_stop_releases_the_file_lock() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = TestStoreHost::new(ConnectionFence::new()?).await?;
-    let (host, _events) = host();
+    let custody = Arc::new(TestStoreHost::new(ConnectionFence::new()?).await?);
+    let (host, _events) = host(&custody);
     let path = dir.path().join("a.db");
     let store = custody.create(&path, GENESIS_A).await?;
     host.dispatch_start_context(RunningContextStart { store, input: () })

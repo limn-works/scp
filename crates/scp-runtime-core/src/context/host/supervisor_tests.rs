@@ -20,7 +20,7 @@ use super::ObjectKind;
 use super::actor::{self, NoAnswer, Unsent, mailbox};
 use super::commands::RunningContextCommand;
 use super::supervisor::{ExitReport, await_exit};
-use super::testing::TestStoreHost;
+use super::testing::{ReopenAs, TestReopen, TestStoreHost};
 use super::*;
 use crate::context::actor::handle::{REPLY_TIMEOUT, SEND_TIMEOUT};
 use crate::context::store::{ProbeClose, StoreProbe};
@@ -31,6 +31,18 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 const GENESIS_A: [u8; 32] = [0xa1; 32];
 const GENESIS_B: [u8; 32] = [0xb2; 32];
+const GENESIS_C: [u8; 32] = [0xc3; 32];
+const GENESIS_D: [u8; 32] = [0xd4; 32];
+
+/// The input of every start through the fixture.
+const START_INPUT: u64 = 7;
+/// The `Resume` input the test reopen builds; the domain answers it with
+/// its `on_resume` behaviour.
+const RESUME_INPUT: u64 = 99;
+/// An input the domain always refuses.
+const REFUSE_INPUT: u64 = 13;
+/// An input at which the domain's start always panics.
+const PANIC_INPUT: u64 = 21;
 
 /// The object the recording domain writes at start.
 const STARTED_NAME: &str = "recorded/start";
@@ -40,8 +52,14 @@ const BOUND: Duration = Duration::from_secs(10);
 
 /// The recording domain's start refusal.
 #[derive(Debug, thiserror::Error)]
-#[error("the recording domain refused the start")]
-struct TestRefusal;
+enum TestRefusal {
+    /// The domain refused.
+    #[error("the recording domain refused the start")]
+    Refused,
+    /// A store operation failed, the test reopen's included.
+    #[error("the recording domain's store failed: {0}")]
+    Store(#[from] ContextStoreError),
+}
 
 /// A gate a domain method waits at: it notifies `entered`, then waits for
 /// `release`.
@@ -64,7 +82,7 @@ enum OnStart {
     /// Writes [`STARTED_NAME`] and starts.
     #[default]
     Write,
-    /// Refuses with [`TestRefusal`].
+    /// Refuses with [`TestRefusal::Refused`].
     Refuse,
     /// Panics.
     Panic,
@@ -84,13 +102,16 @@ enum OnFlush {
 
 /// Records each start, the input it took and the task it ran on, and each
 /// flush; each method waits at its gate when it has one, then does what its
-/// behaviour says.
+/// behaviour says. A start's behaviour is `on_resume` for [`RESUME_INPUT`],
+/// a refusal for [`REFUSE_INPUT`], a panic for [`PANIC_INPUT`], and
+/// `on_start` for any other input.
 #[derive(Default)]
 struct RecordingDomain {
     starts: AtomicUsize,
     last_input: AtomicU64,
     start_tasks: RwLock<Vec<Option<tokio::task::Id>>>,
     on_start: OnStart,
+    on_resume: OnStart,
     start_gate: Option<Arc<Gate>>,
     flushes: AtomicUsize,
     on_flush: OnFlush,
@@ -118,14 +139,20 @@ impl RunningContextDomain for RecordingDomain {
         if let Some(gate) = &self.start_gate {
             gate.pass().await;
         }
-        match self.on_start {
+        let behaviour = match input {
+            RESUME_INPUT => self.on_resume,
+            REFUSE_INPUT => OnStart::Refuse,
+            PANIC_INPUT => OnStart::Panic,
+            _ => self.on_start,
+        };
+        match behaviour {
             OnStart::Panic => panic!("recording domain panics at start"),
-            OnStart::Refuse => return Err(TestRefusal),
+            OnStart::Refuse => return Err(TestRefusal::Refused),
             OnStart::Write => {}
         }
-        deps.put(ObjectKind::Snapshot, STARTED_NAME, b"started")
-            .await
-            .map_err(|_| TestRefusal)
+        Ok(deps
+            .put(ObjectKind::Snapshot, STARTED_NAME, b"started")
+            .await?)
     }
 
     async fn flush(
@@ -150,7 +177,9 @@ type Host = ContextHostSupervisor<RecordingDomain>;
 struct Fixture {
     _dir: tempfile::TempDir,
     dir: PathBuf,
-    custody: TestStoreHost,
+    custody: Arc<TestStoreHost>,
+    clock: Arc<scp_clock::TestClock>,
+    reopen: Arc<TestReopen<RecordingDomain>>,
     domain: Arc<RecordingDomain>,
     host: Arc<Host>,
     events: broadcast::Receiver<HostEvent>,
@@ -160,16 +189,23 @@ impl Fixture {
     async fn new(domain: RecordingDomain) -> Result<Self, BoxError> {
         let dir = tempfile::tempdir()?;
         let domain = Arc::new(domain);
+        let custody =
+            Arc::new(TestStoreHost::new(scp_sqlite_pools::ConnectionFence::new()?).await?);
+        let clock = Arc::new(scp_clock::TestClock::new(1_000_000));
+        let reopen = Arc::new(TestReopen::new(Arc::clone(&custody), |_| RESUME_INPUT));
         let (events_tx, events) = broadcast::channel(64);
         let host = ContextHostSupervisor::new(ContextHostSupervisorConfig {
-            clock: Arc::new(scp_clock::SystemClock),
+            clock: Arc::clone(&clock) as Arc<dyn scp_clock::Clock>,
             domain: Arc::clone(&domain),
+            reopen: Arc::clone(&reopen) as Arc<dyn RunningContextReopen<RecordingDomain>>,
             events: events_tx,
         });
         Ok(Self {
             dir: dir.path().to_path_buf(),
             _dir: dir,
-            custody: TestStoreHost::new(scp_sqlite_pools::ConnectionFence::new()?).await?,
+            custody,
+            clock,
+            reopen,
             domain,
             host,
             events,
@@ -180,12 +216,49 @@ impl Fixture {
         self.dir.join(name)
     }
 
+    /// Creates a store, and registers it as the one a respawn of
+    /// `genesis_hash` reopens.
     async fn store(
         &self,
         file: &str,
         genesis_hash: [u8; 32],
     ) -> Result<ContextSealedStorage, BoxError> {
-        Ok(self.custody.create(&self.path(file), genesis_hash).await?)
+        let store = self.custody.create(&self.path(file), genesis_hash).await?;
+        self.reopen.register(
+            genesis_hash,
+            ReopenAs {
+                path: self.path(file),
+                genesis_hash,
+                close: ProbeClose::Real,
+            },
+        );
+        Ok(store)
+    }
+
+    /// Panics the running context's actor through the test command.
+    async fn crash(&self, genesis_hash: [u8; 32]) -> Result<(), BoxError> {
+        let inbox = self.host.inbox_for_test(&genesis_hash).ok_or("live")?;
+        inbox
+            .send(RunningContextCommand::RunForTest(Box::new(|| {
+                panic!("induced crash");
+            })))
+            .await
+            .map_err(|_| "actor takes commands")?;
+        Ok(())
+    }
+
+    /// Starts `file` with `input`.
+    async fn start_with(
+        &self,
+        file: &str,
+        genesis_hash: [u8; 32],
+        input: u64,
+    ) -> Result<Result<StartedContext, HostStartError<TestRefusal>>, BoxError> {
+        let store = self.store(file, genesis_hash).await?;
+        Ok(self
+            .host
+            .dispatch_start_context(RunningContextStart { store, input })
+            .await)
     }
 
     /// A store, probed.
@@ -205,7 +278,10 @@ impl Fixture {
         store: ContextSealedStorage,
     ) -> Result<StartedContext, HostStartError<TestRefusal>> {
         self.host
-            .dispatch_start_context(RunningContextStart { store, input: 7 })
+            .dispatch_start_context(RunningContextStart {
+                store,
+                input: START_INPUT,
+            })
             .await
     }
 
@@ -268,7 +344,7 @@ async fn start_runs_domain_start_in_actor() -> TestResult {
         }
     );
     assert_eq!(fx.domain.starts.load(Ordering::SeqCst), 1);
-    assert_eq!(fx.domain.last_input.load(Ordering::SeqCst), 7);
+    assert_eq!(fx.domain.last_input.load(Ordering::SeqCst), START_INPUT);
     assert_eq!(fx.host.running_count(), 1);
 
     let tasks = fx.domain.start_tasks.read().expect("record").clone();
@@ -506,7 +582,7 @@ async fn refused_start_closes_the_store_and_reports_start_refused() -> TestResul
     let (store, mut probe) = fx.probed("a.db", GENESIS_A, ProbeClose::Real).await?;
     let refused = fx.start_store(store).await;
     assert!(
-        matches!(refused, Err(HostStartError::Refused(TestRefusal))),
+        matches!(refused, Err(HostStartError::Refused(TestRefusal::Refused))),
         "{refused:?}"
     );
     assert!(closed_already(&mut probe));
@@ -525,7 +601,7 @@ async fn refused_start_closes_the_store_and_reports_start_refused() -> TestResul
         matches!(
             refused,
             Err(HostStartError::RefusedAndNotClosed {
-                refusal: Refusal::Domain(TestRefusal),
+                refusal: Refusal::Domain(TestRefusal::Refused),
                 lock: StoreLock::Released,
                 ..
             })
@@ -592,7 +668,7 @@ async fn stop_and_refused_start_leave_no_entry() -> TestResult {
         let store = refusing.custody.open(&path, GENESIS_B).await?;
         assert!(matches!(
             refusing.start_store(store).await,
-            Err(HostStartError::Refused(TestRefusal))
+            Err(HostStartError::Refused(TestRefusal::Refused))
         ));
         assert_eq!(refusing.host.running_count(), 0, "after refusal {run}");
     }
@@ -611,12 +687,42 @@ async fn late_exit_of_an_earlier_registration_keeps_the_later_one() -> TestResul
     let second = fx.host.instance_for_test(&GENESIS_A).ok_or("registered")?;
     assert_ne!(first, second);
 
-    let (late, _heard) = watch::channel(None);
     fx.host
-        .on_exit(GENESIS_A, first, &late, ExitReport::Stopped(Ok(())));
+        .on_exit(GENESIS_A, first, ExitReport::Stopped(Ok(())));
     assert_eq!(fx.host.instance_for_test(&GENESIS_A), Some(second));
     fx.host.dispatch_stop_context(GENESIS_A).await?;
     assert_eq!(fx.host.running_count(), 0);
+    Ok(())
+}
+
+/// The drain awaits every task the host tracks, after every context's
+/// outcome: with one tracked task held, a drain with no running context
+/// returns `TimedOut` with nothing pending once its deadline passes, and
+/// `on_late` receives a report with no failure once the task ends.
+#[tokio::test(start_paused = true)]
+async fn drain_awaits_every_tracked_task() -> TestResult {
+    let fx = Fixture::new(RecordingDomain::default()).await?;
+    let release = Arc::new(Notify::new());
+    fx.host.spawn_tracked_for_test({
+        let release = Arc::clone(&release);
+        async move { release.notified().await }
+    });
+    let (late_tx, late_rx) = oneshot::channel();
+    let report = fx
+        .host
+        .drain_with_deadline(tokio::time::Instant::now() + BOUND, move |late| {
+            let _no_reader = late_tx.send(late.is_ok_and(|report| report.failures.is_empty()));
+        })
+        .await;
+    assert!(
+        matches!(
+            &report,
+            HostDrain::TimedOut { failures, pending } if failures.is_empty() && pending.is_empty()
+        ),
+        "{report:?}"
+    );
+    release.notify_one();
+    assert!(late_rx.await?, "the late report has no failure");
     Ok(())
 }
 
@@ -761,8 +867,9 @@ async fn concurrent_stops_and_drain_share_one_outcome() -> TestResult {
     Ok(())
 }
 
-/// A flush that panics: both concurrent stoppers get `ActorGone`, and the
-/// channel carries `ActorExited { panicked: true }`.
+/// A flush that panics: both concurrent stoppers get `ActorGone`, the
+/// channel carries `ActorExited { panicked: true }`, and the reopen is never
+/// called, because a panic after `Stop` is no crash.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn panicking_flush_gives_every_stopper_actor_gone() -> TestResult {
     let gate = Arc::new(Gate::default());
@@ -801,6 +908,9 @@ async fn panicking_flush_gives_every_stopper_actor_gone() -> TestResult {
         }
     );
     assert_eq!(fx.host.running_count(), 0);
+    assert_eq!(fx.reopen.calls(), 0);
+    assert_eq!(fx.host.crash_record_for_test(&GENESIS_A), None);
+    fx.assert_no_event();
     Ok(())
 }
 
@@ -830,6 +940,9 @@ async fn panicking_start_returns_actor_gone() -> TestResult {
         fx.host.dispatch_stop_context(GENESIS_A).await,
         Err(HostError::NotRunning { .. })
     ));
+    // A panic before the start completed is no crash.
+    assert_eq!(fx.reopen.calls(), 0);
+    assert_eq!(fx.host.crash_record_for_test(&GENESIS_A), None);
     Ok(())
 }
 
@@ -1069,21 +1182,373 @@ async fn unanswered_and_dropped_stops_still_report_the_outcome() -> TestResult {
 #[tokio::test]
 async fn config_and_deps_field_sets() -> TestResult {
     let (events, _) = broadcast::channel(1);
+    let custody = Arc::new(TestStoreHost::new(scp_sqlite_pools::ConnectionFence::new()?).await?);
     let config = ContextHostSupervisorConfig {
         clock: Arc::new(scp_clock::SystemClock) as Arc<dyn scp_clock::Clock>,
         domain: Arc::new(RecordingDomain::default()),
+        reopen: Arc::new(TestReopen::new(Arc::clone(&custody), |_| RESUME_INPUT))
+            as Arc<dyn RunningContextReopen<RecordingDomain>>,
         events,
     };
     let ContextHostSupervisorConfig {
         clock,
         domain: _,
+        reopen: _,
         events: _,
     } = config;
 
     let dir = tempfile::tempdir()?;
-    let custody = TestStoreHost::new(scp_sqlite_pools::ConnectionFence::new()?).await?;
     let store = custody.create(&dir.path().join("a.db"), GENESIS_A).await?;
     let RunningContextDeps { store, clock: _ } = RunningContextDeps::new(store, clock);
     assert!(matches!(store.end().await, StoreEnd::Closed));
+    Ok(())
+}
+
+/// Crashes `genesis_hash`, and asserts the crash below the threshold and the
+/// respawn's `Started`.
+async fn crash_and_respawn(fx: &mut Fixture, genesis_hash: [u8; 32]) -> TestResult {
+    fx.crash(genesis_hash).await?;
+    assert_eq!(
+        fx.next_event().await?,
+        HostEvent::Crashed {
+            genesis_hash,
+            poisoned: false
+        }
+    );
+    assert_eq!(fx.next_event().await?, HostEvent::Started { genesis_hash });
+    Ok(())
+}
+
+/// Poisons `genesis_hash`: two crashes that respawn, then a third that
+/// poisons, inside one window.
+async fn poison(fx: &mut Fixture, genesis_hash: [u8; 32]) -> TestResult {
+    crash_and_respawn(fx, genesis_hash).await?;
+    crash_and_respawn(fx, genesis_hash).await?;
+    fx.crash(genesis_hash).await?;
+    assert_eq!(
+        fx.next_event().await?,
+        HostEvent::Crashed {
+            genesis_hash,
+            poisoned: true
+        }
+    );
+    Ok(())
+}
+
+/// A crash of a started context ends its store, counts once, and respawns
+/// it through the reopen with the `Resume` input over the reopened store,
+/// under the same registration; the context then stops `Ok` and the
+/// reopened store closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crashed_running_context_respawns_by_resume() -> TestResult {
+    let mut fx = Fixture::new(RecordingDomain::default()).await?;
+    let (store, mut first) = fx.probed("a.db", GENESIS_A, ProbeClose::Real).await?;
+    fx.start_store(store).await?;
+    assert!(matches!(fx.next_event().await?, HostEvent::Started { .. }));
+    let instance = fx.host.instance_for_test(&GENESIS_A);
+
+    crash_and_respawn(&mut fx, GENESIS_A).await?;
+    assert!(
+        close_ran(&mut first).await?,
+        "the crashed actor ended its store"
+    );
+    assert_eq!(fx.reopen.calls(), 1);
+    assert_eq!(fx.domain.starts.load(Ordering::SeqCst), 2);
+    assert_eq!(fx.domain.last_input.load(Ordering::SeqCst), RESUME_INPUT);
+    assert_eq!(fx.host.instance_for_test(&GENESIS_A), instance);
+    assert_eq!(fx.host.crash_record_for_test(&GENESIS_A), Some((1, false)));
+
+    fx.host.dispatch_stop_context(GENESIS_A).await?;
+    assert_eq!(
+        fx.next_event().await?,
+        HostEvent::StoppedByHost {
+            genesis_hash: GENESIS_A
+        }
+    );
+    let mut reopened = fx.reopen.take_probes();
+    assert_eq!(reopened.len(), 1);
+    assert!(
+        closed_already(&mut reopened[0]),
+        "the respawn's store closed"
+    );
+    assert_eq!(fx.host.running_count(), 0);
+    fx.assert_no_event();
+    Ok(())
+}
+
+/// A respawn the domain refuses, as `RebuildRequired` will, a reopen that
+/// fails, and a reopen that returns another context's store are each a
+/// failed respawn: it counts a crash, ends any reopened store, and gives
+/// `RespawnFailed { poisoned: false }`, then `ActorCrashed` to a stop. A
+/// start after the failed respawn starts and clears the record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_respawn_counts_as_crash() -> TestResult {
+    let mut fx = Fixture::new(RecordingDomain {
+        on_resume: OnStart::Refuse,
+        ..RecordingDomain::default()
+    })
+    .await?;
+
+    // The domain refuses the Resume start.
+    fx.start("a.db", GENESIS_A).await??;
+    assert!(matches!(fx.next_event().await?, HostEvent::Started { .. }));
+    fx.crash(GENESIS_A).await?;
+    assert!(matches!(
+        fx.next_event().await?,
+        HostEvent::Crashed {
+            poisoned: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        fx.next_event().await?,
+        HostEvent::RespawnFailed {
+            genesis_hash: GENESIS_A,
+            poisoned: false
+        }
+    );
+    let mut reopened = fx.reopen.take_probes();
+    assert!(
+        closed_already(&mut reopened[0]),
+        "the refused respawn's store closed"
+    );
+    assert_eq!(fx.host.crash_record_for_test(&GENESIS_A), Some((2, false)));
+    assert_eq!(fx.host.running_count(), 0);
+    assert!(matches!(
+        fx.host.dispatch_stop_context(GENESIS_A).await,
+        Err(HostError::ActorCrashed { genesis_hash }) if genesis_hash == GENESIS_A
+    ));
+    fx.start("a2.db", GENESIS_A).await??;
+    assert!(matches!(fx.next_event().await?, HostEvent::Started { .. }));
+    assert_eq!(fx.host.crash_record_for_test(&GENESIS_A), None);
+    fx.host.dispatch_stop_context(GENESIS_A).await?;
+    assert!(matches!(
+        fx.next_event().await?,
+        HostEvent::StoppedByHost { .. }
+    ));
+
+    // The reopen fails: its file does not exist.
+    fx.start("b.db", GENESIS_B).await??;
+    assert!(matches!(fx.next_event().await?, HostEvent::Started { .. }));
+    fx.reopen.register(
+        GENESIS_B,
+        ReopenAs {
+            path: fx.path("missing/b.db"),
+            genesis_hash: GENESIS_B,
+            close: ProbeClose::Real,
+        },
+    );
+    fx.crash(GENESIS_B).await?;
+    assert!(matches!(fx.next_event().await?, HostEvent::Crashed { .. }));
+    assert_eq!(
+        fx.next_event().await?,
+        HostEvent::RespawnFailed {
+            genesis_hash: GENESIS_B,
+            poisoned: false
+        }
+    );
+    assert!(fx.reopen.take_probes().is_empty(), "no store opened");
+    assert_eq!(fx.host.crash_record_for_test(&GENESIS_B), Some((2, false)));
+
+    // The reopen returns another context's store.
+    let other = fx.store("d.db", GENESIS_D).await?;
+    assert!(matches!(other.end().await, StoreEnd::Closed));
+    fx.start("c.db", GENESIS_C).await??;
+    assert!(matches!(fx.next_event().await?, HostEvent::Started { .. }));
+    fx.reopen.register(
+        GENESIS_C,
+        ReopenAs {
+            path: fx.path("d.db"),
+            genesis_hash: GENESIS_D,
+            close: ProbeClose::Real,
+        },
+    );
+    fx.crash(GENESIS_C).await?;
+    assert!(matches!(fx.next_event().await?, HostEvent::Crashed { .. }));
+    assert_eq!(
+        fx.next_event().await?,
+        HostEvent::RespawnFailed {
+            genesis_hash: GENESIS_C,
+            poisoned: false
+        }
+    );
+    let mut reopened = fx.reopen.take_probes();
+    assert_eq!(reopened.len(), 1);
+    assert!(
+        closed_already(&mut reopened[0]),
+        "the other context's store closed"
+    );
+    assert_eq!(
+        fx.domain.starts.load(Ordering::SeqCst),
+        5,
+        "no Resume start ran"
+    );
+    fx.custody.open(&fx.path("d.db"), GENESIS_D).await?;
+    fx.assert_no_event();
+    Ok(())
+}
+
+/// The third crash inside the window poisons: no third respawn runs, and a
+/// stop answers `ContextPoisoned`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn third_crash_in_window_poisons() -> TestResult {
+    let mut fx = Fixture::new(RecordingDomain::default()).await?;
+    fx.start("a.db", GENESIS_A).await??;
+    assert!(matches!(fx.next_event().await?, HostEvent::Started { .. }));
+    poison(&mut fx, GENESIS_A).await?;
+    assert_eq!(fx.reopen.calls(), 2);
+    assert_eq!(fx.host.running_count(), 0);
+    assert_eq!(fx.host.crash_record_for_test(&GENESIS_A), Some((3, true)));
+    assert!(matches!(
+        fx.host.dispatch_stop_context(GENESIS_A).await,
+        Err(HostError::ContextPoisoned { genesis_hash }) if genesis_hash == GENESIS_A
+    ));
+    fx.assert_no_event();
+    Ok(())
+}
+
+/// Crashes 61 seconds apart, by the host's clock, leave one crash in the
+/// window each time and never poison.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crashes_a_window_apart_do_not_poison() -> TestResult {
+    let mut fx = Fixture::new(RecordingDomain::default()).await?;
+    fx.start("a.db", GENESIS_A).await??;
+    assert!(matches!(fx.next_event().await?, HostEvent::Started { .. }));
+    for _ in 0..4 {
+        crash_and_respawn(&mut fx, GENESIS_A).await?;
+        assert_eq!(fx.host.crash_record_for_test(&GENESIS_A), Some((1, false)));
+        fx.clock.advance(61);
+    }
+    fx.host.dispatch_stop_context(GENESIS_A).await?;
+    assert!(matches!(
+        fx.next_event().await?,
+        HostEvent::StoppedByHost { .. }
+    ));
+    Ok(())
+}
+
+/// A start over a poisoned context runs and clears the record; a refused
+/// start and a panicking start over a poisoned context leave it poisoned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn starts_over_a_poisoned_context() -> TestResult {
+    let mut fx = Fixture::new(RecordingDomain::default()).await?;
+    fx.start("a.db", GENESIS_A).await??;
+    assert!(matches!(fx.next_event().await?, HostEvent::Started { .. }));
+    poison(&mut fx, GENESIS_A).await?;
+
+    let refused = fx.start_with("a2.db", GENESIS_A, REFUSE_INPUT).await?;
+    assert!(
+        matches!(refused, Err(HostStartError::Refused(TestRefusal::Refused))),
+        "{refused:?}"
+    );
+    assert!(matches!(
+        fx.next_event().await?,
+        HostEvent::StartRefused { .. }
+    ));
+    assert_eq!(fx.host.crash_record_for_test(&GENESIS_A), Some((3, true)));
+    assert!(matches!(
+        fx.host.dispatch_stop_context(GENESIS_A).await,
+        Err(HostError::ContextPoisoned { .. })
+    ));
+
+    let panicked = fx.start_with("a3.db", GENESIS_A, PANIC_INPUT).await?;
+    assert!(
+        matches!(panicked, Err(HostStartError::ActorGone)),
+        "{panicked:?}"
+    );
+    assert!(matches!(
+        fx.next_event().await?,
+        HostEvent::ActorExited { panicked: true, .. }
+    ));
+    assert_eq!(fx.host.crash_record_for_test(&GENESIS_A), Some((3, true)));
+
+    fx.start("a4.db", GENESIS_A).await??;
+    assert!(matches!(fx.next_event().await?, HostEvent::Started { .. }));
+    assert_eq!(fx.host.crash_record_for_test(&GENESIS_A), None);
+    fx.host.dispatch_stop_context(GENESIS_A).await?;
+    assert!(matches!(
+        fx.next_event().await?,
+        HostEvent::StoppedByHost { .. }
+    ));
+    assert!(matches!(
+        fx.host.dispatch_stop_context(GENESIS_A).await,
+        Err(HostError::NotRunning { .. })
+    ));
+    Ok(())
+}
+
+/// While a respawn's reopen waits, a stop and a start answer
+/// `ActorCrashed`, and the refused start's store closes; a drain begun then
+/// ends the reopened store, starts no actor, reports no failure, and drops
+/// the crash record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_start_and_drain_during_a_respawn() -> TestResult {
+    let mut fx = Fixture::new(RecordingDomain::default()).await?;
+    fx.start("a.db", GENESIS_A).await??;
+    assert!(matches!(fx.next_event().await?, HostEvent::Started { .. }));
+    let hold = fx.reopen.hold_next();
+    fx.crash(GENESIS_A).await?;
+    assert!(matches!(fx.next_event().await?, HostEvent::Crashed { .. }));
+    tokio::time::timeout(BOUND, hold.entered.notified()).await?;
+
+    assert!(matches!(
+        fx.host.dispatch_stop_context(GENESIS_A).await,
+        Err(HostError::ActorCrashed { genesis_hash }) if genesis_hash == GENESIS_A
+    ));
+    let (store, mut refused_probe) = fx.probed("a2.db", GENESIS_A, ProbeClose::Real).await?;
+    // The probed store is registered as the reopen's store; put the crashed
+    // context's file back.
+    fx.reopen.register(
+        GENESIS_A,
+        ReopenAs {
+            path: fx.path("a.db"),
+            genesis_hash: GENESIS_A,
+            close: ProbeClose::Real,
+        },
+    );
+    let refused = fx.start_store(store).await;
+    assert!(
+        matches!(refused, Err(HostStartError::ActorCrashed { genesis_hash }) if genesis_hash == GENESIS_A),
+        "{refused:?}"
+    );
+    assert!(
+        closed_already(&mut refused_probe),
+        "the refused store closed"
+    );
+
+    let mut drain = Box::pin(
+        fx.host
+            .drain_with_deadline(tokio::time::Instant::now() + BOUND, |_| {}),
+    );
+    assert!(
+        futures::poll!(&mut drain).is_pending(),
+        "the drain waits for the respawn"
+    );
+    hold.release.notify_one();
+    let report = drain.await;
+    assert!(
+        matches!(&report, HostDrain::Finished(DrainReport { failures }) if failures.is_empty()),
+        "{report:?}"
+    );
+    assert_eq!(
+        fx.next_event().await?,
+        HostEvent::StoppedByHost {
+            genesis_hash: GENESIS_A
+        }
+    );
+    fx.assert_no_event();
+    let mut reopened = fx.reopen.take_probes();
+    assert_eq!(reopened.len(), 1);
+    assert!(
+        closed_already(&mut reopened[0]),
+        "the reopened store closed"
+    );
+    assert_eq!(
+        fx.domain.starts.load(Ordering::SeqCst),
+        1,
+        "no Resume start ran"
+    );
+    assert_eq!(fx.host.crash_record_for_test(&GENESIS_A), None);
+    assert_eq!(fx.host.running_count(), 0);
     Ok(())
 }
