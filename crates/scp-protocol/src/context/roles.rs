@@ -287,16 +287,20 @@ impl Capability {
         }
     }
 
-    /// Returns the canonical input name of this capability.
+    /// The capability's colon form of the §5.3.1 table and the §5.3.1.1
+    /// grammar: the one form every hash, wire and signed-bytes path writes
+    /// (`05-contexts.md` §5.13.3 rule 4, §5.4.1 `declared_capabilities`).
     ///
     /// For [`OutletQuery`](Self::OutletQuery) and [`OutletCall`](Self::OutletCall)
     /// variants, includes the outlet ID (e.g. `"outlet:query:my_outlet"`,
     /// `"outlet:call:my_outlet"`). For [`Custom`](Self::Custom) variants,
-    /// returns the raw name without prefix (e.g. `"foo"`, not `"custom:foo"`).
+    /// returns the `{resource}:{action}` name itself (e.g. `"payments:read"`,
+    /// not `"custom:payments:read"`).
     ///
     /// **Note:** This differs from [`Display`](std::fmt::Display) for Custom
-    /// variants — Display prefixes `"custom:"` for disambiguation in logs.
-    /// Both `new(name())` and `new(to_string())` roundtrip correctly.
+    /// variants — Display prefixes `"custom:"` for disambiguation in logs, and
+    /// no hash, wire or signed path reads it. Both `new(name())` and
+    /// `new(to_string())` roundtrip correctly.
     #[must_use]
     pub fn name(&self) -> std::borrow::Cow<'_, str> {
         match self {
@@ -580,6 +584,9 @@ impl Capability {
     }
 }
 
+/// The log form of a capability: [`Capability::name`], with a `custom:`
+/// prefix on a [`Capability::Custom`]. No hash, wire or signed path reads it;
+/// those read [`Capability::name`].
 impl std::fmt::Display for Capability {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1092,6 +1099,20 @@ fn is_outlet_id_token(outlet_id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
+/// The capability `name` names when `name` is its colon form
+/// ([`Capability::name`], §5.3.1) and a ceiling admits it as an entry
+/// (§5.3.1.1); `None` for an alias such as `custom:payments:read` or
+/// `outlet_query:*`, a misspelling, a name that parses to no capability, a
+/// custom name that spells a built-in, and a name holding a control,
+/// whitespace or HTML-special character. A declared capability, a policy's
+/// `capabilities_any` entry and a role's capability in the §5.13.3 value are
+/// each one, so none admits a name a ceiling refuses.
+pub(crate) fn canonical_capability(name: &str) -> Option<Capability> {
+    Capability::new(name).filter(|capability| {
+        capability.name() == name && capability.validate_as_ceiling_entry().is_ok()
+    })
+}
+
 /// Validates a single ceiling entry string against the ceiling-entry grammar.
 ///
 /// This (spec §5.3.1.1) is the SINGLE canonical definition of "well-formed
@@ -1569,6 +1590,21 @@ pub enum RoleError {
     /// or contains invalid characters).
     #[error("invalid role name: {0}")]
     InvalidRoleName(String),
+
+    /// A custom role holds a capability with no canonical form: reading its
+    /// colon form ([`Capability::name`]) back through the §5.3.1 parser does
+    /// not give the capability, as for `OutletQuery("Search")` or
+    /// `OutletQuery("*")` beside `OutletQueryAll`, so the role has no
+    /// `05-contexts.md` §5.13.3 value with one form per capability.
+    #[error(
+        "role \"{role}\" holds capability {capability:?}, whose colon form names no capability or names another one (a role capability has one canonical form, 05-contexts.md §5.13.3)"
+    )]
+    NonCanonicalCapability {
+        /// The role that holds the capability.
+        role: String,
+        /// The capability.
+        capability: Capability,
+    },
 
     /// Two genesis custom roles share a name (`05-contexts.md` §5.13.3,
     /// "Governance state": a member rejects a value that repeats a role
@@ -2177,7 +2213,7 @@ pub(crate) fn genesis_role_definitions(
     // context-creation path routes through this function.
     ceiling.validate_entries()?;
     for role in &custom_roles {
-        validate_role_name(&role.name)?;
+        CustomRoleName::try_from(role.name.as_str())?;
         validate_role_definition(role, ceiling)?;
     }
     let mut definitions = HashMap::new();
@@ -3385,6 +3421,38 @@ const RESERVED_ROLE_NAMES: &[&str] = &[
     "subscriber",
 ];
 
+/// A custom role name, one that [`validate_role_name`] accepts.
+///
+/// It is 1 to [`MAX_ROLE_NAME_LENGTH`] bytes of `[a-z0-9_-]` that name no
+/// built-in role (`05-contexts.md` §5.12.3.5 `roles` row). Genesis and the
+/// §5.13.3 value decoder each build one per custom role, so both apply one
+/// rule.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CustomRoleName(String);
+
+impl CustomRoleName {
+    /// The name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<&str> for CustomRoleName {
+    type Error = RoleError;
+
+    fn try_from(name: &str) -> Result<Self, RoleError> {
+        validate_role_name(name)?;
+        Ok(Self(name.to_owned()))
+    }
+}
+
+/// Whether `name` names a built-in role, the roles every context defines
+/// beside its custom roles.
+pub(crate) fn is_builtin_role_name(name: &str) -> bool {
+    RESERVED_ROLE_NAMES.contains(&name)
+}
+
 /// Validates a custom role name.
 ///
 /// Role names MUST:
@@ -3448,19 +3516,28 @@ pub fn validate_role_name(name: &str) -> Result<(), RoleError> {
 // validate_role_definition
 // ---------------------------------------------------------------------------
 
-/// Validates that a role definition's capabilities are all within the ceiling.
+/// Validates that each of a role definition's capabilities has one canonical
+/// form and lies within the ceiling.
 ///
 /// This is called at context creation time and when custom roles are added.
 ///
 /// # Errors
 ///
-/// Returns [`RoleError::CapabilityOutsideCeiling`] if any capability in
-/// the role is not within the ceiling.
+/// Returns [`RoleError::NonCanonicalCapability`] if a capability's colon form
+/// does not read back as that capability (`05-contexts.md` §5.13.3), and
+/// [`RoleError::CapabilityOutsideCeiling`] if any capability in the role is
+/// not within the ceiling.
 pub fn validate_role_definition(
     role: &RoleDefinition,
     ceiling: &CapabilityCeiling,
 ) -> Result<(), RoleError> {
     for cap in &role.capabilities {
+        if canonical_capability(&cap.name()).as_ref() != Some(cap) {
+            return Err(RoleError::NonCanonicalCapability {
+                role: role.name.clone(),
+                capability: cap.clone(),
+            });
+        }
         if !ceiling.contains(cap) {
             return Err(RoleError::CapabilityOutsideCeiling {
                 role: role.name.clone(),

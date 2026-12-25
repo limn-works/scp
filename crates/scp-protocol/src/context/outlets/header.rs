@@ -783,14 +783,17 @@ mod tests {
     }
 
     /// The decoder refuses a declared capability a ceiling refuses
-    /// (§5.3.1.1), as the terms do.
+    /// (§5.3.1.1), as the terms do: the log form `custom:{name}` of a
+    /// custom capability, and a custom name holding a control or
+    /// HTML-special character.
     #[test]
     fn a_declared_capability_a_ceiling_refuses_is_refused() {
         for name in [
+            "custom:payments:read",
             "custom:outlet_call:*",
             "custom:messages:read",
-            "custom:a\nb",
-            "custom:<b>",
+            "pay\nments:read",
+            "pay<b>:read",
         ] {
             let mut caps = vec![0x91, 0xa0 | u8::try_from(name.len()).unwrap()];
             caps.extend_from_slice(name.as_bytes());

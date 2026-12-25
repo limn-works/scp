@@ -148,7 +148,7 @@ FOREIGN: dict[str, tuple[str, frozenset[str]]] = {
     ),
     "crates/scp-protocol/src/context/governance/tests/state.rs": (
         "economic_policy_hash and governance_state_hash of hand-written 05-contexts.md §5.12.3.5 and §5.13.3 forms, hashed by python3.12 hashlib",
-        frozenset({"1802d0986b20229d", "76d27f5f7bf31140", "b095afc53763b2d9"}),
+        frozenset({"1802d0986b20229d", "76d27f5f7bf31140", "3b73bbc735c2c174"}),
     ),
     "crates/scp-protocol/src/context/pseudonym.rs": (
         "Vector 58's pseudonym preimages, which spec 25 states no script generates",
