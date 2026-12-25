@@ -111,8 +111,14 @@ start's input, and on `Stop` runs `flush` and ends the store.
 holds no `Supervisor`, `ActorDeps`, `KeyResolver`, transport, `KeyPackage`
 store or `OwnedIdentityDid`, so no member operation reaches it. Each context's
 watchdog removes its registry entry, publishes its exit's outcome, and reports
-every exit event, `HostEvent::ActorExited` for a panic among them;
-`drain_with_deadline` stops every running context at node shutdown.
+every exit event. A panic after the start completed and before any stop is a
+crash: the watchdog counts it in the context's `CrashWindow` (ADR-049
+Decision 10's budget) and, below the threshold, respawns the context once by a
+`Resume` start over the store that `RunningContextReopen` opens again; a
+failed respawn counts as a crash, and the third crash in the window poisons
+the context. Any other panic is reported as `HostEvent::ActorExited`.
+`drain_with_deadline` stops every running context and every respawn at node
+shutdown.
 
 ### Supporting modules
 

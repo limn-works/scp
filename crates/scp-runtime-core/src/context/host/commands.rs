@@ -10,4 +10,9 @@
 pub(super) enum RunningContextCommand {
     /// Flush the running context's state, close its store, then exit.
     Stop,
+    /// Run a test's closure on the actor's task; a closure that panics
+    /// reaches the crash path (ADR-049 Decision 10 permits a test-only fault
+    /// seam). No build but this crate's tests compiles it.
+    #[cfg(test)]
+    RunForTest(Box<dyn FnOnce() + Send>),
 }

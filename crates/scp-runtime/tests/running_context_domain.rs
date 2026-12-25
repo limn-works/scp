@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use scp_runtime::running_context_domain;
-use scp_runtime_core::context::host::testing::TestStoreHost;
+use scp_runtime_core::context::host::testing::{TestReopen, TestStoreHost};
 use scp_runtime_core::context::host::{
-    ContextHostSupervisor, ContextHostSupervisorConfig, RunningContextStart, StartedContext,
+    ContextHostSupervisor, ContextHostSupervisorConfig, RunningContextReopen, RunningContextStart,
+    StartedContext,
 };
 use scp_runtime_core::context::store::ProbeClose;
 use scp_sqlite_pools::ConnectionFence;
@@ -20,12 +21,15 @@ type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn running_context_domain_is_the_lifecycle_handler() -> TestResult {
     let dir = tempfile::tempdir()?;
-    let custody = TestStoreHost::new(ConnectionFence::new()?).await?;
+    let custody = Arc::new(TestStoreHost::new(ConnectionFence::new()?).await?);
     let (events, _) = broadcast::channel(16);
     let domain: Arc<scp_runtime_lifecycle::RunningContextHandler> = running_context_domain();
+    let reopen: Arc<dyn RunningContextReopen<scp_runtime_lifecycle::RunningContextHandler>> =
+        Arc::new(TestReopen::new(Arc::clone(&custody), |_| ()));
     let host = ContextHostSupervisor::new(ContextHostSupervisorConfig {
         clock: Arc::new(scp_clock::SystemClock),
         domain,
+        reopen,
         events,
     });
 

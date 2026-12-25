@@ -1221,7 +1221,7 @@ impl CrashWindow {
     ///    threshold. The flag is sticky (never cleared here).
     ///
     /// Returns the (post-update) value of [`Self::is_poisoned`].
-    fn record(&mut self, now_ms: u64) -> bool {
+    pub(in crate::context) fn record(&mut self, now_ms: u64) -> bool {
         self.crashes.push_back(now_ms);
         while let Some(&front) = self.crashes.front() {
             if now_ms.saturating_sub(front) > CRASH_WINDOW_MS {
@@ -1252,7 +1252,7 @@ impl CrashWindow {
 
     /// Whether the context is poisoned (the respawn budget was exceeded).
     #[must_use]
-    const fn is_poisoned(&self) -> bool {
+    pub(in crate::context) const fn is_poisoned(&self) -> bool {
         self.poisoned
     }
 
@@ -1270,7 +1270,7 @@ impl CrashWindow {
     /// `Supervisor::lookup_miss_error` to surface
     /// [`ContextError::ActorCrashed`] rather than `ContextNotRegistered`.
     #[must_use]
-    const fn last_respawn_failed(&self) -> bool {
+    pub(in crate::context) const fn last_respawn_failed(&self) -> bool {
         self.last_respawn_failed
     }
 
@@ -1288,7 +1288,7 @@ impl CrashWindow {
     /// the orthogonal "currently unrecoverable" signal that drives the
     /// lookup-miss error class. Always paired with a `record` call at the
     /// failure site.
-    const fn mark_respawn_failed(&mut self) {
+    pub(in crate::context) const fn mark_respawn_failed(&mut self) {
         self.last_respawn_failed = true;
     }
 
@@ -1380,7 +1380,7 @@ impl CrashWindow {
     /// watchdog log line so operators can see how close a context is to
     /// the poison threshold.
     #[must_use]
-    fn crash_count(&self) -> usize {
+    pub(in crate::context) fn crash_count(&self) -> usize {
         self.crashes.len()
     }
 

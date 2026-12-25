@@ -17,10 +17,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use scp_runtime::running_context_domain;
-use scp_runtime_core::context::host::testing::TestStoreHost;
+use scp_runtime_core::context::host::testing::{TestReopen, TestStoreHost};
 use scp_runtime_core::context::host::{
     ContextHostSupervisor, ContextHostSupervisorConfig, DrainReport, HostDrain, HostError,
-    HostStartError, RunningContextStart,
+    HostStartError, RunningContextReopen, RunningContextStart,
 };
 use scp_runtime_core::context::store::{ProbeClose, StoreProbe};
 use scp_runtime_lifecycle::{RunningContextHandler, StartError};
@@ -35,19 +35,23 @@ const GENESIS_B: [u8; 32] = [0xb2; 32];
 
 struct Fixture {
     dir: tempfile::TempDir,
-    custody: TestStoreHost,
+    custody: Arc<TestStoreHost>,
     host: Arc<ContextHostSupervisor<RunningContextHandler>>,
 }
 
 impl Fixture {
     async fn new() -> Result<Self, BoxError> {
         let (events, _) = broadcast::channel(16);
+        let custody = Arc::new(TestStoreHost::new(ConnectionFence::new()?).await?);
+        let reopen: Arc<dyn RunningContextReopen<RunningContextHandler>> =
+            Arc::new(TestReopen::new(Arc::clone(&custody), |_| ()));
         Ok(Self {
             dir: tempfile::tempdir()?,
-            custody: TestStoreHost::new(ConnectionFence::new()?).await?,
+            custody,
             host: ContextHostSupervisor::new(ContextHostSupervisorConfig {
                 clock: Arc::new(scp_clock::SystemClock),
                 domain: running_context_domain(),
+                reopen,
                 events,
             }),
         })
