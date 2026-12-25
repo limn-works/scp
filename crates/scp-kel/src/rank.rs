@@ -6,6 +6,7 @@
 //! Every comparison reads event preimage digests and never bytes (R9), so
 //! two byte-different copies of one event are one event here.
 
+use std::borrow::Borrow;
 use std::fmt;
 
 use scp_did::Identifier;
@@ -281,13 +282,16 @@ pub fn pair_chains(
 /// with the lowest rank number, then the lowest fork position, then the
 /// lowest shared prefix head digest.
 ///
+/// Each chain is owned or shared (`Arc<ValidatedChain>`), so a caller that
+/// keeps its chains behind pointers ranks them without copying one.
+///
 /// # Errors
 ///
 /// [`ResolveError::Unrelated`] where two chains share no inception, and
 /// [`ResolveError::NoResolution`] where the comparisons reach none of R6's
 /// outcomes, which valid chains of one identifier never do.
-pub fn resolve_set(chains: &[ValidatedChain]) -> Result<SetResolution, ResolveError> {
-    let refs: Vec<&ValidatedChain> = chains.iter().collect();
+pub fn resolve_set<C: Borrow<ValidatedChain>>(chains: &[C]) -> Result<SetResolution, ResolveError> {
+    let refs: Vec<&ValidatedChain> = chains.iter().map(Borrow::borrow).collect();
     let kept = reduce(&refs)?;
     if kept.is_empty() {
         return Ok(SetResolution::Empty);

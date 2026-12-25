@@ -6,23 +6,43 @@
 //! `09-security-model.md` §9.7.1, "Key positions are group state", which
 //! `05-contexts.md` §5.13.3 commits by their own `key_positions_hash` (rule
 //! 17) and not by `governance_state_hash`. [`classify_leaf`] holds the one
-//! match over [`EventType`] that names the owner of each type, and it is the
-//! only constructor of [`GovernanceLeaf`], [`KeyPositionLeaf`] and
-//! [`UnfoldedLeaf`]. [`GovernanceState::apply_leaf`] takes only a
-//! [`GovernanceLeaf`] and the key positions read only a [`KeyPositionLeaf`],
-//! so no caller hands either state the other's leaf, and a function that
-//! folds a log compiles only by matching every [`LeafOwner`].
+//! match over [`EventType`] that names the owners of each type, and it is the
+//! only constructor of [`GovernanceLeaf`], [`KeyPositionSeat`],
+//! [`KeyPositionLeaf`] and [`UnfoldedLeaf`].
+//!
+//! Two types have two owners. `MemberJoined` and `MemberReset` change the
+//! governance state and, by seating, the key positions (§9.7.1, "What an
+//! Add or reset re-add of X records"; spec 07 §7.3.1.1 step 3), so
+//! [`LeafOwner::GovernanceAndSeat`] carries both halves and a fold of either
+//! state compiles only by matching it. `KeyPositionRecorded` changes the key
+//! positions alone. [`GovernanceState::apply_leaf`] takes only a
+//! [`GovernanceLeaf`] and the key positions read only a [`KeyPositionLeaf`]
+//! and a [`KeyPositionSeat`], so no caller hands either state the other's
+//! leaf.
 //!
 //! [`GovernanceState::apply_leaf`]: crate::context::governance::state::GovernanceState::apply_leaf
 
+use scp_did::Identifier;
 use scp_event_log::EventType;
 use scp_event_log::leaf::Event;
+use scp_event_log::payload::{MemberResetPayload, MembershipChangePayload, decode_payload};
+
+use crate::context::key_positions::SeatError;
 
 /// The state that folds a leaf, with the leaf.
 #[derive(Debug, Clone, Copy)]
 pub enum LeafOwner<'a> {
     /// The governance state folds it.
     Governance(GovernanceLeaf<'a>),
+    /// Both states fold it: the governance state applies the leaf, and the
+    /// key positions seat the identity it names. Only `MemberJoined` and
+    /// `MemberReset` leaves.
+    GovernanceAndSeat {
+        /// The governance state's half.
+        governance: GovernanceLeaf<'a>,
+        /// The key positions' half.
+        seat: KeyPositionSeat<'a>,
+    },
     /// The key positions fold it: a `KeyPositionRecorded` leaf.
     KeyPositions(KeyPositionLeaf<'a>),
     /// No state folds it: the leaf records an act and changes no member of
@@ -62,6 +82,49 @@ impl<'a> KeyPositionLeaf<'a> {
     #[must_use]
     pub const fn leaf(&self) -> &'a Event {
         self.leaf
+    }
+}
+
+/// The key positions' half of a `MemberJoined` or `MemberReset` leaf: the
+/// identity it seats. Only [`classify_leaf`] builds one.
+#[derive(Debug, Clone, Copy)]
+pub struct KeyPositionSeat<'a> {
+    leaf: &'a Event,
+    kind: SeatKind,
+}
+
+/// The two leaf types that seat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeatKind {
+    Joined,
+    Reset,
+}
+
+impl<'a> KeyPositionSeat<'a> {
+    /// The leaf.
+    #[must_use]
+    pub const fn leaf(&self) -> &'a Event {
+        self.leaf
+    }
+
+    /// The identity the leaf's `subject_did` names.
+    ///
+    /// # Errors
+    ///
+    /// [`SeatError::MalformedLeaf`] when the payload does not decode, or its
+    /// `subject_did` is not an identifier's text form.
+    pub fn identifier(&self) -> Result<Identifier, SeatError> {
+        let malformed = || SeatError::MalformedLeaf {
+            event_type: self.leaf.event_type(),
+        };
+        let subject = match self.kind {
+            SeatKind::Joined => decode_payload::<MembershipChangePayload>(self.leaf.payload())
+                .map(|payload| payload.subject_did),
+            SeatKind::Reset => decode_payload::<MemberResetPayload>(self.leaf.payload())
+                .map(|payload| payload.subject_did),
+        }
+        .map_err(|_| malformed())?;
+        subject.parse().map_err(|_| malformed())
     }
 }
 
@@ -122,9 +185,13 @@ pub(crate) enum StateChange {
 #[must_use]
 pub const fn classify_leaf(leaf: &Event) -> LeafOwner<'_> {
     let step = match leaf.event_type() {
-        EventType::MemberJoined => GovernanceStep::Change(StateChange::MemberJoined),
+        EventType::MemberJoined => {
+            return seat(leaf, StateChange::MemberJoined, SeatKind::Joined);
+        }
+        EventType::MemberReset => {
+            return seat(leaf, StateChange::MemberReset, SeatKind::Reset);
+        }
         EventType::MemberLeft => GovernanceStep::Change(StateChange::MemberLeft),
-        EventType::MemberReset => GovernanceStep::Change(StateChange::MemberReset),
         EventType::TtlExtended => GovernanceStep::Change(StateChange::TtlExtended),
         EventType::GovernanceActionExecuted => GovernanceStep::Change(StateChange::ActionExecuted),
         EventType::ContextExpired => GovernanceStep::Change(StateChange::ContextExpired),
@@ -218,4 +285,15 @@ pub const fn classify_leaf(leaf: &Event) -> LeafOwner<'_> {
         }
     };
     LeafOwner::Governance(GovernanceLeaf { leaf, step })
+}
+
+/// The two-owner form of a `MemberJoined` or `MemberReset` leaf.
+const fn seat(leaf: &Event, change: StateChange, kind: SeatKind) -> LeafOwner<'_> {
+    LeafOwner::GovernanceAndSeat {
+        governance: GovernanceLeaf {
+            leaf,
+            step: GovernanceStep::Change(change),
+        },
+        seat: KeyPositionSeat { leaf, kind },
+    }
 }
