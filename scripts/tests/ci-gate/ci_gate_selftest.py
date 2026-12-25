@@ -497,7 +497,7 @@ YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 def load_yaml(source: str) -> object:
-    return yaml.load(source, Loader=YAML_LOADER)  # noqa: S506 (a safe loader either way)
+    return yaml.load(source, Loader=YAML_LOADER)
 
 
 @functools.lru_cache(maxsize=None)

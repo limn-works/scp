@@ -184,7 +184,7 @@ def main() -> int:
     with open(workflow_path, encoding="utf-8") as handle:
         # libyaml's parser when PyYAML carries it: the ci-gate self-test starts this script
         # several hundred times, and the pure-Python parser is most of each run.
-        workflow = yaml.load(  # noqa: S506 (a safe loader either way)
+        workflow = yaml.load(
             handle, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)
         )
     jobs = workflow["jobs"]

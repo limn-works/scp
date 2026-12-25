@@ -84,7 +84,8 @@ YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 def load_yaml(source: object) -> object:
-    return yaml.load(source, Loader=YAML_LOADER)  # noqa: S506 (a safe loader either way)
+    return yaml.load(source, Loader=YAML_LOADER)
+
 
 JOB = "rust-test"
 READER_JOB = "rust-test-prose"

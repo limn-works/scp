@@ -167,7 +167,8 @@ YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 def load_yaml(source: object) -> object:
-    return yaml.load(source, Loader=YAML_LOADER)  # noqa: S506 (a safe loader either way)
+    return yaml.load(source, Loader=YAML_LOADER)
+
 
 RUST_CACHE_ACTION = "./.github/actions/rust-cache"
 DEFAULT_BRANCH_REF = "refs/heads/main"
