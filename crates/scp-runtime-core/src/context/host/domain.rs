@@ -65,6 +65,31 @@ pub trait RunningContextDomain: Send + Sync + 'static {
     ) -> Result<(), ContextStoreError>;
 }
 
+/// How the context host respawns a crashed running context.
+///
+/// A respawn is a `Resume` start over the context's store, opened again
+/// (ADR-049 Decision 10, "respawns from the persisted snapshot";
+/// `05-contexts.md` §5.16.2 "Start", `Resume`).
+///
+/// It is a required field of the host's config, with no default and no
+/// implementation that succeeds without opening the store. The part that
+/// opens stores for production implements it; `testing::TestReopen`
+/// implements it over a real store for tests.
+#[async_trait]
+pub trait RunningContextReopen<D: RunningContextDomain>: Send + Sync {
+    /// Opens the store of `genesis_hash` again and builds its `Resume`
+    /// start input.
+    ///
+    /// # Errors
+    ///
+    /// The domain's refusal when the store does not open or the `Resume`
+    /// input cannot be built. The host counts it as a failed respawn.
+    async fn reopen(
+        &self,
+        genesis_hash: [u8; 32],
+    ) -> Result<super::RunningContextStart<D>, D::StartRefusal>;
+}
+
 /// The resources a running context's actor owns besides its state: the open
 /// sealed store and the host's clock.
 ///

@@ -21,7 +21,11 @@
 //!   └─ watchdog removes the entry, publishes the outcome,
 //!      HostEvent::StoppedByHost or HostEvent::StopFailed
 //! ContextHostSupervisor::drain_with_deadline(deadline, on_late)
-//!   └─ refuses later starts, stops every running context, awaits every task
+//!   └─ refuses later starts and respawns, stops every running context,
+//!      awaits every task
+//! watchdog, on a crash (a panic after the start, before any stop)
+//!   └─ CrashWindow::record → HostEvent::Crashed; below the threshold
+//!      RunningContextReopen::reopen → a new actor's `Resume` start
 //! ```
 //!
 //! A started running context is one actor that owns its open sealed store
@@ -29,9 +33,17 @@
 //! opened it through host custody under the fence of the instance or
 //! executable that opened it, and the host builds no store config of its
 //! own. Every path that ends a running context ends its store through
-//! [`ContextSealedStorage::end`], and a store handle dropped open (a panic's
-//! unwind) closes on a blocking thread. An actor that exits without a `Stop`
-//! (a panic) is reported as [`HostEvent::ActorExited`].
+//! [`ContextSealedStorage::end`]; an actor that panics ends its store before
+//! its task completes, and a store handle dropped open closes on a blocking
+//! thread.
+//!
+//! A crash is a panic of an actor whose start completed, that no stop has
+//! claimed, before the drain began (ADR-049 Decision 10). The host counts it
+//! in the context's crash record and, below three crashes in sixty seconds,
+//! respawns the context once by a `Resume` start through
+//! [`RunningContextReopen`]; a failed respawn counts as a crash, and the
+//! third poisons the context. Any other exit that completes no `Stop` is
+//! reported as [`HostEvent::ActorExited`], and no respawn follows it.
 
 // The sealed store's items, named here and nowhere else in this module, so a
 // move of the store changes this one block.
@@ -56,7 +68,9 @@ pub mod testing;
 #[path = "supervisor_tests.rs"]
 mod tests;
 
-pub use domain::{RunningContextDeps, RunningContextDomain, RunningContextState};
+pub use domain::{
+    RunningContextDeps, RunningContextDomain, RunningContextReopen, RunningContextState,
+};
 pub use error::{DrainReport, HostDrain, HostError, HostStartError, Refusal, StopStep};
 pub use events::HostEvent;
 pub use supervisor::{
@@ -117,20 +131,10 @@ pub mod context_host_supervisor_has_no_create_context {}
 /// }
 /// ```
 ///
-/// Every field of the host's config is required:
+/// Every field of the host's config is required; a config without the
+/// respawn's reopen does not compile:
 ///
 /// ```compile_fail,E0063
-/// use scp_runtime_core::context::host::{
-///     ContextHostSupervisorConfig, HostEvent, RunningContextDomain,
-/// };
-/// fn build<D: RunningContextDomain>(events: tokio::sync::broadcast::Sender<HostEvent>) {
-///     let _ = ContextHostSupervisorConfig::<D> { events };
-/// }
-/// ```
-///
-/// A config with every field compiles:
-///
-/// ```no_run
 /// use std::sync::Arc;
 /// use scp_runtime_core::context::host::{
 ///     ContextHostSupervisorConfig, HostEvent, RunningContextDomain,
@@ -139,16 +143,38 @@ pub mod context_host_supervisor_has_no_create_context {}
 ///     clock: Arc<dyn scp_clock::Clock>,
 ///     domain: Arc<D>,
 ///     events: tokio::sync::broadcast::Sender<HostEvent>,
+/// ) {
+///     let _ = ContextHostSupervisorConfig::<D> {
+///         clock,
+///         domain,
+///         events,
+///     };
+/// }
+/// ```
+///
+/// A config with every field compiles:
+///
+/// ```no_run
+/// use std::sync::Arc;
+/// use scp_runtime_core::context::host::{
+///     ContextHostSupervisorConfig, HostEvent, RunningContextDomain, RunningContextReopen,
+/// };
+/// fn build<D: RunningContextDomain>(
+///     clock: Arc<dyn scp_clock::Clock>,
+///     domain: Arc<D>,
+///     reopen: Arc<dyn RunningContextReopen<D>>,
+///     events: tokio::sync::broadcast::Sender<HostEvent>,
 /// ) -> ContextHostSupervisorConfig<D> {
 ///     ContextHostSupervisorConfig {
 ///         clock,
 ///         domain,
+///         reopen,
 ///         events,
 ///     }
 /// }
 /// ```
 ///
-/// The config has no default domain or clock:
+/// The config has no default domain, clock or reopen:
 ///
 /// ```compile_fail,E0599
 /// use scp_runtime_core::context::host::{ContextHostSupervisorConfig, RunningContextDomain};
