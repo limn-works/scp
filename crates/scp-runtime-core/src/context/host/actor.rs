@@ -1,18 +1,22 @@
-//! A running context's actor and the handle the context host sends to it.
+//! A running context's actor, and the bounded waits a dispatch makes on it.
 //!
 //! One tokio task per running context owns that context's
 //! [`RunningContextDeps`] (its open sealed store among them) and its
 //! [`RunningContextState`] by move, and takes commands from a bounded mailbox
-//! (ADR-049 Decision 1). The task returns an [`ActorExit`] that tells the
-//! watchdog why it ended; a panic reaches the watchdog as a `JoinError`.
+//! (ADR-049 Decision 1). It runs its start before it reads the mailbox, and
+//! returns an [`ActorExit`] that tells the context's watchdog how it ended; a
+//! panic reaches the watchdog as a `JoinError`. Every path that ends the
+//! actor ends its store through
+//! [`ContextSealedStorage::end`](super::ContextSealedStorage::end).
 
 use std::sync::Arc;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::commands::RunningContextCommand;
-use super::domain::{RunningContextDeps, RunningContextState};
-use super::error::StartError;
+use super::domain::{RunningContextDeps, RunningContextDomain, RunningContextState};
+use super::events::HostEvent;
+use super::{ContextStoreError, StopStep, StoreEnd, StoreLock};
 use crate::context::actor::handle::{REPLY_TIMEOUT, SEND_TIMEOUT};
 use crate::context::supervisor::ACTOR_MAILBOX_CAPACITY;
 
@@ -25,147 +29,181 @@ pub(super) fn mailbox() -> (
     mpsc::channel(ACTOR_MAILBOX_CAPACITY)
 }
 
-/// Why a running context's actor task returned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The start an actor runs before it reads its mailbox.
+pub(super) struct PendingStart<D: RunningContextDomain> {
+    pub(super) input: D::Input,
+    pub(super) reply: oneshot::Sender<Result<(), StartRefused<D::StartRefusal>>>,
+}
+
+/// A start the domain refused inside the actor, and how the actor then
+/// ended the store.
+pub(super) struct StartRefused<R> {
+    pub(super) refusal: R,
+    pub(super) end: StoreEnd,
+}
+
+/// A stop whose flush or close failed.
+#[derive(Debug, Clone)]
+pub(super) struct StopFailure {
+    pub(super) step: StopStep,
+    pub(super) error: Arc<ContextStoreError>,
+    pub(super) lock: StoreLock,
+}
+
+/// How a running context's actor task returned.
+#[derive(Debug)]
 pub(super) enum ActorExit {
-    /// It ran `Stop`; the stop's caller has the outcome.
-    Stopped,
-    /// Its start was refused and it closed its store; the start's caller has
-    /// the outcome.
+    /// The domain refused its start; the start's caller has the refusal.
     StartRefused,
-    /// Every handle dropped before a `Stop`; it closed its store.
+    /// It ran `Stop`, with this outcome.
+    Stopped(Result<(), StopFailure>),
+    /// Every handle to it dropped before a `Stop`; it flushed and ended its
+    /// store.
     InboxClosed,
 }
 
 /// A running context's actor.
-pub(super) struct RunningContextActor {
+pub(super) struct RunningContextActor<D: RunningContextDomain> {
+    domain: Arc<D>,
     deps: RunningContextDeps,
     state: RunningContextState,
     inbox: mpsc::Receiver<RunningContextCommand>,
-    started: bool,
+    events: broadcast::Sender<HostEvent>,
 }
 
-impl RunningContextActor {
+impl<D: RunningContextDomain> RunningContextActor<D> {
     pub(super) const fn new(
+        domain: Arc<D>,
         deps: RunningContextDeps,
         state: RunningContextState,
         inbox: mpsc::Receiver<RunningContextCommand>,
+        events: broadcast::Sender<HostEvent>,
     ) -> Self {
         Self {
+            domain,
             deps,
             state,
             inbox,
-            started: false,
+            events,
         }
     }
 
-    /// Takes commands until `Stop`, a refused start, or a closed inbox, and
-    /// closes the store on each of the three.
+    /// Runs `start`, then takes commands until `Stop` or a closed inbox.
     ///
-    /// A reply whose receiver was dropped is discarded: its caller cancelled
-    /// the call, and the command's effect stands.
-    pub(super) async fn run(mut self) -> ActorExit {
-        loop {
-            let Some(command) = self.inbox.recv().await else {
-                return self.close_after_inbox_closed().await;
-            };
-            match command {
-                RunningContextCommand::Start { reply } => {
-                    if self.started {
-                        let _cancelled = reply.send(Err(StartError::AlreadyRunning {
-                            genesis_hash: *self.state.genesis_hash(),
-                        }));
-                        continue;
+    /// A started context reports [`HostEvent::Started`] before it answers
+    /// the start. A reply whose receiver was dropped is discarded: its caller
+    /// cancelled the call, and the start's effect stands.
+    pub(super) async fn run(mut self, start: PendingStart<D>) -> ActorExit {
+        let PendingStart { input, reply } = start;
+        match self
+            .domain
+            .start(&mut self.deps, &mut self.state, input)
+            .await
+        {
+            Ok(()) => {
+                let _no_subscriber = self.events.send(HostEvent::Started {
+                    genesis_hash: *self.state.genesis_hash(),
+                });
+                let _cancelled = reply.send(Ok(()));
+            }
+            Err(refusal) => {
+                let end = self.deps.into_store().end().await;
+                let _cancelled = reply.send(Err(StartRefused { refusal, end }));
+                return ActorExit::StartRefused;
+            }
+        }
+        match self.inbox.recv().await {
+            Some(RunningContextCommand::Stop) => ActorExit::Stopped(self.stop().await),
+            None => self.end_after_inbox_closed().await,
+        }
+    }
+
+    /// Flushes the state, then ends the store whether or not the flush
+    /// succeeded.
+    async fn stop(mut self) -> Result<(), StopFailure> {
+        let flushed = self.domain.flush(&mut self.deps, &mut self.state).await;
+        let end = self.deps.into_store().end().await;
+        match (flushed, end) {
+            (Ok(()), StoreEnd::Closed) => Ok(()),
+            (Ok(()), StoreEnd::NotClosed { error, lock }) => Err(StopFailure {
+                step: StopStep::Close,
+                error: Arc::new(error),
+                lock,
+            }),
+            (Err(error), end) => {
+                let lock = match end {
+                    StoreEnd::Closed => StoreLock::Released,
+                    StoreEnd::NotClosed { error: close, lock } => {
+                        tracing::error!(
+                            genesis_hash = hex::encode(self.state.genesis_hash()),
+                            error = %close,
+                            "running context's flush failed, and its store's close failed too"
+                        );
+                        lock
                     }
-                    let domain = Arc::clone(&self.deps.domain);
-                    match domain.start(&mut self.deps, &mut self.state).await {
-                        Ok(()) => {
-                            self.started = true;
-                            let _cancelled = reply.send(Ok(()));
-                        }
-                        Err(refusal) => {
-                            let outcome = match domain.stop(self.deps, self.state).await {
-                                Ok(()) => refusal,
-                                Err(stop) => StartError::RefusedAndNotStopped {
-                                    refusal: Box::new(refusal),
-                                    stop,
-                                },
-                            };
-                            let _cancelled = reply.send(Err(outcome));
-                            return ActorExit::StartRefused;
-                        }
-                    }
-                }
-                RunningContextCommand::Stop { reply } => {
-                    let domain = Arc::clone(&self.deps.domain);
-                    let outcome = domain.stop(self.deps, self.state).await;
-                    let _cancelled = reply.send(outcome);
-                    return ActorExit::Stopped;
-                }
+                };
+                Err(StopFailure {
+                    step: StopStep::Flush,
+                    error: Arc::new(error),
+                    lock,
+                })
             }
         }
     }
 
-    /// Closes the store after every handle dropped. No caller waits for this
-    /// close, so a failure is logged.
-    async fn close_after_inbox_closed(self) -> ActorExit {
+    /// Ends the context after every handle to it dropped. No caller waits
+    /// for this end, so a failure is logged.
+    async fn end_after_inbox_closed(self) -> ActorExit {
         let genesis_hash = hex::encode(self.state.genesis_hash());
-        let domain = Arc::clone(&self.deps.domain);
-        if let Err(error) = domain.stop(self.deps, self.state).await {
+        if let Err(failure) = self.stop().await {
             tracing::error!(
                 genesis_hash,
-                %error,
-                "running context closed after its host dropped it, and its store did not close"
+                step = ?failure.step,
+                lock = ?failure.lock,
+                error = %failure.error,
+                "running context ended after its host dropped it, and its stop failed"
             );
         }
         ActorExit::InboxClosed
     }
 }
 
-/// Why a command did not get the actor's reply.
+/// Why a command did not reach the actor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Undelivered {
-    /// The mailbox stayed full for [`SEND_TIMEOUT`], or no reply came within
-    /// [`REPLY_TIMEOUT`].
-    Busy,
-    /// The actor's inbox is closed, or it dropped the reply: it exited.
-    Gone,
+pub(super) enum Unsent {
+    /// The mailbox stayed full for [`SEND_TIMEOUT`]: nothing reached the
+    /// actor.
+    Full,
+    /// The inbox is closed: the actor has exited.
+    Closed,
 }
 
-/// The context host's handle to one running context's actor.
-#[derive(Clone)]
-pub(super) struct RunningContextHandle {
-    inbox: mpsc::Sender<RunningContextCommand>,
-    /// Which spawn this handle belongs to, so a late removal of one actor's
-    /// entry never removes a later actor's entry for the same genesis hash.
-    instance: u64,
+/// Why no answer arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NoAnswer {
+    /// None arrived within [`REPLY_TIMEOUT`].
+    Late,
+    /// Its sender dropped first: the task that owed it ended without it.
+    Dropped,
 }
 
-impl RunningContextHandle {
-    pub(super) const fn new(inbox: mpsc::Sender<RunningContextCommand>, instance: u64) -> Self {
-        Self { inbox, instance }
+/// Sends `command`, bounding the send by [`SEND_TIMEOUT`].
+pub(super) async fn send(
+    inbox: &mpsc::Sender<RunningContextCommand>,
+    command: RunningContextCommand,
+) -> Result<(), Unsent> {
+    match tokio::time::timeout(SEND_TIMEOUT, inbox.send(command)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_closed)) => Err(Unsent::Closed),
+        Err(_elapsed) => Err(Unsent::Full),
     }
+}
 
-    pub(super) const fn instance(&self) -> u64 {
-        self.instance
-    }
-
-    /// Sends the command `make` builds around a reply channel and awaits the
-    /// reply, bounding the send by [`SEND_TIMEOUT`] and the reply by
-    /// [`REPLY_TIMEOUT`].
-    pub(super) async fn request<T>(
-        &self,
-        make: impl FnOnce(oneshot::Sender<T>) -> RunningContextCommand,
-    ) -> Result<T, Undelivered> {
-        let (reply, answer) = oneshot::channel();
-        match tokio::time::timeout(SEND_TIMEOUT, self.inbox.send(make(reply))).await {
-            Ok(Ok(())) => match tokio::time::timeout(REPLY_TIMEOUT, answer).await {
-                Ok(Ok(outcome)) => Ok(outcome),
-                Ok(Err(_dropped)) => Err(Undelivered::Gone),
-                Err(_elapsed) => Err(Undelivered::Busy),
-            },
-            Ok(Err(_closed)) => Err(Undelivered::Gone),
-            Err(_elapsed) => Err(Undelivered::Busy),
-        }
+/// Awaits `reply`, bounding the wait by [`REPLY_TIMEOUT`].
+pub(super) async fn await_reply<T>(reply: oneshot::Receiver<T>) -> Result<T, NoAnswer> {
+    match tokio::time::timeout(REPLY_TIMEOUT, reply).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(_dropped)) => Err(NoAnswer::Dropped),
+        Err(_elapsed) => Err(NoAnswer::Late),
     }
 }

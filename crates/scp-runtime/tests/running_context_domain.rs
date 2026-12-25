@@ -1,52 +1,46 @@
 #![cfg(feature = "context-store")]
 //! `running_context_domain()` is the lifecycle crate's running-context
-//! handler: a context host built with it refuses a store of another context,
-//! which only that handler checks, and closes the store of one it stops.
+//! handler: a context host built with it starts a context under its store's
+//! genesis hash and closes the store of one it stops.
 
-use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use scp_runtime::running_context_domain;
 use scp_runtime_core::context::host::testing::TestStoreHost;
 use scp_runtime_core::context::host::{
-    ContextHostSupervisor, ContextHostSupervisorConfig, RunningContextStart, StartError,
+    ContextHostSupervisor, ContextHostSupervisorConfig, RunningContextStart, StartedContext,
 };
+use scp_runtime_core::context::store::ProbeClose;
 use scp_sqlite_pools::ConnectionFence;
 use tokio::sync::broadcast;
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn running_context_domain_is_the_lifecycle_handler() -> TestResult {
     let dir = tempfile::tempdir()?;
     let custody = TestStoreHost::new(ConnectionFence::new()?).await?;
     let (events, _) = broadcast::channel(16);
+    let domain: Arc<scp_runtime_lifecycle::RunningContextHandler> = running_context_domain();
     let host = ContextHostSupervisor::new(ContextHostSupervisorConfig {
         clock: Arc::new(scp_clock::SystemClock),
-        domain: running_context_domain(),
+        domain,
         events,
     });
 
-    let store = custody.create(&dir.path().join("b.db"), [0xb2; 32]).await?;
-    let refused = host
-        .dispatch_start_context(RunningContextStart {
-            genesis_hash: [0xa1; 32],
-            store,
-        })
-        .await;
-    assert!(
-        matches!(refused, Err(StartError::StoreGenesisMismatch { .. })),
-        "{refused:?}"
+    let mut store = custody.create(&dir.path().join("a.db"), [0xa1; 32]).await?;
+    let mut probe = store.probe_for_test(ProbeClose::Real);
+    let started = host
+        .dispatch_start_context(RunningContextStart { store, input: () })
+        .await?;
+    assert_eq!(
+        started,
+        StartedContext {
+            genesis_hash: [0xa1; 32]
+        }
     );
-
-    let path = dir.path().join("a.db");
-    let store = custody.create(&path, [0xa1; 32]).await?;
-    host.dispatch_start_context(RunningContextStart {
-        genesis_hash: [0xa1; 32],
-        store,
-    })
-    .await?;
     host.dispatch_stop_context([0xa1; 32]).await?;
-    assert!(!PathBuf::from(format!("{}-wal", path.display())).exists());
+    assert!(tokio::time::timeout(Duration::from_secs(10), probe.close_ran()).await?);
     Ok(())
 }
