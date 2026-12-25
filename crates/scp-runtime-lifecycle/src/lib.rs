@@ -6,7 +6,8 @@
 //! [`DomainHandlers`](scp_runtime_core::context::domains::DomainHandlers). Every other item is
 //! private to the crate, except the `testing`-gated `testing_access` module and,
 //! under the `context-store` feature, `RunningContextHandler`, the
-//! running-context domain a node's context host runs (`05-contexts.md` §5.16.2).
+//! running-context domain a node's context host runs (`05-contexts.md` §5.16.2),
+//! and its start refusal `StartError`.
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
@@ -46,7 +47,7 @@ pub mod testing_access {
 pub struct Lifecycle;
 
 #[cfg(feature = "context-store")]
-pub use running::RunningContextHandler;
+pub use running::{RunningContextHandler, StartError};
 
 #[async_trait::async_trait]
 impl scp_runtime_core::context::domains::LifecycleDomain for Lifecycle {

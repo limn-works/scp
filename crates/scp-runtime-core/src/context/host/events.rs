@@ -1,14 +1,18 @@
 //! What the context host reports to its host (`05-contexts.md` §5.16.2
 //! "Start": a running context reports to its host).
 
+use super::{StopStep, StoreLock};
+
 /// A change in a running context's life, sent on the
 /// [`ContextHostSupervisorConfig::events`](super::ContextHostSupervisorConfig::events)
 /// channel.
 ///
-/// An event is a notification beside each dispatch method's own result; an
-/// event that no subscriber receives is dropped. [`Self::ActorExited`] is the
-/// one report of an exit that no dispatch caused, and the watchdog also logs
-/// it.
+/// The task that owns an outcome sends its event: the actor sends
+/// [`Self::Started`] before it answers the start, and the context's watchdog
+/// sends every exit event after it removes the registry entry. No dispatch
+/// method sends one, so a dispatch future that is dropped or times out loses
+/// no event and reorders none. An event that no subscriber receives is
+/// dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostEvent {
     /// A running context started.
@@ -16,14 +20,30 @@ pub enum HostEvent {
         /// The running context's genesis hash.
         genesis_hash: [u8; 32],
     },
-    /// The host stopped a running context, with `dispatch_stop_context` or
-    /// `drain`.
+    /// The domain refused a start inside the actor; the store closed or its
+    /// close failed, as the start's error says.
+    StartRefused {
+        /// The running context's genesis hash.
+        genesis_hash: [u8; 32],
+    },
+    /// The host stopped a running context: its flush and its store's close
+    /// succeeded.
     StoppedByHost {
         /// The running context's genesis hash.
         genesis_hash: [u8; 32],
     },
-    /// A running context's actor exited without a `Stop`. It is unregistered
-    /// and not respawned.
+    /// The host stopped a running context, and its flush or its store's
+    /// close failed.
+    StopFailed {
+        /// The running context's genesis hash.
+        genesis_hash: [u8; 32],
+        /// The step that failed.
+        step: StopStep,
+        /// Whether the store's file lock is released.
+        lock: StoreLock,
+    },
+    /// A running context's actor exited without a stop: it panicked, or
+    /// every handle to it dropped and it ended its store.
     ActorExited {
         /// The running context's genesis hash.
         genesis_hash: [u8; 32],
