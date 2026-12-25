@@ -27,6 +27,7 @@ pub use kind::{
 pub use service::{
     AdmittedServiceRecord, EncodedServiceRecord, IDENTITY_PRIVATE_STATE_TYPE, SCP_NODE_TYPE,
     SERVICE_RECORD_FRAME_VERSION, ServiceEntry, ServiceRecord, ServiceRecordDecodeError,
-    ServiceRecordEncodeError, ServiceRecordFrame, ServiceRecordVerifyError, VerifiedServiceRecord,
-    decode_service_record_frame, encode_service_record, encode_service_record_frame,
+    ServiceRecordEncodeError, ServiceRecordFrame, ServiceRecordVerifyError, SignedServiceRecord,
+    VerifiedServiceRecord, decode_service_record_frame, encode_service_record,
+    encode_service_record_frame,
 };

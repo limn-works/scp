@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use scp_crypto::p256::P256PublicKey;
 use scp_did::{
-    EntryRole, FixedCommitment, Identifier, KeyCondition, KeyEntry, KeyRole, StandingCommitment,
+    EntryRole, FixedCommitment, Identifier, KeyCondition, KeyEntry, KeyRole,
+    ServiceKeyDesignationError, StandingCommitment, designated_service_key,
 };
 
 use super::chain::{ChainEvent, ListedPoint, ResolvedKeys, ValidatedChain};
@@ -568,16 +569,18 @@ fn check_snapshot(
     // successor as `ServiceRoleUnresolved`, and `SupersededWithoutSuccessor`
     // could never be found for that role. The role is `#active` (checked
     // above) and at most one key is `Current` in it (`TwoCurrentActive`), so
-    // the key found is the one `#active` key.
-    let active = snapshot
-        .keys
-        .iter()
-        .find(|entry| {
-            entry.condition == KeyCondition::Current
-                && entry.role.kind() == snapshot.service_key_role
-        })
-        .map(|entry| entry.key)
-        .ok_or(ContentDefect::ServiceRoleUnresolved)?;
+    // the designation scp-did computes for every key state is the one
+    // `#active` key, and only its no-key refusal is reachable here.
+    let active =
+        designated_service_key(snapshot.service_key_role, &snapshot.keys).map_err(|refusal| {
+            match refusal {
+                ServiceKeyDesignationError::RoleNotActive(role) => {
+                    ContentDefect::ServiceRoleNotActive { role }
+                }
+                ServiceKeyDesignationError::NoCurrentKey => ContentDefect::ServiceRoleUnresolved,
+                ServiceKeyDesignationError::SeveralCurrentKeys => ContentDefect::TwoCurrentActive,
+            }
+        })?;
     Ok(Some(AppliedSnapshot {
         snapshot: snapshot.clone(),
         installed,

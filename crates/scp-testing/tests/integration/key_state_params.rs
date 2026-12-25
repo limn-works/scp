@@ -90,15 +90,9 @@ const ALLOWLIST: &[Allowed] = &[
         "the defining item",
     ),
     allow(
-        "crates/scp-did/src/key_state.rs",
-        "impl KeyState",
-        "d13924583224216de8171916771b811543226fab562887e8fdaf2ea07d8b81d5",
-        "the defining impl; `designated_service_key` reads the state it is called on, which a caller reaches through `ResolvedState::key_state` or `RetainedChain::key_state`, and takes none in",
-    ),
-    allow(
         "crates/scp-did/src/lib.rs",
         "use",
-        "fa1be2d53841a5c8d21838595e632b971acc3d47b43195072008ae9c75676738",
+        "99929d7d7855063184d8d7b037f6daeea91f9bd49d402a787c04f840b6cb8162",
         "re-exports the type from its defining crate; takes no input",
     ),
     allow(

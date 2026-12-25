@@ -46,7 +46,7 @@ pub use identifier::{
 pub use key_state::{
     CommitmentEntry, CustodyType, DiscriminatorKind, EntryRole, FixedCommitment, KeyAlgorithm,
     KeyCondition, KeyEntry, KeyRole, KeyState, ServiceKeyDesignationError, StandingCommitment,
-    UnknownDiscriminator,
+    UnknownDiscriminator, designated_service_key,
 };
 pub use node_id::NodeId;
 pub use node_url::{BridgeEndpoint, NodeEntryUrlError, NodeUrl, NodeUrlError, canonical_node_url};

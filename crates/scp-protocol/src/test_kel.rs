@@ -266,6 +266,28 @@ impl Identity {
             .key_state
             .ok_or_else(|| "an Adopted verdict carries a key state".into())
     }
+
+    /// The one chain a retained log holds after admitting the log's units:
+    /// the chain a node admits a record under (§9.10.12), and the chain the
+    /// identity's own writer checks its service record under
+    /// (`03-identity.md` §3.10.13), with no network read.
+    ///
+    /// # Errors
+    ///
+    /// A key-event-log error, boxed.
+    pub fn retained(&self) -> TestResult<scp_kel::RetainedChain> {
+        let mut log = scp_kel::RetainedLog::new(self.identifier);
+        let units: Vec<&[u8]> = self.units.iter().map(Vec::as_slice).collect();
+        match log.admit(&units)? {
+            scp_kel::HoldOutcome::AcceptedExtended { .. } => {}
+            other => return Err(format!("expected the first chain held, got {other:?}").into()),
+        }
+        let mut chains = log.retained();
+        match (chains.pop(), chains.is_empty()) {
+            (Some(chain), true) => Ok(chain),
+            _ => Err("expected one retained chain".into()),
+        }
+    }
 }
 
 /// The replayed state, which no resolution accepted, reaches only this
@@ -287,26 +309,6 @@ impl Identity {
                 .cloned()
                 .ok_or_else(|| format!("expected one chain, got {chains:?}").into()),
             other => Err(format!("expected a valid chain, got {other:?}").into()),
-        }
-    }
-
-    /// The one chain a node's retained log holds after admitting the log's
-    /// units, as a store admits them (§9.10.12).
-    ///
-    /// # Errors
-    ///
-    /// A key-event-log error, boxed.
-    pub fn retained(&self) -> TestResult<scp_kel::RetainedChain> {
-        let mut log = scp_kel::RetainedLog::new(self.identifier);
-        let units: Vec<&[u8]> = self.units.iter().map(Vec::as_slice).collect();
-        match log.admit(&units)? {
-            scp_kel::HoldOutcome::AcceptedExtended { .. } => {}
-            other => return Err(format!("expected the first chain held, got {other:?}").into()),
-        }
-        let mut chains = log.retained();
-        match (chains.pop(), chains.is_empty()) {
-            (Some(chain), true) => Ok(chain),
-            _ => Err("expected one retained chain".into()),
         }
     }
 

@@ -309,35 +309,38 @@ pub enum ServiceKeyDesignationError {
     SeveralCurrentKeys,
 }
 
-impl KeyState {
-    /// The 33-byte key this state designates to sign the identity's service
-    /// record: the one key listed `Current` in [`Self::service_key_role`],
-    /// which is `Active` (`03-identity.md` §3.10.13 "Who signs it",
-    /// `09-security-model.md` §9.7.4.2 R3). Every reader and the node read the
-    /// designation through this function.
-    ///
-    /// # Errors
-    ///
-    /// [`ServiceKeyDesignationError`] when the role is not `Active`, or when
-    /// no key or more than one key is `Current` in it.
-    pub fn designated_service_key(&self) -> Result<[u8; 33], ServiceKeyDesignationError> {
-        if self.service_key_role != KeyRole::Active {
-            return Err(ServiceKeyDesignationError::RoleNotActive(
-                self.service_key_role,
-            ));
-        }
-        let mut current = self.keys.iter().filter(|entry| {
-            entry.condition == KeyCondition::Current && entry.role.kind() == KeyRole::Active
-        });
-        let key = current
-            .next()
-            .ok_or(ServiceKeyDesignationError::NoCurrentKey)?
-            .key;
-        if current.next().is_some() {
-            return Err(ServiceKeyDesignationError::SeveralCurrentKeys);
-        }
-        Ok(key)
+/// The 33-byte key a key state's `service_key_role` and `keys` designate to
+/// sign the identity's service record.
+///
+/// It is the one key listed `Current` in that role, which is `Active`
+/// (`03-identity.md` §3.10.13 "Who signs it", `09-security-model.md`
+/// §9.7.4.2 R3). It is the one derivation of that key: every reader, the node and the writer read it
+/// from a key state's two fields, and R3's validation reads it from an event
+/// snapshot's two fields, so a state and the snapshot it replays from cannot
+/// designate two keys.
+///
+/// # Errors
+///
+/// [`ServiceKeyDesignationError`] when the role is not `Active`, or when
+/// no key or more than one key is `Current` in it.
+pub fn designated_service_key(
+    service_key_role: KeyRole,
+    keys: &[KeyEntry],
+) -> Result<[u8; 33], ServiceKeyDesignationError> {
+    if service_key_role != KeyRole::Active {
+        return Err(ServiceKeyDesignationError::RoleNotActive(service_key_role));
     }
+    let mut current = keys.iter().filter(|entry| {
+        entry.condition == KeyCondition::Current && entry.role.kind() == KeyRole::Active
+    });
+    let key = current
+        .next()
+        .ok_or(ServiceKeyDesignationError::NoCurrentKey)?
+        .key;
+    if current.next().is_some() {
+        return Err(ServiceKeyDesignationError::SeveralCurrentKeys);
+    }
+    Ok(key)
 }
 
 #[cfg(test)]
@@ -453,7 +456,11 @@ mod tests {
     /// member, a host key or a superseded `#active`.
     #[test]
     fn the_designated_service_key_is_the_current_active_key() {
-        assert_eq!(state().designated_service_key(), Ok([3; 33]));
+        let state = state();
+        assert_eq!(
+            designated_service_key(state.service_key_role, &state.keys),
+            Ok([3; 33])
+        );
     }
 
     #[test]
@@ -462,14 +469,14 @@ mod tests {
             let mut other_role = state();
             other_role.service_key_role = role;
             assert_eq!(
-                other_role.designated_service_key(),
+                designated_service_key(other_role.service_key_role, &other_role.keys),
                 Err(ServiceKeyDesignationError::RoleNotActive(role))
             );
         }
         let mut none_current = state();
         none_current.keys.remove(2);
         assert_eq!(
-            none_current.designated_service_key(),
+            designated_service_key(none_current.service_key_role, &none_current.keys),
             Err(ServiceKeyDesignationError::NoCurrentKey)
         );
         let mut two_current = state();
@@ -477,7 +484,7 @@ mod tests {
             .keys
             .push(entry(6, EntryRole::Active, KeyCondition::Current));
         assert_eq!(
-            two_current.designated_service_key(),
+            designated_service_key(two_current.service_key_role, &two_current.keys),
             Err(ServiceKeyDesignationError::SeveralCurrentKeys)
         );
     }
