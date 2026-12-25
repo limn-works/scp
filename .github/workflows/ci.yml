@@ -842,11 +842,14 @@ jobs:
       - uses: ./.github/actions/cargo-fetch
       # `maturin_artifact_entry` parses each maturin project file and its Cargo.toml
       # with `tomllib` under python3.12, and fails when that interpreter is absent
-      # or cannot import it.
+      # or cannot import it. The shipping-command reader reads each workflow with
+      # PyYAML under the same interpreter and fails when it cannot import it, so the
+      # step before the gate installs the library.
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: python
           version: "3.12"
+      - run: python3.12 -m pip install --require-hashes -r .github/requirements/pyyaml.txt
       - name: G1 — shipped-feature-graph ⊆ permitted-production allowlist (ZERO-nullifier mandate)
         run: bash scripts/check-shipped-feature-graph.sh
 
@@ -872,11 +875,14 @@ jobs:
       - uses: ./.github/actions/cargo-fetch
       # The wheel entry comes from scripts/check-shipped-feature-graph.sh
       # --print-wheel-entries, which reads `[tool.maturin]` with `tomllib` under
-      # python3.12 and fails when that interpreter is absent or cannot import it.
+      # python3.12 and fails when that interpreter is absent or cannot import it,
+      # and the client configurations from its --print-shipping-entries, which
+      # reads each workflow with PyYAML under the same interpreter.
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: python
           version: "3.12"
+      - run: python3.12 -m pip install --require-hashes -r .github/requirements/pyyaml.txt
       - name: openssl-src reaches each client artifact's configuration and no other shipped configuration
         run: bash scripts/check-vendored-openssl-scope.sh
 
