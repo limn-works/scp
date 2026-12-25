@@ -1458,7 +1458,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       expect(outletId.length).toBeGreaterThan(0);
     });
 
-    it("scp.outletInvoke executes a registered outlet with a valid UCAN", async () => {
+    it("scp.outletInvoke refuses a registered outlet that has no handler", async () => {
       const admin = await createInMemoryIdentity(scp);
       const member = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(
@@ -1473,16 +1473,16 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const ucan = (await scp.ucanMint(ctx, member.did, ["outlet:call:*"])) as {
         encoded: string;
       };
-      const result = await scp.outletInvoke(
-        ctx,
-        outletId,
-        JSON.stringify({ x: 7, mode: "double" }),
-        member.did,
-        ucan.encoded,
-      );
-      expect(typeof result).toBe("string");
-      // Parseable as JSON — the executor returns a structured payload.
-      JSON.parse(result);
+      // The addon exports no way to attach a handler, so nothing would run.
+      await expect(
+        scp.outletInvoke(
+          ctx,
+          outletId,
+          JSON.stringify({ x: 7, mode: "double" }),
+          member.did,
+          ucan.encoded,
+        ),
+      ).rejects.toMatchObject({ code: "SCP-OUTLET-6036" });
     });
 
     it("scp.outletInvoke fails without a UCAN for the matching capability", async () => {

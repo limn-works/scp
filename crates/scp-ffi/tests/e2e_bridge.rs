@@ -1976,6 +1976,7 @@ fn xctx_saga_authenticated_caller_reaches_target_axis_gate() {
         create_test_context_with_id(bi, &owner, &caller_ctx);
         create_test_context_with_id(bi, &owner, &target_ctx);
         let outlet_id = register_saga_outlet(py, &scp, &target_ctx, &owner);
+        attach_sum_handler(&scp, &target_ctx, &outlet_id);
 
         let input = PyDict::new(py);
         input.set_item("a", "x").unwrap();
@@ -4065,9 +4066,33 @@ fn xctx_unary_saga_rejects_non_active_context() {
 /// true the invoker is a `member` the supervisor also grants `outlet_call:*`;
 /// when it is false the invoker is an `observer`, which holds no invocation
 /// capability, so a capability gate that reads the supervisor must refuse the
-/// invoker even though the UCAN is valid.
+/// invoker even though the UCAN is valid. The outlet has a handler that answers
+/// `{"sum": 42, "ok": 1}`.
 #[cfg(all(feature = "testing", feature = "outlet-capability-test-grant"))]
 fn supervisor_only_member_context(
+    py: Python<'_>,
+    scp: &_scp_core::scp::PyScp,
+    owner: &str,
+    invoker: &str,
+    grant_outlet_call: bool,
+) -> (String, String, String) {
+    let (ctx_id, outlet_id, ucan) =
+        handlerless_member_context(py, scp, owner, invoker, grant_outlet_call);
+    attach_sum_handler(scp, &ctx_id, &outlet_id);
+    (ctx_id, outlet_id, ucan)
+}
+
+/// Attaches a handler answering `{"sum": 42, "ok": 1}` to `outlet_id`.
+fn attach_sum_handler(scp: &_scp_core::scp::PyScp, ctx_id: &str, outlet_id: &str) {
+    let handler: runtime::OutletHandler =
+        Arc::new(|_input: serde_json::Value| Ok(serde_json::json!({"sum": 42, "ok": 1})));
+    runtime::register_outlet_handler(scp.bridge_instance(), ctx_id, outlet_id, handler)
+        .expect("the outlet is registered, so a handler attaches");
+}
+
+/// [`supervisor_only_member_context`] without the handler.
+#[cfg(all(feature = "testing", feature = "outlet-capability-test-grant"))]
+fn handlerless_member_context(
     py: Python<'_>,
     scp: &_scp_core::scp::PyScp,
     owner: &str,
@@ -4252,10 +4277,10 @@ fn cross_context_invoke_refuses_a_source_member_the_supervisor_did_not_grant() {
 /// The cross-context source-capability gate admits an invoker whose capability
 /// exists ONLY in the source context's supervisor role state.
 ///
-/// Past the gate the call checks chain
-/// depth, validates the input against the target outlet's schema, and answers in
-/// echo mode because the fixture registers no handler. The test asserts that
-/// echo-mode output, so a refusal at the gate or at any earlier check turns it red.
+/// Past the gate the call checks chain depth, validates the input against the
+/// target outlet's schema, and runs the target outlet's handler. The test asserts
+/// the handler's output, so a refusal at the gate or at any earlier check turns
+/// it red.
 #[cfg(all(feature = "testing", feature = "outlet-capability-test-grant"))]
 #[test]
 fn cross_context_invoke_admits_a_supervisor_only_capability_holder() {
@@ -4291,17 +4316,140 @@ fn cross_context_invoke_admits_a_supervisor_only_capability_holder() {
             "the source context's supervisor grants the capability, so the cross-context invocation proceeds",
         );
         let output = output.bind(py);
-        let field = |key: &str| -> String {
+        let field = |key: &str| -> i64 {
             output
                 .get_item(key)
-                .expect("echo-mode output carries the requested key")
+                .expect("the handler's output carries the requested key")
                 .extract()
-                .expect("echo-mode output values are strings")
+                .expect("the handler's output values are integers")
         };
-        assert_eq!(field("status"), "validated");
-        assert_eq!(field("source_context"), source_ctx);
-        assert_eq!(field("target_context"), target_ctx);
-        assert_eq!(field("outlet"), target_outlet);
+        assert_eq!(field("sum"), 42);
+        assert_eq!(field("ok"), 1);
+    });
+}
+
+/// Every invocation path refuses an outlet with no handler with
+/// `SCP-OUTLET-6036`, and the refusal does not spend the caller's token.
+///
+/// All six refusals present the SAME single-use token. Once a handler is
+/// attached that token still authorizes a call, so no refusal recorded its nonce.
+#[cfg(all(feature = "testing", feature = "outlet-capability-test-grant"))]
+#[test]
+#[allow(clippy::too_many_lines)] // Six entry points with flat argument lists.
+fn every_invocation_path_refuses_an_outlet_with_no_handler() {
+    Python::with_gil(|py| {
+        setup();
+        let scp = _scp_core::scp::PyScp::new_in_memory_for_test();
+        let owner = published_identity_did(py, &scp);
+        let invoker = published_identity_did(py, &scp);
+        runtime::init_context_manager_for_test(scp.bridge_instance())
+            .expect("the test supervisor initializes");
+        let (source_ctx, _source_outlet, _source_ucan) =
+            supervisor_only_member_context(py, &scp, &owner, &invoker, true);
+        let (ctx, outlet, ucan) = handlerless_member_context(py, &scp, &owner, &invoker, true);
+        let session_id = scp
+            .outlet_session_create(py, &ctx, &outlet, &source_ctx, None)
+            .expect("session creation");
+
+        let input = PyDict::new(py);
+        input.set_item("a", "x").unwrap();
+        input.set_item("b", "y").unwrap();
+        let input = input.as_borrowed();
+        let now_ms = 1_700_000_000_000;
+
+        let refusals = [
+            (
+                "outlet_invoke",
+                scp.outlet_invoke(py, &ctx, &outlet, &input, &invoker, &ucan, None, None)
+                    .map(|_| ()),
+            ),
+            (
+                "outlet_invoke_cross_context",
+                scp.outlet_invoke_cross_context(
+                    py,
+                    &source_ctx,
+                    &ctx,
+                    &outlet,
+                    &input,
+                    &invoker,
+                    &ucan,
+                    1,
+                    None,
+                )
+                .map(|_| ()),
+            ),
+            (
+                "outlet_invoke_cross_context_saga",
+                scp.outlet_invoke_cross_context_saga(
+                    py,
+                    &source_ctx,
+                    &ctx,
+                    &invoker,
+                    &outlet,
+                    &input,
+                    &nonce_hex(),
+                    now_ms,
+                    1,
+                    None,
+                )
+                .map(|_| ()),
+            ),
+            (
+                "outlet_session_invoke",
+                scp.outlet_session_invoke(py, &ctx, &session_id, &input, &invoker, &ucan, None)
+                    .map(|_| ()),
+            ),
+            (
+                "outlet_stream_open",
+                scp.outlet_stream_open(
+                    py,
+                    &ctx,
+                    &outlet,
+                    &input,
+                    &invoker,
+                    &ucan,
+                    None,
+                    None,
+                    None,
+                    Some(1),
+                )
+                .map(|_| ()),
+            ),
+            (
+                "outlet_streaming_saga_open",
+                scp.outlet_streaming_saga_open(
+                    py,
+                    &source_ctx,
+                    &ctx,
+                    &invoker,
+                    &outlet,
+                    &input,
+                    &nonce_hex(),
+                    now_ms,
+                    1,
+                    &ucan,
+                    None,
+                    None,
+                    None,
+                    Some(1),
+                )
+                .map(|_| ()),
+            ),
+        ];
+        for (path, result) in refusals {
+            let err = result.expect_err(path).to_string();
+            assert!(
+                err.contains("SCP-OUTLET-6036") && err.contains("has no registered handler"),
+                "{path} must refuse with SCP-OUTLET-6036, got: {err}"
+            );
+        }
+
+        attach_sum_handler(&scp, &ctx, &outlet);
+        let output = scp
+            .outlet_invoke(py, &ctx, &outlet, &input, &invoker, &ucan, None, None)
+            .expect("no refusal recorded the token's nonce, so it still authorizes a call");
+        let sum: i64 = output.bind(py).get_item("sum").unwrap().extract().unwrap();
+        assert_eq!(sum, 42);
     });
 }
 
@@ -4363,6 +4511,7 @@ fn session_invoke_validates_the_ucan_against_the_supervisor_ceiling() {
         let outlet_id = scp
             .outlet_register(py, &ctx_id, &reg.as_borrowed())
             .unwrap();
+        attach_sum_handler(&scp, &ctx_id, &outlet_id);
         let ucan = scp
             .ucan_mint(
                 py,

@@ -1113,6 +1113,12 @@ pub const OUTLET_6032: &str = "SCP-OUTLET-6032";
 pub const OUTLET_6033: &str = "SCP-OUTLET-6033";
 /// Outlet verify output schema error.
 pub const OUTLET_6035: &str = "SCP-OUTLET-6035";
+/// Outlet has no registered handler.
+///
+/// The invocation was refused before any nonce, budget, session or saga
+/// record was written, because no code would run
+/// (`outlet_handler::require_handler`).
+pub const OUTLET_6036: &str = "SCP-OUTLET-6036";
 
 // -------------------------------------------------------------------------
 // Validation (SCP-VALID- 7000--7999)

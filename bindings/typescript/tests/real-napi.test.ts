@@ -517,7 +517,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       expect(outletId.length).toBeGreaterThan(0);
     });
 
-    test("invokes a registered outlet", async () => {
+    test("refuses to invoke a registered outlet that has no handler", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
@@ -539,16 +539,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       });
       // Mint UCAN for the member (cross-delegation, not self).
       const ucan = await napi.ucanMint(ctx, member.did, ["outlet:call:*"]);
-      const resultJson = await napi.outletInvoke(
-        ctx,
-        outletId,
-        JSON.stringify({ x: 42, y: 7 }),
-        member.did,
-        ucan.encoded,
-      );
-      expect(typeof resultJson).toBe("string");
-      const parsed = JSON.parse(resultJson);
-      expect(parsed).toBeTruthy();
+      await expect(
+        napi.outletInvoke(ctx, outletId, JSON.stringify({ x: 42, y: 7 }), member.did, ucan.encoded),
+      ).rejects.toThrow(/SCP-OUTLET-6036/);
     });
 
     test("registers an outlet whose cost.amount exceeds 2^53 (bigint boundary, ADR-060)", async () => {
@@ -1846,11 +1839,11 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
   });
 
   // ---------------------------------------------------------------------------
-  // 14. E2E: Outlets register + invoke + verify
+  // 14. E2E: Outlets register + refused invoke + verify
   // ---------------------------------------------------------------------------
 
   describe("E2E outlet lifecycle (real NAPI)", () => {
-    test("register -> invoke -> verify", async () => {
+    test("register -> invoke refused without a handler -> verify", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
@@ -1881,16 +1874,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
 
       // Invoke (mint for member, cross-delegation).
       const ucan = await napi.ucanMint(ctx, member.did, ["outlet:call:*"]);
-      const resultJson = await napi.outletInvoke(
-        ctx,
-        outletId,
-        JSON.stringify({ value: 21 }),
-        member.did,
-        ucan.encoded,
-      );
-      expect(typeof resultJson).toBe("string");
-      const result = JSON.parse(resultJson);
-      expect(result).toBeTruthy();
+      await expect(
+        napi.outletInvoke(ctx, outletId, JSON.stringify({ value: 21 }), member.did, ucan.encoded),
+      ).rejects.toThrow(/SCP-OUTLET-6036/);
 
       // Verify.
       const verification = await napi.outletVerify(ctx, outletId);
@@ -2781,15 +2767,15 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     // -----------------------------------------------------------------------
     // 1. Method exists + argument marshaling.
     //
-    // Drives the saga from a real authenticated caller (a member of context A)
-    // with a `BigInt` timestamp and a 32-char hex nonce, but WITHOUT an
-    // established interface. The producer's target-axis gate 2 then aborts with
-    // SCP-SAGA-13062 — which is exactly the point: a typed terminal (not a
-    // `TypeError` / native panic) proves the `BigInt`, the hex nonce, the two
-    // raw context handles, and the chain-depth `u8` all marshaled across the
-    // addon and the saga actually ran.
+    // Drives the export from a real authenticated caller (a member of context A)
+    // with a `BigInt` timestamp and a 32-char hex nonce. The addon exports no
+    // way to attach an outlet handler, so the bridge refuses with
+    // SCP-OUTLET-6036 after it decodes the nonce and binds the caller. A typed
+    // refusal (not a `TypeError` / native panic) proves the `BigInt`, the hex
+    // nonce, the two raw context handles, and the chain-depth `u8` all
+    // marshaled across the addon.
     // -----------------------------------------------------------------------
-    test("is callable: BigInt timestamp + hex nonce marshal and the saga runs", async () => {
+    test("is callable: BigInt timestamp + hex nonce marshal to a typed refusal", async () => {
       const owner = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctxA = await createCallerContext(owner);
       const ctxB = await createTargetContext(owner);
@@ -2806,21 +2792,19 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         undefined,
       );
 
-      // No established interface ⇒ the producer's gate 2 rejects. The
-      // rejection is a real `Error` carrying the typed saga code (NOT a
+      // The rejection is a real `Error` carrying the typed code (NOT a
       // synchronous TypeError from a failed BigInt/handle marshal).
       let caught: unknown;
       try {
         await promise;
-        throw new Error("saga unexpectedly resolved without an established interface");
+        throw new Error("saga unexpectedly resolved for an outlet with no handler");
       } catch (e) {
         caught = e;
       }
       expect(caught).toBeInstanceOf(Error);
       const message = (caught as Error).message;
       expect(message).not.toMatch(/TypeError/);
-      // Target-axis gate (no interface) ⇒ SCP-SAGA-13062.
-      expect(message).toContain("SCP-SAGA-13062");
+      expect(message).toContain("SCP-OUTLET-6036");
     });
 
     // -----------------------------------------------------------------------
@@ -2869,23 +2853,19 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     });
 
     // -----------------------------------------------------------------------
-    // 3. Committed terminal through the addon — result-object marshaling.
+    // 3. An outlet with no handler never commits.
     //
-    // Establishes the full saga precondition entirely through the addon's
-    // governance surface (no Rust-internal handler hook is reachable from JS):
+    // Establishes everything else a committed saga needs through the addon's
+    // governance surface:
     //
     //   - RegisterOutlet into B's ACTOR governance state (Prepare-B reads it).
     //   - EstablishOutletInterface (bidirectionally approved) into A (gate 2).
     //
-    // No outlet handler is registered (the only handler-attach path is
-    // Rust-internal `register_outlet_handler`, not a napi export), so the
-    // supervisor-side executor runs the schema-echo fallback the FFI bridge
-    // builds — the producer captures whatever the executor returns as the
-    // signed `output_jcs`. The committed result object therefore marshals to a
-    // non-empty `sagaId`, a `receipt` Buffer, and an `output` Buffer that
-    // decodes to the echoed JSON.
+    // Only the missing handler is left to refuse the call. The handler-backed
+    // commit is covered in Rust (`crates/scp-ffi/napi/src/outlets.rs`), because
+    // the addon exports no way to attach a handler.
     // -----------------------------------------------------------------------
-    test("commits via governance-established interface and marshals the result object", async () => {
+    test("refuses an otherwise committable saga whose outlet has no handler", async () => {
       const owner = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctxA = await createCallerContext(owner);
       const ctxB = await createTargetContext(owner);
@@ -2903,32 +2883,19 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         owner.did,
       );
 
-      const result = await nativeSaga()(
-        ctxA,
-        ctxB,
-        owner.did,
-        OUTLET_ID,
-        JSON.stringify({ a: "x", b: "y" }),
-        NONCE_HEX,
-        nowMsBigInt(),
-        1,
-        undefined,
-      );
-
-      // The `#[napi(object)] NapiSagaResult` round-trips: a non-empty
-      // supervisor-minted saga id and the receipt/output buffers.
-      expect(typeof result.sagaId).toBe("string");
-      expect(result.sagaId.length).toBeGreaterThan(0);
-      expect(result.receipt).toBeInstanceOf(Uint8Array);
-      expect((result.receipt as Uint8Array).length).toBeGreaterThan(0);
-      expect(result.output).toBeInstanceOf(Uint8Array);
-
-      // The committed output decodes to the executor's (echo-fallback) JSON.
-      // Assert the parsed structure, not raw bytes, so a JCS-canonical
-      // encoding still passes: the echo carries the validated input back.
-      const decoded = JSON.parse(new TextDecoder().decode(result.output as Uint8Array));
-      expect(decoded).toBeTruthy();
-      expect(decoded.validated_input).toEqual({ a: "x", b: "y" });
+      await expect(
+        nativeSaga()(
+          ctxA,
+          ctxB,
+          owner.did,
+          OUTLET_ID,
+          JSON.stringify({ a: "x", b: "y" }),
+          NONCE_HEX,
+          nowMsBigInt(),
+          1,
+          undefined,
+        ),
+      ).rejects.toThrow(/SCP-OUTLET-6036/);
     });
   });
 

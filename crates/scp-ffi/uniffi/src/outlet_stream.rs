@@ -93,16 +93,12 @@ use scp_ffi_common::validate::{
 
 use crate::ScpError;
 use crate::bridge::{
-    ContextHandle, UniffiKeyCustody, decode_asserted_nonce, enforce_caller_principal_binding,
-    identity_custody_registry, map_saga_error, resolve_uniffi_signer, validate_outlet_ucan_uniffi,
+    ContextHandle, OutletHandler, UniffiKeyCustody, decode_asserted_nonce,
+    enforce_caller_principal_binding, identity_custody_registry, map_saga_error,
+    require_outlet_handler, resolve_uniffi_signer, validate_outlet_ucan_uniffi,
 };
 use crate::runtime::UniffiBridgeInstance;
 use crate::scp::Scp;
-
-/// Outlet handler function type — identical to `bridge.rs::OutletHandlerMap`'s
-/// value type. The single-shot handler an [`OutletExecutor`] wraps.
-type OutletHandler =
-    Arc<dyn Fn(serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync>;
 
 // ---------------------------------------------------------------------------
 // StreamEntry — the per-instance registry value
@@ -267,29 +263,15 @@ async fn resolve_stream_signer(
 ///
 /// The handler is single-shot: it returns one aggregate value. The default
 /// `exec_*_stream` trait methods turn that into a degenerate one-`Data`-chunk
-/// stream, and the framework appends the terminal `End`. When no handler is
-/// registered, the executor echoes validated metadata (matching
-/// `outlet_invoke`'s schema-only fallback).
+/// stream, and the framework appends the terminal `End`. An open for an
+/// outlet with no handler is refused before an executor exists.
 struct UniffiStreamExecutor {
-    handler: Option<OutletHandler>,
-    outlet_id: String,
-    context_id: String,
-    invoker_did: String,
+    handler: OutletHandler,
 }
 
 impl UniffiStreamExecutor {
     fn run(&self, input: serde_json::Value) -> Result<serde_json::Value, OutletExecutorError> {
-        match &self.handler {
-            Some(handler) => handler(input).map_err(OutletExecutorError::Failed),
-            None => Ok(serde_json::json!({
-                "outlet": self.outlet_id,
-                "context": self.context_id,
-                "status": "validated",
-                "input_valid": true,
-                "invoker_did": self.invoker_did,
-                "validated_input": input,
-            })),
-        }
+        (self.handler)(input).map_err(OutletExecutorError::Failed)
     }
 }
 
@@ -489,6 +471,9 @@ pub(crate) async fn outlet_stream_open_impl(
     // The OPERATOR signs every chunk that crosses the outer wire.
     let operator_did = registration.operator_did.0.clone();
 
+    // Refuse an outlet nothing would run before the token's nonce is recorded.
+    let handler = require_outlet_handler(handle, &outlet_id)?;
+
     // Primary authorization: the full 11-step ADR-016 UCAN pipeline. The
     // stream is validated ONCE at open (§5.4.5 "UCAN check locus"); chunks do not
     // re-present.
@@ -548,28 +533,12 @@ pub(crate) async fn outlet_stream_open_impl(
         .await?
         .verifying_key();
 
-    // Snapshot the registered handler (an `Arc<dyn Fn>` — cloning is a refcount
-    // bump) off the owned handle.
-    let handler = {
-        handle
-            .outlet_handlers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&outlet_id)
-            .cloned()
-    };
-
     // Clone the supervisor `Arc` out of the borrow so it outlives the later
     // `bi`-borrowing calls and the `'static` executor.
     let supervisor = Arc::clone(bi.context_manager_or_error()?);
     let stream_epoch = supervisor.local_mls_epoch(&context_id).await.unwrap_or(0);
 
-    let executor: Arc<dyn OutletExecutor> = Arc::new(UniffiStreamExecutor {
-        handler,
-        outlet_id: outlet_id.clone(),
-        context_id: context_id.clone(),
-        invoker_did: caller_did.clone(),
-    });
+    let executor: Arc<dyn OutletExecutor> = Arc::new(UniffiStreamExecutor { handler });
 
     // LIVE revocation view for the runtime's authoritative re-check timer.
     let revocation_checker = bi.live_revocation_checker(context_id.clone());
@@ -1327,6 +1296,8 @@ pub(crate) async fn outlet_streaming_saga_open_impl(
         .as_ref()
         .map_or(scp_core::economy::Amount::new(0), |c| c.amount);
     let operator_did = registration.operator_did.0.clone();
+    // Refuse an outlet nothing would run before the token's nonce is recorded.
+    let handler = require_outlet_handler(target_handle, &outlet_registration_id)?;
     validate_outlet_ucan_uniffi(
         bi,
         &target_gated,
@@ -1382,26 +1353,12 @@ pub(crate) async fn outlet_streaming_saga_open_impl(
         .await?
         .verifying_key();
 
-    // Snapshot the registered handler (an `Arc<dyn Fn>`) off the TARGET handle.
-    let handler = {
-        target_handle
-            .outlet_handlers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&outlet_registration_id)
-            .cloned()
-    };
     let stream_epoch = supervisor
         .local_mls_epoch(&target_context_id)
         .await
         .unwrap_or(0);
 
-    let executor: Arc<dyn OutletExecutor> = Arc::new(UniffiStreamExecutor {
-        handler,
-        outlet_id: outlet_registration_id.clone(),
-        context_id: target_context_id.clone(),
-        invoker_did: caller_did.clone(),
-    });
+    let executor: Arc<dyn OutletExecutor> = Arc::new(UniffiStreamExecutor { handler });
 
     // LIVE revocation view (B's per-context list) for the runtime pump's
     // authoritative re-check timer.

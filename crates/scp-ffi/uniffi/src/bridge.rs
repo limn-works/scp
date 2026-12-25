@@ -88,10 +88,11 @@ use scp_ffi_common::validate::{
 use crate::{decrement_handle_count, increment_handle_count, runtime};
 
 /// Outlet handler function type: maps JSON input to JSON output (or error string).
-type OutletHandlerMap = std::collections::HashMap<
-    String,
-    std::sync::Arc<dyn Fn(serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync>,
->;
+pub(crate) type OutletHandler =
+    Arc<dyn Fn(serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync>;
+
+/// The handlers attached to one context, keyed by outlet ID.
+type OutletHandlerMap = std::collections::HashMap<String, OutletHandler>;
 
 /// Wrapper for [`InMemoryKeyCustody`] that implements [`Debug`] with a
 /// redacted representation, preventing key material from appearing in logs.
@@ -4810,6 +4811,27 @@ impl<'a> GatedHandle<'a> {
             .await?;
         Ok(Self { handle, role_state })
     }
+}
+
+/// Returns the handler attached to `handle` for `outlet_id`, refusing with
+/// `SCP-OUTLET-6036` when there is none
+/// ([`scp_ffi_common::outlet_handler::require_handler`]).
+pub(crate) fn require_outlet_handler(
+    handle: &ContextHandle,
+    outlet_id: &str,
+) -> Result<OutletHandler, ScpError> {
+    let handler = handle
+        .outlet_handlers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(outlet_id)
+        .cloned();
+    scp_ffi_common::outlet_handler::require_handler(handler, outlet_id, &handle.context_id).map_err(
+        |(code, msg)| ScpError::Outlet {
+            msg,
+            code: code.to_owned(),
+        },
+    )
 }
 
 /// Validates a UCAN token for outlet invocation authorization (`UniFFI` bridge).
@@ -14064,6 +14086,10 @@ impl Scp {
                         })?
                 };
 
+                // Refuse an outlet nothing would run before the token's nonce
+                // is recorded.
+                let handler = require_outlet_handler(&handle, &outlet_id)?;
+
                 // Primary authorization: UCAN token validation via the full
                 // 11-step ADR-016 pipeline. Bridge-owned because the proof
                 // resolver, revocation list, and nonce tracker live in the
@@ -14128,11 +14154,9 @@ impl Scp {
                         )
                 };
 
-                // Snapshot the bridge-owned outlet registry and (optionally) the
-                // registered handler closure BEFORE entering the runtime call.
-                // The runtime requires a `&OutletRegistry` so we clone the
-                // registry once (cheap — Vec of registrations); the handler
-                // is an `Arc<dyn Fn>` so cloning is a refcount bump. Doing
+                // Snapshot the bridge-owned outlet registry BEFORE entering the
+                // runtime call. The runtime requires a `&OutletRegistry` so we
+                // clone the registry once (cheap — Vec of registrations). Doing
                 // this OUTSIDE the manager call means the bridge handle's
                 // `outlet_registry` mutex is released before Phase 1 of
                 // `invoke_outlet_with_economy` acquires the manager mutex.
@@ -14142,13 +14166,6 @@ impl Scp {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     reg.clone()
-                };
-                let handler = {
-                    let handlers = handle
-                        .outlet_handlers
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    handlers.get(&outlet_id).cloned()
                 };
 
                 // Parse input JSON once (the runtime expects
@@ -14160,38 +14177,16 @@ impl Scp {
                     })?;
 
                 let context_id = handle.context_id.clone();
-                let identity_did_for_executor = identity.did.clone();
                 let outlet_id_for_executor = outlet_id.clone();
-                let context_id_for_executor = context_id.clone();
 
                 // Build the executor closure. Phase 2 of
                 // `invoke_outlet_with_economy` runs WITHOUT holding the
                 // `contexts` mutex; the runtime calls the executor exactly
                 // once with the validated input value.
-                let executor = move |input: serde_json::Value| {
-                    let handler = handler.clone();
-                    let input_for_echo = input.clone();
-                    async move {
-                        handler.map_or_else(
-                            || {
-                                Ok(serde_json::json!({
-                                    "outlet": outlet_id_for_executor,
-                                    "context": context_id_for_executor,
-                                    "status": "validated",
-                                    "input_valid": true,
-                                    "invoker_did": identity_did_for_executor,
-                                    "validated_input": input_for_echo,
-                                }))
-                            },
-                            |h| {
-                                h(input).map_err(|e| {
-                                    format!(
-                                        "outlet handler for '{outlet_id_for_executor}' failed: {e}"
-                                    )
-                                })
-                            },
-                        )
-                    }
+                let executor = move |input: serde_json::Value| async move {
+                    handler(input).map_err(|e| {
+                        format!("outlet handler for '{outlet_id_for_executor}' failed: {e}")
+                    })
                 };
 
                 let manager = bi.context_manager_expect()?;
@@ -14363,6 +14358,10 @@ impl Scp {
                         })?
                 };
 
+                // Refuse an outlet nothing would run before the token's nonce
+                // is recorded.
+                let handler = require_outlet_handler(&target_handle, &outlet_id)?;
+
                 // Primary authorization: UCAN token validation via the full 11-step
                 // ADR-016 pipeline against the TARGET context's ceiling.
                 // See spec §6.2, §8, ADR-016, and issue #319.
@@ -14403,32 +14402,15 @@ impl Scp {
                 let output_schema = registration.schema.output_schema.clone();
                 drop(registry);
 
-                let handlers = target_handle.outlet_handlers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let output = if let Some(handler) = handlers.get(&outlet_id) {
-                    let handler = handler.clone();
-                    drop(handlers);
-                    let out = handler(input_value).map_err(|e| ScpError::Outlet {
-                        msg: format!("cross-context outlet handler for '{outlet_id}' failed: {e}"),
+                let output = handler(input_value).map_err(|e| ScpError::Outlet {
+                    msg: format!("cross-context outlet handler for '{outlet_id}' failed: {e}"),
+                    code: codes::OUTLET_6002.to_owned(),
+                })?;
+                scp_core::context::outlets::validate_value_against_schema(&output, &output_schema)
+                    .map_err(|msg| ScpError::Outlet {
+                        msg: format!("output validation failed for outlet '{outlet_id}': {msg}"),
                         code: codes::OUTLET_6002.to_owned(),
                     })?;
-                    scp_core::context::outlets::validate_value_against_schema(&out, &output_schema)
-                        .map_err(|msg| ScpError::Outlet {
-                            msg: format!("output validation failed for outlet '{outlet_id}': {msg}"),
-                            code: codes::OUTLET_6002.to_owned(),
-                        })?;
-                    out
-                } else {
-                    drop(handlers);
-                    serde_json::json!({
-                        "outlet": outlet_id,
-                        "source_context": source_handle.context_id,
-                        "target_context": target_handle.context_id,
-                        "status": "validated",
-                        "chain_depth": chain_depth,
-                        "invoker_did": identity.did,
-                        "validated_input": input_value,
-                    })
-                };
 
                 serde_json::to_string(&output).map_err(|e| ScpError::Outlet {
                     msg: format!("failed to serialize cross-context output: {e}"),
@@ -14607,6 +14589,10 @@ impl Scp {
                 enforce_caller_principal_binding(&bi, &supervisor, &caller_context_id, &caller_did)
                     .await?;
 
+                // Refuse an outlet nothing would run before the saga journals
+                // or stages anything on either side.
+                let handler = require_outlet_handler(&target_handle, &outlet_registration_id)?;
+
                 // ----- Chokepoint (ADR-056): id STRING → [u8; 32] ------------
                 //
                 // MANDATORY: convert via the canonical cross-crate keying
@@ -14629,53 +14615,20 @@ impl Scp {
                 let target_signer = resolve_uniffi_signer(&target_handle).await?;
                 let caller_signer = resolve_uniffi_signer(&source_handle).await?;
 
-                // ----- Executor: snapshot the TARGET context's outlet handler --
+                // ----- Executor: the TARGET context's outlet handler -----------
                 //
-                // Mirrors `outlet_invoke_cross_context`: snapshot the registered
-                // handler closure (an `Arc<dyn Fn>` — cloning is a refcount
-                // bump) OUTSIDE the runtime call, then move it into the
-                // `FnOnce` executor the supervisor runs supervisor-side at
-                // Commit-B (off the actor mailbox). Read directly off the
-                // owned `target_handle` — no DashMap `Ref` is held across the
-                // `outlet_handlers` lock. Falls back to a schema-only
-                // echo when no handler is registered, matching the synchronous
-                // cross-context path. The supervisor validates the output
-                // against the outlet's registered output schema at Commit-B, so
-                // the executor only produces the value.
-                let handler = target_handle
-                    .outlet_handlers
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(&outlet_registration_id)
-                    .cloned();
-                let outlet_id_for_echo = outlet_registration_id.clone();
-                let target_ctx_for_echo = target_context_id.clone();
-                let caller_did_for_echo = caller_did.clone();
-                let executor = move |value: serde_json::Value| {
-                    let handler = handler.clone();
-                    let echo_input = value.clone();
-                    async move {
-                        handler.map_or_else(
-                            || {
-                                Ok(serde_json::json!({
-                                    "outlet": outlet_id_for_echo,
-                                    "target_context": target_ctx_for_echo,
-                                    "caller_did": caller_did_for_echo,
-                                    "status": "validated",
-                                    "input_valid": true,
-                                    "validated_input": echo_input,
-                                }))
-                            },
-                            |h| {
-                                h(value).map_err(|e| {
-                                    format!(
-                                        "cross-context saga outlet handler for \
-                                         '{outlet_id_for_echo}' failed: {e}"
-                                    )
-                                })
-                            },
+                // The supervisor runs the `FnOnce` executor supervisor-side at
+                // Commit-B (off the actor mailbox) and validates the output
+                // against the outlet's registered output schema there, so the
+                // executor only produces the value.
+                let outlet_id_for_executor = outlet_registration_id.clone();
+                let executor = move |value: serde_json::Value| async move {
+                    handler(value).map_err(|e| {
+                        format!(
+                            "cross-context saga outlet handler for \
+                             '{outlet_id_for_executor}' failed: {e}"
                         )
-                    }
+                    })
                 };
 
                 let request = CrossContextOutletInvocationRequest {
@@ -14854,6 +14807,10 @@ impl Scp {
                         })?
                 };
 
+                // Refuse an outlet nothing would run before the token's nonce
+                // is recorded.
+                let handler = require_outlet_handler(&handle, &outlet_id_for_ucan)?;
+
                 // Primary authorization: UCAN token validation via the full 11-step
                 // ADR-016 pipeline. See spec §6.2, §8, ADR-016, and issue #319.
                 validate_outlet_ucan_uniffi(
@@ -14885,7 +14842,6 @@ impl Scp {
 
                 let outlet_id = session.outlet_id.clone();
                 let current_state = session.state.clone();
-                let call_count = session.call_count;
                 drop(store);
 
                 let input_value: serde_json::Value =
@@ -14916,39 +14872,15 @@ impl Scp {
                     }
                 }
 
-                // Execute via handler or echo mode. Snapshot the handler
-                // (`Arc<dyn Fn>` — a refcount bump) inside a lexical scope so
-                // the handlers guard ends before the handler runs and before
-                // the `session_store.lock().await` below.
-                let handler = {
-                    let handlers = handle
-                        .outlet_handlers
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    handlers.get(&outlet_id).cloned()
-                };
-                let (new_state, output) = if let Some(handler) = handler {
-                    let out = handler(input_value.clone()).map_err(|e| ScpError::Outlet {
-                        msg: format!("outlet handler for '{outlet_id}' failed: {e}"),
-                        code: codes::OUTLET_6002.to_owned(),
-                    })?;
-                    (current_state, out)
-                } else {
-                    let out = serde_json::json!({
-                        "outlet": outlet_id,
-                        "session_id": session_id,
-                        "status": "validated",
-                        "call_count": call_count + 1,
-                        "invoker_did": identity.did,
-                        "validated_input": input_value,
-                    });
-                    (current_state, out)
-                };
+                let output = handler(input_value).map_err(|e| ScpError::Outlet {
+                    msg: format!("outlet handler for '{outlet_id}' failed: {e}"),
+                    code: codes::OUTLET_6002.to_owned(),
+                })?;
 
                 // Update session state and increment call count.
                 let mut store = handle.session_store.lock().await;
                 if let Some(session) = store.get_mut(&session_id) {
-                    session.state = new_state;
+                    session.state = current_state;
                     session.call_count = session.call_count.saturating_add(1);
                 }
 
@@ -34547,31 +34479,15 @@ mod tests {
             })
         }
 
-        /// A PERMISSIVE output schema (2 declared properties drawn from the
-        /// schema-only echo shape — `{status, input_valid}` — and NO `required` /
-        /// `additionalProperties:false`) so the no-handler echo object
-        /// (`{outlet, target_context, caller_did, status, input_valid, validated_input}`)
-        /// validates at Commit-B. Used by the echo-fallback Committed test.
-        fn saga_permissive_echo_output_schema() -> serde_json::Value {
-            serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "status": {"type": "string"},
-                    "input_valid": {"type": "boolean"}
-                }
-            })
-        }
-
-        /// Serializes a `RegisterOutlet` governance action for the saga outlet carrying
-        /// the given `output_schema`. The input schema mirrors the `PyO3` e2e (2
+        /// Serializes the saga outlet's `RegisterOutlet` governance action (numeric
+        /// `{sum, ok}` output schema). The input schema mirrors the `PyO3` e2e (2
         /// input properties — clears the §9.2.1 specificity floor of 2).
         /// `implementation_hash` is a fixed 32-byte array (serde wants a 32-element
         /// JSON number array — `json!` has no array-repeat sugar).
-        fn saga_register_outlet_action_json_with_output(
+        fn saga_register_outlet_action_json(
             outlet_id: &str,
             outlet_name: &str,
             owner: &str,
-            output_schema: serde_json::Value,
         ) -> String {
             let impl_hash = serde_json::Value::from(vec![0u8; 32]);
             let register_action = serde_json::json!({
@@ -34588,7 +34504,7 @@ mod tests {
                                     "b": {"type": "string"}
                                 }
                             },
-                            "output_schema": output_schema
+                            "output_schema": saga_numeric_output_schema()
                         },
                         "implementation_hash": impl_hash,
                         "test_vectors": [],
@@ -34600,21 +34516,6 @@ mod tests {
                 }
             });
             serde_json::to_string(&register_action).unwrap()
-        }
-
-        /// The handler-backed e2e's `RegisterOutlet` action (numeric `{sum, ok}`
-        /// output schema).
-        fn saga_register_outlet_action_json(
-            outlet_id: &str,
-            outlet_name: &str,
-            owner: &str,
-        ) -> String {
-            saga_register_outlet_action_json_with_output(
-                outlet_id,
-                outlet_name,
-                owner,
-                saga_numeric_output_schema(),
-            )
         }
 
         /// Serializes the bidirectionally-approved `EstablishOutletInterface`
@@ -34875,19 +34776,13 @@ mod tests {
             assert_eq!(out["ok"], 1, "committed output ok must be the handler's");
         }
 
-        /// Full `Committed` terminal through the executor's NO-HANDLER echo
-        /// fallback. Identical to
+        /// A saga that would otherwise commit is refused with `SCP-OUTLET-6036` when
+        /// its outlet has no handler. The fixture is identical to
         /// [`xctx_saga_authenticated_caller_commits_via_governance_established_interface`]
-        /// EXCEPT no FFI outlet handler is registered on context B — so the executor
-        /// takes its schema-only echo branch
-        /// (`{outlet, target_context, caller_did, status, input_valid, validated_input}`).
-        /// The outlet is registered with a PERMISSIVE output schema
-        /// (`{status, input_valid}`, no `required`/`additionalProperties:false`) in
-        /// BOTH the `RegisterOutlet` governance action and the FFI `OutletDefinition`, so
-        /// Commit-B's output-schema validation accepts the echo and the saga reaches
-        /// a real `Committed`. Proves the no-handler echo path commits end-to-end.
+        /// EXCEPT that no FFI outlet handler is attached on context B, so only the
+        /// missing handler can refuse it.
         #[tokio::test]
-        async fn xctx_saga_commits_with_echo_fallback_when_no_handler_registered() {
+        async fn xctx_saga_is_refused_when_no_handler_registered() {
             let scp = scp_test();
             let bi = Arc::clone(&scp.inner);
 
@@ -34924,27 +34819,20 @@ mod tests {
                 .await
                 .expect("target context B must be created");
 
-            let outlet_name = "xctx_saga_echo_outlet";
+            let outlet_name = "xctx_saga_handlerless_outlet";
             let outlet_id = format!("outlet-{outlet_name}");
 
-            // Register the outlet into B's ACTOR governance state with the PERMISSIVE
-            // output schema (so Prepare-B reads it AND Commit-B validates the echo
-            // against it).
-            let register_json = saga_register_outlet_action_json_with_output(
-                &outlet_id,
-                outlet_name,
-                &owner,
-                saga_permissive_echo_output_schema(),
-            );
+            // Register the outlet into B's ACTOR governance state, where Prepare-B
+            // would read it.
+            let register_json = saga_register_outlet_action_json(&outlet_id, outlet_name, &owner);
             let register_result = scp
                 .governance_propose(Arc::clone(&handle_b), owner.clone(), register_json)
                 .await
                 .expect("RegisterOutlet must auto-execute under single_admin");
-            assert_governance_executed(&register_result, "RegisterOutlet (echo)");
+            assert_governance_executed(&register_result, "RegisterOutlet (no handler)");
 
-            // Register the outlet in B's FFI-side registry with the SAME permissive
-            // output schema — but DO NOT attach a handler. The absence of a handler
-            // is what drives the executor's schema-only echo branch.
+            // Register the outlet in B's FFI-side registry, but DO NOT attach a
+            // handler.
             let definition = OutletDefinition {
                 name: outlet_name.to_owned(),
                 description: format!("Outlet: {outlet_name}"),
@@ -34957,7 +34845,7 @@ mod tests {
                     }
                 })
                 .to_string(),
-                output_schema_json: saga_permissive_echo_output_schema().to_string(),
+                output_schema_json: saga_numeric_output_schema().to_string(),
                 operator_did: owner.clone(),
                 test_vectors_json: None,
                 implementation_hash: None,
@@ -34972,15 +34860,13 @@ mod tests {
                 "FFI and governance outlet ids must agree (deterministic outlet-{{name}})"
             );
 
-            // NO handler registered on context B: the executor must echo.
-
             let establish_json =
                 saga_establish_interface_action_json(&ctx_a, &handle_b.context_id, &outlet_id);
             let propose_result = scp
                 .governance_propose(Arc::clone(&handle_a), owner.clone(), establish_json)
                 .await
                 .expect("EstablishOutletInterface must auto-execute under single_admin");
-            assert_governance_executed(&propose_result, "EstablishOutletInterface (echo)");
+            assert_governance_executed(&propose_result, "EstablishOutletInterface (no handler)");
 
             let now_ms = u64::try_from(
                 std::time::SystemTime::now()
@@ -34992,7 +34878,7 @@ mod tests {
 
             let input_json = serde_json::json!({"a": "x", "b": "y"}).to_string();
 
-            let result = scp
+            let err = scp
                 .outlet_invoke_cross_context_saga(
                     Arc::clone(&handle_a),
                     Arc::clone(&handle_b),
@@ -35005,32 +34891,10 @@ mod tests {
                     None,
                 )
                 .await
-                .expect("echo-fallback saga must reach Committed");
-
+                .expect_err("nothing would run the outlet, so the saga must not commit");
             assert!(
-                !result.saga_id.is_empty(),
-                "a committed saga must carry a non-empty saga id"
-            );
-            assert!(
-                result.receipt.is_some(),
-                "committed saga must carry a receipt"
-            );
-            assert!(
-                result.output.is_some(),
-                "committed saga must carry output bytes"
-            );
-
-            // The committed output is the executor's schema-only echo object, NOT a
-            // handler response: parse it and assert the echo-specific fields.
-            let out: serde_json::Value =
-                serde_json::from_slice(result.output.as_ref().unwrap()).unwrap();
-            assert_eq!(
-                out["status"], "validated",
-                "the no-handler echo carries status=\"validated\"; got: {out}"
-            );
-            assert_eq!(
-                out["input_valid"], true,
-                "the no-handler echo carries input_valid=true; got: {out}"
+                matches!(&err, ScpError::Outlet { code, .. } if code == codes::OUTLET_6036),
+                "expected SCP-OUTLET-6036, got: {err}"
             );
         }
 

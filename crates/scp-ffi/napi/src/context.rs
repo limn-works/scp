@@ -10122,6 +10122,13 @@ mod tests {
         )
         .await
         .expect("the supervisor ceiling carries outlet:register");
+        crate::runtime::register_outlet_handler(
+            &bi,
+            &target_id,
+            &outlet_id,
+            Arc::new(|_input| Ok(serde_json::json!({}))),
+        )
+        .expect("the outlet is registered, so a handler attaches");
         let sup = Arc::clone(crate::runtime::supervisor(&bi).expect("supervisor"));
         sup.test_insert_member(&target_id, DID(holder_did.clone()), "member")
             .await

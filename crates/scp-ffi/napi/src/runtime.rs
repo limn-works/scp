@@ -1801,7 +1801,7 @@ pub struct UcanContextState {
     ///
     /// When an outlet is invoked, the handler is looked up here and called with
     /// the validated JSON input. If no handler is registered, the invocation
-    /// falls back to echoing the validated input (echo mode).
+    /// is refused with `SCP-OUTLET-6036`.
     pub outlet_handlers: HashMap<String, OutletHandler>,
     /// Session store for stateful outlet sessions (spec section 6.2.1).
     pub session_store: SessionStore,

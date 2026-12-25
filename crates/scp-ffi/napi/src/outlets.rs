@@ -69,6 +69,47 @@ pub(crate) fn validate_ucan_for_outlet(
     persisted
 }
 
+/// The UCAN-stage refusal for an outlet `context_id` never registered.
+fn outlet_not_registered(context_id: &str, outlet_id: &str) -> ScpNapiError {
+    ScpNapiError::Permission {
+        message: format!("outlet '{outlet_id}' not registered in context '{context_id}'"),
+        code: codes::PERM_3001.to_owned(),
+    }
+}
+
+/// Maps an absent handler to the `SCP-OUTLET-6036` refusal
+/// ([`scp_ffi_common::outlet_handler::require_handler`]).
+fn handler_or_refusal(
+    handler: Option<crate::runtime::OutletHandler>,
+    context_id: &str,
+    outlet_id: &str,
+) -> Result<crate::runtime::OutletHandler, ScpNapiError> {
+    scp_ffi_common::outlet_handler::require_handler(handler, outlet_id, context_id).map_err(
+        |(code, message)| ScpNapiError::Outlet {
+            message,
+            code: code.to_owned(),
+        },
+    )
+}
+
+/// Returns the handler that answers `outlet_id`, for a path that validates an
+/// invocation UCAN next. An outlet with no handler is refused with
+/// `SCP-OUTLET-6036`; an outlet the context never registered keeps the refusal
+/// [`validate_ucan_for_outlet`] gives it.
+pub(crate) fn require_registered_outlet_handler(
+    bi: &crate::runtime::NapiBridgeInstance,
+    context_id: &str,
+    outlet_id: &str,
+) -> Result<crate::runtime::OutletHandler, ScpNapiError> {
+    let handler = crate::runtime::with_context(bi, context_id, |rt| {
+        if rt.outlet_registry.get(outlet_id).is_none() {
+            return Err(outlet_not_registered(context_id, outlet_id));
+        }
+        Ok(rt.outlet_handlers.get(outlet_id).cloned())
+    })?;
+    handler_or_refusal(handler, context_id, outlet_id)
+}
+
 /// Runs the outlet-invocation UCAN pipeline against the in-memory per-context
 /// state, leaving durability to [`validate_ucan_for_outlet`]. Returns the
 /// pipeline's result with the [`scp_ffi_common::NonceRecorded`] its nonce
@@ -96,10 +137,7 @@ fn validate_ucan_for_outlet_in_memory(
             .outlet_registry
             .get(outlet_id)
             .map(|r| r.kind)
-            .ok_or_else(|| ScpNapiError::Permission {
-                message: format!("outlet '{outlet_id}' not registered in context '{context_id}'"),
-                code: codes::PERM_3001.to_owned(),
-            })?;
+            .ok_or_else(|| outlet_not_registered(context_id, outlet_id))?;
 
         let production_resolver = crate::runtime::did_resolver(bi);
         let did_resolver = scp_ffi_common::DispatchDidResolver::new(
@@ -442,6 +480,9 @@ pub(crate) async fn outlet_invoke_on(
     let context_id = handle.context_id();
     crate::runtime::ensure_registered(bi, handle)?;
 
+    // Refuse an outlet nothing would run before the token's nonce is recorded.
+    let handler = require_registered_outlet_handler(bi, &context_id, &outlet_id)?;
+
     // UCAN authorization (full 11-step ADR-016 pipeline). Bridge-owned
     // because the proof resolver, revocation list, and nonce tracker
     // live in the bridge UCAN registry, not in the runtime.
@@ -512,47 +553,21 @@ pub(crate) async fn outlet_invoke_on(
             )
     };
 
-    // Snapshot the bridge-owned outlet registry and (optionally) the
-    // registered handler closure BEFORE entering the runtime call. The
-    // runtime requires `&OutletRegistry`; cloning the registry once is
-    // cheap and avoids holding the bridge UCAN-state DashMap shard
+    // Snapshot the bridge-owned outlet registry BEFORE entering the runtime
+    // call. The runtime requires `&OutletRegistry`; cloning the registry once
+    // is cheap and avoids holding the bridge UCAN-state DashMap shard
     // lock across the runtime's three-phase lock split.
-    let context_id_for_executor = context_id.clone();
-    let outlet_id_for_executor = outlet_id.clone();
-    let identity_for_executor = identity_did.clone();
-    let (registry, handler) = crate::runtime::with_context(bi, &context_id, |rt| {
-        Ok((
-            rt.outlet_registry.clone(),
-            rt.outlet_handlers.get(&outlet_id).cloned(),
-        ))
-    })
-    .map_err(napi::Error::from)?;
+    let registry =
+        crate::runtime::with_context(bi, &context_id, |rt| Ok(rt.outlet_registry.clone()))
+            .map_err(napi::Error::from)?;
 
     // Build the executor closure. Phase 2 of `invoke_outlet_with_economy`
     // runs WITHOUT holding the `contexts` mutex; the runtime calls the
     // executor exactly once with the validated input value.
-    let executor = move |input: serde_json::Value| {
-        let handler = handler.clone();
-        let input_for_echo = input.clone();
-        async move {
-            handler.map_or_else(
-                || {
-                    Ok(serde_json::json!({
-                        "outlet": outlet_id_for_executor,
-                        "context": context_id_for_executor,
-                        "status": "validated",
-                        "input_valid": true,
-                        "invoker_did": identity_for_executor,
-                        "validated_input": input_for_echo,
-                    }))
-                },
-                |h| {
-                    h(input).map_err(|e| {
-                        format!("outlet handler for '{outlet_id_for_executor}' failed: {e}")
-                    })
-                },
-            )
-        }
+    let outlet_id_for_executor = outlet_id.clone();
+    let executor = move |input: serde_json::Value| async move {
+        handler(input)
+            .map_err(|e| format!("outlet handler for '{outlet_id_for_executor}' failed: {e}"))
     };
 
     // Parse input JSON once (the runtime expects `serde_json::Value`).
@@ -726,6 +741,9 @@ pub(crate) async fn outlet_invoke_cross_context_on(
     // Ensure target context UCAN state is registered.
     crate::runtime::ensure_registered(bi, target_handle)?;
 
+    // Refuse an outlet nothing would run before the token's nonce is recorded.
+    let handler = require_registered_outlet_handler(bi, &target_context_id, &outlet_id)?;
+
     // Primary authorization: UCAN token validation via the full 11-step
     // ADR-016 pipeline against the TARGET context's ceiling.
     // See spec §6.2, §8, ADR-016, and issue #319.
@@ -775,35 +793,19 @@ pub(crate) async fn outlet_invoke_cross_context_on(
             code: codes::OUTLET_6002.to_owned(),
         })?;
 
-        // Dispatch to handler or echo mode.
-        let output = if let Some(handler) = rt.outlet_handlers.get(&outlet_id) {
-            let handler = handler.clone();
-            let out = handler(input_value.clone()).map_err(|e| ScpNapiError::Outlet {
-                message: format!("cross-context outlet handler for '{outlet_id}' failed: {e}"),
-                code: codes::OUTLET_6002.to_owned(),
-            })?;
+        let output = handler(input_value.clone()).map_err(|e| ScpNapiError::Outlet {
+            message: format!("cross-context outlet handler for '{outlet_id}' failed: {e}"),
+            code: codes::OUTLET_6002.to_owned(),
+        })?;
 
-            scp_core::context::outlets::validate_value_against_schema(
-                &out,
-                &registration.schema.output_schema,
-            )
-            .map_err(|msg| ScpNapiError::Outlet {
-                message: format!("output validation failed for outlet '{outlet_id}': {msg}"),
-                code: codes::OUTLET_6002.to_owned(),
-            })?;
-
-            out
-        } else {
-            serde_json::json!({
-                "outlet": outlet_id,
-                "source_context": source_context_id,
-                "target_context": target_context_id,
-                "status": "validated",
-                "chain_depth": chain_depth,
-                "invoker_did": invoker_did,
-                "validated_input": input_value,
-            })
-        };
+        scp_core::context::outlets::validate_value_against_schema(
+            &output,
+            &registration.schema.output_schema,
+        )
+        .map_err(|msg| ScpNapiError::Outlet {
+            message: format!("output validation failed for outlet '{outlet_id}': {msg}"),
+            code: codes::OUTLET_6002.to_owned(),
+        })?;
 
         Ok(output)
     })
@@ -986,9 +988,9 @@ pub(crate) async fn enforce_caller_principal_binding(
 ///    SHA256). Raw `Sha256` of a 64-hex id would double-hash and miss the actor.
 /// 4. **Signing keys.** Resolve each co-resident context's Active Signing Key
 ///    via the context's `creator_did`.
-/// 5. **Executor.** Snapshot the TARGET context's outlet handler and build the
-///    `move |input| async {…}` closure the supervisor runs at Commit-B (echo
-///    fallback when no handler is registered, matching the synchronous path).
+/// 5. **Executor.** Build the `move |input| async {…}` closure the supervisor
+///    runs at Commit-B over the TARGET context's outlet handler. An outlet with
+///    no handler was refused with `SCP-OUTLET-6036` right after step 2.
 /// 6. Await the producer; map the terminal `SagaError` → typed bridge error,
 ///    `Committed` → [`NapiSagaResult`].
 #[allow(clippy::too_many_arguments)] // Flat §6.2.4 envelope — agent-first named params, no builder.
@@ -1060,6 +1062,16 @@ pub(crate) async fn outlet_invoke_cross_context_saga_on(
     let supervisor = crate::runtime::supervisor(bi)?;
     enforce_caller_principal_binding(bi, supervisor, &caller_context_id, &caller_did).await?;
 
+    // Refuse an outlet nothing would run before the saga journals or stages
+    // anything on either side. A target context with no FFI-side outlet state
+    // yet (the lazy registry is unpopulated until its first outlet or UCAN
+    // call) holds no handler.
+    let handler = crate::runtime::with_context(bi, &target_context_id, |rt| {
+        Ok(rt.outlet_handlers.get(&outlet_registration_id).cloned())
+    })
+    .unwrap_or(None);
+    let handler = handler_or_refusal(handler, &target_context_id, &outlet_registration_id)?;
+
     // ----- Chokepoint (ADR-056): id STRING → [u8; 32] ------------------------
     //
     // MANDATORY: convert via the canonical cross-crate keying resolver, which
@@ -1076,48 +1088,16 @@ pub(crate) async fn outlet_invoke_cross_context_saga_on(
     let target_signer = crate::runtime::identity_active_signer(bi, &target_creator_did).await?;
     let caller_signer = crate::runtime::identity_active_signer(bi, &caller_creator_did).await?;
 
-    // ----- Executor: snapshot the TARGET context's outlet handler --------------
+    // ----- Executor: the TARGET context's outlet handler -----------------------
     //
-    // Snapshot the registered handler closure (an `Arc<dyn Fn>` — cloning is a
-    // refcount bump) OUTSIDE the runtime call, then move it into the `FnOnce`
-    // executor the supervisor runs supervisor-side at Commit-B (off the actor
-    // mailbox). Falls back to a schema-only echo when no handler is registered,
-    // matching the synchronous cross-context path. A target context with no
-    // FFI-side UCAN/outlet state yet registered (the lazy registry is unpopulated
-    // until its first outlet/UCAN call) likewise carries no handler ⇒ echo. The
-    // supervisor validates the output against the outlet's registered output
-    // schema at Commit-B, so the executor only produces the value.
-    let handler = crate::runtime::with_context(bi, &target_context_id, |rt| {
-        Ok(rt.outlet_handlers.get(&outlet_registration_id).cloned())
-    })
-    .unwrap_or(None);
-    let outlet_id_for_echo = outlet_registration_id.clone();
-    let target_ctx_for_echo = target_context_id.clone();
-    let caller_did_for_echo = caller_did.clone();
-    let executor = move |value: serde_json::Value| {
-        let handler = handler.clone();
-        let echo_input = value.clone();
-        async move {
-            handler.map_or_else(
-                || {
-                    Ok(serde_json::json!({
-                        "outlet": outlet_id_for_echo,
-                        "target_context": target_ctx_for_echo,
-                        "caller_did": caller_did_for_echo,
-                        "status": "validated",
-                        "input_valid": true,
-                        "validated_input": echo_input,
-                    }))
-                },
-                |h| {
-                    h(value).map_err(|e| {
-                        format!(
-                            "cross-context saga outlet handler for '{outlet_id_for_echo}' failed: {e}"
-                        )
-                    })
-                },
-            )
-        }
+    // The supervisor runs the `FnOnce` executor supervisor-side at Commit-B (off
+    // the actor mailbox) and validates the output against the outlet's
+    // registered output schema there, so the executor only produces the value.
+    let outlet_id_for_executor = outlet_registration_id.clone();
+    let executor = move |value: serde_json::Value| async move {
+        handler(value).map_err(|e| {
+            format!("cross-context saga outlet handler for '{outlet_id_for_executor}' failed: {e}")
+        })
     };
 
     let request = CrossContextOutletInvocationRequest {
@@ -1260,6 +1240,9 @@ pub(crate) async fn outlet_session_invoke_on(
     })
     .map_err(napi::Error::from)?;
 
+    // Refuse an outlet nothing would run before the token's nonce is recorded.
+    let handler = require_registered_outlet_handler(bi, &context_id, &outlet_id_for_ucan)?;
+
     // Primary authorization: UCAN token validation via the full 11-step
     // ADR-016 pipeline. See spec §6.2, §8, ADR-016, and issue #319.
     let proof_resolver = crate::ucan::build_proof_resolver_from_tokens(proof_tokens.as_deref())
@@ -1301,7 +1284,6 @@ pub(crate) async fn outlet_session_invoke_on(
 
         let outlet_id = session.outlet_id.clone();
         let current_state = session.state.clone();
-        let call_count = session.call_count;
 
         let input_value: serde_json::Value =
             serde_json::from_str(&input_json).map_err(|e| ScpNapiError::Outlet {
@@ -1321,29 +1303,14 @@ pub(crate) async fn outlet_session_invoke_on(
             })?;
         }
 
-        // Execute via handler or echo mode.
-        let (new_state, output) = if let Some(handler) = rt.outlet_handlers.get(&outlet_id) {
-            let handler = handler.clone();
-            let out = handler(input_value).map_err(|e| ScpNapiError::Outlet {
-                message: format!("outlet handler for '{outlet_id}' failed: {e}"),
-                code: codes::OUTLET_6002.to_owned(),
-            })?;
-            (current_state, out)
-        } else {
-            let out = serde_json::json!({
-                "outlet": outlet_id,
-                "session_id": session_id,
-                "status": "validated",
-                "call_count": call_count + 1,
-                "invoker_did": invoker_did,
-                "validated_input": input_value,
-            });
-            (current_state, out)
-        };
+        let output = handler(input_value).map_err(|e| ScpNapiError::Outlet {
+            message: format!("outlet handler for '{outlet_id}' failed: {e}"),
+            code: codes::OUTLET_6002.to_owned(),
+        })?;
 
         // Update session state and increment call count.
         if let Some(session) = rt.session_store.get_mut(&session_id) {
-            session.state = new_state;
+            session.state = current_state;
             session.call_count = session.call_count.saturating_add(1);
         }
 

@@ -1547,18 +1547,15 @@ mod xctx_streaming_saga_tests {
         );
     }
 
-    /// A streaming-saga open authorizes against the target's supervisor ceiling
-    /// and creator, and resolves both signing keys from the creators the
-    /// supervisor holds.
-    ///
-    /// Both handles name `crate::runtime::KEYLESS_HANDLE_CREATOR`. No
-    /// supervisor saga interface exists, so the open fails after both reads.
-    /// An open that took either creator from a handle fails to resolve that
-    /// creator's identity, and the refusal names it.
+    /// Builds a source and a target context, one zero-cost Action outlet with NO
+    /// handler in the target, and a hosted invoker that is a member of the source
+    /// and holds an `outlet_call:*` token for the target. Returns
+    /// `(source, target, outlet_id, invoker, token)`.
     #[cfg(feature = "outlet-capability-test-grant")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn xctx_streaming_saga_open_reads_the_supervisor_not_the_bridge_copy() {
-        let scp = crate::scp::Scp::new_in_memory_for_test();
+    async fn handlerless_outlet_fixture(
+        scp: &crate::scp::Scp,
+        name: &str,
+    ) -> (NapiContextHandle, NapiContextHandle, String, String, String) {
         let bi = std::sync::Arc::clone(&scp.inner);
         let resolver_dht = install_seedable_resolver(&bi);
         let owner_identity = scp
@@ -1573,8 +1570,8 @@ mod xctx_streaming_saga_tests {
             &bi,
             &target,
             crate::outlets::NapiOutletDefinition {
-                name: "xctx_streaming_live_state_probe".to_owned(),
-                description: "streaming-saga live-state probe".to_owned(),
+                name: name.to_owned(),
+                description: "outlet with no handler".to_owned(),
                 kind: crate::outlets::NapiOutletKind::Action,
                 input_schema_json:
                     r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}}}"#
@@ -1614,6 +1611,206 @@ mod xctx_streaming_saga_tests {
         .await
         .expect("ucan_mint should succeed")
         .encoded();
+        (source, target, outlet_id, invoker, token)
+    }
+
+    /// Attaches a handler answering `{"sum": 42}` to `outlet_id`.
+    #[cfg(feature = "outlet-capability-test-grant")]
+    fn attach_handler(bi: &NapiBridgeInstance, target: &NapiContextHandle, outlet_id: &str) {
+        crate::runtime::register_outlet_handler(
+            bi,
+            &target.context_id(),
+            outlet_id,
+            std::sync::Arc::new(|_input| Ok(serde_json::json!({"sum": 42}))),
+        )
+        .expect("the outlet is registered, so a handler attaches");
+    }
+
+    /// Every invocation path refuses an outlet with no handler with
+    /// `SCP-OUTLET-6036`, and the refusal does not spend the caller's token.
+    ///
+    /// All six refusals present the SAME single-use token. Once a handler is
+    /// attached that token still authorizes a call, so no refusal recorded its
+    /// nonce.
+    #[cfg(feature = "outlet-capability-test-grant")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)] // Six entry points with flat argument lists.
+    async fn every_invocation_path_refuses_an_outlet_with_no_handler() {
+        let scp = crate::scp::Scp::new_in_memory_for_test();
+        let bi = std::sync::Arc::clone(&scp.inner);
+        let (source, target, outlet, invoker, token) =
+            handlerless_outlet_fixture(&scp, "handlerless_probe").await;
+        let supervisor = crate::runtime::supervisor(&bi).expect("supervisor");
+        supervisor
+            .test_insert_member(
+                &target.context_id(),
+                scp_did::DID(invoker.clone()),
+                "member",
+            )
+            .await
+            .expect("seed the invoker in the target context");
+        supervisor
+            .test_grant_member_capability(
+                &target.context_id(),
+                scp_did::DID(invoker.clone()),
+                "outlet_call:*",
+            )
+            .await
+            .expect("grant OutletCallAll in the target context");
+        let session_id = crate::outlets::outlet_session_create_on(
+            &bi,
+            &target,
+            outlet.clone(),
+            source.context_id(),
+            None,
+        )
+        .await
+        .expect("session creation must succeed");
+
+        let input = || r#"{"a":"x","b":"y"}"#.to_owned();
+        let nonce = || "0123456789abcdef0123456789abcdef".to_owned();
+        let refusals = [
+            (
+                "outlet_invoke",
+                crate::outlets::outlet_invoke_on(
+                    &bi,
+                    &target,
+                    outlet.clone(),
+                    input(),
+                    invoker.clone(),
+                    token.clone(),
+                    None,
+                    None,
+                )
+                .await
+                .map(|_| ()),
+            ),
+            (
+                "outlet_invoke_cross_context",
+                crate::outlets::outlet_invoke_cross_context_on(
+                    &bi,
+                    &source,
+                    &target,
+                    outlet.clone(),
+                    input(),
+                    invoker.clone(),
+                    token.clone(),
+                    1,
+                    None,
+                )
+                .await
+                .map(|_| ()),
+            ),
+            (
+                "outlet_invoke_cross_context_saga",
+                Box::pin(crate::outlets::outlet_invoke_cross_context_saga_on(
+                    &bi,
+                    &source,
+                    &target,
+                    invoker.clone(),
+                    outlet.clone(),
+                    input(),
+                    nonce(),
+                    now_ms(),
+                    1,
+                    None,
+                ))
+                .await
+                .map(|_| ()),
+            ),
+            (
+                "outlet_session_invoke",
+                crate::outlets::outlet_session_invoke_on(
+                    &bi,
+                    &target,
+                    session_id,
+                    input(),
+                    invoker.clone(),
+                    token.clone(),
+                    None,
+                )
+                .await
+                .map(|_| ()),
+            ),
+            (
+                "outlet_stream_open",
+                Box::pin(outlet_stream_open_on(
+                    &bi,
+                    &target,
+                    outlet.clone(),
+                    input(),
+                    invoker.clone(),
+                    token.clone(),
+                    None,
+                    None,
+                    None,
+                    Some(1),
+                ))
+                .await
+                .map(|_| ()),
+            ),
+            (
+                "outlet_streaming_saga_open",
+                Box::pin(outlet_streaming_saga_open_on(
+                    &bi,
+                    &source,
+                    &target,
+                    invoker.clone(),
+                    outlet.clone(),
+                    input(),
+                    nonce(),
+                    now_ms(),
+                    1,
+                    token.clone(),
+                    None,
+                    None,
+                    None,
+                    Some(1),
+                ))
+                .await
+                .map(|_| ()),
+            ),
+        ];
+        for (path, result) in refusals {
+            let err = format!("{}", result.expect_err(path));
+            assert!(
+                err.contains(codes::OUTLET_6036) && err.contains("has no registered handler"),
+                "{path} must refuse with SCP-OUTLET-6036, got: {err}"
+            );
+        }
+
+        attach_handler(&bi, &target, &outlet);
+        let output = crate::outlets::outlet_invoke_on(
+            &bi,
+            &target,
+            outlet,
+            input(),
+            invoker,
+            token,
+            None,
+            None,
+        )
+        .await
+        .expect("no refusal recorded the token's nonce, so it still authorizes a call");
+        assert_eq!(output, r#"{"sum":42}"#);
+    }
+
+    /// A streaming-saga open authorizes against the target's supervisor ceiling
+    /// and creator, and resolves both signing keys from the creators the
+    /// supervisor holds.
+    ///
+    /// Both handles name `crate::runtime::KEYLESS_HANDLE_CREATOR`. No
+    /// supervisor saga interface exists, so the open fails after both reads.
+    /// An open that took either creator from a handle fails to resolve that
+    /// creator's identity, and the refusal names it.
+    #[cfg(feature = "outlet-capability-test-grant")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn xctx_streaming_saga_open_reads_the_supervisor_not_the_bridge_copy() {
+        let scp = crate::scp::Scp::new_in_memory_for_test();
+        let bi = std::sync::Arc::clone(&scp.inner);
+        let (source, target, outlet_id, invoker, token) =
+            handlerless_outlet_fixture(&scp, "xctx_streaming_live_state_probe").await;
+        attach_handler(&bi, &target, &outlet_id);
 
         crate::runtime::ensure_registered(&bi, &source)
             .expect("registering the caller context's bridge state must succeed");

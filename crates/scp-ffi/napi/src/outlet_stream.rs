@@ -264,29 +264,15 @@ impl scp_core::crypto::ucan::validate::RevocationChecker for NapiStreamRevocatio
 ///
 /// The handler is single-shot: it returns one aggregate value. The default
 /// `exec_*_stream` trait methods turn that into a degenerate one-`Data`-chunk
-/// stream, and the framework appends the terminal `End`. When no handler is
-/// registered, the executor echoes validated metadata (matching
-/// `outlet_invoke`'s schema-only fallback).
+/// stream, and the framework appends the terminal `End`. An open for an
+/// outlet with no handler is refused before an executor exists.
 struct NapiStreamExecutor {
-    handler: Option<OutletHandler>,
-    outlet_id: String,
-    context_id: String,
-    invoker_did: String,
+    handler: OutletHandler,
 }
 
 impl NapiStreamExecutor {
     fn run(&self, input: serde_json::Value) -> Result<serde_json::Value, OutletExecutorError> {
-        match &self.handler {
-            Some(handler) => handler(input).map_err(OutletExecutorError::Failed),
-            None => Ok(serde_json::json!({
-                "outlet": self.outlet_id,
-                "context": self.context_id,
-                "status": "validated",
-                "input_valid": true,
-                "invoker_did": self.invoker_did,
-                "validated_input": input,
-            })),
-        }
+        (self.handler)(input).map_err(OutletExecutorError::Failed)
     }
 }
 
@@ -464,6 +450,9 @@ pub(crate) async fn outlet_stream_open_on(
     .map_err(napi::Error::from)?;
     crate::runtime::ensure_registered(bi, handle).map_err(napi::Error::from)?;
 
+    // Refuse an outlet nothing would run before the token's nonce is recorded.
+    let handler = crate::outlets::require_registered_outlet_handler(bi, &context_id, &outlet_id)?;
+
     // Primary authorization: the full 11-step ADR-016 UCAN pipeline over the
     // bridge-owned per-context UCAN state — IDENTICAL to `outlet_invoke_on`. The
     // stream is validated ONCE at open (§5.4.5 "UCAN check locus"); chunks do
@@ -566,25 +555,16 @@ pub(crate) async fn outlet_stream_open_on(
         .map_err(napi::Error::from)?
         .verifying_key();
 
-    // Snapshot the registry + handler under the context guard, OUTSIDE the
-    // runtime call (lock-split discipline from `outlet_invoke_on`).
-    let (registry, handler) = crate::runtime::with_context(bi, &context_id, |rt| {
-        Ok((
-            rt.outlet_registry.clone(),
-            rt.outlet_handlers.get(&outlet_id).cloned(),
-        ))
-    })
-    .map_err(napi::Error::from)?;
+    // Snapshot the registry under the context guard, OUTSIDE the runtime call
+    // (lock-split discipline from `outlet_invoke_on`).
+    let registry =
+        crate::runtime::with_context(bi, &context_id, |rt| Ok(rt.outlet_registry.clone()))
+            .map_err(napi::Error::from)?;
 
     let supervisor = crate::runtime::supervisor(bi)?.clone();
     let stream_epoch = supervisor.local_mls_epoch(&context_id).await.unwrap_or(0);
 
-    let executor: Arc<dyn OutletExecutor> = Arc::new(NapiStreamExecutor {
-        handler,
-        outlet_id: outlet_id.clone(),
-        context_id: context_id.clone(),
-        invoker_did: caller_did.clone(),
-    });
+    let executor: Arc<dyn OutletExecutor> = Arc::new(NapiStreamExecutor { handler });
 
     // LIVE revocation view for the runtime's authoritative re-check timer.
     let revocation_checker: Arc<
@@ -1316,6 +1296,13 @@ pub(crate) async fn outlet_streaming_saga_open_on(
     // unauthenticated caller never triggers this lazy registration.
     crate::runtime::ensure_registered(bi, target_handle).map_err(napi::Error::from)?;
 
+    // Refuse an outlet nothing would run before the token's nonce is recorded.
+    let handler = crate::outlets::require_registered_outlet_handler(
+        bi,
+        &target_context_id,
+        &outlet_registration_id,
+    )?;
+
     // ----- (c) validate the invocation UCAN against the TARGET context --------
     //
     // The outlet's registered kind + per-context UCAN state (revocation list,
@@ -1405,13 +1392,9 @@ pub(crate) async fn outlet_streaming_saga_open_on(
             })
     })
     .map_err(napi::Error::from)?;
-    let (registry, handler) = crate::runtime::with_context(bi, &target_context_id, |rt| {
-        Ok((
-            rt.outlet_registry.clone(),
-            rt.outlet_handlers.get(&outlet_registration_id).cloned(),
-        ))
-    })
-    .map_err(napi::Error::from)?;
+    let registry =
+        crate::runtime::with_context(bi, &target_context_id, |rt| Ok(rt.outlet_registry.clone()))
+            .map_err(napi::Error::from)?;
 
     // The OPERATOR (of the target outlet) signs every chunk; the INVOKER (caller)
     // pubkey verifies grants + cancels. Both resolved through this instance's
@@ -1432,12 +1415,7 @@ pub(crate) async fn outlet_streaming_saga_open_on(
         .await
         .unwrap_or(0);
 
-    let executor: Arc<dyn OutletExecutor> = Arc::new(NapiStreamExecutor {
-        handler,
-        outlet_id: outlet_registration_id.clone(),
-        context_id: target_context_id.clone(),
-        invoker_did: caller_did.clone(),
-    });
+    let executor: Arc<dyn OutletExecutor> = Arc::new(NapiStreamExecutor { handler });
 
     // LIVE revocation view (B's per-context list) for the runtime pump's
     // authoritative re-check timer.

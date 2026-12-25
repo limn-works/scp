@@ -257,29 +257,15 @@ impl scp_core::crypto::ucan::validate::RevocationChecker for BridgeStreamRevocat
 /// stream via `one_shot_to_stream`, and the framework appends the terminal
 /// `End`. A richer streaming-native Python handler surface (yielding multiple
 /// chunks) is an SDK concern layered on `poll_next` — the primitive here is
-/// complete for the single-shot contract. When no handler is registered, the
-/// executor echoes validated metadata (matching `outlet_invoke`'s schema-only
-/// fallback).
+/// complete for the single-shot contract. An open for an outlet with no handler is
+/// refused before an executor exists.
 struct BridgeStreamExecutor {
-    handler: Option<OutletHandler>,
-    outlet_id: String,
-    context_id: String,
-    invoker_did: String,
+    handler: OutletHandler,
 }
 
 impl BridgeStreamExecutor {
     fn run(&self, input: serde_json::Value) -> Result<serde_json::Value, OutletExecutorError> {
-        match &self.handler {
-            Some(handler) => handler(input).map_err(OutletExecutorError::Failed),
-            None => Ok(serde_json::json!({
-                "outlet": self.outlet_id,
-                "context": self.context_id,
-                "status": "validated",
-                "input_valid": true,
-                "invoker_did": self.invoker_did,
-                "validated_input": input,
-            })),
-        }
+        (self.handler)(input).map_err(OutletExecutorError::Failed)
     }
 }
 
@@ -443,6 +429,9 @@ fn outlet_stream_open_impl(
         scp_ffi_common::error_codes::OUTLET_6005,
     )?;
 
+    // Refuse an outlet nothing would run before the token's nonce is recorded.
+    let handler = crate::outlets::require_registered_outlet_handler(bi, context_id, outlet_id)?;
+
     // Primary authorization: the full 11-step ADR-016 UCAN pipeline over the
     // bridge-owned per-context UCAN state — IDENTICAL to `outlet_invoke_impl`.
     // The stream is validated ONCE at open (§5.4.5 "UCAN check locus");
@@ -515,14 +504,10 @@ fn outlet_stream_open_impl(
         Arc::new(resolve_stream_signer(py, bi, &operator_did)?);
     let invoker_pk = *resolve_stream_signer(py, bi, caller_did)?.verifying_key();
 
-    // Snapshot the registry + handler under the context guard, OUTSIDE the
-    // runtime call (lock-split discipline from `outlet_invoke_impl`).
-    let (registry, handler) = crate::runtime::with_context(bi, context_id, |rt| {
-        Ok((
-            rt.outlet_registry.clone(),
-            rt.outlet_handlers.get(outlet_id).cloned(),
-        ))
-    })?;
+    // Snapshot the registry under the context guard, OUTSIDE the runtime call
+    // (lock-split discipline from `outlet_invoke_impl`).
+    let registry =
+        crate::runtime::with_context(bi, context_id, |rt| Ok(rt.outlet_registry.clone()))?;
 
     let stream_epoch = {
         let supervisor = crate::runtime::supervisor(bi)?;
@@ -530,12 +515,7 @@ fn outlet_stream_open_impl(
             .unwrap_or(0)
     };
 
-    let executor: Arc<dyn OutletExecutor> = Arc::new(BridgeStreamExecutor {
-        handler,
-        outlet_id: outlet_id.to_owned(),
-        context_id: context_id.to_owned(),
-        invoker_did: caller_did.to_owned(),
-    });
+    let executor: Arc<dyn OutletExecutor> = Arc::new(BridgeStreamExecutor { handler });
 
     // LIVE revocation view for the runtime's authoritative re-check timer.
     let revocation_checker: Arc<
@@ -1313,6 +1293,13 @@ fn outlet_streaming_saga_open_impl(
         caller_did,
     )?;
 
+    // Refuse an outlet nothing would run before the token's nonce is recorded.
+    let handler = crate::outlets::require_registered_outlet_handler(
+        bi,
+        target_context_id,
+        outlet_registration_id,
+    )?;
+
     // ----- (c) validate the invocation UCAN against the TARGET context --------
     //
     // The outlet lives in the operating context B, so its registered kind +
@@ -1380,12 +1367,8 @@ fn outlet_streaming_saga_open_impl(
                 ScpPyError::context(format!("outlet '{outlet_registration_id}' not registered"))
             })
     })?;
-    let (registry, handler) = crate::runtime::with_context(bi, target_context_id, |rt| {
-        Ok((
-            rt.outlet_registry.clone(),
-            rt.outlet_handlers.get(outlet_registration_id).cloned(),
-        ))
-    })?;
+    let registry =
+        crate::runtime::with_context(bi, target_context_id, |rt| Ok(rt.outlet_registry.clone()))?;
 
     // The OPERATOR (of the target outlet) signs every chunk that crosses the
     // outer wire; the INVOKER (caller) pubkey verifies grants + cancels. Both
@@ -1400,12 +1383,7 @@ fn outlet_streaming_saga_open_impl(
             .unwrap_or(0)
     };
 
-    let executor: Arc<dyn OutletExecutor> = Arc::new(BridgeStreamExecutor {
-        handler,
-        outlet_id: outlet_registration_id.to_owned(),
-        context_id: target_context_id.to_owned(),
-        invoker_did: caller_did.to_owned(),
-    });
+    let executor: Arc<dyn OutletExecutor> = Arc::new(BridgeStreamExecutor { handler });
 
     // LIVE revocation view (B's per-context list) for the runtime pump's
     // authoritative re-check timer.

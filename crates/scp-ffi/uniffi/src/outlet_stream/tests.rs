@@ -950,6 +950,223 @@ mod xctx_streaming_saga_tests {
         );
     }
 
+    /// Every invocation path refuses an outlet with no handler with
+    /// `SCP-OUTLET-6036`, and the refusal does not spend the caller's token.
+    ///
+    /// All six refusals present the SAME single-use token. Once a handler is
+    /// attached that token still authorizes a call, so no refusal recorded its
+    /// nonce.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)] // Six entry points with flat argument lists.
+    async fn every_invocation_path_refuses_an_outlet_with_no_handler() {
+        let ceiling = &[
+            "outlet:register",
+            "outlet:call:*",
+            "messages:read",
+            "messages:write",
+        ];
+        let scp = crate::scp::Scp::new_in_memory_for_test();
+        let bi = Arc::clone(&scp.inner);
+        let resolver_dht = install_seedable_resolver(&bi);
+        let owner = scp
+            .identity_create("in_memory".to_owned(), None)
+            .await
+            .expect("identity_create (owner) should succeed");
+        let invoker = scp
+            .identity_create("in_memory".to_owned(), None)
+            .await
+            .expect("identity_create (invoker) should succeed");
+        seed_owner_document_into_resolver(&owner, &resolver_dht).await;
+        let source = scp
+            .context_create(Arc::clone(&owner), streaming_context_params(ceiling))
+            .await
+            .expect("context_create (source) should succeed");
+        let target = scp
+            .context_create(Arc::clone(&owner), streaming_context_params(ceiling))
+            .await
+            .expect("context_create (target) should succeed");
+        let supervisor = Arc::clone(bi.context_manager_expect().expect("supervisor"));
+        for ctx in [&source.context_id, &target.context_id] {
+            supervisor
+                .test_insert_member(ctx, scp_did::DID(invoker.did.clone()), "member")
+                .await
+                .expect("seed the invoker as a member");
+            supervisor
+                .test_grant_member_capability(
+                    ctx,
+                    scp_did::DID(invoker.did.clone()),
+                    "outlet_call:*",
+                )
+                .await
+                .expect("grant OutletCallAll to the invoker");
+        }
+        let outlet = scp
+            .outlet_register(
+                Arc::clone(&target),
+                crate::bridge::OutletDefinition {
+                    name: "handlerless_probe".to_owned(),
+                    description: "outlet with no handler".to_owned(),
+                    kind: crate::bridge::OutletKind::Action,
+                    input_schema_json: r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}}}"#
+                        .to_owned(),
+                    output_schema_json: r#"{"type":"object"}"#.to_owned(),
+                    test_vectors_json: None,
+                    implementation_hash: None,
+                    operator_did: owner.did.clone(),
+                    cost: None,
+                },
+            )
+            .await
+            .expect("outlet_register should succeed");
+        let token = scp
+            .ucan_mint(
+                Arc::clone(&target),
+                invoker.did.clone(),
+                vec!["outlet_call:*".to_owned()],
+                None,
+            )
+            .await
+            .expect("ucan_mint should succeed")
+            .encoded();
+        let session_id = scp
+            .outlet_session_create(
+                Arc::clone(&target),
+                outlet.clone(),
+                source.context_id.clone(),
+                None,
+            )
+            .await
+            .expect("session creation must succeed");
+
+        let input = || r#"{"a":"x","b":"y"}"#.to_owned();
+        let nonce = || "0123456789abcdef0123456789abcdef".to_owned();
+        let refusals = [
+            (
+                "outlet_invoke",
+                scp.outlet_invoke(
+                    Arc::clone(&target),
+                    outlet.clone(),
+                    input(),
+                    Arc::clone(&invoker),
+                    Some(token.clone()),
+                    None,
+                    None,
+                )
+                .await
+                .map(|_| ()),
+            ),
+            (
+                "outlet_invoke_cross_context",
+                scp.outlet_invoke_cross_context(
+                    Arc::clone(&source),
+                    Arc::clone(&target),
+                    outlet.clone(),
+                    input(),
+                    Arc::clone(&invoker),
+                    token.clone(),
+                    1,
+                    None,
+                )
+                .await
+                .map(|_| ()),
+            ),
+            (
+                "outlet_invoke_cross_context_saga",
+                scp.outlet_invoke_cross_context_saga(
+                    Arc::clone(&source),
+                    Arc::clone(&target),
+                    invoker.did.clone(),
+                    outlet.clone(),
+                    input(),
+                    nonce(),
+                    now_ms(),
+                    1,
+                    None,
+                )
+                .await
+                .map(|_| ()),
+            ),
+            (
+                "outlet_session_invoke",
+                scp.outlet_session_invoke(
+                    Arc::clone(&target),
+                    session_id,
+                    input(),
+                    Arc::clone(&invoker),
+                    token.clone(),
+                    None,
+                )
+                .await
+                .map(|_| ()),
+            ),
+            (
+                "outlet_stream_open",
+                Box::pin(outlet_stream_open_impl(
+                    &bi,
+                    &target,
+                    outlet.clone(),
+                    input(),
+                    invoker.did.clone(),
+                    token.clone(),
+                    None,
+                    None,
+                    None,
+                    Some(1),
+                ))
+                .await
+                .map(|_| ()),
+            ),
+            (
+                "outlet_streaming_saga_open",
+                Box::pin(outlet_streaming_saga_open_impl(
+                    &bi,
+                    &source,
+                    &target,
+                    invoker.did.clone(),
+                    outlet.clone(),
+                    input(),
+                    nonce(),
+                    now_ms(),
+                    1,
+                    token.clone(),
+                    None,
+                    None,
+                    None,
+                    Some(1),
+                ))
+                .await
+                .map(|_| ()),
+            ),
+        ];
+        for (path, result) in refusals {
+            let err = format!("{}", result.expect_err(path));
+            assert!(
+                err.contains(codes::OUTLET_6036) && err.contains("has no registered handler"),
+                "{path} must refuse with SCP-OUTLET-6036, got: {err}"
+            );
+        }
+
+        let handler: OutletHandler = Arc::new(|_input| Ok(serde_json::json!({"sum": 42})));
+        target
+            .outlet_handlers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(outlet.clone(), handler);
+        let output = scp
+            .outlet_invoke(
+                Arc::clone(&target),
+                outlet,
+                input(),
+                Arc::clone(&invoker),
+                Some(token),
+                None,
+                None,
+            )
+            .await
+            .expect("no refusal recorded the token's nonce, so it still authorizes a call");
+        assert_eq!(output, r#"{"sum":42}"#);
+    }
+
     /// The streaming-saga RECOVER authenticates the reconnect caller: a
     /// `caller_did` this bridge instance does NOT host is rejected before any
     /// seal is attempted (§6.2.4 channel-auth). No signing key is ever resolved.

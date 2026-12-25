@@ -28,6 +28,7 @@ pub mod custody_request;
 #[cfg(feature = "resolvers")]
 pub mod deadline;
 pub mod error_codes;
+pub mod outlet_handler;
 pub mod outlet_id;
 pub mod p256_host;
 pub mod ucan_errors;

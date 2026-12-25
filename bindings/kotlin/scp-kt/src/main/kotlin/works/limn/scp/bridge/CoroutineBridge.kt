@@ -796,8 +796,8 @@ interface OutletBindings {
      *
      * Validates the input against the outlet's JSON schema, checks UCAN
      * authorization via the full 11-step ADR-016 pipeline, and dispatches
-     * to the outlet handler if one is registered. The context must be in
-     * `Active` state.
+     * to the registered outlet handler. The context must be in `Active`
+     * state.
      *
      * @param contextHandle Opaque handle from context create or join.
      * @param outletId The outlet's assigned ID from [outletRegister].
@@ -812,7 +812,8 @@ interface OutletBindings {
      *   for delegation chain traversal (ADR-016 step 3).
      * @return JSON-encoded outlet output.
      * @throws BridgeException with `SCP-OUTLET-6005` if the context is not
-     *   active, with `SCP-OUTLET-6002` if invocation fails, or with
+     *   active, with `SCP-OUTLET-6036` if the outlet has no registered
+     *   handler, with `SCP-OUTLET-6002` if invocation fails, or with
      *   `SCP-PERM-3001` if UCAN authorization fails.
      */
     @Suppress("LongParameterList") // FFI bridge — must match UniFFI export signature
@@ -907,7 +908,8 @@ interface OutletBindings {
      * @return JSON-encoded outlet output.
      * @throws BridgeException with `SCP-OUTLET-6010` if source context not active,
      *   `SCP-OUTLET-6011` if target context not active, `SCP-OUTLET-6012` if chain
-     *   depth exceeded, `SCP-OUTLET-6002` if outlet not found.
+     *   depth exceeded, `SCP-OUTLET-6002` if outlet not found, `SCP-OUTLET-6036`
+     *   if the outlet has no registered handler.
      */
     @Suppress("LongParameterList") // FFI bridge — must match UniFFI export signature
     fun outletInvokeCrossContext(
@@ -991,7 +993,8 @@ interface OutletBindings {
      * @param proofTokens Optional parent UCAN tokens for delegation chain.
      * @return JSON-encoded outlet output.
      * @throws BridgeException with `SCP-OUTLET-6017` if context not active,
-     *   `SCP-OUTLET-6018` if session not found, `SCP-OUTLET-6019` if expired.
+     *   `SCP-OUTLET-6018` if session not found, `SCP-OUTLET-6019` if expired,
+     *   `SCP-OUTLET-6036` if the outlet has no registered handler.
      */
     @Suppress("LongParameterList") // FFI bridge — must match UniFFI export signature
     fun outletSessionInvoke(

@@ -1640,7 +1640,7 @@ pub struct FfiBridgeState {
     /// [`register_outlet_handler`]. When an outlet is invoked through
     /// `FfiBridgeProvider::invoke_outlet`, the handler is looked up here and
     /// called with the validated JSON input. If no handler is registered,
-    /// the invocation falls back to echoing the validated input.
+    /// the invocation is refused with `SCP-OUTLET-6036`.
     ///
     /// See SCP-212 for the handler registration design.
     pub outlet_handlers: HashMap<String, OutletHandler>,

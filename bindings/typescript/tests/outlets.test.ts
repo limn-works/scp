@@ -85,7 +85,7 @@ function installOutletStubs(native: MockNativeScp): void {
       }
       return JSON.stringify({
         outlet: outletId,
-        status: "validated",
+        sum: 3,
         invoker: invokerDid,
         chainDepth,
       });
@@ -123,7 +123,7 @@ function installOutletStubs(native: MockNativeScp): void {
       outlet: state.outletId,
       session_id: sessionId,
       call_count: state.callCount,
-      status: "validated",
+      sum: 3,
     });
   });
 
@@ -272,9 +272,9 @@ describe("scp.outletInvokeCrossContext", () => {
       "mock-ucan-token",
       0,
     );
-    const output = JSON.parse(outputJson) as { outlet: string; status: string };
+    const output = JSON.parse(outputJson) as { outlet: string; sum: number };
     expect(output.outlet).toBe(outletId);
-    expect(output.status).toBe("validated");
+    expect(output.sum).toBe(3);
   });
 
   it("rejects chainDepth > 255 (u8 range per ADR-043)", async () => {
@@ -735,12 +735,12 @@ describe("scp.outletSessionInvoke", () => {
       outlet: string;
       session_id: string;
       call_count: number;
-      status: string;
+      sum: number;
     };
     expect(parsed.outlet).toBe(outletId);
     expect(parsed.session_id).toBe(sessionId);
     expect(parsed.call_count).toBe(1);
-    expect(parsed.status).toBe("validated");
+    expect(parsed.sum).toBe(3);
   });
 
   it("increments call count across invocations", async () => {

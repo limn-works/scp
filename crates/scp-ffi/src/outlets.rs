@@ -216,6 +216,49 @@ pub(crate) fn active_outlet_role_state(
     .map_err(Into::into)
 }
 
+/// Returns the handler that answers `outlet_id`, refusing with
+/// `SCP-OUTLET-6036` when none is attached
+/// ([`scp_ffi_common::outlet_handler::require_handler`]).
+pub(crate) fn require_outlet_handler(
+    bi: &PyBridgeInstance,
+    context_id: &str,
+    outlet_id: &str,
+) -> Result<crate::runtime::OutletHandler, ScpPyError> {
+    let handler = crate::runtime::with_context(bi, context_id, |rt| {
+        Ok(rt.outlet_handlers.get(outlet_id).cloned())
+    })?;
+    scp_ffi_common::outlet_handler::require_handler(handler, outlet_id, context_id).map_err(
+        |(code, message)| ScpPyError::ContextError {
+            message,
+            code: code.to_owned(),
+        },
+    )
+}
+
+/// [`require_outlet_handler`] for a path that validates an invocation UCAN
+/// next: an outlet the context never registered keeps the refusal
+/// [`validate_outlet_ucan`] gives it.
+pub(crate) fn require_registered_outlet_handler(
+    bi: &PyBridgeInstance,
+    context_id: &str,
+    outlet_id: &str,
+) -> Result<crate::runtime::OutletHandler, ScpPyError> {
+    crate::runtime::with_context(bi, context_id, |rt| {
+        rt.outlet_registry
+            .get(outlet_id)
+            .map(|_| ())
+            .ok_or_else(|| outlet_not_registered(context_id, outlet_id))
+    })?;
+    require_outlet_handler(bi, context_id, outlet_id)
+}
+
+/// The UCAN-stage refusal for an outlet `context_id` never registered.
+fn outlet_not_registered(context_id: &str, outlet_id: &str) -> ScpPyError {
+    ScpPyError::ucan(format!(
+        "outlet '{outlet_id}' not registered in context '{context_id}'"
+    ))
+}
+
 /// Registers an outlet in an SCP context on the given bridge instance.
 ///
 /// See ADR-013 §4.
@@ -394,11 +437,7 @@ pub(crate) fn validate_outlet_ucan(
             .outlet_registry
             .get(outlet_id)
             .map(|r| r.kind)
-            .ok_or_else(|| {
-                ScpPyError::ucan(format!(
-                    "outlet '{outlet_id}' not registered in context '{context_id}'"
-                ))
-            })?;
+            .ok_or_else(|| outlet_not_registered(context_id, outlet_id))?;
 
         let production_resolver = crate::runtime::did_resolver(bi);
         let did_resolver = crate::bridge_adapters::DispatchDidResolver::new(
@@ -470,12 +509,11 @@ pub(crate) fn validate_outlet_ucan(
 /// dispatching. The UCAN must contain a `outlet_call:{outlet_id}` or
 /// `outlet_call:*` capability scoped to the context.
 ///
-/// Dispatches to a registered outlet handler if one exists (registered via
+/// Dispatches to the outlet's registered handler (registered via
 /// [`crate::runtime::register_outlet_handler`]). The runtime validates
 /// input/output schemas and computes the input/output hashes for the
-/// `OutletInvokedEvent`. If no handler is registered, falls back to
-/// returning validated input with metadata (schema-only mode), identical
-/// to `FfiBridgeProvider::invoke_outlet` in `mcp.rs`.
+/// `OutletInvokedEvent`. An outlet with no handler is refused with
+/// `SCP-OUTLET-6036` before the UCAN token's nonce is recorded.
 ///
 /// # Arguments
 ///
@@ -546,6 +584,9 @@ fn outlet_invoke_impl(
         codes::OUTLET_6005,
     )?;
 
+    // Refuse an outlet nothing would run before the token's nonce is recorded.
+    let handler = require_registered_outlet_handler(bi, context_id, outlet_id)?;
+
     // Primary authorization: UCAN token validation via the full 11-step
     // ADR-016 pipeline. This stays at the bridge layer because it
     // depends on bridge-owned per-context UCAN state (revocation list,
@@ -610,54 +651,25 @@ fn outlet_invoke_impl(
             )
     };
 
-    // Snapshot the bridge-owned outlet registry and (optionally) the
-    // registered handler closure BEFORE entering the runtime call. The
-    // runtime requires a `&OutletRegistry` so we clone the registry once
-    // (cheap — Vec of registrations); the handler is an `Arc<dyn Fn>`
-    // so cloning is a refcount bump. Doing this OUTSIDE the runtime
+    // Snapshot the bridge-owned outlet registry BEFORE entering the runtime
+    // call. The runtime requires a `&OutletRegistry` so we clone the registry
+    // once (cheap — Vec of registrations). Doing this OUTSIDE the runtime
     // call keeps the bridge-side DashMap shard lock acquisition split
     // from the runtime's `contexts` mutex, matching the lock-split
     // discipline in `mcp.rs`.
     let ctx_id_owned = context_id.to_owned();
     let outlet_id_owned = outlet_id.to_owned();
     let identity_did_owned = identity_did.to_owned();
-    let (registry, handler) = crate::runtime::with_context(bi, context_id, |rt| {
-        Ok((
-            rt.outlet_registry.clone(),
-            rt.outlet_handlers.get(outlet_id).cloned(),
-        ))
-    })?;
+    let registry =
+        crate::runtime::with_context(bi, context_id, |rt| Ok(rt.outlet_registry.clone()))?;
 
     // Build the executor closure. The runtime invokes the executor in
     // Phase 2 of `invoke_outlet_with_economy` WITHOUT holding the
-    // `contexts` mutex. The closure dispatches to a registered Python
-    // handler when present and falls back to schema-only echo mode
-    // otherwise (matching the prior PyO3 behavior).
-    let ctx_id_for_executor = ctx_id_owned.clone();
+    // `contexts` mutex.
     let outlet_id_for_executor = outlet_id_owned.clone();
-    let identity_did_for_executor = identity_did_owned.clone();
-    let executor = move |input: serde_json::Value| {
-        let handler = handler.clone();
-        let input_for_echo = input.clone();
-        async move {
-            handler.map_or_else(
-                || {
-                    Ok(serde_json::json!({
-                        "outlet": outlet_id_for_executor,
-                        "context": ctx_id_for_executor,
-                        "status": "validated",
-                        "input_valid": true,
-                        "invoker_did": identity_did_for_executor,
-                        "validated_input": input_for_echo,
-                    }))
-                },
-                |h| {
-                    h(input).map_err(|e| {
-                        format!("outlet handler for '{outlet_id_for_executor}' failed: {e}")
-                    })
-                },
-            )
-        }
+    let executor = move |input: serde_json::Value| async move {
+        handler(input)
+            .map_err(|e| format!("outlet handler for '{outlet_id_for_executor}' failed: {e}"))
     };
 
     // Dispatch to the runtime via the global tokio runtime. PyO3 calls
@@ -1039,6 +1051,9 @@ fn outlet_invoke_cross_context_impl(
         codes::OUTLET_6011,
     )?;
 
+    // Refuse an outlet nothing would run before the token's nonce is recorded.
+    let handler = require_registered_outlet_handler(bi, target_context_id, outlet_id)?;
+
     // Primary authorization: UCAN token validation via the full 11-step
     // ADR-016 pipeline against the TARGET context's ceiling.
     // See spec §6.2, §8, ADR-016, and issue #319.
@@ -1106,7 +1121,7 @@ fn outlet_invoke_cross_context_impl(
         .into());
     }
 
-    // Invoke the outlet in the target context with echo mode.
+    // Invoke the outlet in the target context.
     let output_json = crate::runtime::with_context(bi, target_context_id, |rt| {
         let registration = rt.outlet_registry.get(outlet_id).ok_or_else(|| {
             ScpPyError::context(format!(
@@ -1121,37 +1136,21 @@ fn outlet_invoke_cross_context_impl(
         )
         .map_err(|e| ScpPyError::validation(format!("input validation failed: {e}")))?;
 
-        // Dispatch to handler or echo mode.
-        let output = if let Some(handler) = rt.outlet_handlers.get(outlet_id) {
-            let handler = handler.clone();
-            let out = handler(input_json.clone()).map_err(|e| {
-                ScpPyError::context(format!(
-                    "cross-context outlet handler for '{outlet_id}' failed: {e}"
-                ))
-            })?;
+        let output = handler(input_json.clone()).map_err(|e| {
+            ScpPyError::context(format!(
+                "cross-context outlet handler for '{outlet_id}' failed: {e}"
+            ))
+        })?;
 
-            scp_core::context::outlets::validate_value_against_schema(
-                &out,
-                &registration.schema.output_schema,
-            )
-            .map_err(|msg| {
-                ScpPyError::validation(format!(
-                    "output validation failed for outlet '{outlet_id}': {msg}"
-                ))
-            })?;
-
-            out
-        } else {
-            serde_json::json!({
-                "outlet": outlet_id,
-                "source_context": source_context_id,
-                "target_context": target_context_id,
-                "status": "validated",
-                "chain_depth": chain_depth,
-                "input_valid": true,
-                "validated_input": input_json,
-            })
-        };
+        scp_core::context::outlets::validate_value_against_schema(
+            &output,
+            &registration.schema.output_schema,
+        )
+        .map_err(|msg| {
+            ScpPyError::validation(format!(
+                "output validation failed for outlet '{outlet_id}': {msg}"
+            ))
+        })?;
 
         Ok(output)
     })?;
@@ -1339,11 +1338,11 @@ pub(crate) fn enforce_caller_principal_binding(
 ///    SHA256). Raw `Sha256` of a 64-hex id would double-hash and miss the actor.
 /// 5. **Signing keys.** Resolve each co-resident context's Active Signing Key
 ///    via the context's `creator_did`.
-/// 6. **Executor.** Snapshot the TARGET context's outlet handler under
-///    [`with_context`](crate::runtime::with_context) and build the
-///    non-`Send`-safe `move |input| async {…}` closure the supervisor runs
-///    supervisor-side at Commit-B (mirrors `outlet_invoke_impl`'s executor
-///    pattern).
+/// 6. **Executor.** Build the non-`Send`-safe `move |input| async {…}` closure
+///    the supervisor runs supervisor-side at Commit-B over the TARGET context's
+///    outlet handler (mirrors `outlet_invoke_impl`'s executor pattern). An
+///    outlet with no handler was refused with `SCP-OUTLET-6036` right after the
+///    caller-principal binding.
 /// 7. [`block_on`](tokio::runtime::Runtime::block_on) the producer; map the
 ///    terminal `SagaError` → typed bridge error, `Committed` →
 ///    [`PySagaResult`].
@@ -1396,6 +1395,10 @@ fn outlet_invoke_cross_context_saga_impl(
     // saga runs, so the supervisor never observes an unauthenticated caller.
     enforce_caller_principal_binding(py, bi, supervisor, caller_context_id, caller_did)?;
 
+    // Refuse an outlet nothing would run before the saga journals or stages
+    // anything on either side.
+    let handler = require_outlet_handler(bi, target_context_id, outlet_registration_id)?;
+
     // ----- Chokepoint (ADR-056): id STRING → [u8; 32] ------------------------
     //
     // MANDATORY: convert via the canonical cross-crate keying resolver, which
@@ -1412,46 +1415,16 @@ fn outlet_invoke_cross_context_saga_impl(
     let target_signer = crate::context::resolve_signer(py, bi, &target_role.creator_did)?;
     let caller_signer = crate::context::resolve_signer(py, bi, &caller_role.creator_did)?;
 
-    // ----- Executor: snapshot the TARGET context's outlet handler --------------
+    // ----- Executor: the TARGET context's outlet handler -----------------------
     //
-    // Mirrors `outlet_invoke_impl`: snapshot the registered handler closure
-    // (an `Arc<dyn Fn>` — cloning is a refcount bump) OUTSIDE the runtime call,
-    // then move it into the `FnOnce` executor the supervisor runs
-    // supervisor-side at Commit-B (off the actor mailbox). Falls back to a
-    // schema-only echo when no handler is registered, matching the synchronous
-    // cross-context path. The supervisor validates the output against the
-    // outlet's registered output schema at Commit-B, so the executor only
-    // produces the value.
-    let handler = crate::runtime::with_context(bi, target_context_id, |rt| {
-        Ok(rt.outlet_handlers.get(outlet_registration_id).cloned())
-    })?;
-    let outlet_id_for_echo = outlet_registration_id.to_owned();
-    let target_ctx_for_echo = target_context_id.to_owned();
-    let caller_did_for_echo = caller_did.to_owned();
-    let executor = move |value: serde_json::Value| {
-        let handler = handler.clone();
-        let echo_input = value.clone();
-        async move {
-            handler.map_or_else(
-                || {
-                    Ok(serde_json::json!({
-                        "outlet": outlet_id_for_echo,
-                        "target_context": target_ctx_for_echo,
-                        "caller_did": caller_did_for_echo,
-                        "status": "validated",
-                        "input_valid": true,
-                        "validated_input": echo_input,
-                    }))
-                },
-                |h| {
-                    h(value).map_err(|e| {
-                        format!(
-                            "cross-context saga outlet handler for '{outlet_id_for_echo}' failed: {e}"
-                        )
-                    })
-                },
-            )
-        }
+    // The supervisor runs the `FnOnce` executor supervisor-side at Commit-B (off
+    // the actor mailbox) and validates the output against the outlet's
+    // registered output schema there, so the executor only produces the value.
+    let outlet_id_for_executor = outlet_registration_id.to_owned();
+    let executor = move |value: serde_json::Value| async move {
+        handler(value).map_err(|e| {
+            format!("cross-context saga outlet handler for '{outlet_id_for_executor}' failed: {e}")
+        })
     };
 
     let request = CrossContextOutletInvocationRequest {
@@ -1653,6 +1626,9 @@ fn outlet_session_invoke_impl(
         Ok(session.outlet_id.clone())
     })?;
 
+    // Refuse an outlet nothing would run before the token's nonce is recorded.
+    let handler = require_registered_outlet_handler(bi, context_id, &outlet_id_for_ucan)?;
+
     // Primary authorization: UCAN token validation via the full 11-step
     // ADR-016 pipeline. See spec §6.2, §8, ADR-016, and issue #319.
     validate_outlet_ucan(
@@ -1716,28 +1692,13 @@ fn outlet_session_invoke_impl(
             .map_err(|e| ScpPyError::validation(format!("input validation failed: {e}")))?;
         }
 
-        // Execute via handler or echo mode, passing session state.
-        let (new_state, output) = if let Some(handler) = rt.outlet_handlers.get(&outlet_id) {
-            let handler = handler.clone();
-            let out = handler(input_json.clone()).map_err(|e| {
-                ScpPyError::context(format!("outlet handler for '{outlet_id}' failed: {e}"))
-            })?;
-            (current_state, out)
-        } else {
-            let out = serde_json::json!({
-                "outlet": outlet_id,
-                "session_id": session_id,
-                "status": "validated",
-                "call_count": session.call_count + 1,
-                "session_state": current_state,
-                "validated_input": input_json,
-            });
-            (current_state, out)
-        };
+        let output = handler(input_json.clone()).map_err(|e| {
+            ScpPyError::context(format!("outlet handler for '{outlet_id}' failed: {e}"))
+        })?;
 
         // Update session state and increment call count.
         if let Some(session) = rt.session_store.get_mut(session_id) {
-            session.state = new_state;
+            session.state = current_state;
             session.call_count = session.call_count.saturating_add(1);
         }
 
