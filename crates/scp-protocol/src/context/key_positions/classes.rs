@@ -6,35 +6,29 @@
 //! the receiver rejects it. … No other class carries a
 //! `KeyHistoryAdvance`."
 //!
-//! [`check_key_position_class`] is a pure check over a decoded Commit's
-//! contents. A Commit that carries an advance is of another class when its
-//! other contents already make it one: an empty block, a block proposal
-//! beside a leaf other than `KeyPositionRecorded` (a recording or executing
-//! Commit), a reset-request record (a reset re-add without a proposal), or a
-//! leaf that names another class (`Checkpoint`, `TokenRevoked`, an outlet
-//! leaf, `ContextExpired`, `ConsequenceEnforced`, `MemberJoined`,
-//! `MemberLeft` or `MemberReset`). Every other Commit that carries an advance
-//! is a key-position Commit, and each item step 1.6 forbids it is named.
-
-use scp_event_log::EventType;
+//! [`check_key_position_class`] reads a decoded Commit's block and proposal
+//! counts, and [`super::KeyPositions::apply_commit`] runs it before any
+//! advance. A Commit that carries an advance is of another class when its
+//! block already makes it one: an empty block, or a reset-request record (a
+//! reset re-add without a proposal). Every other Commit that carries an
+//! advance is a key-position Commit, and the first item step 1.6 forbids it
+//! is named. The leaf rule reads the Commit's leaves, so
+//! [`super::AppliedKeyPositions::merge`] checks it.
 
 use crate::context::governance::wire::GovernanceBody;
 
-/// What a decoded Commit carries, as the class check reads it.
+/// What a decoded Commit carries besides its advances and leaves, as the
+/// class check reads it.
 #[derive(Debug, Clone, Copy)]
 pub struct CommitContents<'a> {
     /// The governance block's body, or `None` for the empty block.
     pub body: Option<&'a GovernanceBody>,
-    /// The number of `KeyHistoryAdvance` (`0xF000`) proposals.
-    pub advances: usize,
     /// The number of Add proposals.
     pub adds: usize,
     /// The number of Remove proposals.
     pub removes: usize,
     /// The number of `GroupContextExtensions` proposals.
     pub group_context_extensions: usize,
-    /// The type of each leaf of the block, in block order.
-    pub leaf_types: &'a [EventType],
 }
 
 /// An item a key-position Commit carries that step 1.6 forbids it.
@@ -47,8 +41,6 @@ pub enum Forbidden {
     Add,
     /// A Remove proposal.
     Remove,
-    /// A leaf other than `KeyPositionRecorded`.
-    Leaf(EventType),
     /// A number of `GroupContextExtensions` proposals other than the one step
     /// 1.1 derives.
     GroupContextExtensions {
@@ -69,72 +61,45 @@ pub enum CommitClassError {
     ForbiddenInKeyPositionCommit(Forbidden),
 }
 
-/// Checks the key-position Commit class of `contents`. A Commit with no
-/// advance passes: its own class's checks are not this function's.
+/// Checks the key-position Commit class of a Commit that carries `advances`
+/// `KeyHistoryAdvance` bodies beside `contents`. A Commit with no advance
+/// passes: its own class's checks are not this function's.
 ///
 /// # Errors
 ///
-/// [`CommitClassError::AdvanceOutsideKeyPositionCommit`] when the Commit's
-/// other contents make it another class, and
+/// [`CommitClassError::AdvanceOutsideKeyPositionCommit`] when the block
+/// makes the Commit another class, and
 /// [`CommitClassError::ForbiddenInKeyPositionCommit`] naming the first
-/// forbidden item of a key-position Commit, in the order proposal, Add,
-/// Remove, leaf, `GroupContextExtensions`.
-pub fn check_key_position_class(contents: &CommitContents<'_>) -> Result<(), CommitClassError> {
-    if contents.advances == 0 {
+/// forbidden item, in the order proposal, Add, Remove,
+/// `GroupContextExtensions`.
+pub(super) fn check_key_position_class(
+    contents: &CommitContents<'_>,
+    advances: usize,
+) -> Result<(), CommitClassError> {
+    if advances == 0 {
         return Ok(());
     }
-    let Some(body) = contents.body else {
-        return Err(CommitClassError::AdvanceOutsideKeyPositionCommit);
-    };
-    let foreign_leaf = contents
-        .leaf_types
-        .iter()
-        .find(|&&leaf_type| leaf_type != EventType::KeyPositionRecorded)
-        .copied();
-    let other_class = match body {
-        GovernanceBody::Proposal { .. } => foreign_leaf.is_some(),
-        GovernanceBody::NoProposal { reset_requests, .. } => !reset_requests.is_empty(),
-    } || contents.leaf_types.iter().copied().any(names_another_class);
-    if other_class {
-        return Err(CommitClassError::AdvanceOutsideKeyPositionCommit);
-    }
-    let forbidden = if matches!(body, GovernanceBody::Proposal { .. }) {
-        Some(Forbidden::Proposal)
-    } else if contents.adds > 0 {
-        Some(Forbidden::Add)
-    } else if contents.removes > 0 {
-        Some(Forbidden::Remove)
-    } else if let Some(leaf_type) = foreign_leaf {
-        Some(Forbidden::Leaf(leaf_type))
-    } else if contents.group_context_extensions == 1 {
-        None
-    } else {
-        Some(Forbidden::GroupContextExtensions {
-            count: contents.group_context_extensions,
-        })
+    let forbidden = match contents.body {
+        None => return Err(CommitClassError::AdvanceOutsideKeyPositionCommit),
+        Some(GovernanceBody::NoProposal { reset_requests, .. }) if !reset_requests.is_empty() => {
+            return Err(CommitClassError::AdvanceOutsideKeyPositionCommit);
+        }
+        Some(GovernanceBody::Proposal { .. }) => Some(Forbidden::Proposal),
+        Some(GovernanceBody::NoProposal { .. }) => {
+            if contents.adds > 0 {
+                Some(Forbidden::Add)
+            } else if contents.removes > 0 {
+                Some(Forbidden::Remove)
+            } else if contents.group_context_extensions == 1 {
+                None
+            } else {
+                Some(Forbidden::GroupContextExtensions {
+                    count: contents.group_context_extensions,
+                })
+            }
+        }
     };
     forbidden.map_or(Ok(()), |item| {
         Err(CommitClassError::ForbiddenInKeyPositionCommit(item))
     })
-}
-
-/// Whether a leaf of `leaf_type` makes its Commit a class other than
-/// key-position under step 1.6: the class leaf of "With a checkpoint",
-/// "With a revocation", "With an outlet change", "With a TTL close" and
-/// "With a consequence", or a membership leaf, which only "With a
-/// proposal", "With the founding Adds" and "Without a proposal" derive.
-const fn names_another_class(leaf_type: EventType) -> bool {
-    matches!(
-        leaf_type,
-        EventType::Checkpoint
-            | EventType::TokenRevoked
-            | EventType::OutletRegistered
-            | EventType::OutletUpdated
-            | EventType::OutletRemoved
-            | EventType::ContextExpired
-            | EventType::ConsequenceEnforced
-            | EventType::MemberJoined
-            | EventType::MemberLeft
-            | EventType::MemberReset
-    )
 }

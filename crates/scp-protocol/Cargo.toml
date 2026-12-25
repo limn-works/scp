@@ -73,8 +73,8 @@ scp-event-log = { path = "../scp-event-log", features = ["testing"] }
 # oracle test so `cargo check --target wasm32` is unaffected.
 hpke-rs = "0.8"
 hpke-rs-rust-crypto = "0.8"
-# Parses `apply_commit`'s signature in the structural test that it reads
-# no outside source (`context::key_positions`).
+# Parses the `context::key_positions` sources in the structural test that
+# the verifier reads no outside source.
 syn = { version = "2", features = ["full", "visit"] }
 
 [lints]

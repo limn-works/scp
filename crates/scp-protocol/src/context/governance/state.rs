@@ -736,8 +736,10 @@ impl GovernanceState {
     /// The state the genesis values and `leaves`, applied in order, give.
     ///
     /// Each leaf goes through [`classify_leaf`]: the state applies the leaves
-    /// it owns and passes over the `KeyPositionRecorded` leaves, which the key
-    /// positions fold, and the leaves no state folds.
+    /// it owns, the governance half of the `MemberJoined` and `MemberReset`
+    /// leaves the key positions also fold included, and passes over the
+    /// `KeyPositionRecorded` leaves, which the key positions alone fold, and
+    /// the leaves no state folds.
     ///
     /// # Errors
     ///
@@ -758,7 +760,10 @@ impl GovernanceState {
             }
             previous = Some(sequence);
             match classify_leaf(leaf) {
-                LeafOwner::Governance(leaf) => state.apply_leaf(leaf)?,
+                LeafOwner::Governance(leaf)
+                | LeafOwner::GovernanceAndSeat {
+                    governance: leaf, ..
+                } => state.apply_leaf(leaf)?,
                 LeafOwner::KeyPositions(_) | LeafOwner::Unfolded(_) => {}
             }
         }

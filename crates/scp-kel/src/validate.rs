@@ -25,7 +25,7 @@ mod verdicts;
 
 use scp_did::Identifier;
 
-pub use chain::ValidatedChain;
+pub use chain::{RootRecoveryAt, ValidatedChain};
 pub use change::{ChangeEffect, NamedKey, SignerGroupSpec, ValidatedChange};
 pub use defect::{
     CheckStep, ContentDefect, Discarded, DistinctList, EventDefect, FailureClass, InceptionDefect,

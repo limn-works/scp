@@ -198,12 +198,12 @@ impl HeldLog {
         blob_id: [u8; 32],
         frame: &KeyEventFrame<'_>,
     ) -> Result<HoldOutcome, FrameRefusal> {
-        let units: Vec<&[u8]> = frame.events().iter().map(FrameEvent::unit).collect();
+        let units: Vec<&[u8]> = frame.events().map(FrameEvent::unit).collect();
         let outcome = self.log.admit(&units)?;
         self.frames.push(HeldFrame {
             admission,
             blob_id,
-            digests: frame.events().iter().map(FrameEvent::digest).collect(),
+            digests: frame.events().map(FrameEvent::digest).collect(),
         });
         Ok(outcome)
     }

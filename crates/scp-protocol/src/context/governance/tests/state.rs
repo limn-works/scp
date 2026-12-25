@@ -296,7 +296,10 @@ trait Fold {
 impl Fold for GovernanceState {
     fn fold(&mut self, leaf: &Event) -> Result<(), GovernanceStateError> {
         match classify_leaf(leaf) {
-            LeafOwner::Governance(leaf) => self.apply_leaf(leaf),
+            LeafOwner::Governance(leaf)
+            | LeafOwner::GovernanceAndSeat {
+                governance: leaf, ..
+            } => self.apply_leaf(leaf),
             LeafOwner::KeyPositions(_) | LeafOwner::Unfolded(_) => Ok(()),
         }
     }
