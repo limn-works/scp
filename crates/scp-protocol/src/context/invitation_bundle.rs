@@ -55,7 +55,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use scp_did::DID;
 
 use super::metadata::{Ed25519Signature, MetadataSnapshot};
-use super::params::ContextParams;
+use super::params::{ContextParams, PublicGovernanceModel};
 use super::roles::CapabilityCeiling;
 use crate::crypto::canonical::{CanonicalField, canonical_hash};
 
@@ -378,7 +378,7 @@ impl InvitationBundle {
         if roles_key(&s.roles) != roles_key(&p.roles) {
             return inconsistent("roles");
         }
-        if s.governance != p.governance {
+        if s.governance != PublicGovernanceModel::from(&p.governance) {
             return inconsistent("governance");
         }
         // `structural.ttl` is seconds; `params.ttl` is a `Duration`.
@@ -644,8 +644,8 @@ mod tests {
     use super::*;
     use crate::context::metadata::{OperationalMetadata, StructuralMetadata};
     use crate::context::params::{
-        CeilingPolicy, ContextMode, GovernanceModel, MemoryScope, MetadataVisibilityPolicy,
-        PromotionPolicy, TemplateId,
+        CeilingPolicy, ContextMode, MemoryScope, MetadataVisibilityPolicy, PromotionPolicy,
+        TemplateId,
     };
     use crate::context::roles::Capability;
 
@@ -663,7 +663,9 @@ mod tests {
             roles: Vec::new(),
             ttl: Some(Duration::from_mins(5)),
             memory_scope: MemoryScope::Ephemeral,
-            governance: GovernanceModel::SingleAdmin,
+            governance: crate::context::governance::GovernanceModelConfig::SingleAdmin {
+                admin_did: DID::from("did:dht:z6MkAdmin"),
+            },
             template_id: Some(TemplateId::BilateralEphemeral),
             ..ContextParams::for_test()
         }
@@ -676,7 +678,7 @@ mod tests {
             ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
             ceiling_policy: CeilingPolicy::Immutable,
             roles: Vec::new(),
-            governance: GovernanceModel::SingleAdmin,
+            governance: PublicGovernanceModel::SingleAdmin,
             ttl: Some(300),
             promotion_policy: PromotionPolicy::NoPromotion,
             memory_scope: MemoryScope::Ephemeral,
@@ -761,7 +763,7 @@ mod tests {
         // §5.12.3.5).
         assert_eq!(
             hex::encode(hash),
-            "841d747519116289b05518381efaa96c43d0007ad468e85e7e5ca41847b1b7a1",
+            "9a9286bc0c42aab85e1e483a3af8f2d5fff66f5c7363bdea89ffab59975313a6",
             "invitation bundle signing-hash KAT"
         );
     }
@@ -843,9 +845,11 @@ mod tests {
         let vk = sk.verifying_key();
         let mut bundle = fixture_bundle();
         bundle.sign(&sk).unwrap();
-        bundle.context_params.governance = GovernanceModel::Majority {
-            eligible_voters: vec![DID::from("did:dht:z6MkX")],
-        };
+        bundle.context_params.governance =
+            crate::context::governance::GovernanceModelConfig::Majority {
+                voting_window_secs: 86_400,
+                min_participation_bps: 5_000,
+            };
         assert!(matches!(
             bundle.verify(&vk),
             Err(InvitationBundleError::SignatureInvalid)
@@ -880,8 +884,8 @@ mod tests {
     #[test]
     fn structural_consistency_rejects_governance() {
         let mut bundle = fixture_bundle();
-        bundle.metadata_snapshot.structural.governance = GovernanceModel::Unanimity {
-            eligible_voters: vec![DID::from("did:dht:z6MkX")],
+        bundle.metadata_snapshot.structural.governance = PublicGovernanceModel::Unanimity {
+            voting_window_secs: 172_800,
         };
         assert!(matches!(
             bundle.verify_structural_consistency(),

@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use scp_did::DID;
 
 use super::params::{
-    CeilingPolicy, ContextMode, GovernanceModel, MemoryScope, MetadataVisibilityPolicy,
-    PromotionPolicy, TemplateId,
+    CeilingPolicy, ContextMode, MemoryScope, MetadataVisibilityPolicy, PromotionPolicy,
+    PublicGovernanceModel, TemplateId,
 };
 use super::roles::{Capability, RoleDefinition};
 
@@ -93,8 +93,9 @@ pub struct StructuralMetadata {
     pub ceiling_policy: CeilingPolicy,
     /// Available roles and their permission sets (§5.5).
     pub roles: Vec<RoleDefinition>,
-    /// Governance model for the context (§5.9).
-    pub governance: GovernanceModel,
+    /// Governance model for the context, without the `SingleAdmin` admin
+    /// (§5.7, §5.13.3).
+    pub governance: PublicGovernanceModel,
     /// Time-to-live, if set (§5.10). `None` for contexts without TTL.
     pub ttl: Option<u64>,
     /// Promotion policy — whether an ephemeral context can become
@@ -190,7 +191,7 @@ mod tests {
             ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
             ceiling_policy: CeilingPolicy::Immutable,
             roles: Vec::new(),
-            governance: GovernanceModel::SingleAdmin,
+            governance: PublicGovernanceModel::SingleAdmin,
             ttl: Some(300),
             promotion_policy: PromotionPolicy::NoPromotion,
             memory_scope: MemoryScope::Ephemeral,
@@ -242,7 +243,7 @@ mod tests {
         let deserialized: StructuralMetadata = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.ceiling.len(), 2);
         assert_eq!(deserialized.ceiling_policy, CeilingPolicy::Immutable);
-        assert_eq!(deserialized.governance, GovernanceModel::SingleAdmin);
+        assert_eq!(deserialized.governance, PublicGovernanceModel::SingleAdmin);
         assert_eq!(deserialized.ttl, Some(300));
         assert_eq!(deserialized.mode, ContextMode::Encrypted);
     }

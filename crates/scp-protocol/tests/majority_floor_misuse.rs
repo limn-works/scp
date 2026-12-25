@@ -5,8 +5,9 @@
 
 use scp_did::DID;
 use scp_protocol::context::ContextError;
-use scp_protocol::context::governance::{GovernanceAction, SignedVote, VoteType, signed_vote};
-use scp_protocol::context::params::GovernanceModel;
+use scp_protocol::context::governance::{
+    GovernanceAction, GovernanceModelConfig, SignedVote, VoteType, signed_vote,
+};
 
 fn did(n: u8) -> DID {
     DID::from(format!("did:dht:z6MkVoter{n}").as_str())
@@ -20,11 +21,10 @@ fn vote(kind: &VoteType, voter: &DID) -> SignedVote {
     signed_vote(kind, voter, 0, [0; 64])
 }
 
-fn majority(eligible: &[DID]) -> GovernanceModel {
-    GovernanceModel::Majority {
-        eligible_voters: eligible.to_vec(),
-    }
-}
+const MAJORITY: GovernanceModelConfig = GovernanceModelConfig::Majority {
+    voting_window_secs: 86_400,
+    min_participation_bps: 5_000,
+};
 
 fn change_role() -> GovernanceAction {
     GovernanceAction::ChangeRole {
@@ -39,7 +39,7 @@ fn refused(
     eligible: &[DID],
     approvals: &[SignedVote],
 ) -> Result<Option<(usize, usize, usize)>, ContextError> {
-    match change_role().check_majority_floor(&majority(eligible), eligible, approvals) {
+    match change_role().check_majority_floor(&MAJORITY, eligible, approvals) {
         Ok(()) => Ok(None),
         Err(ContextError::MajorityFloorNotMet {
             approvals,

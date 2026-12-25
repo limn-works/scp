@@ -366,7 +366,6 @@ mod tests {
             })
         };
         let mut engine = MajorityVoteEngine::new(
-            eligible_voters,
             300,  // voting_window_secs: 5 minutes
             5000, // min_participation_bps: 50%
             resolver,
@@ -374,8 +373,8 @@ mod tests {
         .unwrap();
 
         let ctx = GovernanceContext {
-            quorum: scp_protocol::context::governance::GovernanceRoster::single_admin(
-                admin_did.clone(),
+            quorum: scp_protocol::context::governance::GovernanceRoster::vote_holders(
+                &eligible_voters,
             ),
             context_id: "ctx-gov-test".to_owned(),
             members: vec![

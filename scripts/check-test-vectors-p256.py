@@ -92,6 +92,10 @@ FOREIGN: dict[str, tuple[str, frozenset[str]]] = {
         "Vector 58's pseudonym preimages, which spec 25 states no script generates",
         frozenset({"4d61919cc6c61257", "66d11a29cd90b328"}),
     ),
+    "crates/scp-protocol/src/context/group_context_extension.rs": (
+        "the root 0xFF02 extension's canonical-bytes KAT, pinned by this file's own tests",
+        frozenset({"622a77f585d7e1b4"}),
+    ),
     "crates/scp-crypto/src/p256.rs": (
         "RFC 6979 A.2.5, RFC 7515 A.3, the ECDH vector, P-256 constants",
         frozenset(

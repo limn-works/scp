@@ -43,7 +43,7 @@ const CAROL_DID: &str = "did:dht:z6MkCarolFullStack";
 
 /// Returns `ContextParams` for an encrypted context with the capability ceiling
 /// needed for full-stack tests (admin needs `RoleAssign` to add members, etc.).
-fn encrypted_params() -> ContextParams {
+fn encrypted_params(creator: &DID) -> ContextParams {
     ContextParams {
         mode: ContextMode::Encrypted,
         ceiling: vec![
@@ -56,7 +56,7 @@ fn encrypted_params() -> ContextParams {
             Capability::GovernanceVote,
             Capability::ContextClose,
         ],
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(creator)
     }
 }
 
@@ -76,7 +76,7 @@ async fn fullstack_alice_to_bob_encrypted_message() {
     println!("  [1] Created Alice ({ALICE_DID}) and Bob ({BOB_DID})");
 
     // 2. Alice creates an encrypted context.
-    let params = encrypted_params();
+    let params = encrypted_params(&alice.did);
     let ctx_id = "e2e-encrypted-ctx";
     let handle = alice.create_context(ctx_id, params).await.unwrap();
     let ctx_bytes = context_id_bytes(ctx_id);
@@ -197,7 +197,7 @@ async fn fullstack_heartbeat_send_does_not_advance_application_sequence() {
     let ctx_id = "e2e-heartbeat-ctx";
     let ctx_bytes = context_id_bytes(ctx_id);
     let handle = alice
-        .create_context(ctx_id, encrypted_params())
+        .create_context(ctx_id, encrypted_params(&alice.did))
         .await
         .unwrap();
     alice.add_member(&handle, BOB_DID).await.unwrap();
@@ -287,7 +287,7 @@ async fn fullstack_three_party_group() {
 
     let ctx_id = "three-party-ctx";
     let ctx_bytes = context_id_bytes(ctx_id);
-    let params = encrypted_params();
+    let params = encrypted_params(&alice.did);
 
     // Alice creates context.
     let handle = alice.create_context(ctx_id, params).await.unwrap();
@@ -385,7 +385,7 @@ async fn fullstack_governance_with_real_crypto() {
 
     let ctx_id = "governance-crypto-ctx";
     let ctx_bytes = context_id_bytes(ctx_id);
-    let params = encrypted_params();
+    let params = encrypted_params(&alice.did);
 
     let handle = alice.create_context(ctx_id, params).await.unwrap();
     alice.add_member(&handle, BOB_DID).await.unwrap();
@@ -433,7 +433,7 @@ async fn fullstack_governance_with_real_crypto() {
     // This exercises the governance engine + real MLS remove_member.
     let remove_result = alice
         .manager
-        .leave_context(&handle, &DID::from(ALICE_DID), &DID::from(BOB_DID))
+        .leave_context(handle.context_id(), &alice.did, &DID::from(BOB_DID))
         .await;
     // Note: leave_context requires caller==member or MemberRemove capability.
     // Alice is admin so she can remove Bob.
@@ -539,7 +539,7 @@ async fn fullstack_event_log_merkle_chain() {
 
     let ctx_id = "merkle-chain-ctx";
     let ctx_bytes = context_id_bytes(ctx_id);
-    let params = encrypted_params();
+    let params = encrypted_params(&alice.did);
 
     let handle = alice.create_context(ctx_id, params).await.unwrap();
     alice.add_member(&handle, BOB_DID).await.unwrap();
@@ -614,7 +614,7 @@ async fn fullstack_multiple_messages_roundtrip() {
 
     let ctx_id = "multi-msg-ctx";
     let ctx_bytes = context_id_bytes(ctx_id);
-    let params = encrypted_params();
+    let params = encrypted_params(&alice.did);
 
     let handle = alice.create_context(ctx_id, params).await.unwrap();
     alice.add_member(&handle, BOB_DID).await.unwrap();
@@ -680,7 +680,7 @@ async fn fullstack_ciphertext_is_nondeterministic() {
 
     let ctx_id = "nondet-ctx";
     let ctx_bytes = context_id_bytes(ctx_id);
-    let params = encrypted_params();
+    let params = encrypted_params(&alice.did);
 
     let handle = alice.create_context(ctx_id, params).await.unwrap();
     alice.add_member(&handle, BOB_DID).await.unwrap();
@@ -814,7 +814,7 @@ async fn full_stack_relay_encrypted_roundtrip() {
     // 3. Alice creates encrypted context, adds Bob.
     let ctx_id = "full-stack-relay-ctx";
     let ctx_bytes = context_id_bytes(ctx_id);
-    let params = encrypted_params();
+    let params = encrypted_params(&alice.did);
     let handle = alice.create_context(ctx_id, params).await.unwrap();
     assert_eq!(handle.state(), ContextState::Active);
 
@@ -1044,7 +1044,7 @@ async fn a_broadcast_post_reaches_the_relay_with_the_relay_maximum_ttl() {
                 mode: ContextMode::Broadcast,
                 memory_scope: MemoryScope::Full,
                 ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
-                ..ContextParams::for_test()
+                ..ContextParams::for_test_by(&alice.did)
             },
         )
         .await
@@ -1108,7 +1108,7 @@ async fn each_message_type_reaches_the_relay_with_its_blob_ttl() {
     let ctx_id = "relay-blob-ttl-ctx";
     let ctx_bytes = context_id_bytes(ctx_id);
     let handle = alice
-        .create_context(ctx_id, encrypted_params())
+        .create_context(ctx_id, encrypted_params(&alice.did))
         .await
         .unwrap();
     alice.add_member(&handle, BOB_DID).await.unwrap();
@@ -1193,7 +1193,7 @@ async fn full_stack_relay_multiple_messages() {
 
     let ctx_id = "relay-multi-msg-ctx";
     let ctx_bytes = context_id_bytes(ctx_id);
-    let params = encrypted_params();
+    let params = encrypted_params(&alice.did);
     let handle = alice.create_context(ctx_id, params).await.unwrap();
     alice.add_member(&handle, BOB_DID).await.unwrap();
     bob.join_from_welcome(ctx_id, &ctx_bytes).await.unwrap();
@@ -1327,7 +1327,7 @@ async fn full_stack_relay_three_party() {
 
     let ctx_id = "relay-three-party-ctx";
     let ctx_bytes = context_id_bytes(ctx_id);
-    let params = encrypted_params();
+    let params = encrypted_params(&alice.did);
     let handle = alice.create_context(ctx_id, params).await.unwrap();
 
     // Alice adds Bob, then Carol.
@@ -1490,12 +1490,15 @@ async fn full_stack_relay_three_party() {
 //     direct execute-by-id of the same id is then replay-rejected.
 // ---------------------------------------------------------------------------
 
-fn majority_governance_params(voters: &[&str]) -> ContextParams {
+/// `Majority` governance: the members holding `GovernanceVote` vote, so the
+/// creator alone is the electorate until another member is granted the vote.
+fn majority_governance_params(creator: &DID) -> ContextParams {
     ContextParams {
-        governance: scp_core::context::params::GovernanceModel::Majority {
-            eligible_voters: voters.iter().map(|d| DID((*d).to_owned())).collect(),
+        governance: scp_core::context::governance::GovernanceModelConfig::Majority {
+            voting_window_secs: 86_400,
+            min_participation_bps: 5_000,
         },
-        ..encrypted_params()
+        ..encrypted_params(creator)
     }
 }
 
@@ -1513,7 +1516,7 @@ async fn fullstack_direct_execute_rejects_forged_proposal_and_applies_no_change(
     // is rejected against the real, quorum-validated engine regardless.
     let ctx_id = "gov-direct-forgery-ctx";
     alice
-        .create_context(ctx_id, majority_governance_params(&[ALICE_DID]))
+        .create_context(ctx_id, majority_governance_params(&alice.did))
         .await
         .unwrap();
 
@@ -1556,7 +1559,7 @@ async fn fullstack_direct_execute_genuine_runs_once_then_replay_rejected() {
     // we pin the by-id trust boundary against the shared runtime substrate.)
     let ctx_id = "gov-direct-genuine-ctx";
     alice
-        .create_context(ctx_id, majority_governance_params(&[ALICE_DID]))
+        .create_context(ctx_id, majority_governance_params(&alice.did))
         .await
         .unwrap();
 
@@ -1632,7 +1635,11 @@ async fn take_removal_commit(
     drop(alice.take_sent_ciphertexts());
     alice
         .manager
-        .leave_context(handle, &DID::from(ALICE_DID), &DID::from(member_did))
+        .leave_context(
+            handle.context_id(),
+            &DID::from(ALICE_DID),
+            &DID::from(member_did),
+        )
         .await
         .unwrap();
     // `execute_remove_member` broadcasts the Commit before it pushes the
@@ -1690,7 +1697,7 @@ async fn removal_scene(
     let dave = network.create_node(DAVE_DID);
     let ctx_bytes = context_id_bytes(ctx_id);
     let handle = alice
-        .create_context(ctx_id, encrypted_params())
+        .create_context(ctx_id, encrypted_params(&alice.did))
         .await
         .unwrap();
     for (did, node) in [(BOB_DID, &bob), (CAROL_DID, &carol), (DAVE_DID, &dave)] {
@@ -1837,7 +1844,7 @@ async fn a_failed_phase_5_update_stays_queued_and_a_peer_opens_it_over_the_relay
     let ctx_id = "phase-5-update-ctx";
     let ctx_bytes = context_id_bytes(ctx_id);
     let handle = alice
-        .create_context(ctx_id, encrypted_params())
+        .create_context(ctx_id, encrypted_params(&alice.did))
         .await
         .unwrap();
     alice.add_member(&handle, BOB_DID).await.unwrap();

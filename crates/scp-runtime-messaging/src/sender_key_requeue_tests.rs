@@ -1078,7 +1078,7 @@ mod operations {
                 Capability::GovernanceVote,
                 Capability::ContextClose,
             ],
-            ..ContextParams::for_test()
+            ..ContextParams::for_test_by(&DID::from(ALICE))
         }
     }
 
@@ -1231,7 +1231,7 @@ mod operations {
         node.relay.down.store(true, Ordering::SeqCst);
         let kp = KeyPackage::new(DID::from(CAROL), key_package(CAROL).await);
         node.sup
-            .join_context(&node.handle, kp, None, None)
+            .join_context(node.handle.context_id(), kp, None, None)
             .await
             .expect("the join returns Ok");
         assert_pending_to(&mut node, CAROL);
@@ -1243,7 +1243,7 @@ mod operations {
     async fn leave_with_the_relay_down() {
         let mut node = trio(0x33).await;
         node.sup
-            .leave_context(&node.handle, &DID::from(ALICE), &DID::from(BOB))
+            .leave_context(node.handle.context_id(), &DID::from(ALICE), &DID::from(BOB))
             .await
             .expect("the leave returns Ok");
         assert_pending_to(&mut node, CAROL);
@@ -1481,7 +1481,7 @@ mod operations {
         let mut node = trio(0x39).await;
         node.store.refuse_next_rotation();
         node.sup
-            .leave_context(&node.handle, &DID::from(ALICE), &DID::from(BOB))
+            .leave_context(node.handle.context_id(), &DID::from(ALICE), &DID::from(BOB))
             .await
             .expect("the leave returns Ok");
         assert!(
@@ -1499,7 +1499,7 @@ mod operations {
         );
         let again = node
             .sup
-            .leave_context(&node.handle, &DID::from(ALICE), &DID::from(BOB))
+            .leave_context(node.handle.context_id(), &DID::from(ALICE), &DID::from(BOB))
             .await;
         assert!(
             matches!(

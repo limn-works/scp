@@ -79,7 +79,7 @@ fn create_context(bi: &PyBridgeInstance, creator_did: &str) -> String {
                 .iter()
                 .cloned()
                 .collect(),
-            ..scp_core::context::ContextParams::for_test()
+            ..scp_core::context::ContextParams::for_test_by(&creator)
         };
         supervisor
             .create_context(ctx_id, params, creator.clone(), None, Vec::new())

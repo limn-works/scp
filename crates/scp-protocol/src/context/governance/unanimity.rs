@@ -41,13 +41,17 @@ use scp_did::{DID, SigningKeyId};
 
 /// Unanimity governance engine.
 ///
-/// A fixed set of required voters; a proposal passes only when **every** one
-/// of them approves. A single rejection vetoes the proposal immediately.
+/// A proposal passes only when **every** required voter approves; a single
+/// rejection vetoes it immediately. The required voters are the members that
+/// hold `GovernanceVote` at the moment of the call,
+/// [`GovernanceRoster::vote_holders`] of the context the call passes (spec 05
+/// §5.13.3, "Governance policy"), so the engine stores no voter list: a
+/// member granted `GovernanceVote` is required from then on, and a member
+/// that departs or loses it is no longer required and its vote no longer
+/// counts. An epoch reset changes neither (spec 07 §7.3.1.1).
 /// Implements [`GovernanceEngine`] for use via `Box<dyn GovernanceEngine>`.
 #[derive(Clone)]
 pub struct UnanimityEngine {
-    /// The set of DIDs required to vote (all must approve).
-    voters: Vec<DID>,
     /// Voting window in seconds applied to new proposals.
     voting_window_secs: u64,
     /// Active and resolved proposals, keyed by proposal ID.
@@ -60,7 +64,6 @@ pub struct UnanimityEngine {
 impl std::fmt::Debug for UnanimityEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UnanimityEngine")
-            .field("voters", &self.voters)
             .field("voting_window_secs", &self.voting_window_secs)
             .field("proposals", &self.proposals)
             .field("key_resolver", &"<fn>")
@@ -74,18 +77,11 @@ impl UnanimityEngine {
     /// # Errors
     ///
     /// Returns [`GovernanceError::InvalidConfig`] if:
-    /// - `voters` is empty.
     /// - `voting_window_secs` is outside `[300, 604_800]` (5 min to 7 days).
     pub fn new(
-        voters: Vec<DID>,
         voting_window_secs: u64,
         key_resolver: KeyResolver,
     ) -> Result<Self, GovernanceError> {
-        if voters.is_empty() {
-            return Err(GovernanceError::InvalidConfig(
-                "voters must be non-empty".to_owned(),
-            ));
-        }
         if !(300..=604_800).contains(&voting_window_secs) {
             return Err(GovernanceError::InvalidConfig(format!(
                 "voting_window_secs must be in [300, 604800], got {voting_window_secs}"
@@ -93,17 +89,10 @@ impl UnanimityEngine {
         }
 
         Ok(Self {
-            voters,
             voting_window_secs,
             proposals: HashMap::new(),
             key_resolver,
         })
-    }
-
-    /// Returns a reference to the voter set.
-    #[must_use]
-    pub fn voters(&self) -> &[DID] {
-        &self.voters
     }
 
     /// Returns the voting window in seconds.
@@ -116,9 +105,9 @@ impl UnanimityEngine {
     // Internal helpers
     // -----------------------------------------------------------------------
 
-    /// Check whether the voter is in the required voter set.
-    fn is_voter(&self, did: &DID) -> bool {
-        self.voters.iter().any(|v| v == did)
+    /// Check whether `did` is a required voter of `context`.
+    fn is_voter(context: &GovernanceContext, did: &DID) -> bool {
+        context.quorum.vote_holders.contains(did)
     }
 
     /// Check whether the voter has already voted (approve or reject) on the proposal.
@@ -132,19 +121,27 @@ impl UnanimityEngine {
     /// Returns `Some(status)` if the proposal should transition, or `None`
     /// if it remains `Pending`.
     fn evaluate_resolution(
-        &self,
         proposal: &GovernanceProposal,
-        now: u64,
+        context: &GovernanceContext,
     ) -> Option<ProposalStatus> {
-        let voter_count = self.voters.len();
+        let holders = &context.quorum.vote_holders;
 
-        // Rule 1: all required voters have approved.
-        if proposal.approvals.len() == voter_count {
+        // Rule 1: every required voter has approved. A context with no
+        // required voter approves nothing.
+        if !holders.is_empty()
+            && holders
+                .iter()
+                .all(|did| proposal.approvals.iter().any(|v| v.voter_did == *did))
+        {
             return Some(ProposalStatus::Approved);
         }
 
-        // Rule 2: any voter has rejected -> unanimity broken.
-        if let Some(rejection) = proposal.rejections.first() {
+        // Rule 2: a required voter has rejected -> unanimity broken.
+        if let Some(rejection) = proposal
+            .rejections
+            .iter()
+            .find(|v| holders.contains(&v.voter_did))
+        {
             return Some(ProposalStatus::Rejected {
                 reason: RejectionReason::UnanimityBroken {
                     rejector: rejection.voter_did.clone(),
@@ -153,7 +150,7 @@ impl UnanimityEngine {
         }
 
         // Rule 3: voting window expired without all votes.
-        if now >= proposal.voting_deadline {
+        if context.now >= proposal.voting_deadline {
             return Some(ProposalStatus::Expired);
         }
 
@@ -167,7 +164,7 @@ impl UnanimityEngine {
     fn resolve_proposal(
         &mut self,
         proposal_id: &ProposalId,
-        now: u64,
+        context: &GovernanceContext,
     ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
         let proposal =
             self.proposals
@@ -181,7 +178,7 @@ impl UnanimityEngine {
             return Ok((proposal.status.clone(), Vec::new()));
         }
 
-        let Some(new_status) = self.evaluate_resolution(proposal, now) else {
+        let Some(new_status) = Self::evaluate_resolution(proposal, context) else {
             // Still pending, no events.
             return Ok((ProposalStatus::Pending, Vec::new()));
         };
@@ -218,7 +215,7 @@ impl UnanimityEngine {
         context: &GovernanceContext,
     ) -> Result<(), GovernanceError> {
         // Voter must be in the voter set.
-        if !self.is_voter(voter) {
+        if !Self::is_voter(context, voter) {
             return Err(GovernanceError::NotEligible(
                 "voter is not in the voter set".to_owned(),
             ));
@@ -290,7 +287,7 @@ impl UnanimityEngine {
         }];
 
         // Resolve after vote -- a single rejection triggers immediate veto.
-        let (status, resolve_events) = self.resolve_proposal(proposal_id, context.now)?;
+        let (status, resolve_events) = self.resolve_proposal(proposal_id, context)?;
         events.extend(resolve_events);
 
         Ok((status, events))
@@ -407,7 +404,7 @@ impl GovernanceEngine for UnanimityEngine {
         self.proposals.insert(proposal_id, proposal);
 
         // Check if the proposer's vote alone meets unanimity (single-voter case).
-        let (status, resolve_events) = self.resolve_proposal(&proposal_id, context.now)?;
+        let (status, resolve_events) = self.resolve_proposal(&proposal_id, context)?;
         events.extend(resolve_events);
 
         // Re-fetch proposal after possible status change. Key is guaranteed
@@ -429,10 +426,10 @@ impl GovernanceEngine for UnanimityEngine {
     fn check_proposer(
         &self,
         proposer: &DID,
-        _context: &GovernanceContext,
+        context: &GovernanceContext,
     ) -> Result<(), GovernanceError> {
         // Only voters can propose.
-        if self.is_voter(proposer) {
+        if Self::is_voter(context, proposer) {
             Ok(())
         } else {
             Err(GovernanceError::NotEligible(
@@ -484,7 +481,7 @@ impl GovernanceEngine for UnanimityEngine {
         context: &GovernanceContext,
     ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
         // Voter must be in the voter set.
-        if !self.is_voter(voter) {
+        if !Self::is_voter(context, voter) {
             return Err(GovernanceError::NotEligible(
                 "voter is not in the voter set".to_owned(),
             ));
@@ -534,7 +531,7 @@ impl GovernanceEngine for UnanimityEngine {
         proposal_id: &ProposalId,
         context: &GovernanceContext,
     ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
-        self.resolve_proposal(proposal_id, context.now)
+        self.resolve_proposal(proposal_id, context)
     }
 
     fn boxed_clone(&self) -> Box<dyn GovernanceEngine> {
@@ -547,8 +544,8 @@ impl GovernanceEngine for UnanimityEngine {
         })
     }
 
-    fn eligible_voters(&self, _context: &GovernanceContext) -> Vec<DID> {
-        self.voters.clone()
+    fn eligible_voters(&self, context: &GovernanceContext) -> Vec<DID> {
+        context.quorum.vote_holders.clone()
     }
 
     fn get_proposal(&self, proposal_id: &ProposalId) -> Option<&GovernanceProposal> {
@@ -587,10 +584,12 @@ impl GovernanceEngine for UnanimityEngine {
             proposal.approvals.retain(|v| v.voter_did != *voter);
             proposal.rejections.retain(|v| v.voter_did != *voter);
         }
-        // Shrink the required voter set — departed voter is no longer required.
-        self.voters.retain(|d| d != voter);
-        // Re-resolve: with fewer required voters, unanimity may now be met.
-        let (status, events) = self.resolve_proposal(proposal_id, context.now)?;
+        // The required voters are the context's vote holders, which this
+        // call does not change: a departed member already holds no
+        // `GovernanceVote`, and an epoch-reset member still does (spec 07
+        // §7.3.1.1). Re-resolve: without a departed voter, unanimity may now
+        // be met.
+        let (status, events) = self.resolve_proposal(proposal_id, context)?;
         if status.is_terminal() {
             Ok((Some(status), events))
         } else {
@@ -610,14 +609,14 @@ impl GovernanceEngine for UnanimityEngine {
         super::discard_member_votes_in(&mut self.proposals, voter);
     }
 
-    fn checkpoint_cosignature_requirements(&self, _quorum: &GovernanceRoster) -> (Vec<DID>, usize) {
+    fn checkpoint_cosignature_requirements(&self, quorum: &GovernanceRoster) -> (Vec<DID>, usize) {
         // Unanimity: all voters must cosign for full attestation (ADR-031 §9)
-        (self.voters.clone(), self.voters.len())
+        (quorum.vote_holders.clone(), quorum.vote_holders.len())
     }
 
     fn validate_checkpoint_cosignatures(
         &self,
-        _quorum: &GovernanceRoster,
+        quorum: &GovernanceRoster,
         cosignatures: &[CosignedCheckpoint],
         checkpoint_hash: &[u8; 32],
     ) -> Result<CheckpointAttestationStatus, GovernanceError> {
@@ -625,7 +624,7 @@ impl GovernanceEngine for UnanimityEngine {
         let mut valid_cosignatures = 0;
         let mut seen_signers = HashSet::new();
         for cosig in cosignatures {
-            if !self.voters.contains(&cosig.signer_did) {
+            if !quorum.vote_holders.contains(&cosig.signer_did) {
                 return Err(GovernanceError::NotEligible(format!(
                     "Cosigner {} not in voter set",
                     cosig.signer_did
@@ -661,7 +660,7 @@ impl GovernanceEngine for UnanimityEngine {
         }
 
         // Unanimity: all voters must cosign for full attestation
-        if valid_cosignatures >= self.voters.len() {
+        if !quorum.vote_holders.is_empty() && valid_cosignatures >= quorum.vote_holders.len() {
             Ok(CheckpointAttestationStatus::FullyAttested)
         } else {
             Ok(CheckpointAttestationStatus::PartiallyAttested)
@@ -746,23 +745,19 @@ mod tests {
         })
     }
 
-    /// Create a test context at a given timestamp.
-    fn test_context_at(now: u64) -> GovernanceContext {
+    /// A test context at `now` whose members holding `GovernanceVote` are
+    /// `voters`, the engine's required voters (spec 05 §5.13.3).
+    fn voters_context(voters: &[DID], now: u64) -> GovernanceContext {
         GovernanceContext {
-            quorum: crate::context::governance::GovernanceRoster::single_admin(alice()),
+            quorum: crate::context::governance::GovernanceRoster::vote_holders(voters),
             context_id: "ctx-unanimity-001".to_owned(),
-            members: vec![
-                (alice(), "admin".to_owned()),
-                (bob(), "member".to_owned()),
-                (carol(), "member".to_owned()),
-            ],
+            members: voters
+                .iter()
+                .map(|did| (did.clone(), "member".to_owned()))
+                .collect(),
             current_epoch: Some(1),
             now,
         }
-    }
-
-    fn test_context() -> GovernanceContext {
-        test_context_at(1_700_000_000)
     }
 
     fn default_action() -> GovernanceAction {
@@ -777,17 +772,8 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn new_rejects_empty_voters() {
-        let result = UnanimityEngine::new(vec![], 86_400, mock_resolver());
-        assert!(matches!(
-            result.unwrap_err(),
-            GovernanceError::InvalidConfig(_)
-        ));
-    }
-
-    #[test]
     fn new_rejects_window_too_short() {
-        let result = UnanimityEngine::new(vec![alice()], 299, mock_resolver());
+        let result = UnanimityEngine::new(299, mock_resolver());
         assert!(matches!(
             result.unwrap_err(),
             GovernanceError::InvalidConfig(_)
@@ -796,7 +782,7 @@ mod tests {
 
     #[test]
     fn new_rejects_window_too_long() {
-        let result = UnanimityEngine::new(vec![alice()], 604_801, mock_resolver());
+        let result = UnanimityEngine::new(604_801, mock_resolver());
         assert!(matches!(
             result.unwrap_err(),
             GovernanceError::InvalidConfig(_)
@@ -805,23 +791,19 @@ mod tests {
 
     #[test]
     fn new_accepts_valid_config() {
-        let engine = UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-            .expect("valid config");
-        assert_eq!(engine.voters().len(), 3);
+        let engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid config");
         assert_eq!(engine.voting_window_secs(), 86_400);
     }
 
     #[test]
     fn new_accepts_minimum_window() {
-        let engine =
-            UnanimityEngine::new(vec![alice()], 300, mock_resolver()).expect("valid config");
+        let engine = UnanimityEngine::new(300, mock_resolver()).expect("valid config");
         assert_eq!(engine.voting_window_secs(), 300);
     }
 
     #[test]
     fn new_accepts_maximum_window() {
-        let engine =
-            UnanimityEngine::new(vec![alice()], 604_800, mock_resolver()).expect("valid config");
+        let engine = UnanimityEngine::new(604_800, mock_resolver()).expect("valid config");
         assert_eq!(engine.voting_window_secs(), 604_800);
     }
 
@@ -831,10 +813,8 @@ mod tests {
 
     #[test]
     fn propose_creates_pending_with_first_approval() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, events) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -855,9 +835,8 @@ mod tests {
 
     #[test]
     fn propose_single_voter_auto_resolves() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice()], 86_400, mock_resolver()).expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice()], 1_700_000_000);
 
         let (proposal, events) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -877,9 +856,8 @@ mod tests {
 
     #[test]
     fn propose_rejects_non_voter() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob()], 86_400, mock_resolver()).expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob()], 1_700_000_000);
 
         let result = engine.propose(&dave(), default_action(), &ctx, &sk_dave());
         assert!(matches!(
@@ -890,9 +868,8 @@ mod tests {
 
     #[test]
     fn propose_rejects_duplicate() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob()], 86_400, mock_resolver()).expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob()], 1_700_000_000);
 
         let _ = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -910,10 +887,8 @@ mod tests {
 
     #[test]
     fn approve_all_voters_reaches_unanimity() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -942,9 +917,8 @@ mod tests {
 
     #[test]
     fn approve_rejects_non_voter() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob()], 86_400, mock_resolver()).expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -958,10 +932,8 @@ mod tests {
 
     #[test]
     fn approve_rejects_duplicate_vote() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -973,9 +945,8 @@ mod tests {
 
     #[test]
     fn approve_rejects_on_resolved_proposal() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice()], 86_400, mock_resolver()).expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice()], 1_700_000_000);
 
         // Single voter -> auto-approved.
         let (proposal, _) = engine
@@ -994,10 +965,8 @@ mod tests {
 
     #[test]
     fn reject_single_vote_vetoes_proposal() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1026,10 +995,8 @@ mod tests {
 
     #[test]
     fn reject_after_some_approvals_still_vetoes() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1054,9 +1021,8 @@ mod tests {
 
     #[test]
     fn reject_rejects_non_voter() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob()], 86_400, mock_resolver()).expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1070,10 +1036,8 @@ mod tests {
 
     #[test]
     fn reject_rejects_duplicate_vote() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1085,10 +1049,8 @@ mod tests {
 
     #[test]
     fn reject_on_resolved_proposal_fails() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1112,17 +1074,15 @@ mod tests {
 
     #[test]
     fn approve_rejected_after_deadline() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
             .expect("ok");
         let pid = proposal.proposal_id;
 
-        let expired_ctx = test_context_at(ctx.now + 86_400);
+        let expired_ctx = voters_context(&[alice(), bob(), carol()], ctx.now + 86_400);
 
         let result = engine.approve(&pid, &bob(), &expired_ctx, &sk_bob());
         assert!(matches!(
@@ -1133,17 +1093,15 @@ mod tests {
 
     #[test]
     fn reject_rejected_after_deadline() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
             .expect("ok");
         let pid = proposal.proposal_id;
 
-        let expired_ctx = test_context_at(ctx.now + 86_400);
+        let expired_ctx = voters_context(&[alice(), bob(), carol()], ctx.now + 86_400);
 
         let result = engine.reject(&pid, &bob(), &expired_ctx, &sk_bob());
         assert!(matches!(
@@ -1154,10 +1112,8 @@ mod tests {
 
     #[test]
     fn approve_accepted_just_before_deadline() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1165,7 +1121,7 @@ mod tests {
         let pid = proposal.proposal_id;
 
         // One second before deadline should still work.
-        let just_before = test_context_at(ctx.now + 86_400 - 1);
+        let just_before = voters_context(&[alice(), bob(), carol()], ctx.now + 86_400 - 1);
 
         let result = engine.approve(&pid, &bob(), &just_before, &sk_bob());
         assert!(result.is_ok());
@@ -1177,10 +1133,8 @@ mod tests {
 
     #[test]
     fn resolve_expires_proposal_after_deadline() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1188,7 +1142,7 @@ mod tests {
         let pid = proposal.proposal_id;
 
         // Advance time past the deadline.
-        let expired_ctx = test_context_at(ctx.now + 86_400);
+        let expired_ctx = voters_context(&[alice(), bob(), carol()], ctx.now + 86_400);
 
         let (status, events) = engine.resolve(&pid, &expired_ctx).expect("ok");
         assert_eq!(status, ProposalStatus::Expired);
@@ -1206,10 +1160,8 @@ mod tests {
 
     #[test]
     fn resolve_no_events_when_still_pending() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1224,10 +1176,8 @@ mod tests {
 
     #[test]
     fn resolve_returns_terminal_status_with_no_events_for_already_resolved() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1250,10 +1200,8 @@ mod tests {
 
     #[test]
     fn resolve_partial_votes_at_deadline_expires() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1264,7 +1212,7 @@ mod tests {
         engine.approve(&pid, &bob(), &ctx, &sk_bob()).expect("ok");
 
         // Carol never votes. Deadline passes.
-        let expired_ctx = test_context_at(ctx.now + 86_400);
+        let expired_ctx = voters_context(&[alice(), bob(), carol()], ctx.now + 86_400);
         let (status, events) = engine.resolve(&pid, &expired_ctx).expect("ok");
         assert_eq!(status, ProposalStatus::Expired);
         assert_eq!(events.len(), 1);
@@ -1272,9 +1220,8 @@ mod tests {
 
     #[test]
     fn resolve_unknown_proposal_returns_error() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob()], 86_400, mock_resolver()).expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob()], 1_700_000_000);
         let fake_id = [0u8; 32];
 
         let result = engine.resolve(&fake_id, &ctx);
@@ -1290,10 +1237,8 @@ mod tests {
 
     #[test]
     fn withdraw_vote_allows_revote() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1322,10 +1267,8 @@ mod tests {
 
     #[test]
     fn withdraw_rejection_allows_revote_as_approval() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1351,10 +1294,8 @@ mod tests {
 
     #[test]
     fn withdraw_vote_rejects_non_voter() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1371,9 +1312,8 @@ mod tests {
 
     #[test]
     fn withdraw_vote_rejects_non_member() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob()], 86_400, mock_resolver()).expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1387,17 +1327,15 @@ mod tests {
 
     #[test]
     fn withdraw_vote_rejects_after_deadline() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
             .expect("ok");
         let pid = proposal.proposal_id;
 
-        let expired_ctx = test_context_at(ctx.now + 86_400);
+        let expired_ctx = voters_context(&[alice(), bob(), carol()], ctx.now + 86_400);
         let result = engine.withdraw_vote(&pid, &alice(), &expired_ctx);
         assert!(matches!(
             result.unwrap_err(),
@@ -1407,10 +1345,8 @@ mod tests {
 
     #[test]
     fn withdraw_vote_rejects_on_resolved_proposal() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1440,10 +1376,9 @@ mod tests {
 
     #[test]
     fn withdraw_vote_accessible_via_trait() {
-        let engine = UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-            .expect("valid");
+        let engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
         let mut boxed: Box<dyn GovernanceEngine> = Box::new(engine);
-        let ctx = test_context();
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = boxed
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1460,10 +1395,9 @@ mod tests {
 
     #[test]
     fn resolve_accessible_via_trait() {
-        let engine = UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-            .expect("valid");
+        let engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
         let mut boxed: Box<dyn GovernanceEngine> = Box::new(engine);
-        let ctx = test_context();
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = boxed
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1481,8 +1415,7 @@ mod tests {
 
     #[test]
     fn model_config_returns_unanimity_variant() {
-        let engine =
-            UnanimityEngine::new(vec![alice(), bob()], 172_800, mock_resolver()).expect("valid");
+        let engine = UnanimityEngine::new(172_800, mock_resolver()).expect("valid");
         let config = engine.model_config(&GovernanceRoster::default());
         assert_eq!(
             config,
@@ -1494,9 +1427,8 @@ mod tests {
 
     #[test]
     fn eligible_voters_returns_voter_set() {
-        let engine = UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-            .expect("valid");
-        let ctx = test_context();
+        let engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
         let voters = engine.eligible_voters(&ctx);
         assert_eq!(voters, vec![alice(), bob(), carol()]);
     }
@@ -1507,9 +1439,8 @@ mod tests {
 
     #[test]
     fn approve_unknown_proposal() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob()], 86_400, mock_resolver()).expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob()], 1_700_000_000);
         let fake_id = [0u8; 32];
 
         let result = engine.approve(&fake_id, &alice(), &ctx, &sk_alice());
@@ -1521,9 +1452,8 @@ mod tests {
 
     #[test]
     fn reject_unknown_proposal() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob()], 86_400, mock_resolver()).expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob()], 1_700_000_000);
         let fake_id = [0u8; 32];
 
         let result = engine.reject(&fake_id, &alice(), &ctx, &sk_alice());
@@ -1535,9 +1465,8 @@ mod tests {
 
     #[test]
     fn withdraw_vote_unknown_proposal() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob()], 86_400, mock_resolver()).expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob()], 1_700_000_000);
         let fake_id = [0u8; 32];
 
         let result = engine.withdraw_vote(&fake_id, &alice(), &ctx);
@@ -1553,10 +1482,8 @@ mod tests {
 
     #[test]
     fn full_lifecycle_3_of_3_unanimous_approval() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         // 1. Alice proposes (counts as first approval).
         let (proposal, create_events) = engine
@@ -1588,10 +1515,8 @@ mod tests {
 
     #[test]
     fn full_lifecycle_veto_by_single_rejection() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1623,10 +1548,8 @@ mod tests {
 
     #[test]
     fn full_lifecycle_expiry() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1634,7 +1557,7 @@ mod tests {
         let pid = proposal.proposal_id;
 
         // Advance time past deadline.
-        let expired_ctx = test_context_at(ctx.now + 86_400);
+        let expired_ctx = voters_context(&[alice(), bob(), carol()], ctx.now + 86_400);
 
         // resolve() triggers expiry (deadlock recovery).
         let (status, events) = engine.resolve(&pid, &expired_ctx).expect("ok");
@@ -1644,10 +1567,8 @@ mod tests {
 
     #[test]
     fn full_lifecycle_withdraw_and_revote() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob(), carol()], 86_400, mock_resolver())
-                .expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob(), carol()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1678,8 +1599,8 @@ mod tests {
     #[test]
     fn five_voters_all_approve() {
         let voters = vec![alice(), bob(), carol(), dave(), eve()];
-        let mut engine = UnanimityEngine::new(voters, 86_400, mock_resolver()).expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&voters, 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1699,8 +1620,8 @@ mod tests {
     #[test]
     fn five_voters_one_rejects_after_three_approvals() {
         let voters = vec![alice(), bob(), carol(), dave(), eve()];
-        let mut engine = UnanimityEngine::new(voters, 86_400, mock_resolver()).expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&voters, 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1728,17 +1649,15 @@ mod tests {
 
     #[test]
     fn get_proposal_returns_none_for_missing() {
-        let engine =
-            UnanimityEngine::new(vec![alice(), bob()], 86_400, mock_resolver()).expect("valid");
+        let engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
         let fake_id = [0u8; 32];
         assert!(engine.get_proposal(&fake_id).is_none());
     }
 
     #[test]
     fn proposal_records_correct_epoch() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob()], 86_400, mock_resolver()).expect("valid");
-        let mut ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let mut ctx = voters_context(&[alice(), bob()], 1_700_000_000);
         ctx.current_epoch = Some(42);
 
         let (proposal, _) = engine
@@ -1749,9 +1668,8 @@ mod tests {
 
     #[test]
     fn proposal_events_contain_correct_voting_deadline() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob()], 3600, mock_resolver()).expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(3600, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob()], 1_700_000_000);
 
         let (_, events) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1769,9 +1687,8 @@ mod tests {
 
     #[test]
     fn two_voters_both_must_approve() {
-        let mut engine =
-            UnanimityEngine::new(vec![alice(), bob()], 86_400, mock_resolver()).expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&[alice(), bob()], 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1795,8 +1712,8 @@ mod tests {
         use crate::context::governance::verify_vote;
 
         let voters = vec![alice(), bob(), carol()];
-        let mut engine = UnanimityEngine::new(voters, 86_400, mock_resolver()).expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&voters, 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1817,8 +1734,8 @@ mod tests {
         use crate::context::governance::verify_vote;
 
         let voters = vec![alice(), bob(), carol()];
-        let mut engine = UnanimityEngine::new(voters, 86_400, mock_resolver()).expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&voters, 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1843,8 +1760,8 @@ mod tests {
         use crate::context::governance::verify_proposal_votes;
 
         let voters = vec![alice(), bob(), carol()];
-        let mut engine = UnanimityEngine::new(voters, 86_400, mock_resolver()).expect("valid");
-        let ctx = test_context();
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&voters, 1_700_000_000);
 
         let (proposal, _) = engine
             .propose(&alice(), default_action(), &ctx, &sk_alice())
@@ -1886,9 +1803,8 @@ mod tests {
     #[test]
     fn unanimity_set_economic_policy() {
         let members = vec![alice(), bob()];
-        let mut engine =
-            UnanimityEngine::new(members, 86_400, mock_resolver()).expect("valid config");
-        let ctx = test_context_at(1_700_000_000);
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid config");
+        let ctx = voters_context(&members, 1_700_000_000);
 
         let action = GovernanceAction::SetEconomicPolicy {
             policy: crate::economy::types::EconomicPolicy {
@@ -1914,9 +1830,8 @@ mod tests {
     #[test]
     fn unanimity_approve_spend() {
         let members = vec![alice(), bob()];
-        let mut engine =
-            UnanimityEngine::new(members, 86_400, mock_resolver()).expect("valid config");
-        let ctx = test_context_at(1_700_000_000);
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid config");
+        let ctx = voters_context(&members, 1_700_000_000);
 
         let action = GovernanceAction::ApproveSpend {
             spender: bob(),
@@ -1931,13 +1846,104 @@ mod tests {
     #[test]
     fn unanimity_lock_economic_policy() {
         let members = vec![alice(), bob()];
-        let mut engine =
-            UnanimityEngine::new(members, 86_400, mock_resolver()).expect("valid config");
-        let ctx = test_context_at(1_700_000_000);
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid config");
+        let ctx = voters_context(&members, 1_700_000_000);
 
         let action = GovernanceAction::LockEconomicPolicy;
 
         let (proposal, _) = engine.propose(&alice(), action, &ctx, &sk_alice()).unwrap();
         assert_eq!(proposal.status, ProposalStatus::Pending);
+    }
+
+    // -----------------------------------------------------------------------
+    // Epoch reset keeps the voter set (spec 07 §7.3.1.1)
+    // -----------------------------------------------------------------------
+
+    /// An epoch reset of Bob drops his recorded approval but leaves him
+    /// among the required voters: the ADR-029 reset paths do not change who
+    /// votes (spec 07 §7.3.1.1), so the proposal stays pending until he
+    /// approves again, and that later approval is counted.
+    #[test]
+    fn epoch_reset_member_vote_counted_after_reset() {
+        let voters = [alice(), bob(), carol()];
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        let ctx = voters_context(&voters, 1_700_000_000);
+        let (proposal, _) = engine
+            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .expect("propose");
+        let pid = proposal.proposal_id;
+        engine
+            .approve(&pid, &bob(), &ctx, &sk_bob())
+            .expect("bob approves");
+
+        let (change, _) = engine
+            .remove_departed_voter(&pid, &bob(), &ctx)
+            .expect("reset");
+        assert_eq!(change, None, "a reset resolves nothing here");
+        assert!(engine.eligible_voters(&ctx).contains(&bob()));
+        let (status, _) = engine
+            .approve(&pid, &carol(), &ctx, &sk_carol())
+            .expect("carol approves");
+        assert_eq!(status, ProposalStatus::Pending, "Bob's reset vote is gone");
+
+        let (status, _) = engine
+            .approve(&pid, &bob(), &ctx, &sk_bob())
+            .expect("bob approves again");
+        assert_eq!(status, ProposalStatus::Approved);
+        let approved = engine.get_proposal(&pid).expect("tracked");
+        assert!(approved.approvals.iter().any(|v| v.voter_did == bob()));
+    }
+
+    /// The `Unanimity` voters are the members holding `GovernanceVote` (spec
+    /// 05 §5.13.3): Dave, a member without the vote, is refused and is not
+    /// required, so Alice (by proposing), Bob and Carol carry the proposal; once a role
+    /// grants him the vote, the next proposal needs and counts his approval.
+    #[test]
+    fn unanimity_eligible_voters_are_members_holding_governance_vote() {
+        let holders = vec![alice(), bob(), carol()];
+        let mut members = holders.clone();
+        members.push(dave());
+        let mut ctx = voters_context(&members, 1_700_000_000);
+        ctx.quorum = crate::context::governance::GovernanceRoster::vote_holders(&holders);
+        let mut engine = UnanimityEngine::new(86_400, mock_resolver()).expect("valid");
+        assert_eq!(engine.eligible_voters(&ctx), holders);
+
+        let action = GovernanceAction::CloseContext { reason: None };
+        let first = engine
+            .propose(&alice(), action.clone(), &ctx, &sk_alice())
+            .expect("propose")
+            .0
+            .proposal_id;
+        assert!(matches!(
+            engine.approve(&first, &dave(), &ctx, &sk_dave()),
+            Err(GovernanceError::NotEligible(_))
+        ));
+        let mut status = ProposalStatus::Pending;
+        // The proposal counts as Alice's approval.
+        for (voter, key) in [(bob(), sk_bob()), (carol(), sk_carol())] {
+            status = engine
+                .approve(&first, &voter, &ctx, &key)
+                .expect("approve")
+                .0;
+        }
+        assert_eq!(status, ProposalStatus::Approved);
+
+        let granted = voters_context(&members, 1_700_000_001);
+        let next = engine
+            .propose(&alice(), action, &granted, &sk_alice())
+            .expect("propose")
+            .0
+            .proposal_id;
+        // The proposal counts as Alice's approval.
+        for (voter, key) in [(bob(), sk_bob()), (carol(), sk_carol())] {
+            let (status, _) = engine
+                .approve(&next, &voter, &granted, &key)
+                .expect("approve");
+            assert_eq!(status, ProposalStatus::Pending, "Dave is now required");
+        }
+        let (status, _) = engine
+            .approve(&next, &dave(), &granted, &sk_dave())
+            .expect("dave approves");
+        assert_eq!(status, ProposalStatus::Approved);
     }
 }

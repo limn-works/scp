@@ -227,7 +227,7 @@ pub mod failing {
     use scp_protocol::context::params::TemplateId;
     use scp_protocol::context::roles::{Capability, RoleDefinition};
     use scp_protocol::context::{
-        ContextMode, ContextParams, GovernanceModel, MemoryScope, PseudonymRotationPolicy,
+        ContextMode, ContextParams, GovernanceModelConfig, MemoryScope, PseudonymRotationPolicy,
     };
     use scp_protocol::economy::{
         Amount, Coefficient, CostSchedule, CurrencyCode, CurrencyCodeError, EconomicPolicy,
@@ -300,14 +300,17 @@ pub mod failing {
     }
 
     scp_runtime_types::pub_under_testing! {
-        /// Fails `GovernanceModel`: majority governance with no eligible voter.
+        /// Fails `GovernanceModel`: a `Threshold` policy that names one
+        /// signer twice (spec 05 §5.13.3).
         ///
         /// Core-internal; `pub` under `testing` for the runtime crates' tests (ADR-070 §5).
         #[must_use]
-        pub(crate) fn voterless_governance(base: ContextParams) -> ContextParams {
+        pub(crate) fn repeated_signer_governance(base: ContextParams) -> ContextParams {
             ContextParams {
-                governance: GovernanceModel::Majority {
-                    eligible_voters: Vec::new(),
+                governance: GovernanceModelConfig::Threshold {
+                    signers: vec![DID::from("did:dht:signer"), DID::from("did:dht:signer")],
+                    threshold: 1,
+                    voting_window_secs: 86_400,
                 },
                 ..base
             }
@@ -322,9 +325,10 @@ pub mod failing {
         #[must_use]
         pub(crate) fn voteless_threshold(base: ContextParams) -> ContextParams {
             ContextParams {
-                governance: GovernanceModel::Threshold {
-                    threshold: 1,
+                governance: GovernanceModelConfig::Threshold {
                     signers: vec![DID::from("did:dht:signer")],
+                    threshold: 1,
+                    voting_window_secs: 86_400,
                 },
                 ..base
             }
@@ -504,7 +508,7 @@ mod tests {
             ("version", failing::unsupported_version, |r| {
                 matches!(r, ParamsRejection::Version(_))
             }),
-            ("governance", failing::voterless_governance, |r| {
+            ("governance", failing::repeated_signer_governance, |r| {
                 matches!(r, ParamsRejection::GovernanceModel(_))
             }),
             ("signer ceiling", failing::voteless_threshold, |r| {

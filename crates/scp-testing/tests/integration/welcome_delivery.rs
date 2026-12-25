@@ -32,7 +32,7 @@ use scp_testing::fullstack::FullStackNetwork;
 /// `SingleAdmin` encrypted `ContextParams` whose ceiling grants the creator the
 /// `MemberInvite` + `GovernancePropose` capabilities `invite_member` routes
 /// through (a governed context would refuse a unilateral invite).
-fn invite_params() -> ContextParams {
+fn invite_params(creator: &DID) -> ContextParams {
     ContextParams {
         mode: ContextMode::Encrypted,
         ceiling: vec![
@@ -45,7 +45,7 @@ fn invite_params() -> ContextParams {
             Capability::GovernanceVote,
             Capability::ContextClose,
         ],
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(creator)
     }
 }
 
@@ -72,7 +72,7 @@ async fn cross_process_welcome_delivery() {
     // Alice creates the encrypted context; add_member drives the real
     // reserve → invite_member → sealed-bundle path + sender-key distribution.
     let handle = alice
-        .create_context(context_id_str, invite_params())
+        .create_context(context_id_str, invite_params(&alice.did))
         .await
         .unwrap();
     alice.add_member(&handle, bob_did).await.unwrap();
@@ -176,7 +176,7 @@ async fn welcome_joiner_application_data_round_trips_to_creator() {
     // `join_from_welcome` PULLS Bob's sender key onto Alice (§9.16.2) as part of
     // the join, so Alice can open Bob's application traffic below.
     let alice_handle = alice
-        .create_context(context_id_str, invite_params())
+        .create_context(context_id_str, invite_params(&alice.did))
         .await
         .unwrap();
     alice.add_member(&alice_handle, bob_did).await.unwrap();
@@ -270,7 +270,7 @@ async fn welcome_joiner_round_trips_application_traffic_in_both_directions() {
     let bob = network.create_node(bob_did);
 
     let alice_handle = alice
-        .create_context(context_id_str, invite_params())
+        .create_context(context_id_str, invite_params(&alice.did))
         .await
         .unwrap();
     alice.add_member(&alice_handle, bob_did).await.unwrap();
@@ -381,7 +381,7 @@ async fn join_time_sender_key_distribution_uses_management_channel() {
     // `deliver_commit_blob`, which classifies it as Management and installs
     // Alice's sender key through the same gate-before-install path production uses.
     let handle = alice
-        .create_context(context_id_str, invite_params())
+        .create_context(context_id_str, invite_params(&alice.did))
         .await
         .unwrap();
     alice.add_member(&handle, bob_did).await.unwrap();

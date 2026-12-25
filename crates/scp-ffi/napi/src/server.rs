@@ -1565,9 +1565,9 @@ mod tests {
             .unwrap();
         let did = identity.did();
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:read"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         rt().block_on(crate::context::context_create_on(

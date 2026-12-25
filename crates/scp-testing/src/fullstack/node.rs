@@ -845,7 +845,7 @@ impl FullStackNode {
         let ctx_bytes = context_id_to_bytes(context_id);
         let _ = self.take_sent_ciphertexts();
         self.manager
-            .leave_context(handle, &self.did, &DID::from(member_did))
+            .leave_context(handle.context_id(), &self.did, &DID::from(member_did))
             .await?;
         let (_, commit) = self
             .take_sent_ciphertexts()

@@ -128,6 +128,14 @@ fn mock_resolver() -> KeyResolver {
     })
 }
 
+/// `ctx` whose members holding `GovernanceVote` are `voters`, the voters
+/// the `Majority` and `Unanimity` engines count (spec 05 §5.13.3).
+fn with_vote_holders(mut ctx: GovernanceContext, voters: &[scp_did::DID]) -> GovernanceContext {
+    ctx.quorum.vote_holders =
+        scp_core::context::governance::GovernanceRoster::vote_holders(voters).vote_holders;
+    ctx
+}
+
 fn governance_context(
     ctx_id: &str,
     members: &[(scp_did::DID, &str)],
@@ -553,18 +561,21 @@ async fn vote_wrong_signing_key() {
 #[tokio::test]
 async fn double_vote_rejected() {
     let voters = vec![alice_did(), bob_did(), carol_did()];
-    let mut engine = MajorityVoteEngine::new(voters, 86_400, 5000, mock_resolver()).unwrap();
+    let mut engine = MajorityVoteEngine::new(86_400, 5000, mock_resolver()).unwrap();
 
     let now = 1_700_000_000;
-    let ctx = governance_context(
-        "ctx-double-vote",
-        &[
-            (alice_did(), "member"),
-            (bob_did(), "member"),
-            (carol_did(), "member"),
-        ],
-        &[alice_did()],
-        now,
+    let ctx = with_vote_holders(
+        governance_context(
+            "ctx-double-vote",
+            &[
+                (alice_did(), "member"),
+                (bob_did(), "member"),
+                (carol_did(), "member"),
+            ],
+            &[alice_did()],
+            now,
+        ),
+        &voters,
     );
 
     let (proposal, _) = engine
@@ -601,18 +612,21 @@ async fn double_vote_rejected() {
 async fn voting_window_expired() {
     let voters = vec![alice_did(), bob_did(), carol_did()];
     // Voting window of 300 seconds (5 minutes)
-    let mut engine = MajorityVoteEngine::new(voters, 300, 5000, mock_resolver()).unwrap();
+    let mut engine = MajorityVoteEngine::new(300, 5000, mock_resolver()).unwrap();
 
     let now = 1_700_000_000;
-    let ctx = governance_context(
-        "ctx-expired-vote",
-        &[
-            (alice_did(), "member"),
-            (bob_did(), "member"),
-            (carol_did(), "member"),
-        ],
-        &[alice_did()],
-        now,
+    let ctx = with_vote_holders(
+        governance_context(
+            "ctx-expired-vote",
+            &[
+                (alice_did(), "member"),
+                (bob_did(), "member"),
+                (carol_did(), "member"),
+            ],
+            &[alice_did()],
+            now,
+        ),
+        &voters,
     );
 
     let (proposal, _) = engine
@@ -628,15 +642,18 @@ async fn voting_window_expired() {
         .unwrap();
 
     // Fast-forward past the voting window
-    let expired_ctx = governance_context(
-        "ctx-expired-vote",
-        &[
-            (alice_did(), "member"),
-            (bob_did(), "member"),
-            (carol_did(), "member"),
-        ],
-        &[alice_did()],
-        now + 301, // 301 seconds later, past the 300s window
+    let expired_ctx = with_vote_holders(
+        governance_context(
+            "ctx-expired-vote",
+            &[
+                (alice_did(), "member"),
+                (bob_did(), "member"),
+                (carol_did(), "member"),
+            ],
+            &[alice_did()],
+            now + 301, // 301 seconds later, past the 300s window
+        ),
+        &voters,
     );
 
     // Bob tries to vote after the window has expired — MajorityVoteEngine auto-resolves
@@ -661,18 +678,21 @@ async fn voting_window_expired() {
 #[tokio::test]
 async fn minority_cannot_block_majority() {
     let voters = vec![alice_did(), bob_did(), carol_did()];
-    let mut engine = MajorityVoteEngine::new(voters, 86_400, 5000, mock_resolver()).unwrap();
+    let mut engine = MajorityVoteEngine::new(86_400, 5000, mock_resolver()).unwrap();
 
     let now = 1_700_000_000;
-    let ctx = governance_context(
-        "ctx-minority-block",
-        &[
-            (alice_did(), "member"),
-            (bob_did(), "member"),
-            (carol_did(), "member"),
-        ],
-        &[alice_did()],
-        now,
+    let ctx = with_vote_holders(
+        governance_context(
+            "ctx-minority-block",
+            &[
+                (alice_did(), "member"),
+                (bob_did(), "member"),
+                (carol_did(), "member"),
+            ],
+            &[alice_did()],
+            now,
+        ),
+        &voters,
     );
 
     let (proposal, _) = engine

@@ -15,12 +15,14 @@
 //! See ADR-008 in `.docs/adrs/phase-2.md` for the base template specification
 //! and ADR-033 in `.docs/adrs/phase-3.md` for paid templates (§19.10).
 
+use scp_did::DID;
+
 use crate::provenance::CounterpartyPolicy;
 
+use super::governance::GovernanceModelConfig;
 use super::params::{
-    Capability, CeilingPolicy, ContextMode, ContextParams, FieldVisibility, GovernanceModel,
-    MemoryScope, MetadataVisibilityPolicy, ProjectionPolicy, ProjectionRule, PromotionPolicy,
-    TemplateId,
+    Capability, CeilingPolicy, ContextMode, ContextParams, FieldVisibility, MemoryScope,
+    MetadataVisibilityPolicy, ProjectionPolicy, ProjectionRule, PromotionPolicy, TemplateId,
 };
 
 // ---------------------------------------------------------------------------
@@ -281,20 +283,27 @@ const fn member_count_hidden_visibility() -> MetadataVisibilityPolicy {
 ///
 /// # Template definitions
 ///
-/// | Template | Mode | Ceiling | MemberBan | Metadata | Projection | TTL | Economic |
+/// | Template | Mode | Ceiling | `MemberBan` | Metadata | Projection | TTL | Economic |
 /// |----------|------|---------|-----------|----------|------------|-----|----------|
 /// | `BilateralEphemeral` | Encrypted | messages + ban | Yes | private | None | Required | None |
 /// | `BilateralPersistent` | Encrypted | messages + ban | Yes | private | None | Forbidden | None |
 /// | `Coordination` | Encrypted | messages + invoke + ban | Yes | private | None | Required | None |
 /// | `GroupDiscussion` | Encrypted | messages + invite + ban | Yes | group | None | Optional | None |
 /// | `PublicBroadcast` | Broadcast | messages + outlets | No | default | Public | Optional | None |
-/// | `GatedBroadcast` | Broadcast | messages + outlets | No | member_count_hidden | Gated | Optional | None |
+/// | `GatedBroadcast` | Broadcast | messages + outlets | No | `member_count_hidden` | Gated | Optional | None |
 /// | `OutletInterfaceTemplate` | Encrypted | messages + outlets + ban | Yes | default | None | Optional | None |
-/// | `PaidService` | Encrypted | messages + outlets + ban | Yes | member_count_hidden | None | Optional | Required (per_outlet_call) |
-/// | `PaidBroadcast` | Broadcast | messages | No | member_count_hidden | Gated | Optional | Required (per_period) |
+/// | `PaidService` | Encrypted | messages + outlets + ban | Yes | `member_count_hidden` | None | Optional | Required (`per_outlet_call`) |
+/// | `PaidBroadcast` | Broadcast | messages | No | `member_count_hidden` | Gated | Optional | Required (`per_period`) |
+///
+/// Every template governs under `SingleAdmin`, and at creation the admin is
+/// the creator (spec 05 §5.13.3), so the params name `creator` as
+/// `admin_did`.
 #[must_use]
 #[allow(clippy::too_many_lines)] // one arm per template variant; splitting hurts readability
-pub fn template_params(template_id: &TemplateId) -> ContextParams {
+pub fn template_params(template_id: &TemplateId, creator: &DID) -> ContextParams {
+    let governance = || GovernanceModelConfig::SingleAdmin {
+        admin_did: creator.clone(),
+    };
     match template_id {
         TemplateId::BilateralEphemeral => ContextParams {
             mode: ContextMode::Encrypted,
@@ -305,7 +314,7 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             outlets: Vec::new(),
             ttl: None,
             memory_scope: MemoryScope::Ephemeral,
-            governance: GovernanceModel::SingleAdmin,
+            governance: governance(),
             template_id: Some(TemplateId::BilateralEphemeral),
             economic_policy: None,
             metadata_visibility: private_encrypted_visibility(),
@@ -340,7 +349,7 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             outlets: Vec::new(),
             ttl: None,
             memory_scope: MemoryScope::Full,
-            governance: GovernanceModel::SingleAdmin,
+            governance: governance(),
             template_id: Some(TemplateId::BilateralPersistent),
             economic_policy: None,
             metadata_visibility: private_encrypted_visibility(),
@@ -375,7 +384,7 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             outlets: Vec::new(),
             ttl: None,
             memory_scope: MemoryScope::Summary,
-            governance: GovernanceModel::SingleAdmin,
+            governance: governance(),
             template_id: Some(TemplateId::Coordination),
             economic_policy: None,
             metadata_visibility: private_encrypted_visibility(),
@@ -410,7 +419,7 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             outlets: Vec::new(),
             ttl: None,
             memory_scope: MemoryScope::Full,
-            governance: GovernanceModel::SingleAdmin,
+            governance: governance(),
             template_id: Some(TemplateId::GroupDiscussion),
             economic_policy: None,
             metadata_visibility: group_discussion_visibility(),
@@ -445,7 +454,7 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             outlets: Vec::new(),
             ttl: None,
             memory_scope: MemoryScope::Full,
-            governance: GovernanceModel::SingleAdmin,
+            governance: governance(),
             template_id: Some(TemplateId::PublicBroadcast),
             economic_policy: None,
             metadata_visibility: MetadataVisibilityPolicy::default(),
@@ -483,7 +492,7 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             outlets: Vec::new(),
             ttl: None,
             memory_scope: MemoryScope::Full,
-            governance: GovernanceModel::SingleAdmin,
+            governance: governance(),
             template_id: Some(TemplateId::GatedBroadcast),
             economic_policy: None,
             metadata_visibility: member_count_hidden_visibility(),
@@ -521,7 +530,7 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             outlets: Vec::new(),
             ttl: None,
             memory_scope: MemoryScope::Full,
-            governance: GovernanceModel::SingleAdmin,
+            governance: governance(),
             template_id: Some(TemplateId::OutletInterfaceTemplate),
             economic_policy: None,
             metadata_visibility: MetadataVisibilityPolicy::default(),
@@ -558,7 +567,7 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             outlets: Vec::new(),
             ttl: None,
             memory_scope: MemoryScope::Full,
-            governance: GovernanceModel::SingleAdmin,
+            governance: governance(),
             template_id: Some(TemplateId::PaidService),
             economic_policy: None,
             metadata_visibility: member_count_hidden_visibility(),
@@ -595,7 +604,7 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             outlets: Vec::new(),
             ttl: None,
             memory_scope: MemoryScope::Full,
-            governance: GovernanceModel::SingleAdmin,
+            governance: governance(),
             template_id: Some(TemplateId::PaidBroadcast),
             economic_policy: None,
             metadata_visibility: member_count_hidden_visibility(),
@@ -636,7 +645,7 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
             outlets: Vec::new(),
             ttl: None,
             memory_scope: MemoryScope::Full,
-            governance: GovernanceModel::SingleAdmin,
+            governance: governance(),
             template_id: Some(TemplateId::HandleRegistry),
             economic_policy: None,
             metadata_visibility: MetadataVisibilityPolicy::default(),
@@ -672,13 +681,14 @@ pub fn template_params(template_id: &TemplateId) -> ContextParams {
 impl ContextParams {
     /// Constructs a [`ContextParams`] from a well-known template.
     ///
-    /// This is a convenience method equivalent to [`template_params`]. The
-    /// returned params have `ttl` set to `None`. For templates that require a
-    /// TTL (`BilateralEphemeral`, `Coordination`), the caller must set the
-    /// `ttl` field before passing to context creation.
+    /// This is a convenience method equivalent to [`template_params`], for
+    /// a context `creator` creates. The returned params have `ttl` set to
+    /// `None`. For templates that require a TTL (`BilateralEphemeral`,
+    /// `Coordination`), the caller must set the `ttl` field before passing
+    /// to context creation.
     #[must_use]
-    pub fn from_template(template_id: TemplateId) -> Self {
-        template_params(&template_id)
+    pub fn from_template(template_id: TemplateId, creator: &DID) -> Self {
+        template_params(&template_id, creator)
     }
 }
 
@@ -754,7 +764,17 @@ pub fn validate_against_template(params: &ContextParams) -> Result<(), TemplateE
         return Ok(());
     };
 
-    let expected = template_params(template_id);
+    // Every template governs under `SingleAdmin`; the admin is the creator,
+    // which context creation checks against the params' `admin_did`.
+    let GovernanceModelConfig::SingleAdmin { admin_did } = &params.governance else {
+        return Err(TemplateError::Mismatch {
+            template: *template_id,
+            field: "governance",
+            expected: "SingleAdmin".to_owned(),
+            actual: params.governance.model_name().to_owned(),
+        });
+    };
+    let expected = template_params(template_id, admin_did);
 
     // Mode
     if params.mode != expected.mode {
@@ -988,13 +1008,18 @@ mod tests {
 
     use super::*;
 
+    /// The creator the template and governance fixtures name.
+    fn creator() -> DID {
+        DID::from("did:dht:z6MkTemplateCreator")
+    }
+
     // -----------------------------------------------------------------------
     // template_params produces valid ContextParams for each template
     // -----------------------------------------------------------------------
 
     #[test]
     fn bilateral_ephemeral_params_have_correct_fields() {
-        let params = template_params(&TemplateId::BilateralEphemeral);
+        let params = template_params(&TemplateId::BilateralEphemeral, &creator());
         assert_eq!(params.mode, ContextMode::Encrypted);
         assert_eq!(params.ceiling.len(), 3);
         assert!(params.ceiling.iter().any(|c| c.name() == CAP_MESSAGES_READ));
@@ -1011,7 +1036,12 @@ mod tests {
         assert!(params.outlets.is_empty());
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Ephemeral);
-        assert_eq!(params.governance, GovernanceModel::SingleAdmin);
+        assert_eq!(
+            params.governance,
+            GovernanceModelConfig::SingleAdmin {
+                admin_did: creator()
+            }
+        );
         assert_eq!(params.template_id, Some(TemplateId::BilateralEphemeral));
         assert_eq!(params.metadata_visibility, private_encrypted_visibility());
         assert!(params.projection_policy.is_none());
@@ -1019,7 +1049,7 @@ mod tests {
 
     #[test]
     fn bilateral_persistent_params_have_correct_fields() {
-        let params = template_params(&TemplateId::BilateralPersistent);
+        let params = template_params(&TemplateId::BilateralPersistent, &creator());
         assert_eq!(params.mode, ContextMode::Encrypted);
         assert_eq!(params.ceiling.len(), 3);
         assert!(params.ceiling.iter().any(|c| c.name() == CAP_MESSAGES_READ));
@@ -1036,7 +1066,12 @@ mod tests {
         assert!(params.outlets.is_empty());
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Full);
-        assert_eq!(params.governance, GovernanceModel::SingleAdmin);
+        assert_eq!(
+            params.governance,
+            GovernanceModelConfig::SingleAdmin {
+                admin_did: creator()
+            }
+        );
         assert_eq!(params.template_id, Some(TemplateId::BilateralPersistent));
         assert_eq!(params.metadata_visibility, private_encrypted_visibility());
         assert!(params.projection_policy.is_none());
@@ -1044,7 +1079,7 @@ mod tests {
 
     #[test]
     fn coordination_params_have_correct_fields() {
-        let params = template_params(&TemplateId::Coordination);
+        let params = template_params(&TemplateId::Coordination, &creator());
         assert_eq!(params.mode, ContextMode::Encrypted);
         assert_eq!(params.ceiling.len(), 5);
         assert!(params.ceiling.iter().any(|c| c.name() == CAP_MESSAGES_READ));
@@ -1073,7 +1108,12 @@ mod tests {
         assert!(params.outlets.is_empty());
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Summary);
-        assert_eq!(params.governance, GovernanceModel::SingleAdmin);
+        assert_eq!(
+            params.governance,
+            GovernanceModelConfig::SingleAdmin {
+                admin_did: creator()
+            }
+        );
         assert_eq!(params.template_id, Some(TemplateId::Coordination));
         assert_eq!(params.metadata_visibility, private_encrypted_visibility());
         assert!(params.projection_policy.is_none());
@@ -1081,7 +1121,7 @@ mod tests {
 
     #[test]
     fn group_discussion_params_have_correct_fields() {
-        let params = template_params(&TemplateId::GroupDiscussion);
+        let params = template_params(&TemplateId::GroupDiscussion, &creator());
         assert_eq!(params.mode, ContextMode::Encrypted);
         assert_eq!(params.ceiling.len(), 4);
         assert!(params.ceiling.iter().any(|c| c.name() == CAP_MESSAGES_READ));
@@ -1099,7 +1139,12 @@ mod tests {
         assert!(params.outlets.is_empty());
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Full);
-        assert_eq!(params.governance, GovernanceModel::SingleAdmin);
+        assert_eq!(
+            params.governance,
+            GovernanceModelConfig::SingleAdmin {
+                admin_did: creator()
+            }
+        );
         assert_eq!(params.template_id, Some(TemplateId::GroupDiscussion));
         assert_eq!(params.metadata_visibility, group_discussion_visibility());
         assert!(params.projection_policy.is_none());
@@ -1107,7 +1152,7 @@ mod tests {
 
     #[test]
     fn public_broadcast_params_have_correct_fields() {
-        let params = template_params(&TemplateId::PublicBroadcast);
+        let params = template_params(&TemplateId::PublicBroadcast, &creator());
         assert_eq!(params.mode, ContextMode::Broadcast);
         assert_eq!(params.ceiling.len(), 8);
         assert!(params.ceiling.iter().any(|c| c.name() == CAP_MESSAGES_READ));
@@ -1142,7 +1187,12 @@ mod tests {
         assert!(params.outlets.is_empty());
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Full);
-        assert_eq!(params.governance, GovernanceModel::SingleAdmin);
+        assert_eq!(
+            params.governance,
+            GovernanceModelConfig::SingleAdmin {
+                admin_did: creator()
+            }
+        );
         assert_eq!(params.template_id, Some(TemplateId::PublicBroadcast));
         assert_eq!(
             params.metadata_visibility,
@@ -1159,7 +1209,7 @@ mod tests {
 
     #[test]
     fn gated_broadcast_params_have_correct_fields() {
-        let params = template_params(&TemplateId::GatedBroadcast);
+        let params = template_params(&TemplateId::GatedBroadcast, &creator());
         assert_eq!(params.mode, ContextMode::Broadcast);
         assert_eq!(params.ceiling.len(), 8);
         assert!(params.ceiling.iter().any(|c| c.name() == CAP_MESSAGES_READ));
@@ -1194,7 +1244,12 @@ mod tests {
         assert!(params.outlets.is_empty());
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Full);
-        assert_eq!(params.governance, GovernanceModel::SingleAdmin);
+        assert_eq!(
+            params.governance,
+            GovernanceModelConfig::SingleAdmin {
+                admin_did: creator()
+            }
+        );
         assert_eq!(params.template_id, Some(TemplateId::GatedBroadcast));
         assert_eq!(params.metadata_visibility, member_count_hidden_visibility());
         assert_eq!(
@@ -1222,46 +1277,46 @@ mod tests {
 
     #[test]
     fn validate_bilateral_ephemeral_with_ttl_passes() {
-        let mut params = template_params(&TemplateId::BilateralEphemeral);
+        let mut params = template_params(&TemplateId::BilateralEphemeral, &creator());
         params.ttl = Some(Duration::from_hours(1));
         assert!(validate_against_template(&params).is_ok());
     }
 
     #[test]
     fn validate_bilateral_persistent_without_ttl_passes() {
-        let params = template_params(&TemplateId::BilateralPersistent);
+        let params = template_params(&TemplateId::BilateralPersistent, &creator());
         assert!(validate_against_template(&params).is_ok());
     }
 
     #[test]
     fn validate_coordination_with_ttl_passes() {
-        let mut params = template_params(&TemplateId::Coordination);
+        let mut params = template_params(&TemplateId::Coordination, &creator());
         params.ttl = Some(Duration::from_hours(2));
         assert!(validate_against_template(&params).is_ok());
     }
 
     #[test]
     fn validate_group_discussion_without_ttl_passes() {
-        let params = template_params(&TemplateId::GroupDiscussion);
+        let params = template_params(&TemplateId::GroupDiscussion, &creator());
         assert!(validate_against_template(&params).is_ok());
     }
 
     #[test]
     fn validate_group_discussion_with_ttl_passes() {
-        let mut params = template_params(&TemplateId::GroupDiscussion);
+        let mut params = template_params(&TemplateId::GroupDiscussion, &creator());
         params.ttl = Some(Duration::from_hours(24));
         assert!(validate_against_template(&params).is_ok());
     }
 
     #[test]
     fn validate_public_broadcast_without_ttl_passes() {
-        let params = template_params(&TemplateId::PublicBroadcast);
+        let params = template_params(&TemplateId::PublicBroadcast, &creator());
         assert!(validate_against_template(&params).is_ok());
     }
 
     #[test]
     fn validate_gated_broadcast_without_ttl_passes() {
-        let params = template_params(&TemplateId::GatedBroadcast);
+        let params = template_params(&TemplateId::GatedBroadcast, &creator());
         assert!(validate_against_template(&params).is_ok());
     }
 
@@ -1271,7 +1326,7 @@ mod tests {
 
     #[test]
     fn validate_bilateral_ephemeral_without_ttl_returns_ttl_required() {
-        let params = template_params(&TemplateId::BilateralEphemeral);
+        let params = template_params(&TemplateId::BilateralEphemeral, &creator());
         // ttl is None, but template requires it
         let err = validate_against_template(&params).unwrap_err();
         assert!(matches!(err, TemplateError::TtlRequired { .. }));
@@ -1279,14 +1334,14 @@ mod tests {
 
     #[test]
     fn validate_coordination_without_ttl_returns_ttl_required() {
-        let params = template_params(&TemplateId::Coordination);
+        let params = template_params(&TemplateId::Coordination, &creator());
         let err = validate_against_template(&params).unwrap_err();
         assert!(matches!(err, TemplateError::TtlRequired { .. }));
     }
 
     #[test]
     fn validate_bilateral_persistent_with_ttl_returns_ttl_forbidden() {
-        let mut params = template_params(&TemplateId::BilateralPersistent);
+        let mut params = template_params(&TemplateId::BilateralPersistent, &creator());
         params.ttl = Some(Duration::from_mins(5));
         let err = validate_against_template(&params).unwrap_err();
         assert!(matches!(err, TemplateError::TtlForbidden { .. }));
@@ -1294,14 +1349,14 @@ mod tests {
 
     #[test]
     fn validate_public_broadcast_with_ttl_passes() {
-        let mut params = template_params(&TemplateId::PublicBroadcast);
+        let mut params = template_params(&TemplateId::PublicBroadcast, &creator());
         params.ttl = Some(Duration::from_mins(10));
         assert!(validate_against_template(&params).is_ok());
     }
 
     #[test]
     fn validate_gated_broadcast_with_ttl_passes() {
-        let mut params = template_params(&TemplateId::GatedBroadcast);
+        let mut params = template_params(&TemplateId::GatedBroadcast, &creator());
         params.ttl = Some(Duration::from_mins(10));
         assert!(validate_against_template(&params).is_ok());
     }
@@ -1312,7 +1367,7 @@ mod tests {
 
     #[test]
     fn validate_rejects_wrong_mode() {
-        let mut params = template_params(&TemplateId::BilateralEphemeral);
+        let mut params = template_params(&TemplateId::BilateralEphemeral, &creator());
         params.ttl = Some(Duration::from_mins(5));
         params.mode = ContextMode::Broadcast;
         let err = validate_against_template(&params).unwrap_err();
@@ -1321,7 +1376,7 @@ mod tests {
 
     #[test]
     fn validate_rejects_wrong_ceiling() {
-        let mut params = template_params(&TemplateId::BilateralEphemeral);
+        let mut params = template_params(&TemplateId::BilateralEphemeral, &creator());
         params.ttl = Some(Duration::from_mins(5));
         params.ceiling.push(Capability::OutletCallAll);
         let err = validate_against_template(&params).unwrap_err();
@@ -1336,7 +1391,7 @@ mod tests {
 
     #[test]
     fn validate_rejects_wrong_ceiling_policy() {
-        let mut params = template_params(&TemplateId::BilateralEphemeral);
+        let mut params = template_params(&TemplateId::BilateralEphemeral, &creator());
         params.ttl = Some(Duration::from_mins(5));
         params.ceiling_policy = CeilingPolicy::Governed;
         let err = validate_against_template(&params).unwrap_err();
@@ -1351,7 +1406,7 @@ mod tests {
 
     #[test]
     fn validate_rejects_wrong_promotion_policy() {
-        let mut params = template_params(&TemplateId::BilateralEphemeral);
+        let mut params = template_params(&TemplateId::BilateralEphemeral, &creator());
         params.ttl = Some(Duration::from_mins(5));
         params.promotion_policy = PromotionPolicy::Promotable;
         let err = validate_against_template(&params).unwrap_err();
@@ -1366,7 +1421,7 @@ mod tests {
 
     #[test]
     fn validate_rejects_wrong_memory_scope() {
-        let mut params = template_params(&TemplateId::BilateralEphemeral);
+        let mut params = template_params(&TemplateId::BilateralEphemeral, &creator());
         params.ttl = Some(Duration::from_mins(5));
         params.memory_scope = MemoryScope::Full;
         let err = validate_against_template(&params).unwrap_err();
@@ -1381,7 +1436,7 @@ mod tests {
 
     #[test]
     fn validate_rejects_empty_ceiling_for_template() {
-        let mut params = template_params(&TemplateId::Coordination);
+        let mut params = template_params(&TemplateId::Coordination, &creator());
         params.ttl = Some(Duration::from_mins(5));
         params.ceiling = Vec::new();
         let err = validate_against_template(&params).unwrap_err();
@@ -1400,7 +1455,7 @@ mod tests {
 
     #[test]
     fn validate_accepts_ceiling_in_different_order() {
-        let mut params = template_params(&TemplateId::BilateralEphemeral);
+        let mut params = template_params(&TemplateId::BilateralEphemeral, &creator());
         params.ttl = Some(Duration::from_mins(5));
         // Reverse the ceiling order
         params.ceiling = vec![
@@ -1484,7 +1539,7 @@ mod tests {
             TemplateId::HandleRegistry,
         ];
         for variant in &variants {
-            let params = template_params(variant);
+            let params = template_params(variant, &creator());
             assert_eq!(
                 params.template_id.as_ref(),
                 Some(variant),
@@ -1537,15 +1592,15 @@ mod tests {
     #[test]
     fn broadcast_templates_use_broadcast_mode() {
         assert_eq!(
-            template_params(&TemplateId::PublicBroadcast).mode,
+            template_params(&TemplateId::PublicBroadcast, &creator()).mode,
             ContextMode::Broadcast
         );
         assert_eq!(
-            template_params(&TemplateId::GatedBroadcast).mode,
+            template_params(&TemplateId::GatedBroadcast, &creator()).mode,
             ContextMode::Broadcast
         );
         assert_eq!(
-            template_params(&TemplateId::PaidBroadcast).mode,
+            template_params(&TemplateId::PaidBroadcast, &creator()).mode,
             ContextMode::Broadcast
         );
     }
@@ -1553,27 +1608,27 @@ mod tests {
     #[test]
     fn encrypted_templates_use_encrypted_mode() {
         assert_eq!(
-            template_params(&TemplateId::BilateralEphemeral).mode,
+            template_params(&TemplateId::BilateralEphemeral, &creator()).mode,
             ContextMode::Encrypted
         );
         assert_eq!(
-            template_params(&TemplateId::BilateralPersistent).mode,
+            template_params(&TemplateId::BilateralPersistent, &creator()).mode,
             ContextMode::Encrypted
         );
         assert_eq!(
-            template_params(&TemplateId::Coordination).mode,
+            template_params(&TemplateId::Coordination, &creator()).mode,
             ContextMode::Encrypted
         );
         assert_eq!(
-            template_params(&TemplateId::GroupDiscussion).mode,
+            template_params(&TemplateId::GroupDiscussion, &creator()).mode,
             ContextMode::Encrypted
         );
         assert_eq!(
-            template_params(&TemplateId::PaidService).mode,
+            template_params(&TemplateId::PaidService, &creator()).mode,
             ContextMode::Encrypted
         );
         assert_eq!(
-            template_params(&TemplateId::HandleRegistry).mode,
+            template_params(&TemplateId::HandleRegistry, &creator()).mode,
             ContextMode::Encrypted
         );
     }
@@ -1585,7 +1640,7 @@ mod tests {
     #[test]
     fn validate_rejects_bilateral_ephemeral_params_with_persistent_template_id() {
         // Start from BilateralEphemeral params but label as BilateralPersistent.
-        let mut params = template_params(&TemplateId::BilateralEphemeral);
+        let mut params = template_params(&TemplateId::BilateralEphemeral, &creator());
         params.template_id = Some(TemplateId::BilateralPersistent);
         // BilateralPersistent expects Full memory, but BilateralEphemeral has Ephemeral.
         let err = validate_against_template(&params).unwrap_err();
@@ -1595,7 +1650,7 @@ mod tests {
     #[test]
     fn validate_rejects_coordination_params_with_bilateral_template_id() {
         // Coordination has 3 ceiling caps but BilateralEphemeral expects 2.
-        let mut params = template_params(&TemplateId::Coordination);
+        let mut params = template_params(&TemplateId::Coordination, &creator());
         params.ttl = Some(Duration::from_mins(5));
         params.template_id = Some(TemplateId::BilateralEphemeral);
         let err = validate_against_template(&params).unwrap_err();
@@ -1621,8 +1676,8 @@ mod tests {
             TemplateId::HandleRegistry,
         ];
         for variant in &variants {
-            let from_method = ContextParams::from_template(*variant);
-            let from_fn = template_params(variant);
+            let from_method = ContextParams::from_template(*variant, &creator());
+            let from_fn = template_params(variant, &creator());
             assert_eq!(
                 from_method, from_fn,
                 "from_template mismatch for {variant:?}"
@@ -1632,7 +1687,7 @@ mod tests {
 
     #[test]
     fn from_template_bilateral_ephemeral_produces_valid_params() {
-        let params = ContextParams::from_template(TemplateId::BilateralEphemeral);
+        let params = ContextParams::from_template(TemplateId::BilateralEphemeral, &creator());
         assert_eq!(params.mode, ContextMode::Encrypted);
         assert_eq!(params.memory_scope, MemoryScope::Ephemeral);
         assert_eq!(params.template_id, Some(TemplateId::BilateralEphemeral));
@@ -1640,7 +1695,7 @@ mod tests {
 
     #[test]
     fn from_template_bilateral_persistent_produces_valid_params() {
-        let params = ContextParams::from_template(TemplateId::BilateralPersistent);
+        let params = ContextParams::from_template(TemplateId::BilateralPersistent, &creator());
         assert_eq!(params.mode, ContextMode::Encrypted);
         assert_eq!(params.memory_scope, MemoryScope::Full);
         assert_eq!(params.template_id, Some(TemplateId::BilateralPersistent));
@@ -1648,7 +1703,7 @@ mod tests {
 
     #[test]
     fn from_template_coordination_produces_valid_params() {
-        let params = ContextParams::from_template(TemplateId::Coordination);
+        let params = ContextParams::from_template(TemplateId::Coordination, &creator());
         assert_eq!(params.mode, ContextMode::Encrypted);
         assert_eq!(params.ceiling.len(), 5);
         assert_eq!(params.memory_scope, MemoryScope::Summary);
@@ -1657,7 +1712,7 @@ mod tests {
 
     #[test]
     fn from_template_group_discussion_produces_valid_params() {
-        let params = ContextParams::from_template(TemplateId::GroupDiscussion);
+        let params = ContextParams::from_template(TemplateId::GroupDiscussion, &creator());
         assert_eq!(params.mode, ContextMode::Encrypted);
         assert_eq!(params.ceiling.len(), 4);
         assert_eq!(params.promotion_policy, PromotionPolicy::Promotable);
@@ -1667,7 +1722,7 @@ mod tests {
 
     #[test]
     fn from_template_public_broadcast_produces_valid_params() {
-        let params = ContextParams::from_template(TemplateId::PublicBroadcast);
+        let params = ContextParams::from_template(TemplateId::PublicBroadcast, &creator());
         assert_eq!(params.mode, ContextMode::Broadcast);
         assert_eq!(params.ceiling.len(), 8);
         assert_eq!(params.memory_scope, MemoryScope::Full);
@@ -1676,7 +1731,7 @@ mod tests {
 
     #[test]
     fn from_template_gated_broadcast_produces_valid_params() {
-        let params = ContextParams::from_template(TemplateId::GatedBroadcast);
+        let params = ContextParams::from_template(TemplateId::GatedBroadcast, &creator());
         assert_eq!(params.mode, ContextMode::Broadcast);
         assert_eq!(params.ceiling.len(), 8);
         assert_eq!(params.memory_scope, MemoryScope::Full);
@@ -1689,7 +1744,7 @@ mod tests {
 
     #[test]
     fn validate_rejects_unexpected_roles() {
-        let mut params = template_params(&TemplateId::BilateralEphemeral);
+        let mut params = template_params(&TemplateId::BilateralEphemeral, &creator());
         params.ttl = Some(Duration::from_mins(5));
         params.roles = vec![super::super::roles::RoleDefinition {
             name: "smuggled".to_owned(),
@@ -1706,7 +1761,7 @@ mod tests {
 
     #[test]
     fn validate_rejects_unexpected_outlets() {
-        let mut params = template_params(&TemplateId::BilateralEphemeral);
+        let mut params = template_params(&TemplateId::BilateralEphemeral, &creator());
         params.ttl = Some(Duration::from_mins(5));
         params.outlets = vec![super::super::outlets::OutletRegistrationTerms {
             outlet_id: "rogue-outlet".to_owned(),
@@ -1760,7 +1815,7 @@ mod tests {
         use super::super::ContextError;
 
         // BilateralEphemeral requires TTL but template_params returns ttl=None.
-        let params = template_params(&TemplateId::BilateralEphemeral);
+        let params = template_params(&TemplateId::BilateralEphemeral, &creator());
         let result: Result<(), ContextError> =
             validate_against_template(&params).map_err(ContextError::from);
         assert!(result.is_err());
@@ -1819,7 +1874,7 @@ mod tests {
 
     #[test]
     fn paid_service_params_have_correct_fields() {
-        let params = template_params(&TemplateId::PaidService);
+        let params = template_params(&TemplateId::PaidService, &creator());
         assert_eq!(params.mode, ContextMode::Encrypted);
         assert_eq!(params.ceiling.len(), 6);
         assert!(params.ceiling.iter().any(|c| c.name() == CAP_MESSAGES_READ));
@@ -1854,7 +1909,12 @@ mod tests {
         assert!(params.outlets.is_empty());
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Full);
-        assert_eq!(params.governance, GovernanceModel::SingleAdmin);
+        assert_eq!(
+            params.governance,
+            GovernanceModelConfig::SingleAdmin {
+                admin_did: creator()
+            }
+        );
         assert_eq!(params.template_id, Some(TemplateId::PaidService));
         // economic_policy is None in template defaults; caller must supply it.
         assert!(params.economic_policy.is_none());
@@ -1868,7 +1928,7 @@ mod tests {
 
     #[test]
     fn paid_broadcast_params_have_correct_fields() {
-        let params = template_params(&TemplateId::PaidBroadcast);
+        let params = template_params(&TemplateId::PaidBroadcast, &creator());
         assert_eq!(params.mode, ContextMode::Broadcast);
         assert_eq!(params.ceiling.len(), 5);
         assert!(params.ceiling.iter().any(|c| c.name() == CAP_MESSAGES_READ));
@@ -1885,7 +1945,12 @@ mod tests {
         assert!(params.outlets.is_empty());
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Full);
-        assert_eq!(params.governance, GovernanceModel::SingleAdmin);
+        assert_eq!(
+            params.governance,
+            GovernanceModelConfig::SingleAdmin {
+                admin_did: creator()
+            }
+        );
         assert_eq!(params.template_id, Some(TemplateId::PaidBroadcast));
         assert!(params.economic_policy.is_none());
         assert_eq!(params.metadata_visibility, member_count_hidden_visibility());
@@ -1904,14 +1969,14 @@ mod tests {
 
     #[test]
     fn validate_paid_service_with_valid_economic_policy_passes() {
-        let mut params = template_params(&TemplateId::PaidService);
+        let mut params = template_params(&TemplateId::PaidService, &creator());
         params.economic_policy = Some(paid_service_policy());
         assert!(validate_against_template(&params).is_ok());
     }
 
     #[test]
     fn validate_paid_service_with_ttl_passes() {
-        let mut params = template_params(&TemplateId::PaidService);
+        let mut params = template_params(&TemplateId::PaidService, &creator());
         params.economic_policy = Some(paid_service_policy());
         params.ttl = Some(Duration::from_hours(1));
         assert!(validate_against_template(&params).is_ok());
@@ -1923,7 +1988,7 @@ mod tests {
 
     #[test]
     fn validate_paid_service_without_economic_policy_rejected() {
-        let params = template_params(&TemplateId::PaidService);
+        let params = template_params(&TemplateId::PaidService, &creator());
         // economic_policy is None (not supplied)
         let err = validate_against_template(&params).unwrap_err();
         assert!(
@@ -1938,7 +2003,7 @@ mod tests {
 
     #[test]
     fn validate_paid_service_without_per_outlet_call_rejected() {
-        let mut params = template_params(&TemplateId::PaidService);
+        let mut params = template_params(&TemplateId::PaidService, &creator());
         let mut policy = paid_service_policy();
         policy.cost_schedule.per_outlet_call = None;
         params.economic_policy = Some(policy);
@@ -1961,7 +2026,7 @@ mod tests {
 
     #[test]
     fn validate_paid_broadcast_with_valid_economic_policy_passes() {
-        let mut params = template_params(&TemplateId::PaidBroadcast);
+        let mut params = template_params(&TemplateId::PaidBroadcast, &creator());
         params.economic_policy = Some(paid_broadcast_policy());
         assert!(validate_against_template(&params).is_ok());
     }
@@ -1977,7 +2042,7 @@ mod tests {
     /// The parameters of broadcast template `id`, with the economic policy
     /// the paid-broadcast template requires.
     fn broadcast_template_params(id: TemplateId) -> ContextParams {
-        let mut params = template_params(&id);
+        let mut params = template_params(&id, &creator());
         if id == TemplateId::PaidBroadcast {
             params.economic_policy = Some(paid_broadcast_policy());
         }
@@ -2000,7 +2065,7 @@ mod tests {
             validate_against_template(&params).unwrap();
             let state = crate::context::roles::ContextRoleState::from_genesis(
                 "ctx-broadcast",
-                "did:dht:creator",
+                creator().as_ref(),
                 &params,
                 &scp_clock::SystemClock,
             )
@@ -2008,7 +2073,7 @@ mod tests {
             for cap in &CREATOR_RIGHTS {
                 assert!(params.ceiling.contains(cap), "{id:?} ceiling lacks {cap}");
                 assert!(
-                    state.member_has_capability("did:dht:creator", cap),
+                    state.member_has_capability(creator().as_ref(), cap),
                     "{id:?}: the creator's admin role lacks {cap}"
                 );
             }
@@ -2044,7 +2109,7 @@ mod tests {
 
     #[test]
     fn validate_paid_broadcast_with_ttl_passes() {
-        let mut params = template_params(&TemplateId::PaidBroadcast);
+        let mut params = template_params(&TemplateId::PaidBroadcast, &creator());
         params.economic_policy = Some(paid_broadcast_policy());
         params.ttl = Some(Duration::from_hours(24));
         assert!(validate_against_template(&params).is_ok());
@@ -2056,7 +2121,7 @@ mod tests {
 
     #[test]
     fn validate_paid_broadcast_without_economic_policy_rejected() {
-        let params = template_params(&TemplateId::PaidBroadcast);
+        let params = template_params(&TemplateId::PaidBroadcast, &creator());
         let err = validate_against_template(&params).unwrap_err();
         assert!(
             matches!(err, TemplateError::EconomicPolicyRequired { .. }),
@@ -2070,7 +2135,7 @@ mod tests {
 
     #[test]
     fn validate_paid_broadcast_without_per_period_rejected() {
-        let mut params = template_params(&TemplateId::PaidBroadcast);
+        let mut params = template_params(&TemplateId::PaidBroadcast, &creator());
         let mut policy = paid_broadcast_policy();
         policy.cost_schedule.per_period = None;
         params.economic_policy = Some(policy);
@@ -2162,23 +2227,33 @@ mod tests {
 
     #[test]
     fn from_template_paid_service_produces_valid_params() {
-        let params = ContextParams::from_template(TemplateId::PaidService);
+        let params = ContextParams::from_template(TemplateId::PaidService, &creator());
         assert_eq!(params.mode, ContextMode::Encrypted);
         assert_eq!(params.ceiling.len(), 6);
         assert_eq!(params.memory_scope, MemoryScope::Full);
         assert_eq!(params.ceiling_policy, CeilingPolicy::Immutable);
-        assert_eq!(params.governance, GovernanceModel::SingleAdmin);
+        assert_eq!(
+            params.governance,
+            GovernanceModelConfig::SingleAdmin {
+                admin_did: creator()
+            }
+        );
         assert_eq!(params.template_id, Some(TemplateId::PaidService));
     }
 
     #[test]
     fn from_template_paid_broadcast_produces_valid_params() {
-        let params = ContextParams::from_template(TemplateId::PaidBroadcast);
+        let params = ContextParams::from_template(TemplateId::PaidBroadcast, &creator());
         assert_eq!(params.mode, ContextMode::Broadcast);
         assert_eq!(params.ceiling.len(), 5);
         assert_eq!(params.memory_scope, MemoryScope::Full);
         assert_eq!(params.ceiling_policy, CeilingPolicy::Immutable);
-        assert_eq!(params.governance, GovernanceModel::SingleAdmin);
+        assert_eq!(
+            params.governance,
+            GovernanceModelConfig::SingleAdmin {
+                admin_did: creator()
+            }
+        );
         assert_eq!(params.template_id, Some(TemplateId::PaidBroadcast));
     }
 
@@ -2190,7 +2265,7 @@ mod tests {
     fn economic_policy_required_error_converts_to_context_error() {
         use super::super::ContextError;
 
-        let params = template_params(&TemplateId::PaidService);
+        let params = template_params(&TemplateId::PaidService, &creator());
         let result: Result<(), ContextError> =
             validate_against_template(&params).map_err(ContextError::from);
         assert!(result.is_err());
@@ -2217,7 +2292,7 @@ mod tests {
             TemplateId::HandleRegistry,
         ];
         for tid in &encrypted_templates {
-            let params = template_params(tid);
+            let params = template_params(tid, &creator());
             assert!(
                 params.ceiling.iter().any(|c| c.name() == CAP_MEMBER_BAN),
                 "encrypted template {tid:?} should include member:ban in ceiling"
@@ -2233,7 +2308,7 @@ mod tests {
             TemplateId::PaidBroadcast,
         ];
         for tid in &broadcast_templates {
-            let params = template_params(tid);
+            let params = template_params(tid, &creator());
             assert!(
                 !params.ceiling.iter().any(|c| c.name() == CAP_MEMBER_BAN),
                 "broadcast template {tid:?} should NOT include member:ban in ceiling"
@@ -2254,7 +2329,7 @@ mod tests {
         ];
         let expected = private_encrypted_visibility();
         for tid in &private_templates {
-            let params = template_params(tid);
+            let params = template_params(tid, &creator());
             assert_eq!(
                 params.metadata_visibility, expected,
                 "template {tid:?} should have private encrypted visibility"
@@ -2264,7 +2339,7 @@ mod tests {
 
     #[test]
     fn group_discussion_has_group_visibility() {
-        let params = template_params(&TemplateId::GroupDiscussion);
+        let params = template_params(&TemplateId::GroupDiscussion, &creator());
         let expected = group_discussion_visibility();
         assert_eq!(params.metadata_visibility, expected);
         // Verify specific fields
@@ -2284,7 +2359,7 @@ mod tests {
 
     #[test]
     fn public_broadcast_has_all_pre_join_visibility() {
-        let params = template_params(&TemplateId::PublicBroadcast);
+        let params = template_params(&TemplateId::PublicBroadcast, &creator());
         assert_eq!(
             params.metadata_visibility,
             MetadataVisibilityPolicy::default()
@@ -2293,7 +2368,7 @@ mod tests {
 
     #[test]
     fn outlet_interface_has_all_pre_join_visibility() {
-        let params = template_params(&TemplateId::OutletInterfaceTemplate);
+        let params = template_params(&TemplateId::OutletInterfaceTemplate, &creator());
         assert_eq!(
             params.metadata_visibility,
             MetadataVisibilityPolicy::default()
@@ -2302,7 +2377,7 @@ mod tests {
 
     #[test]
     fn gated_broadcast_has_member_count_hidden_visibility() {
-        let params = template_params(&TemplateId::GatedBroadcast);
+        let params = template_params(&TemplateId::GatedBroadcast, &creator());
         assert_eq!(
             params.metadata_visibility.member_count,
             FieldVisibility::MemberOnly
@@ -2317,13 +2392,13 @@ mod tests {
 
     #[test]
     fn paid_service_has_member_count_hidden_visibility() {
-        let params = template_params(&TemplateId::PaidService);
+        let params = template_params(&TemplateId::PaidService, &creator());
         assert_eq!(params.metadata_visibility, member_count_hidden_visibility());
     }
 
     #[test]
     fn paid_broadcast_has_member_count_hidden_visibility() {
-        let params = template_params(&TemplateId::PaidBroadcast);
+        let params = template_params(&TemplateId::PaidBroadcast, &creator());
         assert_eq!(params.metadata_visibility, member_count_hidden_visibility());
     }
 
@@ -2343,7 +2418,7 @@ mod tests {
             TemplateId::HandleRegistry,
         ];
         for tid in &encrypted_templates {
-            let params = template_params(tid);
+            let params = template_params(tid, &creator());
             assert!(
                 params.projection_policy.is_none(),
                 "encrypted template {tid:?} should have no projection_policy"
@@ -2353,7 +2428,7 @@ mod tests {
 
     #[test]
     fn public_broadcast_has_public_projection_policy() {
-        let params = template_params(&TemplateId::PublicBroadcast);
+        let params = template_params(&TemplateId::PublicBroadcast, &creator());
         let policy = params.projection_policy.unwrap();
         assert_eq!(policy.default_rule, ProjectionRule::Public);
         assert!(policy.overrides.is_empty());
@@ -2361,7 +2436,7 @@ mod tests {
 
     #[test]
     fn gated_broadcast_has_gated_projection_policy() {
-        let params = template_params(&TemplateId::GatedBroadcast);
+        let params = template_params(&TemplateId::GatedBroadcast, &creator());
         let policy = params.projection_policy.unwrap();
         assert_eq!(policy.default_rule, ProjectionRule::Gated);
         assert!(policy.overrides.is_empty());
@@ -2369,7 +2444,7 @@ mod tests {
 
     #[test]
     fn paid_broadcast_has_gated_projection_policy() {
-        let params = template_params(&TemplateId::PaidBroadcast);
+        let params = template_params(&TemplateId::PaidBroadcast, &creator());
         let policy = params.projection_policy.unwrap();
         assert_eq!(policy.default_rule, ProjectionRule::Gated);
         assert!(policy.overrides.is_empty());
@@ -2441,7 +2516,7 @@ mod tests {
 
     #[test]
     fn validate_rejects_wrong_metadata_visibility() {
-        let mut params = template_params(&TemplateId::BilateralEphemeral);
+        let mut params = template_params(&TemplateId::BilateralEphemeral, &creator());
         params.ttl = Some(Duration::from_mins(5));
         // Set all-PreJoin visibility (the default), which does not match the
         // private_encrypted_visibility expected by BilateralEphemeral.
@@ -2462,7 +2537,7 @@ mod tests {
 
     #[test]
     fn validate_rejects_wrong_projection_policy_for_broadcast() {
-        let mut params = template_params(&TemplateId::PublicBroadcast);
+        let mut params = template_params(&TemplateId::PublicBroadcast, &creator());
         // PublicBroadcast expects Public projection, set to Gated.
         params.projection_policy = Some(ProjectionPolicy {
             default_rule: ProjectionRule::Gated,
@@ -2480,7 +2555,7 @@ mod tests {
 
     #[test]
     fn validate_rejects_projection_policy_on_encrypted_template() {
-        let mut params = template_params(&TemplateId::BilateralEphemeral);
+        let mut params = template_params(&TemplateId::BilateralEphemeral, &creator());
         params.ttl = Some(Duration::from_mins(5));
         // BilateralEphemeral expects projection_policy: None
         params.projection_policy = Some(ProjectionPolicy {

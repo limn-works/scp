@@ -274,7 +274,7 @@ async fn create_context(
         hex::encode(context_id),
         scp_protocol::context::ContextParams {
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ..scp_protocol::context::ContextParams::for_test()
+            ..scp_protocol::context::ContextParams::for_test_by(&identity)
         },
         identity,
         Some(pseudonym),
@@ -405,7 +405,7 @@ async fn join_triggers_exactly_one_reregistration_on_affected_relay() -> TestRes
     );
 
     Box::pin(sup.join_context(
-        &handle_a,
+        handle_a.context_id(),
         KeyPackage::mock(DID("did:dht:z6MkPushRegistrarJoiner".to_owned())),
         None,
         Some(PSEUDONYM_A_NEW),
@@ -436,7 +436,7 @@ async fn foreign_member_join_triggers_no_publish() -> TestResult {
     expect_publishes(&mut rx, 2).await?;
 
     Box::pin(sup.join_context(
-        &handle_a,
+        handle_a.context_id(),
         KeyPackage::mock(DID("did:dht:z6MkPushRegistrarForeign".to_owned())),
         None,
         None,
