@@ -818,6 +818,51 @@ impl GuardedConnection {
         drop(guard);
         closed
     }
+
+    /// Ends the connection and reports how it ended: closed, or leaked with
+    /// `mem::forget`, which keeps its file lock until the process exits
+    /// (spec §17.6, "A refused close keeps the lock"). Where [`close`](Self::close)
+    /// keeps a connection `SQLite` refuses to close, this forgets it itself,
+    /// so the report is exact; [`Drop`] forgets it too, without a report.
+    ///
+    /// A connection already closed reports [`ConnectionEnd::Closed`]. Once
+    /// the fence has begun, the connection is leaked without running
+    /// `SQLCipher` code, and the report is [`ConnectionEnd::Leaked`] holding
+    /// [`PoolsError::ProcessExiting`].
+    #[must_use]
+    pub fn close_or_leak(self) -> ConnectionEnd {
+        let mut guard = lock_recovering(&self.slot.conn);
+        let end = match guard.take() {
+            None => ConnectionEnd::Closed,
+            Some(conn) if self.fence.exiting.is_set() => {
+                std::mem::forget(conn);
+                ConnectionEnd::Leaked(PoolsError::ProcessExiting)
+            }
+            Some(conn) => match conn.close() {
+                Ok(()) => ConnectionEnd::Closed,
+                Err((conn, e)) => {
+                    std::mem::forget(conn);
+                    ConnectionEnd::Leaked(PoolsError::Close(e))
+                }
+            },
+        };
+        // The lock is held until the close above has returned (struct docs);
+        // the slot now holds no connection, so the drop of `self` runs no
+        // `SQLite` code.
+        drop(guard);
+        end
+    }
+}
+
+/// How [`GuardedConnection::close_or_leak`] ended a connection.
+#[derive(Debug)]
+pub enum ConnectionEnd {
+    /// The connection is closed and its file lock released.
+    Closed,
+    /// The connection was leaked: its file lock stays held until the process
+    /// exits. Holds why it was not closed: [`PoolsError::Close`] when `SQLite`
+    /// refused, [`PoolsError::ProcessExiting`] once the fence had begun.
+    Leaked(PoolsError),
 }
 
 impl Drop for GuardedConnection {
@@ -2197,5 +2242,76 @@ mod tests {
             assert!(elapsed >= EXIT_GRACE && elapsed < EXIT_LIMIT, "{elapsed:?}");
             Ok(())
         })
+    }
+
+    /// The consuming close reports `Closed` for a plain connection, whose
+    /// file then opens again.
+    #[test]
+    fn close_or_leak_reports_a_closed_connection() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("plain.db");
+        let fence = ConnectionFence::new()?;
+        let conn = open_file(&fence, &path)?;
+        conn.lock()?
+            .execute_batch("PRAGMA locking_mode = EXCLUSIVE; CREATE TABLE t (x);")?;
+        assert!(matches!(conn.close_or_leak(), ConnectionEnd::Closed));
+        let again = open_file(&fence, &path)?;
+        again
+            .lock()?
+            .query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0))?;
+        Ok(())
+    }
+
+    /// A connection that holds a statement left unfinalized refuses
+    /// `sqlite3_close`, so the consuming close reports it `Leaked` with
+    /// `SQLite`'s refusal, and its exclusive lock stays held: a second
+    /// connection to the file gets `SQLITE_BUSY`.
+    #[test]
+    #[allow(unsafe_code)]
+    fn close_or_leak_reports_a_leaked_connection() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("held.db");
+        let fence = ConnectionFence::new()?;
+        let conn = open_file(&fence, &path)?;
+        {
+            let guard = conn.lock()?;
+            guard.execute_batch("PRAGMA locking_mode = EXCLUSIVE; CREATE TABLE t (x);")?;
+            let mut stmt: *mut ffi::sqlite3_stmt = ptr::null_mut();
+            let sql = c"SELECT x FROM t";
+            // SAFETY: `handle` is the guard's open connection, which the
+            // guard keeps alive and locked for this call; `sql` is a
+            // NUL-terminated string and `stmt` a live out-pointer. The
+            // statement is left unfinalized on purpose, so `sqlite3_close`
+            // refuses; it leaks with the connection.
+            let rc = unsafe {
+                ffi::sqlite3_prepare_v2(
+                    guard.handle(),
+                    sql.as_ptr(),
+                    -1,
+                    &raw mut stmt,
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(rc, ffi::SQLITE_OK);
+            assert!(!stmt.is_null());
+        }
+        let end = conn.close_or_leak();
+        assert!(
+            matches!(end, ConnectionEnd::Leaked(PoolsError::Close(_))),
+            "{end:?}"
+        );
+        let second = open_file(&fence, &path).and_then(|c| {
+            c.lock()?
+                .query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0))
+                .map_err(PoolsError::Open)
+        });
+        let busy = match &second {
+            Err(PoolsError::Open(e) | PoolsError::Key(e)) => {
+                e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+            }
+            _ => false,
+        };
+        assert!(busy, "the leaked connection keeps the lock: {second:?}");
+        Ok(())
     }
 }
