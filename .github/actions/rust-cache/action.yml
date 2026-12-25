@@ -8,8 +8,7 @@ description: >-
   manifest-digest.sh states what the digest drops and why. For a group that
   .github/workflows/cache-warm.yml writes, the prefix also carries a digest of that
   file, whose commands decide what the group's entry holds; every other group's key
-  ignores it. When no entry holds the current digest, a step that saves nothing restores
-  the group's newest entry under any digest. Every workflow step that
+  ignores it. Every workflow step that
   restores the cargo cache uses this action; job ci-workflow-selftest rejects a direct
   Swatinem/rust-cache step.
 inputs:
@@ -93,71 +92,14 @@ runs:
           echo "targets<<rust_cache_targets"
           printf '%s\n' "${targets[@]}"
           echo "rust_cache_targets"
-          echo "group-prefix=v0-rust-${CACHE_GROUP}-${RUNNER_OS:-}-${RUNNER_ARCH:-}-"
         } >> "$GITHUB_OUTPUT"
     - id: cache
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
-        prefix-key: ${{ steps.manifest.outputs.group-prefix }}${{ steps.manifest.outputs.digest }}
+        prefix-key: v0-rust-${{ steps.manifest.outputs.digest }}
         shared-key: ${{ inputs.shared-key }}
         save-if: ${{ inputs.save-if }}
         workspaces: ${{ inputs.workspaces }}
-    # rust-cache falls back only to an entry whose key shares everything before the
-    # Cargo.lock hash, and the digest sits before it. So a merge that edits a keyed line
-    # of a root Cargo.toml, or cache-warm.yml, left every reader with nothing until
-    # cache-warm.yml had written the new entries: on 2026-12-25 one added
-    # `[workspace.dependencies]` line made merge-queue runs 51855425277, 51855428187 and
-    # 51858658853 print "No cache found" in every cargo job, and their compiles took about
-    # twice as long. Such an edit leaves most dependency units valid.
-    #
-    # The two steps below restore the group's newest entry under any digest when
-    # rust-cache restored nothing. Cargo compares each unit's fingerprint and rebuilds what
-    # does not match, so an entry built under other settings costs its download and never a
-    # wrong result. A step that saves skips them, because rust-cache's cleanup before a
-    # save keeps units by package name, so the new entry would carry the old entry's
-    # stale units as well.
-    #
-    # The cache service matches an entry only for the exact path list that saved it, so the
-    # first step prints rust-cache's own list, in its order and spelling (`cachePaths` in
-    # its src/config.ts). A list that drifted from it makes every fallback a miss.
-    - name: List what rust-cache saves when it restored nothing
-      id: fallback
-      if: inputs.save-if != 'true'
-      shell: bash
-      env:
-        CACHE_TARGETS: ${{ steps.manifest.outputs.targets }}
-      run: |
-        set -euo pipefail
-        native() { printf '%s\n' "$1"; }
-        if [[ ${RUNNER_OS:-} == Windows ]]; then
-          native() { cygpath -w "$1"; }
-        fi
-        cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-        paths=()
-        for entry in bin .crates.toml .crates2.json registry git; do
-          paths+=("$(native "$cargo_home/$entry")")
-        done
-        while IFS= read -r target; do
-          [[ -n $target ]] || continue
-          target="${target#./}"
-          if [[ -e $GITHUB_WORKSPACE/$target ]]; then
-            echo "$target exists, so rust-cache restored an entry"
-            exit 0
-          fi
-          paths+=("$(native "$GITHUB_WORKSPACE/$target")")
-        done <<< "$CACHE_TARGETS"
-        {
-          echo "paths<<rust_cache_paths"
-          printf '%s\n' "${paths[@]}"
-          echo "rust_cache_paths"
-        } >> "$GITHUB_OUTPUT"
-    - name: Restore the group's newest entry under any digest
-      if: steps.fallback.outputs.paths != ''
-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-      with:
-        path: ${{ steps.fallback.outputs.paths }}
-        key: ${{ steps.manifest.outputs.group-prefix }}any-digest
-        restore-keys: ${{ steps.manifest.outputs.group-prefix }}
     # pyo3-build-config's build script records the library directory of the
     # interpreter it found and reruns only when PYO3_PYTHON or
     # PYO3_ENVIRONMENT_SIGNATURE changes. Neither changes with the runner image:
