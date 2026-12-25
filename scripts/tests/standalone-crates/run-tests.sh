@@ -246,7 +246,7 @@ run_case committedlock 1 \
 ONLY=lint TREE_NAME=lintwarning run_case lint-lintwarning 1 "FAIL — $APP: cargo clippy --workspace --all-targets -- -D warnings failed"
 ONLY=lint TREE_NAME=failingtest run_case lint-failingtest 0 "OK — $APP" "OK — 1 standalone workspace(s) checked (lint only)"
 ONLY=lint TREE_NAME=deniedfeature run_case lint-deniedfeature 1 "FAIL — $APP: resolves what a shipped build may not: feature scp-platform/in-memory-custody"
-ONLY=test TREE_NAME=lintwarning run_case test-lintwarning 0 "OK — $APP" "OK — 1 standalone workspace(s) checked (test only)"
+ONLY=test TREE_NAME=deniedfeature run_case test-deniedfeature 0 "OK — $APP" "OK — 1 standalone workspace(s) checked (test only)"
 ONLY=test TREE_NAME=failingtest run_case test-failingtest 1 "FAIL — $APP: cargo test --workspace --all-targets failed"
 ONLY=tests TREE_NAME=ok run_case only-typo 1 "FAIL — --only takes lint or test, not 'tests'"
 
