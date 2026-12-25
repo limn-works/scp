@@ -1757,6 +1757,74 @@ impl std::fmt::Debug for RestoreMaterial {
     }
 }
 
+/// The host's part of steps (c) and (d) of `09-security-model.md` §9.7.4.1
+/// item 5 for a copyable next-set member (`03-identity.md` §3.10.10).
+///
+/// Identity creation passes [`request`](Self::request) to
+/// [`NextSetCustody::seal_backup`], hands the sealed artifact to
+/// [`hand_over`](Self::hand_over), and restores what `hand_over` returns
+/// under [`RestorePurpose::Probe`], so the probe confirms the copy the host
+/// kept rather than the scalar the custody wiped. The trait lives beside
+/// the types it carries, so a host adapter implements it without depending
+/// on the identity crate.
+///
+/// A ceremony whose user declines returns
+/// [`BackupCeremonyError::Declined`]:
+///
+/// ```
+/// use core::future::Future;
+/// use scp_platform::{
+///     BackupArtifact, BackupCeremony, BackupCeremonyError, BackupRequest, RestoreMaterial,
+/// };
+///
+/// struct Declining;
+///
+/// impl BackupCeremony for Declining {
+///     fn request(&self) -> BackupRequest {
+///         BackupRequest::Paper
+///     }
+///
+///     fn hand_over(
+///         &self,
+///         _artifact: BackupArtifact,
+///     ) -> impl Future<Output = Result<RestoreMaterial, BackupCeremonyError>> + Send {
+///         async { Err(BackupCeremonyError::Declined) }
+///     }
+/// }
+/// ```
+pub trait BackupCeremony: Send + Sync {
+    /// The request identity creation passes to
+    /// [`NextSetCustody::seal_backup`].
+    fn request(&self) -> BackupRequest;
+
+    /// Takes the sealed artifact, keeps it where the custody's declared
+    /// condition places it (`09-security-model.md` §9.7.4.1 item 4), and
+    /// returns the material re-entered or re-scanned from that place.
+    ///
+    /// # Errors
+    ///
+    /// [`BackupCeremonyError::Declined`] where the host's user declined, and
+    /// [`BackupCeremonyError::Failed`] where the host could not keep or
+    /// re-read the artifact.
+    fn hand_over(
+        &self,
+        artifact: BackupArtifact,
+    ) -> impl std::future::Future<Output = Result<RestoreMaterial, BackupCeremonyError>> + Send;
+}
+
+/// Why a host's [`BackupCeremony`] returned no material
+/// (`03-identity.md` §3.10.10).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BackupCeremonyError {
+    /// The host's user declined.
+    #[error("the host's user declined the backup ceremony")]
+    Declined,
+    /// The host could not keep or re-read the artifact. The message carries
+    /// no artifact byte.
+    #[error("the host could not keep or re-read the backup artifact: {0}")]
+    Failed(String),
+}
+
 /// Custody of next-set keys: the keys a key event commits to and a later
 /// event reveals (`09-security-model.md` §9.7.4.1, §9.7.4.2 R10).
 ///
@@ -2579,5 +2647,71 @@ mod tests {
             Type::Hsm
         };
         assert_eq!(CustodyType::Hardware.key_entry_custody_type(), hardware);
+    }
+
+    /// A ceremony that keeps the paper words and returns them, and one whose
+    /// user declines (`03-identity.md` §3.10.10).
+    struct PaperCeremony {
+        declines: bool,
+    }
+
+    impl super::BackupCeremony for PaperCeremony {
+        fn request(&self) -> super::BackupRequest {
+            super::BackupRequest::Paper
+        }
+
+        async fn hand_over(
+            &self,
+            artifact: super::BackupArtifact,
+        ) -> Result<super::RestoreMaterial, super::BackupCeremonyError> {
+            if self.declines {
+                return Err(super::BackupCeremonyError::Declined);
+            }
+            match artifact {
+                super::BackupArtifact::Paper { words } => {
+                    Ok(super::RestoreMaterial::Paper { words })
+                }
+                other => Err(super::BackupCeremonyError::Failed(format!(
+                    "a paper ceremony received {other:?}"
+                ))),
+            }
+        }
+    }
+
+    /// The material a ceremony returns is the method its request names, and a
+    /// declined ceremony returns `Declined`, whose message carries no
+    /// artifact byte.
+    #[tokio::test]
+    async fn a_ceremony_returns_the_kept_material_or_its_refusal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{BackupArtifact, BackupCeremony, BackupCeremonyError, RestoreMaterial};
+        let words = "abandon ".repeat(23) + "art";
+        let keeping = PaperCeremony { declines: false };
+        let material = keeping
+            .hand_over(BackupArtifact::Paper {
+                words: zeroize::Zeroizing::new(words.clone()),
+            })
+            .await?;
+        let RestoreMaterial::Paper { words: returned } = material else {
+            return Err(format!("the ceremony returned {material:?}").into());
+        };
+        assert_eq!(*returned, words);
+        assert_eq!(
+            keeping.request().custody_kind(),
+            super::PreRotationCustodyKind::PaperBackupBip39
+        );
+        let declining = PaperCeremony { declines: true };
+        let refusal = declining
+            .hand_over(BackupArtifact::Paper {
+                words: zeroize::Zeroizing::new(words.clone()),
+            })
+            .await;
+        assert_eq!(refusal.err(), Some(BackupCeremonyError::Declined));
+        assert!(
+            !BackupCeremonyError::Declined
+                .to_string()
+                .contains("abandon")
+        );
+        Ok(())
     }
 }
