@@ -1,41 +1,33 @@
-//! Why a key-position Commit's advances, or its `KeyPositionRecorded`
-//! leaves, are invalid (`09-security-model.md` §9.7.1).
+//! The errors of each key-position operation (`09-security-model.md`
+//! §9.7.1): one type per operation, each holding only the failures that
+//! operation can return.
 
 use scp_did::Identifier;
-use scp_event_log::payload::KeyPositionPayloadError;
+use scp_event_log::EventType;
+use scp_event_log::payload::KeyPositionFieldsError;
 use scp_kel::{CheckStep, ResolveError};
 
+use super::CommitClassError;
 use crate::node::key_events::KeyEventFrameError;
 
-/// Why every member rejects a Commit's `KeyHistoryAdvance`s.
-///
-/// The same type says why a position cannot be read or seated. A Commit any
-/// of whose advances fails
-/// is rejected whole, and the positions it was applied to are unchanged.
+/// Why bytes are not a `KeyHistoryAdvance` body: the errors of
+/// [`super::KeyHistoryAdvance::decode`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum KeyAdvanceError {
-    /// The Commit carries more than `MAX_KEY_ADVANCES_PER_COMMIT` advances
+pub enum AdvanceDecodeError {
+    /// The body alone is longer than `MAX_KEY_ADVANCE_BYTES_PER_COMMIT`
     /// (§9.7.1, "Where advances ride").
-    #[error("the Commit carries {count} KeyHistoryAdvance proposals, more than 13")]
-    TooManyAdvances {
-        /// The number of advances.
-        count: usize,
+    #[error("a KeyHistoryAdvance body of {len} bytes, more than 131,072")]
+    TooLarge {
+        /// The body's length.
+        len: usize,
     },
-    /// The advances' bodies total more than
-    /// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` bytes, or one body alone does
-    /// (§9.7.1, "Where advances ride").
-    #[error("KeyHistoryAdvance bodies total {total} bytes, more than 131,072")]
-    AdvanceBytes {
-        /// The total, saturated at `usize::MAX`.
-        total: usize,
-    },
-    /// A body is shorter than its 4-byte length prefix (§9.5.1).
+    /// The body is shorter than its 4-byte length prefix (§9.5.1).
     #[error("a KeyHistoryAdvance body of {len} bytes holds no length prefix")]
     BodyTruncated {
         /// The body's length.
         len: usize,
     },
-    /// A body's length prefix differs from the bytes after it: the frame is
+    /// The body's length prefix differs from the bytes after it: the frame is
     /// cut short, or bytes follow it (§9.5.1).
     #[error("a KeyHistoryAdvance body declares a {declared}-byte frame and carries {actual}")]
     BodyLength {
@@ -48,9 +40,100 @@ pub enum KeyAdvanceError {
     /// [`KeyEventFrameError::NoEvents`].
     #[error(transparent)]
     Frame(KeyEventFrameError),
+}
+
+/// The body [`super::KeyHistoryAdvance::encode`] would build is longer than
+/// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT`, which no Commit carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a KeyHistoryAdvance body of {len} bytes, more than 131,072")]
+pub struct AdvanceTooLarge {
+    /// The body's length, saturated at `usize::MAX`.
+    pub len: usize,
+}
+
+/// The integer a key position, or the Commit that writes one, would carry
+/// above 2^53 − 1 (`05-contexts.md` §5.13.3, "Key positions").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegerField {
+    /// The epoch the Commit creates, which `recovered_at` names.
+    CreatedEpoch,
+    /// A `seq` of `heads`.
+    HeadSeq,
+    /// `contested_since`.
+    ContestedSince,
+    /// A `seq` of `presented`.
+    PresentedSeq,
+    /// `pending_since`.
+    PendingSince,
+    /// The `seq` of `recovered_at`.
+    RecoveredAtSeq,
+}
+
+/// One integer a position write refused: the field and its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct UnsafeField {
+    pub(super) field: IntegerField,
+    pub(super) value: u64,
+}
+
+/// Why every member rejects a Commit's `KeyHistoryAdvance`s: the errors of
+/// [`super::KeyPositions::apply_commit`].
+///
+/// A Commit any of whose advances fails is rejected whole, and the positions
+/// it was applied to are unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum KeyAdvanceError {
+    /// The Commit fails the key-position class check
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6).
+    #[error(transparent)]
+    Class(CommitClassError),
+    /// The sending-epoch tree holds no leaf at the Commit's sender leaf
+    /// index.
+    #[error("the sending-epoch tree holds no leaf at sender index {leaf_index}")]
+    NoSender {
+        /// The sender leaf index.
+        leaf_index: u32,
+    },
+    /// The Commit carries an advance and its sender is the context leaf,
+    /// whose six Commit forms carry none (`05-contexts.md` §5.16.7 check 5).
+    #[error("a context-leaf Commit carries a KeyHistoryAdvance")]
+    ContextLeafCommitter,
+    /// The epoch the Commit creates is above 2^53 − 1, or no epoch follows
+    /// the sending epoch; or an advance would record an integer above
+    /// 2^53 − 1 (`05-contexts.md` §5.13.3, "Key positions").
+    #[error("{field:?} would be {value}, above 2^53 - 1")]
+    UnsafeInteger {
+        /// The integer.
+        field: IntegerField,
+        /// Its value, saturated at `u64::MAX`.
+        value: u64,
+    },
+    /// The Commit carries more than `MAX_KEY_ADVANCES_PER_COMMIT` advances
+    /// (§9.7.1, "Where advances ride").
+    #[error("the Commit carries {count} KeyHistoryAdvance proposals, more than 13")]
+    TooManyAdvances {
+        /// The number of advances.
+        count: usize,
+    },
+    /// The advances' bodies total more than
+    /// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` bytes (§9.7.1, "Where advances
+    /// ride").
+    #[error("KeyHistoryAdvance bodies total {total} bytes, more than 131,072")]
+    AdvanceBytes {
+        /// The total, saturated at `usize::MAX`.
+        total: usize,
+    },
+    /// The body at `index`, in proposal order, is not a `KeyHistoryAdvance`.
+    #[error("KeyHistoryAdvance body {index}: {source}")]
+    Decode {
+        /// The body's index in proposal order.
+        index: usize,
+        /// Why it does not decode.
+        source: AdvanceDecodeError,
+    },
     /// The advance is for an identity that holds no leaf in the sending-epoch
-    /// tree, and the committer's role does not grant `member:invite`
-    /// (§9.7.1, "Who may advance a position").
+    /// tree, and the committer does not hold `member:invite` there (§9.7.1,
+    /// "Who may advance a position").
     #[error("an advance for {identifier}, which holds no leaf, needs member:invite")]
     NeedsMemberInvite {
         /// The identity the advance is for.
@@ -139,7 +222,8 @@ pub enum KeyAdvanceError {
     },
     /// The position is held, and this member holds none of its chain bytes,
     /// which every member keeps for a held position (§9.7.1, "Bytes follow
-    /// the held set"). The member installed state without them.
+    /// the held set"). The member installed state without them; seating
+    /// refuses to make such a position held.
     #[error("the position of {identifier} is held, and its chain bytes are absent")]
     ChainBytesAbsent {
         /// The identity.
@@ -149,25 +233,36 @@ pub enum KeyAdvanceError {
     /// which valid chains of one identifier never do (§9.7.4.2 R6).
     #[error(transparent)]
     Ranking(ResolveError),
-    /// The Commit's sending epoch is `u64::MAX`, so no epoch follows it.
-    #[error("no epoch follows sending epoch {epoch}")]
-    EpochExhausted {
-        /// The sending epoch.
-        epoch: u64,
-    },
     /// A derived position breaks a rule of the `KeyPositionRecorded`
     /// payload, which the rules above never let a position do.
     #[error(transparent)]
-    Payload(KeyPositionPayloadError),
-    /// The context records no position for the identity.
-    #[error("no key position is recorded for {identifier}")]
-    NoPosition {
-        /// The identity.
-        identifier: Identifier,
+    Payload(KeyPositionFieldsError),
+}
+
+impl From<UnsafeField> for KeyAdvanceError {
+    fn from(unsafe_field: UnsafeField) -> Self {
+        Self::UnsafeInteger {
+            field: unsafe_field.field,
+            value: unsafe_field.value,
+        }
+    }
+}
+
+/// Why a Commit's leaves do not merge into the key positions: the errors of
+/// [`super::AppliedKeyPositions::merge`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum KeyMergeError {
+    /// A Commit that carries an advance carries a leaf other than
+    /// `KeyPositionRecorded` (`07-trust-validation-and-capabilities.md`
+    /// §7.3.1.1 step 1.6: "no leaf other than `KeyPositionRecorded`").
+    #[error("a key-position Commit carries a {event_type:?} leaf")]
+    ForeignLeaf {
+        /// The leaf's type.
+        event_type: EventType,
     },
     /// The Commit carries a number of `KeyPositionRecorded` leaves other
-    /// than one per identity its advances move
-    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6).
+    /// than one per identity its advances move, none for a Commit with no
+    /// advance (step 1.6).
     #[error(
         "the Commit carries {received} KeyPositionRecorded leaves; its advances derive {derived}"
     )]
@@ -179,21 +274,100 @@ pub enum KeyAdvanceError {
     },
     /// A received `KeyPositionRecorded` leaf's payload differs, byte for
     /// byte, from the payload derived at its position in the leaf order
-    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6: "A
-    /// received leaf in any other order is not the derived leaf").
+    /// (step 1.6: "A received leaf in any other order is not the derived
+    /// leaf").
     #[error("KeyPositionRecorded leaf {index} is not the derived leaf")]
     LeafMismatch {
         /// The leaf's index among the Commit's `KeyPositionRecorded` leaves.
         index: usize,
     },
+    /// A received `KeyPositionRecorded` leaf's `actor_did` names someone
+    /// other than the committer.
+    #[error("KeyPositionRecorded leaf {index} names another actor than the committer")]
+    ActorMismatch {
+        /// The leaf's index among the Commit's `KeyPositionRecorded` leaves.
+        index: usize,
+    },
+    /// A `MemberJoined` or `MemberReset` leaf's identity cannot be seated.
+    #[error(transparent)]
+    Seat(SeatError),
 }
 
-/// The key positions have no RFC 8785 form: an integer of a position is
-/// above 2^53, where two integers share one canonical number
-/// (`crate::jcs`), so no `key_positions_hash` exists for them.
+/// Why the identity a `MemberJoined` or `MemberReset` leaf names cannot be
+/// seated (§9.7.1, "Checks before the leaf check", "What an Add or reset
+/// re-add of X records").
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("the key positions have no canonical form: {reason}")]
-pub struct PositionsHashError {
-    /// Why the canonical form fails.
-    pub reason: String,
+pub enum SeatError {
+    /// The leaf's payload names no identifier.
+    #[error("a {event_type:?} leaf names no identifier")]
+    MalformedLeaf {
+        /// The leaf's type.
+        event_type: EventType,
+    },
+    /// The context records no position for the identity.
+    #[error("no key position is recorded for {identifier}")]
+    NoPosition {
+        /// The identity.
+        identifier: Identifier,
+    },
+    /// The position is not held at the sending epoch.
+    #[error("the position of {identifier} is not held")]
+    NotHeld {
+        /// The identity.
+        identifier: Identifier,
+    },
+    /// The position is Contested.
+    #[error("the position of {identifier} is Contested")]
+    Contested {
+        /// The identity.
+        identifier: Identifier,
+    },
+    /// This member keeps none of the position's chain bytes, so seating
+    /// would make a position held without them.
+    #[error("the chain bytes of {identifier}'s position are absent")]
+    ChainBytesAbsent {
+        /// The identity.
+        identifier: Identifier,
+    },
+    /// R6's comparisons over the `presented` tips reach none of R6's
+    /// outcomes (§9.7.4.2 R6).
+    #[error(transparent)]
+    Ranking(ResolveError),
+    /// The seated position would record an integer above 2^53 − 1
+    /// (`05-contexts.md` §5.13.3, "Key positions").
+    #[error("{field:?} would be {value}, above 2^53 - 1")]
+    UnsafeInteger {
+        /// The integer.
+        field: IntegerField,
+        /// Its value.
+        value: u64,
+    },
+}
+
+impl From<UnsafeField> for SeatError {
+    fn from(unsafe_field: UnsafeField) -> Self {
+        Self::UnsafeInteger {
+            field: unsafe_field.field,
+            value: unsafe_field.value,
+        }
+    }
+}
+
+/// Why an [`super::EpochTree`] cannot be built: the errors of
+/// [`super::EpochTree::new`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EpochTreeError {
+    /// Two leaves name one leaf index.
+    #[error("two leaves name leaf index {leaf_index}")]
+    RepeatedLeafIndex {
+        /// The repeated index.
+        leaf_index: u32,
+    },
+    /// No leaf sits at the context leaf index, which every group a running
+    /// context founds holds (`05-contexts.md` §5.16.3).
+    #[error("no leaf sits at the context leaf index {context_leaf_index}")]
+    NoContextLeaf {
+        /// The context leaf index.
+        context_leaf_index: u32,
+    },
 }

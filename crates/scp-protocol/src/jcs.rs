@@ -21,10 +21,16 @@
 //!
 //! # I-JSON
 //!
-//! [`to_vec`] and [`to_string`] are the only canonicalization paths in the
-//! workspace, and both run `require_i_json` first, so no JCS preimage or
-//! hash can carry a number whose canonical bytes also stand for another
-//! number. Every one of the three takes the [`IntegerBound`] its caller's
+//! [`to_vec`] and [`to_string`] are the only general canonicalization paths
+//! in the workspace, and both run `require_i_json` first, so no JCS preimage
+//! or hash can carry a number whose canonical bytes also stand for another
+//! number. One path writes RFC 8785 bytes without them:
+//! `context::key_positions` writes each key position's element directly, so
+//! that `key_positions_hash` has no error path. Its types refuse every
+//! integer above 2^53 − 1 when the position is written ([`SafeInteger`]), and
+//! every string it writes is an identifier or lowercase hex, which RFC 8785
+//! writes unescaped; a test asserts its bytes equal [`to_vec`]'s under
+//! [`IntegerBound::Safe`]. Every one of the three takes the [`IntegerBound`] its caller's
 //! spec row names, and none applies a bound its caller did not name. A typed
 //! `u64` field whose values can exceed 2^53 must be string-encoded, as
 //! `economy::types::Amount` is.
@@ -76,6 +82,45 @@ pub const I_JSON_MAX_INTEGER: u64 = 1 << 53;
 /// §5.12.3.5 holds every integer of a context's genesis parameters to the same
 /// range.
 pub const I_JSON_SAFE_MAX_INTEGER: u64 = (1 << 53) - 1;
+
+/// A `u64` of at most [`I_JSON_SAFE_MAX_INTEGER`], the [`IntegerBound::Safe`]
+/// range: a value RFC 8785 writes exactly and no other value shares.
+///
+/// [`Self::new`] is its only constructor, so a field of this type holds a
+/// value every canonical form admits, checked when the value is written and
+/// not when it is hashed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SafeInteger(u64);
+
+impl SafeInteger {
+    /// `value`, when it is at most [`I_JSON_SAFE_MAX_INTEGER`].
+    ///
+    /// # Errors
+    ///
+    /// [`UnsafeInteger`] for a value above [`I_JSON_SAFE_MAX_INTEGER`].
+    pub const fn new(value: u64) -> Result<Self, UnsafeInteger> {
+        if value > I_JSON_SAFE_MAX_INTEGER {
+            Err(UnsafeInteger { value })
+        } else {
+            Ok(Self(value))
+        }
+    }
+
+    /// The value.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// A value above [`I_JSON_SAFE_MAX_INTEGER`], which [`SafeInteger::new`]
+/// refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{value} is above 2^53 - 1")]
+pub struct UnsafeInteger {
+    /// The refused value.
+    pub value: u64,
+}
 
 /// The integer range a JCS value is checked against, which every caller of
 /// [`to_vec`], [`to_string`] and `require_i_json` names.
@@ -439,6 +484,23 @@ mod i_json_tests {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// `SafeInteger::new` admits 2^53 − 1 and refuses 2^53, the bound
+    /// `IntegerBound::Safe` names, not `IntegerBound::Exact`'s.
+    #[test]
+    fn safe_integer_admits_two_to_the_fifty_third_minus_one_only() {
+        assert_eq!(
+            SafeInteger::new(I_JSON_SAFE_MAX_INTEGER).map(SafeInteger::get),
+            Ok(I_JSON_SAFE_MAX_INTEGER)
+        );
+        assert_eq!(
+            SafeInteger::new(I_JSON_MAX_INTEGER),
+            Err(UnsafeInteger {
+                value: I_JSON_MAX_INTEGER
+            })
+        );
+        assert_eq!(SafeInteger::new(0).map(SafeInteger::get), Ok(0));
+    }
 
     /// RFC 8785 §3.2.3 — object keys sorted by Unicode code point order.
     #[test]
