@@ -2374,11 +2374,16 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
      * `instance_id` does not match this `SCP`'s.
      *
-     * The current implementation is a stub that signals stream
-     * completion immediately — full transport wiring lands in a later
-     * slice. When background tasks are introduced, they will register
-     * into the per-instance `CoreFields` task set rather than a shared
-     * global registry.
+     * Stub — see RCTX-042, which routes this bridge's member operations
+     * through the member client. Until then no path on this bridge delivers a
+     * context's messages, so a subscription on an active context fails closed
+     * with `SCP-CTX-2147` and `listener` is never called.
+     *
+     * # Errors
+     *
+     * Returns [`ScpError::Context`] with `SCP-CTX-2147` on an active context.
+     * The handle check and the lifecycle gate refuse first, each with its own
+     * code.
      */
     func contextSubscribe(handle: ContextHandle, listener: MessageListener) async throws 
     
@@ -5014,11 +5019,16 @@ open func contextSend(handle: ContextHandle, identity: Identity, payload: Data, 
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
      * `instance_id` does not match this `SCP`'s.
      *
-     * The current implementation is a stub that signals stream
-     * completion immediately — full transport wiring lands in a later
-     * slice. When background tasks are introduced, they will register
-     * into the per-instance `CoreFields` task set rather than a shared
-     * global registry.
+     * Stub — see RCTX-042, which routes this bridge's member operations
+     * through the member client. Until then no path on this bridge delivers a
+     * context's messages, so a subscription on an active context fails closed
+     * with `SCP-CTX-2147` and `listener` is never called.
+     *
+     * # Errors
+     *
+     * Returns [`ScpError::Context`] with `SCP-CTX-2147` on an active context.
+     * The handle check and the lifecycle gate refuse first, each with its own
+     * code.
      */
 open func contextSubscribe(handle: ContextHandle, listener: MessageListener)async throws   {
     return
@@ -21739,7 +21749,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_send() != 57249) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_subscribe() != 23938) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_subscribe() != 42732) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_create_governance_checkpoint() != 55112) {

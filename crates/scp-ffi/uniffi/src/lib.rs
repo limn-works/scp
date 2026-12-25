@@ -1342,15 +1342,13 @@ mod tests {
         );
     }
 
-    /// Verifies that `context_subscribe` accepts a mock `MessageListener`
-    /// implementation and calls `on_complete` on the listener.
-    ///
-    /// Conformance: subscribe bridge must accept a callback interface and
-    /// signal completion without panicking.
+    /// `context_subscribe` on an active context refuses with `SCP-CTX-2147`
+    /// and never tells the listener that a stream completed, because this
+    /// bridge has no path that delivers messages.
     /// Requires the `testing` feature (needs in-memory identity).
     #[test]
     #[cfg(feature = "testing")]
-    fn context_subscribe_accepts_mock_listener() {
+    fn context_subscribe_refuses_without_a_receive_path() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1401,12 +1399,17 @@ mod tests {
             completed: Arc::clone(&completed),
         });
 
-        rt.block_on(scp.context_subscribe(handle, listener))
-            .expect("context_subscribe should succeed");
+        let refusal = rt
+            .block_on(scp.context_subscribe(handle, listener))
+            .expect_err("context_subscribe must refuse");
 
+        match refusal {
+            ScpError::Context { code, .. } => assert_eq!(code, "SCP-CTX-2147"),
+            other => panic!("expected ScpError::Context, got {other:?}"),
+        }
         assert!(
-            completed.load(Ordering::SeqCst),
-            "on_complete should have been called by context_subscribe"
+            !completed.load(Ordering::SeqCst),
+            "a refused subscription must not report a completed stream"
         );
     }
 

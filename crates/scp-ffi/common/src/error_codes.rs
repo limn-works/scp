@@ -724,6 +724,14 @@ pub const CTX_2145: &str = "SCP-CTX-2145";
 ///
 /// Maps from `ContextError::MajorityFloorNotMet`.
 pub const CTX_2146: &str = "SCP-CTX-2146";
+/// Message subscription has no receive path on this bridge.
+///
+/// `context_subscribe` on the `UniFFI` bridge was refused because that bridge
+/// cannot yet deliver a context's messages to a listener. Retrying does not
+/// help.
+///
+/// Raised by the `UniFFI` bridge itself; no `ContextError` maps to it.
+pub const CTX_2147: &str = "SCP-CTX-2147";
 /// Media context error.
 pub const CTX_2500: &str = "SCP-CTX-2500";
 /// Media context key export error.

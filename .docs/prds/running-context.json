@@ -2095,7 +2095,9 @@
         "The UniFFI bridge spawns no `ContextActor` on create or Welcome, and `spawn_actor_from_welcome` has zero occurrences in that bridge.",
         "`wire_supervisor_to_node` is gone from the UniFFI bridge's server module.",
         "`ffi_conformance.rs`, `bridge-aliases.json`, `ffi-export-allowlist.json` and `check-bridge-symmetry.sh` pass with added assertions only.",
-        "The UniFFI bridge's tests run member operations against a running context started in-process by `scp-node` under `testing`."
+        "The UniFFI bridge's tests run member operations against a running context started in-process by `scp-node` under `testing`.",
+        "`context_subscribe` on the UniFFI bridge calls the listener's `on_message` with each application message the member client accepts, and no code path returns `SCP-CTX-2147`.",
+        "No doc comment, guide, example or scaffold README says that `contextSubscribe` throws `SCP-CTX-2147` or that the Swift or Kotlin SDK cannot receive a context's messages."
       ],
       "actionItems": [
         "Route each member operation of the UniFFI bridge to the member client.",

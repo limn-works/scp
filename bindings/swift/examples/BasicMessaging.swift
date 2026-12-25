@@ -2,6 +2,11 @@
 //
 // Demonstrates the SCP Swift SDK `SCP` class: instantiate once, then call
 // instance methods for identity, context lifecycle, and messaging.
+//
+// The run does not complete yet: the Swift SDK has no path that delivers a
+// context's messages. `contextSend` throws `SCP-CTX-2095` once a second member
+// has joined, because no routing announcement reaches this node, and
+// `contextSubscribe` throws `SCP-CTX-2147`.
 
 import Foundation
 import SCP
@@ -34,7 +39,11 @@ struct BasicMessaging {
             maxChainDepth: nil,
             maxNestingDepth: nil,
             sessionCap: nil,
-            economicPolicy: nil
+            economicPolicy: nil,
+            consequenceRulesJson: nil,
+            consequenceConfigJson: nil,
+            capabilityRequirementsJson: nil,
+            pseudonymRotation: nil
         )
         let handle = try await scp.contextCreate(identity: alice, params: params)
         print("Context ID: \(handle.contextId())")

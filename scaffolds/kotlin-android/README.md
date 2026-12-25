@@ -44,6 +44,7 @@ SDK ships no `NativeBindings` implementation to build one with.
 - Invite a second identity with `reserveKeyPackage`, `inviteMember` and
   `contextJoinFromWelcome`
 - Connect to a relay with `configureRelayTransport`, then send with
-  `contextSend` and receive with `contextSubscribe`
+  `contextSend`. `contextSubscribe`, the receive call, throws `SCP-CTX-2147`
+  until the SDK has a receive path
 - Integrate with Android lifecycle (ViewModel, coroutine scopes)
 - See `docs/examples/kotlin/` for more detailed examples

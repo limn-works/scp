@@ -5,6 +5,10 @@
  * handshake, sending a message from one member, and receiving it in the
  * other member's node through a [MessageListener].
  *
+ * The exchange does not complete yet: the Kotlin SDK has no path that delivers
+ * a context's messages, so `contextSubscribe` in step 4 throws
+ * `SCP-CTX-2147`.
+ *
  * Alice and Bob each run their own [SCP] instance with its own database, and
  * both reach the relay at `relayUrl`. Each node attaches the relay before it
  * creates or joins any context: the first context starts the node's context

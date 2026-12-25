@@ -488,6 +488,12 @@ public actor Context {
     /// }
     /// ```
     ///
+    /// The bridge has no path that delivers messages yet, so on an active
+    /// context the stream finishes without a message and ``lastError`` holds
+    /// ``ScpError/Context(msg:code:)`` with code `"SCP-CTX-2147"`. When the
+    /// bridge reports the context as not active, ``lastError`` holds that
+    /// refusal's own code.
+    ///
     /// Only one active message stream per context is supported. Accessing this
     /// property while a previous stream is still active throws
     /// ``ScpError/Context(msg:code:)`` with code `"SCP-CTX-2003"`.

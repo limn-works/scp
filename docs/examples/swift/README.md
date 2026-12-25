@@ -56,8 +56,11 @@ nothing.
 |------|-------------|
 | `Identity.swift` | Create identity, resolve DID, inspect document, agent key management |
 | `Context.swift` | Create a context, reserve a KeyPackage, invite a member, join from the sealed invitation, read members, close |
-| `Messaging.swift` | Two-party message exchange over a relay, received through a `MessageListener` |
+| `Messaging.swift` | Two-party message exchange over a relay, received through a `MessageListener`. The receive does not work yet; see below |
 | `Tools.swift` | Define an outlet with JSON schemas and test vectors, register it, verify it, mint a UCAN |
+
+The Swift SDK does not yet deliver a context's messages, so `contextSubscribe`
+throws `SCP-CTX-2147` and the messaging example does not complete.
 
 ## Key Patterns
 
@@ -68,7 +71,7 @@ nothing.
 - **ContextParams**: UniFFI-generated struct configuring mode, ceiling,
   governance, memory scope, TTL and limits. Every field is required.
 - **MessageListener**: callback protocol for receiving messages through
-  `contextSubscribe`.
+  `contextSubscribe`, which throws `SCP-CTX-2147` until the SDK has a receive path.
 - **Structured concurrency**: operations are `async throws`.
 - **Resource cleanup**: call `contextClose(handle:identity:)` to close a context
   for every member, or `contextLeave(handle:identity:)` to leave it.

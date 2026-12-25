@@ -356,7 +356,8 @@ await scp.contextLeave(ctx, identity.did);
 let payload = Data("Hello from SCP".utf8)
 try await scp.contextSend(handle: handle, identity: identity, payload: payload, spendingUcanJwt: nil)
 
-// Receive via MessageListener callback
+// Receive via MessageListener callback. Not available yet: contextSubscribe
+// throws SCP-CTX-2147 until the Swift SDK has a receive path.
 // final class MyListener: MessageListener {
 //     func onMessage(message: Message) { ... }
 //     func onError(error: ScpError) { ... }
@@ -373,7 +374,8 @@ try await scp.contextClose(handle: handle, identity: identity)
 // Send
 scp.contextSend(handle, identity, "Hello from SCP".toByteArray(), spendingUcanJwt = null)
 
-// Receive via MessageListener callback
+// Receive via MessageListener callback. Not available yet: contextSubscribe
+// throws SCP-CTX-2147 until the Kotlin SDK has a receive path.
 // class MyListener : MessageListener {
 //     override fun onMessage(message: Message) { ... }
 //     override fun onError(error: ScpException) { ... }

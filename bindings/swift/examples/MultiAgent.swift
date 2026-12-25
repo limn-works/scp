@@ -3,6 +3,11 @@
 // Demonstrates the SCP Swift SDK `SCP` class: shared instance across
 // agents, identity creation, UCAN minting, message sending, and message
 // receiving.
+//
+// The run does not complete yet: the Swift SDK has no path that delivers a
+// context's messages. `contextSend` throws `SCP-CTX-2095` once a second member
+// has joined, because no routing announcement reaches this node, and
+// `contextSubscribe` throws `SCP-CTX-2147`.
 
 import Foundation
 import SCP
@@ -89,7 +94,11 @@ struct MultiAgent {
             maxChainDepth: nil,
             maxNestingDepth: nil,
             sessionCap: nil,
-            economicPolicy: nil
+            economicPolicy: nil,
+            consequenceRulesJson: nil,
+            consequenceConfigJson: nil,
+            capabilityRequirementsJson: nil,
+            pseudonymRotation: nil
         )
         let handle = try await scp.contextCreate(identity: coordinator, params: params)
         print("Context created: \(handle.contextId())")
