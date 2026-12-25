@@ -13,7 +13,7 @@ use scp_did::DID;
 use scp_event_log::leaf::{Actor, ContextLeafInputs, Event};
 use scp_event_log::payload::{
     ContextExpiredPayload, GovernanceActionExecutedPayload, MemberResetPayload,
-    MembershipChangePayload, TtlExtendedPayload, encode_payload,
+    MembershipChangePayload, OutletRemovedPayload, TtlExtendedPayload, encode_payload,
 };
 use scp_event_log::{EventPayload, EventType};
 
@@ -22,7 +22,9 @@ use crate::context::governance::wire::encode_action;
 use crate::context::governance::{ConflictResolution, DeadlockJustification, PruningPolicy};
 use crate::context::outlets::interface::OutletInterface;
 use crate::context::outlets::{
-    ContextReadAreas, OutletKind, OutletRegistrationTerms, OutletSchema,
+    ContextReadAreas, HeldGenesisOutletTerm, OutletApproval, OutletContext, OutletKind,
+    OutletRegistrationPolicy, OutletRegistrationRule, OutletRegistrationTerms, OutletSchema,
+    UnsignedOutletRegistration,
 };
 use crate::context::params::ContextParams;
 use crate::economy::antispam::HardRateLimitConfig;
@@ -108,6 +110,15 @@ fn genesis(model: GovernanceModelConfig) -> GenesisGovernance {
         pseudonym_rotation: None,
         memory_scope: MemoryScope::Ephemeral,
         ttl_deadline: Some(TTL),
+        outlet_policy: no_outlet_policy(),
+    }
+}
+
+/// The outlet registration policy with no rule.
+fn no_outlet_policy() -> OutletRegistrationPolicy {
+    match OutletRegistrationPolicy::try_new(Vec::new()) {
+        Ok(policy) => policy,
+        Err(err) => unreachable!("a policy with no rule is within every bound: {err}"),
     }
 }
 
@@ -343,6 +354,8 @@ fn genesis_holds_its_values_and_no_member() -> TestResult {
     assert!(state.change_seqs().is_empty());
     assert!(state.recorded_proposals.is_empty());
     assert!(state.ucan_revocations.is_empty());
+    assert!(state.outlets().is_empty());
+    assert_eq!(state.outlet_policy(), &no_outlet_policy());
     let names: BTreeSet<&str> = state
         .role_definitions()
         .keys()
@@ -1714,21 +1727,24 @@ fn modify_pseudonym_rotation_policy_sets_the_policy() -> TestResult {
 
 #[test]
 fn modify_pseudonym_rotation_policy_with_no_trigger_is_refused() -> TestResult {
-    let mut state = threshold_roster()?;
-    let err = refuse(
-        &mut state,
-        &executed(
+    // `PseudonymRotationPolicy` deserializes through its validity
+    // criterion, so the action decoder refuses the policy first.
+    let rotation = |on_membership_change: bool| {
+        executed_raw(
             3,
+            "",
+            "ModifyPseudonymRotationPolicy",
             1,
-            &GovernanceAction::ModifyPseudonymRotationPolicy {
-                new_policy: Some(PseudonymRotationPolicy {
-                    interval_secs: None,
-                    on_membership_change: false,
-                }),
-            },
-        )?,
-    )?;
-    assert!(matches!(err, GovernanceStateError::PseudonymRotation(_)));
+            format!(
+                r#"{{"ModifyPseudonymRotationPolicy":{{"new_policy":{{"interval_secs":null,"on_membership_change":{on_membership_change}}}}}}}"#
+            )
+            .into_bytes(),
+        )
+    };
+    let mut state = threshold_roster()?;
+    state.clone().apply_leaf(&rotation(true)?)?;
+    let err = refuse(&mut state, &rotation(false)?)?;
+    assert!(matches!(err, GovernanceStateError::Action(_)), "{err}");
     Ok(())
 }
 
@@ -2414,8 +2430,8 @@ leaf_outcomes! {
     RoleAssigned => NotDerived,
     TokenRevoked => Unapplied,
     MessageSent => Unchanged,
-    OutletRegistered => Unapplied,
-    OutletUpdated => Unapplied,
+    OutletRegistered => Applied,
+    OutletUpdated => Applied,
     OutletInvoked => Unchanged,
     OutletVerified => Unchanged,
     OutletInterfaceEstablished => NotDerived,
@@ -2460,7 +2476,7 @@ leaf_outcomes! {
     HardRateLimitModified => NotDerived,
     EconomicPolicyLocked => NotDerived,
     ContextMigrationStarted => NotDerived,
-    OutletRemoved => Unapplied,
+    OutletRemoved => Applied,
     PruningPolicyModified => NotDerived,
     CommitBroadcasted => Unchanged,
     CommitBroadcastPending => Unchanged,
@@ -2493,7 +2509,8 @@ leaf_outcomes! {
 }
 
 /// Each leaf carries a payload no event type decodes, so every applied type
-/// reaches its decoder and is refused with a payload error naming it.
+/// reaches its decoder and is refused with a payload or header error naming
+/// it.
 #[test]
 fn every_event_type_takes_the_outcome_the_table_gives() -> TestResult {
     assert_eq!(LEAF_OUTCOMES.len(), 80);
@@ -2506,7 +2523,12 @@ fn every_event_type_takes_the_outcome_the_table_gives() -> TestResult {
             LeafOutcome::Applied => {
                 let err = refuse(&mut state, &leaf)?;
                 assert!(
-                    matches!(err, GovernanceStateError::Payload { event_type: refused, .. } if refused == event_type),
+                    matches!(
+                        err,
+                        GovernanceStateError::Payload { event_type: refused, .. }
+                            | GovernanceStateError::OutletHeader { event_type: refused, .. }
+                            if refused == event_type
+                    ),
                     "{event_type:?}: {err}"
                 );
             }
@@ -2573,6 +2595,9 @@ fn every_applied_leaf_after_a_close_is_refused() -> TestResult {
         ttl_extended(4, TTL, 5_000)?,
         executed(4, 2, &GovernanceAction::RotateContentKeys { reason: None })?,
         expired(4, TTL)?,
+        registered(4, &header("search", 0)?)?,
+        updated(4, &header("search", 1)?)?,
+        removed(4, "search")?,
     ] {
         let err = refuse(&mut state, &leaf)?;
         assert!(
@@ -3149,5 +3174,1136 @@ fn a_departure_drops_the_role_and_access_keys_and_keeps_the_member_key() -> Test
     let mut expected = roster_keys();
     expected.insert(member_key(B), 5);
     assert_eq!(state.change_seqs(), &expected);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Outlet leaves (RCTX-062 criterion 13)
+// ---------------------------------------------------------------------------
+
+/// The header of the fixture outlet terms under `outlet_id` and
+/// `registered_at`, signed with a zero signature: the state verifies no
+/// signature (spec 07 §7.3.1.1, "With an outlet change").
+fn header(outlet_id: &str, registered_at: u64) -> BoxResult<OutletRegistrationHeader> {
+    let mut terms = outlet_registration();
+    terms.outlet_id = outlet_id.into();
+    terms.registered_at = registered_at;
+    let context = OutletContext::Genesis(HeldGenesisOutletTerm::for_testing([0; 32], [0; 32]));
+    Ok(UnsignedOutletRegistration::new(terms, &context, [0; 32])?
+        .with_signature([0; 64])
+        .header())
+}
+
+/// An `OutletRegistered` leaf, whose payload bytes are the header's.
+fn registered(sequence: u64, header: &OutletRegistrationHeader) -> BoxResult<Event> {
+    leaf(
+        EventType::OutletRegistered,
+        sequence,
+        EventPayload {
+            data: header.encode(),
+        },
+    )
+}
+
+/// An `OutletUpdated` leaf, whose payload bytes are the header's.
+fn updated(sequence: u64, header: &OutletRegistrationHeader) -> BoxResult<Event> {
+    leaf(
+        EventType::OutletUpdated,
+        sequence,
+        EventPayload {
+            data: header.encode(),
+        },
+    )
+}
+
+/// An `OutletRemoved` leaf `[outlet_id]`.
+fn removed(sequence: u64, outlet_id: &str) -> BoxResult<Event> {
+    leaf(
+        EventType::OutletRemoved,
+        sequence,
+        encode_payload(&OutletRemovedPayload {
+            outlet_id: outlet_id.to_owned(),
+        })?,
+    )
+}
+
+/// The roster with the `search` outlet registered at 3.
+fn with_search() -> BoxResult<GovernanceState> {
+    let mut state = roster(majority())?;
+    state.apply_leaf(&registered(3, &header("search", 0)?)?)?;
+    Ok(state)
+}
+
+#[test]
+fn an_outlet_registered_leaf_adds_its_header() -> TestResult {
+    let mut state = roster(majority())?;
+    let before = governance_state_hash(&state);
+    let search = header("search", 0)?;
+    state.apply_leaf(&registered(3, &search)?)?;
+    assert_eq!(
+        state.outlets(),
+        &BTreeMap::from([("search".to_owned(), search)])
+    );
+    assert_ne!(governance_state_hash(&state), before);
+    Ok(())
+}
+
+#[test]
+fn an_outlet_updated_leaf_replaces_the_header() -> TestResult {
+    let mut state = with_search()?;
+    let before = governance_state_hash(&state);
+    let newer = header("search", 1)?;
+    state.apply_leaf(&updated(4, &newer)?)?;
+    assert_eq!(
+        state.outlets(),
+        &BTreeMap::from([("search".to_owned(), newer)])
+    );
+    assert_ne!(governance_state_hash(&state), before);
+    Ok(())
+}
+
+#[test]
+fn an_outlet_removed_leaf_removes_the_outlet() -> TestResult {
+    let genesis_hash = governance_state_hash(&roster(majority())?);
+    let mut state = with_search()?;
+    state.apply_leaf(&removed(4, "search")?)?;
+    assert!(state.outlets().is_empty());
+    assert_eq!(governance_state_hash(&state), genesis_hash);
+    Ok(())
+}
+
+#[test]
+fn an_outlet_registered_for_a_held_outlet_is_refused() -> TestResult {
+    let mut state = with_search()?;
+    let err = refuse(&mut state, &registered(4, &header("search", 1)?)?)?;
+    assert!(
+        matches!(&err, GovernanceStateError::OutletAlreadyRegistered),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_outlet_leaf_whose_payload_is_not_a_header_is_refused() -> TestResult {
+    let mut trailing = header("search", 1)?.encode();
+    trailing.push(0x00);
+    for event_type in [EventType::OutletRegistered, EventType::OutletUpdated] {
+        for data in [vec![0xc1], trailing.clone()] {
+            let mut state = with_search()?;
+            let err = refuse(&mut state, &leaf(event_type, 4, EventPayload { data })?)?;
+            assert!(
+                matches!(err, GovernanceStateError::OutletHeader { event_type: refused, .. } if refused == event_type),
+                "{event_type:?}: {err}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_outlet_updated_for_an_unheld_outlet_is_refused() -> TestResult {
+    let mut state = with_search()?;
+    let err = refuse(&mut state, &updated(4, &header("other", 1)?)?)?;
+    assert!(
+        matches!(
+            &err,
+            GovernanceStateError::OutletNotRegistered {
+                event_type: EventType::OutletUpdated,
+            }
+        ),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_outlet_update_that_is_not_newer_is_refused() -> TestResult {
+    let mut state = roster(majority())?;
+    state.apply_leaf(&registered(3, &header("search", 5)?)?)?;
+    for registered_at in [5, 4] {
+        let err = refuse(&mut state, &updated(4, &header("search", registered_at)?)?)?;
+        assert!(
+            matches!(
+                err,
+                GovernanceStateError::OutletUpdate(OutletUpdateError::NotNewer {
+                    replaced: 5,
+                    replacing,
+                }) if replacing == registered_at
+            ),
+            "{registered_at}: {err}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_outlet_removed_for_an_unheld_outlet_is_refused() -> TestResult {
+    let mut state = with_search()?;
+    let err = refuse(&mut state, &removed(4, "other")?)?;
+    assert!(
+        matches!(
+            &err,
+            GovernanceStateError::OutletNotRegistered {
+                event_type: EventType::OutletRemoved,
+            }
+        ),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_outlet_removed_whose_payload_does_not_decode_is_refused() -> TestResult {
+    let mut trailing = encode_payload(&OutletRemovedPayload {
+        outlet_id: "search".to_owned(),
+    })?
+    .data;
+    trailing.push(0x00);
+    // `[outlet_id, 1]`: fixarray(2), fixstr(6) "search", 1.
+    let two = vec![0x92, 0xa6, b's', b'e', b'a', b'r', b'c', b'h', 0x01];
+    for data in [vec![0xc1], two, trailing] {
+        let mut state = with_search()?;
+        let err = refuse(
+            &mut state,
+            &leaf(EventType::OutletRemoved, 4, EventPayload { data })?,
+        )?;
+        assert!(
+            matches!(
+                err,
+                GovernanceStateError::Payload {
+                    event_type: EventType::OutletRemoved,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The governance state value (RCTX-062 criteria 2 and 3)
+// ---------------------------------------------------------------------------
+
+/// Vector 111's member operator.
+const V111_MEMBER: &str = "scp:cqsrn5g3cgztf3ele3c4eqlsnztjsp46i42ytpgqx77qomkdzvaa";
+/// Vector 111's admin operator.
+const V111_ADMIN: &str = "scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq";
+
+/// Vector 111's genesis outlet header (`25-test-vectors.md` §25, "Vector
+/// 111: the founding region").
+const V111_HEADER: &str = concat!(
+    "9faa6b61742d6f75746c6574000190aa4b4154206f75746c6574c420b65ee975384f57bf2b393f2a06d36b9b3255a248",
+    "e5daef9b98eacd3165fd9a87d9387363703a69716f6f636d796169356c6a377a3267626d32697169666170706f75626b",
+    "77357337327568726e6a746d616f74357335656f6971c420eb5636a040c9238c5cbe265793ee6ef75072f37e95db0188",
+    "f8b30b9adde7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c988b8c4209e076cea",
+    "f246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdc0c4209e076ceaf246b6003d9c2680a2b4cf0bff",
+    "d069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d504",
+    "18c4012d6db1c440ff125e9259273fe9d2b1f7287bba7338045914776dd8b30a7568b5383b4daf4d7a0f38c5d07dd0bd",
+    "0f48b874788866b8f9fe9dab0eb2127b2061949efd915610",
+);
+
+/// Vector 111's `governance_state` (`25-test-vectors.md`), the printed lines
+/// joined.
+const V111_STATE: &str = concat!(
+    r#"{"members":[["scp:cqsrn5g3cgztf3ele3c4eqlsnztjsp46i42ytpgqx77qomkdzvaa","member"],["scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnj"#,
+    r#"tmaot5s5eoiq","admin"]],"memory_scope":"Full","outlet_policy":{"rules":[]},"outlets":["9faa6b61742d6f75746c6574000190aa4b4154206"#,
+    r#"f75746c6574c420b65ee975384f57bf2b393f2a06d36b9b3255a248e5daef9b98eacd3165fd9a87d9387363703a69716f6f636d796169356c6a377a3267626d3"#,
+    r#"2697169666170706f75626b77357337327568726e6a746d616f74357335656f6971c420eb5636a040c9238c5cbe265793ee6ef75072f37e95db0188f8b30b9ad"#,
+    r#"de7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c988b8c4209e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5e"#,
+    r#"deebf49039fe4bdc0c4209e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a4454e75b4ae46e361"#,
+    r#"90d456fb0e4bd3bb550d50418c4012d6db1c440ff125e9259273fe9d2b1f7287bba7338045914776dd8b30a7568b5383b4daf4d7a0f38c5d07dd0bd0f48b8747"#,
+    r#"88866b8f9fe9dab0eb2127b2061949efd915610"],"pseudonym_rotation":null,"roles":[],"ttl_deadline":1700003600,"ucan_revocations":[],""#,
+    r#"voters":["scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq"]}"#,
+);
+
+/// Vector 111's `governance_state_hash`.
+const V111_STATE_HASH: &str = "6d3d4499c63ba8c021b434fd1474b1fdcd52a4dff51f3cb1e997495057f78db7";
+
+/// The criterion-3 fixture's value, written from the member definitions of
+/// `05-contexts.md` §5.13.3 "Governance state" by python3.12, with Vector
+/// 111's header as `outlets`' one entry.
+const FIXTURE_STATE: &str = concat!(
+    r#"{"members":[["scp:flrkfgy6ehrwj35ay57p36ldffarlcmh2mj7smr7rauyvpreyqfa","admin"],["scp:ykcz3x3dy"#,
+    r#"cntc6lkxzbe3nixvd7w5c37riaowlh26lczdnc5vmja","payer"]],"memory_scope":"Ephemeral","outlet_policy"#,
+    r#"":{"rules":[{"capabilities_any":[],"changes":[],"dynamic_price":false,"kinds":["Action"],"operat"#,
+    r#"or_not_in":null,"payee_differs":false,"price_above":null,"reads_any":0,"requires":"Vote","update"#,
+    r#"d_fields":[]},{"capabilities_any":[],"changes":[],"dynamic_price":false,"kinds":[],"operator_not"#,
+    r#"_in":null,"payee_differs":false,"price_above":null,"reads_any":1,"requires":{"Role":["admin"]},""#,
+    r#"updated_fields":[]}]},"outlets":["9faa6b61742d6f75746c6574000190aa4b4154206f75746c6574c420b65ee9"#,
+    r#"75384f57bf2b393f2a06d36b9b3255a248e5daef9b98eacd3165fd9a87d9387363703a69716f6f636d796169356c6a37"#,
+    r#"7a3267626d32697169666170706f75626b77357337327568726e6a746d616f74357335656f6971c420eb5636a040c923"#,
+    r#"8c5cbe265793ee6ef75072f37e95db0188f8b30b9adde7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b"#,
+    r#"64b31cd91ca00259c988b8c4209e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdc0c420"#,
+    r#"9e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a4454e7"#,
+    r#"5b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1c440ff125e9259273fe9d2b1f7287bba7338045914776dd8b3"#,
+    r#"0a7568b5383b4daf4d7a0f38c5d07dd0bd0f48b874788866b8f9fe9dab0eb2127b2061949efd915610"],"pseudonym_"#,
+    r#"rotation":{"interval_secs":86400,"on_membership_change":true},"roles":[["payer",["governance:vot"#,
+    r#"e","payments:read"]],["voter",["governance:vote","messages:read"]]],"ttl_deadline":1000,"ucan_re"#,
+    r#"vocations":[],"voters":["scp:flrkfgy6ehrwj35ay57p36ldffarlcmh2mj7smr7rauyvpreyqfa","scp:ykcz3x3d"#,
+    r#"ycntc6lkxzbe3nixvd7w5c37riaowlh26lczdnc5vmja"]}"#,
+);
+
+/// The SHA-256 of [`FIXTURE_STATE`], computed by python3.12 hashlib.
+const FIXTURE_STATE_HASH: &str = "eab165a6746325bfc011e8467d94e3643dde63c77c1eaa769b8a8427802a3cef";
+
+/// Vector 111's ten ceiling entries.
+fn v111_ceiling() -> BoxResult<CapabilityCeiling> {
+    let entries = [
+        "governance:propose",
+        "governance:vote",
+        "member:invite",
+        "member:remove",
+        "messages:read",
+        "messages:write",
+        "metadata:edit",
+        "outlet:call:*",
+        "outlet:query:*",
+        "role:assign",
+    ]
+    .into_iter()
+    .map(|name| Capability::new(name).ok_or(name))
+    .collect::<Result<Vec<_>, _>>()?;
+    Ok(CapabilityCeiling::new(entries))
+}
+
+/// Vector 111's position-2 state: genesis, then `ContextCreated`, the
+/// genesis outlet's `OutletRegistered`, and the two founding `MemberJoined`
+/// leaves, at sequences 0 to 3.
+fn v111_state() -> BoxResult<GovernanceState> {
+    let genesis = GenesisGovernance {
+        custom_roles: Vec::new(),
+        ceiling: v111_ceiling()?,
+        model: single_admin(V111_ADMIN),
+        economic_policy: None,
+        pseudonym_rotation: None,
+        memory_scope: MemoryScope::Full,
+        ttl_deadline: Some(1_700_003_600),
+        outlet_policy: no_outlet_policy(),
+    };
+    Ok(GovernanceState::from_leaves(
+        genesis,
+        &[
+            leaf(
+                EventType::ContextCreated,
+                0,
+                EventPayload { data: Vec::new() },
+            )?,
+            leaf(
+                EventType::OutletRegistered,
+                1,
+                EventPayload {
+                    data: hex::decode(V111_HEADER)?,
+                },
+            )?,
+            joined(2, V111_MEMBER, "member")?,
+            joined(3, V111_ADMIN, "admin")?,
+        ],
+    )?)
+}
+
+/// An outlet registration rule with every condition empty but `kinds` and
+/// `reads_any`.
+fn rule(
+    kinds: Vec<OutletKind>,
+    reads_any: ContextReadAreas,
+    requires: OutletApproval,
+) -> OutletRegistrationRule {
+    OutletRegistrationRule {
+        changes: Vec::new(),
+        updated_fields: Vec::new(),
+        kinds,
+        reads_any,
+        capabilities_any: Vec::new(),
+        price_above: None,
+        payee_differs: false,
+        dynamic_price: false,
+        operator_not_in: None,
+        requires,
+    }
+}
+
+/// The custom role `payer`: `GovernanceVote` and the custom
+/// `payments:read`, whose §5.3.1.1 colon form has one colon.
+fn payer_role() -> RoleDefinition {
+    RoleDefinition {
+        name: "payer".to_owned(),
+        capabilities: HashSet::from([
+            Capability::GovernanceVote,
+            Capability::Custom("payments:read".to_owned()),
+        ]),
+    }
+}
+
+/// The fixture's pseudonym rotation policy, with both triggers set.
+const FIXTURE_ROTATION: PseudonymRotationPolicy = PseudonymRotationPolicy {
+    interval_secs: Some(86_400),
+    on_membership_change: true,
+};
+
+/// The criterion-3 fixture, every member of its value in a form other than
+/// the default but `ucan_revocations`, which no leaf fills until the
+/// `TokenRevoked` step exists: genesis under `Majority` over [`ceiling`]
+/// and `payments:read`, with the `voter` and `payer` custom roles, the
+/// pseudonym rotation policy [`FIXTURE_ROTATION`] and a policy of a vote
+/// rule for Action headers and an `admin` rule for headers that read
+/// `MESSAGES`; then A joins as `admin`, B as `payer`, and Vector 111's
+/// outlet is registered.
+fn fixture_state() -> BoxResult<GovernanceState> {
+    let mut values = genesis(majority());
+    values.ceiling = CapabilityCeiling::new(
+        ceiling()
+            .iter()
+            .cloned()
+            .chain([Capability::Custom("payments:read".to_owned())]),
+    );
+    values.custom_roles.push(payer_role());
+    values.pseudonym_rotation = Some(FIXTURE_ROTATION);
+    values.outlet_policy = OutletRegistrationPolicy::try_new(vec![
+        rule(
+            Vec::new(),
+            ContextReadAreas::MESSAGES,
+            OutletApproval::Role {
+                roles: vec!["admin".to_owned()],
+            },
+        ),
+        rule(
+            vec![OutletKind::Action],
+            ContextReadAreas::NONE,
+            OutletApproval::Vote,
+        ),
+    ])?;
+    Ok(GovernanceState::from_leaves(
+        values,
+        &[
+            joined(0, A, "admin")?,
+            joined(1, B, "payer")?,
+            leaf(
+                EventType::OutletRegistered,
+                2,
+                EventPayload {
+                    data: hex::decode(V111_HEADER)?,
+                },
+            )?,
+        ],
+    )?)
+}
+
+#[test]
+fn the_vector_111_governance_state_and_hash_are_pinned() -> TestResult {
+    let state = v111_state()?;
+    assert_eq!(
+        std::str::from_utf8(state.governance_state_value())?,
+        V111_STATE
+    );
+    assert_eq!(hex::encode(governance_state_hash(&state)), V111_STATE_HASH);
+    let value = GovernanceStateValue::decode(V111_STATE.as_bytes())?;
+    assert_eq!(value.as_bytes(), V111_STATE.as_bytes());
+    assert_eq!(hex::encode(value.hash()), V111_STATE_HASH);
+    Ok(())
+}
+
+#[test]
+fn the_governance_state_value_of_the_fixture_is_pinned() -> TestResult {
+    let state = fixture_state()?;
+    assert_eq!(
+        std::str::from_utf8(state.governance_state_value())?,
+        FIXTURE_STATE
+    );
+    assert_eq!(
+        hex::encode(governance_state_hash(&state)),
+        FIXTURE_STATE_HASH
+    );
+    Ok(())
+}
+
+/// The fixture's value with `edit` applied to its JSON, in RFC 8785 form,
+/// so only the edit differs from the fixture's bytes.
+fn edited(edit: impl FnOnce(&mut serde_json::Value)) -> BoxResult<Vec<u8>> {
+    let mut value: serde_json::Value = serde_json::from_str(FIXTURE_STATE)?;
+    edit(&mut value);
+    Ok(crate::jcs::to_vec(&value, crate::jcs::IntegerBound::Safe)?)
+}
+
+/// The array at `pointer` in `value`.
+fn array<'a>(value: &'a mut serde_json::Value, pointer: &str) -> &'a mut Vec<serde_json::Value> {
+    match value.pointer_mut(pointer) {
+        Some(serde_json::Value::Array(list)) => list,
+        other => unreachable!("{pointer} is an array in the fixture: {other:?}"),
+    }
+}
+
+/// Decodes `bytes` and returns the refusal.
+fn decode_error(bytes: &[u8]) -> BoxResult<GovernanceStateValueError> {
+    match GovernanceStateValue::decode(bytes) {
+        Ok(_) => Err("the value decoded".into()),
+        Err(err) => Ok(err),
+    }
+}
+
+#[test]
+fn a_value_repeating_a_member_is_refused() -> TestResult {
+    let bytes = edited(|value| {
+        let members = array(value, "/members");
+        members.insert(0, members[0].clone());
+    })?;
+    assert_eq!(
+        decode_error(&bytes)?,
+        GovernanceStateValueError::Repeated {
+            list: ValueList::Members
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn a_value_with_members_out_of_order_is_refused() -> TestResult {
+    let bytes = edited(|value| array(value, "/members").reverse())?;
+    assert_eq!(
+        decode_error(&bytes)?,
+        GovernanceStateValueError::Order {
+            list: ValueList::Members
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn a_value_repeating_a_voter_is_refused() -> TestResult {
+    let bytes = edited(|value| array(value, "/voters").push(serde_json::json!(B)))?;
+    assert_eq!(
+        decode_error(&bytes)?,
+        GovernanceStateValueError::Repeated {
+            list: ValueList::Voters
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn a_value_with_voters_out_of_order_is_refused() -> TestResult {
+    let bytes = edited(|value| array(value, "/voters").reverse())?;
+    assert_eq!(
+        decode_error(&bytes)?,
+        GovernanceStateValueError::Order {
+            list: ValueList::Voters
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn a_value_repeating_a_role_name_is_refused() -> TestResult {
+    let bytes = edited(|value| {
+        let roles = array(value, "/roles");
+        roles.insert(1, roles[0].clone());
+    })?;
+    assert_eq!(
+        decode_error(&bytes)?,
+        GovernanceStateValueError::Repeated {
+            list: ValueList::Roles
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn a_value_with_roles_out_of_order_is_refused() -> TestResult {
+    let bytes = edited(|value| {
+        array(value, "/roles").push(serde_json::json!(["reviewer", ["messages:read"]]));
+    })?;
+    assert_eq!(
+        decode_error(&bytes)?,
+        GovernanceStateValueError::Order {
+            list: ValueList::Roles
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn a_value_repeating_a_capability_is_refused() -> TestResult {
+    let bytes = edited(|value| {
+        array(value, "/roles/0/1").push(serde_json::json!("payments:read"));
+    })?;
+    assert_eq!(
+        decode_error(&bytes)?,
+        GovernanceStateValueError::Repeated {
+            list: ValueList::Capabilities
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn a_value_with_capabilities_out_of_order_is_refused() -> TestResult {
+    let bytes = edited(|value| array(value, "/roles/0/1").reverse())?;
+    assert_eq!(
+        decode_error(&bytes)?,
+        GovernanceStateValueError::Order {
+            list: ValueList::Capabilities
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn joining_leaving_and_a_vote_granting_role_change_each_change_the_hash() -> TestResult {
+    let mut state = roster(majority())?;
+    let mut hash = governance_state_hash(&state);
+    state.apply_leaf(&joined(3, D, "member")?)?;
+    assert_ne!(governance_state_hash(&state), hash, "MemberJoined");
+    hash = governance_state_hash(&state);
+    state.apply_leaf(&left(4, D, "member")?)?;
+    assert_ne!(governance_state_hash(&state), hash, "MemberLeft");
+    hash = governance_state_hash(&state);
+    assert!(!state.voters().contains(&B));
+    state.apply_leaf(&executed(5, 1, &change_role(B, "voter"))?)?;
+    assert!(state.voters().contains(&B));
+    assert_ne!(governance_state_hash(&state), hash, "ChangeRole");
+    hash = governance_state_hash(&state);
+    state.apply_leaf(&executed(
+        6,
+        2,
+        &GovernanceAction::ModifyPseudonymRotationPolicy {
+            new_policy: Some(FIXTURE_ROTATION),
+        },
+    )?)?;
+    assert!(
+        std::str::from_utf8(state.governance_state_value())?.contains(
+            r#""pseudonym_rotation":{"interval_secs":86400,"on_membership_change":true}"#
+        )
+    );
+    assert_ne!(
+        governance_state_hash(&state),
+        hash,
+        "ModifyPseudonymRotationPolicy"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_member_reset_leaves_the_hash_unchanged() -> TestResult {
+    let mut state = roster(majority())?;
+    let value = state.governance_state_value().to_vec();
+    let hash = governance_state_hash(&state);
+    state.apply_leaf(&reset(3, B)?)?;
+    state.apply_leaf(&requested_reset(4, C, 1)?)?;
+    assert_eq!(state.governance_state_value(), value.as_slice());
+    assert_eq!(governance_state_hash(&state), hash);
+    Ok(())
+}
+
+#[test]
+fn threshold_eligible_voters_are_the_signers_that_voters_names() -> TestResult {
+    // D is a signer and no member, so no voter; C and A are voters and no
+    // signers; the eligible set differs from both.
+    let state = roster(threshold(&[D, B], 1))?;
+    assert_eq!(state.voters(), vec![C, A, B]);
+    assert_eq!(state.eligible_voters(), vec![B]);
+    let state = roster(majority())?;
+    assert_eq!(state.eligible_voters(), state.voters());
+    Ok(())
+}
+
+#[test]
+fn a_leaf_that_leaves_no_value_form_is_refused() -> TestResult {
+    const PAST_SAFE: u64 = 1 << 53;
+    let mut state = roster(majority())?;
+    let err = refuse(&mut state, &ttl_extended(3, TTL, PAST_SAFE)?)?;
+    assert!(
+        matches!(
+            err,
+            GovernanceStateError::ValueForm(GovernanceStateValueError::NoRfc8785Form(_))
+        ),
+        "TtlExtended: {err}"
+    );
+    // The other integer of the value, `interval_secs`, reaches the state
+    // only in `action_bytes`, whose decoder refuses an integer past 2^53 − 1
+    // first, so no executed action leaves the value without a form.
+    let rotation = |interval: u64| {
+        executed_raw(
+            3,
+            "",
+            "ModifyPseudonymRotationPolicy",
+            1,
+            format!(
+                r#"{{"ModifyPseudonymRotationPolicy":{{"new_policy":{{"interval_secs":{interval},"on_membership_change":false}}}}}}"#
+            )
+            .into_bytes(),
+        )
+    };
+    state.clone().apply_leaf(&rotation(PAST_SAFE - 1)?)?;
+    let err = refuse(&mut state, &rotation(PAST_SAFE)?)?;
+    assert!(
+        matches!(err, GovernanceStateError::Action(_)),
+        "ModifyPseudonymRotationPolicy: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn genesis_refuses_a_value_with_no_rfc_8785_form() {
+    let mut values = genesis(majority());
+    values.ttl_deadline = Some(1 << 53);
+    assert!(matches!(
+        GovernanceState::genesis(values),
+        Err(GovernanceStateError::ValueForm(
+            GovernanceStateValueError::NoRfc8785Form(_)
+        ))
+    ));
+}
+
+#[test]
+fn a_value_that_is_not_the_nine_member_object_is_refused() -> TestResult {
+    let typed = FIXTURE_STATE.replace(r#""ttl_deadline":1000"#, r#""ttl_deadline":"1""#);
+    let tenth = edited(|value| {
+        if let serde_json::Value::Object(members) = value {
+            members.insert("read_bans".to_owned(), serde_json::json!([]));
+        }
+    })?;
+    for (bytes, category) in [
+        (b"not json".to_vec(), serde_json::error::Category::Syntax),
+        (typed.into_bytes(), serde_json::error::Category::Data),
+        (tenth, serde_json::error::Category::Data),
+    ] {
+        let err = decode_error(&bytes)?;
+        assert!(
+            matches!(err, GovernanceStateValueError::Json { category: refused, .. } if refused == category),
+            "{err}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_value_missing_a_nullable_member_is_refused() -> TestResult {
+    let bytes = FIXTURE_STATE.replace(r#""ttl_deadline":1000,"#, "");
+    assert_ne!(bytes, FIXTURE_STATE);
+    assert_eq!(
+        decode_error(bytes.as_bytes())?,
+        GovernanceStateValueError::NonCanonical
+    );
+    Ok(())
+}
+
+#[test]
+fn a_non_canonical_value_is_refused() -> TestResult {
+    let voters_first = {
+        let at = FIXTURE_STATE
+            .find(r#","voters":"#)
+            .ok_or("the fixture holds voters")?;
+        let voters = &FIXTURE_STATE[at + 1..FIXTURE_STATE.len() - 1];
+        format!("{{{voters},{}}}", &FIXTURE_STATE[1..at])
+    };
+    let spaced = FIXTURE_STATE.replacen('{', "{ ", 1);
+    let upper = V111_STATE.replace(V111_HEADER, &V111_HEADER.to_ascii_uppercase());
+    for bytes in [voters_first, spaced, upper] {
+        assert_eq!(
+            decode_error(bytes.as_bytes())?,
+            GovernanceStateValueError::NonCanonical,
+            "{bytes}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_value_with_an_integer_past_the_i_json_range_is_refused() -> TestResult {
+    let bytes = FIXTURE_STATE.replace(
+        r#""ttl_deadline":1000"#,
+        r#""ttl_deadline":9007199254740992"#,
+    );
+    let err = decode_error(bytes.as_bytes())?;
+    assert!(
+        matches!(err, GovernanceStateValueError::NoRfc8785Form(_)),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_value_with_a_malformed_identifier_is_refused() -> TestResult {
+    let member = FIXTURE_STATE.replacen(A, SHORT, 1);
+    let voter = FIXTURE_STATE.replace(
+        &format!(r#""voters":["{A}","{B}"]"#),
+        &format!(r#""voters":["{A}","{SHORT}"]"#),
+    );
+    assert_ne!(voter, FIXTURE_STATE);
+    for (bytes, list, index) in [
+        (member, ValueList::Members, 0),
+        (voter, ValueList::Voters, 1),
+    ] {
+        assert_eq!(
+            decode_error(bytes.as_bytes())?,
+            GovernanceStateValueError::Identifier { list, index }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_value_with_a_non_canonical_capability_is_refused() -> TestResult {
+    // `roles` is `[["payer",["governance:vote","payments:read"]],
+    // ["voter",["governance:vote","messages:read"]]]`.
+    for (from, to, role, index) in [
+        ("governance:vote", "GovernanceVote", 0, 0),
+        ("messages:read", "messages:Read", 1, 1),
+        ("payments:read", "custom:payments:read", 0, 1),
+    ] {
+        let bytes = FIXTURE_STATE.replace(&format!(r#""{from}""#), &format!(r#""{to}""#));
+        assert_ne!(bytes, FIXTURE_STATE);
+        assert_eq!(
+            decode_error(bytes.as_bytes())?,
+            GovernanceStateValueError::Capability { role, index },
+            "{to}"
+        );
+    }
+    Ok(())
+}
+
+/// The fixture's value with `outlets` replaced by `entries`.
+fn with_outlets(entries: &[String]) -> BoxResult<Vec<u8>> {
+    edited(|value| {
+        *array(value, "/outlets") = entries.iter().map(|e| serde_json::json!(e)).collect();
+    })
+}
+
+#[test]
+fn a_value_with_outlet_text_that_is_not_hex_is_refused() -> TestResult {
+    for entry in ["zz", "abc"] {
+        assert_eq!(
+            decode_error(&with_outlets(&[entry.to_owned()])?)?,
+            GovernanceStateValueError::OutletHex { index: 0 },
+            "{entry}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_value_with_an_outlet_that_is_not_a_header_is_refused() -> TestResult {
+    let search = hex::encode(header("search", 0)?.encode());
+    let err = decode_error(&with_outlets(&[search, "00".to_owned()])?)?;
+    assert!(
+        matches!(
+            err,
+            GovernanceStateValueError::OutletHeader { index: 1, .. }
+        ),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_value_repeating_an_outlet_is_refused() -> TestResult {
+    let first = hex::encode(header("search", 0)?.encode());
+    let second = hex::encode(header("search", 1)?.encode());
+    assert_eq!(
+        decode_error(&with_outlets(&[first, second])?)?,
+        GovernanceStateValueError::Repeated {
+            list: ValueList::Outlets
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn a_value_with_outlets_out_of_order_is_refused() -> TestResult {
+    let longer = hex::encode(header("search2", 0)?.encode());
+    let shorter = hex::encode(header("search", 0)?.encode());
+    assert_eq!(
+        decode_error(&with_outlets(&[longer, shorter])?)?,
+        GovernanceStateValueError::Order {
+            list: ValueList::Outlets
+        }
+    );
+    Ok(())
+}
+
+/// The text form of the UCAN `CIDv1` (DAG-CBOR, SHA-256) whose digest
+/// starts with `first` and is otherwise zero.
+fn cid_text(first: u8) -> String {
+    let mut raw = vec![0x01, 0x71, 0x12, 0x20, first];
+    raw.resize(36, 0);
+    format!(
+        "b{}",
+        data_encoding::BASE32_NOPAD
+            .encode(&raw)
+            .to_ascii_lowercase()
+    )
+}
+
+/// The fixture's value with `ucan_revocations` replaced by `entries`.
+fn with_revocations(entries: &[String]) -> BoxResult<Vec<u8>> {
+    edited(|value| {
+        *array(value, "/ucan_revocations") = entries.iter().map(|e| serde_json::json!(e)).collect();
+    })
+}
+
+#[test]
+fn a_value_with_a_malformed_cid_is_refused() -> TestResult {
+    let good = cid_text(0);
+    assert_eq!(good.len(), 59);
+    let base32 = |raw: &[u8]| {
+        format!(
+            "b{}",
+            data_encoding::BASE32_NOPAD.encode(raw).to_ascii_lowercase()
+        )
+    };
+    let mut trailing_bits = good.clone();
+    // The last character carries three bits of the last byte and two
+    // padding bits; `b` (1) sets a padding bit.
+    trailing_bits.replace_range(58.., "b");
+    let malformed = [
+        good.replacen('b', "B", 1),
+        format!("b{}", good[1..].to_ascii_uppercase()),
+        good.replacen('a', "1", 1),
+        base32(&[0; 35]),
+        base32(&[0; 37]),
+        // A raw-codec (`0x55`) CID, which no UCAN CID is.
+        base32(&[[0x01, 0x55, 0x12, 0x20].as_slice(), &[0; 32]].concat()),
+        base32(&[0; 36]),
+        trailing_bits,
+    ];
+    for text in malformed {
+        assert_eq!(
+            decode_error(&with_revocations(std::slice::from_ref(&text))?)?,
+            GovernanceStateValueError::UcanCid { index: 0 },
+            "{text}"
+        );
+    }
+    let accepted = with_revocations(&[good])?;
+    assert_eq!(
+        GovernanceStateValue::decode(&accepted)?.as_bytes(),
+        accepted
+    );
+    Ok(())
+}
+
+#[test]
+fn a_value_repeating_a_revocation_is_refused() -> TestResult {
+    assert_eq!(
+        decode_error(&with_revocations(&[cid_text(0), cid_text(0)])?)?,
+        GovernanceStateValueError::Repeated {
+            list: ValueList::UcanRevocations
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn revocations_order_by_text_not_by_raw_bytes() -> TestResult {
+    // Raw `…20 00…` sorts below `…20 1a…`; their texts sort the other way.
+    let (low_raw, high_raw) = (cid_text(0x00), cid_text(0x1a));
+    assert!(low_raw > high_raw);
+    assert_eq!(
+        decode_error(&with_revocations(&[low_raw.clone(), high_raw.clone()])?)?,
+        GovernanceStateValueError::Order {
+            list: ValueList::UcanRevocations
+        }
+    );
+    let by_text = with_revocations(&[high_raw, low_raw])?;
+    assert_eq!(GovernanceStateValue::decode(&by_text)?.as_bytes(), by_text);
+    Ok(())
+}
+
+#[test]
+fn a_value_with_a_misordered_policy_is_refused() -> TestResult {
+    let bytes = edited(|value| array(value, "/outlet_policy/rules").reverse())?;
+    let err = decode_error(&bytes)?;
+    assert!(
+        matches!(
+            err,
+            GovernanceStateValueError::Json {
+                category: serde_json::error::Category::Data,
+                ..
+            }
+        ),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_state_value_decodes_to_itself() -> TestResult {
+    let mut two_outlets = roster(majority())?;
+    // Header bytes order `b` before `ab`, because a header's length byte
+    // precedes its `outlet_id`; the value orders `ab` first.
+    let (short, long) = (header("b", 0)?, header("ab", 0)?);
+    assert!(short.encode() < long.encode());
+    two_outlets.apply_leaf(&registered(3, &short)?)?;
+    two_outlets.apply_leaf(&registered(4, &long)?)?;
+    let expected_outlets = format!(
+        r#""outlets":["{}","{}"]"#,
+        hex::encode(long.encode()),
+        hex::encode(short.encode())
+    );
+    assert!(std::str::from_utf8(two_outlets.governance_state_value())?.contains(&expected_outlets));
+    for state in [v111_state()?, fixture_state()?, two_outlets] {
+        let bytes = state.governance_state_value();
+        let value = GovernanceStateValue::decode(bytes)?;
+        assert_eq!(value.as_bytes(), bytes);
+        assert_eq!(value.hash(), governance_state_hash(&state));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_capability_reads_as_its_section_5_3_1_1_colon_form() {
+    let payments = Capability::Custom("payments:read".to_owned());
+    assert_eq!(payments.name(), "payments:read");
+    assert_eq!(canonical_capability("payments:read"), Some(payments));
+    assert_eq!(canonical_capability("custom:payments:read"), None);
+    assert_eq!(
+        canonical_capability("governance:vote"),
+        Some(Capability::GovernanceVote)
+    );
+}
+
+/// Genesis with the custom role `reader` holding `capabilities`, over the
+/// fixture ceiling and `outlet:query:*`.
+fn genesis_with_reader(
+    capabilities: HashSet<Capability>,
+) -> Result<GovernanceState, GovernanceStateError> {
+    let mut values = genesis(majority());
+    values.ceiling = CapabilityCeiling::new(
+        ceiling()
+            .iter()
+            .cloned()
+            .chain([Capability::OutletQueryAll]),
+    );
+    values.custom_roles.push(RoleDefinition {
+        name: "reader".to_owned(),
+        capabilities,
+    });
+    GovernanceState::genesis(values)
+}
+
+/// Asserts that genesis refuses the `reader` role for holding `refused`.
+fn refused_reader(capabilities: HashSet<Capability>, refused: &[Capability]) {
+    let err = genesis_with_reader(capabilities);
+    assert!(
+        matches!(
+            &err,
+            Err(GovernanceStateError::Role(RoleError::NonCanonicalCapability { role, capability }))
+                if role == "reader" && refused.contains(capability)
+        ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn genesis_refuses_a_role_capability_whose_colon_form_names_no_capability() -> TestResult {
+    let search = Capability::OutletQuery("Search".to_owned());
+    refused_reader(HashSet::from([search.clone()]), &[search]);
+    genesis_with_reader(HashSet::from([Capability::OutletQuery(
+        "search".to_owned(),
+    )]))?;
+    Ok(())
+}
+
+#[test]
+fn genesis_refuses_a_role_holding_two_capabilities_of_one_colon_form() -> TestResult {
+    let star = Capability::OutletQuery("*".to_owned());
+    // `OutletQuery("*")` reads back as `OutletQueryAll`, so it is the one
+    // refused, alone or beside `OutletQueryAll`.
+    refused_reader(HashSet::from([star.clone()]), std::slice::from_ref(&star));
+    refused_reader(
+        HashSet::from([star.clone(), Capability::OutletQueryAll]),
+        &[star],
+    );
+    genesis_with_reader(HashSet::from([Capability::OutletQueryAll]))?;
+    Ok(())
+}
+
+#[test]
+fn a_value_with_an_invalid_pseudonym_rotation_policy_is_refused() -> TestResult {
+    for policy in [
+        serde_json::json!({"interval_secs": 599, "on_membership_change": true}),
+        serde_json::json!({"interval_secs": null, "on_membership_change": false}),
+    ] {
+        let bytes = edited(|value| value["pseudonym_rotation"] = policy.clone())?;
+        let err = decode_error(&bytes)?;
+        assert!(
+            matches!(
+                err,
+                GovernanceStateValueError::Json {
+                    category: serde_json::error::Category::Data,
+                    ..
+                }
+            ),
+            "{policy}: {err}"
+        );
+    }
+    let at_minimum = edited(|value| value["pseudonym_rotation"]["interval_secs"] = 600.into())?;
+    GovernanceStateValue::decode(&at_minimum)?;
+    Ok(())
+}
+
+#[test]
+fn a_value_whose_role_name_is_no_custom_role_name_is_refused() -> TestResult {
+    let long = "a".repeat(65);
+    for name in ["admin", "Payer", "", long.as_str()] {
+        let bytes = edited(|value| value["roles"][0][0] = name.into())?;
+        assert_eq!(
+            decode_error(&bytes)?,
+            GovernanceStateValueError::RoleName { index: 0 },
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_value_whose_member_holds_an_undefined_role_is_refused() -> TestResult {
+    let bytes = edited(|value| value["members"][1][1] = "auditor".into())?;
+    assert_eq!(
+        decode_error(&bytes)?,
+        GovernanceStateValueError::MemberRole { index: 1 }
+    );
+    // A built-in role needs no `roles` entry.
+    let built_in = edited(|value| value["members"][1][1] = "observer".into())?;
+    GovernanceStateValue::decode(&built_in)?;
+    Ok(())
+}
+
+#[test]
+fn a_value_whose_voter_is_no_member_is_refused() -> TestResult {
+    // Identifiers ascend C, A, D, B, so D sits between the fixture's voters.
+    let bytes = edited(|value| array(value, "/voters").insert(1, serde_json::json!(D)))?;
+    assert_eq!(
+        decode_error(&bytes)?,
+        GovernanceStateValueError::VoterNotMember { index: 1 }
+    );
+    Ok(())
+}
+
+#[test]
+fn an_error_from_a_mebibyte_of_hostile_text_holds_none_of_it() -> TestResult {
+    let hostile = "Z".repeat(1 << 20);
+    let refused = [
+        edited(|value| {
+            if let serde_json::Value::Object(members) = value {
+                members.insert(format!("{hostile}\n"), serde_json::json!(0));
+            }
+        })?,
+        edited(|value| value["members"][0][0] = hostile.as_str().into())?,
+        edited(|value| value["roles"][0][0] = hostile.as_str().into())?,
+        edited(|value| value["roles"][0][1][0] = hostile.as_str().into())?,
+        with_revocations(std::slice::from_ref(&hostile))?,
+    ];
+    let mut texts = Vec::new();
+    for bytes in refused {
+        let err = decode_error(&bytes)?;
+        texts.push(format!("{err} {err:?}"));
+    }
+    let mut state = with_search()?;
+    let err = refuse(&mut state, &removed(4, &hostile)?)?;
+    texts.push(format!("{err} {err:?}"));
+    for text in texts {
+        assert!(text.len() < 512, "{} bytes", text.len());
+        assert!(!text.contains("ZZZZ"), "{text}");
+    }
     Ok(())
 }

@@ -196,6 +196,16 @@ pub struct ContextExpiredPayload {
     pub deadline_unix: u64,
 }
 
+/// Payload for [`EventType::OutletRemoved`].
+///
+/// The positional array `[outlet_id]`, a string, that
+/// `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6 fixes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutletRemovedPayload {
+    /// The removed outlet's `outlet_id`.
+    pub outlet_id: String,
+}
+
 /// Payload for
 /// [`EventType::RecoveryEpochAdvanced`](crate::EventType::RecoveryEpochAdvanced)
 /// (§9.12 step 2 MLS group-epoch advance during trust recovery).
@@ -671,6 +681,21 @@ mod tests {
         let encoded = encode_payload(&p).unwrap();
         assert_positional_array(&encoded.data, 1);
         let decoded: ContextExpiredPayload = decode_payload(&encoded).unwrap();
+        assert_eq!(p, decoded);
+    }
+
+    #[test]
+    fn outlet_removed_round_trip_is_the_one_string_array() {
+        let p = OutletRemovedPayload {
+            outlet_id: "search".to_owned(),
+        };
+        let encoded = encode_payload(&p).unwrap();
+        // fixarray(1), fixstr(6) "search" (spec 07 §7.3.1.1 step 1.6).
+        assert_eq!(
+            encoded.data,
+            [0x91, 0xa6, 0x73, 0x65, 0x61, 0x72, 0x63, 0x68]
+        );
+        let decoded: OutletRemovedPayload = decode_payload(&encoded).unwrap();
         assert_eq!(p, decoded);
     }
 

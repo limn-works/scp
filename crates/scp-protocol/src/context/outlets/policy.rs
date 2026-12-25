@@ -20,8 +20,9 @@ use serde::{Deserialize, Serialize};
 use scp_did::Identifier;
 
 use super::header::OutletRegistrationHeader;
-use super::registration::{ContextReadAreas, canonical_capability, capability_lists_overlap};
+use super::registration::{ContextReadAreas, capability_lists_overlap};
 use super::{MAX_OUTLET_POLICY_BYTES, OutletKind};
+use crate::context::roles::canonical_capability;
 use crate::economy::types::{Amount, CurrencyCode};
 
 /// A kind of outlet change (§5.4).
@@ -969,10 +970,11 @@ mod tests {
             "outlet_call:*",
             "outlet:call:Treasury",
             "custom",
+            "custom:payments:read",
             "custom:outlet_call:*",
             "custom:messages:read",
-            "custom:a\nb",
-            "custom:<b>",
+            "pay\nments:read",
+            "pay<b>:read",
         ] {
             assert_eq!(
                 OutletRegistrationPolicy::try_new(vec![OutletRegistrationRule {
@@ -1238,7 +1240,7 @@ mod tests {
     fn rules(n: u8) -> Vec<OutletRegistrationRule> {
         let mut rules: Vec<OutletRegistrationRule> = (0..n)
             .map(|i| OutletRegistrationRule {
-                capabilities_any: vec![format!("custom:r{i:02}:x")],
+                capabilities_any: vec![format!("r{i:02}:x")],
                 ..open_rule()
             })
             .collect();
@@ -1253,13 +1255,13 @@ mod tests {
     const SIZED_ENTRIES: usize = 20;
 
     /// The `capabilities_any` entries of a sized policy, ascending:
-    /// `custom:pNN:` and, over all of them, `len` bytes of `a`, at least one
+    /// `pNN:` and, over all of them, `len` bytes of `a`, at least one
     /// each.
     fn sized_entries(len: usize) -> Vec<String> {
         (0..SIZED_ENTRIES)
             .map(|i| {
                 let fill = len / SIZED_ENTRIES + usize::from(i < len % SIZED_ENTRIES);
-                format!("custom:p{i:02}:{}", "a".repeat(fill))
+                format!("p{i:02}:{}", "a".repeat(fill))
             })
             .collect()
     }
