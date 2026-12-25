@@ -1018,6 +1018,11 @@ mod tests {
                     item: I::ContestedSince,
                 },
             ),
+            (
+                "a presented seq of 2 in the 8-bit form",
+                with(3, list(&[pair(&[0xcc, 0x02], digest(0x10))])),
+                E::NonCanonical { item: I::Presented },
+            ),
         ]);
     }
 
