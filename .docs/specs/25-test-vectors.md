@@ -1489,7 +1489,13 @@ unheld:    ["scp:xncveguwtk6mo346wk5u6zt7qa6q2cs7b2ckym2kfm3qdydl4oaa",[[4,"11c8
 order by the UTF-8 bytes of the identifier: contested,linear,unheld
 key_positions_hash = SHA-256(JCS(positions)):
   0xb1837fbf04f94c85b64ceb74e75e4eb51afb69f13378a2daeac46d286f5a0d27
+
+reseated:  ["scp:enj27ejbilkxpwnnr33gqabqefwajgjsoltnfgl464kdwnt67tha",[[2,"dfe2fcbda22289e6a431b91dc065ff2842235cefa3b69b6436ac18ff51246539"]],null,[],null,null,[9,1,"e917a900d4403397bc6eaa58d6e6f5e060dc8efb2936029c48cb07c1208ea423"],[7,2,true]]
+key_positions_hash with the reseated position in place of the linear one:
+  0xfe9a8f0536340dd168a318427a3e77f3e46cd81edd424c14ebde3a0f2025516c
 ```
+
+The `reseated` position is the Linear position with `reseat` [7, 2, true]: `request_seq` 7 differs from `count` 2, so an implementation that writes the triple in any order other than `[request_seq, count, open]` gives a different hash.
 
 **The `KeyPositionRecorded` payload of the unheld position.** The six-item array `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6 defines, `[identifier, heads, contested_since, presented, pending_since, staged_by]`, each header and integer in its shortest MessagePack form, with `presented` in ascending digest order and `staged_by` present, 229 bytes:
 
@@ -1520,7 +1526,7 @@ leaves array of 13 leaves: 14561 bytes
 leaves array of 14 leaves: 15681 bytes
 ```
 
-**A contest that resolves to a chain with no recovery.** A later advance extends the rollover branch and the position becomes Linear on it. That chain holds no `RootRecovery`, so `recovered_at` becomes `null`, and `contested_since` clears. An implementation that keeps the [5, 1, d2] the contest left gives a different hash.
+**A Linear position with no recovery, as a hash fixture.** The `resolved` element is this vector's identity Linear at the one head [1, d1], with no `recovered_at` and no `contested_since`. It checks how an implementation hashes those two nulls: one that writes the [5, 1, d2] the contested position carries, or a `contested_since`, gives a different hash. No advance reaches it from the contested position, because d1 and d2 tie at rank 1, which R7 makes terminal (`09-security-model.md` §9.7.4.2).
 
 ```
 resolved:  ["scp:5pa6q5zo5jn5jsgg46tpjz2b6huujjmf7vaptoxc4fdusnk4pypq",[[1,"ef16305eec79190d222190053ce048cc5f004e94bba8485d3aa513f08ff7e82e"]],null,[],null,null,null,null]

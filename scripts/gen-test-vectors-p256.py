@@ -3769,6 +3769,22 @@ def emit_key_positions() -> None:
     )
     emit_hex("vector_80.key_positions_hash", key_positions_hash(positions))
 
+    # The Linear position with a non-null `reseat` whose `request_seq` (7)
+    # differs from its `count` (2), so an implementation that writes the
+    # triple in any order other than [request_seq, count, open] gives another
+    # hash.
+    reseated = position_element(
+        fixture_identifier("key position linear"),
+        [(2, fixture_digest("key position linear head"))],
+        recovered_at=(9, 1, fixture_digest("key position linear recovery")),
+        reseat=(7, 2, True),
+    )
+    emit("vector_80.position_linear_reseated", jcs(reseated).decode())
+    emit_hex(
+        "vector_80.key_positions_hash_reseated",
+        key_positions_hash([contested, reseated, unheld]),
+    )
+
     leaf = key_position_recorded_payload(unheld)
     emit("vector_80.leaf_unheld_len", len(leaf))
     emit_hex("vector_80.leaf_unheld", leaf)
@@ -3796,9 +3812,10 @@ def emit_key_positions() -> None:
 
     emit_largest_key_position_recorded([leaf, contested_payload, uneven_payload])
 
-    # The contest resolves to the rollover branch, whose chain holds no
-    # RootRecovery. The advance leaves the position Linear, so `recovered_at`
-    # becomes null and `contested_since` clears.
+    # A hash fixture: the identity Linear at the rollover head with no
+    # `recovered_at` and no `contested_since`, which checks how those two
+    # nulls hash. No advance reaches it from the contested position: d1 and
+    # d2 tie at rank 1, which R7 makes terminal.
     resolved = position_element(identifier_text, [(1, d53)])
     emit("vector_80.position_contested_resolved", jcs(resolved).decode())
     emit_hex(

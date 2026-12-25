@@ -11793,7 +11793,15 @@
         "fuzz/corpus/fuzz_key_position_payload/",
         "fuzz/Cargo.toml",
         "fuzz/README.md",
-        ".github/workflows/fuzz.yml"
+        ".github/workflows/fuzz.yml",
+        "Cargo.lock",
+        "crates/scp-kel/src/rank.rs",
+        "crates/scp-protocol/src/jcs.rs",
+        "crates/scp-protocol/src/node/key_events.rs",
+        "crates/scp-node/src/public_records/selection.rs",
+        "crates/scp-testing/src/nodes.rs",
+        "crates/scp-testing/tests/integration/adversarial_node.rs",
+        ".docs/specs/05-contexts.md"
       ],
       "description": "Row K1 of the key-position split of SCP-315, the ff03 attested-key design (ADR-066 decision 40, `09-security-model.md` §9.7.1). Each criterion names its test, the test fails when the check it names is deleted, and the PR records the mutant run for each mutant listed. It records each identity's key position as group state, advances it by `KeyHistoryAdvance` under R6, holds the `KeyPositionRecorded` leaf (tag 80, Vector 80), the key-position Commit class and the per-stager pending cap. Of `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6 it builds the protocol-layer pieces: the positions and `ScpContextExtension.key_positions_hash`, the verdict on each advance, the `KeyPositionRecorded` payload codec and the payloads a Commit derives, which a receiver compares with the received payloads byte for byte, the pure class check over a decoded Commit's contents, and the `0xF000` committer and receive accessors in `scp-mls`. SCP-335 and SCP-336 build the leaf envelope around each payload (`actor_did`, `sequence`, `prev_hash` and the committer's signature) and the step 1.6 pipeline that decodes a received Commit's block, and SCP-404 wires the advance verify step, the class check and the merge step into the Commit dispatch path. It also adds `EventType::Checkpoint` (tag 79) with no payload codec, because the tag table runs without a gap; SCP-337 adds `CheckpointPayload`. It merges before RCTX-010, whose baseline criterion encodes the `key_positions` field of the founding baseline, and before SCP-402. File locations and function names are indicators.",
       "acceptanceCriteria": [
