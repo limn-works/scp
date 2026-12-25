@@ -26,9 +26,9 @@
 use std::time::Duration;
 
 use scp_did::DID;
+use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::context::params::{
-    Capability, ContextParams, GovernanceModel, MemoryScope, OutletRegistrationTerms,
-    RoleDefinition, TemplateId,
+    Capability, ContextParams, MemoryScope, OutletRegistrationTerms, RoleDefinition, TemplateId,
 };
 
 // ---------------------------------------------------------------------------
@@ -84,8 +84,9 @@ pub enum ContextCreation {
         ceiling: Vec<Capability>,
         /// Role definitions, each a subset of the ceiling.
         roles: Vec<RoleDefinition>,
-        /// Governance model controlling administrative decisions.
-        governance: GovernanceModel,
+        /// Governance policy (spec 05 §5.13.3). A `SingleAdmin` policy names
+        /// the creator as `admin_did`; creation refuses any other admin.
+        governance: GovernanceModelConfig,
         /// Memory scope controlling data retention after close.
         memory_scope: MemoryScope,
     },
@@ -159,8 +160,9 @@ impl ContextConfig {
     ///
     /// Lowering per variant:
     ///
-    /// - **`Template`** — starts from [`ContextParams::from_template`] (the
-    ///   canonical template resolution; templates return `ttl: None`), applies
+    /// - **`Template`** — starts from [`ContextParams::from_template`] for
+    ///   `creator`, whom the template's `SingleAdmin` policy names as admin
+    ///   (the canonical template resolution; templates return `ttl: None`), applies
     ///   the config `ttl` override, and overrides `outlets` **only when the caller
     ///   supplied outlets**. Empty `outlets` leaves the template's own outlets intact,
     ///   so a template that disallows outlets is not corrupted into a mismatch;
@@ -172,7 +174,7 @@ impl ContextConfig {
     ///   `template_id = None` (no template attached); every other member takes
     ///   its absent or protocol-default value. No peer is carried (`None`).
     #[must_use]
-    pub fn into_params(self) -> (ContextParams, Option<DID>) {
+    pub fn into_params(self, creator: &DID) -> (ContextParams, Option<DID>) {
         let Self {
             creation,
             ttl,
@@ -180,7 +182,7 @@ impl ContextConfig {
         } = self;
         match creation {
             ContextCreation::Template { template, peer } => {
-                let mut params = ContextParams::from_template(template);
+                let mut params = ContextParams::from_template(template, creator);
                 params.ttl = ttl;
                 if !outlets.is_empty() {
                     params.outlets = outlets;
@@ -236,6 +238,11 @@ impl ContextConfig {
 mod tests {
     use super::*;
 
+    /// The creator every lowering names.
+    fn creator() -> DID {
+        DID::from("did:dht:z6MkConfigCreator")
+    }
+
     // -----------------------------------------------------------------------
     // Template lowering equivalence
     // -----------------------------------------------------------------------
@@ -250,10 +257,10 @@ mod tests {
             template: TemplateId::BilateralPersistent,
             peer: None,
         });
-        let (params, peer) = config.into_params();
+        let (params, peer) = config.into_params(&creator());
         assert_eq!(
             params,
-            ContextParams::from_template(TemplateId::BilateralPersistent)
+            ContextParams::from_template(TemplateId::BilateralPersistent, &creator())
         );
         assert_eq!(peer, None);
     }
@@ -270,9 +277,9 @@ mod tests {
                 peer: None,
             })
         };
-        let (params, _peer) = config.into_params();
+        let (params, _peer) = config.into_params(&creator());
 
-        let mut expected = ContextParams::from_template(TemplateId::BilateralEphemeral);
+        let mut expected = ContextParams::from_template(TemplateId::BilateralEphemeral, &creator());
         assert_eq!(expected.ttl, None, "template returns ttl: None");
         expected.ttl = Some(ttl);
 
@@ -289,17 +296,24 @@ mod tests {
         let config = ContextConfig::defaults(ContextCreation::Explicit {
             ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
             roles: vec![],
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernanceModelConfig::SingleAdmin {
+                admin_did: creator(),
+            },
             memory_scope: MemoryScope::Summary,
         });
-        let (params, peer) = config.into_params();
+        let (params, peer) = config.into_params(&creator());
 
         assert_eq!(
             params.ceiling,
             vec![Capability::MessagesRead, Capability::MessagesWrite]
         );
         assert_eq!(params.template_id, None);
-        assert_eq!(params.governance, GovernanceModel::SingleAdmin);
+        assert_eq!(
+            params.governance,
+            GovernanceModelConfig::SingleAdmin {
+                admin_did: creator()
+            }
+        );
         assert_eq!(params.memory_scope, MemoryScope::Summary);
         assert_eq!(peer, None);
     }
@@ -313,11 +327,13 @@ mod tests {
             creation: ContextCreation::Explicit {
                 ceiling: vec![Capability::MessagesRead],
                 roles: vec![],
-                governance: GovernanceModel::SingleAdmin,
+                governance: GovernanceModelConfig::SingleAdmin {
+                    admin_did: creator(),
+                },
                 memory_scope: MemoryScope::Full,
             },
         };
-        let (params, _peer) = config.into_params();
+        let (params, _peer) = config.into_params(&creator());
         assert_eq!(params.ttl, Some(ttl));
         assert_eq!(params.memory_scope, MemoryScope::Full);
     }
@@ -333,7 +349,7 @@ mod tests {
             template: TemplateId::BilateralPersistent,
             peer: Some(bob.clone()),
         });
-        let (_params, peer) = config.into_params();
+        let (_params, peer) = config.into_params(&creator());
         assert_eq!(peer, Some(bob));
     }
 
@@ -342,10 +358,12 @@ mod tests {
         let config = ContextConfig::defaults(ContextCreation::Explicit {
             ceiling: vec![Capability::MessagesRead],
             roles: vec![],
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernanceModelConfig::SingleAdmin {
+                admin_did: creator(),
+            },
             memory_scope: MemoryScope::Summary,
         });
-        let (_params, peer) = config.into_params();
+        let (_params, peer) = config.into_params(&creator());
         assert_eq!(peer, None);
     }
 

@@ -80,7 +80,7 @@ fn structural_from_params(params: &ContextParams) -> StructuralMetadata {
         ceiling: params.ceiling.clone(),
         ceiling_policy: params.ceiling_policy,
         roles: params.roles.clone(),
-        governance: params.governance.clone(),
+        governance: scp_protocol::context::params::PublicGovernanceModel::from(&params.governance),
         ttl: params.ttl.map(|d| d.as_secs()),
         promotion_policy: params.promotion_policy,
         memory_scope: params.memory_scope,
@@ -191,8 +191,8 @@ mod tests {
 
     use scp_protocol::context::InvitationBundle;
     use scp_protocol::context::params::{
-        CeilingPolicy, ContextMode, FieldVisibility, GovernanceModel, MemoryScope,
-        MetadataVisibilityPolicy, PromotionPolicy, TemplateId,
+        CeilingPolicy, ContextMode, FieldVisibility, MemoryScope, MetadataVisibilityPolicy,
+        PromotionPolicy, TemplateId,
     };
     use scp_protocol::context::roles::Capability;
 
@@ -207,7 +207,9 @@ mod tests {
             roles: Vec::new(),
             ttl: Some(Duration::from_mins(5)),
             memory_scope: MemoryScope::Ephemeral,
-            governance: GovernanceModel::SingleAdmin,
+            governance: scp_protocol::context::governance::GovernanceModelConfig::SingleAdmin {
+                admin_did: DID::from("did:dht:z6MkCreator"),
+            },
             template_id: Some(TemplateId::BilateralEphemeral),
             ..ContextParams::for_test()
         }

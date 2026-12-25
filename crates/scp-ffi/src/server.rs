@@ -1599,6 +1599,12 @@ mod tests {
             let params = pyo3::types::PyDict::new(py);
             params.set_item("mode", "encrypted").unwrap();
             params.set_item("ceiling", vec!["messages:read"]).unwrap();
+            params
+                .set_item(
+                    "governance",
+                    crate::runtime::single_admin_governance_for_test(py),
+                )
+                .unwrap();
             scp.context_create(py, &did, &params)
                 .expect("context_create must succeed");
             let core = &scp.inner.core;

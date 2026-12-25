@@ -33,7 +33,7 @@ export async function runAgent(
       ceiling: ["messages:read", "messages:write", "role:assign", "member:invite"],
       memoryScope: "ephemeral",
       mode: "Encrypted",
-      governance: "single_admin",
+      governance: { model: "single_admin" },
     };
     const ctx = await scp.contextCreate(identity, JSON.stringify(params));
     console.log(`Created context: ${ctx.contextId}`);

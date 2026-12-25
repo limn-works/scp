@@ -661,7 +661,7 @@ class TestOutlets:
             {
                 "ceiling": ["messages:read", "outlet:call:*", "outlet:register"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         definition = OutletDefinition(

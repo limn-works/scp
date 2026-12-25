@@ -18,11 +18,10 @@
 //! # Creator (genesis-admin) binding
 //!
 //! The extension also commits the group's **genesis `creator_did`** (rule 8).
-//! For a DID-less governance model such as [`GovernanceModel::SingleAdmin`] the
-//! `governance_policy_hash` is a *constant* — it carries no identity — so
-//! without a committed creator a joiner has no cryptographic proof that the
-//! `creator_did` its (untrusted) inviter supplied is the group's real
-//! creator/admin. Committing `creator_did` into the `0xFF02` extension (part of
+//! A `Majority` or `Unanimity` governance policy names no identity, so its
+//! `governance_policy_hash` carries none, and without a committed creator a
+//! joiner has no cryptographic proof that the `creator_did` its (untrusted)
+//! inviter supplied is the group's real creator. Committing `creator_did` into the `0xFF02` extension (part of
 //! the group's committed cryptographic identity, immutable in `group_context`)
 //! lets every joiner prove "this group's genesis creator is X" and refuse a
 //! bundle that names any other admin. The committed value pins the **genesis**
@@ -48,8 +47,9 @@ use scp_did::DID;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::governance::GovernanceModelConfig;
 use super::nesting::{ContextId, ParentGovernanceConfig, ParentRef};
-use super::params::{CeilingPolicy, ContextMode, ContextParams, GovernanceModel};
+use super::params::{CeilingPolicy, ContextMode, ContextParams};
 use super::roles::CapabilityCeiling;
 
 /// MLS `group_context` extension type ID for SCP context parameters.
@@ -111,9 +111,8 @@ pub enum ScpContextBindingError {
     /// import/restore).
     ///
     /// The committed value pins the group's **genesis** creator/admin. This is
-    /// the sole cryptographic anchor of admin identity for DID-less governance
-    /// models (e.g. [`GovernanceModel::SingleAdmin`], whose
-    /// `governance_policy_hash` is a constant): a mismatch means the presented
+    /// the sole cryptographic anchor of creator identity for governance
+    /// policies that name no identity (`Majority`, `Unanimity`): a mismatch means the presented
     /// creator is NOT the party the group committed at creation, so no authority
     /// may be built for them.
     #[error("creator DID mismatch: extension binds {expected}, presented {actual}")]
@@ -259,8 +258,9 @@ pub struct ScpContextGenesis<'a> {
     pub creation_timestamp_secs: u64,
     /// The context mode (rule 4).
     pub mode: ContextMode,
-    /// The governance model `governance_policy_hash` commits (rule 3).
-    pub governance: &'a GovernanceModel,
+    /// The governance policy `governance_policy_hash` commits (rule 3,
+    /// spec 05 §5.13.3).
+    pub governance: &'a GovernanceModelConfig,
     /// The ceiling mutability policy (rule 4).
     pub ceiling_policy: CeilingPolicy,
     /// The capability ceiling `ceiling_hash` commits (rule 4).
@@ -626,10 +626,11 @@ mod tests {
         CapabilityCeiling::new(caps.iter().cloned())
     }
 
-    fn governance() -> GovernanceModel {
-        GovernanceModel::Threshold {
+    fn governance() -> GovernanceModelConfig {
+        GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![did("Alice"), did("Bob")],
+            voting_window_secs: 86_400,
         }
     }
 
@@ -1033,13 +1034,16 @@ mod tests {
 
     #[test]
     fn verify_against_rejects_creator_mismatch() {
-        // BLACK-2J10-001-R regression (protocol layer): an honest SingleAdmin
+        // BLACK-2J10-001-R regression (protocol layer): an honest Majority
         // group commits creator = Alice; a joiner presenting creator = Mallory
-        // (a valid DID, matching params) is refused with `CreatorMismatch`. With
-        // SingleAdmin governance `governance_policy_hash` is a constant, so NO
-        // other rule catches the substitution — this is the sole anchor.
+        // (a valid DID, matching params) is refused with `CreatorMismatch`. A
+        // Majority policy names no identity, so NO other rule catches the
+        // substitution — this is the sole anchor.
         let mut params = params_for(ContextMode::Encrypted, CeilingPolicy::Immutable);
-        params.governance = GovernanceModel::SingleAdmin;
+        params.governance = GovernanceModelConfig::Majority {
+            voting_window_secs: 86_400,
+            min_participation_bps: 5_000,
+        };
         let ext = ScpContextExtension::for_root(ScpContextGenesis {
             context_id: "ctx:r".to_owned(),
             creator_did: did("Alice"),
@@ -1069,7 +1073,9 @@ mod tests {
         let mut params = params_for(ContextMode::Encrypted, CeilingPolicy::Immutable);
         let ext = extension_for(&params, "ctx:r");
         // Different governance model than committed.
-        params.governance = GovernanceModel::SingleAdmin;
+        params.governance = GovernanceModelConfig::SingleAdmin {
+            admin_did: creator(),
+        };
         let err = ext
             .verify_against(&"ctx:r".to_owned(), &creator(), &params)
             .unwrap_err();
@@ -1200,7 +1206,7 @@ mod tests {
     /// A genesis whose creation timestamp is `creation_timestamp_secs`.
     fn genesis_at<'a>(
         creation_timestamp_secs: u64,
-        gov: &'a GovernanceModel,
+        gov: &'a GovernanceModelConfig,
         cap: &'a CapabilityCeiling,
     ) -> ScpContextGenesis<'a> {
         ScpContextGenesis {
@@ -1352,6 +1358,109 @@ mod tests {
         assert_eq!(
             at(over).committed_creation_timestamp(u64::MAX),
             Err(ScpContextBindingError::CreationTimestampOutOfRange { value: over })
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // governance_policy_hash is the SHA-256 of the policy's RFC 8785 form
+    // (spec 05 §5.13.3 rule 3; RCTX-003)
+    // -----------------------------------------------------------------------
+
+    fn policy_hash(gov: &GovernanceModelConfig) -> [u8; 32] {
+        let cap = ceiling(&[Capability::MessagesRead, Capability::GovernanceVote]);
+        ScpContextExtension::for_root(genesis_at(TEST_T0, gov, &cap))
+            .unwrap()
+            .governance_policy_hash
+    }
+
+    fn single_admin(admin: &str) -> GovernanceModelConfig {
+        GovernanceModelConfig::SingleAdmin {
+            admin_did: DID::from(admin),
+        }
+    }
+
+    /// The hash input of a `SingleAdmin` policy is its RFC 8785 form with
+    /// the creator's text form as `admin_did`, byte for byte.
+    #[test]
+    fn single_admin_policy_jcs_bytes() {
+        let gov = single_admin("did:dht:z6MkPolicyCreator");
+        let bytes = crate::jcs::to_vec(&gov, crate::jcs::IntegerBound::Safe).unwrap();
+        assert_eq!(
+            bytes,
+            br#"{"SingleAdmin":{"admin_did":"did:dht:z6MkPolicyCreator"}}"#.to_vec()
+        );
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        assert_eq!(policy_hash(&gov), digest);
+    }
+
+    /// Two creators' `SingleAdmin` policies commit two hashes, so a joiner
+    /// tells their contexts' policies apart.
+    #[test]
+    fn two_creators_two_hashes() {
+        assert_ne!(
+            policy_hash(&single_admin("did:dht:z6MkCreatorOne")),
+            policy_hash(&single_admin("did:dht:z6MkCreatorTwo"))
+        );
+    }
+
+    /// Creation sorts a `Threshold` policy's signers, so the order a caller
+    /// lists them in does not change the hash.
+    #[test]
+    fn threshold_signer_order_does_not_change_the_hash() {
+        let threshold = |signers: [&str; 3]| {
+            let mut gov = GovernanceModelConfig::Threshold {
+                signers: signers.iter().map(|s| DID::from(*s)).collect(),
+                threshold: 2,
+                voting_window_secs: 86_400,
+            };
+            gov.sort_signers();
+            gov
+        };
+        let sorted = threshold(["did:dht:a", "did:dht:b", "did:dht:c"]);
+        let shuffled = threshold(["did:dht:c", "did:dht:a", "did:dht:b"]);
+        assert_eq!(sorted, shuffled);
+        assert_eq!(policy_hash(&sorted), policy_hash(&shuffled));
+    }
+
+    /// A `Majority` policy names no voter, so a member gaining
+    /// `GovernanceVote` changes nothing the hash reads.
+    #[test]
+    fn majority_add_voter_leaves_policy_hash_unchanged() {
+        let gov = GovernanceModelConfig::Majority {
+            voting_window_secs: 86_400,
+            min_participation_bps: 5_000,
+        };
+        let before = policy_hash(&gov);
+        let mut roles = crate::context::roles::ContextRoleState::from_genesis(
+            "ctx:t",
+            "did:dht:z6MkPolicyCreator",
+            &crate::context::params::ContextParams {
+                ceiling: vec![Capability::MessagesRead, Capability::GovernanceVote],
+                governance: gov.clone(),
+                ..crate::context::params::ContextParams::for_test()
+            },
+            &scp_clock::SystemClock,
+        )
+        .unwrap();
+        let holders = roles.governance_roster(0).vote_holders.len();
+        roles.members.insert("did:dht:z6MkNewVoter".to_owned());
+        roles
+            .system_assign_role("did:dht:z6MkNewVoter", "admin", &scp_clock::SystemClock)
+            .unwrap();
+        assert_eq!(roles.governance_roster(0).vote_holders.len(), holders + 1);
+        assert_eq!(policy_hash(&gov), before);
+    }
+
+    /// Spec 25 Vector 111: the `governance_policy_hash` of §25.37's epoch-1
+    /// `0xFF02` extension is the hash of the `SingleAdmin` policy whose
+    /// `admin_did` is the vector's admin, the `governance` member of the
+    /// vector's `c`.
+    #[test]
+    fn vector_111_governance_policy_hash() {
+        let gov = single_admin("scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq");
+        assert_eq!(
+            hex::encode(policy_hash(&gov)),
+            "c7c7eb6c74707da2fbac54a4aaed6cffa852e796d455ca7557bf427d2d53feb5"
         );
     }
 }

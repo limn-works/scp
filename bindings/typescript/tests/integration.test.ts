@@ -1502,7 +1502,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const identity = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["outlet:register"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          ceiling: ["outlet:register"],
+        }),
       );
       const outletId = await scp.outletRegister(ctx, {
         ...makeOutletDef({

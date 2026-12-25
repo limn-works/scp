@@ -17,6 +17,7 @@
  *   const identity = await scp.identityCreate("encrypted_file");
  *
  *   const ctx = await scp.contextCreate(identity, JSON.stringify({
+ *     governance: { model: "single_admin" },
  *     ceiling: ["messages:read", "messages:write"],
  *     memoryScope: "ephemeral",
  *   }));

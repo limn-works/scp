@@ -234,7 +234,7 @@ fn signing_key_for_did(did: &DID) -> ed25519_dalek::SigningKey {
 // Fixtures.
 // ---------------------------------------------------------------------------
 
-fn governance_params_with_outlets() -> ContextParams {
+fn governance_params_with_outlets(creator: &DID) -> ContextParams {
     ContextParams {
         ceiling: vec![
             Capability::new("messages:read").expect("known capability"),
@@ -247,7 +247,7 @@ fn governance_params_with_outlets() -> ContextParams {
             Capability::OutletRegister,
             Capability::OutletCallAll,
         ],
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(creator)
     }
 }
 
@@ -377,7 +377,7 @@ async fn invoke_outlet_with_economy_deducts_budget_and_records_velocity() {
     sup.register_local_did(invoker.clone()).await;
 
     let context_id = "ctx-c4-outlet-economy";
-    let mut params = governance_params_with_outlets();
+    let mut params = governance_params_with_outlets(&invoker);
     params.economic_policy = Some(priced_policy(7));
     sup.create_context(
         context_id.to_owned(),
@@ -505,7 +505,7 @@ async fn invoke_outlet_with_economy_rejects_insufficient_budget() {
     sup.register_local_did(invoker.clone()).await;
 
     let context_id = "ctx-c4-budget-rejected";
-    let mut params = governance_params_with_outlets();
+    let mut params = governance_params_with_outlets(&invoker);
     // Price the outlet above any granted budget.
     params.economic_policy = Some(priced_policy(100));
     sup.create_context(

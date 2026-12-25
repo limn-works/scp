@@ -550,7 +550,7 @@ mod live_supervisor_send {
                 Capability::GovernanceVote,
                 Capability::ContextClose,
             ],
-            ..ContextParams::for_test()
+            ..ContextParams::for_test_by(&DID::from(ALICE_DID))
         }
     }
 
@@ -659,7 +659,7 @@ mod live_supervisor_send {
         // Real add-member through Alice's LIVE actor: real MLS add → real Welcome
         // → real HPKE sender-key distribution → minted access keys.
         sup.join_context(
-            handle,
+            handle.context_id(),
             KeyPackage {
                 owner_did: DID::from(BOB_DID),
                 mls_key_package_bytes: Some(bob_kp_bytes),

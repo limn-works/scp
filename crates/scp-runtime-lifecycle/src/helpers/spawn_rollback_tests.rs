@@ -41,7 +41,7 @@ fn import_test_snapshot(
     // A non-empty ceiling: import runs the params validator, which refuses an empty one.
     let context_params = ContextParams {
         ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&scp_did::DID::from(creator))
     };
     let role_state = ContextRoleState::from_genesis(
         context_id,
@@ -207,10 +207,10 @@ fn durable_over_one_store() -> DurableProviders {
     DurableProviders::from_handle(Arc::new(InMemoryStorage::new()))
 }
 
-fn first_contact_params() -> scp_protocol::context::ContextParams {
+fn first_contact_params(creator: &scp_did::DID) -> scp_protocol::context::ContextParams {
     scp_protocol::context::ContextParams {
         ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-        ..scp_protocol::context::ContextParams::for_test()
+        ..scp_protocol::context::ContextParams::for_test_by(creator)
     }
 }
 
@@ -229,7 +229,7 @@ async fn first_contact_export(
     exporter
         .create_context(
             ctx.to_owned(),
-            first_contact_params(),
+            first_contact_params(&identity),
             identity.clone(),
             None,
             Vec::new(),
@@ -388,7 +388,7 @@ async fn a_failed_spawn_rolls_back_create_and_import() {
     let err = Box::pin(crate::helpers::create_context(
         &deps,
         created.clone(),
-        first_contact_params(),
+        first_contact_params(&identity),
         identity,
         None,
         Vec::new(),

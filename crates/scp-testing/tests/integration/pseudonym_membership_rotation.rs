@@ -60,7 +60,7 @@ const fn membership_policy() -> PseudonymRotationPolicy {
     }
 }
 
-fn params() -> ContextParams {
+fn params(creator: &DID) -> ContextParams {
     ContextParams {
         mode: ContextMode::Encrypted,
         ceiling: vec![
@@ -74,7 +74,7 @@ fn params() -> ContextParams {
             Capability::ContextClose,
         ],
         pseudonym_rotation: Some(membership_policy()),
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(creator)
     }
 }
 
@@ -178,7 +178,7 @@ async fn a_non_committer_rotates_once_per_membership_commit_and_deletes_the_remo
     // Alice creates the context under `on_membership_change`; Bob joins by
     // Welcome. His join-time v2 derivation is due at epoch 0, so he takes it
     // first and later counts start from nothing due.
-    let handle = alice.create_context(&ctx, params()).await?;
+    let handle = alice.create_context(&ctx, params(&alice.did)).await?;
     alice.add_member(&handle, BOB).await?;
     bob.join_from_welcome(&ctx, &ctx_bytes).await?;
     assert_eq!(next_signal(&mut bob_rx, &ctx).await?, 0, "join derivation");
@@ -291,7 +291,7 @@ async fn a_failed_persist_after_a_membership_commit_keeps_the_trigger() -> TestR
     let _carol = network.create_node(CAROL);
     let mut bob_rx = bob.subscribe_events().ok_or("Bob is observed")?;
 
-    let handle = alice.create_context(&ctx, params()).await?;
+    let handle = alice.create_context(&ctx, params(&alice.did)).await?;
     alice.add_member(&handle, BOB).await?;
     bob.join_from_welcome(&ctx, &ctx_bytes).await?;
     assert_eq!(next_signal(&mut bob_rx, &ctx).await?, 0);
@@ -359,7 +359,7 @@ async fn readd_after_removal(removal: Removal) -> TestResult {
     let alice = network.create_node(ALICE);
     let carol = network.create_node(CAROL);
 
-    let handle = alice.create_context(&ctx, params()).await?;
+    let handle = alice.create_context(&ctx, params(&alice.did)).await?;
     alice.add_member(&handle, CAROL).await?;
     let carol_handle = carol.join_from_welcome(&ctx, &ctx_bytes).await?;
     carol

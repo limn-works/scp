@@ -19,6 +19,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
 import works.limn.scp.CustodyType
 import works.limn.scp.bridge.CoroutineBridge
 
@@ -36,7 +37,7 @@ fun basicMessagingExample(bridge: CoroutineBridge) = runBlocking {
             add(JsonPrimitive("messages:write"))
             add(JsonPrimitive("member:invite"))
         }
-        put("governance", kotlinx.serialization.json.JsonPrimitive("single_admin"))
+        putJsonObject("governance") { put("model", JsonPrimitive("single_admin")) }
         put("memory_scope", kotlinx.serialization.json.JsonPrimitive("ephemeral"))
     }.toString()
 

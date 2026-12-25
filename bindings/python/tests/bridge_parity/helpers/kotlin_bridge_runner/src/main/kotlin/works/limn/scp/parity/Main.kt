@@ -203,7 +203,7 @@ private fun buildContextParams(
         mode = uniffi.scp.ContextMode.ENCRYPTED,
         ceiling = ceiling,
         ceilingPolicy = uniffi.scp.CeilingPolicy.IMMUTABLE,
-        governance = uniffi.scp.GovernanceModel.SINGLE_ADMIN,
+        governance = uniffi.scp.GovernancePolicy.SingleAdmin,
         memoryScope = uniffi.scp.MemoryScope.EPHEMERAL,
         ttlSeconds = 0uL,
         promotable = false,

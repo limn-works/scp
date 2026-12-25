@@ -65,7 +65,7 @@ fn signing_key_for(did: &str) -> SigningKey {
     SigningKey::from_bytes(&did_to_seed(did))
 }
 
-fn encrypted_params() -> ContextParams {
+fn encrypted_params(creator: &DID) -> ContextParams {
     ContextParams {
         mode: ContextMode::Encrypted,
         ceiling: vec![
@@ -77,7 +77,7 @@ fn encrypted_params() -> ContextParams {
             Capability::GovernancePropose,
             Capability::ContextClose,
         ],
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(creator)
     }
 }
 
@@ -218,7 +218,7 @@ async fn reconnect_classifies_all_three_tiers() {
     let network = FullStackNetwork::new();
     let alice = network.create_node(ALICE_DID);
     alice
-        .create_context(short_ctx, encrypted_params())
+        .create_context(short_ctx, encrypted_params(&alice.did))
         .await
         .expect("create context");
 
@@ -319,7 +319,7 @@ async fn a_missing_or_unreadable_contact_fails_only_its_own_context() {
     let alice = network.create_node(ALICE_DID);
     for id in [seeded, unseeded, unreadable] {
         alice
-            .create_context(id, encrypted_params())
+            .create_context(id, encrypted_params(&alice.did))
             .await
             .expect("create context");
     }
@@ -411,7 +411,7 @@ async fn reconnect_tier1_builds_checkpoint_and_clears_flag() {
     let ctx_id = "reconnect-tier1-ctx";
     let ctx_bytes = context_id_bytes(ctx_id);
     let handle = alice
-        .create_context(ctx_id, encrypted_params())
+        .create_context(ctx_id, encrypted_params(&alice.did))
         .await
         .expect("create context");
     assert_eq!(handle.state(), ContextState::Active);
@@ -494,7 +494,7 @@ async fn reconnect_detects_forged_divergent_checkpoint() {
     let ctx_id = "reconnect-equivocation-ctx";
     let ctx_bytes = context_id_bytes(ctx_id);
     let handle = alice
-        .create_context(ctx_id, encrypted_params())
+        .create_context(ctx_id, encrypted_params(&alice.did))
         .await
         .expect("create context");
     alice.add_member(&handle, BOB_DID).await.expect("add bob");
@@ -590,7 +590,7 @@ async fn runtime_equivocation_dispatch_and_targeted_drain() {
     let ctx_id = "reconnect-runtime-equivocation-ctx";
     let ctx_bytes = context_id_bytes(ctx_id);
     let handle = alice
-        .create_context(ctx_id, encrypted_params())
+        .create_context(ctx_id, encrypted_params(&alice.did))
         .await
         .expect("create context");
     alice.add_member(&handle, BOB_DID).await.expect("add bob");

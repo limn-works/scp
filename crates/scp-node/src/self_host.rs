@@ -568,7 +568,10 @@ impl SelfHostDeployer {
                 roles: Vec::new(),
                 outlets: Vec::new(),
                 ttl: None,
-                governance: scp_protocol::context::params::GovernanceModel::SingleAdmin,
+                // Spec 05 §5.13.3: at creation the admin is the creator.
+                governance: scp_protocol::context::governance::GovernanceModelConfig::SingleAdmin {
+                    admin_did: author_did.clone(),
+                },
                 template_id: None,
                 economic_policy: None,
                 metadata_visibility: scp_protocol::context::params::MetadataVisibilityPolicy::default(),

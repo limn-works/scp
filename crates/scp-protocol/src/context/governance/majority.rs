@@ -35,7 +35,6 @@ use super::{
     SignedVote, VoteIntent, VoteType,
 };
 use crate::context::ContextError;
-use crate::context::params::GovernanceModel;
 use scp_did::{DID, SigningKeyId};
 
 // ---------------------------------------------------------------------------
@@ -71,11 +70,12 @@ impl GovernanceAction {
     /// floor, and the eligible voters.
     pub fn check_majority_floor(
         &self,
-        model: &GovernanceModel,
+        model: &GovernanceModelConfig,
         eligible: &[DID],
         approvals: &[SignedVote],
     ) -> Result<(), ContextError> {
-        if !matches!(model, GovernanceModel::Majority { .. }) || self.requires_every_member() {
+        if !matches!(model, GovernanceModelConfig::Majority { .. }) || self.requires_every_member()
+        {
             return Ok(());
         }
         let eligible: HashSet<&DID> = eligible.iter().collect();
@@ -101,25 +101,34 @@ impl GovernanceAction {
 // MajorityVoteEngine
 // ---------------------------------------------------------------------------
 
+/// The votes in `votes` cast by a DID in `holders`: a vote from a member that
+/// has since departed or lost `GovernanceVote` counts for nothing.
+fn counted(votes: &[SignedVote], holders: &[DID]) -> usize {
+    votes
+        .iter()
+        .filter(|vote| holders.contains(&vote.voter_did))
+        .count()
+}
+
 /// Majority vote governance engine (ADR-031).
 ///
-/// Each eligible voter (all context members) gets exactly one vote.
-/// A proposal passes when quorum is met AND approvals exceed 50% of
-/// votes cast.
+/// Each eligible voter gets exactly one vote. The eligible voters are the
+/// members that hold `GovernanceVote` at the moment of the call,
+/// [`GovernanceRoster::vote_holders`] of the context the call passes (spec 05
+/// §5.13.3, "Governance policy"), so the engine stores no voter list: a
+/// member granted `GovernanceVote` votes from then on, and a member that
+/// departs or loses it neither votes nor counts. An epoch reset changes
+/// neither (spec 07 §7.3.1.1). A proposal passes when quorum is met AND
+/// approvals exceed 50% of votes cast.
 ///
 /// # Configuration
 ///
-/// - `eligible_voters`: The set of DIDs eligible to vote, frozen at engine
-///   creation (or updated externally by the `ContextManager` when membership
-///   changes).
 /// - `voting_window_secs`: Duration in seconds for the voting window.
 /// - `min_participation_bps`: Minimum participation in basis points (1–10000),
 ///   where 10000 = 100%. Per ADR-031: u32 basis points so `GovernanceModelConfig`
 ///   derives `Eq`.
 #[derive(Clone)]
 pub struct MajorityVoteEngine {
-    /// The set of DIDs eligible to vote on proposals.
-    eligible_voter_dids: Vec<DID>,
     /// Duration of the voting window in seconds.
     voting_window_secs: u64,
     /// Minimum participation in basis points (1–10000, where 10000 = 100%).
@@ -134,7 +143,6 @@ pub struct MajorityVoteEngine {
 impl std::fmt::Debug for MajorityVoteEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MajorityVoteEngine")
-            .field("eligible_voter_dids", &self.eligible_voter_dids)
             .field("voting_window_secs", &self.voting_window_secs)
             .field("min_participation_bps", &self.min_participation_bps)
             .field("proposals", &self.proposals)
@@ -148,7 +156,6 @@ impl MajorityVoteEngine {
     ///
     /// # Arguments
     ///
-    /// - `eligible_voters`: DIDs eligible to vote. Must be non-empty.
     /// - `voting_window_secs`: Voting window duration in seconds.
     ///   Must be in `[300, 604_800]` (5 minutes to 7 days).
     /// - `min_participation_bps`: Minimum participation in basis points.
@@ -159,16 +166,10 @@ impl MajorityVoteEngine {
     /// Returns [`GovernanceError::InvalidConfig`] if any parameter is out
     /// of range.
     pub fn new(
-        eligible_voters: Vec<DID>,
         voting_window_secs: u64,
         min_participation_bps: u32,
         key_resolver: KeyResolver,
     ) -> Result<Self, GovernanceError> {
-        if eligible_voters.is_empty() {
-            return Err(GovernanceError::InvalidConfig(
-                "eligible voters must be non-empty".to_owned(),
-            ));
-        }
         if !(300..=604_800).contains(&voting_window_secs) {
             return Err(GovernanceError::InvalidConfig(format!(
                 "voting_window_secs must be in [300, 604800], got {voting_window_secs}"
@@ -181,7 +182,6 @@ impl MajorityVoteEngine {
         }
 
         Ok(Self {
-            eligible_voter_dids: eligible_voters,
             voting_window_secs,
             min_participation_bps,
             proposals: HashMap::new(),
@@ -217,7 +217,7 @@ impl MajorityVoteEngine {
         context: &GovernanceContext,
     ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
         // Verify voter is eligible.
-        if !self.eligible_voter_dids.contains(voter) {
+        if !context.quorum.vote_holders.contains(voter) {
             return Err(GovernanceError::NotEligible(format!(
                 "{voter} is not an eligible voter"
             )));
@@ -297,9 +297,10 @@ impl MajorityVoteEngine {
             return Ok((proposal.status.clone(), Vec::new()));
         }
 
-        let eligible = self.eligible_voter_dids.len();
-        let approvals = proposal.approvals.len();
-        let rejections = proposal.rejections.len();
+        let holders = &context.quorum.vote_holders;
+        let eligible = holders.len();
+        let approvals = counted(&proposal.approvals, holders);
+        let rejections = counted(&proposal.rejections, holders);
         let participation = approvals + rejections;
 
         // Early approval: absolute majority of all eligible voters approved.
@@ -333,7 +334,12 @@ impl MajorityVoteEngine {
         if context.now >= proposal.voting_deadline {
             // Check quorum using integer basis-point arithmetic (ADR-031).
             // participation * 10_000 / eligible gives participation in basis points.
-            let participation_bps = participation.saturating_mul(10_000) / eligible;
+            // The early rejection above returns for zero eligible voters, so
+            // `eligible` is non-zero here.
+            let participation_bps = participation
+                .saturating_mul(10_000)
+                .checked_div(eligible)
+                .unwrap_or(0);
             if participation_bps < self.min_participation_bps as usize {
                 let status = ProposalStatus::Rejected {
                     reason: RejectionReason::InsufficientParticipation,
@@ -404,7 +410,7 @@ impl MajorityVoteEngine {
         context: &GovernanceContext,
     ) -> Result<super::PrecheckOutcome, GovernanceError> {
         // Verify voter is eligible.
-        if !self.eligible_voter_dids.contains(voter) {
+        if !context.quorum.vote_holders.contains(voter) {
             return Err(GovernanceError::NotEligible(format!(
                 "{voter} is not an eligible voter"
             )));
@@ -460,9 +466,10 @@ impl MajorityVoteEngine {
         voter: &DID,
         signed_vote: super::SignedVote,
         vote: VoteType,
-        _context: &GovernanceContext,
+        context: &GovernanceContext,
     ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
-        let eligible = self.eligible_voter_dids.len();
+        let holders = &context.quorum.vote_holders;
+        let eligible = holders.len();
 
         // Capture the vote discriminant before moving `vote` into the VoteCast
         // event below, so we only consume the value once (the original
@@ -490,7 +497,7 @@ impl MajorityVoteEngine {
         // Check for early resolution after recording the vote.
         if is_approve {
             // Early approval: absolute majority of all eligible voters.
-            let approvals = proposal.approvals.len();
+            let approvals = counted(&proposal.approvals, holders);
             if approvals * 2 > eligible {
                 proposal.status = ProposalStatus::Approved;
                 events.push(GovernanceEvent::ProposalResolved {
@@ -500,7 +507,7 @@ impl MajorityVoteEngine {
             }
         } else {
             // Early rejection: enough rejections to make approval impossible.
-            let rejections = proposal.rejections.len();
+            let rejections = counted(&proposal.rejections, holders);
             let rejection_threshold = eligible.div_ceil(2);
             if rejections >= rejection_threshold {
                 let status = ProposalStatus::Rejected {
@@ -611,10 +618,10 @@ impl GovernanceEngine for MajorityVoteEngine {
     fn check_proposer(
         &self,
         proposer: &DID,
-        _context: &GovernanceContext,
+        context: &GovernanceContext,
     ) -> Result<(), GovernanceError> {
         // Any eligible voter can propose in majority model.
-        if self.eligible_voter_dids.contains(proposer) {
+        if context.quorum.vote_holders.contains(proposer) {
             Ok(())
         } else {
             Err(GovernanceError::NotEligible(format!(
@@ -685,8 +692,8 @@ impl GovernanceEngine for MajorityVoteEngine {
         })
     }
 
-    fn eligible_voters(&self, _context: &GovernanceContext) -> Vec<DID> {
-        self.eligible_voter_dids.clone()
+    fn eligible_voters(&self, context: &GovernanceContext) -> Vec<DID> {
+        context.quorum.vote_holders.clone()
     }
 
     fn get_proposal(&self, proposal_id: &ProposalId) -> Option<&GovernanceProposal> {
@@ -725,7 +732,9 @@ impl GovernanceEngine for MajorityVoteEngine {
             proposal.approvals.retain(|v| v.voter_did != *voter);
             proposal.rejections.retain(|v| v.voter_did != *voter);
         }
-        self.eligible_voter_dids.retain(|d| d != voter);
+        // The voter set is the context's vote holders, which this call does
+        // not change: a departed member already holds no `GovernanceVote`,
+        // and an epoch-reset member still does (spec 07 §7.3.1.1).
         let (status, events) = self.resolve(proposal_id, context)?;
         if status.is_terminal() {
             Ok((Some(status), events))
@@ -746,15 +755,15 @@ impl GovernanceEngine for MajorityVoteEngine {
         super::discard_member_votes_in(&mut self.proposals, voter);
     }
 
-    fn checkpoint_cosignature_requirements(&self, _quorum: &GovernanceRoster) -> (Vec<DID>, usize) {
+    fn checkpoint_cosignature_requirements(&self, quorum: &GovernanceRoster) -> (Vec<DID>, usize) {
         // Majority: require >50% cosignatures from eligible voters (ADR-031 §9)
-        let majority_count = (self.eligible_voter_dids.len() / 2) + 1;
-        (self.eligible_voter_dids.clone(), majority_count)
+        let majority_count = (quorum.vote_holders.len() / 2) + 1;
+        (quorum.vote_holders.clone(), majority_count)
     }
 
     fn validate_checkpoint_cosignatures(
         &self,
-        _quorum: &GovernanceRoster,
+        quorum: &GovernanceRoster,
         cosignatures: &[CosignedCheckpoint],
         checkpoint_hash: &[u8; 32],
     ) -> Result<CheckpointAttestationStatus, GovernanceError> {
@@ -762,7 +771,7 @@ impl GovernanceEngine for MajorityVoteEngine {
         let mut valid_cosignatures = 0;
         let mut seen_signers = HashSet::new();
         for cosig in cosignatures {
-            if !self.eligible_voter_dids.contains(&cosig.signer_did) {
+            if !quorum.vote_holders.contains(&cosig.signer_did) {
                 return Err(GovernanceError::NotEligible(format!(
                     "Cosigner {} not in eligible voter set",
                     cosig.signer_did
@@ -798,7 +807,7 @@ impl GovernanceEngine for MajorityVoteEngine {
         }
 
         // Check if we have majority (>50%) for full attestation
-        let majority_count = (self.eligible_voter_dids.len() / 2) + 1;
+        let majority_count = (quorum.vote_holders.len() / 2) + 1;
         if valid_cosignatures >= majority_count {
             Ok(CheckpointAttestationStatus::FullyAttested)
         } else {
@@ -849,9 +858,10 @@ mod tests {
         crate::context::governance::signed_vote(&VoteType::Approve, did, 0, [0; 64])
     }
 
-    fn majority_of(voters: &[DID]) -> GovernanceModel {
-        GovernanceModel::Majority {
-            eligible_voters: voters.to_vec(),
+    fn majority() -> GovernanceModelConfig {
+        GovernanceModelConfig::Majority {
+            voting_window_secs: 86_400,
+            min_participation_bps: 5_000,
         }
     }
 
@@ -873,8 +883,7 @@ mod tests {
             for (approvers, admitted) in [(n / 2, false), (n / 2 + 1, true), (n / 2 + 2, true)] {
                 let approvals: Vec<SignedVote> =
                     eligible[..approvers.min(n)].iter().map(approval).collect();
-                let verdict =
-                    remove_eve().check_majority_floor(&majority_of(eligible), eligible, &approvals);
+                let verdict = remove_eve().check_majority_floor(&majority(), eligible, &approvals);
                 if admitted {
                     assert!(
                         verdict.is_ok(),
@@ -901,13 +910,14 @@ mod tests {
         let five = all_five();
         let none: Vec<SignedVote> = Vec::new();
         for model in [
-            GovernanceModel::SingleAdmin,
-            GovernanceModel::Threshold {
-                threshold: 2,
+            GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+            GovernanceModelConfig::Threshold {
                 signers: five.clone(),
+                threshold: 2,
+                voting_window_secs: 86_400,
             },
-            GovernanceModel::Unanimity {
-                eligible_voters: five.clone(),
+            GovernanceModelConfig::Unanimity {
+                voting_window_secs: 172_800,
             },
         ] {
             assert!(
@@ -925,14 +935,14 @@ mod tests {
         ] {
             assert!(
                 action
-                    .check_majority_floor(&majority_of(&five), &five, &none)
+                    .check_majority_floor(&majority(), &five, &none)
                     .is_ok(),
                 "{action:?}"
             );
         }
         assert!(
             remove_eve()
-                .check_majority_floor(&majority_of(&five), &five, &none)
+                .check_majority_floor(&majority(), &five, &none)
                 .is_err()
         );
     }
@@ -992,7 +1002,7 @@ mod tests {
     /// Create a governance context with the given voters as members.
     fn test_context(voters: &[DID], now: u64) -> GovernanceContext {
         GovernanceContext {
-            quorum: crate::context::governance::GovernanceRoster::single_admin(voters[0].clone()),
+            quorum: crate::context::governance::GovernanceRoster::vote_holders(voters),
             context_id: "ctx-majority-test".to_owned(),
             members: voters
                 .iter()
@@ -1008,8 +1018,8 @@ mod tests {
     /// Standard start time.
     const T0: u64 = 1_700_000_000;
 
-    fn default_engine(voters: Vec<DID>) -> MajorityVoteEngine {
-        MajorityVoteEngine::new(voters, WINDOW, 5000, mock_resolver()).expect("valid config")
+    fn default_engine() -> MajorityVoteEngine {
+        MajorityVoteEngine::new(WINDOW, 5000, mock_resolver()).expect("valid config")
     }
 
     fn propose_add_member(
@@ -1034,7 +1044,7 @@ mod tests {
 
     #[test]
     fn new_valid_config() {
-        let engine = MajorityVoteEngine::new(three_voters(), WINDOW, 5000, mock_resolver());
+        let engine = MajorityVoteEngine::new(WINDOW, 5000, mock_resolver());
         assert!(engine.is_ok());
         let engine = engine.unwrap();
         assert_eq!(engine.voting_window_secs(), WINDOW);
@@ -1042,53 +1052,43 @@ mod tests {
     }
 
     #[test]
-    fn new_rejects_empty_voters() {
-        let result = MajorityVoteEngine::new(vec![], WINDOW, 5000, mock_resolver());
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            GovernanceError::InvalidConfig(_)
-        ));
-    }
-
-    #[test]
     fn new_rejects_voting_window_too_short() {
-        let result = MajorityVoteEngine::new(three_voters(), 299, 5000, mock_resolver());
+        let result = MajorityVoteEngine::new(299, 5000, mock_resolver());
         assert!(result.is_err());
     }
 
     #[test]
     fn new_rejects_voting_window_too_long() {
-        let result = MajorityVoteEngine::new(three_voters(), 604_801, 5000, mock_resolver());
+        let result = MajorityVoteEngine::new(604_801, 5000, mock_resolver());
         assert!(result.is_err());
     }
 
     #[test]
     fn new_accepts_boundary_voting_windows() {
-        assert!(MajorityVoteEngine::new(three_voters(), 300, 5000, mock_resolver()).is_ok());
-        assert!(MajorityVoteEngine::new(three_voters(), 604_800, 5000, mock_resolver()).is_ok());
+        assert!(MajorityVoteEngine::new(300, 5000, mock_resolver()).is_ok());
+        assert!(MajorityVoteEngine::new(604_800, 5000, mock_resolver()).is_ok());
     }
 
     #[test]
     fn new_rejects_zero_participation() {
-        let result = MajorityVoteEngine::new(three_voters(), WINDOW, 0, mock_resolver());
+        let result = MajorityVoteEngine::new(WINDOW, 0, mock_resolver());
         assert!(result.is_err());
     }
 
     #[test]
     fn new_rejects_participation_above_10000() {
-        let result = MajorityVoteEngine::new(three_voters(), WINDOW, 10_001, mock_resolver());
+        let result = MajorityVoteEngine::new(WINDOW, 10_001, mock_resolver());
         assert!(result.is_err());
     }
 
     #[test]
     fn new_accepts_participation_of_10000() {
-        assert!(MajorityVoteEngine::new(three_voters(), WINDOW, 10_000, mock_resolver()).is_ok());
+        assert!(MajorityVoteEngine::new(WINDOW, 10_000, mock_resolver()).is_ok());
     }
 
     #[test]
     fn new_accepts_small_participation() {
-        assert!(MajorityVoteEngine::new(three_voters(), WINDOW, 100, mock_resolver()).is_ok());
+        assert!(MajorityVoteEngine::new(WINDOW, 100, mock_resolver()).is_ok());
     }
 
     // -----------------------------------------------------------------------
@@ -1097,7 +1097,7 @@ mod tests {
 
     #[test]
     fn propose_creates_pending_proposal() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1112,7 +1112,7 @@ mod tests {
 
     #[test]
     fn propose_emits_created_event() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let action = GovernanceAction::CloseContext { reason: None };
         let (_, events) = engine
@@ -1128,7 +1128,7 @@ mod tests {
 
     #[test]
     fn propose_rejects_non_eligible_voter() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let action = GovernanceAction::CloseContext { reason: None };
 
@@ -1142,7 +1142,7 @@ mod tests {
 
     #[test]
     fn propose_rejects_duplicate_proposal() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let action = GovernanceAction::CloseContext { reason: None };
 
@@ -1159,7 +1159,7 @@ mod tests {
 
     #[test]
     fn propose_different_timestamps_produce_different_ids() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx1 = test_context(&three_voters(), T0);
         let ctx2 = test_context(&three_voters(), T0 + 1);
         let action1 = GovernanceAction::CloseContext { reason: None };
@@ -1180,7 +1180,7 @@ mod tests {
 
     #[test]
     fn approve_records_vote() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1205,7 +1205,7 @@ mod tests {
 
     #[test]
     fn reject_records_vote() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1229,7 +1229,7 @@ mod tests {
 
     #[test]
     fn approve_rejects_non_eligible_voter() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1242,7 +1242,7 @@ mod tests {
 
     #[test]
     fn reject_rejects_non_eligible_voter() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1255,7 +1255,7 @@ mod tests {
 
     #[test]
     fn approve_rejects_unknown_proposal() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let fake_id = [0u8; 32];
 
@@ -1268,7 +1268,7 @@ mod tests {
 
     #[test]
     fn reject_rejects_unknown_proposal() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let fake_id = [0u8; 32];
 
@@ -1281,7 +1281,7 @@ mod tests {
 
     #[test]
     fn approve_rejects_double_vote() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1294,7 +1294,7 @@ mod tests {
 
     #[test]
     fn reject_rejects_double_vote() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1307,7 +1307,7 @@ mod tests {
 
     #[test]
     fn cannot_approve_and_reject_same_proposal() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1324,7 +1324,7 @@ mod tests {
 
     #[test]
     fn majority_of_three_requires_two_approvals() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1356,7 +1356,7 @@ mod tests {
     #[test]
     fn majority_of_five_requires_three_approvals() {
         let voters = all_five();
-        let mut engine = default_engine(voters.clone());
+        let mut engine = default_engine();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1382,7 +1382,7 @@ mod tests {
 
     #[test]
     fn early_rejection_when_approval_impossible_three_voters() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1408,7 +1408,7 @@ mod tests {
     #[test]
     fn early_rejection_when_approval_impossible_five_voters() {
         let voters = all_five();
-        let mut engine = default_engine(voters.clone());
+        let mut engine = default_engine();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1438,8 +1438,7 @@ mod tests {
     fn quorum_met_approves_at_deadline() {
         let voters = all_five();
         // min_participation_bps = 4000 (40%, i.e. 2 of 5 must vote).
-        let mut engine =
-            MajorityVoteEngine::new(voters.clone(), WINDOW, 4000, mock_resolver()).unwrap();
+        let mut engine = MajorityVoteEngine::new(WINDOW, 4000, mock_resolver()).unwrap();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1467,7 +1466,7 @@ mod tests {
     fn quorum_not_met_rejects_at_deadline() {
         let voters = all_five();
         // min_participation_bps = 5000 (50%, i.e. 3 of 5 must vote).
-        let mut engine = default_engine(voters.clone());
+        let mut engine = default_engine();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1494,7 +1493,7 @@ mod tests {
     #[test]
     fn quorum_met_rejections_win_at_deadline() {
         let voters = all_five();
-        let mut engine = default_engine(voters.clone());
+        let mut engine = default_engine();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1536,8 +1535,7 @@ mod tests {
                 Some(ed25519_dalek::SigningKey::from_bytes(&[idx + 10; 32]).verifying_key())
             })
         };
-        let mut engine =
-            MajorityVoteEngine::new(voters.clone(), WINDOW, 5000, voter_resolver).unwrap();
+        let mut engine = MajorityVoteEngine::new(WINDOW, 5000, voter_resolver).unwrap();
         let ctx = test_context(&voters, T0);
 
         let action = GovernanceAction::AddMember {
@@ -1579,8 +1577,7 @@ mod tests {
                 Some(ed25519_dalek::SigningKey::from_bytes(&[idx + 10; 32]).verifying_key())
             })
         };
-        let mut engine =
-            MajorityVoteEngine::new(voters.clone(), WINDOW, 5000, voter_resolver).unwrap();
+        let mut engine = MajorityVoteEngine::new(WINDOW, 5000, voter_resolver).unwrap();
         let ctx = test_context(&voters, T0);
 
         let action = GovernanceAction::AddMember {
@@ -1615,8 +1612,7 @@ mod tests {
     #[test]
     fn tie_goes_to_rejection_at_deadline() {
         let voters = vec![alice(), bob(), carol(), dave()]; // 4 voters
-        let mut engine =
-            MajorityVoteEngine::new(voters.clone(), WINDOW, 5000, mock_resolver()).unwrap();
+        let mut engine = MajorityVoteEngine::new(WINDOW, 5000, mock_resolver()).unwrap();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1654,8 +1650,7 @@ mod tests {
     fn abstentions_do_not_count_toward_majority() {
         // 5 voters, quorum 4000 bps (40%, 2 must vote), 2 approve, 3 abstain.
         let voters = all_five();
-        let mut engine =
-            MajorityVoteEngine::new(voters.clone(), WINDOW, 4000, mock_resolver()).unwrap();
+        let mut engine = MajorityVoteEngine::new(WINDOW, 4000, mock_resolver()).unwrap();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1678,8 +1673,7 @@ mod tests {
     fn single_vote_can_pass_with_low_quorum() {
         // 5 voters, quorum 2000 bps (20%, 1 must vote).
         let voters = all_five();
-        let mut engine =
-            MajorityVoteEngine::new(voters.clone(), WINDOW, 2000, mock_resolver()).unwrap();
+        let mut engine = MajorityVoteEngine::new(WINDOW, 2000, mock_resolver()).unwrap();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1700,7 +1694,7 @@ mod tests {
 
     #[test]
     fn approve_past_deadline_triggers_resolve() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1726,7 +1720,7 @@ mod tests {
     fn reject_past_deadline_triggers_resolve() {
         // Use 5 voters so 2 approvals don't trigger early resolution (need > 2.5).
         let voters = all_five();
-        let mut engine = default_engine(voters.clone());
+        let mut engine = default_engine();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1751,7 +1745,7 @@ mod tests {
 
     #[test]
     fn resolve_on_already_resolved_is_noop() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1770,7 +1764,7 @@ mod tests {
 
     #[test]
     fn resolve_unknown_proposal_returns_error() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let fake_id = [0u8; 32];
 
@@ -1783,7 +1777,7 @@ mod tests {
 
     #[test]
     fn no_votes_at_deadline_rejects_insufficient_participation() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1805,7 +1799,7 @@ mod tests {
 
     #[test]
     fn withdraw_approval_vote() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1839,7 +1833,7 @@ mod tests {
 
     #[test]
     fn withdraw_rejection_vote() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1870,7 +1864,7 @@ mod tests {
 
     #[test]
     fn withdraw_allows_re_vote() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1893,7 +1887,7 @@ mod tests {
 
     #[test]
     fn withdraw_rejects_non_voter() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1904,7 +1898,7 @@ mod tests {
 
     #[test]
     fn withdraw_rejects_non_eligible() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1917,7 +1911,7 @@ mod tests {
 
     #[test]
     fn withdraw_rejects_resolved_proposal() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1938,7 +1932,7 @@ mod tests {
 
     #[test]
     fn withdraw_rejects_unknown_proposal() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let fake_id = [0u8; 32];
 
@@ -1951,7 +1945,7 @@ mod tests {
 
     #[test]
     fn withdraw_rejects_past_deadline() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1970,7 +1964,7 @@ mod tests {
 
     #[test]
     fn approve_on_resolved_proposal_errors() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -1991,7 +1985,7 @@ mod tests {
 
     #[test]
     fn reject_on_resolved_proposal_errors() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -2015,7 +2009,7 @@ mod tests {
 
     #[test]
     fn model_config_returns_majority() {
-        let engine = default_engine(three_voters());
+        let engine = default_engine();
         let config = engine.model_config(&GovernanceRoster::default());
         assert_eq!(
             config,
@@ -2029,7 +2023,7 @@ mod tests {
     #[test]
     fn eligible_voters_returns_configured_set() {
         let voters = three_voters();
-        let engine = default_engine(voters.clone());
+        let engine = default_engine();
         let ctx = test_context(&voters, T0);
 
         let eligible = engine.eligible_voters(&ctx);
@@ -2038,7 +2032,7 @@ mod tests {
 
     #[test]
     fn get_proposal_returns_stored_proposal() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -2049,7 +2043,7 @@ mod tests {
 
     #[test]
     fn get_proposal_not_found() {
-        let engine = default_engine(three_voters());
+        let engine = default_engine();
         assert!(engine.get_proposal(&[0u8; 32]).is_none());
     }
 
@@ -2070,7 +2064,7 @@ mod tests {
     #[test]
     fn majority_vote_engine_is_object_safe() {
         fn assert_object_safe(_: &dyn GovernanceEngine) {}
-        let engine = default_engine(three_voters());
+        let engine = default_engine();
         assert_object_safe(&engine);
     }
 
@@ -2081,8 +2075,7 @@ mod tests {
     #[test]
     fn single_voter_approves_immediately() {
         let voters = vec![alice()];
-        let mut engine =
-            MajorityVoteEngine::new(voters.clone(), WINDOW, 10_000, mock_resolver()).unwrap();
+        let mut engine = MajorityVoteEngine::new(WINDOW, 10_000, mock_resolver()).unwrap();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -2096,8 +2089,7 @@ mod tests {
     #[test]
     fn single_voter_rejects_immediately() {
         let voters = vec![alice()];
-        let mut engine =
-            MajorityVoteEngine::new(voters.clone(), WINDOW, 10_000, mock_resolver()).unwrap();
+        let mut engine = MajorityVoteEngine::new(WINDOW, 10_000, mock_resolver()).unwrap();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -2117,8 +2109,7 @@ mod tests {
     fn two_voters_need_both_to_approve_without_deadline() {
         // 2 voters: 1 approval is not > 2/2 = 1 (needs to be strictly greater).
         let voters = vec![alice(), bob()];
-        let mut engine =
-            MajorityVoteEngine::new(voters.clone(), WINDOW, 5000, mock_resolver()).unwrap();
+        let mut engine = MajorityVoteEngine::new(WINDOW, 5000, mock_resolver()).unwrap();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -2138,8 +2129,7 @@ mod tests {
     #[test]
     fn two_voters_one_approve_one_abstain_passes_at_deadline_with_low_quorum() {
         let voters = vec![alice(), bob()];
-        let mut engine =
-            MajorityVoteEngine::new(voters.clone(), WINDOW, 5000, mock_resolver()).unwrap();
+        let mut engine = MajorityVoteEngine::new(WINDOW, 5000, mock_resolver()).unwrap();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -2158,7 +2148,7 @@ mod tests {
     fn even_voters_early_rejection_threshold() {
         // 4 voters: rejection threshold = ceil(4/2) = 2.
         let voters = vec![alice(), bob(), carol(), dave()];
-        let mut engine = default_engine(voters.clone());
+        let mut engine = default_engine();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -2178,7 +2168,7 @@ mod tests {
 
     #[test]
     fn all_action_variants_proposable() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
 
         let actions: Vec<GovernanceAction> = vec![
             GovernanceAction::AddMember {
@@ -2217,7 +2207,7 @@ mod tests {
 
     #[test]
     fn full_lifecycle_produces_auditable_events() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let action = GovernanceAction::AddMember {
             did: dave(),
@@ -2273,7 +2263,7 @@ mod tests {
 
     #[test]
     fn resolve_still_pending_before_deadline_no_events() {
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -2288,8 +2278,7 @@ mod tests {
         // min_participation_bps = 10000 (100%) with 5 voters. 2 approvals won't
         // trigger early resolution (need > 2.5), so we can test quorum at deadline.
         let voters = all_five();
-        let mut engine =
-            MajorityVoteEngine::new(voters.clone(), WINDOW, 10_000, mock_resolver()).unwrap();
+        let mut engine = MajorityVoteEngine::new(WINDOW, 10_000, mock_resolver()).unwrap();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -2315,8 +2304,7 @@ mod tests {
     #[test]
     fn full_participation_all_approve() {
         let voters = three_voters();
-        let mut engine =
-            MajorityVoteEngine::new(voters.clone(), WINDOW, 10_000, mock_resolver()).unwrap();
+        let mut engine = MajorityVoteEngine::new(WINDOW, 10_000, mock_resolver()).unwrap();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -2339,7 +2327,7 @@ mod tests {
         use crate::context::governance::verify_vote;
 
         let voters = three_voters();
-        let mut engine = default_engine(voters.clone());
+        let mut engine = default_engine();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -2362,7 +2350,7 @@ mod tests {
         use crate::context::governance::verify_vote;
 
         let voters = three_voters();
-        let mut engine = default_engine(voters.clone());
+        let mut engine = default_engine();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -2385,7 +2373,7 @@ mod tests {
         use crate::context::governance::verify_proposal_votes;
 
         let voters = three_voters();
-        let mut engine = default_engine(voters.clone());
+        let mut engine = default_engine();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -2448,8 +2436,7 @@ mod tests {
 
         let voters = vec![alice(), bob(), carol(), dave()];
         let mut engine =
-            MajorityVoteEngine::new(voters.clone(), WINDOW, 5000, resolver_without_dave)
-                .expect("valid config");
+            MajorityVoteEngine::new(WINDOW, 5000, resolver_without_dave).expect("valid config");
         let ctx = test_context(&voters, T0);
 
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
@@ -2472,7 +2459,7 @@ mod tests {
     fn forged_vote_rejected_by_resolver() {
         // AC: submit a vote with a forged signature (wrong key).
         let voters = three_voters();
-        let mut engine = default_engine(voters.clone());
+        let mut engine = default_engine();
         let ctx = test_context(&voters, T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -2500,8 +2487,8 @@ mod tests {
     #[test]
     fn majority_set_economic_policy() {
         let voters = vec![alice(), bob(), carol()];
-        let mut engine = MajorityVoteEngine::new(voters.clone(), 86_400, 5000, mock_resolver())
-            .expect("valid config");
+        let mut engine =
+            MajorityVoteEngine::new(86_400, 5000, mock_resolver()).expect("valid config");
         let ctx = test_context(&voters, 1_700_000_000);
 
         let action = GovernanceAction::SetEconomicPolicy {
@@ -2529,8 +2516,8 @@ mod tests {
     #[test]
     fn majority_approve_spend() {
         let voters = vec![alice(), bob()];
-        let mut engine = MajorityVoteEngine::new(voters.clone(), 86_400, 5000, mock_resolver())
-            .expect("valid config");
+        let mut engine =
+            MajorityVoteEngine::new(86_400, 5000, mock_resolver()).expect("valid config");
         let ctx = test_context(&voters, 1_700_000_000);
 
         let action = GovernanceAction::ApproveSpend {
@@ -2546,8 +2533,8 @@ mod tests {
     #[test]
     fn majority_lock_economic_policy() {
         let voters = vec![alice(), bob()];
-        let mut engine = MajorityVoteEngine::new(voters.clone(), 86_400, 5000, mock_resolver())
-            .expect("valid config");
+        let mut engine =
+            MajorityVoteEngine::new(86_400, 5000, mock_resolver()).expect("valid config");
         let ctx = test_context(&voters, 1_700_000_000);
 
         let action = GovernanceAction::LockEconomicPolicy;
@@ -2574,7 +2561,7 @@ mod tests {
         // resolves to sk_bob only; his second attempt uses a different (wrong)
         // key (sk_carol). The AlreadyVoted dedup must fire before signature
         // verification.
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
         let pid = proposal.proposal_id;
@@ -2600,7 +2587,7 @@ mod tests {
         // Dave is NOT an eligible voter. He votes with a key that does not
         // match his DID-resolved key. The eligibility check (NotEligible) must
         // run before signature verification.
-        let mut engine = default_engine(three_voters());
+        let mut engine = default_engine();
         let ctx = test_context(&three_voters(), T0);
         let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
 
@@ -2609,6 +2596,84 @@ mod tests {
         assert!(
             matches!(result.unwrap_err(), GovernanceError::NotEligible(_)),
             "eligibility must precede signature verification (expected NotEligible)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Epoch reset keeps the voter set (spec 07 §7.3.1.1)
+    // -----------------------------------------------------------------------
+
+    /// An epoch reset of Bob drops his recorded vote but leaves him among the
+    /// voters: the ADR-029 reset paths do not change who votes (spec 07
+    /// §7.3.1.1), so his later approval is counted and, with Carol's, carries
+    /// the five-voter majority.
+    #[test]
+    fn epoch_reset_member_vote_counted_after_reset() {
+        let voters = all_five();
+        let mut engine = default_engine();
+        let ctx = test_context(&voters, T0);
+        let proposal = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice());
+        let pid = proposal.proposal_id;
+        engine.approve(&pid, &alice(), &ctx, &sk_alice()).unwrap();
+        engine.approve(&pid, &bob(), &ctx, &sk_bob()).unwrap();
+
+        let (change, _) = engine.remove_departed_voter(&pid, &bob(), &ctx).unwrap();
+        assert_eq!(change, None, "a reset resolves nothing here");
+        let after_reset = engine.get_proposal(&pid).unwrap();
+        assert!(after_reset.approvals.iter().all(|v| v.voter_did != bob()));
+        assert!(engine.eligible_voters(&ctx).contains(&bob()));
+
+        let (status, _) = engine.approve(&pid, &bob(), &ctx, &sk_bob()).unwrap();
+        assert_eq!(status, ProposalStatus::Pending);
+        let (status, _) = engine.approve(&pid, &carol(), &ctx, &sk_carol()).unwrap();
+        assert_eq!(status, ProposalStatus::Approved);
+        let approved = engine.get_proposal(&pid).unwrap();
+        assert!(approved.approvals.iter().any(|v| v.voter_did == bob()));
+    }
+
+    /// The `Majority` voters are the members holding `GovernanceVote` (spec 05
+    /// §5.13.3), read from `context.quorum.vote_holders` on every call: Dave,
+    /// a member without the vote, is refused, and once a role grants him the
+    /// vote (the next context carries him as a holder) his approval on the
+    /// next proposal counts.
+    #[test]
+    fn majority_eligible_voters_are_members_holding_governance_vote() {
+        let holders = three_voters();
+        let mut members = holders.clone();
+        members.push(dave());
+        let mut ctx = test_context(&members, T0);
+        ctx.quorum = crate::context::governance::GovernanceRoster::vote_holders(&holders);
+        let mut engine = default_engine();
+        assert_eq!(engine.eligible_voters(&ctx), holders);
+
+        let first = propose_add_member(&mut engine, &alice(), &ctx, &sk_alice()).proposal_id;
+        assert!(matches!(
+            engine.approve(&first, &dave(), &ctx, &sk_dave()),
+            Err(GovernanceError::NotEligible(_))
+        ));
+
+        let granted = test_context(&members, T0 + 1);
+        assert_eq!(engine.eligible_voters(&granted), members);
+        let next = engine
+            .propose(
+                &alice(),
+                GovernanceAction::CloseContext { reason: None },
+                &granted,
+                &sk_alice(),
+            )
+            .unwrap()
+            .0
+            .proposal_id;
+        engine
+            .approve(&next, &dave(), &granted, &sk_dave())
+            .unwrap();
+        assert!(
+            engine
+                .get_proposal(&next)
+                .unwrap()
+                .approvals
+                .iter()
+                .any(|v| v.voter_did == dave())
         );
     }
 }

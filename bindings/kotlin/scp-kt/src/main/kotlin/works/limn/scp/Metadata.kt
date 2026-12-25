@@ -53,10 +53,13 @@ interface MetadataBindings {
      * Returns the canonical ContextParams for a given template ID as JSON.
      *
      * @param templateId One of the well-known template identifiers.
+     * @param creatorDid The DID creating the context. A template's governance
+     *   is `SingleAdmin` with the creator as admin (spec 05 §5.13.3).
      * @return JSON string of the canonical ContextParams.
-     * @throws BridgeException if the template ID is not recognized.
+     * @throws BridgeException if the template ID is not recognized or
+     *   [creatorDid] is not a valid DID.
      */
-    fun templateGetParams(templateId: String): String
+    fun templateGetParams(templateId: String, creatorDid: String): String
 
     /**
      * Validates that ContextParams match their template definition.
@@ -129,9 +132,9 @@ class MetadataBridge internal constructor(
      *
      * @see MetadataBindings.templateGetParams
      */
-    suspend fun templateGetParams(templateId: String): String =
+    suspend fun templateGetParams(templateId: String, creatorDid: String): String =
         bridge.ffiCall {
-            bindings.templateGetParams(templateId)
+            bindings.templateGetParams(templateId, creatorDid)
         }
 
     /**

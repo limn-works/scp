@@ -545,7 +545,10 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["outlet:register", "messages:read"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          ceiling: ["outlet:register", "messages:read"],
+        }),
       );
       // The bridge refuses a definition missing any signed term, and refuses an
       // unknown read-area name, so the registration succeeds only when the SDK

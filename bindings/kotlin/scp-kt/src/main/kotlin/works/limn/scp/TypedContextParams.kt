@@ -11,7 +11,7 @@ package works.limn.scp
 import uniffi.scp.CeilingPolicy
 import uniffi.scp.ContextMode
 import uniffi.scp.ContextParams
-import uniffi.scp.GovernanceModel
+import uniffi.scp.GovernancePolicy
 import uniffi.scp.MemoryScope
 import uniffi.scp.PseudonymRotationPolicy
 
@@ -37,7 +37,7 @@ data class TypedContextParams(
     val mode: ContextMode,
     val ceiling: List<String>,
     val ceilingPolicy: CeilingPolicy,
-    val governance: GovernanceModel,
+    val governance: GovernancePolicy,
     val memoryScope: MemoryScope,
     val ttlSeconds: ULong,
     val promotable: Boolean,

@@ -164,7 +164,9 @@ pub(crate) fn fullstack_create_context_on(
     let params = ContextParams {
         mode: ContextMode::Encrypted,
         ceiling,
-        ..ContextParams::for_test()
+        // The node creates, so its policy names the node as admin (spec 05
+        // §5.13.3).
+        ..ContextParams::for_test_by(&node.inner.did)
     };
 
     // Testing feature; FullStackNode signs with in-process custody, so no
@@ -391,7 +393,7 @@ pub(crate) fn fullstack_remove_member_on(
     // Testing feature; FullStackNode signs with in-process custody, so no
     // host callback waits on this thread.
     crate::block_on_shared(node.inner.manager.leave_context(
-        &handle,
+        handle.context_id(),
         &node.inner.did,
         &scp_did::DID::from(member_did.as_str()),
     ))?

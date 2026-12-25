@@ -48,7 +48,8 @@ use serde::{Deserialize, Serialize};
 use scp_clock::Clock;
 
 use super::ContextError;
-use super::params::{CeilingPolicy, ContextMode, ContextParams, GovernanceModel};
+use super::governance::{GovernanceModelConfig, GovernancePolicyError};
+use super::params::{CeilingPolicy, ContextMode, ContextParams};
 use crate::crypto::ucan::nonce::generate_nonce;
 
 // ---------------------------------------------------------------------------
@@ -1765,6 +1766,22 @@ pub enum RoleStateError {
         /// The repeated signer.
         did: String,
     },
+    /// A `Threshold` model lists its signers out of ascending order of their
+    /// text forms' UTF-8 bytes (spec 05 §5.13.3).
+    #[error("the Threshold model lists signer {did} out of ascending order")]
+    UnsortedSigners {
+        /// The first signer out of order.
+        did: String,
+    },
+    /// A genesis `SingleAdmin` policy names an admin other than the creator
+    /// (spec 05 §5.13.3: "At creation, `admin_did` is the `creator_did`").
+    #[error("the genesis SingleAdmin policy names admin {admin}, not the creator {creator}")]
+    GenesisAdminNotCreator {
+        /// The policy's `admin_did`.
+        admin: String,
+        /// The context's creator.
+        creator: String,
+    },
     /// The stored governance model configuration differs from the one the
     /// genesis params and the role state determine.
     #[error("the stored governance model configuration differs in its {field}")]
@@ -2302,7 +2319,7 @@ impl ContextRoleState {
     ///
     /// As [`Self::new`], and [`RoleError::Context`] carrying
     /// [`ContextError::RoleStateRejected`] when the governance model breaks
-    /// [`Self::check_genesis_signers`], or
+    /// [`Self::check_genesis_signers`] or [`Self::check_genesis_admin`], or
     /// [`ContextError::CeilingExcludesSignerCapability`] when it names signers
     /// and the genesis ceiling breaks [`Self::check_signer_ceiling`].
     pub fn from_genesis(
@@ -2311,7 +2328,9 @@ impl ContextRoleState {
         params: &ContextParams,
         clock: &dyn Clock,
     ) -> Result<Self, RoleError> {
+        let creator_did = creator_did.into();
         Self::check_genesis_signers(&params.governance)
+            .and_then(|()| Self::check_genesis_admin(&params.governance, &creator_did))
             .map_err(|e| RoleError::Context(ContextError::RoleStateRejected(e)))?;
         let ceiling = CapabilityCeiling::new(params.ceiling.iter().cloned());
         Self::check_signer_ceiling(Self::model_names_signers(&params.governance), &ceiling)?;
@@ -2323,9 +2342,12 @@ impl ContextRoleState {
             params.roles.clone(),
             clock,
         )?;
-        if let GovernanceModel::Threshold { signers, .. } = &params.governance {
-            state.signers = signers.iter().map(|did| did.as_ref().to_owned()).collect();
-        }
+        state.signers = params
+            .governance
+            .signers()
+            .iter()
+            .map(|did| did.as_ref().to_owned())
+            .collect();
         Ok(state)
     }
 
@@ -2474,15 +2496,15 @@ impl ContextRoleState {
     /// [`RoleStateError::ThresholdOutOfRange`] or
     /// [`RoleStateError::ThresholdOutsideModel`].
     pub fn check_signer_rules(
-        model: &GovernanceModel,
+        model: &GovernanceModelConfig,
         signers: usize,
         threshold: u32,
     ) -> Result<(), RoleStateError> {
         match model {
-            GovernanceModel::Threshold { .. } => check_threshold_counts(signers, threshold)?,
-            GovernanceModel::SingleAdmin
-            | GovernanceModel::Majority { .. }
-            | GovernanceModel::Unanimity { .. } => {
+            GovernanceModelConfig::Threshold { .. } => check_threshold_counts(signers, threshold)?,
+            GovernanceModelConfig::SingleAdmin { .. }
+            | GovernanceModelConfig::Majority { .. }
+            | GovernanceModelConfig::Unanimity { .. } => {
                 if signers != 0 {
                     return Err(RoleStateError::SignersOutsideModel { count: signers });
                 }
@@ -2520,8 +2542,8 @@ impl ContextRoleState {
     /// Whether `model` names a signer, the `has_signers` that
     /// [`Self::check_signer_ceiling`] reads for a genesis declaration.
     #[must_use]
-    pub const fn model_names_signers(model: &GovernanceModel) -> bool {
-        matches!(model, GovernanceModel::Threshold { signers, .. } if !signers.is_empty())
+    pub const fn model_names_signers(model: &GovernanceModelConfig) -> bool {
+        matches!(model, GovernanceModelConfig::Threshold { signers, .. } if !signers.is_empty())
     }
 
     /// [`Self::check_signer_rules`] over the signer list and threshold a
@@ -2530,10 +2552,14 @@ impl ContextRoleState {
     ///
     /// # Errors
     ///
-    /// [`RoleStateError::DuplicateSigner`], or an error of
+    /// [`RoleStateError::DuplicateSigner`],
+    /// [`RoleStateError::UnsortedSigners`], or an error of
     /// [`Self::check_signer_rules`].
-    pub fn check_genesis_signers(model: &GovernanceModel) -> Result<(), RoleStateError> {
-        let GovernanceModel::Threshold { threshold, signers } = model else {
+    pub fn check_genesis_signers(model: &GovernanceModelConfig) -> Result<(), RoleStateError> {
+        let GovernanceModelConfig::Threshold {
+            threshold, signers, ..
+        } = model
+        else {
             return Self::check_signer_rules(model, 0, 0);
         };
         let mut distinct: BTreeSet<&scp_did::DID> = BTreeSet::new();
@@ -2542,7 +2568,47 @@ impl ContextRoleState {
                 did: repeated.as_ref().to_owned(),
             });
         }
-        Self::check_signer_rules(model, distinct.len(), *threshold)
+        Self::check_signer_rules(model, distinct.len(), *threshold)?;
+        // Creation writes the signers sorted, and the decoder refuses any
+        // other order; a model built in memory meets the same rule here.
+        match model.check_signer_order() {
+            Ok(()) => Ok(()),
+            Err(
+                GovernancePolicyError::UnsortedSigners { did }
+                | GovernancePolicyError::RepeatedSigner { did },
+            ) => Err(RoleStateError::UnsortedSigners { did }),
+        }
+    }
+
+    /// Spec 05 §5.13.3: "At creation, `admin_did` is the `creator_did`". The
+    /// role state's admin starts as the creator, so a genesis `SingleAdmin`
+    /// policy naming anyone else would commit, in `governance_policy_hash`,
+    /// an admin the context does not use. Creation and Welcome join both
+    /// build their role state through [`Self::from_genesis`], which applies
+    /// this check.
+    ///
+    /// # Errors
+    ///
+    /// [`RoleStateError::GenesisAdminNotCreator`] when `model` is
+    /// `SingleAdmin` and its `admin_did` is not `creator_did`.
+    pub fn check_genesis_admin(
+        model: &GovernanceModelConfig,
+        creator_did: &str,
+    ) -> Result<(), RoleStateError> {
+        match model {
+            GovernanceModelConfig::SingleAdmin { admin_did }
+                if admin_did.as_ref() != creator_did =>
+            {
+                Err(RoleStateError::GenesisAdminNotCreator {
+                    admin: admin_did.as_ref().to_owned(),
+                    creator: creator_did.to_owned(),
+                })
+            }
+            GovernanceModelConfig::SingleAdmin { .. }
+            | GovernanceModelConfig::Threshold { .. }
+            | GovernanceModelConfig::Majority { .. }
+            | GovernanceModelConfig::Unanimity { .. } => Ok(()),
+        }
     }
 
     /// The admin, the signer set and `threshold` as a governance engine reads
@@ -2551,7 +2617,9 @@ impl ContextRoleState {
     /// of [`Self::member_has_capability`], so a signer that is not a member,
     /// is suspended or blocked from voting, or sits under a ceiling without
     /// `GovernanceVote` neither votes nor counts (`07-trust-validation-and-capabilities.md`
-    /// §7.3.1.1). The runtime builds this for each engine call from the
+    /// §7.3.1.1), and the members that hold `GovernanceVote` under the same
+    /// answer, the voters of a `Majority` or `Unanimity` model (spec 05
+    /// §5.13.3). The runtime builds this for each engine call from the
     /// context's stored threshold.
     #[must_use]
     pub fn governance_roster(
@@ -2570,6 +2638,16 @@ impl ContextRoleState {
                 .filter(|s| held.holds(s, &Capability::GovernanceVote))
                 .map(did)
                 .collect(),
+            vote_holders: {
+                let mut holders: Vec<scp_did::DID> = self
+                    .members
+                    .iter()
+                    .filter(|m| held.holds(m, &Capability::GovernanceVote))
+                    .map(did)
+                    .collect();
+                holders.sort();
+                holders
+            },
             threshold,
         }
     }
@@ -4142,7 +4220,7 @@ mod tests {
         let params = ContextParams {
             mode,
             ceiling: test_ceiling().iter().cloned().collect(),
-            ..ContextParams::for_test()
+            ..ContextParams::for_test_by(&scp_did::DID::from("did:dht:creator"))
         };
         ContextRoleState::from_genesis(
             "ctx-mode",
@@ -7357,12 +7435,13 @@ mod tests {
             ceiling,
             ceiling_policy: policy,
             roles,
-            governance: GovernanceModel::Threshold {
-                threshold: 1,
+            governance: GovernanceModelConfig::Threshold {
                 signers: signers
                     .iter()
                     .map(|s| scp_did::DID((*s).to_owned()))
                     .collect(),
+                threshold: 1,
+                voting_window_secs: 86_400,
             },
             ..ContextParams::for_test()
         }
@@ -7708,6 +7787,95 @@ mod tests {
 
     /// A Threshold state built from genesis with a custom role, alice a
     /// member signer, bob a member under the custom role.
+    /// At creation a `SingleAdmin` policy's admin is the creator (spec 05
+    /// §5.13.3): genesis refuses params naming anyone else, which covers the
+    /// create path and a Welcome join alike.
+    #[test]
+    fn genesis_refuses_a_single_admin_policy_naming_another_admin() {
+        let params = ContextParams {
+            ceiling: test_ceiling().iter().cloned().collect(),
+            ..ContextParams::for_test_by(&scp_did::DID::from("did:dht:mallory"))
+        };
+        let err = ContextRoleState::from_genesis(
+            "ctx-admin",
+            "did:dht:creator",
+            &params,
+            &scp_clock::SystemClock,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                RoleError::Context(ContextError::RoleStateRejected(RoleStateError::GenesisAdminNotCreator { admin, creator }))
+                    if admin == "did:dht:mallory" && creator == "did:dht:creator"
+            ),
+            "{err:?}"
+        );
+        assert!(
+            ContextRoleState::from_genesis(
+                "ctx-admin",
+                "did:dht:mallory",
+                &params,
+                &scp_clock::SystemClock,
+            )
+            .is_ok()
+        );
+    }
+
+    /// The `Majority` and `Unanimity` voters are the members holding
+    /// `GovernanceVote` (spec 05 §5.13.3): the roster lists exactly them,
+    /// sorted, and assigning a member a role that holds the vote, as an
+    /// executed `ChangeRole` does, makes that member a voter.
+    #[test]
+    fn vote_holders_are_the_members_holding_governance_vote() {
+        let ceiling: Vec<Capability> = test_ceiling().iter().cloned().collect();
+        let voter = RoleDefinition::new(
+            "voter",
+            HashSet::from([Capability::MessagesRead, Capability::GovernanceVote]),
+            &test_ceiling(),
+        )
+        .unwrap();
+        for governance in [
+            GovernanceModelConfig::Majority {
+                voting_window_secs: 86_400,
+                min_participation_bps: 5_000,
+            },
+            GovernanceModelConfig::Unanimity {
+                voting_window_secs: 86_400,
+            },
+        ] {
+            let params = ContextParams {
+                ceiling: ceiling.clone(),
+                roles: vec![voter.clone()],
+                governance,
+                ..ContextParams::for_test()
+            };
+            let mut state = ContextRoleState::from_genesis(
+                "ctx-vote-holders",
+                "did:dht:creator",
+                &params,
+                &scp_clock::SystemClock,
+            )
+            .unwrap();
+            for did in ["did:dht:zed", "did:dht:bob"] {
+                state.members.insert(did.to_owned());
+            }
+            let holders = |s: &ContextRoleState| s.governance_roster(0).vote_holders;
+            assert_eq!(holders(&state), vec![scp_did::DID::from("did:dht:creator")]);
+
+            state
+                .system_assign_role("did:dht:zed", "voter", &scp_clock::SystemClock)
+                .unwrap();
+            assert_eq!(
+                holders(&state),
+                vec![
+                    scp_did::DID::from("did:dht:creator"),
+                    scp_did::DID::from("did:dht:zed"),
+                ]
+            );
+        }
+    }
+
     fn genesis_state(policy: CeilingPolicy) -> (ContextRoleState, ContextParams) {
         let ceiling: Vec<Capability> = test_ceiling().iter().cloned().collect();
         let custom = RoleDefinition::new(
@@ -7749,10 +7917,7 @@ mod tests {
     /// The threshold a context of `params` stores: the `Threshold` model's,
     /// and zero under every other model.
     fn stored_threshold(params: &ContextParams) -> u32 {
-        match &params.governance {
-            GovernanceModel::Threshold { threshold, .. } => *threshold,
-            _ => 0,
-        }
+        params.governance.threshold()
     }
 
     /// A record of another context, and a record whose ceiling breaks the
@@ -7799,7 +7964,7 @@ mod tests {
             vec![],
         );
         let mut repeated = repeated;
-        if let GovernanceModel::Threshold { threshold, .. } = &mut repeated.governance {
+        if let GovernanceModelConfig::Threshold { threshold, .. } = &mut repeated.governance {
             *threshold = 2;
         }
         let err = ContextRoleState::from_genesis(
@@ -7818,7 +7983,10 @@ mod tests {
             ),
             "{err:?}"
         );
-        let many: Vec<String> = (0..=MAX_SIGNERS).map(|i| format!("did:dht:s{i}")).collect();
+        // Zero-padded, so the list is in ascending order as creation writes it.
+        let many: Vec<String> = (0..=MAX_SIGNERS)
+            .map(|i| format!("did:dht:s{i:03}"))
+            .collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         let too_many = threshold_params(
             test_ceiling().iter().cloned().collect(),
@@ -7938,7 +8106,9 @@ mod tests {
 
         // A signer set under a model that has none.
         let mut single = params;
-        single.governance = GovernanceModel::SingleAdmin;
+        single.governance = GovernanceModelConfig::SingleAdmin {
+            admin_did: scp_did::DID::from(state.creator_did.as_str()),
+        };
         let err = rebuild_corrupted(&state, &single, |_| {}).unwrap_err();
         assert!(err.contains("SignersOutsideModel"), "{err}");
     }

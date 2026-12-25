@@ -340,14 +340,19 @@ mod tests {
 
     // --- Helper constructors ---
 
+    /// The creator the template and governance fixtures name.
+    fn creator() -> DID {
+        DID::from("did:dht:z6MkTemplateCreator")
+    }
+
     fn bilateral_ephemeral_params(ttl: Duration) -> ContextParams {
-        let mut params = ContextParams::from_template(TemplateId::BilateralEphemeral);
+        let mut params = ContextParams::from_template(TemplateId::BilateralEphemeral, &creator());
         params.ttl = Some(ttl);
         params
     }
 
     fn bilateral_persistent_params() -> ContextParams {
-        ContextParams::from_template(TemplateId::BilateralPersistent)
+        ContextParams::from_template(TemplateId::BilateralPersistent, &creator())
     }
 
     fn alice() -> DID {
@@ -962,7 +967,7 @@ mod tests {
     fn outlet_capabilities_block_auto_accept() {
         // Coordination template includes OutletCallAll -- auto-accept should
         // not apply even if policy matches.
-        let mut params = ContextParams::from_template(TemplateId::Coordination);
+        let mut params = ContextParams::from_template(TemplateId::Coordination, &creator());
         params.ttl = Some(Duration::from_mins(5));
         let policy = AutoAcceptPolicy {
             template: TemplateId::Coordination,

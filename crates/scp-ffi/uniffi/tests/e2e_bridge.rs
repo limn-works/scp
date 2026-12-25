@@ -27,7 +27,7 @@ use scp_ffi_uniffi::{
     CeilingPolicy,
     ContextMode,
     ContextParams,
-    GovernanceModel,
+    GovernancePolicy,
     MemoryScope,
     OutletDefinition,
     OutletKind,
@@ -63,7 +63,7 @@ fn full_capability_params() -> ContextParams {
             "role:assign".to_owned(),
         ],
         ceiling_policy: CeilingPolicy::Immutable,
-        governance: GovernanceModel::SingleAdmin,
+        governance: GovernancePolicy::SingleAdmin,
         memory_scope: MemoryScope::Ephemeral,
         ttl_seconds: 3600,
         promotable: false,
@@ -88,7 +88,7 @@ fn default_encrypted_params() -> ContextParams {
             "outlet:call:*".to_owned(),
         ],
         ceiling_policy: CeilingPolicy::Immutable,
-        governance: GovernanceModel::SingleAdmin,
+        governance: GovernancePolicy::SingleAdmin,
         memory_scope: MemoryScope::Ephemeral,
         ttl_seconds: 3600,
         promotable: false,
@@ -1238,9 +1238,9 @@ async fn multiple_identities_produce_distinct_dids() {
 // Context with different governance models
 // ---------------------------------------------------------------------------
 
-/// `SingleAdmin` creates a context. `Multisig` and `TokenVoting` carry no
-/// signer or voter list through this record, so the bridge refuses them with
-/// a validation error and never substitutes `SingleAdmin`.
+/// Each of the four governance policies creates a context (spec 05
+/// §5.13.3), and a `Threshold` policy with no signer is refused with a
+/// validation error, never replaced by `SingleAdmin`.
 #[tokio::test]
 async fn context_create_with_all_governance_models() {
     let scp = Scp::new_in_memory_for_test();
@@ -1248,42 +1248,62 @@ async fn context_create_with_all_governance_models() {
         .identity_create("in_memory".to_owned(), None)
         .await
         .unwrap();
+    let params = |governance: GovernancePolicy| ContextParams {
+        mode: ContextMode::Encrypted,
+        ceiling: vec!["messages:read".to_owned(), "governance:vote".to_owned()],
+        ceiling_policy: CeilingPolicy::Immutable,
+        governance,
+        memory_scope: MemoryScope::Ephemeral,
+        ttl_seconds: 3600,
+        promotable: false,
+        min_protocol_version: 0,
+        max_chain_depth: None,
+        max_nesting_depth: None,
+        session_cap: None,
+        economic_policy: None,
+        consequence_rules_json: None,
+        allow_automatic_access_revocation: false,
+        capability_requirements_json: None,
+        pseudonym_rotation: None,
+    };
 
-    for model in [
-        GovernanceModel::SingleAdmin,
-        GovernanceModel::Multisig,
-        GovernanceModel::TokenVoting,
+    for policy in [
+        GovernancePolicy::SingleAdmin,
+        GovernancePolicy::Threshold {
+            signers: vec![identity.did()],
+            threshold: 1,
+            voting_window_secs: 86_400,
+        },
+        GovernancePolicy::Majority {
+            voting_window_secs: 86_400,
+            min_participation_bps: 5_000,
+        },
+        GovernancePolicy::Unanimity {
+            voting_window_secs: 172_800,
+        },
     ] {
-        let single_admin = matches!(model, GovernanceModel::SingleAdmin);
-        let name = format!("{model:?}");
-        let params = ContextParams {
-            mode: ContextMode::Encrypted,
-            ceiling: vec!["messages:read".to_owned()],
-            ceiling_policy: CeilingPolicy::Immutable,
-            governance: model,
-            memory_scope: MemoryScope::Ephemeral,
-            ttl_seconds: 3600,
-            promotable: false,
-            min_protocol_version: 0,
-            max_chain_depth: None,
-            max_nesting_depth: None,
-            session_cap: None,
-            economic_policy: None,
-            consequence_rules_json: None,
-            allow_automatic_access_revocation: false,
-            capability_requirements_json: None,
-            pseudonym_rotation: None,
-        };
-        let created = scp.context_create(identity.clone(), params).await;
-        if single_admin {
-            assert_eq!(created.unwrap().state().unwrap(), "active");
-        } else {
-            match created {
-                Err(ScpError::Validation { code, .. }) => assert_eq!(code, "SCP-VALID-7000"),
-                Err(other) => panic!("{name}: expected a validation error, got {other:?}"),
-                Ok(_) => panic!("{name}: a model with no signers or voters was created"),
-            }
-        }
+        let name = format!("{policy:?}");
+        let created = scp
+            .context_create(identity.clone(), params(policy))
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(created.state().unwrap(), "active", "{name}");
+    }
+
+    let refused = scp
+        .context_create(
+            identity.clone(),
+            params(GovernancePolicy::Threshold {
+                signers: Vec::new(),
+                threshold: 1,
+                voting_window_secs: 86_400,
+            }),
+        )
+        .await;
+    match refused {
+        Err(ScpError::Validation { code, .. }) => assert_eq!(code, "SCP-VALID-7000"),
+        Err(other) => panic!("expected a validation error, got {other:?}"),
+        Ok(_) => panic!("a threshold policy with no signer was created"),
     }
 }
 
@@ -1304,7 +1324,7 @@ async fn context_create_with_all_memory_scopes() {
             mode: ContextMode::Encrypted,
             ceiling: vec!["messages:read".to_owned()],
             ceiling_policy: CeilingPolicy::Immutable,
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernancePolicy::SingleAdmin,
             memory_scope: scope,
             ttl_seconds: 3600,
             promotable: false,

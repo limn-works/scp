@@ -2298,6 +2298,7 @@ mod tests {
             // admin can propose) and outlet:interface (required by
             // execute_establish_outlet_interface's ceiling check).
             let params_a = serde_json::json!({
+                "governance": {"model": "single_admin"},
                 "ceiling": [
                     "governance:propose",
                     "outlet:interface",
@@ -2305,7 +2306,6 @@ mod tests {
                     "messages:read",
                     "messages:write"
                 ],
-                "governance": "single_admin",
                 "memoryScope": "ephemeral",
             })
             .to_string();
@@ -2318,8 +2318,8 @@ mod tests {
             // outlet:register so the saga outlet can be registered into B's ACTOR
             // governance state (the saga's Prepare-B reads it from there).
             let params_b = serde_json::json!({
+                "governance": {"model": "single_admin"},
                 "ceiling": ["governance:propose", "outlet:register"],
-                "governance": "single_admin",
                 "memoryScope": "ephemeral",
             })
             .to_string();
@@ -2467,6 +2467,7 @@ mod tests {
             owner_identity: &crate::identity::NapiIdentity,
         ) -> crate::context::NapiContextHandle {
             let params = serde_json::json!({
+                "governance": {"model": "single_admin"},
                 "ceiling": [
                     "governance:propose",
                     "outlet:interface",
@@ -2475,7 +2476,6 @@ mod tests {
                     "messages:read",
                     "messages:write"
                 ],
-                "governance": "single_admin",
                 "memoryScope": "ephemeral",
             })
             .to_string();

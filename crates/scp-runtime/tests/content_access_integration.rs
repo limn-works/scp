@@ -27,10 +27,11 @@ use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{KeyCustody, KeyType};
 use scp_protocol::context::ContextError;
 use scp_protocol::context::builder::ContextCreationError;
+use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::context::governance::{
     AccessScope, GovernanceAction, KeyResolver, ProposalStatus,
 };
-use scp_protocol::context::params::{Capability, ContextParams, GovernanceModel};
+use scp_protocol::context::params::{Capability, ContextParams};
 use scp_protocol::crypto::access_keys::wrapping::{Recipient, unwrap_content, wrap_content};
 use scp_protocol::crypto::access_keys::{AccessKeyStore, ContentAccessState, generate_access_key};
 use scp_protocol::crypto::sender_keys::{BlockNotification, SenderKeyStore, generate_sender_key};
@@ -756,9 +757,10 @@ async fn tier3_governance_revoke_write_access() {
 
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob(), author_did()],
+            voting_window_secs: 86_400,
         },
         ..ContextParams::for_test()
     };
@@ -1493,9 +1495,10 @@ async fn governance_tier_stacking_via_context_manager() {
 
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob()],
+            voting_window_secs: 86_400,
         },
         ..ContextParams::for_test()
     };
