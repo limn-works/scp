@@ -455,7 +455,14 @@ impl PyContextHandle {
 /// - `outlets` -- list of outlet name strings
 /// - `ttl` -- float (seconds) or `None`
 /// - `memory_scope` -- string: "ephemeral", "summary", "full"
-/// - `governance` -- string: `"single_admin"`
+/// - `governance` -- required dict naming the governance policy (spec 05
+///   §5.13.3): `{"model": "single_admin"}`, `{"model": "threshold",
+///   "signers": [str, ...], "threshold": int, "voting_window_secs": int}`,
+///   `{"model": "majority", "voting_window_secs": int,
+///   "min_participation_bps": int}` or `{"model": "unanimity",
+///   "voting_window_secs": int}`. An absent, `None` or malformed value raises
+///   `ValidationError` with `SCP-VALID-7000`; no default policy is
+///   substituted. A `single_admin` context's admin is its creator.
 /// - `mode` -- string: "encrypted" (default), "broadcast" (spec §5.1)
 /// - `ceiling_policy` -- string: "immutable" (default), "governed" (spec §5.3)
 /// - `promotion_policy` -- string: `"no_promotion"` (default), `"promotable"` (spec §5.10)
@@ -490,8 +497,8 @@ pub struct PyContextParams {
     ttl: Option<f64>,
     /// Memory scope: "ephemeral", "summary", or "full".
     memory_scope: String,
-    /// Governance model: `"single_admin"`.
-    governance: String,
+    /// The governance policy the create call names (spec 05 §5.13.3).
+    governance: scp_ffi_common::context_params::GovernanceInput,
     /// Context mode: "encrypted" (default) or "broadcast" (spec §5.1).
     mode: String,
     /// Ceiling policy: "immutable" (default) or "governed" (spec §5.3).
@@ -577,9 +584,11 @@ impl PyContextParams {
         &self.memory_scope
     }
 
+    /// The governance policy's model: `"single_admin"`, `"threshold"`,
+    /// `"majority"` or `"unanimity"`.
     #[getter]
-    fn governance(&self) -> &str {
-        &self.governance
+    const fn governance(&self) -> &str {
+        self.governance.model_name()
     }
 
     /// Returns the context mode: "encrypted" or "broadcast" (spec §5.1).
@@ -696,7 +705,7 @@ impl PyContextParams {
             self.outlets,
             self.ttl,
             self.memory_scope,
-            self.governance,
+            self.governance.model_name(),
             self.mode,
             self.ceiling_policy,
             self.promotion_policy,
@@ -890,20 +899,39 @@ impl PyContextParams {
             None => "ephemeral".to_owned(),
         };
 
-        // governance: str (default: "single_admin")
-        let governance: String = match dict.get_item("governance")? {
-            Some(val) => {
-                let gov: String = val.extract()?;
-                match gov.as_str() {
-                    "single_admin" => gov,
-                    _ => {
-                        return Err(PyValueError::new_err(format!(
-                            "invalid governance '{gov}': expected 'single_admin'"
-                        )));
-                    }
+        // governance: required dict (spec 05 §5.13.3); no default policy.
+        let governance = {
+            let invalid = |message: String| -> PyErr {
+                crate::error::ScpPyError::ValidationError {
+                    message,
+                    code: codes::VALID_7000.to_owned(),
                 }
-            }
-            None => "single_admin".to_owned(),
+                .into()
+            };
+            let val = dict
+                .get_item("governance")?
+                .filter(|v| !v.is_none())
+                .ok_or_else(|| {
+                    invalid(
+                        "governance is required: {'model': 'single_admin' | 'threshold' | \
+                         'majority' | 'unanimity', ...}"
+                            .to_owned(),
+                    )
+                })?;
+            let gov_dict = val
+                .downcast::<PyDict>()
+                .map_err(|_| invalid("governance must be a dict".to_owned()))?;
+            let json = crate::types::py_dict_to_json(gov_dict).map_err(PyErr::from)?;
+            scp_ffi_common::context_params::GovernanceInput::from_json(
+                &json,
+                scp_ffi_common::context_params::KeyCase::Snake,
+            )
+            .map_err(|e| {
+                PyErr::from(crate::error::ScpPyError::ValidationError {
+                    message: e.to_string(),
+                    code: e.code().to_owned(),
+                })
+            })?
         };
 
         // mode: str (default: "encrypted") -- spec §5.1
@@ -1081,9 +1109,7 @@ impl PyContextParams {
     /// colon names; JSON-backed fields (economic policy, consequence rules)
     /// to their serialized JSON strings.
     fn from_core_params(params: &scp_core::context::ContextParams) -> Self {
-        use scp_core::context::params::{
-            CeilingPolicy, ContextMode, GovernanceModel, MemoryScope, PromotionPolicy,
-        };
+        use scp_core::context::params::{CeilingPolicy, ContextMode, MemoryScope, PromotionPolicy};
 
         let mode = match params.mode {
             ContextMode::Broadcast => "broadcast",
@@ -1106,13 +1132,8 @@ impl PyContextParams {
             MemoryScope::Ephemeral => "ephemeral",
         }
         .to_owned();
-        let governance = match params.governance {
-            GovernanceModel::SingleAdmin => "single_admin",
-            GovernanceModel::Threshold { .. } => "threshold",
-            GovernanceModel::Majority { .. } => "majority",
-            GovernanceModel::Unanimity { .. } => "unanimity",
-        }
-        .to_owned();
+        let governance =
+            scp_ffi_common::context_params::GovernanceInput::from_config(&params.governance);
 
         // Ceiling and role capabilities → user-facing colon names (`name()`),
         // the form a Python caller supplies on the forward path.
@@ -1703,6 +1724,7 @@ fn drain_and_deliver_via_sender(
 /// across the three FFI bridges (#1447).
 fn build_core_context_params(
     py_params: &PyContextParams,
+    creator: &scp_did::DID,
 ) -> PyResult<scp_core::context::ContextParams> {
     use scp_ffi_common::context_params::{CommonContextParams, build_context_params};
 
@@ -1730,15 +1752,12 @@ fn build_core_context_params(
             .collect(),
         outlets: py_params.outlets.clone(),
         template_id: py_params.template_id.clone(),
-        governance_threshold: None, // PyO3 bridge uses string-only governance for now
-        governance_signers: None,
-        governance_voters: None,
     };
 
     // `PyContextParams::from_py_dict` already rejected an absent, `None`, or
     // empty ceiling, so `py_params.ceiling` holds the non-empty ceiling the
     // caller declared and this function passes it through unchanged.
-    build_context_params(&common).map_err(|e| {
+    build_context_params(&common, creator).map_err(|e| {
         crate::error::ScpPyError::ValidationError {
             message: e.to_string(),
             code: e.code().to_owned(),
@@ -2441,7 +2460,11 @@ pub fn py_metadata_record_from_json(json_str: String) -> PyResult<String> {
 // Context template inspection (§5.14, #615)
 // ---------------------------------------------------------------------------
 
-/// Returns the canonical `ContextParams` for a given template ID as JSON.
+/// Returns the canonical `ContextParams` for a given template ID as JSON,
+/// for a context `creator_did` creates.
+///
+/// Every template governs under
+/// `SingleAdmin`, whose admin at creation is the creator (spec 05 §5.13.3).
 ///
 /// Template IDs are well-known protocol constants (spec §5.12.1). The
 /// returned JSON matches the `ContextParams` struct from `scp-core`.
@@ -2460,14 +2483,16 @@ pub fn py_metadata_record_from_json(json_str: String) -> PyResult<String> {
 ///
 /// # Errors
 ///
-/// Raises `ValidationError` if the template ID is not recognized.
+/// Raises `ValidationError` if the template ID is not recognized or
+/// `creator_did` is not a valid DID.
 #[pyfunction]
 #[pyo3(name = "template_get_params")]
-pub fn py_template_get_params(template_id: String) -> PyResult<String> {
+pub fn py_template_get_params(template_id: String, creator_did: String) -> PyResult<String> {
     use scp_core::context::templates::template_params;
 
     let tid = parse_template_id(&template_id)?;
-    let params = template_params(&tid);
+    validate::validate_did(&creator_did)?;
+    let params = template_params(&tid, &scp_did::DID(creator_did));
     serde_json::to_string(&params).map_err(|e| {
         crate::error::ScpPyError::validation(format!("failed to serialize template params: {e}"))
             .into()
@@ -2746,7 +2771,8 @@ impl crate::scp::PyScp {
         // Build scp-core ContextParams from the parsed PyContextParams. Built
         // BEFORE pseudonym derivation so the context mode (the authoritative
         // encrypted-vs-broadcast axis) governs the derivation policy.
-        let core_params = build_core_context_params(&parsed)?;
+        let core_params =
+            build_core_context_params(&parsed, &scp_did::DID(identity_did.to_owned()))?;
         let create_is_broadcast = matches!(
             core_params.mode,
             scp_core::context::params::ContextMode::Broadcast
@@ -2934,17 +2960,10 @@ impl crate::scp::PyScp {
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             let sup = sup.clone();
 
-            // Look up the ContextHandle from a completed create_context call.
-            // The ContextManager stores PerContextState keyed by context_id.
-            // We need the handle to delegate. Since the handle is stored in
-            // ContextManager's internal state, we create a temporary handle
-            // matching the context's params for the join call. Built BEFORE
-            // pseudonym derivation so the context mode governs the policy.
-            let core_params = build_core_context_params(&handle.params)?;
-            let join_is_broadcast = matches!(
-                core_params.mode,
-                scp_core::context::params::ContextMode::Broadcast
-            );
+            // The context mode governs the pseudonym policy. The handle's
+            // params carry the mode `from_py_dict` accepted ("broadcast" or
+            // "encrypted", spec §5.1).
+            let join_is_broadcast = handle.params.mode == "broadcast";
 
             // §9.10.4: Derive pseudonym for the joining member so it can be
             // stored in PerContextState and announced to other members.
@@ -2977,15 +2996,11 @@ impl crate::scp::PyScp {
                 owner_did: scp_did::DID(member_did.clone()),
                 mls_key_package_bytes: Some(kp_bytes),
             };
-            let temp_handle =
-                scp_core::context::ContextHandle::new(context_id.clone(), core_params);
-            // Transition the temp handle to Active to match the real state.
             // §9.10.4: pass the pseudonym to join_context so it is stored in
             // PerContextState for subsequent send_message fan-out.
             crate::actor_wait::block_on_released(py, async {
-                let _ = temp_handle.transition_to(&scp_core::context::ContextState::Active);
                 sup.join_context(
-                    &temp_handle,
+                    &context_id,
                     key_package,
                     spending_ucan.as_ref(),
                     local_pseudonym,
@@ -3463,13 +3478,9 @@ impl crate::scp::PyScp {
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             let sup = sup.clone();
 
-            let core_params = build_core_context_params(&handle.params)?;
-            let temp_handle =
-                scp_core::context::ContextHandle::new(context_id.clone(), core_params);
             crate::actor_wait::block_on_released(py, async {
-                let _ = temp_handle.transition_to(&scp_core::context::ContextState::Active);
                 // Self-removal: caller_did == member_did.
-                sup.leave_context(&temp_handle, &member_did, &member_did)
+                sup.leave_context(&context_id, &member_did, &member_did)
                     .await
             })?
             .map_err(|e| typed_supervisor_failure("ContextManager leave_context", &e))?;
@@ -3619,12 +3630,9 @@ impl crate::scp::PyScp {
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             let sup = sup.clone();
 
-            let core_params = build_core_context_params(&handle.params)?;
-            let temp_handle = scp_core::context::ContextHandle::new(context_id, core_params);
             crate::actor_wait::block_on_released(py, async {
-                let _ = temp_handle.transition_to(&scp_core::context::ContextState::Active);
                 sup.send_message(
-                    temp_handle.context_id(),
+                    &context_id,
                     &sender_did,
                     &payload_bytes,
                     // The `MessageSigner` is derived from the same persona that
@@ -6348,6 +6356,11 @@ mod tests {
             let dict = PyDict::new(py);
             dict.set_item("mode", "encrypted").unwrap();
             dict.set_item("ceiling", vec!["messages:read"]).unwrap();
+            dict.set_item(
+                "governance",
+                crate::runtime::single_admin_governance_for_test(py),
+            )
+            .unwrap();
             scp.context_create(py, did, &dict)
                 .expect_err("derivation under a destroyed key must fail")
                 .to_string()
@@ -6384,7 +6397,9 @@ mod tests {
                         scp_core::context::params::Capability::new("messages:read")
                             .expect("known capability"),
                     ],
-                    ..scp_core::context::ContextParams::for_test()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(
+                        creator.as_str(),
+                    ))
                 },
                 scp_did::DID(creator.clone()),
                 None,
@@ -6429,6 +6444,11 @@ mod tests {
             let dict = PyDict::new(py);
             dict.set_item("mode", "broadcast").unwrap();
             dict.set_item("ceiling", vec!["messages:read"]).unwrap();
+            dict.set_item(
+                "governance",
+                crate::runtime::single_admin_governance_for_test(py),
+            )
+            .unwrap();
             // Broadcast contexts require MemoryScope::Full (spec §5.14).
             dict.set_item("memory_scope", "full").unwrap();
             let handle = scp
@@ -6475,6 +6495,11 @@ mod tests {
         dict.set_item("mode", "broadcast").unwrap();
         dict.set_item("memory_scope", "full").unwrap();
         dict.set_item("ceiling", vec!["messages:write"]).unwrap();
+        dict.set_item(
+            "governance",
+            crate::runtime::single_admin_governance_for_test(py),
+        )
+        .unwrap();
         let handle = scp
             .context_create(py, &creator, &dict)
             .expect("broadcast context_create should succeed");
@@ -6560,6 +6585,11 @@ mod tests {
             let dict = PyDict::new(py);
             dict.set_item("mode", mode).unwrap();
             dict.set_item("ceiling", vec!["messages:read"]).unwrap();
+            dict.set_item(
+                "governance",
+                crate::runtime::single_admin_governance_for_test(py),
+            )
+            .unwrap();
             // A broadcast context supports only the `full` memory scope, so the
             // supervisor refuses to create one with the `ephemeral` default.
             if mode == "broadcast" {
@@ -6569,7 +6599,8 @@ mod tests {
         });
         let context_id = "0".repeat(64);
         crate::runtime::init_context_manager_for_test(bi).expect("the test supervisor initializes");
-        let core_params = super::build_core_context_params(&params).unwrap();
+        let core_params =
+            super::build_core_context_params(&params, &scp_did::DID::from(creator_did)).unwrap();
         crate::runtime::create_supervisor_context_with_params_for_test(
             bi,
             &context_id,
@@ -6701,6 +6732,11 @@ mod tests {
             let dict = PyDict::new(py);
             dict.set_item("mode", "encrypted").unwrap();
             dict.set_item("ceiling", vec!["messages:read"]).unwrap();
+            dict.set_item(
+                "governance",
+                crate::runtime::single_admin_governance_for_test(py),
+            )
+            .unwrap();
             scp.context_create(py, "did:dht:z6MkNoSuchCreateCreatorEnc", &dict)
                 .expect_err("encrypted create without creator key material must hard-fail")
                 .to_string()
@@ -6723,6 +6759,11 @@ mod tests {
             // Broadcast contexts require MemoryScope::Full (spec §5.14).
             dict.set_item("memory_scope", "full").unwrap();
             dict.set_item("ceiling", vec!["messages:read"]).unwrap();
+            dict.set_item(
+                "governance",
+                crate::runtime::single_admin_governance_for_test(py),
+            )
+            .unwrap();
             scp.context_create(py, bcast_creator, &dict)
                 .expect("broadcast create must succeed without pseudonym derivation")
         });
@@ -7079,7 +7120,12 @@ mod tests {
                     ],
                 )
                 .unwrap();
-            params.set_item("governance", "single_admin").unwrap();
+            params
+                .set_item(
+                    "governance",
+                    crate::runtime::single_admin_governance_for_test(py),
+                )
+                .unwrap();
             let ctx_id = bob
                 .context_create(py, &bob_did, &params)
                 .expect("bob creates the context")
@@ -7231,7 +7277,12 @@ mod tests {
             params
                 .set_item("ceiling", vec!["messages:read", "member:invite"])
                 .unwrap();
-            params.set_item("governance", "single_admin").unwrap();
+            params
+                .set_item(
+                    "governance",
+                    crate::runtime::single_admin_governance_for_test(py),
+                )
+                .unwrap();
             let handle = scp
                 .context_create(py, &creator_did, &params)
                 .expect("encrypted single-admin context_create succeeds");
@@ -7305,7 +7356,12 @@ mod tests {
                     ],
                 )
                 .unwrap();
-            params.set_item("governance", "single_admin").unwrap();
+            params
+                .set_item(
+                    "governance",
+                    crate::runtime::single_admin_governance_for_test(py),
+                )
+                .unwrap();
             let _handle = scp
                 .context_create(py, &creator_did, &params)
                 .expect("encrypted single-admin context_create succeeds");
@@ -7395,6 +7451,12 @@ mod tests {
                         "governance:vote",
                         "context:close",
                     ],
+                )
+                .unwrap();
+            params
+                .set_item(
+                    "governance",
+                    crate::runtime::single_admin_governance_for_test(py),
                 )
                 .unwrap();
             let handle = scp
@@ -7610,7 +7672,7 @@ mod tests {
                     .expect("known capability"),
                 scp_core::context::params::Capability::new("member:ban").expect("known capability"),
             ],
-            ..scp_core::context::ContextParams::for_test()
+            ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(creator))
         };
         rt.block_on(sup.create_context(
             ctx_id.clone(),
@@ -7999,7 +8061,7 @@ mod tests {
             outlets: Vec::new(),
             ttl: None,
             memory_scope: "ephemeral".to_owned(),
-            governance: "single_admin".to_owned(),
+            governance: scp_ffi_common::context_params::GovernanceInput::SingleAdmin,
             mode: "encrypted".to_owned(),
             ceiling_policy: "immutable".to_owned(),
             promotion_policy: "no_promotion".to_owned(),
@@ -8027,6 +8089,11 @@ mod tests {
             let parse = |rotation: Option<Bound<'_, PyAny>>| {
                 let dict = PyDict::new(py);
                 dict.set_item("ceiling", vec!["messages:read"]).unwrap();
+                dict.set_item(
+                    "governance",
+                    crate::runtime::single_admin_governance_for_test(py),
+                )
+                .unwrap();
                 if let Some(r) = rotation {
                     dict.set_item("pseudonym_rotation", r).unwrap();
                 }
@@ -8060,7 +8127,9 @@ mod tests {
                 on_membership_change: true,
             };
             assert_eq!(parsed.pseudonym_rotation, Some(expected));
-            let core = super::build_core_context_params(&parsed).unwrap();
+            let core =
+                super::build_core_context_params(&parsed, &scp_did::DID::from("did:dht:creator"))
+                    .unwrap();
             assert_eq!(core.pseudonym_rotation, Some(expected));
             assert_eq!(
                 PyContextParams::from_core_params(&core).pseudonym_rotation,
@@ -8519,7 +8588,7 @@ mod tests {
                 ctx_id.clone(),
                 scp_core::context::ContextParams {
                     ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-                    ..scp_core::context::ContextParams::for_test()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(creator))
                 },
                 scp_did::DID(creator.to_owned()),
                 None,
@@ -8744,7 +8813,8 @@ mod tests {
         );
 
         // Verify it flows through to core context params.
-        let core_params = super::build_core_context_params(&p).unwrap();
+        let core_params =
+            super::build_core_context_params(&p, &scp_did::DID::from("did:dht:creator")).unwrap();
         assert!(
             !core_params.consequence_rules.is_empty(),
             "consequence_rules should parse into non-empty vec"
@@ -8794,6 +8864,11 @@ mod tests {
             let dict = PyDict::new(py);
             dict.set_item("ceiling", super::default_ceiling_strings())
                 .unwrap();
+            dict.set_item(
+                "governance",
+                crate::runtime::single_admin_governance_for_test(py),
+            )
+            .unwrap();
             PyContextParams::from_py_dict(&dict).unwrap()
         });
         let handle =
@@ -9640,7 +9715,12 @@ class SlowAgreeCustody(P256Custody):
             ];
             let ceiling = [&ceiling[..], &["governance:propose", "governance:vote"]].concat();
             params.set_item("ceiling", ceiling).unwrap();
-            params.set_item("governance", "single_admin").unwrap();
+            params
+                .set_item(
+                    "governance",
+                    crate::runtime::single_admin_governance_for_test(py),
+                )
+                .unwrap();
             let bob_handle = bob
                 .context_create(py, &bob_did, &params)
                 .expect("bob creates X");
@@ -9931,7 +10011,7 @@ class SlowAgreeCustody(P256Custody):
             ctx_id.clone(),
             scp_core::context::ContextParams {
                 ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-                ..scp_core::context::ContextParams::for_test()
+                ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(did.as_str()))
             },
             scp_did::DID(did),
             None,
@@ -10012,7 +10092,7 @@ class SlowAgreeCustody(P256Custody):
             ctx_id.clone(),
             scp_core::context::ContextParams {
                 ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-                ..scp_core::context::ContextParams::for_test()
+                ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(did.as_str()))
             },
             scp_did::DID(did.clone()),
             None,
@@ -10091,7 +10171,9 @@ class SlowAgreeCustody(P256Custody):
                         scp_core::context::params::Capability::new("messages:read")
                             .expect("known capability"),
                     ],
-                    ..scp_core::context::ContextParams::for_test()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(
+                        creator.as_str(),
+                    ))
                 },
                 scp_did::DID(creator.clone()),
                 None,
@@ -10468,6 +10550,9 @@ class SlowAgreeCustody(P256Custody):
     fn params_from_dict(entries: &[(&str, Bound<'_, PyAny>)]) -> PyResult<PyContextParams> {
         Python::with_gil(|py| {
             let dict = PyDict::new(py);
+            let governance = PyDict::new(py);
+            governance.set_item("model", "single_admin")?;
+            dict.set_item("governance", governance)?;
             for (key, value) in entries {
                 dict.set_item(key, value)?;
             }
@@ -10590,6 +10675,11 @@ class SlowAgreeCustody(P256Custody):
             dict.set_item("mode", "broadcast").unwrap();
             dict.set_item("memory_scope", "full").unwrap();
             dict.set_item("ceiling", vec!["messages:read"]).unwrap();
+            dict.set_item(
+                "governance",
+                crate::runtime::single_admin_governance_for_test(py),
+            )
+            .unwrap();
             let create = scp
                 .context_create(py, "did:dht:z6MkShutDownCreator", &dict)
                 .expect_err("a create after shutdown must be refused");
@@ -10670,7 +10760,9 @@ class SlowAgreeCustody(P256Custody):
 
             assert_eq!(parsed.ceiling, vec!["messages:read".to_owned()]);
 
-            let core = super::build_core_context_params(&parsed).unwrap();
+            let core =
+                super::build_core_context_params(&parsed, &scp_did::DID::from("did:dht:creator"))
+                    .unwrap();
             assert_eq!(
                 core.ceiling.len(),
                 1,
@@ -10693,7 +10785,8 @@ class SlowAgreeCustody(P256Custody):
             ceiling: strings,
             ..default_params()
         };
-        let core = super::build_core_context_params(&p).unwrap();
+        let core =
+            super::build_core_context_params(&p, &scp_did::DID::from("did:dht:creator")).unwrap();
         assert_eq!(
             core.ceiling.len(),
             11,
@@ -10730,7 +10823,12 @@ class SlowAgreeCustody(P256Custody):
             let params_with = |ceiling: Option<Bound<'_, PyAny>>| {
                 let params = PyDict::new(py);
                 params.set_item("mode", "encrypted").unwrap();
-                params.set_item("governance", "single_admin").unwrap();
+                params
+                    .set_item(
+                        "governance",
+                        crate::runtime::single_admin_governance_for_test(py),
+                    )
+                    .unwrap();
                 if let Some(ceiling) = ceiling {
                     params.set_item("ceiling", ceiling).unwrap();
                 }
@@ -10815,7 +10913,8 @@ class SlowAgreeCustody(P256Custody):
         let p = default_params();
         assert!(p.consequence_rules.is_none());
 
-        let core_params = super::build_core_context_params(&p).unwrap();
+        let core_params =
+            super::build_core_context_params(&p, &scp_did::DID::from("did:dht:creator")).unwrap();
         assert!(
             core_params.consequence_rules.is_empty(),
             "None consequence_rules should default to empty vec"
@@ -10859,7 +10958,7 @@ class SlowAgreeCustody(P256Custody):
             ..default_params()
         };
 
-        let result = super::build_core_context_params(&p);
+        let result = super::build_core_context_params(&p, &scp_did::DID::from("did:dht:creator"));
         assert!(
             result.is_err(),
             "invalid consequence_rules JSON should be rejected"
@@ -10875,8 +10974,9 @@ class SlowAgreeCustody(P256Custody):
             ..default_params()
         };
 
-        let core_params = super::build_core_context_params(&p)
-            .expect("build_core_context_params should accept the flag");
+        let core_params =
+            super::build_core_context_params(&p, &scp_did::DID::from("did:dht:creator"))
+                .expect("build_core_context_params should accept the flag");
 
         assert!(core_params.allow_automatic_access_revocation);
     }
@@ -10901,7 +11001,7 @@ class SlowAgreeCustody(P256Custody):
             ..default_params()
         };
 
-        let result = super::build_core_context_params(&p);
+        let result = super::build_core_context_params(&p, &scp_did::DID::from("did:dht:creator"));
         assert!(
             result.is_err(),
             "RevokeAccess rule must be rejected when allow_automatic_access_revocation is false"
@@ -10927,8 +11027,9 @@ class SlowAgreeCustody(P256Custody):
             ..default_params()
         };
 
-        let core_params = super::build_core_context_params(&p)
-            .expect("RevokeAccess rule should be accepted when config opts in");
+        let core_params =
+            super::build_core_context_params(&p, &scp_did::DID::from("did:dht:creator"))
+                .expect("RevokeAccess rule should be accepted when config opts in");
         assert_eq!(core_params.consequence_rules.len(), 1);
         assert!(core_params.allow_automatic_access_revocation);
     }
@@ -11049,7 +11150,9 @@ class SlowAgreeCustody(P256Custody):
                     scp_core::context::params::Capability::new("governance:vote")
                         .expect("known capability"),
                 ],
-                ..scp_core::context::ContextParams::for_test()
+                ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(
+                    creator.as_str(),
+                ))
             };
             rt.block_on(sup.create_context(
                 ctx_id.clone(),
@@ -11315,7 +11418,9 @@ class SignOnlyCustody:
                 ctx_id.clone(),
                 scp_core::context::ContextParams {
                     ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-                    ..scp_core::context::ContextParams::for_test()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(
+                        creator.as_str(),
+                    ))
                 },
                 scp_did::DID(creator.clone()),
                 None,
@@ -11640,7 +11745,9 @@ class SignOnlyCustody:
                     ctx_id.clone(),
                     scp_core::context::ContextParams {
                         ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-                        ..scp_core::context::ContextParams::for_test()
+                        ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(
+                            did.as_str(),
+                        ))
                     },
                     scp_did::DID(did.clone()),
                     None,

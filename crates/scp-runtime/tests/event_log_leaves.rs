@@ -34,10 +34,9 @@ use scp_did::DID;
 use scp_event_log::EventType;
 use scp_protocol::context::ContextError;
 use scp_protocol::context::builder::ContextCreationError;
+use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::context::governance::{AccessScope, GovernanceAction};
-use scp_protocol::context::params::{
-    Capability, ContextMode, ContextParams, GovernanceModel, MemoryScope,
-};
+use scp_protocol::context::params::{Capability, ContextMode, ContextParams, MemoryScope};
 use scp_runtime_core::context::actor::commands::{
     BroadcastBlockPayload, BroadcastCommand, SubscribeBroadcastPayload, UnsubscribeBroadcastPayload,
 };
@@ -156,7 +155,7 @@ fn broadcast_params_with_ban() -> ContextParams {
             Capability::new("governance:propose").expect("known capability"),
             Capability::new("governance:vote").expect("known capability"),
         ],
-        governance: GovernanceModel::SingleAdmin,
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
         ..ContextParams::for_test()
     }
 }
@@ -166,7 +165,7 @@ fn broadcast_params() -> ContextParams {
         mode: ContextMode::Broadcast,
         memory_scope: MemoryScope::Full,
         ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
-        governance: GovernanceModel::SingleAdmin,
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
         ..ContextParams::for_test()
     }
 }

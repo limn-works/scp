@@ -2027,12 +2027,13 @@ impl PerContextState {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         // The fixture models a context that creation admitted, so its params
         // carry a non-empty ceiling: restore and import run the same params
-        // validator as creation and refuse an empty one.
+        // validator as creation and refuse an empty one. Its `SingleAdmin`
+        // policy names the fixture's admin, as creation's does (§5.13.3).
         let handle = ContextHandle::new(
             context_id_str.to_owned(),
             scp_protocol::context::ContextParams {
                 ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                ..scp_protocol::context::ContextParams::for_test()
+                ..scp_protocol::context::ContextParams::for_test_by(&admin_did)
             },
         );
         // The role state names its context, as a created one does: restore

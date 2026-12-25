@@ -10,8 +10,9 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use scp_core::context::governance::GovernanceModelConfig;
 use scp_core::context::nesting::ParentRef;
-use scp_core::context::params::{CeilingPolicy, GovernanceModel, MemoryScope, PromotionPolicy};
+use scp_core::context::params::{CeilingPolicy, MemoryScope, PromotionPolicy};
 use scp_core::context::{
     Capability, CapabilityCeiling, ContextError, ContextHandle, ContextMode, ContextParams,
     ContextState, MembershipState, TemplateId, builtin_admin, builtin_author, builtin_member,
@@ -133,7 +134,12 @@ async fn context_params_defaults() {
     assert!(params.outlets.is_empty());
     assert!(params.ttl.is_none());
     assert_eq!(params.memory_scope, MemoryScope::Ephemeral);
-    assert_eq!(params.governance, GovernanceModel::SingleAdmin);
+    assert_eq!(
+        params.governance,
+        GovernanceModelConfig::SingleAdmin {
+            admin_did: scp_did::DID::from(ContextParams::TEST_ADMIN)
+        }
+    );
     assert!(params.template_id.is_none());
     assert!(params.economic_policy.is_none());
     assert!(params.projection_policy.is_none());
@@ -162,7 +168,9 @@ async fn context_params_all_fields() {
         outlets: Vec::new(),
         ttl: Some(Duration::from_hours(1)),
         memory_scope: MemoryScope::Full,
-        governance: GovernanceModel::SingleAdmin,
+        governance: GovernanceModelConfig::SingleAdmin {
+            admin_did: scp_did::DID::from("did:dht:z6MkCreator"),
+        },
         template_id: Some(TemplateId::PublicBroadcast),
         economic_policy: None,
         metadata_visibility: scp_core::context::params::MetadataVisibilityPolicy::default(),
@@ -206,7 +214,7 @@ async fn context_params_backward_compat() {
         "outlets": [],
         "ttl": null,
         "memory_scope": "Ephemeral",
-        "governance": "SingleAdmin",
+        "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkContextParamsCompat"}},
         "template_id": null
     }"#;
 
@@ -239,7 +247,7 @@ async fn all_template_ids() {
     ];
 
     for template in &templates {
-        let params = template_params(template);
+        let params = template_params(template, &scp_did::DID::from("did:dht:z6MkCreator"));
         // template_id in the returned params should match the input
         assert_eq!(
             params.template_id.as_ref(),

@@ -2865,7 +2865,7 @@ async fn create_supervisor_context_with_capabilities(
     init_supervisor_for_test_on(bi);
     let params = scp_core::context::ContextParams {
         ceiling,
-        ..scp_core::context::ContextParams::for_test()
+        ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(creator_did))
     };
     let sup = Arc::clone(supervisor(bi)?);
     sup.create_context(

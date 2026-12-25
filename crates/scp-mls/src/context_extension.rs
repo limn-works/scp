@@ -169,7 +169,7 @@ mod tests {
     use scp_did::DID;
     use scp_protocol::context::params::{CeilingPolicy, ContextMode};
     use scp_protocol::context::roles::{Capability, CapabilityCeiling};
-    use scp_protocol::context::{GovernanceModel, ScpContextExtension};
+    use scp_protocol::context::{GovernanceModelConfig, ScpContextExtension};
 
     /// The empty governance leaf block every test Commit here carries.
     const EMPTY_BLOCK: crate::GovernanceLeafBlockInput<'static> =
@@ -189,12 +189,13 @@ mod tests {
     }
 
     fn sample_context_extension(context_id: &str) -> ScpContextExtension {
-        let governance = GovernanceModel::Threshold {
-            threshold: 2,
+        let governance = GovernanceModelConfig::Threshold {
             signers: vec![
                 DID::from("did:dht:z6MkAlice".to_owned()),
                 DID::from("did:dht:z6MkBob".to_owned()),
             ],
+            threshold: 2,
+            voting_window_secs: 86_400,
         };
         let ceiling = CapabilityCeiling::new([Capability::MessagesRead, Capability::MessagesWrite]);
         ScpContextExtension::for_root(scp_protocol::context::ScpContextGenesis {

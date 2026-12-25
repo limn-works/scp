@@ -415,7 +415,7 @@ public extension ContextParams {
         mode: ContextMode,
         ceiling: [String],
         ceilingPolicy: CeilingPolicy,
-        governance: GovernanceModel,
+        governance: GovernancePolicy,
         memoryScope: MemoryScope,
         ttlSeconds: UInt64,
         promotable: Bool,

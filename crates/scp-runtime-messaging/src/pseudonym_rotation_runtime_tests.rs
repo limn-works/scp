@@ -311,7 +311,7 @@ fn params(policy: Option<PseudonymRotationPolicy>) -> ContextParams {
             Capability::MemberRemove,
         ],
         pseudonym_rotation: policy,
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&local())
     }
 }
 
@@ -840,7 +840,7 @@ async fn no_policy_admits_no_rotation_and_a_broadcast_context_has_no_routing_ids
                 mode: ContextMode::Broadcast,
                 memory_scope: scp_protocol::context::params::MemoryScope::Full,
                 ceiling: vec![Capability::MessagesRead],
-                ..ContextParams::for_test()
+                ..ContextParams::for_test_by(&local())
             },
             local(),
             None,
@@ -1170,7 +1170,7 @@ async fn leave_close_and_expiry_discard_the_rotation_state() {
         match how {
             "leave" => n
                 .supervisor
-                .leave_context(&handle, &local(), &local())
+                .leave_context(handle.context_id(), &local(), &local())
                 .await
                 .expect("the local member leaves"),
             "close" => {

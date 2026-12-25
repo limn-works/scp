@@ -8,7 +8,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
 import uniffi.scp.CeilingPolicy
 import uniffi.scp.ContextMode
-import uniffi.scp.GovernanceModel
+import uniffi.scp.GovernancePolicy
 import uniffi.scp.MemoryScope
 import uniffi.scp.PseudonymRotationPolicy
 
@@ -18,7 +18,7 @@ class TypedContextParamsTest {
             mode = ContextMode.ENCRYPTED,
             ceiling = listOf("messages:read"),
             ceilingPolicy = CeilingPolicy.IMMUTABLE,
-            governance = GovernanceModel.SINGLE_ADMIN,
+            governance = GovernancePolicy.SingleAdmin,
             memoryScope = MemoryScope.EPHEMERAL,
             ttlSeconds = 3600uL,
             promotable = false,

@@ -1082,7 +1082,7 @@ mod tests {
         let role_state = ContextRoleState::from_genesis(
             context_id,
             TEST_CREATOR_DID,
-            &ContextParams::for_test(),
+            &ContextParams::for_test_by(&DID::from(TEST_CREATOR_DID)),
             &scp_clock::SystemClock,
         )
         .unwrap()
@@ -1092,7 +1092,7 @@ mod tests {
             context_id: context_id.to_owned(),
             creation_timestamp_secs: 1_700_000_000,
             state: ContextState::Active,
-            context_params: ContextParams::for_test(),
+            context_params: ContextParams::for_test_by(&DID::from(TEST_CREATOR_DID)),
             membership: MembershipState::new(),
             role_state,
             event_log_merkle_root: [0u8; 32],

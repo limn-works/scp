@@ -239,7 +239,7 @@ async fn bridge_restore_entry_runs_restore_and_replay_legs() {
         let params = ContextParams {
             mode: ContextMode::Encrypted,
             ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-            ..ContextParams::for_test()
+            ..ContextParams::for_test_by(&DID::from(creator_did))
         };
         sup1.create_context(
             ctx_id.to_owned(),

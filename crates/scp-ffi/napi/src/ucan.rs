@@ -1211,8 +1211,8 @@ mod tests {
             owner: &crate::identity::NapiIdentity,
         ) -> NapiContextHandle {
             let params = serde_json::json!({
+                "governance": {"model": "single_admin"},
                 "ceiling": ["messages:read", "messages:write"],
-                "governance": "single_admin",
                 "memoryScope": "ephemeral",
             })
             .to_string();
@@ -1331,8 +1331,8 @@ mod tests {
                 .expect("identity_create should succeed");
             let owner_did = owner.did();
             let params = serde_json::json!({
+                "governance": {"model": "single_admin"},
                 "ceiling": ["messages:read", "messages:write", "context:close"],
-                "governance": "single_admin",
                 "memoryScope": "ephemeral",
             })
             .to_string();
@@ -1520,8 +1520,8 @@ mod tests {
             );
 
             let params = serde_json::json!({
+                "governance": {"model": "single_admin"},
                 "ceiling": ["messages:read", "messages:write"],
-                "governance": "single_admin",
                 "memoryScope": "ephemeral",
             })
             .to_string();
@@ -1894,9 +1894,9 @@ mod tests {
             .expect("identity_create should succeed");
         let params = serde_json::json!({
             "mode": "broadcast",
+            "governance": {"model": "single_admin"},
             "ceiling": ["messages:write"],
             "memoryScope": "full",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = crate::context::context_create_on(&bi, &creator, params)

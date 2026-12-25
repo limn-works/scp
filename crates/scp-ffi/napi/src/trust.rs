@@ -1565,9 +1565,9 @@ mod tests {
             requirements: serde_json::Value,
         ) -> napi::Result<String> {
             let params = serde_json::json!({
+                "governance": {"model": "single_admin"},
                 "ceiling": ["messages:read", "messages:write"],
                 "memoryScope": "ephemeral",
-                "governance": "single_admin",
                 "capabilityRequirements": requirements.to_string(),
             })
             .to_string();
@@ -1596,9 +1596,9 @@ mod tests {
             // The bridge takes the requirements only as the JSON string the
             // SDK encodes; a raw array is refused, not normalized.
             let params = serde_json::json!({
+                "governance": {"model": "single_admin"},
                 "ceiling": ["messages:read", "messages:write"],
                 "memoryScope": "ephemeral",
-                "governance": "single_admin",
                 "capabilityRequirements": self_attested(),
             })
             .to_string();
@@ -1652,9 +1652,9 @@ mod tests {
             );
 
             let params = serde_json::json!({
+                "governance": {"model": "single_admin"},
                 "ceiling": ["messages:read", "messages:write", "governance:propose"],
                 "memoryScope": "ephemeral",
-                "governance": "single_admin",
             })
             .to_string();
             let handle = crate::context::context_create_on(&scp.inner, &creator, params)

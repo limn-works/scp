@@ -898,11 +898,15 @@ public func deserializeMetadataRecord(jsonStr: String) throws -> String {
 ///
 /// Delegates to UniFFI ``templateGetParams``.
 ///
-/// - Parameter templateId: Template identifier string.
+/// - Parameters:
+///   - templateId: Template identifier string.
+///   - creatorDid: The DID creating the context. A template's governance is
+///     `SingleAdmin` with the creator as admin (spec 05 §5.13.3).
 /// - Returns: JSON string of the canonical ContextParams.
-/// - Throws: ``ScpError`` if the template ID is not recognized.
-public func getTemplateParams(templateId: String) throws -> String {
-    try templateGetParams(templateId: templateId)
+/// - Throws: ``ScpError`` if the template ID is not recognized or
+///   `creatorDid` is not a valid DID.
+public func getTemplateParams(templateId: String, creatorDid: String) throws -> String {
+    try templateGetParams(templateId: templateId, creatorDid: creatorDid)
 }
 
 /// Validates that ContextParams match their template definition.

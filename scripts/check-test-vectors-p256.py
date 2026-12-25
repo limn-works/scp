@@ -117,6 +117,10 @@ FOREIGN: dict[str, tuple[str, frozenset[str]]] = {
         "the P-256 group order n and n + 1 (SEC 2 §2.4.2)",
         frozenset({"4e60073d087b39e2", "f227f5f941090edc"}),
     ),
+    "crates/scp-protocol/src/context/group_context_extension.rs": (
+        "the root 0xFF02 extension's canonical-bytes KAT, pinned by this file's own tests",
+        frozenset({"622a77f585d7e1b4"}),
+    ),
     "crates/scp-crypto/src/p256.rs": (
         "RFC 6979 A.2.5, RFC 7515 A.3, the ECDH vector, P-256 constants",
         frozenset(

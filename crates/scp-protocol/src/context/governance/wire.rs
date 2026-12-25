@@ -26,13 +26,14 @@ use std::str::FromStr;
 use scp_did::{DID, Identifier, IdentifierError};
 use sha2::{Digest, Sha256};
 
-use super::{DeadlockJustification, GovernanceAction, GovernanceReconfigAction, ProposalId};
+use super::{
+    DeadlockJustification, GovernanceAction, GovernanceModelConfig, GovernanceReconfigAction,
+    ProposalId,
+};
 use crate::context::outlets::OutletRegistrationTerms;
 use crate::context::outlets::interface::{OutboundPolicy, OutletInterface, PerCallerRateLimit};
 use crate::context::outlets::registry::OutletCost;
-use crate::context::params::{
-    ContextParams, GovernanceModel, ProjectionOverride, ProjectionPolicy,
-};
+use crate::context::params::{ContextParams, ProjectionOverride, ProjectionPolicy};
 use crate::crypto::canonical::{CanonicalError, CanonicalField, canonical_hash};
 use crate::economy::types::EconomicPolicy;
 use crate::jcs::{self, IJsonViolation, IntegerBound};
@@ -991,15 +992,13 @@ fn params_identifiers<'a>(params: &'a ContextParams, out: &mut Found<'a>) {
         pseudonym_rotation: _,
     } = params;
     match governance {
-        GovernanceModel::SingleAdmin => {}
-        GovernanceModel::Threshold {
-            threshold: _,
+        GovernanceModelConfig::SingleAdmin { admin_did } => out.push(("admin_did", admin_did)),
+        GovernanceModelConfig::Threshold {
             signers,
+            threshold: _,
+            voting_window_secs: _,
         } => out.extend(signers.iter().map(|did| ("signers", did))),
-        GovernanceModel::Majority { eligible_voters }
-        | GovernanceModel::Unanimity { eligible_voters } => {
-            out.extend(eligible_voters.iter().map(|did| ("eligible_voters", did)));
-        }
+        GovernanceModelConfig::Majority { .. } | GovernanceModelConfig::Unanimity { .. } => {}
     }
     if let Some(ProjectionPolicy {
         default_rule: _,

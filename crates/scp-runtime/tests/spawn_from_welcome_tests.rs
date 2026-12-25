@@ -42,11 +42,12 @@ use scp_did::{DID, SigningKeyId};
 use scp_platform::in_memory::InMemoryStorage;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::{KeyCustody, KeyType};
+use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::context::governance::KeyResolver;
 use scp_protocol::context::roles::{Capability, CapabilityCeiling};
 use scp_protocol::context::{
-    CeilingPolicy, ContextMode, ContextParams, GovernanceModel, InvitationBundle,
-    InvitationKeyMaterial, ScpContextExtension,
+    CeilingPolicy, ContextMode, ContextParams, InvitationBundle, InvitationKeyMaterial,
+    ScpContextExtension,
 };
 use scp_protocol::crypto::envelope_seal::hpke_seal_invitation;
 use scp_protocol::crypto::hpke::p256::P256Point;
@@ -269,7 +270,7 @@ fn joiner_params() -> ContextParams {
             Capability::GovernanceVote,
             Capability::ContextClose,
         ],
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&DID::from(ALICE_DID))
     }
 }
 
@@ -1613,7 +1614,7 @@ async fn colliding_broadcast_context_id_is_rejected_before_the_kp_consume() {
         // Broadcast contexts only support `MemoryScope::Full`.
         memory_scope: scp_protocol::context::params::MemoryScope::Full,
         ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
-        ..ContextParams::for_test()
+        ..ContextParams::for_test_by(&bob)
     };
     sup.create_context(
         collide_id.clone(),
@@ -2141,7 +2142,12 @@ async fn slow_confirm_consume_times_out_rolls_back_and_releases_the_lock() {
     let other_id = ctx_hex(0xa6);
     sup.create_context(
         other_id.clone(),
-        joiner_params(),
+        ContextParams {
+            governance: GovernanceModelConfig::SingleAdmin {
+                admin_did: bob.clone(),
+            },
+            ..joiner_params()
+        },
         bob.clone(),
         some_pseudonym(),
         Vec::new(),
@@ -2379,9 +2385,10 @@ async fn assert_binding_refused_no_side_effects(
 async fn tamper_governance_mismatch_is_refused_before_install() {
     let rec = RecordingPersistence::default();
     let mut tampered = joiner_params();
-    tampered.governance = GovernanceModel::Threshold {
+    tampered.governance = GovernanceModelConfig::Threshold {
         threshold: 1,
         signers: vec![DID::from("did:dht:z6MkThresholdSignerForTamperTest")],
+        voting_window_secs: 86_400,
     };
     let (result, j) = run_join_with(
         0xc1,
@@ -2392,6 +2399,55 @@ async fn tamper_governance_mismatch_is_refused_before_install() {
     )
     .await;
     assert_binding_refused_no_side_effects(result, &j, &rec).await;
+}
+
+/// Joins a group whose committed params and bundle both carry `signers`
+/// as the `Threshold` policy, so the policy hash matches and only the
+/// signer rule of spec 05 §5.13.3 can refuse it; asserts the join is
+/// refused naming `says` and installs nothing.
+async fn assert_join_refuses_signers(seed: u8, signers: Vec<DID>, says: &str) {
+    let rec = RecordingPersistence::default();
+    let params = ContextParams {
+        governance: GovernanceModelConfig::Threshold {
+            signers,
+            threshold: 1,
+            voting_window_secs: 86_400,
+        },
+        ..joiner_params()
+    };
+    let (result, j) = run_join_with(
+        seed,
+        Some(Box::new(rec.clone())),
+        Some(params.clone()),
+        params,
+        None,
+    )
+    .await;
+    let err = result.expect_err("the signer rule must refuse the join");
+    assert!(err.to_string().contains(says), "{err:?}");
+    assert!(j.sup.local_mls_epoch(&j.ctx_id).await.is_none());
+    assert!(j.sup.lookup_for_test(&j.ctx_id).is_none());
+    assert!(rec.store.is_empty(), "no snapshot may be persisted");
+}
+
+/// A Welcome join refuses a `Threshold` policy naming a signer twice.
+#[tokio::test]
+async fn welcome_join_rejects_bundle_with_repeated_signer() {
+    let bob = DID::from(BOB_DID);
+    assert_join_refuses_signers(0xb7, vec![bob.clone(), bob], "more than once").await;
+}
+
+/// A Welcome join refuses a `Threshold` policy whose signers are out of
+/// ascending order.
+#[tokio::test]
+async fn welcome_join_rejects_bundle_with_unsorted_signers() {
+    let (a, b) = (DID::from(ALICE_DID), DID::from(BOB_DID));
+    let (low, high) = if a.as_ref() < b.as_ref() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_join_refuses_signers(0xb8, vec![high, low], "out of ascending order").await;
 }
 
 /// The caller's capability `ceiling` diverges from the committed one:
@@ -2812,9 +2868,10 @@ async fn structurally_inconsistent_bundle_is_rejected() {
         ..SnapshotRuntimeFacts::default()
     };
     let mut snapshot = build_metadata_snapshot(&params, facts);
-    snapshot.structural.governance = GovernanceModel::Threshold {
+    snapshot.structural.governance = scp_protocol::context::PublicGovernanceModel::Threshold {
         threshold: 1,
         signers: vec![DID::from("did:dht:z6MkStructuralInconsistencySigner")],
+        voting_window_secs: 86_400,
     };
     let mut bundle = InvitationBundle {
         context_id: ctx_id.clone(),
@@ -3219,9 +3276,10 @@ async fn invite_member_into_voting_context_is_rejected() {
     let bob = DID::from(BOB_DID);
 
     let voting_params = ContextParams {
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice.clone(), bob.clone()],
+            voting_window_secs: 86_400,
         },
         ..joiner_params()
     };
@@ -3461,22 +3519,21 @@ async fn invite_member_rolls_back_the_add_on_delivery_failure() {
 /// genesis creator), BEFORE any `SingleAdminEngine(Mallory)` is built or any
 /// crypto is installed.
 ///
-/// Without the creator binding this attack succeeds: `GovernanceModel::SingleAdmin`
-/// is a DID-less unit variant, so `governance_policy_hash` is a CONSTANT that
-/// matches regardless of who the admin is — no other §5.13.3 rule catches the
-/// substitution, and `build_welcome_joiner_state` would install Mallory as the
-/// context admin.
+/// Mallory carries Alice's real params, so `governance_policy_hash` (which
+/// commits Alice as the `SingleAdmin` admin) matches; only the creator
+/// binding ties `bundle.creator_did` to the committed creator, and without it
+/// `build_welcome_joiner_state` would install Mallory as the context admin.
 #[tokio::test]
 async fn spawn_from_welcome_rejects_creator_substitution_before_admin_install() {
     let bob = DID::from(BOB_DID);
     let ctx_id = ctx_hex(0x9e);
     let ctx_bytes = context_id_to_bytes(&ctx_id);
-    // Default governance is SingleAdmin (a DID-less unit variant) — the vulnerable
-    // case whose `governance_policy_hash` commits no identity.
+    // The joiner params are SingleAdmin, the model whose admin the forged
+    // bundle's creator would become.
     let params = joiner_params();
     assert!(
-        matches!(params.governance, GovernanceModel::SingleAdmin),
-        "the regression targets the DID-less SingleAdmin governance model"
+        matches!(params.governance, GovernanceModelConfig::SingleAdmin { .. }),
+        "the regression targets the SingleAdmin governance model"
     );
 
     // Bob's joiner supervisor with a resolver that also resolves Mallory, so her

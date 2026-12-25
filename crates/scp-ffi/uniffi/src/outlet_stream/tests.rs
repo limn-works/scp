@@ -275,7 +275,7 @@ fn streaming_context_params(ceiling: &[&str]) -> crate::bridge::ContextParams {
         mode: crate::bridge::ContextMode::Encrypted,
         ceiling: ceiling.iter().map(|s| (*s).to_owned()).collect(),
         ceiling_policy: crate::bridge::CeilingPolicy::Immutable,
-        governance: crate::bridge::GovernanceModel::SingleAdmin,
+        governance: crate::bridge::GovernancePolicy::SingleAdmin,
         memory_scope: crate::bridge::MemoryScope::Ephemeral,
         ttl_seconds: 0,
         promotable: false,
