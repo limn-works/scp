@@ -1100,24 +1100,53 @@ for f in scripts/check-*; do
 done
 
 printf '\n── gates: %d enforcement scripts that compile nothing and take no build lock\n' "${#GATES[@]}"
+
+# Run one gate and leave its output and exit code in $GATE_OUT, under the gate's own path.
+#
+# Each gate carries a 300-second bound for the same reason the metadata call above
+# carries a 60-second one: the gates that start `cargo tree` pass no `--offline`, and
+# a cargo command on this machine can sit in a queue for half an hour. A gate that
+# does not finish proved nothing, so the run reports that rather than waiting. The
+# bound is 300 seconds rather than 60 because the slowest gate measured on 2026-09-13
+# took 12.9 seconds and the whole set took 47.
+run_gate() {
+    local g=$1 runner
+    case $g in
+        *.py) runner=$PYTHON ;;
+        *) runner=bash ;;
+    esac
+    mkdir -p "$GATE_OUT/$(dirname "$g")"
+    "$TIMEOUT" 300 "$runner" "$g" > "$GATE_OUT/$g.out" 2>&1
+    printf '%s' "$?" > "$GATE_OUT/$g.rc"
+}
+export -f run_gate
+GATE_OUT=$(mktemp -d)
+export GATE_OUT PYTHON TIMEOUT
+trap 'rm -rf "$GATE_OUT"' EXIT
+
+# Every gate reads the tree and writes nothing in it, so the gates run at once, one per
+# processor. The loop after this one reports them in the order GATES lists them.
+present_gates=()
+for g in "${GATES[@]}"; do
+    [[ -f $g ]] && present_gates+=("$g")
+done
+if [[ ${#present_gates[@]} -gt 0 ]]; then
+    # The single quotes hand `$1` to the inner bash.
+    # shellcheck disable=SC2016
+    printf '%s\n' "${present_gates[@]}" |
+        xargs -n 1 -P "$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf 4)" bash -c 'run_gate "$1"' run_gate
+fi
+
 for g in "${GATES[@]}"; do
     if [[ ! -f $g ]]; then
         printf '  MISSING %s — this list names a gate the repository does not hold.\n' "$g" >&2
         gate_failures=$((gate_failures + 1))
         continue
     fi
-    case $g in
-        *.py) runner=("$PYTHON" "$g") ;;
-        *) runner=(bash "$g") ;;
-    esac
-    # Each gate carries a 300-second bound for the same reason the metadata call above
-    # carries a 60-second one: the gates that start `cargo tree` pass no `--offline`, and
-    # a cargo command on this machine can sit in a queue for half an hour. A gate that
-    # does not finish proved nothing, so the run reports that rather than waiting. The
-    # bound is 300 seconds rather than 60 because the slowest gate measured on 2026-09-13
-    # took 12.9 seconds and the whole set took 47.
-    out=$("$TIMEOUT" 300 "${runner[@]}" 2>&1)
-    gate_rc=$?
+    # A gate that left no exit code, because its process died before writing one, fails.
+    out=$(cat "$GATE_OUT/$g.out" 2>/dev/null)
+    gate_rc=$(cat "$GATE_OUT/$g.rc" 2>/dev/null) || gate_rc=1
+    [[ $gate_rc =~ ^[0-9]+$ ]] || gate_rc=1
     if [[ $gate_rc -eq 0 ]]; then
         gate_ran=$((gate_ran + 1))
     elif [[ $gate_rc -eq 124 ]]; then
