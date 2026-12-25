@@ -974,6 +974,8 @@ NOT_ON_PUSH_FILTER_JOBS = (
     "python-test",
     "python-wheel-build",
     "rust-build-pyo3-production",
+    "rust-build-pyo3-wheel-features",
+    "rust-build-uniffi-library",
     "rust-build-uniffi-production",
     "rust-clippy",
     "rust-deny",
@@ -1035,6 +1037,8 @@ RUST_ONLY_RUNS = {
     "python-test": True,
     "python-wheel-build": True,
     "rust-build-pyo3-production": True,
+    "rust-build-pyo3-wheel-features": True,
+    "rust-build-uniffi-library": True,
     "rust-build-uniffi-production": True,
     "rust-clippy": True,
     "rust-deny": True,
@@ -1089,6 +1093,7 @@ PYTHON_ONLY_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.fromke
         "python-test",
         "python-wheel-build",
         "rust-build-pyo3-production",
+        "rust-build-pyo3-wheel-features",
         # Producer of the UniFFI cdylib and Kotlin bindings kotlin-test and
         # bridge-parity-kotlin download.
         "uniffi-cdylib-linux",
@@ -13170,7 +13175,7 @@ def check_matrix_axis_controls(doc: dict) -> None:
         )
 
     for job_id, axis_name, kept, dropped_value in (
-        ("rust-test-optional-features", "group", "transport", "platform-testing"),
+        ("rust-test-optional-features", "group", "transport", "platform"),
         ("rust-clippy", "leg", "workspace", "examples"),
         ("rust-test-macos", "leg", "platform", "transport-network"),
     ):
@@ -16755,7 +16760,7 @@ def run_python_fanout(inputs: Inputs) -> None:
     jobs = inputs.jobs
     python_pr = SCENARIOS["python-only, pull_request"]
     print("python-fanout — a change under bindings/python/ runs the wheel-features build")
-    # rust-build-pyo3-production builds scp-ffi with bindings/python/pyproject.toml's
+    # rust-build-pyo3-wheel-features builds scp-ffi with bindings/python/pyproject.toml's
     # [tool.maturin] features, so an edit to that file alone must run it.
     # SCENARIOS says it runs on a python-only change, so reporting it `skipped`
     # must reach an aggregate as one named failure. Dropping
@@ -16764,7 +16769,7 @@ def run_python_fanout(inputs: Inputs) -> None:
     needs = build_needs(jobs, python_pr)
     code, out = run_aggregate(needs, python_pr.event)
     check("python-only change, every selected job passed -> exit 0", code == 0, out)
-    for job_id in ("rust-build-pyo3-production", "python-test"):
+    for job_id in ("rust-build-pyo3-production", "rust-build-pyo3-wheel-features", "python-test"):
         needs = build_needs(jobs, python_pr)
         needs[job_id]["result"] = "skipped"
         code, out = run_aggregate(needs, python_pr.event)

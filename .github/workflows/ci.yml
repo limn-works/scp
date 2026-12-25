@@ -112,8 +112,8 @@ env:
 #   workspace-debug   `target/debug` under build mode — rust-test (every leg),
 #                     fail-closed-pre-rotation, rust-test-prose,
 #                     rust-test-napi-production, rust-shipped-napi-addon,
-#                     rust-build-pyo3-production,
-#                     rust-build-uniffi-production, rust-doctest and uniffi-cdylib-linux.
+#                     rust-build-pyo3-production, rust-build-pyo3-wheel-features,
+#                     rust-build-uniffi-production, rust-build-uniffi-library, rust-doctest and uniffi-cdylib-linux.
 #   workspace-check   `target/debug` under check mode and the workspace feature
 #                     resolution — rust-clippy's `workspace` leg and rust-doc, whose
 #                     `cargo doc` compiles its dependency units in check mode as well.
@@ -135,7 +135,7 @@ env:
 #   optional-features
 #                     `target/debug` under the feature resolutions
 #                     rust-test-optional-features's four `transport-*` legs and its
-#                     `node-transport`, `node-relay` and `platform-testing` legs run: `-p scp-transport`,
+#                     `node-*`, `platform` and `testing` legs run: `-p scp-transport`,
 #                     `-p scp-node`, `-p scp-relay`, `-p scp-platform` and
 #                     `-p scp-testing` selections that drop `scp-runtime/testing`, which
 #                     gave 337 packages a fingerprint the `workspace-debug` entry does
@@ -2235,9 +2235,10 @@ jobs:
   # which then could not see a filter that lacks `--no-tests=fail`; that file
   # also requires the groups the steps name to equal the matrix list.
   #
-  # The node-relay group later split in two for the same reason: its feature sets share
-  # no compiled SCP crate, and one leg spent 215 s on them in a row. `node-transport`
-  # runs the quic and http3 sets, and `node-relay` both binaries' `cloud-blobs` sets.
+  # The other two groups later split in two for the same reason: their feature sets share
+  # no compiled SCP crate, and one leg spent 215 s and the other 229 s on them in a row.
+  # `node-transport` runs the quic and http3 sets, `node-relay` both binaries'
+  # `cloud-blobs` sets, `platform` the scp-platform runs and `testing` the scp-testing ones.
   #
   # Every leg restores the `optional-features` entry, which cache-warm.yml
   # writes by compiling every leg's selections.
@@ -2266,7 +2267,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: ["transport-local", "transport-network", "transport-push", "transport-blob", "node-transport", "node-relay", "platform-testing"]
+        group: ["transport-local", "transport-network", "transport-push", "transport-blob", "node-transport", "node-relay", "platform", "testing"]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -2445,8 +2446,8 @@ jobs:
           # the scp-transport `BackendChoice` unit tests with both arms compiled.
           cargo nextest run --no-tests=fail -p scp-node --features cloud-blobs,testing --test storage_backend_selection
           cargo nextest run --no-tests=fail -p scp-relay --features cloud-blobs --test storage_backend
-      - name: Run platform and scp-testing tests
-        if: matrix.group == 'platform-testing'
+      - name: Run the scp-platform tests
+        if: matrix.group == 'platform'
         run: |
           LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -2461,6 +2462,11 @@ jobs:
           cargo nextest run --no-tests=fail -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing --lib -E 'test(/^apple::/)'
           cargo nextest run --no-tests=fail -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing --lib -E 'test(/^syncable::tests::storage_conformance::/)'
           cargo nextest run --no-tests=fail -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing --lib -E 'test(/^syncable::tests::/) - test(/^syncable::tests::storage_conformance::/)'
+      - name: Run the scp-testing tests
+        if: matrix.group == 'testing'
+        run: |
+          LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # persistence_advanced holds two tests gated on scp-testing's `sync` and
           # `combined` features, which --workspace does not activate; its other
           # tests already run under --workspace. One run per gated test, each
@@ -2507,7 +2513,7 @@ jobs:
   # of it depends on the operating system. A last scp-transport command runs
   # the crate's tests under `sqlite-blob,redb-blob,startup`, the features
   # scp-node and scp-relay turn on for it under `--workspace`. The scp-platform
-  # commands are the platform-testing group's three `apple`/`sync` runs plus a
+  # commands are the platform group's three `apple`/`sync` runs plus a
   # fourth over the crate's remaining tests under the same features, which
   # rust-test's macOS leg used to run under the workspace feature set.
   #
@@ -2793,8 +2799,8 @@ jobs:
   # `vendored-openssl`), and `vendored-openssl` compiles OpenSSL from source
   # through openssl-src for a Linux or Windows target and activates nothing for an
   # Apple target, whose SQLCipher keeps CommonCrypto when an Apple host builds it.
-  # A third step checks that split with `cargo tree` for each wheel target, and a
-  # fourth builds the library with exactly that list, read from the file, so a PR
+  # Job rust-build-pyo3-wheel-features checks that split with `cargo tree` for each wheel
+  # target and builds the library with exactly that list, read from the file, so a PR
   # that breaks the OpenSSL or SQLCipher source build fails here instead of in the
   # release run. The build covers the Linux x86_64 host only; the manylinux_2_28
   # container, the universal2 macOS build, and the Windows NASM build still run
@@ -2913,7 +2919,7 @@ jobs:
           # build script, so the check runs over the three workspace packages that
           # have one: scp-ffi-napi and scp-ffi-napi-test-stubs in job
           # rust-shipped-napi-addon, and scp-ffi-uniffi in job
-          # rust-build-uniffi-production.
+          # rust-build-uniffi-library.
           python3 scripts/check-build-script-rerun.py --self-test
       - name: Shipped pyo3 fail-closed assertions
         run: |
@@ -2947,6 +2953,43 @@ jobs:
           # for the reason the scp-ffi-napi step gives.
           cargo nextest run --no-tests=fail -p scp-ffi --features server --lib \
             -E 'test(node_start_with_unregistered_operator_did_returns_ident_1063)'
+
+  # The features the PyPI wheel adds to the production bridge, checked for each wheel
+  # target and compiled for this one. A job of its own because the vendored-OpenSSL
+  # resolution shares no compiled SCP crate with rust-build-pyo3-production's builds.
+  rust-build-pyo3-wheel-features:
+    needs: changes
+    # `python` too, for the reason rust-build-pyo3-production states.
+    if: github.event_name != 'push' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true')
+    name: Rust / build (pyo3 wheel features)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Free disk space when the runner is short of it
+        run: |
+          # Conditional for the reason job rust-test's copy of this step states in
+          # full: the image these jobs run on reports `/dev/root 145G 40G 105G 28% /`
+          # AFTER the deletions, so about 85 GB was free before them, against the
+          # ~12 GB this workspace needs. The deletions reclaimed space nothing was
+          # short of and cost between 21 s and 2 min 12 s per job.
+          AVAILABLE_GB=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "available: ${AVAILABLE_GB}G"
+          if [ "$AVAILABLE_GB" -lt 40 ]; then
+            echo "under 40G — reclaiming the preinstalled SDK trees"
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+            df -h /
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: workspace-debug
+          save-if: false
+      - uses: ./.github/actions/cargo-fetch
       - name: Check the PyPI wheel's features vendor OpenSSL on non-Apple targets only
         run: |
           # `crates/scp-platform/Cargo.toml` declares the libsqlite3-sys edge that
@@ -3043,12 +3086,6 @@ jobs:
           shared-key: workspace-debug
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - name: Build uniffi bridge in production config (no in-memory custody)
-        run: |
-          # Default features = production: `server` on, no `testing`.
-          cargo build -p scp-ffi-uniffi --features server
-      - name: No build script reruns when an unrelated file of its package changes
-        run: python3 scripts/check-build-script-rerun.py build -p scp-ffi-uniffi --features server
       - name: Lint and test every uniffi target in production config
         run: |
           # Every other clippy and test lane enables `scp-ffi-uniffi/testing`, so a
@@ -3140,6 +3177,45 @@ jobs:
           # runs under its own `--no-tests=fail`, as the `ucan_*` tests do.
           cargo nextest run --no-tests=fail -p scp-ffi-uniffi --features server --lib \
             -E 'test(node_start_with_externally_loaded_identity_returns_ident_1063)'
+
+  # The library a release ships, built as it ships: no dev-dependency takes part in the
+  # resolution, so an operation gated behind a feature only a test turns on breaks this
+  # build. A job of its own because rust-build-uniffi-production's clippy and test
+  # commands do resolve dev-dependencies and reuse none of its SCP crates.
+  rust-build-uniffi-library:
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
+    name: Rust / build (uniffi production library)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Free disk space when the runner is short of it
+        run: |
+          # Conditional for the reason job rust-test's copy of this step states in
+          # full: the image these jobs run on reports `/dev/root 145G 40G 105G 28% /`
+          # AFTER the deletions, so about 85 GB was free before them, against the
+          # ~12 GB this workspace needs. The deletions reclaimed space nothing was
+          # short of and cost between 21 s and 2 min 12 s per job.
+          AVAILABLE_GB=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "available: ${AVAILABLE_GB}G"
+          if [ "$AVAILABLE_GB" -lt 40 ]; then
+            echo "under 40G — reclaiming the preinstalled SDK trees"
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+            df -h /
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: workspace-debug
+          save-if: false
+      - uses: ./.github/actions/cargo-fetch
+      - name: Build uniffi bridge in production config (no in-memory custody)
+        run: |
+          # Default features = production: `server` on, no `testing`.
+          cargo build -p scp-ffi-uniffi --features server
+      - name: No build script reruns when an unrelated file of its package changes
+        run: python3 scripts/check-build-script-rerun.py build -p scp-ffi-uniffi --features server
 
   # ── Why the doc tests and rustdoc run in two jobs ───────────────────────────
   #
@@ -4568,7 +4644,14 @@ jobs:
         run: bun install --frozen-lockfile
       - name: Build (wasm-pack release + tsup + wasm asset copy)
         working-directory: bindings/typescript-wasm
-        run: bun run build
+        # Both builds start here and wait on one cargo lock, so the second compiles while
+        # wasm-opt runs over the first. In a row they took 226 s.
+        run: |
+          bun run build:wasm:test > "$RUNNER_TEMP/test-wasm.log" 2>&1 &
+          test_wasm=$!
+          bun run build
+          wait "$test_wasm" || { cat "$RUNNER_TEMP/test-wasm.log"; exit 1; }
+          cat "$RUNNER_TEMP/test-wasm.log"
       - name: Guards (--release-only + node-free bundle isolation)
         working-directory: bindings/typescript-wasm
         run: |
@@ -4976,6 +5059,14 @@ jobs:
           save-if: false
       - uses: ./.github/actions/cargo-fetch
         if: steps.artifact-cache.outputs.cache-hit != 'true'
+      # The generator compiles while the next step compiles the library, whose last crates
+      # leave most processors idle; the bindings step spent about 30 s compiling it alone.
+      # That step runs the same script, which waits for this build, finds it fresh and
+      # reports any failure, so nothing reads this one's exit code.
+      - name: Start compiling the bindings generator
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
+        run: |
+          ./scripts/uniffi-bindgen.sh --version > /dev/null 2>&1 &
       - name: Build UniFFI native library
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         run: |
@@ -5106,20 +5197,14 @@ jobs:
               exit 1
             fi
           done
-      # No cargo build runs here, but `cargoTargetDir` in
-      # bindings/kotlin/scp-kt-android/build.gradle.kts runs `cargo metadata` during
-      # `Run tests`, and RUSTUP_AUTO_INSTALL is "0", so the pinned toolchain must be
-      # installed before it.
-      - uses: ./.github/actions/rust-toolchain
-      - uses: ./.github/actions/cargo-fetch
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
         with:
           cache-read-only: true
       - name: Run tests
         working-directory: bindings/kotlin
         env:
-          # Read by `cargoTargetDir` in bindings/kotlin/scp-kt/build.gradle.kts in place
-          # of a `cargo metadata` call.
+          # Read by `cargoTargetDir` in the build.gradle.kts of both modules in place of a
+          # `cargo metadata` call, so this job installs no Rust toolchain.
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           # Set JNA library path to find the compiled Rust cdylib
@@ -5134,7 +5219,7 @@ jobs:
           # `-Pscp.uniffi.prebuiltBindings=true` skips `generateUniffiBindings`, which
           # would otherwise rebuild the crate, so these tests compile against the
           # bindings uniffi-cdylib-linux uploads and load the cdylib it uploads.
-          ./gradlew :scp-kt:test :scp-kt-android:testDebugUnitTest -Pscp.uniffi.prebuiltBindings=true
+          ./gradlew --parallel :scp-kt:test :scp-kt-android:testDebugUnitTest -Pscp.uniffi.prebuiltBindings=true
       # release.yml's publish-maven step builds these four jars, and the Android javadoc
       # jar resolves Dokka 1.4.32 through AGP, which no other task here resolves. Gradle
       # checks every dependency they resolve against gradle/verification-metadata.xml,
@@ -5330,6 +5415,18 @@ jobs:
             . -> target
             tools/uniffi-bindgen -> target
       - uses: ./.github/actions/cargo-fetch
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+        with:
+          cache-read-only: true
+      # Dexing the external test dependencies reads neither the bindings nor the library
+      # the steps below produce, so it starts here, and with it the Gradle daemon the
+      # instrumented step reuses. That step names a task that depends on this one, so a
+      # failure here is reported there and nothing reads this exit code.
+      - name: Start Gradle on the test dependencies
+        working-directory: bindings/kotlin
+        run: |
+          nohup ./gradlew :scp-kt-android:mergeExtDexDebugAndroidTest -Pscp.uniffi.prebuiltBindings=true \
+            > "$RUNNER_TEMP/gradle-warm.log" 2>&1 < /dev/null &
       - name: Build the UniFFI cdylib for the emulator
         run: |
           set -euo pipefail
@@ -5356,9 +5453,6 @@ jobs:
             --library target/x86_64-linux-android/debug/libscp_ffi_uniffi.so \
             --language kotlin \
             --out-dir bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal
-      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
-        with:
-          cache-read-only: true
       # An AOSP emulator's KeyMint runs in software, so
       # `expectSoftwareKeyInfo=true` makes custodyMatchesKeyInfo also assert that KeyInfo
       # reported a non-secure level: a comparison that only ever saw "hardware" would pass
@@ -5601,9 +5695,10 @@ jobs:
           done
           echo "::error::$IMAGE: every pull attempt failed"
           exit 1
-      # Profile `ci-bridge` where build-matrix.yml passes `--release`: it compiles the
-      # same graph, C sources included at the release opt-level 3, and lowers only the
-      # workspace members' code generation, which no assertion of this job reads.
+      # build-matrix.yml's command, with Rust code generation at opt-level 0 and the
+      # crates that compile C kept at the release level, because the cc crate hands each
+      # C compiler its crate's opt-level. No assertion of this job reads how fast the
+      # wheel runs.
       - name: Build wheel
         env:
           IMAGE: quay.io/pypa/manylinux_2_28_aarch64:2026.10.31-1@sha256:724b504247662e1cf122590957c857211ec2d16b113ec134f92c570a2d01250f
@@ -5611,7 +5706,11 @@ jobs:
           IN_CONTAINER: |
             dnf install -y --setopt=gpgcheck=1 perl
             export PATH="/opt/rust/bin:/opt/python/cp312-cp312/bin:$PATH"
-            maturin build --profile ci-bridge --out dist --compatibility manylinux_2_28 -i python3.12
+            maturin build --release --out dist --compatibility manylinux_2_28 -i python3.12 \
+              --config profile.release.opt-level=0 \
+              --config profile.release.package.libsqlite3-sys.opt-level=3 \
+              --config profile.release.package.openssl-sys.opt-level=3 \
+              --config profile.release.package.ring.opt-level=3
         run: |
           sysroot="$(rustc --print sysroot)"
           maturin="$(command -v maturin)"
@@ -6283,7 +6382,9 @@ jobs:
       - rust-test-napi-production
       - rust-shipped-napi-addon
       - rust-build-pyo3-production
+      - rust-build-pyo3-wheel-features
       - rust-build-uniffi-production
+      - rust-build-uniffi-library
       - rust-doctest
       - rust-doc
       - rust-deny
