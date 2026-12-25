@@ -85,11 +85,19 @@ impl<'a> FrameEvent<'a> {
 /// events are unverified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyEventFrame<'a> {
+    bytes: &'a [u8],
     identifier: Identifier,
-    events: Vec<FrameEvent<'a>>,
+    first: FrameEvent<'a>,
+    rest: Vec<FrameEvent<'a>>,
 }
 
 impl<'a> KeyEventFrame<'a> {
+    /// The bytes the frame was decoded from, exactly.
+    #[must_use]
+    pub const fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
     /// The unsigned `identifier` field, which binds the frame to its routing
     /// id and nothing else (§9.10.12).
     #[must_use]
@@ -97,16 +105,27 @@ impl<'a> KeyEventFrame<'a> {
         self.identifier
     }
 
-    /// The events, in ascending sequence order; never empty.
+    /// The first event: a decoded frame carries at least one.
     #[must_use]
-    pub fn events(&self) -> &[FrameEvent<'a>] {
-        &self.events
+    pub const fn first(&self) -> &FrameEvent<'a> {
+        &self.first
     }
 
-    /// The first event; a decoded frame carries at least one.
+    /// The events after the first, in ascending sequence order.
     #[must_use]
-    pub fn first(&self) -> Option<&FrameEvent<'a>> {
-        self.events.first()
+    pub fn rest(&self) -> &[FrameEvent<'a>] {
+        &self.rest
+    }
+
+    /// Every event, in ascending sequence order.
+    pub fn events(&self) -> impl Iterator<Item = &FrameEvent<'a>> {
+        std::iter::once(&self.first).chain(&self.rest)
+    }
+
+    /// The number of events, at least one.
+    #[must_use]
+    pub const fn event_count(&self) -> usize {
+        self.rest.len().saturating_add(1)
     }
 }
 
@@ -221,51 +240,66 @@ pub fn decode_key_event_frame(bytes: &[u8]) -> Result<KeyEventFrame<'_>, KeyEven
     if last - first != u64::from(count) - 1 {
         return Err(KeyEventFrameError::RangeMismatch { first, last, count });
     }
-    let mut read = Vec::new();
-    let mut offset = 0usize;
-    for index in 0..count {
-        let unit = match decode_event(events, offset) {
-            EventUnit::Unframed => return Err(KeyEventFrameError::EventUnframed(index)),
-            EventUnit::NoSeparator => return Err(KeyEventFrameError::EventNoSeparator(index)),
-            EventUnit::HeaderFailed(_) => return Err(KeyEventFrameError::EventHeader(index)),
-            EventUnit::Read(unit) => unit,
-        };
-        let consumed = unit
-            .signature_field()
-            .map_err(|_| KeyEventFrameError::EventSignatureField(index))?
-            .consumed();
-        // `first + index` cannot overflow: `last − first + 1 == count` and
-        // `index < count`, so it is at most `last`.
-        let expected = first + u64::from(index);
-        let header = unit.header();
-        if header.sequence() != expected {
-            return Err(KeyEventFrameError::SequenceMismatch {
-                index,
-                expected,
-                found: header.sequence(),
-            });
-        }
-        let end = offset
-            .checked_add(consumed)
-            .filter(|end| *end <= events.len())
-            .ok_or(KeyEventFrameError::EventUnframed(index))?;
-        read.push(FrameEvent {
-            unit: &events[offset..end],
-            digest: unit.raw().event_digest(),
-            sequence: expected,
-            kind: header.kind(),
-            predecessor: *header.predecessor_digest(),
-            recomputed: unit.raw().identifier(),
-        });
+    let (first_event, mut offset) = read_frame_event(events, 0, 0, first)?;
+    let mut rest = Vec::new();
+    for index in 1..count {
+        let (event, end) = read_frame_event(events, offset, index, first)?;
+        rest.push(event);
         offset = end;
     }
     if offset != events.len() {
         return Err(KeyEventFrameError::TrailingBytes(events.len() - offset));
     }
     Ok(KeyEventFrame {
+        bytes,
         identifier,
-        events: read,
+        first: first_event,
+        rest,
     })
+}
+
+/// The event at `index` of a frame whose events start at `first`, read from
+/// `events` at `offset`, and the offset after it.
+fn read_frame_event(
+    events: &[u8],
+    offset: usize,
+    index: u32,
+    first: u64,
+) -> Result<(FrameEvent<'_>, usize), KeyEventFrameError> {
+    let unit = match decode_event(events, offset) {
+        EventUnit::Unframed => return Err(KeyEventFrameError::EventUnframed(index)),
+        EventUnit::NoSeparator => return Err(KeyEventFrameError::EventNoSeparator(index)),
+        EventUnit::HeaderFailed(_) => return Err(KeyEventFrameError::EventHeader(index)),
+        EventUnit::Read(unit) => unit,
+    };
+    let consumed = unit
+        .signature_field()
+        .map_err(|_| KeyEventFrameError::EventSignatureField(index))?
+        .consumed();
+    // `first + index` cannot overflow: the caller checked
+    // `last − first + 1 == count` and `index < count`, so it is at most `last`.
+    let expected = first + u64::from(index);
+    let header = unit.header();
+    if header.sequence() != expected {
+        return Err(KeyEventFrameError::SequenceMismatch {
+            index,
+            expected,
+            found: header.sequence(),
+        });
+    }
+    let end = offset
+        .checked_add(consumed)
+        .filter(|end| *end <= events.len())
+        .ok_or(KeyEventFrameError::EventUnframed(index))?;
+    let event = FrameEvent {
+        unit: &events[offset..end],
+        digest: unit.raw().event_digest(),
+        sequence: expected,
+        kind: header.kind(),
+        predecessor: *header.predecessor_digest(),
+        recomputed: unit.raw().identifier(),
+    };
+    Ok((event, end))
 }
 
 /// Encodes a frame carrying `units`, each `BE32(len) ‖ signed preimage ‖

@@ -307,7 +307,10 @@ trait Fold {
 impl Fold for GovernanceState {
     fn fold(&mut self, leaf: &Event) -> Result<(), GovernanceStateError> {
         match classify_leaf(leaf) {
-            LeafOwner::Governance(leaf) => self.apply_leaf(leaf),
+            LeafOwner::Governance(leaf)
+            | LeafOwner::GovernanceAndSeat {
+                governance: leaf, ..
+            } => self.apply_leaf(leaf),
             LeafOwner::KeyPositions(_) | LeafOwner::Unfolded(_) => Ok(()),
         }
     }
@@ -1758,7 +1761,7 @@ fn modify_pseudonym_rotation_policy_with_no_trigger_is_refused() -> TestResult {
         )
     };
     let mut state = threshold_roster()?;
-    state.clone().apply_leaf(&rotation(true)?)?;
+    state.clone().fold(&rotation(true)?)?;
     let err = refuse(&mut state, &rotation(false)?)?;
     assert!(matches!(err, GovernanceStateError::Action(_)), "{err}");
     Ok(())
@@ -3280,7 +3283,7 @@ fn removed(sequence: u64, outlet_id: &str) -> BoxResult<Event> {
 /// The roster with the `search` outlet registered at 3.
 fn with_search() -> BoxResult<GovernanceState> {
     let mut state = roster(majority())?;
-    state.apply_leaf(&registered(3, &header("search", 0)?)?)?;
+    state.fold(&registered(3, &header("search", 0)?)?)?;
     Ok(state)
 }
 
@@ -3289,7 +3292,7 @@ fn an_outlet_registered_leaf_adds_its_header() -> TestResult {
     let mut state = roster(majority())?;
     let before = governance_state_hash(&state);
     let search = header("search", 0)?;
-    state.apply_leaf(&registered(3, &search)?)?;
+    state.fold(&registered(3, &search)?)?;
     assert_eq!(
         state.outlets(),
         &BTreeMap::from([("search".to_owned(), search)])
@@ -3303,7 +3306,7 @@ fn an_outlet_updated_leaf_replaces_the_header() -> TestResult {
     let mut state = with_search()?;
     let before = governance_state_hash(&state);
     let newer = header("search", 1)?;
-    state.apply_leaf(&updated(4, &newer)?)?;
+    state.fold(&updated(4, &newer)?)?;
     assert_eq!(
         state.outlets(),
         &BTreeMap::from([("search".to_owned(), newer)])
@@ -3316,7 +3319,7 @@ fn an_outlet_updated_leaf_replaces_the_header() -> TestResult {
 fn an_outlet_removed_leaf_removes_the_outlet() -> TestResult {
     let genesis_hash = governance_state_hash(&roster(majority())?);
     let mut state = with_search()?;
-    state.apply_leaf(&removed(4, "search")?)?;
+    state.fold(&removed(4, "search")?)?;
     assert!(state.outlets().is_empty());
     assert_eq!(governance_state_hash(&state), genesis_hash);
     Ok(())
@@ -3369,7 +3372,7 @@ fn an_outlet_updated_for_an_unheld_outlet_is_refused() -> TestResult {
 #[test]
 fn an_outlet_update_that_is_not_newer_is_refused() -> TestResult {
     let mut state = roster(majority())?;
-    state.apply_leaf(&registered(3, &header("search", 5)?)?)?;
+    state.fold(&registered(3, &header("search", 5)?)?)?;
     for registered_at in [5, 4] {
         let err = refuse(&mut state, &updated(4, &header("search", registered_at)?)?)?;
         assert!(
@@ -3801,18 +3804,18 @@ fn a_value_with_capabilities_out_of_order_is_refused() -> TestResult {
 fn joining_leaving_and_a_vote_granting_role_change_each_change_the_hash() -> TestResult {
     let mut state = roster(majority())?;
     let mut hash = governance_state_hash(&state);
-    state.apply_leaf(&joined(3, D, "member")?)?;
+    state.fold(&joined(3, D, "member")?)?;
     assert_ne!(governance_state_hash(&state), hash, "MemberJoined");
     hash = governance_state_hash(&state);
-    state.apply_leaf(&left(4, D, "member")?)?;
+    state.fold(&left(4, D, "member")?)?;
     assert_ne!(governance_state_hash(&state), hash, "MemberLeft");
     hash = governance_state_hash(&state);
     assert!(!state.voters().contains(&B));
-    state.apply_leaf(&executed(5, 1, &change_role(B, "voter"))?)?;
+    state.fold(&executed(5, 1, &change_role(B, "voter"))?)?;
     assert!(state.voters().contains(&B));
     assert_ne!(governance_state_hash(&state), hash, "ChangeRole");
     hash = governance_state_hash(&state);
-    state.apply_leaf(&executed(
+    state.fold(&executed(
         6,
         2,
         &GovernanceAction::ModifyPseudonymRotationPolicy {
@@ -3837,8 +3840,8 @@ fn a_member_reset_leaves_the_hash_unchanged() -> TestResult {
     let mut state = roster(majority())?;
     let value = state.governance_state_value().to_vec();
     let hash = governance_state_hash(&state);
-    state.apply_leaf(&reset(3, B)?)?;
-    state.apply_leaf(&requested_reset(4, C, 1)?)?;
+    state.fold(&reset(3, B)?)?;
+    state.fold(&requested_reset(4, C, 1)?)?;
     assert_eq!(state.governance_state_value(), value.as_slice());
     assert_eq!(governance_state_hash(&state), hash);
     Ok(())
@@ -3883,7 +3886,7 @@ fn a_leaf_that_leaves_no_value_form_is_refused() -> TestResult {
             .into_bytes(),
         )
     };
-    state.clone().apply_leaf(&rotation(PAST_SAFE - 1)?)?;
+    state.clone().fold(&rotation(PAST_SAFE - 1)?)?;
     let err = refuse(&mut state, &rotation(PAST_SAFE)?)?;
     assert!(
         matches!(err, GovernanceStateError::Action(_)),
@@ -4182,8 +4185,8 @@ fn a_state_value_decodes_to_itself() -> TestResult {
     // precedes its `outlet_id`; the value orders `ab` first.
     let (short, long) = (header("b", 0)?, header("ab", 0)?);
     assert!(short.encode() < long.encode());
-    two_outlets.apply_leaf(&registered(3, &short)?)?;
-    two_outlets.apply_leaf(&registered(4, &long)?)?;
+    two_outlets.fold(&registered(3, &short)?)?;
+    two_outlets.fold(&registered(4, &long)?)?;
     let expected_outlets = format!(
         r#""outlets":["{}","{}"]"#,
         hex::encode(long.encode()),

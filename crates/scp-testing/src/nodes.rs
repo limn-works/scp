@@ -1380,7 +1380,6 @@ fn withheld(named: &[[u8; 32]], held: &[StoredBlob]) -> HashSet<[u8; 32]> {
         .flat_map(|frame| {
             frame
                 .events()
-                .iter()
                 .map(|event| (event.digest(), *event.predecessor()))
                 .collect::<Vec<_>>()
         })
@@ -1411,17 +1410,16 @@ fn cut_frame(
     };
     let kept: Vec<&[u8]> = frame
         .events()
-        .iter()
         .take_while(|event| served(event))
         .map(FrameEvent::unit)
         .collect();
-    if kept.len() == frame.events().len() {
+    if kept.len() == frame.event_count() {
         return Ok(Some(blob.to_vec()));
     }
-    let Some(first) = frame.first().filter(|_| !kept.is_empty()) else {
+    if kept.is_empty() {
         return Ok(None);
-    };
-    encode_key_event_frame(&frame.identifier(), first.sequence(), &kept)
+    }
+    encode_key_event_frame(&frame.identifier(), frame.first().sequence(), &kept)
         .map(Some)
         .map_err(|e| AdversarialNodeError::NodeAnswer(format!("re-framing a segment: {e}")))
 }

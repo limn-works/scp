@@ -1,14 +1,19 @@
 //! The key-position Commit class (`07-trust-validation-and-capabilities.md`
 //! §7.3.1.1 step 1.6, "With key-history advances"; SCP-401 AC2 tests 1 and
-//! 2). The check is pure; each case runs at two receivers, each building the
-//! Commit's contents from the same values.
+//! 2). Each case runs through `apply_commit` at the two receivers of
+//! [`Receivers::new`], whose positions differ by W. The advances are bytes
+//! that are not bodies: a Commit that passes the class check is refused
+//! only when its first body is decoded. The leaf half of step 1.6 runs in
+//! `merge` (`tests/merge.rs`).
 
-use scp_event_log::EventType;
-
-use super::super::{CommitClassError, CommitContents, Forbidden, check_key_position_class};
-use super::{TestResult, member};
+use super::super::{
+    AdvanceDecodeError, CommitClassError, CommitContents, Forbidden, KeyAdvanceError,
+    KeyPositionCommit,
+};
+use super::{Grant, Receivers, TestResult, committer, governance, member, tree_of};
 use crate::context::governance::wire::{
-    BlockProposalRecord, GovernanceBody, ResetReason, ResetRequestConfig, UnsignedResetRequest,
+    BlockProposalRecord, GovernanceBody, ResetReason, ResetRequestConfig, ResetRequestRecord,
+    UnsignedResetRequest,
 };
 
 /// The parts of a Commit the class check reads.
@@ -19,12 +24,11 @@ struct Contents {
     adds: usize,
     removes: usize,
     group_context_extensions: usize,
-    leaf_types: Vec<EventType>,
 }
 
 impl Contents {
-    /// A key-position Commit: one advance, its one `KeyPositionRecorded`
-    /// leaf, the one `GroupContextExtensions` proposal, and nothing else.
+    /// A key-position Commit: one advance, the one `GroupContextExtensions`
+    /// proposal, and nothing else.
     fn key_position() -> Self {
         Self {
             body: Some(no_proposal(Vec::new())),
@@ -32,44 +36,56 @@ impl Contents {
             adds: 0,
             removes: 0,
             group_context_extensions: 1,
-            leaf_types: vec![EventType::KeyPositionRecorded],
         }
     }
 
-    /// The Commit of `body` and `leaf_types`, plus one advance.
-    fn with_advance(body: Option<GovernanceBody>, leaf_types: &[EventType]) -> Self {
+    /// The Commit of `body`, plus one advance.
+    fn with_advance(body: Option<GovernanceBody>) -> Self {
         Self {
             body,
-            leaf_types: leaf_types.to_vec(),
             ..Self::key_position()
         }
     }
 
-    /// The class check's verdict, at two receivers.
-    fn check(&self) -> Result<(), CommitClassError> {
-        let at = |contents: &Self| {
-            check_key_position_class(&CommitContents {
-                body: contents.body.as_ref(),
-                advances: contents.advances,
-                adds: contents.adds,
-                removes: contents.removes,
-                group_context_extensions: contents.group_context_extensions,
-                leaf_types: &contents.leaf_types,
-            })
+    /// The class check's verdict, read from `apply_commit` at two receivers:
+    /// `Ok` when the Commit passes it and fails later, at its first body.
+    fn check(&self) -> TestResult<Result<(), CommitClassError>> {
+        let receivers = Receivers::new()?;
+        let governance = governance(committer(), Grant::Invite)?;
+        let tree = tree_of(committer(), &[]);
+        let bodies = vec![NOT_A_BODY; self.advances];
+        let input = KeyPositionCommit {
+            sending_epoch: 1,
+            governance: &governance,
+            tree: &tree,
+            sender_leaf_index: 1,
+            contents: CommitContents {
+                body: self.body.as_ref(),
+                adds: self.adds,
+                removes: self.removes,
+                group_context_extensions: self.group_context_extensions,
+            },
+            advances: &bodies,
         };
-        let first = at(self);
-        let second = at(&self.clone());
+        let verdict = |result: Result<_, KeyAdvanceError>| match result {
+            Err(KeyAdvanceError::Class(error)) => Ok(Err(error)),
+            Err(KeyAdvanceError::Decode {
+                index: 0,
+                source: AdvanceDecodeError::BodyTruncated { len: 1 },
+            })
+            | Ok(_) => Ok(Ok(())),
+            Err(other) => Err(format!("a refusal other than the class check: {other:?}")),
+        };
+        let first = verdict(receivers.first.apply_commit(input))?;
+        let second = verdict(receivers.second.apply_commit(input))?;
         assert_eq!(first, second, "the two receivers classify differently");
-        first
+        Ok(first)
     }
 }
 
-/// A body with a nil proposal, one leaf placeholder (the class check reads
-/// the decoded leaf types, not these bytes), and the reset requests
+/// A body with a nil proposal, one leaf placeholder, and the reset requests
 /// `resets`.
-fn no_proposal(
-    resets: Vec<crate::context::governance::wire::ResetRequestRecord>,
-) -> GovernanceBody {
+fn no_proposal(resets: Vec<ResetRequestRecord>) -> GovernanceBody {
     GovernanceBody::NoProposal {
         leaves: vec![vec![0xC0]],
         reset_requests: resets,
@@ -90,31 +106,38 @@ fn proposal() -> GovernanceBody {
     }
 }
 
+/// One byte, shorter than a body's length prefix.
+const NOT_A_BODY: &[u8] = &[0xFF];
+
 const OUTSIDE: Result<(), CommitClassError> =
     Err(CommitClassError::AdvanceOutsideKeyPositionCommit);
 
-fn forbidden(item: Forbidden) -> Result<(), CommitClassError> {
+const fn forbidden(item: Forbidden) -> Result<(), CommitClassError> {
     Err(CommitClassError::ForbiddenInKeyPositionCommit(item))
 }
 
 #[test]
-fn commit_class_key_position_commit_passes_and_a_commit_without_advances_is_not_checked() {
-    assert_eq!(Contents::key_position().check(), Ok(()));
+fn commit_class_key_position_commit_passes_and_a_commit_without_advances_is_not_checked()
+-> TestResult {
+    assert_eq!(Contents::key_position().check()?, Ok(()));
     let two = Contents {
         advances: 2,
-        leaf_types: vec![EventType::KeyPositionRecorded; 2],
         ..Contents::key_position()
     };
-    assert_eq!(two.check(), Ok(()));
+    assert_eq!(two.check()?, Ok(()));
     let none = Contents {
         advances: 0,
-        ..Contents::with_advance(None, &[])
+        adds: 1,
+        ..Contents::with_advance(None)
     };
-    assert_eq!(none.check(), Ok(()));
+    assert_eq!(none.check()?, Ok(()));
+    Ok(())
 }
 
-/// AC2 test 1. Each class other than key-position, plus one
-/// `KeyHistoryAdvance`: "No other class carries a `KeyHistoryAdvance`".
+/// AC2 test 1. A block that makes the Commit another class, plus one
+/// `KeyHistoryAdvance`: "No other class carries a `KeyHistoryAdvance`". The
+/// classes whose block is the key-position block and whose leaves name the
+/// class are refused by `merge` (`tests/merge.rs`).
 #[test]
 fn commit_class_every_other_class_with_an_advance_is_rejected() -> TestResult {
     let reset = UnsignedResetRequest::create(ResetRequestConfig {
@@ -130,126 +153,69 @@ fn commit_class_every_other_class_with_an_advance_is_rejected() -> TestResult {
     })?
     .signed([1; 64]);
     let cases = [
-        ("empty block", Contents::with_advance(None, &[])),
-        (
-            "with a proposal, recording",
-            Contents::with_advance(Some(proposal()), &[EventType::CeilingModificationPending]),
-        ),
-        (
-            "with a proposal, executing",
-            Contents::with_advance(Some(proposal()), &[EventType::GovernanceActionExecuted]),
-        ),
-        (
-            "checkpoint",
-            Contents::with_advance(Some(no_proposal(Vec::new())), &[EventType::Checkpoint]),
-        ),
-        (
-            "revocation",
-            Contents::with_advance(Some(no_proposal(Vec::new())), &[EventType::TokenRevoked]),
-        ),
-        (
-            "outlet change",
-            Contents::with_advance(
-                Some(no_proposal(Vec::new())),
-                &[EventType::OutletRegistered],
-            ),
-        ),
+        ("empty block", Contents::with_advance(None)),
         (
             "own-device",
             Contents {
                 adds: 1,
                 removes: 1,
-                ..Contents::with_advance(None, &[])
+                ..Contents::with_advance(None)
             },
         ),
         (
             "without a proposal",
-            Contents::with_advance(Some(no_proposal(vec![reset])), &[EventType::MemberReset]),
-        ),
-        (
-            "without a proposal, a reset request beside the advance's own leaf",
-            Contents::with_advance(
-                Some(no_proposal(vec![reset])),
-                &[EventType::KeyPositionRecorded],
-            ),
-        ),
-        (
-            "TTL close",
-            Contents::with_advance(Some(no_proposal(Vec::new())), &[EventType::ContextExpired]),
-        ),
-        (
-            "consequence",
-            Contents::with_advance(
-                Some(no_proposal(Vec::new())),
-                &[EventType::MemberLeft, EventType::ConsequenceEnforced],
-            ),
+            Contents::with_advance(Some(no_proposal(vec![reset]))),
         ),
     ];
     for (class, contents) in cases {
-        assert_eq!(contents.check(), OUTSIDE, "{class}");
+        assert_eq!(contents.check()?, OUTSIDE, "{class}");
     }
     Ok(())
 }
 
 /// AC2 test 2: an Add.
 #[test]
-fn commit_class_key_position_commit_with_an_add_is_rejected() {
+fn commit_class_key_position_commit_with_an_add_is_rejected() -> TestResult {
     let contents = Contents {
         adds: 1,
         ..Contents::key_position()
     };
-    assert_eq!(contents.check(), forbidden(Forbidden::Add));
+    assert_eq!(contents.check()?, forbidden(Forbidden::Add));
+    Ok(())
 }
 
 /// AC2 test 2: a Remove.
 #[test]
-fn commit_class_key_position_commit_with_a_remove_is_rejected() {
+fn commit_class_key_position_commit_with_a_remove_is_rejected() -> TestResult {
     let contents = Contents {
         removes: 1,
         ..Contents::key_position()
     };
-    assert_eq!(contents.check(), forbidden(Forbidden::Remove));
+    assert_eq!(contents.check()?, forbidden(Forbidden::Remove));
+    Ok(())
 }
 
-/// AC2 test 2: a block proposal record. Vote records ride only beside one.
+/// AC2 test 2: a block proposal record, the Commit with a proposal whether
+/// it records or executes. Vote records ride only beside one.
 #[test]
-fn commit_class_key_position_commit_with_a_block_proposal_is_rejected() {
-    let contents = Contents::with_advance(Some(proposal()), &[EventType::KeyPositionRecorded]);
-    assert_eq!(contents.check(), forbidden(Forbidden::Proposal));
-}
-
-/// AC2 test 2: a leaf other than `KeyPositionRecorded` that names no other
-/// class.
-#[test]
-fn commit_class_key_position_commit_with_another_leaf_is_rejected() {
-    for other in [
-        EventType::TtlExtended,
-        EventType::GovernanceActionExecuted,
-        EventType::CeilingModificationPending,
-    ] {
-        let contents = Contents::with_advance(
-            Some(no_proposal(Vec::new())),
-            &[EventType::KeyPositionRecorded, other],
-        );
-        assert_eq!(
-            contents.check(),
-            forbidden(Forbidden::Leaf(other)),
-            "{other:?}"
-        );
-    }
+fn commit_class_key_position_commit_with_a_block_proposal_is_rejected() -> TestResult {
+    let contents = Contents::with_advance(Some(proposal()));
+    assert_eq!(contents.check()?, forbidden(Forbidden::Proposal));
+    Ok(())
 }
 
 /// Exactly the one `GroupContextExtensions` proposal step 1.1 derives.
 #[test]
-fn commit_class_key_position_commit_needs_exactly_one_group_context_extensions() {
+fn commit_class_key_position_commit_needs_exactly_one_group_context_extensions() -> TestResult {
     for count in [0, 2] {
         let contents = Contents {
             group_context_extensions: count,
             ..Contents::key_position()
         };
         assert_eq!(
-            contents.check(),
+            contents.check()?,
             forbidden(Forbidden::GroupContextExtensions { count })
         );
     }
+    Ok(())
 }
