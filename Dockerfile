@@ -111,8 +111,10 @@ ENV CARGO_NET_OFFLINE=true
 # One package per command, so each binary compiles with its own feature set. One
 # command naming both unifies their features: `scp-transport/webpush`, which only
 # `scp-node` enables, would then compile into `scp-relay` too, and
-# `scripts/check-shipped-feature-graph.sh` excludes that feature from `scp-relay` and
-# holds every cargo line of this file that compiles code to exactly one package.
+# `scripts/check-shipped-feature-graph.sh` excludes that feature from `scp-relay`,
+# holds every `cargo` command of this file that compiles code to exactly one
+# package, and fails every other command of this file unless the gate lists its
+# command word as one that starts no build or declares the command itself.
 #
 # Why one stage builds one binary after the other, measured on a 4-core CI runner on
 # 2026-11-02 with no cook layer cached: this order took 211 s of cook and 399 s of

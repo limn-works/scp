@@ -503,11 +503,11 @@ ARTIFACTS=(
   # Android AAR's `.so` files, the XCFramework and the C ABI library (jobs
   # kotlin-aar, swift-xcframework, cbindgen), and the two Windows DLLs job
   # rust-build uploads for release.yml to sign. Half 2 of
-  # assert_shipping_invocations_are_gated accepts an undeclared shipping line that
-  # selects features only when the line belongs to the cargo-line grammar and
-  # cargo_line_artifact_entry derives one of these strings from it exactly, so a
-  # line that changes its feature selection fails this gate until the
-  # configuration it builds is resolved here.
+  # assert_shipping_invocations_are_gated accepts an undeclared shipping-file
+  # command that selects features only when the command belongs to the
+  # cargo-command grammar and cargo_line_artifact_entry derives one of these
+  # strings from it exactly, so a command that changes its feature selection
+  # fails this gate until the configuration it builds is resolved here.
   "scp-ffi-napi|--features vendored-openssl"
   "scp-ffi-uniffi|--features vendored-openssl"
 )
@@ -551,54 +551,48 @@ MATURIN_PROJECT_FILES=(
   "bindings/python/pyproject.toml"
 )
 
-# Every line of a SHIPPING_FILES file that lines_carrying_cargo_feature_selection
+# Every command of a SHIPPING_FILES file that lines_carrying_cargo_feature_selection
 # reads as carrying a cargo feature-selection flag (`--features`, `-F`,
 # `--all-features`, `--no-default-features`, in every spelling cargo's option
-# grammar admits), as `<shipping file><TAB><line>`, the line normalized to
-# single spaces with leading and trailing whitespace removed. A command the file splits with a trailing backslash is
-# declared as the one line join_continued_lines makes of it, one space where
-# each break was, because that joined line is what the assertion reads.
+# grammar admits), as `<shipping file><TAB><command>`, the command written as
+# shipping_commands writes it.
 #
-# assert_shipping_invocations_are_gated compares the shipping files against this
-# list and FAILS on any difference, in either direction. An entry exempts its
-# line in the file it names only: declaration_placement_failures FAILS the gate
-# when that file holds the line other than exactly once, and when another
-# shipping file holds the line with no entry naming that file. The two `cargo test`
-# lines below compile no shipped artifact, so neither one changes what ARTIFACTS
-# must gate. Both are test runs, and every feature they select is a test feature;
-# both name the feature list of ci.yml's workspace clippy leg. The three PowerShell lines below carry no cargo flag at all: a
-# PowerShell parameter is one dash plus a name (`-FilePath`, `-Force`), which is
-# the same token as cargo's `-F` with an attached value, and the reader cannot
-# tell a PowerShell command from a cargo command without a denylist of command
-# words, so it reads the line and a human declares here that it selects no
-# feature. A new or edited line the reader reports in any shipping file fails
-# this gate until whoever wrote it either declares it here or adds the
-# configuration it selects to ARTIFACTS.
+# assert_shipping_invocations_are_gated compares the shipping files' commands
+# against this list and FAILS on any difference, in either direction. An entry
+# exempts its command in the file it names only: declaration_placement_failures
+# FAILS the gate when that file runs the command a number of times other than
+# its entries count, and when another shipping file runs it with no entry
+# naming that file. The two `cargo test` commands below compile no shipped
+# artifact, so neither one changes what ARTIFACTS must gate. Both are test runs,
+# and every feature they select is a test feature; both name the feature list
+# of ci.yml's workspace clippy leg. The two PowerShell commands below carry no
+# cargo flag at all: a PowerShell parameter is one dash plus a name
+# (`-FilePath`, `-Force`), which is the same token as cargo's `-F` with an
+# attached value, and the reader cannot tell a PowerShell command from a cargo
+# command without a denylist of command words, so it reads the command and a
+# human declares here that it selects no feature. A new or edited command the
+# reader reports in any shipping file fails this gate until whoever wrote it
+# either declares it here or adds the configuration it selects to ARTIFACTS.
 #
-# `read -d ''` fills the variable instead of `$(cat <<'EOF' …)` because the first
-# PowerShell line ends in a literal backtick (PowerShell's line continuation),
-# and bash scans the text inside `$( … )` for a matching backtick before it
-# honours the quoted heredoc, so that spelling failed to parse. `read -d ''`
-# returns 1 at end of input, hence `|| true` under `set -e`.
+# `read -d ''` fills the variable; it returns 1 at end of input, hence
+# `|| true` under `set -e`.
 IFS= read -r -d '' DECLARED_SHIPPING_FEATURE_FLAG_LINES <<'EOF' || true
-.github/workflows/build-matrix.yml	run: cargo test --workspace --release --target ${{ matrix.target }} --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
-.github/workflows/release.yml	run: cargo test --workspace --release --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
-.github/workflows/release.yml	$cert = Import-PfxCertificate -FilePath $certPath `
-.github/workflows/release.yml	-Password (ConvertTo-SecureString -String $env:WINDOWS_SIGN_PWD -AsPlainText -Force)
-.github/workflows/build-matrix.yml	New-Item -ItemType Directory -Force napi-out | Out-Null
+.github/workflows/build-matrix.yml	cargo test --workspace --release --target ${{ matrix.target }} --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
+.github/workflows/release.yml	cargo test --workspace --release --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant
+.github/workflows/release.yml	$cert = Import-PfxCertificate -FilePath $certPath -CertStoreLocation Cert:\CurrentUser\My -Password (ConvertTo-SecureString -String $env:WINDOWS_SIGN_PWD -AsPlainText -Force)
+.github/workflows/build-matrix.yml	New-Item -ItemType Directory -Force napi-out
 EOF
 
-# Every line of a SHIPPING_FILES file that compiles no shipped artifact and
-# either names an SCP package after `-p` or is a line the closed grammar above
-# cargo_line_verdict judges and rejects, as `<shipping file><TAB><line>`,
-# normalized the same way, and joined the same way when the file splits the
-# command with a trailing backslash.
+# Every cargo command of a SHIPPING_FILES file that compiles no shipped artifact
+# and either names an SCP package after `-p` or is one the closed grammar above
+# cargo_line_verdict rejects, as `<shipping file><TAB><command>`, the command
+# written as shipping_commands writes it.
 #
-# assert_shipping_invocations_are_gated drops these lines before it reads
-# package names and before it holds lines to the grammar, and FAILS when the
-# file an entry names holds its line other than exactly once, or when another
-# shipping file holds the line with no entry naming that file
-# (declaration_placement_failures). The first line below runs the
+# assert_shipping_invocations_are_gated drops these commands before it reads
+# package names and before it judges commands, and FAILS when the file an entry
+# names runs its command a number of times other than its entries count, or
+# when another shipping file runs it with no entry naming that file
+# (declaration_placement_failures). The first command below runs the
 # conformance suite as a release precondition: `cargo nextest run` compiles a
 # test binary,
 # `.github/workflows/release.yml` publishes no `scp-testing` crate and uploads
@@ -606,17 +600,167 @@ EOF
 # ARTIFACTS entry. `scp-testing` is the test-harness crate itself — root
 # `Cargo.toml` omits it from `default-members` precisely so its nullifier
 # features never unify into a shipped build — so gating it as a shipped artifact
-# would assert the opposite of what this gate exists to prove. The second line
+# would assert the opposite of what this gate exists to prove. The second command
 # is the "Build all crates" step of `.github/workflows/build-matrix.yml`, which
 # compiles every `default-members` package for one target as compile coverage;
 # it is the last step of its job, after the job's only upload, so nothing it
 # writes is uploaded, and the grammar rejects it because it names no package. A
-# `-p` line this list does not carry fails the gate until whoever wrote it
+# `-p` command this list does not carry fails the gate until whoever wrote it
 # either adds the configuration it builds to ARTIFACTS or declares here why that
-# line ships nothing, and so does a compiling line that names no package.
+# command ships nothing, and so does a compiling command that names no package.
 DECLARED_NON_SHIPPING_PACKAGE_LINES="$(cat <<'EOF'
 .github/workflows/release.yml	cargo nextest run --no-tests=fail --release -p scp-testing -E 'test(conformance)'
-.github/workflows/build-matrix.yml	run: cargo build --release --target ${{ matrix.target }}
+.github/workflows/build-matrix.yml	cargo build --release --target ${{ matrix.target }}
+EOF
+)"
+
+# Every command of a SHIPPING_FILES file whose command word is neither `cargo`
+# nor in NO_BUILD_COMMAND_WORDS, and that neither other declaration list names,
+# as `<shipping file><TAB><command>`, the command written as shipping_commands
+# writes it, one entry per occurrence. The gate cannot read what each of these
+# runs; each passes because an entry here names it, and the reasons below say
+# why none builds a shipped cargo artifact this gate does not already gate.
+# declaration_placement_failures FAILS the gate when a file runs one of them a
+# number of times other than its entries count, or another shipping file runs
+# it with no entry naming that file.
+# `rustc --version` and `rustc --print sysroot` print the compiler's version
+# and its sysroot path.
+# `cargo-fetch.sh` (the Dockerfile's fetch script) runs `cargo fetch`, which
+# downloads crates and compiles nothing; `assert-nonempty-signing-set.sh` fails
+# when a signing step would find no file to sign.
+# `command -v` prints a path; `command grep` runs grep past a shell function of
+# that name; `env` with no argument prints the environment.
+# `sudo` runs apt-get, which installs system packages, and rm, as root.
+# apt-get installs the Dockerfile's system packages; no `-o` option.
+# Each `cd` changes into a directory of the repository in a step that runs no
+# cargo command after it; the `cd` entries of build-matrix.yml and the
+# `bindings/kotlin` ones of release.yml are the `working-directory:` keys of
+# their steps, which the reader writes as a `cd` before the step's commands.
+# maturin builds the PyPI wheel and its sdist, and the `docker` commands pull
+# the manylinux image and run maturin in it; the wheel's cargo configuration is
+# gated through MATURIN_PROJECT_FILES (assert_wheel_feature_selection_is_gated),
+# and an sdist compiles nothing.
+# `xcodebuild -create-xcframework` packs built libraries into the XCFramework,
+# and `swift package generate-documentation` builds the Swift SDK's DocC
+# archive; neither compiles Rust.
+# Gradle builds and publishes the Kotlin AAR and JAR from the uniffi libraries
+# earlier steps built, and runs cargo only as `cargo metadata`;
+# `uniffi-bindgen.sh` builds the uniffi-bindgen tool from tools/uniffi-bindgen,
+# a workspace of its own that ships nothing, and generates Kotlin sources.
+# bun installs the TypeScript SDK's dependencies and runs tsup; `node -e`
+# rewrites package.json versions; npm publishes the packages (package.json
+# holds no prepublish script).
+# `python3 -` rewrites the binaryTarget of bindings/swift/Package.swift.
+# git reads and writes the repository and its tags, and gh creates the release;
+# none of these passes an alias, a `-c` option or an exec option.
+# awk prints fields and the release notes, sed prints a version, tar and zip
+# pack and unpack archives, and sort sorts lines; none passes an option or a
+# program that runs a command.
+# security makes and unlocks the signing keychain, gpg imports the key and
+# signs files, gpgconf reloads its agent, and openssl prints random bytes.
+# The PowerShell commands of build-matrix.yml stage the Windows wheel and
+# index.node, and those of release.yml load the signing certificate and run
+# signtool on the DLLs.
+DECLARED_UNREAD_COMMANDS="$(cat <<'EOF'
+Dockerfile	rustc --version
+.github/workflows/build-matrix.yml	rustc --print sysroot
+Dockerfile	GITHUB_ENV="$(mktemp)" GITHUB_OUTPUT="$(mktemp)" bash /usr/local/bin/cargo-fetch.sh /app
+.github/workflows/release.yml	bash repo/scripts/assert-nonempty-signing-set.sh --name '*.a' xcframework
+.github/workflows/release.yml	bash repo/scripts/assert-nonempty-signing-set.sh --name '*.dll' windows-artifacts windows-cbindgen
+.github/workflows/release.yml	bash repo/scripts/assert-nonempty-signing-set.sh --name '*.aar' --name '*.jar' maven-artifacts
+.github/workflows/build-matrix.yml	command -v maturin
+.github/workflows/build-matrix.yml	env
+.github/workflows/build-matrix.yml	command grep -E '^(CARGO_|RUSTFLAGS=)'
+.github/workflows/build-matrix.yml	command grep -v '^CARGO_HOME=' > "$RUNNER_TEMP/cargo.env"
+.github/workflows/build-matrix.yml	sudo apt-get update
+.github/workflows/build-matrix.yml	sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+.github/workflows/build-matrix.yml	sudo apt-get update
+.github/workflows/build-matrix.yml	sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+.github/workflows/release.yml	sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+Dockerfile	apt-get update
+Dockerfile	apt-get install -y --no-install-recommends cmake perl pkg-config libssl-dev xz-utils
+Dockerfile	apt-get update
+Dockerfile	apt-get install -y --no-install-recommends ca-certificates libssl3
+.github/workflows/build-matrix.yml	cd bindings/python
+.github/workflows/build-matrix.yml	cd bindings/python
+.github/workflows/build-matrix.yml	cd bindings/swift
+.github/workflows/build-matrix.yml	cd bindings/kotlin
+.github/workflows/build-matrix.yml	cd bindings/kotlin
+.github/workflows/release.yml	cd bindings/typescript
+.github/workflows/release.yml	cd bindings/typescript
+.github/workflows/release.yml	cd bindings/kotlin
+.github/workflows/release.yml	cd bindings/kotlin
+.github/workflows/release.yml	cd xcframework-signed
+.github/workflows/release.yml	cd ..
+.github/workflows/release.yml	cd release-artifacts
+.github/workflows/build-matrix.yml	docker pull "$IMAGE"
+.github/workflows/build-matrix.yml	docker run --rm -v "$GITHUB_WORKSPACE:/io" -w /io/bindings/python -v "$sysroot:/opt/rust:ro" -v "$maturin:/usr/local/bin/maturin:ro" -v "$CARGO_HOME_ON_RUNNER/registry:/root/.cargo/registry:ro" -v "$CARGO_HOME_ON_RUNNER/git:/root/.cargo/git:ro" --env-file "$RUNNER_TEMP/cargo.env" -e IN_CONTAINER "$IMAGE" bash -euo pipefail -c "$IN_CONTAINER"
+.github/workflows/build-matrix.yml	docker run --rm -v "$GITHUB_WORKSPACE:/io:ro" -w /io/bindings/python -e IN_CONTAINER "$IMAGE" bash -euo pipefail -c "$IN_CONTAINER"
+.github/workflows/build-matrix.yml	maturin sdist --out dist
+.github/workflows/build-matrix.yml	xcodebuild -create-xcframework -library target/universal-macos/release/libscp_ffi_uniffi.a -headers bindings/swift/Headers -library target/aarch64-apple-ios/release/libscp_ffi_uniffi.a -headers bindings/swift/Headers -library target/universal-ios-sim/release/libscp_ffi_uniffi.a -headers bindings/swift/Headers -output bindings/swift/ScpFFI.xcframework
+.github/workflows/build-matrix.yml	swift package --allow-writing-to-directory docs generate-documentation --target SCP --output-path docs
+.github/workflows/build-matrix.yml	./scripts/uniffi-bindgen.sh generate --library target/x86_64-linux-android/release/libscp_ffi_uniffi.so --language kotlin --out-dir bindings/kotlin/src/main/kotlin
+.github/workflows/build-matrix.yml	./gradlew :scp-kt-android:assembleRelease
+.github/workflows/build-matrix.yml	./gradlew :scp-kt:jar
+.github/workflows/release.yml	./gradlew :scp-kt:publishMavenJavaPublicationToSonatypeStagingRepository -PscpVersion=${{ env.VERSION }}
+.github/workflows/release.yml	./gradlew :scp-kt-android:publishReleasePublicationToSonatypeStagingRepository -PscpVersion=${{ env.VERSION }}
+.github/workflows/release.yml	bun install --frozen-lockfile
+.github/workflows/release.yml	bun run build
+.github/workflows/release.yml	node -e "\n const fs = require('fs');\n const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));\n pkg.version = '${{ env.VERSION }}';\n for (const k of Object.keys(pkg.optionalDependencies || {})) {\n pkg.optionalDependencies[k] = '${{ env.VERSION }}';\n }\n fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');\n"
+.github/workflows/release.yml	npm publish bindings/typescript --access public
+.github/workflows/release.yml	npm publish "$pkg_dir" --access public
+.github/workflows/release.yml	python3 - <<PYEOF
+.github/workflows/release.yml	git rev-parse "$tag" >/dev/null 2>&1
+.github/workflows/release.yml	git tag -a "$tag" -m "Release $tag"
+.github/workflows/release.yml	git push origin --tags
+.github/workflows/release.yml	git config user.name "github-actions[bot]"
+.github/workflows/release.yml	git config user.email "github-actions[bot]@users.noreply.github.com"
+.github/workflows/release.yml	git add bindings/swift/Package.swift
+.github/workflows/release.yml	git commit -m "chore(swift): update Package.swift binary target for ${{ env.VERSION }}"
+.github/workflows/release.yml	git push origin HEAD:main
+.github/workflows/release.yml	git tag -a "scp-swift@${{ env.VERSION }}" -m "Swift SDK ${{ env.VERSION }}"
+.github/workflows/release.yml	git push origin "scp-swift@${{ env.VERSION }}"
+.github/workflows/release.yml	git tag --list 'scp-core@*' --sort=-version:refname
+.github/workflows/release.yml	git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" --no-merges >> release-notes.md
+.github/workflows/release.yml	git log --pretty=format:"- %s (%h)" --no-merges -50 >> release-notes.md
+.github/workflows/release.yml	gh release create "scp-core@${{ env.VERSION }}" --title "SCP ${{ env.VERSION }}" --notes-file release-notes.md --verify-tag release-artifacts/SHA256SUMS release-artifacts/ScpFFI-${{ env.VERSION }}.xcframework.zip release-artifacts/python-wheel-*/*.whl release-artifacts/python-sdist/*.tar.gz
+Dockerfile	tar -xJf /tmp/cargo-chef.tar.xz -C /usr/local/bin --strip-components=1 --wildcards '*/cargo-chef'
+Dockerfile	sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml
+.github/workflows/build-matrix.yml	tar -czf swift-docs.tar.gz -C bindings/swift/docs .
+.github/workflows/build-matrix.yml	sort
+.github/workflows/release.yml	sed 's/.*"\(.*\)".*/\1/'
+.github/workflows/release.yml	awk '{print $1}'
+.github/workflows/release.yml	awk '{print $2}'
+.github/workflows/release.yml	awk '{print $3}'
+.github/workflows/release.yml	zip -r "../$ZIP" .
+.github/workflows/release.yml	awk '{print $1}'
+.github/workflows/release.yml	awk "/^## \[?v?${{ env.VERSION }}\]?/{flag=1; next} /^## /{flag=0} flag" CHANGELOG.md
+.github/workflows/release.yml	sort
+.github/workflows/release.yml	sort
+.github/workflows/release.yml	openssl rand -base64 32
+.github/workflows/release.yml	security create-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+.github/workflows/release.yml	security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+.github/workflows/release.yml	security unlock-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+.github/workflows/release.yml	security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PWD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+.github/workflows/release.yml	security list-keychain -d user -s "$KEYCHAIN_PATH"
+.github/workflows/release.yml	gpg --batch --import
+.github/workflows/release.yml	gpgconf --reload gpg-agent
+.github/workflows/release.yml	gpg --batch --yes --passphrase "$GPG_PASSPHRASE" --pinentry-mode loopback --armor --detach-sign "$file"
+.github/workflows/build-matrix.yml	maturin build --release --out dist --target $env:TARGET -i python3.10 python3.11 python3.12 python3.13
+.github/workflows/build-matrix.yml	Out-Null
+.github/workflows/build-matrix.yml	Copy-Item "target/${{ matrix.target }}/release/scp_ffi_napi.dll" napi-out/index.node
+.github/workflows/release.yml	$certBytes = [Convert]::FromBase64String($env:WINDOWS_SIGN_CERT)
+.github/workflows/release.yml	$certPath = Join-Path $env:RUNNER_TEMP "certificate.pfx"
+.github/workflows/release.yml	[IO.File]::WriteAllBytes($certPath, $certBytes)
+.github/workflows/release.yml	echo "SIGN_THUMBPRINT=$($cert.Thumbprint)" >> $env:GITHUB_ENV
+.github/workflows/release.yml	$dlls = @(Get-ChildItem -Recurse -Include *.dll windows-artifacts/, windows-cbindgen/)
+.github/workflows/release.yml	Write-Host "Signing $($dlls.Count) DLL(s)"
+.github/workflows/release.yml	foreach ($dll in $dlls) {
+.github/workflows/release.yml	& signtool sign /sha1 $env:SIGN_THUMBPRINT /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $dll.FullName
+.github/workflows/release.yml	($LASTEXITCODE -ne 0) {
+.github/workflows/release.yml	Write-Error "signtool exited $LASTEXITCODE for $($dll.FullName)"
+.github/workflows/release.yml	exit $LASTEXITCODE
+.github/workflows/release.yml	Write-Host "Signed: $($dll.FullName)"
 EOF
 )"
 
@@ -1435,10 +1579,14 @@ run_gate() {
   # The union a bare `cargo build` at the workspace root compiles. Resolver 2
   # unifies normal-dependency features across every default member, so this
   # union can carry a nullifier no per-artifact check above would see. The only
-  # such line in a shipping file is the "Build all crates" compile-coverage step
-  # of `.github/workflows/build-matrix.yml`, which DECLARED_NON_SHIPPING_PACKAGE_LINES
-  # declares; that step uploads nothing, and the grammar fails every other bare
-  # build a shipping file adds.
+  # such command in a shipping file is the "Build all crates" compile-coverage
+  # step of `.github/workflows/build-matrix.yml`, which
+  # DECLARED_NON_SHIPPING_PACKAGE_LINES declares; that step uploads nothing. Half 2
+  # of assert_shipping_invocations_are_gated fails every other bare build a
+  # shipping-file command spells with the command word `cargo`, and every
+  # command whose word is neither `cargo`, a NO_BUILD_COMMAND_WORDS word nor a
+  # declared command; it does not see what a script or an action a shipping file
+  # calls goes on to run.
   echo ">> default-members  (bare \`cargo build\` at this workspace root)"
   local dm_resolved dm_offenders dm_testing
   if ! dm_resolved="$(resolve_default_members_features)" \
@@ -1669,8 +1817,8 @@ assert_print_modes_emit_what_this_gate_holds() {
   same_string "$printed" "$expected"; rc=$?
   expect "(print-modes) its output names each maturin project file and the entry maturin_artifact_entry derives from it" "PASS" "$rc"
 
-  expected="$(shipping_build_entries "$(join_continued_lines "$(cat "${SHIPPING_FILES[@]}")")" \
-    "$DECLARED_SHIPPING_FEATURE_FLAG_TEXTS" "$DECLARED_NON_SHIPPING_PACKAGE_TEXTS")"
+  expected="$(shipping_build_entries "$(shipping_commands "${SHIPPING_FILES[@]}")" \
+    "$(printf '%s\n' "$DECLARED_NON_SHIPPING_PACKAGE_LINES" "$DECLARED_SHIPPING_FEATURE_FLAG_LINES" "$DECLARED_UNREAD_COMMANDS")")"
   printed="$(bash "$self" --print-shipping-entries)"; rc=$?
   expect "(print-modes) --print-shipping-entries exits 0" "PASS" "$rc"
   same_string "$printed" "$expected"; rc=$?
@@ -1678,20 +1826,20 @@ assert_print_modes_emit_what_this_gate_holds() {
   printf '%s\n' "$printed" | grep -xF 'scp-ffi-uniffi|--features vendored-openssl' >/dev/null; rc=$?
   expect "(print-modes) that set holds the uniffi client configuration the shipping files build" "PASS" "$rc"
   local entries_lines
-  entries_lines="$(printf '%s\n' \
-    'run: cargo build -p scp-ffi-napi --release --target x86_64-pc-windows-msvc --features vendored-openssl' \
-    'RUN cargo build --release --offline -p scp-relay' \
-    '  cargo run --release -p scp-ffi-uniffi --features vendored-openssl --bin uniffi-bindgen -- generate' \
-    'run: cargo build --release -p scp-ffi-uniffi' \
-    'run: cargo publish -p scp-core --allow-dirty' \
-    'RUN cargo chef cook --release --offline --recipe-path recipe.json -p scp-node' \
-    'run: cargo build --release --target x86_64-pc-windows-msvc' \
-    'run: cargo build -p scp-ffi --features scp-ffi/testing' \
-    'echo cargo build -p scp-ffi-napi' \
-    'run: cargo build -p scp-ffi-uniffi --features testing')"
-  same_string "$(shipping_build_entries "$entries_lines" "" 'run: cargo build -p scp-ffi-uniffi --features testing')" \
+  entries_lines="$(printf 'f\t%s\n' \
+    'cargo'$'\t''cargo build -p scp-ffi-napi --release --target x86_64-pc-windows-msvc --features vendored-openssl' \
+    'cargo'$'\t''cargo build --release --offline -p scp-relay' \
+    'cargo'$'\t''cargo run --release -p scp-ffi-uniffi --features vendored-openssl --bin uniffi-bindgen -- generate' \
+    'cargo'$'\t''cargo build --release -p scp-ffi-uniffi' \
+    'cargo'$'\t''cargo publish -p scp-core --allow-dirty' \
+    'cargo'$'\t''cargo chef cook --release --offline --recipe-path recipe.json -p scp-node' \
+    'cargo'$'\t''cargo build --release --target x86_64-pc-windows-msvc' \
+    'cargo'$'\t''cargo build -p scp-ffi --features scp-ffi/testing' \
+    'echo'$'\t''echo cargo build -p scp-ffi-napi' \
+    'cargo'$'\t''cargo build -p scp-ffi-uniffi --features testing')"
+  same_string "$(shipping_build_entries "$entries_lines" 'f'$'\t''cargo build -p scp-ffi-uniffi --features testing')" \
     "$(printf '%s\n' 'scp-ffi-napi|--features vendored-openssl' 'scp-ffi-uniffi|' 'scp-ffi-uniffi|--features vendored-openssl' 'scp-ffi|--features scp-ffi/testing' 'scp-relay|')"; rc=$?
-  expect "(print-modes) shipping_build_entries keeps each build and run line naming a package, featureless included, and drops publish, chef, package-less, non-cargo and declared lines" "PASS" "$rc"
+  expect "(print-modes) shipping_build_entries keeps each build and run command naming a package, featureless included, and drops publish, chef, package-less, non-cargo and declared commands" "PASS" "$rc"
 
   # Each plant deletes the `main "$@"` line, adds an assignment, and writes that
   # line back, so the added assignment runs before main reads the array. A copy
@@ -1786,60 +1934,6 @@ normalize_shipping_lines() {
 }
 
 # ---------------------------------------------------------------------------
-# join_continued_lines <text>
-#   Emit the lines of <text> with every line that ends in a backslash joined to
-#   the line after it: the backslash goes, the next line's leading whitespace
-#   goes, and one space stands where the break was. A Dockerfile `RUN` and a
-#   workflow `run:` block both hand their text to a shell, and the shell reads a
-#   trailing backslash as a line continuation, so
-#
-#       cargo build --release -p \
-#           scp-testing
-#
-#   is the one command `cargo build --release -p scp-testing`. The two token
-#   readers below walk one line at a time, so without this join the `-p` on the
-#   first line receives an empty value, which its caller drops, and the package
-#   name on the second line is a token no reader looks at: the package ships
-#   under a passing gate. A feature flag split the same way still fails, because
-#   the flag itself stays on the first line, so only the package reader was
-#   blind, and the join runs before both readers so they read the same command.
-#
-#   The join fires on every trailing backslash, including one the shell would
-#   read as an escaped literal (`\\` at end of line). A join the shell did not
-#   perform merges two commands into one line the readers still walk token by
-#   token, and a merged line matches no declaration, so that error fails closed.
-#   A join the shell did perform and this function did not would fail open, so
-#   the function joins on the shell's spelling alone and never declines.
-#   PowerShell continues a line with a backtick, which this function does not
-#   read, so the PowerShell declarations above stay one line each.
-#
-#   Pure, so run_fixtures drives it with a split `-p` line and proves the
-#   package reader finds the name only after the join.
-# ---------------------------------------------------------------------------
-join_continued_lines() {
-  local line joined="" continuing=0
-  while IFS= read -r line; do
-    if (( continuing )); then
-      line="${line#"${line%%[![:space:]]*}"}"
-      joined="$joined $line"
-    else
-      joined="$line"
-    fi
-    if [[ "$joined" == *\\ ]]; then
-      joined="${joined%\\}"
-      joined="${joined%"${joined##*[![:space:]]}"}"
-      continuing=1
-      continue
-    fi
-    printf '%s\n' "$joined"
-    continuing=0
-  done <<<"$1"
-  if (( continuing )); then
-    printf '%s\n' "$joined"
-  fi
-}
-
-# ---------------------------------------------------------------------------
 # The option grammar cargo's argument parser (clap) accepts. Both readers below
 # walk the whitespace-separated tokens of a line under this grammar, so a line
 # carries an option when the grammar says it does, whichever of the accepted
@@ -1914,13 +2008,14 @@ lines_carrying_cargo_feature_selection() {
 }
 
 # ---------------------------------------------------------------------------
-# packages_built_by_shipping_lines <shipping-lines> <declared-non-shipping-lines>
+# packages_built_by_shipping_lines <shipping-commands> <declared-non-shipping-lines>
 #   Emit one SCP package name per line, sorted-unique, for every package the
-#   shipping lines pass to `-p`/`--package` in any spelling the grammar above
-#   admits, or list in a `for pkg in …;` loop, after dropping every line that
+#   shipping-file commands (one per line, as shipping_commands writes the third
+#   field) pass to `-p`/`--package` in any spelling the grammar above admits, or
+#   list in a `for pkg in …` loop header, after dropping every command that
 #   appears verbatim in <declared-non-shipping-lines>. Both arguments pass
-#   through normalize_shipping_lines, so a declaration matches its shipping line
-#   whatever indentation that line carries. A value keeps only its package name:
+#   through normalize_shipping_lines, so a declaration matches its command
+#   whatever whitespace it carries. A value keeps only its package name:
 #   surrounding quotes and a `@version` suffix are stripped, and a value that is
 #   not an `scp-` name (a shell variable, a `mkdir -p` directory) is dropped.
 #
@@ -1940,39 +2035,26 @@ packages_built_by_shipping_lines() {
   kept="$(comm -23 <(normalize_shipping_lines "$1") <(normalize_shipping_lines "$2"))"
   { cargo_option_values "$kept" package p \
       | sed -E "s/^[\"']//; s/[\"']$//; s/@.*$//" | grep -E '^scp-[a-z0-9-]+$' || true
-    printf '%s\n' "$kept" | grep -oE '^for pkg in [a-z0-9 -]+;' \
+    printf '%s\n' "$kept" | grep -oE '^for pkg in [a-z0-9 -]+(;|$)' \
       | sed -E 's/^for pkg in //; s/;$//' | tr ' ' '\n' || true
   } | sed -E '/^$/d' | sort -u
 }
 
 # ---------------------------------------------------------------------------
-# THE CLOSED CARGO-LINE GRAMMAR. Half 2 of assert_shipping_invocations_are_gated
-# holds every undeclared cargo line of a shipping file to it, whether or not the
-# line selects a feature. A cargo line is one of three kinds of line
-# (lines_judged_by_grammar):
+# THE CLOSED CARGO-COMMAND GRAMMAR. Half 2 of assert_shipping_invocations_are_gated
+# holds every undeclared command of a shipping file whose command word is
+# `cargo` to it, whether or not the command selects a feature (reason (a) of
+# shipping_commands_outside_grammar). A command is what SHIPPING_COMMAND_READER
+# reads, so a continuation line YAML folds or a backslash joins is part of the
+# command it continues, and a line that starts a new command is judged as one.
 #
-#   judged   := cargo-word-line | expanded-command-line | package-line
-#     cargo-word-line        a token names `cargo` (is_cargo_line)
-#     expanded-command-line  a word naming a subcommand this grammar knows
-#                            (CARGO_GRAMMAR_SUBCOMMANDS) stands right after a
-#                            word holding a shell expansion (`$X`, `"$X"`,
-#                            `${…}`, `$(…)`, a backtick), so the expansion stands
-#                            in cargo's command position
-#     package-line           half 1 reads an SCP package value from it
-#                            (packages_built_by_shipping_lines)
-#
-# Comment lines are none of the three. An expanded-command line never reaches
-# the `"cargo"` token of `line` below, so it always fails; a package line that is
-# not a whole cargo line, such as a `-p scp-x` that YAML folds onto the line
-# above it, fails the same way, so every continuation form YAML admits fails
-# without a reader for each.
-#
-# CRITERION: a line passes only when every one of its tokens (split on
-# whitespace, after join_continued_lines) belongs to one production below, in
-# order:
+# CRITERION: a cargo command passes only when every one of its words (split on
+# whitespace) belongs to one production below, in order:
 #
 #   line     := prefix "cargo" command
 #   prefix   := (nothing) | "run:" | "-" "run:" | "RUN"
+#              (the reader writes a command with no prefix; the other three
+#              keep cargo_line_verdict usable on a raw line)
 #   command  := ("--version" | "-V")
 #             | "build"         build-opt*
 #             | "run"           build-opt* "--bin" NAME build-opt* [ "--" ARG* ]
@@ -1999,27 +2081,28 @@ packages_built_by_shipping_lines() {
 #   PATH, NAME  ^[A-Za-z0-9_][A-Za-z0-9_./-]*$, unquoted
 #   ARG       ^[A-Za-z0-9_./=:-]+$, or `"$<lower-case name>"`
 #
-# and the line meets each count rule: every subcommand that compiles code
+# and the command meets each count rule: every subcommand that compiles code
 # which can ship names exactly one package, so that one invocation never
 # unifies two packages' features and never builds the whole default-members
 # set (`build`, `run` and `publish`, and `chef cook` unless it carries
 # `--no-build`); a `chef cook` line carrying `--no-build` compiles nothing and
-# names at most one package. A line that selects a feature (`--features`, `-F`,
+# names at most one package. A command that selects a feature (`--features`, `-F`,
 # `--no-default-features`, `--all-features`) passes only when
 # cargo_line_artifact_entry's string for it is an exact ARTIFACTS entry, so
-# run_gate resolves the one configuration that line builds.
+# run_gate resolves the one configuration that command builds.
 #
-# Every other token fails the line: a shell expansion standing as a token
+# Every other word fails the command: a shell expansion standing as a word
 # (`$EXTRA`, `"${ARR[@]}"`, `$(…)`, `"$@"`, `${{ … }}` outside `--target`), a
 # quoted or backslash-escaped option, an option the productions do not name
 # (`--all-targets` on a build line, `--tests`, `--config`, `--manifest-path`,
 # `--workspace` and `--all` on a build line), a short option spelled attached
-# (`-Fx`, `-pscp-x`), and a shell operator (`&&`, `;`, `|`). A token before
-# `cargo` other than a prefix fails the line, so a `cd … &&` prefix and a `for`
-# loop fail, and a subcommand outside the productions (`test`, `rustc`, `nextest`)
-# fails it. A line that an entry of DECLARED_SHIPPING_FEATURE_FLAG_LINES or
-# DECLARED_NON_SHIPPING_PACKAGE_LINES names, in the one file the entry names,
-# keeps its declared meaning and is not held to this grammar.
+# (`-Fx`, `-pscp-x`), a cargo global option before the subcommand (`+stable`,
+# `--offline build`), and a `NAME=value` assignment before `cargo`, which can
+# set a `CARGO_*` or `RUSTFLAGS` variable. A subcommand outside the productions
+# (`test`, `rustc`, `nextest`) fails it. A command that an entry of
+# DECLARED_SHIPPING_FEATURE_FLAG_LINES or DECLARED_NON_SHIPPING_PACKAGE_LINES
+# names, in the one file the entry names, keeps its declared meaning and is not
+# held to this grammar.
 #
 # THE EXPANSIONS TWO VALUE POSITIONS ADMIT, AND WHY. `--target` accepts
 # `${{ matrix.target }}` and `"$target"`, the two forms the shipping files use
@@ -2027,9 +2110,9 @@ packages_built_by_shipping_lines() {
 # passes `--target all`, so any triple either form yields is one run_gate already
 # resolved. `"$target"` is one quoted word, so it cannot split into further cargo
 # arguments. `${{ matrix.target }}` is substituted as text before the shell reads
-# the line, so cargo_matrix_target_lines_outside_grammar holds every `target:`
-# key of a shipping file to TRIPLE: a matrix value that carried a second
-# argument fails there. `cargo run`'s ARG position after `--` accepts
+# the command, so shipping_commands_outside_grammar holds every value of a
+# `target` key of a shipping file (shipping_matrix_targets) to TRIPLE: a matrix
+# value that carried a second argument fails there. `cargo run`'s ARG position after `--` accepts
 # `"$<name>"`, because cargo hands those words to the program it built and reads
 # none of them. No other position admits an expansion.
 #
@@ -2039,7 +2122,6 @@ packages_built_by_shipping_lines() {
 # preflight job runs and no feature option.
 # ---------------------------------------------------------------------------
 CARGO_GRAMMAR_BUILD_FLAGS="--release --offline --locked --frozen --no-default-features --all-features"
-CARGO_GRAMMAR_SUBCOMMANDS="build run publish chef clippy fmt"
 CARGO_GRAMMAR_PKG='^scp-[a-z0-9-]+$'
 CARGO_GRAMMAR_TRIPLE='^[a-z0-9_]+(-[a-z0-9_.]+)+$'
 CARGO_GRAMMAR_PATH='^[A-Za-z0-9_][A-Za-z0-9_./-]*$'
@@ -2048,7 +2130,7 @@ CARGO_GRAMMAR_ARG='^([A-Za-z0-9_./=:-]+|"\$[a-z_]+")$'
 # cargo_line_verdict <line>
 #   Pure. Print `accept <package>|<feature-args>` (package empty for a line that
 #   names none) and return 0 when <line> belongs to the grammar above, apart
-#   from the ARTIFACTS rule, which shipping_lines_outside_grammar applies.
+#   from the ARTIFACTS rule, which shipping_commands_outside_grammar applies.
 #   Otherwise print `reject <rule>` and return 1. <feature-args> renders the
 #   line's feature selection in one fixed order — `--no-default-features`, then
 #   `--all-features`, then `--features <v>`, where <v> is every value the line
@@ -2157,163 +2239,747 @@ cargo_line_artifact_entry() {
   printf '%s\n' "${verdict#accept }"
 }
 
-# is_cargo_line <line>
-#   Pure. Succeed when <line> is not a comment and one of its whitespace tokens,
-#   with any leading `(`, `{`, quote, backtick or `$(` and any leading directory
-#   path removed, is `cargo` or starts with `cargo+`, compared case-insensitively
-#   because a case-insensitive file system runs `Cargo` as cargo. This is the
-#   first kind of line half 2 holds to the grammar whether or not it selects a
-#   feature. A line that runs cargo through an expansion (`"$CARGO" build`) is not
-#   one; has_expanded_command_word admits it as the second kind.
-is_cargo_line() {
-  local tok
+# ---------------------------------------------------------------------------
+# THE COMMANDS OF A SHIPPING FILE. Half 1 and half 2 of
+# assert_shipping_invocations_are_gated read commands, never raw file lines.
+#
+# SHIPPING_COMMAND_READER (python3.12, PyYAML) yields the commands a runner
+# executes:
+#   - a workflow's every step `run:` value, read through `yaml.safe_load`, so
+#     every folding and continuation form YAML admits yields the string the
+#     runner hands its shell. A step whose shell (the step's `shell:`, else the
+#     job's or the workflow's `defaults.run.shell`, else bash) is pwsh is read
+#     as PowerShell: a backtick-newline joins two lines, and a command ends at a
+#     newline, `;`, `|`, `&&` or `||` outside quotes, and its command word,
+#     unless it is `cargo`, is written `pwsh:<word>`. A step with no `shell:`
+#     on a Windows runner runs pwsh and is read as bash; a PowerShell construct
+#     bash cannot read fails the reader, and every other one splits into more
+#     commands than PowerShell runs, each judged. A step's `working-directory:`
+#     (the step's, else the job's or the workflow's `defaults.run`) is written
+#     as a command `cd <directory>` before the step's commands.
+#   - every `RUN` and `ONBUILD RUN` of a Dockerfile (any file not named
+#     `*.yml` or `*.yaml`), after its continuation lines are joined and its
+#     `--mount`-style flags dropped.
+# A bash value splits into commands at `&&`, `||`, `;`, `|`, `&`, `(`, `)` and
+# newlines outside quotes; each `$( )`, `<( )`, `>( )` and backtick body, and
+# each one an unquoted heredoc body runs, is a command list of its own; a call
+# to a function the same value defines is dropped, because the function's body
+# is read where it stands. Shell keywords that open or close a compound command
+# (`if then else elif do while until ! { } fi done esac`) are dropped from the
+# front of a command, so the command word is the word that runs. The command
+# word is the first word after leading `NAME=value` assignments and
+# redirections. The reader fails, and so does this gate, when python3.12 or
+# PyYAML is absent, when a file does not parse, or when a value holds a
+# construct it cannot read (an unterminated quote or substitution, a heredoc
+# delimiter it cannot read, a PowerShell block comment, an exec-form `RUN`, a
+# `RUN` heredoc, a Dockerfile `SHELL` instruction or escape directive, a shell
+# other than bash, sh or pwsh). python3.12 imports PyYAML at start; when the
+# import fails the reader exits non-zero naming
+# `.github/requirements/pyyaml.txt`, and the gate fails with that message.
+#
+# WHAT THIS GATE CANNOT SEE: what a script, an action (`uses:`), a container or
+# an interpreter that a shipping-file command starts goes on to run, and what an
+# `awk` or `sed` program runs through its own command escape. Each such command
+# passes only as an entry of DECLARED_UNREAD_COMMANDS, which names it and says
+# why.
+#
+# Each command passes only for one of these reasons (shipping_commands_outside_grammar):
+#   (a) its command word is `cargo` and the whole command, assignments included,
+#       belongs to the closed cargo grammar below;
+#   (b) its command word is in NO_BUILD_COMMAND_WORDS, it carries no cargo
+#       mark (carries_cargo_mark: a cargo word, a feature-selection flag, an
+#       SCP package half 1 reads), and, for `find`, no word of it is `-exec`,
+#       `-execdir`, `-ok` or `-okdir`;
+#   (c) an entry of DECLARED_NON_SHIPPING_PACKAGE_LINES,
+#       DECLARED_SHIPPING_FEATURE_FLAG_LINES or DECLARED_UNREAD_COMMANDS names
+#       the command in its file (declaration_placement_failures holds each entry
+#       to its file and its count), where a command carrying a cargo
+#       feature-selection flag passes only through
+#       DECLARED_SHIPPING_FEATURE_FLAG_LINES;
+#   (d) it is only assignments and redirections carrying no cargo mark, so it
+#       runs nothing but the substitutions inside it, which are commands of
+#       their own.
+# Every text of a shipping file that no command holds (shipping_texts: a step
+# name, a `with:` input, an `env:` value, a Dockerfile instruction other than
+# `RUN`) is judged line by line as this gate judged every raw line before it read
+# commands: (e) a line passes when it carries no cargo mark, or when it belongs
+# to the closed cargo grammar below and, selecting a feature, builds an
+# ARTIFACTS configuration. An `env:` value a container runs as a script, such as
+# build-matrix.yml's IN_CONTAINER, is judged this way and no other.
+# Every other command fails: a command carrying a cargo mark whose word is not
+# `cargo`, an expansion in command position (`$CARGO`,
+# `"$CARGO"`, `${CARGO:-cargo}`), a path (`./x`, `~/.cargo/bin/cargo`), and a
+# word that runs another command (`env`, `xargs`, `sudo`, `exec`, `time`,
+# `bash -c`, `sh -c`), because no such word is in NO_BUILD_COMMAND_WORDS.
+# ---------------------------------------------------------------------------
+IFS= read -r -d '' SHIPPING_COMMAND_READER <<'READER_EOF' || true
+import re
+import sys
+
+try:
+    import yaml
+except ImportError as err:
+    sys.exit(f"shipping-command reader: python3.12 cannot import yaml ({err}); "
+             "install .github/requirements/pyyaml.txt")
+
+ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=")
+LEAD_KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}", "fi", "done", "esac"}
+REDIRECT = re.compile(r"^[0-9]*(<<<|<<-?|<>|>>|>\||&>>?|[<>]&?)")
+END_KEYWORDS = {"fi", "done", "esac", "}"}
+
+
+def fail(msg):
+    sys.exit(f"shipping-command reader: {msg}")
+
+
+def balanced(text, j, closer, origin):
+    """Index of the `closer` that ends the construct whose body starts at j."""
+    opener = "(" if closer == ")" else None
+    depth, n = 1, len(text)
+    while j < n:
+        c = text[j]
+        if c == "\\" and j + 1 < n:
+            j += 2
+            continue
+        if c == "'" and closer == ")":
+            k = text.find("'", j + 1)
+            if k < 0:
+                fail(f"{origin}: unterminated ' quote")
+            j = k + 1
+            continue
+        if c == '"' and closer == ")":
+            j = end_of_double(text, j, origin) + 1
+            continue
+        if opener and c == opener:
+            depth += 1
+        elif c == closer:
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    fail(f"{origin}: unterminated {'$(' if closer == ')' else '`'}")
+
+
+def end_of_double(text, i, origin):
+    """Index of the `"` that closes the double quote opened at i."""
+    j, n = i + 1, len(text)
+    while j < n:
+        c = text[j]
+        if c == "\\":
+            j += 2
+            continue
+        if text.startswith("$(", j):
+            j = balanced(text, j + 2, ")", origin) + 1
+            continue
+        if c == "`":
+            j = balanced(text, j + 1, "`", origin) + 1
+            continue
+        if c == '"':
+            return j
+        j += 1
+    fail(f"{origin}: unterminated \" quote")
+
+
+def substitutions(text, origin):
+    """The body of every $( ) and backtick that runs in `text` (outside single quotes)."""
+    bodies, j, n, in_double = [], 0, len(text), False
+    while j < n:
+        c = text[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c == "'" and not in_double:
+            k = text.find("'", j + 1)
+            j = n if k < 0 else k + 1
+            continue
+        if c == '"':
+            in_double = not in_double
+        elif text.startswith("$((", j):
+            j = balanced(text, j + 3, ")", origin) + 2
+            continue
+        elif text.startswith("$(", j) or (not in_double and text.startswith(("<(", ">("), j)):
+            k = balanced(text, j + 2, ")", origin)
+            bodies.append(text[j + 2:k])
+            j = k + 1
+            continue
+        elif c == "`":
+            k = balanced(text, j + 1, "`", origin)
+            bodies.append(text[j + 1:k])
+            j = k + 1
+            continue
+        j += 1
+    return bodies
+
+
+def shell_commands(text, origin, functions=None):
+    """Split shell text into commands, each a list of raw words with quotes kept.
+
+    A command ends at `&&`, `||`, `;`, `;;`, `|`, `&`, `(`, `)` or a newline
+    outside quotes. A backslash-newline joins two lines. `#` at the start of a
+    word comments out the rest of the line. A heredoc body is skipped, except the
+    command substitutions an unquoted one runs. Every $( ) and backtick body is
+    read as commands of its own, and `name()` defines a function, whose calls are
+    dropped because its body is read where it stands.
+    """
+    top = functions is None
+    functions = set() if top else functions
+    out = []
+    words, word, i, n = [], None, 0, len(text)
+    heredocs = []
+
+    def end_word():
+        nonlocal word
+        if word is not None:
+            words.append(word)
+            word = None
+
+    def end_command():
+        end_word()
+        if words:
+            out.append(list(words))
+        words.clear()
+
+    while i < n:
+        c = text[i]
+        if c == "\\" and text.startswith("\n", i + 1):
+            i += 2
+            continue
+        if c in " \t\r":
+            end_word()
+            i += 1
+            continue
+        if c == "#" and word is None:
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if c == "\n":
+            end_command()
+            i += 1
+            for delim, quoted in heredocs:
+                while i < n:
+                    j = text.find("\n", i)
+                    j = n if j < 0 else j
+                    line = text[i:j]
+                    i = j + 1
+                    if line.strip() == delim:
+                        break
+                    if not quoted:
+                        for body in substitutions(line, origin):
+                            out.extend(shell_commands(body, origin, functions))
+            heredocs.clear()
+            continue
+        two = text[i:i + 2]
+        if two in ("&&", "||", ";;"):
+            end_command()
+            i += 2
+            continue
+        if c == "(" and word is not None and ASSIGN.match(word) and word.endswith("="):
+            k = balanced(text, i + 1, ")", origin)
+            for body in substitutions(text[i + 1:k], origin):
+                out.extend(shell_commands(body, origin, functions))
+            word += text[i:k + 1]
+            i = k + 1
+            continue
+        if two == "()" and word is not None and not words:
+            functions.add(word)
+            word = None
+            i += 2
+            continue
+        if c == "&" and i > 0 and text[i - 1] in "<>":
+            word = (word or "") + c
+            i += 1
+            continue
+        if c == "&" and text.startswith(">", i + 1):
+            word = (word or "") + "&>"
+            i += 2
+            continue
+        if c in ";|&()":
+            end_command()
+            i += 1
+            continue
+        if text.startswith("<<<", i):
+            word = (word or "") + "<<<"
+            i += 3
+            continue
+        if two == "<<":
+            m = re.match(r"<<-?[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", text[i:])
+            if not m:
+                fail(f"{origin}: a heredoc whose delimiter this reader cannot read")
+            heredocs.append((m.group(2), bool(m.group(1))))
+            end_word()
+            words.append(m.group(0))
+            i += m.end()
+            continue
+        if c == "'":
+            k = text.find("'", i + 1)
+            if k < 0:
+                fail(f"{origin}: unterminated ' quote")
+            word = (word or "") + text[i:k + 1]
+            i = k + 1
+            continue
+        if c == '"':
+            k = end_of_double(text, i, origin)
+            for body in substitutions(text[i:k + 1], origin):
+                out.extend(shell_commands(body, origin, functions))
+            word = (word or "") + text[i:k + 1]
+            i = k + 1
+            continue
+        if text.startswith("$((", i):
+            k = balanced(text, i + 3, ")", origin)
+            word = (word or "") + text[i:k + 2]
+            i = k + 2
+            continue
+        if text.startswith(("$(", "<(", ">("), i) or c == "`":
+            closer, start = ("`", i + 1) if c == "`" else (")", i + 2)
+            k = balanced(text, start, closer, origin)
+            out.extend(shell_commands(text[start:k], origin, functions))
+            word = (word or "") + text[i:k + 1]
+            i = k + 1
+            continue
+        if c == "\\" and i + 1 < n:
+            word = (word or "") + text[i:i + 2]
+            i += 2
+            continue
+        word = (word or "") + c
+        i += 1
+    end_command()
+    return [w for w in out if w[0] not in functions] if top else out
+
+
+PWSH = "\0pwsh"
+
+
+def pwsh_commands(text, origin):
+    """PowerShell: a backtick-newline joins two lines; a command ends at a newline,
+    `;`, `|`, `&&` or `||` outside quotes; `#` at the start of a word comments out
+    the rest of the line. Each command comes back led by PWSH, so emit writes
+    its command word, unless it is `cargo`, as `pwsh:<word>`, which no table
+    word equals: a PowerShell argument can run a command (`(…)`, `$(…)`), and
+    this reader does not split one out."""
+    if "<#" in text:
+        fail(f"{origin}: a PowerShell block comment, which this reader does not read")
+    text = re.sub(r"`[ \t]*\r?\n[ \t]*", " ", text)
+    out, cur, i, n = [], "", 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in "'\"":
+            k = text.find(c, i + 1)
+            if k < 0:
+                fail(f"{origin}: unterminated {c} quote")
+            cur += text[i:k + 1]
+            i = k + 1
+            continue
+        if c == "#" and (not cur or cur[-1] in " \t"):
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if text.startswith(("&&", "||"), i) or c in "\n;|":
+            out.append(cur)
+            cur = ""
+            i += 2 if text.startswith(("&&", "||"), i) else 1
+            continue
+        cur += c
+        i += 1
+    out.append(cur)
+    return [[PWSH] + line.split() for line in out if line.strip()]
+
+
+def strip_keywords(words):
+    """Drop the shell keywords that open or close a compound command, so the
+    command word is the word that runs."""
+    while words and words[0] in LEAD_KEYWORDS:
+        words = words[1:]
+    while words and words[-1] in END_KEYWORDS and len(words) > 1:
+        words = words[:-1]
+    if words and all(w in END_KEYWORDS for w in words):
+        return []
+    return words
+
+
+def emit(path, commands):
+    for words in commands:
+        pwsh = bool(words) and words[0] == PWSH
+        words = strip_keywords(words[1:] if pwsh else words)
+        if not words:
+            continue
+        cword, k = "", 0
+        while k < len(words):
+            w = words[k]
+            m = REDIRECT.match(w)
+            if m:
+                k += 1 if len(w) > m.end() else 2
+                continue
+            if ASSIGN.match(w):
+                k += 1
+                continue
+            cword = w
+            break
+        if pwsh and cword != "cargo":
+            cword = "pwsh:" + cword
+        text = " ".join(words).replace("\n", "\\n")
+        print(f"{path}\t{cword}\t{text}")
+
+
+def workflow_doc(path):
+    try:
+        with open(path) as handle:
+            doc = yaml.safe_load(handle)
+    except (OSError, yaml.YAMLError) as err:
+        fail(f"{path}: {err}")
+    if not isinstance(doc, dict):
+        fail(f"{path}: not a workflow mapping")
+    return doc
+
+
+def workflow_commands(path):
+    doc = workflow_doc(path)
+    wf_run = (doc.get("defaults") or {}).get("run") or {}
+    wf_shell, wf_dir = wf_run.get("shell"), wf_run.get("working-directory")
+    cmds = []
+    for job_name, job in (doc.get("jobs") or {}).items():
+        job_run = (job.get("defaults") or {}).get("run") or {}
+        job_shell = job_run.get("shell") or wf_shell
+        job_dir = job_run.get("working-directory") or wf_dir
+        for step in job.get("steps") or []:
+            if "run" not in step:
+                continue
+            run = step["run"]
+            if not isinstance(run, str):
+                fail(f"{path}: job {job_name}: a run value that is not a string")
+            shell = step.get("shell") or job_shell or "bash"
+            workdir = step.get("working-directory") or job_dir
+            if workdir is not None:
+                cmds.append(["cd", str(workdir)])
+            if shell == "pwsh":
+                cmds.extend(pwsh_commands(run, f"{path}: job {job_name}"))
+            elif shell in ("bash", "sh"):
+                cmds.extend(shell_commands(run, f"{path}: job {job_name}"))
+            else:
+                fail(f"{path}: job {job_name}: shell {shell!r} is neither bash, sh nor pwsh")
+    return cmds
+
+
+def dockerfile_commands(path):
+    try:
+        with open(path) as handle:
+            text = handle.read()
+    except OSError as err:
+        fail(f"{path}: {err}")
+    for line in text.split("\n"):
+        if re.match(r"\s*#\s*escape\s*=", line, re.I):
+            fail(f"{path}: an escape directive, which this reader does not read")
+        if re.match(r"\s*SHELL\b", line, re.I):
+            fail(f"{path}: a SHELL instruction, which this reader does not read")
+    lines, joined = [], ""
+    for line in text.split("\n"):
+        if joined and line.lstrip().startswith("#"):
+            continue
+        joined += line
+        if joined.endswith("\\"):
+            joined = joined[:-1]
+            continue
+        lines.append(joined)
+        joined = ""
+    lines.append(joined)
+    cmds = []
+    for line in lines:
+        m = re.match(r"\s*(?:ONBUILD\s+)?RUN\s+(.*)$", line, re.I)
+        if m:
+            body = m.group(1).lstrip()
+            while re.match(r"--[a-z-]+(=\S*)?(\s|$)", body):
+                body = re.sub(r"^--[a-z-]+(=\S*)?\s*", "", body)
+            if body.startswith("["):
+                fail(f"{path}: an exec-form RUN, which this reader does not read")
+            if re.search(r"<<", body):
+                fail(f"{path}: a RUN heredoc, which this reader does not read")
+            cmds.extend(shell_commands(body, path))
+    return cmds
+
+
+def matrix_targets(node, found):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "target":
+                for item in value if isinstance(value, list) else [value]:
+                    found.append(item)
+            matrix_targets(value, found)
+    elif isinstance(node, list):
+        for item in node:
+            matrix_targets(item, found)
+
+
+def workflow_texts(node, out):
+    """Every key and every scalar of a workflow other than a step's `run` string."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            out.append(str(key))
+            if key == "run" and isinstance(value, str):
+                continue
+            workflow_texts(value, out)
+    elif isinstance(node, list):
+        for item in node:
+            workflow_texts(item, out)
+    elif node is not None:
+        out.append(str(node))
+
+
+def dockerfile_texts(path):
+    """Every instruction of a Dockerfile other than RUN and ONBUILD RUN, its
+    continuation lines joined, comment lines dropped."""
+    with open(path) as handle:
+        text = handle.read()
+    out, joined = [], ""
+    for line in text.split("\n"):
+        if line.lstrip().startswith("#"):
+            continue
+        joined += line
+        if joined.endswith("\\"):
+            joined = joined[:-1]
+            continue
+        if joined.strip() and not re.match(r"\s*(?:ONBUILD\s+)?RUN\s", joined, re.I):
+            out.append(joined)
+        joined = ""
+    if joined.strip() and not re.match(r"\s*(?:ONBUILD\s+)?RUN\s", joined, re.I):
+        out.append(joined)
+    return out
+
+
+def is_dockerfile(path):
+    return not path.endswith((".yml", ".yaml"))
+
+
+def main():
+    mode, files = sys.argv[1], sys.argv[2:]
+    for path in files:
+        if mode == "commands":
+            emit(path, dockerfile_commands(path) if is_dockerfile(path) else workflow_commands(path))
+        elif mode == "texts":
+            found = []
+            if is_dockerfile(path):
+                found = dockerfile_texts(path)
+            else:
+                workflow_texts(workflow_doc(path), found)
+            for item in found:
+                for line in item.split("\n"):
+                    if line.strip():
+                        print(f"{path}\t{line}")
+        elif mode == "targets":
+            if is_dockerfile(path):
+                continue
+            found = []
+            matrix_targets(workflow_doc(path), found)
+            for item in found:
+                print(f"{path}\t{item}")
+        else:
+            fail(f"unknown mode {mode!r}")
+
+
+main()
+READER_EOF
+
+# shipping_commands <file>...
+#   Emit `<file><TAB><command word><TAB><command>` for every command
+#   SHIPPING_COMMAND_READER reads from each <file>, in order, duplicates kept. A
+#   command is its words joined by one space, each quote kept as written, and
+#   a newline inside a quoted word written `\n`. Returns non-zero, printing the
+#   reason on stderr, when the reader cannot read a file.
+shipping_commands() {
+  python3.12 -c "$SHIPPING_COMMAND_READER" commands "$@"
+}
+
+# shipping_texts <file>...
+#   Emit `<file><TAB><line>` for every line of every text of each <file> that no
+#   command holds: every key and every scalar of a workflow other than a step's
+#   `run` string (step names, `with:` inputs, `env:` values), and every
+#   instruction of a Dockerfile other than `RUN` and `ONBUILD RUN`, continuation
+#   lines joined and comment lines dropped. Returns non-zero as
+#   shipping_commands does.
+shipping_texts() {
+  python3.12 -c "$SHIPPING_COMMAND_READER" texts "$@"
+}
+
+# names_cargo_word <text>
+#   Pure. Succeed when one whitespace word of <text>, with any leading `(`, `{`,
+#   quote, backtick or `$(` and any leading directory path removed, is `cargo`
+#   or starts with `cargo+`, compared case-insensitively because a
+#   case-insensitive file system runs `Cargo` as cargo.
+names_cargo_word() {
+  local lower tok
   local -a toks
-  [[ "$1" =~ ^[[:space:]]*# ]] && return 1
-  read -r -a toks <<<"$1"
+  lower="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  [[ "$lower" == *cargo* ]] || return 1
+  read -r -a toks <<<"$lower"
   for tok in "${toks[@]+"${toks[@]}"}"; do
-    tok="$(printf '%s' "$tok" | sed -E 's/^([({"`'"'"']|\$\()*//; s#^.*/##' | tr '[:upper:]' '[:lower:]')"
+    while [[ "$tok" =~ ^(\(|\{|\"|\'|\`|\$\()(.*)$ ]]; do tok="${BASH_REMATCH[2]}"; done
+    tok="${tok##*/}"
     [[ "$tok" == cargo || "$tok" == cargo+* ]] && return 0
   done
   return 1
 }
 
-# has_expanded_command_word <line>
-#   Pure. Succeed when <line> is not a comment and a word in it naming a
-#   subcommand of CARGO_GRAMMAR_SUBCOMMANDS follows a word that holds `$` or a
-#   backtick, or ends in `)`, `}` or `"`: the end of a shell expansion such as
-#   `$CARGO`, `"$CARGO"`, `${CARGO:-cargo}` or `$(which cargo)`. That reads
-#   more lines than the shell runs cargo on, and each extra line fails closed.
-has_expanded_command_word() {
-  local i prev
-  local -a toks
-  [[ "$1" =~ ^[[:space:]]*# ]] && return 1
-  read -r -a toks <<<"$1"
-  for ((i = 1; i < ${#toks[@]}; i++)); do
-    [[ " $CARGO_GRAMMAR_SUBCOMMANDS " == *" ${toks[i]} "* ]] || continue
-    prev="${toks[i - 1]}"
-    [[ "$prev" == *'$'* || "$prev" == *'`'* || "$prev" == *')' || "$prev" == *'}' || "$prev" == *'"' ]] && return 0
-  done
-  return 1
+# carries_cargo_mark <text>
+#   Pure. Succeed when <text> names a cargo word (names_cargo_word), carries a
+#   cargo feature-selection flag (lines_carrying_cargo_feature_selection), or
+#   names an SCP package half 1 reads (packages_built_by_shipping_lines): the
+#   marks by which this gate judged a raw line before it read commands.
+carries_cargo_mark() {
+  names_cargo_word "$1" && return 0
+  [[ "$1" == *-* ]] || return 1
+  [[ -n "$(lines_carrying_cargo_feature_selection "$1")" ]] && return 0
+  [[ -n "$(packages_built_by_shipping_lines "$1" "")" ]]
 }
 
-# lines_judged_by_grammar <lines>
-#   Pure. Emit each line of <lines> that the grammar comment above calls a
-#   judged line: is_cargo_line admits it, has_expanded_command_word admits it,
-#   or it is not a comment and packages_built_by_shipping_lines reads an SCP
-#   package from it.
-lines_judged_by_grammar() {
-  local line
-  while IFS= read -r line; do
-    [[ -z "$line" ]] && continue
-    if is_cargo_line "$line" || has_expanded_command_word "$line"; then
-      printf '%s\n' "$line"
-    elif [[ ! "$line" =~ ^[[:space:]]*# && -n "$(packages_built_by_shipping_lines "$line" "")" ]]; then
-      printf '%s\n' "$line"
-    fi
-  done <<<"$(printf '%s\n' "$1" | grep -i -E "cargo|scp-|[[:space:]]($(tr ' ' '|' <<<"$CARGO_GRAMMAR_SUBCOMMANDS"))([[:space:]]|\$)" || true)"
+# shipping_matrix_targets <file>...
+#   Emit `<file><TAB><value>` for every value of a `target` key anywhere in each
+#   workflow <file> (a Dockerfile holds none). Returns non-zero as
+#   shipping_commands does.
+shipping_matrix_targets() {
+  python3.12 -c "$SHIPPING_COMMAND_READER" targets "$@"
 }
 
-# cargo_matrix_target_lines_outside_grammar <lines>
-#   Pure. Emit every line of <lines> that sets a YAML `target:` key (bare or as
-#   a `- target:` list item) to anything but one TRIPLE. `${{ matrix.target }}`
-#   is substituted into a cargo line as text, so the grammar admits it in the
-#   `--target` position only while every such value is one triple.
-cargo_matrix_target_lines_outside_grammar() {
-  local line val
-  while IFS= read -r line; do
-    [[ "$line" =~ ^[[:space:]]*(-[[:space:]]+)?target:([[:space:]]|$) ]] || continue
-    val="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*(-[[:space:]]+)?target:[[:space:]]*//; s/[[:space:]]+$//')"
-    [[ "$val" =~ $CARGO_GRAMMAR_TRIPLE ]] || printf '%s\n' "$line"
+# NO_BUILD_COMMAND_WORDS: the command words that start no build, each of which
+# a shipping file on this tree runs as a bash or Dockerfile command. A word is
+# here only when its program runs no other program, whatever arguments follow
+# it, apart from `find`'s exec actions, which reason (b) refuses:
+#   `[` `echo` `printf` `exit` `read` `set` `local` `declare` `continue`
+#     shell builtins that run no program;
+#   `for`  a loop header; the substitutions in its word list and the commands
+#     of its body are commands of their own;
+#   `cp` `rm` `mkdir` `ls` `cat` `head` `tr` `cut` `wc` `du` `basename`
+#   `mktemp` `sleep` `grep` `unzip` `base64` `shasum` `sha256sum`
+#     file and text utilities, which read and write files;
+#   `find`  walks a directory tree; its `-exec`, `-execdir`, `-ok` and `-okdir`
+#     actions, the ones that run a program, fail the command;
+#   `codesign`  signs a built file;
+#   `lipo`  joins built archives into one file.
+# Words a shipping file runs that can run another program through an argument
+# are not here, however the file uses them today: `git` (an alias, `-c`,
+# `submodule foreach`), `gh` (an alias, an extension), `awk` (`system()`),
+# `sed` (GNU `e`), `tar` (`--to-command`, `-I`), `zip` (`-TT`), `sort`
+# (`--compress-program`), `apt-get` (`-o` hooks), `security`
+# (`execute-with-privileges`), `gpg`, `gpgconf` and `openssl` (helpers and
+# engines), `cd`, after which a cargo command resolves another directory's
+# manifest, and every PowerShell command word, because a PowerShell argument can
+# run a command (`(…)`, `$(…)`) and the reader does not split one out. Each
+# command they start is a DECLARED_UNREAD_COMMANDS entry.
+NO_BUILD_COMMAND_WORDS="[ echo printf exit read set local declare continue for cp rm mkdir ls cat head tr cut wc du basename mktemp sleep grep find unzip base64 shasum sha256sum codesign lipo"
+
+# declared_command_keys <declared-entries>
+#   Pure. Emit `<file><TAB><line>` for each entry, its line with every
+#   whitespace run collapsed to one space and no space at either end: the form
+#   in which SHIPPING_COMMAND_READER writes a command.
+declared_command_keys() {
+  local file line
+  local -a words
+  while IFS=$'\t' read -r file line; do
+    [[ -z "$file" ]] && continue
+    read -r -a words <<<"$line"
+    printf '%s\t%s\n' "$file" "${words[*]:-}"
   done <<<"$1"
 }
 
-# shipping_lines_outside_grammar <joined-lines> <artifact-specs> <declared-flag-lines> <declared-package-lines>
-#   Pure. Emit, normalized, each line half 2 rejects:
-#     - every line carrying a feature-selection flag
-#       (lines_carrying_cargo_feature_selection, main's reader) that
-#       <declared-flag-lines> does not carry, and every line
-#       lines_judged_by_grammar emits that neither declaration list carries, when cargo_line_artifact_entry
-#       derives no string for it, or derives a feature-selecting string that
-#       <artifact-specs> (one `crate|args` per line, as ARTIFACTS holds them)
-#       does not carry exactly;
-#     - every `target:` line cargo_matrix_target_lines_outside_grammar emits.
-#   A line both declaration lists omit and the flag reader reads is judged even
-#   when lines_judged_by_grammar does not emit it, so this set contains every line main's
-#   half 2 reports apart from a grammar line building an ARTIFACTS entry.
-shipping_lines_outside_grammar() {
-  local judged line entry
-  judged="$(
-    comm -23 <(normalize_shipping_lines "$(lines_carrying_cargo_feature_selection "$1")") \
-             <(normalize_shipping_lines "$3")
-    lines_judged_by_grammar "$1" | normalize_shipping_lines "$(cat)" \
-      | comm -23 - <(normalize_shipping_lines "$3") \
-      | comm -23 - <(normalize_shipping_lines "$4")
-  )"
+# shipping_commands_outside_grammar <tagged-commands> <artifact-specs> <flag-declared> <other-declared> <tagged-targets> <tagged-texts>
+#   Pure. <tagged-commands> holds shipping_commands lines; <flag-declared> the
+#   `<file><TAB><command>` entries of DECLARED_SHIPPING_FEATURE_FLAG_LINES and
+#   <other-declared> those of DECLARED_NON_SHIPPING_PACKAGE_LINES and
+#   DECLARED_UNREAD_COMMANDS (reason (c) matches a command against them in its
+#   own file); <tagged-targets> shipping_matrix_targets lines. Emit, normalized
+#   and sorted unique, every command that passes for none of the reasons (a) to
+#   (d) above, where a command carrying a cargo feature-selection flag passes
+#   (c) only through <flag-declared>, and passes (a) only when the
+#   cargo_line_artifact_entry string it derives is an exact line of
+#   <artifact-specs> (one `crate|args` per line, as ARTIFACTS holds them); and
+#   `target: <value>` for every target value that is not one TRIPLE, because
+#   the grammar admits `--target ${{ matrix.target }}`; and `text: <line>` for
+#   every line of <tagged-texts> (shipping_texts lines) that fails reason (e).
+shipping_commands_outside_grammar() {
+  local file word cmd entry value flag_declared other_declared key flagged w u exec_action
+  local -a words
+  flag_declared=$'\n'"$(declared_command_keys "$3")"$'\n'
+  other_declared=$'\n'"$(declared_command_keys "$4")"$'\n'
   {
-    while IFS= read -r line; do
-      [[ -z "$line" ]] && continue
-      if entry="$(cargo_line_artifact_entry "$line")"; then
-        [[ "${entry#*|}" == "" ]] && continue
+    while IFS=$'\t' read -r file word cmd; do
+      [[ -z "$file" ]] && continue
+      read -r -a words <<<"$cmd"
+      key=$'\n'"$file"$'\t'"${words[*]:-}"$'\n'
+      [[ "$flag_declared" == *"$key"* ]] && continue
+      flagged="$(lines_carrying_cargo_feature_selection "$cmd")"
+      [[ -z "$flagged" && "$other_declared" == *"$key"* ]] && continue
+      if [[ "$word" == cargo ]]; then
+        if entry="$(cargo_line_artifact_entry "$cmd")"; then
+          [[ -z "${entry#*|}" ]] && continue
+          printf '%s\n' "$2" | grep -xF -- "$entry" >/dev/null && continue
+        fi
+      elif [[ -n "$flagged" ]] || carries_cargo_mark "$cmd"; then
+        :
+      elif [[ -z "$word" ]]; then
+        continue
+      elif [[ " $NO_BUILD_COMMAND_WORDS " == *" $word "* ]]; then
+        exec_action=""
+        if [[ "$word" == find ]]; then
+          for w in "${words[@]}"; do
+            u="${w//[\'\"\\]/}"
+            case "$u" in -exec | -execdir | -ok | -okdir) exec_action=1 ;; esac
+          done
+        fi
+        [[ -z "$exec_action" ]] && continue
+      fi
+      printf '%s\n' "$cmd"
+    done <<<"$1"
+    while IFS=$'\t' read -r file value; do
+      [[ -z "$file" ]] && continue
+      [[ "$value" =~ $CARGO_GRAMMAR_TRIPLE ]] || printf 'target: %s\n' "$value"
+    done <<<"$5"
+    while IFS=$'\t' read -r file value; do
+      [[ -z "$file" ]] && continue
+      carries_cargo_mark "$value" || continue
+      if entry="$(cargo_line_artifact_entry "$value")"; then
+        [[ -z "${entry#*|}" ]] && continue
         printf '%s\n' "$2" | grep -xF -- "$entry" >/dev/null && continue
       fi
-      printf '%s\n' "$line"
-    done <<<"$(printf '%s\n' "$judged" | sed -E '/^$/d' | sort -u)"
-    normalize_shipping_lines "$(cargo_matrix_target_lines_outside_grammar "$1")"
-  } | sed -E '/^$/d' | sort -u
+      printf 'text: %s\n' "$value"
+    done <<<"$(printf '%s\n' "$6" | grep -i -E 'cargo|scp-|for pkg|-F|feature' || true)"
+  } | normalize_shipping_lines "$(cat)"
 }
 
-# shipping_build_entries <joined-lines> <declared-flag-lines> <declared-package-lines>
+# shipping_build_entries <tagged-commands> <declared-entries>
 #   Pure. Emit, sorted unique, the `<package>|<feature-args>` string
-#   cargo_line_artifact_entry derives for each cargo line (is_cargo_line) of
-#   <joined-lines> that neither declaration list carries, whose cargo subcommand
-#   is `build` or `run`, and that names a package: the configuration each such
-#   line compiles. A line the grammar rejects emits nothing here, because half 2
-#   of assert_shipping_invocations_are_gated already fails it.
-#   `scripts/check-vendored-openssl-scope.sh` reads this set through
+#   cargo_line_artifact_entry derives for each cargo command of
+#   <tagged-commands> that no entry of <declared-entries> names, whose cargo
+#   subcommand is `build` or `run`, and that names a package: the configuration
+#   each such command compiles. A command the grammar rejects emits nothing
+#   here, because half 2 of assert_shipping_invocations_are_gated already fails
+#   it. `scripts/check-vendored-openssl-scope.sh` reads this set through
 #   `--print-shipping-entries` and takes its client configurations from it.
 shipping_build_entries() {
-  local line entry tok sub
-  local -a toks
-  while IFS= read -r line; do
-    [[ -z "$line" ]] && continue
-    is_cargo_line "$line" || continue
-    entry="$(cargo_line_artifact_entry "$line")" || continue
+  local file word cmd entry declared
+  local -a toks words
+  declared=$'\n'"$(declared_command_keys "$2")"$'\n'
+  while IFS=$'\t' read -r file word cmd; do
+    [[ "$word" == cargo ]] || continue
+    read -r -a words <<<"$cmd"
+    [[ "$declared" == *$'\n'"$file"$'\t'"${words[*]:-}"$'\n'* ]] && continue
+    entry="$(cargo_line_artifact_entry "$cmd")" || continue
     [[ "${entry%%|*}" == "" ]] && continue
-    read -r -a toks <<<"$line"; sub=""
-    for tok in "${!toks[@]}"; do
-      [[ "${toks[tok]}" == cargo ]] && { sub="${toks[tok + 1]:-}"; break; }
-    done
-    [[ "$sub" == build || "$sub" == run ]] && printf '%s\n' "$entry"
-  done <<<"$(normalize_shipping_lines "$(printf '%s\n' "$1" | grep -i cargo || true)" \
-      | comm -23 - <(normalize_shipping_lines "$2") \
-      | comm -23 - <(normalize_shipping_lines "$3"))" | sort -u
-}
-
-# tagged_shipping_lines <file>...
-#   Emit `<file><TAB><line>` for each line join_continued_lines makes of each
-#   <file>, in order, duplicates kept.
-tagged_shipping_lines() {
-  local file line
-  for file in "$@"; do
-    while IFS= read -r line; do
-      printf '%s\t%s\n' "$file" "$line"
-    done <<<"$(join_continued_lines "$(cat "$file")")"
-  done
+    read -r -a toks <<<"$cmd"
+    [[ "${toks[1]:-}" == build || "${toks[1]:-}" == run ]] && printf '%s\n' "$entry"
+  done <<<"$1" | sort -u
 }
 
 # declaration_placement_failures <tagged-lines> <declarations>
-#   Pure. <tagged-lines> holds `<file><TAB><line>` (tagged_shipping_lines);
-#   <declarations> holds the `<file><TAB><line>` entries of one declaration
-#   list. For each declared line and each file either argument names, count the
-#   lines of that file equal to it once both are normalized as
-#   normalize_shipping_lines normalizes a line. The count must be 1 when an
-#   entry names that file and 0 when none does. Emit, sorted,
+#   Pure. <tagged-lines> holds `<file><TAB><line>`; <declarations> holds the
+#   `<file><TAB><line>` entries of one declaration list. For each declared line
+#   and each file either argument names, count the lines of that file equal to
+#   it once both are normalized as normalize_shipping_lines normalizes a line.
+#   The count must equal the number of entries that name that line in that file
+#   (one entry per occurrence), and 0 when none does. Emit, sorted,
 #   `<file><TAB><count><TAB><line>` for each pair whose count differs: a stale
-#   entry (0), a second copy in the declared file (2 or more), or a copy in a
-#   file no entry names. A declaration therefore exempts exactly one line of
-#   exactly the file it names. awk reads both inputs from process substitutions,
-#   not from a pipe, and its program holds no `exit`, so it reads each to end of
-#   file (assert_every_pipeline_reader_consumes_its_input).
+#   entry, an occurrence no entry covers in the declared file, or a copy in a
+#   file no entry names. A declaration therefore exempts exactly the
+#   occurrences its entries count, in exactly the file they name. awk reads both
+#   inputs from process substitutions, not from a pipe, and its program holds no
+#   `exit`, so it reads each to end of file
+#   (assert_every_pipeline_reader_consumes_its_input).
 declaration_placement_failures() {
   awk -F'\t' -v OFS='\t' '
     function body(line) {
@@ -2323,7 +2989,7 @@ declaration_placement_failures() {
     FILENAME == ARGV[1] {
       if (NF < 2) next
       t = body($0); if (t == "") next
-      want[$1 SUBSEP t] = 1; declared[t] = 1; files[$1] = 1; next
+      want[$1 SUBSEP t]++; declared[t] = 1; files[$1] = 1; next
     }
     {
       if (NF < 2) next
@@ -2332,7 +2998,7 @@ declaration_placement_failures() {
     }
     END {
       for (t in declared) for (f in files) {
-        c = count[f SUBSEP t] + 0; w = ((f SUBSEP t) in want) ? 1 : 0
+        c = count[f SUBSEP t] + 0; w = want[f SUBSEP t] + 0
         if (c != w) print f, c, t
       }
     }
@@ -2354,7 +3020,10 @@ packages_built_by_shipping_files() {
       return 1
     fi
   done
-  packages_built_by_shipping_lines "$(join_continued_lines "$(cat "${SHIPPING_FILES[@]}")")" \
+  local cmds texts
+  cmds="$(shipping_commands "${SHIPPING_FILES[@]}")" || return 1
+  texts="$(shipping_texts "${SHIPPING_FILES[@]}")" || return 1
+  packages_built_by_shipping_lines "$(printf '%s\n' "$cmds" | cut -f3-; printf '%s\n' "$texts" | cut -f2-)" \
     "$DECLARED_NON_SHIPPING_PACKAGE_TEXTS"
 }
 
@@ -2622,43 +3291,42 @@ assert_maturin_project_files_are_complete() {
 #   workflow could change what ships while this gate kept resolving the
 #   configuration written here and printing OK.
 #
-#   CRITERION (two halves, each decidable over the shipping files):
-#     1. Every SCP package a shipping file names after `-p`, or lists in a
-#        `for pkg in …` loop (no shipping file holds one; half 2 fails one
-#        through the grammar), is a package this gate resolves — an ARTIFACTS
-#        entry, or a node of the default-members tree the default-members
-#        check resolves — unless the line naming it is the one line of its
-#        file that an entry of DECLARED_NON_SHIPPING_PACKAGE_LINES names, where
-#        a human wrote why that line compiles no shipped artifact. A package
-#        built alone resolves a SUBSET of what the default-members
-#        invocation unifies, so a package inside that clean tree cannot carry a
-#        feature the allowlist rejects.
-#     Each declaration entry names one shipping file and exempts its line only
-#     there, and only when that file holds the line exactly once
-#     (declaration_placement_failures).
-#     2. Every line of a shipping file carrying a cargo feature-selection flag
-#        appears verbatim in DECLARED_SHIPPING_FEATURE_FLAG_LINES, and every
-#        line lines_judged_by_grammar emits appears verbatim in one of the two
-#        declaration lists, or else belongs to the closed cargo-line grammar
-#        above cargo_line_verdict and, when it selects a feature, derives
-#        (cargo_line_artifact_entry) a configuration ARTIFACTS carries exactly,
-#        so run_gate resolves exactly what that line builds. Every YAML
-#        `target:` value in a shipping file is one target triple, because the
-#        grammar admits `--target ${{ matrix.target }}`
-#        (shipping_lines_outside_grammar holds both). The set of
-#        options that changes cargo's feature resolution is closed —
-#        `--features`, `-F`, `--all-features`, `--no-default-features` — and
-#        lines_carrying_cargo_feature_selection reads each one in every spelling
-#        cargo's option grammar admits (`-F x`, `-Fx`, `-F=x`, `-qFx`,
-#        `--features=x`), so the grammar decides the criterion instead of one
-#        sampled spelling per option. Whoever adds a fifth option to cargo also
-#        has to add it there, and until then an undeclared flag line fails this
-#        gate.
+#   CRITERION (two halves, each decidable over the commands of the shipping
+#   files, as shipping_commands reads them):
+#     1. Every SCP package a shipping-file command names after `-p`, or lists in
+#        a `for pkg in …` loop header, is a package this gate resolves — an
+#        ARTIFACTS entry, or a node of the default-members tree the
+#        default-members check resolves — unless the command naming it is one
+#        an entry of DECLARED_NON_SHIPPING_PACKAGE_LINES names, where a human
+#        wrote why that command compiles no shipped artifact. A package built
+#        alone resolves a SUBSET of what the default-members invocation
+#        unifies, so a package inside that clean tree cannot carry a feature
+#        the allowlist rejects.
+#     Each declaration entry names one shipping file and exempts its command
+#     only there, and only as many times as the file runs it and the list has
+#     entries for it (declaration_placement_failures).
+#     2. Every command of a shipping file passes for one of the reasons stated
+#        above shipping_commands_outside_grammar: a cargo command that belongs
+#        to the closed cargo grammar above cargo_line_verdict and, when it
+#        selects a feature, derives (cargo_line_artifact_entry) a configuration
+#        ARTIFACTS carries exactly; a command word of NO_BUILD_COMMAND_WORDS; a
+#        declared command; or assignments and redirections alone. Every YAML
+#        `target` value in a shipping file is one target triple, because the
+#        grammar admits `--target ${{ matrix.target }}`. Every command
+#        DECLARED_SHIPPING_FEATURE_FLAG_LINES names carries a feature-selection
+#        flag. The set of options that changes cargo's feature resolution is
+#        closed — `--features`, `-F`, `--all-features`, `--no-default-features`
+#        — and lines_carrying_cargo_feature_selection reads each one in every
+#        spelling cargo's option grammar admits (`-F x`, `-Fx`, `-F=x`, `-qFx`,
+#        `--features=x`). Whoever adds a fifth option to cargo also has to add
+#        it there, and until then an undeclared command carrying it that is not
+#        a cargo command fails this gate, and a cargo command carrying it fails
+#        the grammar.
 #
-#   Both halves fail CLOSED: a shipping file this function cannot read fails, and
-#   a package or a flag line it cannot account for fails.
+#   Both halves fail CLOSED: a shipping file the reader cannot read fails, and a
+#   package or a command it cannot account for fails.
 assert_shipping_invocations_are_gated() {
-  echo ">> fixture: every package a shipping file builds is gated, and every feature flag in one is declared (drift between ARTIFACTS and the shipped build commands)"
+  echo ">> fixture: every package a shipping file builds is gated, and every command in one passes for a stated reason (drift between ARTIFACTS and the shipped build commands)"
   local file missing_files="" gated_packages="" dm_tree pkg flag_lines undeclared
 
   for file in "${SHIPPING_FILES[@]}"; do
@@ -2687,10 +3355,18 @@ ${spec%%|*}"
 $(printf '%s\n' "$dm_tree" | sed -E -n 's/^(scp-[a-z0-9-]+) v[0-9].*/\1/p')"
   gated_packages="$(printf '%s\n' "$gated_packages" | sed -E '/^$/d' | sort -u)"
 
-  local shipping_lines built_packages ungated=""
-  # Joined once here, so half 1, half 2, and both stale-declaration checks read
-  # the same command the shell runs, whatever line breaks the file spells it with.
-  shipping_lines="$(join_continued_lines "$(cat "${SHIPPING_FILES[@]}")")"
+  local cmds targets built_packages ungated=""
+  # Read once here, so half 1, half 2 and both declaration checks judge the
+  # commands the runner executes.
+  local texts=""
+  if ! cmds="$(shipping_commands "${SHIPPING_FILES[@]}" 2>&1)" \
+      || ! targets="$(shipping_matrix_targets "${SHIPPING_FILES[@]}" 2>&1)" \
+      || ! texts="$(shipping_texts "${SHIPPING_FILES[@]}" 2>&1)"; then
+    echo "   FAIL — the shipping-command reader could not read a shipping file:"
+    printf '%s\n%s\n%s\n' "$cmds" "${targets:-}" "${texts:-}" | sed '/^$/d; s/^/       /'
+    fixture_failures=$((fixture_failures + 1))
+    return
+  fi
   built_packages="$(packages_built_by_shipping_files)"
   for pkg in $built_packages; do
     if ! printf '%s\n' "$gated_packages" | grep -xF "$pkg" >/dev/null; then
@@ -2706,54 +3382,56 @@ $(printf '%s\n' "$dm_tree" | sed -E -n 's/^(scp-[a-z0-9-]+) v[0-9].*/\1/p')"
     return
   fi
   local tagged list misplaced p_file p_count p_line
-  tagged="$(tagged_shipping_lines "${SHIPPING_FILES[@]}")"
-  for list in DECLARED_NON_SHIPPING_PACKAGE_LINES DECLARED_SHIPPING_FEATURE_FLAG_LINES; do
+  tagged="$(printf '%s\n' "$cmds" | cut -f1,3-)"
+  for list in DECLARED_NON_SHIPPING_PACKAGE_LINES DECLARED_SHIPPING_FEATURE_FLAG_LINES DECLARED_UNREAD_COMMANDS; do
     misplaced="$(declaration_placement_failures "$tagged" "${!list}")"
     if [[ -n "$misplaced" ]]; then
-      echo "   FAIL — $list exempts a line that its file holds other than once, or that another shipping file holds:"
+      echo "   FAIL — $list exempts a command that its file runs a number of times other than its entries count, or that another shipping file runs:"
       while IFS=$'\t' read -r p_file p_count p_line; do
-        echo "       x $p_file holds $p_count time(s): $p_line"
+        echo "       x $p_file runs $p_count time(s): $p_line"
       done <<<"$misplaced"
-      echo "          An entry exempts exactly one line of the one file it names. A stale entry"
-      echo "          suppresses the next edit to the line it once described, and a copy in"
-      echo "          another file or step would ship under an exemption written for this one."
+      echo "          An entry exempts one occurrence of one command in the one file it names. A"
+      echo "          stale entry suppresses the next edit to the command it once described, and a"
+      echo "          copy in another file or step would ship under an exemption written for this one."
       fixture_failures=$((fixture_failures + 1))
       return
     fi
   done
 
-  # Half 2 — feature-selection flags in a shipping file.
-  flag_lines="$(normalize_shipping_lines "$(lines_carrying_cargo_feature_selection "$shipping_lines")")"
-  undeclared="$(shipping_lines_outside_grammar "$shipping_lines" "$(printf '%s\n' "${ARTIFACTS[@]}")" \
-                  "$DECLARED_SHIPPING_FEATURE_FLAG_TEXTS" "$DECLARED_NON_SHIPPING_PACKAGE_TEXTS")"
+  # Half 2 — every command of a shipping file, judged by its command word.
+  flag_lines="$(normalize_shipping_lines "$(lines_carrying_cargo_feature_selection "$(printf '%s\n' "$cmds" | cut -f3-)")")"
+  undeclared="$(shipping_commands_outside_grammar "$cmds" "$(printf '%s\n' "${ARTIFACTS[@]}")" \
+                  "$DECLARED_SHIPPING_FEATURE_FLAG_LINES" \
+                  "$(printf '%s\n' "$DECLARED_NON_SHIPPING_PACKAGE_LINES" "$DECLARED_UNREAD_COMMANDS")" \
+                  "$targets" "$texts")"
   if [[ -n "$undeclared" ]]; then
-    echo "   FAIL — a shipping file carries a cargo line outside the closed grammar, or a feature-selection flag this gate never declared:"
+    echo "   FAIL — a shipping file runs a command that passes for no reason the grammar comment above shipping_commands_outside_grammar states:"
     printf '%s\n' "$undeclared" | sed 's/^/       x /'
     local undeclared_line
     while IFS= read -r undeclared_line; do
       echo "          $(cargo_line_verdict "$undeclared_line" || true): $undeclared_line"
     done <<<"$undeclared"
-    echo "          Rewrite a cargo line into the grammar above cargo_line_verdict; a line that"
-    echo "          selects a feature must also build an ARTIFACTS configuration. A line that"
-    echo "          builds no shipped artifact (a test run, or a non-cargo command whose"
-    echo "          single-dash parameter spells cargo's -F) belongs in"
-    echo "          DECLARED_SHIPPING_FEATURE_FLAG_LINES with the reason it selects no feature."
-    echo "          A compiling line that names no package and builds no shipped artifact"
-    echo "          belongs in DECLARED_NON_SHIPPING_PACKAGE_LINES with the reason it ships nothing."
+    echo "          Rewrite a cargo command into the grammar above cargo_line_verdict; a command"
+    echo "          that selects a feature must also build an ARTIFACTS configuration. A command"
+    echo "          whose word is neither cargo nor in NO_BUILD_COMMAND_WORDS belongs in"
+    echo "          DECLARED_UNREAD_COMMANDS with the reason it builds no shipped cargo artifact;"
+    echo "          a test run or a non-cargo command whose single-dash parameter spells cargo's"
+    echo "          -F belongs in DECLARED_SHIPPING_FEATURE_FLAG_LINES, and a compiling cargo"
+    echo "          command that builds no shipped artifact in DECLARED_NON_SHIPPING_PACKAGE_LINES."
     fixture_failures=$((fixture_failures + 1))
     return
   fi
   local stale
   stale="$(comm -13 <(printf '%s\n' "$flag_lines" | sed -E '/^$/d' | sort -u) \
-                    <(printf '%s\n' "$DECLARED_SHIPPING_FEATURE_FLAG_TEXTS" | sed -E '/^$/d' | sort -u))"
+                    <(normalize_shipping_lines "$DECLARED_SHIPPING_FEATURE_FLAG_TEXTS"))"
   if [[ -n "$stale" ]]; then
-    echo "   FAIL — DECLARED_SHIPPING_FEATURE_FLAG_LINES declares line(s) no shipping file carries:"
+    echo "   FAIL — DECLARED_SHIPPING_FEATURE_FLAG_LINES declares command(s) that carry no feature-selection flag:"
     printf '%s\n' "$stale" | sed 's/^/       x /'
-    echo "          A stale declaration hides the next edit to the line it once described."
+    echo "          A stale declaration hides the next edit to the command it once described."
     fixture_failures=$((fixture_failures + 1))
     return
   fi
-  echo "   ok   — every package a shipping file builds is gated, every feature-flag line in one is declared or builds an ARTIFACTS configuration, and each declaration still names a line a shipping file carries"
+  echo "   ok   — every package a shipping file builds is gated, every command a shipping file runs passes for a stated reason, and each declaration names the commands its file runs"
 }
 
 assert_allowlist_has_no_nullifier() {
@@ -2998,6 +3676,121 @@ run_crate_dimension_fixtures() {
   expect "(crate-nullifier) a PERMITTED_CRATES carrying scp-testing is REJECTED" "FAIL" "$rc"
 }
 
+# probe_files <dir> <lines>
+#   Self-test helper. Write <lines> into shipping files under <dir> as a runner
+#   would read them, and print the path of each file written, one per line: a
+#   line starting `RUN ` becomes a `RUN` of `<dir>/Dockerfile`; a line
+#   `target: <v>` or `- target: <v>` becomes a matrix `target` value of
+#   `<dir>/probe.yml`; a line `name: <v>` or `- name: <v>` becomes the name of a
+#   step that runs nothing; every other line, less a leading `run: ` or
+#   `- run: `, becomes the whole `run: |` block of a step of its own, each `\n`
+#   in it a line break of that block. So each
+#   line is judged as the one command, target or name it spells, and a probe
+#   beside it in the same call is a separate step.
+probe_files() {
+  local dir="$1" line body steps="" matrix="" docker=""
+  while IFS= read -r line; do
+    [[ -z "${line//[[:space:]]/}" ]] && continue
+    if [[ "$line" =~ ^[[:space:]]*RUN[[:space:]] ]]; then
+      docker+="$line"$'\n'
+    elif [[ "$line" =~ ^[[:space:]]*(-[[:space:]]+)?target:[[:space:]]*(.*)$ ]]; then
+      matrix+="          - target: ${BASH_REMATCH[2]}"$'\n'
+    elif [[ "$line" =~ ^[[:space:]]*(-[[:space:]]+)?name:[[:space:]]*(.*)$ ]]; then
+      steps+="      - name: ${BASH_REMATCH[2]}"$'\n'"        uses: actions/checkout@v4"$'\n'
+    else
+      body="$(probe_command_text "$line")"
+      body="${body//\\n/$'\n'          }"
+      steps+="      - run: |"$'\n'"          $body"$'\n'
+    fi
+  done <<<"$2"
+  if [[ -n "$steps$matrix" ]]; then
+    {
+      printf 'on: push\njobs:\n  probe:\n    runs-on: ubuntu-latest\n'
+      [[ -n "$matrix" ]] && printf '    strategy:\n      matrix:\n        include:\n%s' "$matrix"
+      if [[ -n "$steps" ]]; then printf '    steps:\n%s' "$steps"; else printf '    steps: []\n'; fi
+    } >"$dir/probe.yml"
+    printf '%s\n' "$dir/probe.yml"
+  fi
+  if [[ -n "$docker" ]]; then
+    printf 'FROM scratch\n%s' "$docker" >"$dir/Dockerfile"
+    printf '%s\n' "$dir/Dockerfile"
+  fi
+}
+
+# probe_command_text <line>
+#   Self-test helper. Print <line> less a leading `run: `, `- run: ` or `RUN `
+#   and its indentation: the command a probe line spells, as the reader writes it.
+probe_command_text() {
+  local line="$1"
+  [[ "$line" =~ ^[[:space:]]*(-[[:space:]]+)?(run:|RUN)[[:space:]]+(.*)$ ]] && line="${BASH_REMATCH[3]}"
+  [[ "$line" =~ ^[[:space:]]*(.*)$ ]] && line="${BASH_REMATCH[1]}"
+  printf '%s\n' "$line"
+}
+
+# judge_shipping_files <specs> <flag-declared> <other-declared> <file>...
+#   Self-test helper. Run half 2 over <file>... as the gate runs it over
+#   SHIPPING_FILES, with each line of <flag-declared> declared in every <file>
+#   as a DECLARED_SHIPPING_FEATURE_FLAG_LINES entry and each line of
+#   <other-declared> as an entry of the other two lists, and print what
+#   shipping_commands_outside_grammar reports. When the
+#   reader cannot read a file, print `reader failed: ` and its reason instead,
+#   which no row's expected report equals by accident.
+judge_shipping_files() {
+  local specs="$1" flag_texts="$2" other_texts="$3" cmds targets texts flag_declared="" other_declared="" f t
+  shift 3
+  cmds="$(shipping_commands "$@" 2>&1)" || { printf 'reader failed: %s\n' "$cmds"; return 0; }
+  targets="$(shipping_matrix_targets "$@" 2>&1)" || { printf 'reader failed: %s\n' "$targets"; return 0; }
+  texts="$(shipping_texts "$@" 2>&1)" || { printf 'reader failed: %s\n' "$texts"; return 0; }
+  for f in "$@"; do
+    while IFS= read -r t; do
+      [[ -n "$t" ]] && flag_declared+="$f"$'\t'"$t"$'\n'
+    done <<<"$flag_texts"
+    while IFS= read -r t; do
+      [[ -n "$t" ]] && other_declared+="$f"$'\t'"$t"$'\n'
+    done <<<"$other_texts"
+  done
+  shipping_commands_outside_grammar "$cmds" "$specs" "$flag_declared" "$other_declared" "$targets" "$texts"
+}
+
+# judge_probe_lines <lines> <specs> <flag-declared> <other-declared>
+#   Self-test helper. Write <lines> through probe_files into a fresh directory,
+#   judge the files written (judge_shipping_files), remove the directory, and
+#   print the report.
+judge_probe_lines() {
+  local dir out
+  local -a files=()
+  dir="$(mktemp -d)"
+  while IFS= read -r out; do
+    [[ -n "$out" ]] && files+=("$out")
+  done <<<"$(probe_files "$dir" "$1")"
+  out="$(judge_shipping_files "$2" "$3" "$4" "${files[@]}")"
+  rm -rf "$dir"
+  printf '%s\n' "$out"
+}
+
+# judge_workflow_text <yaml> <specs> <flag-declared> <other-declared>
+#   Self-test helper. Judge <yaml> as one shipping workflow, written verbatim,
+#   so a row can hold a YAML form probe_files does not write.
+judge_workflow_text() {
+  local dir out
+  dir="$(mktemp -d)"
+  printf '%s\n' "$1" >"$dir/probe.yml"
+  out="$(judge_shipping_files "$2" "$3" "$4" "$dir/probe.yml")"
+  rm -rf "$dir"
+  printf '%s\n' "$out"
+}
+
+# judge_dockerfile_text <text> <specs> <flag-declared> <other-declared>
+#   Self-test helper. Judge <text> as one shipping Dockerfile, written verbatim.
+judge_dockerfile_text() {
+  local dir out
+  dir="$(mktemp -d)"
+  printf '%s\n' "$1" >"$dir/Dockerfile"
+  out="$(judge_shipping_files "$2" "$3" "$4" "$dir/Dockerfile")"
+  rm -rf "$dir"
+  printf '%s\n' "$out"
+}
+
 run_fixtures() {
   echo "G1 fixture harness — behavioral proof the ⊆-whitelist is closed & load-bearing"
   echo "-------------------------------------------------------------------------------"
@@ -3229,64 +4022,69 @@ TREE
   printf '%s\n' "$seen" | sed '/^$/d' | wc -l | tr -d ' ' | grep -xF 8 >/dev/null; rc=$?
   expect "(shipping-drift, spellings) the three lines carrying no feature-selection flag are NOT read" "PASS" "$rc"
 
-  # (shipping-drift, continuation) the shell joins a line ending in a backslash
-  #     to the next one, so `-p \` followed by `scp-testing` on the next line is
-  #     the command `-p scp-testing`. An earlier revision read one line at a
-  #     time, so that split handed `-p` an empty value and left `scp-testing` an
-  #     unread token: `RUN cargo build --release -p scp-relay -p scp-node -p \`
-  #     over `    scp-testing` in Dockerfile passed G1. The split feature flag
-  #     is included to show the flag reader sees the joined line too, and the
-  #     PowerShell backtick line to show a backtick joins nothing. The unjoined
-  #     probe is read on purpose: the package must be ABSENT from it, or the
+  # (shipping-drift, continuation) the runner joins a continued line to the
+  #     command it continues, so `-p \` followed by `scp-testing` on the next
+  #     line is the command `-p scp-testing`. An earlier revision read one line
+  #     at a time, so that split handed `-p` an empty value and left
+  #     `scp-testing` an unread token: `RUN cargo build --release -p scp-relay
+  #     -p scp-node -p \` over `    scp-testing` in Dockerfile passed G1. The
+  #     reader joins a Dockerfile backslash, a bash backslash inside a `run: |`
+  #     block, and a PowerShell backtick in a `shell: pwsh` step. The raw file
+  #     lines are read on purpose: the package must be ABSENT from them, or the
   #     join is not what finds the package.
-  local split_probe joined_probe split_packages joined_packages
-  split_probe="$(printf '%s\n' \
+  local split_dir split_cmds split_packages joined_packages
+  split_dir="$(mktemp -d)"
+  printf '%s\n' 'FROM scratch' \
     'RUN cargo build --release -p scp-relay -p scp-node -p \' \
-    '    scp-testing' \
-    'run: cargo build --release --features \' \
-    '    scp-node/testing' \
-    '$cert = Import-PfxCertificate -FilePath $certPath `' \
-    '-Password (ConvertTo-SecureString -String $env:WINDOWS_SIGN_PWD -AsPlainText -Force)' \
-    'run: cargo build --release --package \' \
-    '    scp-clock')"
-  joined_probe="$(join_continued_lines "$split_probe")"
-  printf '%s\n' "$joined_probe" | grep -xF 'RUN cargo build --release -p scp-relay -p scp-node -p scp-testing' >/dev/null; rc=$?
-  expect "(shipping-drift, continuation) a trailing backslash joins the next line with one space where the break was" "PASS" "$rc"
-  printf '%s\n' "$joined_probe" | grep -xF 'run: cargo build --release --package scp-clock' >/dev/null; rc=$?
-  expect "(shipping-drift, continuation) a continued line at the end of the input is still emitted" "PASS" "$rc"
-  printf '%s\n' "$joined_probe" | grep -xF '$cert = Import-PfxCertificate -FilePath $certPath `' >/dev/null; rc=$?
-  expect "(shipping-drift, continuation) a PowerShell backtick joins nothing" "PASS" "$rc"
-  printf '%s\n' "$joined_probe" | sed '/^$/d' | wc -l | tr -d ' ' | grep -xF 5 >/dev/null; rc=$?
-  expect "(shipping-drift, continuation) the eight split lines join into exactly five" "PASS" "$rc"
-  split_packages="$(packages_built_by_shipping_lines "$split_probe" "")"
+    '    scp-testing' >"$split_dir/Dockerfile"
+  printf '%s\n' 'on: push' 'jobs:' '  j:' '    runs-on: windows-latest' '    steps:' \
+    '      - run: |' '          cargo build --release --features \' '            scp-node/testing' \
+    '      - shell: pwsh' '        run: |' '          $cert = Import-PfxCertificate -FilePath $certPath `' \
+    '            -Password (ConvertTo-SecureString -String $env:WINDOWS_SIGN_PWD -AsPlainText -Force)' \
+    '      - run: |' '          cargo build --release --package \' '            scp-clock' >"$split_dir/probe.yml"
+  split_cmds="$(shipping_commands "$split_dir/Dockerfile" "$split_dir/probe.yml" | cut -f3-)"
+  printf '%s\n' "$split_cmds" | grep -xF 'cargo build --release -p scp-relay -p scp-node -p scp-testing' >/dev/null; rc=$?
+  expect "(shipping-drift, continuation) a Dockerfile backslash joins the next line into one RUN command" "PASS" "$rc"
+  printf '%s\n' "$split_cmds" | grep -xF 'cargo build --release --package scp-clock' >/dev/null; rc=$?
+  expect "(shipping-drift, continuation) a bash backslash in a run: | block joins the next line, at the end of the value too" "PASS" "$rc"
+  printf '%s\n' "$split_cmds" | grep -xF '$cert = Import-PfxCertificate -FilePath $certPath -Password (ConvertTo-SecureString -String $env:WINDOWS_SIGN_PWD -AsPlainText -Force)' >/dev/null; rc=$?
+  expect "(shipping-drift, continuation) a PowerShell backtick in a shell: pwsh step joins the next line" "PASS" "$rc"
+  printf '%s\n' "$split_cmds" | sed '/^$/d' | wc -l | tr -d ' ' | grep -xF 4 >/dev/null; rc=$?
+  expect "(shipping-drift, continuation) the four split commands read as exactly four commands" "PASS" "$rc"
+  split_packages="$(packages_built_by_shipping_lines "$(cat "$split_dir/Dockerfile" "$split_dir/probe.yml")" "")"
   printf '%s\n' "$split_packages" | grep -xF 'scp-testing' >/dev/null; rc=$?
   expect "(shipping-drift, continuation) WITHOUT the join, the package on the continued line is NOT read (the join is load-bearing)" "FAIL" "$rc"
-  joined_packages="$(packages_built_by_shipping_lines "$joined_probe" "")"
+  joined_packages="$(packages_built_by_shipping_lines "$split_cmds" "")"
   for pkg in scp-testing scp-clock; do
     printf '%s\n' "$joined_packages" | grep -xF "$pkg" >/dev/null; rc=$?
     expect "(shipping-drift, continuation) WITH the join, the package $pkg on the continued line is READ" "PASS" "$rc"
   done
-  lines_carrying_cargo_feature_selection "$joined_probe" | grep -xF 'run: cargo build --release --features scp-node/testing' >/dev/null; rc=$?
-  expect "(shipping-drift, continuation) the flag reader sees the joined feature line" "PASS" "$rc"
+  lines_carrying_cargo_feature_selection "$split_cmds" | grep -xF 'cargo build --release --features scp-node/testing' >/dev/null; rc=$?
+  expect "(shipping-drift, continuation) the flag reader sees the joined feature command" "PASS" "$rc"
+  rm -rf "$split_dir"
 
-  # (shipping-drift, grammar) half 2 holds every undeclared cargo line of a
-  #     shipping file to the closed grammar above cargo_line_verdict, and every
-  #     undeclared feature-selection line too. Each REJECT row hands
-  #     shipping_lines_outside_grammar its probe beside one line the grammar
-  #     accepts, and passes only when the reported set is exactly the probe, so a
-  #     row cannot pass on another line's failure. Each ACCEPT row passes only
-  #     when nothing is reported. The specs are a synthetic ARTIFACTS holding both
-  #     vendored client entries, the wheel entry and one server entry.
-  local g_specs g_good g_label g_probe g_out g_row g_declared_flag g_declared_pkg
+  # (shipping-drift, grammar) half 2 judges every command of a shipping file by
+  #     its command word (shipping_commands_outside_grammar). Each row writes its
+  #     probe into a synthetic workflow or Dockerfile (probe_files), so it is
+  #     judged as the command the runner would execute. Each REJECT row judges
+  #     its probe beside one command the grammar accepts, and passes only when
+  #     the reported set is exactly the probe's command (probe_command_text), or
+  #     the third column where one is given (`\n` between two reported
+  #     commands), so a row cannot pass on another command's failure. Each ACCEPT
+  #     row passes only when nothing is reported. The specs are a synthetic
+  #     ARTIFACTS holding both vendored client entries, the wheel entry and one
+  #     server entry.
+  local g_specs g_good g_label g_probe g_out g_row g_declared_flag g_declared_pkg g_want
   g_specs="$(printf '%s\n' 'scp-ffi-uniffi|--features vendored-openssl' 'scp-ffi-napi|--features vendored-openssl' \
     'scp-ffi|--features extension-module,vendored-openssl' 'scp-ffi|--no-default-features --features server')"
   g_good='run: cargo build --release --target x86_64-unknown-linux-gnu -p scp-ffi-uniffi --features vendored-openssl'
-  g_declared_flag='run: cargo test --workspace --release --features scp-core/testing'
+  g_declared_flag='cargo test --workspace --release --features scp-core/testing'
   g_declared_pkg="cargo nextest run --no-tests=fail --release -p scp-testing -E 'test(conformance)'"
-  while IFS=$'\t' read -r g_label g_probe; do
+  while IFS=$'\t' read -r g_label g_probe g_want; do
     [[ -z "$g_label" ]] && continue
-    g_out="$(shipping_lines_outside_grammar "$g_probe"$'\n'"$g_good" "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
-    same_string "$g_out" "$(normalize_shipping_lines "$g_probe")"; rc=$?
+    [[ -n "$g_want" ]] || g_want="$(probe_command_text "$g_probe")"
+    g_out="$(judge_probe_lines "$g_probe"$'\n'"$g_good" "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
+    same_string "$g_out" "$(normalize_shipping_lines "${g_want//\\n/$'\n'}")"; rc=$?
     expect "(shipping-drift, grammar) REJECT $g_label: $g_probe" "PASS" "$rc"
   done <<'ROWS'
 expansion $EXTRA_FEATURES	run: cargo build --release -p scp-ffi-uniffi --features vendored-openssl $EXTRA_FEATURES
@@ -3322,7 +4120,7 @@ a Dockerfile build naming no package	RUN cargo build --release --offline
 cargo through a bare variable	RUN $CARGO build --release --offline
 cargo through a quoted variable, two packages	run: "$CARGO" build --release -p scp-relay -p scp-node
 cargo through a defaulted variable	run: ${CARGO:-cargo} build --release
-cargo through a command substitution	run: $(command -v cargo) build --release -p scp-relay
+cargo through a command substitution	run: $(command -v cargo) build --release -p scp-relay	$(command -v cargo) build --release -p scp-relay\ncommand -v cargo
 a package outside the package form	run: cargo build --release -p "$pkg" --features vendored-openssl
 a featureless line whose package is a variable	run: cargo build --release -p $PKG
 a quoted package	run: cargo build --release -p "scp-ffi-uniffi" --features vendored-openssl
@@ -3333,12 +4131,11 @@ a feature= value carrying an expansion	run: cargo build --release -p scp-ffi-uni
 a --target value that is another expression	run: cargo build --release --target ${{ matrix.extra }} -p scp-ffi-uniffi --features vendored-openssl
 a --target value that is a bare variable	run: cargo build --release --target $TARGET -p scp-ffi-uniffi --features vendored-openssl
 a --target-dir value that is a variable	run: cargo build --release --target-dir $DIR -p scp-ffi-uniffi --features vendored-openssl
-a cd ... && prefix	cd templates/personal-relay && cargo build --release -p scp-ffi-uniffi --features vendored-openssl
-an && suffix running another build	run: cargo build --release -p scp-ffi-uniffi --features vendored-openssl && cd crates/scp-ffi && cargo build --release --features vendored-openssl
-a ; suffix	run: cargo build --release -p scp-ffi-uniffi --features vendored-openssl ; echo done
+a cd ... && prefix (the cd is reported)	cd templates/personal-relay && cargo build --release -p scp-ffi-uniffi --features vendored-openssl	cd templates/personal-relay
+an && suffix running another build	run: cargo build --release -p scp-ffi-uniffi --features vendored-openssl && cd crates/scp-ffi && cargo build --release --features vendored-openssl	cargo build --release --features vendored-openssl\ncd crates/scp-ffi
 an environment assignment prefix	run: CARGO_BUILD_RUSTFLAGS=x cargo build --release -p scp-ffi-uniffi --features vendored-openssl
-the pkg loop	for pkg in scp-ffi-uniffi ; do cargo build -p "$pkg" --features vendored-openssl ; done
-the pkg loop reached by the prefix rule alone	for pkg in scp-ffi-uniffi ; do cargo build -p scp-ffi-uniffi --features vendored-openssl
+the pkg loop	for pkg in scp-ffi-uniffi ; do cargo build -p "$pkg" --features vendored-openssl ; done	cargo build -p "$pkg" --features vendored-openssl\nfor pkg in scp-ffi-uniffi
+the pkg loop reached by the prefix rule alone	for pkg in scp-ffi-uniffi ; do cargo build -p scp-ffi-uniffi --features vendored-openssl	for pkg in scp-ffi-uniffi
 cargo rustc with -- (subcommand)	run: cargo rustc --release -p scp-ffi-uniffi --features vendored-openssl -- --cfg feature="testing"
 cargo rustc with a quoted cfg	run: cargo rustc --release -p scp-ffi-uniffi --features vendored-openssl -- --cfg 'feature="testing"'
 cargo rustc without --	run: cargo rustc --release -p scp-ffi-uniffi --features vendored-openssl
@@ -3347,7 +4144,6 @@ cargo test --no-run	run: cargo test --release --no-run -p scp-ffi-uniffi --featu
 cargo nextest, undeclared	cargo nextest run --release -p scp-testing -E 'test(conformance)'
 cargo run without --bin	run: cargo run --release -p scp-ffi-uniffi --features vendored-openssl -- generate
 cargo run naming no package	run: cargo run --release --bin uniffi-bindgen -- generate
-cargo run whose program arguments run another command	run: cargo run --release -p scp-ffi-uniffi --features vendored-openssl --bin uniffi-bindgen -- generate ; cargo build -p scp-ffi-uniffi
 cargo run whose program arguments carry a command substitution	run: cargo run --release -p scp-ffi-uniffi --features vendored-openssl --bin uniffi-bindgen -- generate $(cat x)
 cargo publish naming no package	run: cargo publish --allow-dirty
 cargo publish with a feature	run: cargo publish -p scp-ffi-uniffi --allow-dirty --features vendored-openssl
@@ -3356,18 +4152,43 @@ cargo chef prepare with a package	RUN cargo chef prepare --recipe-path recipe.js
 cargo clippy with a feature	run: cargo clippy --workspace --all-targets --features scp-core/testing -- -D warnings
 cargo clippy with another lint tail	run: cargo clippy --workspace --all-targets -- -A warnings
 cargo fmt with another tail	run: cargo fmt --all -- --emit files
-cargo --version with more after it	cargo --version && cargo build -p scp-ffi-uniffi
 a cargo+toolchain word	run: cargo+nightly build --release -p scp-ffi-uniffi --features vendored-openssl
 a cargo path	run: ~/.cargo/bin/cargo build --release -p scp-ffi-uniffi --features vendored-openssl
-a step name naming cargo	      - name: Fetch crates, then take cargo offline
-a matrix target carrying a second argument	          - target: x86_64-unknown-linux-gnu --manifest-path fuzz/Cargo.toml
-a matrix target that is an expression	          target: ${{ fromJSON(inputs.targets) }}
+a step name naming cargo	      - name: Fetch crates, then take cargo offline	text: Fetch crates, then take cargo offline
+an echo whose arguments name cargo	run: echo "cargo build --release"
+an echo whose arguments name a package	run: echo -p scp-testing
+a matrix target carrying a second argument	          - target: x86_64-unknown-linux-gnu --manifest-path fuzz/Cargo.toml	target: x86_64-unknown-linux-gnu --manifest-path fuzz/Cargo.toml
+a matrix target that is an expression	          target: ${{ fromJSON(inputs.targets) }}	target: ${{ fromJSON(inputs.targets) }}
 a non-cargo feature flag, undeclared (main reports it)	New-Item -ItemType Directory -Force napi-out
+"$CARGO" with an alias subcommand	run: "$CARGO" b --release
+$CARGO with a global option before build	RUN $CARGO --offline build --release
+$CARGO with a toolchain before build	RUN $CARGO +stable build --release --offline
+cargo with a toolchain before build	RUN cargo +stable build --release --offline
+"$CARGO" with --locked before build	run: "$CARGO" --locked build --release -p scp-relay
+env running cargo	run: env cargo build --release
+env with an assignment running cargo	run: env CARGO_TARGET_DIR=t cargo build --release -p scp-relay
+bash -c running cargo	run: bash -c "cargo build --release"
+sh -c running cargo	run: sh -c 'cargo build --release -p scp-relay'
+xargs running cargo	run: echo scp-relay | xargs cargo build --release -p	xargs cargo build --release -p
+exec running cargo	run: exec cargo build --release -p scp-relay
+time running cargo	run: time cargo build --release -p scp-relay
+sudo running cargo	run: sudo cargo build --release -p scp-relay
+command running cargo	run: command cargo build --release -p scp-relay
+eval running cargo	run: eval "cargo build --release"
+a quoted cargo word	run: 'cargo' build --release
+a backslashed cargo word	run: \cargo build --release
+find -exec running cargo	run: find . -name Cargo.toml -exec cargo build --release --manifest-path {} \;
+find with a quoted -exec	run: find . -name Cargo.toml "-exec" cargo build --release --manifest-path {} +
+cargo inside a substitution an echo runs	run: echo "$(cargo build --release --workspace)"	cargo build --release --workspace\necho "$(cargo build --release --workspace)"
+cargo inside a backtick an echo runs	run: echo `cargo build --release --workspace`	cargo build --release --workspace\necho `cargo build --release --workspace`
+cargo inside a process substitution	run: cat <(cargo build --release --workspace)	cargo build --release --workspace
+a git alias that runs a command	run: git -c alias.b='!cargo build --release' b
+a continued --workspace on its own line of a run: | block	run: cargo build --release -p scp-relay\n--workspace	--workspace
 ROWS
 
   while IFS=$'\t' read -r g_label g_probe; do
     [[ -z "$g_label" ]] && continue
-    g_out="$(shipping_lines_outside_grammar "$g_probe" "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
+    g_out="$(judge_probe_lines "$g_probe" "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
     same_string "$g_out" ""; rc=$?
     expect "(shipping-drift, grammar) ACCEPT $g_label: $g_probe" "PASS" "$rc"
   done <<'ROWS'
@@ -3391,53 +4212,149 @@ a declared non-shipping package line	cargo nextest run --no-tests=fail --release
 a comment naming cargo	# cargo build --release -p scp-ffi-uniffi $EXTRA
 a line naming CARGO_ only in a variable	echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
 a matrix target triple	          - target: aarch64-apple-ios-sim
+an echo whose arguments name build	run: echo "done" build
+a ; suffix (both commands pass on their own)	run: cargo build --release -p scp-ffi-uniffi --features vendored-openssl ; echo done
+cargo run then a one-package build (each command passes on its own)	run: cargo run --release -p scp-ffi-uniffi --features vendored-openssl --bin uniffi-bindgen -- generate ; cargo build -p scp-ffi-uniffi
+cargo --version then a one-package build (each command passes on its own)	cargo --version && cargo build -p scp-ffi-uniffi
+a find with no exec action	run: find target -name '*.dll' -print
+an assignment and a redirection alone	run: X="$(echo hi)" >> "$GITHUB_ENV"
 ROWS
 
   # The security reproduction: an earlier step writes features into the
-  # environment, and the build line spells them as a bare variable. The echo line
-  # carries no token the flag reader or is_cargo_line reads, so the build line
-  # alone is reported.
+  # environment, and the build command spells them as a bare variable. The echo
+  # command passes (its word starts no build), so the build command alone is
+  # reported.
   g_probe="$(printf '%s\n' \
     'echo "EXTRA=--features=scp-ffi-uniffi/testing" >> "$GITHUB_ENV"' \
     'cargo build --release --target ${{ matrix.target }} -p scp-ffi-uniffi --features vendored-openssl $EXTRA')"
-  g_out="$(shipping_lines_outside_grammar "$g_probe" "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
+  g_out="$(judge_probe_lines "$g_probe" "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
   same_string "$g_out" 'cargo build --release --target ${{ matrix.target }} -p scp-ffi-uniffi --features vendored-openssl $EXTRA'; rc=$?
   expect "(shipping-drift, grammar) REJECT a build line spelling environment-supplied features as \$EXTRA, and only that line" "PASS" "$rc"
 
-  # A declaration keeps its meaning only for the exact line it names, and a
-  # feature-selection line a package declaration names is still judged, as main's
-  # half 2 judges it.
+  # A declaration keeps its meaning only for the exact command it names, and a
+  # feature-selection command a package declaration names is still judged, as
+  # main's half 2 judges it.
   g_row='run: cargo test --workspace --release --features scp-core/testing'
-  g_out="$(shipping_lines_outside_grammar "$g_row" "$g_specs" "" "$g_declared_pkg")"
-  same_string "$g_out" "$g_row"; rc=$?
+  g_out="$(judge_probe_lines "$g_row" "$g_specs" "" "$g_declared_pkg")"
+  same_string "$g_out" "$(probe_command_text "$g_row")"; rc=$?
   expect "(shipping-drift, grammar) REJECT the declared cargo test line once its declaration is gone" "PASS" "$rc"
   g_row="cargo nextest run --no-tests=fail --release -p scp-testing -E 'test(conformance)'"
-  g_out="$(shipping_lines_outside_grammar "$g_row" "$g_specs" "$g_declared_flag" "")"
+  g_out="$(judge_probe_lines "$g_row" "$g_specs" "$g_declared_flag" "")"
   same_string "$g_out" "$g_row"; rc=$?
   expect "(shipping-drift, grammar) REJECT the declared nextest line once its declaration is gone" "PASS" "$rc"
   g_row='run: cargo build -p scp-testing --features testing'
-  g_out="$(shipping_lines_outside_grammar "$g_row" "$g_specs" "" "$g_row")"
-  same_string "$g_out" "$g_row"; rc=$?
+  g_out="$(judge_probe_lines "$g_row" "$g_specs" "" "$(probe_command_text "$g_row")")"
+  same_string "$g_out" "$(probe_command_text "$g_row")"; rc=$?
   expect "(shipping-drift, grammar) REJECT a feature-selection line that only the package declaration names" "PASS" "$rc"
 
-  # A package value that YAML folds onto the line after its cargo command is a
-  # line half 1 reads a package from; the grammar judges it on its own and
-  # rejects it, whichever YAML form folds it. The one-line build beside it is
-  # the ACCEPT row "a featureless one-package build" above.
-  g_probe="$(printf '%s\n' 'run: cargo build --release -p scp-ffi-napi --features vendored-openssl' '  -p scp-ffi-uniffi')"
-  g_out="$(shipping_lines_outside_grammar "$g_probe" "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
-  same_string "$g_out" '-p scp-ffi-uniffi'; rc=$?
-  expect "(shipping-drift, grammar) REJECT a -p value a YAML plain scalar continues onto the next line, and only that line" "PASS" "$rc"
-  g_probe="$(printf '%s\n' '        run: >' '          cargo build --release -p scp-relay' '          -p scp-node')"
-  g_out="$(shipping_lines_outside_grammar "$g_probe" "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
-  same_string "$g_out" '-p scp-node'; rc=$?
-  expect "(shipping-drift, grammar) REJECT a -p value on the second line of a run: > folded block, and only that line" "PASS" "$rc"
+  # A package value or an option that YAML folds onto the line after its cargo
+  # command is part of that command, whichever YAML form folds it, so the
+  # grammar judges the whole command and rejects it. The one-line build beside
+  # it is the ACCEPT row "a featureless one-package build" above.
+  local g_head='on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:'
+  g_out="$(judge_workflow_text "$g_head"$'\n''      - run: cargo build --release -p scp-ffi-napi --features vendored-openssl'$'\n''          -p scp-ffi-uniffi' \
+            "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
+  same_string "$g_out" 'cargo build --release -p scp-ffi-napi --features vendored-openssl -p scp-ffi-uniffi'; rc=$?
+  expect "(shipping-drift, grammar) REJECT a -p value a YAML plain scalar continues onto the next line, read as part of its command" "PASS" "$rc"
+  g_out="$(judge_workflow_text "$g_head"$'\n''      - run: >'$'\n''          cargo build --release -p scp-relay'$'\n''          -p scp-node' \
+            "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
+  same_string "$g_out" 'cargo build --release -p scp-relay -p scp-node'; rc=$?
+  expect "(shipping-drift, grammar) REJECT a -p value on the second line of a run: > folded block, read as part of its command" "PASS" "$rc"
+  local g_cont
+  for g_cont in '--workspace' '--all' '--manifest-path crates/scp-node/Cargo.toml'; do
+    g_out="$(judge_workflow_text "$g_head"$'\n''      - run: cargo build --release -p scp-relay'$'\n'"          $g_cont" \
+              "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
+    same_string "$g_out" "cargo build --release -p scp-relay $g_cont"; rc=$?
+    expect "(shipping-drift, grammar) REJECT a YAML plain-scalar continuation line carrying $g_cont after a one-package build" "PASS" "$rc"
+    g_out="$(judge_workflow_text "$g_head"$'\n''      - run: >-'$'\n''          cargo build --release -p scp-relay'$'\n'"          $g_cont" \
+              "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
+    same_string "$g_out" "cargo build --release -p scp-relay $g_cont"; rc=$?
+    expect "(shipping-drift, grammar) REJECT a run: >- folded continuation line carrying $g_cont after a one-package build" "PASS" "$rc"
+    g_out="$(judge_workflow_text "$g_head"$'\n''      - run: |'$'\n''          cargo build --release -p scp-relay \'$'\n'"            $g_cont" \
+              "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
+    same_string "$g_out" "cargo build --release -p scp-relay $g_cont"; rc=$?
+    expect "(shipping-drift, grammar) REJECT a backslash continuation in a run: | block carrying $g_cont after a one-package build" "PASS" "$rc"
+    g_out="$(judge_dockerfile_text 'FROM scratch'$'\n''RUN cargo build --release -p scp-relay \'$'\n'"    $g_cont" \
+              "$g_specs" "$g_declared_flag" "$g_declared_pkg")"
+    same_string "$g_out" "$(normalize_shipping_lines "cargo build --release -p scp-relay $g_cont")"; rc=$?
+    expect "(shipping-drift, grammar) REJECT a Dockerfile continuation line carrying $g_cont after a one-package build" "PASS" "$rc"
+  done
+
+  # What the reader refuses to read fails the gate instead of passing unread.
+  g_out="$(judge_workflow_text "$g_head"$'\n''      - run: "$CARGO" b --release' "$g_specs" "" "")"
+  contains_text "$g_out" 'reader failed: '; rc=$?
+  expect "(shipping-drift, reader) REJECT run: \"\$CARGO\" b --release written unquoted in YAML, which no YAML parser reads" "PASS" "$rc"
+  local g_bad
+  while IFS=$'\t' read -r g_label g_bad; do
+    [[ -z "$g_label" ]] && continue
+    g_out="$(judge_dockerfile_text "FROM scratch"$'\n'"${g_bad//\\n/$'\n'}" "$g_specs" "" "")"
+    contains_text "$g_out" 'reader failed: '; rc=$?
+    expect "(shipping-drift, reader) REJECT a Dockerfile holding $g_label" "PASS" "$rc"
+  done <<'ROWS'
+a SHELL instruction	SHELL ["/bin/sh", "-c"]\nRUN cargo build --release -p scp-relay
+an escape directive	# escape=`\nRUN cargo build --release -p scp-relay
+a RUN heredoc	RUN <<EOF\ncargo build --release --workspace\nEOF
+an exec-form RUN	RUN ["cargo", "build", "--release", "--workspace"]
+an unterminated quote	RUN cargo build --release -p "scp-relay
+ROWS
+  while IFS=$'\t' read -r g_label g_bad; do
+    [[ -z "$g_label" ]] && continue
+    g_out="$(judge_workflow_text "$g_head"$'\n'"${g_bad//\\n/$'\n'}" "$g_specs" "" "")"
+    contains_text "$g_out" 'reader failed: '; rc=$?
+    expect "(shipping-drift, reader) REJECT a workflow holding $g_label" "PASS" "$rc"
+  done <<'ROWS'
+a step shell the reader does not read	      - shell: python\n        run: import os; os.system("cargo build --release --workspace")
+a PowerShell block comment	      - shell: pwsh\n        run: |\n          <# x #> cargo build --release --workspace
+a run value that is not a string	      - run: [cargo, build]
+ROWS
+  local g_noyaml
+  g_noyaml="$(mktemp -d)"
+  printf '%s\n' 'raise ImportError("planted")' >"$g_noyaml/yaml.py"
+  g_out="$(cd "$g_noyaml" && printf '%s\n' "$g_head" >probe.yml && python3.12 -c "$SHIPPING_COMMAND_READER" commands probe.yml 2>&1)"; rc=$?
+  expect "(shipping-drift, reader) the reader exits non-zero when python3.12 cannot import yaml" "FAIL" "$rc"
+  contains_text "$g_out" '.github/requirements/pyyaml.txt'; rc=$?
+  expect "(shipping-drift, reader) that failure names the requirements file that installs PyYAML" "PASS" "$rc"
+  rm -rf "$g_noyaml"
+
+  # A working-directory is a cd the runner makes before the step's commands, so
+  # it is judged as one; a PowerShell command word is never a table word, so a
+  # PowerShell subexpression cannot carry a cargo command past the gate.
+  g_out="$(judge_workflow_text "$g_head"$'\n''      - working-directory: templates/personal-relay'$'\n''        run: cargo build --release -p scp-relay' \
+            "$g_specs" "" "")"
+  same_string "$g_out" 'cd templates/personal-relay'; rc=$?
+  expect "(shipping-drift, grammar) REJECT a step working-directory before a cargo command, as the cd it is" "PASS" "$rc"
+  g_out="$(judge_workflow_text "$g_head"$'\n''      - shell: pwsh'$'\n''        run: Write-Host $(cargo build --release --workspace)' \
+            "$g_specs" "" "")"
+  same_string "$g_out" 'Write-Host $(cargo build --release --workspace)'; rc=$?
+  expect "(shipping-drift, grammar) REJECT a PowerShell Write-Host whose subexpression runs cargo" "PASS" "$rc"
+  g_out="$(judge_workflow_text "$g_head"$'\n''      - shell: pwsh'$'\n''        run: cargo build -p scp-ffi-napi --release --target ${{ matrix.target }} --features vendored-openssl' \
+            "$g_specs" "" "")"
+  same_string "$g_out" ''; rc=$?
+  expect "(shipping-drift, grammar) ACCEPT a PowerShell cargo command the grammar accepts, judged as cargo" "PASS" "$rc"
+
+  # A text no command holds is judged as this gate judged a raw line: an action
+  # input or an env value naming cargo fails unless the grammar accepts it.
+  g_out="$(judge_workflow_text "$g_head"$'\n''      - uses: some/action@v1'$'\n''        with:'$'\n''          args: cargo build --release --workspace' \
+            "$g_specs" "" "")"
+  same_string "$g_out" 'text: cargo build --release --workspace'; rc=$?
+  expect "(shipping-drift, text) REJECT an action input that names a cargo build outside the grammar" "PASS" "$rc"
+  g_out="$(judge_workflow_text "$g_head"$'\n''      - env:'$'\n''          SCRIPT: |'$'\n''            cargo --version'$'\n''            cargo build --release -p scp-relay -p scp-node'$'\n''        run: echo ok' \
+            "$g_specs" "" "")"
+  same_string "$g_out" 'text: cargo build --release -p scp-relay -p scp-node'; rc=$?
+  expect "(shipping-drift, text) REJECT an env script line outside the grammar, and pass the one inside it" "PASS" "$rc"
+  g_out="$(judge_dockerfile_text 'FROM scratch'$'\n''ENV CARGO_ARGS --features scp-node/testing' "$g_specs" "" "")"
+  same_string "$g_out" 'text: ENV CARGO_ARGS --features scp-node/testing'; rc=$?
+  expect "(shipping-drift, text) REJECT a Dockerfile instruction other than RUN carrying a feature flag" "PASS" "$rc"
 
   # A compiling line that names no package passes only by its declaration in
   # DECLARED_NON_SHIPPING_PACKAGE_LINES, and that declaration fails once no
   # shipping file holds the line it names.
   g_row='run: cargo build --release --target ${{ matrix.target }}'
-  g_out="$(shipping_lines_outside_grammar "$g_row" "$g_specs" "$g_declared_flag" "$DECLARED_NON_SHIPPING_PACKAGE_TEXTS")"
+  g_out="$(judge_probe_lines "$g_row" "$g_specs" "$g_declared_flag" "$DECLARED_NON_SHIPPING_PACKAGE_TEXTS")"
   same_string "$g_out" ""; rc=$?
   expect "(shipping-drift, grammar) ACCEPT the build-matrix compile-coverage line DECLARED_NON_SHIPPING_PACKAGE_LINES declares" "PASS" "$rc"
 
@@ -3466,16 +4383,31 @@ ROWS
   g_out="$(declaration_placement_failures "$p_tagged" "$p_decl"$'\n'"$p_df"$'\t'"$g_row")"
   same_string "$g_out" "$p_df"$'\t'"0"$'\t'"$g_row"; rc=$?
   expect "(shipping-drift, placement) REJECT an entry naming a file that does not hold its line, though another file does" "PASS" "$rc"
+  g_out="$(declaration_placement_failures "$p_tagged"$'\n'"$p_bm"$'\t'"          $g_row" "$p_decl"$'\n'"$p_bm"$'\t'"$g_row")"
+  same_string "$g_out" ""; rc=$?
+  expect "(shipping-drift, placement) ACCEPT two entries for a command its file runs twice" "PASS" "$rc"
+  g_out="$(declaration_placement_failures "$p_tagged" "$p_decl"$'\n'"$p_bm"$'\t'"$g_row")"
+  same_string "$g_out" "$p_bm"$'\t'"1"$'\t'"$g_row"; rc=$?
+  expect "(shipping-drift, placement) REJECT two entries for a command its file runs once" "PASS" "$rc"
 
-  # (shipping-drift, placement, real tree) every entry of both lists matches
-  #     exactly one line of the shipping file it names.
+  # (shipping-drift, placement, real tree) every entry of the three lists
+  #     matches as many commands of the shipping file it names as it has entries.
   local p_real p_list
-  p_real="$(tagged_shipping_lines "${SHIPPING_FILES[@]}")"
-  for p_list in DECLARED_NON_SHIPPING_PACKAGE_LINES DECLARED_SHIPPING_FEATURE_FLAG_LINES; do
+  p_real="$(shipping_commands "${SHIPPING_FILES[@]}" | cut -f1,3-)"
+  for p_list in DECLARED_NON_SHIPPING_PACKAGE_LINES DECLARED_SHIPPING_FEATURE_FLAG_LINES DECLARED_UNREAD_COMMANDS; do
     g_out="$(declaration_placement_failures "$p_real" "${!p_list}")"
     same_string "$g_out" ""; rc=$?
-    expect "(shipping-drift, placement, real tree) every $p_list entry matches one line of its own file and no other file" "PASS" "$rc"
+    expect "(shipping-drift, placement, real tree) every $p_list entry matches one command of its own file and no other file" "PASS" "$rc"
   done
+
+  # (shipping-drift, real tree) half 2 reports nothing on the shipping files of
+  #     this tree, so every command each one runs passes for a stated reason.
+  g_out="$(shipping_commands_outside_grammar "$(shipping_commands "${SHIPPING_FILES[@]}")" "$(printf '%s\n' "${ARTIFACTS[@]}")" \
+            "$DECLARED_SHIPPING_FEATURE_FLAG_LINES" \
+            "$(printf '%s\n' "$DECLARED_NON_SHIPPING_PACKAGE_LINES" "$DECLARED_UNREAD_COMMANDS")" \
+            "$(shipping_matrix_targets "${SHIPPING_FILES[@]}")" "$(shipping_texts "${SHIPPING_FILES[@]}")")"
+  same_string "$g_out" ""; rc=$?
+  expect "(shipping-drift, real tree) every command of every shipping file passes half 2" "PASS" "$rc"
 
   # Two spellings of one selection derive one string.
   local g_a g_b
@@ -3803,8 +4735,10 @@ main() {
       for file in "${SHIPPING_FILES[@]}"; do
         [[ -f "$file" ]] || { echo "--print-shipping-entries: shipping file '$file' does not exist" >&2; exit 1; }
       done
-      entries="$(shipping_build_entries "$(join_continued_lines "$(cat "${SHIPPING_FILES[@]}")")" \
-        "$DECLARED_SHIPPING_FEATURE_FLAG_TEXTS" "$DECLARED_NON_SHIPPING_PACKAGE_TEXTS")"
+      local cmds
+      cmds="$(shipping_commands "${SHIPPING_FILES[@]}")" || { echo "--print-shipping-entries: the shipping-command reader failed" >&2; exit 1; }
+      entries="$(shipping_build_entries "$cmds" \
+        "$(printf '%s\n' "$DECLARED_NON_SHIPPING_PACKAGE_LINES" "$DECLARED_SHIPPING_FEATURE_FLAG_LINES" "$DECLARED_UNREAD_COMMANDS")")"
       [[ -n "$entries" ]] || { echo "--print-shipping-entries: no shipping line builds a package" >&2; exit 1; }
       printf '%s\n' "$entries"
       exit 0
