@@ -502,6 +502,9 @@ pub const fn event_type_tag(event_type: &EventType) -> u16 {
         // ADR-031 amendment of 2026-10-12 (spec 09 §9.10.4.1): the next free
         // tag after 77.
         EventType::PseudonymRotationPolicyModified => 78,
+        // ADR-066 decisions 24 and 40 (spec 25 Vector 32 rows 79 and 80).
+        EventType::Checkpoint => 79,
+        EventType::KeyPositionRecorded => 80,
     }
 }
 
@@ -1321,12 +1324,13 @@ mod tests {
     //     (PseudonymAnnounced removed — a routing-bootstrap ContextEvent signal);
     //   - the 2 ADR-011 Amendment §6 cross-context-saga variants occupy 76..=77;
     //   - `PseudonymRotationPolicyModified` (ADR-031 amendment) occupies 78;
-    //   - all 78 tags are distinct.
+    //   - `Checkpoint` and `KeyPositionRecorded` (ADR-066) occupy 79 and 80;
+    //   - all 80 tags are distinct.
     // -----------------------------------------------------------------------
 
     /// The complete `EventType` taxonomy in ADR declaration order, used to
     /// cross-check against `event_type_tag`.
-    const ALL_EVENT_TYPES: [EventType; 78] = [
+    const ALL_EVENT_TYPES: [EventType; 80] = [
         EventType::ContextCreated,
         EventType::ContextClosing,
         EventType::ContextClosed,
@@ -1405,21 +1409,23 @@ mod tests {
         EventType::CrossContextOutletInvoked,
         EventType::CrossContextDivergenceMarker,
         EventType::PseudonymRotationPolicyModified,
+        EventType::Checkpoint,
+        EventType::KeyPositionRecorded,
     ];
 
     #[test]
     fn all_event_type_tags_are_distinct() {
         let mut tags: Vec<u16> = ALL_EVENT_TYPES.iter().map(event_type_tag).collect();
-        assert_eq!(tags.len(), 78, "taxonomy must enumerate all 78 variants");
+        assert_eq!(tags.len(), 80, "taxonomy must enumerate all 80 variants");
         tags.sort_unstable();
         tags.dedup();
         assert_eq!(
             tags.len(),
-            78,
-            "all 78 EventType tags must be distinct (no two variants share a tag)"
+            80,
+            "all 80 EventType tags must be distinct (no two variants share a tag)"
         );
         // Tag 59 is intentionally retired (PseudonymAnnounced removed); the tag
-        // space is therefore 0..=78 minus {59}. This is the only gap.
+        // space is therefore 0..=80 minus {59}. This is the only gap.
         assert!(
             !tags.contains(&59),
             "tag 59 is retired and must not be reused (PseudonymAnnounced removal)"
@@ -1527,6 +1533,14 @@ mod tests {
             event_type_tag(&EventType::PseudonymRotationPolicyModified),
             78
         );
+    }
+
+    /// ADR-066 decisions 24 and 40 add `Checkpoint` and `KeyPositionRecorded`
+    /// at tags 79 and 80 (spec 25 Vector 32).
+    #[test]
+    fn keri_variant_tags_occupy_79_and_80() {
+        assert_eq!(event_type_tag(&EventType::Checkpoint), 79);
+        assert_eq!(event_type_tag(&EventType::KeyPositionRecorded), 80);
     }
 
     #[test]

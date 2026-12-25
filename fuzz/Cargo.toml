@@ -162,6 +162,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_key_position_payload"
+path = "fuzz_targets/fuzz_key_position_payload.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_kel_decode_event"
 path = "fuzz_targets/fuzz_kel_decode_event.rs"
 test = false

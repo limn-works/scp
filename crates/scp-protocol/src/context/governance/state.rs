@@ -337,6 +337,12 @@ pub enum GovernanceStateError {
     /// run"), so no verified log holds that leaf either.
     #[error("{0:?} leaves are never derived by a Commit")]
     NotDerived(EventType),
+    /// A `KeyPositionRecorded` leaf records one identity's key position,
+    /// which the key positions of `09-security-model.md` §9.7.1 hold beside
+    /// this state with their own `key_positions_hash` (`05-contexts.md`
+    /// §5.13.3 rule 17), so this state never applies it.
+    #[error("a KeyPositionRecorded leaf applies to the key positions, not the governance state")]
+    KeyPositionLeaf,
     /// A role, ceiling or signer rule refused the change.
     #[error(transparent)]
     Role(#[from] RoleError),
@@ -648,8 +654,13 @@ impl LeafStep {
             | EventType::OutletRemoved
             // Stub — see SCP-335
             | EventType::TokenRevoked
-            | EventType::CeilingModificationPending => {
+            | EventType::CeilingModificationPending
+            // Stub — see SCP-337
+            | EventType::Checkpoint => {
                 return Err(GovernanceStateError::Unapplied(event_type));
+            }
+            EventType::KeyPositionRecorded => {
+                return Err(GovernanceStateError::KeyPositionLeaf);
             }
             // Each records one governance action's execution, which the
             // `GovernanceActionExecuted` leaf records, and no step of §7.3.1.1
@@ -741,11 +752,17 @@ impl LeafStep {
 /// Members of spec 07's list this type does not hold or fill yet, each with
 /// the story that adds it: `outlets` and `outlet_policy` (RCTX-062);
 /// `recorded_proposals`, which the `GovernanceProposalRecorded` leaf fills,
-/// and `ucan_revocations`, which the `TokenRevoked` leaf fills (SCP-335);
-/// `read_bans` (SCP-349); and `key_positions` (SCP-315). The two fields this
-/// type already holds for the second pair start empty, as they do at
-/// creation, and stay private until a leaf fills them;
-/// [`Self::apply_leaf`] refuses the leaves that would.
+/// and `ucan_revocations`, which the `TokenRevoked` leaf fills (SCP-335); and
+/// `read_bans` (SCP-349). The two fields this type already holds for the
+/// second pair start empty, as they do at creation, and stay private until a
+/// leaf fills them; [`Self::apply_leaf`] refuses the leaves that would.
+///
+/// Spec 07's `key_positions` is held outside this type, because
+/// `05-contexts.md` §5.13.3 rule 17 commits key positions by their own
+/// `key_positions_hash` and not by `governance_state_hash`. Part 2 of SCP-401
+/// adds the type that holds it. [`Self::apply_leaf`] refuses the
+/// `KeyPositionRecorded` leaf that moves a position with
+/// [`GovernanceStateError::KeyPositionLeaf`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GovernanceState {
     /// Each member's identifier and the name of its role.
@@ -878,8 +895,9 @@ impl GovernanceState {
     /// state. A leaf whose effect spec 07 §7.3.1.1 defines and this state does
     /// not apply yet is refused with [`GovernanceStateError::Unapplied`], a
     /// per-action leaf of ADR-011 that no Commit derives with
-    /// [`GovernanceStateError::NotDerived`], and every other leaf leaves the
-    /// state unchanged. The state reads the leaf's `event_type`, `sequence`
+    /// [`GovernanceStateError::NotDerived`], a `KeyPositionRecorded` leaf with
+    /// [`GovernanceStateError::KeyPositionLeaf`], and every other leaf leaves
+    /// the state unchanged. The state reads the leaf's `event_type`, `sequence`
     /// and `payload`, and no other field.
     ///
     /// The rules this function checks are those the state's own fields

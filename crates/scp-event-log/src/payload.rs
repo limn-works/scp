@@ -31,17 +31,37 @@
 //! differ across serde versions or implementations. Field order is therefore
 //! part of the wire contract: **never reorder fields** in these structs without
 //! treating it as a breaking protocol change.
+//!
+//! One payload is the exception: [`KeyPositionRecordedPayload`] has a
+//! hand-written codec, because its decoder checks each list's count before it
+//! sizes the list, which `rmp_serde` decoding does not, and so no input makes
+//! it allocate more than [`MAX_KEY_POSITION_PAIRS`] pairs per list. Its bytes
+//! are the six-item array `07-trust-validation-and-capabilities.md`
+//! §7.3.1.1 step 1.6 defines item by item, and it has no `Serialize` or
+//! `Deserialize`: callers use [`KeyPositionRecordedPayload::encode`] and
+//! [`KeyPositionRecordedPayload::decode`].
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::{EventLogError, EventPayload, EventType};
 
+mod key_position;
+
+pub use key_position::{
+    HeadPair, Heads, IdentifierItem, KeyPositionFieldsError, KeyPositionItem,
+    KeyPositionPayloadError, KeyPositionRecordedFields, KeyPositionRecordedPayload,
+    MAX_KEY_POSITION_PAIRS, PairList, Staging,
+};
+
 /// Encodes a structured payload struct into [`EventPayload`] bytes using
 /// positional `MessagePack`.
 ///
-/// This is the single shared entry point that all callers use
-/// to produce the leaf-preimage payload bytes.
+/// This is the single shared entry point that all callers use to produce the
+/// leaf-preimage payload bytes of a serde-derived payload struct. The
+/// `KeyPositionRecorded` payload is the one exception: its bytes come from
+/// [`KeyPositionRecordedPayload::encode`], whose decoder checks each list's
+/// count before it allocates.
 ///
 /// # Errors
 ///

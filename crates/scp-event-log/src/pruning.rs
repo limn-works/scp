@@ -386,6 +386,12 @@ pub fn verify_compact_proof(proof: &CompactProof) -> bool {
 /// cross-context analog of `OutletInvoked`) is operational.
 /// `PseudonymRotationPolicyModified` (ADR-031 amendment of 2026-10-12) is a
 /// governance change to a context parameter, so it is structural.
+/// `Checkpoint` (ADR-066 decision 24) and `KeyPositionRecorded` (ADR-066
+/// decision 40), which records group state a checkpoint snapshot carries, are
+/// structural. Structural classification lengthens time-based retention only:
+/// it keeps no leaf indefinitely, and the size-based rule ignores it. ADR-030
+/// pruning invariant 3 requires pruning to keep a `Checkpoint` leaf, and
+/// SCP-337, the checkpoint story, builds that.
 ///
 /// Classification note:
 /// [`EventType::ContentKeysRotated`] and [`EventType::RecoveryEpochAdvanced`]
@@ -460,7 +466,12 @@ pub const fn is_structural_event(event_type: &EventType) -> bool {
         | EventType::CrossContextDivergenceMarker
         // A governance change to `ContextParams.pseudonym_rotation` (ADR-031
         // amendment of 2026-10-12): structural, like `HardRateLimitModified`.
-        | EventType::PseudonymRotationPolicyModified => true,
+        | EventType::PseudonymRotationPolicyModified
+        // A checkpoint Commit's leaf (ADR-066 decision 24) and a key-position
+        // Commit's leaf (ADR-066 decision 40): both record state that state
+        // reconstruction reads.
+        | EventType::Checkpoint
+        | EventType::KeyPositionRecorded => true,
 
         // === OPERATIONAL (base retention; high-frequency records) ===
         //
@@ -1141,14 +1152,14 @@ mod tests {
 
     #[test]
     fn structural_events_classified_correctly() {
-        // The full closed `EventType` taxonomy (78 variants) paired with its
+        // The full closed `EventType` taxonomy (80 variants) paired with its
         // EXPECTED structural/operational classification. `true` = structural
         // (retained longer per ADR-030 §2c); `false` = operational. This pins
         // the CORRECT decision for every variant — not merely that a decision
         // exists — so a future re-classification of any variant must update this
         // table deliberately. The expected values mirror the cryptographer-
         // confirmed classification in `is_structural_event`.
-        const EXPECTED: [(EventType, bool); 78] = [
+        const EXPECTED: [(EventType, bool); 80] = [
             // --- Base variants ---
             (EventType::ContextCreated, true),
             (EventType::ContextClosing, true),
@@ -1231,15 +1242,18 @@ mod tests {
             (EventType::CrossContextDivergenceMarker, true),
             // --- ADR-031 amendment of 2026-10-12 ---
             (EventType::PseudonymRotationPolicyModified, true),
+            // --- ADR-066 decisions 24 and 40 ---
+            (EventType::Checkpoint, true),
+            (EventType::KeyPositionRecorded, true),
         ];
 
         // Exhaustiveness guard: the table must cover the full closed taxonomy
-        // (exactly 78 variants). Adding a variant to `EventType` without adding
+        // (exactly 80 variants). Adding a variant to `EventType` without adding
         // it here leaves it unclassified-by-test, so this count is pinned.
         assert_eq!(
             EXPECTED.len(),
-            78,
-            "classification table must cover all 78 EventType variants"
+            80,
+            "classification table must cover all 80 EventType variants"
         );
 
         for (event_type, expected_structural) in &EXPECTED {

@@ -2450,3 +2450,159 @@ proptest::proptest! {
         proptest::prop_assert_eq!(reason.to_string().parse::<ResetReason>(), Ok(reason));
     }
 }
+
+// ---------------------------------------------------------------------------
+// `25-test-vectors.md` Vector 80: the `MAX_KEY_ADVANCES_PER_COMMIT` bound
+// ---------------------------------------------------------------------------
+
+// This file is already test code; the block's own `#[cfg(test)]` lets
+// `scripts/tests/ci-gate/ci_gate_selftest.py` see that the read of spec 25
+// does not ship.
+#[cfg(test)]
+mod vector_80 {
+    use super::*;
+
+    const SPEC_25: &str = include_str!("../../../../../../.docs/specs/25-test-vectors.md");
+
+    /// Vector 80's code block that prints the largest `KeyPositionRecorded`
+    /// payload and leaf.
+    fn vector_80_largest_block() -> BoxResult<&'static str> {
+        let section = SPEC_25
+            .find("### Vector 80:")
+            .and_then(|at| SPEC_25.get(at..))
+            .ok_or("spec 25 prints Vector 80")?;
+        let rest = section
+            .find("**The largest `KeyPositionRecorded` payload and leaf.**")
+            .and_then(|at| section.get(at..))
+            .ok_or("Vector 80 prints the largest leaf")?;
+        let open = rest.find("```\n").ok_or("a code block follows")? + 4;
+        let close = open
+            + rest
+                .get(open..)
+                .and_then(|r| r.find("```"))
+                .ok_or("the block closes")?;
+        Ok(rest.get(open..close).ok_or("the block")?)
+    }
+
+    /// The number Vector 80 prints after `label`, up to " bytes".
+    fn vector_80_figure(label: &str) -> BoxResult<usize> {
+        let block = vector_80_largest_block()?;
+        let at = block.find(label).ok_or("Vector 80 prints the label")? + label.len();
+        let rest = block.get(at..).ok_or("the figure")?;
+        let end = rest.find(" bytes").ok_or("the figure ends with bytes")?;
+        Ok(rest.get(..end).ok_or("the figure")?.parse()?)
+    }
+
+    /// The SHA-256 value Vector 80 prints on the line after `label`.
+    fn vector_80_hash_after(label: &str) -> BoxResult<Vec<u8>> {
+        let block = vector_80_largest_block()?;
+        let at = block.find(label).ok_or("Vector 80 prints the label")? + label.len();
+        let line = block
+            .get(at..)
+            .and_then(|rest| rest.lines().nth(1))
+            .ok_or("a hash line follows")?;
+        Ok(hex::decode(line.trim().trim_start_matches("0x"))?)
+    }
+
+    /// Vector 80's largest leaf, built from its stated inputs; the caller checks
+    /// it against the SHA-256 the vector prints.
+    fn vector_80_largest_leaf() -> BoxResult<Vec<u8>> {
+        use scp_event_log::payload::{
+            HeadPair, Heads, KeyPositionRecordedFields, KeyPositionRecordedPayload, Staging,
+        };
+        let identifier = |role: &str| {
+            Identifier::from_bytes(
+                Sha256::digest(format!("SCP test vector identifier {role}")).into(),
+            )
+        };
+        let pairs = |kind: &str| -> Vec<HeadPair> {
+            (0..8)
+                .map(|index| HeadPair {
+                    seq: u64::MAX,
+                    event_digest: Sha256::digest(format!(
+                        "SCP test vector key position largest {kind} {index}"
+                    ))
+                    .into(),
+                })
+                .collect()
+        };
+        let payload = KeyPositionRecordedPayload::new(KeyPositionRecordedFields {
+            identifier: identifier("key position largest"),
+            heads: Heads::Contested {
+                heads: pairs("head"),
+                since: u64::MAX,
+            },
+            presented: pairs("tip"),
+            staging: Some(Staging {
+                since: u64::MAX,
+                by: identifier("key position largest stager"),
+            }),
+        })?
+        .encode()
+        .data;
+        // The nine-element leaf of spec 07 §7.3.1.1 "The leaf bound", each field
+        // in its widest form.
+        let mut leaf = vec![0x99, 0xb3];
+        leaf.extend_from_slice(b"KeyPositionRecorded");
+        leaf.extend_from_slice(&[0xd9, 0x38]);
+        leaf.extend_from_slice(
+            identifier("key position largest committer")
+                .to_string()
+                .as_bytes(),
+        );
+        for _ in 0..2 {
+            leaf.push(0xcf);
+            leaf.extend_from_slice(&u64::MAX.to_be_bytes());
+        }
+        leaf.extend_from_slice(&[0x91, 0xc5]);
+        leaf.extend_from_slice(&u16::try_from(payload.len())?.to_be_bytes());
+        leaf.extend_from_slice(&payload);
+        leaf.extend_from_slice(&[0xdc, 0x00, 0x20]);
+        leaf.extend_from_slice(&[0xcc, 0xff].repeat(32));
+        leaf.extend_from_slice(&[0xc4, 0x40]);
+        leaf.extend_from_slice(&[0; 64]);
+        leaf.push(0xa7);
+        leaf.extend_from_slice(b"#active");
+        leaf.extend_from_slice(&[0xc4, 0x20]);
+        leaf.extend_from_slice(&[0; 32]);
+        Ok(leaf)
+    }
+
+    /// Thirteen copies of Vector 80's largest leaf encode in a body whose leaves
+    /// array is the length Vector 80 prints, and fourteen are refused at the
+    /// length it prints, so `MAX_KEY_ADVANCES_PER_COMMIT` (13) is the largest
+    /// count `MAX_GOVERNANCE_LEAF_BYTES` admits (`09-security-model.md`
+    /// §9.18.17).
+    #[test]
+    fn thirteen_largest_key_position_leaves_fit_and_fourteen_do_not() -> TestResult {
+        let leaf = vector_80_largest_leaf()?;
+        assert_eq!(
+            Sha256::digest(&leaf).to_vec(),
+            vector_80_hash_after(&format!("leaf ({} bytes), SHA-256:", leaf.len()))?
+        );
+        let fits = GovernanceBody::NoProposal {
+            leaves: vec![leaf.clone(); 13],
+            reset_requests: Vec::new(),
+        };
+        let bytes = round_trip(&fits)?;
+        // The body header, the nil proposal and the empty votes array precede the
+        // leaves array, and the empty reset-request array follows it.
+        let leaves_array = bytes.get(3..bytes.len() - 1).ok_or("short body")?;
+        assert_eq!(
+            leaves_array.len(),
+            vector_80_figure("leaves array of 13 leaves: ")?
+        );
+        let over = GovernanceBody::NoProposal {
+            leaves: vec![leaf; 14],
+            reset_requests: Vec::new(),
+        };
+        assert_eq!(
+            over.encode(),
+            Err(GovernanceWireError::LeavesTooLarge {
+                size: vector_80_figure("leaves array of 14 leaves: ")?,
+                max: MAX_GOVERNANCE_LEAF_BYTES,
+            })
+        );
+        Ok(())
+    }
+}
