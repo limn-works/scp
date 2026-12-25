@@ -1842,11 +1842,11 @@ fn vector_48_entries_preimage_and_hash() {
 }
 
 /// The writer's join of Vector 48's record and printed signature, under the
-/// state a resolution of Vector 41's log accepts, yields the printed frame,
-/// verified under the key that state designates, §25.2's secondary key
-/// (Vector 47b's point). A reader's decode and verify of that frame yields
-/// the same record, and the state after the log rotates `#active` away
-/// refuses it.
+/// chain Vector 41's own log holds, yields the printed frame. A reader's
+/// decode and verify of that frame, under the state a resolution of the log
+/// accepts, verifies under the key that state designates, §25.2's secondary
+/// key (Vector 47b's point), and the state after the log rotates `#active`
+/// away refuses it.
 #[test]
 fn vector_48_signature_verifies_under_the_designated_key() {
     let encoded = encode_service_record(&vector_48_record()).unwrap();
@@ -1858,19 +1858,21 @@ fn vector_48_signature_verifies_under_the_designated_key() {
     );
     let signature: [u8; 64] = unhex(V48_SIGNATURE_HEX).try_into().unwrap();
     let identity = vector_41_identity();
-    let resolved = identity.resolved().unwrap();
-    let written = encode_service_record_frame(encoded, &signature, &resolved).unwrap();
+    let written =
+        encode_service_record_frame(encoded, &signature, &identity.retained().unwrap()).unwrap();
     assert_eq!(
         written.frame(),
         vector_48_frame(&vector_48_fields()).as_slice()
     );
+    assert_eq!(written.sequence(), 4);
+    let frame = decode_service_record_frame(written.frame()).unwrap();
+    let read = frame.verify(&identity.resolved().unwrap()).unwrap();
+    assert_eq!(read.frame(), written.frame());
     assert_eq!(
-        hex::encode(written.designated_key()),
+        hex::encode(read.designated_key()),
         REFERENCE_KEYS[1].2,
         "the designated key"
     );
-    let frame = decode_service_record_frame(written.frame()).unwrap();
-    assert_eq!(frame.verify(&resolved), Ok(written));
     assert_eq!(
         frame.verify(&identity.rotate(7).unwrap().resolved().unwrap()),
         Err(ServiceRecordVerifyError::Signature(

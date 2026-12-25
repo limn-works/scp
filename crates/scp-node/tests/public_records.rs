@@ -600,6 +600,59 @@ async fn svc_admits_the_designated_key_and_keeps_the_highest_sequence() {
     );
 }
 
+/// Two retained forks of one identity designate two `#active` keys. The
+/// node admits a record signed by either fork's key, whichever chain it
+/// holds first, and its selection keeps one record per designated key: a
+/// higher sequence under one key replaces that key's record and leaves the
+/// other key's record in place.
+#[tokio::test]
+async fn svc_admits_under_every_retained_fork_and_keeps_one_record_per_key() {
+    let world = World::new();
+    let node = start_node(terms(QuotaLimits::UNBOUNDED)).await;
+    let mut client = Client::connect(&node).await;
+    let subject = &world.subject;
+    let did = subject.did_routing();
+    let svc = routing_id(RoutingKind::ServiceRecord, &subject.id);
+    let (key_a, key_b) = (key(0xA1), key(0xA2));
+    let fork_a = subject.key_state(0xA1, &subject.root);
+    let fork_b = subject.key_state(0xA2, &subject.root);
+    for frame in [
+        subject.frame(&[&subject.inception]),
+        subject.frame(&[&fork_a]),
+        subject.frame(&[&fork_b]),
+    ] {
+        assert_eq!(client.retain(did, frame).await, Reply::Ok);
+    }
+
+    for signer in [&key_a, &key_b] {
+        assert_eq!(
+            client.retain(svc, subject.service_record(1, signer)).await,
+            Reply::Ok
+        );
+    }
+    let mut served = client.query(svc).await;
+    served.sort();
+    let mut expected = vec![
+        subject.service_record(1, &key_a),
+        subject.service_record(1, &key_b),
+    ];
+    expected.sort();
+    assert_eq!(served, expected);
+
+    assert_eq!(
+        client.retain(svc, subject.service_record(2, &key_b)).await,
+        Reply::Ok
+    );
+    let mut served = client.query(svc).await;
+    served.sort();
+    let mut expected = vec![
+        subject.service_record(1, &key_a),
+        subject.service_record(2, &key_b),
+    ];
+    expected.sort();
+    assert_eq!(served, expected);
+}
+
 // ---------------------------------------------------------------------------
 // retain, after_blob
 // ---------------------------------------------------------------------------

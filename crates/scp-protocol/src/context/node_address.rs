@@ -176,7 +176,21 @@ impl NodeAddress {
     fn read(reader: &mut Reader<'_>) -> Result<Self, NodeAddressError> {
         let url_bytes = reader.var().ok_or(NodeAddressError::Truncated)?;
         let url_str = std::str::from_utf8(url_bytes).map_err(|_| NodeAddressError::UrlNotUtf8)?;
-        let url = node_url(url_str)?;
+        let url = match node_url(url_str) {
+            Ok(url) => url,
+            // §9.5.2 refuses a `bridge` beside a `ws` URL whatever host it
+            // names, so a `ws` host name beside a present bridge reports that
+            // reason, not the address-literal rule `NodeUrl::new` runs first.
+            Err(NodeAddressError::BadUrl(Some(NodeEntryUrlError::PlaintextHostName)))
+                if reader
+                    .array::<4>()
+                    .and_then(|len| usize::try_from(u32::from_be_bytes(len)).ok())
+                    == Some(NODE_BRIDGE_LEN) =>
+            {
+                return Err(NodeAddressError::PlaintextBridge);
+            }
+            Err(refusal) => return Err(refusal),
+        };
         if url.as_str() != url_str {
             return Err(NodeAddressError::UrlNotCanonical);
         }
@@ -328,11 +342,26 @@ mod tests {
             NodeAddress::from_bytes(&encode(&[0xff, 0xfe], &ABSENT_SENTINEL)),
             Err(NodeAddressError::UrlNotUtf8)
         );
-        // A bridge beside a ws URL naming an address literal, which a direct
-        // address may carry and a bridge may not.
+        // A bridge beside a ws URL, whatever host it names: an address
+        // literal, which a direct address may carry and a bridge may not, and
+        // a host name, which neither may carry.
+        for url in [
+            &b"ws://192.0.2.7/scp/v1"[..],
+            b"ws://bridge.example.com/scp/v1",
+        ] {
+            assert_eq!(
+                NodeAddress::from_bytes(&encode(url, &good_body)),
+                Err(NodeAddressError::PlaintextBridge),
+                "{}",
+                String::from_utf8_lossy(url)
+            );
+        }
+        // Without a bridge, a ws host name keeps the URL's own reason.
         assert_eq!(
-            NodeAddress::from_bytes(&encode(b"ws://192.0.2.7/scp/v1", &good_body)),
-            Err(NodeAddressError::PlaintextBridge)
+            NodeAddress::from_bytes(&encode(b"ws://node.example.com/scp/v1", &ABSENT_SENTINEL)),
+            Err(NodeAddressError::BadUrl(Some(
+                NodeEntryUrlError::PlaintextHostName
+            )))
         );
         let url = b"wss://bridge.example.com/scp/v1";
         // A body of another length.

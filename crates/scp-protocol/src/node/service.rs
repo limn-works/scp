@@ -14,8 +14,10 @@
 //! A writer builds a [`ServiceRecord`], encodes it with
 //! [`encode_service_record`], the one encoder of the §3.10.13 preimage, signs
 //! [`EncodedServiceRecord::signing_digest`], and joins the two with
-//! [`encode_service_record_frame`], which verifies the signature under the
-//! writer's own resolved state before it returns a frame. A party decodes a
+//! [`encode_service_record_frame`], which checks the record under the
+//! writer's own [`RetainedChain`], the log it authored, and returns a
+//! [`SignedServiceRecord`]: the frame to publish, with no entries
+//! (`03-identity.md` §3.10.13 "Who signs it"). A party decodes a
 //! frame with [`decode_service_record_frame`] and reads the record only from
 //! the [`VerifiedServiceRecord`] that [`ServiceRecordFrame::verify`] returns.
 //! A party verifies under the [`ResolvedState`] of the identifier it read,
@@ -24,9 +26,9 @@
 //! `ResolvedState` only"). A node admits a record under a [`RetainedChain`]
 //! it holds through [`ServiceRecordFrame::admit`], which returns an
 //! [`AdmittedServiceRecord`], a type no party consumer takes (§3.10.10's
-//! store admission). Both refuse a record naming another identifier before
-//! any signature work and read the designated key through
-//! `scp_did::KeyState::designated_service_key`. No other function builds a
+//! store admission). All three refuse a record naming another identifier
+//! before any signature work and read the designated key through
+//! [`designated_service_key`]. No other function builds a
 //! `VerifiedServiceRecord`, and the field-bytes parser is private to this
 //! module, so no code reads an entry, the sequence or a node URL of a record
 //! whose signature it has not checked.
@@ -42,7 +44,7 @@
 //! representable value"); the encoder refuses to write that sequence.
 
 use scp_crypto::p256::{P256Error, P256PublicKey, SIGNATURE_LEN, verify_prehash_strict};
-use scp_did::{Identifier, NodeUrl, ServiceKeyDesignationError};
+use scp_did::{Identifier, NodeUrl, ServiceKeyDesignationError, designated_service_key};
 use scp_kel::constants::MAX_SERVICE_RECORD_ENTRIES;
 use scp_kel::{ResolvedState, RetainedChain};
 use sha2::{Digest, Sha256};
@@ -170,8 +172,8 @@ pub struct ServiceRecordFrame {
 /// A service record whose signature verified under the key its identity's
 /// key state designates, for the identifier the reader read (§3.10.13).
 ///
-/// Only [`ServiceRecordFrame::verify`] and [`encode_service_record_frame`]
-/// build one, so holding one proves that check ran. It is the only value
+/// Only [`ServiceRecordFrame::verify`] builds one, so holding one proves a
+/// reader's check ran. It is the only value
 /// from which code outside this module reads a decoded record's entries,
 /// sequence or node URLs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,6 +241,43 @@ impl VerifiedServiceRecord {
             }
         }
         urls
+    }
+}
+
+/// A service record its writer signed and checked under its own retained
+/// chain before it publishes.
+///
+/// It holds the frame `publish_service_record` sends, and the identifier and
+/// sequence it names (`03-identity.md` §3.10.13 "Who signs it").
+///
+/// Only [`encode_service_record_frame`] builds one. It is not a
+/// [`VerifiedServiceRecord`] and exposes no entries, so no reader takes a
+/// writer's value as a record it verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedServiceRecord {
+    identifier: Identifier,
+    sequence: u64,
+    frame: Vec<u8>,
+}
+
+impl SignedServiceRecord {
+    /// The identifier the signed record names.
+    #[must_use]
+    pub const fn identifier(&self) -> Identifier {
+        self.identifier
+    }
+
+    /// The record's own sequence.
+    #[must_use]
+    pub const fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// The signed frame bytes every publication-set entry receives
+    /// (§9.10.12).
+    #[must_use]
+    pub fn frame(&self) -> &[u8] {
+        &self.frame
     }
 }
 
@@ -474,7 +513,10 @@ impl ServiceRecordFrame {
     ) -> Result<VerifiedServiceRecord, ServiceRecordVerifyError> {
         let designated_key = self.check(
             resolved.identifier(),
-            resolved.key_state().designated_service_key(),
+            designated_service_key(
+                resolved.key_state().service_key_role,
+                &resolved.key_state().keys,
+            ),
         )?;
         Ok(VerifiedServiceRecord {
             record: self.encoded.record.clone(),
@@ -496,7 +538,7 @@ impl ServiceRecordFrame {
     ) -> Result<AdmittedServiceRecord, ServiceRecordVerifyError> {
         let designated_key = self.check(
             chain.identifier(),
-            chain.key_state().designated_service_key(),
+            designated_service_key(chain.key_state().service_key_role, &chain.key_state().keys),
         )?;
         Ok(AdmittedServiceRecord {
             sequence: self.encoded.record.sequence,
@@ -561,24 +603,28 @@ pub fn decode_service_record_frame(
 }
 
 /// Joins an encoded record and the designated key's signature over its
-/// digest into a verified frame.
+/// digest into the frame its writer publishes.
 ///
-/// The frame is `0x05 ‖ identifier ‖ fields ‖ signature`, verified under
-/// `resolved`, the writer's own resolved state, as a reader verifies it.
+/// The frame is `0x05 ‖ identifier ‖ fields ‖ signature`, checked under
+/// `chain`, the writer's own retained chain, with the checks and the order
+/// a reader's verification runs: the record names the chain's identifier,
+/// then the chain's designated key verifies the signature strictly. No
+/// network resolution is needed, so a new identity signs its first record.
 ///
 /// [`encode_service_record`] already refused a record whose `value` would
 /// pass the frame bound, so the frame always decodes.
 ///
 /// # Errors
 ///
-/// Every error of [`ServiceRecordFrame::verify`]: a signature over another
-/// record, a stale signature from an earlier sequence among them, never
-/// yields frame bytes.
+/// Every error of [`ServiceRecordFrame::verify`], read against `chain`: a
+/// record for another identifier, a signature by a key other than the
+/// designated one, and a signature over another record, a stale one from an
+/// earlier sequence among them, never yield frame bytes.
 pub fn encode_service_record_frame(
     encoded: EncodedServiceRecord,
     signature: &[u8; SIGNATURE_LEN],
-    resolved: &ResolvedState,
-) -> Result<VerifiedServiceRecord, ServiceRecordVerifyError> {
+    chain: &RetainedChain,
+) -> Result<SignedServiceRecord, ServiceRecordVerifyError> {
     let mut value = Vec::with_capacity(encoded.fields.len() + SIGNATURE_LEN);
     value.extend_from_slice(&encoded.fields);
     value.extend_from_slice(signature);
@@ -592,7 +638,15 @@ pub fn encode_service_record_frame(
         encoded,
         signature: *signature,
     };
-    frame.verify(resolved)
+    frame.check(
+        chain.identifier(),
+        designated_service_key(chain.key_state().service_key_role, &chain.key_state().keys),
+    )?;
+    Ok(SignedServiceRecord {
+        identifier: frame.encoded.record.identifier,
+        sequence: frame.encoded.record.sequence,
+        frame: frame.frame,
+    })
 }
 
 #[cfg(test)]
@@ -722,17 +776,24 @@ mod tests {
         ))
     }
 
-    /// `record` signed by `#active` and joined under [`resolved`].
-    fn verified(
-        record: &ServiceRecord,
-    ) -> Result<VerifiedServiceRecord, Box<dyn std::error::Error>> {
+    /// `record` signed by `#active` and joined under [`identity`]'s retained
+    /// chain, as its writer publishes it.
+    fn signed(record: &ServiceRecord) -> Result<SignedServiceRecord, Box<dyn std::error::Error>> {
         let encoded = encode_service_record(record)?;
         let signature = signature(ACTIVE, record)?;
         Ok(encode_service_record_frame(
             encoded,
             &signature,
-            &resolved()?,
+            &identity()?.retained()?,
         )?)
+    }
+
+    /// [`signed`]'s frame, decoded and verified by a reader under
+    /// [`resolved`].
+    fn verified(
+        record: &ServiceRecord,
+    ) -> Result<VerifiedServiceRecord, Box<dyn std::error::Error>> {
+        Ok(decode_service_record_frame(signed(record)?.frame())?.verify(&resolved()?)?)
     }
 
     /// A frame over hand-built field bytes, which no encoder would write.
@@ -819,12 +880,77 @@ mod tests {
     }
 
     /// The writer's join builds the frame a reader decodes and verifies to
-    /// the same value.
+    /// the record the writer signed.
     #[test]
     fn the_writers_frame_verifies_for_a_reader() -> TestResult {
-        let written = verified(&record(4, entries()))?;
+        let original = record(4, entries());
+        let written = signed(&original)?;
+        assert_eq!(written.identifier(), IDENTIFIER);
+        assert_eq!(written.sequence(), 4);
         let read = decode_service_record_frame(written.frame())?.verify(&resolved()?)?;
-        assert_eq!(read, written);
+        assert_eq!(read.frame(), written.frame());
+        assert_eq!(read.entries(), original.entries.as_slice());
+        assert_eq!(read.designated_key(), &point(ACTIVE));
+        Ok(())
+    }
+
+    /// A newly created identity signs its first record under the chain its
+    /// own log holds: the join reads no network and needs no resolution, and
+    /// its frame is the one a reader is served.
+    #[test]
+    fn a_fresh_identity_signs_its_record_with_no_network_read() -> TestResult {
+        let original = record(1, entries());
+        let written = encode_service_record_frame(
+            encode_service_record(&original)?,
+            &signature(ACTIVE, &original)?,
+            &identity()?.retained()?,
+        )?;
+        assert_eq!(written.frame(), served_frame(ACTIVE, &original)?.as_slice());
+        Ok(())
+    }
+
+    /// The writer's join refuses a record naming another identifier than
+    /// its chain's, a signature by a listed key other than the designated
+    /// one, and a record changed after it was signed.
+    #[test]
+    fn the_writers_join_refuses_another_identifier_key_or_record() -> TestResult {
+        let chain = identity()?.retained()?;
+        let other = identity_rooted_at(ROOT + 10)?.identifier;
+        let foreign = record_of(other, 4, entries());
+        assert_eq!(
+            encode_service_record_frame(
+                encode_service_record(&foreign)?,
+                &signature(ACTIVE, &foreign)?,
+                &chain,
+            ),
+            Err(ServiceRecordVerifyError::IdentifierMismatch)
+        );
+        let original = record(4, entries());
+        for signer in [ROOT, HOST] {
+            assert_eq!(
+                encode_service_record_frame(
+                    encode_service_record(&original)?,
+                    &signature(signer, &original)?,
+                    &chain,
+                ),
+                Err(ServiceRecordVerifyError::Signature(
+                    P256Error::VerificationFailed
+                )),
+                "signer {signer}"
+            );
+        }
+        let mut tampered = original.clone();
+        tampered.entries[0].service_endpoint = "wss://other.example/scp/v1".into();
+        assert_eq!(
+            encode_service_record_frame(
+                encode_service_record(&tampered)?,
+                &signature(ACTIVE, &original)?,
+                &chain,
+            ),
+            Err(ServiceRecordVerifyError::Signature(
+                P256Error::VerificationFailed
+            ))
+        );
         Ok(())
     }
 
@@ -924,7 +1050,10 @@ mod tests {
             .keys
             .retain(|entry| entry.role != EntryRole::Active);
         assert_eq!(
-            decoded.check(&IDENTIFIER, no_active.designated_service_key()),
+            decoded.check(
+                &IDENTIFIER,
+                designated_service_key(no_active.service_key_role, &no_active.keys)
+            ),
             Err(ServiceRecordVerifyError::NoDesignatedKey(
                 ServiceKeyDesignationError::NoCurrentKey
             ))
@@ -932,7 +1061,10 @@ mod tests {
         let mut host_role = key_state()?;
         host_role.service_key_role = KeyRole::Host;
         assert_eq!(
-            decoded.check(&IDENTIFIER, host_role.designated_service_key()),
+            decoded.check(
+                &IDENTIFIER,
+                designated_service_key(host_role.service_key_role, &host_role.keys)
+            ),
             Err(ServiceRecordVerifyError::NoDesignatedKey(
                 ServiceKeyDesignationError::RoleNotActive(KeyRole::Host)
             ))
@@ -947,7 +1079,7 @@ mod tests {
         let stale = signature(ACTIVE, &record(4, entries()))?;
         let next = encode_service_record(&record(5, entries()))?;
         assert_eq!(
-            encode_service_record_frame(next, &stale, &resolved()?),
+            encode_service_record_frame(next, &stale, &identity()?.retained()?),
             Err(ServiceRecordVerifyError::Signature(
                 P256Error::VerificationFailed
             ))
@@ -1065,8 +1197,7 @@ mod tests {
     fn a_record_with_no_entries_signs_decodes_and_verifies() -> TestResult {
         let none = record(1, Vec::new());
         assert_eq!(encode_service_record(&none)?.fields(), header(0).as_slice());
-        let written = verified(&none)?;
-        let read = decode_service_record_frame(written.frame())?.verify(&resolved()?)?;
+        let read = verified(&none)?;
         assert!(read.entries().is_empty());
         assert!(read.node_urls().is_empty());
         Ok(())
@@ -1132,7 +1263,7 @@ mod tests {
         let encoded = encode_service_record(&original)?;
         let high = high_s_form(&signature(ACTIVE, &original)?);
         assert_eq!(
-            encode_service_record_frame(encoded.clone(), &high, &resolved()?),
+            encode_service_record_frame(encoded.clone(), &high, &identity()?.retained()?),
             Err(ServiceRecordVerifyError::Signature(P256Error::HighS))
         );
         let mut value = encoded.fields().to_vec();
@@ -1156,7 +1287,7 @@ mod tests {
                     entry.key = bytes;
                 }
             }
-            state.designated_service_key()
+            designated_service_key(state.service_key_role, &state.keys)
         };
         let mut uncompressed_prefix = key(ACTIVE).public_key().to_compressed();
         uncompressed_prefix[0] = 0x04;
@@ -1197,9 +1328,10 @@ mod tests {
             encoded.fields().len() + SIGNATURE_LEN,
             MAX_RECORD_FRAME_VALUE_LEN
         );
-        let written = verified(&at_bound)?;
+        let written = signed(&at_bound)?;
         let read = decode_service_record_frame(written.frame())?.verify(&resolved()?)?;
-        assert_eq!(read, written);
+        assert_eq!(read.frame(), written.frame());
+        assert_eq!(read.entries(), at_bound.entries.as_slice());
         let past = record(
             1,
             vec![entry(id, entry_type, &"x".repeat(endpoint_len + 1))],
