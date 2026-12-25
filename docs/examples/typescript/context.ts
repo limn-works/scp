@@ -50,7 +50,7 @@ export async function contextExample(
       ],
       memoryScope: "ephemeral",
       mode: "Encrypted",
-      governance: "single_admin",
+      governance: { model: "single_admin" },
     };
     const ctx = await aliceNode.contextCreate(alice, JSON.stringify(params));
     console.log();

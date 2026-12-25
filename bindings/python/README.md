@@ -34,7 +34,7 @@ async def main():
         {
             "ceiling": ["messages:read", "messages:write", "context:close"],
             "memory_scope": "ephemeral",
-            "governance": "single_admin",
+            "governance": {"model": "single_admin"},
         },
     )
     print(f"Context: {ctx.context_id} ({ctx.state})")

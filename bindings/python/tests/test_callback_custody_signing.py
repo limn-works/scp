@@ -43,7 +43,7 @@ def scp(sqlite_scp):  # type: ignore[no-untyped-def]
 _GOVERNANCE_PARAMS = {
     "ceiling": ["governance:propose", "member:ban", "messages:read", "messages:write"],
     "memory_scope": "ephemeral",
-    "governance": "single_admin",
+    "governance": {"model": "single_admin"},
 }
 
 # Every bridge call must finish well inside the 30-second signing budget.
@@ -109,6 +109,7 @@ async def test_governance_propose_signs_through_a_python_provider(scp) -> None:
 # send carries a signed broadcast envelope. The loopback transport delivers the
 # envelope without a relay.
 _BROADCAST_PARAMS = {
+    "governance": {"model": "single_admin"},
     "ceiling": ["messages:read", "messages:write"],
     "memory_scope": "full",
     "mode": "broadcast",

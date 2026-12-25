@@ -420,7 +420,10 @@ describe("SCP forwarder dispatch (mountMockScp)", () => {
     );
 
     const identity = await createInMemoryIdentity(scp);
-    const paramsJson = JSON.stringify({ ceiling: ["messages:read"] });
+    const paramsJson = JSON.stringify({
+      governance: { model: "single_admin" },
+      ceiling: ["messages:read"],
+    });
     const ctx = await scp.contextCreate(identity, paramsJson);
 
     expect(ctx.contextId).toBe("ctx-created-42");
@@ -1102,7 +1105,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const identity = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["messages:read", "messages:write"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          ceiling: ["messages:read", "messages:write"],
+        }),
       );
       expect(ctx.contextId).toBeTruthy();
       expect(typeof ctx.contextId).toBe("string");
@@ -1115,7 +1121,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const joiner = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(
         creator,
-        JSON.stringify({ ceiling: ["messages:read", "role:assign"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          ceiling: ["messages:read", "role:assign"],
+        }),
       );
       await scp.contextJoin(ctx, joiner.did);
       expect(await scp.contextMemberCount(ctx)).toBe(2);
@@ -1125,7 +1134,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const identity = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["messages:read", "messages:write"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          ceiling: ["messages:read", "messages:write"],
+        }),
       );
       const payload = new TextEncoder().encode("hello via SCP class");
       await scp.contextSend(ctx, identity.did, payload);
@@ -1138,7 +1150,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
         admin,
         JSON.stringify({
           ceiling: ["messages:read", "member:invite", "role:assign"],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
         }),
       );
       await scp.contextJoin(ctx, member.did);
@@ -1153,7 +1165,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
         admin,
         JSON.stringify({
           ceiling: ["messages:read", "context:close"],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
         }),
       );
       await scp.contextClose(ctx, admin.did);
@@ -1170,14 +1182,20 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
     it("scp.contextIsMember returns true for the creator, false for an outsider", async () => {
       const identity = await createInMemoryIdentity(scp);
       const outsider = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(identity, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await scp.contextCreate(
+        identity,
+        JSON.stringify({ governance: { model: "single_admin" }, ceiling: ["messages:read"] }),
+      );
       expect(await scp.contextIsMember(ctx, identity.did)).toBe(true);
       expect(await scp.contextIsMember(ctx, outsider.did)).toBe(false);
     });
 
     it("scp.contextMemberDids lists the creator DID", async () => {
       const identity = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(identity, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await scp.contextCreate(
+        identity,
+        JSON.stringify({ governance: { model: "single_admin" }, ceiling: ["messages:read"] }),
+      );
       const dids = await scp.contextMemberDids(ctx);
       expect(dids).toContain(identity.did);
     });
@@ -1186,7 +1204,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const identity = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["messages:read"], governance: "single_admin" }),
+        JSON.stringify({ ceiling: ["messages:read"], governance: { model: "single_admin" } }),
       );
       const role = await scp.contextMemberRole(ctx, identity.did);
       expect(role).toBe("Admin");
@@ -1200,14 +1218,14 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
           identity,
           JSON.stringify({
             ceiling: ["messages:read"],
-            governance: "does_not_exist",
+            governance: { model: "does_not_exist" },
           }),
         );
       } catch (e) {
         govErr = e;
       }
       expect(govErr).toBeInstanceOf(Error);
-      expect((govErr as Error).message).toMatch(/unsupported governance|governance/);
+      expect((govErr as Error).message).toMatch(/unsupported model "does_not_exist"/);
     });
 
     it("Broadcast-mode contextCreate produces a usable handle", async () => {
@@ -1215,6 +1233,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const ctx = await scp.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
           ceiling: ["messages:read"],
           mode: "Broadcast",
           memoryScope: "full",
@@ -1230,7 +1249,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const identity = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["messages:read", "messages:write", "context:close"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          ceiling: ["messages:read", "messages:write", "context:close"],
+        }),
       );
       await scp.contextClose(ctx, identity.did);
       let closedSendErr: unknown;
@@ -1249,7 +1271,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
         admin,
         JSON.stringify({
           ceiling: ["messages:read", "member:invite", "role:assign", "context:close"],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
         }),
       );
       await scp.contextJoin(ctx, member.did);
@@ -1276,7 +1298,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
     it("scp.ucanMint returns a token with the requested capability URI", async () => {
       const admin = await createInMemoryIdentity(scp);
       const member = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await scp.contextCreate(
+        admin,
+        JSON.stringify({ governance: { model: "single_admin" }, ceiling: ["messages:read"] }),
+      );
       const raw = (await scp.ucanMint(ctx, member.did, ["messages:read"])) as {
         encoded: string;
         capabilities: string[];
@@ -1290,7 +1315,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
     it("scp.ucanValidate accepts a minted token for its granted capability", async () => {
       const admin = await createInMemoryIdentity(scp);
       const member = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await scp.contextCreate(
+        admin,
+        JSON.stringify({ governance: { model: "single_admin" }, ceiling: ["messages:read"] }),
+      );
       const token = (await scp.ucanMint(ctx, member.did, ["messages:read"])) as {
         encoded: string;
         capabilities: string[];
@@ -1304,7 +1332,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
     it("scp.ucanValidate rejects a capability that was not granted", async () => {
       const admin = await createInMemoryIdentity(scp);
       const member = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await scp.contextCreate(
+        admin,
+        JSON.stringify({ governance: { model: "single_admin" }, ceiling: ["messages:read"] }),
+      );
       const token = (await scp.ucanMint(ctx, member.did, ["messages:read"])) as {
         encoded: string;
       };
@@ -1320,7 +1351,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
     it("scp.ucanValidate rejects a token a second time (ADR-016 step 9 nonce replay)", async () => {
       const admin = await createInMemoryIdentity(scp);
       const member = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await scp.contextCreate(
+        admin,
+        JSON.stringify({ governance: { model: "single_admin" }, ceiling: ["messages:read"] }),
+      );
       const token = (await scp.ucanMint(ctx, member.did, ["messages:read"])) as {
         encoded: string;
         capabilities: string[];
@@ -1341,7 +1375,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
     it("scp.ucanRevoke causes subsequent validation to fail", async () => {
       const admin = await createInMemoryIdentity(scp);
       const member = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await scp.contextCreate(
+        admin,
+        JSON.stringify({ governance: { model: "single_admin" }, ceiling: ["messages:read"] }),
+      );
       const token = (await scp.ucanMint(ctx, member.did, ["messages:read"])) as {
         encoded: string;
         capabilities: string[];
@@ -1363,7 +1400,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const delegate = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(
         admin,
-        JSON.stringify({ ceiling: ["messages:read", "messages:write"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          ceiling: ["messages:read", "messages:write"],
+        }),
       );
       const parent = (await scp.ucanMint(ctx, member.did, ["messages:read", "messages:write"])) as {
         encoded: string;
@@ -1379,7 +1419,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const admin = await createInMemoryIdentity(scp);
       const member = await createInMemoryIdentity(scp);
       const other = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await scp.contextCreate(
+        admin,
+        JSON.stringify({ governance: { model: "single_admin" }, ceiling: ["messages:read"] }),
+      );
       const token = (await scp.ucanMint(ctx, member.did, ["messages:read"])) as {
         encoded: string;
       };
@@ -1437,7 +1480,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const identity = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["outlet:register"] }),
+        JSON.stringify({ governance: { model: "single_admin" }, ceiling: ["outlet:register"] }),
       );
       const outletId = await scp.outletRegister(
         ctx,
@@ -1456,7 +1499,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const member = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(
         admin,
-        JSON.stringify({ ceiling: ["outlet:register", "outlet:call:*"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          ceiling: ["outlet:register", "outlet:call:*"],
+        }),
       );
       await scp.contextJoin(ctx, member.did);
       const outletId = await scp.outletRegister(
@@ -1483,7 +1529,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const outsider = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(
         admin,
-        JSON.stringify({ ceiling: ["outlet:register", "outlet:call:*"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          ceiling: ["outlet:register", "outlet:call:*"],
+        }),
       );
       const outletId = await scp.outletRegister(
         ctx,
@@ -1506,7 +1555,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const identity = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["outlet:register"] }),
+        JSON.stringify({ governance: { model: "single_admin" }, ceiling: ["outlet:register"] }),
       );
       const outletId = await scp.outletRegister(
         ctx,
@@ -1546,6 +1595,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const ctx = await scp.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
           ceiling: ["messages:read", "messages:write"],
           mode: "Broadcast",
           memoryScope: "full",
@@ -1651,7 +1701,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
 
     it("scp.contextBroadcastSubscriberCount returns null for an encrypted context", async () => {
       const identity = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(identity, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await scp.contextCreate(
+        identity,
+        JSON.stringify({ governance: { model: "single_admin" }, ceiling: ["messages:read"] }),
+      );
       // Encrypted mode (the default) — subscriber count is a broadcast-only
       // notion. The bridge returns null to indicate inapplicability.
       const count = await scp.contextBroadcastSubscriberCount(ctx);
@@ -1715,7 +1768,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
             "member:invite",
             "governance:propose",
           ],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
         }),
       );
       await scp.contextJoin(ctx, member.did);
@@ -1750,7 +1803,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
             "role:assign",
             "governance:propose",
           ],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
         }),
       );
       await scp.contextJoin(ctx, member.did);
@@ -1770,7 +1823,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const admin = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(
         admin,
-        JSON.stringify({ ceiling: ["messages:read"], governance: "single_admin" }),
+        JSON.stringify({ ceiling: ["messages:read"], governance: { model: "single_admin" } }),
       );
       let threw = false;
       try {
@@ -1785,7 +1838,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const admin = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(
         admin,
-        JSON.stringify({ ceiling: ["messages:read"], governance: "single_admin" }),
+        JSON.stringify({ ceiling: ["messages:read"], governance: { model: "single_admin" } }),
       );
       const listJson = await scp.contextGovernanceListProposals(ctx);
       const list = JSON.parse(listJson);
@@ -1802,7 +1855,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
   describe("Event log (real NAPI)", () => {
     it("scp.eventLogQuery returns at least one event after create", async () => {
       const identity = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(identity, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await scp.contextCreate(
+        identity,
+        JSON.stringify({ governance: { model: "single_admin" }, ceiling: ["messages:read"] }),
+      );
       const events = await scp.eventLogQuery(ctx);
       expect(events.length).toBeGreaterThanOrEqual(1);
       const first = events[0] as { eventType: string; actorDid: string };
@@ -1818,6 +1874,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const ctx = await scp.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
           ceiling: ["messages:read", "messages:write", "member:invite", "role:assign"],
         }),
       );
@@ -1849,7 +1906,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
 
     it("scp.eventLogVerify confirms an inclusion proof against leaf 0 (snake_case key)", async () => {
       const identity = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(identity, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await scp.contextCreate(
+        identity,
+        JSON.stringify({ governance: { model: "single_admin" }, ceiling: ["messages:read"] }),
+      );
       // Rust serde expects snake_case on the claim JSON. The SCP surface
       // does not transform the argument, so the caller must pass
       // `leaf_index` directly.
@@ -1863,7 +1923,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
 
     it("scp.eventLogCheckpoint returns a merkleRoot + event count", async () => {
       const identity = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(identity, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await scp.contextCreate(
+        identity,
+        JSON.stringify({ governance: { model: "single_admin" }, ceiling: ["messages:read"] }),
+      );
       // At the raw NAPI surface, the checkpoint struct keys use napi
       // camelCase directly (`merkleRoot`). The Bridge wrapper in
       // `internal/native.ts` surfaces the same `merkleRoot` key on the
@@ -1882,7 +1945,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
 
     it("scp.eventLogCheckpointByDid accepts a DID string and returns the same shape", async () => {
       const identity = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(identity, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await scp.contextCreate(
+        identity,
+        JSON.stringify({ governance: { model: "single_admin" }, ceiling: ["messages:read"] }),
+      );
       const checkpoint = scp.eventLogCheckpointByDid(ctx, identity.did, 0) as {
         merkleRoot: string;
         eventCount: number;
@@ -1893,7 +1959,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
 
     it("scp.contextDrainEvents returns events and is idempotent on a second call", async () => {
       const identity = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(identity, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await scp.contextCreate(
+        identity,
+        JSON.stringify({ governance: { model: "single_admin" }, ceiling: ["messages:read"] }),
+      );
       const first = await scp.contextDrainEvents(ctx);
       expect(Array.isArray(first)).toBe(true);
       const second = await scp.contextDrainEvents(ctx);
@@ -1910,7 +1979,11 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const identity = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["messages:read"], ttlSeconds: 3600 }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          ceiling: ["messages:read"],
+          ttlSeconds: 3600,
+        }),
       );
       // Should not throw — the context is not yet expired so this
       // reports "still active".
@@ -1927,7 +2000,11 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const identity = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["messages:read"], memoryScope: "ephemeral" }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          ceiling: ["messages:read"],
+          memoryScope: "ephemeral",
+        }),
       );
       const bytes = await scp.contextExport(ctx);
       expect(bytes).toBeInstanceOf(Uint8Array);
@@ -1939,6 +2016,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const ctx = await scp.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
           ceiling: ["messages:read", "context:close"],
           memoryScope: "ephemeral",
         }),
@@ -1974,7 +2052,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       // action). Direct mutation is rejected. This is a protocol-level
       // guarantee; the test pins the fail-closed path.
       const identity = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(identity, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await scp.contextCreate(
+        identity,
+        JSON.stringify({ governance: { model: "single_admin" }, ceiling: ["messages:read"] }),
+      );
       const policy = JSON.stringify({
         locked: false,
         cost_schedule: { currency: [85, 83, 68, 0] },
@@ -1989,7 +2070,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
 
     it("scp.contextGetEconomicPolicy returns null when none is set", async () => {
       const identity = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(identity, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await scp.contextCreate(
+        identity,
+        JSON.stringify({ governance: { model: "single_admin" }, ceiling: ["messages:read"] }),
+      );
       expect(scp.contextGetEconomicPolicy(ctx)).toBeNull();
     });
 
@@ -2053,7 +2137,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
         try {
           await other.contextCreate(
             identity,
-            JSON.stringify({ ceiling: ["messages:read"], governance: "single_admin" }),
+            JSON.stringify({ ceiling: ["messages:read"], governance: { model: "single_admin" } }),
           );
         } catch (err) {
           threw = true;
@@ -2071,7 +2155,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
         const ours = await createInMemoryIdentity(scp);
         const ourCtx = await scp.contextCreate(
           ours,
-          JSON.stringify({ ceiling: ["messages:read", "messages:write"] }),
+          JSON.stringify({
+            governance: { model: "single_admin" },
+            ceiling: ["messages:read", "messages:write"],
+          }),
         );
         // Cross the handle into the other SCP.
         let threw = false;
@@ -2093,7 +2180,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
         const ours = await createInMemoryIdentity(scp);
         const ourCtx = await scp.contextCreate(
           ours,
-          JSON.stringify({ ceiling: ["messages:read"], governance: "single_admin" }),
+          JSON.stringify({ ceiling: ["messages:read"], governance: { model: "single_admin" } }),
         );
         let threw = false;
         try {
@@ -2127,7 +2214,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
             "role:assign",
             "context:close",
           ],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
           memoryScope: "ephemeral",
         }),
       );
@@ -2155,7 +2242,10 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const member = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(
         admin,
-        JSON.stringify({ ceiling: ["messages:read", "messages:write"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          ceiling: ["messages:read", "messages:write"],
+        }),
       );
       const token = (await scp.ucanMint(ctx, member.did, ["messages:read"])) as {
         encoded: string;
@@ -2179,6 +2269,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const ctx = await scp.contextCreate(
         author,
         JSON.stringify({
+          governance: { model: "single_admin" },
           ceiling: ["messages:read", "messages:write"],
           mode: "Broadcast",
           memoryScope: "full",

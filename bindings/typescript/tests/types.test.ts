@@ -16,6 +16,7 @@ import type {
   DIDDocument,
   Event,
   GovernanceActionResult,
+  GovernancePolicy,
   MemberRole,
   Message,
   OutletDefinition,
@@ -71,6 +72,7 @@ describe("type definitions", () => {
   it("ContextParams has required ceiling field", () => {
     const params: ContextParams = {
       ceiling: ["messages:read", "messages:write"],
+      governance: { model: "single_admin" },
     };
     expect(params.ceiling).toHaveLength(2);
   });
@@ -80,8 +82,29 @@ describe("type definitions", () => {
     // because the directive below would then be unused. The real-addon test
     // in real-napi.test.ts checks the runtime rejection.
     // @ts-expect-error `ceiling` is required (construction.md M2).
-    const params: ContextParams = { mode: "Encrypted" };
+    const params: ContextParams = { mode: "Encrypted", governance: { model: "single_admin" } };
     expect(params.ceiling).toBeUndefined();
+  });
+
+  it("ContextParams rejects an omitted governance policy at compile time", () => {
+    // Type-level, as above: governance is a required choice with no default
+    // (construction.md, spec 05 §5.13.3).
+    // @ts-expect-error `governance` is required.
+    const params: ContextParams = { ceiling: ["messages:read"] };
+    expect(params.governance).toBeUndefined();
+  });
+
+  it("GovernancePolicy threshold requires every field at compile time", () => {
+    const policy: GovernancePolicy = {
+      model: "threshold",
+      signers: ["did:dht:a"],
+      threshold: 1,
+      votingWindowSecs: 86_400,
+    };
+    expect(policy.model).toBe("threshold");
+    // @ts-expect-error a threshold policy without its voting window is refused.
+    const missing: GovernancePolicy = { model: "threshold", signers: ["did:dht:a"], threshold: 1 };
+    expect(missing.model).toBe("threshold");
   });
 
   it("ContextParams accepts all optional fields", () => {
@@ -89,7 +112,7 @@ describe("type definitions", () => {
       ceiling: ["messages:read"],
       ttl: 300,
       memoryScope: "ephemeral",
-      governance: "single_admin",
+      governance: { model: "single_admin" },
       mode: "Encrypted",
       ceilingPolicy: "immutable",
     };

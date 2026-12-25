@@ -90,7 +90,7 @@ suite.describe("A+ Full-stack encrypt/decrypt roundtrip", (addon) => {
             "governance:propose",
             "context:close",
           ],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
         }),
       );
 
@@ -143,7 +143,7 @@ suite.describe("A+ Full-stack encrypt/decrypt roundtrip", (addon) => {
             "governance:propose",
             "context:close",
           ],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
         }),
       );
 

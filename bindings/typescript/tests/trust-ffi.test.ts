@@ -174,7 +174,7 @@ suite.describe("Trust FFI call-through", (scp) => {
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "governance:propose"],
           memoryScope: "ephemeral",
-          governance: "single_admin",
+          governance: { model: "single_admin" },
           capabilityRequirements: requirements,
         }),
       );
@@ -339,7 +339,11 @@ suite.describe("Trust FFI call-through", (scp) => {
       try {
         await live.contextCreate(
           creator,
-          JSON.stringify({ ceiling: ["messages:read"], capabilityRequirements: wire }),
+          JSON.stringify({
+            governance: { model: "single_admin" },
+            ceiling: ["messages:read"],
+            capabilityRequirements: wire,
+          }),
         );
       } catch (e) {
         caught = e;
