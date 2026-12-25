@@ -76,6 +76,57 @@ export function outletCall(outletId: string): string {
 // Context
 // ---------------------------------------------------------------------------
 
+/**
+ * A context's governance policy (spec 05 §5.13.3, "Governance policy"), as
+ * {@link ContextParams.governance} takes it. Every field is required.
+ *
+ * - `single_admin`: the creator governs alone; the bridge names the creating
+ *   identity as admin.
+ * - `threshold`: `threshold` of `signers` approve. Creation sorts the signers
+ *   and refuses a repeated one.
+ * - `majority`: a majority of the members holding `governance:vote` approve,
+ *   with at least `minParticipationBps` of them voting.
+ * - `unanimity`: every member holding `governance:vote` approves.
+ *
+ * `votingWindowSecs` lies in `300..=604800`.
+ */
+export type GovernancePolicy =
+  | { readonly model: "single_admin" }
+  | {
+      readonly model: "threshold";
+      readonly signers: readonly string[];
+      readonly threshold: number;
+      readonly votingWindowSecs: number;
+    }
+  | {
+      readonly model: "majority";
+      readonly votingWindowSecs: number;
+      readonly minParticipationBps: number;
+    }
+  | { readonly model: "unanimity"; readonly votingWindowSecs: number };
+
+/**
+ * The governance model as pre-join structural metadata shows it (spec 05
+ * §5.7): the policy without the `SingleAdmin` admin, in the Rust core's
+ * externally tagged form.
+ */
+export type PublicGovernanceModel =
+  | "SingleAdmin"
+  | {
+      readonly Threshold: {
+        readonly signers: readonly string[];
+        readonly threshold: number;
+        readonly voting_window_secs: number;
+      };
+    }
+  | {
+      readonly Majority: {
+        readonly voting_window_secs: number;
+        readonly min_participation_bps: number;
+      };
+    }
+  | { readonly Unanimity: { readonly voting_window_secs: number } };
+
 /** Parameters for creating a new SCP context. */
 export interface ContextParams {
   /**
@@ -95,8 +146,12 @@ export interface ContextParams {
   readonly ttl?: number;
   /** Memory scope for context data retention. */
   readonly memoryScope?: "ephemeral" | "summary" | "full";
-  /** Governance model for the context. */
-  readonly governance?: "single_admin" | "threshold" | "majority" | "unanimity";
+  /**
+   * Governance policy for the context (spec 05 §5.13.3). Required: the
+   * bridge refuses params JSON without it with `SCP-VALID-7000`, and no
+   * policy is substituted.
+   */
+  readonly governance: GovernancePolicy;
   /** Context mode: encrypted MLS group or broadcast. */
   readonly mode?: "Encrypted" | "Broadcast";
   /** Ceiling policy: immutable or governed. */

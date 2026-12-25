@@ -362,7 +362,11 @@ class TestInviteMemberRealFfi:
         creator = await create_in_memory_identity(scp)
         await scp.context_create(
             creator.did,
-            {"mode": "encrypted", "governance": "single_admin", "ceiling": ["member:invite"]},
+            {
+                "mode": "encrypted",
+                "governance": {"model": "single_admin"},
+                "ceiling": ["member:invite"],
+            },
         )
 
         unknown_ctx = "d" * 64
@@ -401,7 +405,7 @@ class TestInviteMemberRealFfi:
             creator.did,
             {
                 "mode": "encrypted",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
                 "ceiling": [
                     "messages:read",
                     "messages:write",
@@ -445,7 +449,7 @@ class TestInviteMemberRealFfi:
 
     # NOTE: the governed-context refusal (`invite_member` raising for a voting
     # context) is NOT exercisable through this SDK: the PyO3 bridge accepts only
-    # `governance: "single_admin"` at `context_create` (a voting context cannot be
+    # `governance: { model: "single_admin" }` at `context_create` (a voting context cannot be
     # stood up here), so the runtime's voting-context `Err` path has no reachable
     # SDK entry point. It is covered at the runtime layer
     # (`spawn_from_welcome_tests::invite_member_into_voting_context_is_rejected`).

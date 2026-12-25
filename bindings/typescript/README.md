@@ -32,7 +32,7 @@ const ctx = await scp.contextCreate(
   JSON.stringify({
     ceiling: ["messages:read", "messages:write", "context:close"],
     memoryScope: "ephemeral",
-    governance: "single_admin",
+    governance: { model: "single_admin" },
   }),
 );
 console.log(`Context: ${ctx.contextId}`);
@@ -109,7 +109,7 @@ try {
     JSON.stringify({
       ceiling: ["messages:read"],
       memoryScope: "ephemeral",
-      governance: "dictator",
+      governance: { model: "dictator" },
     }),
   );
 } catch (e) {

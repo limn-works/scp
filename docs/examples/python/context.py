@@ -64,7 +64,7 @@ async def main() -> None:
                     Capability.GOVERNANCE_PROPOSE.value,
                 ],
                 "memory_scope": MemoryScope.EPHEMERAL.value,
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         print()

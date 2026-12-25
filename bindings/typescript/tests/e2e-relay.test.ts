@@ -178,7 +178,7 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         alice,
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "member:invite", "role:assign"],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
           memoryScope: "ephemeral",
         }),
       );
@@ -220,7 +220,7 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         alice,
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "member:invite", "role:assign"],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
           memoryScope: "ephemeral",
         }),
       );
@@ -253,7 +253,7 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         alice,
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "member:invite", "role:assign"],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
           memoryScope: "ephemeral",
         }),
       );
@@ -291,7 +291,7 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         alice,
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "member:invite", "role:assign"],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
           memoryScope: "ephemeral",
         }),
       );
@@ -316,7 +316,7 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         alice,
         JSON.stringify({
           ceiling: ["messages:read", "messages:write"],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
           memoryScope: "ephemeral",
         }),
       );
@@ -339,7 +339,7 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         alice,
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "context:close"],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
           memoryScope: "ephemeral",
         }),
       );
@@ -371,7 +371,7 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         alice,
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "context:close"],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
           memoryScope: "ephemeral",
         }),
       );
@@ -403,7 +403,7 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         alice,
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "context:close"],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
           memoryScope: "ephemeral",
         }),
       );
@@ -454,7 +454,7 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
             "role:assign",
             "member:remove",
           ],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
           memoryScope: "ephemeral",
         }),
       );
@@ -488,7 +488,7 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
             "member:remove",
             "role:assign",
           ],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
           memoryScope: "ephemeral",
         }),
       );
@@ -526,7 +526,7 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
             "role:assign",
             "context:close",
           ],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
           memoryScope: "ephemeral",
         }),
       );
@@ -558,7 +558,7 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         alice,
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "context:close"],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
           memoryScope: "ephemeral",
         }),
       );
@@ -584,7 +584,7 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         alice,
         JSON.stringify({
           ceiling: ["messages:read"],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
           memoryScope: "ephemeral",
         }),
       );

@@ -24,6 +24,7 @@ import type { BridgeContextHandle } from "./internal/bridge";
 import type { OutletStreamNative } from "./outlets";
 import { Outlets } from "./outlets";
 import { __getNativeScp, type SCP } from "./scp";
+import type { PublicGovernanceModel } from "./types";
 
 // ---------------------------------------------------------------------------
 // EconomicPolicy schema validation (§19.3, ADR-034)
@@ -410,7 +411,7 @@ export interface StructuralMetadata {
   ceiling: string[];
   ceiling_policy: string;
   roles: unknown[];
-  governance: string;
+  governance: PublicGovernanceModel;
   ttl: number | null;
   promotion_policy: string;
   memory_scope: string;

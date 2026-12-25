@@ -63,7 +63,7 @@ CEILING_JSON = json.dumps(
             "governance:propose",
             "context:close",
         ],
-        "governance": "single_admin",
+        "governance": {"model": "single_admin"},
     }
 )
 
