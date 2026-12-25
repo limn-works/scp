@@ -1905,8 +1905,10 @@ jobs:
           # of their own.
           cargo clippy -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing --all-targets -- -D warnings
           cargo clippy -p scp-testing --features sync,combined --all-targets -- -D warnings
-          # `context-store` compiles scp-runtime-core's sealed context store, which
-          # no workspace member enables yet, so the workspace clippy never builds it.
+          # `context-store` compiles scp-runtime-core's sealed context store and its
+          # context host. This step lints the crate with only its own
+          # `context-store` and `testing` features, so a dependency that only
+          # another crate's feature enables fails here.
           cargo clippy -p scp-runtime-core --features context-store,testing --all-targets -- -D warnings
       # The next four steps held one step of nine commands on one leg, which ran
       # 365 to 405 s and was the second-slowest job of every Rust run. Each

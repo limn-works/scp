@@ -870,8 +870,9 @@
       "files": [
         "crates/scp-node/src/host/mod.rs",
         "crates/scp-node/src/host/start.rs",
-        "crates/scp-runtime-lifecycle/src/handler.rs",
-        "crates/scp-runtime-lifecycle/src/helpers.rs",
+        "crates/scp-runtime-lifecycle/src/running/handler.rs",
+        "crates/scp-runtime-lifecycle/src/running/helpers.rs",
+        "crates/scp-runtime-core/src/context/host/supervisor.rs",
         "crates/scp-ffi/src/context.rs",
         "crates/scp-ffi/napi/src/context.rs",
         "crates/scp-ffi/uniffi/src/bridge.rs",
@@ -892,7 +893,9 @@
         "A host key that stops being `Current` or assigned stops submissions with a typed error to the host.",
         "`scp_node::host::start_context` reaches the lifecycle domain helper, and `pipeline_wiring.rs` asserts that step.",
         "`context_start`, `context_stop` and `host_key_generate` are exported on PyO3, napi and UniFFI (macOS), wrapped in Python, TypeScript-on-Node, Swift macOS and Kotlin JVM, and listed as three host rows in the capability matrix.",
-        "A running context persists every object it stores through the sealed store of RCTX-016: `start_context` creates its store only through `create_context_store` and opens it only through `open_context_store`, and keeps no running-context state in any other `Storage`; `pipeline_wiring.rs` asserts both calls (`start_context_persists_through_sealed_store`)."
+        "A running context persists every object it stores through the sealed store of RCTX-016: `start_context` creates its store only through `create_context_store` and opens it only through `open_context_store`, and keeps no running-context state in any other `Storage`; `pipeline_wiring.rs` asserts both calls (`start_context_persists_through_sealed_store`).",
+        "A running context whose actor panics after its start completed respawns through a `Resume` start under ADR-049 (actor per context) Decision 10's budget: three crashes within a sliding 60 seconds poison it, and a failed respawn counts as a crash. The host answers a stop of a poisoned context with `ContextPoisoned`, and a stop or start of a context whose respawn failed or is running with `ActorCrashed`; a start of a crashed or poisoned context that succeeds clears its crash record. A panic before the start completed, or after the host sent `Stop`, is not respawned. Until RCTX-021 builds the rebuild, every respawn refuses with `RebuildRequired` and counts as a failed respawn (`crashed_running_context_respawns_by_resume`, `failed_respawn_counts_as_crash`, `third_crash_in_window_poisons`).",
+        "The context host carries the start check's result to the running context's actor: `RunningContextDomain` declares its start input type, `RunningContextStart` holds the open store and that input and no genesis hash, the host keys each running context by its store's genesis hash, and only `check_start` builds the lifecycle domain's input."
       ],
       "actionItems": [
         "Add `scp_node::host::start_context` with the three start modes and the start checks.",
@@ -919,6 +922,10 @@
         {
           "file": ".docs/specs/05-contexts.md",
           "section": "### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures"
+        },
+        {
+          "file": ".docs/adrs/ADR-049-actor-per-context.md",
+          "section": "### 10. Actor panic recovery"
         }
       ],
       "details": {}
