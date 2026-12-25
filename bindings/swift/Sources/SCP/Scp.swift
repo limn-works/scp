@@ -611,6 +611,10 @@ public extension SCP {
     }
 
     /// Forwards to ``Scp/contextSubscribe`` on ``inner``.
+    ///
+    /// - Throws: ``ScpError/Context(msg:code:)`` with code `"SCP-CTX-2147"` on
+    ///   an active context, because the bridge has no path that delivers
+    ///   messages yet. The listener is never called.
     func contextSubscribe(handle: ContextHandle, listener: MessageListener) async throws {
         try await inner.contextSubscribe(handle: handle, listener: listener)
     }

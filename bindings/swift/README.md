@@ -89,10 +89,10 @@ See [`examples/`](./examples/) for runnable code:
 
 | File | Description |
 |------|-------------|
-| `BasicMessaging.swift` | Create identity, context, send/receive messages |
+| `BasicMessaging.swift` | Create identity, context, send/receive messages. Sending to a second member and receiving do not work yet; see the file header |
 | `OutletInvocation.swift` | Register and invoke a outlet with test vectors |
 | `McpIntegration.swift` | Expose SCP outlets via MCP JSON-RPC server |
-| `MultiAgent.swift` | Coordinate multiple agents in a shared context |
+| `MultiAgent.swift` | Coordinate multiple agents in a shared context. Messaging between them does not work yet; see the file header |
 
 ## Error Handling
 

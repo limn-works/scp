@@ -889,7 +889,13 @@ class SCP internal constructor(
             inviteeKeyPackage = inviteeKeyPackage,
         )
 
-    /** Forwards to [NativeScp.contextSubscribe] on [inner]. */
+    /**
+     * Forwards to [NativeScp.contextSubscribe] on [inner].
+     *
+     * On an active context it throws [uniffi.scp.ScpException.Context] with code
+     * `SCP-CTX-2147`, because the bridge has no path that delivers messages yet.
+     * The listener is never called.
+     */
     suspend fun contextSubscribe(
         handle: ContextHandle,
         listener: MessageListener,

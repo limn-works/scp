@@ -38,6 +38,7 @@ identity creations a shipped build refuses.
   `inviteMember(identity:contextId:inviteeDid:inviteeKeyPackage:)` and
   `contextJoinFromWelcome(identity:sealed:reservationId:)`
 - Connect to a relay with `configureRelayTransport(relayUrl:localDid:)`, then send
-  with `contextSend` and receive with `contextSubscribe`
+  with `contextSend`. `contextSubscribe`, the receive call, throws `SCP-CTX-2147`
+  until the SDK has a receive path
 - Register an outlet with `outletRegister(handle:definition:)`
 - See `docs/examples/swift/` for more detailed examples
