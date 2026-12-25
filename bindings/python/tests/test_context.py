@@ -158,7 +158,11 @@ class TestScpContextCreate:
         native.context_create.return_value = native_context_handle()
         scp = _make_scp(native)
 
-        ctx = await SCP.context_create(scp, "did:dht:z6MkAlice", {"ceiling": ["messages:read"]})
+        ctx = await SCP.context_create(
+            scp,
+            "did:dht:z6MkAlice",
+            {"governance": {"model": "single_admin"}, "ceiling": ["messages:read"]},
+        )
 
         assert isinstance(ctx, Context)
         assert ctx.context_id == "ctx-test-abc123"
@@ -177,7 +181,7 @@ class TestScpContextCreate:
             "outlets": [],
             "ttl": 300.0,
             "memory_scope": "full",
-            "governance": "single_admin",
+            "governance": {"model": "single_admin"},
             "mode": "encrypted",
             "ceiling_policy": "immutable",
             "promotion_policy": "no_promotion",
@@ -202,7 +206,11 @@ class TestScpContextCreate:
         await SCP.context_create(
             scp,
             "did:dht:z6MkAlice",
-            {"ceiling": [], "template_id": "PublicBroadcast"},
+            {
+                "governance": {"model": "single_admin"},
+                "ceiling": [],
+                "template_id": "PublicBroadcast",
+            },
         )
 
         params = native.context_create.call_args[0][1]
@@ -215,7 +223,11 @@ class TestScpContextCreate:
         native.context_create.return_value = native_context_handle()
         scp = _make_scp(native)
 
-        await SCP.context_create(scp, "did:dht:z6MkAlice", {"ceiling": [], "mode": "broadcast"})
+        await SCP.context_create(
+            scp,
+            "did:dht:z6MkAlice",
+            {"governance": {"model": "single_admin"}, "ceiling": [], "mode": "broadcast"},
+        )
         assert native.context_create.call_args[0][1]["mode"] == "broadcast"
 
     async def test_passes_ceiling_policy(self) -> None:
@@ -226,7 +238,9 @@ class TestScpContextCreate:
         scp = _make_scp(native)
 
         await SCP.context_create(
-            scp, "did:dht:z6MkAlice", {"ceiling": [], "ceiling_policy": "governed"}
+            scp,
+            "did:dht:z6MkAlice",
+            {"governance": {"model": "single_admin"}, "ceiling": [], "ceiling_policy": "governed"},
         )
         assert native.context_create.call_args[0][1]["ceiling_policy"] == "governed"
 
@@ -238,7 +252,13 @@ class TestScpContextCreate:
         scp = _make_scp(native)
 
         await SCP.context_create(
-            scp, "did:dht:z6MkAlice", {"ceiling": [], "promotion_policy": "promotable"}
+            scp,
+            "did:dht:z6MkAlice",
+            {
+                "governance": {"model": "single_admin"},
+                "ceiling": [],
+                "promotion_policy": "promotable",
+            },
         )
         assert native.context_create.call_args[0][1]["promotion_policy"] == "promotable"
 
@@ -251,7 +271,9 @@ class TestScpContextCreate:
 
         ep_json = '{"locked": false, "cost_schedule": {}}'
         await SCP.context_create(
-            scp, "did:dht:z6MkAlice", {"ceiling": [], "economic_policy": ep_json}
+            scp,
+            "did:dht:z6MkAlice",
+            {"governance": {"model": "single_admin"}, "ceiling": [], "economic_policy": ep_json},
         )
         assert native.context_create.call_args[0][1]["economic_policy"] == ep_json
 
@@ -266,7 +288,11 @@ class TestScpContextCreate:
         await SCP.context_create(
             scp,
             "did:dht:z6MkAlice",
-            {"ceiling": [], "allow_automatic_access_revocation": True},
+            {
+                "governance": {"model": "single_admin"},
+                "ceiling": [],
+                "allow_automatic_access_revocation": True,
+            },
         )
         params = native.context_create.call_args[0][1]
         assert params["allow_automatic_access_revocation"] is True
@@ -282,7 +308,11 @@ class TestScpContextCreate:
         await SCP.context_create(
             scp,
             "did:dht:z6MkAlice",
-            {"ceiling": [], "consequence_rules": json.dumps([])},
+            {
+                "governance": {"model": "single_admin"},
+                "ceiling": [],
+                "consequence_rules": json.dumps([]),
+            },
         )
         params = native.context_create.call_args[0][1]
         assert params["consequence_rules"] == json.dumps([])
@@ -295,7 +325,9 @@ class TestScpContextCreate:
         scp = _make_scp(native)
 
         await SCP.context_create(
-            scp, "did:dht:z6MkAlice", {"ceiling": [], "consequence_rules": None}
+            scp,
+            "did:dht:z6MkAlice",
+            {"governance": {"model": "single_admin"}, "ceiling": [], "consequence_rules": None},
         )
         assert native.context_create.call_args[0][1]["consequence_rules"] is None
 
@@ -309,7 +341,9 @@ class TestScpContextCreate:
         policy = {"interval_secs": 3600, "on_membership_change": True}
 
         await SCP.context_create(
-            scp, "did:dht:z6MkAlice", {"ceiling": [], "pseudonym_rotation": policy}
+            scp,
+            "did:dht:z6MkAlice",
+            {"governance": {"model": "single_admin"}, "ceiling": [], "pseudonym_rotation": policy},
         )
         assert native.context_create.call_args[0][1]["pseudonym_rotation"] == policy
 
@@ -332,7 +366,11 @@ class TestScpContextCreate:
         native.context_create.return_value = native_context_handle()
         scp = _make_scp(native)
 
-        await SCP.context_create(scp, "did:dht:z6MkAlice", {"ceiling": [], "outlets": []})
+        await SCP.context_create(
+            scp,
+            "did:dht:z6MkAlice",
+            {"governance": {"model": "single_admin"}, "ceiling": [], "outlets": []},
+        )
         assert native.context_create.call_args[0][1]["outlets"] == []
 
 
@@ -658,7 +696,7 @@ class TestEvaluateInvitationSpending:
 
         result = await SCP.evaluate_invitation(
             scp,
-            '{"ceiling":[]}',
+            '{"governance": {"model": "single_admin"}, "ceiling":[]}',
             "did:dht:z6MkBob",
             "did:dht:z6MkLocal",
             None,
@@ -679,7 +717,12 @@ class TestEvaluateInvitationSpending:
         native.evaluate_invitation.return_value = "prompt_agent"
         scp = _make_scp(native)
 
-        await SCP.evaluate_invitation(scp, '{"ceiling":[]}', "did:dht:z6MkBob", "did:dht:z6MkLocal")
+        await SCP.evaluate_invitation(
+            scp,
+            '{"governance": {"model": "single_admin"}, "ceiling":[]}',
+            "did:dht:z6MkBob",
+            "did:dht:z6MkLocal",
+        )
 
         assert native.evaluate_invitation.call_args[0][4] is None
 
@@ -706,7 +749,7 @@ class TestEvaluateInvitationSpending:
 
         await SCP.evaluate_invitation(
             scp,
-            '{"ceiling":[]}',
+            '{"governance": {"model": "single_admin"}, "ceiling":[]}',
             "did:dht:z6MkBob",
             "did:dht:z6MkLocal",
             policy_json,

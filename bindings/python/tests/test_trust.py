@@ -1993,7 +1993,13 @@ class TestTrustChallengeMethods:
             with pytest.raises(ValidationError) as info:
                 asyncio.run(
                     SCP.context_create(
-                        scp, "did:dht:zCreator", {"ceiling": ["x"], "capability_requirements": raw}
+                        scp,
+                        "did:dht:zCreator",
+                        {
+                            "governance": {"model": "single_admin"},
+                            "ceiling": ["x"],
+                            "capability_requirements": raw,
+                        },
                     )
                 )
             assert info.value.code == INVALID_REQUIREMENT_CODE
@@ -2126,7 +2132,7 @@ class TestTrustChallengeRealBridge:
         params: dict[str, Any] = {
             "ceiling": ["messages:read", "messages:write", "governance:propose"],
             "memory_scope": "ephemeral",
-            "governance": "single_admin",
+            "governance": {"model": "single_admin"},
         }
         if requirements is not None:
             params["capability_requirements"] = requirements

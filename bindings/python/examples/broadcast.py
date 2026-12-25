@@ -37,7 +37,7 @@ async def main() -> None:
                     Capability.MEMBER_INVITE.value,
                 ],
                 "memory_scope": MemoryScope.EPHEMERAL.value,
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
                 "mode": "broadcast",
                 "ttl": 300.0,
             },

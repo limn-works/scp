@@ -3212,10 +3212,17 @@ export class SCP {
     }
   }
 
-  templateGetParams(templateId: string): string {
-    const fn = nativeFreeFn<(t: string) => string>("templateGetParams");
+  /**
+   * The JSON params a context created from `templateId` by `creatorDid`
+   * would carry. A template's governance is `SingleAdmin` with the creator
+   * as admin (spec 05 §5.13.3), so the params name `creatorDid`.
+   *
+   * @throws {ValidationError} for an unknown template or a malformed DID.
+   */
+  templateGetParams(templateId: string, creatorDid: string): string {
+    const fn = nativeFreeFn<(t: string, c: string) => string>("templateGetParams");
     try {
-      return fn(templateId);
+      return fn(templateId, creatorDid);
     } catch (err) {
       throw mapBridgeError(err);
     }

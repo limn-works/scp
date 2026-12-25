@@ -1494,6 +1494,14 @@ class SCP:
     async def context_create(self, identity_did: str, params: dict[str, Any]) -> Context:
         """Delegate to ``_scp_core.SCP.context_create`` (returns :class:`Context`).
 
+        ``params["governance"]`` (spec 05 §5.13.3) is required, one of
+        ``{"model": "single_admin"}``, ``{"model": "threshold", "signers":
+        [str, ...], "threshold": int, "voting_window_secs": int}``,
+        ``{"model": "majority", "voting_window_secs": int,
+        "min_participation_bps": int}`` or ``{"model": "unanimity",
+        "voting_window_secs": int}``. A ``single_admin`` context's admin is
+        ``identity_did``. An absent or malformed policy raises
+        ``ValidationError`` with ``SCP-VALID-7000``; no policy is substituted.
 
         ``params["pseudonym_rotation"]`` (spec 09 §9.10.4.1) is ``None`` (the
         default: rotation off) or ``{"interval_secs": int | None,

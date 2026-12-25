@@ -165,7 +165,7 @@ class TestTwoPartyEncryptedMessaging:
             {
                 "ceiling": ["messages:read", "messages:write", "member:invite", "role:assign"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         assert handle.context_id
@@ -197,7 +197,7 @@ class TestTwoPartyEncryptedMessaging:
             {
                 "ceiling": ["messages:read", "messages:write", "member:invite", "role:assign"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
 
@@ -231,7 +231,7 @@ class TestThreePartyEncryptedMessaging:
             {
                 "ceiling": ["messages:read", "messages:write", "member:invite", "role:assign"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
 
@@ -266,7 +266,7 @@ class TestMultipleMessages:
             {
                 "ceiling": ["messages:read", "messages:write", "member:invite", "role:assign"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
 
@@ -285,7 +285,7 @@ class TestMultipleMessages:
             {
                 "ceiling": ["messages:read", "messages:write"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
 
@@ -326,7 +326,7 @@ class TestGovernanceWithRelay:
                     "governance:propose",
                 ],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
 
@@ -366,7 +366,7 @@ class TestGovernanceWithRelay:
                     "governance:propose",
                 ],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
 
@@ -403,7 +403,7 @@ class TestGovernanceWithRelay:
                     "role:assign",
                 ],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
 
@@ -442,7 +442,7 @@ class TestContextLifecycleWithRelay:
                     "context:close",
                 ],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
 
@@ -470,7 +470,7 @@ class TestContextLifecycleWithRelay:
             {
                 "ceiling": ["messages:read", "messages:write", "context:close"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
 
@@ -497,7 +497,7 @@ class TestEventLogWithRelay:
             {
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
 

@@ -287,7 +287,11 @@ suite.describe("identityCreateWithCustody", () => {
         try {
           await scp.contextCreate(
             identity,
-            JSON.stringify({ ceiling: ["messages:read"], memoryScope: "ephemeral" }),
+            JSON.stringify({
+              governance: { model: "single_admin" },
+              ceiling: ["messages:read"],
+              memoryScope: "ephemeral",
+            }),
           );
         } catch (err) {
           caught = err;
@@ -311,7 +315,11 @@ suite.describe("identityCreateWithCustody", () => {
         try {
           await scp.contextCreate(
             identity,
-            JSON.stringify({ ceiling: ["messages:read"], memoryScope: "ephemeral" }),
+            JSON.stringify({
+              governance: { model: "single_admin" },
+              ceiling: ["messages:read"],
+              memoryScope: "ephemeral",
+            }),
           );
         } catch (err) {
           caught = err;
@@ -351,6 +359,7 @@ suite.describe("identityCreateWithCustody", () => {
         const ctx = await scp.contextCreate(
           identity,
           JSON.stringify({
+            governance: { model: "single_admin" },
             ceiling: ["messages:read", "context:close"],
             memoryScope: "ephemeral",
           }),
@@ -387,7 +396,7 @@ suite.describe("identityCreateWithCustody", () => {
           JSON.stringify({
             ceiling: ["messages:read", "messages:write", "governance:propose", "member:ban"],
             memoryScope: "ephemeral",
-            governance: "single_admin",
+            governance: { model: "single_admin" },
           }),
         );
         const response = await scp.contextGovernancePropose(
@@ -416,7 +425,7 @@ suite.describe("identityCreateWithCustody", () => {
           JSON.stringify({
             ceiling: ["messages:read", "messages:write"],
             memoryScope: "ephemeral",
-            governance: "single_admin",
+            governance: { model: "single_admin" },
           }),
         );
         await scp.contextSend(ctx, identity.did, new TextEncoder().encode("sign-only send"));
@@ -467,7 +476,7 @@ suite.describe("identityCreateWithCustody", () => {
             JSON.stringify({
               ceiling: ["messages:read", "messages:write", "governance:propose", "member:ban"],
               memoryScope: "ephemeral",
-              governance: "single_admin",
+              governance: { model: "single_admin" },
             }),
           );
           const signsBefore = provider.signCalls;

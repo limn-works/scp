@@ -41,7 +41,7 @@ async function main(): Promise<void> {
           "governance:vote",
         ],
         memoryScope: "ephemeral",
-        governance: "single_admin",
+        governance: { model: "single_admin" },
         ttl: 600,
       }),
     );

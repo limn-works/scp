@@ -30,7 +30,7 @@ import uniffi.scp.CeilingPolicy
 import uniffi.scp.ContextHandle
 import uniffi.scp.ContextMode
 import uniffi.scp.ContextParams
-import uniffi.scp.GovernanceModel
+import uniffi.scp.GovernancePolicy
 import uniffi.scp.Identity
 import uniffi.scp.InviteMemberOutcome
 import uniffi.scp.KeyCustodyProvider
@@ -109,7 +109,7 @@ fun messagingExample(
             mode = ContextMode.ENCRYPTED,
             ceiling = listOf("messages:read", "messages:write", "member:invite", "governance:propose"),
             ceilingPolicy = CeilingPolicy.IMMUTABLE,
-            governance = GovernanceModel.SINGLE_ADMIN,
+            governance = GovernancePolicy.SingleAdmin,
             memoryScope = MemoryScope.EPHEMERAL,
             ttlSeconds = 0uL,
             promotable = false,

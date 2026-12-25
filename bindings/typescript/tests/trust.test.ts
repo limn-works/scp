@@ -796,7 +796,11 @@ describe("typed capability requirements at the SCP boundary", () => {
     await scp
       .contextCreate(
         creator,
-        JSON.stringify({ ceiling: ["messages:read"], capabilityRequirements: typed }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          ceiling: ["messages:read"],
+          capabilityRequirements: typed,
+        }),
       )
       .catch(() => undefined);
     const sent = JSON.parse(native.__lastCall("contextCreate")?.args[1] as string);
@@ -804,7 +808,10 @@ describe("typed capability requirements at the SCP boundary", () => {
     expect(sent.capabilityRequirements).toBe(encodeCapabilityRequirements(typed));
 
     // Params without requirements reach the bridge unchanged.
-    const plain = JSON.stringify({ ceiling: ["messages:read"] });
+    const plain = JSON.stringify({
+      governance: { model: "single_admin" },
+      ceiling: ["messages:read"],
+    });
     await scp.contextCreate(creator, plain).catch(() => undefined);
     expect(native.__lastCall("contextCreate")?.args[1]).toBe(plain);
   });
@@ -850,7 +857,11 @@ describe("typed capability requirements at the SCP boundary", () => {
       const refused = await scp
         .contextCreate(
           creator,
-          JSON.stringify({ ceiling: ["messages:read"], capabilityRequirements }),
+          JSON.stringify({
+            governance: { model: "single_admin" },
+            ceiling: ["messages:read"],
+            capabilityRequirements,
+          }),
         )
         .catch((e: unknown) => e);
       expect(refused).toBeInstanceOf(ValidationError);

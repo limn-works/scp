@@ -226,7 +226,7 @@ ctx = await scp.context_create(
             Capability.MEMBER_INVITE.value,
         ],
         "memory_scope": MemoryScope.FULL.value,
-        "governance": "single_admin",
+        "governance": {"model": "single_admin"},
     },
 )
 print(f"Context ID: {ctx.context_id}")
@@ -240,7 +240,7 @@ import type { ContextParams } from "@limn-works/scp-ts";
 const params: ContextParams = {
   ceiling: ["messages:read", "messages:write", "member:invite"],
   mode: "Encrypted",
-  governance: "single_admin",
+  governance: { model: "single_admin" },
 };
 const ctx = await scp.contextCreate(identity, JSON.stringify(params));
 console.log(`Context ID: ${ctx.contextId}`);
@@ -277,14 +277,14 @@ print("Context ID: \(handle.contextId())")
 import uniffi.scp.CeilingPolicy
 import uniffi.scp.ContextMode
 import uniffi.scp.ContextParams
-import uniffi.scp.GovernanceModel
+import uniffi.scp.GovernancePolicy
 import uniffi.scp.MemoryScope
 
 val params = ContextParams(
     mode = ContextMode.ENCRYPTED,
     ceiling = listOf("messages:read", "messages:write", "member:invite"),
     ceilingPolicy = CeilingPolicy.IMMUTABLE,
-    governance = GovernanceModel.SINGLE_ADMIN,
+    governance = GovernancePolicy.SingleAdmin,
     memoryScope = MemoryScope.FULL,
     ttlSeconds = 3600uL,
     promotable = false,

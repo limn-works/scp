@@ -135,7 +135,7 @@ class TestPyContextParams:
             {
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
                 "min_protocol_version": (1, 2),
             }
         )
@@ -146,7 +146,7 @@ class TestPyContextParams:
             {
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             }
         )
         assert params.min_protocol_version is None
@@ -156,7 +156,7 @@ class TestPyContextParams:
             {
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
                 "min_protocol_version": (0, 0),
             }
         )
@@ -347,11 +347,47 @@ class TestContext:
             {
                 "ceiling": ["messages:read", "messages:write"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         assert handle.context_id
         assert handle.state == "active"
+
+    async def test_create_context_requires_a_governance_policy(self, scp: SCP):
+        """The governance policy is a required choice with no default (spec 05
+        §5.13.3): an omitted policy and a threshold policy without signers are
+        refused with SCP-VALID-7000, and each well-formed policy creates."""
+        identity = await create_in_memory_identity(scp)
+        ceiling = ["messages:read", "governance:vote"]
+        for params in (
+            {"ceiling": ceiling},
+            {
+                "ceiling": ceiling,
+                "governance": {
+                    "model": "threshold",
+                    "signers": [],
+                    "threshold": 1,
+                    "voting_window_secs": 86_400,
+                },
+            },
+        ):
+            with pytest.raises(_scp_core.ValidationError, match="SCP-VALID-7000"):
+                scp._native.context_create(identity.did, params)
+        for governance in (
+            {"model": "single_admin"},
+            {
+                "model": "threshold",
+                "signers": [identity.did],
+                "threshold": 1,
+                "voting_window_secs": 86_400,
+            },
+            {"model": "majority", "voting_window_secs": 86_400, "min_participation_bps": 5_000},
+            {"model": "unanimity", "voting_window_secs": 172_800},
+        ):
+            handle = scp._native.context_create(
+                identity.did, {"ceiling": ceiling, "governance": governance}
+            )
+            assert handle.state == "active"
 
     async def test_join_and_leave(self, scp: SCP):
         alice = await create_in_memory_identity(scp)
@@ -368,7 +404,7 @@ class TestContext:
                     "member:remove",
                 ],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
 
@@ -393,7 +429,7 @@ class TestContext:
             {
                 "ceiling": ["messages:read", "context:close"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         assert handle.state == "active"
@@ -407,7 +443,7 @@ class TestContext:
             {
                 "ceiling": ["messages:read", "messages:write"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         # RelayTransportProvider is configured — send publishes through the relay.
@@ -428,7 +464,7 @@ class TestContext:
             {
                 "ceiling": ["messages:read", "context:close"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         data = scp._native.context_export(handle.context_id)
@@ -458,7 +494,7 @@ class TestContext:
             {
                 "ceiling": ["messages:read", "context:close"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         data = scp._native.context_export(ctx.context_id)
@@ -484,7 +520,7 @@ class TestContext:
             {
                 "ceiling": ["messages:read", "context:close"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         data = scp._native.context_export(ctx.context_id)
@@ -507,7 +543,7 @@ class TestContext:
             {
                 "ceiling": ["messages:read", "context:close"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         data = bytearray(scp._native.context_export(handle.context_id))
@@ -537,7 +573,7 @@ class TestContext:
             {
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         events = scp._native.context_drain_events(handle)
@@ -550,7 +586,7 @@ class TestContext:
             {
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         role = scp._native.context_member_role(handle, alice.did)
@@ -573,7 +609,7 @@ class TestOutlets:
             {
                 "ceiling": ["messages:read", "outlet:call:*", "outlet:register"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         outlet_id = scp._native.outlet_register(
@@ -668,7 +704,7 @@ class TestUcan:
             {
                 "ceiling": ["messages:read", "messages:write"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         token = scp._native.ucan_mint(
@@ -730,7 +766,7 @@ class TestUcan:
             {
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         # Omitted presenting agent → the parameter is required, so PyO3 raises
@@ -763,7 +799,7 @@ class TestUcan:
             {
                 "ceiling": ["messages:read", "messages:write"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         token = await scp.ucan_mint(handle.context_id, bob.did, ["messages:read"])
@@ -824,7 +860,7 @@ class TestUcan:
             {
                 "ceiling": ["messages:read", "messages:write"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         # Token audience is Bob.
@@ -877,7 +913,7 @@ class TestUcan:
             {
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         token = await scp.ucan_mint(handle.context_id, bob.did, ["messages:read"])
@@ -931,7 +967,7 @@ class TestUcan:
             {
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         token = await scp.ucan_mint(handle.context_id, bob.did, ["messages:read"])
@@ -973,7 +1009,7 @@ class TestEventLog:
             {
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         events = scp._native.event_log_query(handle.context_id)
@@ -997,7 +1033,7 @@ class TestGovernanceExtendTtl:
             {
                 "ceiling": ["messages:read", "governance:propose"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
                 "ttl": 3600.0,
             },
         )
@@ -1112,7 +1148,7 @@ class TestTrust:
             {
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         # trust_query_score may fail without attestation data, but should not crash
@@ -1180,7 +1216,7 @@ class TestTrust:
             {
                 "ceiling": ["messages:read", "messages:write"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
                 "capability_requirements": [
                     SelfAttested(capability="scp:capability:schema-validation/v1")
                 ],
@@ -1259,7 +1295,7 @@ class TestTrust:
                     "context:child:create",
                 ],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         context_id = handle.context_id
@@ -1291,7 +1327,8 @@ class TestTrust:
             "outlets": [],
             "ttl": None,
             "memory_scope": "Ephemeral",
-            "governance": "SingleAdmin",
+            # A core `ContextParams`: the child's admin is the creating admin.
+            "governance": {"SingleAdmin": {"admin_did": admin.did}},
             "template_id": None,
         }
         scp._native.governance_propose(
@@ -1358,7 +1395,7 @@ class TestTrust:
                     "governance:vote",
                 ],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
             },
         )
         scp._native.context_join(handle, member.did)
@@ -1412,6 +1449,7 @@ class TestBroadcastKeyDistribution:
         raw = scp._native.context_create(
             author_did,
             {
+                "governance": {"model": "single_admin"},
                 "ceiling": ["messages:read"],
                 "memory_scope": "full",
                 "mode": "broadcast",
