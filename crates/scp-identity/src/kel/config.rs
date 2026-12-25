@@ -19,8 +19,8 @@ use super::slot::{KeyCustodySlot, NextSetCustodySlot};
 /// Every field is required, and none has a default
 /// (`.docs/standards/construction.md`).
 ///
-/// A config without its next-set custody does not compile
-/// (`09-security-model.md` §9.7.4.1 item 3):
+/// A config without its next set does not compile (`09-security-model.md`
+/// §9.7.4.1 item 3):
 ///
 /// ```compile_fail,E0063
 /// use scp_did::CustodyProfile;
@@ -33,6 +33,7 @@ use super::slot::{KeyCustodySlot, NextSetCustodySlot};
 /// ) -> IdentityConfig<S> {
 ///     IdentityConfig {
 ///         custody,
+///         next_threshold: 1,
 ///         persistence,
 ///         profile: CustodyProfile::Desktop,
 ///         record_lock: RecordLock::new(),
@@ -49,12 +50,13 @@ use super::slot::{KeyCustodySlot, NextSetCustodySlot};
 ///
 /// fn config<S: EncryptedStorage + Clone>(
 ///     custody: KeyCustodySlot,
-///     next_set_custody: NextSetCustodySlot,
+///     member: NextSetCustodySlot,
 ///     persistence: S,
 /// ) -> IdentityConfig<S> {
 ///     IdentityConfig {
 ///         custody,
-///         next_set_custody,
+///         next_set: vec![member],
+///         next_threshold: 1,
 ///         persistence,
 ///         profile: CustodyProfile::Desktop,
 ///         record_lock: RecordLock::new(),
@@ -65,15 +67,23 @@ use super::slot::{KeyCustodySlot, NextSetCustodySlot};
 pub struct IdentityConfig<S: EncryptedStorage + Clone> {
     /// Holds the root members and `#active`.
     pub custody: KeyCustodySlot,
-    /// Holds each next-set member, apart from `custody`
-    /// (`09-security-model.md` §9.7.4.1 item 3).
-    pub next_set_custody: NextSetCustodySlot,
+    /// One custody per next-set member, in the order of the inception's
+    /// commitment list, each apart from `custody` (`09-security-model.md`
+    /// §9.7.4.1 item 3). It holds between 1 and `MAX_NEXT_SET_SIZE` entries,
+    /// and two entries may hold one custody; `create` refuses any other
+    /// count before any key exists (`03-identity.md` §3.10.10).
+    pub next_set: Vec<NextSetCustodySlot>,
+    /// The next threshold n over `next_set` (`09-security-model.md` §9.7.4.2
+    /// definitions), which `create` writes into the inception's commitment
+    /// list after the next-set check reads it.
+    pub next_threshold: u32,
     /// The device's encrypted store, which holds its device record
     /// (`17-persistence-and-storage.md` §17.3). Required, because `create`
     /// persists the `KeptComposition` before it returns (R10).
     pub persistence: S,
     /// The `CustodyProfile` `09-security-model.md` §9.7.4.1 states, against
-    /// which `create` checks the next-set custody's method.
+    /// which `create` checks each next-set member's method and, on
+    /// `Headless`, the floor rule of §9.7.4.1 item 4.
     pub profile: CustodyProfile,
     /// Serializes this process's read-modify-writes of the device and
     /// creation records (`17-persistence-and-storage.md` §17.3). Two configs

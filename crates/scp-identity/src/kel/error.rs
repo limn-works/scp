@@ -1,9 +1,10 @@
 //! The identity error of the key-event-log identity model
 //! (`03-identity.md` §3.10.10).
 //!
-//! The type carries twenty-two variants and no others. Their codes take
-//! `SCP-IDENT-1100` through `SCP-IDENT-1122`; `SCP-IDENT-1105` is reserved and
-//! names no variant. The superseded `did:dht` model's error is
+//! The type carries twenty-three variants and no others. Their codes take
+//! `SCP-IDENT-1100` through `SCP-IDENT-1122`, where `SCP-IDENT-1105` is
+//! reserved and names no variant, and `SCP-IDENT-1133`. `SCP-IDENT-1123`
+//! through `SCP-IDENT-1132` belong to variants other stories add. The superseded `did:dht` model's error is
 //! [`crate::dht::IdentityError`], whose codes sit in `SCP-IDENT-1000` through
 //! `SCP-IDENT-1099` (`.docs/standards/sdk-common.md` §Error code format).
 
@@ -212,6 +213,18 @@ pub enum IdentityError {
     /// §17.3), so nothing was destroyed.
     #[error("the store holds no creation record for the named creation")]
     NoUnfinishedCreation,
+
+    /// SCP-IDENT-1133. A copyable next-set member sits in a `Custom` slot,
+    /// or a member of another method in a `Copyable` slot, so `create`
+    /// generated no key (`03-identity.md` §3.10.10).
+    #[error(
+        "next-set member {member} sits in a slot of the wrong arm: a copyable method needs a \
+         Copyable slot with its ceremony, and every other method a Custom slot"
+    )]
+    BackupCeremonyMismatch {
+        /// The member's index in `IdentityConfig.next_set`.
+        member: u8,
+    },
 }
 
 /// Why [`Identity::create`](super::Identity::create) failed
@@ -274,7 +287,7 @@ pub enum CleanupFailure {
 /// One key a destroy pass failed to destroy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UndestroyedKey {
-    /// A next-set member, held by the config's `next_set_custody`.
+    /// A next-set member, held by one of the config's `next_set` slots.
     NextSetMember(NextSetKeyHandle),
     /// A root member or `#active`, held by the config's `custody`.
     Key(KeyHandle),
@@ -331,6 +344,7 @@ impl IdentityError {
             Self::NoPendingSignature { .. } => "SCP-IDENT-1120",
             Self::MethodNotOfferedOnProfile => "SCP-IDENT-1121",
             Self::NoUnfinishedCreation => "SCP-IDENT-1122",
+            Self::BackupCeremonyMismatch { .. } => "SCP-IDENT-1133",
         }
     }
 }
@@ -378,6 +392,7 @@ mod tests {
             },
             IdentityError::MethodNotOfferedOnProfile,
             IdentityError::NoUnfinishedCreation,
+            IdentityError::BackupCeremonyMismatch { member: 1 },
         ]
     }
 
@@ -404,18 +419,22 @@ mod tests {
             | IdentityError::SignaturePending { .. }
             | IdentityError::NoPendingSignature { .. }
             | IdentityError::MethodNotOfferedOnProfile
-            | IdentityError::NoUnfinishedCreation => 22,
+            | IdentityError::NoUnfinishedCreation
+            | IdentityError::BackupCeremonyMismatch { .. } => 23,
         }
     }
 
+    /// The codes are 1100 to 1122 without the reserved 1105, and 1133; the
+    /// codes between belong to variants other stories add.
     #[test]
-    fn codes_cover_1100_through_1122_without_1105() {
+    fn codes_are_the_registered_set() {
         let variants = every_variant();
         assert_eq!(variants.len(), variant_count(&IdentityError::PersistFailed));
         let mut codes: Vec<&str> = variants.iter().map(IdentityError::code).collect();
         codes.sort_unstable();
         let expected: Vec<String> = (1100..=1122)
             .filter(|n| *n != 1105)
+            .chain([1133])
             .map(|n| format!("SCP-IDENT-{n}"))
             .collect();
         assert_eq!(codes, expected);

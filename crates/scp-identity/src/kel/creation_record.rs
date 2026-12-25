@@ -6,6 +6,7 @@
 use std::fmt;
 
 use rand::RngCore;
+use scp_kel::constants::MAX_NEXT_SET_SIZE;
 use scp_platform::{EncryptedStorage, KeyHandle, NextSetKeyHandle, PlatformError};
 
 use super::IdentityError;
@@ -17,8 +18,9 @@ const FORMAT_VERSION: u8 = 0x01;
 /// The prefix every creation record's key carries (§17.3).
 pub(super) const CREATION_PREFIX: &str = "identity/creation/";
 
-/// The most next-set handles a creation record holds (`n_next` 0..=1).
-const MAX_NEXT: usize = 1;
+/// The most next-set handles a creation record holds, one per member of the
+/// largest next set (`MAX_NEXT_SET_SIZE`).
+const MAX_NEXT: usize = MAX_NEXT_SET_SIZE as usize;
 
 /// The most root and `#active` handles a creation record holds
 /// (`n_keys` 0..=2).
@@ -73,8 +75,8 @@ impl fmt::Display for CreationId {
 /// The handles one creation has minted (§17.3).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct CreationRecord {
-    /// The next-set member, once generated.
-    pub(super) next: Option<NextSetKeyHandle>,
+    /// Each next-set member, once generated, in list order.
+    pub(super) next: Vec<NextSetKeyHandle>,
     /// `#0`, then `#active`, each once generated.
     pub(super) keys: Vec<KeyHandle>,
 }
@@ -84,21 +86,22 @@ impl CreationRecord {
     ///
     /// # Errors
     ///
-    /// [`RecordDefect::CountOutOfRange`] where `keys` holds more than two
-    /// handles, so a written record always decodes.
+    /// [`RecordDefect::CountOutOfRange`] where `next` or `keys` holds more
+    /// handles than its bound, so a written record always decodes.
     fn encode(&self) -> Result<Vec<u8>, RecordDefect> {
-        let n_keys = u8::try_from(self.keys.len())
-            .ok()
-            .filter(|n| usize::from(*n) <= MAX_KEYS)
-            .ok_or(RecordDefect::CountOutOfRange)?;
-        let mut out = Vec::with_capacity(1 + 1 + 8 + 1 + MAX_KEYS * 8);
+        let count = |len: usize, bound: usize| {
+            u8::try_from(len)
+                .ok()
+                .filter(|n| usize::from(*n) <= bound)
+                .ok_or(RecordDefect::CountOutOfRange)
+        };
+        let n_next = count(self.next.len(), MAX_NEXT)?;
+        let n_keys = count(self.keys.len(), MAX_KEYS)?;
+        let mut out = Vec::with_capacity(1 + 1 + self.next.len() * 8 + 1 + MAX_KEYS * 8);
         out.push(FORMAT_VERSION);
-        match self.next {
-            Some(handle) => {
-                out.push(1);
-                out.extend_from_slice(&handle.id().to_be_bytes());
-            }
-            None => out.push(0),
+        out.push(n_next);
+        for handle in &self.next {
+            out.extend_from_slice(&handle.id().to_be_bytes());
         }
         out.push(n_keys);
         for key in &self.keys {
@@ -123,11 +126,10 @@ impl CreationRecord {
         if n_next > MAX_NEXT {
             return Err(RecordDefect::CountOutOfRange);
         }
-        let next = if n_next == 1 {
-            Some(NextSetKeyHandle::new(u64::from_be_bytes(reader.array()?)))
-        } else {
-            None
-        };
+        let mut next = Vec::with_capacity(n_next);
+        for _ in 0..n_next {
+            next.push(NextSetKeyHandle::new(u64::from_be_bytes(reader.array()?)));
+        }
         let n_keys = usize::from(reader.u8()?);
         if n_keys > MAX_KEYS {
             return Err(RecordDefect::CountOutOfRange);
@@ -237,7 +239,7 @@ mod tests {
 
     fn full() -> CreationRecord {
         CreationRecord {
-            next: Some(NextSetKeyHandle::new(5)),
+            next: vec![NextSetKeyHandle::new(5)],
             keys: vec![KeyHandle::new(7), KeyHandle::new(8)],
         }
     }
@@ -259,11 +261,11 @@ mod tests {
         for record in [
             CreationRecord::default(),
             CreationRecord {
-                next: Some(NextSetKeyHandle::new(1)),
+                next: vec![NextSetKeyHandle::new(1)],
                 keys: vec![],
             },
             CreationRecord {
-                next: Some(NextSetKeyHandle::new(1)),
+                next: vec![NextSetKeyHandle::new(1)],
                 keys: vec![KeyHandle::new(2)],
             },
             full(),
@@ -282,7 +284,7 @@ mod tests {
             Err(RecordDefect::UnknownVersion(2))
         );
         assert_eq!(
-            CreationRecord::decode(&[0x01, 2, 0]),
+            CreationRecord::decode(&[0x01, 17, 0]),
             Err(RecordDefect::CountOutOfRange)
         );
         assert_eq!(
@@ -303,7 +305,7 @@ mod tests {
             Err(RecordDefect::TrailingBytes)
         );
         let three = CreationRecord {
-            next: None,
+            next: vec![],
             keys: vec![KeyHandle::new(1), KeyHandle::new(2), KeyHandle::new(3)],
         };
         assert_eq!(three.encode(), Err(RecordDefect::CountOutOfRange));

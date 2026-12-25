@@ -151,7 +151,14 @@ async fn abandon_creation<S: EncryptedStorage + Clone>(
     let Some(record) = read_creation_record(&config.persistence, creation).await? else {
         return Err(IdentityError::NoUnfinishedCreation);
     };
-    let next: Vec<_> = record.next.into_iter().collect();
+    // Until the record carries each member's index, an entry's position is
+    // its index: `create` names the members in list order.
+    let next: Vec<_> = record
+        .next
+        .into_iter()
+        .zip(0u8..)
+        .map(|(handle, member)| (member, handle))
+        .collect();
     let undestroyed = destroy_keys(config, &next, &record.keys).await;
     if !undestroyed.is_empty() {
         return Err(IdentityError::CustodySigningFailed);

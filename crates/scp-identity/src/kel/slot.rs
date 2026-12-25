@@ -15,9 +15,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use scp_platform::file::FileKeyCustody;
 use scp_platform::{
-    CustodyProbe, CustodyType, KeyCustody, KeyEventSignError, KeyEventSigner, KeyHandle, KeyType,
-    NextSetCustody, NextSetCustodyError, NextSetKeyHandle, PlatformError, PreRotationCustodyKind,
-    ProbeSignature, PublicKey,
+    BackupArtifact, BackupCeremony, BackupCeremonyError, BackupRequest, CustodyProbe, CustodyType,
+    KeyCustody, KeyEventSignError, KeyEventSigner, KeyHandle, KeyType, NextSetCustody,
+    NextSetCustodyError, NextSetKeyHandle, PlatformError, PreRotationCustodyKind, ProbeSignature,
+    PublicKey, RestoreMaterial,
 };
 
 /// The key-custody operations identity creation and abandonment run.
@@ -100,6 +101,30 @@ impl<N: NextSetCustody + 'static> ErasableNextSetCustody for N {
     }
 }
 
+/// The ceremony operations identity creation runs for a copyable member.
+#[async_trait]
+trait ErasableBackupCeremony: Send + Sync {
+    fn request(&self) -> BackupRequest;
+    async fn hand_over(
+        &self,
+        artifact: BackupArtifact,
+    ) -> Result<RestoreMaterial, BackupCeremonyError>;
+}
+
+#[async_trait]
+impl<C: BackupCeremony + 'static> ErasableBackupCeremony for C {
+    fn request(&self) -> BackupRequest {
+        BackupCeremony::request(self)
+    }
+
+    async fn hand_over(
+        &self,
+        artifact: BackupArtifact,
+    ) -> Result<RestoreMaterial, BackupCeremonyError> {
+        BackupCeremony::hand_over(self, artifact).await
+    }
+}
+
 /// A [`KeyCustody`] whose concrete type is erased, for the
 /// [`KeyCustodySlot::OsKeystore`] and [`KeyCustodySlot::Custom`] arms.
 #[derive(Clone)]
@@ -113,8 +138,8 @@ impl ErasedKeyCustody {
     }
 }
 
-/// A [`NextSetCustody`] whose concrete type is erased, for the
-/// [`NextSetCustodySlot::Custom`] arm.
+/// A [`NextSetCustody`] whose concrete type is erased, for both
+/// [`NextSetCustodySlot`] arms.
 #[derive(Clone)]
 pub struct ErasedNextSetCustody(Arc<dyn ErasableNextSetCustody>);
 
@@ -123,6 +148,41 @@ impl ErasedNextSetCustody {
     #[must_use]
     pub fn new<N: NextSetCustody + 'static>(custody: N) -> Self {
         Self(Arc::new(custody))
+    }
+}
+
+/// A [`BackupCeremony`] whose concrete type is erased, for the
+/// [`NextSetCustodySlot::Copyable`] arm.
+///
+/// The ceremony is part of the slot,
+/// so ADR-052's erasure amendment for the creation-time custody slots
+/// covers it.
+#[derive(Clone)]
+pub struct ErasedBackupCeremony(Arc<dyn ErasableBackupCeremony>);
+
+impl ErasedBackupCeremony {
+    /// Erases `ceremony`.
+    #[must_use]
+    pub fn new<C: BackupCeremony + 'static>(ceremony: C) -> Self {
+        Self(Arc::new(ceremony))
+    }
+
+    /// The request `create` passes to `seal_backup`.
+    #[must_use]
+    pub fn request(&self) -> BackupRequest {
+        self.0.request()
+    }
+
+    /// Hands the sealed artifact to the host and returns what it re-read.
+    ///
+    /// # Errors
+    ///
+    /// The ceremony's [`BackupCeremonyError`].
+    pub async fn hand_over(
+        &self,
+        artifact: BackupArtifact,
+    ) -> Result<RestoreMaterial, BackupCeremonyError> {
+        self.0.hand_over(artifact).await
     }
 }
 
@@ -178,18 +238,29 @@ impl KeyCustodySlot {
     }
 }
 
-/// The custody that holds an identity's next-set members, apart from the
-/// [`KeyCustodySlot`] (`09-security-model.md` §9.7.4.1 item 3;
-/// `03-identity.md` §3.10.10).
+/// The custody of one next-set member, apart from the [`KeyCustodySlot`]
+/// (`09-security-model.md` §9.7.4.1 item 3; `03-identity.md` §3.10.10).
 ///
 /// The method the custody runs is the one its
 /// [`custody_kind`](NextSetCustody::custody_kind) declares, so the caller
-/// never declares a custody type beside it.
+/// never declares a custody type beside it. `create` refuses a copyable
+/// method in a [`Custom`](Self::Custom) slot, and any other method in a
+/// [`Copyable`](Self::Copyable) slot, with
+/// `IdentityError::BackupCeremonyMismatch`.
 #[derive(Clone)]
 pub enum NextSetCustodySlot {
-    /// A next-set custody a Rust caller supplies, or one a bridge lowers its
-    /// next-set custody config to.
+    /// A custody whose key signs where it resides: one a Rust caller
+    /// supplies, or one a bridge lowers its next-set custody config to.
     Custom(ErasedNextSetCustody),
+    /// A custody of one of the three copyable methods
+    /// (`09-security-model.md` §9.7.4.1 item 4), with the ceremony that hands
+    /// its artifact to the host.
+    Copyable {
+        /// The custody that generates, seals and restores the key.
+        custody: ErasedNextSetCustody,
+        /// The host's part of the seal and the probe restore.
+        ceremony: ErasedBackupCeremony,
+    },
 }
 
 impl NextSetCustodySlot {
@@ -199,9 +270,30 @@ impl NextSetCustodySlot {
         Self::Custom(ErasedNextSetCustody::new(custody))
     }
 
+    /// A [`Copyable`](Self::Copyable) slot over `custody` and `ceremony`.
+    #[must_use]
+    pub fn copyable<N: NextSetCustody + 'static, C: BackupCeremony + 'static>(
+        custody: N,
+        ceremony: C,
+    ) -> Self {
+        Self::Copyable {
+            custody: ErasedNextSetCustody::new(custody),
+            ceremony: ErasedBackupCeremony::new(ceremony),
+        }
+    }
+
     fn custody(&self) -> &dyn ErasableNextSetCustody {
         match self {
-            Self::Custom(custody) => custody.0.as_ref(),
+            Self::Custom(custody) | Self::Copyable { custody, .. } => custody.0.as_ref(),
+        }
+    }
+
+    /// The ceremony of a [`Copyable`](Self::Copyable) slot, `None` for a
+    /// [`Custom`](Self::Custom) slot.
+    pub(super) const fn ceremony(&self) -> Option<&ErasedBackupCeremony> {
+        match self {
+            Self::Custom(_) => None,
+            Self::Copyable { ceremony, .. } => Some(ceremony),
         }
     }
 

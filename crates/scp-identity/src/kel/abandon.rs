@@ -133,7 +133,16 @@ pub(super) async fn abandon_composition<S: EncryptedStorage + Clone>(
             .map(|(_, handle)| *handle)
             .chain(record.active)
             .collect();
-        let undestroyed = destroy_keys(config, &record.next, &keys).await;
+        // Until the record carries each member's index, an entry's position
+        // is its index: `create` writes the members in list order.
+        let next: Vec<(u8, NextSetKeyHandle)> = record
+            .next
+            .iter()
+            .copied()
+            .zip(0u8..)
+            .map(|(handle, member)| (member, handle))
+            .collect();
+        let undestroyed = destroy_keys(config, &next, &keys).await;
         if !undestroyed.is_empty() {
             return Ok(undestroyed);
         }
@@ -144,22 +153,33 @@ pub(super) async fn abandon_composition<S: EncryptedStorage + Clone>(
     Ok(vec![])
 }
 
-/// Destroys each next-set member and each key, attempting every handle, and
-/// returns every one it failed to destroy. A handle the custody no longer
-/// holds counts as destroyed, which a custody that never reissues an id
-/// makes safe (`16-test-infrastructure.md` §16.12.3, §16.12.3a).
+/// Destroys each next-set handle through the config's slot at its member
+/// index, and each key, attempting every handle, and returns every one it
+/// failed to destroy. A handle the custody no longer holds counts as
+/// destroyed, which a custody that never reissues an id makes safe
+/// (`16-test-infrastructure.md` §16.12.3, §16.12.3a). A member index with no
+/// slot destroys nothing for that handle, which stays undestroyed.
 pub(super) async fn destroy_keys<S: EncryptedStorage + Clone>(
     config: &IdentityConfig<S>,
-    next: &[NextSetKeyHandle],
+    next: &[(u8, NextSetKeyHandle)],
     keys: &[KeyHandle],
 ) -> Vec<UndestroyedKey> {
     let mut undestroyed = Vec::new();
-    for handle in next {
-        match config.next_set_custody.destroy(handle).await {
+    for &(member, handle) in next {
+        let Some(slot) = config.next_set.get(usize::from(member)) else {
+            tracing::error!(
+                member,
+                handle = handle.id(),
+                "no slot holds a next-set member's index"
+            );
+            undestroyed.push(UndestroyedKey::NextSetMember(handle));
+            continue;
+        };
+        match slot.destroy(&handle).await {
             Ok(()) | Err(NextSetCustodyError::HandleNotFound) => {}
             Err(error) => {
-                tracing::error!(%error, handle = handle.id(), "destroying a next-set member failed");
-                undestroyed.push(UndestroyedKey::NextSetMember(*handle));
+                tracing::error!(%error, member, handle = handle.id(), "destroying a next-set member failed");
+                undestroyed.push(UndestroyedKey::NextSetMember(handle));
             }
         }
     }

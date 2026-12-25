@@ -22,6 +22,9 @@ pub use create::{Created, EventOutcome, GroupSigners, PendingEvent, SignerPlan};
 pub use creation_record::CreationId;
 pub use error::{CleanupFailure, CreateError, IdentityError, UndestroyedKey};
 pub use handle::{Identity, ScpIdentity};
-pub use slot::{ErasedKeyCustody, ErasedNextSetCustody, KeyCustodySlot, NextSetCustodySlot};
+pub use slot::{
+    ErasedBackupCeremony, ErasedKeyCustody, ErasedNextSetCustody, KeyCustodySlot,
+    NextSetCustodySlot,
+};
 pub use unfinished::{KeptComposition, Unfinished};
 pub use verify::{parse_identifier, verify_did};

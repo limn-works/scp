@@ -21,10 +21,10 @@ use scp_platform::in_memory::InMemoryStorage;
 use scp_platform::sqlite::SqliteStorage;
 use scp_platform::testing::{InMemoryKeyCustody, InMemoryNextSetCustody};
 use scp_platform::{
-    BackupArtifact, BackupRequest, CustodyType as PlatformCustodyType, KeyCustody, KeyHandle,
-    KeyType, NextSetCustody, NextSetCustodyError, NextSetKeyHandle, PlatformError,
-    PreRotationCustodyKind, Pseudonym, PublicKey, RestoreMaterial, RestorePurpose, SharedSecret,
-    Signature, Storage,
+    BackupArtifact, BackupCeremony, BackupCeremonyError, BackupRequest,
+    CustodyType as PlatformCustodyType, KeyCustody, KeyHandle, KeyType, NextSetCustody,
+    NextSetCustodyError, NextSetKeyHandle, PlatformError, PreRotationCustodyKind, Pseudonym,
+    PublicKey, RestoreMaterial, RestorePurpose, SharedSecret, Signature, Storage,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
@@ -346,12 +346,105 @@ fn config_over<S: scp_platform::EncryptedStorage + Clone>(
             inner: InMemoryKeyCustody::new(),
             rec: Arc::clone(rec),
         }),
-        next_set_custody: NextSetCustodySlot::custom(RecordingNextSetCustody {
+        next_set: vec![member(rec, kind)],
+        next_threshold: 1,
+        persistence,
+        profile,
+        record_lock: RecordLock::new(),
+    }
+}
+
+/// The slot arm `create` admits for `kind`: a `Copyable` slot with a
+/// ceremony that returns the sealed material for a copyable kind, and a
+/// `Custom` slot otherwise, each over a recording custody that reports
+/// `kind`.
+fn member(rec: &Arc<Rec>, kind: PreRotationCustodyKind) -> NextSetCustodySlot {
+    if copyable(kind) {
+        copyable_slot(rec, kind, CeremonyMode::Returns)
+    } else {
+        custom_slot(rec, kind)
+    }
+}
+
+/// A `Custom` slot over a recording in-memory custody that reports `kind`.
+fn custom_slot(rec: &Arc<Rec>, kind: PreRotationCustodyKind) -> NextSetCustodySlot {
+    NextSetCustodySlot::custom(RecordingNextSetCustody {
+        inner: InMemoryNextSetCustody::new(),
+        rec: Arc::clone(rec),
+        kind,
+    })
+}
+
+/// A `Copyable` slot over a recording custody that reports `kind`, with a
+/// ceremony that answers by `mode`.
+fn copyable_slot(
+    rec: &Arc<Rec>,
+    kind: PreRotationCustodyKind,
+    mode: CeremonyMode,
+) -> NextSetCustodySlot {
+    NextSetCustodySlot::copyable(
+        RecordingNextSetCustody {
             inner: InMemoryNextSetCustody::new(),
             rec: Arc::clone(rec),
             kind,
+        },
+        TestCeremony { mode },
+    )
+}
+
+/// How a [`TestCeremony`] answers `hand_over`.
+#[derive(Clone)]
+enum CeremonyMode {
+    /// Returns the material the artifact carries.
+    Returns,
+}
+
+/// A host ceremony that keeps the paper words the custody sealed.
+struct TestCeremony {
+    mode: CeremonyMode,
+}
+
+impl BackupCeremony for TestCeremony {
+    fn request(&self) -> BackupRequest {
+        BackupRequest::Paper
+    }
+
+    async fn hand_over(
+        &self,
+        artifact: BackupArtifact,
+    ) -> Result<RestoreMaterial, BackupCeremonyError> {
+        match (&self.mode, artifact) {
+            (CeremonyMode::Returns, BackupArtifact::Paper { words }) => {
+                Ok(RestoreMaterial::Paper { words })
+            }
+            (CeremonyMode::Returns, other) => Err(BackupCeremonyError::Failed(format!(
+                "a paper ceremony received {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Generate calls summed over every recorder.
+fn generate_calls(recs: &[&Arc<Rec>]) -> usize {
+    recs.iter().map(|rec| rec.generate_calls()).sum()
+}
+
+/// A config over `next_set` at `next_threshold`, whose key custody records
+/// into `keys`.
+fn set_config(
+    keys: &Arc<Rec>,
+    next_set: Vec<NextSetCustodySlot>,
+    next_threshold: u32,
+    profile: CustodyProfile,
+) -> IdentityConfig<Store> {
+    IdentityConfig {
+        custody: KeyCustodySlot::custom(RecordingKeyCustody {
+            inner: InMemoryKeyCustody::new(),
+            rec: Arc::clone(keys),
         }),
-        persistence,
+        next_set,
+        next_threshold,
+        persistence: store(),
         profile,
         record_lock: RecordLock::new(),
     }
@@ -952,6 +1045,17 @@ async fn a_method_not_offered_where_another_is_gives_1121() -> TestResult {
     Ok(())
 }
 
+/// The next-set check over one member of `kind` at threshold 1 on
+/// `profile`, giving the member's declared method.
+fn check_offer(
+    kind: PreRotationCustodyKind,
+    profile: &CustodyProfile,
+) -> Result<CustodyType, IdentityError> {
+    let slot = member(&Arc::new(Rec::default()), kind);
+    let (members, _) = check_next_set(&[slot], 1, profile)?;
+    Ok(members[0])
+}
+
 // The offer check reads the profile: Passkey on Headless is never the floor.
 #[test]
 fn the_offer_check_follows_the_profile() {
@@ -1167,7 +1271,7 @@ async fn device_record_written_by_create_is_read_by_a_second_writer() -> TestRes
         sqlite(&dir)?,
     );
     let custody = a.custody.clone();
-    let next_set_custody = a.next_set_custody.clone();
+    let next_set = a.next_set.clone();
     let record_lock = a.record_lock.clone();
     let Created {
         identity, outcome, ..
@@ -1177,7 +1281,8 @@ async fn device_record_written_by_create_is_read_by_a_second_writer() -> TestRes
 
     let b = IdentityConfig {
         custody: custody.clone(),
-        next_set_custody: next_set_custody.clone(),
+        next_set: next_set.clone(),
+        next_threshold: 1,
         persistence: sqlite(&dir)?,
         profile: CustodyProfile::Desktop,
         record_lock,
@@ -1837,7 +1942,7 @@ async fn a_key_destroyed_beforehand_counts_as_destroyed() -> TestResult {
         .destroy_key(&identity.scp_identity().identity_key)
         .await?;
     let next = *lock(&rec.next).first().ok_or("no next-set member")?;
-    config.next_set_custody.destroy(&next).await?;
+    config.next_set[0].destroy(&next).await?;
     Identity::abandon_pending(&config, &pending).await?;
     assert_eq!(rec.live(), 0);
     assert!(records(&config.persistence).await?.is_empty());
@@ -1961,7 +2066,8 @@ fn twin_config(
             inner: InMemoryKeyCustody::from_seed_bytes([8; 32]),
             rec: Arc::clone(rec),
         }),
-        next_set_custody: NextSetCustodySlot::custom(TwinNextSet(Arc::clone(twins))),
+        next_set: vec![NextSetCustodySlot::custom(TwinNextSet(Arc::clone(twins)))],
+        next_threshold: 1,
         persistence,
         profile: CustodyProfile::Desktop,
         record_lock,
@@ -2076,5 +2182,327 @@ async fn abandoning_the_inception_beside_another_entry_keeps_that_entry() -> Tes
     assert_eq!(left.pending, [other]);
     assert_eq!(rec.count("destroy") + rec.count("destroy_key"), 0);
     assert_eq!(rec.live(), 3);
+    Ok(())
+}
+
+// SCP-391 criterion 1: every field is named, so a field added or removed
+// breaks this destructure.
+#[test]
+fn identity_config_destructures_exhaustively() {
+    let rec = Arc::new(Rec::default());
+    let IdentityConfig {
+        custody: _,
+        next_set,
+        next_threshold,
+        persistence: _,
+        profile,
+        record_lock: _,
+    } = desktop(&rec);
+    assert_eq!(next_set.len(), 1);
+    assert_eq!(next_threshold, 1);
+    assert_eq!(profile, CustodyProfile::Desktop);
+}
+
+/// The refusal of `create` over `config`, with the recorders it must leave
+/// untouched and the store it must leave empty.
+async fn refused(
+    config: IdentityConfig<Store>,
+    recs: &[&Arc<Rec>],
+) -> Result<IdentityError, Box<dyn std::error::Error>> {
+    let persistence = config.persistence.clone();
+    let error = Identity::create(config, one_root())
+        .await
+        .err()
+        .ok_or("create succeeded")?
+        .error;
+    assert_eq!(generate_calls(recs), 0, "{error:?}");
+    assert!(records(&persistence).await?.is_empty(), "{error:?}");
+    Ok(error)
+}
+
+// SCP-391 criterion 2: an empty or oversized set and a threshold outside 1
+// to the member count are content refusals before any key.
+#[tokio::test]
+async fn next_set_size_and_threshold_refusals_mint_no_key() -> TestResult {
+    let floor = PreRotationCustodyKind::IndependentPrincipalBackend;
+    let content = IdentityError::IllegalKeyEvent {
+        stage: CheckStep::Content,
+    };
+    // The headless floor rule also refuses an empty set, so the empty set
+    // runs on Desktop too, where no later check would.
+    let cases = [
+        (0, 1, CustodyProfile::Headless),
+        (0, 1, CustodyProfile::Desktop),
+        (17, 9, CustodyProfile::Headless),
+        (1, 0, CustodyProfile::Headless),
+        (2, 3, CustodyProfile::Headless),
+    ];
+    for (count, threshold, profile) in cases {
+        let keys = Arc::new(Rec::default());
+        let next = Arc::new(Rec::default());
+        let set = (0..count).map(|_| member(&next, floor)).collect();
+        let config = set_config(&keys, set, threshold, profile.clone());
+        let error = refused(config, &[&keys, &next]).await?;
+        assert_eq!(
+            error, content,
+            "{count} members at {threshold} on {profile:?}"
+        );
+    }
+    Ok(())
+}
+
+// SCP-391 criterion 2: sixteen floor members at nine pass the check and
+// reach generation, one member at a time.
+#[tokio::test]
+async fn sixteen_members_reach_generation() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let next = Arc::new(Rec::default());
+    let set = (0..16)
+        .map(|_| member(&next, PreRotationCustodyKind::IndependentPrincipalBackend))
+        .collect();
+    let config = set_config(&keys, set, 9, CustodyProfile::Headless);
+    let (_, pending) = created(config).await?;
+    assert_eq!(next.count("generate"), 16);
+    let fields = pending
+        .preimage
+        .strip_prefix(SEPARATOR)
+        .ok_or("no separator")?;
+    let decoded = decode_preimage(fields)?;
+    let Some(Continuation::FixesCommitment(fixed)) = &decoded.preimage().continuation else {
+        return Err("the inception fixes no commitment".into());
+    };
+    assert_eq!(fixed.commitments.len(), 16);
+    assert_eq!(fixed.next_threshold, 9);
+    Ok(())
+}
+
+// SCP-391 criterion 2: off Headless, every member's method is checked, so a
+// refused second member stops `create` before any key.
+#[tokio::test]
+async fn a_member_the_profile_does_not_admit_mints_no_key() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let first = Arc::new(Rec::default());
+    let second = Arc::new(Rec::default());
+    let set = vec![
+        member(&first, PreRotationCustodyKind::PlatformCloudKeyStore),
+        member(&second, PreRotationCustodyKind::InMemory),
+    ];
+    let config = set_config(&keys, set, 2, CustodyProfile::Desktop);
+    let error = refused(config, &[&keys, &first, &second]).await?;
+    assert_eq!(error, IdentityError::MethodNotOfferedOnProfile);
+    assert_eq!(error.code(), "SCP-IDENT-1121");
+    Ok(())
+}
+
+// SCP-391 criterion 2: two of four admits two disjoint quorums.
+#[tokio::test]
+async fn two_of_four_admits_disjoint_quorums() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let next = Arc::new(Rec::default());
+    let set = (0..4)
+        .map(|_| member(&next, PreRotationCustodyKind::PlatformCloudKeyStore))
+        .collect();
+    let config = set_config(&keys, set, 2, CustodyProfile::Desktop);
+    let error = refused(config, &[&keys, &next]).await?;
+    assert_eq!(error, IdentityError::ThresholdAdmitsDisjointQuorums);
+    Ok(())
+}
+
+// SCP-391 criterion 3: the floor rule over the members' methods on
+// Headless, one case per set the criterion lists.
+#[tokio::test]
+async fn headless_next_set_cases() -> TestResult {
+    use PreRotationCustodyKind as Kind;
+    let cases: [(&[Kind], u32, Option<IdentityError>); 5] = [
+        (&[Kind::IndependentPrincipalBackend], 1, None),
+        (
+            &[
+                Kind::IndependentPrincipalBackend,
+                Kind::IndependentPrincipalBackend,
+                Kind::EncryptedOfflineBackup,
+            ],
+            2,
+            None,
+        ),
+        (
+            &[Kind::EncryptedOfflineBackup],
+            1,
+            Some(IdentityError::NoIndependentSubstrate),
+        ),
+        (
+            &[
+                Kind::IndependentPrincipalBackend,
+                Kind::EncryptedOfflineBackup,
+                Kind::ShamirSecretSharing,
+            ],
+            2,
+            Some(IdentityError::NoIndependentSubstrate),
+        ),
+        (
+            &[
+                Kind::IndependentPrincipalBackend,
+                Kind::PlatformCloudKeyStore,
+            ],
+            2,
+            Some(IdentityError::MethodNotOfferedOnProfile),
+        ),
+    ];
+    for (kinds, threshold, expected) in cases {
+        let keys = Arc::new(Rec::default());
+        let next = Arc::new(Rec::default());
+        let set = kinds.iter().map(|&kind| member(&next, kind)).collect();
+        let config = set_config(&keys, set, threshold, CustodyProfile::Headless);
+        match expected {
+            None => {
+                created(config)
+                    .await
+                    .map_err(|error| format!("{kinds:?} at {threshold}: {error}"))?;
+                assert_eq!(next.count("generate"), kinds.len(), "{kinds:?}");
+            }
+            Some(expected) => {
+                let error = refused(config, &[&keys, &next]).await?;
+                assert_eq!(error, expected, "{kinds:?} at {threshold}");
+            }
+        }
+    }
+    Ok(())
+}
+
+// SCP-391 criterion 4: a copyable method outside a `Copyable` slot is
+// refused, after every earlier check passes.
+#[tokio::test]
+async fn a_copyable_member_in_a_custom_slot_is_refused() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let next = Arc::new(Rec::default());
+    let set = vec![
+        member(&next, PreRotationCustodyKind::IndependentPrincipalBackend),
+        custom_slot(&next, PreRotationCustodyKind::EncryptedOfflineBackup),
+    ];
+    let config = set_config(&keys, set, 2, CustodyProfile::Headless);
+    let error = refused(config, &[&keys, &next]).await?;
+    assert_eq!(error, IdentityError::BackupCeremonyMismatch { member: 1 });
+    assert_eq!(error.code(), "SCP-IDENT-1133");
+    Ok(())
+}
+
+// SCP-391 criterion 4: a method that is not copyable inside a `Copyable`
+// slot is refused.
+#[tokio::test]
+async fn a_floor_member_in_a_copyable_slot_is_refused() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let next = Arc::new(Rec::default());
+    let set = vec![
+        member(&next, PreRotationCustodyKind::IndependentPrincipalBackend),
+        copyable_slot(
+            &next,
+            PreRotationCustodyKind::IndependentPrincipalBackend,
+            CeremonyMode::Returns,
+        ),
+    ];
+    let config = set_config(&keys, set, 2, CustodyProfile::Headless);
+    let error = refused(config, &[&keys, &next]).await?;
+    assert_eq!(error, IdentityError::BackupCeremonyMismatch { member: 1 });
+    Ok(())
+}
+
+// SCP-391 criterion 6: member 0 confirms it signs before member 1 is
+// generated, and member 1's failed probe destroys both members before any
+// operational key exists.
+#[tokio::test]
+async fn a_second_member_probe_failure_destroys_both_members() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let first = Arc::new(Rec::default());
+    let second = Arc::new(Rec::default());
+    second.probe_with_other_key.store(true, Ordering::SeqCst);
+    second.hold_generate.store(true, Ordering::SeqCst);
+    let floor = PreRotationCustodyKind::IndependentPrincipalBackend;
+    let set = vec![member(&first, floor), member(&second, floor)];
+    let config = set_config(&keys, set, 2, CustodyProfile::Headless);
+    let task = tokio::spawn(Identity::create(config, one_root()));
+    second.generated.notified().await;
+    assert_eq!(
+        first.calls(),
+        ["generate", "reveal_public_key", "sign_probe"]
+    );
+    second.release.notify_one();
+    let error = task.await?.err().ok_or("create succeeded")?;
+    assert_eq!(error.error, IdentityError::CustodySigningFailed);
+    assert_eq!(first.count("generate") + second.count("generate"), 2);
+    assert_eq!(*lock(&first.next_destroyed), *lock(&first.next));
+    assert_eq!(*lock(&second.next_destroyed), *lock(&second.next));
+    assert_eq!(first.live_next() + second.live_next(), 0);
+    assert_eq!(keys.count("generate_key_event_keypair"), 0);
+    assert_eq!(keys.count("generate_keypair"), 0);
+    Ok(())
+}
+
+/// The commitment list of `pending`'s inception.
+fn commitment_list(pending: &PendingEvent) -> Result<FixedCommitment, Box<dyn std::error::Error>> {
+    let fields = pending
+        .preimage
+        .strip_prefix(SEPARATOR)
+        .ok_or("no separator")?;
+    let decoded = decode_preimage(fields)?;
+    let Some(Continuation::FixesCommitment(fixed)) = &decoded.preimage().continuation else {
+        return Err("the inception fixes no commitment".into());
+    };
+    Ok(fixed.clone())
+}
+
+// SCP-391 criterion 7: one entry per member in list order, each with its
+// own method and its own key's commitment, under the configured threshold.
+#[tokio::test]
+async fn the_commitment_list_follows_the_next_set() -> TestResult {
+    use PreRotationCustodyKind as Kind;
+    let keys = Arc::new(Rec::default());
+    let recs: Vec<Arc<Rec>> = (0..3).map(|_| Arc::new(Rec::default())).collect();
+    let kinds = [
+        Kind::IndependentPrincipalBackend,
+        Kind::EncryptedOfflineBackup,
+        Kind::IndependentPrincipalBackend,
+    ];
+    let set = recs
+        .iter()
+        .zip(kinds)
+        .map(|(rec, kind)| member(rec, kind))
+        .collect();
+    let config = set_config(&keys, set, 2, CustodyProfile::Headless);
+    let (_, pending) = created(config).await?;
+    let fixed = commitment_list(&pending)?;
+    assert_eq!(fixed.next_threshold, 2);
+    let types: Vec<CustodyType> = fixed
+        .commitments
+        .iter()
+        .map(|entry| entry.custody_type)
+        .collect();
+    assert_eq!(
+        types,
+        [
+            CustodyType::Hsm,
+            CustodyType::EncryptedOfflineBackup,
+            CustodyType::Hsm
+        ]
+    );
+    for (entry, rec) in fixed.commitments.iter().zip(&recs) {
+        let point = (*lock(&rec.revealed)).ok_or("a member revealed no point")?;
+        assert_eq!(entry.commitment, prerotation_commitment(&point));
+    }
+    Ok(())
+}
+
+// SCP-391 criterion 11: the threshold the check read is the one the
+// inception carries.
+#[tokio::test]
+async fn a_threshold_of_two_over_three_reaches_the_preimage() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let next = Arc::new(Rec::default());
+    let set = (0..3)
+        .map(|_| member(&next, PreRotationCustodyKind::IndependentPrincipalBackend))
+        .collect();
+    let config = set_config(&keys, set, 2, CustodyProfile::Headless);
+    let (_, pending) = created(config).await?;
+    let fixed = commitment_list(&pending)?;
+    assert_eq!(fixed.commitments.len(), 3);
+    assert_eq!(fixed.next_threshold, 2);
     Ok(())
 }
