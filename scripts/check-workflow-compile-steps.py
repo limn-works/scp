@@ -161,6 +161,14 @@ from pathlib import Path
 
 import yaml
 
+# libyaml's parser when PyYAML carries it, about 13 times as fast over ci.yml as the
+# pure-Python one. Both build the same documents.
+YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def load_yaml(source: object) -> object:
+    return yaml.load(source, Loader=YAML_LOADER)  # noqa: S506 (a safe loader either way)
+
 RUST_CACHE_ACTION = "./.github/actions/rust-cache"
 DEFAULT_BRANCH_REF = "refs/heads/main"
 
@@ -299,7 +307,7 @@ def gated_to_main(value: object, bare: bool = False) -> bool:
 
 def load_jobs(path: Path) -> dict:
     with path.open(encoding="utf-8") as handle:
-        document = yaml.safe_load(handle)
+        document = load_yaml(handle)
     if not isinstance(document, dict):
         return {}
     jobs = document.get("jobs")
@@ -308,7 +316,7 @@ def load_jobs(path: Path) -> dict:
 
 def load_env(path: Path) -> dict:
     with path.open(encoding="utf-8") as handle:
-        document = yaml.safe_load(handle)
+        document = load_yaml(handle)
     env = document.get("env") if isinstance(document, dict) else None
     return env if isinstance(env, dict) else {}
 
@@ -1825,7 +1833,7 @@ def check_group_coverage(workflows_dir: Path, repo_root: Path) -> list[str]:
         workflows_dir.glob("*.yaml")
     ):
         with path.open(encoding="utf-8") as handle:
-            document = yaml.safe_load(handle)
+            document = load_yaml(handle)
         if not isinstance(document, dict):
             continue
         workflow_env = (
@@ -2389,7 +2397,7 @@ def check_push_runs(workflows_dir: Path, repo_root: Path) -> list[str]:
         workflows_dir.glob("*.yaml")
     ):
         with path.open(encoding="utf-8") as handle:
-            document = yaml.safe_load(handle)
+            document = load_yaml(handle)
         if not isinstance(document, dict) or "push" not in main_events(document):
             continue
         jobs = {

@@ -182,7 +182,11 @@ def evaluate(expression: str, outputs: dict[str, str], event_name: str) -> bool:
 def main() -> int:
     workflow_path = sys.argv[1] if len(sys.argv) > 1 else ".github/workflows/ci.yml"
     with open(workflow_path, encoding="utf-8") as handle:
-        workflow = yaml.safe_load(handle)
+        # libyaml's parser when PyYAML carries it: the ci-gate self-test starts this script
+        # several hundred times, and the pure-Python parser is most of each run.
+        workflow = yaml.load(  # noqa: S506 (a safe loader either way)
+            handle, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+        )
     jobs = workflow["jobs"]
 
     needs = json.loads(os.environ["NEEDS_JSON"])

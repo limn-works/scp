@@ -31,7 +31,10 @@
 # Discovery reads the file tree, not a list, so a crate added later is covered without
 # editing this file or the workflow.
 #
-# Usage: scripts/check-standalone-crates.sh [TREE]
+# Usage: scripts/check-standalone-crates.sh [--only lint|test] [TREE]
+#   With no `--only`, every point above is checked. CI runs the two halves in two jobs at
+#   once, because the lint and the test build share no compiled unit: `--only lint` checks
+#   all but point 5 and `--only test` all but points 4 and 6. Both discover the roots.
 #   TREE defaults to the repository root; scripts/tests/standalone-crates/run-tests.sh
 #   passes a fixture tree. Cargo runs from the repository root either way, so rustup
 #   resolves the root `rust-toolchain.toml`. CARGO_TARGET_DIR defaults to
@@ -39,6 +42,22 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+HALVES=" lint test "
+ONLY_NOTE=""
+if [[ ${1:-} == --only ]]; then
+  case "${2:-}" in
+    lint | test)
+      HALVES=" $2 "
+      ONLY_NOTE=" ($2 only)"
+      ;;
+    *)
+      echo "FAIL — --only takes lint or test, not '${2:-}'"
+      exit 1
+      ;;
+  esac
+  shift 2
+fi
+runs() { [[ $HALVES == *" $1 "* ]]; }
 TREE="$(cd "${1:-$REPO_ROOT}" && pwd -P)"
 FEATURE_GATE="$REPO_ROOT/scripts/check-shipped-feature-graph.sh"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$TREE/target/standalone-crates}"
@@ -100,15 +119,19 @@ for manifest in ${roots[@]+"${roots[@]}"}; do
     continue
   fi
 
-  if ! cargo clippy --manifest-path "$manifest" --workspace --all-targets -- -D warnings; then
+  if runs lint && ! cargo clippy --manifest-path "$manifest" --workspace --all-targets -- -D warnings; then
     fail "$rel: cargo clippy --workspace --all-targets -- -D warnings failed"
     continue
   fi
-  if ! cargo test --manifest-path "$manifest" --workspace --all-targets --no-fail-fast; then
+  if runs test && ! cargo test --manifest-path "$manifest" --workspace --all-targets --no-fail-fast; then
     fail "$rel: cargo test --workspace --all-targets failed"
     continue
   fi
 
+  if ! runs lint; then
+    echo "OK — $rel"
+    continue
+  fi
   # `--color never`: CI sets CARGO_TERM_COLOR=always, which wraps the ` (*)` marker
   # below in escape codes.
   if ! members="$(cargo tree --target all --manifest-path "$manifest" --workspace \
@@ -147,4 +170,4 @@ if ((failures > 0)); then
   echo "FAIL — $failures problem(s) across ${#roots[@]} standalone workspace(s)"
   exit 1
 fi
-echo "OK — ${#roots[@]} standalone workspace(s) checked"
+echo "OK — ${#roots[@]} standalone workspace(s) checked$ONLY_NOTE"

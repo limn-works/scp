@@ -36,6 +36,10 @@
 #   badlock         copying the tree's Cargo.lock into the root
 #   nolock          the refusal when the tree has no Cargo.lock
 #   committedlock   the refusal of a Cargo.lock git tracks inside a root
+#   lint-*, test-*  what `--only` keeps and drops: each half passes the tree the other
+#                   half rejects and rejects its own, and the lint half keeps the
+#                   feature rule
+#   only-typo       the refusal of an `--only` value that names no half
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)"
@@ -73,11 +77,15 @@ tree() {
 }
 
 # run_case <name> <expected exit> <expected line...>
+# ONLY passes the gate `--only $ONLY`, and TREE_NAME names a tree other than <name>.
 run_case() {
   local name="$1" expected="$2"
   shift 2
   local out rc=0
-  out="$(bash "$GATE" "$WORK/$name" 2>&1)" || rc=$?
+  # Every tree shares one target directory and one package name, so cargo would take a
+  # tree written before the last build for that build's own unchanged source.
+  [[ -z ${TREE_NAME:-} ]] || find "$WORK/$TREE_NAME" -name '*.rs' -exec touch {} +
+  out="$(bash "$GATE" ${ONLY:+--only "$ONLY"} "$WORK/${TREE_NAME:-$name}" 2>&1)" || rc=$?
   local ok=true line
   [[ $rc == "$expected" ]] || ok=false
   for line in "$@"; do
@@ -234,6 +242,13 @@ git -C "$WORK/committedlock" init -q
 git -C "$WORK/committedlock" add -- templates/app/Cargo.lock
 run_case committedlock 1 \
   "FAIL — templates/app/Cargo.lock: a standalone crate commits no Cargo.lock; this gate copies the repository's lockfile there"
+
+ONLY=lint TREE_NAME=lintwarning run_case lint-lintwarning 1 "FAIL — $APP: cargo clippy --workspace --all-targets -- -D warnings failed"
+ONLY=lint TREE_NAME=failingtest run_case lint-failingtest 0 "OK — $APP" "OK — 1 standalone workspace(s) checked (lint only)"
+ONLY=lint TREE_NAME=deniedfeature run_case lint-deniedfeature 1 "FAIL — $APP: resolves what a shipped build may not: feature scp-platform/in-memory-custody"
+ONLY=test TREE_NAME=lintwarning run_case test-lintwarning 0 "OK — $APP" "OK — 1 standalone workspace(s) checked (test only)"
+ONLY=test TREE_NAME=failingtest run_case test-failingtest 1 "FAIL — $APP: cargo test --workspace --all-targets failed"
+ONLY=tests TREE_NAME=ok run_case only-typo 1 "FAIL — --only takes lint or test, not 'tests'"
 
 echo "$passed passed, $failed failed"
 ((failed == 0))
