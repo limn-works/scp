@@ -284,28 +284,10 @@ fn ascending_at_last_byte() -> Vec<[u8; 32]> {
         .collect()
 }
 
-/// A bad adjacent pair at index 1 and at index 15 of a 16-operator set
-/// whose identifiers differ only at byte 31: each row draws its variant
-/// and `index` from `decode` and from `new`.
-#[test]
-fn decode_and_new_reject_misordered_pairs_at_each_position() {
-    let ops = ascending_at_last_byte();
-    let swapped = |at: usize| {
-        let mut listed = ops.clone();
-        listed.swap(at - 1, at);
-        listed
-    };
-    let repeated = |at: usize| {
-        let mut listed = ops.clone();
-        listed[at] = listed[at - 1];
-        listed
-    };
-    let rows = [
-        (swapped(1), GenesisError::OperatorsOutOfOrder { index: 1 }),
-        (swapped(15), GenesisError::OperatorsOutOfOrder { index: 15 }),
-        (repeated(1), GenesisError::RepeatedOperator { index: 1 }),
-        (repeated(15), GenesisError::RepeatedOperator { index: 15 }),
-    ];
+/// Runs each row's 16 listed operators through `decode` and `new`, with
+/// threshold 1 and the operator at position 2 as leaf, and asserts that
+/// both refuse it with the row's variant and `index`.
+fn assert_rows_refused(rows: [(Vec<[u8; 32]>, GenesisError); 2]) {
     for (listed, expected) in rows {
         let leaf = listed[2];
         let decoded = OperatorSet::decode(&wire(1, 16, &listed, leaf)).map(|(set, _)| set);
@@ -313,6 +295,36 @@ fn decode_and_new_reject_misordered_pairs_at_each_position() {
         let built = OperatorSet::new(1, &identifiers(&listed), Identifier::from_bytes(leaf));
         assert_eq!(built, Err(expected), "new, {expected:?}");
     }
+}
+
+/// A descending pair at index 1 and at index 15 of a 16-operator set whose
+/// identifiers differ only at byte 31.
+#[test]
+fn decode_and_new_reject_unsorted_operators_at_each_position() {
+    let swapped = |at: usize| {
+        let mut listed = ascending_at_last_byte();
+        listed.swap(at - 1, at);
+        listed
+    };
+    assert_rows_refused([
+        (swapped(1), GenesisError::OperatorsOutOfOrder { index: 1 }),
+        (swapped(15), GenesisError::OperatorsOutOfOrder { index: 15 }),
+    ]);
+}
+
+/// A repeated pair at index 1 and at index 15 of a 16-operator set whose
+/// identifiers differ only at byte 31.
+#[test]
+fn decode_and_new_reject_repeated_operators_at_each_position() {
+    let repeated = |at: usize| {
+        let mut listed = ascending_at_last_byte();
+        listed[at] = listed[at - 1];
+        listed
+    };
+    assert_rows_refused([
+        (repeated(1), GenesisError::RepeatedOperator { index: 1 }),
+        (repeated(15), GenesisError::RepeatedOperator { index: 15 }),
+    ]);
 }
 
 #[test]
