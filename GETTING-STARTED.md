@@ -63,18 +63,7 @@ cd bindings/swift && swift build
 
 ## Test
 
-```bash
-# All languages
-./scripts/test.sh
-
-# Single language
-./scripts/test.sh rust
-./scripts/test.sh python
-./scripts/test.sh typescript
-./scripts/test.sh kotlin
-```
-
-See [TESTING.md](TESTING.md) for details on per-language test setup, feature flags, and environment variables.
+Run locally only the tests you are writing or changing; CI runs every suite. See [TESTING.md](TESTING.md) for the command that runs one test in each language, and for details on per-language test setup, feature flags, and environment variables.
 
 ## Docker
 

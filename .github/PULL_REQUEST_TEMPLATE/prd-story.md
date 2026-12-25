@@ -33,9 +33,8 @@ Reference artifacts this story traces to (from `story.sources`):
 | unit | `path/to/test.rs` | AC 1, 2 |
 | integration | `path/to/test.rs` | AC 3 |
 
-- [ ] `cargo test --workspace` passes (with `DYLD_LIBRARY_PATH`)
-- [ ] `cargo clippy --workspace --all-targets --features ...` clean
-- [ ] Language-specific checks pass (if touching bindings)
+- [ ] The tests this PR adds or changes pass locally
+- [ ] CI is green on the pushed head (CI runs the full suites and workspace clippy; do not run them locally)
 
 ## Files
 
