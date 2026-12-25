@@ -3,6 +3,7 @@
 // Demonstrates OutletDefinition construction and outlet invocation through
 // an explicit `SCP` instance (ADR-048).
 
+import CryptoKit
 import Foundation
 import SCP
 
@@ -14,32 +15,25 @@ struct OutletInvocation {
 
         let identity = try await scp.identityCreate(custody: .encryptedFile)
 
+        let implementationSource = try Data(contentsOf: URL(fileURLWithPath: #filePath))
         let weatherOutlet = OutletDefinition(
             name: "weather",
             description: "Get current weather for a city",
+            kind: .action,
+            readsContext: [],
+            declaredCapabilities: [],
             inputSchemaJson: #"{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}"#,
             outputSchemaJson: #"{"type":"object","properties":{"tempC":{"type":"number"},"condition":{"type":"string"}}}"#,
+            aggregateSchemaJson: nil,
             operatorDid: identity.did(),
-            testVectorsJson: #"[{"input":{"city":"Berlin"},"expected":{"tempC":18,"condition":"cloudy"}}]"#,
-            implementationHash: nil,
-            cost: nil
+            testVectorsJson: #"[{"input":{"city":"Berlin"},"expected_output":{"tempC":18,"condition":"cloudy"},"description":"Berlin"}]"#,
+            // The SHA-256 of the artifact that implements the outlet: this file.
+            implementationHash: Data(SHA256.hash(data: implementationSource)),
+            cost: nil,
+            messageCatalog: []
         )
 
-        let params = ContextParams(
-            mode: .encrypted,
-            ceiling: ["messages:read", "messages:write", "outlet:call:*", "outlet:register"],
-            ceilingPolicy: .immutable,
-            governance: .singleAdmin,
-            memoryScope: .ephemeral,
-            ttlSeconds: 3600,
-            promotable: false,
-            minProtocolVersion: 0,
-            maxChainDepth: nil,
-            maxNestingDepth: nil,
-            sessionCap: nil,
-            economicPolicy: nil
-        )
-        let handle = try await scp.contextCreate(identity: identity, params: params)
+        let handle = try await scp.contextCreate(identity: identity, params: contextParams())
 
         let outletId = try await scp.outletRegister(handle: handle, definition: weatherOutlet)
         print("Registered outlet: \(outletId)")
@@ -56,5 +50,27 @@ struct OutletInvocation {
         print("Weather result: \(resultJson)")
 
         try await scp.contextClose(handle: handle, identity: identity)
+    }
+
+    /// An encrypted context whose ceiling lets its admin register and call outlets.
+    private static func contextParams() -> ContextParams {
+        ContextParams(
+            mode: .encrypted,
+            ceiling: ["messages:read", "messages:write", "outlet:call:*", "outlet:register"],
+            ceilingPolicy: .immutable,
+            governance: .singleAdmin,
+            memoryScope: .ephemeral,
+            ttlSeconds: 3600,
+            promotable: false,
+            minProtocolVersion: 0,
+            maxChainDepth: nil,
+            maxNestingDepth: nil,
+            sessionCap: nil,
+            economicPolicy: nil,
+            consequenceRulesJson: nil,
+            consequenceConfigJson: nil,
+            capabilityRequirementsJson: nil,
+            pseudonymRotation: nil
+        )
     }
 }

@@ -29,7 +29,7 @@ use scp_protocol::context::outlets::stream::{
     ChunkPayload, CreditGrantSigningInputs, OutletStreamCredit, RequestId, compute_caveats_binding,
     sign_credit_grant,
 };
-use scp_protocol::context::outlets::{OutletId, OutletKind, OutletRegistration, OutletSchema};
+use scp_protocol::context::outlets::{OutletId, OutletKind, OutletRegistrationTerms, OutletSchema};
 use scp_protocol::context::roles::{Capability, ContextRoleState, default_ceiling};
 use scp_protocol::economy::types::{Amount, CostSchedule, CurrencyCode, EconomicPolicy};
 use scp_protocol::trust::caveats::InvocationCaveats;
@@ -127,7 +127,7 @@ fn policy() -> EconomicPolicy {
     EconomicPolicy {
         locked: false,
         cost_schedule: CostSchedule {
-            currency: CurrencyCode::from("USD"),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             per_message: None,
             per_outlet_call: Some(Amount::new(COST_PER_CHUNK)),
             per_join: None,
@@ -160,10 +160,12 @@ fn authorizing_role_state() -> ContextRoleState {
     role_state
 }
 
-fn registration() -> OutletRegistration {
-    OutletRegistration {
+fn registration() -> OutletRegistrationTerms {
+    OutletRegistrationTerms {
         outlet_id: "calculator".to_owned(),
         kind: OutletKind::Action,
+        reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+        declared_capabilities: Vec::new(),
         name: "Calculator".to_owned(),
         description: "A simple streaming calculator".to_owned(),
         schema: OutletSchema {
@@ -183,7 +185,6 @@ fn registration() -> OutletRegistration {
         cost: None,
         message_catalog: Vec::new(),
         registered_at: 0,
-        signature: Vec::new(),
     }
 }
 
@@ -1196,7 +1197,7 @@ async fn open_outlet_stream_cross_context_rejects_paid_action() {
     let mut paid = registration();
     paid.cost = Some(scp_protocol::context::outlets::registry::OutletCost {
         amount: Amount::new(10),
-        currency: "USD".to_owned(),
+        currency: CurrencyCode::from_code("USD").unwrap(),
         payee: DID::from("did:dht:z6MkPayee"),
         cost_formula: None,
     });

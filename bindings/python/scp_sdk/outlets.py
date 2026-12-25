@@ -97,20 +97,20 @@ class OutletKind(enum.Enum):
     ``outlet_call:{id}``).
 
     Required at the SDK surface across all 4 bindings. Crosses the bridge
-    boundary as the lowercase string ``"query"`` / ``"action"`` matching the
-    §5.4.2 wire vocabulary.
+    boundary as the variant name ``"Query"`` / ``"Action"``, the one string
+    form spec 05 §5.4.1 states.
     """
 
-    Query = "query"
-    Action = "action"
+    Query = "Query"
+    Action = "Action"
 
     @classmethod
     def parse(cls, value: OutletKind | str) -> OutletKind:
         """Coerce ``value`` to an :class:`OutletKind` instance.
 
         Accepts an existing :class:`OutletKind` (returned unchanged) or
-        the lowercase string ``"query"`` / ``"action"`` matching the
-        §5.4.2 wire vocabulary. Other values raise
+        the variant name ``"Query"`` / ``"Action"`` (spec 05 §5.4.1). Other
+        values, the lowercase spellings included, raise
         :class:`~scp_sdk.errors.ValidationError` (code ``SCP-VALID-7050``).
         """
         if isinstance(value, cls):
@@ -120,14 +120,42 @@ class OutletKind(enum.Enum):
                 return cls(value)
             except ValueError as exc:
                 raise ValidationError(
-                    f"OutletKind must be 'query' or 'action' (§5.4.2 wire vocabulary), "
-                    f"got {value!r}",
+                    f"OutletKind must be 'Query' or 'Action' (spec 05 §5.4.1), got {value!r}",
                     code="SCP-VALID-7050",
                 ) from exc
         raise ValidationError(
             f"OutletKind must be an OutletKind or str, got {type(value).__name__}",
             code="SCP-VALID-7050",
         )
+
+
+class OutletReadArea(enum.Enum):
+    """An area of context content an outlet's executor reads (§5.4.1
+    ``reads_context``).
+
+    A definition names its read areas as a set; the bridge turns the set into
+    the ``reads_context`` bit set the registration signs.
+    """
+
+    Messages = "messages"
+    EventLog = "event_log"
+    Membership = "membership"
+    OutletRegistry = "outlet_registry"
+
+
+@dataclass(frozen=True)
+class OutletMessageTemplate:
+    """One entry of an outlet's message catalog (§5.4.1, §5.4.4).
+
+    ``key`` matches ``^[a-z][a-z0-9-]{0,63}(\\.[a-z][a-z0-9-]{0,63})*$`` and
+    ``template`` is at most 1,024 UTF-8 bytes; the bridge refuses any other.
+    """
+
+    #: The catalog key.
+    key: str
+
+    #: The template text.
+    template: str
 
 
 @dataclass
@@ -178,11 +206,12 @@ class OutletDefinition:
     accepts either an ``Identity`` object (from ``scp_sdk.identity``,
     defined in a separate story) or a plain DID string.
 
-    ``kind`` is REQUIRED — there is no default. All 4 SDKs surface
-    :class:`OutletKind` as a required field; the dataclass is keyword-only,
-    so omitting ``kind`` raises :class:`TypeError` from the dataclass
-    machinery. It selects the outlet's UCAN capability stem
-    (``outlet_query:{id}`` for :attr:`OutletKind.Query`,
+    ``kind``, ``reads_context``, ``declared_capabilities``,
+    ``message_catalog`` and ``implementation_hash`` are REQUIRED, with no
+    default: each is a term of the registration the operator signs (§5.4.1),
+    so the caller chooses it. The dataclass is keyword-only, so omitting one
+    raises :class:`TypeError`. ``kind`` selects the outlet's UCAN capability
+    stem (``outlet_query:{id}`` for :attr:`OutletKind.Query`,
     ``outlet_call:{id}`` for :attr:`OutletKind.Action`; §5.4.2).
 
     Example::
@@ -191,8 +220,12 @@ class OutletDefinition:
             name="recipe_search",
             description="Search recipes by ingredients",
             kind=OutletKind.Query,
+            reads_context=frozenset({OutletReadArea.Messages}),
+            declared_capabilities=["messages:read"],
+            message_catalog=[OutletMessageTemplate("recipe.found", "Found {count} recipes.")],
             input_schema={"type": "object", "properties": {"query": {"type": "string"}}},
             output_schema={"type": "object", "properties": {"results": {"type": "array"}}},
+            implementation_hash=hashlib.sha256(source_bytes).digest(),
             operator="did:dht:z6MkOperator",
         )
     """
@@ -207,21 +240,37 @@ class OutletDefinition:
     #: outlet's UCAN capability stem.
     kind: OutletKind
 
+    #: The areas of context content the executor reads (§5.4.1). An empty set:
+    #: it reads none.
+    reads_context: frozenset[OutletReadArea]
+
+    #: §5.3.1 capability names the executor exercises through the invoker's
+    #: handle, with no repeats, in any order: the bridge sorts them ascending
+    #: by UTF-8 bytes (§5.4.1).
+    declared_capabilities: list[str]
+
+    #: The outlet's message catalog, in the order the registration commits.
+    message_catalog: list[OutletMessageTemplate]
+
     #: JSON Schema describing the outlet's input.
     input_schema: dict[str, Any]
 
     #: JSON Schema describing the outlet's output.
     output_schema: dict[str, Any]
 
+    #: The 32-byte SHA-256 of the outlet's implementation artifact (§5.4.1).
+    implementation_hash: bytes
+
     #: DID string or :class:`~scp_sdk.identity.Identity` object of the
     #: outlet operator.
     operator: Identity | str | None
 
+    #: JSON Schema of a streamed invocation's terminal aggregate (§5.4.5), or
+    #: ``None`` when the outlet declares none.
+    aggregate_schema: dict[str, Any] | None = None
+
     #: Optional test vectors for verification.
     test_vectors: list[TestVector] | None = None
-
-    #: Optional implementation hash for integrity verification.
-    implementation_hash: bytes | None = None
 
     #: Optional per-invocation cost metadata (spec section 5.4.1).
     cost: OutletCost | None = None
@@ -234,31 +283,43 @@ class OutletDefinition:
         ``extract_*`` helpers:
 
         - ``name`` / ``description`` — strings.
-        - ``kind`` — the lowercase §5.4.2 wire string (``self.kind.value``).
+        - ``kind`` — the variant name spec 05 §5.4.1 states (``self.kind.value``).
         - ``operator_did`` — the operator's DID: ``operator.did`` when
           ``operator`` is an :class:`~scp_sdk.identity.Identity`, otherwise
           the string itself.
-        - ``schema`` — ``{"input_schema": …, "output_schema": …}``.
+        - ``reads_context`` — the read-area names, sorted.
+        - ``declared_capabilities`` — the list as given.
+        - ``message_catalog`` — list of ``{key, template}`` dicts, in order.
+        - ``schema`` — ``{"input_schema": …, "output_schema": …}``, with
+          ``aggregate_schema`` when set.
         - ``test_vectors`` — list of ``{input, expected_output, description}``
           dicts (present only when set).
         - ``implementation_hash`` — 64-char lowercase hex string (the bridge's
-          ``extract_implementation_hash`` decodes hex, not raw bytes; present
-          only when set).
+          ``extract_implementation_hash`` decodes hex, not raw bytes).
         - ``cost`` — ``{amount, currency, payee, cost_formula}`` (present only
           when set).
         """
         operator = self.operator
         # ``operator`` is an Identity (has ``.did``), a plain DID string, or None.
         operator_did = operator if operator is None or isinstance(operator, str) else operator.did
+        schema: dict[str, Any] = {
+            "input_schema": self.input_schema,
+            "output_schema": self.output_schema,
+        }
+        if self.aggregate_schema is not None:
+            schema["aggregate_schema"] = self.aggregate_schema
         result: dict[str, Any] = {
             "name": self.name,
             "description": self.description,
             "kind": self.kind.value,
+            "reads_context": sorted(area.value for area in self.reads_context),
+            "declared_capabilities": list(self.declared_capabilities),
+            "message_catalog": [
+                {"key": entry.key, "template": entry.template} for entry in self.message_catalog
+            ],
             "operator_did": operator_did,
-            "schema": {
-                "input_schema": self.input_schema,
-                "output_schema": self.output_schema,
-            },
+            "schema": schema,
+            "implementation_hash": self.implementation_hash.hex(),
         }
         if self.test_vectors is not None:
             result["test_vectors"] = [
@@ -269,8 +330,6 @@ class OutletDefinition:
                 }
                 for tv in self.test_vectors
             ]
-        if self.implementation_hash is not None:
-            result["implementation_hash"] = self.implementation_hash.hex()
         if self.cost is not None:
             result["cost"] = {
                 "amount": self.cost.amount,
@@ -1165,6 +1224,8 @@ __all__ = [
     "OutletCost",
     "OutletDefinition",
     "OutletKind",
+    "OutletMessageTemplate",
+    "OutletReadArea",
     "OutletStreamChunk",
     "Outlets",
     "SagaResult",

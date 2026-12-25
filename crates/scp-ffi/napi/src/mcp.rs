@@ -2579,9 +2579,11 @@ mod tests {
         let (bi, mut server) = napi_mcp_fixture();
         let role_state = live_role_state(&bi, SUB_CTX).expect("the actor holds SUB_CTX");
         crate::runtime::with_context(&bi, SUB_CTX, |rt| {
-            let registration = scp_core::context::outlets::OutletRegistration {
+            let registration = scp_core::context::outlets::OutletRegistrationTerms {
                 outlet_id: "send_message".to_owned(),
                 kind: scp_core::context::outlets::OutletKind::default(),
+                reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+                declared_capabilities: Vec::new(),
                 name: "Send message".to_owned(),
                 description: "Posts a message to the context".to_owned(),
                 schema: scp_core::context::outlets::OutletSchema {
@@ -2602,7 +2604,6 @@ mod tests {
                 cost: None,
                 message_catalog: Vec::new(),
                 registered_at: 0,
-                signature: Vec::new(),
             };
             scp_core::context::outlets::register_outlet(
                 &mut rt.outlet_registry,

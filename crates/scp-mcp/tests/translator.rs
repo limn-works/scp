@@ -55,7 +55,7 @@ fn fixtures() -> Vec<(&'static str, Value, Value)> {
             json!({
                 "jsonrpc": "2.0",
                 "method": "outlet invoke",
-                "params": { "outlet_id": "send_payment", "kind": "action", "arguments": { "amount": 10 } },
+                "params": { "outlet_id": "send_payment", "kind": "Action", "arguments": { "amount": 10 } },
                 "id": 2
             }),
         ),
@@ -70,7 +70,7 @@ fn fixtures() -> Vec<(&'static str, Value, Value)> {
             json!({
                 "jsonrpc": "2.0",
                 "method": "outlet invoke",
-                "params": { "outlet_id": "lookup_users", "kind": "query", "arguments": { "q": "alice" } },
+                "params": { "outlet_id": "lookup_users", "kind": "Query", "arguments": { "q": "alice" } },
                 "id": 3
             }),
         ),
@@ -108,7 +108,7 @@ fn fixtures() -> Vec<(&'static str, Value, Value)> {
                 "outlets": [
                     {
                         "outlet_id": "send_payment",
-                        "kind": "action",
+                        "kind": "Action",
                         "description": "Send a payment",
                         "schema": {
                             "input": { "type": "object", "required": ["amount"] }
@@ -116,7 +116,7 @@ fn fixtures() -> Vec<(&'static str, Value, Value)> {
                     },
                     {
                         "outlet_id": "lookup_users",
-                        "kind": "query",
+                        "kind": "Query",
                         "description": "Find users",
                         "schema": {
                             "input": { "type": "object" },
@@ -353,12 +353,12 @@ fn name_prefix_wins_over_disagreeing_x_scp_kind() {
     // vs `x-scp-kind: action` → kind resolves to query.
     let mcp = json!({
         "name": "query.forecast",
-        "inputSchema": { "type": "object", "x-scp-kind": "action" }
+        "inputSchema": { "type": "object", "x-scp-kind": "Action" }
     });
     let scp = mcp_to_scp(mcp);
     assert_eq!(scp["outlet_id"], "forecast");
     assert_eq!(
-        scp["kind"], "query",
+        scp["kind"], "Query",
         "the dot-prefix on the name takes precedence over x-scp-kind"
     );
 }
@@ -432,7 +432,7 @@ fn ac12_inbound_dot_prefix_recovers_kind_and_strips_prefix() {
     });
     let scp = mcp_to_scp(mcp);
     assert_eq!(scp["params"]["outlet_id"], "current_weather");
-    assert_eq!(scp["params"]["kind"], "query");
+    assert_eq!(scp["params"]["kind"], "Query");
 }
 
 #[test]
@@ -527,7 +527,7 @@ fn arguments_with_envelope_colliding_keys_survive_verbatim_both_directions() {
         json!({
             "jsonrpc": "2.0",
             "method": "outlet invoke",
-            "params": { "outlet_id": "echo", "kind": "action", "arguments": payload() },
+            "params": { "outlet_id": "echo", "kind": "Action", "arguments": payload() },
             "id": 7
         })
     };

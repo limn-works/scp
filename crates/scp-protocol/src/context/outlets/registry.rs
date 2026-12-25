@@ -1,7 +1,7 @@
 //! Outlet registration storage, registration, update, and verification.
 //!
 //! Implements the core outlet registry for SCP contexts per ADR-010. Each
-//! context maintains its own [`OutletRegistry`] that stores [`OutletRegistration`]
+//! context maintains its own [`OutletRegistry`] that stores [`OutletRegistrationTerms`]
 //! entries. Outlets are registered, updated, and verified through free functions
 //! that take the registry and role state as parameters.
 //!
@@ -18,6 +18,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::registration::OutletRegistrationTerms;
 use super::{
     DID, OutletError, OutletId, OutletRegisteredEvent, OutletUpdatedEvent, OutletVerifiedEvent,
     has_admin_role, has_outlet_register_capability, schema,
@@ -28,7 +29,7 @@ use super::{
 #[cfg(test)]
 use super::OutletKind;
 use crate::context::roles::ContextRoleState;
-use crate::economy::types::Amount;
+use crate::economy::types::{Amount, CurrencyCode};
 
 // ---------------------------------------------------------------------------
 // OutletSchema
@@ -46,15 +47,10 @@ use crate::economy::types::Amount;
 /// against `output_schema` per §5.4.5 ("matches `aggregate_schema` or
 /// defaults to last Data").
 ///
-/// # Backward compatibility
-///
-/// `aggregate_schema` is `Option` and is omitted from `MessagePack` /
-/// `serde_json` output via `skip_serializing_if = "Option::is_none"`. A
-/// pre-OUT-036 registration deserializes with `aggregate_schema = None`,
-/// and round-trip serialization of a `None`-valued schema is byte-identical
-/// to the pre-OUT-036 form — `schema_hash` (§5.4.1) is preserved across
-/// upgrades, so existing operator signatures remain valid.
+/// `schema_hash` (§5.4.1) covers `[input, output, aggregate]`, an absent
+/// `aggregate` as nil; `hash::schema_messagepack` writes those bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutletSchema {
     /// JSON Schema describing the outlet's expected input.
     pub input_schema: serde_json::Value,
@@ -64,18 +60,13 @@ pub struct OutletSchema {
     /// streaming outlet's `End` chunk (§5.4.5). Optional — when absent,
     /// `End.aggregate` is validated against `output_schema` per the §5.4.5
     /// "matches `aggregate_schema` or defaults to last Data" rule.
-    ///
-    /// Serialized only when `Some`, preserving byte-for-byte `MessagePack`
-    /// compatibility with pre-OUT-036 registrations whose `schema_hash`
-    /// (§5.4.1) was computed over a 2-field schema body.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aggregate_schema: Option<serde_json::Value>,
 }
 
 impl OutletSchema {
     /// Constructs a non-streaming `OutletSchema` (no `aggregate_schema`).
     ///
-    /// Convenience constructor for the common pre-OUT-036 case. Use
+    /// The schema of an outlet that streams no aggregate. Use
     /// [`Self::with_aggregate_schema`] to attach the aggregate schema.
     #[must_use]
     pub const fn new(input_schema: serde_json::Value, output_schema: serde_json::Value) -> Self {
@@ -104,6 +95,7 @@ impl OutletSchema {
 /// outlet with test inputs and verify the output matches the expected result.
 /// See spec section 7.3.3.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutletTestVector {
     /// The test input to provide to the outlet.
     pub input: serde_json::Value,
@@ -123,32 +115,20 @@ pub struct OutletTestVector {
 /// external API can pass through its cost. Outlet costs carry their own payee
 /// DID (may differ from context payee).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutletCost {
     /// Cost per invocation in the smallest currency unit.
     ///
     /// Serializes on the wire as a canonical decimal string (ADR-060).
     pub amount: Amount,
-    /// ISO 4217 or protocol-defined currency code.
-    pub currency: String,
+    /// ISO 4217 or protocol-defined currency code (spec 19 §19.15.1).
+    pub currency: CurrencyCode,
     /// The DID that receives outlet invocation payments. May differ from the
     /// context payee.
     pub payee: DID,
     /// Optional pricing formula identifier for dynamic pricing (§19.4).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_formula: Option<String>,
 }
-
-// ---------------------------------------------------------------------------
-// OutletRegistration
-// ---------------------------------------------------------------------------
-//
-// The struct definition and validation entry points live in the sibling
-// `registration` module per SCP-OUT-040 (the §5.4.1 V2 preimage now includes
-// `description_hash` and `catalog_hash` terms that need to live next to the
-// `message_catalog` field they cover). The re-export below preserves the
-// public path `scp_protocol::context::outlets::registry::OutletRegistration`
-// for every existing caller.
-pub use super::registration::OutletRegistration;
 
 // ---------------------------------------------------------------------------
 // OutletVerificationResult
@@ -185,12 +165,15 @@ pub struct VectorResult {
 
 /// In-memory outlet storage for a single SCP context.
 ///
-/// Maps outlet IDs to their full registration entries. Each context maintains
-/// its own `OutletRegistry`. See ADR-010.
+/// Maps outlet IDs to their registration terms. Each context maintains its
+/// own `OutletRegistry`. See ADR-010.
+// Stub — see SCP-342: the registry holds terms registered only in the
+// caller's local registry; members verify a signed body once SCP-342
+// replaces this path.
 #[derive(Debug, Clone, Default)]
 pub struct OutletRegistry {
     /// Registered outlets, keyed by outlet ID.
-    outlets: HashMap<OutletId, OutletRegistration>,
+    outlets: HashMap<OutletId, OutletRegistrationTerms>,
 }
 
 impl OutletRegistry {
@@ -204,7 +187,7 @@ impl OutletRegistry {
 
     /// Returns the registration for the given outlet ID, if it exists.
     #[must_use]
-    pub fn get(&self, outlet_id: &str) -> Option<&OutletRegistration> {
+    pub fn get(&self, outlet_id: &str) -> Option<&OutletRegistrationTerms> {
         self.outlets.get(outlet_id)
     }
 
@@ -232,34 +215,37 @@ impl OutletRegistry {
     }
 
     /// Returns an iterator over all registrations.
-    pub fn registrations(&self) -> impl Iterator<Item = &OutletRegistration> {
+    pub fn registrations(&self) -> impl Iterator<Item = &OutletRegistrationTerms> {
         self.outlets.values()
     }
 
     /// Inserts a outlet registration. Returns the previous registration if one
     /// existed for this outlet ID.
-    pub fn insert(&mut self, registration: OutletRegistration) -> Option<OutletRegistration> {
+    pub fn insert(
+        &mut self,
+        registration: OutletRegistrationTerms,
+    ) -> Option<OutletRegistrationTerms> {
         self.outlets
             .insert(registration.outlet_id.clone(), registration)
     }
 
     /// Removes a outlet registration by ID. Returns the removed registration
     /// if one existed, or `None` if the outlet was not registered.
-    pub fn remove(&mut self, outlet_id: &str) -> Option<OutletRegistration> {
+    pub fn remove(&mut self, outlet_id: &str) -> Option<OutletRegistrationTerms> {
         self.outlets.remove(outlet_id)
     }
 }
 
 // ---------------------------------------------------------------------------
-// OutletRegistration::validate_registrable
+// OutletRegistrationTerms::validate_registrable
 // ---------------------------------------------------------------------------
 
-impl OutletRegistration {
+impl OutletRegistrationTerms {
     /// Validates every property of this registration that a reader can decide
     /// from the registration alone, with no registry and no role state.
     ///
     /// [`register_outlet`] calls this, and so does every runtime path that
-    /// installs an `OutletRegistration` into a context's live registry without
+    /// installs an `OutletRegistrationTerms` into a context's live registry without
     /// going through [`register_outlet`]: the genesis declaration a creator
     /// writes into `ContextParams.outlets`, and the governance action
     /// `GovernanceAction::RegisterOutlet`. One method holding the checks means
@@ -268,9 +254,8 @@ impl OutletRegistration {
     ///
     /// The checks, in the order [`register_outlet`] ran them before the
     /// extraction:
-    /// 1. [`OutletRegistration::validate`] — the §5.4.2 Query structural cost
-    ///    floor. That method checks the cost declaration and nothing else; this
-    ///    one is the full registration check, and calls it first.
+    /// 1. [`OutletRegistrationTerms::validate`] — every bound §5.4.1 and
+    ///    §5.4.2 set on the terms ([`OutletRegistrationTerms::check`]).
     /// 2. [`schema::validate_schema`] on the input schema, then on the output
     ///    schema.
     /// 3. [`schema::validate_specificity_floor`] across both schemas (§6.2,
@@ -319,7 +304,7 @@ impl OutletRegistration {
 ///
 /// Validates:
 /// 1. Registrant has `OutletRegister` capability via UCAN (ADR-009).
-/// 2. Everything [`OutletRegistration::validate_registrable`] checks — the §5.4.2 Query
+/// 2. Everything [`OutletRegistrationTerms::validate_registrable`] checks — the §5.4.2 Query
 ///    structural cost floor, both JSON Schemas, the specificity floor, and the
 ///    operator DID. The implementation hash is 32 bytes by type, so it needs no
 ///    runtime check.
@@ -333,10 +318,13 @@ impl OutletRegistration {
 /// Returns [`OutletError`] on validation failure, including
 /// [`OutletError::QueryCostViolation`] when a Query outlet declares a
 /// positive cost or a dynamic cost formula (§5.4.2 structural floor).
+// Stub — see SCP-342: this call installs terms in the caller's local
+// registry with no Commit and no operator signature; members verify a signed
+// body once SCP-342 replaces this path.
 pub fn register_outlet(
     registry: &mut OutletRegistry,
     role_state: &ContextRoleState,
-    registration: OutletRegistration,
+    registration: OutletRegistrationTerms,
     registrant_did: &str,
 ) -> Result<(OutletId, OutletRegisteredEvent), OutletError> {
     // 1. Validate registrant has OutletRegister capability.
@@ -401,7 +389,7 @@ pub fn update_outlet(
     registry: &mut OutletRegistry,
     role_state: &ContextRoleState,
     outlet_id: &str,
-    new_registration: OutletRegistration,
+    new_registration: OutletRegistrationTerms,
     updater_did: &str,
 ) -> Result<OutletUpdatedEvent, OutletError> {
     // 1. Look up the existing registration.
@@ -429,35 +417,23 @@ pub fn update_outlet(
         });
     }
 
-    // 3b. Pure structural validation (§5.4.2 Query cost floor — SCP-OUT-012).
-    //     An update that flips kind to Query while retaining a positive
-    //     cost (or dynamic cost_formula) MUST be rejected at the same
-    //     boundary as registration.
-    new_registration.validate()?;
-
-    // 4. Validate schemas.
-    schema::validate_schema(&new_registration.schema.input_schema)
-        .map_err(OutletError::InvalidInputSchema)?;
-    schema::validate_schema(&new_registration.schema.output_schema)
-        .map_err(OutletError::InvalidOutputSchema)?;
-
-    // 4b. Enforce schema specificity floor (spec section 6.2, 9.2.1).
-    if let Err((side, field_count)) = schema::validate_specificity_floor(
-        &new_registration.schema.input_schema,
-        &new_registration.schema.output_schema,
-    ) {
-        return Err(OutletError::SchemaSpecificityFloor {
-            side: side.to_owned(),
-            field_count,
-            min_fields: schema::MIN_SCHEMA_FIELDS,
-        });
-    }
-
-    // 5. Validate operator DID.
-    validate_did(&new_registration.operator_did)?;
+    // 4. Every check registration runs on the registration itself, in the
+    //    same order: an update that flips kind to Query while retaining a
+    //    positive cost, or that breaks any other bound, is rejected at the
+    //    same boundary as registration.
+    new_registration.validate_registrable()?;
 
     // Build event payload recording changes.
     let mut changed_fields = Vec::new();
+    if old_registration.kind != new_registration.kind {
+        changed_fields.push("kind".to_owned());
+    }
+    if old_registration.reads_context != new_registration.reads_context {
+        changed_fields.push("reads_context".to_owned());
+    }
+    if old_registration.declared_capabilities != new_registration.declared_capabilities {
+        changed_fields.push("declared_capabilities".to_owned());
+    }
     if old_registration.name != new_registration.name {
         changed_fields.push("name".to_owned());
     }
@@ -475,6 +451,12 @@ pub fn update_outlet(
     }
     if old_registration.operator_did != new_registration.operator_did {
         changed_fields.push("operator_did".to_owned());
+    }
+    if old_registration.cost != new_registration.cost {
+        changed_fields.push("cost".to_owned());
+    }
+    if old_registration.message_catalog != new_registration.message_catalog {
+        changed_fields.push("message_catalog".to_owned());
     }
 
     let event = OutletUpdatedEvent {
@@ -566,68 +548,6 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// Outlet registration signature verification (M15)
-// ---------------------------------------------------------------------------
-
-/// Computes the canonical SHA-256 digest of the §5.4.1 V2 outlet-registration
-/// preimage.
-///
-/// Returns the 32-byte SHA-256 output as a `Vec<u8>` for backward
-/// compatibility with the original signature; new code should prefer
-/// [`super::hash::compute_outlet_registration_canonical_bytes`], which
-/// returns a typed `[u8; 32]`. Both calls produce byte-identical output;
-/// this shim exists so downstream callers (FFI bridges, conformance
-/// fixtures, tests) keep compiling.
-///
-/// The V2 preimage layout is documented in [`super::hash`]; SCP-OUT-040 added
-/// `description_hash` and `catalog_hash` terms (round-5 ADR-049) closing the
-/// remaining operator-prose covert-channel surface.
-#[must_use]
-pub fn compute_outlet_registration_canonical_bytes(registration: &OutletRegistration) -> Vec<u8> {
-    super::hash::compute_outlet_registration_canonical_bytes(registration).to_vec()
-}
-
-/// Verifies the Ed25519 signature on a outlet registration.
-///
-/// If the `signature` field is empty (backward compatibility with pre-signature
-/// registrations), verification is skipped. If non-empty, it MUST be a valid
-/// 64-byte Ed25519 signature over the canonical registration bytes, verifiable
-/// against the provided `registrant_public_key`.
-///
-/// # Errors
-///
-/// Returns [`OutletError::SignatureVerificationFailed`] if:
-/// - The signature is non-empty but not 64 bytes.
-/// - The signature does not verify against the public key.
-pub fn verify_outlet_registration_signature(
-    registration: &OutletRegistration,
-    registrant_public_key: &ed25519_dalek::VerifyingKey,
-) -> Result<(), OutletError> {
-    // Empty signature = backward-compatible registration without provenance.
-    if registration.signature.is_empty() {
-        return Ok(());
-    }
-
-    let sig_bytes: [u8; 64] = registration.signature.as_slice().try_into().map_err(|_| {
-        OutletError::SignatureVerificationFailed {
-            reason: format!(
-                "signature must be 64 bytes, got {}",
-                registration.signature.len()
-            ),
-        }
-    })?;
-
-    let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
-    let canonical = compute_outlet_registration_canonical_bytes(registration);
-
-    registrant_public_key
-        .verify_strict(&canonical, &signature)
-        .map_err(|e| OutletError::SignatureVerificationFailed {
-            reason: format!("Ed25519 verification failed: {e}"),
-        })
-}
-
-// ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 
@@ -715,10 +635,12 @@ mod tests {
     }
 
     /// Creates a valid outlet registration for testing.
-    fn valid_registration(outlet_id: &str) -> OutletRegistration {
-        OutletRegistration {
+    fn valid_registration(outlet_id: &str) -> OutletRegistrationTerms {
+        OutletRegistrationTerms {
             outlet_id: outlet_id.to_owned(),
             kind: OutletKind::Action,
+            reads_context: crate::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "calculator".to_owned(),
             description: "A simple calculator outlet".to_owned(),
             schema: OutletSchema {
@@ -754,7 +676,6 @@ mod tests {
             operator_did: "did:dht:z6MkTestOperator".into(),
             cost: None,
             registered_at: 0,
-            signature: Vec::new(),
             message_catalog: Vec::new(),
         }
     }
@@ -996,7 +917,7 @@ mod tests {
         let mut registration = valid_registration("outlet-1");
         registration.cost = Some(OutletCost {
             amount: Amount(100),
-            currency: "USD".to_owned(),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             payee: "did:dht:z6MkPayee".into(),
             cost_formula: None,
         });
@@ -1012,7 +933,7 @@ mod tests {
         let stored = registry.get("outlet-1").unwrap();
         assert!(stored.cost.is_some());
         assert_eq!(stored.cost.as_ref().unwrap().amount, Amount(100));
-        assert_eq!(stored.cost.as_ref().unwrap().currency, "USD");
+        assert_eq!(stored.cost.as_ref().unwrap().currency.as_str(), "USD");
     }
 
     // ----- update_outlet tests -----
@@ -1370,17 +1291,17 @@ mod tests {
         assert!(ids.contains(&&"outlet-a".to_owned()));
         assert!(ids.contains(&&"outlet-b".to_owned()));
 
-        let regs: Vec<&OutletRegistration> = registry.registrations().collect();
+        let regs: Vec<&OutletRegistrationTerms> = registry.registrations().collect();
         assert_eq!(regs.len(), 2);
     }
 
-    // ----- OutletRegistration serialization -----
+    // ----- OutletRegistrationTerms serialization -----
 
     #[test]
     fn outlet_registration_serialization_roundtrip() {
         let registration = valid_registration("outlet-1");
         let json = serde_json::to_string(&registration).unwrap();
-        let deserialized: OutletRegistration = serde_json::from_str(&json).unwrap();
+        let deserialized: OutletRegistrationTerms = serde_json::from_str(&json).unwrap();
         assert_eq!(registration, deserialized);
     }
 
@@ -1394,47 +1315,6 @@ mod tests {
         let json = serde_json::to_string(&schema).unwrap();
         let deserialized: OutletSchema = serde_json::from_str(&json).unwrap();
         assert_eq!(schema, deserialized);
-    }
-
-    /// AC (SCP-OUT-036): `aggregate_schema: None` is omitted from JSON
-    /// and `MessagePack` output, so adding the field does not change the
-    /// `schema_hash` (§5.4.1) for existing pre-OUT-036 registrations.
-    /// Critical for signature compatibility — operators MUST NOT have
-    /// to re-sign every registration on the version bump.
-    #[test]
-    fn outlet_schema_omits_none_aggregate_schema_from_serialization() {
-        // Locally-scoped helper type — declared at the top of the test
-        // body so the items-after-statements lint stays happy.
-        #[derive(Serialize)]
-        struct LegacyOutletSchema {
-            input_schema: serde_json::Value,
-            output_schema: serde_json::Value,
-        }
-
-        let with_none = OutletSchema {
-            input_schema: serde_json::json!({"type": "object"}),
-            output_schema: serde_json::json!({"type": "string"}),
-            aggregate_schema: None,
-        };
-        let json = serde_json::to_string(&with_none).unwrap();
-        // The JSON output must NOT contain the `aggregate_schema` key.
-        assert!(
-            !json.contains("aggregate_schema"),
-            "None aggregate_schema must be omitted; got {json}"
-        );
-        // MessagePack output should also omit the field. We compare the
-        // bytes against a hand-constructed pre-OUT-036 form.
-        let bytes_new = rmp_serde::to_vec(&with_none).unwrap();
-        let legacy = LegacyOutletSchema {
-            input_schema: serde_json::json!({"type": "object"}),
-            output_schema: serde_json::json!({"type": "string"}),
-        };
-        let bytes_legacy = rmp_serde::to_vec(&legacy).unwrap();
-        assert_eq!(
-            bytes_new, bytes_legacy,
-            "MessagePack serialization with aggregate_schema=None must match the pre-OUT-036 \
-             2-field encoding byte-for-byte"
-        );
     }
 
     /// AC (SCP-OUT-036): `aggregate_schema: Some(...)` round-trips
@@ -1504,7 +1384,7 @@ mod tests {
         assert_eq!(vector, deserialized);
     }
 
-    // ----- OutletRegistration::validate_registrable -----
+    // ----- OutletRegistrationTerms::validate_registrable -----
 
     /// The extracted checks accept the registration `register_outlet` accepts,
     /// with no registry and no role state (GitHub #2250).
@@ -1515,7 +1395,7 @@ mod tests {
 
     /// The shape the FFI bridges fabricated from an outlet name — operator DID
     /// `did:key:placeholder`, two property-free schemas, an all-zero
-    /// implementation hash, an empty signature — is refused, so a genesis
+    /// implementation hash — is refused, so a genesis
     /// declaration carrying it cannot install a registration naming an
     /// unresolvable operator into a context's authorization registry.
     #[test]
@@ -1525,7 +1405,6 @@ mod tests {
         reg.schema.output_schema = serde_json::Value::Object(serde_json::Map::default());
         reg.implementation_hash = [0u8; 32];
         reg.operator_did = DID("did:key:placeholder".to_owned());
-        reg.signature = Vec::new();
         assert!(
             matches!(
                 reg.validate_registrable(),
@@ -1581,7 +1460,7 @@ mod tests {
         reg.kind = OutletKind::Query;
         reg.cost = Some(OutletCost {
             amount: Amount(10),
-            currency: "USD".to_owned(),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             payee: "did:dht:z6MkPayee".into(),
             cost_formula: None,
         });
@@ -1693,7 +1572,7 @@ mod tests {
     fn outlet_cost_serialization_roundtrip() {
         let cost = OutletCost {
             amount: Amount(500),
-            currency: "USD".to_owned(),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             payee: "did:dht:z6MkPayee".into(),
             cost_formula: Some("linear".to_owned()),
         };
@@ -1707,7 +1586,7 @@ mod tests {
         // ADR-060 wire form: amount is a quoted string, not a JSON number.
         let cost = OutletCost {
             amount: Amount(500),
-            currency: "USD".to_owned(),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             payee: "did:dht:z6MkPayee".into(),
             cost_formula: None,
         };
@@ -1724,22 +1603,28 @@ mod tests {
         assert_eq!(OutletKind::default(), OutletKind::Action);
     }
 
-    /// AC: serde wire values are `"query"` and `"action"` (lowercase).
+    /// §5.4.1 "The string form of `OutletKind`": each kind writes its variant
+    /// name, and the decoder refuses every other spelling.
     #[test]
-    fn outlet_kind_serde_lowercase_strings() {
+    fn outlet_kind_writes_its_variant_name_and_refuses_other_spellings() {
         assert_eq!(
             serde_json::to_string(&OutletKind::Query).unwrap(),
-            "\"query\""
+            "\"Query\""
         );
         assert_eq!(
             serde_json::to_string(&OutletKind::Action).unwrap(),
-            "\"action\""
+            "\"Action\""
         );
-
-        let q: OutletKind = serde_json::from_str("\"query\"").unwrap();
+        let q: OutletKind = serde_json::from_str("\"Query\"").unwrap();
         assert_eq!(q, OutletKind::Query);
-        let a: OutletKind = serde_json::from_str("\"action\"").unwrap();
+        let a: OutletKind = serde_json::from_str("\"Action\"").unwrap();
         assert_eq!(a, OutletKind::Action);
+        for other in ["\"query\"", "\"action\"", "\"QUERY\"", "0"] {
+            assert!(
+                serde_json::from_str::<OutletKind>(other).is_err(),
+                "{other}"
+            );
+        }
     }
 
     /// AC: `OutletKind::canonical_byte` is `0x00` for Query, `0x01` for Action.
@@ -1749,33 +1634,33 @@ mod tests {
         assert_eq!(OutletKind::Action.canonical_byte(), 0x01);
     }
 
-    /// AC: round-trip serde — `OutletRegistration { kind: Query, ... }`
-    /// serializes with `"kind": "query"` and deserializes back unchanged.
+    /// AC: round-trip serde — `OutletRegistrationTerms { kind: Query, ... }`
+    /// serializes with `"kind": "Query"` and deserializes back unchanged.
     #[test]
     fn outlet_registration_query_kind_roundtrip() {
         let mut reg = valid_registration("query-outlet");
         reg.kind = OutletKind::Query;
         let json = serde_json::to_string(&reg).unwrap();
         assert!(
-            json.contains("\"kind\":\"query\""),
-            "expected lowercase 'query' on the wire, got {json}"
+            json.contains("\"kind\":\"Query\""),
+            "expected the variant name 'Query' on the wire, got {json}"
         );
-        let parsed: OutletRegistration = serde_json::from_str(&json).unwrap();
+        let parsed: OutletRegistrationTerms = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, reg);
         assert_eq!(parsed.kind, OutletKind::Query);
     }
 
-    /// AC: round-trip serde — Action variant serializes with `"kind": "action"`.
+    /// AC: round-trip serde — Action variant serializes with `"kind": "Action"`.
     #[test]
     fn outlet_registration_action_kind_roundtrip() {
         let reg = valid_registration("action-outlet");
         assert_eq!(reg.kind, OutletKind::Action);
         let json = serde_json::to_string(&reg).unwrap();
         assert!(
-            json.contains("\"kind\":\"action\""),
-            "expected lowercase 'action' on the wire, got {json}"
+            json.contains("\"kind\":\"Action\""),
+            "expected the variant name 'Action' on the wire, got {json}"
         );
-        let parsed: OutletRegistration = serde_json::from_str(&json).unwrap();
+        let parsed: OutletRegistrationTerms = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, reg);
         assert_eq!(parsed.kind, OutletKind::Action);
     }
@@ -1797,73 +1682,17 @@ mod tests {
             "implementation_hash": zero_hash,
             "test_vectors": [],
             "operator_did": "did:dht:z6MkOp",
+            "reads_context": 1,
+            "declared_capabilities": [],
             "cost": null,
-            "registered_at": 0,
-            "signature": []
+            "message_catalog": [],
+            "registered_at": 0
         });
-        let parsed: OutletRegistration = serde_json::from_value(json).unwrap();
+        let parsed: OutletRegistrationTerms = serde_json::from_value(json).unwrap();
         assert_eq!(
             parsed.kind,
             OutletKind::Action,
             "missing kind must deserialize to fail-safe Action default (§5.4.2)"
-        );
-    }
-
-    /// AC: canonical preimage uses `kind_byte = 0x00` for Query and
-    /// `kind_byte = 0x01` for Action — verifying that two registrations
-    /// identical in every field except `kind` produce DIFFERENT canonical
-    /// hashes.
-    #[test]
-    fn outlet_registration_preimage_distinguishes_kinds() {
-        let mut q = valid_registration("dual-kind-outlet");
-        q.kind = OutletKind::Query;
-        // Query outlets must declare zero/no cost (§5.4.2 floor).
-        q.cost = None;
-
-        let mut a = q.clone();
-        a.kind = OutletKind::Action;
-
-        let q_hash = compute_outlet_registration_canonical_bytes(&q);
-        let a_hash = compute_outlet_registration_canonical_bytes(&a);
-        assert_ne!(
-            q_hash, a_hash,
-            "Query and Action registrations identical in every other field MUST hash differently \
-             (kind_byte 0x00 vs 0x01)"
-        );
-    }
-
-    /// AC: preimage byte sequence — verify the `kind_byte` sits at the expected
-    /// position (between `outlet_id` and `name`) for both kinds.
-    ///
-    /// The §5.4.1 V2 layout is:
-    ///   `"SCP-OUTLET-REGISTRATION-V2:" || BE32(len(outlet_id)) || outlet_id
-    ///     || kind_byte || BE32(len(name)) || name || ...`
-    ///
-    /// Switching `kind` between Query and Action is a single-byte mutation
-    /// at the documented offset; the canonical hash MUST flip.
-    #[test]
-    fn outlet_registration_preimage_kind_byte_position() {
-        let mut reg_q = valid_registration("kb-pos");
-        reg_q.kind = OutletKind::Query;
-        reg_q.test_vectors = Vec::new();
-        reg_q.cost = None;
-
-        let mut reg_a = reg_q.clone();
-        reg_a.kind = OutletKind::Action;
-
-        // Reviewer-facing expectation: the kind_byte sits at this offset
-        // inside the preimage byte sequence (the SHA-256 input).
-        let expected_kind_byte_offset =
-            b"SCP-OUTLET-REGISTRATION-V2:".len() + 4 + reg_q.outlet_id.len();
-        assert!(expected_kind_byte_offset > 0);
-
-        let bytes_q = compute_outlet_registration_canonical_bytes(&reg_q);
-        let bytes_a = compute_outlet_registration_canonical_bytes(&reg_a);
-        assert_eq!(bytes_q.len(), 32);
-        assert_eq!(bytes_a.len(), 32);
-        assert_ne!(
-            bytes_q, bytes_a,
-            "mutating only kind_byte must flip the canonical hash"
         );
     }
 
@@ -1872,7 +1701,7 @@ mod tests {
     /// Helper for the four-case validate matrix. Returns a registration
     /// with the requested `kind` and `cost`, schema/`test_vectors` stripped
     /// to keep the test focused on the cost-floor check.
-    fn validate_fixture(kind: OutletKind, cost: Option<OutletCost>) -> OutletRegistration {
+    fn validate_fixture(kind: OutletKind, cost: Option<OutletCost>) -> OutletRegistrationTerms {
         let mut reg = valid_registration("validate-fixture");
         reg.kind = kind;
         reg.cost = cost;
@@ -1888,7 +1717,7 @@ mod tests {
             OutletKind::Action,
             Some(OutletCost {
                 amount: Amount(100),
-                currency: "USD".to_owned(),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 payee: "did:dht:z6MkPayee".into(),
                 cost_formula: None,
             }),
@@ -1919,7 +1748,7 @@ mod tests {
             OutletKind::Query,
             Some(OutletCost {
                 amount: Amount(1),
-                currency: "USD".to_owned(),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 payee: "did:dht:z6MkPayee".into(),
                 cost_formula: None,
             }),
@@ -1959,7 +1788,7 @@ mod tests {
             OutletKind::Query,
             Some(OutletCost {
                 amount: Amount(0),
-                currency: "USD".to_owned(),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 payee: "did:dht:z6MkPayee".into(),
                 cost_formula: None,
             }),
@@ -1980,7 +1809,7 @@ mod tests {
             OutletKind::Query,
             Some(OutletCost {
                 amount: Amount(0),
-                currency: "USD".to_owned(),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 payee: "did:dht:z6MkPayee".into(),
                 cost_formula: Some("linear".to_owned()),
             }),
@@ -2011,7 +1840,7 @@ mod tests {
         registration.kind = OutletKind::Query;
         registration.cost = Some(OutletCost {
             amount: Amount(5),
-            currency: "USD".to_owned(),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             payee: "did:dht:z6MkPayee".into(),
             cost_formula: None,
         });
@@ -2047,7 +1876,7 @@ mod tests {
         original.kind = OutletKind::Action;
         original.cost = Some(OutletCost {
             amount: Amount(50),
-            currency: "USD".to_owned(),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             payee: "did:dht:z6MkPayee".into(),
             cost_formula: None,
         });
@@ -2059,7 +1888,7 @@ mod tests {
         flipped.kind = OutletKind::Query;
         flipped.cost = Some(OutletCost {
             amount: Amount(50),
-            currency: "USD".to_owned(),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             payee: "did:dht:z6MkPayee".into(),
             cost_formula: None,
         });

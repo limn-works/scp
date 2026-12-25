@@ -81,7 +81,7 @@ mod tests {
     use scp_did::DID;
 
     fn usd() -> CurrencyCode {
-        CurrencyCode::from("USD")
+        CurrencyCode::from_code("USD").unwrap()
     }
 
     fn payee() -> DID {

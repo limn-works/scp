@@ -18,7 +18,7 @@
 //! See ADR-013 in `.docs/adrs/phase-3.md` for the full specification.
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyList, PyString};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
 use serde_json::Value;
 
 use crate::error::ScpPyError;
@@ -142,10 +142,8 @@ fn py_any_to_json(obj: &Bound<'_, PyAny>, depth: usize) -> Result<Value, ScpPyEr
             });
     }
 
-    // Try int extraction (Python int can be arbitrarily large, but JSON numbers
-    // are limited to i64/u64/f64).
-    if let Ok(i) = obj.extract::<i64>() {
-        return Ok(Value::Number(serde_json::Number::from(i)));
+    if obj.is_instance_of::<PyInt>() {
+        return py_int_to_json(obj);
     }
 
     if obj.is_instance_of::<PyDict>() {
@@ -171,14 +169,44 @@ fn py_any_to_json(obj: &Bound<'_, PyAny>, depth: usize) -> Result<Value, ScpPyEr
         return Ok(Value::Array(arr));
     }
 
+    // An integer type that is not an `int` subclass, such as `numpy.int64`,
+    // converts through `__index__`, the protocol Python's own `int()`,
+    // `range` and slicing use for "an integer".
+    if obj.hasattr("__index__").unwrap_or(false) {
+        let index = obj
+            .call_method0("__index__")
+            .map_err(|e| ScpPyError::validation(format!("__index__ failed: {e}")))?;
+        if index.is_instance_of::<PyInt>() {
+            return py_int_to_json(&index);
+        }
+    }
+
     let type_name = obj
         .get_type()
         .name()
         .map_or_else(|_| "<unknown>".to_owned(), |n| n.to_string());
     Err(ScpPyError::validation(format!(
         "unsupported Python type for JSON conversion: {type_name} — \
-         only str, int, float, bool, None, list, and dict are supported",
+         only str, int (or a type with __index__), float, bool, None, list, and dict are supported",
     )))
+}
+
+/// A Python int as a JSON integer literal. Spec 05 §5.4.1 reads one in
+/// −2^63 to 2^64 − 1 as the integer it denotes and one outside that range as
+/// the IEEE 754 double nearest it, which `int.__float__` returns.
+fn py_int_to_json(int: &Bound<'_, PyAny>) -> Result<Value, ScpPyError> {
+    if let Ok(i) = int.extract::<i64>() {
+        return Ok(Value::Number(serde_json::Number::from(i)));
+    }
+    if let Ok(u) = int.extract::<u64>() {
+        return Ok(Value::Number(serde_json::Number::from(u)));
+    }
+    let f: f64 = int.extract().map_err(|e| {
+        ScpPyError::validation(format!("integer is beyond the range of a double: {e}"))
+    })?;
+    serde_json::Number::from_f64(f)
+        .map(Value::Number)
+        .ok_or_else(|| ScpPyError::validation(format!("integer {f} is not a finite double")))
 }
 
 // ---------------------------------------------------------------------------
@@ -308,6 +336,81 @@ mod tests {
             let val = result.unwrap();
             assert_eq!(val["a"], "b");
             assert_eq!(val["n"], 42);
+        });
+    }
+
+    /// The §5.4.1 `MessagePack` form of the one member `x` that `literal`, a
+    /// Python expression, gives after conversion.
+    fn converted_int_bytes(literal: &str) -> Vec<u8> {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let dict = PyDict::new(py);
+            dict.set_item(
+                "x",
+                py.eval(&std::ffi::CString::new(literal).unwrap(), None, None)
+                    .unwrap(),
+            )
+            .unwrap();
+            let value = py_dict_to_json(&dict).expect("an int converts");
+            scp_core::context::outlets::json_value_messagepack(&value["x"])
+        })
+    }
+
+    // Spec 05 §5.4.1's number rule: 2^64 − 1 → `cf ffffffffffffffff`.
+    #[test]
+    fn an_int_above_i64_converts_as_the_integer_it_denotes() {
+        assert_eq!(
+            converted_int_bytes("2**64 - 1"),
+            [0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+        );
+    }
+
+    // An object with `__index__` that is no `int` subclass converts as the
+    // integer `__index__` returns, under the same number rule.
+    #[test]
+    fn an_object_with_index_converts_as_its_integer() {
+        assert_eq!(
+            converted_int_bytes("type('I', (), {'__index__': lambda self: 2**64 - 1})()"),
+            [0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+        );
+        assert_eq!(
+            converted_int_bytes("type('I', (), {'__index__': lambda self: -5})()"),
+            [0xfb]
+        );
+    }
+
+    // Spec 05 §5.4.1's number rule: 2^64 as an integer literal →
+    // `cb 43f0000000000000`.
+    #[test]
+    fn an_int_beyond_u64_converts_as_the_nearest_double() {
+        assert_eq!(
+            converted_int_bytes("2**64"),
+            [0xcb, 0x43, 0xf0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    // Spec 05 §5.4.1's number rule: −2^63 → `d3 8000000000000000`.
+    #[test]
+    fn the_least_i64_converts_as_an_integer() {
+        assert_eq!(
+            converted_int_bytes("-2**63"),
+            [0xd3, 0x80, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn an_int_beyond_every_double_is_refused() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let dict = PyDict::new(py);
+            dict.set_item("x", py.eval(c"10**400", None, None).unwrap())
+                .unwrap();
+            let message = py_dict_to_json(&dict).unwrap_err().to_string();
+            assert!(
+                message.contains(scp_ffi_common::error_codes::VALID_7001)
+                    && message.contains("integer is beyond the range of a double"),
+                "{message}"
+            );
         });
     }
 

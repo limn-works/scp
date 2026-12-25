@@ -1654,9 +1654,11 @@ mod tests {
     fn validate_rejects_unexpected_outlets() {
         let mut params = template_params(&TemplateId::BilateralEphemeral);
         params.ttl = Some(Duration::from_mins(5));
-        params.outlets = vec![super::super::outlets::OutletRegistration {
+        params.outlets = vec![super::super::outlets::OutletRegistrationTerms {
             outlet_id: "rogue-outlet".to_owned(),
             kind: crate::context::outlets::OutletKind::Action,
+            reads_context: super::super::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: "rogue-outlet".to_owned(),
             description: "Rogue outlet for testing".to_owned(),
             schema: super::super::outlets::OutletSchema {
@@ -1670,7 +1672,6 @@ mod tests {
             operator_did: "did:dht:z6MkTestOperator".into(),
             cost: None,
             registered_at: 0,
-            signature: Vec::new(),
         }];
         let err = validate_against_template(&params).unwrap_err();
         assert!(matches!(
@@ -1723,7 +1724,7 @@ mod tests {
         crate::economy::EconomicPolicy {
             locked: false,
             cost_schedule: crate::economy::CostSchedule {
-                currency: crate::economy::CurrencyCode::from("USD"),
+                currency: crate::economy::CurrencyCode::from_code("USD").unwrap(),
                 per_message: None,
                 per_outlet_call: Some(crate::economy::Amount(100)),
                 per_join: None,
@@ -1741,14 +1742,14 @@ mod tests {
         crate::economy::EconomicPolicy {
             locked: false,
             cost_schedule: crate::economy::CostSchedule {
-                currency: crate::economy::CurrencyCode::from("USD"),
+                currency: crate::economy::CurrencyCode::from_code("USD").unwrap(),
                 per_message: None,
                 per_outlet_call: None,
                 per_join: None,
                 per_period: Some(crate::economy::SubscriptionCost {
                     amount: crate::economy::Amount(999),
                     period: crate::economy::SubscriptionPeriod::Monthly,
-                    currency: crate::economy::CurrencyCode::from("USD"),
+                    currency: crate::economy::CurrencyCode::from_code("USD").unwrap(),
                 }),
                 per_byte_stored: None,
             },

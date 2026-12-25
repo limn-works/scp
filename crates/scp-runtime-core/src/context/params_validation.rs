@@ -227,18 +227,25 @@ impl From<ParamsRejection> for ContextCreationError {
 #[cfg(any(test, feature = "testing"))]
 pub mod failing {
     use scp_did::DID;
-    use scp_protocol::context::outlets::{OutletKind, OutletRegistration, OutletSchema};
+    use scp_protocol::context::outlets::{OutletKind, OutletRegistrationTerms, OutletSchema};
     use scp_protocol::context::params::TemplateId;
     use scp_protocol::context::roles::{Capability, RoleDefinition};
     use scp_protocol::context::{
         ContextMode, ContextParams, GovernanceModel, MemoryScope, PseudonymRotationPolicy,
     };
     use scp_protocol::economy::{
-        Amount, Coefficient, CostSchedule, CurrencyCode, EconomicPolicy, PricingFormula,
-        PricingMetric, PricingVariable,
+        Amount, Coefficient, CostSchedule, CurrencyCode, CurrencyCodeError, EconomicPolicy,
+        PricingFormula, PricingMetric, PricingVariable,
     };
     use scp_protocol::trust::consequence::{
         ConsequenceAction, ConsequenceRule, ConsequenceTrigger, EnforcementSeverity,
+    };
+
+    /// `USD`, checked when this crate compiles: [`CurrencyCode::from_code`] is
+    /// `const`, so a code §19.15.1 refuses fails the build.
+    const USD: CurrencyCode = match CurrencyCode::from_code("USD") {
+        Ok(code) => code,
+        Err(CurrencyCodeError::Length(_) | CurrencyCodeError::Character) => unreachable!(),
     };
 
     scp_runtime_types::pub_under_testing! {
@@ -360,7 +367,7 @@ pub mod failing {
                 economic_policy: Some(EconomicPolicy {
                     locked: false,
                     cost_schedule: CostSchedule {
-                        currency: CurrencyCode::from("USD"),
+                        currency: USD,
                         per_message: None,
                         per_outlet_call: None,
                         per_join: None,
@@ -408,9 +415,11 @@ pub mod failing {
         #[must_use]
         pub(crate) fn property_free_outlet(base: ContextParams) -> ContextParams {
             ContextParams {
-                outlets: vec![OutletRegistration {
+                outlets: vec![OutletRegistrationTerms {
                     outlet_id: "weather".to_owned(),
                     kind: OutletKind::Action,
+                    reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+                    declared_capabilities: Vec::new(),
                     name: "weather".to_owned(),
                     description: "genesis outlet fixture".to_owned(),
                     schema: OutletSchema {
@@ -424,7 +433,6 @@ pub mod failing {
                     operator_did: "did:dht:z6MkOperator".into(),
                     cost: None,
                     registered_at: 0,
-                    signature: Vec::new(),
                 }],
                 ..base
             }

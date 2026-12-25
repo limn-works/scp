@@ -44,7 +44,7 @@ pub use context::outlets::message_catalog::{
     CATALOG_MAX_ENTRIES, MessageTemplate, MessageTemplateError, TEMPLATE_MAX_BYTES,
     canonical_catalog_messagepack,
 };
-pub use context::outlets::registration::{OutletRegistration, RegistrationError};
+pub use context::outlets::registration::{OutletRegistrationTerms, RegistrationError};
 pub use context::outlets::registry::{
     OutletCost, OutletRegistry, OutletSchema, OutletTestVector, OutletVerificationResult,
 };

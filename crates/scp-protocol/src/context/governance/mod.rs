@@ -62,7 +62,7 @@ use super::ContextError;
 use super::outlets::OutletId;
 use super::outlets::interface::OutletInterface;
 use super::params::{
-    Capability, ContextParams, GovernanceModel, OutletRegistration, PseudonymRotationPolicy,
+    Capability, ContextParams, GovernanceModel, OutletRegistrationTerms, PseudonymRotationPolicy,
 };
 use crate::economy::antispam::HardRateLimitConfig;
 use crate::economy::types::{Amount, EconomicPolicy};
@@ -765,8 +765,11 @@ pub enum GovernanceAction {
     },
     /// Register a new outlet in the context.
     RegisterOutlet {
-        /// The full outlet registration descriptor.
-        registration: Box<OutletRegistration>,
+        /// The terms of the outlet registration.
+        // Stub — see SCP-342: the action carries terms where spec 05 §5.4
+        // makes it carry the signed registration header; members verify a
+        // signed body once SCP-342 replaces this path.
+        registration: Box<OutletRegistrationTerms>,
     },
     /// Remove a outlet from the context.
     RemoveOutlet {
@@ -3097,9 +3100,11 @@ mod tests {
                 new_role: "observer".to_owned(),
             },
             GovernanceAction::RegisterOutlet {
-                registration: Box::new(OutletRegistration {
+                registration: Box::new(OutletRegistrationTerms {
                     outlet_id: "search".to_owned(),
                     kind: crate::context::outlets::OutletKind::Action,
+                    reads_context: crate::context::outlets::ContextReadAreas::ALL,
+                    declared_capabilities: Vec::new(),
                     name: "search".to_owned(),
                     description: "Search outlet".to_owned(),
                     schema: crate::context::outlets::OutletSchema {
@@ -3113,7 +3118,6 @@ mod tests {
                     operator_did: "did:dht:z6MkTestOperator".into(),
                     cost: None,
                     registered_at: 0,
-                    signature: Vec::new(),
                 }),
             },
             GovernanceAction::RemoveOutlet {
@@ -3203,7 +3207,7 @@ mod tests {
                 policy: crate::economy::types::EconomicPolicy {
                     locked: false,
                     cost_schedule: crate::economy::types::CostSchedule {
-                        currency: crate::economy::types::CurrencyCode::from("USD"),
+                        currency: crate::economy::types::CurrencyCode::from_code("USD").unwrap(),
                         per_message: Some(Amount::new(1)),
                         per_outlet_call: None,
                         per_join: None,
@@ -3673,9 +3677,11 @@ mod tests {
                 new_role: "observer".to_owned(),
             },
             GovernanceAction::RegisterOutlet {
-                registration: Box::new(OutletRegistration {
+                registration: Box::new(OutletRegistrationTerms {
                     outlet_id: "calc".to_owned(),
                     kind: crate::context::outlets::OutletKind::Action,
+                    reads_context: crate::context::outlets::ContextReadAreas::ALL,
+                    declared_capabilities: Vec::new(),
                     name: "calc".to_owned(),
                     description: "Calculator outlet".to_owned(),
                     schema: crate::context::outlets::OutletSchema {
@@ -3689,7 +3695,6 @@ mod tests {
                     operator_did: "did:dht:z6MkTestOperator".into(),
                     cost: None,
                     registered_at: 0,
-                    signature: Vec::new(),
                 }),
             },
             GovernanceAction::RemoveOutlet {
@@ -3712,7 +3717,7 @@ mod tests {
                 policy: crate::economy::types::EconomicPolicy {
                     locked: false,
                     cost_schedule: crate::economy::types::CostSchedule {
-                        currency: crate::economy::types::CurrencyCode::from("USD"),
+                        currency: crate::economy::types::CurrencyCode::from_code("USD").unwrap(),
                         per_message: Some(crate::economy::types::Amount::new(1)),
                         per_outlet_call: None,
                         per_join: None,
@@ -4313,7 +4318,7 @@ mod tests {
         EconomicPolicy {
             locked: false,
             cost_schedule: crate::economy::types::CostSchedule {
-                currency: crate::economy::types::CurrencyCode::from("USD"),
+                currency: crate::economy::types::CurrencyCode::from_code("USD").unwrap(),
                 per_message: Some(Amount::new(10)),
                 per_outlet_call: Some(Amount::new(50)),
                 per_join: None,

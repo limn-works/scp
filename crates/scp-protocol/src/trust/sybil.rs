@@ -638,13 +638,13 @@ pub struct AcceptedAndroidPackage {
     pub signing_cert_sha256: [u8; 32],
     /// The identifier of the one party whose verdict this context accepts for
     /// this package's tokens. Serialized as its `scp:` text form.
-    #[serde(with = "identifier_text_serde")]
+    #[serde(with = "crate::serde_util::identifier_text")]
     pub verifier_identifier: Identifier,
 }
 
 /// Serializes a 32-byte value as 64 lowercase hexadecimal characters and
 /// parses only that form, so one value has one encoding, as
-/// [`identifier_text_serde`] does for an identifier. Uppercase, mixed case, a
+/// [`crate::serde_util::identifier_text`] does for an identifier. Uppercase, mixed case, a
 /// prefix, whitespace or any other length fails to parse.
 mod canonical_hex_32_serde {
     use serde::{Deserialize, Deserializer, Serializer};
@@ -669,28 +669,6 @@ mod canonical_hex_32_serde {
         let mut bytes = [0u8; 32];
         hex::decode_to_slice(&text, &mut bytes).map_err(serde::de::Error::custom)?;
         Ok(bytes)
-    }
-}
-
-/// Serializes an [`Identifier`] as its canonical `scp:` text form and parses
-/// only that form (`03-identity.md` §3.1).
-mod identifier_text_serde {
-    use scp_did::Identifier;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S>(identifier: &Identifier, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.collect_str(identifier)
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Identifier, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let text = String::deserialize(deserializer)?;
-        text.parse::<Identifier>().map_err(serde::de::Error::custom)
     }
 }
 

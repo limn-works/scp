@@ -29,7 +29,7 @@ use scp_protocol::context::outlets::stream::{
     ChunkPayload, CreditGrantSigningInputs, OutletStreamChunk, OutletStreamCredit, RequestId,
     compute_caveats_binding, sign_chunk, sign_credit_grant, verify_chunk_signature,
 };
-use scp_protocol::context::outlets::{OutletKind, OutletRegistration, OutletSchema};
+use scp_protocol::context::outlets::{OutletKind, OutletRegistrationTerms, OutletSchema};
 use scp_protocol::context::params::MemoryScope;
 use scp_protocol::economy::types::Amount;
 use scp_protocol::provenance::{DataProvenance, DiscoveryMethod, SourceType};
@@ -97,7 +97,10 @@ pub struct VectorFile {
 #[serde(deny_unknown_fields)]
 pub struct Vector {
     pub name: String,
-    pub outlet_kind: OutletKindTag,
+    /// The protocol's `OutletKind`, in the one string form spec 05 §5.4.1
+    /// gives it ("Query" or "Action"); a vector file in any other spelling
+    /// fails to load.
+    pub outlet_kind: OutletKind,
     pub open: VectorOpen,
     pub chunks: Vec<VectorChunk>,
     pub credits: Vec<VectorCredit>,
@@ -105,22 +108,6 @@ pub struct Vector {
     pub cancel_after_chunk_index: Option<i64>,
     pub expected_end_status: EndStatus,
     pub expected_error_code: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum OutletKindTag {
-    Action,
-    Query,
-}
-
-impl OutletKindTag {
-    pub const fn to_kind(self) -> OutletKind {
-        match self {
-            Self::Action => OutletKind::Action,
-            Self::Query => OutletKind::Query,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -436,10 +423,12 @@ impl ReceiverSequenceTracker {
 // Shared outlet registration
 // ---------------------------------------------------------------------------
 
-pub fn registration(outlet_id: &str, kind: OutletKind, operator: &DID) -> OutletRegistration {
-    OutletRegistration {
+pub fn registration(outlet_id: &str, kind: OutletKind, operator: &DID) -> OutletRegistrationTerms {
+    OutletRegistrationTerms {
         outlet_id: outlet_id.to_owned(),
         kind,
+        reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+        declared_capabilities: Vec::new(),
         name: "Conformance outlet".to_owned(),
         description: "SCP-OUT-039 streaming conformance outlet".to_owned(),
         // The §5.4.2 schema-specificity floor requires >= 2 declared fields.
@@ -462,7 +451,6 @@ pub fn registration(outlet_id: &str, kind: OutletKind, operator: &DID) -> Outlet
         cost: None,
         message_catalog: Vec::new(),
         registered_at: 0,
-        signature: Vec::new(),
     }
 }
 

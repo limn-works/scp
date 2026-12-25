@@ -146,7 +146,11 @@ describe("defineOutletDefinition", () => {
     const def = defineOutletDefinition({
       name: "test-outlet",
       description: "A test outlet",
-      kind: "action",
+      kind: "Action",
+      readsContext: new Set(),
+      declaredCapabilities: [],
+      messageCatalog: [],
+      implementationHash: new Uint8Array(32).fill(0xab),
       inputSchema: { type: "object" },
       outputSchema: { type: "object" },
       operator: "did:dht:z6MkTest",
@@ -154,21 +158,25 @@ describe("defineOutletDefinition", () => {
 
     expect(def.name).toBe("test-outlet");
     expect(def.description).toBe("A test outlet");
-    expect(def.kind).toBe("action");
+    expect(def.kind).toBe("Action");
     expect(def.operator).toBe("did:dht:z6MkTest");
   });
 
-  it("threads kind: 'query' onto the built definition", () => {
+  it("threads kind: 'Query' onto the built definition", () => {
     const def = defineOutletDefinition({
       name: "lookup-outlet",
       description: "A read-only query outlet",
-      kind: "query",
+      kind: "Query",
+      readsContext: new Set(),
+      declaredCapabilities: [],
+      messageCatalog: [],
+      implementationHash: new Uint8Array(32).fill(0xab),
       inputSchema: { type: "object" },
       outputSchema: { type: "object" },
       operator: "did:dht:z6MkTest",
     });
 
-    expect(def.kind).toBe("query");
+    expect(def.kind).toBe("Query");
   });
 
   it("includes optional fields when provided", () => {
@@ -178,7 +186,10 @@ describe("defineOutletDefinition", () => {
     const def = defineOutletDefinition({
       name: "test-outlet",
       description: "A test outlet",
-      kind: "action",
+      kind: "Action",
+      readsContext: new Set(),
+      declaredCapabilities: [],
+      messageCatalog: [],
       inputSchema: { type: "object" },
       outputSchema: { type: "object" },
       operator: "did:dht:z6MkTest",
@@ -195,7 +206,11 @@ describe("defineOutletDefinition", () => {
       defineOutletDefinition({
         name: "",
         description: "A test outlet",
-        kind: "action",
+        kind: "Action",
+        readsContext: new Set(),
+        declaredCapabilities: [],
+        messageCatalog: [],
+        implementationHash: new Uint8Array(32).fill(0xab),
         inputSchema: { type: "object" },
         outputSchema: { type: "object" },
         operator: "did:dht:z6MkTest",
@@ -208,7 +223,11 @@ describe("defineOutletDefinition", () => {
       defineOutletDefinition({
         name: "test-outlet",
         description: "",
-        kind: "action",
+        kind: "Action",
+        readsContext: new Set(),
+        declaredCapabilities: [],
+        messageCatalog: [],
+        implementationHash: new Uint8Array(32).fill(0xab),
         inputSchema: { type: "object" },
         outputSchema: { type: "object" },
         operator: "did:dht:z6MkTest",
@@ -221,7 +240,11 @@ describe("defineOutletDefinition", () => {
       defineOutletDefinition({
         name: "test-outlet",
         description: "A test outlet",
-        kind: "action",
+        kind: "Action",
+        readsContext: new Set(),
+        declaredCapabilities: [],
+        messageCatalog: [],
+        implementationHash: new Uint8Array(32).fill(0xab),
         inputSchema: { type: "object" },
         outputSchema: { type: "object" },
         operator: "",
@@ -257,7 +280,11 @@ describe("scp.outletInvokeCrossContext", () => {
     const outletId = await scp.outletRegister(targetHandle, {
       name: "calculator",
       description: "Adds numbers",
-      kind: "action",
+      kind: "Action",
+      readsContext: new Set(),
+      declaredCapabilities: [],
+      messageCatalog: [],
+      implementationHash: new Uint8Array(32).fill(0xab),
       inputSchema: { type: "object" },
       outputSchema: { type: "object" },
       operator: identity.did,
@@ -303,7 +330,11 @@ describe("scp.outletInvokeCrossContext", () => {
     const outletId = await scp.outletRegister(targetHandle, {
       name: "deep-outlet",
       description: "Deep chain outlet",
-      kind: "action",
+      kind: "Action",
+      readsContext: new Set(),
+      declaredCapabilities: [],
+      messageCatalog: [],
+      implementationHash: new Uint8Array(32).fill(0xab),
       inputSchema: { type: "object" },
       outputSchema: { type: "object" },
       operator: identity.did,
@@ -650,7 +681,11 @@ describe("scp.outletSessionCreate", () => {
     const outletId = await scp.outletRegister(handle, {
       name: "stateful-outlet",
       description: "A stateful outlet",
-      kind: "action",
+      kind: "Action",
+      readsContext: new Set(),
+      declaredCapabilities: [],
+      messageCatalog: [],
+      implementationHash: new Uint8Array(32).fill(0xab),
       inputSchema: { type: "object" },
       outputSchema: { type: "object" },
       operator: identity.did,
@@ -667,7 +702,11 @@ describe("scp.outletSessionCreate", () => {
     const outletId = await scp.outletRegister(handle, {
       name: "ttl-outlet",
       description: "TTL outlet",
-      kind: "action",
+      kind: "Action",
+      readsContext: new Set(),
+      declaredCapabilities: [],
+      messageCatalog: [],
+      implementationHash: new Uint8Array(32).fill(0xab),
       inputSchema: { type: "object" },
       outputSchema: { type: "object" },
       operator: identity.did,
@@ -717,7 +756,11 @@ describe("scp.outletSessionInvoke", () => {
     const outletId = await scp.outletRegister(handle, {
       name: "session-outlet",
       description: "A session outlet",
-      kind: "action",
+      kind: "Action",
+      readsContext: new Set(),
+      declaredCapabilities: [],
+      messageCatalog: [],
+      implementationHash: new Uint8Array(32).fill(0xab),
       inputSchema: { type: "object" },
       outputSchema: { type: "object" },
       operator: identity.did,
@@ -749,7 +792,11 @@ describe("scp.outletSessionInvoke", () => {
     const outletId = await scp.outletRegister(handle, {
       name: "counter-outlet",
       description: "Counts calls",
-      kind: "action",
+      kind: "Action",
+      readsContext: new Set(),
+      declaredCapabilities: [],
+      messageCatalog: [],
+      implementationHash: new Uint8Array(32).fill(0xab),
       inputSchema: { type: "object" },
       outputSchema: { type: "object" },
       operator: identity.did,
@@ -791,7 +838,11 @@ describe("scp.outletSessionClose", () => {
     const outletId = await scp.outletRegister(handle, {
       name: "closable-outlet",
       description: "Can be closed",
-      kind: "action",
+      kind: "Action",
+      readsContext: new Set(),
+      declaredCapabilities: [],
+      messageCatalog: [],
+      implementationHash: new Uint8Array(32).fill(0xab),
       inputSchema: { type: "object" },
       outputSchema: { type: "object" },
       operator: identity.did,

@@ -1,0 +1,117 @@
+{
+  "spec_section": ".docs/specs/05-contexts.md §5.4.1; .docs/specs/25-test-vectors.md §25.24.5",
+  "story": "SCP-OUT-040",
+  "cases": [
+    {
+      "name": "catalog-empty",
+      "term": "catalog",
+      "catalog": "[]",
+      "messagepack": "90",
+      "hash": "9e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bd"
+    },
+    {
+      "name": "catalog-one-entry",
+      "term": "catalog",
+      "catalog": "[{\"key\":\"greeting\",\"template\":\"Hello, {name}.\"}]",
+      "messagepack": "9192a86772656574696e67ae48656c6c6f2c207b6e616d657d2e",
+      "hash": "3baeca110c5efad05ac49227b67efe14b282945fbcda762b0a01711b2b11e8d8"
+    },
+    {
+      "name": "catalog-two-entries-str16",
+      "term": "catalog",
+      "catalog": "[{\"key\":\"receipt.issued\",\"template\":\"Your receipt is ready.\"},{\"key\":\"receipt.detail\",\"template\":\"This template runs past 255 bytes so that its MessagePack string takes the str 16 form; This template runs past 255 bytes so that its MessagePack string takes the str 16 form; This template runs past 255 bytes so that its MessagePack string takes the str 16 form; This template runs past 255 bytes so\"}]",
+      "messagepack": "9292ae726563656970742e697373756564b6596f757220726563656970742069732072656164792e92ae726563656970742e64657461696cda012c546869732074656d706c6174652072756e7320706173742032353520627974657320736f207468617420697473204d6573736167655061636b20737472696e672074616b6573207468652073747220313620666f726d3b20546869732074656d706c6174652072756e7320706173742032353520627974657320736f207468617420697473204d6573736167655061636b20737472696e672074616b6573207468652073747220313620666f726d3b20546869732074656d706c6174652072756e7320706173742032353520627974657320736f207468617420697473204d6573736167655061636b20737472696e672074616b6573207468652073747220313620666f726d3b20546869732074656d706c6174652072756e7320706173742032353520627974657320736f",
+      "hash": "1ef43890172a7001597b8996cd75434a5eeb3a4393bd407471efec5d46410291"
+    },
+    {
+      "name": "schema-nontrivial",
+      "term": "schema",
+      "input_schema": "{\"type\":\"object\",\"properties\":{\"zeta\":{\"type\":\"string\",\"maxLength\":40},\"alpha\":{\"type\":\"integer\",\"minimum\":-9223372036854775808,\"maximum\":18446744073709551615}},\"required\":[\"zeta\",\"alpha\"],\"additionalProperties\":false,\"x-indexed\":true,\"x-nullable\":null,\"x-scale\":0.5,\"x-label\":\"a forty-byte label for the schema case..\"}",
+      "output_schema": "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"},\"count\":{\"type\":\"integer\",\"minimum\":-1}}}",
+      "aggregate_schema": "{\"type\":\"object\",\"properties\":{\"total\":{\"type\":\"integer\",\"maximum\":300}}}",
+      "messagepack": "9388b46164646974696f6e616c50726f70657274696573c2aa70726f7065727469657382a5616c70686183a76d6178696d756dcfffffffffffffffffa76d696e696d756dd38000000000000000a474797065a7696e7465676572a47a65746182a96d61784c656e67746828a474797065a6737472696e67a8726571756972656492a47a657461a5616c706861a474797065a66f626a656374a9782d696e6465786564c3a7782d6c6162656cd9286120666f7274792d62797465206c6162656c20666f722074686520736368656d6120636173652e2eaa782d6e756c6c61626c65c0a7782d7363616c65cb3fe000000000000082aa70726f7065727469657382a5636f756e7482a76d696e696d756dffa474797065a7696e7465676572a26f6b81a474797065a7626f6f6c65616ea474797065a66f626a65637482aa70726f7065727469657381a5746f74616c82a76d6178696d756dcd012ca474797065a7696e7465676572a474797065a66f626a656374",
+      "hash": "23740ffa7bc6db78527947d71ce75cc07548920d857ba679aa894a051c7eac7b"
+    },
+    {
+      "name": "number-1",
+      "term": "schema",
+      "input_schema": "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"string\"}},\"x\":1}",
+      "output_schema": "{\"type\":\"object\"}",
+      "aggregate_schema": null,
+      "messagepack": "9383aa70726f7065727469657382a16181a474797065a6737472696e67a16281a474797065a6737472696e67a474797065a66f626a656374a1780181a474797065a66f626a656374c0",
+      "hash": "37ca7cf84d4f812c2584ae3cb46963f32ab917891eafc882bc88b737f2769cbd"
+    },
+    {
+      "name": "number-1.0",
+      "term": "schema",
+      "input_schema": "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"string\"}},\"x\":1.0}",
+      "output_schema": "{\"type\":\"object\"}",
+      "aggregate_schema": null,
+      "messagepack": "9383aa70726f7065727469657382a16181a474797065a6737472696e67a16281a474797065a6737472696e67a474797065a66f626a656374a1780181a474797065a66f626a656374c0",
+      "hash": "37ca7cf84d4f812c2584ae3cb46963f32ab917891eafc882bc88b737f2769cbd"
+    },
+    {
+      "name": "number-1e2",
+      "term": "schema",
+      "input_schema": "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"string\"}},\"x\":1e2}",
+      "output_schema": "{\"type\":\"object\"}",
+      "aggregate_schema": null,
+      "messagepack": "9383aa70726f7065727469657382a16181a474797065a6737472696e67a16281a474797065a6737472696e67a474797065a66f626a656374a1786481a474797065a66f626a656374c0",
+      "hash": "5a7133ef694fe7bc46538c2856c07648822af5312e8855ea199ce396c1129a57"
+    },
+    {
+      "name": "number-minus-0",
+      "term": "schema",
+      "input_schema": "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"string\"}},\"x\":-0}",
+      "output_schema": "{\"type\":\"object\"}",
+      "aggregate_schema": null,
+      "messagepack": "9383aa70726f7065727469657382a16181a474797065a6737472696e67a16281a474797065a6737472696e67a474797065a66f626a656374a1780081a474797065a66f626a656374c0",
+      "hash": "9b56e601331cb2189c5c91152faaf9eef42e691f22a72a7e426e450a1030b7da"
+    },
+    {
+      "name": "number-0.5",
+      "term": "schema",
+      "input_schema": "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"string\"}},\"x\":0.5}",
+      "output_schema": "{\"type\":\"object\"}",
+      "aggregate_schema": null,
+      "messagepack": "9383aa70726f7065727469657382a16181a474797065a6737472696e67a16281a474797065a6737472696e67a474797065a66f626a656374a178cb3fe000000000000081a474797065a66f626a656374c0",
+      "hash": "d5afb268b7fc51f7c84d56d9baef66a0d96431dcb636bd62af96b3379546ef17"
+    },
+    {
+      "name": "number-2^64-1",
+      "term": "schema",
+      "input_schema": "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"string\"}},\"x\":18446744073709551615}",
+      "output_schema": "{\"type\":\"object\"}",
+      "aggregate_schema": null,
+      "messagepack": "9383aa70726f7065727469657382a16181a474797065a6737472696e67a16281a474797065a6737472696e67a474797065a66f626a656374a178cfffffffffffffffff81a474797065a66f626a656374c0",
+      "hash": "1526b76a4efb9a121ae23df9d0ca436e7364220d6caa3f9c8825460d6e156588"
+    },
+    {
+      "name": "number-minus-2^63",
+      "term": "schema",
+      "input_schema": "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"string\"}},\"x\":-9223372036854775808}",
+      "output_schema": "{\"type\":\"object\"}",
+      "aggregate_schema": null,
+      "messagepack": "9383aa70726f7065727469657382a16181a474797065a6737472696e67a16281a474797065a6737472696e67a474797065a66f626a656374a178d3800000000000000081a474797065a66f626a656374c0",
+      "hash": "557338360a1d5d5cfe8f5e8ecafe1663bfee560699ec6d222b0193c50ce3bc9e"
+    },
+    {
+      "name": "number-2^64",
+      "term": "schema",
+      "input_schema": "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"string\"}},\"x\":18446744073709551616}",
+      "output_schema": "{\"type\":\"object\"}",
+      "aggregate_schema": null,
+      "messagepack": "9383aa70726f7065727469657382a16181a474797065a6737472696e67a16281a474797065a6737472696e67a474797065a66f626a656374a178cb43f000000000000081a474797065a66f626a656374c0",
+      "hash": "e90202b3116ef03d94e3e6b52a3fa11aef3ed671a51cb5324ba70ac1ee29e0f4"
+    },
+    {
+      "name": "number-9007199254740993.5",
+      "term": "schema",
+      "input_schema": "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"},\"b\":{\"type\":\"string\"}},\"x\":9007199254740993.5}",
+      "output_schema": "{\"type\":\"object\"}",
+      "aggregate_schema": null,
+      "messagepack": "9383aa70726f7065727469657382a16181a474797065a6737472696e67a16281a474797065a6737472696e67a474797065a66f626a656374a178cf002000000000000281a474797065a66f626a656374c0",
+      "hash": "78b9075665b83b561fdf1fc7708f37570a9ffb4667048ba317551bf04162896e"
+    }
+  ]
+}

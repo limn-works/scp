@@ -49,7 +49,7 @@ use crate::validate;
 /// outlet's input and output.
 ///
 /// See ADR-010 (outlet registration) and ADR-013 §4 (bridge layer).
-#[pyclass(name = "OutletRegistration")]
+#[pyclass(name = "OutletRegistrationTerms")]
 #[derive(Debug)]
 pub struct PyOutletRegistration {
     /// Human-readable outlet name.
@@ -98,7 +98,7 @@ impl PyOutletRegistration {
 
     fn __repr__(&self) -> String {
         format!(
-            "OutletRegistration(name={:?}, description={:?}, test_vectors={})",
+            "OutletRegistrationTerms(name={:?}, description={:?}, test_vectors={})",
             self.name,
             self.description,
             self.test_vectors.len()
@@ -227,103 +227,32 @@ fn outlet_register_impl(
 ) -> PyResult<String> {
     validate::validate_context_id(context_id)?;
 
-    // Extract registration fields from the Python dict.
-    let name: String = registration
-        .get_item("name")?
-        .ok_or_else(|| ScpPyError::validation("missing 'name' field".to_owned()))?
-        .extract()?;
-    let description: String = registration
-        .get_item("description")?
-        .ok_or_else(|| ScpPyError::validation("missing 'description' field".to_owned()))?
-        .extract()?;
-    let operator_did: String = registration
-        .get_item("operator_did")?
-        .ok_or_else(|| ScpPyError::validation("missing 'operator_did' field".to_owned()))?
-        .extract()?;
-
-    // Validate extracted string fields at the bridge boundary.
-    validate::validate_outlet_name(&name)?;
-    validate::validate_did(&operator_did)?;
-
-    // Extract schema as JSON. The schema dict should have `input_schema` and
-    // `output_schema` keys, each being a JSON Schema object.
-    let schema_obj = registration
-        .get_item("schema")?
-        .ok_or_else(|| ScpPyError::validation("missing 'schema' field".to_owned()))?;
-    let schema_dict = schema_obj
-        .downcast::<PyDict>()
-        .map_err(|_| ScpPyError::validation("'schema' must be a dict".to_owned()))?;
-    let schema_json = py_dict_to_json(schema_dict)?;
-    let input_schema = schema_json.get("input_schema").cloned().ok_or_else(|| {
-        ScpPyError::ValidationError {
-            message: "missing 'input_schema' in schema dict — both 'input_schema' and 'output_schema' are required".to_owned(),
-            code: codes::VALID_7035.to_owned(),
-        }
-    })?;
-    if !input_schema.is_object() {
-        return Err(ScpPyError::ValidationError {
-            message: format!(
-                "invalid 'input_schema': expected a JSON object, got {}",
-                scp_ffi_common::validate::json_value_type_name(&input_schema)
-            ),
-            code: codes::VALID_7035.to_owned(),
-        }
-        .into());
-    }
-    let output_schema = schema_json.get("output_schema").cloned().ok_or_else(|| {
-        ScpPyError::ValidationError {
-            message: "missing 'output_schema' in schema dict — both 'input_schema' and 'output_schema' are required".to_owned(),
-            code: codes::VALID_7036.to_owned(),
-        }
-    })?;
-    if !output_schema.is_object() {
-        return Err(ScpPyError::ValidationError {
-            message: format!(
-                "invalid 'output_schema': expected a JSON object, got {}",
-                scp_ffi_common::validate::json_value_type_name(&output_schema)
-            ),
-            code: codes::VALID_7036.to_owned(),
-        }
-        .into());
-    }
-
-    // Extract test vectors (optional).
-    let test_vectors = extract_test_vectors(registration)?;
-
-    // Extract implementation hash (optional, 32-byte SHA-256 of outlet code).
-    // Per spec §5.4: content-addressable reference to the outlet's implementation.
-    let implementation_hash = extract_implementation_hash(registration)?;
-
-    // Extract cost metadata (optional, per spec §5.4.1).
-    let cost = extract_cost(registration)?;
-
-    // Extract the outlet kind (Query vs Action — §5.4.2). Absent maps to the
-    // fail-safe default `Action`; the SDK surfaces it as required.
-    let kind = extract_kind(registration)?;
-
-    // Generate an outlet ID from the name (deterministic, human-readable).
-    // Shared with every other bridge via `scp_ffi_common::outlet_id`.
-    let outlet_id = scp_ffi_common::outlet_id::generate_outlet_id(&name);
-
-    // Build the scp-core OutletRegistration.
-    let core_registration = scp_core::context::outlets::OutletRegistration {
-        outlet_id,
-        kind,
-        name,
-        description,
-        schema: scp_core::context::outlets::OutletSchema {
-            input_schema,
-            output_schema,
-            aggregate_schema: None,
-        },
-        implementation_hash,
-        test_vectors,
-        operator_did: operator_did.into(),
-        cost,
-        message_catalog: Vec::new(),
-        registered_at: scp_clock::Clock::now_secs(&scp_clock::SystemClock),
-        signature: vec![],
+    // Every term is required from the caller; the conversion all three
+    // bridges share checks each one (`scp_ffi_common::outlet_terms`).
+    let (input_schema, output_schema, aggregate_schema) = extract_schema(registration)?;
+    let input = scp_ffi_common::outlet_terms::OutletTermsInput {
+        name: extract_required_string(registration, "name")?,
+        description: extract_required_string(registration, "description")?,
+        kind: extract_kind(registration)?,
+        reads_context: extract_reads_context(registration)?,
+        declared_capabilities: extract_declared_capabilities(registration)?,
+        input_schema,
+        output_schema,
+        aggregate_schema,
+        implementation_hash: extract_implementation_hash(registration)?.to_vec(),
+        test_vectors: extract_test_vectors(registration)?,
+        operator_did: extract_required_string(registration, "operator_did")?,
+        cost: extract_cost(registration)?,
+        message_catalog: extract_message_catalog(registration)?,
     };
+    let core_registration = scp_ffi_common::outlet_terms::outlet_terms(
+        input,
+        scp_clock::Clock::now_secs(&scp_clock::SystemClock),
+    )
+    .map_err(|e| ScpPyError::ValidationError {
+        message: e.message,
+        code: e.code.to_owned(),
+    })?;
 
     // The gate runs after the input validation above and before the FFI shard
     // lock is taken.
@@ -774,18 +703,21 @@ fn outlet_verify_impl(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Extracts the optional `implementation_hash` from the registration dict.
+/// Extracts the required `implementation_hash` from the registration dict.
 ///
-/// Accepts a hex-encoded SHA-256 hash string (64 chars). Returns zeroed hash
-/// if not provided. Per spec §5.4: content-addressable reference to the outlet's
-/// implementation.
+/// Accepts a hex-encoded SHA-256 hash string (64 chars), the outlet's
+/// implementation artifact hash (§5.4.1).
 ///
-/// Returns `SCP-VALID-7038` on validation failure (aligned with NAPI bridge).
+/// Returns `SCP-VALID-7038` when the field is absent or malformed (aligned
+/// with the NAPI bridge).
 fn extract_implementation_hash(registration: &Bound<'_, PyDict>) -> PyResult<[u8; 32]> {
-    let hash_obj = match registration.get_item("implementation_hash")? {
-        Some(val) if !val.is_none() => val,
-        _ => return Ok([0u8; 32]),
-    };
+    let hash_obj = registration
+        .get_item("implementation_hash")?
+        .filter(|val| !val.is_none())
+        .ok_or_else(|| ScpPyError::ValidationError {
+            message: "missing 'implementation_hash' field".to_owned(),
+            code: codes::VALID_7038.to_owned(),
+        })?;
 
     let hex_str: String = hash_obj
         .extract()
@@ -820,13 +752,23 @@ fn extract_implementation_hash(registration: &Bound<'_, PyDict>) -> PyResult<[u8
     Ok(hash)
 }
 
+/// The string at `field` of the registration dict, required.
+fn extract_required_string(registration: &Bound<'_, PyDict>, field: &str) -> PyResult<String> {
+    registration
+        .get_item(field)?
+        .filter(|val| !val.is_none())
+        .ok_or_else(|| ScpPyError::validation(format!("missing '{field}' field")))?
+        .extract()
+        .map_err(|_| ScpPyError::validation(format!("'{field}' must be a string")).into())
+}
+
 /// Extracts optional `cost` metadata from the registration dict.
 ///
 /// Accepts a Python dict with `amount` (int), `currency` (str),
 /// `payee` (str DID), and optional `cost_formula` (str). Per spec §5.4.1.
 fn extract_cost(
     registration: &Bound<'_, PyDict>,
-) -> PyResult<Option<scp_core::context::outlets::OutletCost>> {
+) -> PyResult<Option<scp_ffi_common::outlet_terms::OutletCostInput>> {
     let meta_obj = match registration.get_item("cost")? {
         Some(val) if !val.is_none() => val,
         _ => return Ok(None),
@@ -835,68 +777,168 @@ fn extract_cost(
     let dict = meta_obj
         .downcast::<PyDict>()
         .map_err(|_| ScpPyError::validation("'cost' must be a dict".to_owned()))?;
+    let required = |field: &str| -> PyResult<Bound<'_, PyAny>> {
+        dict.get_item(field)?
+            .ok_or_else(|| ScpPyError::validation(format!("cost missing '{field}'")).into())
+    };
 
-    let amount: u64 = dict
-        .get_item("amount")?
-        .ok_or_else(|| ScpPyError::validation("cost missing 'amount'".to_owned()))?
-        .extract()?;
-
-    let currency: String = dict
-        .get_item("currency")?
-        .ok_or_else(|| ScpPyError::validation("cost missing 'currency'".to_owned()))?
-        .extract()?;
-
-    let payee: String = dict
-        .get_item("payee")?
-        .ok_or_else(|| ScpPyError::validation("cost missing 'payee'".to_owned()))?
-        .extract()?;
-
-    let cost_formula: Option<String> = dict
-        .get_item("cost_formula")?
-        .filter(|v| !v.is_none())
-        .map(|v| v.extract())
-        .transpose()?;
-
-    Ok(Some(scp_core::context::outlets::OutletCost {
-        // ADR-060: `OutletCost.amount` is the `Amount` newtype. Python `int` is
-        // arbitrary-precision, so the FFI param stays a native `u64` and carries
-        // the full smallest-unit range exactly.
-        amount: scp_core::economy::Amount(amount),
-        currency,
-        payee: payee.into(),
-        cost_formula,
+    // ADR-060: Python `int` is arbitrary-precision, so the amount crosses as
+    // a native `u64` and carries the full smallest-unit range exactly.
+    Ok(Some(scp_ffi_common::outlet_terms::OutletCostInput {
+        amount: required("amount")?.extract()?,
+        currency: required("currency")?.extract()?,
+        payee: required("payee")?.extract()?,
+        cost_formula: dict
+            .get_item("cost_formula")?
+            .filter(|v| !v.is_none())
+            .map(|v| v.extract())
+            .transpose()?,
     }))
 }
 
-/// Extracts the outlet `kind` from the registration dict (§5.4.2).
+/// Extracts the required `schema` dict: `input_schema` and `output_schema`,
+/// and an optional `aggregate_schema` (§5.4.1, §5.4.5). The shared
+/// conversion checks that each present schema is a JSON object.
 ///
-/// Accepts the lowercase strings `"query"` or `"action"` (the §5.4.2 wire
-/// vocabulary shared by the spec, the canonical preimage, and every other
-/// bridge). Per spec §5.4.1 the field is optional on the wire and absence
-/// (or an explicit `None`) maps to the fail-safe default `OutletKind::Action`.
-/// The Python SDK (`scp_sdk.outlets.OutletDefinition`) surfaces `kind` as a
-/// required field, so a well-formed SDK registration always supplies it; the
-/// bridge tolerance here only affects direct bridge callers. A present-but-
-/// unrecognized value is a hard `ValidationError` — silently downgrading an
-/// unknown class to `Action` would mask an SDK bug.
+/// Returns `SCP-VALID-7035` for a missing input schema and `SCP-VALID-7036`
+/// for a missing output schema.
+fn extract_schema(
+    registration: &Bound<'_, PyDict>,
+) -> PyResult<(
+    serde_json::Value,
+    serde_json::Value,
+    Option<serde_json::Value>,
+)> {
+    let schema_obj = registration
+        .get_item("schema")?
+        .ok_or_else(|| ScpPyError::validation("missing 'schema' field".to_owned()))?;
+    let schema_dict = schema_obj
+        .downcast::<PyDict>()
+        .map_err(|_| ScpPyError::validation("'schema' must be a dict".to_owned()))?;
+    let mut schema_json = py_dict_to_json(schema_dict)?;
+    let mut required = |field: &str, code: &str| {
+        schema_json
+            .get_mut(field)
+            .map(serde_json::Value::take)
+            .ok_or_else(|| ScpPyError::ValidationError {
+                message: format!(
+                    "missing '{field}' in schema dict — both 'input_schema' and 'output_schema' are required"
+                ),
+                code: code.to_owned(),
+            })
+    };
+    let input_schema = required("input_schema", codes::VALID_7035)?;
+    let output_schema = required("output_schema", codes::VALID_7036)?;
+    // An absent or `None` aggregate schema is an outlet that declares none
+    // (§5.4.5).
+    let aggregate_schema = schema_json
+        .get_mut("aggregate_schema")
+        .map(serde_json::Value::take)
+        .filter(|aggregate| !aggregate.is_null());
+    Ok((input_schema, output_schema, aggregate_schema))
+}
+
+/// The required list at `field` of the registration dict, each entry a string.
+///
+/// Returns `SCP-VALID-7035` when the field is absent, not a list, or holds a
+/// non-string entry.
+fn extract_string_list(registration: &Bound<'_, PyDict>, field: &str) -> PyResult<Vec<String>> {
+    let value = registration
+        .get_item(field)?
+        .filter(|val| !val.is_none())
+        .ok_or_else(|| ScpPyError::ValidationError {
+            message: format!("missing '{field}' field"),
+            code: codes::VALID_7035.to_owned(),
+        })?;
+    let list =
+        value
+            .downcast::<pyo3::types::PyList>()
+            .map_err(|_| ScpPyError::ValidationError {
+                message: format!("'{field}' must be a list of strings"),
+                code: codes::VALID_7035.to_owned(),
+            })?;
+    list.iter()
+        .map(|item| {
+            item.extract::<String>().map_err(|_| {
+                ScpPyError::ValidationError {
+                    message: format!("each '{field}' entry must be a string"),
+                    code: codes::VALID_7035.to_owned(),
+                }
+                .into()
+            })
+        })
+        .collect()
+}
+
+/// Extracts the required `reads_context` read-area names (§5.4.1) and
+/// converts them to the bit set.
+fn extract_reads_context(
+    registration: &Bound<'_, PyDict>,
+) -> PyResult<scp_core::context::outlets::ContextReadAreas> {
+    let names = extract_string_list(registration, "reads_context")?;
+    scp_ffi_common::validate::parse_outlet_read_areas(&names).map_err(|e| {
+        ScpPyError::ValidationError {
+            message: e.to_string(),
+            code: codes::VALID_7035.to_owned(),
+        }
+        .into()
+    })
+}
+
+/// Extracts the required `declared_capabilities` (§5.4.1). The protocol's
+/// registration check refuses a name that is not canonical or not in
+/// ascending order.
+fn extract_declared_capabilities(registration: &Bound<'_, PyDict>) -> PyResult<Vec<String>> {
+    extract_string_list(registration, "declared_capabilities")
+}
+
+/// Extracts the required `message_catalog` (§5.4.1): a list of dicts with
+/// `key` and `template`, in the operator's order, as `(key, template)`
+/// pairs. The shared conversion checks each entry.
+///
+/// Returns `SCP-VALID-7035` when the field is absent or not a list of such
+/// dicts.
+fn extract_message_catalog(registration: &Bound<'_, PyDict>) -> PyResult<Vec<(String, String)>> {
+    let invalid = |message: String| ScpPyError::ValidationError {
+        message,
+        code: codes::VALID_7035.to_owned(),
+    };
+    let value = registration
+        .get_item("message_catalog")?
+        .filter(|val| !val.is_none())
+        .ok_or_else(|| invalid("missing 'message_catalog' field".to_owned()))?;
+    let list = value
+        .downcast::<pyo3::types::PyList>()
+        .map_err(|_| invalid("'message_catalog' must be a list".to_owned()))?;
+    list.iter()
+        .map(|item| {
+            let entry = item
+                .downcast::<PyDict>()
+                .map_err(|_| invalid("each message_catalog entry must be a dict".to_owned()))?;
+            let text = |name: &str| -> PyResult<String> {
+                entry
+                    .get_item(name)?
+                    .ok_or_else(|| invalid(format!("message_catalog entry missing '{name}'")))?
+                    .extract::<String>()
+                    .map_err(|_| {
+                        invalid(format!("message_catalog '{name}' must be a string")).into()
+                    })
+            };
+            Ok((text("key")?, text("template")?))
+        })
+        .collect()
+}
+
+/// Extracts the required outlet `kind` from the registration dict (§5.4.2):
+/// `"Query"` or `"Action"`, the one string form spec 05 §5.4.1 states. An
+/// absent kind is refused, so no kind is chosen for the caller.
 fn extract_kind(
     registration: &Bound<'_, PyDict>,
 ) -> PyResult<scp_core::context::outlets::OutletKind> {
-    use scp_core::context::outlets::OutletKind;
-    let Some(val) = registration.get_item("kind")?.filter(|v| !v.is_none()) else {
-        return Ok(OutletKind::default());
-    };
-    let s: String = val
-        .extract()
-        .map_err(|_| ScpPyError::validation("'kind' must be a string".to_owned()))?;
-    match s.as_str() {
-        "query" => Ok(OutletKind::Query),
-        "action" => Ok(OutletKind::Action),
-        other => Err(ScpPyError::validation(format!(
-            "'kind' must be 'query' or 'action' (§5.4.2 wire vocabulary), got {other:?}"
-        ))
-        .into()),
-    }
+    let kind = extract_required_string(registration, "kind")?;
+    serde_json::from_value(serde_json::Value::String(kind.clone())).map_err(|_| {
+        ScpPyError::validation(format!("'kind' must be 'Query' or 'Action', got {kind:?}")).into()
+    })
 }
 
 /// Extracts test vectors from the registration dict's `test_vectors` field.
@@ -929,27 +971,15 @@ fn extract_test_vectors(
                 message: "each test vector must be a dict".to_owned(),
                 code: codes::VALID_7037.to_owned(),
             })?;
-        let tv_json = py_dict_to_json(dict)?;
-
-        let input = tv_json
-            .get("input")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        let expected_output = tv_json
-            .get("expected_output")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        let description = tv_json
-            .get("description")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_owned();
-
-        result.push(scp_core::context::outlets::OutletTestVector {
-            input,
-            expected_output,
-            description,
-        });
+        // Each of `input`, `expected_output` and `description` is required,
+        // as in the JSON the other bridges decode.
+        let vector = serde_json::from_value(py_dict_to_json(dict)?).map_err(|e| {
+            ScpPyError::ValidationError {
+                message: format!("invalid test vector: {e}"),
+                code: codes::VALID_7037.to_owned(),
+            }
+        })?;
+        result.push(vector);
     }
 
     Ok(result)
@@ -2493,11 +2523,7 @@ mod tests {
     fn schema_validation_rejects_missing_input_schema() {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
-            let dict = PyDict::new(py);
-            dict.set_item("name", "test-outlet").unwrap();
-            dict.set_item("description", "a test").unwrap();
-            dict.set_item("operator_did", "did:dht:test123456789abcdefghij")
-                .unwrap();
+            let dict = valid_registration_dict(py);
 
             // Schema dict with only output_schema, missing input_schema.
             let schema = PyDict::new(py);
@@ -2524,11 +2550,7 @@ mod tests {
     fn schema_validation_rejects_missing_output_schema() {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
-            let dict = PyDict::new(py);
-            dict.set_item("name", "test-outlet").unwrap();
-            dict.set_item("description", "a test").unwrap();
-            dict.set_item("operator_did", "did:dht:test123456789abcdefghij")
-                .unwrap();
+            let dict = valid_registration_dict(py);
 
             // Schema dict with only input_schema, missing output_schema.
             let schema = PyDict::new(py);
@@ -2557,11 +2579,7 @@ mod tests {
     fn schema_validation_rejects_non_object_input_schema() {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
-            let dict = PyDict::new(py);
-            dict.set_item("name", "test-outlet").unwrap();
-            dict.set_item("description", "a test").unwrap();
-            dict.set_item("operator_did", "did:dht:test123456789abcdefghij")
-                .unwrap();
+            let dict = valid_registration_dict(py);
 
             // Schema dict with input_schema as a string, not an object.
             let schema = PyDict::new(py);
@@ -2587,11 +2605,7 @@ mod tests {
     fn schema_validation_rejects_non_object_output_schema() {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
-            let dict = PyDict::new(py);
-            dict.set_item("name", "test-outlet").unwrap();
-            dict.set_item("description", "a test").unwrap();
-            dict.set_item("operator_did", "did:dht:test123456789abcdefghij")
-                .unwrap();
+            let dict = valid_registration_dict(py);
 
             // Schema dict with output_schema as an array, not an object.
             let schema = PyDict::new(py);
@@ -2623,6 +2637,7 @@ mod tests {
     fn valid_registration_dict(py: Python<'_>) -> Bound<'_, PyDict> {
         let dict = PyDict::new(py);
         dict.set_item("name", "test-outlet").unwrap();
+        dict.set_item("kind", "Action").unwrap();
         dict.set_item("description", "a test").unwrap();
         dict.set_item("operator_did", "did:dht:test123456789abcdefghij")
             .unwrap();
@@ -2634,6 +2649,14 @@ mod tests {
         output.set_item("type", "object").unwrap();
         schema.set_item("output_schema", output).unwrap();
         dict.set_item("schema", schema).unwrap();
+        dict.set_item("implementation_hash", "ab".repeat(32))
+            .unwrap();
+        dict.set_item("reads_context", pyo3::types::PyList::empty(py))
+            .unwrap();
+        dict.set_item("declared_capabilities", pyo3::types::PyList::empty(py))
+            .unwrap();
+        dict.set_item("message_catalog", pyo3::types::PyList::empty(py))
+            .unwrap();
         dict
     }
 
@@ -2708,19 +2731,19 @@ mod tests {
         });
     }
 
-    /// `extract_kind` maps the lowercase wire strings to `OutletKind`.
+    /// `extract_kind` reads the variant names spec 05 §5.4.1 states.
     #[test]
     fn extract_kind_parses_query_and_action() {
         use scp_core::context::outlets::OutletKind;
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
             let dict = valid_registration_dict(py);
-            dict.set_item("kind", "query").unwrap();
+            dict.set_item("kind", "Query").unwrap();
             assert_eq!(
                 extract_kind(&dict.as_borrowed()).unwrap(),
                 OutletKind::Query
             );
-            dict.set_item("kind", "action").unwrap();
+            dict.set_item("kind", "Action").unwrap();
             assert_eq!(
                 extract_kind(&dict.as_borrowed()).unwrap(),
                 OutletKind::Action
@@ -2728,43 +2751,41 @@ mod tests {
         });
     }
 
-    /// `extract_kind` defaults to the fail-safe `Action` when `kind` is absent
-    /// or explicitly `None` (§5.4.1 wire tolerance; the SDK surfaces it required).
+    /// `kind` is required: an absent or `None` kind is refused, never
+    /// defaulted.
     #[test]
-    fn extract_kind_defaults_to_action_when_absent() {
-        use scp_core::context::outlets::OutletKind;
+    fn extract_kind_refuses_an_absent_kind() {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
             let dict = valid_registration_dict(py);
-            // No `kind` key.
-            assert_eq!(
-                extract_kind(&dict.as_borrowed()).unwrap(),
-                OutletKind::Action
+            let missing = format!(
+                "{}",
+                PyErr::from(ScpPyError::validation("missing 'kind' field"))
             );
-            // Explicit None.
+            dict.del_item("kind").unwrap();
+            let absent = extract_kind(&dict.as_borrowed()).unwrap_err().to_string();
+            assert_eq!(absent, missing);
             dict.set_item("kind", py.None()).unwrap();
-            assert_eq!(
-                extract_kind(&dict.as_borrowed()).unwrap(),
-                OutletKind::Action
-            );
+            let none = extract_kind(&dict.as_borrowed()).unwrap_err().to_string();
+            assert_eq!(none, missing);
         });
     }
 
-    /// `extract_kind` rejects an unrecognized string rather than silently
-    /// downgrading it to `Action`.
+    /// `extract_kind` refuses every other spelling rather than downgrading
+    /// it to `Action`, the lowercase forms included.
     #[test]
     fn extract_kind_rejects_unknown_value() {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
             let dict = valid_registration_dict(py);
-            dict.set_item("kind", "readonly").unwrap();
-            let result = extract_kind(&dict.as_borrowed());
-            assert!(result.is_err(), "unknown kind must be rejected");
-            let err_str = format!("{}", result.unwrap_err());
-            assert!(
-                err_str.contains("kind"),
-                "error should mention 'kind', got: {err_str}"
-            );
+            for other in ["readonly", "query", "action"] {
+                dict.set_item("kind", other).unwrap();
+                let err_str = format!("{}", extract_kind(&dict.as_borrowed()).unwrap_err());
+                let expected = ScpPyError::validation(format!(
+                    "'kind' must be 'Query' or 'Action', got {other:?}"
+                ));
+                assert_eq!(err_str, format!("{}", PyErr::from(expected)), "{other}");
+            }
         });
     }
 
@@ -2886,19 +2907,19 @@ mod tests {
         });
     }
 
-    /// `extract_implementation_hash` accepts None/missing (returns zeroed hash).
+    /// `extract_implementation_hash` refuses an absent or `None` hash with
+    /// SCP-VALID-7038: no hash stands in for one the caller did not give.
     #[test]
-    fn extract_implementation_hash_accepts_missing() {
+    fn extract_implementation_hash_refuses_missing() {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
             let dict = valid_registration_dict(py);
-            // No implementation_hash key.
-            let result = extract_implementation_hash(&dict.as_borrowed());
-            assert!(
-                result.is_ok(),
-                "missing implementation_hash should be accepted"
-            );
-            assert_eq!(result.unwrap(), [0u8; 32]);
+            dict.del_item("implementation_hash").unwrap();
+            let err = extract_implementation_hash(&dict.as_borrowed()).unwrap_err();
+            assert!(format!("{err}").contains(codes::VALID_7038), "{err}");
+            dict.set_item("implementation_hash", py.None()).unwrap();
+            let err = extract_implementation_hash(&dict.as_borrowed()).unwrap_err();
+            assert!(format!("{err}").contains(codes::VALID_7038), "{err}");
         });
     }
 
@@ -2924,7 +2945,7 @@ mod tests {
     /// `registered_at` on an outlet registered via the `PyO3` bridge must be a
     /// seconds-epoch timestamp, not milliseconds or hardcoded 0.
     /// Calls the actual `PyScp::outlet_register` bridge method and inspects the
-    /// stored `OutletRegistration`. Catches the original bug from issue #871.
+    /// stored `OutletRegistrationTerms`. Catches the original bug from issue #871.
     #[test]
     fn registered_at_is_seconds_epoch() {
         // Use a unique context ID to avoid collisions with concurrent tests.
@@ -2949,30 +2970,7 @@ mod tests {
 
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
-            let dict = PyDict::new(py);
-            dict.set_item("name", "timestamp-probe").unwrap();
-            dict.set_item("description", "probes registered_at value")
-                .unwrap();
-            dict.set_item("operator_did", creator_did).unwrap();
-
-            // Schema must meet the specificity floor (>=2 properties on at
-            // least one side).
-            let schema = PyDict::new(py);
-            let input = PyDict::new(py);
-            input.set_item("type", "object").unwrap();
-            let props = PyDict::new(py);
-            let str_type = PyDict::new(py);
-            str_type.set_item("type", "string").unwrap();
-            props.set_item("a", str_type).unwrap();
-            let num_type = PyDict::new(py);
-            num_type.set_item("type", "number").unwrap();
-            props.set_item("b", num_type).unwrap();
-            input.set_item("properties", props).unwrap();
-            schema.set_item("input_schema", input).unwrap();
-            let output = PyDict::new(py);
-            output.set_item("type", "object").unwrap();
-            schema.set_item("output_schema", output).unwrap();
-            dict.set_item("schema", schema).unwrap();
+            let dict = registration_dict(py, "timestamp-probe", creator_did);
 
             let outlet_id = scp
                 .outlet_register(py, &ctx_id, &dict.as_borrowed())
@@ -3131,6 +3129,7 @@ mod tests {
     ) -> Bound<'py, PyDict> {
         let dict = PyDict::new(py);
         dict.set_item("name", name).unwrap();
+        dict.set_item("kind", "Action").unwrap();
         dict.set_item("description", "a live-state fixture outlet")
             .unwrap();
         dict.set_item("operator_did", operator_did).unwrap();
@@ -3150,6 +3149,14 @@ mod tests {
         output.set_item("type", "object").unwrap();
         schema.set_item("output_schema", output).unwrap();
         dict.set_item("schema", schema).unwrap();
+        dict.set_item("implementation_hash", "ab".repeat(32))
+            .unwrap();
+        dict.set_item("reads_context", pyo3::types::PyList::empty(py))
+            .unwrap();
+        dict.set_item("declared_capabilities", pyo3::types::PyList::empty(py))
+            .unwrap();
+        dict.set_item("message_catalog", pyo3::types::PyList::empty(py))
+            .unwrap();
         dict
     }
 

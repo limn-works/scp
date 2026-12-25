@@ -16,7 +16,7 @@ use scp_core::context::ContextParams;
 use scp_core::context::governance::GovernanceAction;
 use scp_core::context::params::{
     CeilingPolicy, ConsequenceConfig, ContextMode, GovernanceModel, IncompleteVerificationPolicy,
-    MemoryScope, MetadataVisibilityPolicy, OutletRegistration, PromotionPolicy,
+    MemoryScope, MetadataVisibilityPolicy, OutletRegistrationTerms, PromotionPolicy,
     PseudonymRotationPolicy, RoleDefinition,
 };
 use scp_core::context::roles::Capability;
@@ -458,7 +458,7 @@ fn build_roles(roles: &[(String, Vec<String>)]) -> Result<Vec<RoleDefinition>, S
 ///
 /// Returns an error naming the fields the bridge surface cannot carry when
 /// `outlets` is non-empty.
-fn build_outlets(outlets: &[String]) -> Result<Vec<OutletRegistration>, String> {
+fn build_outlets(outlets: &[String]) -> Result<Vec<OutletRegistrationTerms>, String> {
     if let Some(first) = outlets.first() {
         return Err(format!(
             "cannot declare genesis outlet {first:?}: the bridge's outlet parameter carries \

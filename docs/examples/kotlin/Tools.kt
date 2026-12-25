@@ -13,7 +13,7 @@
  *   implementation("works.limn:scp-kt:0.1.0")
  *
  * Usage:
- *   toolsExample(myProvider, File(context.filesDir, "scp-tools"), passphrase)
+ *   toolsExample(myProvider, File(context.filesDir, "scp-tools"), passphrase, File(context.packageCodePath))
  */
 
 package works.limn.scp.examples
@@ -30,11 +30,15 @@ import uniffi.scp.OutletKind
 import works.limn.scp.Capability
 import works.limn.scp.SCP
 import java.io.File
+import java.security.MessageDigest
 
 fun toolsExample(
     provider: KeyCustodyProvider,
     storageDir: File,
     storagePassphrase: String,
+    // The artifact that implements the outlet; its SHA-256 is the
+    // registration's implementation hash (spec section 5.4.1).
+    implementationArtifact: File,
 ) = runBlocking {
     val scp = SCP.withSqlite(storageDir, storagePassphrase)
 
@@ -71,6 +75,10 @@ fun toolsExample(
             name = "calculator",
             description = "A simple arithmetic calculator",
             kind = OutletKind.QUERY,
+            // The calculator reads no context content and exercises no
+            // capability through the invoker's handle.
+            readsContext = emptyList(),
+            declaredCapabilities = emptyList(),
             inputSchemaJson =
                 """
                 {
@@ -91,6 +99,7 @@ fun toolsExample(
                     "required": ["result"]
                 }
                 """.trimIndent(),
+            aggregateSchemaJson = null,
             operatorDid = operator.did(),
             testVectorsJson =
                 """
@@ -99,8 +108,9 @@ fun toolsExample(
                     {"input": {"a": 7, "b": 3, "op": "mul"}, "expected_output": {"result": 21}, "description": "7 * 3 = 21"}
                 ]
                 """.trimIndent(),
-            implementationHash = null,
+            implementationHash = MessageDigest.getInstance("SHA-256").digest(implementationArtifact.readBytes()),
             cost = null,
+            messageCatalog = emptyList(),
         )
 
     // 4. Register the outlet. The returned id names it in every later call.

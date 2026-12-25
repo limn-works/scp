@@ -679,13 +679,13 @@ pub struct OutletError {
     /// round-5 — closes the visibility-vs-absence oracle.
     #[serde(rename = "11", with = "serde_pad_nonce")]
     pub pad_nonce: [u8; PAD_NONCE_LEN],
-    /// `[u8; 32]` — event-log id of the [`OutletRegistration`] under which
+    /// `[u8; 32]` — event-log id of the [`OutletRegistrationTerms`] under which
     /// the emitting outlet's `outlet_message_key` was derived. Emitted
     /// unconditionally per §5.4.4 round-6 (no `Option` wrapper); the
     /// receiver looks the key up against its per-outlet LRU
     /// (`MESSAGE_KEY_LRU_CAPACITY = 4` per §9.18.A).
     ///
-    /// [`OutletRegistration`]: crate::context::outlets::OutletRegistration
+    /// [`OutletRegistrationTerms`]: crate::context::outlets::OutletRegistrationTerms
     #[serde(rename = "12", with = "serde_hash_32")]
     pub registration_event_id: [u8; REGISTRATION_EVENT_ID_LEN],
     /// Unknown-tag forward-compat slot. Tags 7, 9, 10 (RESERVED per §5.4.4)
@@ -716,7 +716,7 @@ pub struct OutletError {
 ///   (§5.4.4 round-5). Looked up at the receiver via
 ///   `registration_event_id` against the §9.18.A LRU.
 /// - `registration_event_id` — event-log id of the
-///   [`OutletRegistration`](crate::context::outlets::OutletRegistration)
+///   [`OutletRegistrationTerms`](crate::context::outlets::OutletRegistrationTerms)
 ///   that pinned `outlet_message_key`. Emitted unconditionally on every
 ///   envelope per §5.4.4 round-6 (tag 12).
 /// - `catalog_key` — registered [`CatalogKey`] selecting a template from
@@ -756,10 +756,10 @@ pub struct OutletErrorNewOpts<'a> {
     pub outlet_id: &'a OutletId,
     /// 32-byte pinned per-outlet HMAC key (§5.4.4 round-5).
     pub outlet_message_key: &'a [u8; OUTLET_MESSAGE_KEY_LEN],
-    /// Event-log id of the [`OutletRegistration`] that pinned
+    /// Event-log id of the [`OutletRegistrationTerms`] that pinned
     /// `outlet_message_key` (§5.4.4 round-6 tag 12).
     ///
-    /// [`OutletRegistration`]: crate::context::outlets::OutletRegistration
+    /// [`OutletRegistrationTerms`]: crate::context::outlets::OutletRegistrationTerms
     pub registration_event_id: [u8; REGISTRATION_EVENT_ID_LEN],
     /// Registered catalog key selecting a §5.4.4 template.
     pub catalog_key: &'a CatalogKey,

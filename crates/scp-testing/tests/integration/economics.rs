@@ -84,26 +84,29 @@ async fn amount_arithmetic() {
 
 #[tokio::test]
 async fn currency_code_roundtrip() {
-    let usd = CurrencyCode::from("USD");
+    let usd = CurrencyCode::from_code("USD").unwrap();
     assert_eq!(usd.as_str(), "USD");
 
-    let btc = CurrencyCode::from("BTC");
+    let btc = CurrencyCode::from_code("BTC").unwrap();
     assert_eq!(btc.as_str(), "BTC");
 
-    let usdc = CurrencyCode::from("USDC");
+    let usdc = CurrencyCode::from_code("USDC").unwrap();
     assert_eq!(usdc.as_str(), "USDC");
 
-    // Empty code roundtrips
-    let empty = CurrencyCode::from("");
-    assert_eq!(empty.as_str(), "");
-
-    // Truncation to 4 bytes
-    let long = CurrencyCode::from("ABCDE");
-    assert_eq!(long.as_str(), "ABCD");
+    // §19.15.1 admits 3 or 4 characters: an empty code and a 5-character
+    // code are refused, never truncated.
+    assert!(CurrencyCode::from_code("").is_err());
+    assert!(CurrencyCode::from_code("ABCDE").is_err());
 
     // Equality
-    assert_eq!(CurrencyCode::from("USD"), CurrencyCode::from("USD"));
-    assert_ne!(CurrencyCode::from("USD"), CurrencyCode::from("EUR"));
+    assert_eq!(
+        CurrencyCode::from_code("USD").unwrap(),
+        CurrencyCode::from_code("USD").unwrap()
+    );
+    assert_ne!(
+        CurrencyCode::from_code("USD").unwrap(),
+        CurrencyCode::from_code("EUR").unwrap()
+    );
 }
 
 // -----------------------------------------------------------------------
@@ -142,7 +145,7 @@ async fn coefficient_evaluation() {
 #[tokio::test]
 async fn cost_schedule_lookup() {
     let schedule = CostSchedule {
-        currency: CurrencyCode::from("USD"),
+        currency: CurrencyCode::from_code("USD").unwrap(),
         per_message: Some(Amount::new(1)),
         per_outlet_call: Some(Amount::new(10)),
         per_join: Some(Amount::new(100)),
@@ -247,7 +250,7 @@ async fn economic_policy_lock() {
     let unlocked_policy = EconomicPolicy {
         locked: false,
         cost_schedule: CostSchedule {
-            currency: CurrencyCode::from("USD"),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             per_message: None,
             per_outlet_call: None,
             per_join: None,
@@ -280,7 +283,7 @@ async fn test_adapter_payment_flow() {
     let adapter = TestAdapter::new();
     let the_payer = payer();
     let the_payee = payee();
-    let currency = CurrencyCode::from("USD");
+    let currency = CurrencyCode::from_code("USD").unwrap();
 
     // Seed balance for the payer.
     adapter.seed_balance(the_payer.clone(), Amount::new(10_000), currency);
@@ -342,7 +345,7 @@ async fn test_adapter_refund() {
     let adapter = TestAdapter::new();
     let the_payer = payer();
     let the_payee = payee();
-    let currency = CurrencyCode::from("USD");
+    let currency = CurrencyCode::from_code("USD").unwrap();
 
     adapter.seed_balance(the_payer.clone(), Amount::new(10_000), currency);
 
@@ -425,7 +428,7 @@ async fn payment_receipt_fields() {
         payer: DID::from("did:dht:z6MkAlice"),
         payee: DID::from("did:dht:z6MkBob"),
         amount: Amount::new(42_000),
-        currency: CurrencyCode::from("USD"),
+        currency: CurrencyCode::from_code("USD").unwrap(),
         action_type: PaidActionType::OutletCall,
         context_id: Some("ctx-123".to_owned()),
         adapter_id: "x402".to_owned(),
@@ -440,7 +443,7 @@ async fn payment_receipt_fields() {
     assert_eq!(receipt.payer, DID::from("did:dht:z6MkAlice"));
     assert_eq!(receipt.payee, DID::from("did:dht:z6MkBob"));
     assert_eq!(receipt.amount, Amount::new(42_000));
-    assert_eq!(receipt.currency, CurrencyCode::from("USD"));
+    assert_eq!(receipt.currency, CurrencyCode::from_code("USD").unwrap());
     assert_eq!(receipt.action_type, PaidActionType::OutletCall);
     assert_eq!(receipt.context_id.as_deref(), Some("ctx-123"));
     assert_eq!(receipt.adapter_id, "x402");

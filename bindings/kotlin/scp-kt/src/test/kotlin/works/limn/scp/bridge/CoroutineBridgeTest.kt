@@ -243,14 +243,6 @@ class CoroutineBridgeTest {
     @Nested
     inner class OutletUcanInfraDispatcherTests {
         @Test
-        fun `outletRegister dispatches on IO`() =
-            runTest(ioDispatcher) {
-                stubBindings.outletRegisterResult = "outlet-001"
-                val result = bridge.outlets.register(10L, """{"name":"test"}""")
-                assertEquals("outlet-001", result)
-            }
-
-        @Test
         fun `outletInvoke dispatches on IO`() =
             runTest(ioDispatcher) {
                 stubBindings.outletInvokeResult = """{"output":"ok"}"""
@@ -918,7 +910,7 @@ class CoroutineBridgeTest {
         fun `setEconomicPolicy then getEconomicPolicy roundtrip`() =
             runTest(ioDispatcher) {
                 val policyJson =
-                    """{"locked":false,"cost_schedule":{"currency":[85,83,68,0]},""" +
+                    """{"locked":false,"cost_schedule":{"currency":"USD"},""" +
                         """"payment_adapters":[],"pricing_formula":null,""" +
                         """"payee":"did:dht:z6MkPayee"}"""
 
@@ -1100,7 +1092,6 @@ class StubNativeBindings : NativeBindings {
     var contextSubscribeResult = 0L
     var lastConsequenceRulesJson: String? = null
     var lastConsequenceConfigJson: String? = null
-    var outletRegisterResult = ""
     var outletInvokeResult = ""
     var outletVerifyResult = """{"outlet_id":"stub","passed":true,"failures":[]}"""
     var ucanMintResult = ""
@@ -1422,11 +1413,6 @@ class StubNativeBindings : NativeBindings {
 
     var outletSessionCloseCalled = false
     var lastSessionCloseSessionId: String? = null
-
-    override fun outletRegister(
-        contextHandle: Long,
-        definitionJson: String,
-    ): String = outletRegisterResult
 
     @Suppress("LongParameterList")
     override fun outletInvoke(

@@ -29,7 +29,7 @@
 //! - [`OutletId`] -- Unique identifier for a registered outlet.
 //! - [`OutletKind`] -- Structural classification (`Query` / `Action`, §5.4.2).
 //! - [`OutletError`] -- Error type for outlet operations.
-//! - [`OutletRegistration`] -- Full outlet registration with schema, hash, test
+//! - [`OutletRegistrationTerms`] -- Full outlet registration with schema, hash, test
 //!   vectors, and operator DID. (Re-exported from [`registration`].)
 //! - [`OutletSchema`] -- MCP-compatible JSON Schema for input/output.
 //!   (Re-exported from [`registry`].)
@@ -50,10 +50,12 @@ pub mod cross_context_saga;
 pub mod error_codes;
 pub mod errors;
 pub mod hash;
+pub mod header;
 pub mod integrity;
 pub mod interface;
 pub mod lifecycle;
 pub mod message_catalog;
+pub mod policy;
 pub mod registration;
 pub mod registry;
 pub mod schema;
@@ -69,9 +71,11 @@ pub use cross_context_saga::{
     XCTX_RECEIPT_DOMAIN, XCTX_STREAM_RECEIPT_DOMAIN,
 };
 pub use hash::{
-    OUTLET_REGISTRATION_V2_DOMAIN, catalog_hash, compute_outlet_registration_canonical_bytes,
-    cost_hash, description_hash, outlet_registration_v2_preimage, schema_hash, test_vectors_hash,
+    HeldGenesisOutletTerm, OUTLET_GENESIS_CONTEXT_DOMAIN, OUTLET_REGISTRATION_V3_DOMAIN,
+    OutletContext, catalog_hash, cost_hash, description_hash, json_value_messagepack, schema_hash,
+    test_vectors_hash,
 };
+pub use header::{OutletHeaderError, OutletHeaderField, OutletRegistrationHeader};
 pub use lifecycle::{
     AuditAnomaly, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, OutletCancel, OutletInvokedEvent,
     OutletRequest, OutletStatus, Provenance, sha256_json,
@@ -80,7 +84,16 @@ pub use message_catalog::{
     CATALOG_MAX_ENTRIES, MessageTemplate, MessageTemplateError, TEMPLATE_MAX_BYTES,
     canonical_catalog_messagepack, empty_catalog_messagepack,
 };
-pub use registration::{OutletRegistration, RegistrationError};
+pub use policy::{
+    OutletApproval, OutletChange, OutletChangeHeaders, OutletField, OutletPolicyError,
+    OutletPriceFloor, OutletRegistrationPolicy, OutletRegistrationRule, OutletRoute, OutletUpdate,
+    OutletUpdateError,
+};
+pub use registration::{
+    ContextReadAreas, OutletRegistration, OutletRegistrationTerms, OutletSchemaPart,
+    OutletSignatureError, OutletTestVectorPart, RegistrationError, UnsignedOutletRegistration,
+    VerifiedOutletRegistration, verify_outlet_registration_signature,
+};
 pub use registry::{
     OutletCost, OutletRegistry, OutletSchema, OutletTestVector, OutletVerificationResult,
     VectorResult, register_outlet, update_outlet, verify_outlet,
@@ -99,6 +112,47 @@ pub use stream::{
 };
 #[cfg(any(test, feature = "testing"))]
 pub use stream::{sign_cancel, sign_chunk, sign_credit_grant};
+
+// ---------------------------------------------------------------------------
+// §9.18.A outlet bounds
+// ---------------------------------------------------------------------------
+
+/// Longest `MessagePack` `OutletCost` an `OutletRegistrationHeader` carries
+/// (`09-security-model.md` §9.18.A); a registration with a longer cost
+/// registers by no Commit.
+pub const MAX_OUTLET_COST_BYTES: usize = 512;
+
+/// Longest `MessagePack` `declared_capabilities`, its array header included
+/// (`09-security-model.md` §9.18.A).
+pub const MAX_OUTLET_CAPABILITIES_BYTES: usize = 2_048;
+
+/// Longest RFC 8785 form of an `OutletRegistrationPolicy`
+/// (`09-security-model.md` §9.18.A).
+pub const MAX_OUTLET_POLICY_BYTES: usize = 4_096;
+
+// ---------------------------------------------------------------------------
+// §5.4.1 registration bounds
+// ---------------------------------------------------------------------------
+
+/// Longest `name`, in UTF-8 bytes (§5.4.1).
+pub const MAX_OUTLET_NAME_BYTES: usize = 256;
+
+/// Longest `description`, and longest test-vector `description`, in UTF-8
+/// bytes (§5.4.1).
+pub const MAX_OUTLET_DESCRIPTION_BYTES: usize = 4_096;
+
+/// Longest serialized form of each of `schema`'s input, output and present
+/// aggregate schemas (§5.4.1, `09-security-model.md` §9.18.A): the bytes of
+/// its JSON text.
+pub const MAX_OUTLET_SCHEMA_BYTES: usize = 64 * 1_024;
+
+/// Longest JSON text of a test vector's `input`, and of its
+/// `expected_output`, each alone (§5.4.1, `09-security-model.md` §9.18.A):
+/// the per-schema bound, since each is an instance of a schema.
+pub const MAX_OUTLET_TEST_VECTOR_VALUE_BYTES: usize = MAX_OUTLET_SCHEMA_BYTES;
+
+/// Most entries `test_vectors` holds (§5.4.1).
+pub const MAX_OUTLET_TEST_VECTORS: usize = 100;
 
 // ---------------------------------------------------------------------------
 // OutletKind
@@ -123,18 +177,17 @@ pub use stream::{sign_cancel, sign_chunk, sign_credit_grant};
 /// deserialization that omits the `kind` field produces `Action` for the
 /// same reason.
 ///
-/// **Wire form.** Serializes as the lowercase string `"query"` or `"action"`
-/// (§5.4.2 wire vocabulary). The struct field on
-/// [`registry::OutletRegistration`] is named `kind`, so the on-wire
-/// representation is `"kind": "query"` or `"kind": "action"`.
+/// **JSON form.** Serializes as its variant name, `"Query"` or `"Action"`,
+/// the one JSON form §5.4.1 gives `OutletKind` ("The JSON form of
+/// `OutletKind`"): a registration's `kind`, a policy rule's `kinds` and a
+/// UCAN's `origin_kind` all write it.
 ///
-/// **Canonical preimage.** The §5.4.1 `SCP-OUTLET-REGISTRATION-V2:` preimage
-/// includes a fixed-width `kind_byte` between `outlet_id` and `name`:
-/// `0x00` for Query, `0x01` for Action.
+/// **Canonical preimage.** The §5.4.1 `SCP-OUTLET-REGISTRATION-V3:` preimage
+/// includes a fixed-width `kind_byte` after `outlet_id`: `0x00` for Query,
+/// `0x01` for Action.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, Default,
 )]
-#[serde(rename_all = "lowercase")]
 pub enum OutletKind {
     /// Read-only, idempotent, cacheable. `ReadOnlyInvocation` guard applies
     /// (§5.4.2). UCAN stem: `outlet_query:{id}`.
@@ -152,9 +205,9 @@ impl OutletKind {
     /// - `OutletKind::Action` → `0x01`
     ///
     /// The byte is included verbatim in the
-    /// `SCP-OUTLET-REGISTRATION-V2:` canonical preimage between `outlet_id`
-    /// and `name`. Adding new variants in the future requires extending the
-    /// preimage rule and bumping the domain separator.
+    /// `SCP-OUTLET-REGISTRATION-V3:` canonical preimage after `outlet_id`.
+    /// Adding new variants in the future requires extending the preimage rule
+    /// and bumping the domain separator.
     #[must_use]
     pub const fn canonical_byte(self) -> u8 {
         match self {
@@ -388,7 +441,7 @@ pub enum OutletError {
 
     /// Outlet registration signature verification failed (M15).
     ///
-    /// The `signature` field on a [`OutletRegistration`] is a Ed25519 signature
+    /// The `signature` field on a [`OutletRegistrationTerms`] is a Ed25519 signature
     /// over the canonical registration bytes. If the signature is non-empty,
     /// it MUST verify against the registrant's signing key.
     #[error("outlet registration signature verification failed: {reason}")]

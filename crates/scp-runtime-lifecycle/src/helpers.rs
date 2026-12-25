@@ -4658,17 +4658,19 @@ mod restore_reconcile_tests {
         );
     }
 
-    /// Builds an `OutletRegistration` that
-    /// `OutletRegistration::validate_registrable` accepts: two properties on each
+    /// Builds an `OutletRegistrationTerms` that
+    /// `OutletRegistrationTerms::validate_registrable` accepts: two properties on each
     /// schema (the §6.2/§9.2.1 specificity floor is `MIN_SCHEMA_FIELDS == 2`), an
     /// `Action` kind with no cost, and an operator DID that parses.
     fn restorable_outlet_fixture(
         outlet_id: &str,
-    ) -> scp_protocol::context::outlets::OutletRegistration {
-        use scp_protocol::context::outlets::{OutletKind, OutletRegistration, OutletSchema};
-        OutletRegistration {
+    ) -> scp_protocol::context::outlets::OutletRegistrationTerms {
+        use scp_protocol::context::outlets::{OutletKind, OutletRegistrationTerms, OutletSchema};
+        OutletRegistrationTerms {
             outlet_id: outlet_id.to_owned(),
             kind: OutletKind::Action,
+            reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: outlet_id.to_owned(),
             description: "restored outlet fixture".to_owned(),
             schema: OutletSchema {
@@ -4688,7 +4690,6 @@ mod restore_reconcile_tests {
             operator_did: DID("did:dht:z6MkRestoredOutletOperator".to_owned()),
             cost: None,
             registered_at: 0,
-            signature: Vec::new(),
         }
     }
 
@@ -4733,7 +4734,7 @@ mod restore_reconcile_tests {
             .expect_err("an unregistrable restored outlet must fail closed");
         assert!(
             matches!(err, ContextError::PersistenceFailed(ref msg)
-                if msg.contains("is not a registrable OutletRegistration")),
+                if msg.contains("is not a registrable OutletRegistrationTerms")),
             "expected a PersistenceFailed citing the registration check, got {err:?}"
         );
     }
@@ -4832,15 +4833,14 @@ mod restore_reconcile_tests {
         use base64::Engine;
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use scp_protocol::crypto::ucan::nonce::generate_nonce;
-        use scp_protocol::crypto::ucan::spending::{
-            Amount as SpendAmount, CurrencyCode as SpendCurrency, SpendingCapability,
-        };
+        use scp_protocol::crypto::ucan::spending::SpendingCapability;
         use scp_protocol::crypto::ucan::{Attenuation, UcanHeader, UcanPayload, UcanToken};
+        use scp_protocol::economy::types::{Amount, CurrencyCode};
 
         let cap = SpendingCapability {
-            max_per_action: SpendAmount(u64::MAX),
-            max_total: SpendAmount(u64::MAX),
-            currency: SpendCurrency::from_code("USD").unwrap_or(SpendCurrency(*b"USD\0")),
+            max_per_action: Amount(u64::MAX),
+            max_total: Amount(u64::MAX),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             time_window: std::time::Duration::from_hours(1),
             allowed_adapters: vec![],
         };
@@ -4987,7 +4987,7 @@ mod restore_reconcile_tests {
             Some(scp_protocol::economy::types::EconomicPolicy {
                 locked: false,
                 cost_schedule: scp_protocol::economy::types::CostSchedule {
-                    currency: scp_protocol::economy::types::CurrencyCode::from("USD"),
+                    currency: scp_protocol::economy::types::CurrencyCode::from_code("USD").unwrap(),
                     per_message: None,
                     per_outlet_call: None,
                     per_join: Some(scp_protocol::economy::types::Amount(10)),
@@ -5361,7 +5361,7 @@ mod restore_reconcile_tests {
             Some(scp_protocol::economy::types::EconomicPolicy {
                 locked: false,
                 cost_schedule: scp_protocol::economy::types::CostSchedule {
-                    currency: scp_protocol::economy::types::CurrencyCode::from("USD"),
+                    currency: scp_protocol::economy::types::CurrencyCode::from_code("USD").unwrap(),
                     per_message: Some(scp_protocol::economy::types::Amount(10)),
                     per_outlet_call: None,
                     per_join: None,
@@ -5466,7 +5466,7 @@ mod restore_reconcile_tests {
                     payer: payer.clone(),
                     payee: admin.clone(),
                     amount: scp_protocol::economy::types::Amount(1),
-                    currency: scp_protocol::economy::types::CurrencyCode::from("USD"),
+                    currency: scp_protocol::economy::types::CurrencyCode::from_code("USD").unwrap(),
                     action_type: scp_protocol::economy::types::PaidActionType::MessageSend,
                     context_id: Some(context_id.clone()),
                     adapter_id: "recording".to_owned(),

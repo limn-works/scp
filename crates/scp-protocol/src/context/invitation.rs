@@ -466,7 +466,7 @@ mod tests {
             economic_policy: Some(EconomicPolicy {
                 locked: false,
                 cost_schedule: CostSchedule {
-                    currency: CurrencyCode::from("USD"),
+                    currency: CurrencyCode::from_code("USD").unwrap(),
                     per_message: Some(Amount(1)),
                     per_outlet_call: None,
                     per_join: None,
@@ -499,7 +499,7 @@ mod tests {
             economic_policy: Some(EconomicPolicy {
                 locked: false,
                 cost_schedule: CostSchedule {
-                    currency: CurrencyCode::from("USD"),
+                    currency: CurrencyCode::from_code("USD").unwrap(),
                     per_message: Some(Amount(1)),
                     per_outlet_call: None,
                     per_join: None,
@@ -537,7 +537,7 @@ mod tests {
             economic_policy: Some(EconomicPolicy {
                 locked: false,
                 cost_schedule: CostSchedule {
-                    currency: CurrencyCode::from("USD"),
+                    currency: CurrencyCode::from_code("USD").unwrap(),
                     per_message: Some(Amount(1)),
                     per_outlet_call: None,
                     per_join: None,
@@ -578,7 +578,7 @@ mod tests {
             economic_policy: Some(EconomicPolicy {
                 locked: false,
                 cost_schedule: CostSchedule {
-                    currency: CurrencyCode::from("USD"),
+                    currency: CurrencyCode::from_code("USD").unwrap(),
                     per_message: None,
                     per_outlet_call: None,
                     per_join: Some(Amount(500)),
@@ -624,7 +624,7 @@ mod tests {
             economic_policy: Some(EconomicPolicy {
                 locked: false,
                 cost_schedule: CostSchedule {
-                    currency: CurrencyCode::from("USD"),
+                    currency: CurrencyCode::from_code("USD").unwrap(),
                     per_message: Some(Amount(1)),
                     per_outlet_call: None,
                     per_join: None,
@@ -998,7 +998,7 @@ mod tests {
         params.economic_policy = Some(EconomicPolicy {
             locked: false,
             cost_schedule: CostSchedule {
-                currency: CurrencyCode::from("USD"),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 per_message: Some(Amount(1)),
                 per_outlet_call: None,
                 per_join: None,
@@ -1033,7 +1033,7 @@ mod tests {
             economic_policy: Some(EconomicPolicy {
                 locked: false,
                 cost_schedule: CostSchedule {
-                    currency: CurrencyCode::from("USD"),
+                    currency: CurrencyCode::from_code("USD").unwrap(),
                     per_message: Some(Amount(1)),
                     per_outlet_call: None,
                     per_join: None,
@@ -1103,7 +1103,7 @@ mod tests {
         params.economic_policy = Some(EconomicPolicy {
             locked: true,
             cost_schedule: CostSchedule {
-                currency: CurrencyCode::from("USD"),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 per_message: None,
                 per_outlet_call: None,
                 per_join: None,

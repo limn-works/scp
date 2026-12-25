@@ -21,7 +21,7 @@ error: SCP-IDENT-1100: no substrate satisfies the independent-residence requirem
 
 Each governance action runs under the single-admin model, so it executes when proposed; the bridge stops with an error when one does not execute.
 
-One value below the identity step waits on two stories, and carries a `// Stub — see SCP-OUT-040, SCP-342` marker: the registration's `signature` is empty. `RegisterOutlet` reads no signature today. The operator signs the `SCP-OUTLET-REGISTRATION-V3:` preimage (`05-contexts.md` §5.4.1), which story SCP-OUT-040 defines, and members verify that signature on the registration body sent beside its Commit, which story SCP-342 builds.
+The translator's registration waits on one story, and carries a `// Stub — see SCP-342` marker: the template registers the registration's terms in its local registry, and `RegisterOutlet` reads no signature. The operator signs the `SCP-OUTLET-REGISTRATION-V3:` preimage (`05-contexts.md` §5.4.1), and members verify that signature on the registration body sent beside its Commit once story SCP-342 replaces the local path.
 
 ## Configuration
 

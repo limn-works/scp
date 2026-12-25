@@ -17,9 +17,7 @@ use scp_core::crypto::mls::storage_adapter::{OpenMlsStorageAdapter, SpawnBlockin
 use scp_core::economy::{Amount, CostSchedule, CurrencyCode, EconomicPolicy};
 use scp_crypto::{DynScpSigner, SigAlg, SignFuture};
 use scp_platform::in_memory::InMemoryStorage;
-use scp_protocol::context::outlets::registry::{
-    OutletRegistration, OutletSchema, OutletTestVector,
-};
+use scp_protocol::context::outlets::{OutletRegistrationTerms, OutletSchema, OutletTestVector};
 use scp_protocol::trust::{
     CapabilityRequirements, challenge_request_signing_digest, challenge_response_signing_digest,
 };
@@ -171,7 +169,7 @@ fn priced_params() -> ContextParams {
         economic_policy: Some(EconomicPolicy {
             locked: false,
             cost_schedule: CostSchedule {
-                currency: CurrencyCode::from("USD"),
+                currency: CurrencyCode::from_code("USD").unwrap(),
                 per_message: None,
                 per_outlet_call: Some(Amount::new(5)),
                 per_join: None,
@@ -186,10 +184,12 @@ fn priced_params() -> ContextParams {
     }
 }
 
-fn judge() -> OutletRegistration {
-    OutletRegistration {
+fn judge() -> OutletRegistrationTerms {
+    OutletRegistrationTerms {
         outlet_id: JUDGE.to_owned(),
         kind: scp_protocol::context::outlets::OutletKind::default(),
+        reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+        declared_capabilities: Vec::new(),
         name: JUDGE.to_owned(),
         description: "challenge evaluator".to_owned(),
         schema: OutletSchema {
@@ -207,7 +207,6 @@ fn judge() -> OutletRegistration {
         cost: None,
         message_catalog: Vec::new(),
         registered_at: 0,
-        signature: Vec::new(),
     }
 }
 

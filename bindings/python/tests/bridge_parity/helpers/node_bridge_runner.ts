@@ -581,9 +581,13 @@ async function opOutletRegister(
     // Action = the historical default; keeps the deterministic outlet_id and
     // UCAN-stem preimage identical to pre-`kind` parity fixtures. Override via
     // the op payload to exercise Query outlets.
-    kind: (req.args.kind as "query" | "action") ?? "action",
+    kind: (req.args.kind as "Query" | "Action") ?? "Action",
+    readsContext: [],
+    declaredCapabilities: [],
+    messageCatalog: [],
     inputSchemaJson: JSON.stringify(PARITY_OUTLET_SCHEMA.input),
     outputSchemaJson: JSON.stringify(PARITY_OUTLET_SCHEMA.output),
+    implementationHash: new Array<number>(32).fill(0xab),
     operatorDid: identity.did,
   });
   return { outlet_id: outletId };

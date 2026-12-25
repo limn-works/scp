@@ -29,6 +29,9 @@ import {
   outletQuery,
   SCP,
 } from "@limn-works/scp-ts";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 import {
   addParticipant,
@@ -139,11 +142,22 @@ export async function runWorkspace(
     // =======================================================================
     divider("3. Outlet Registration");
 
+    // The SHA-256 of the artifact that implements both outlets: this file.
+    const implementationHash = new Uint8Array(
+      createHash("sha256").update(readFileSync(fileURLToPath(import.meta.url))).digest(),
+    );
+
     // A summarization outlet available to Members and above.
     const summarizeOutlet = defineOutletDefinition({
       name: "summarize",
       description: "Summarizes the conversation history in the workspace",
-      kind: "query",
+      kind: "Query",
+      // It reads the workspace's messages, exercises no capability through
+      // the invoker's handle, and has no message catalog.
+      readsContext: new Set(["messages"]),
+      declaredCapabilities: [],
+      messageCatalog: [],
+      implementationHash,
       inputSchema: {
         type: "object",
         properties: {
@@ -177,7 +191,11 @@ export async function runWorkspace(
     const reviewOutlet = defineOutletDefinition({
       name: "code-review",
       description: "Performs automated code review on submitted patches",
-      kind: "query",
+      kind: "Query",
+      readsContext: new Set(),
+      declaredCapabilities: [],
+      messageCatalog: [],
+      implementationHash,
       inputSchema: {
         type: "object",
         properties: {

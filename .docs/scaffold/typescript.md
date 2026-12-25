@@ -200,9 +200,13 @@ interface ToolDefinition {
   description: string;
   inputSchema: Record<string, unknown>;   // JSON Schema
   outputSchema: Record<string, unknown>;  // JSON Schema
-  operator: Identity | Uint8Array;
+  operator: string;                               // identifier text (03-identity.md §3.1)
+  kind: OutletKind;                               // Query or Action (§5.4.2)
+  readsContext: ReadonlySet<OutletReadArea>;      // areas the executor reads (§5.4.1)
+  declaredCapabilities: readonly string[];        // §5.3.1 names, no repeats
+  messageCatalog: readonly OutletMessageTemplate[];
+  implementationHash: Uint8Array;                 // 32-byte SHA-256 (§5.4.1)
   testVectors?: TestVector[];
-  implementationHash?: Uint8Array;
 }
 
 interface Message {

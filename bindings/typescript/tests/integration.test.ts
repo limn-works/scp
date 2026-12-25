@@ -98,7 +98,7 @@ describe("EconomicPolicy schema validation (_validateEconomicPolicyJson)", () =>
   it("accepts valid policy JSON", () => {
     const valid = JSON.stringify({
       locked: false,
-      cost_schedule: { currency: [85, 83, 68, 0] },
+      cost_schedule: { currency: "USD" },
       payment_adapters: [],
       pricing_formula: null,
       payee: "did:dht:z6MkPayee",
@@ -1429,7 +1429,11 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       return {
         name: args.name,
         description: args.description,
-        kind: "action",
+        kind: "Action",
+        readsContext: new Set(),
+        declaredCapabilities: [],
+        messageCatalog: [],
+        implementationHash: new Uint8Array(32).fill(0xab),
         inputSchema: args.input ?? {
           type: "object",
           properties: { x: { type: "number" }, mode: { type: "string" } },
@@ -1455,6 +1459,25 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
         }),
       );
       expect(typeof outletId).toBe("string");
+      expect(outletId.length).toBeGreaterThan(0);
+    });
+
+    it("scp.outletRegister carries test vectors the protocol type admits", async () => {
+      const identity = await createInMemoryIdentity(scp);
+      const ctx = await scp.contextCreate(
+        identity,
+        JSON.stringify({ ceiling: ["outlet:register"] }),
+      );
+      const outletId = await scp.outletRegister(ctx, {
+        ...makeOutletDef({
+          name: "scp-class-vectors",
+          description: "Carries a test vector",
+          operator: identity.did,
+        }),
+        testVectors: [
+          { input: { x: 1, mode: "double" }, expectedOutput: { y: 2 }, description: "doubles one" },
+        ],
+      });
       expect(outletId.length).toBeGreaterThan(0);
     });
 
@@ -1984,7 +2007,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       const ctx = await scp.contextCreate(identity, JSON.stringify({ ceiling: ["messages:read"] }));
       const policy = JSON.stringify({
         locked: false,
-        cost_schedule: { currency: [85, 83, 68, 0] },
+        cost_schedule: { currency: "USD" },
         payment_adapters: [],
         pricing_formula: null,
         payee: identity.did,
@@ -2008,7 +2031,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       // named adapter against a registry.
       const paid = JSON.stringify({
         locked: false,
-        cost_schedule: { currency: [85, 83, 68, 0], per_message: "100" },
+        cost_schedule: { currency: "USD", per_message: "100" },
         payment_adapters: ["x402"],
         pricing_formula: null,
         payee: "did:dht:zpayee",
@@ -2019,7 +2042,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
     it("scp.economyCheckPolicyLock returns a boolean for a locked policy", () => {
       const locked = JSON.stringify({
         locked: true,
-        cost_schedule: { currency: [85, 83, 68, 0] },
+        cost_schedule: { currency: "USD" },
         payment_adapters: [],
         pricing_formula: null,
         payee: "did:dht:zpayee",

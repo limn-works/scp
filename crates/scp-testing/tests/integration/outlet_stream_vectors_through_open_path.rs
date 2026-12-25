@@ -131,7 +131,7 @@ async fn drive_vector(vec: &Vector) -> DrainOutcome {
     let request_id: RequestId = vec.open.request_id;
     let outlet_id: OutletId = vec.open.outlet_id.clone();
     let creator = DID(CREATOR_DID.to_owned());
-    let kind = vec.outlet_kind.to_kind();
+    let kind = vec.outlet_kind;
     let ctx_id = ctx_id_for(&vec.name);
 
     // Live context on a real supervisor. The window (`stream_window_default`) and

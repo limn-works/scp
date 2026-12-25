@@ -2652,6 +2652,7 @@ dependencies = [
  "percent-encoding",
  "rand 0.8.8",
  "regex-syntax",
+ "rmp",
  "rmp-serde",
  "rmpv",
  "scp-clock",

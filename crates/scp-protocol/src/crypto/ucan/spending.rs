@@ -35,67 +35,7 @@ use serde::{Deserialize, Serialize};
 use scp_clock::Clock;
 
 use super::{Attenuation, UcanError, UcanPayload, UcanToken};
-
-// ---------------------------------------------------------------------------
-// Economic types (defined here pending economy module — spec section 19.1.1)
-// ---------------------------------------------------------------------------
-
-/// Amount in smallest currency unit. USD: cents. BTC: satoshis.
-///
-/// Always integer — no floating-point in economic calculations. Cross-party
-/// determinism guaranteed. See spec section 19.1.1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct Amount(pub u64);
-
-impl Amount {
-    /// Zero amount.
-    pub const ZERO: Self = Self(0);
-}
-
-impl std::fmt::Display for Amount {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-/// ISO 4217 currency code (USD, EUR) or protocol-defined code (BTC, SAT, SOL).
-///
-/// 3-4 character code, null-padded to 4 bytes. See spec section 19.1.1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct CurrencyCode(pub [u8; 4]);
-
-impl CurrencyCode {
-    /// Creates a `CurrencyCode` from a string slice (max 4 ASCII bytes).
-    ///
-    /// # Errors
-    ///
-    /// Returns `None` if the input is empty, longer than 4 bytes, or contains
-    /// non-ASCII characters.
-    #[must_use]
-    pub fn from_code(s: &str) -> Option<Self> {
-        if s.is_empty() || s.len() > 4 || !s.is_ascii() {
-            return None;
-        }
-        let mut buf = [0u8; 4];
-        buf[..s.len()].copy_from_slice(s.as_bytes());
-        Some(Self(buf))
-    }
-
-    /// Returns the code as a string, trimming trailing null bytes.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        let len = self.0.iter().position(|&b| b == 0).unwrap_or(4);
-        // SAFETY: we only construct from ASCII in `from_str`, and serde
-        // deserialization maintains this invariant via the 4-byte array.
-        std::str::from_utf8(&self.0[..len]).unwrap_or("")
-    }
-}
-
-impl std::fmt::Display for CurrencyCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_str())
-    }
-}
+use crate::economy::types::{Amount, CurrencyCode};
 
 // ---------------------------------------------------------------------------
 // SpendingCapability
@@ -379,7 +319,7 @@ impl SpendingCapability {
 ///
 /// * `spending_ucan` — The spending UCAN. `None` if the agent has no
 ///   spending capability. MUST be `Some` for paid actions (`action_cost > 0`).
-/// * `action_cost` — The cost of the action. `Amount::ZERO` for free actions.
+/// * `action_cost` — The cost of the action. `Amount(0)` for free actions.
 /// * `action_description` — Human-readable description for error messages.
 ///
 /// # Errors
@@ -1167,81 +1107,6 @@ mod tests {
     use super::*;
 
     // -----------------------------------------------------------------------
-    // Amount
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn amount_zero_is_zero() {
-        assert_eq!(Amount::ZERO.0, 0);
-    }
-
-    #[test]
-    fn amount_display() {
-        assert_eq!(Amount(100).to_string(), "100");
-        assert_eq!(Amount(0).to_string(), "0");
-    }
-
-    #[test]
-    fn amount_ordering() {
-        assert!(Amount(100) > Amount(50));
-        assert!(Amount(50) < Amount(100));
-        assert_eq!(Amount(42), Amount(42));
-    }
-
-    #[test]
-    fn amount_serialization_roundtrip() {
-        let amount = Amount(12345);
-        let json = serde_json::to_string(&amount).unwrap();
-        let deserialized: Amount = serde_json::from_str(&json).unwrap();
-        assert_eq!(amount, deserialized);
-    }
-
-    // -----------------------------------------------------------------------
-    // CurrencyCode
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn currency_code_from_str_valid() {
-        let usd = CurrencyCode::from_code("USD").unwrap();
-        assert_eq!(usd.as_str(), "USD");
-
-        let btc = CurrencyCode::from_code("BTC").unwrap();
-        assert_eq!(btc.as_str(), "BTC");
-
-        let usdc = CurrencyCode::from_code("USDC").unwrap();
-        assert_eq!(usdc.as_str(), "USDC");
-    }
-
-    #[test]
-    fn currency_code_from_str_rejects_empty() {
-        assert!(CurrencyCode::from_code("").is_none());
-    }
-
-    #[test]
-    fn currency_code_from_str_rejects_too_long() {
-        assert!(CurrencyCode::from_code("ABCDE").is_none());
-    }
-
-    #[test]
-    fn currency_code_from_str_rejects_non_ascii() {
-        assert!(CurrencyCode::from_code("\u{00e9}UR").is_none());
-    }
-
-    #[test]
-    fn currency_code_display() {
-        let usd = CurrencyCode::from_code("USD").unwrap();
-        assert_eq!(usd.to_string(), "USD");
-    }
-
-    #[test]
-    fn currency_code_serialization_roundtrip() {
-        let code = CurrencyCode::from_code("USD").unwrap();
-        let json = serde_json::to_string(&code).unwrap();
-        let deserialized: CurrencyCode = serde_json::from_str(&json).unwrap();
-        assert_eq!(code, deserialized);
-    }
-
-    // -----------------------------------------------------------------------
     // SpendingCapability
     // -----------------------------------------------------------------------
 
@@ -1273,6 +1138,33 @@ mod tests {
         let fact = cap.to_fact_value().unwrap();
         let restored: SpendingCapability = serde_json::from_value(fact).unwrap();
         assert_eq!(cap, restored);
+    }
+
+    /// The fact carries both amounts as decimal strings and the currency as
+    /// its trimmed string (§19.15.1, ADR-060), and a JSON number in either
+    /// amount, or the old 4-integer currency array, is refused.
+    #[test]
+    fn spending_fact_writes_spec_19_forms_and_refuses_the_old_ones() {
+        let fact = sample_capability().to_fact_value().unwrap();
+        assert_eq!(fact["max_per_action"], serde_json::json!("1000"));
+        assert_eq!(fact["max_total"], serde_json::json!("10000"));
+        assert_eq!(fact["currency"], serde_json::json!("USD"));
+        assert_eq!(
+            serde_json::from_value::<SpendingCapability>(fact.clone()).unwrap(),
+            sample_capability()
+        );
+        for (field, old) in [
+            ("max_per_action", serde_json::json!(1000)),
+            ("max_total", serde_json::json!(10000)),
+            ("currency", serde_json::json!([85, 83, 68, 0])),
+        ] {
+            let mut tampered = fact.clone();
+            tampered[field] = old;
+            assert!(
+                serde_json::from_value::<SpendingCapability>(tampered).is_err(),
+                "{field} in its old form must be refused"
+            );
+        }
     }
 
     #[test]
@@ -1418,7 +1310,7 @@ mod tests {
     #[test]
     fn check_spending_capability_free_action_no_spending_succeeds() {
         // Free actions (cost == 0) pass without any spending UCAN.
-        let result = check_spending_capability(None, Amount::ZERO, "send free message");
+        let result = check_spending_capability(None, Amount(0), "send free message");
         assert!(result.is_ok());
     }
 

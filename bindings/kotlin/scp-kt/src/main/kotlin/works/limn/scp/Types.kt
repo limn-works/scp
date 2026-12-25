@@ -15,8 +15,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import kotlinx.serialization.json.putJsonObject
-import uniffi.scp.OutletKind
 import uniffi.scp.ScpException
 import works.limn.scp.bridge.BridgeException
 import java.text.Normalizer
@@ -146,111 +144,6 @@ enum class CustodyType(val rawValue: String) {
          */
         fun fromRawValue(value: String): CustodyType? = entries.find { it.rawValue == value }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Outlet definitions (spec §5.4.1, ADR-010)
-// ---------------------------------------------------------------------------
-
-/**
- * Per-invocation cost metadata for an outlet (spec section 5.4.1).
- *
- * All monetary values are in the smallest currency unit (e.g., cents
- * for USD, satoshis for BTC).
- *
- * @property amount Cost per invocation in the smallest currency unit. A [ULong]
- *     so the full unsigned smallest-unit range round-trips exactly (ADR-060
- *     native-integer money surface); unsigned by construction — a monetary
- *     amount is never negative.
- * @property currency ISO 4217 or protocol-defined currency code.
- * @property payee DID of the payment recipient. May differ from the outlet operator.
- * @property costFormula Optional pricing formula identifier for dynamic pricing (spec section 19.4).
- */
-data class OutletCost(
-    val amount: ULong,
-    val currency: String,
-    val payee: String,
-    val costFormula: String? = null,
-)
-
-/**
- * Definition of an outlet that can be registered in an SCP context.
- *
- * Provides a typed Kotlin data class for constructing outlet definitions
- * that are serialized to JSON for the FFI bridge layer.
- *
- * See ADR-010 (Outlet Registry) and spec section 5.4.1.
- *
- * @property name Human-readable outlet name.
- * @property description Outlet description.
- * @property kind Outlet semantic class (Query vs Action — spec §5.4.2). Selects
- *   the UCAN capability stem required to invoke the outlet (`outlet_query:{id}`
- *   for [OutletKind.QUERY], `outlet_call:{id}` for [OutletKind.ACTION]). Required —
- *   [OutletKind.ACTION] is the fail-safe default an undeclared kind must never
- *   silently adopt, so callers declare it explicitly.
- * @property inputSchemaJson JSON Schema for outlet input (as a JSON string).
- * @property outputSchemaJson JSON Schema for outlet output (as a JSON string).
- * @property operatorDid DID of the outlet operator (responsible party).
- * @property testVectorsJson Test vectors for integrity verification (serialized as JSON string).
- * @property implementationHashHex SHA-256 hash of the implementation binary as hex string.
- * @property cost Optional per-invocation cost metadata (spec section 5.4.1).
- */
-data class OutletDefinition(
-    val name: String,
-    val description: String,
-    val kind: OutletKind,
-    val inputSchemaJson: String,
-    val outputSchemaJson: String,
-    val operatorDid: String,
-    val testVectorsJson: String? = null,
-    val implementationHashHex: String? = null,
-    val cost: OutletCost? = null,
-) {
-    /**
-     * Serializes this definition to a JSON string suitable for the FFI bridge.
-     *
-     * Uses [buildJsonObject] from kotlinx.serialization to produce structurally
-     * valid JSON, preventing injection via untrusted string fields.
-     */
-    fun toJson(): String =
-        Json.encodeToString(
-            buildJsonObject {
-                put("name", name)
-                put("description", description)
-                // §5.4.2 wire vocabulary: lowercase "query" / "action". The Rust
-                // OutletKind deserializes this exact spelling (serde
-                // rename_all = "lowercase").
-                put(
-                    "kind",
-                    when (kind) {
-                        OutletKind.QUERY -> "query"
-                        OutletKind.ACTION -> "action"
-                    },
-                )
-                put("input_schema_json", Json.parseToJsonElement(inputSchemaJson))
-                put("output_schema_json", Json.parseToJsonElement(outputSchemaJson))
-                put("operator_did", operatorDid)
-                if (testVectorsJson != null) {
-                    put("test_vectors_json", Json.parseToJsonElement(testVectorsJson))
-                }
-                if (implementationHashHex != null) {
-                    put("implementation_hash", implementationHashHex)
-                }
-                if (cost != null) {
-                    putJsonObject("cost") {
-                        // ADR-060: a monetary Amount crosses JSON as its canonical
-                        // base-10 decimal string (never a bare number), so the full
-                        // ULong range survives exactly.
-                        put("amount", cost.amount.toString())
-                        put("currency", cost.currency)
-                        put("payee", cost.payee)
-                        if (cost.costFormula != null) {
-                            put("cost_formula", cost.costFormula)
-                        }
-                    }
-                }
-            },
-        )
 }
 
 // ---------------------------------------------------------------------------

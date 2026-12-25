@@ -6938,11 +6938,14 @@ mod tests {
         );
 
         // Direct set always rejects — must use governance (#728).
-        let json = r#"{"locked":false,"cost_schedule":{"currency":[85,83,68,0],"per_message":null,"per_outlet_call":"100","per_join":null,"per_period":null,"per_byte_stored":null},"payment_adapters":[],"pricing_formula":null,"payee":"did:dht:z6MkTest"}"#;
+        let json = r#"{"locked":false,"cost_schedule":{"currency":"USD","per_message":null,"per_outlet_call":"100","per_join":null,"per_period":null,"per_byte_stored":null},"payment_adapters":[],"pricing_formula":null,"payee":"did:dht:z6MkTest"}"#;
         let result = context_set_economic_policy_on(&bi, &mut handle, json.to_owned());
+        let message = result
+            .expect_err("direct set must be rejected — use governance")
+            .to_string();
         assert!(
-            result.is_err(),
-            "direct set must be rejected — use governance"
+            message.contains(codes::CTX_2013) && message.contains("must go through governance"),
+            "{message}"
         );
         // Policy should remain unchanged.
         assert!(
@@ -9878,7 +9881,8 @@ mod tests {
             .await
             .expect_err("a malformed definition must be refused");
         assert!(
-            malformed.to_string().contains("input_schema_json")
+            malformed.to_string().contains(codes::VALID_7035)
+                && malformed.to_string().contains("invalid input_schema")
                 && !malformed
                     .to_string()
                     .contains(scp_ffi_common::CONTEXT_NOT_ACTIVE_WITHHELD),
@@ -9920,6 +9924,10 @@ mod tests {
         operator_did: &str,
     ) -> crate::outlets::NapiOutletDefinition {
         crate::outlets::NapiOutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
             name: name.to_owned(),
             description: "an outlet test fixture".to_owned(),
             kind: crate::outlets::NapiOutletKind::Action,
@@ -9928,7 +9936,7 @@ mod tests {
                     .to_owned(),
             output_schema_json: r#"{"type":"object"}"#.to_owned(),
             test_vectors_json: None,
-            implementation_hash: None,
+            implementation_hash: vec![0xAB; 32],
             operator_did: operator_did.to_owned(),
             cost: None,
         }

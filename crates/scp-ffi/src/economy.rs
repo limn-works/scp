@@ -563,7 +563,7 @@ mod tests {
         let json = r#"{
             "locked": false,
             "cost_schedule": {
-                "currency": [85,83,68,0],
+                "currency": "USD",
                 "per_message": "10",
                 "per_outlet_call": null,
                 "per_join": null,

@@ -219,9 +219,13 @@ public struct ToolDefinition: Sendable {
     public let description: String
     public let inputSchema: String    // JSON string
     public let outputSchema: String   // JSON string
-    public let operatorIdentifier: Data
+    public let operatorIdentifier: String            // identifier text (03-identity.md §3.1)
+    public let kind: OutletKind                        // Query or Action (§5.4.2)
+    public let readsContext: [OutletReadArea]          // areas the executor reads (§5.4.1)
+    public let declaredCapabilities: [String]          // §5.3.1 names, no repeats
+    public let messageCatalog: [OutletMessageTemplate]
+    public let implementationHash: Data                // 32-byte SHA-256 (§5.4.1)
     public let testVectors: [TestVector]?
-    public let implementationHash: Data?
 }
 ```
 

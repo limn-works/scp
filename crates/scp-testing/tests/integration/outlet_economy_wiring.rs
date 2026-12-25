@@ -59,8 +59,8 @@ use scp_core::context::builder::{
 };
 use scp_core::context::governance::{GovernanceAction, KeyResolver};
 use scp_core::context::outlets::OutletId;
-use scp_core::context::outlets::registry::{
-    OutletRegistration, OutletRegistry, OutletSchema, OutletTestVector,
+use scp_core::context::outlets::{
+    OutletRegistrationTerms, OutletRegistry, OutletSchema, OutletTestVector,
 };
 use scp_core::context::supervisor::Supervisor;
 use scp_core::context::{Capability, ContextParams, LocalTransportProvider};
@@ -255,7 +255,7 @@ fn priced_policy(per_outlet_call: u64) -> EconomicPolicy {
     EconomicPolicy {
         locked: false,
         cost_schedule: CostSchedule {
-            currency: CurrencyCode::from("USD"),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             per_message: Some(Amount::new(1)),
             per_outlet_call: Some(Amount::new(per_outlet_call)),
             per_join: Some(Amount::new(1)),
@@ -268,10 +268,12 @@ fn priced_policy(per_outlet_call: u64) -> EconomicPolicy {
     }
 }
 
-fn echo_outlet() -> OutletRegistration {
-    OutletRegistration {
+fn echo_outlet() -> OutletRegistrationTerms {
+    OutletRegistrationTerms {
         outlet_id: "echo".to_owned(),
         kind: scp_core::context::outlets::OutletKind::default(),
+        reads_context: scp_core::context::outlets::ContextReadAreas::ALL,
+        declared_capabilities: Vec::new(),
         name: "echo".to_owned(),
         description: "echo outlet for C4 wiring test".to_owned(),
         schema: OutletSchema {
@@ -289,7 +291,6 @@ fn echo_outlet() -> OutletRegistration {
         cost: None,
         message_catalog: Vec::new(),
         registered_at: 0,
-        signature: Vec::new(),
     }
 }
 
@@ -300,17 +301,15 @@ fn echo_outlet() -> OutletRegistration {
 fn signed_spending_ucan_for(actor_did: &DID) -> scp_core::crypto::ucan::UcanToken {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use scp_core::crypto::ucan::spending::{
-        Amount as SpendAmount, CurrencyCode as SpendCurrency, SpendingCapability,
-    };
+    use scp_core::crypto::ucan::spending::SpendingCapability;
     use scp_core::crypto::ucan::{
         Attenuation, UcanHeader, UcanPayload, UcanToken, nonce::generate_nonce,
     };
 
     let cap = SpendingCapability {
-        max_per_action: SpendAmount(u64::MAX),
-        max_total: SpendAmount(u64::MAX),
-        currency: SpendCurrency::from_code("USD").unwrap_or(SpendCurrency(*b"USD\0")),
+        max_per_action: Amount(u64::MAX),
+        max_total: Amount(u64::MAX),
+        currency: CurrencyCode::from_code("USD").unwrap(),
         time_window: std::time::Duration::from_hours(1),
         allowed_adapters: vec![],
     };

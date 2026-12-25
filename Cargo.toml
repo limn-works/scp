@@ -223,6 +223,7 @@ openmls_traits = "0.6"
 openmls_basic_credential = "0.6"
 openmls_rust_crypto = "0.6"
 openmls_memory_storage = "0.6"
+rmp = "0.8"
 rmp-serde = "1"
 rmpv = { version = "1", features = ["with-serde"] }
 serde_bytes = "0.11"

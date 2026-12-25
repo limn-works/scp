@@ -183,9 +183,13 @@ public record ToolDefinition(
     String description,
     Map<String, Object> inputSchema,
     Map<String, Object> outputSchema,
-    byte[] operator,
-    List<TestVector> testVectors,      // nullable
-    byte[] implementationHash          // nullable
+    String operator,                   // identifier text (03-identity.md §3.1)
+    OutletKind kind,                   // Query or Action (§5.4.2)
+    Set<OutletReadArea> readsContext,  // areas the executor reads (§5.4.1)
+    List<String> declaredCapabilities, // §5.3.1 names, no repeats
+    List<OutletMessageTemplate> messageCatalog,
+    byte[] implementationHash,         // 32-byte SHA-256 (§5.4.1)
+    List<TestVector> testVectors       // nullable
 ) {}
 
 public record TestVector(

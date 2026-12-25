@@ -200,7 +200,7 @@ pub fn enforce_economy(
     );
     scp_protocol::crypto::ucan::spending::check_spending_capability(
         spending_ucan,
-        scp_protocol::crypto::ucan::spending::Amount(cost.0),
+        cost,
         action_label,
     )
     .map_err(|e| ContextError::PermissionDenied(format!("SCP-ECON-12061: {e}")))?;

@@ -260,6 +260,10 @@ async fn live_poll_next_drains_to_terminal() {
 
     // Zero-cost Action outlet operated by the creator.
     let definition = crate::outlets::NapiOutletDefinition {
+        reads_context: Vec::new(),
+        declared_capabilities: Vec::new(),
+        aggregate_schema_json: None,
+        message_catalog: Vec::new(),
         name: "napi_streaming_live".to_owned(),
         description: "live streaming outlet".to_owned(),
         kind: crate::outlets::NapiOutletKind::Action,
@@ -268,7 +272,7 @@ async fn live_poll_next_drains_to_terminal() {
                 .to_owned(),
         output_schema_json: r#"{"type":"object"}"#.to_owned(),
         test_vectors_json: None,
-        implementation_hash: None,
+        implementation_hash: vec![0xAB; 32],
         operator_did: creator.clone(),
         cost: None,
     };
@@ -943,6 +947,10 @@ mod streaming_vectors_live {
         let ctx = handle.context_id();
 
         let definition = crate::outlets::NapiOutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
             name: outlet_name.to_owned(),
             description: "SCP-OUT-039 live vector outlet".to_owned(),
             kind: crate::outlets::NapiOutletKind::Action,
@@ -951,7 +959,7 @@ mod streaming_vectors_live {
                     .to_owned(),
             output_schema_json: r#"{"type":"object"}"#.to_owned(),
             test_vectors_json: None,
-            implementation_hash: None,
+            implementation_hash: vec![0xAB; 32],
             operator_did: creator.clone(),
             cost: None,
         };
@@ -1573,6 +1581,10 @@ mod xctx_streaming_saga_tests {
             &bi,
             &target,
             crate::outlets::NapiOutletDefinition {
+                reads_context: Vec::new(),
+                declared_capabilities: Vec::new(),
+                aggregate_schema_json: None,
+                message_catalog: Vec::new(),
                 name: "xctx_streaming_live_state_probe".to_owned(),
                 description: "streaming-saga live-state probe".to_owned(),
                 kind: crate::outlets::NapiOutletKind::Action,
@@ -1581,7 +1593,7 @@ mod xctx_streaming_saga_tests {
                         .to_owned(),
                 output_schema_json: r#"{"type":"object"}"#.to_owned(),
                 test_vectors_json: None,
-                implementation_hash: None,
+                implementation_hash: vec![0xAB; 32],
                 operator_did: owner.clone(),
                 cost: None,
             },

@@ -11,9 +11,7 @@
 use napi_derive::napi;
 use scp_clock::Clock;
 use scp_ffi_common::error_codes as codes;
-use scp_ffi_common::validate::{
-    validate_did, validate_outlet_id, validate_outlet_name, validate_ucan_token,
-};
+use scp_ffi_common::validate::{validate_did, validate_outlet_id, validate_ucan_token};
 
 use crate::context::NapiContextHandle;
 use crate::error::ScpNapiError;
@@ -150,14 +148,14 @@ fn validate_ucan_for_outlet_in_memory(
 
 /// Outlet semantic class (§5.4.2).
 ///
-/// Crosses the NAPI boundary as the lowercase string `"query"` / `"action"`,
-/// matching the §5.4.2 wire vocabulary used by the spec, the canonical
-/// preimage, and every other bridge. Surfaced to TypeScript as `OutletKind`.
+/// Crosses the NAPI boundary as the variant name `"Query"` / `"Action"`, the
+/// one string form of `OutletKind` spec 05 §5.4.1 states. Surfaced to
+/// TypeScript as `OutletKind`.
 ///
 /// - `Query` — read-only, idempotent. UCAN stem `outlet_query:{id}`.
 /// - `Action` — may mutate state. UCAN stem `outlet_call:{id}`. §5.4.2
 ///   fail-safe default.
-#[napi(string_enum = "lowercase", js_name = "OutletKind")]
+#[napi(string_enum, js_name = "OutletKind")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NapiOutletKind {
     /// Read-only, idempotent. UCAN stem `outlet_query:{id}`.
@@ -171,6 +169,35 @@ impl From<NapiOutletKind> for scp_core::context::outlets::OutletKind {
         match k {
             NapiOutletKind::Query => Self::Query,
             NapiOutletKind::Action => Self::Action,
+        }
+    }
+}
+
+/// One area of context content an outlet's executor reads (spec 05 §5.4.1
+/// `ContextReadAreas`).
+///
+/// It is the enum the `UniFFI` bridge carries. It crosses the NAPI boundary as `"messages"`, `"event_log"`, `"membership"` or
+/// `"outlet_registry"`; surfaced to TypeScript as `OutletReadArea`.
+#[napi(string_enum = "snake_case", js_name = "OutletReadArea")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NapiOutletReadArea {
+    /// The context's messages (`0x01`).
+    Messages,
+    /// The context's event log (`0x02`).
+    EventLog,
+    /// The context's membership and roles (`0x04`).
+    Membership,
+    /// The context's outlet registry (`0x08`).
+    OutletRegistry,
+}
+
+impl From<NapiOutletReadArea> for scp_core::context::outlets::ContextReadAreas {
+    fn from(area: NapiOutletReadArea) -> Self {
+        match area {
+            NapiOutletReadArea::Messages => Self::MESSAGES,
+            NapiOutletReadArea::EventLog => Self::EVENT_LOG,
+            NapiOutletReadArea::Membership => Self::MEMBERSHIP,
+            NapiOutletReadArea::OutletRegistry => Self::OUTLET_REGISTRY,
         }
     }
 }
@@ -192,18 +219,40 @@ pub struct NapiOutletDefinition {
     /// capability stem required to invoke the outlet. Surfaced as a required
     /// field on the TypeScript SDK's `OutletDefinition`.
     pub kind: NapiOutletKind,
+    /// The areas of context content the outlet's executor reads (§5.4.1
+    /// `reads_context`). Empty: the executor reads none.
+    pub reads_context: Vec<NapiOutletReadArea>,
+    /// §5.3.1 capability names the executor exercises through the invoker's
+    /// handle, in any order with no repeats; the bridge sorts them into the
+    /// §5.4.1 order.
+    pub declared_capabilities: Vec<String>,
     /// JSON Schema for outlet input (as a JSON string).
     pub input_schema_json: String,
     /// JSON Schema for outlet output (as a JSON string).
     pub output_schema_json: String,
+    /// JSON Schema of a streaming outlet's terminal aggregate (as a JSON
+    /// string), absent for an outlet that declares none (§5.4.5).
+    pub aggregate_schema_json: Option<String>,
     /// DID of the outlet operator (responsible party).
     pub operator_did: String,
     /// Test vectors for integrity verification (serialized as JSON string).
     pub test_vectors_json: Option<String>,
-    /// SHA-256 hash of the implementation binary (32 bytes).
-    pub implementation_hash: Option<Vec<u8>>,
+    /// SHA-256 hash of the outlet's implementation artifact (32 bytes).
+    pub implementation_hash: Vec<u8>,
     /// Optional per-invocation cost metadata (spec §5.4.1).
     pub cost: Option<NapiOutletCost>,
+    /// The wire-time message catalog, in the operator's order (§5.4.1).
+    pub message_catalog: Vec<NapiOutletMessageTemplate>,
+}
+
+/// One entry of an outlet's wire-time message catalog (spec 05 §5.4.1,
+/// §5.4.4).
+#[napi(object)]
+pub struct NapiOutletMessageTemplate {
+    /// The catalog key, matching the §5.4.1 key grammar.
+    pub key: String,
+    /// The template text, at most 1,024 UTF-8 bytes.
+    pub template: String,
 }
 
 /// Per-invocation cost metadata for an outlet (spec §5.4.1).
@@ -215,7 +264,8 @@ pub struct NapiOutletCost {
     /// round-trips exactly — a JS `number` narrows through `i64` and loses
     /// precision above 2^53 (ADR-060 native-integer money surface).
     pub amount: napi::bindgen_prelude::BigInt,
-    /// ISO 4217 or protocol-defined currency code.
+    /// ISO 4217 or protocol-defined currency code: 3 or 4 printable ASCII
+    /// characters (spec 19 §19.15.1).
     pub currency: String,
     /// DID of the payment recipient. May differ from `operator_did`.
     pub payee: String,
@@ -239,64 +289,83 @@ pub struct NapiOutletVerificationResult {
 }
 
 // ---------------------------------------------------------------------------
-// Validation helpers for outlet registration inputs
+// Outlet definition conversion
 // ---------------------------------------------------------------------------
 
-/// Validates and parses a JSON schema string.
-///
-/// Returns an `SCP-VALID-7035` error for `input_schema_json` or
-/// `SCP-VALID-7036` for `output_schema_json` when the JSON is malformed.
-fn validate_schema_json(json: &str, field_name: &str) -> napi::Result<serde_json::Value> {
-    let code = match field_name {
-        "input_schema_json" => codes::VALID_7035,
-        _ => codes::VALID_7036,
-    };
-    serde_json::from_str(json).map_err(|e| {
-        napi::Error::from(ScpNapiError::Validation {
-            message: format!("invalid {field_name}: {e}"),
-            code: code.to_owned(),
-        })
+/// The refusal of an outlet definition, with the code
+/// `scp_ffi_common::outlet_terms` assigned.
+fn outlet_input_error(e: scp_ffi_common::outlet_terms::OutletInputError) -> napi::Error {
+    napi::Error::from(ScpNapiError::Validation {
+        message: e.message,
+        code: e.code.to_owned(),
     })
 }
 
-/// Validates and parses optional test vectors JSON.
-///
-/// `None` is acceptable (no test vectors). A `Some` value that is not valid
-/// JSON returns `SCP-VALID-7037`.
-fn validate_test_vectors_json(
-    json: Option<&str>,
-) -> napi::Result<Vec<scp_core::context::outlets::OutletTestVector>> {
-    json.map_or_else(
-        || Ok(Vec::new()),
-        |s| {
-            serde_json::from_str(s).map_err(|e| {
-                napi::Error::from(ScpNapiError::Validation {
-                    message: format!("invalid test_vectors_json: {e}"),
-                    code: codes::VALID_7037.to_owned(),
-                })
+/// The registration terms `definition` defines, registered now, through the
+/// conversion all three bridges share.
+fn outlet_definition_terms(
+    definition: NapiOutletDefinition,
+) -> napi::Result<scp_core::context::outlets::OutletRegistrationTerms> {
+    use scp_ffi_common::outlet_terms::{
+        OutletCostInput, OutletSchemaInput, OutletTermsInput, outlet_terms, schema_from_json_text,
+        test_vectors_from_json_text,
+    };
+    let NapiOutletDefinition {
+        name,
+        description,
+        kind,
+        reads_context,
+        declared_capabilities,
+        input_schema_json,
+        output_schema_json,
+        aggregate_schema_json,
+        operator_did,
+        test_vectors_json,
+        implementation_hash,
+        cost,
+        message_catalog,
+    } = definition;
+    let cost = cost
+        .map(|cost| -> napi::Result<OutletCostInput> {
+            // ADR-060: the JS `bigint` marshals to an exact `u64` through the
+            // shared economy helper, so values above 2^53 survive intact.
+            Ok(OutletCostInput {
+                amount: crate::economy::amount_u64_from_bigint(&cost.amount, "cost.amount")?,
+                currency: cost.currency,
+                payee: cost.payee,
+                cost_formula: cost.cost_formula,
             })
-        },
-    )
-}
-
-/// Validates an optional implementation hash.
-///
-/// `None` is acceptable (defaults to zeroed hash). A `Some` value that is not
-/// exactly 32 bytes returns `SCP-VALID-7038`.
-fn validate_implementation_hash(bytes: Option<&[u8]>) -> napi::Result<[u8; 32]> {
-    bytes.map_or_else(
-        || Ok([0u8; 32]),
-        |b| {
-            scp_ffi_common::validate::expect_fixed_bytes::<32>(b, "implementation_hash").map_err(
-                |msg| {
-                    napi::Error::from(ScpNapiError::Validation {
-                        message: msg,
-                        code: codes::VALID_7038.to_owned(),
-                    })
-                },
-            )
-        },
-    )
+        })
+        .transpose()?;
+    let input = OutletTermsInput {
+        name,
+        description,
+        kind: kind.into(),
+        reads_context: reads_context.into_iter().fold(
+            scp_core::context::outlets::ContextReadAreas::NONE,
+            |areas, area| areas.union(area.into()),
+        ),
+        declared_capabilities,
+        input_schema: schema_from_json_text(OutletSchemaInput::Input, &input_schema_json)
+            .map_err(outlet_input_error)?,
+        output_schema: schema_from_json_text(OutletSchemaInput::Output, &output_schema_json)
+            .map_err(outlet_input_error)?,
+        aggregate_schema: aggregate_schema_json
+            .map(|text| schema_from_json_text(OutletSchemaInput::Aggregate, &text))
+            .transpose()
+            .map_err(outlet_input_error)?,
+        implementation_hash,
+        test_vectors: test_vectors_from_json_text(test_vectors_json.as_deref())
+            .map_err(outlet_input_error)?,
+        operator_did,
+        cost,
+        message_catalog: message_catalog
+            .into_iter()
+            .map(|entry| (entry.key, entry.template))
+            .collect(),
+    };
+    outlet_terms(input, scp_clock::Clock::now_secs(&scp_clock::SystemClock))
+        .map_err(outlet_input_error)
 }
 
 // ---------------------------------------------------------------------------
@@ -310,39 +379,9 @@ pub(crate) async fn outlet_register_on(
     definition: NapiOutletDefinition,
 ) -> napi::Result<String> {
     crate::napi_check_handle!(&bi.core, handle);
-    validate_outlet_name(&definition.name).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
 
     let context_id = handle.context_id();
-
-    // Build a scp-core OutletRegistration from the NAPI definition.
-    // Shared with every other bridge via `scp_ffi_common::outlet_id`.
-    let outlet_id = scp_ffi_common::outlet_id::generate_outlet_id(&definition.name);
-
-    let input_schema = validate_schema_json(&definition.input_schema_json, "input_schema_json")?;
-    let output_schema = validate_schema_json(&definition.output_schema_json, "output_schema_json")?;
-
-    let test_vectors = validate_test_vectors_json(definition.test_vectors_json.as_deref())?;
-
-    let implementation_hash =
-        validate_implementation_hash(definition.implementation_hash.as_deref())?;
-
-    let cost = definition
-        .cost
-        .map(
-            |c| -> napi::Result<scp_core::context::outlets::OutletCost> {
-                // ADR-060: `OutletCost.amount` is the `Amount` newtype. The JS
-                // `bigint` marshals to an exact `u64` via the shared economy helper,
-                // preserving the full range (values above 2^53 survive intact).
-                let amount = crate::economy::amount_u64_from_bigint(&c.amount, "cost.amount")?;
-                Ok(scp_core::context::outlets::OutletCost {
-                    amount: scp_core::economy::Amount(amount),
-                    currency: c.currency,
-                    payee: c.payee.into(),
-                    cost_formula: c.cost_formula,
-                })
-            },
-        )
-        .transpose()?;
+    let core_registration = outlet_definition_terms(definition)?;
 
     // The pure input checks above refuse a malformed definition before the
     // lifecycle gate. The supervisor actor answers the lifecycle question,
@@ -359,27 +398,6 @@ pub(crate) async fn outlet_register_on(
 
     // Ensure UCAN state is registered so the outlet registry is available.
     crate::runtime::ensure_registered(bi, handle)?;
-
-    let core_registration = scp_core::context::outlets::OutletRegistration {
-        outlet_id,
-        // §5.4.2: the caller-supplied semantic class selects the invocation
-        // capability stem (`outlet_query:` vs `outlet_call:`).
-        kind: definition.kind.into(),
-        name: definition.name,
-        description: definition.description,
-        schema: scp_core::context::outlets::OutletSchema {
-            input_schema,
-            output_schema,
-            aggregate_schema: None,
-        },
-        implementation_hash,
-        test_vectors,
-        operator_did: definition.operator_did.into(),
-        cost,
-        message_catalog: Vec::new(),
-        registered_at: scp_clock::Clock::now_secs(&scp_clock::SystemClock),
-        signature: Vec::new(),
-    };
 
     // The gate above read the registrant's authority from the supervisor
     // actor, before this call takes the FFI shard lock. `register_outlet` checks whether the registrant it
@@ -1590,164 +1608,10 @@ mod tests {
     use super::*;
     use scp_ffi_common::error_codes as codes;
 
-    // -----------------------------------------------------------------------
-    // validate_schema_json
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn validate_schema_json_accepts_valid_input_schema() {
-        let result = validate_schema_json(r#"{"type": "object"}"#, "input_schema_json");
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), serde_json::json!({"type": "object"}));
-    }
-
-    #[test]
-    fn validate_schema_json_accepts_valid_output_schema() {
-        let result = validate_schema_json(r#"{"type": "string"}"#, "output_schema_json");
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn validate_schema_json_rejects_invalid_input_schema() {
-        let result = validate_schema_json("not valid json{{{", "input_schema_json");
-        assert!(result.is_err());
-        let msg = format!("{}", result.unwrap_err());
-        assert!(
-            msg.contains(codes::VALID_7035),
-            "error should contain SCP-VALID-7035, got: {msg}"
-        );
-        assert!(
-            msg.contains("invalid input_schema_json"),
-            "error should reference field name, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn validate_schema_json_rejects_invalid_output_schema() {
-        let result = validate_schema_json("{broken", "output_schema_json");
-        assert!(result.is_err());
-        let msg = format!("{}", result.unwrap_err());
-        assert!(
-            msg.contains(codes::VALID_7036),
-            "error should contain SCP-VALID-7036, got: {msg}"
-        );
-        assert!(
-            msg.contains("invalid output_schema_json"),
-            "error should reference field name, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn validate_schema_json_rejects_empty_string() {
-        let result = validate_schema_json("", "input_schema_json");
-        assert!(result.is_err());
-        let msg = format!("{}", result.unwrap_err());
-        assert!(msg.contains(codes::VALID_7035));
-    }
-
-    // -----------------------------------------------------------------------
-    // validate_test_vectors_json
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn validate_test_vectors_json_accepts_none() {
-        let result = validate_test_vectors_json(None);
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_empty());
-    }
-
-    #[test]
-    fn validate_test_vectors_json_accepts_valid_json() {
-        let result = validate_test_vectors_json(Some("[]"));
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_empty());
-    }
-
-    #[test]
-    fn validate_test_vectors_json_rejects_invalid_json() {
-        let result = validate_test_vectors_json(Some("not json"));
-        assert!(result.is_err());
-        let msg = format!("{}", result.unwrap_err());
-        assert!(
-            msg.contains(codes::VALID_7037),
-            "error should contain SCP-VALID-7037, got: {msg}"
-        );
-        assert!(
-            msg.contains("invalid test_vectors_json"),
-            "error should reference field name, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn validate_test_vectors_json_rejects_wrong_type() {
-        // Valid JSON but not an array of TestVector.
-        let result = validate_test_vectors_json(Some(r#"{"not": "an array"}"#));
-        assert!(result.is_err());
-        let msg = format!("{}", result.unwrap_err());
-        assert!(msg.contains(codes::VALID_7037));
-    }
-
-    // -----------------------------------------------------------------------
-    // validate_implementation_hash
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn validate_implementation_hash_accepts_none() {
-        let result = validate_implementation_hash(None);
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), [0u8; 32]);
-    }
-
-    #[test]
-    fn validate_implementation_hash_accepts_32_bytes() {
-        let hash = [0xabu8; 32];
-        let result = validate_implementation_hash(Some(&hash));
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), [0xab; 32]);
-    }
-
-    #[test]
-    fn validate_implementation_hash_rejects_short() {
-        let hash = [0u8; 16];
-        let result = validate_implementation_hash(Some(&hash));
-        assert!(result.is_err());
-        let msg = format!("{}", result.unwrap_err());
-        assert!(
-            msg.contains(codes::VALID_7038),
-            "error should contain SCP-VALID-7038, got: {msg}"
-        );
-        assert!(
-            msg.contains("got 16"),
-            "error should report actual length, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn validate_implementation_hash_rejects_long() {
-        let hash = [0u8; 64];
-        let result = validate_implementation_hash(Some(&hash));
-        assert!(result.is_err());
-        let msg = format!("{}", result.unwrap_err());
-        assert!(msg.contains(codes::VALID_7038));
-        assert!(
-            msg.contains("got 64"),
-            "error should report actual length, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn validate_implementation_hash_rejects_empty() {
-        let result = validate_implementation_hash(Some(&[]));
-        assert!(result.is_err());
-        let msg = format!("{}", result.unwrap_err());
-        assert!(msg.contains(codes::VALID_7038));
-        assert!(msg.contains("got 0"));
-    }
-
     /// `registered_at` on an outlet registered via the NAPI bridge must be a
     /// seconds-epoch timestamp, not milliseconds or hardcoded 0.
     /// Calls the actual `outlet_register` bridge function and inspects the
-    /// stored `OutletRegistration`. Catches the original bug from issue #871.
+    /// stored `OutletRegistrationTerms`. Catches the original bug from issue #871.
     // Needs a supervisor context, which only the `testing` feature builds.
     #[cfg(feature = "testing")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1767,6 +1631,10 @@ mod tests {
         let handle = NapiContextHandle::test_active_on(&bi, ctx_id.clone(), creator_did.to_owned());
 
         let definition = NapiOutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
             name: "napi-timestamp-probe".to_owned(),
             description: "probes registered_at value".to_owned(),
             kind: NapiOutletKind::Action,
@@ -1775,7 +1643,7 @@ mod tests {
                     .to_owned(),
             output_schema_json: r#"{"type":"object"}"#.to_owned(),
             test_vectors_json: None,
-            implementation_hash: None,
+            implementation_hash: vec![0xAB; 32],
             operator_did: creator_did.to_owned(),
             cost: None,
         };
@@ -1804,49 +1672,225 @@ mod tests {
         crate::runtime::remove_context(&bi, &ctx_id);
     }
 
-    /// SCP-OUT-014: a `Query`-kind definition round-trips through the bridge —
-    /// the stored `OutletRegistration.kind` reflects the caller-supplied kind,
-    /// which is what the invocation gate and UCAN stem selection read back.
-    // Needs a supervisor context, which only the `testing` feature builds.
+    /// Every term of a definition whose fields all differ from their
+    /// defaults reaches the stored `OutletRegistrationTerms` unchanged, but
+    /// for the outlet id the name derives, the capabilities sorted, and the
+    /// clock reading.
     #[cfg(feature = "testing")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn register_query_outlet_round_trips_kind() {
+    async fn register_stores_every_term_of_the_definition() {
         use crate::context::NapiContextHandle;
+        use scp_core::context::outlets::{
+            ContextReadAreas, MessageTemplate, OutletCost, OutletKind, OutletRegistrationTerms,
+            OutletSchema, OutletTestVector,
+        };
 
         let bi = std::sync::Arc::new(crate::runtime::NapiBridgeInstance::new_napi());
-        let ctx_id = format!("ctx-napi-kind-test-{}", std::process::id());
-        let creator_did = "did:dht:z6MkNapiKindTest";
-        // `outlet_register_on` gates on the actor and authorizes off the
-        // actor's role state, so the fixture creates the context in a
-        // supervisor rather than only registering bridge state.
+        let ctx_id = format!("ctx-napi-terms-test-{}", std::process::id());
+        let creator_did = "did:dht:z6MkNapiTermsTest";
         crate::runtime::create_supervisor_context_for_test(&bi, &ctx_id, creator_did)
             .await
             .expect("create supervisor context");
         let handle = NapiContextHandle::test_active_on(&bi, ctx_id.clone(), creator_did.to_owned());
 
-        let definition = NapiOutletDefinition {
-            name: "napi-query-probe".to_owned(),
-            description: "probes kind round-trip".to_owned(),
-            kind: NapiOutletKind::Query,
+        // A Query row, whose cost the §5.4.2 floor holds at zero with no
+        // formula, and an Action row whose amount is above 2^53, so it
+        // crosses as a BigInt with no rounding, and which has a formula.
+        let rows = [
+            (
+                "napi-terms-probe",
+                NapiOutletKind::Query,
+                OutletKind::Query,
+                0_u64,
+                None,
+            ),
+            (
+                "napi-terms-action",
+                NapiOutletKind::Action,
+                OutletKind::Action,
+                9_007_199_254_740_993_u64,
+                Some("per_call".to_owned()),
+            ),
+        ];
+        for (name, napi_kind, kind, amount, cost_formula) in rows {
+            let definition = NapiOutletDefinition {
+            name: name.to_owned(),
+            description: "probes every stored term".to_owned(),
+            kind: napi_kind,
+            reads_context: vec![NapiOutletReadArea::Messages, NapiOutletReadArea::Membership],
+            declared_capabilities: vec!["outlet:register".to_owned(), "messages:read".to_owned()],
             input_schema_json:
                 r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"number"}}}"#
                     .to_owned(),
-            output_schema_json: r#"{"type":"object"}"#.to_owned(),
-            test_vectors_json: None,
-            implementation_hash: None,
+            output_schema_json: r#"{"type":"object","title":"out"}"#.to_owned(),
+            aggregate_schema_json: Some(r#"{"type":"object","title":"agg"}"#.to_owned()),
             operator_did: creator_did.to_owned(),
-            cost: None,
+            test_vectors_json: Some(
+                r#"[{"input":{"a":"x"},"expected_output":{"n":1},"description":"one"}]"#.to_owned(),
+            ),
+            implementation_hash: vec![0x5A; 32],
+            cost: Some(NapiOutletCost {
+                amount: napi::bindgen_prelude::BigInt::from(amount),
+                currency: "EUR".to_owned(),
+                payee: "did:dht:z6MkNapiPayee".to_owned(),
+                cost_formula: cost_formula.clone(),
+            }),
+            message_catalog: vec![
+                NapiOutletMessageTemplate {
+                    key: "rate.limited".to_owned(),
+                    template: "Slow down".to_owned(),
+                },
+                NapiOutletMessageTemplate {
+                    key: "busy".to_owned(),
+                    template: "Try later".to_owned(),
+                },
+            ],
         };
 
-        let outlet_id = outlet_register_on(&bi, &handle, definition)
-            .await
-            .expect("outlet_register should succeed");
+            let outlet_id = outlet_register_on(&bi, &handle, definition)
+                .await
+                .expect("outlet_register should succeed");
+            let stored = crate::runtime::with_context(&bi, &ctx_id, |rt| {
+                Ok(rt
+                    .outlet_registry
+                    .get(&outlet_id)
+                    .expect("registered")
+                    .clone())
+            })
+            .unwrap();
+            let expected = OutletRegistrationTerms {
+                outlet_id: format!("outlet-{name}"),
+                kind,
+                reads_context: ContextReadAreas::MESSAGES.union(ContextReadAreas::MEMBERSHIP),
+                declared_capabilities: vec![
+                    "messages:read".to_owned(),
+                    "outlet:register".to_owned(),
+                ],
+                name: name.to_owned(),
+                description: "probes every stored term".to_owned(),
+                schema: OutletSchema {
+                    input_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}, "b": {"type": "number"}}
+                    }),
+                    output_schema: serde_json::json!({"type": "object", "title": "out"}),
+                    aggregate_schema: Some(serde_json::json!({"type": "object", "title": "agg"})),
+                },
+                implementation_hash: [0x5A; 32],
+                test_vectors: vec![OutletTestVector {
+                    input: serde_json::json!({"a": "x"}),
+                    expected_output: serde_json::json!({"n": 1}),
+                    description: "one".to_owned(),
+                }],
+                operator_did: creator_did.into(),
+                cost: Some(OutletCost {
+                    amount: scp_core::economy::Amount(amount),
+                    currency: scp_core::economy::CurrencyCode::from_code("EUR").unwrap(),
+                    payee: "did:dht:z6MkNapiPayee".into(),
+                    cost_formula,
+                }),
+                message_catalog: vec![
+                    MessageTemplate::try_new("rate.limited", "Slow down").unwrap(),
+                    MessageTemplate::try_new("busy", "Try later").unwrap(),
+                ],
+                registered_at: stored.registered_at,
+            };
+            assert_eq!(stored, expected, "{name}");
+        }
 
-        let kind = crate::runtime::with_context(&bi, &ctx_id, |rt| {
-            Ok(rt.outlet_registry.get(&outlet_id).expect("registered").kind)
-        })
-        .unwrap();
-        assert_eq!(kind, scp_core::context::outlets::OutletKind::Query);
+        crate::runtime::remove_context(&bi, &ctx_id);
+    }
+
+    /// The read areas a definition names reach the bit set one bit each.
+    #[test]
+    fn each_read_area_maps_to_its_own_bit() {
+        use scp_core::context::outlets::ContextReadAreas;
+        for (area, bits) in [
+            (NapiOutletReadArea::Messages, 0x01),
+            (NapiOutletReadArea::EventLog, 0x02),
+            (NapiOutletReadArea::Membership, 0x04),
+            (NapiOutletReadArea::OutletRegistry, 0x08),
+        ] {
+            assert_eq!(ContextReadAreas::from(area).bits(), bits, "{area:?}");
+        }
+    }
+
+    /// Spec 25 §25.24.5: each case of the catalog and schema hash fixture
+    /// registers through `outlet_register_on` with the fixture's JSON texts
+    /// unchanged, and the terms the bridge stored hash to the fixture's
+    /// `hash`.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outlet_catalog_hash_fixture_crosses_the_napi_bridge() {
+        use crate::context::NapiContextHandle;
+        use scp_ffi_common::test_helpers::{
+            OUTLET_HASH_FIXTURE_INPUT_SCHEMA, OUTLET_HASH_FIXTURE_OUTPUT_SCHEMA,
+            OutletHashFixtureTerm, outlet_hash_fixture_cases, outlet_hash_fixture_stored_hash,
+        };
+
+        let bi = std::sync::Arc::new(crate::runtime::NapiBridgeInstance::new_napi());
+        let ctx_id = format!("ctx-napi-catalog-hash-{}", std::process::id());
+        let creator_did = "did:dht:z6MkNapiCatalogHash";
+        crate::runtime::create_supervisor_context_for_test(&bi, &ctx_id, creator_did)
+            .await
+            .expect("create supervisor context");
+        let handle = NapiContextHandle::test_active_on(&bi, ctx_id.clone(), creator_did.to_owned());
+
+        for (index, case) in outlet_hash_fixture_cases().unwrap().iter().enumerate() {
+            let (input_schema_json, output_schema_json, aggregate_schema_json, message_catalog) =
+                match &case.term {
+                    OutletHashFixtureTerm::Catalog(entries) => (
+                        OUTLET_HASH_FIXTURE_INPUT_SCHEMA.to_owned(),
+                        OUTLET_HASH_FIXTURE_OUTPUT_SCHEMA.to_owned(),
+                        None,
+                        entries
+                            .iter()
+                            .map(|(key, template)| NapiOutletMessageTemplate {
+                                key: key.clone(),
+                                template: template.clone(),
+                            })
+                            .collect(),
+                    ),
+                    OutletHashFixtureTerm::Schema {
+                        input_schema,
+                        output_schema,
+                        aggregate_schema,
+                    } => (
+                        input_schema.clone(),
+                        output_schema.clone(),
+                        aggregate_schema.clone(),
+                        Vec::new(),
+                    ),
+                };
+            let definition = NapiOutletDefinition {
+                reads_context: Vec::new(),
+                declared_capabilities: Vec::new(),
+                aggregate_schema_json,
+                message_catalog,
+                name: format!("fixture-case-{index}"),
+                description: "catalog and schema hash fixture".to_owned(),
+                kind: NapiOutletKind::Action,
+                input_schema_json,
+                output_schema_json,
+                test_vectors_json: None,
+                implementation_hash: vec![0xAB; 32],
+                operator_did: creator_did.to_owned(),
+                cost: None,
+            };
+            let outlet_id = outlet_register_on(&bi, &handle, definition)
+                .await
+                .unwrap_or_else(|e| panic!("case {} must register: {e}", case.name));
+            let terms = crate::runtime::with_context(&bi, &ctx_id, |rt| {
+                Ok(rt.outlet_registry.get(&outlet_id).expect("stored").clone())
+            })
+            .unwrap();
+            assert_eq!(
+                outlet_hash_fixture_stored_hash(case, &terms),
+                case.hash,
+                "case {}",
+                case.name
+            );
+        }
 
         crate::runtime::remove_context(&bi, &ctx_id);
     }
@@ -2091,9 +2135,11 @@ mod tests {
                         "implementation_hash": impl_hash,
                         "test_vectors": [],
                         "operator_did": owner,
+                        "reads_context": 0,
+                        "declared_capabilities": [],
                         "cost": null,
-                        "registered_at": 0,
-                        "signature": []
+                        "message_catalog": [],
+                        "registered_at": 0
                     }
                 }
             });
@@ -2128,20 +2174,24 @@ mod tests {
         /// handler's response validates at Commit-B.
         fn build_napi_outlet_def(outlet_name: &str, owner: &str) -> NapiOutletDefinition {
             NapiOutletDefinition {
-            name: outlet_name.to_owned(),
-            description: format!("Outlet: {outlet_name}"),
-            kind: NapiOutletKind::Action,
-            input_schema_json:
-                r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}}}"#
-                    .to_owned(),
-            output_schema_json:
-                r#"{"type":"object","properties":{"sum":{"type":"number"},"ok":{"type":"number"}}}"#
-                    .to_owned(),
-            test_vectors_json: None,
-            implementation_hash: None,
-            operator_did: owner.to_owned(),
-            cost: None,
-        }
+                reads_context: Vec::new(),
+                declared_capabilities: Vec::new(),
+                aggregate_schema_json: None,
+                message_catalog: Vec::new(),
+                name: outlet_name.to_owned(),
+                description: format!("Outlet: {outlet_name}"),
+                kind: NapiOutletKind::Action,
+                input_schema_json:
+                    r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}}}"#
+                        .to_owned(),
+                output_schema_json:
+                    r#"{"type":"object","properties":{"sum":{"type":"number"},"ok":{"type":"number"}}}"#
+                        .to_owned(),
+                test_vectors_json: None,
+                implementation_hash: vec![0xAB; 32],
+                operator_did: owner.to_owned(),
+                cost: None,
+            }
         }
 
         /// Installs a per-instance DID resolver backed by a caller-retained

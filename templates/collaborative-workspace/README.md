@@ -69,7 +69,7 @@ and more (ADR-031).
 must stay within the workspace ceiling.
 
 **Register different outlets**: Use `defineOutletDefinition()` with your own
-schemas and `kind` (`"query"` or `"action"`), and pass the result to
+schemas and `kind` (`"Query"` or `"Action"`), and pass the result to
 `scp.outletRegister(ctx, definition)`. An action outlet takes an
 `outlet:call:{outletId}` capability.
 

@@ -33,7 +33,7 @@ const VOTER: &str = "scp:bbxkpyevxkco6odwvddqgluf3ug2a3qj3lacn4olgxtpshuk4a6a";
 /// The identifier of Vector 8.
 const SYNC_MEMBER: &str = "scp:ufveadjgygwpujfense3z6e6jwthxmug26owvhrjnvzdfjkjrq5q";
 /// Vector 104's context.
-const V104_CONTEXT: &str = "ctx-d9c62677ebb202cc0c32f6cd59012f8a021de335b1bd18f815ebe90734468098";
+const V104_CONTEXT: &str = "ctx-c805894a511de060e229093603c2c2eacab10faf6be6c877d606b0a61e0b1252";
 
 /// The 96 bytes of Vector 23's `AddMember` action.
 const ADD_MEMBER_JSON: &str = r#"{"AddMember":{"did":"scp:ykcz3x3dycntc6lkxzbe3nixvd7w5c37riaowlh26lczdnc5vmja","role":"member"}}"#;
@@ -1232,21 +1232,21 @@ fn body_is_a_four_item_array() -> TestResult {
 // ---------------------------------------------------------------------------
 
 /// `25-test-vectors.md` Vector 104's "SCP-PROPOSAL-V2:" preimage.
-const V104_PROPOSAL_PREIMAGE: &str = "5343502d50524f504f53414c2d56323a000000446374782d64396336323637376562623230326363306333326636636435393031326638613032316465333335623162643138663831356562653930373334343638303938000000387363703a666c726b66677936656872776a3335617935377033366c64666661726c636d68326d6a37736d7237726175797670726579716661000000607b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d00000000000000040000000000000007";
+const V104_PROPOSAL_PREIMAGE: &str = "5343502d50524f504f53414c2d56323a000000446374782d63383035383934613531316465303630653232393039333630336332633265616361623130666166366265366338373764363036623061363165306231323532000000387363703a666c726b66677936656872776a3335617935377033366c64666661726c636d68326d6a37736d7237726175797670726579716661000000607b224164644d656d626572223a7b22646964223a227363703a796b637a3378336479636e7463366c6b787a6265336e697876643777356333377269616f776c6832366c637a646e6335766d6a61222c22726f6c65223a226d656d626572227d7d00000000000000040000000000000007";
 /// Vector 104's proposal ID.
-const V104_PROPOSAL_ID: &str = "98e7abf3ff2080c0a67084d92b6bf1299d66b2e96bc0cee38838a95a472600a2";
+const V104_PROPOSAL_ID: &str = "cc606ca81282d88b4938ec3dcfdc10831bfa51eb8f14d6a4582b1e972a84d90a";
 /// Vector 104's voter `leaf_key_hash`.
 const V104_LEAF_KEY_HASH: &str = "77a8336abdcffcbd495ba0237415cad1eaad710505e61b3691c0227e2c158d63";
 /// Vector 104's "SCP-VOTE-V2:" canonical hash.
-const V104_VOTE_HASH: &str = "7b398f9d09d8a3f3230fe19a625d5a60247cae2fb069d115fd8fa153c06fe755";
+const V104_VOTE_HASH: &str = "c7df4d56ad65d8f41325000df9872bf434ae434940b8d578047a8913cabeac2f";
 /// Vector 104's proposer `leaf_key_hash`.
 const V104_PROPOSER_LEAF_KEY_HASH: &str =
     "ac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86";
 /// Vector 104's 163-byte "SCP-GOVERNANCE-PROPOSAL-V1:" preimage.
-const V104_GOVERNANCE_PROPOSAL_PREIMAGE: &str = "5343502d474f5645524e414e43452d50524f504f53414c2d56313a000000446374782d6439633632363737656262323032636330633332663663643539303132663861303231646533333562316264313866383135656265393037333434363830393898e7abf3ff2080c0a67084d92b6bf1299d66b2e96bc0cee38838a95a472600a2ac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86";
+const V104_GOVERNANCE_PROPOSAL_PREIMAGE: &str = "5343502d474f5645524e414e43452d50524f504f53414c2d56313a000000446374782d63383035383934613531316465303630653232393039333630336332633265616361623130666166366265366338373764363036623061363165306231323532cc606ca81282d88b4938ec3dcfdc10831bfa51eb8f14d6a4582b1e972a84d90aac06286bdde466b208a7eb68be811760a9cfe9d76b5cd7298d68a0b3a8e11a86";
 /// Vector 104's "SCP-GOVERNANCE-PROPOSAL-V1:" canonical hash.
 const V104_GOVERNANCE_PROPOSAL_HASH: &str =
-    "53bf343410a6fac212c8561291921657b84a6bba68eb3cd326a0429ab0db2ec9";
+    "2abb564a16c7e62040293d16cf09d27db4621727ff35309e15127401aac93aa5";
 /// SHA-256 of Vector 8's 243-byte "SCP-RESET-REQUEST-V2:" preimage.
 const V8_RESET_HASH: &str = "297543898a4b59aa32bd65a6f008edc362f47875ab5eb9d485237a923ce8f76e";
 
@@ -2003,11 +2003,20 @@ fn action_identifier_of_56_valid_bytes_is_accepted() -> TestResult {
 /// cannot hold: the length of an identifier, and not one.
 const INVALID_56: &str = "scp:ykcz3x3dycntc6lkxzbe3nixvd7w5c37riaowlh26lczdnc5vmjb";
 
+/// The currency of every fixture's cost.
+const USD: crate::economy::types::CurrencyCode =
+    match crate::economy::types::CurrencyCode::from_code("USD") {
+        Ok(code) => code,
+        Err(_) => unreachable!(),
+    };
+
 /// An outlet registration operated by `operator` whose cost pays `payee`.
-fn registration(operator: &str, payee: &str) -> crate::context::outlets::OutletRegistration {
-    crate::context::outlets::OutletRegistration {
+fn registration(operator: &str, payee: &str) -> crate::context::outlets::OutletRegistrationTerms {
+    crate::context::outlets::OutletRegistrationTerms {
         outlet_id: "outlet-1".into(),
         kind: crate::context::outlets::OutletKind::Query,
+        reads_context: crate::context::outlets::ContextReadAreas::NONE,
+        declared_capabilities: Vec::new(),
         name: "lookup".into(),
         description: "looks things up".into(),
         schema: crate::context::outlets::registry::OutletSchema::new(
@@ -2019,13 +2028,12 @@ fn registration(operator: &str, payee: &str) -> crate::context::outlets::OutletR
         operator_did: DID::from(operator),
         cost: Some(crate::context::outlets::registry::OutletCost {
             amount: crate::economy::types::Amount(10),
-            currency: "USD".into(),
+            currency: USD,
             payee: DID::from(payee),
             cost_formula: None,
         }),
         message_catalog: Vec::new(),
         registered_at: 0,
-        signature: Vec::new(),
     }
 }
 
@@ -2034,7 +2042,7 @@ fn economic_policy(payee: &str) -> crate::economy::types::EconomicPolicy {
     crate::economy::types::EconomicPolicy {
         locked: false,
         cost_schedule: crate::economy::types::CostSchedule {
-            currency: "USD".into(),
+            currency: USD,
             per_message: None,
             per_outlet_call: None,
             per_join: None,

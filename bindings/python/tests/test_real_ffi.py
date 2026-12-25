@@ -581,7 +581,11 @@ class TestOutlets:
             {
                 "name": "test_outlet",
                 "description": "A test outlet",
-                "kind": "action",
+                "kind": "Action",
+                "reads_context": [],
+                "declared_capabilities": [],
+                "message_catalog": [],
+                "implementation_hash": "ab" * 32,
                 "operator_did": alice.did,
                 "schema": {
                     "input_schema": {
@@ -606,6 +610,46 @@ class TestOutlets:
 
         result = scp._native.outlet_verify(handle.context_id, outlet_id)
         assert result.passed
+
+    async def test_register_a_typed_definition_with_its_signed_terms(self, scp: SCP):
+        from scp_sdk.outlets import (
+            OutletDefinition,
+            OutletKind,
+            OutletMessageTemplate,
+            OutletReadArea,
+        )
+
+        alice = await create_in_memory_identity(scp)
+        handle = scp._native.context_create(
+            alice.did,
+            {
+                "ceiling": ["messages:read", "outlet:call:*", "outlet:register"],
+                "memory_scope": "ephemeral",
+                "governance": "single_admin",
+            },
+        )
+        definition = OutletDefinition(
+            name="typed_outlet",
+            description="An outlet with every signed term",
+            kind=OutletKind.Query,
+            reads_context=frozenset({OutletReadArea.Messages, OutletReadArea.Membership}),
+            declared_capabilities=["messages:read"],
+            message_catalog=[
+                OutletMessageTemplate("summary.ready", "The summary is ready."),
+                OutletMessageTemplate("summary.empty", "No message matched."),
+            ],
+            input_schema={
+                "type": "object",
+                "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+            },
+            output_schema={"type": "object", "properties": {"summary": {"type": "string"}}},
+            implementation_hash=bytes.fromhex("cd" * 32),
+            operator=alice.did,
+        )
+        # The bridge refuses a registration missing any signed term, so the
+        # registration succeeds only when the SDK carries every one.
+        outlet_id = await scp.outlet_register(handle.context_id, definition)
+        assert outlet_id == "outlet-typed_outlet"
 
 
 # ---------------------------------------------------------------------------

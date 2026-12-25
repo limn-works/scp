@@ -306,16 +306,18 @@ impl VerificationScheduler {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::context::outlets::registry::{OutletRegistration, OutletSchema, OutletTestVector};
+    use crate::context::outlets::{OutletRegistrationTerms, OutletSchema, OutletTestVector};
     use scp_clock::Clock;
     use scp_did::DID;
     use serde_json::json;
 
     fn make_registry(outlet_id: &str, test_vectors: Vec<OutletTestVector>) -> OutletRegistry {
         let mut registry = OutletRegistry::new();
-        let reg = OutletRegistration {
+        let reg = OutletRegistrationTerms {
             outlet_id: outlet_id.to_owned(),
             kind: crate::context::outlets::OutletKind::Action,
+            reads_context: crate::context::outlets::ContextReadAreas::ALL,
+            declared_capabilities: Vec::new(),
             name: format!("Test Outlet {outlet_id}"),
             description: "A test outlet".to_owned(),
             schema: OutletSchema {
@@ -328,7 +330,6 @@ mod tests {
             operator_did: DID::from("did:dht:operator123"),
             cost: None,
             registered_at: 0,
-            signature: Vec::new(),
             message_catalog: Vec::new(),
         };
         registry.insert(reg);

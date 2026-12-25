@@ -468,7 +468,7 @@ mod tests {
             payer: DID::from(payer),
             payee: DID::from(payee),
             amount: Amount::new(amount),
-            currency: CurrencyCode::from("USD"),
+            currency: CurrencyCode::from_code("USD").unwrap(),
             action_type: PaidActionType::MessageSend,
             context_id: Some("ctx-test".to_string()),
             adapter_id: "test".to_string(),
@@ -800,7 +800,7 @@ mod tests {
 
         fn capabilities(&self) -> AdapterCapabilities {
             AdapterCapabilities {
-                supported_currencies: vec![CurrencyCode::from("USD")],
+                supported_currencies: vec![CurrencyCode::from_code("USD").unwrap()],
                 supports_streaming: false,
                 supports_batch_auth: false,
                 supports_single_step: false,
@@ -1102,7 +1102,7 @@ mod tests {
                 valid: true,
                 adapter_id: "x402".to_string(),
                 verified_amount: Amount::new(1500),
-                verified_currency: CurrencyCode::from("USD"),
+                verified_currency: CurrencyCode::from_code("USD").unwrap(),
                 verification_timestamp: 1_700_000_000,
             },
         });
@@ -1112,7 +1112,7 @@ mod tests {
                 valid: false,
                 adapter_id: "lightning".to_string(),
                 verified_amount: Amount::new(0),
-                verified_currency: CurrencyCode::from("BTC"),
+                verified_currency: CurrencyCode::from_code("BTC").unwrap(),
                 verification_timestamp: 1_700_000_001,
             },
         });
