@@ -135,6 +135,7 @@ Highest priority. Raw bytes + dictionary. Any of these panicking is a P0 securit
 | `fuzz_governance_leaf_block` | B2 | Raw block bytes, the same bytes XOR-ed over a valid block, and the same bytes as a Commit frame (I1, I2: only the sealed block opens) | none | 64 KiB |
 | `fuzz_kel_client_data` | B3 | Raw bytes, differential against `serde_json` | `client_data_json.dict` | 600 |
 | `fuzz_kel_decode_event` | B3 | Raw bytes, a run of key-event units, re-encoded | `kel_event.dict` | 65,540 |
+| `fuzz_governance_state_value` | B2 | Raw bytes, a §5.13.3 governance state value; one that decodes is its input and decodes again to it (I1) | `governance_state_value.dict` | 64 KiB |
 
 ### Tier 3 — Invariant & Differential Targets
 

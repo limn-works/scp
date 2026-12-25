@@ -273,6 +273,12 @@ path = "fuzz_targets/fuzz_context_evidence.rs"
 test = false
 doc = false
 
+[[bin]]
+name = "fuzz_governance_state_value"
+path = "fuzz_targets/fuzz_governance_state_value.rs"
+test = false
+doc = false
+
 # ── openmls pin ─────────────────────────────────────────────────────────────
 # RUSTSEC-2026-0387: crypto-bigint below 0.7.6 branches on secret data, and the
 # released openmls 0.9.0 reaches it through p256 0.13 (RustCrypto 0.13). openmls
