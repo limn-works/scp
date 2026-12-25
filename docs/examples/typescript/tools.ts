@@ -75,7 +75,7 @@ export async function toolsExample(
       ],
       memoryScope: "ephemeral",
       mode: "Encrypted",
-      governance: "single_admin",
+      governance: { model: "single_admin" },
     };
     const ctx = await scp.contextCreate(operator, JSON.stringify(params));
     console.log(`Context: ${ctx.contextId}`);

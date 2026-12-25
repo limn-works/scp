@@ -57,7 +57,7 @@ async function main(): Promise<void> {
           "context:close",
         ],
         memoryScope: "ephemeral",
-        governance: "single_admin",
+        governance: { model: "single_admin" },
         ttl: 3600,
       }),
     );

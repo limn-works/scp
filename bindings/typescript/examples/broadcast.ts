@@ -38,7 +38,7 @@ async function main(): Promise<void> {
       JSON.stringify({
         ceiling: ["messages:read", "messages:write", "member:invite"],
         memoryScope: "ephemeral",
-        governance: "single_admin",
+        governance: { model: "single_admin" },
         mode: "broadcast",
         ttl: 300,
       }),

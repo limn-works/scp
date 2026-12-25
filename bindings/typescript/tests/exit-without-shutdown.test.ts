@@ -66,7 +66,7 @@ const creator = await createInMemoryIdentity(scp);
 const params = JSON.stringify({
   ceiling: ["messages:read", "messages:write"],
   memoryScope: "full",
-  governance: "single_admin",
+  governance: { model: "single_admin" },
 });
 await scp.contextCreate(creator, params);
 for (let i = 0; i < 8; i++) {

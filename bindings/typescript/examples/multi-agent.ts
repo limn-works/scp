@@ -86,7 +86,7 @@ async function main(): Promise<void> {
           agent: ["messages:write", "messages:read", "outlet:call:*"],
         },
         memoryScope: "ephemeral",
-        governance: "single_admin",
+        governance: { model: "single_admin" },
       }),
     );
     console.log(`Context created: ${ctx.contextId}`);

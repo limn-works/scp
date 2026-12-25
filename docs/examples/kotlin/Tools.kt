@@ -22,7 +22,7 @@ import kotlinx.coroutines.runBlocking
 import uniffi.scp.CeilingPolicy
 import uniffi.scp.ContextMode
 import uniffi.scp.ContextParams
-import uniffi.scp.GovernanceModel
+import uniffi.scp.GovernancePolicy
 import uniffi.scp.KeyCustodyProvider
 import uniffi.scp.MemoryScope
 import uniffi.scp.OutletDefinition
@@ -52,7 +52,7 @@ fun toolsExample(
             mode = ContextMode.ENCRYPTED,
             ceiling = listOf(Capability.MESSAGES_READ, Capability.OUTLET_REGISTER, Capability.OUTLET_QUERY_ALL),
             ceilingPolicy = CeilingPolicy.IMMUTABLE,
-            governance = GovernanceModel.SINGLE_ADMIN,
+            governance = GovernancePolicy.SingleAdmin,
             memoryScope = MemoryScope.EPHEMERAL,
             ttlSeconds = 0uL,
             promotable = false,
