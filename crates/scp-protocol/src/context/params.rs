@@ -538,8 +538,11 @@ pub const PSEUDONYM_QUERY_ONLY_MAX_ENTRIES: usize = 1_024;
 /// Held in [`ContextParams::pseudonym_rotation`]. The creator sets it at
 /// creation, and governance changes it through
 /// `GovernanceAction::ModifyPseudonymRotationPolicy` (ADR-031). Both paths
-/// call [`PseudonymRotationPolicy::validate`] and reject an invalid policy.
+/// call [`PseudonymRotationPolicy::validate`] and reject an invalid policy,
+/// and deserialization calls it too, so no decoded value holds an invalid
+/// policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "PseudonymRotationPolicyWire")]
 pub struct PseudonymRotationPolicy {
     /// Interval trigger: members rotate at each boundary
     /// `T0 + j × interval_secs` (`j ≥ 1`). When set, at least
@@ -569,6 +572,27 @@ pub enum PseudonymRotationPolicyError {
         /// [`PSEUDONYM_MIN_ROTATION_INTERVAL_SECS`].
         minimum_secs: u64,
     },
+}
+
+/// The serde form of [`PseudonymRotationPolicy`] before
+/// [`PseudonymRotationPolicy::validate`] runs.
+#[derive(Deserialize)]
+struct PseudonymRotationPolicyWire {
+    interval_secs: Option<u64>,
+    on_membership_change: bool,
+}
+
+impl TryFrom<PseudonymRotationPolicyWire> for PseudonymRotationPolicy {
+    type Error = PseudonymRotationPolicyError;
+
+    fn try_from(wire: PseudonymRotationPolicyWire) -> Result<Self, Self::Error> {
+        let policy = Self {
+            interval_secs: wire.interval_secs,
+            on_membership_change: wire.on_membership_change,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
 }
 
 impl PseudonymRotationPolicy {

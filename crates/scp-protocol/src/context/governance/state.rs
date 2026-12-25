@@ -27,16 +27,16 @@ use super::wire::{GovernanceWireError, decode_action};
 use super::{
     AccessScope, GovernanceAction, GovernanceModelConfig, GovernanceReconfigAction, ProposalId,
 };
-use crate::context::outlets::registration::canonical_capability;
 use crate::context::outlets::{
     OutletHeaderError, OutletRegistrationHeader, OutletRegistrationPolicy, OutletUpdate,
     OutletUpdateError,
 };
 use crate::context::params::{MemoryScope, PseudonymRotationPolicy, PseudonymRotationPolicyError};
 use crate::context::roles::{
-    Capability, CapabilityCeiling, ContextRoleState, HeldCapabilities, MemberRoster,
-    RoleDefinition, RoleError, RoleStateError, block_member, check_signer_addition,
-    check_threshold_counts, genesis_role_definitions, restore_member, suspend_member,
+    Capability, CapabilityCeiling, ContextRoleState, CustomRoleName, HeldCapabilities,
+    MemberRoster, RoleDefinition, RoleError, RoleStateError, block_member, canonical_capability,
+    check_signer_addition, check_threshold_counts, genesis_role_definitions, is_builtin_role_name,
+    restore_member, suspend_member,
 };
 use crate::economy::types::{
     CostSchedule, EconomicPolicy, PricingFormula, PricingVariable, SubscriptionCost,
@@ -370,19 +370,16 @@ pub enum GovernanceStateError {
         source: OutletHeaderError,
     },
     /// An `OutletRegistered` leaf names an `outlet_id` that `outlets` holds.
-    #[error("outlet {outlet_id:?} is already registered")]
-    OutletAlreadyRegistered {
-        /// The leaf's `outlet_id`.
-        outlet_id: String,
-    },
+    /// The error holds none of the leaf's text.
+    #[error("the OutletRegistered leaf names an outlet that is already registered")]
+    OutletAlreadyRegistered,
     /// An `OutletUpdated` or `OutletRemoved` leaf names an `outlet_id` that
-    /// `outlets` does not hold.
-    #[error("{event_type:?} leaf names outlet {outlet_id:?}, which is not registered")]
+    /// `outlets` does not hold. The error holds none of the leaf's text: an
+    /// `OutletRemoved` leaf's `outlet_id` is unchecked, unbounded text.
+    #[error("{event_type:?} leaf names an outlet that is not registered")]
     OutletNotRegistered {
         /// The leaf's event type.
         event_type: EventType,
-        /// The leaf's `outlet_id`.
-        outlet_id: String,
     },
     /// An `OutletUpdated` leaf's header is not an Update of the held header
     /// (`05-contexts.md` §5.4).
@@ -413,13 +410,25 @@ pub enum ValueList {
 
 /// Why bytes are not a `05-contexts.md` §5.13.3 governance state value, or
 /// why a state's value has no RFC 8785 form.
+///
+/// Each variant holds positions, indexes and categories, never a copy of the
+/// received bytes, so an error built from hostile input carries none of it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GovernanceStateValueError {
     /// The bytes are not JSON of the nine-member object, or a member holds a
-    /// value of another type; the outlet policy's own decoder refuses a
-    /// policy here.
-    #[error("not the nine-member governance state object: {0}")]
-    Json(String),
+    /// value of another type; the outlet policy's own decoder and
+    /// [`PseudonymRotationPolicy`]'s validity criterion refuse here.
+    #[error(
+        "not the nine-member governance state object: {category:?} error at line {line}, column {column}"
+    )]
+    Json {
+        /// serde's line of the error.
+        line: usize,
+        /// serde's column of the error.
+        column: usize,
+        /// serde's category of the error.
+        category: serde_json::error::Category,
+    },
     /// The bytes decode, and the RFC 8785 form of what they hold differs
     /// from them.
     #[error("the value is not in its RFC 8785 form")]
@@ -430,20 +439,41 @@ pub enum GovernanceStateValueError {
     NoRfc8785Form(String),
     /// A `members` or `voters` entry is not an identifier in its 56-byte
     /// text form.
-    #[error("{list:?} entry is not an identifier in text form: {text:?}")]
+    #[error("{list:?} entry {index} is not an identifier in text form")]
     Identifier {
         /// The list.
         list: ValueList,
-        /// The entry.
-        text: String,
+        /// The entry's position.
+        index: usize,
+    },
+    /// A `roles` entry's name is not a custom role name
+    /// ([`CustomRoleName`]): 1 to 64 bytes of `[a-z0-9_-]` naming no
+    /// built-in role.
+    #[error("roles entry {index} names no custom role")]
+    RoleName {
+        /// The entry's position.
+        index: usize,
     },
     /// A role's capability is not a canonical §5.3.1 name.
-    #[error("role {role:?} holds {name:?}, which is not a canonical capability name")]
+    #[error("roles entry {role} capability {index} is not a canonical capability name")]
     Capability {
-        /// The role.
-        role: String,
-        /// The entry.
-        name: String,
+        /// The role's position in `roles`.
+        role: usize,
+        /// The capability's position in the role's list.
+        index: usize,
+    },
+    /// A `members` entry names a role that is neither built in nor in
+    /// `roles`.
+    #[error("members entry {index} names a role that is neither built in nor in roles")]
+    MemberRole {
+        /// The entry's position.
+        index: usize,
+    },
+    /// A `voters` entry is not in `members`.
+    #[error("voters entry {index} is not a member")]
+    VoterNotMember {
+        /// The entry's position.
+        index: usize,
     },
     /// An `outlets` entry is not hexadecimal text of whole bytes.
     #[error("outlets entry {index} is not hexadecimal")]
@@ -462,11 +492,12 @@ pub enum GovernanceStateValueError {
         source: OutletHeaderError,
     },
     /// A `ucan_revocations` entry is not `b` followed by the base32lower
-    /// form, without padding, of 36 bytes.
-    #[error("ucan_revocations entry is not a CID text form: {text:?}")]
+    /// form, without padding, of a 36-byte `CIDv1` of `09-security-model.md`
+    /// §9.5.2 "UCAN CID computation".
+    #[error("ucan_revocations entry {index} is not a UCAN CID text form")]
     UcanCid {
-        /// The entry.
-        text: String,
+        /// The entry's position.
+        index: usize,
     },
     /// The list holds one element twice.
     #[error("{list:?} repeats an element")]
@@ -1302,9 +1333,7 @@ impl GovernanceState {
     fn outlet_registered(&mut self, payload: &EventPayload) -> Result<(), GovernanceStateError> {
         let header = leaf_header(EventType::OutletRegistered, payload)?;
         if self.outlets.contains_key(header.outlet_id()) {
-            return Err(GovernanceStateError::OutletAlreadyRegistered {
-                outlet_id: header.outlet_id().to_owned(),
-            });
+            return Err(GovernanceStateError::OutletAlreadyRegistered);
         }
         self.outlets.insert(header.outlet_id().to_owned(), header);
         Ok(())
@@ -1318,7 +1347,6 @@ impl GovernanceState {
         let Some(held) = self.outlets.get_mut(header.outlet_id()) else {
             return Err(GovernanceStateError::OutletNotRegistered {
                 event_type: EventType::OutletUpdated,
-                outlet_id: header.outlet_id().to_owned(),
             });
         };
         OutletUpdate::new(held, &header)?;
@@ -1333,7 +1361,6 @@ impl GovernanceState {
         if self.outlets.remove(&outlet_id).is_none() {
             return Err(GovernanceStateError::OutletNotRegistered {
                 event_type: EventType::OutletRemoved,
-                outlet_id,
             });
         }
         Ok(())
@@ -1841,7 +1868,7 @@ fn governance_state_form(state: &GovernanceState) -> Result<Vec<u8>, GovernanceS
         .values()
         .filter(|role| state.custom_roles.contains(&role.name))
         .map(|role| {
-            let capabilities = role.capabilities.iter().map(ToString::to_string);
+            let capabilities = role.capabilities.iter().map(|c| c.name().into_owned());
             Ok((role.name.clone(), in_rfc_8785_order(capabilities)?))
         })
         .collect::<Result<Vec<_>, GovernanceStateValueError>>()?;
@@ -1865,7 +1892,11 @@ fn governance_state_form(state: &GovernanceState) -> Result<Vec<u8>, GovernanceS
         ucan_revocations: state.ucan_revocations.iter().cloned().collect(),
         voters: state.voters().into_iter().map(str::to_owned).collect(),
     };
-    value_canonical(&wire)
+    let bytes = value_canonical(&wire)?;
+    // The decoder's check of the state's own value: no state holds a value
+    // its own decoder refuses.
+    GovernanceStateValue::decode(&bytes)?;
+    Ok(bytes)
 }
 
 /// `names` in ascending order of the UTF-8 bytes of their RFC 8785 forms.
@@ -1922,29 +1953,50 @@ impl GovernanceStateValue {
     /// general rule 3's range; and [`GovernanceStateValueError::NonCanonical`]
     /// when the bytes are not the RFC 8785 form of what they hold.
     pub fn decode(bytes: &[u8]) -> Result<Self, GovernanceStateValueError> {
-        let mut wire: GovernanceStateWire = serde_json::from_slice(bytes)
-            .map_err(|error| GovernanceStateValueError::Json(error.to_string()))?;
+        let mut wire: GovernanceStateWire =
+            serde_json::from_slice(bytes).map_err(|error| GovernanceStateValueError::Json {
+                line: error.line(),
+                column: error.column(),
+                category: error.classify(),
+            })?;
         check_identifiers(ValueList::Members, wire.members.iter().map(|(id, _)| id))?;
         check_identifiers(ValueList::Voters, wire.voters.iter())?;
+        if let Some(index) = wire
+            .roles
+            .iter()
+            .position(|(name, _)| CustomRoleName::try_from(name.as_str()).is_err())
+        {
+            return Err(GovernanceStateValueError::RoleName { index });
+        }
         ascending(
             ValueList::Roles,
             wire.roles.iter().map(|(name, _)| name.as_bytes()),
         )?;
-        for (role, capabilities) in &wire.roles {
-            if let Some(name) = capabilities
+        for (role, (_, capabilities)) in wire.roles.iter().enumerate() {
+            if let Some(index) = capabilities
                 .iter()
-                .find(|name| canonical_capability(name).is_none())
+                .position(|name| canonical_capability(name).is_none())
             {
-                return Err(GovernanceStateValueError::Capability {
-                    role: role.clone(),
-                    name: name.clone(),
-                });
+                return Err(GovernanceStateValueError::Capability { role, index });
             }
             let forms = capabilities
                 .iter()
                 .map(value_canonical)
                 .collect::<Result<Vec<_>, _>>()?;
             ascending(ValueList::Capabilities, forms.iter().map(Vec::as_slice))?;
+        }
+        if let Some(index) = wire.members.iter().position(|(_, role)| {
+            !is_builtin_role_name(role) && !wire.roles.iter().any(|(name, _)| name == role)
+        }) {
+            return Err(GovernanceStateValueError::MemberRole { index });
+        }
+        // `members` ascends by identifier, so a binary search finds a voter.
+        if let Some(index) = wire.voters.iter().position(|voter| {
+            wire.members
+                .binary_search_by(|(member, _)| member.as_bytes().cmp(voter.as_bytes()))
+                .is_err()
+        }) {
+            return Err(GovernanceStateValueError::VoterNotMember { index });
         }
         let headers = wire
             .outlets
@@ -1961,12 +2013,12 @@ impl GovernanceStateValue {
             ValueList::Outlets,
             headers.iter().map(|header| header.outlet_id().as_bytes()),
         )?;
-        if let Some(text) = wire
+        if let Some(index) = wire
             .ucan_revocations
             .iter()
-            .find(|text| cid_bytes(text).is_none())
+            .position(|text| cid_bytes(text).is_none())
         {
-            return Err(GovernanceStateValueError::UcanCid { text: text.clone() });
+            return Err(GovernanceStateValueError::UcanCid { index });
         }
         ascending(
             ValueList::UcanRevocations,
@@ -2005,14 +2057,11 @@ fn check_identifiers<'a>(
     list: ValueList,
     texts: impl Iterator<Item = &'a String> + Clone,
 ) -> Result<(), GovernanceStateValueError> {
-    if let Some(text) = texts
+    if let Some(index) = texts
         .clone()
-        .find(|text| Identifier::from_str(text).is_err())
+        .position(|text| Identifier::from_str(text).is_err())
     {
-        return Err(GovernanceStateValueError::Identifier {
-            list,
-            text: text.clone(),
-        });
+        return Err(GovernanceStateValueError::Identifier { list, index });
     }
     ascending(list, texts.map(String::as_bytes))
 }
@@ -2035,9 +2084,14 @@ fn ascending<'a>(
     Ok(())
 }
 
-/// The 36 bytes of a `CIDv1` whose text form is `text`: `b` followed by the
-/// unpadded base32lower of the bytes. `None` for any other text; base32
-/// decoding refuses non-zero trailing bits, so one byte string has one text.
+/// The `CIDv1` prefix of `09-security-model.md` §9.5.2 "UCAN CID
+/// computation": version 1, DAG-CBOR (`0x71`), SHA-256 (`0x12`) of 32 bytes.
+const UCAN_CID_PREFIX: [u8; 4] = [0x01, 0x71, 0x12, 0x20];
+
+/// The 36 bytes of a UCAN `CIDv1` whose text form is `text`: `b` followed by
+/// the unpadded base32lower of the bytes, which open with
+/// [`UCAN_CID_PREFIX`]. `None` for any other text; base32 decoding refuses
+/// non-zero trailing bits, so one byte string has one text.
 fn cid_bytes(text: &str) -> Option<[u8; 36]> {
     let body = text.strip_prefix('b')?;
     if !body
@@ -2049,7 +2103,8 @@ fn cid_bytes(text: &str) -> Option<[u8; 36]> {
     let raw = data_encoding::BASE32_NOPAD
         .decode(body.to_ascii_uppercase().as_bytes())
         .ok()?;
-    raw.try_into().ok()
+    let raw: [u8; 36] = raw.try_into().ok()?;
+    raw.starts_with(&UCAN_CID_PREFIX).then_some(raw)
 }
 
 #[cfg(test)]
