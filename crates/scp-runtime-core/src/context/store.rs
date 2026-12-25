@@ -94,7 +94,7 @@ use scp_platform::traits::KeyHandle;
 use scp_protocol::context::state_wrap::{self, StateWrapError, StorageKeyWrap};
 use scp_protocol::crypto::hpke::p256::auth::AuthDh;
 use scp_protocol::crypto::hpke::p256::{P256Point, ValidatedEnc};
-use scp_sqlite_pools::ConnectionFence;
+use scp_sqlite_pools::{ConnectionEnd, ConnectionFence};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -275,6 +275,9 @@ fn wrap_error(error: StateWrapError) -> ContextStoreError {
 /// keys wipe at the close and not when the owner drops the handle.
 pub struct ContextSealedStorage {
     body: Body,
+    /// A test's probe of this handle's close (`probe_for_test`).
+    #[cfg(feature = "testing")]
+    probe: Option<CloseProbe>,
     /// The blocking task of an operation whose future was dropped; it
     /// returns the handle's next state when its work ends: the body, or
     /// [`Body::Closed`] after a close that succeeded.
@@ -336,6 +339,8 @@ impl ContextSealedStorage {
             state_key_seq: body.state_key_seq(),
             write_count: body.write_count(),
             body: Body::Open(body),
+            #[cfg(feature = "testing")]
+            probe: None,
             in_flight: None,
         }
     }
@@ -546,7 +551,48 @@ impl ContextSealedStorage {
     /// [`ContextStoreError::StoreClosed`] on a handle a panicked or
     /// cancelled operation lost; and [`ContextStoreError::BlockingTaskFailed`].
     pub async fn close(&mut self) -> Result<(), ContextStoreError> {
+        #[cfg(feature = "testing")]
+        if let Some(probe) = self.probe.as_mut()
+            && probe.note_close()
+        {
+            return self.close_with(|_| Err(CloseProbe::armed_failure())).await;
+        }
         self.close_with(|body| body.close()).await
+    }
+
+    /// Ends the store: runs [`Self::close`], and when that close fails, ends
+    /// the body's connection on the blocking pool with
+    /// `GuardedConnection::close_or_leak` and drops the body, so the storage
+    /// key and id key wipe and no connection outlives the handle. Every path
+    /// that ends a running context's store calls it.
+    ///
+    /// The report says whether the store's file lock is released.
+    pub async fn end(mut self) -> StoreEnd {
+        match self.close().await {
+            Ok(()) => StoreEnd::Closed,
+            Err(error) => {
+                let lock = self.end_body().await;
+                StoreEnd::NotClosed { error, lock }
+            }
+        }
+    }
+
+    /// Ends the body after a close that failed, and reports the lock.
+    async fn end_body(&mut self) -> StoreLock {
+        match std::mem::replace(&mut self.body, Body::Closed) {
+            Body::Open(body) => {
+                match tokio::task::spawn_blocking(move || body.end_connection()).await {
+                    Ok(ConnectionEnd::Closed) => StoreLock::Released,
+                    // A task that did not return dropped the body without a
+                    // report of how its connection ended.
+                    Ok(ConnectionEnd::Leaked(_)) | Err(_) => StoreLock::HeldUntilProcessExit,
+                }
+            }
+            Body::Closed => StoreLock::Released,
+            // The body dropped with a panicked or cancelled operation, which
+            // reported nothing of how its connection ended.
+            Body::Lost => StoreLock::HeldUntilProcessExit,
+        }
     }
 
     /// [`Self::close`], with `close` closing the body's connection. On its
@@ -584,6 +630,147 @@ impl ContextSealedStorage {
         let prefix = prefix.to_owned();
         self.on_blocking_pool(move |body| body.delete_prefix(kind, &prefix))
             .await
+    }
+}
+
+impl Drop for ContextSealedStorage {
+    /// Drops an open body on the blocking pool when a tokio runtime is
+    /// current, because its connection's close runs `SQLite` file work (a
+    /// write-ahead-log checkpoint), which no async worker thread runs; with
+    /// no runtime current, it drops here. This covers a handle dropped open:
+    /// a panic that unwinds its owner, or a future dropped before it ended
+    /// the store.
+    fn drop(&mut self) {
+        if let Body::Open(body) = std::mem::replace(&mut self.body, Body::Closed) {
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => drop(runtime.spawn_blocking(move || drop(body))),
+                Err(_) => drop(body),
+            }
+        }
+    }
+}
+
+/// How [`ContextSealedStorage::end`] ended a store.
+#[derive(Debug)]
+pub enum StoreEnd {
+    /// The store closed: its write-ahead log was truncated and its connection
+    /// closed, and its file lock is released.
+    Closed,
+    /// The close failed; the store's body has dropped, with its keys.
+    NotClosed {
+        /// Why the close failed.
+        error: ContextStoreError,
+        /// Whether the store's file lock is released.
+        lock: StoreLock,
+    },
+}
+
+/// Whether a store that did not close holds its file's lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreLock {
+    /// The connection closed, so the file opens again.
+    Released,
+    /// The store cannot show the lock released: `SQLite` refused the close,
+    /// or the fence had begun, and the connection was leaked with its lock
+    /// (`17-persistence-and-storage.md` §17.6, "A refused close keeps the
+    /// lock"); or an operation that panicked dropped the connection and
+    /// reported nothing of how it ended. Treat the file as locked until the
+    /// process exits.
+    HeldUntilProcessExit,
+}
+
+/// A test's probe of one store handle, from
+/// [`ContextSealedStorage::probe_for_test`] (`testing` only; no production
+/// build compiles it).
+#[cfg(feature = "testing")]
+#[derive(Debug)]
+pub struct StoreProbe {
+    close_ran: Option<oneshot::Receiver<()>>,
+    closed: Option<bool>,
+    dropped_on: Option<oneshot::Receiver<std::thread::ThreadId>>,
+}
+
+/// Whether a probed store's next close runs or fails.
+#[cfg(feature = "testing")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeClose {
+    /// The next close runs as it would.
+    Real,
+    /// The next close returns `ContextStoreError::WalNotTruncated`, built
+    /// without `SQLite`, and leaves the connection untouched.
+    Fail,
+}
+
+/// The handle's side of a [`StoreProbe`].
+#[cfg(feature = "testing")]
+struct CloseProbe {
+    armed: bool,
+    close_ran: Option<oneshot::Sender<()>>,
+}
+
+#[cfg(feature = "testing")]
+impl CloseProbe {
+    /// Records that a close ran, and returns whether this close is armed to
+    /// fail; only the first close after the probe is.
+    fn note_close(&mut self) -> bool {
+        if let Some(sender) = self.close_ran.take() {
+            let _no_reader = sender.send(());
+        }
+        std::mem::take(&mut self.armed)
+    }
+
+    /// The error an armed close returns.
+    const fn armed_failure() -> ContextStoreError {
+        ContextStoreError::WalNotTruncated {
+            busy: 1,
+            log: 2,
+            checkpointed: 0,
+        }
+    }
+}
+
+#[cfg(feature = "testing")]
+impl StoreProbe {
+    /// Waits until the store's close ran, `true`, or the handle dropped with
+    /// no close, `false`.
+    pub async fn close_ran(&mut self) -> bool {
+        if let Some(receiver) = self.close_ran.take() {
+            self.closed = Some(receiver.await.is_ok());
+        }
+        self.closed.unwrap_or(false)
+    }
+
+    /// Waits until the store's body dropped, and returns the thread it
+    /// dropped on; `None` when the handle held no open body at the probe.
+    pub async fn dropped_on(&mut self) -> Option<std::thread::ThreadId> {
+        match self.dropped_on.take() {
+            Some(receiver) => receiver.await.ok(),
+            None => None,
+        }
+    }
+}
+
+#[cfg(feature = "testing")]
+impl ContextSealedStorage {
+    /// Probes this handle: the probe reports whether a close ran and on which
+    /// thread the body dropped, and with [`ProbeClose::Fail`] the next close
+    /// returns `ContextStoreError::WalNotTruncated` through the private
+    /// `close_with`, without touching the connection.
+    pub fn probe_for_test(&mut self, close: ProbeClose) -> StoreProbe {
+        let (close_tx, close_rx) = oneshot::channel();
+        let (drop_tx, drop_rx) = oneshot::channel();
+        if let Body::Open(body) = &mut self.body {
+            body.drop_probe = Some(sealed::DropProbe(Some(drop_tx)));
+        }
+        self.probe = Some(CloseProbe {
+            armed: close == ProbeClose::Fail,
+            close_ran: Some(close_tx),
+        });
+        StoreProbe {
+            close_ran: Some(close_rx),
+            closed: None,
+            dropped_on: Some(drop_rx),
+        }
     }
 }
 

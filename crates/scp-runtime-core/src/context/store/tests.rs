@@ -603,6 +603,105 @@ async fn close_removes_the_wal_file() -> TestResult {
     Ok(())
 }
 
+/// A store handle on `dir`'s file, created through custody.
+async fn probed_store(
+    dir: &tempfile::TempDir,
+) -> Result<(ContextStoreConfig, ContextSealedStorage), Box<dyn std::error::Error>> {
+    let custody = Arc::new(DhCountingCustody::new());
+    let (handle, _) = host_key(&custody).await?;
+    let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
+    let config = config_in(dir)?;
+    let mut store = create_context_store(&host, config.clone()).await?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
+    Ok((config, store))
+}
+
+/// An open store dropped inside a runtime drops its body on a blocking
+/// thread, not on the thread of the task that dropped it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_store_dropped_in_a_runtime_drops_its_body_off_the_task_thread() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (_config, mut store) = probed_store(&dir).await?;
+    let mut probe = store.probe_for_test(ProbeClose::Real);
+    let task_thread = std::thread::current().id();
+    drop(store);
+    let dropped_on = tokio::time::timeout(std::time::Duration::from_secs(10), probe.dropped_on())
+        .await?
+        .ok_or("the body never dropped")?;
+    assert_ne!(dropped_on, task_thread);
+    assert!(!probe.close_ran().await, "a drop is no close");
+    Ok(())
+}
+
+/// Positive control: with no runtime current, an open store drops its body
+/// on the dropping thread.
+#[tokio::test]
+async fn open_store_dropped_outside_a_runtime_drops_its_body_in_place() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (_config, mut store) = probed_store(&dir).await?;
+    let mut probe = store.probe_for_test(ProbeClose::Real);
+    let dropper = std::thread::spawn(move || {
+        let id = std::thread::current().id();
+        drop(store);
+        id
+    });
+    let dropper_thread = dropper.join().map_err(|_| "the dropping thread panicked")?;
+    assert_eq!(probe.dropped_on().await, Some(dropper_thread));
+    Ok(())
+}
+
+/// `end` of a store whose close succeeds reports `Closed`, and the probe
+/// reports that the close ran.
+#[tokio::test]
+async fn end_reports_a_closed_store() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (_config, mut store) = probed_store(&dir).await?;
+    let mut probe = store.probe_for_test(ProbeClose::Real);
+    assert!(matches!(store.end().await, StoreEnd::Closed));
+    assert!(probe.close_ran().await);
+    assert!(!dir.path().join("context.db-wal").exists());
+    Ok(())
+}
+
+/// `end` of a store whose close fails reports the close's error, ends the
+/// connection itself, and reports the lock released: the file opens again
+/// at once.
+#[tokio::test]
+async fn end_of_a_failed_close_ends_the_connection_and_reports_the_lock() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let custody = Arc::new(DhCountingCustody::new());
+    let (handle, _) = host_key(&custody).await?;
+    let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
+    let config = config_in(&dir)?;
+    let mut store = create_context_store(&host, config.clone()).await?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
+    let mut probe = store.probe_for_test(ProbeClose::Fail);
+
+    let ended = store.end().await;
+    assert!(
+        matches!(
+            ended,
+            StoreEnd::NotClosed {
+                error: ContextStoreError::WalNotTruncated { .. },
+                lock: StoreLock::Released,
+            }
+        ),
+        "{ended:?}"
+    );
+    assert!(probe.close_ran().await);
+    let mut reopened = open_context_store(&host, config).await?;
+    assert_eq!(
+        reopened
+            .get(ObjectKind::Chain, "entry/0")
+            .await?
+            .map(|v| v.to_vec()),
+        Some(b"zero".to_vec())
+    );
+    Ok(())
+}
+
 /// A successful close drops the body, so the handle holds no key: the
 /// handle is `Closed`, a second close returns `Ok` and leaves it `Closed`,
 /// and an operation returns `StoreClosed`.

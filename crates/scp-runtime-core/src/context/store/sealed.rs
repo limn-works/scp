@@ -69,8 +69,9 @@ use rand::rngs::OsRng;
 use scp_protocol::context::ContextError;
 use scp_protocol::crypto::hpke::HpkeError;
 use scp_sqlite_pools::{
-    AtRest, Connection, ConnectionFence, ConnectionGuard, ErrorCode, GuardedConnection, Location,
-    OpenConfig, OptionalExtension, PoolsError, SqliteError, ToSql, Transaction, params,
+    AtRest, Connection, ConnectionEnd, ConnectionFence, ConnectionGuard, ErrorCode,
+    GuardedConnection, Location, OpenConfig, OptionalExtension, PoolsError, SqliteError, ToSql,
+    Transaction, params,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -573,6 +574,24 @@ pub(super) struct SealedStore {
     write_count: u64,
     /// Every stored object's id, by kind and name.
     index: BTreeMap<(ObjectKind, String), [u8; 32]>,
+    /// Reports the thread this body drops on to a test's probe
+    /// (`ContextSealedStorage::probe_for_test`).
+    #[cfg(feature = "testing")]
+    pub(super) drop_probe: Option<DropProbe>,
+}
+
+/// Sends the thread it drops on, when the body that holds it drops.
+#[cfg(feature = "testing")]
+pub(super) struct DropProbe(pub(super) Option<tokio::sync::oneshot::Sender<std::thread::ThreadId>>);
+
+#[cfg(feature = "testing")]
+impl Drop for DropProbe {
+    fn drop(&mut self) {
+        if let Some(sender) = self.0.take() {
+            // A probe whose test stopped listening has no reader.
+            let _no_reader = sender.send(std::thread::current().id());
+        }
+    }
 }
 
 impl std::fmt::Debug for SealedStore {
@@ -870,6 +889,15 @@ impl SealedStore {
         self.guard().map(drop)
     }
 
+    /// Ends the body's connection through
+    /// [`GuardedConnection::close_or_leak`] and drops the body, so its keys
+    /// wipe here, and reports whether the connection closed or leaked with
+    /// its file lock.
+    pub(super) fn end_connection(self) -> ConnectionEnd {
+        let Self { conn, .. } = self;
+        conn.close_or_leak()
+    }
+
     /// Truncates the write-ahead log and closes the connection through its
     /// guard, so the fence stops tracking it; every later operation returns
     /// [`ContextStoreError::StoreClosed`]. It never fences the fence. A store
@@ -939,6 +967,8 @@ impl SealedStore {
             keys: Keys::new(storage_key),
             write_count: 0,
             index: BTreeMap::new(),
+            #[cfg(feature = "testing")]
+            drop_probe: None,
         };
         let meta_row = store.sealed_meta(&store.keys, 0, 1)?;
         store.in_transaction("begin create", "commit create", |tx| {
@@ -1011,6 +1041,8 @@ impl SealedStore {
             keys: Keys::new(storage_key),
             write_count: 0,
             index: BTreeMap::new(),
+            #[cfg(feature = "testing")]
+            drop_probe: None,
         };
         store.load_current_rows()?;
         store.delete_other_seqs()?;
