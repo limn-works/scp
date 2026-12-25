@@ -810,37 +810,86 @@ The closed set of `EventType` variants, with the tag each carries, is the table 
 
 ```rust
 pub enum EventType {
-    // The complete variant list is spec 25 Vector 32's tag table.
-    MessageSent,          // application activity; a local ContextEvent, never a log leaf (spec 09 §9.8.3; ADR-071)
-    OutletInvoked,        // application activity; see MessageSent
-    MemberBlocked,        // ADR-007: Signed block notification recorded for auditability
+    // The complete variant list is spec 25 Vector 32's tag table; a variant
+    // whose name is all this block would say about it is left out.
+    MessageSent,                  // application activity; a local ContextEvent, never a log leaf (spec 09 §9.8.3; ADR-071)
+    OutletInvoked,                  // application activity; see MessageSent
+    MemberBlocked,          // ADR-007: Signed block notification recorded for auditability
     // Tag 18 is retired: it belonged to KeyEpochAdvance. No key epoch advance is a
     // log record (ADR-066 decisions 36 and 37): a governance Commit's
     // GovernanceActionExecuted leaf records the rotation it causes, and a block's
     // rotation is the SenderKeyEpochAdvance or BroadcastEpochAdvance application
     // message, outside the log.
+    MediaSessionStarted,    // ADR-024: media session start
+    MediaSessionEnded,      // ADR-024: media session end
+    PaymentReceived,        // §19.6.1: payment captured
     EconomicPolicyChanged,  // §19.3; ADR-066 decision 19 removed the 24h notice, so no Commit carries it
     EconomicPolicyApplied,  // §19.3; ADR-066 decision 19 removed the pending change, so no Commit carries it
+    SpendingUcanGranted,    // §19.6.1: spending UCAN granted
+    SpendingUcanRevoked,    // §19.6.1: spending UCAN revoked
     // Governance-action-coverage event types (native↔WASM unification; see the
     // Amendment below). Each traces to a GovernanceAction (ADR-031 §2) or a
     // §19 / §5.11A / §9.9 protocol action.
+    AdminTransferred,             // TransferAdmin
+    CeilingModified,              // ModifyCeiling applied
     GovernanceProposalRecorded,   // a recording Commit's one leaf: records a ModifyCeiling or SetEconomicPolicy proposal for a later Commit to execute (ADR-066 decisions 20 and 21; renamed from CeilingModificationPending, same value)
+    ThresholdModified,            // ModifyThreshold §4b
+    SignerAdded,                  // AddSigner §4b
+    SignerRemoved,                // RemoveSigner §4b
+    ChildContextCreated,          // CreateChildContext §5.13; consumed by §7 trust
+    ContextPromoted,              // PromoteContext §5.10
+    ContentKeysRotated,           // RotateContentKeys §9.17/ADR-038
+    MemberReset,                  // ResetMember ADR-029 Tier-3; §23 reset
+    MemberSuspended,              // SuspendCapability
+    MemberSuspendedAll,           // SuspendAccess
+    MemberUnblocked,              // ADR-007 block reversal; pairs with MemberBlocked
+    AccessRestored,               // RestoreAccess §5 ReadAccessRestored
+    GovernanceReconfigured,       // ReconfigureGovernance §10
+    GovernanceFreezeExpired,      // §7 conflict-freeze exit
+    HardRateLimitModified,        // ModifyHardRateLimit §19.7 D4
     // Amendment (ADR-066 decision 22): no governance action sets the lock; `19-economic-governance.md` §19.3 and `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.3 reject this action.
     EconomicPolicyLocked,         // LockEconomicPolicy §19.3
+    ContextMigrationStarted,      // ProposeContextMigration §5.11A grace start
+    OutletRemoved,                  // RemoveOutlet; pairs with OutletRegistered
+    PruningPolicyModified,        // ModifyPruningPolicy ADR-030 §6
+    PseudonymRotationPolicyModified, // ModifyPseudonymRotationPolicy ADR-031 §3; spec 09 §9.10.4.1
+    CommitBroadcasted,            // MLS commit broadcast record §9.9 reconciliation
+    CommitBroadcastPending,       // deferred-commit queue record
     // (PseudonymAnnounced is NOT a durable EventType — see the exclusion list below.)
     // Lifecycle / migration event types (ADR-049 §9; §5.11A). Parameters live
     // in EventPayload, never in the type name.
+    ContextTombstoned,            // §5.11A.5 terminal migration; payload: destination_id, migration_proposal_id (actor_did = "system")
+    ContextMigrationCancelled,    // §5.11A migration abort; pairs with ContextMigrationStarted; payload: original_proposal_id
+    TtlExtended,                  // §5.10 unanimous TTL extension; payload: old_deadline_unix, new_deadline_unix, proposal_id, consenting_members
+    TtlExtensionRejected,         // §5.10 TTL extension denied; payload: proposal_id, rejecting_members
+    // Content-access governance event types (ADR-031 §3; §5). Pairs with the
+    // existing AccessRestored variant.
+    AccessRevoked,                // RevokeReadAccess / RevokeWriteAccess; payload: target_did, scope
+    // Economic event types (§19.6.1; ADR-031 §3).
+    SpendApproved,                // ApproveSpend governance action; payload: spender, amount, purpose
+    PaymentCaptureFailed,         // §19.6.1 payment capture failure record; payload: cost and capture-failure detail
     // Consequence-enforcement event types (ADR phase-4 trust engine; §7.3.7).
     // actor_did = the consequence-enforcement system actor.
+    ConsequenceTriggered,         // §7.3.7 rule trigger fired; payload: member_did, rule_index, trigger_kind, action_type
+    ConsequenceEnforced,          // §7.3.7 consequence action applied; payload: member_did, rule_index, trigger_kind, action_type
+    ConsequenceEnforcementFailed, // §7.3.7 enforcement failed (e.g. member departed mid-flight); payload as above
+    ConsequenceEscalatedToSuspendAll, // §7.3.7 failure escalated to SuspendAll; payload as above
+    // MLS commit-broadcast reconciliation outcomes (§9.9). Pairs with
+    // CommitBroadcasted / CommitBroadcastPending.
+    CommitBroadcastSucceeded,     // §9.9.4 deferred commit broadcast succeeded; payload: operation, attempts
+    CommitBroadcastFailed,        // §9.9.4 deferred commit broadcast permanently failed; payload: operation, reason, attempts
     // Compromise-recovery event type (§9.12 step 2 "MLS Update in all active
     // contexts"). Distinct from a sender-key epoch advance, which is no log record: this
     // records an MLS *group*-epoch advance (Update + self-Commit, broadcast to
     // members) performed during trust recovery. actor_did = "system:recovery".
-    RecoveryEpochAdvanced,
+    RecoveryEpochAdvanced,        // §9.12 step 2 MLS group-epoch advance; payload: old_epoch, new_epoch
     // App-sandbox binding lifecycle (§8; "App binding and unbinding events are
     // visible in the event log"). Parameters live in EventPayload.
-    Checkpoint,           // a checkpoint Commit's leaf (ADR-066 decision 24)
-    KeyPositionRecorded,  // a key-position Commit's leaf, one per identity it advances (ADR-066 decision 40)
+    AppBound,                     // §8 app bound to context; payload: app_did, app_name, app_version, capabilities
+    AppUnbound,                   // §8 app unbound from context; payload: app_did
+    // Key-history leaves (ADR-066 decisions 24 and 40).
+    Checkpoint,                   // a checkpoint Commit's leaf (ADR-066 decision 24)
+    KeyPositionRecorded,          // a key-position Commit's leaf, one per identity it advances (ADR-066 decision 40)
 }
 ```
 
