@@ -2735,7 +2735,7 @@
         "Retire inner type 0x04 and tag 15.",
         "Delete the constants, error and evidence types.",
         "Delete Vector 33's test and generator lines.",
-        "Run the touched crates' tests."
+        "Run the tests this story adds or edits; CI runs the touched crates' suites."
       ],
       "blockedBy": [
         "SCP-337",
@@ -2783,7 +2783,7 @@
         "Delete the range, snapshot and delta types with their tests.",
         "Delete `SnapshotFloorRegression` and its code.",
         "Delete the Supervisor-driven reconnect driver.",
-        "Run the touched crates' tests."
+        "Run the tests this story adds or edits; CI runs the touched crates' suites."
       ],
       "blockedBy": [
         "RCTX-043"
