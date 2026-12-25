@@ -2,34 +2,46 @@
 
 use async_trait::async_trait;
 use scp_runtime_core::context::host::{
-    HostError, RunningContextDeps, RunningContextDomain, RunningContextState, StartError,
+    RunningContextDeps, RunningContextDomain, RunningContextState,
 };
+use scp_runtime_core::context::store::ContextStoreError;
 
-use super::helpers;
+use super::StartError;
 
-/// The running-context domain a node's context host runs each running
-/// context with. `scp_runtime::running_context_domain()` is its one
-/// production constructor.
+/// The running-context domain a production context host runs;
+/// `scp_runtime::running_context_domain()` builds it.
 #[derive(Debug, Clone, Copy)]
 pub struct RunningContextHandler;
 
 #[async_trait]
 impl RunningContextDomain for RunningContextHandler {
-    /// Checks that the store was opened for the context the start names.
+    /// No start step exists in this part, so a start carries nothing.
+    // Stub — see RCTX-015: its start check builds a `VerifiedStart`, which
+    // becomes this input.
+    type Input = ();
+    type StartRefusal = StartError;
+
+    /// Runs no step: the running context's start steps are not built yet.
+    /// The host registers the context and its actor owns the store.
+    // Stub — see RCTX-017: the `Found` start founds the group here, and
+    // RCTX-015's `Resume` and `Import` starts run their checks' result here.
     async fn start(
         &self,
-        deps: &mut RunningContextDeps,
-        state: &mut RunningContextState,
+        _deps: &mut RunningContextDeps,
+        _state: &mut RunningContextState,
+        (): (),
     ) -> Result<(), StartError> {
-        helpers::check_store_genesis(deps, state)
+        Ok(())
     }
 
-    /// Flushes and closes the store.
-    async fn stop(
+    /// Writes nothing: `RunningContextState` holds only the genesis hash,
+    /// which the store already binds, so the store holds every value of the
+    /// state before the host closes it.
+    async fn flush(
         &self,
-        deps: RunningContextDeps,
-        _state: RunningContextState,
-    ) -> Result<(), HostError> {
-        helpers::close_store(deps).await
+        _deps: &mut RunningContextDeps,
+        _state: &mut RunningContextState,
+    ) -> Result<(), ContextStoreError> {
+        Ok(())
     }
 }

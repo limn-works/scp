@@ -1,60 +1,89 @@
 //! The context host's errors.
 //!
 //! No variant carries a key or a decrypted value; a store error carries only
-//! what `ContextStoreError` carries.
+//! what `ContextStoreError` carries. A delivery failure says whether the
+//! command reached the actor: [`HostError::NotTaken`] means nothing
+//! happened, and a retry is safe; `Unanswered` means the actor took the
+//! command and its outcome arrives as a [`HostEvent`](super::HostEvent);
+//! `ActorGone` means the actor panicked before it reported an outcome.
 
-use super::ContextStoreError;
+use std::sync::Arc;
 
-/// Why a running context did not start.
+use super::{ContextStoreError, StoreLock};
+
+/// Why a running context did not start. `R` is the domain's
+/// [`StartRefusal`](super::RunningContextDomain::StartRefusal).
 #[derive(Debug, thiserror::Error)]
-pub enum StartError {
-    /// A running context with this genesis hash is already registered.
+pub enum HostStartError<R> {
+    /// A running context with this genesis hash is registered. The refused
+    /// store closed.
     #[error("context {} is already running", hex::encode(genesis_hash))]
     AlreadyRunning {
-        /// The genesis hash of the running context.
+        /// The store's genesis hash.
         genesis_hash: [u8; 32],
     },
 
-    /// The store was opened for another context than the start names.
-    #[error(
-        "the store of context {} was given to start context {}",
-        hex::encode(store),
-        hex::encode(start)
-    )]
-    StoreGenesisMismatch {
-        /// The genesis hash the start names.
-        start: [u8; 32],
-        /// The genesis hash the store was opened for.
-        store: [u8; 32],
-    },
-
-    /// The host has begun to drain and starts no running context.
+    /// The host has begun to drain and starts no running context. The
+    /// refused store closed.
     #[error("the context host is draining and starts no context")]
     HostShutDown,
 
-    /// The actor's mailbox stayed full for the send timeout, or the actor did
-    /// not answer within the reply timeout. The actor stays registered.
-    #[error("the running context's actor did not take or answer the command in time")]
-    ActorBusy,
+    /// The actor took the start and reported no outcome within the reply
+    /// timeout. Its outcome arrives as an event: `Started`, or
+    /// `StartRefused`.
+    #[error("the running context's actor took the start and did not answer in time")]
+    Unanswered,
 
-    /// The actor exited before it answered: it panicked, or a `Stop` reached
-    /// it first.
-    #[error("the running context's actor exited before it answered")]
+    /// The actor panicked before it reported the start's outcome; the host
+    /// reports `ActorExited { panicked: true }`.
+    #[error("the running context's actor panicked before it answered")]
     ActorGone,
 
-    /// The start was refused, and closing the refused store then failed too.
-    #[error("start refused ({refusal}), and the store did not close: {stop}")]
-    RefusedAndNotStopped {
+    /// The domain refused the start. The store closed, and the actor exited.
+    #[error("the running context refused to start: {0}")]
+    Refused(#[source] R),
+
+    /// The start was refused, and the refused store's close failed.
+    #[error("start refused ({refusal}), and the store did not close: {error}")]
+    RefusedAndNotClosed {
         /// Why the start was refused.
-        refusal: Box<Self>,
+        refusal: Refusal<R>,
         /// Why the store did not close.
         #[source]
-        stop: HostError,
+        error: Arc<ContextStoreError>,
+        /// Whether the store's file lock is released.
+        lock: StoreLock,
     },
 }
 
-/// Why a context host operation on a running context failed.
+/// Why a start was refused, inside [`HostStartError::RefusedAndNotClosed`].
 #[derive(Debug, thiserror::Error)]
+pub enum Refusal<R> {
+    /// As [`HostStartError::AlreadyRunning`].
+    #[error("context {} is already running", hex::encode(genesis_hash))]
+    AlreadyRunning {
+        /// The store's genesis hash.
+        genesis_hash: [u8; 32],
+    },
+    /// As [`HostStartError::HostShutDown`].
+    #[error("the context host is draining")]
+    HostShutDown,
+    /// As [`HostStartError::Refused`].
+    #[error("{0}")]
+    Domain(R),
+}
+
+/// Which step of a stop failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopStep {
+    /// The domain's `flush`. The host closed the store all the same.
+    Flush,
+    /// The store's close.
+    Close,
+}
+
+/// Why a stop of a running context failed.
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum HostError {
     /// No running context with this genesis hash is registered.
     #[error("context {} is not running", hex::encode(genesis_hash))]
@@ -63,26 +92,60 @@ pub enum HostError {
         genesis_hash: [u8; 32],
     },
 
-    /// The running context's store refused, or did not close.
-    #[error("running context store: {0}")]
-    Store(#[source] ContextStoreError),
+    /// The actor's mailbox stayed full for the send timeout: the stop did
+    /// not reach the actor, and a retry is safe.
+    #[error("the running context's actor did not take the command in time")]
+    NotTaken,
 
-    /// The actor's mailbox stayed full for the send timeout, or the actor did
-    /// not answer within the reply timeout. The actor stays registered.
-    #[error("the running context's actor did not take or answer the command in time")]
-    ActorBusy,
+    /// The actor took the stop and reported no outcome within the reply
+    /// timeout. Its outcome arrives as an event: `StoppedByHost`,
+    /// `StopFailed`, or `ActorExited`.
+    #[error("the running context's actor took the stop and did not answer in time")]
+    Unanswered,
 
-    /// The actor exited before it answered.
-    #[error("the running context's actor exited before it answered")]
+    /// The actor panicked before it reported the stop's outcome; the host
+    /// reports `ActorExited { panicked: true }`.
+    #[error("the running context's actor panicked before it answered")]
     ActorGone,
+
+    /// The stop ran, and its flush or its close failed. The actor exited
+    /// and the store's keys dropped; `lock` says whether the store's file
+    /// lock is released.
+    #[error("the running context's {step:?} failed: {error}")]
+    StopFailed {
+        /// The step that failed.
+        step: StopStep,
+        /// The store's error.
+        #[source]
+        error: Arc<ContextStoreError>,
+        /// Whether the store's file lock is released.
+        lock: StoreLock,
+    },
 }
 
-/// The running contexts that [`drain`](super::ContextHostSupervisor::drain)
-/// did not stop cleanly, each with its error. Every other running context
-/// stopped.
-#[derive(Debug, thiserror::Error)]
-#[error("{} running context(s) did not stop cleanly", failures.len())]
-pub struct DrainError {
+/// What a drain reports once it ends: each running context that did not
+/// stop cleanly, with its error. A context whose stop succeeded, a
+/// concurrent stop's included, is not listed.
+#[derive(Debug, Clone, Default)]
+pub struct DrainReport {
     /// Each running context whose stop failed, by genesis hash.
     pub failures: Vec<([u8; 32], HostError)>,
+}
+
+/// The result of
+/// [`ContextHostSupervisor::drain_with_deadline`](super::ContextHostSupervisor::drain_with_deadline).
+#[derive(Debug)]
+pub enum HostDrain {
+    /// The drain ended within the deadline.
+    Finished(DrainReport),
+    /// The drain task ended without returning.
+    Failed(crate::context::supervisor::JoinFailure),
+    /// The deadline passed first. The drain keeps running, and its final
+    /// report goes to the `on_late` callback.
+    TimedOut {
+        /// The failures heard before the deadline.
+        failures: Vec<([u8; 32], HostError)>,
+        /// The running contexts not yet heard from, in byte order.
+        pending: Vec<[u8; 32]>,
+    },
 }

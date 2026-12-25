@@ -1,19 +1,13 @@
-//! The commands a running context's actor takes.
+//! The commands a running context's actor takes from its mailbox.
+//!
+//! The start is not a mailbox command: the actor is built with it and runs
+//! it before it reads the mailbox, so a start runs once and precedes every
+//! command.
 
-use tokio::sync::oneshot;
-
-use super::error::{HostError, StartError};
-
-/// One command to a running context's actor, carrying its reply channel.
+/// One command to a running context's actor. No command carries a reply
+/// channel: the actor's exit is its outcome, which the context's watchdog
+/// publishes.
 pub(super) enum RunningContextCommand {
-    /// Start the running context (`05-contexts.md` §5.16.2 "Start").
-    Start {
-        /// Where the actor sends the start's outcome.
-        reply: oneshot::Sender<Result<(), StartError>>,
-    },
-    /// Flush and close the running context's store, then exit.
-    Stop {
-        /// Where the actor sends the stop's outcome.
-        reply: oneshot::Sender<Result<(), HostError>>,
-    },
+    /// Flush the running context's state, close its store, then exit.
+    Stop,
 }

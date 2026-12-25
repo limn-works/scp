@@ -688,6 +688,8 @@ pub struct StoreProbe {
     close_ran: Option<oneshot::Receiver<()>>,
     closed: Option<bool>,
     dropped_on: Option<oneshot::Receiver<std::thread::ThreadId>>,
+    /// The thread the body dropped on, once heard.
+    dropped: Option<std::thread::ThreadId>,
 }
 
 /// Whether a probed store's next close runs or fails.
@@ -732,21 +734,25 @@ impl CloseProbe {
 #[cfg(feature = "testing")]
 impl StoreProbe {
     /// Waits until the store's close ran, `true`, or the handle dropped with
-    /// no close, `false`.
+    /// no close, `false`. A wait dropped before it ends loses nothing: the
+    /// next call waits on.
     pub async fn close_ran(&mut self) -> bool {
-        if let Some(receiver) = self.close_ran.take() {
+        if let Some(receiver) = self.close_ran.as_mut() {
             self.closed = Some(receiver.await.is_ok());
+            self.close_ran = None;
         }
         self.closed.unwrap_or(false)
     }
 
     /// Waits until the store's body dropped, and returns the thread it
-    /// dropped on; `None` when the handle held no open body at the probe.
+    /// dropped on; `None` when the handle held no open body at the probe. A
+    /// wait dropped before it ends loses nothing.
     pub async fn dropped_on(&mut self) -> Option<std::thread::ThreadId> {
-        match self.dropped_on.take() {
-            Some(receiver) => receiver.await.ok(),
-            None => None,
+        if let Some(receiver) = self.dropped_on.as_mut() {
+            self.dropped = receiver.await.ok();
+            self.dropped_on = None;
         }
+        self.dropped
     }
 }
 
@@ -770,6 +776,7 @@ impl ContextSealedStorage {
             close_ran: Some(close_rx),
             closed: None,
             dropped_on: Some(drop_rx),
+            dropped: None,
         }
     }
 }
