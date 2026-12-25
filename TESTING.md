@@ -1,22 +1,12 @@
 # Testing
 
-## Quick Start
-
-```bash
-./scripts/test.sh          # all languages
-./scripts/test.sh rust     # just Rust
-```
+Run locally only the tests you are writing or changing, by name or by test file. CI runs every suite on the pushed head, so never run a workspace, crate, package, or language suite locally. The root [AGENTS.md](AGENTS.md) states this rule.
 
 ## Per-Language Commands
 
 ### Rust
 
 ```bash
-# Unit + integration tests (prefers cargo-nextest if installed)
-cargo nextest run --workspace
-# or
-cargo test --workspace
-
 # One named test: cargo test with the full path and --exact. Name the target
 # (--lib, or --test <file>), because without one cargo runs every test binary
 # in the package and compiles its doc tests. On a 16-core Mac at load 26, with the binary already
@@ -26,9 +16,8 @@ cargo test --workspace
 # the same build, so switching between them recompiles nothing.
 cargo test -p scp-protocol --features testing --lib -- context::broadcast::tests::add_author_rejects_duplicate --exact
 
-# Doc tests. The two cloud-blobs features compile the PostgreSQL blob backend,
-# whose doctest no default feature compiles.
-cargo test --workspace --doc --features scp-node/cloud-blobs,scp-relay/cloud-blobs
+# The doc tests of one item
+cargo test -p scp-protocol --features testing --doc -- <item path>
 ```
 
 **Required environment variable** (macOS): scp-ffi links against libpython at test time.
@@ -37,13 +26,13 @@ cargo test --workspace --doc --features scp-node/cloud-blobs,scp-relay/cloud-blo
 export DYLD_LIBRARY_PATH=$(python3.12 -c "import sysconfig; print(sysconfig.get_config_var('LIBDIR'))")
 ```
 
-On Linux, set `LD_LIBRARY_PATH` instead. The `scripts/test.sh` runner handles this automatically.
+On Linux, set `LD_LIBRARY_PATH` instead.
 
 ### Python
 
 ```bash
 cd bindings/python
-PYTHONPATH=. python3.12 -m pytest tests/ -v
+PYTHONPATH=. python3.12 -m pytest tests/<file>.py -v
 ```
 
 Requires `maturin develop --profile ci-bridge --features testing` first to build the native extension, with the same profile and features as CI's pyo3-module job.
@@ -53,7 +42,7 @@ Requires `maturin develop --profile ci-bridge --features testing` first to build
 ```bash
 cd bindings/typescript
 bun install
-bun test
+bun test tests/<file>.test.ts
 ```
 
 ### Kotlin
@@ -61,14 +50,14 @@ bun test
 ```bash
 cd bindings/kotlin
 eval "$(mise env)"    # sets JAVA_HOME
-./gradlew test -Pscp.uniffi.cargoFeatures=testing
+./gradlew :scp-kt:test --tests '<Class>' -Pscp.uniffi.cargoFeatures=testing
 ```
 
 ### Swift
 
 ```bash
 cd bindings/swift
-swift test
+swift test --filter '<Suite>'
 ```
 
 Requires Swift 6.2 or later; Xcode 26 ships it, and [swift.org](https://swift.org/download/) has standalone toolchains. CI runs the Swift jobs on the toolchain the `macos-latest` runner image ships.
