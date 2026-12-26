@@ -1333,14 +1333,14 @@ mod tests {
             promotion_policy: PromotionPolicy::Promotable,
             roles: vec![
                 RoleDefinition {
-                    name: "admin".to_owned(),
+                    name: "editor".to_owned(),
                     capabilities: HashSet::from([
                         Capability::MessagesRead,
                         Capability::MessagesWrite,
                     ]),
                 },
                 RoleDefinition {
-                    name: "member".to_owned(),
+                    name: "reader".to_owned(),
                     capabilities: HashSet::from([Capability::MessagesRead]),
                 },
             ],
@@ -1506,7 +1506,7 @@ mod tests {
     #[test]
     fn role_definition_clone_eq() {
         let role = RoleDefinition {
-            name: "admin".to_owned(),
+            name: "editor".to_owned(),
             capabilities: HashSet::from([Capability::MessagesRead]),
         };
         let cloned = role.clone();
@@ -1606,7 +1606,7 @@ mod tests {
             ceiling_policy: CeilingPolicy::Immutable,
             promotion_policy: PromotionPolicy::NoPromotion,
             roles: vec![RoleDefinition {
-                name: "member".to_owned(),
+                name: "reader".to_owned(),
                 capabilities: HashSet::from([Capability::MessagesRead]),
             }],
             outlets: vec![],
@@ -1978,7 +1978,7 @@ mod tests {
             },
             template_id: Some(TemplateId::PublicBroadcast),
             roles: vec![RoleDefinition {
-                name: "admin".to_owned(),
+                name: "editor".to_owned(),
                 capabilities: HashSet::from([Capability::MessagesRead, Capability::MessagesWrite]),
             }],
             metadata_visibility: MetadataVisibilityPolicy {

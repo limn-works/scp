@@ -215,7 +215,7 @@ async fn phase2_end_to_end_integration() {
     // -----------------------------------------------------------------------
     // Step 1: Alice creates an identity and a context.
     //
-    // Context config: ceiling [messaging, outlet_call], roles [admin, member],
+    // Context config: ceiling [messaging, outlet_call], roles [editor, reader],
     // one outlet "calculator", TTL 5 minutes, memory scope ephemeral.
     // -----------------------------------------------------------------------
 
@@ -250,11 +250,11 @@ async fn phase2_end_to_end_integration() {
         ],
         roles: vec![
             RoleDefinition {
-                name: "admin".to_owned(),
+                name: "editor".to_owned(),
                 capabilities: HashSet::from([Capability::MessagesRead, Capability::MessagesWrite]),
             },
             RoleDefinition {
-                name: "member".to_owned(),
+                name: "reader".to_owned(),
                 capabilities: HashSet::from([Capability::MessagesRead]),
             },
         ],
@@ -304,7 +304,7 @@ async fn phase2_end_to_end_integration() {
         alice_did.to_string(),
         scp_protocol::context::ContextMode::Encrypted,
         ceiling.clone(),
-        vec![],
+        params.roles.clone(),
         &scp_clock::SystemClock,
     )
     .expect("role state creation");
@@ -432,7 +432,7 @@ async fn phase2_end_to_end_integration() {
     append_and_hash(&mut bob_log, &bob_joined_event);
 
     // -----------------------------------------------------------------------
-    // Step 4: Bob is assigned the "member" role with UCAN tokens for
+    // Step 4: Bob is assigned the built-in "member" role with UCAN tokens for
     //         messages:read, messages:write, outlet_call_all.
     // -----------------------------------------------------------------------
 
@@ -809,7 +809,7 @@ async fn phase2_end_to_end_integration() {
     //  1. Alice created identity + context (ceiling, roles, outlet, TTL, ephemeral).
     //  2. Context assigned to 3 relays.
     //  3. Bob created identity, discovered context, joined.
-    //  4. Bob assigned "member" role with UCAN tokens (read, write, invoke).
+    //  4. Bob assigned the built-in "member" role with UCAN tokens (read, write, invoke).
     //  5. Alice sent message. UCAN validated. Multi-relay published. Event logged.
     //  6. Bob received message via merged stream. SDK deduplicated across relays.
     //  7. Bob invoked calculator. UCAN validated. Result: 3. Invocation logged.

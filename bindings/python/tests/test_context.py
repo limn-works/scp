@@ -183,7 +183,7 @@ class TestScpContextCreate:
 
         params = {
             "ceiling": ["messages:read", "messages:write"],
-            "roles": {"admin": ["context:close"]},
+            "roles": {"editor": ["context:close"]},
             "outlets": [],
             "ttl": 300.0,
             "memory_scope": "full",

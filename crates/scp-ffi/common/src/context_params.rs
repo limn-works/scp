@@ -1257,11 +1257,11 @@ mod tests {
     #[test]
     fn roles_converted() {
         let ctx = build_ok(&CommonContextParams {
-            roles: vec![("admin".to_owned(), vec!["messages:write".to_owned()])],
+            roles: vec![("editor".to_owned(), vec!["messages:write".to_owned()])],
             ..base()
         });
         assert_eq!(ctx.roles.len(), 1);
-        assert_eq!(ctx.roles[0].name, "admin");
+        assert_eq!(ctx.roles[0].name, "editor");
     }
 
     /// A name-only genesis outlet declaration is refused rather than fabricated

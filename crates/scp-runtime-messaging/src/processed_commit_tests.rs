@@ -465,17 +465,9 @@ async fn seed_bob_for_carol(bob: &mut Member, ctx: &str, sender_key_ctx: &str) {
         .commit_class_s_keep(&bob.deps, ctx, |mut v| {
             let s = v.rest_mut();
             s.role_state.insert_member_for_test(CAROL.to_owned());
-            if s.role_state.role_definition("member").is_none() {
-                s.role_state
-                    .define_role_for_test(scp_protocol::context::roles::RoleDefinition {
-                        name: "member".to_owned(),
-                        capabilities: std::collections::HashSet::new(),
-                    })
-                    .expect("an empty role fits any ceiling");
-            }
             s.role_state
                 .system_assign_role(CAROL, "member", &scp_clock::SystemClock)
-                .expect("the member role is defined");
+                .expect("an encrypted context defines the built-in member role");
             s.access_mut()
                 .access_key_store
                 .set(ctx, CAROL, carol_key.clone());

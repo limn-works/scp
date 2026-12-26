@@ -8859,12 +8859,13 @@ mod tests {
     // tests for context_join spending_ucan_jwt threading.
     // -------------------------------------------------------------------
 
-    /// Verifies that `context_create` parses both `consequenceRules` and
-    /// `allowAutomaticAccessRevocation` from `params_json` and surfaces a
-    /// created context whose stored `ContextParams` reflect both fields.
+    /// `context_create` refuses params that list a consequence rule, because a
+    /// context's genesis `c` holds `[]` for `consequence_rules` (spec 05
+    /// §5.12.3.5): one rule is refused with the creation error naming the
+    /// count, and the same params with no rule create a context.
     #[cfg(feature = "testing")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn context_create_threads_consequence_rules_and_config() {
+    async fn context_create_refuses_a_consequence_rule_and_accepts_none() {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = std::sync::Arc::clone(&scp.inner);
 
@@ -8873,86 +8874,46 @@ mod tests {
             .await
             .expect("identity_create should succeed");
 
-        let params_json = serde_json::json!({
-            "governance": {"model": "single_admin"},
-            "epochRetention": 8,
-            "outletRegistrationPolicy": {"rules": []},
-            "ceiling": ["messages:read", "messages:write"],
-            "ceilingPolicy": "immutable",
-            "memoryScope": "ephemeral",
-            "allowAutomaticAccessRevocation": true,
-            "consequenceRules": [
-                {
-                    "trigger": "MessageVelocity",
-                    "action": { "Enforcement": { "RevokeAccess": {
-                        "did": "did:dht:z6MkSubject",
-                        "access": "Both"
-                    } } },
-                    "threshold": 5,
-                    "window": { "secs": 3600, "nanos": 0 }
-                }
-            ]
-        })
-        .to_string();
+        let params = |rules: serde_json::Value| {
+            serde_json::json!({
+                "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
+                "ceiling": ["messages:read", "messages:write"],
+                "ceilingPolicy": "immutable",
+                "memoryScope": "ephemeral",
+                "allowAutomaticAccessRevocation": true,
+                "consequenceRules": rules,
+            })
+            .to_string()
+        };
+        let one_rule = serde_json::json!([{
+            "trigger": "MessageVelocity",
+            "action": { "Enforcement": { "RevokeAccess": {
+                "did": "did:dht:z6MkSubject",
+                "access": "Both"
+            } } },
+            "threshold": 5,
+            "window": { "secs": 3600, "nanos": 0 }
+        }]);
 
-        let handle = super::context_create_on(&bi, &identity, params_json)
+        let Err(refused) = super::context_create_on(&bi, &identity, params(one_rule)).await else {
+            panic!("a create that lists a consequence rule must be refused");
+        };
+        let reason = refused.reason.clone();
+        assert!(
+            reason.starts_with("[SCP-CTX-2000]")
+                && reason
+                    .contains("consequence_rules invalid: 1 given; a context is created with none"),
+            "refusal names the code and the rule: {reason}"
+        );
+
+        let handle = super::context_create_on(&bi, &identity, params(serde_json::json!([])))
             .await
-            .expect("context_create should succeed");
-
+            .expect("the same params with no consequence rule create a context");
         let stored = test_dispatch_context_params(&bi, &handle.context_id).await;
-
-        assert_eq!(
-            stored.consequence_rules.len(),
-            1,
-            "consequence_rules should be threaded into stored ContextParams"
-        );
-        assert!(
-            stored.allow_automatic_access_revocation,
-            "allow_automatic_access_revocation should round-trip true"
-        );
-    }
-
-    /// Verifies that `context_create` rejects a `RevokeAccess` consequence
-    /// rule when `allowAutomaticAccessRevocation` is
-    /// `false` (the default), proving the bridge fails closed at create
-    /// time rather than deferring to runtime evaluation.
-    #[cfg(feature = "testing")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn context_create_rejects_revoke_access_when_config_disallows() {
-        let scp = crate::scp::Scp::new_in_memory_for_test();
-        let bi = std::sync::Arc::clone(&scp.inner);
-
-        let identity = scp
-            .run_identity_create("in_memory".to_owned(), None)
-            .await
-            .expect("identity_create should succeed");
-
-        let params_json = serde_json::json!({
-            "governance": {"model": "single_admin"},
-            "epochRetention": 8,
-            "outletRegistrationPolicy": {"rules": []},
-            "ceiling": ["messages:read"],
-            "memoryScope": "ephemeral",
-            // allowAutomaticAccessRevocation omitted -> false -> RevokeAccess illegal.
-            "consequenceRules": [
-                {
-                    "trigger": "MessageVelocity",
-                    "action": { "Enforcement": { "RevokeAccess": {
-                        "did": "did:dht:z6MkSubject",
-                        "access": "Both"
-                    } } },
-                    "threshold": 5,
-                    "window": { "secs": 60, "nanos": 0 }
-                }
-            ]
-        })
-        .to_string();
-
-        let result = super::context_create_on(&bi, &identity, params_json).await;
-        assert!(
-            result.is_err(),
-            "RevokeAccess rule must be rejected when allowAutomaticAccessRevocation is false"
-        );
+        assert!(stored.consequence_rules.is_empty());
+        assert!(stored.allow_automatic_access_revocation);
     }
 
     /// Verifies that `context_join` parses `spending_ucan_jwt` and rejects
