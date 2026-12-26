@@ -33,6 +33,9 @@ pub mod state_wrap;
 pub mod submission;
 pub mod templates;
 // Running-context codecs (05-contexts.md §5.16.5, §5.16.7).
+pub mod acceptance;
+pub mod address_record;
+pub mod answer;
 pub mod chain;
 pub mod evidence;
 pub mod host_assignment;
@@ -54,6 +57,19 @@ const _: () = assert!(
 );
 
 // Re-exports for backward compatibility — downstream code uses `crate::context::X`.
+pub use acceptance::{
+    AcceptanceError, AcceptedRecord, LastAcceptedHead, LiveAcceptanceInput, OperatorStates,
+    SignerAssignments, accept_live,
+};
+pub use address_record::{
+    ADDRESS_TAG, AcceptedAddressRecord, AddressAcceptanceInput, AddressField, AddressNodesError,
+    AddressRecord, AddressRecordConfig, AddressRecordError, AddressSelectionInput,
+    ReceivedAddressRecord, accept_address_record, address_record_nodes, select_address_record,
+};
+pub use answer::{
+    AnswerError, AnswerField, RECEIPT_TAG, REFUSAL_TAG, Receipt, ReceiptFields, ReceivedReceipt,
+    ReceivedRefusal, Refusal, RefusalDetail, RefusalFields, receipt_digest, refusal_digest,
+};
 pub use broadcast::{
     AuthorState, BroadcastAdmission, BroadcastContext, BroadcastContextSnapshot, KeyRequestDecision,
 };

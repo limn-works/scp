@@ -5374,10 +5374,11 @@ def submission_bytes(kind: int, cls: int, genesis_hash: bytes, sender: bytes,
     )
 
 
-def emit_submissions() -> None:
-    """Vector 115, submissions in Vector 101's context, and Vector 116, a
-    subscriber envelope (`05-contexts.md` §5.16.5 "Submission")."""
-    section("§25.38 Vectors 115-116 submissions and a subscriber envelope")
+def vector_115_submissions() -> dict:
+    """Vector 115's application message and its resubmission, the bytes
+    Vector 115 prints and Vector 117's answers name. Returns `genesis_hash`,
+    `group_id`, `head_position`, `head_entry_digest`, `ad`, `mls`, `message`
+    and `resubmission`."""
     genesis_hash = vector_101_genesis()["genesis_hash"]
     member = identifier_bytes(CTX_MEMBER)
     head_position, head_entry_digest = 2, fixture_digest("submission head entry")
@@ -5386,14 +5387,9 @@ def emit_submissions() -> None:
         genesis_hash,
         bytes.fromhex(genesis_params()["context_metadata_key"]),
     )
-    emit_hex("vector_115.genesis_hash", genesis_hash)
-    emit_hex("vector_115.group_id", group_id)
-
-    # --- Vector 115: a kind-0x02 application message by the member operator's leaf 1.
+    # A kind-0x02 application message by the member operator's leaf 1.
     side = b""
     ad = submit_ad(0x02, 0, head_position, head_entry_digest, 0, side)
-    emit_hex("vector_115.head_entry_digest", head_entry_digest)
-    emit_hex("vector_115.message.ad", ad)
     mls = (
         (1).to_bytes(2, "big")
         + (2).to_bytes(2, "big")
@@ -5404,16 +5400,46 @@ def emit_submissions() -> None:
         + mls_opaque(fixture_digest("submission encrypted sender data"))
         + mls_opaque(sha256(b"SCP test vector submission ciphertext") * 2)
     )
+    message = submission_bytes(0x02, 0, genesis_hash, member, 1, 0, side, mls)
+    # The admin operator's leaf 0 resubmits that message (kind 0x05).
+    admin = identifier_bytes(CTX_ADMIN)
+    resubmission = submission_bytes(0x05, 0, genesis_hash, admin, 0, 0, message, b"")
+    return {
+        "genesis_hash": genesis_hash,
+        "group_id": group_id,
+        "head_position": head_position,
+        "head_entry_digest": head_entry_digest,
+        "ad": ad,
+        "mls": mls,
+        "message": message,
+        "resubmission": resubmission,
+    }
+
+
+def emit_submissions() -> None:
+    """Vector 115, submissions in Vector 101's context, and Vector 116, a
+    subscriber envelope (`05-contexts.md` §5.16.5 "Submission")."""
+    section("§25.38 Vectors 115-116 submissions and a subscriber envelope")
+    submissions = vector_115_submissions()
+    genesis_hash = submissions["genesis_hash"]
+    head_position = submissions["head_position"]
+    head_entry_digest = submissions["head_entry_digest"]
+    emit_hex("vector_115.genesis_hash", genesis_hash)
+    emit_hex("vector_115.group_id", submissions["group_id"])
+
+    # --- Vector 115: a kind-0x02 application message by the member operator's leaf 1.
+    emit_hex("vector_115.head_entry_digest", head_entry_digest)
+    emit_hex("vector_115.message.ad", submissions["ad"])
+    mls = submissions["mls"]
     emit("vector_115.message.mls_len", len(mls))
     emit_hex("vector_115.message.mls", mls)
-    message = submission_bytes(0x02, 0, genesis_hash, member, 1, 0, side, mls)
+    message = submissions["message"]
     emit("vector_115.message.submission_len", len(message))
     emit_hex("vector_115.message.submission", message)
     emit_hex("vector_115.message.submission_hash", sha256(message))
 
     # --- Vector 115: the admin operator's leaf 0 resubmits that message (kind 0x05).
-    admin = identifier_bytes(CTX_ADMIN)
-    resubmission = submission_bytes(0x05, 0, genesis_hash, admin, 0, 0, message, b"")
+    resubmission = submissions["resubmission"]
     emit("vector_115.resubmission.submission_len", len(resubmission))
     emit_hex("vector_115.resubmission.submission", resubmission)
     emit_hex("vector_115.resubmission.refusal_hash", sha256(resubmission))
@@ -5453,6 +5479,102 @@ def emit_submissions() -> None:
     emit_hex("vector_116.submission_hash", sha256(submission))
 
 
+# The fixture wrapping key of Vector 118's bridged `NodeAddress`.
+ADDRESS_WRAP_KEY = keypair_from_seed(REF_SEED_3, b"SCP test vector address wrapping key", "wrap")
+ADDRESS_DIRECT_URL = "wss://node.example.com/scp/v1"
+
+
+def answer_sigs(record_digest: bytes) -> bytes:
+    """`BE32(k) ‖ k × record_sig` by both Vector 101 operators over
+    `record_digest`, each under its Vector 111 host key at the
+    `key_state_head` its assignment names, in ascending operator order."""
+    ops = vector_101_operators()
+    hosts, _wraps, _assignments = vector_111_assignments()
+    order = sorted(ops)
+    return u32(len(order)) + b"".join(
+        record_sig(record_digest, op, hosts[op], ops[op][2]) for op in order
+    )
+
+
+def emit_answers_and_address_records() -> None:
+    """Vector 117, receipts and refusals of Vector 115's submissions, and
+    Vector 118, address records under Vector 111's assignments
+    (`05-contexts.md` §5.16.5 "Receipt and refusal", "Address record";
+    §5.16.7 frames 0x02 and 0x03)."""
+    section("§25.38 Vectors 117-118 receipts, refusals and address records")
+    submissions = vector_115_submissions()
+    genesis_hash = vector_101_genesis()["genesis_hash"]
+    assert genesis_hash == submissions["genesis_hash"]
+    ops = vector_101_operators()
+    order = sorted(ops)
+    for op in order:
+        emit_hex(f"vector_117.signing_head.{ops[op][0]}", ops[op][2])
+    message_hash = sha256(submissions["message"])
+    resubmission_hash = sha256(submissions["resubmission"])
+    head_position, head_entry_digest = 9, fixture_digest("answer head entry")
+    emit_hex("vector_117.head_entry_digest", head_entry_digest)
+
+    def receipt(label: str, position: int, submission_hash: bytes) -> None:
+        digest = sha256(b"SCP-CONTEXT-RECEIPT-V2:", genesis_hash, u64(position), submission_hash)
+        body = u64(position) + submission_hash + answer_sigs(digest)
+        assert len(body) == 8 + 32 + 4 + 2 * 161
+        emit_hex(f"vector_117.{label}.receipt_digest", digest)
+        emit_hex(f"vector_117.{label}.body", body)
+
+    def refusal(label: str, submission_hash: bytes, reason: int, detail: bytes) -> None:
+        tail = (
+            submission_hash + u64(head_position) + head_entry_digest
+            + reason.to_bytes(2, "big") + u32(len(detail)) + detail
+        )
+        digest = sha256(b"SCP-CONTEXT-REFUSAL-V2:", genesis_hash, tail)
+        body = tail + answer_sigs(digest)
+        emit_hex(f"vector_117.{label}.refusal_digest", digest)
+        emit_hex(f"vector_117.{label}.body", body)
+
+    receipt("message_receipt", 10, message_hash)
+    refusal("message_refusal_11", message_hash, 11, b"")
+    refusal("message_refusal_8", message_hash, 8, u64(2))
+    # A resubmission's receipt names its inner submission_hash, a refusal of
+    # it the resubmission's own.
+    receipt("resubmission_receipt", 11, message_hash)
+    refusal("resubmission_refusal", resubmission_hash, 11, b"")
+
+    # --- Vector 118: address records at sequence 1 under Vector 111's assignments.
+    hosts, _wraps, assignments = vector_111_assignments()
+    absent = sha256(b"\x00")
+    url = ADDRESS_DIRECT_URL.encode()
+    direct = u32(len(url)) + url + u32(32) + absent
+    bridge_url = PUSH_BRIDGE_URL.encode()
+    target = push_vector_bridge_target(INCEPTION_IDENTIFIER)
+    bridged = (
+        u32(len(bridge_url)) + bridge_url + u32(65) + target + ADDRESS_WRAP_KEY.compressed
+    )
+    emit_hex("vector_118.bridge_target", target)
+    emit_hex("vector_118.wrapping_key", ADDRESS_WRAP_KEY.compressed)
+    sequence = 1
+    for label, route in (("direct", direct), ("bridged", bridged)):
+        digest = sha256(
+            b"SCP-CONTEXT-ADDRESS-V3:",
+            genesis_hash,
+            u64(sequence),
+            u32(len(order)),
+            b"".join(assignments[op][0] for op in order),
+            u32(len(route)),
+            route,
+        )
+        record = (
+            genesis_hash
+            + u64(sequence)
+            + u32(len(order))
+            + b"".join(assignments[op][1] for op in order)
+            + u32(len(route))
+            + route
+            + answer_sigs(digest)
+        )
+        assert len(record) == 32 + 8 + 4 + 404 + 4 + len(route) + 4 + 322
+        emit_hex(f"vector_118.{label}.route_field", route)
+        emit_hex(f"vector_118.{label}.address_digest", digest)
+        emit_hex(f"vector_118.{label}.record", record)
 # --- §25.40 Vectors 142-143: headless copyable next-set backups
 # (`09-security-model.md` §9.7.4.1 item 4) ---
 #
@@ -5793,6 +5915,7 @@ def main() -> int:
     emit_context_leaf_leaf()
     emit_join_key_and_carrier()
     emit_submissions()
+    emit_answers_and_address_records()
     emit_headless_backups()
     print("\n".join(_LINES))
     return 0

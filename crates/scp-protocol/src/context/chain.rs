@@ -381,10 +381,7 @@ fn encode_entry(
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(CHAIN_ENTRY_HEADER_LEN + 4 + sigs.len() * RECORD_SIG_LEN);
     fields.write(&mut out);
-    out.extend_from_slice(&u32::try_from(sigs.len()).unwrap_or(u32::MAX).to_be_bytes());
-    for sig in sigs {
-        out.extend_from_slice(&sig);
-    }
+    write_record_sigs(&mut out, sigs);
     out
 }
 
@@ -867,7 +864,7 @@ pub(crate) enum RecordSigListError {
 
 /// Reads `BE32(k) ‖ k × record_sig` (`05-contexts.md` §5.16.5 "Record
 /// signature"), the one reader of every such list: a chain entry's, a
-/// node-list record's, and an address record's. `k` is checked against
+/// node-list record's, a receipt's, a refusal's, and an address record's. `k` is checked against
 /// [`MAX_OPERATORS`] before any signature byte is read, and the signatures
 /// must stand in strictly ascending byte order of operators.
 ///
@@ -898,6 +895,20 @@ pub(crate) fn read_record_sigs(
         sigs.push(sig);
     }
     Ok(sigs)
+}
+
+/// Writes `BE32(k) ‖ k × record_sig` with the `k` record signatures `sigs`
+/// in the order given, the one writer of every list [`read_record_sigs`]
+/// reads. Every record holds at most [`MAX_OPERATORS`] signatures, so `k`
+/// fits a `BE32`.
+pub(crate) fn write_record_sigs(
+    out: &mut Vec<u8>,
+    sigs: impl ExactSizeIterator<Item = [u8; RECORD_SIG_LEN]>,
+) {
+    out.extend_from_slice(&u32::try_from(sigs.len()).unwrap_or(u32::MAX).to_be_bytes());
+    for sig in sigs {
+        out.extend_from_slice(&sig);
+    }
 }
 
 /// Why a record signature does not count.
