@@ -387,7 +387,7 @@ const fn variant_position(action: &scp_protocol::context::governance::Governance
 }
 
 /// One action of each `GovernanceAction` variant, each well formed, aimed at
-/// the members of [`three_field_state`].
+/// the members of [`three_field_cell`].
 fn one_action_per_variant() -> Vec<scp_protocol::context::governance::GovernanceAction> {
     let mut actions = membership_and_role_actions();
     actions.extend(context_wide_actions());
@@ -427,8 +427,14 @@ fn membership_and_role_actions() -> Vec<scp_protocol::context::governance::Gover
                 name: "search".to_owned(),
                 description: "Search outlet".to_owned(),
                 schema: OutletSchema::new(
-                    serde_json::json!({"type": "object"}),
-                    serde_json::json!({"type": "object"}),
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}
+                    }),
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {"hits": {"type": "array"}, "total": {"type": "integer"}}
+                    }),
                 ),
                 implementation_hash: [0; 32],
                 test_vectors: Vec::new(),
@@ -541,7 +547,7 @@ fn context_wide_actions() -> Vec<scp_protocol::context::governance::GovernanceAc
                 },
                 payment_adapters: Vec::new(),
                 pricing_formula: None,
-                payee: admin,
+                payee: admin.clone(),
             },
         },
         A::ApproveSpend {
@@ -551,7 +557,10 @@ fn context_wide_actions() -> Vec<scp_protocol::context::governance::GovernanceAc
         },
         A::LockEconomicPolicy,
         A::ProposeContextMigration {
-            new_context_params: Box::new(ContextParams::for_test()),
+            new_context_params: Box::new(ContextParams {
+                ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
+                ..ContextParams::for_test_by(&admin)
+            }),
             reason: "move".to_owned(),
             grace_period_secs: 60,
             auto_invite: false,
@@ -569,7 +578,12 @@ fn context_wide_actions() -> Vec<scp_protocol::context::governance::GovernanceAc
     ]
 }
 
-const THREE_FIELD_MEMBER: &str = "did:example:member";
+/// The fixture's member. A `did:test:` DID, which an MLS credential accepts
+/// under `testing`, so the reset fixture can give it a leaf.
+const THREE_FIELD_MEMBER: &str = "did:test:three-field-member";
+
+/// The fixture's admin, the proposer and executor of every action.
+const THREE_FIELD_ADMIN: &str = "did:example:admin";
 
 /// The three fields criterion 6 names, as the context holds them.
 fn three_fields(
@@ -587,13 +601,160 @@ fn three_fields(
     )
 }
 
-/// An active context whose three fields all hold values other than their
-/// defaults, so an action that reset one to its default would show, and
-/// whose membership holds [`THREE_FIELD_MEMBER`].
-fn three_field_state(byte: u8) -> PerContextState {
+/// A TLS-serialized MLS `KeyPackage` whose credential names `did`.
+fn three_field_key_package(did: &str) -> Vec<u8> {
+    use openmls::prelude::tls_codec::Serialize as _;
+    let credential = scp_mls::credential::ScpCredential::new(
+        did.to_owned(),
+        None,
+        scp_did::SigningKeyId::Active,
+    )
+    .expect("credential");
+    let (bundle, _signer, _provider) = scp_mls::group::generate_key_package_with_context_params(
+        &credential,
+        &scp_crypto::p256::testing::uncompressed_point_for(did),
+        &scp_clock::SystemClock,
+    )
+    .expect("key package");
+    bundle
+        .key_package()
+        .tls_serialize_detached()
+        .expect("key package bytes")
+}
+
+/// The governance model the fixture of `action` runs under: the signer and
+/// threshold actions need a `Threshold` model with the member as a second
+/// signer, every other action the single-admin model.
+fn three_field_governance(
+    action: &scp_protocol::context::governance::GovernanceAction,
+) -> scp_protocol::context::governance::GovernanceModelConfig {
+    use scp_protocol::context::governance::{GovernanceAction as A, GovernanceModelConfig};
+    match action {
+        A::AddSigner { .. } => GovernanceModelConfig::Threshold {
+            threshold: 1,
+            signers: vec![DID(THREE_FIELD_ADMIN.to_owned())],
+            voting_window_secs: 86_400,
+        },
+        A::RemoveSigner { .. } | A::ModifyThreshold { .. } | A::ReconfigureGovernance { .. } => {
+            GovernanceModelConfig::Threshold {
+                threshold: 1,
+                signers: vec![
+                    DID(THREE_FIELD_ADMIN.to_owned()),
+                    DID(THREE_FIELD_MEMBER.to_owned()),
+                ],
+                voting_window_secs: 86_400,
+            }
+        }
+        _ => GovernanceModelConfig::SingleAdmin {
+            admin_did: DID(THREE_FIELD_ADMIN.to_owned()),
+        },
+    }
+}
+
+/// The state `action`'s executor acts on, beyond the fixture every action
+/// shares: a suspension to restore, a leaf to reset, a set economic policy
+/// to lock, a freeze over two conflicting approved proposals to resolve, a
+/// migration in flight to cancel.
+fn three_field_action_state(
+    state: &mut PerContextState,
+    byte: u8,
+    action: &scp_protocol::context::governance::GovernanceAction,
+) {
+    use scp_protocol::context::governance::GovernanceAction as A;
+    let clock = scp_clock::SystemClock;
+    match action {
+        A::LockEconomicPolicy => {
+            let policy = context_wide_actions()
+                .into_iter()
+                .find_map(|a| match a {
+                    A::SetEconomicPolicy { policy } => Some(policy),
+                    _ => None,
+                })
+                .expect("the list holds a SetEconomicPolicy");
+            state.governance_mut().economic_policy = Some(policy);
+        }
+        A::ResolveConflict {
+            proposal_a,
+            proposal_b,
+            ..
+        } => {
+            state.governance_mut().freeze = Some((*proposal_a, *proposal_b, 1_700_000_000));
+            // Two approved proposals that conflict: one member given two
+            // different roles.
+            for (id, role) in [(*proposal_a, "observer"), (*proposal_b, "admin")] {
+                let proposal = scp_protocol::context::governance::GovernanceProposal {
+                    proposal_id: id,
+                    context_id: ctx_hex(byte),
+                    proposer_did: DID(THREE_FIELD_ADMIN.to_owned()),
+                    action: A::ChangeRole {
+                        did: DID(THREE_FIELD_MEMBER.to_owned()),
+                        new_role: role.to_owned(),
+                    },
+                    status: scp_protocol::context::governance::ProposalStatus::Approved,
+                    created_at: 1_700_000_000,
+                    voting_deadline: 1_700_003_600,
+                    approvals: Vec::new(),
+                    rejections: Vec::new(),
+                    created_at_epoch: None,
+                };
+                state
+                    .governance_mut()
+                    .approved_proposals
+                    .insert(id, (proposal, 1_700_000_000, 1_700_000_000));
+            }
+        }
+        A::RestoreAccess { did, capabilities } => {
+            state
+                .role_state
+                .suspend_capabilities(did.as_ref(), capabilities.iter().cloned())
+                .expect("suspend the capabilities the action restores");
+        }
+        A::ResetMember { did, .. } => {
+            state
+                .add_member_for_test(
+                    did.as_ref(),
+                    Some(&three_field_key_package(did.as_ref())),
+                    &clock,
+                )
+                .expect("the member gets the leaf a reset replaces");
+        }
+        A::CancelContextMigration => {
+            state
+                .handle
+                .transition_to(&scp_protocol::context::ContextState::MigratingOut)
+                .expect("Active to MigratingOut");
+            state.migration_state = Some(scp_runtime_core::context::state::MigrationState {
+                destination_context_id: ctx_hex(byte.wrapping_add(0x80)),
+                reason: "move".to_owned(),
+                grace_period_end: 1_700_003_600,
+                auto_invite: false,
+                proposal_id: [7; 32],
+            });
+        }
+        _ => {}
+    }
+}
+
+/// An active context created through the builder, so it holds a real MLS
+/// group, whose three fields all hold values other than their defaults (an
+/// action that reset one to its default would show), whose ceiling holds
+/// every capability an executor checks under a governed ceiling policy, and
+/// whose roster holds [`THREE_FIELD_ADMIN`] as admin and
+/// [`THREE_FIELD_MEMBER`] as member. `action` picks the governance model and
+/// the state its executor requires to run: a set economic policy for
+/// `LockEconomicPolicy`, a freeze over its two proposals for
+/// `ResolveConflict`, a migration in flight for `CancelContextMigration`.
+/// The fixture's genesis parameters: every capability an executor checks
+/// in the ceiling under a governed policy, `action`'s governance model, and
+/// the three fields at values other than their defaults.
+fn three_field_params(
+    action: &scp_protocol::context::governance::GovernanceAction,
+) -> scp_protocol::context::params::ContextParams {
     use scp_protocol::context::params::{
-        ContextParams, FieldVisibility, MetadataVisibilityPolicy, ProjectionPolicy, ProjectionRule,
+        CeilingPolicy, ContextParams, FieldVisibility, MetadataVisibilityPolicy, ProjectionPolicy,
+        ProjectionRule,
     };
+    use scp_protocol::context::roles::Capability;
 
     let requirements: scp_protocol::trust::CapabilityRequirements = vec![
         scp_protocol::trust::RawCapabilityRequirement {
@@ -609,7 +770,26 @@ fn three_field_state(byte: u8) -> PerContextState {
     ]
     .try_into()
     .expect("valid list");
-    let params = ContextParams {
+    ContextParams {
+        ceiling: vec![
+            Capability::MessagesRead,
+            Capability::MessagesWrite,
+            Capability::OutletQueryAll,
+            Capability::OutletCallAll,
+            Capability::OutletRegister,
+            Capability::MemberInvite,
+            Capability::MemberRemove,
+            Capability::RoleAssign,
+            Capability::GovernancePropose,
+            Capability::GovernanceVote,
+            Capability::ContextClose,
+            Capability::ChildContextCreate,
+            Capability::OutletInterface,
+            Capability::MemberBan,
+            Capability::MetadataEdit,
+        ],
+        ceiling_policy: CeilingPolicy::Governed,
+        governance: three_field_governance(action),
         capability_requirements: requirements,
         metadata_visibility: MetadataVisibilityPolicy {
             member_count: FieldVisibility::MemberOnly,
@@ -620,7 +800,38 @@ fn three_field_state(byte: u8) -> PerContextState {
             overrides: Vec::new(),
         }),
         ..ContextParams::for_test()
-    };
+    }
+}
+
+async fn three_field_cell(
+    byte: u8,
+    deps: &ActorDeps,
+    action: &scp_protocol::context::governance::GovernanceAction,
+) -> ClassSCell {
+    use scp_protocol::context::params::ContextParams;
+    use scp_protocol::context::roles::ContextRoleState;
+
+    let params = three_field_params(action);
+    // The builder refuses a projection policy outside a broadcast context,
+    // and only an encrypted context has the MLS group the membership and key
+    // executors need, so the builder creates the group under the params
+    // without the policy, and the handle then holds the params with it.
+    let wrapping = scp_protocol::crypto::sender_keys::generate_wrapping_keypair().0;
+    let (_, owned) = deps
+        .create_context(
+            ctx_hex(byte),
+            ContextParams {
+                projection_policy: None,
+                ..params.clone()
+            },
+            scp_runtime_core::context::builder::ContextCreator {
+                did: THREE_FIELD_ADMIN,
+                wrapping_public_key: wrapping.as_bytes(),
+            },
+            1_700_000_000,
+        )
+        .await
+        .expect("the builder creates the context");
     let mut state = fresh_state(byte);
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_hex(byte),
@@ -630,24 +841,52 @@ fn three_field_state(byte: u8) -> PerContextState {
         .handle
         .transition_to(&scp_protocol::context::ContextState::Active)
         .expect("transition to Active");
+    state.seed_encrypted_crypto_from_owned(owned.expect("an encrypted context holds a group"));
+
+    let clock = scp_clock::SystemClock;
+    let mut role_state = ContextRoleState::from_genesis(
+        ctx_hex(byte),
+        THREE_FIELD_ADMIN,
+        state.handle.params(),
+        &clock,
+    )
+    .expect("genesis role state");
+    role_state.insert_member_for_test(THREE_FIELD_MEMBER.to_owned());
+    let tokens = role_state
+        .system_assign_role(THREE_FIELD_MEMBER, "member", &clock)
+        .expect("member role");
+    state.role_state = role_state;
+    state.membership.add_member(
+        DID(THREE_FIELD_ADMIN.to_owned()),
+        "admin".to_owned(),
+        Vec::new(),
+    );
     state.membership.add_member(
         DID(THREE_FIELD_MEMBER.to_owned()),
         "member".to_owned(),
-        Vec::new(),
+        tokens,
     );
-    state.role_state.insert_member_for_test(THREE_FIELD_MEMBER);
-    state
+    if let scp_protocol::context::governance::GovernanceModelConfig::Threshold {
+        threshold, ..
+    } = state.handle.params().governance
+    {
+        state.governance_mut().class_s.threshold_value = threshold;
+    }
+
+    three_field_action_state(&mut state, byte, action);
+    ClassSCell::new_for_test(state)
 }
 
 /// Every `GovernanceAction` variant, dispatched through the executor on a
 /// context whose persistence accepts every write, leaves
 /// `capability_requirements`, `metadata_visibility` and `projection_policy`
-/// as they were, whether the action applies or is refused. Nine of the 31
-/// apply on this fixture; the rest are refused by the ceiling, the roster or
-/// the missing MLS group, and a refusal must leave the fields as well.
+/// as they were. Each action gets the fixture its executor needs (the
+/// ceiling, the roster, the MLS group, the governance model and the state it
+/// acts on, see [`three_field_cell`]), so every one of the 31 runs its
+/// executor to success: no variant is left that only a refusal exercised.
 #[tokio::test]
 async fn every_governance_action_leaves_the_three_fields_unchanged() {
-    use scp_protocol::context::governance::{GovernanceProposal, ProposalStatus};
+    use scp_protocol::context::governance::{GovernanceAction, GovernanceProposal, ProposalStatus};
 
     let actions = one_action_per_variant();
     let mut seen = [false; 31];
@@ -656,13 +895,14 @@ async fn every_governance_action_leaves_the_three_fields_unchanged() {
     }
     assert!(seen.iter().all(|s| *s), "one action per variant: {seen:?}");
     assert_eq!(actions.len(), seen.len());
+    let actions_count = actions.len();
 
     let deps = build_deps(Box::new(OkPersistence)).await;
     let proposer = DID("did:example:admin".to_owned());
     let mut applied = std::collections::BTreeSet::new();
     for (byte, action) in (0x40_u8..).zip(actions) {
         let name = action.variant_name();
-        let mut cell = ClassSCell::new_for_test(three_field_state(byte));
+        let mut cell = three_field_cell(byte, &deps, &action).await;
         let before = three_fields(&cell);
         assert!(
             !before.0.is_empty()
@@ -694,13 +934,28 @@ async fn every_governance_action_leaves_the_three_fields_unchanged() {
         };
         let executed = crate::helpers::ExecutedProposal::new(&proposal, &proposer)
             .expect("the action hashes to its proposal id");
+        // The reset executor takes the new leaf's key package, and the
+        // migration executor the bootstrap its caller reserved.
+        let key_package = matches!(proposal.action, GovernanceAction::ResetMember { .. })
+            .then(|| three_field_key_package(THREE_FIELD_MEMBER));
         let outcome = crate::helpers::dispatch_governance_action(
             &mut cell,
             &deps,
             &context_id,
             &executed,
-            None,
-            None,
+            key_package.as_deref(),
+            matches!(
+                proposal.action,
+                GovernanceAction::ProposeContextMigration { .. }
+            )
+            .then(|| {
+                scp_runtime_core::context::shared::governance::MigrationBootstrap::reserve(
+                    &deps,
+                    &context_id,
+                    &proposal.proposal_id,
+                )
+                .expect("reserve the migration bootstrap")
+            }),
         )
         .await;
         if outcome.is_ok() {
@@ -708,13 +963,11 @@ async fn every_governance_action_leaves_the_three_fields_unchanged() {
         }
         assert_eq!(three_fields(&cell), before, "{name} changed a field");
     }
-    // Non-vacuity: the three actions that rewrite the handle's
-    // `ContextParams` applied, so the comparison saw a params write.
-    for name in [
-        "ExtendTtl",
-        "PromoteContext",
-        "ModifyPseudonymRotationPolicy",
-    ] {
-        assert!(applied.contains(name), "{name} applied: {applied:?}");
-    }
+    // Non-vacuity: every variant reached its executor and applied, so the
+    // comparison saw each executor's writes.
+    assert_eq!(
+        applied.len(),
+        actions_count,
+        "every variant applied; the ones that did: {applied:?}"
+    );
 }
