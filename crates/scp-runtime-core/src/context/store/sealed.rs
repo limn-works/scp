@@ -558,6 +558,18 @@ struct RawRow {
     ciphertext: Vec<u8>,
 }
 
+/// How [`SealedStore::close`] ended a store.
+pub(super) enum Closing {
+    /// The connection closed; the body dropped with its keys.
+    Closed,
+    /// The close failed before the connection's end, which stays open with
+    /// the body.
+    Kept(Box<SealedStore>, ContextStoreError),
+    /// The connection was leaked with its file lock; the body dropped with
+    /// its keys.
+    Leaked(ContextStoreError),
+}
+
 /// The synchronous body of a running context's sealed store (module
 /// documentation above). Every method blocks on `SQLite` file work, so only
 /// the parent module calls it, and only from `spawn_blocking`.
@@ -898,27 +910,33 @@ impl SealedStore {
         conn.close_or_leak()
     }
 
-    /// Truncates the write-ahead log and closes the connection through its
-    /// guard, so the fence stops tracking it; every later operation returns
-    /// [`ContextStoreError::StoreClosed`]. It never fences the fence. A store
+    /// Truncates the write-ahead log, then ends the connection through
+    /// [`GuardedConnection::close_or_leak`], so the fence stops tracking it,
+    /// and drops the body with its keys. It never fences the fence. A store
     /// already closed, or whose fence has begun, skips the truncate and runs
-    /// no `SQLCipher` code: `GuardedConnection::close` then returns `Ok`, and
-    /// after the fence has begun it leaks the connection instead of closing
-    /// it (`17-persistence-and-storage.md` §17.6).
+    /// no `SQLCipher` code; after the fence has begun, `close_or_leak` leaks
+    /// the connection with its lock and this reports the leak
+    /// (`17-persistence-and-storage.md` §17.6).
     ///
-    /// # Errors
-    ///
-    /// [`ContextStoreError::WalNotTruncated`] and the `SQLite` errors of the
-    /// truncate, after which the connection stays open;
-    /// [`ContextStoreError::Connection`] when the connection's lock was
-    /// poisoned or `SQLite` refuses to close it.
-    pub(super) fn close(&self) -> Result<(), ContextStoreError> {
-        match self.guard() {
-            Ok(conn) => Self::truncate_wal(&conn)?,
-            Err(ContextStoreError::StoreClosed) => {}
-            Err(other) => return Err(other),
+    /// It returns [`Closing::Kept`] with the body when the truncate failed or
+    /// the connection's lock was poisoned, so the connection stays open, and
+    /// [`Closing::Leaked`] with [`ContextStoreError::Connection`] when
+    /// `SQLite` refused the close or the fence had begun.
+    pub(super) fn close(self: Box<Self>) -> Closing {
+        let truncated = match self.conn.lock() {
+            Ok(conn) => Self::truncate_wal(&conn),
+            // A closed connection has nothing to truncate, and after the
+            // fence `close_or_leak` reports the leak.
+            Err(PoolsError::Closed | PoolsError::ProcessExiting) => Ok(()),
+            Err(other) => Err(pools(other)),
+        };
+        if let Err(error) = truncated {
+            return Closing::Kept(self, error);
         }
-        self.conn.close().map_err(pools)
+        match (*self).end_connection() {
+            ConnectionEnd::Closed => Closing::Closed,
+            ConnectionEnd::Leaked(error) => Closing::Leaked(ContextStoreError::Connection(error)),
+        }
     }
 
     /// Opens the file at `path` under `fence` for a new store and refuses a
