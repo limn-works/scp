@@ -43,6 +43,102 @@ use crate::context::roles::{Capability, CapabilityCeiling, RoleDefinition};
 use crate::node::key_events::encode_key_event_frame;
 use crate::test_kel::{Identity, TestResult, incept};
 
+/// Every [`EventType`] variant. The macro also builds a `match` over the
+/// same names with no catch-all arm, so a variant missing from the list does
+/// not compile.
+fn every_event_type() -> Vec<EventType> {
+    macro_rules! exhaustive_list {
+        ($($variant:ident),+ $(,)?) => {{
+            let _exhaustive = |event_type: EventType| match event_type {
+                $(EventType::$variant => ()),+
+            };
+            vec![$(EventType::$variant),+]
+        }};
+    }
+    exhaustive_list![
+        ContextCreated,
+        ContextClosing,
+        ContextClosed,
+        ContextExpired,
+        MemberJoined,
+        MemberLeft,
+        RoleAssigned,
+        TokenRevoked,
+        MessageSent,
+        OutletRegistered,
+        OutletUpdated,
+        OutletInvoked,
+        OutletVerified,
+        OutletInterfaceEstablished,
+        GovernanceAction,
+        ConsistencyCheckpoint,
+        AbsenceProofRequested,
+        MemberBlocked,
+        KeyEpochAdvance,
+        MediaSessionStarted,
+        MediaSessionEnded,
+        PaymentReceived,
+        EconomicPolicyChanged,
+        EconomicPolicyApplied,
+        SpendingUcanGranted,
+        SpendingUcanRevoked,
+        GovernanceProposalCreated,
+        GovernanceVoteCast,
+        GovernanceVoteWithdrawn,
+        GovernanceProposalResolved,
+        GovernanceConflictDetected,
+        GovernanceConflictResolved,
+        GovernanceDeadlockRecovery,
+        GovernanceActionExecuted,
+        ProvenanceAttached,
+        ProvenanceReceived,
+        AdminTransferred,
+        CeilingModified,
+        CeilingModificationPending,
+        ThresholdModified,
+        SignerAdded,
+        SignerRemoved,
+        ChildContextCreated,
+        ContextPromoted,
+        ContentKeysRotated,
+        MemberReset,
+        MemberSuspended,
+        MemberSuspendedAll,
+        MemberUnblocked,
+        AccessRestored,
+        GovernanceReconfigured,
+        GovernanceFreezeExpired,
+        HardRateLimitModified,
+        EconomicPolicyLocked,
+        ContextMigrationStarted,
+        OutletRemoved,
+        PruningPolicyModified,
+        CommitBroadcasted,
+        CommitBroadcastPending,
+        ContextTombstoned,
+        ContextMigrationCancelled,
+        TtlExtended,
+        TtlExtensionRejected,
+        AccessRevoked,
+        SpendApproved,
+        PaymentCaptureFailed,
+        ConsequenceTriggered,
+        ConsequenceEnforced,
+        ConsequenceEnforcementFailed,
+        ConsequenceEscalatedToSuspendAll,
+        CommitBroadcastSucceeded,
+        CommitBroadcastFailed,
+        RecoveryEpochAdvanced,
+        AppBound,
+        AppUnbound,
+        CrossContextOutletInvoked,
+        CrossContextDivergenceMarker,
+        PseudonymRotationPolicyModified,
+        Checkpoint,
+        KeyPositionRecorded,
+    ]
+}
+
 /// An identifier that is not a key-event identity: a committer or a member
 /// whose own position no test advances.
 fn member(byte: u8) -> Identifier {

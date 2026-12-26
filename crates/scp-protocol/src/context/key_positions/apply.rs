@@ -4,7 +4,6 @@
 //! Divergence), ranking under §9.7.4.2 R6, Re-attach, status, staging and the
 //! pending cap.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use scp_did::Identifier;
@@ -58,8 +57,9 @@ impl KeyPositions {
     /// In order, it refuses a created epoch above 2^53 − 1, resolves the
     /// committer from the sending-epoch tree by the sender leaf index, runs
     /// the key-position class check, checks the advance count and byte
-    /// total before any body is decoded, applies each advance, and checks
-    /// the pending cap after the last. The committer's `member:invite` grant
+    /// total before any body is decoded, applies each advance, and, when an
+    /// advance staged a position, checks the committer's pending cap after
+    /// the last. The committer's `member:invite` grant
     /// is read from `governance`, suspension included.
     ///
     /// # Errors
@@ -108,6 +108,7 @@ impl KeyPositions {
                 tree: commit.tree,
                 before: self,
             };
+            let mut staged = false;
             for (index, body) in commit.advances.iter().enumerate() {
                 let advance = KeyHistoryAdvance::decode(body)
                     .map_err(|source| KeyAdvanceError::Decode { index, source })?;
@@ -116,12 +117,14 @@ impl KeyPositions {
                 if !holds_leaf && !grants_invite {
                     return Err(KeyAdvanceError::NeedsMemberInvite { identifier });
                 }
-                next.advance(&view, advance.frame(), identifier, holds_leaf)?;
+                staged |= next.advance(&view, advance.frame(), identifier, holds_leaf)?;
                 if !order.contains(&identifier) {
                     order.push(identifier);
                 }
             }
-            next.check_pending_cap(commit.tree, commit.sending_epoch)?;
+            if staged {
+                next.check_pending_cap(committer, commit.tree, commit.sending_epoch)?;
+            }
         }
         let derived_leaves = order
             .iter()
@@ -140,14 +143,15 @@ impl KeyPositions {
         })
     }
 
-    /// Applies one advance's frame to the position of `identifier`.
+    /// Applies one advance's frame to the position of `identifier`, and
+    /// returns whether it staged the position.
     fn advance(
         &mut self,
         view: &CommitView<'_>,
         frame: &KeyEventFrame<'_>,
         identifier: Identifier,
         holds_leaf: bool,
-    ) -> Result<(), KeyAdvanceError> {
+    ) -> Result<bool, KeyAdvanceError> {
         let key = identifier.to_string();
         let before = view.before.position(&identifier);
         let Some(entry) = self.entries.get_mut(&key) else {
@@ -160,50 +164,52 @@ impl KeyPositions {
             set_heads(&mut entry, view.epochs, before, vec![Arc::new(chain)], None)?;
             stage(&mut entry.position, view)?;
             self.entries.insert(key, entry);
-            return Ok(());
+            return Ok(true);
         };
         if held(&entry.position, view.tree, view.epochs.sending) {
             attach(entry, view, before, frame)?;
             if !holds_leaf {
                 stage(&mut entry.position, view)?;
             }
-        } else {
-            // Re-presentation: the position exists and is not held. Any
-            // earlier `presented` is replaced.
-            let chain = incept(identifier, frame)?;
-            set_presented(entry, vec![Arc::new(chain)])?;
-            stage(&mut entry.position, view)?;
-            reattach(entry, view.epochs, before)?;
+            return Ok(!holds_leaf);
         }
-        Ok(())
+        // Re-presentation: the position exists and is not held. Any earlier
+        // `presented` is replaced.
+        let chain = incept(identifier, frame)?;
+        set_presented(entry, vec![Arc::new(chain)])?;
+        stage(&mut entry.position, view)?;
+        reattach(entry, view.epochs, before)?;
+        Ok(true)
     }
 
-    /// The pending cap: after the Commit's last advance, no `staged_by`
-    /// stages more than `MAX_PENDING_POSITIONS` positions pending in the
-    /// sending epoch (§9.7.1). Each stager has its own cap. It reads
-    /// `pending_since`, `staged_by`, the tree and the epoch, and nothing
-    /// else.
-    fn check_pending_cap(&self, tree: &EpochTree, epoch: u64) -> Result<(), KeyAdvanceError> {
-        let mut counts: BTreeMap<String, (Identifier, usize)> = BTreeMap::new();
-        for entry in self.entries.values() {
-            let position = &entry.position;
-            if let Some(staged_by) = position
-                .staged_by()
-                .filter(|_| pending(position, tree, epoch))
-            {
-                let slot = counts
-                    .entry(staged_by.to_string())
-                    .or_insert((*staged_by, 0));
-                slot.1 = slot.1.saturating_add(1);
-            }
+    /// The pending cap of a Commit that stages a position: after its last
+    /// advance, more than `MAX_PENDING_POSITIONS` positions pending in the
+    /// sending epoch with `committer` as `staged_by` refuse it (§9.7.1,
+    /// "Pending cap"). A Commit that stages nothing is never checked, so
+    /// another stager's count above the cap refuses none of its Commits. It
+    /// reads `pending_since`, `staged_by`, the tree and the epoch, and
+    /// nothing else.
+    fn check_pending_cap(
+        &self,
+        committer: Identifier,
+        tree: &EpochTree,
+        epoch: u64,
+    ) -> Result<(), KeyAdvanceError> {
+        let count = self
+            .entries
+            .values()
+            .filter(|entry| {
+                entry.position.staged_by() == Some(&committer)
+                    && pending(&entry.position, tree, epoch)
+            })
+            .count();
+        if count > MAX_PENDING_POSITIONS {
+            return Err(KeyAdvanceError::PendingCap {
+                staged_by: committer,
+                count,
+            });
         }
-        match counts
-            .into_values()
-            .find(|(_, count)| *count > MAX_PENDING_POSITIONS)
-        {
-            Some((staged_by, count)) => Err(KeyAdvanceError::PendingCap { staged_by, count }),
-            None => Ok(()),
-        }
+        Ok(())
     }
 }
 
