@@ -186,9 +186,12 @@ pub(crate) enum SealLabel {
     EvidenceChunk,
     /// A founding confirmation (§5.16.7, "Founding confirmation").
     Founding,
-    /// A close notice (§5.16.7, "Close notice").
-    #[cfg(test)]
+    /// A close notice (§5.16.7, "Close notice"), or the first blob of one
+    /// larger than one blob.
     Close,
+    /// A chunk of a close notice larger than one blob (§5.16.7, "Records
+    /// larger than one blob"), so a chunk opens under no head-route label.
+    CloseChunk,
 }
 
 impl SealLabel {
@@ -203,8 +206,8 @@ impl SealLabel {
             Self::Evidence => b"SCP-CONTEXT-EVIDENCE-SEAL-V1",
             Self::EvidenceChunk => b"SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1",
             Self::Founding => b"SCP-CONTEXT-FOUNDING-SEAL-V1",
-            #[cfg(test)]
             Self::Close => b"SCP-CONTEXT-CLOSE-SEAL-V1",
+            Self::CloseChunk => b"SCP-CONTEXT-CLOSE-CHUNK-SEAL-V1",
         }
     }
 }

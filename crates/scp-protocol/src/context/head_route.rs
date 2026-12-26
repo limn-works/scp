@@ -21,12 +21,18 @@ use scp_crypto::p256::{P256Error, SIGNATURE_LEN, verify_prehash_strict};
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
-use super::chain::{ChainError, ReceivedChainEntry};
+use super::acceptance::OperatorStates;
+use super::chain::{ChainError, HostKeyStanding, ReceivedChainEntry};
+use super::genesis::{MAX_OPERATORS, OperatorSet};
+use super::host_assignment::{HOST_ASSIGNMENT_LEN, HostAssignment, HostAssignmentError};
 use super::join_key::{JoinKey, JoinKeyError, JoinKeySeal, SealLabel};
 use super::record_carrier::{
-    CarrierError, FoundingEvidenceKind, RecordSeal, RecordSealError, sealed,
+    CarrierError, CarrierKind, CloseNoticeKind, FoundingEvidenceKind, HeadCheck, HeadRefusal,
+    RecordSeal, RecordSealError, sealed,
 };
+use super::submission::{ItemBytes, ItemTooLong, check_item_len};
 use crate::bytes::Reader;
 use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at};
 
@@ -132,10 +138,10 @@ pub enum HeadRouteError {
     AssignmentOrder,
     /// An assignment does not decode.
     #[error("assignment: {0}")]
-    Assignment(super::host_assignment::HostAssignmentError),
+    Assignment(HostAssignmentError),
     /// A close notice's item is longer than `MAX_ITEM_BYTES`.
     #[error("item: {0}")]
-    ItemTooLong(super::submission::ItemTooLong),
+    ItemTooLong(ItemTooLong),
     /// The signer's key could not be read from the key state handed in.
     #[error("signer key: {0}")]
     Key(AnchoredKeyError),
@@ -522,6 +528,335 @@ impl FoundingConfirmation {
     }
 }
 
+/// What a close notice is built from (§5.16.7, "Close notice").
+pub struct CloseNoticeConfig<'a> {
+    /// The closing Commit's chain entry with its full record-signature set.
+    pub entry: ReceivedChainEntry,
+    /// The closing Commit's item, whose item hash `entry` names.
+    pub item: ItemBytes<'a>,
+    /// The sending epoch's governance leaf key, which opens only the
+    /// closing Commit's leaf block.
+    pub leaf_key: Zeroizing<[u8; 16]>,
+    /// The committer's leaf index in the sending epoch.
+    pub sender_leaf_index: u32,
+    /// The assignment in force at `entry`'s position for each operator that
+    /// signed it, in strictly ascending byte order of operators.
+    pub assignments: Vec<HostAssignment>,
+}
+
+/// A close notice (§5.16.7, "Close notice"):
+///
+/// ```text
+/// close_notice = BE32(len(e)) ‖ e ‖ BE32(len(i)) ‖ i ‖ leaf_key (16) ‖ BE32(sender_leaf_index)
+///                ‖ BE32(m) ‖ m × assignment
+/// ```
+///
+/// The decoder runs none of §5.16.6 check 11, which RCTX-036 owns,
+/// including the comparison of `i`'s item hash with `e`. It holds
+/// `leaf_key` in a `Zeroizing` buffer, so it has no `Clone`, and its
+/// `Debug` prints no key byte.
+pub struct CloseNotice {
+    entry: ReceivedChainEntry,
+    item: Vec<u8>,
+    leaf_key: Zeroizing<[u8; 16]>,
+    sender_leaf_index: u32,
+    assignments: Vec<HostAssignment>,
+}
+
+impl std::fmt::Debug for CloseNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloseNotice")
+            .field("position", &self.entry.fields().position)
+            .field("item_len", &self.item.len())
+            .field("sender_leaf_index", &self.sender_leaf_index)
+            .field("assignments", &self.assignments.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CloseNotice {
+    /// A close notice of `config`.
+    ///
+    /// # Errors
+    ///
+    /// [`HeadRouteError::TooManyAssignments`] past `MAX_OPERATORS`
+    /// assignments, and [`HeadRouteError::AssignmentOrder`] unless their
+    /// operators stand in strictly ascending byte order.
+    pub fn new(config: CloseNoticeConfig<'_>) -> Result<Self, HeadRouteError> {
+        check_assignments(&config.assignments)?;
+        Ok(Self {
+            entry: config.entry,
+            item: config.item.as_slice().to_vec(),
+            leaf_key: config.leaf_key,
+            sender_leaf_index: config.sender_leaf_index,
+            assignments: config.assignments,
+        })
+    }
+
+    /// Reads a close notice.
+    ///
+    /// # Errors
+    ///
+    /// [`HeadRouteError::Truncated`] naming the field the bytes end in;
+    /// [`HeadRouteError::EntryLength`] and [`HeadRouteError::Entry`] for
+    /// `e`; [`HeadRouteError::ItemTooLong`] for `len(i)` past
+    /// `MAX_ITEM_BYTES`, before any item byte is read;
+    /// [`HeadRouteError::TooManyAssignments`] for `m` past `MAX_OPERATORS`,
+    /// before any assignment byte is read; [`HeadRouteError::Assignment`];
+    /// [`HeadRouteError::AssignmentOrder`]; and
+    /// [`HeadRouteError::TrailingBytes`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, HeadRouteError> {
+        let mut reader = Reader::new(bytes);
+        let entry_len = reader
+            .be32()
+            .ok_or(HeadRouteError::Truncated(HeadRouteField::EntryLength))?;
+        let entry_bytes = usize::try_from(entry_len)
+            .ok()
+            .and_then(|len| reader.take(len))
+            .ok_or(HeadRouteError::Truncated(HeadRouteField::Entry))?;
+        let entry = ReceivedChainEntry::decode(entry_bytes).map_err(HeadRouteError::Entry)?;
+        let item_len = reader
+            .be32()
+            .ok_or(HeadRouteError::Truncated(HeadRouteField::ItemLength))?;
+        let item_len = usize::try_from(item_len)
+            .map_err(|_| HeadRouteError::ItemTooLong(ItemTooLong(usize::MAX)))?;
+        check_item_len(item_len).map_err(HeadRouteError::ItemTooLong)?;
+        let item = reader
+            .take(item_len)
+            .ok_or(HeadRouteError::Truncated(HeadRouteField::Item))?
+            .to_vec();
+        let leaf_key = Zeroizing::new(
+            reader
+                .array()
+                .ok_or(HeadRouteError::Truncated(HeadRouteField::LeafKey))?,
+        );
+        let sender_leaf_index = reader
+            .be32()
+            .ok_or(HeadRouteError::Truncated(HeadRouteField::SenderLeafIndex))?;
+        let assignments = read_assignments(&mut reader)?;
+        if reader.remaining() != 0 {
+            return Err(HeadRouteError::TrailingBytes(reader.remaining()));
+        }
+        Ok(Self {
+            entry,
+            item,
+            leaf_key,
+            sender_leaf_index,
+            assignments,
+        })
+    }
+
+    /// The notice's bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let entry = self.entry.encode();
+        let assignments = self.assignment_field();
+        let mut out =
+            Vec::with_capacity(4 + entry.len() + 4 + self.item.len() + 16 + 4 + assignments.len());
+        write_entry(&mut out, &entry);
+        // `new` and `decode` bound the item by `MAX_ITEM_BYTES`, which fits a `BE32`.
+        out.extend_from_slice(
+            &u32::try_from(self.item.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        out.extend_from_slice(&self.item);
+        out.extend_from_slice(self.leaf_key.as_ref());
+        out.extend_from_slice(&self.sender_leaf_index.to_be_bytes());
+        out.extend_from_slice(&assignments);
+        out
+    }
+
+    /// `BE32(m) ‖ m × assignment`, the second field of the notice's `A`.
+    pub(crate) fn assignment_field(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + HOST_ASSIGNMENT_LEN * self.assignments.len());
+        // `new` and `decode` bound `m` by `MAX_OPERATORS`.
+        out.extend_from_slice(
+            &u32::try_from(self.assignments.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        for assignment in &self.assignments {
+            out.extend_from_slice(&assignment.encode());
+        }
+        out
+    }
+
+    /// The closing Commit's chain entry `e`.
+    #[must_use]
+    pub const fn entry(&self) -> &ReceivedChainEntry {
+        &self.entry
+    }
+
+    /// The closing Commit's item `i`.
+    #[must_use]
+    pub fn item(&self) -> &[u8] {
+        &self.item
+    }
+
+    /// The sending epoch's governance leaf key.
+    #[must_use]
+    pub fn leaf_key(&self) -> &[u8; 16] {
+        &self.leaf_key
+    }
+
+    /// The committer's leaf index in the sending epoch.
+    #[must_use]
+    pub const fn sender_leaf_index(&self) -> u32 {
+        self.sender_leaf_index
+    }
+
+    /// The assignments, in strictly ascending byte order of operators.
+    #[must_use]
+    pub fn assignments(&self) -> &[HostAssignment] {
+        &self.assignments
+    }
+}
+
+/// Refuses more than `MAX_OPERATORS` assignments, or operators out of
+/// strictly ascending byte order (which also refuses an operator twice).
+fn check_assignments(assignments: &[HostAssignment]) -> Result<(), HeadRouteError> {
+    if assignments.len() > MAX_OPERATORS {
+        return Err(HeadRouteError::TooManyAssignments(
+            u32::try_from(assignments.len()).unwrap_or(u32::MAX),
+        ));
+    }
+    if assignments
+        .windows(2)
+        .any(|pair| pair[0].operator.as_bytes() >= pair[1].operator.as_bytes())
+    {
+        return Err(HeadRouteError::AssignmentOrder);
+    }
+    Ok(())
+}
+
+/// Reads `BE32(m) ‖ m × assignment`, comparing `m` with `MAX_OPERATORS`
+/// before any assignment byte is read.
+fn read_assignments(reader: &mut Reader<'_>) -> Result<Vec<HostAssignment>, HeadRouteError> {
+    let count = reader
+        .be32()
+        .ok_or(HeadRouteError::Truncated(HeadRouteField::AssignmentCount))?;
+    let count_usize = usize::try_from(count)
+        .ok()
+        .filter(|count| *count <= MAX_OPERATORS)
+        .ok_or(HeadRouteError::TooManyAssignments(count))?;
+    let mut assignments = Vec::with_capacity(count_usize);
+    for _ in 0..count_usize {
+        let bytes = reader
+            .take(HOST_ASSIGNMENT_LEN)
+            .ok_or(HeadRouteError::Truncated(HeadRouteField::Assignment))?;
+        assignments.push(HostAssignment::decode(bytes).map_err(HeadRouteError::Assignment)?);
+    }
+    check_assignments(&assignments)?;
+    Ok(assignments)
+}
+
+/// The two fields of a close notice's `A`, `e` and `BE32(m) ‖ m ×
+/// assignment`, as slices of the reassembled `R`, or `None` when `R` does
+/// not frame as a close notice. The carrier compares them with the first
+/// blob's `A` without holding `R` twice; the caller decodes `R` after.
+pub(crate) fn close_notice_head_fields(record: &[u8]) -> Option<[&[u8]; 2]> {
+    let mut reader = Reader::new(record);
+    let entry = reader.var()?;
+    reader.var()?;
+    reader.take(16 + 4)?;
+    let assignments = reader.rest();
+    let count = usize::try_from(u32::from_be_bytes(*assignments.first_chunk::<4>()?)).ok()?;
+    (assignments.len() == HOST_ASSIGNMENT_LEN.checked_mul(count)?.checked_add(4)?)
+        .then_some([entry, assignments])
+}
+
+/// A close notice's check on `A` before any chunk.
+///
+/// Source: §5.16.7, "Records larger than one blob", and §5.16.6 check 11's
+/// signature part: `e` names the
+/// reader's `genesis_hash`; the assignments stand in strictly ascending
+/// byte order of operators; and `e`'s record signatures come from at least
+/// `operator_threshold` distinct operators of the reader's baseline
+/// `operator_set`, each verifying as log-anchored evidence under the host
+/// key the notice's assignment for its operator names. A signature whose
+/// host key its operator's log marks `Compromised` is not counted, because
+/// the reader did not first see the notice (§5.16.5, "Attribution").
+#[derive(Debug, Clone, Copy)]
+pub struct CloseNoticeCheck<'a> {
+    /// The reader's context's `genesis_hash`.
+    pub genesis_hash: [u8; 32],
+    /// The reader's baseline operator set.
+    pub operator_set: &'a OperatorSet,
+    /// The reader's adopted key state of each operator.
+    pub operator_states: &'a OperatorStates,
+}
+
+impl CloseNoticeCheck<'_> {
+    /// Runs the check on `e` and the notice's assignments.
+    ///
+    /// # Errors
+    ///
+    /// [`HeadRouteError::OtherContext`], [`HeadRouteError::AssignmentOrder`]
+    /// and [`HeadRouteError::BelowThreshold`].
+    pub(crate) fn check_signers(
+        &self,
+        entry: &ReceivedChainEntry,
+        assignments: &[HostAssignment],
+    ) -> Result<(), HeadRouteError> {
+        if entry.fields().genesis_hash != self.genesis_hash {
+            return Err(HeadRouteError::OtherContext);
+        }
+        check_assignments(assignments)?;
+        let mut counted: Vec<Identifier> = Vec::new();
+        for sig in entry.signatures() {
+            if counted.contains(&sig.operator)
+                || !self.operator_set.operators().contains(&sig.operator)
+            {
+                continue;
+            }
+            let Some(assignment) = assignments
+                .iter()
+                .find(|assignment| assignment.operator == sig.operator)
+            else {
+                continue;
+            };
+            let Some(state) = self.operator_states.get(&sig.operator) else {
+                continue;
+            };
+            if assignment.host_key == sig.host_key
+                && sig
+                    .verify_log_anchored(entry, state)
+                    .is_ok_and(|counted| counted.standing() == HostKeyStanding::Uncompromised)
+            {
+                counted.push(sig.operator);
+            }
+        }
+        let count = u32::try_from(counted.len()).unwrap_or(u32::MAX);
+        let threshold = self.operator_set.operator_threshold();
+        if count < threshold {
+            return Err(HeadRouteError::BelowThreshold {
+                counted: count,
+                threshold,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl sealed::CheckHead for CloseNoticeCheck<'_> {
+    fn check(&self, head_fields: &[Vec<u8>]) -> Result<(), HeadRefusal> {
+        let [entry, assignments] = head_fields else {
+            return Err(HeadRefusal);
+        };
+        let entry = ReceivedChainEntry::decode(entry).map_err(|_| HeadRefusal)?;
+        let mut reader = Reader::new(assignments);
+        let assignments = read_assignments(&mut reader).map_err(|_| HeadRefusal)?;
+        if reader.remaining() != 0 {
+            return Err(HeadRefusal);
+        }
+        self.check_signers(&entry, &assignments)
+            .map_err(|_| HeadRefusal)
+    }
+}
+
+impl HeadCheck<CloseNoticeKind> for CloseNoticeCheck<'_> {}
+
 /// The `N` bytes of `bytes`, which the caller split at `N`.
 fn to_array<const N: usize>(bytes: &[u8]) -> [u8; N] {
     let mut out = [0u8; N];
@@ -610,12 +945,20 @@ impl<'a> HeadRouteSeal<'a> {
     }
 }
 
-/// The label of each part of evidence: EVIDENCE at the head route,
-/// EVIDENCE-CHUNK per chunk.
-pub(crate) const fn evidence_label(part: sealed::Part) -> SealLabel {
-    match part {
-        sealed::Part::Route => SealLabel::Evidence,
-        sealed::Part::Chunk => SealLabel::EvidenceChunk,
+/// The label of each part of a carried kind at the head route: EVIDENCE at
+/// the route and EVIDENCE-CHUNK per chunk for evidence, CLOSE and
+/// CLOSE-CHUNK for a close notice. An invitation bundle travels under its
+/// own HPKE seal (§5.12.3.1), never under a join-time key.
+pub(crate) const fn carried_label(
+    kind: CarrierKind,
+    part: sealed::Part,
+) -> Result<SealLabel, RecordSealError> {
+    match (kind, part) {
+        (CarrierKind::FoundingEvidence, sealed::Part::Route) => Ok(SealLabel::Evidence),
+        (CarrierKind::FoundingEvidence, sealed::Part::Chunk) => Ok(SealLabel::EvidenceChunk),
+        (CarrierKind::CloseNotice, sealed::Part::Route) => Ok(SealLabel::Close),
+        (CarrierKind::CloseNotice, sealed::Part::Chunk) => Ok(SealLabel::CloseChunk),
+        (CarrierKind::InvitationBundle, _) => Err(RecordSealError),
     }
 }
 
@@ -623,27 +966,30 @@ impl sealed::SealBlobs for HeadRouteSeal<'_> {
     fn seal(
         &self,
         _: sealed::Token,
+        kind: CarrierKind,
         part: sealed::Part,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, RecordSealError> {
         self.0
-            .seal(evidence_label(part), plaintext)
+            .seal(carried_label(kind, part)?, plaintext)
             .map_err(|_| RecordSealError)
     }
 
     fn open(
         &self,
         _: sealed::Token,
+        kind: CarrierKind,
         part: sealed::Part,
         sealed: &[u8],
     ) -> Result<Vec<u8>, RecordSealError> {
         self.0
-            .open(evidence_label(part), sealed)
+            .open(carried_label(kind, part)?, sealed)
             .map_err(|_| RecordSealError)
     }
 }
 
 impl RecordSeal<FoundingEvidenceKind> for HeadRouteSeal<'_> {}
+impl RecordSeal<CloseNoticeKind> for HeadRouteSeal<'_> {}
 
 #[cfg(test)]
 mod tests;

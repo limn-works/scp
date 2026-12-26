@@ -58,8 +58,9 @@ impl From<ItemTooLong> for SubmissionError {
 }
 
 /// The one comparison of a length with [`MAX_ITEM_BYTES`]; only
-/// [`ItemBytes::new`], `ItemBuf::new` and `ItemBuf::output` call it.
-const fn check_item_len(len: usize) -> Result<(), ItemTooLong> {
+/// [`ItemBytes::new`], `ItemBuf::new`, `ItemBuf::output` and the close-notice
+/// decoder, before it reads an item byte, call it.
+pub(crate) const fn check_item_len(len: usize) -> Result<(), ItemTooLong> {
     if len > MAX_ITEM_BYTES {
         return Err(ItemTooLong(len));
     }
