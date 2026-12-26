@@ -16,7 +16,7 @@
 //! 32-byte field is that hash and derives the `scp:nls:` routing id. Its
 //! `operator_set` and `rest_digest` recompute `genesis_hash` under the
 //! genesis commitment of `05-contexts.md` §5.16.6, which
-//! [`check_commitment`] decides. Each `assignment` is a host assignment of
+//! `context::genesis::check_commitment` decides. Each `assignment` is a host assignment of
 //! §5.16.5 and each `record_sig` a record signature over `node_list_digest`
 //! under the host key a carried assignment names. An entry is a URL in its
 //! §9.18.2 canonical form and nothing else, in strictly ascending byte

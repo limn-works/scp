@@ -381,7 +381,7 @@ pub struct CommitmentMismatch;
 /// # Errors
 ///
 /// [`CommitmentMismatch`] when the recomputed hash is another.
-pub fn check_commitment(
+pub(crate) fn check_commitment(
     operator_set: &OperatorSet,
     rest_digest: &[u8; 32],
     genesis_hash: &[u8; 32],
