@@ -1071,7 +1071,7 @@
         "RCTX-014",
         "RCTX-016",
         "SCP-335",
-        "SCP-402"
+        "SCP-405"
       ],
       "sources": [
         {
@@ -1558,7 +1558,7 @@
       "blockedBy": [
         "RCTX-020",
         "RCTX-021",
-        "SCP-402"
+        "SCP-405"
       ],
       "sources": [
         {
