@@ -2419,10 +2419,7 @@ pub(crate) fn sign_p256_digest(
 /// # Errors
 ///
 /// [`PlatformError::CustodyError`] when the signature cannot be computed.
-#[cfg(all(
-    feature = "software_platform",
-    any(feature = "file", feature = "sqlite", feature = "testing")
-))]
+#[cfg(feature = "software_platform")]
 pub(crate) fn sign_key_event_digest(
     key: &scp_crypto::p256::P256SecretKey,
     digest: &[u8; 32],
@@ -2494,17 +2491,17 @@ pub(crate) fn p256_key_from_stored(
 ///
 /// # Errors
 ///
-/// [`PlatformError::CustodyError`] when 8 consecutive draws are all invalid
-/// scalars (probability below 2^-256; a broken RNG, never bad luck).
-#[cfg(all(
-    feature = "software_platform",
-    any(feature = "file", feature = "sqlite", feature = "testing")
-))]
+/// [`PlatformError::CustodyError`] when the OS RNG fails, or when 8
+/// consecutive draws are all invalid scalars (probability below 2^-256; a
+/// broken RNG, never bad luck).
+#[cfg(feature = "software_platform")]
 pub(crate) fn generate_p256_os_rng() -> Result<scp_crypto::p256::P256SecretKey, PlatformError> {
     use rand::RngCore as _;
     for _ in 0..8 {
         let mut scalar = zeroize::Zeroizing::new([0u8; 32]);
-        rand::rngs::OsRng.fill_bytes(scalar.as_mut());
+        rand::rngs::OsRng
+            .try_fill_bytes(scalar.as_mut())
+            .map_err(|e| PlatformError::CustodyError(e.to_string()))?;
         if let Ok(key) = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&scalar) {
             return Ok(key);
         }

@@ -1,0 +1,721 @@
+//! The headless copyable next-set custody (`09-security-model.md` §9.7.4.1
+//! item 4, "Headless methods", "The sealing window" and "Restore").
+//!
+//! [`HeadlessBackupCustody`] is the [`NextSetCustody`] of the copyable
+//! methods the headless profile admits beside its floor member: the 3-of-5
+//! Shamir split and the 24-word BIP39 paper backup. One type serves every
+//! method, because the method decides only the codec and the declaration
+//! [`HeadlessBackupConfig::method`] carries.
+//!
+//! A key's scalar leaves the custody only as its method's artifact, through
+//! [`NextSetCustody::seal_backup`], and comes back only through
+//! [`NextSetCustody::restore`], which returns a handle. The codecs are
+//! private to this crate, so no public item returns a scalar:
+//!
+//! ```compile_fail,E0603
+//! use scp_platform::headless_backup::shamir::combine;
+//! ```
+//!
+//! ```compile_fail,E0603
+//! use scp_platform::headless_backup::bip39::decode_24;
+//! ```
+//!
+//! Each beside the public call that reconstructs the same key inside the
+//! custody and returns its handle:
+//!
+//! ```no_run
+//! use scp_platform::headless_backup::HeadlessBackupCustody;
+//! use scp_platform::{
+//!     EncryptedStorage, NextSetCustody, NextSetCustodyError, NextSetKeyHandle, RestoreMaterial,
+//!     RestorePurpose, SHAMIR_SHARE_BYTES,
+//! };
+//! use zeroize::Zeroizing;
+//!
+//! async fn shamir<S: EncryptedStorage + 'static>(
+//!     custody: &HeadlessBackupCustody<S>,
+//!     shares: [Zeroizing<[u8; SHAMIR_SHARE_BYTES]>; 3],
+//!     commitment: [u8; 32],
+//! ) -> Result<NextSetKeyHandle, NextSetCustodyError> {
+//!     let material = RestoreMaterial::Shamir { shares };
+//!     custody.restore(material, commitment, RestorePurpose::Probe).await
+//! }
+//!
+//! async fn paper<S: EncryptedStorage + 'static>(
+//!     custody: &HeadlessBackupCustody<S>,
+//!     words: Zeroizing<String>,
+//!     commitment: [u8; 32],
+//! ) -> Result<NextSetKeyHandle, NextSetCustodyError> {
+//!     let material = RestoreMaterial::Paper { words };
+//!     custody.restore(material, commitment, RestorePurpose::Rotation).await
+//! }
+//! ```
+//!
+//! **Where the key lives.** [`generate`](NextSetCustody::generate) draws
+//! the scalar from the operating system's CSPRNG into a `P256SecretKey`,
+//! whose scalar wipes on drop, and keeps it in process memory. The seal
+//! copies the scalar once into a `Zeroizing` buffer that moves into the
+//! codec task and drops there, then drops the key when it records the
+//! sealed public key. A restore decodes into a `Zeroizing` buffer, builds
+//! a `P256SecretKey` from it, and drops the buffer; that key lives in
+//! process memory until the caller destroys its handle, the custody drops,
+//! or, for a probe, its one probe signature returns. The custody never
+//! clones a `P256SecretKey`.
+//!
+//! **The durable record.** The custody keeps its custody id and each sealed
+//! key's handle and public key under `custody/next_set/{custody_id_hex}`
+//! in the instance store (`17-persistence-and-storage.md` §17.3). It holds
+//! no scalar and no artifact. Reopening the custody over that record returns
+//! the same custody id and still reveals each sealed key, so a holder that
+//! recorded the custody id reads [`NextSetCustodyError::HandleNotFound`]
+//! from this custody as proof of destruction across a restart.
+//!
+//! **Handle ids.** Each `generate` and `restore` draws 64 bits from the
+//! operating system's CSPRNG and draws again on 0 or on an id the custody
+//! holds or records (see [`NextSetKeyHandle`]).
+//!
+//! **One lock.** One `tokio::sync::Mutex` guards the key slots. A seal holds
+//! it from its window check through its record write, so a concurrent seal,
+//! destroy or signature of the same custody waits, and a seal cancelled at
+//! any await leaves the key unsealed and signing nothing.
+
+mod bip39;
+mod shamir;
+
+use std::collections::HashMap;
+
+use rand::RngCore as _;
+use scp_crypto::p256::{P256PublicKey, P256SecretKey};
+use scp_did::CustodyProfile;
+use scp_kel::{
+    CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, ProbeSignature,
+    SigningChange, prerotation_commitment,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use zeroize::Zeroizing;
+
+use crate::encrypted::EncryptedStorage;
+use crate::store_value::{from_stored_value_bytes, sanitize_key_component, to_stored_value_bytes};
+use crate::traits::{
+    ArtifactRefusal, BackupArtifact, BackupRequest, NextSetCustody, NextSetCustodyError,
+    NextSetKeyHandle, PreRotationCustodyKind, RestoreMaterial, RestorePurpose, SHAMIR_SHARE_COUNT,
+    SHAMIR_THRESHOLD, generate_p256_os_rng, sign_key_event_digest,
+};
+
+/// How many times one handle draw retries a CSPRNG value that is 0 or held.
+const HANDLE_DRAWS: usize = 8;
+
+/// What [`HeadlessBackupCustody::open`] builds a custody from
+/// (`.docs/standards/construction.md`: one flat config, every consequential
+/// choice a required field).
+pub struct HeadlessBackupConfig<S: EncryptedStorage> {
+    /// The running SDK's custody profile. [`HeadlessBackupCustody::open`]
+    /// refuses every profile but [`CustodyProfile::Headless`], the one profile
+    /// `09-security-model.md` §9.7.4.1 item 4 offers the copyable methods on.
+    pub profile: CustodyProfile,
+    /// The method and the caller's statement of where its artifact lives.
+    pub method: HeadlessBackupMethod,
+    /// The instance's encrypted store, which holds the durable record.
+    pub store: S,
+    /// Whether to create the custody's record or reopen an existing one.
+    pub record: HeadlessRecord,
+    /// The runtime whose blocking pool runs the codecs.
+    pub runtime: tokio::runtime::Handle,
+}
+
+/// Whether [`HeadlessBackupCustody::open`] creates the custody's record or
+/// reopens it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HeadlessRecord {
+    /// Draw a fresh custody id and write its record.
+    Create,
+    /// Read the record of the custody whose [`custody_id`] a holder recorded.
+    ///
+    /// [`custody_id`]: NextSetCustody::custody_id
+    Reopen {
+        /// The custody id the holder recorded beside its handles.
+        custody_id: [u8; 16],
+    },
+}
+
+/// The copyable method a [`HeadlessBackupCustody`] seals by.
+///
+/// Each arm carries the caller's statement of where the method's artifact
+/// resides, which the method's condition in `09-security-model.md` §9.7.4.1
+/// item 4 reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HeadlessBackupMethod {
+    /// The 3-of-5 Shamir split: where each of the five shares resides, in
+    /// share order.
+    Shamir {
+        /// Each share's domain.
+        shares: [ShareDomain; SHAMIR_SHARE_COUNT],
+    },
+    /// The 24-word BIP39 paper backup: who keeps the words.
+    Paper {
+        /// The words' custodian.
+        custodian: PaperCustodian,
+    },
+}
+
+impl HeadlessBackupMethod {
+    /// The custody kind this method declares.
+    const fn kind(self) -> PreRotationCustodyKind {
+        match self {
+            Self::Shamir { .. } => PreRotationCustodyKind::ShamirSecretSharing,
+            Self::Paper { .. } => PreRotationCustodyKind::PaperBackupBip39,
+        }
+    }
+
+    /// Refuses a declaration under which the method does not conform on
+    /// `Headless` (`09-security-model.md` §9.7.4.1 item 4, "Headless
+    /// methods").
+    fn check(self) -> Result<(), HeadlessBackupError> {
+        match self {
+            Self::Shamir { shares } => {
+                let independent = shares
+                    .iter()
+                    .filter(|domain| **domain == ShareDomain::Independent)
+                    .count();
+                if independent < SHAMIR_THRESHOLD {
+                    return Err(HeadlessBackupError::TooFewIndependentShares { independent });
+                }
+                Ok(())
+            }
+            Self::Paper {
+                custodian: PaperCustodian::UnattendedServer,
+            } => Err(HeadlessBackupError::PaperOnUnattendedServer),
+            Self::Paper {
+                custodian: PaperCustodian::Human,
+            } => Ok(()),
+        }
+    }
+}
+
+/// Where one Shamir share resides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShareDomain {
+    /// Inside the operational host's blast radius: the host, or a store
+    /// whose compromise follows from the host's.
+    OperationalHost,
+    /// In a domain whose compromise is independent of the operational
+    /// host's.
+    Independent,
+}
+
+/// Who keeps a paper backup's words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PaperCustodian {
+    /// A human writes the words down and keeps them.
+    Human,
+    /// The unattended server holds the words, which does not conform.
+    UnattendedServer,
+}
+
+/// Why [`HeadlessBackupCustody::open`] built no custody.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum HeadlessBackupError {
+    /// The profile is not `Headless`, the one profile that offers a copyable
+    /// method.
+    #[error("the copyable next-set methods are offered on the Headless profile only")]
+    NotHeadless,
+    /// Fewer than three Shamir shares reside outside the operational host's
+    /// blast radius, so the host's adversary gathers three.
+    #[error("{independent} Shamir shares reside in independent domains; 3 are required")]
+    TooFewIndependentShares {
+        /// How many shares the config places in an independent domain.
+        independent: usize,
+    },
+    /// A paper backup is human custody, never a substrate the unattended
+    /// server holds.
+    #[error("a paper backup is human custody, never held by the unattended server")]
+    PaperOnUnattendedServer,
+    /// `Create` found a record under the drawn custody id.
+    #[error("a next-set custody record already exists under the drawn id")]
+    RecordExists,
+    /// `Reopen` found no record under the custody id.
+    #[error("no next-set custody record exists under the custody id")]
+    RecordMissing,
+    /// `Reopen` found a record that does not decode, names another custody
+    /// id, or holds a malformed entry.
+    #[error("the next-set custody record is malformed")]
+    RecordMalformed,
+    /// `Reopen` found a record of another custody kind than the config's
+    /// method declares.
+    #[error("the next-set custody record names another custody kind")]
+    RecordMethodMismatch,
+    /// The operating system's CSPRNG failed.
+    #[error("the operating system's CSPRNG failed: {0}")]
+    Unavailable(String),
+    /// The instance store failed. The message carries no key material.
+    #[error("the instance store failed: {0}")]
+    Storage(String),
+}
+
+/// One key the custody holds, by its state in the sealing window.
+enum Slot {
+    /// Generated, not yet sealed: the scalar, in process memory only.
+    Generated(P256SecretKey),
+    /// Sealed: the public key, in memory and in the record.
+    Sealed([u8; 33]),
+    /// Restored under `RestorePurpose::Rotation`: signs both kinds.
+    Restored(P256SecretKey),
+    /// Restored under `RestorePurpose::Probe`: signs one probe.
+    RestoredProbe(P256SecretKey),
+    /// A probe handle whose one signature returned: the public key only.
+    ProbeSpent([u8; 33]),
+}
+
+impl Slot {
+    /// The key's 33-byte compressed point.
+    fn point(&self) -> [u8; 33] {
+        match self {
+            Self::Generated(key) | Self::Restored(key) | Self::RestoredProbe(key) => {
+                key.public_key().to_compressed()
+            }
+            Self::Sealed(point) | Self::ProbeSpent(point) => *point,
+        }
+    }
+}
+
+/// The value under `custody/next_set/{custody_id_hex}`
+/// (`17-persistence-and-storage.md` §17.3).
+#[derive(Serialize, Deserialize)]
+struct RecordValue {
+    custody_id: [u8; 16],
+    kind: PreRotationCustodyKind,
+    sealed: Vec<SealedEntry>,
+}
+
+/// One sealed key of the record.
+#[derive(Serialize, Deserialize)]
+struct SealedEntry {
+    handle: u64,
+    public_key: Vec<u8>,
+}
+
+/// The headless copyable next-set custody (`09-security-model.md` §9.7.4.1
+/// item 4). [`open`](Self::open) builds it; the module docs state where each
+/// copy of a key lives.
+pub struct HeadlessBackupCustody<S: EncryptedStorage> {
+    store: S,
+    runtime: tokio::runtime::Handle,
+    method: HeadlessBackupMethod,
+    custody_id: [u8; 16],
+    record_key: String,
+    slots: Mutex<HashMap<u64, Slot>>,
+}
+
+impl<S: EncryptedStorage> std::fmt::Debug for HeadlessBackupCustody<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeadlessBackupCustody")
+            .field("method", &self.method)
+            .field("custody_id", &lower_hex(&self.custody_id))
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: EncryptedStorage> HeadlessBackupCustody<S> {
+    /// Builds the custody, after checking the profile and the method's
+    /// declaration, and creates or reopens its durable record.
+    ///
+    /// # Errors
+    ///
+    /// - [`HeadlessBackupError::NotHeadless`] off the `Headless` profile.
+    /// - [`HeadlessBackupError::TooFewIndependentShares`] and
+    ///   [`HeadlessBackupError::PaperOnUnattendedServer`] for a declaration
+    ///   under which the method does not conform.
+    /// - [`HeadlessBackupError::RecordExists`] when `Create` finds a record;
+    ///   [`HeadlessBackupError::RecordMissing`],
+    ///   [`HeadlessBackupError::RecordMalformed`] and
+    ///   [`HeadlessBackupError::RecordMethodMismatch`] when `Reopen` finds
+    ///   none, a malformed one, or one of another kind.
+    /// - [`HeadlessBackupError::Storage`] and
+    ///   [`HeadlessBackupError::Unavailable`] when the store or the CSPRNG
+    ///   fails.
+    pub async fn open(config: HeadlessBackupConfig<S>) -> Result<Self, HeadlessBackupError> {
+        let HeadlessBackupConfig {
+            profile,
+            method,
+            store,
+            record,
+            runtime,
+        } = config;
+        if profile != CustodyProfile::Headless {
+            tracing::error!(%profile, "a headless next-set custody was opened off Headless");
+            return Err(HeadlessBackupError::NotHeadless);
+        }
+        method.check()?;
+        let kind = method.kind();
+        let (custody_id, slots) = match record {
+            HeadlessRecord::Create => {
+                let mut custody_id = [0u8; 16];
+                rand::rngs::OsRng
+                    .try_fill_bytes(&mut custody_id)
+                    .map_err(|e| HeadlessBackupError::Unavailable(e.to_string()))?;
+                let key = record_key(&custody_id).map_err(HeadlessBackupError::Storage)?;
+                if store.exists(&key).await.map_err(|e| open_storage(&e))? {
+                    return Err(HeadlessBackupError::RecordExists);
+                }
+                let bytes = encode_record(custody_id, kind, &HashMap::new())
+                    .map_err(HeadlessBackupError::Storage)?;
+                store
+                    .store(&key, &bytes)
+                    .await
+                    .map_err(|e| open_storage(&e))?;
+                (custody_id, HashMap::new())
+            }
+            HeadlessRecord::Reopen { custody_id } => {
+                let key = record_key(&custody_id).map_err(HeadlessBackupError::Storage)?;
+                let bytes = store
+                    .retrieve(&key)
+                    .await
+                    .map_err(|e| open_storage(&e))?
+                    .ok_or(HeadlessBackupError::RecordMissing)?;
+                (custody_id, decode_record(&bytes, custody_id, kind)?)
+            }
+        };
+        let record_key = record_key(&custody_id).map_err(HeadlessBackupError::Storage)?;
+        Ok(Self {
+            store,
+            runtime,
+            method,
+            custody_id,
+            record_key,
+            slots: Mutex::new(slots),
+        })
+    }
+
+    /// Writes the record: every sealed slot, with `sealing` added and
+    /// `removing` left out.
+    async fn write_record(
+        &self,
+        slots: &HashMap<u64, Slot>,
+        sealing: Option<(u64, [u8; 33])>,
+        removing: Option<u64>,
+    ) -> Result<(), NextSetCustodyError> {
+        let mut sealed: HashMap<u64, Slot> = HashMap::new();
+        for (&id, slot) in slots {
+            if let Slot::Sealed(point) = slot
+                && Some(id) != removing
+            {
+                sealed.insert(id, Slot::Sealed(*point));
+            }
+        }
+        if let Some((id, point)) = sealing {
+            sealed.insert(id, Slot::Sealed(point));
+        }
+        let bytes = encode_record(self.custody_id, self.method.kind(), &sealed)
+            .map_err(NextSetCustodyError::Storage)?;
+        self.store
+            .store(&self.record_key, &bytes)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "writing the next-set custody record failed");
+                NextSetCustodyError::Storage(e.to_string())
+            })
+    }
+
+    /// Signs `digest` with the key under `member`: a `Rotation` restore
+    /// signs both kinds; a `Probe` restore signs one probe, giving up its
+    /// scalar before it signs and dropping it once the signature exists.
+    async fn sign_digest(
+        &self,
+        member: &NextSetKeyHandle,
+        digest: &[u8; 32],
+        probe: bool,
+    ) -> Result<[u8; 64], KeyEventSignError> {
+        let mut slots = self.slots.lock().await;
+        let slot = slots
+            .get_mut(&member.id())
+            .ok_or(KeyEventSignError::MemberNotFound)?;
+        match slot {
+            Slot::Restored(key) => Ok(sign_key_event_digest(key, digest)?),
+            Slot::RestoredProbe(_) if probe => {
+                let spent = Slot::ProbeSpent(slot.point());
+                let Slot::RestoredProbe(key) = std::mem::replace(slot, spent) else {
+                    return Err(KeyEventSignError::NotRestored);
+                };
+                drop(slots);
+                let signature = sign_key_event_digest(&key, digest);
+                drop(key);
+                Ok(signature?)
+            }
+            Slot::Generated(_) | Slot::Sealed(_) | Slot::RestoredProbe(_) | Slot::ProbeSpent(_) => {
+                Err(KeyEventSignError::NotRestored)
+            }
+        }
+    }
+}
+
+/// A store failure while opening.
+fn open_storage(error: &crate::PlatformError) -> HeadlessBackupError {
+    tracing::error!(%error, "the next-set custody record could not be read or written");
+    HeadlessBackupError::Storage(error.to_string())
+}
+
+/// `custody/next_set/{custody_id_hex}` (`17-persistence-and-storage.md`
+/// §17.3).
+fn record_key(custody_id: &[u8; 16]) -> Result<String, String> {
+    let hex = lower_hex(custody_id);
+    let component = sanitize_key_component(&hex).map_err(|e| e.to_string())?;
+    Ok(format!("custody/next_set/{component}"))
+}
+
+/// Lowercase hexadecimal of `bytes`.
+fn lower_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        for nibble in [byte >> 4, byte & 0x0F] {
+            out.push(char::from(
+                DIGITS.get(usize::from(nibble)).copied().unwrap_or(b'0'),
+            ));
+        }
+    }
+    out
+}
+
+/// The record's bytes for the sealed slots of `slots`.
+fn encode_record(
+    custody_id: [u8; 16],
+    kind: PreRotationCustodyKind,
+    slots: &HashMap<u64, Slot>,
+) -> Result<Vec<u8>, String> {
+    let mut sealed: Vec<SealedEntry> = slots
+        .iter()
+        .filter_map(|(&handle, slot)| match slot {
+            Slot::Sealed(point) => Some(SealedEntry {
+                handle,
+                public_key: point.to_vec(),
+            }),
+            _ => None,
+        })
+        .collect();
+    sealed.sort_by_key(|entry| entry.handle);
+    to_stored_value_bytes(&RecordValue {
+        custody_id,
+        kind,
+        sealed,
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// The sealed slots of a record, refusing a record that names another
+/// custody id or kind, or holds an entry with handle 0, a repeated handle,
+/// or a public key that is not a valid compressed P-256 point.
+fn decode_record(
+    bytes: &[u8],
+    custody_id: [u8; 16],
+    kind: PreRotationCustodyKind,
+) -> Result<HashMap<u64, Slot>, HeadlessBackupError> {
+    let value: RecordValue =
+        from_stored_value_bytes(bytes).map_err(|_| HeadlessBackupError::RecordMalformed)?;
+    if value.custody_id != custody_id {
+        return Err(HeadlessBackupError::RecordMalformed);
+    }
+    if value.kind != kind {
+        return Err(HeadlessBackupError::RecordMethodMismatch);
+    }
+    let mut slots = HashMap::with_capacity(value.sealed.len());
+    for entry in value.sealed {
+        let point = <[u8; 33]>::try_from(entry.public_key.as_slice())
+            .map_err(|_| HeadlessBackupError::RecordMalformed)?;
+        if entry.handle == 0 || P256PublicKey::from_sec1(&point).is_err() {
+            return Err(HeadlessBackupError::RecordMalformed);
+        }
+        if slots.insert(entry.handle, Slot::Sealed(point)).is_some() {
+            return Err(HeadlessBackupError::RecordMalformed);
+        }
+    }
+    Ok(slots)
+}
+
+/// A fresh handle id: 64 CSPRNG bits, redrawn on 0 or on an id `slots`
+/// holds, which includes every recorded id.
+fn fresh_id(slots: &HashMap<u64, Slot>) -> Result<u64, NextSetCustodyError> {
+    for _ in 0..HANDLE_DRAWS {
+        let mut bytes = [0u8; 8];
+        rand::rngs::OsRng
+            .try_fill_bytes(&mut bytes)
+            .map_err(|e| NextSetCustodyError::Unavailable(e.to_string()))?;
+        let id = u64::from_be_bytes(bytes);
+        if id != 0 && !slots.contains_key(&id) {
+            return Ok(id);
+        }
+    }
+    Err(NextSetCustodyError::Unavailable(
+        "the CSPRNG drew no fresh handle id".into(),
+    ))
+}
+
+/// The artifact of `scalar` under `request`, on the blocking pool.
+fn seal_artifact(
+    request: &BackupRequest,
+    scalar: &[u8; 32],
+) -> Result<BackupArtifact, NextSetCustodyError> {
+    match request {
+        BackupRequest::Shamir => shamir::split(scalar)
+            .map(|shares| BackupArtifact::Shamir { shares })
+            .map_err(|e| NextSetCustodyError::Unavailable(e.to_string())),
+        BackupRequest::Paper => bip39::encode_32(scalar)
+            .map(|words| BackupArtifact::Paper { words })
+            .ok_or_else(|| NextSetCustodyError::Unavailable("the BIP39 word list".into())),
+        BackupRequest::Encrypted { .. } => Err(NextSetCustodyError::MethodNotOffered),
+    }
+}
+
+/// The scalar `material` carries, on the blocking pool.
+fn open_material(material: &RestoreMaterial) -> Result<Zeroizing<[u8; 32]>, NextSetCustodyError> {
+    match material {
+        RestoreMaterial::Shamir { shares } => {
+            shamir::combine(shares).map_err(NextSetCustodyError::ArtifactRefused)
+        }
+        RestoreMaterial::Paper { words } => {
+            bip39::decode_24(words).map_err(NextSetCustodyError::ArtifactRefused)
+        }
+        RestoreMaterial::Encrypted { .. } => Err(NextSetCustodyError::MethodNotOffered),
+    }
+}
+
+/// A blocking-pool task that did not finish.
+fn join_failed(error: &tokio::task::JoinError) -> NextSetCustodyError {
+    tracing::error!(%error, "a next-set codec task did not finish");
+    NextSetCustodyError::Unavailable("the codec task did not finish".into())
+}
+
+impl<S: EncryptedStorage> KeyEventSigner for HeadlessBackupCustody<S> {
+    type Member = NextSetKeyHandle;
+
+    /// Signs the change's digest `D` (the raw arm) with a `Rotation`
+    /// restore's key.
+    async fn sign_change(
+        &self,
+        member: &NextSetKeyHandle,
+        change: &SigningChange,
+    ) -> Result<IndexedSignature, KeyEventSignError> {
+        let signature = self.sign_digest(member, &change.digest(), false).await?;
+        Ok(IndexedSignature::Raw { signature })
+    }
+
+    /// Signs the probe's raw digest (§9.7.4.1 item 5, step d) with a
+    /// restored key, once for a `Probe` restore.
+    async fn sign_probe(
+        &self,
+        member: &NextSetKeyHandle,
+        probe: &CustodyProbe,
+    ) -> Result<ProbeSignature, KeyEventSignError> {
+        let signature = self.sign_digest(member, &probe.raw_digest(), true).await?;
+        Ok(ProbeSignature::raw(signature))
+    }
+}
+
+impl<S: EncryptedStorage> NextSetCustody for HeadlessBackupCustody<S> {
+    async fn generate(&self) -> Result<NextSetKeyHandle, NextSetCustodyError> {
+        let key =
+            generate_p256_os_rng().map_err(|e| NextSetCustodyError::Unavailable(e.to_string()))?;
+        let mut slots = self.slots.lock().await;
+        let id = fresh_id(&slots)?;
+        slots.insert(id, Slot::Generated(key));
+        drop(slots);
+        Ok(NextSetKeyHandle::new(id))
+    }
+
+    async fn reveal_public_key(
+        &self,
+        handle: &NextSetKeyHandle,
+    ) -> Result<[u8; 33], NextSetCustodyError> {
+        match self.slots.lock().await.get(&handle.id()) {
+            None => Err(NextSetCustodyError::HandleNotFound),
+            Some(Slot::Generated(_)) => Err(NextSetCustodyError::BackupNotSealed),
+            Some(slot) => Ok(slot.point()),
+        }
+    }
+
+    async fn destroy(&self, handle: &NextSetKeyHandle) -> Result<(), NextSetCustodyError> {
+        let mut slots = self.slots.lock().await;
+        let id = handle.id();
+        match slots.get(&id) {
+            None => return Err(NextSetCustodyError::HandleNotFound),
+            Some(Slot::Sealed(_)) => self.write_record(&slots, None, Some(id)).await?,
+            Some(_) => {}
+        }
+        slots.remove(&id);
+        drop(slots);
+        Ok(())
+    }
+
+    async fn seal_backup(
+        &self,
+        handle: &NextSetKeyHandle,
+        request: BackupRequest,
+    ) -> Result<BackupArtifact, NextSetCustodyError> {
+        if request.custody_kind() != self.method.kind() {
+            return Err(NextSetCustodyError::MethodNotOffered);
+        }
+        let id = handle.id();
+        let mut slots = self.slots.lock().await;
+        let (scalar, point) = match slots.get(&id) {
+            None => return Err(NextSetCustodyError::HandleNotFound),
+            Some(Slot::Generated(key)) => (key.to_scalar_bytes(), key.public_key().to_compressed()),
+            Some(_) => return Err(NextSetCustodyError::BackupWindowClosed),
+        };
+        let artifact = self
+            .runtime
+            .spawn_blocking(move || seal_artifact(&request, &scalar))
+            .await
+            .map_err(|e| join_failed(&e))??;
+        // The key stays `Generated` until the record names it sealed, so a
+        // failed write leaves it sealable and drops the artifact.
+        self.write_record(&slots, Some((id, point)), None).await?;
+        slots.insert(id, Slot::Sealed(point));
+        drop(slots);
+        Ok(artifact)
+    }
+
+    async fn restore(
+        &self,
+        material: RestoreMaterial,
+        expected_commitment: [u8; 32],
+        purpose: RestorePurpose,
+    ) -> Result<NextSetKeyHandle, NextSetCustodyError> {
+        if material.custody_kind() != self.method.kind() {
+            return Err(NextSetCustodyError::MethodNotOffered);
+        }
+        let scalar = self
+            .runtime
+            .spawn_blocking(move || open_material(&material))
+            .await
+            .map_err(|e| join_failed(&e))??;
+        let key = P256SecretKey::from_scalar_bytes(&scalar)
+            .map_err(|_| NextSetCustodyError::ArtifactRefused(ArtifactRefusal::ScalarOutOfRange))?;
+        drop(scalar);
+        if prerotation_commitment(&key.public_key().to_compressed()) != expected_commitment {
+            return Err(NextSetCustodyError::CommitmentMismatch);
+        }
+        let mut slots = self.slots.lock().await;
+        let id = fresh_id(&slots)?;
+        slots.insert(
+            id,
+            match purpose {
+                RestorePurpose::Rotation => Slot::Restored(key),
+                RestorePurpose::Probe => Slot::RestoredProbe(key),
+            },
+        );
+        drop(slots);
+        Ok(NextSetKeyHandle::new(id))
+    }
+
+    fn custody_kind(&self) -> PreRotationCustodyKind {
+        self.method.kind()
+    }
+
+    fn custody_id(&self) -> [u8; 16] {
+        self.custody_id
+    }
+}
+
+#[cfg(test)]
+#[path = "headless_backup/tests.rs"]
+mod tests;

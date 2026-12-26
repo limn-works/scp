@@ -192,6 +192,8 @@ scp-testing = { path = "../scp-testing" }
 scp-sqlite-pools = { path = "../scp-sqlite-pools", features = ["testing"] }
 # Decodes spec 25 Vector 41's preimage in the next-set custody tests.
 hex = { workspace = true }
+# The any-three-of-five Shamir property (09-security-model.md §9.7.4.1 item 4).
+proptest = "1"
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

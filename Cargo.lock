@@ -5388,6 +5388,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "libsqlite3-sys",
+ "proptest",
  "rand 0.8.8",
  "rmp-serde",
  "rustix",

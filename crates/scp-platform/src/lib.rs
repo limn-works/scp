@@ -80,6 +80,10 @@ pub mod testing;
 // and the SqliteStorage passphrase constructor (`sqlite`).
 #[cfg(any(feature = "file", feature = "sqlite"))]
 pub mod kdf;
+// The headless copyable next-set custody (09-security-model.md §9.7.4.1
+// item 4; SCP-390).
+#[cfg(feature = "software_platform")]
+pub mod headless_backup;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 // Versioned storage envelope + spec §17.3 key conventions. The single source of
