@@ -3990,42 +3990,6 @@ pub(crate) async fn context_governance_propose_on(
     )
 }
 
-/// Per-bridge-instance implementation of
-/// [`Scp::context_governance_modify_capability_requirements`](crate::scp::Scp::context_governance_modify_capability_requirements):
-/// proposes `ModifyCapabilityRequirements` (spec 07 §7.3.4.4) with the
-/// complete new list in `requirements_json`.
-///
-/// # Errors
-///
-/// A malformed list is a validation error with the code
-/// [`ContextParamsError::code`](scp_ffi_common::context_params::ContextParamsError::code)
-/// gives it (7000, 7147, 7148 or 7150); the proposal fails as
-/// [`context_governance_propose_on`] does.
-pub(crate) async fn context_governance_modify_capability_requirements_on(
-    bi: &NapiBridgeInstance,
-    handle: &NapiContextHandle,
-    requirements_json: String,
-    proposer_did: String,
-) -> napi::Result<String> {
-    crate::napi_check_handle!(&bi.core, handle);
-    let action =
-        scp_ffi_common::context_params::modify_capability_requirements_action(&requirements_json)
-            .map_err(|e| {
-            NapiError::from(ScpNapiError::Validation {
-                message: e.to_string(),
-                code: e.code().to_owned(),
-            })
-        })?;
-    let outcome = propose_governance_action_on(bi, handle, action, proposer_did).await?;
-    Ok(
-        scp_ffi_common::governance_result::governance_propose_response(
-            &outcome.proposal.proposal_id,
-            &outcome.status,
-            outcome.execution_result.as_ref(),
-        ),
-    )
-}
-
 /// Validates and proposes a decoded governance action through the
 /// supervisor's governance shim; each caller builds its wire string from
 /// the outcome.

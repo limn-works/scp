@@ -826,10 +826,12 @@ pub struct ContextSnapshot {
     /// snapshot without it fails to decode, so restore never reads an absent
     /// threshold as zero. The signer set it counts is `role_state.signers`.
     pub threshold_value: u32,
-    /// The live capability requirements (spec 07 §7.3.4.4), seeded from
-    /// `context_params` by the creator, held as awaiting by a Welcome
-    /// joiner, and replaced only by `ModifyCapabilityRequirements`.
-    pub capability_requirements: Replicated<scp_protocol::trust::CapabilityRequirements>,
+    /// The live capability requirements (spec 07 §7.3.4.4), seeded from the
+    /// genesis `context_params`. No Commit changes them, so every member, a
+    /// Welcome joiner included, holds the genesis list (`00-open-questions.md`
+    /// "Governance actions for capability requirements, metadata visibility
+    /// and projection policy").
+    pub capability_requirements: scp_protocol::trust::CapabilityRequirements,
     /// Pruning policy override (ADR-030 §6).
     #[serde(default)]
     pub pruning_policy: Option<PruningPolicy>,
@@ -1607,12 +1609,10 @@ pub struct GovernanceClassS {
     /// Validates that each spending UCAN nonce is used at most once, preventing
     /// replay attacks where a valid spending UCAN is resubmitted.
     pub spending_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker<Arc<dyn Clock>>,
-    /// The live capability requirements (spec 07 §7.3.4.4). Admission reads
-    /// this list, never `ContextParams`; only `ModifyCapabilityRequirements`
-    /// replaces it, so the snapshot a Class-S combinator takes restores it.
-    /// A Welcome joiner holds [`Replicated::AwaitingReplication`] until that
-    /// action reaches it.
-    pub capability_requirements: Replicated<scp_protocol::trust::CapabilityRequirements>,
+    /// The live capability requirements (spec 07 §7.3.4.4), which admission
+    /// reads. Every member, a Welcome joiner included, seeds them from the
+    /// genesis `ContextParams`, and no `GovernanceAction` changes them.
+    pub capability_requirements: scp_protocol::trust::CapabilityRequirements,
 }
 
 /// Lossless, `Clone`-able mirror of [`GovernanceClassS`] (ADR-049 §9).
@@ -1641,7 +1641,7 @@ pub(crate) struct GovernanceClassSSnapshot {
     /// `spending_nonce_tracker`, projected via `snapshot_entries`.
     pub(crate) spending_nonce_tracker_entries: HashMap<String, (u64, u64)>,
     /// Mirror of [`GovernanceClassS::capability_requirements`].
-    pub(crate) capability_requirements: Replicated<scp_protocol::trust::CapabilityRequirements>,
+    pub(crate) capability_requirements: scp_protocol::trust::CapabilityRequirements,
 }
 
 #[allow(
@@ -1867,9 +1867,7 @@ impl GovernanceState {
                     context_id.to_owned(),
                     clock,
                 ),
-                capability_requirements: Replicated::Live(
-                    scp_protocol::trust::CapabilityRequirements::default(),
-                ),
+                capability_requirements: scp_protocol::trust::CapabilityRequirements::default(),
             },
         }
     }
@@ -2099,62 +2097,6 @@ pub fn create_governance_engine(
     Ok(GovernanceEngines::new(engine, window, key_resolver))
 }
 
-/// Governance state a member holds, or has not yet read.
-///
-/// A Welcome joiner starts from the genesis `ContextParams`, which record no
-/// governance change made after genesis. A field governance can change is
-/// therefore [`Replicated::AwaitingReplication`] on the joiner until a
-/// governance action sets it, and every reader goes through
-/// [`Replicated::live`], which fails closed, so no reader can mistake the
-/// absent value for the genesis one or for an empty one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Replicated<T> {
-    /// The member's live value.
-    Live(T),
-    /// The member has not applied a governance action that sets the value.
-    AwaitingReplication,
-}
-
-impl<T> Replicated<T> {
-    /// The live value.
-    ///
-    /// # Errors
-    ///
-    /// [`ContextError::InvalidState`] naming `what` and `context_id` while
-    /// the value awaits replication.
-    pub fn live(&self, context_id: &str, what: &str) -> Result<&T, ContextError> {
-        match self {
-            Self::Live(value) => Ok(value),
-            Self::AwaitingReplication => Err(ContextError::InvalidState(format!(
-                "context '{context_id}' has not yet received its live {what}: this member \
-                 joined through a Welcome and no governance action has set them since"
-            ))),
-        }
-    }
-}
-
-/// Says whether the caller of [`fresh_governance_state`] stands at genesis.
-///
-/// At genesis the governance-held state equals the genesis `ContextParams`
-/// by construction; a caller that joins later may find that governance has
-/// already changed it.
-///
-/// `ContextParams` is frozen at genesis, so a governance action after genesis
-/// changes the live state and writes nothing back to `params`. Installing a
-/// genesis value at a later moment would answer from a declaration governance
-/// may have replaced. The outlet registry starts empty on both paths, because
-/// creation refuses genesis outlets.
-#[derive(Clone, Copy, Debug)]
-pub enum OutletRegistrySeed {
-    /// The creator, inside `builder::create_context`, at genesis. No
-    /// governance action has run yet.
-    GenesisDeclaration,
-    /// A Welcome-joiner, inside `Supervisor::build_welcome_joiner_state`, at
-    /// an arbitrary later epoch. It has read no live governance state, so the
-    /// state it cannot verify fails closed until a replicated leaf reaches it.
-    AwaitingLeafReplication,
-}
-
 /// Rejects an `OutletRegistrationTerms` set that
 /// `scp_protocol::context::outlets::registry::register_outlet` would refuse.
 ///
@@ -2240,12 +2182,9 @@ pub fn validate_outlet_registry_set(
 /// proposal/ceiling/economy maps, the matrix-default hard rate limiter, a
 /// 60-second velocity window, and a fresh spending-nonce tracker — differing
 /// only in the already-built `engine`, the initial `last_known_members` roster,
-/// the `context_id`/`clock` the nonce tracker binds, and the `outlet_seed` the
-/// caller states. Extracting the field set here means the two paths cannot
-/// silently DRIFT: a new `GovernanceState` field forces one edit, not two. The
-/// outlet registry is the one field the two paths deliberately differ on, and
-/// [`OutletRegistrySeed`] makes each caller declare which it is rather than
-/// leaving the difference to a literal at the call site. The import/restore
+/// and the `context_id`/`clock` the nonce tracker binds. Extracting the field
+/// set here means the two paths cannot silently DRIFT: a new `GovernanceState`
+/// field forces one edit, not two. The import/restore
 /// paths are deliberately NOT routed through this helper — they populate the
 /// bucket from a persisted snapshot, not from fresh defaults.
 ///
@@ -2258,7 +2197,6 @@ pub fn fresh_governance_state(
     last_known_members: impl IntoIterator<Item = DID>,
     context_id: &str,
     clock: Arc<dyn Clock>,
-    outlet_seed: OutletRegistrySeed,
 ) -> GovernanceState {
     let threshold_value = params.governance.threshold();
     GovernanceState {
@@ -2298,17 +2236,9 @@ pub fn fresh_governance_state(
                 context_id.to_owned(),
                 clock,
             ),
-            // Spec 07 §7.3.4.4: the creator seeds the governance-held list
-            // from the genesis declaration. A Welcome joiner cannot: the
-            // declaration records no `ModifyCapabilityRequirements` made
-            // since, so the joiner's admission check fails closed until one
-            // reaches it, for the reason `OutletRegistrySeed` gives.
-            capability_requirements: match outlet_seed {
-                OutletRegistrySeed::GenesisDeclaration => {
-                    Replicated::Live(params.capability_requirements.clone())
-                }
-                OutletRegistrySeed::AwaitingLeafReplication => Replicated::AwaitingReplication,
-            },
+            // Spec 07 §7.3.4.4: no Commit changes the list, so the creator
+            // and a Welcome joiner both hold the one the genesis `c` carries.
+            capability_requirements: params.capability_requirements.clone(),
         },
     }
 }

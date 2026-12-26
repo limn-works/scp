@@ -1619,9 +1619,8 @@ mod tests {
         }
 
         /// A requirement list that breaks a spec 07 §7.3.4.4 rule refuses
-        /// context creation and a `ModifyCapabilityRequirements` proposal
-        /// with the rule's own code; a valid proposal sets the list
-        /// admission reads.
+        /// context creation with the rule's own code; a valid list the
+        /// creation carries is the list admission reads.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn capability_requirement_refusals_keep_their_codes() {
             use scp_core::trust::challenge::MAX_CAPABILITY_REQUIREMENTS_PER_CONTEXT;
@@ -1647,52 +1646,35 @@ mod tests {
                 MAX_CAPABILITY_REQUIREMENTS_PER_CONTEXT + 1
             ]);
             assert_validation(
-                context_with(&scp, &creator, no_verifier.clone()).await,
+                context_with(&scp, &creator, no_verifier).await,
                 codes::VALID_7150,
             );
             assert_validation(
-                context_with(&scp, &creator, too_many.clone()).await,
+                context_with(&scp, &creator, too_many).await,
                 codes::VALID_7148,
             );
 
-            let params = serde_json::json!({
-                "governance": {"model": "single_admin"},
-                "epochRetention": 8,
-                "outletRegistrationPolicy": {"rules": []},
-                "ceiling": ["messages:read", "messages:write", "governance:propose"],
-                "memoryScope": "ephemeral",
-            })
-            .to_string();
-            let handle = crate::context::context_create_on(&scp.inner, &creator, params)
-                .await
-                .unwrap();
-            let modify = |requirements: serde_json::Value| {
-                crate::context::context_governance_modify_capability_requirements_on(
-                    &scp.inner,
-                    &handle,
-                    requirements.to_string(),
-                    creator.inner.did.clone(),
-                )
-            };
-            assert_validation(modify(no_verifier).await, codes::VALID_7150);
-            assert_validation(modify(too_many).await, codes::VALID_7148);
-            let admit = || {
+            let admit = |context_id: String| {
                 check_capability_requirements_on(
                     &scp.inner,
-                    handle.context_id(),
+                    context_id,
                     creator.inner.did.clone(),
                     "[]".to_owned(),
                     "[]".to_owned(),
                 )
             };
-            admit().await.unwrap();
-            modify(serde_json::json!([requirement(&[creator
-                .inner
-                .did
-                .as_str()])]))
+            let open = context_with(&scp, &creator, serde_json::json!([]))
+                .await
+                .unwrap();
+            admit(open).await.unwrap();
+            let gated = context_with(
+                &scp,
+                &creator,
+                serde_json::json!([requirement(&[creator.inner.did.as_str()])]),
+            )
             .await
             .unwrap();
-            assert_code(admit().await, codes::VALID_7076);
+            assert_code(admit(gated).await, codes::VALID_7076);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

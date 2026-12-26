@@ -177,7 +177,7 @@ pub async fn dispatch(cell: &mut ClassSCell, deps: &ActorDeps, cmd: QueriesComma
             reply,
         } => {
             let answer = helpers::capability_requirements(state);
-            let _ = reply.send(answer);
+            let _ = reply.send(Ok(answer));
             Outcome::ok(())
         }
 

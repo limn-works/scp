@@ -2065,9 +2065,8 @@ mod tests {
         }
 
         /// A requirement list that breaks a spec 07 §7.3.4.4 rule refuses
-        /// context creation and a `ModifyCapabilityRequirements` proposal
-        /// with the rule's own code; a valid proposal sets the list
-        /// admission reads.
+        /// context creation with the rule's own code; a valid list the
+        /// creation carries is the list admission reads.
         #[test]
         fn capability_requirement_refusals_keep_their_codes() {
             use scp_core::trust::challenge::MAX_CAPABILITY_REQUIREMENTS_PER_CONTEXT;
@@ -2102,41 +2101,14 @@ mod tests {
                     codes::VALID_7148,
                 );
 
-                let params = PyDict::new(py);
-                params
-                    .set_item("ceiling", vec!["messages:read", "governance:propose"])
-                    .unwrap();
-                params
-                    .set_item(
-                        "governance",
-                        crate::runtime::single_admin_governance_for_test(py),
-                    )
-                    .unwrap();
-                crate::runtime::set_creation_members_for_test(&params).unwrap();
-                let handle =
-                    Py::new(py, scp.context_create(py, &creator, &params).unwrap()).unwrap();
-                let context_id: String = handle
-                    .bind(py)
-                    .getattr("context_id")
-                    .unwrap()
-                    .extract()
-                    .unwrap();
-                let handle = handle.borrow(py);
-                let modify = |requirements: &serde_json::Value| {
-                    scp.governance_modify_capability_requirements(
-                        py,
-                        &handle,
-                        &creator,
-                        &requirements.to_string(),
-                    )
+                let admit = |context_id: &str| {
+                    scp.check_capability_requirements(py, context_id, &creator, "[]", "[]")
                 };
-                assert_validation(modify(&no_verifier).map(drop), codes::VALID_7150);
-                assert_validation(modify(&too_many).map(drop), codes::VALID_7148);
-                let admit =
-                    || scp.check_capability_requirements(py, &context_id, &creator, "[]", "[]");
-                admit().unwrap();
-                modify(&challenge_requirement(&creator)).unwrap();
-                assert_code(admit(), codes::VALID_7076);
+                let open = context_with(py, &scp, &creator, &serde_json::json!([])).unwrap();
+                admit(&open).unwrap();
+                let gated =
+                    context_with(py, &scp, &creator, &challenge_requirement(&creator)).unwrap();
+                assert_code(admit(&gated), codes::VALID_7076);
             });
         }
 

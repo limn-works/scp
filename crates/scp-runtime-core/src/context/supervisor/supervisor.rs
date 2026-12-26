@@ -14671,7 +14671,8 @@ impl Supervisor {
     }
 
     /// Reads the context's live capability requirements (spec §8.10), the
-    /// list a member must satisfy, as set by `ModifyCapabilityRequirements`.
+    /// list a member must satisfy, which the genesis `c` carries (spec 07
+    /// §7.3.4.4).
     ///
     /// Fails closed: an unknown, crashed, poisoned or busy context is an
     /// error, never an empty list, because an empty list admits everyone.
@@ -17803,16 +17804,6 @@ impl Supervisor {
                 initial_members,
                 context_id,
                 Arc::clone(&deps.clock),
-                // A joiner arrives at an arbitrary later epoch, and `params` is the
-                // frozen genesis declaration, which records no outlet that
-                // governance removed after genesis. The joiner's registry
-                // therefore starts empty and STAYS empty: the creator's
-                // `OutletRegistered`/`OutletRemoved` leaves carry the
-                // registrations and the removals, but no runtime path replays
-                // another member's log into `registered_outlets`, so outlet
-                // invocation on this joiner fails closed. See
-                // `OutletRegistrySeed::AwaitingLeafReplication` (GitHub #2250).
-                crate::context::state::OutletRegistrySeed::AwaitingLeafReplication,
             ),
             role_state,
             receive_buffer: scp_protocol::context::membership::ReceiveBuffer::new(),

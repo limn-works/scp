@@ -2008,35 +2008,6 @@ class TestTrustChallengeMethods:
             assert info.value.code == INVALID_REQUIREMENT_CODE
         scp._native.context_create.assert_not_called()
 
-    def test_governance_modify_encodes_the_typed_list(self) -> None:
-        from scp_sdk.context import Context
-        from scp_sdk.scp import SCP
-        from tests._native_doubles import native_context_handle
-
-        scp = MagicMock()
-        scp._native.governance_modify_capability_requirements.return_value = json.dumps(
-            {"proposal_id": "aa" * 32, "status": "Pending", "execution_result": None}
-        )
-        handle = Context(native_context_handle(), identity_did="did:dht:zCreator", scp=scp)
-        requirement = ChallengeVerified(capability=_SCHEMA_URI, trusted_verifiers=["did:dht:zV"])
-        asyncio.run(
-            SCP.governance_modify_capability_requirements(
-                scp, handle, "did:dht:zCreator", [requirement]
-            )
-        )
-        _, proposer, requirements_json = (
-            scp._native.governance_modify_capability_requirements.call_args[0]
-        )
-        assert proposer == "did:dht:zCreator"
-        assert json.loads(requirements_json) == [requirement._to_bridge_dict()]
-        with pytest.raises(ValidationError) as info:
-            asyncio.run(
-                SCP.governance_modify_capability_requirements(
-                    scp, handle, "did:dht:zCreator", [requirement._to_bridge_dict()]
-                )
-            )
-        assert info.value.code == INVALID_REQUIREMENT_CODE
-
     def test_respond_and_grade_round_trip_the_wire_forms(self) -> None:
         from scp_sdk.scp import SCP
 
@@ -2221,35 +2192,6 @@ class TestTrustChallengeRealBridge:
 
         trusted = await self._graded_record(scp, verifier, subject, context_id)
         await scp.check_capability_requirements(context_id, subject.did, [], [trusted])
-
-    @pytest.mark.asyncio
-    async def test_governance_modify_tightens_admission(self, scp) -> None:  # type: ignore[no-untyped-def]
-        """A subject that a ``SelfAttested`` requirement admits is refused
-        once a ``ChallengeVerified`` proposal for the same capability
-        executes."""
-        _require_native_extension()
-
-        subject = await create_in_memory_identity(scp)
-        ctx, creator = await self._context(scp, [SelfAttested(capability=_SCHEMA_URI)])
-        await scp.check_capability_requirements(ctx.context_id, subject.did, [_SCHEMA_URI], [])
-
-        outcome = json.loads(
-            await scp.governance_modify_capability_requirements(
-                ctx,
-                creator.did,
-                [ChallengeVerified(capability=_SCHEMA_URI, trusted_verifiers=[creator.did])],
-            )
-        )
-        assert outcome["execution_result"] is not None
-        with pytest.raises(ValidationError) as refused:
-            await scp.check_capability_requirements(ctx.context_id, subject.did, [_SCHEMA_URI], [])
-        assert refused.value.code == "SCP-VALID-7076"
-
-        # A list the bridge refuses keeps its own code.
-        too_many = [SelfAttested(capability=_SCHEMA_URI)] * 65
-        with pytest.raises(ValidationError) as refused_list:
-            await scp.governance_modify_capability_requirements(ctx, creator.did, too_many)
-        assert refused_list.value.code == TOO_MANY_CAPABILITY_REQUIREMENTS_CODE
 
     @pytest.mark.asyncio
     async def test_open_window_refusal_names_its_retry_time(self, scp) -> None:  # type: ignore[no-untyped-def]

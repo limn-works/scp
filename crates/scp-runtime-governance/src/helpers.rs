@@ -3632,64 +3632,6 @@ pub async fn execute_modify_hard_rate_limit(
 }
 
 // ---------------------------------------------------------------------------
-// execute_modify_capability_requirements (per-action leaf helper)
-// ---------------------------------------------------------------------------
-
-/// Replace the context's live capability requirements (spec 07 §7.3.4.4).
-///
-/// The list is a Class-S governance field (ADR-049 §9), and the direction a
-/// failed persist leaves it in depends on the change:
-///
-/// - A replacement that only restricts admission
-///   ([`CapabilityRequirements::is_tightening_of`](scp_protocol::trust::CapabilityRequirements::is_tightening_of))
-///   commits keep-direction: on a persist failure the stricter list stays in
-///   force, because restoring the looser one is the unsafe direction.
-/// - Any other replacement, a mixed one included, commits restore-direction:
-///   on a persist failure the old list comes back, so a loosening never takes
-///   effect without being durable.
-///
-/// The replay marker is persisted fail-closed by the proposal executor around
-/// this leaf; the `GovernanceActionExecuted` leaf it appends records the
-/// change, so this leaf appends no event of its own.
-///
-/// # Errors
-///
-/// [`ContextError::ContextNotActive`] for a context that is not `Active`, or
-/// [`ContextError::PersistenceFailed`] when the persist fails.
-pub async fn execute_modify_capability_requirements(
-    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
-    deps: &ActorDeps,
-    context_id: &str,
-    requirements: &scp_protocol::trust::CapabilityRequirements,
-    meta: CommitMeta<'_>,
-) -> Result<(), ContextError> {
-    let CommitMeta {
-        pid: _,
-        actor_did: _,
-        timestamp_secs: _,
-    } = meta;
-    require_active(&cell.handle)?;
-    let replace = |mut view: scp_runtime_core::context::actor::class_s::ClassSMut| {
-        view.governance_class_s_mut().capability_requirements =
-            scp_runtime_core::context::state::Replicated::Live(requirements.clone());
-        Ok::<(), ContextError>(())
-    };
-    // A joiner awaiting the live list has no old list to tighten, so its
-    // first replacement commits restore-direction.
-    let tightens = match &cell.governance().class_s.capability_requirements {
-        scp_runtime_core::context::state::Replicated::Live(old) => {
-            requirements.is_tightening_of(old)
-        }
-        scp_runtime_core::context::state::Replicated::AwaitingReplication => false,
-    };
-    if tightens {
-        cell.commit_class_s_keep(deps, context_id, replace).await
-    } else {
-        cell.commit_class_s_restore(deps, context_id, replace).await
-    }
-}
-
-// ---------------------------------------------------------------------------
 // execute_modify_pseudonym_rotation_policy (per-action leaf helper)
 // ---------------------------------------------------------------------------
 
@@ -5148,7 +5090,6 @@ pub async fn dispatch_content_governance_action(
         | GovernanceAction::ProposeContextMigration { .. }
         | GovernanceAction::CancelContextMigration
         | GovernanceAction::ModifyHardRateLimit { .. }
-        | GovernanceAction::ModifyCapabilityRequirements { .. }
         | GovernanceAction::ModifyPseudonymRotationPolicy { .. } => {
             // ADR-049 §10 (round-9): these variants are routed by
             // `dispatch_governance_action` / `dispatch_context_governance_action`
@@ -5436,7 +5377,6 @@ pub async fn dispatch_context_governance_action(
         | GovernanceAction::ApproveSpend { .. }
         | GovernanceAction::LockEconomicPolicy
         | GovernanceAction::ModifyHardRateLimit { .. }
-        | GovernanceAction::ModifyCapabilityRequirements { .. }
         | GovernanceAction::ModifyPseudonymRotationPolicy { .. } => {
             // ADR-049 §10 (round-9): these variants are handled by the top-level
             // `dispatch_governance_action` and never reach this context-level
@@ -5695,21 +5635,6 @@ async fn dispatch_governance_action(
                 deps,
                 context_id,
                 new_config,
-                CommitMeta {
-                    pid,
-                    actor_did: actor,
-                    timestamp_secs: ts,
-                },
-            )
-            .await?;
-            Ok(GovernanceActionResult::Executed)
-        }
-        GovernanceAction::ModifyCapabilityRequirements { requirements } => {
-            execute_modify_capability_requirements(
-                cell,
-                deps,
-                context_id,
-                requirements,
                 CommitMeta {
                     pid,
                     actor_did: actor,

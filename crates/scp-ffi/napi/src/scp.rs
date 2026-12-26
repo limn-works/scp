@@ -2147,33 +2147,6 @@ impl Scp {
         })
     }
 
-    /// Proposes `ModifyCapabilityRequirements` (spec 07 §7.3.4.4):
-    /// `requirements_json` is the complete new list as a JSON array, and `[]`
-    /// clears it. A malformed list throws `SCP-VALID-7000`, a requirement
-    /// that breaks a §7.3.4.4 rule throws its own code (7147, 7148, 7150).
-    #[napi(js_name = "contextGovernanceModifyCapabilityRequirements")]
-    pub fn context_governance_modify_capability_requirements<'env>(
-        &self,
-        env: &'env napi::Env,
-        handle: &NapiContextHandle,
-        requirements_json: String,
-        proposer_did: String,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
-        let this = self.clone();
-        let handle = handle.clone();
-        env.spawn_future(async move {
-            crate::napi_check_handle!(&this.inner.core, &handle);
-
-            crate::context::context_governance_modify_capability_requirements_on(
-                &this.inner,
-                &handle,
-                requirements_json,
-                proposer_did,
-            )
-            .await
-        })
-    }
-
     /// The JS entry point of [`Self::run_context_governance_approve`].
     #[napi(js_name = "contextGovernanceApprove")]
     pub fn context_governance_approve<'env>(

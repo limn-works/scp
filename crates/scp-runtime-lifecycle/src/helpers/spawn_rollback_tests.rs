@@ -67,9 +67,7 @@ fn import_test_snapshot(
         registered_outlets: Vec::new(),
         outlet_interfaces: Vec::new(),
         threshold_value: 0,
-        capability_requirements: scp_runtime_core::context::state::Replicated::Live(
-            scp_protocol::trust::CapabilityRequirements::default(),
-        ),
+        capability_requirements: scp_protocol::trust::CapabilityRequirements::default(),
         pruning_policy: None,
         governance_model_config: None,
         economic_policy: None,

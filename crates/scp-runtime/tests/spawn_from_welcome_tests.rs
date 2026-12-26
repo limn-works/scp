@@ -873,13 +873,12 @@ async fn welcome_joiner_does_not_install_the_genesis_outlet_declaration() {
     );
 }
 
-/// T21. A Welcome joiner holds no live capability-requirements list: the
-/// genesis list in `ContextParams` records no `ModifyCapabilityRequirements`
-/// governance made since (the creator may already have tightened it), so the
-/// joiner's admission read fails closed instead of answering from the
-/// declaration (spec 07 §7.3.4.4).
+/// T21. A Welcome joiner holds the capability-requirements list its genesis
+/// `c` carries: no Commit changes the list (spec 07 §7.3.4.4), so the
+/// joiner's live list, persisted and read through admission, equals the
+/// creator's.
 #[tokio::test]
-async fn welcome_joiner_capability_requirements_await_replication() {
+async fn welcome_joiner_holds_the_genesis_capability_requirements() {
     let genesis: scp_protocol::trust::CapabilityRequirements = vec![
         scp_protocol::trust::RawCapabilityRequirement {
             capability: "scp:capability:schema-validation/v1"
@@ -914,28 +913,25 @@ async fn welcome_joiner_capability_requirements_await_replication() {
         .get(&j.ctx_id)
         .map(|e| e.value().clone())
         .expect("the joiner persisted a snapshot before spawning");
-    assert_eq!(
-        snapshot.capability_requirements,
-        scp_runtime_core::context::state::Replicated::AwaitingReplication,
-        "the joiner seeds no live list from the genesis declaration"
-    );
     assert!(
-        !snapshot
-            .context_params
-            .params()
-            .capability_requirements
-            .is_empty(),
-        "non-vacuity: the genesis list reached the joiner's params"
+        !params.capability_requirements.is_empty(),
+        "non-vacuity: the genesis list is not the empty default"
     );
-    let err = j
+    assert_eq!(
+        snapshot.capability_requirements, params.capability_requirements,
+        "the joiner's persisted live list is the genesis list"
+    );
+    assert_eq!(
+        snapshot.context_params.params().capability_requirements,
+        params.capability_requirements,
+        "the genesis list reached the joiner's c"
+    );
+    let live = j
         .sup
         .capability_requirements_checked(&j.ctx_id)
         .await
-        .expect_err("the joiner's admission read fails closed");
-    assert!(
-        matches!(err, scp_protocol::context::ContextError::InvalidState(_)),
-        "{err:?}"
-    );
+        .expect("the joiner's admission read answers");
+    assert_eq!(live, params.capability_requirements);
 }
 
 /// Runs a Welcome join of a bundle naming [`BUNDLE_RELAY_URLS`] and returns

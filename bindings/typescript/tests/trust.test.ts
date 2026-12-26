@@ -19,7 +19,6 @@
  */
 
 import { afterEach, describe, expect, it } from "bun:test";
-import type { Context } from "../src/context";
 import { IdentityError, UcanPermissionError, ValidationError } from "../src/errors";
 import { Identity } from "../src/identity";
 import type { SCP } from "../src/scp";
@@ -874,29 +873,6 @@ describe("typed capability requirements at the SCP boundary", () => {
       expect((refused as ValidationError).code).toBe(code);
     }
     expect(native.__calls("contextCreate")).toHaveLength(0);
-  });
-
-  it("contextGovernanceModifyCapabilityRequirements sends the wire form and the proposer", async () => {
-    const { scp, native } = mountMockScp();
-    cleanup = () => scp.shutdown(0);
-    const ok = JSON.stringify({ status: "Approved", execution_result: "Executed" });
-    native.__stub("contextGovernanceModifyCapabilityRequirements", async () => ok);
-    const context = mockContext(scp);
-    expect(
-      await scp.contextGovernanceModifyCapabilityRequirements(context, typed, "did:dht:zA"),
-    ).toBe(ok);
-    const args = native.__lastCall("contextGovernanceModifyCapabilityRequirements")?.args;
-    expect(args?.slice(1)).toEqual([encodeCapabilityRequirements(typed), "did:dht:zA"]);
-
-    const refused = await scp
-      .contextGovernanceModifyCapabilityRequirements(
-        context,
-        [{ kind: "ChallengeVerified", capability: SCHEMA, trustedVerifiers: [] } as never],
-        "did:dht:zA",
-      )
-      .catch((e: unknown) => e);
-    expect((refused as ValidationError).code).toBe(INVALID_REQUIREMENT_CODE);
-    expect(native.__calls("contextGovernanceModifyCapabilityRequirements")).toHaveLength(1);
   });
 });
 

@@ -76,8 +76,7 @@ data class RetryCap(
  * capability URI and how a subject proves it.
  *
  * A context's governance holds its requirements: pass them as
- * [TypedContextParams.capabilityRequirements] when creating the context, or
- * propose a new list with [SCP.governanceModifyCapabilityRequirements].
+ * [TypedContextParams.capabilityRequirements] when creating the context.
  * [SelfAttested] carries no verifiers and no retry cap, and
  * [ChallengeVerified] cannot be built without a trusted verifier, so every
  * value the type can hold is a requirement the bridge accepts on those two

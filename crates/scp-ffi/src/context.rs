@@ -4288,53 +4288,6 @@ impl crate::scp::PyScp {
         )
     }
 
-    /// Proposes `ModifyCapabilityRequirements` (spec 07 §7.3.4.4) for
-    /// voting, with the complete new list.
-    ///
-    /// # Arguments
-    ///
-    /// * `handle` -- The context handle.
-    /// * `identity_did` -- DID of the proposer.
-    /// * `requirements_json` -- The complete new list as a JSON array; `[]`
-    ///   clears it.
-    ///
-    /// # Returns
-    ///
-    /// The JSON string `governance_propose` returns.
-    ///
-    /// # Errors
-    ///
-    /// Raises `ValidationError` with `SCP-VALID-7000` for a malformed list,
-    /// and with the requirement's own code (7147, 7148, 7150) for a
-    /// requirement that breaks a §7.3.4.4 rule; otherwise fails as
-    /// `governance_propose` does.
-    #[pyo3(signature = (handle, identity_did, requirements_json))]
-    pub fn governance_modify_capability_requirements(
-        &self,
-        py: Python<'_>,
-        handle: &PyContextHandle,
-        identity_did: &str,
-        requirements_json: &str,
-    ) -> PyResult<String> {
-        let bi = &*self.inner;
-        crate::pyscp_check_handle!(&bi.core, handle);
-        let action = scp_ffi_common::context_params::modify_capability_requirements_action(
-            requirements_json,
-        )
-        .map_err(|e| crate::error::ScpPyError::ValidationError {
-            message: e.to_string(),
-            code: e.code().to_owned(),
-        })?;
-        let outcome = propose_governance_action(py, bi, handle, identity_did, action)?;
-        Ok(
-            scp_ffi_common::governance_result::governance_propose_response(
-                &outcome.proposal.proposal_id,
-                &outcome.status,
-                outcome.execution_result.as_ref(),
-            ),
-        )
-    }
-
     /// Casts an approval vote on a pending governance proposal.
     ///
     /// Dispatches `GovernanceCommand::ApproveGovernanceProposal`. The voter

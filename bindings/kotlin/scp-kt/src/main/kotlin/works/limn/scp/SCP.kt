@@ -1180,33 +1180,6 @@ class SCP internal constructor(
         )
 
     /**
-     * Proposes that the context's governance replace its capability
-     * requirements with [requirements], the complete new list; an empty list
-     * clears it (spec 07 §7.3.4.4). Encodes [requirements] and forwards to
-     * [NativeScp.governanceModifyCapabilityRequirements] on [inner].
-     *
-     * Returns the bridge's JSON after [checkProposalResponse] checks every
-     * name in it. Admission reads the new list once the proposal executes.
-     *
-     * @throws ScpException.Validation with the requirement's code
-     *   ([NON_CANONICAL_IDENTIFIER_CODE], [TOO_MANY_CAPABILITY_REQUIREMENTS_CODE],
-     *   [INVALID_REQUIREMENT_CODE]) for a list that breaks a §7.3.4.4 rule;
-     *   otherwise fails as [governancePropose] does.
-     */
-    suspend fun governanceModifyCapabilityRequirements(
-        handle: ContextHandle,
-        proposerDid: String,
-        requirements: List<CapabilityRequirement>,
-    ): String =
-        checkProposalResponse(
-            inner.governanceModifyCapabilityRequirements(
-                handle = handle,
-                proposerDid = proposerDid,
-                requirementsJson = encodeCapabilityRequirementsJson(requirements),
-            ),
-        )
-
-    /**
      * Forwards to [NativeScp.governanceReject] on [inner].
      *
      * Returns the bridge's JSON after [checkProposalResponse] checks every
@@ -2598,9 +2571,8 @@ class SCP internal constructor(
      * [inner].
      *
      * The requirements are the ones the context's governance holds at the time
-     * of the call, set through [TypedContextParams.capabilityRequirements] or
-     * [governanceModifyCapabilityRequirements]; the caller cannot supply
-     * them. A `ChallengeVerified` requirement is met only by a passing
+     * of the call, set through [TypedContextParams.capabilityRequirements];
+     * the caller cannot supply them. A `ChallengeVerified` requirement is met only by a passing
      * record signed by one of its trusted verifiers, for [subjectDid] and
      * [contextId], within the requirement's retry cap. Each
      * record's signature is checked against the verifier's `#active` key,

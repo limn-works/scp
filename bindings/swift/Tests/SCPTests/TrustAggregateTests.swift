@@ -723,49 +723,6 @@ final class ChallengeTrustInputCallThroughTests: XCTestCase {
         )
     }
 
-    /// A `ModifyCapabilityRequirements` proposal replaces the list admission
-    /// reads: a subject admitted under a `SelfAttested` requirement is refused
-    /// once the proposal requires a challenge record it does not hold.
-    func testGovernanceModifyCapabilityRequirementsTightens() async throws {
-        let messagesWriteUri = "scp:capability:messages-write/v1"
-        let creator = try await createInMemoryIdentity(scp)
-        let subject = try await createInMemoryIdentity(scp)
-        let handle = try await scp.contextCreate(
-            identity: creator,
-            params: ContextParams(
-                mode: .encrypted,
-                ceiling: ["messages:read", "messages:write", "governance:propose"],
-                ceilingPolicy: .immutable,
-                governance: .singleAdmin,
-                epochRetention: 8,
-                outletRegistrationPolicy: OutletRegistrationPolicy(rules: []),
-                memoryScope: .ephemeral,
-                ttlSeconds: 3600,
-                promotable: false,
-                consequenceRules: nil,
-                allowAutomaticAccessRevocation: false,
-                capabilityRequirements: [.selfAttested(capability: messagesWriteUri)]
-            )
-        )
-        let admit = {
-            try await self.scp.checkCapabilityRequirements(
-                contextId: handle.contextId(), subjectDid: subject.did(),
-                agentCapabilities: [messagesWriteUri], challengeVerifications: []
-            )
-        }
-        try await admit()
-        _ = try await scp.governanceModifyCapabilityRequirements(
-            handle: handle,
-            proposerDid: creator.did(),
-            requirements: [
-                .challengeVerified(ChallengeVerifiedRequirement(
-                    capability: messagesWriteUri, trustedVerifiers: [creator.did()]
-                ))
-            ]
-        )
-        await assertValidationCode("SCP-VALID-7076") { try await admit() }
-    }
-
     /// A second challenge to the same subject for the same capability is
     /// refused while the first is open, and the refusal names the second the
     /// first closes.

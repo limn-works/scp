@@ -207,8 +207,7 @@ export interface ContextParams {
    * JSON as typed {@link CapabilityRequirement}s and encodes them to the
    * bridge's wire form itself; it refuses a JSON string or a snake_case wire
    * list here with `SCP-VALID-7001`. {@link SCP.checkCapabilityRequirements}
-   * reads the requirements from the context's governance at each check, and
-   * {@link SCP.contextGovernanceModifyCapabilityRequirements} replaces them.
+   * reads the requirements from the context's governance at each check.
    */
   readonly capabilityRequirements?: readonly CapabilityRequirement[];
   /**
@@ -1969,8 +1968,7 @@ export interface ChallengeVerification {
  * `trusted_verifiers: []` and `retry_cap: null` for a `SelfAttested`
  * requirement.
  *
- * Internal to the SDK: {@link SCP.contextCreate} and
- * {@link SCP.contextGovernanceModifyCapabilityRequirements} call it. It
+ * Internal to the SDK: {@link SCP.contextCreate} calls it. It
  * checks every value at runtime, because a JavaScript caller bypasses the
  * types.
  *

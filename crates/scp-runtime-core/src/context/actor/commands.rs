@@ -2688,8 +2688,8 @@ pub enum QueriesCommand {
             Result<Option<scp_protocol::context::params::ContextParams>, ContextError>,
         >,
     },
-    /// The context's live capability requirements (spec §8.10, the
-    /// Class-S governance field `ModifyCapabilityRequirements` sets).
+    /// The context's live capability requirements (spec §8.10), the list
+    /// the genesis `c` carries (spec 07 §7.3.4.4).
     /// Hard-error on an unknown context: an admission check that read an
     /// empty list for a context it could not reach would admit everyone.
     GetCapabilityRequirements {
