@@ -133,14 +133,10 @@ pub(super) async fn abandon_composition<S: EncryptedStorage + Clone>(
             .map(|(_, handle)| *handle)
             .chain(record.active)
             .collect();
-        // Until the record carries each member's index, an entry's position
-        // is its index: `create` writes the members in list order.
         let next: Vec<(u8, NextSetKeyHandle)> = record
             .next
             .iter()
-            .copied()
-            .zip(0u8..)
-            .map(|(handle, member)| (member, handle))
+            .map(|entry| (entry.member, entry.handle))
             .collect();
         let undestroyed = destroy_keys(config, &next, &keys).await;
         if !undestroyed.is_empty() {

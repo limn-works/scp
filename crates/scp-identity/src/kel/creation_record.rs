@@ -18,9 +18,10 @@ const FORMAT_VERSION: u8 = 0x01;
 /// The prefix every creation record's key carries (§17.3).
 pub(super) const CREATION_PREFIX: &str = "identity/creation/";
 
-/// The most next-set handles a creation record holds, one per member of the
-/// largest next set (`MAX_NEXT_SET_SIZE`).
-const MAX_NEXT: usize = MAX_NEXT_SET_SIZE as usize;
+/// The most next-set handles a creation record holds (`n_next` 0..=32): a
+/// generated handle and a probe handle for each member of the largest next
+/// set (`MAX_NEXT_SET_SIZE`).
+const MAX_NEXT: usize = 2 * MAX_NEXT_SET_SIZE as usize;
 
 /// The most root and `#active` handles a creation record holds
 /// (`n_keys` 0..=2).
@@ -72,11 +73,33 @@ impl fmt::Display for CreationId {
     }
 }
 
+/// The next-set handles one member has minted (§17.3): its generated
+/// handle, and for a copyable member the probe handle its restore minted. A
+/// member names at most these two, so a third handle has no representation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MemberHandles {
+    /// The member's index in `IdentityConfig.next_set`.
+    pub(super) member: u8,
+    /// The handle the member's `generate` returned.
+    pub(super) generated: NextSetKeyHandle,
+    /// The handle the member's probe restore returned, once minted.
+    pub(super) probe: Option<NextSetKeyHandle>,
+}
+
+impl MemberHandles {
+    /// The member's handles with its index, the generated one first.
+    pub(super) fn handles(&self) -> impl Iterator<Item = (u8, NextSetKeyHandle)> + '_ {
+        std::iter::once(self.generated)
+            .chain(self.probe)
+            .map(|handle| (self.member, handle))
+    }
+}
+
 /// The handles one creation has minted (§17.3).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct CreationRecord {
-    /// Each next-set member, once generated, in list order.
-    pub(super) next: Vec<NextSetKeyHandle>,
+    /// Each next-set member's handles, once generated, in mint order.
+    pub(super) next: Vec<MemberHandles>,
     /// `#0`, then `#active`, each once generated.
     pub(super) keys: Vec<KeyHandle>,
 }
@@ -87,20 +110,36 @@ impl CreationRecord {
     /// # Errors
     ///
     /// [`RecordDefect::CountOutOfRange`] where `next` or `keys` holds more
-    /// handles than its bound, so a written record always decodes.
+    /// handles than its bound, [`RecordDefect::MemberOutOfRange`] where a
+    /// member index is at or above `MAX_NEXT_SET_SIZE`, and
+    /// [`RecordDefect::RepeatedMember`] where two entries of `next` name one
+    /// member, so a written record always decodes.
     fn encode(&self) -> Result<Vec<u8>, RecordDefect> {
+        let mut seen = [false; MAX_NEXT_SET_SIZE as usize];
+        for entry in &self.next {
+            let slot = seen
+                .get_mut(usize::from(entry.member))
+                .ok_or(RecordDefect::MemberOutOfRange)?;
+            if *slot {
+                return Err(RecordDefect::RepeatedMember);
+            }
+            *slot = true;
+        }
+        let handles: Vec<(u8, NextSetKeyHandle)> =
+            self.next.iter().flat_map(MemberHandles::handles).collect();
         let count = |len: usize, bound: usize| {
             u8::try_from(len)
                 .ok()
                 .filter(|n| usize::from(*n) <= bound)
                 .ok_or(RecordDefect::CountOutOfRange)
         };
-        let n_next = count(self.next.len(), MAX_NEXT)?;
+        let n_next = count(handles.len(), MAX_NEXT)?;
         let n_keys = count(self.keys.len(), MAX_KEYS)?;
-        let mut out = Vec::with_capacity(1 + 1 + self.next.len() * 8 + 1 + MAX_KEYS * 8);
+        let mut out = Vec::with_capacity(1 + 1 + handles.len() * 9 + 1 + MAX_KEYS * 8);
         out.push(FORMAT_VERSION);
         out.push(n_next);
-        for handle in &self.next {
+        for (member, handle) in handles {
+            out.push(member);
             out.extend_from_slice(&handle.id().to_be_bytes());
         }
         out.push(n_keys);
@@ -126,9 +165,24 @@ impl CreationRecord {
         if n_next > MAX_NEXT {
             return Err(RecordDefect::CountOutOfRange);
         }
-        let mut next = Vec::with_capacity(n_next);
+        let mut next: Vec<MemberHandles> = Vec::with_capacity(n_next);
         for _ in 0..n_next {
-            next.push(NextSetKeyHandle::new(u64::from_be_bytes(reader.array()?)));
+            let member = reader.u8()?;
+            if u32::from(member) >= MAX_NEXT_SET_SIZE {
+                return Err(RecordDefect::MemberOutOfRange);
+            }
+            let handle = NextSetKeyHandle::new(u64::from_be_bytes(reader.array()?));
+            // The first entry naming a member is its generated handle and the
+            // second its probe handle; a third has no representation.
+            match next.iter_mut().find(|entry| entry.member == member) {
+                None => next.push(MemberHandles {
+                    member,
+                    generated: handle,
+                    probe: None,
+                }),
+                Some(entry) if entry.probe.is_none() => entry.probe = Some(handle),
+                Some(_) => return Err(RecordDefect::RepeatedMember),
+            }
         }
         let n_keys = usize::from(reader.u8()?);
         if n_keys > MAX_KEYS {
@@ -237,17 +291,32 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    fn member(member: u8, generated: u64, probe: Option<u64>) -> MemberHandles {
+        MemberHandles {
+            member,
+            generated: NextSetKeyHandle::new(generated),
+            probe: probe.map(NextSetKeyHandle::new),
+        }
+    }
+
+    /// Member 0 with its generated handle, and member 1 with its generated
+    /// and probe handles, then `#0` and `#active`.
     fn full() -> CreationRecord {
         CreationRecord {
-            next: vec![NextSetKeyHandle::new(5)],
+            next: vec![member(0, 5, None), member(1, 6, Some(9))],
             keys: vec![KeyHandle::new(7), KeyHandle::new(8)],
         }
     }
 
+    /// The golden bytes of [`full`]: each entry is a member byte and a BE64
+    /// handle, the generated handle before the probe handle (§17.3).
     #[test]
     fn a_full_record_encodes_to_the_golden_bytes() -> TestResult {
-        let mut golden = vec![0x01, 1];
-        golden.extend_from_slice(&5u64.to_be_bytes());
+        let mut golden = vec![0x01, 3];
+        for (index, handle) in [(0u8, 5u64), (1, 6), (1, 9)] {
+            golden.push(index);
+            golden.extend_from_slice(&handle.to_be_bytes());
+        }
         golden.push(2);
         golden.extend_from_slice(&7u64.to_be_bytes());
         golden.extend_from_slice(&8u64.to_be_bytes());
@@ -261,11 +330,15 @@ mod tests {
         for record in [
             CreationRecord::default(),
             CreationRecord {
-                next: vec![NextSetKeyHandle::new(1)],
+                next: vec![member(0, 1, None)],
                 keys: vec![],
             },
             CreationRecord {
-                next: vec![NextSetKeyHandle::new(1)],
+                next: vec![member(0, 1, Some(3))],
+                keys: vec![],
+            },
+            CreationRecord {
+                next: vec![member(0, 1, None)],
                 keys: vec![KeyHandle::new(2)],
             },
             full(),
@@ -284,7 +357,7 @@ mod tests {
             Err(RecordDefect::UnknownVersion(2))
         );
         assert_eq!(
-            CreationRecord::decode(&[0x01, 17, 0]),
+            CreationRecord::decode(&[0x01, 33, 0]),
             Err(RecordDefect::CountOutOfRange)
         );
         assert_eq!(
@@ -310,6 +383,76 @@ mod tests {
         };
         assert_eq!(three.encode(), Err(RecordDefect::CountOutOfRange));
         Ok(())
+    }
+
+    /// `n_next` 32 is the largest count: sixteen members with their probe
+    /// handles round-trip.
+    #[test]
+    fn sixteen_members_with_probes_round_trip() -> TestResult {
+        let record = CreationRecord {
+            next: (0..16u8)
+                .map(|index| member(index, u64::from(index), Some(100 + u64::from(index))))
+                .collect(),
+            keys: vec![],
+        };
+        let bytes = record.encode()?;
+        assert_eq!(bytes[1], 32);
+        assert_eq!(CreationRecord::decode(&bytes)?, record);
+        Ok(())
+    }
+
+    /// One entry with `member`, as the decoder reads it.
+    fn entry(index: u8, handle: u64) -> Vec<u8> {
+        let mut bytes = vec![index];
+        bytes.extend_from_slice(&handle.to_be_bytes());
+        bytes
+    }
+
+    /// A value with `entries` and no root key.
+    fn value(entries: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = vec![0x01, u8::try_from(entries.len()).unwrap_or(u8::MAX)];
+        for entry in entries {
+            bytes.extend_from_slice(entry);
+        }
+        bytes.push(0);
+        bytes
+    }
+
+    /// A member at or above `MAX_NEXT_SET_SIZE` names no slot (§17.3).
+    #[test]
+    fn decoder_refuses_a_member_out_of_range() {
+        assert_eq!(
+            CreationRecord::decode(&value(&[entry(16, 1)])),
+            Err(RecordDefect::MemberOutOfRange)
+        );
+        assert_eq!(
+            CreationRecord::decode(&value(&[entry(15, 1)])).map(|record| record.next),
+            Ok(vec![member(15, 1, None)])
+        );
+        let record = CreationRecord {
+            next: vec![member(16, 1, None)],
+            keys: vec![],
+        };
+        assert_eq!(record.encode(), Err(RecordDefect::MemberOutOfRange));
+    }
+
+    /// A member names its generated handle and its probe handle, and a third
+    /// entry naming it is refused (§17.3).
+    #[test]
+    fn decoder_refuses_a_repeated_member() {
+        assert_eq!(
+            CreationRecord::decode(&value(&[entry(2, 1), entry(2, 4)])).map(|record| record.next),
+            Ok(vec![member(2, 1, Some(4))])
+        );
+        assert_eq!(
+            CreationRecord::decode(&value(&[entry(2, 1), entry(2, 4), entry(2, 5)])),
+            Err(RecordDefect::RepeatedMember)
+        );
+        let record = CreationRecord {
+            next: vec![member(2, 1, None), member(2, 4, None)],
+            keys: vec![],
+        };
+        assert_eq!(record.encode(), Err(RecordDefect::RepeatedMember));
     }
 
     #[test]

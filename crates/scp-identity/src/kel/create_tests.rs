@@ -1212,7 +1212,11 @@ async fn create_persists_kept_composition_before_returning() -> TestResult {
     let keys = identity.scp_identity();
     assert_eq!(record.root, [(0, keys.identity_key)]);
     assert_eq!(record.active, Some(keys.active_signing_key));
-    assert_eq!(record.next, lock(&rec.next).clone());
+    let handles: Vec<NextSetKeyHandle> = record.next.iter().map(|entry| entry.handle).collect();
+    assert_eq!(handles, lock(&rec.next).clone());
+    let point = (*lock(&rec.revealed)).ok_or("no point revealed")?;
+    assert_eq!(record.next[0].member, 0);
+    assert_eq!(record.next[0].commitment, prerotation_commitment(&point));
     assert_eq!(
         record.kept,
         [EventRef {

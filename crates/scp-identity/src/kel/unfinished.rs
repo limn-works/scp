@@ -10,7 +10,7 @@ use scp_platform::EncryptedStorage;
 
 use super::abandon::{abandon_composition, all_destroyed, destroy_keys};
 use super::creation_record::{
-    CreationId, delete_creation_record, list_creations, read_creation_record,
+    CreationId, MemberHandles, delete_creation_record, list_creations, read_creation_record,
 };
 use super::device_record::{DEVICE_RECORD_PREFIX, DEVICE_RECORD_SUFFIX, read_device_record};
 use super::{Identity, IdentityConfig, IdentityError, parse_identifier};
@@ -151,13 +151,10 @@ async fn abandon_creation<S: EncryptedStorage + Clone>(
     let Some(record) = read_creation_record(&config.persistence, creation).await? else {
         return Err(IdentityError::NoUnfinishedCreation);
     };
-    // Until the record carries each member's index, an entry's position is
-    // its index: `create` names the members in list order.
     let next: Vec<_> = record
         .next
-        .into_iter()
-        .zip(0u8..)
-        .map(|(handle, member)| (member, handle))
+        .iter()
+        .flat_map(MemberHandles::handles)
         .collect();
     let undestroyed = destroy_keys(config, &next, &record.keys).await;
     if !undestroyed.is_empty() {

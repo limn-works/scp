@@ -33,9 +33,12 @@ use scp_platform::{
 
 use super::abandon::{abandon_composition, destroy_keys};
 use super::creation_record::{
-    CreationId, CreationRecord, delete_creation_record, read_creation_record, write_creation_record,
+    CreationId, CreationRecord, MemberHandles, delete_creation_record, read_creation_record,
+    write_creation_record,
 };
-use super::device_record::{DeviceRecord, EventRef, read_device_record, write_device_record};
+use super::device_record::{
+    DeviceRecord, EventRef, NextSetEntry, read_device_record, write_device_record,
+};
 use super::error::{CleanupFailure, CreateError, UndestroyedKey};
 use super::slot::{KeyCustodySlot, NextSetCustodySlot};
 use super::unfinished::KeptComposition;
@@ -418,8 +421,8 @@ fn admitted_on(custody_type: CustodyType, profile: &CustodyProfile) -> bool {
 /// panic in the composition loses none of them.
 #[derive(Debug, Default, Clone)]
 pub(super) struct Minted {
-    /// Each next-set handle, by member index, in mint order.
-    next: Vec<(u8, NextSetKeyHandle)>,
+    /// Each next-set member's handles, in mint order.
+    next: Vec<MemberHandles>,
     /// `#0`, then `#active`.
     keys: Vec<KeyHandle>,
     /// The inception whose device record names every key, once written.
@@ -430,18 +433,23 @@ impl Minted {
     /// The creation record naming every key minted so far.
     fn record(&self) -> CreationRecord {
         CreationRecord {
-            next: self.next.iter().map(|(_, handle)| *handle).collect(),
+            next: self.next.clone(),
             keys: self.keys.clone(),
         }
     }
 
     /// Every key minted so far, as undestroyed keys.
     fn all(&self) -> Vec<UndestroyedKey> {
-        self.next
-            .iter()
-            .map(|(_, handle)| UndestroyedKey::NextSetMember(*handle))
+        self.next_handles()
+            .into_iter()
+            .map(|(_, handle)| UndestroyedKey::NextSetMember(handle))
             .chain(self.keys.iter().copied().map(UndestroyedKey::Key))
             .collect()
+    }
+
+    /// Every next-set handle minted so far, with its member index.
+    fn next_handles(&self) -> Vec<(u8, NextSetKeyHandle)> {
+        self.next.iter().flat_map(MemberHandles::handles).collect()
     }
 }
 
@@ -495,7 +503,7 @@ pub(super) async fn compose_inception<S: EncryptedStorage + Clone + 'static>(
         let _held = config.record_lock.hold().await;
         write_creation_record(&config.persistence, creation, &minted.record()).await
     };
-    let next = &minted.next;
+    let next = &minted.next_handles();
     let (undestroyed, records_clean) = match minted.recorded {
         Some((identifier, event_digest)) => {
             match abandon_composition(&config, &identifier, &event_digest).await {
@@ -638,7 +646,11 @@ async fn compose_keys_and_record<S: EncryptedStorage + Clone>(
     let mut next_points = Vec::with_capacity(config.next_set.len());
     for (slot, member) in config.next_set.iter().zip(0u8..) {
         let (handle, point) = mint_member(&config, creation, &shared, slot, member).await?;
-        next.push(handle);
+        next.push(NextSetEntry {
+            member,
+            handle,
+            commitment: prerotation_commitment(&point),
+        });
         next_points.push(point);
     }
 
@@ -677,6 +689,7 @@ async fn compose_keys_and_record<S: EncryptedStorage + Clone>(
             event_digest,
         }],
         pending: vec![],
+        own_host: vec![],
     };
     {
         let _held = config.record_lock.hold().await;
@@ -733,7 +746,11 @@ async fn mint_member<S: EncryptedStorage + Clone>(
         .await
         .map_err(|error| custody_failed("generating a next-set member", &error))?;
     note_minted(config, creation, shared, |minted| {
-        minted.next.push((member, handle));
+        minted.next.push(MemberHandles {
+            member,
+            generated: handle,
+            probe: None,
+        });
     })
     .await?;
     let point = slot
