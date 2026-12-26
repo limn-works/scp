@@ -1,9 +1,12 @@
 //! The identity error of the key-event-log identity model
 //! (`03-identity.md` §3.10.10).
 //!
-//! The type carries twenty-two variants and no others. Their codes take
-//! `SCP-IDENT-1100` through `SCP-IDENT-1122`; `SCP-IDENT-1105` is reserved and
-//! names no variant. The superseded `did:dht` model's error is
+//! The type carries twenty-five variants and no others. Their codes take
+//! `SCP-IDENT-1100` through `SCP-IDENT-1122`, where `SCP-IDENT-1105` is
+//! reserved and names no variant, and `SCP-IDENT-1133` through
+//! `SCP-IDENT-1135`. `SCP-IDENT-1123` through `SCP-IDENT-1126` are retired
+//! and never reused, and `SCP-IDENT-1127` through `SCP-IDENT-1132` belong to
+//! variants other stories add. The superseded `did:dht` model's error is
 //! [`crate::dht::IdentityError`], whose codes sit in `SCP-IDENT-1000` through
 //! `SCP-IDENT-1099` (`.docs/standards/sdk-common.md` §Error code format).
 
@@ -93,11 +96,12 @@ pub enum IdentityError {
     RecoveryPreimageMissing,
 
     /// SCP-IDENT-1111. The custody backend returned an error while the SDK
-    /// generated, signed with or destroyed a key-event key, or a next-set
-    /// custody's probe signature did not verify (`09-security-model.md`
-    /// §9.7.4.1 item 5, §9.7.4.2 R10).
+    /// generated, sealed, revealed, signed with or destroyed a key-event key,
+    /// or a next-set custody's probe signature did not verify
+    /// (`09-security-model.md` §9.7.4.1 item 5, §9.7.4.2 R10).
     #[error(
-        "the custody backend failed while generating, signing with or destroying a key-event key"
+        "the custody backend failed while generating, sealing, revealing, signing with or \
+         destroying a key-event key"
     )]
     CustodySigningFailed,
 
@@ -208,10 +212,55 @@ pub enum IdentityError {
     MethodNotOfferedOnProfile,
 
     /// SCP-IDENT-1122. `abandon_unfinished` named a creation for which the
-    /// store holds no creation record (`17-persistence-and-storage.md`
-    /// §17.3), so nothing was destroyed.
-    #[error("the store holds no creation record for the named creation")]
+    /// store holds no creation record, or holds one that names an identifier
+    /// whose device record exists, which it deleted
+    /// (`17-persistence-and-storage.md` §17.3), so nothing was destroyed.
+    #[error("the store holds no unfinished creation record for the named creation")]
     NoUnfinishedCreation,
+
+    /// SCP-IDENT-1133. A copyable next-set member sits in a `Custom` slot,
+    /// a member of another method sits in a `Copyable` slot, or a `Copyable`
+    /// slot's ceremony requests a method other than its custody's kind, so
+    /// `create` generated no key (`03-identity.md` §3.10.10).
+    #[error(
+        "next-set member {member}'s slot does not match its method: a copyable method needs a \
+         Copyable slot whose ceremony requests that method, and every other method a Custom slot"
+    )]
+    BackupCeremonyMismatch {
+        /// The member's index in `IdentityConfig.next_set`.
+        member: u8,
+    },
+
+    /// SCP-IDENT-1134. A copyable member's ceremony returned no material,
+    /// `restore` refused what it returned or returned the generated handle,
+    /// or the generated handle no longer revealed its committed point after
+    /// the probe handle's destroy, so `create` destroyed every key it minted
+    /// (`09-security-model.md` §9.7.4.1 item 5, step (d)).
+    #[error(
+        "next-set member {member}'s backup was not confirmed: the host ceremony, the probe \
+         restore or the generated key's check after the probe failed"
+    )]
+    BackupNotConfirmed {
+        /// The member's index in `IdentityConfig.next_set`.
+        member: u8,
+    },
+
+    /// SCP-IDENT-1135. An abandonment found that the config has no slot at
+    /// `member`, that the slot's custody id differs from the one the device
+    /// record or the creation record names for that entry, or that the slot
+    /// reveals a key whose commitment differs from the one the device record
+    /// names, so it destroyed no key and left the record as it was
+    /// (`17-persistence-and-storage.md` §17.3). A custody that kept no store
+    /// and was constructed again after `create` carries a new custody id, so
+    /// it gives this code for every member it held.
+    #[error(
+        "the config's next-set slot at member {member} is not the custody that holds the key \
+         the record names; no key was destroyed"
+    )]
+    NextSetConfigMismatch {
+        /// The member's index in `IdentityConfig.next_set`.
+        member: u8,
+    },
 }
 
 /// Why [`Identity::create`](super::Identity::create) failed
@@ -274,8 +323,14 @@ pub enum CleanupFailure {
 /// One key a destroy pass failed to destroy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UndestroyedKey {
-    /// A next-set member, held by the config's `next_set_custody`.
-    NextSetMember(NextSetKeyHandle),
+    /// A next-set handle, held by the config's `next_set` slot at `member`:
+    /// a member's generated handle, or a copyable member's probe handle.
+    NextSetMember {
+        /// The member's index in `IdentityConfig.next_set`.
+        member: u8,
+        /// The handle.
+        handle: NextSetKeyHandle,
+    },
     /// A root member or `#active`, held by the config's `custody`.
     Key(KeyHandle),
 }
@@ -331,6 +386,9 @@ impl IdentityError {
             Self::NoPendingSignature { .. } => "SCP-IDENT-1120",
             Self::MethodNotOfferedOnProfile => "SCP-IDENT-1121",
             Self::NoUnfinishedCreation => "SCP-IDENT-1122",
+            Self::BackupCeremonyMismatch { .. } => "SCP-IDENT-1133",
+            Self::BackupNotConfirmed { .. } => "SCP-IDENT-1134",
+            Self::NextSetConfigMismatch { .. } => "SCP-IDENT-1135",
         }
     }
 }
@@ -378,6 +436,9 @@ mod tests {
             },
             IdentityError::MethodNotOfferedOnProfile,
             IdentityError::NoUnfinishedCreation,
+            IdentityError::BackupCeremonyMismatch { member: 1 },
+            IdentityError::BackupNotConfirmed { member: 1 },
+            IdentityError::NextSetConfigMismatch { member: 1 },
         ]
     }
 
@@ -404,18 +465,24 @@ mod tests {
             | IdentityError::SignaturePending { .. }
             | IdentityError::NoPendingSignature { .. }
             | IdentityError::MethodNotOfferedOnProfile
-            | IdentityError::NoUnfinishedCreation => 22,
+            | IdentityError::NoUnfinishedCreation
+            | IdentityError::BackupCeremonyMismatch { .. }
+            | IdentityError::BackupNotConfirmed { .. }
+            | IdentityError::NextSetConfigMismatch { .. } => 25,
         }
     }
 
+    /// The codes are 1100 to 1122 without the reserved 1105, and 1133 to 1135; the
+    /// codes between belong to variants other stories add.
     #[test]
-    fn codes_cover_1100_through_1122_without_1105() {
+    fn codes_are_the_registered_set() {
         let variants = every_variant();
         assert_eq!(variants.len(), variant_count(&IdentityError::PersistFailed));
         let mut codes: Vec<&str> = variants.iter().map(IdentityError::code).collect();
         codes.sort_unstable();
         let expected: Vec<String> = (1100..=1122)
             .filter(|n| *n != 1105)
+            .chain(1133..=1135)
             .map(|n| format!("SCP-IDENT-{n}"))
             .collect();
         assert_eq!(codes, expected);

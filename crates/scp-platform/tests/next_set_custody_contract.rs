@@ -81,6 +81,10 @@ impl NextSetCustody for Complete {
     fn custody_kind(&self) -> PreRotationCustodyKind {
         PreRotationCustodyKind::Callback
     }
+
+    fn custody_id(&self) -> [u8; 16] {
+        [0x5a; 16]
+    }
 }
 
 async fn probe_through<C: NextSetCustody>(
@@ -100,6 +104,7 @@ async fn a_complete_implementor_compiles_and_dispatches() -> Result<(), Box<dyn 
         Err(KeyEventSignError::MemberNotFound)
     );
     assert_eq!(custody.custody_kind(), PreRotationCustodyKind::Callback);
+    assert_eq!(custody.custody_id(), [0x5a; 16]);
     Ok(())
 }
 

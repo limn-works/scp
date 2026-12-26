@@ -1,8 +1,8 @@
 //! The device record `identity/{identifier}/device_state`
 //! (`17-persistence-and-storage.md` §17.3): the handles of the keys this
 //! device holds for one identity, and the `KeptComposition` and
-//! `PendingSignatureRecord` entries `09-security-model.md` §9.7.4.2 R10
-//! requires the device to persist.
+//! `PendingSignatureRecord` and `OwnHostKeyRecord` entries
+//! `09-security-model.md` §9.7.4.2 R10 requires the device to persist.
 
 use scp_did::Identifier;
 use scp_kel::constants::{
@@ -24,8 +24,16 @@ pub(super) const DEVICE_RECORD_SUFFIX: &str = "/device_state";
 /// The width of one root entry: a BE16 root index and a BE64 handle.
 const ROOT_ENTRY_BYTES: usize = 2 + 8;
 
-/// The width of one `#active` or next-set handle.
+/// The width of one `#active` handle.
 const HANDLE_BYTES: usize = 8;
+
+/// The width of one next-set entry: the member byte, the 16-byte custody id,
+/// a BE64 handle and the 32-byte commitment.
+const NEXT_ENTRY_BYTES: usize = 1 + 16 + 8 + 32;
+
+/// The width of one `OwnHostKeyRecord`: the 33-byte host key, a BE64
+/// sequence and the 32-byte preimage digest.
+const OWN_HOST_BYTES: usize = 33 + 8 + 32;
 
 /// The width of one `KeptComposition` or `PendingSignatureRecord`.
 const ENTRY_BYTES: usize = 72;
@@ -53,6 +61,35 @@ pub(super) struct EventRef {
     pub(super) event_digest: [u8; 32],
 }
 
+/// One next-set member this device holds: its index in the inception's
+/// commitment list, the id of the custody that issued its handle, its
+/// handle, and the commitment that list entry carries (§17.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct NextSetEntry {
+    /// The member's index in `IdentityConfig.next_set`.
+    pub(super) member: u8,
+    /// `NextSetCustody::custody_id` of the custody that issued `handle`
+    /// (`09-security-model.md` §9.7.4.1, "Handles and the custody id").
+    pub(super) custody_id: [u8; 16],
+    /// The member's handle.
+    pub(super) handle: NextSetKeyHandle,
+    /// `prerotation_commitment` of the member's public key.
+    pub(super) commitment: [u8; 32],
+}
+
+/// One host-key event this device composed for the identity: the host key,
+/// the event's sequence and its preimage digest (`09-security-model.md`
+/// §9.7.4.2 R10). No writer exists yet, so every record holds none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OwnHostKeyRecord {
+    /// The compressed SEC1 host key.
+    pub(super) host_key: [u8; 33],
+    /// The event's sequence.
+    pub(super) sequence: u64,
+    /// SHA-256 of the event's signed preimage.
+    pub(super) event_digest: [u8; 32],
+}
+
 /// One device's state for one key-event-log identity (§17.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DeviceRecord {
@@ -60,12 +97,14 @@ pub(super) struct DeviceRecord {
     pub(super) root: Vec<(u16, KeyHandle)>,
     /// The `#active` key this device holds, if any.
     pub(super) active: Option<KeyHandle>,
-    /// The next-set members this device holds.
-    pub(super) next: Vec<NextSetKeyHandle>,
+    /// The next-set members this device holds, by member index.
+    pub(super) next: Vec<NextSetEntry>,
     /// The `KeptComposition` list.
     pub(super) kept: Vec<EventRef>,
     /// The `PendingSignatureRecord` list, which `cosign` writes.
     pub(super) pending: Vec<EventRef>,
+    /// The `OwnHostKeyRecord` list.
+    pub(super) own_host: Vec<OwnHostKeyRecord>,
 }
 
 /// Why a stored value is not a device record (§17.3's decoder refusals).
@@ -89,6 +128,16 @@ pub(super) enum RecordDefect {
     /// A root index appears twice.
     #[error("a root index repeats")]
     RepeatedRootIndex,
+    /// A next-set member index is at or above `MAX_NEXT_SET_SIZE`.
+    #[error("a next-set member index lies at or above the next-set bound")]
+    MemberOutOfRange,
+    /// A next-set member index appears more often than the record allows.
+    #[error("a next-set member index repeats")]
+    RepeatedMember,
+    /// A creation record's probe entry names a custody id other than its
+    /// member's generated entry, though both handles come from one custody.
+    #[error("a member's two next-set entries name different custodies")]
+    CustodyIdMismatch,
     /// An entry names an identifier other than the key's.
     #[error("an entry names another identifier")]
     IdentifierMismatch,
@@ -129,17 +178,21 @@ impl DeviceRecord {
         let n_kept = u16::try_from(self.kept.len()).map_err(|_| RecordDefect::CountOutOfRange)?;
         let n_pending =
             u16::try_from(self.pending.len()).map_err(|_| RecordDefect::CountOutOfRange)?;
+        let n_own_host =
+            u16::try_from(self.own_host.len()).map_err(|_| RecordDefect::CountOutOfRange)?;
         let mut out = Vec::with_capacity(
             1 + 1
                 + self.root.len() * ROOT_ENTRY_BYTES
                 + 1
                 + HANDLE_BYTES
                 + 1
-                + self.next.len() * HANDLE_BYTES
+                + self.next.len() * NEXT_ENTRY_BYTES
                 + 2
                 + self.kept.len() * ENTRY_BYTES
                 + 2
-                + self.pending.len() * ENTRY_BYTES,
+                + self.pending.len() * ENTRY_BYTES
+                + 2
+                + self.own_host.len() * OWN_HOST_BYTES,
         );
         out.push(FORMAT_VERSION);
         out.push(n_root);
@@ -155,8 +208,11 @@ impl DeviceRecord {
             None => out.push(0),
         }
         out.push(n_next);
-        for handle in &self.next {
-            out.extend_from_slice(&handle.id().to_be_bytes());
+        for entry in &self.next {
+            out.push(entry.member);
+            out.extend_from_slice(&entry.custody_id);
+            out.extend_from_slice(&entry.handle.id().to_be_bytes());
+            out.extend_from_slice(&entry.commitment);
         }
         for (count, list) in [(n_kept, &self.kept), (n_pending, &self.pending)] {
             out.extend_from_slice(&count.to_be_bytes());
@@ -165,6 +221,12 @@ impl DeviceRecord {
                 out.extend_from_slice(&entry.sequence.to_be_bytes());
                 out.extend_from_slice(&entry.event_digest);
             }
+        }
+        out.extend_from_slice(&n_own_host.to_be_bytes());
+        for entry in &self.own_host {
+            out.extend_from_slice(&entry.host_key);
+            out.extend_from_slice(&entry.sequence.to_be_bytes());
+            out.extend_from_slice(&entry.event_digest);
         }
         Ok(out)
     }
@@ -205,10 +267,16 @@ impl DeviceRecord {
         }
         let mut next = Vec::with_capacity(n_next);
         for _ in 0..n_next {
-            next.push(NextSetKeyHandle::new(u64::from_be_bytes(reader.array()?)));
+            next.push(NextSetEntry {
+                member: reader.u8()?,
+                custody_id: reader.array()?,
+                handle: NextSetKeyHandle::new(u64::from_be_bytes(reader.array()?)),
+                commitment: reader.array()?,
+            });
         }
         let kept = reader.entries()?;
         let pending = reader.entries()?;
+        let own_host = reader.own_host()?;
         if !reader.bytes.is_empty() {
             return Err(RecordDefect::TrailingBytes);
         }
@@ -218,13 +286,15 @@ impl DeviceRecord {
             next,
             kept,
             pending,
+            own_host,
         };
         record.check(identifier)?;
         Ok(record)
     }
 
     /// The structural rules both directions enforce: the list bounds, the
-    /// root indices, the identifier binding and digest uniqueness (§17.3).
+    /// root indices, the member indices, the identifier binding and digest
+    /// uniqueness (§17.3).
     fn check(&self, identifier: &Identifier) -> Result<(), RecordDefect> {
         if self.root.is_empty()
             || self.root.len() > MAX_ROOT_SET_SIZE as usize
@@ -241,6 +311,26 @@ impl DeviceRecord {
                 return Err(RecordDefect::RepeatedRootIndex);
             }
             *slot = true;
+        }
+        let mut members = [false; MAX_NEXT_SET_SIZE as usize];
+        for entry in &self.next {
+            let slot = members
+                .get_mut(usize::from(entry.member))
+                .ok_or(RecordDefect::MemberOutOfRange)?;
+            if *slot {
+                return Err(RecordDefect::RepeatedMember);
+            }
+            *slot = true;
+        }
+        for (position, entry) in self.own_host.iter().enumerate() {
+            if self
+                .own_host
+                .iter()
+                .skip(position + 1)
+                .any(|other| other.event_digest == entry.event_digest)
+            {
+                return Err(RecordDefect::DuplicateDigest);
+            }
         }
         for list in [&self.kept, &self.pending] {
             for (position, entry) in list.iter().enumerate() {
@@ -291,6 +381,24 @@ impl Reader<'_> {
         for _ in 0..count {
             entries.push(EventRef {
                 identifier: Identifier::from_bytes(self.array()?),
+                sequence: u64::from_be_bytes(self.array()?),
+                event_digest: self.array()?,
+            });
+        }
+        Ok(entries)
+    }
+
+    fn own_host(&mut self) -> Result<Vec<OwnHostKeyRecord>, RecordDefect> {
+        let count = usize::from(u16::from_be_bytes(self.array()?));
+        // Refuse a count the remaining bytes cannot hold before allocating
+        // for it.
+        if count.saturating_mul(OWN_HOST_BYTES) > self.bytes.len() {
+            return Err(RecordDefect::Truncated);
+        }
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            entries.push(OwnHostKeyRecord {
+                host_key: self.array()?,
                 sequence: u64::from_be_bytes(self.array()?),
                 event_digest: self.array()?,
             });
@@ -372,22 +480,38 @@ mod tests {
 
     const ID: Identifier = Identifier::from_bytes([0x11; 32]);
 
+    /// The offset of `n_next` in [`golden`].
+    const N_NEXT: usize = 21;
+
+    /// The offset of the first next-set entry's member byte in [`golden`].
+    const MEMBER: usize = N_NEXT + 1;
+
+    /// The offset of `n_kept` in [`golden`].
+    const N_KEPT: usize = MEMBER + NEXT_ENTRY_BYTES;
+
     fn inception_record() -> DeviceRecord {
         DeviceRecord {
             root: vec![(0, KeyHandle::new(7))],
             active: Some(KeyHandle::new(8)),
-            next: vec![NextSetKeyHandle::new(9)],
+            next: vec![NextSetEntry {
+                member: 0,
+                custody_id: [0x66; 16],
+                handle: NextSetKeyHandle::new(9),
+                commitment: [0x44; 32],
+            }],
             kept: vec![EventRef {
                 identifier: ID,
                 sequence: 0,
                 event_digest: [0x22; 32],
             }],
             pending: vec![],
+            own_host: vec![],
         }
     }
 
     /// The golden bytes of a fresh inception's record: a little-endian
-    /// sequence, a 4-byte handle, or an entry other than 72 bytes changes
+    /// sequence, a 4-byte handle, a next-set entry without its member byte,
+    /// custody id or commitment, or an entry other than 72 bytes changes
     /// them.
     fn golden() -> Vec<u8> {
         let mut bytes = vec![0x01, 0x01, 0x00, 0x00];
@@ -395,11 +519,15 @@ mod tests {
         bytes.push(0x01);
         bytes.extend_from_slice(&8u64.to_be_bytes());
         bytes.push(0x01);
+        bytes.push(0x00);
+        bytes.extend_from_slice(&[0x66; 16]);
         bytes.extend_from_slice(&9u64.to_be_bytes());
+        bytes.extend_from_slice(&[0x44; 32]);
         bytes.extend_from_slice(&[0x00, 0x01]);
         bytes.extend_from_slice(&[0x11; 32]);
         bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
         bytes.extend_from_slice(&[0x22; 32]);
+        bytes.extend_from_slice(&[0x00, 0x00]);
         bytes.extend_from_slice(&[0x00, 0x00]);
         bytes
     }
@@ -408,8 +536,40 @@ mod tests {
     fn inception_record_encodes_to_the_golden_bytes() -> TestResult {
         let bytes = inception_record().encode(&ID)?;
         assert_eq!(bytes, golden());
-        assert_eq!(bytes.len(), 1 + 1 + 10 + 1 + 8 + 1 + 8 + 2 + 72 + 2);
+        assert_eq!(bytes.len(), 1 + 1 + 10 + 1 + 8 + 1 + 57 + 2 + 72 + 2 + 2);
+        assert_eq!(bytes[N_NEXT], 1);
+        assert_eq!(&bytes[N_KEPT..N_KEPT + 2], &[0x00, 0x01]);
         assert_eq!(DeviceRecord::decode(&ID, &bytes)?, inception_record());
+        Ok(())
+    }
+
+    /// An `OwnHostKeyRecord` is 73 bytes after the pending list: the host
+    /// key, a BE64 sequence and the digest.
+    #[test]
+    fn an_own_host_entry_encodes_after_the_pending_list() -> TestResult {
+        let entry = OwnHostKeyRecord {
+            host_key: [0x02; 33],
+            sequence: 3,
+            event_digest: [0x55; 32],
+        };
+        let record = DeviceRecord {
+            own_host: vec![entry],
+            ..inception_record()
+        };
+        let bytes = record.encode(&ID)?;
+        let mut expected = golden();
+        expected.truncate(expected.len() - 2);
+        expected.extend_from_slice(&[0x00, 0x01]);
+        expected.extend_from_slice(&[0x02; 33]);
+        expected.extend_from_slice(&3u64.to_be_bytes());
+        expected.extend_from_slice(&[0x55; 32]);
+        assert_eq!(bytes, expected);
+        assert_eq!(DeviceRecord::decode(&ID, &bytes)?, record);
+        let twice = DeviceRecord {
+            own_host: vec![entry, entry],
+            ..inception_record()
+        };
+        assert_eq!(twice.encode(&ID), Err(RecordDefect::DuplicateDigest));
         Ok(())
     }
 
@@ -425,6 +585,7 @@ mod tests {
                 sequence: u64::MAX,
                 event_digest: [0x33; 32],
             }],
+            own_host: vec![],
         };
         let bytes = record.encode(&ID)?;
         assert_eq!(DeviceRecord::decode(&ID, &bytes)?, record);
@@ -462,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn decoder_refuses_counts_out_of_range() {
+    fn decoder_refuses_counts_out_of_range() -> TestResult {
         let mut no_root = golden();
         no_root[1] = 0;
         assert_eq!(refusal(&no_root), Some(RecordDefect::CountOutOfRange));
@@ -473,8 +634,73 @@ mod tests {
         two_active[12] = 2;
         assert_eq!(refusal(&two_active), Some(RecordDefect::CountOutOfRange));
         let mut many_next = golden();
-        many_next[21] = 17;
+        many_next[N_NEXT] = 17;
         assert_eq!(refusal(&many_next), Some(RecordDefect::CountOutOfRange));
+        // Sixteen members is the bound, and decodes.
+        let sixteen = DeviceRecord {
+            next: (0..16u8)
+                .map(|member| NextSetEntry {
+                    member,
+                    custody_id: [member; 16],
+                    handle: NextSetKeyHandle::new(u64::from(member)),
+                    commitment: [member; 32],
+                })
+                .collect(),
+            ..inception_record()
+        };
+        let bytes = sixteen.encode(&ID)?;
+        assert_eq!(bytes[N_NEXT], 16);
+        assert_eq!(DeviceRecord::decode(&ID, &bytes)?, sixteen);
+        Ok(())
+    }
+
+    /// A member at or above `MAX_NEXT_SET_SIZE` names no slot (§17.3).
+    #[test]
+    fn decoder_refuses_a_member_out_of_range() {
+        let mut bytes = golden();
+        bytes[MEMBER] = 16;
+        assert_eq!(refusal(&bytes), Some(RecordDefect::MemberOutOfRange));
+        bytes[MEMBER] = 15;
+        assert_eq!(refusal(&bytes), None);
+        let record = DeviceRecord {
+            next: vec![NextSetEntry {
+                member: 16,
+                custody_id: [0x66; 16],
+                handle: NextSetKeyHandle::new(9),
+                commitment: [0x44; 32],
+            }],
+            ..inception_record()
+        };
+        assert_eq!(record.encode(&ID), Err(RecordDefect::MemberOutOfRange));
+    }
+
+    /// Two entries naming one member are refused (§17.3).
+    #[test]
+    fn decoder_refuses_a_repeated_member() {
+        let mut bytes = golden();
+        bytes[N_NEXT] = 2;
+        let entry = bytes[MEMBER..N_KEPT].to_vec();
+        bytes.splice(N_KEPT..N_KEPT, entry.iter().copied());
+        assert_eq!(refusal(&bytes), Some(RecordDefect::RepeatedMember));
+        bytes[N_KEPT] = 1;
+        assert_eq!(refusal(&bytes), None);
+        let first = NextSetEntry {
+            member: 3,
+            custody_id: [0x66; 16],
+            handle: NextSetKeyHandle::new(1),
+            commitment: [0x01; 32],
+        };
+        let record = DeviceRecord {
+            next: vec![
+                first,
+                NextSetEntry {
+                    handle: NextSetKeyHandle::new(2),
+                    ..first
+                },
+            ],
+            ..inception_record()
+        };
+        assert_eq!(record.encode(&ID), Err(RecordDefect::RepeatedMember));
     }
 
     #[test]
@@ -492,25 +718,25 @@ mod tests {
             repeated.extend_from_slice(&2u16.to_be_bytes());
             repeated.extend_from_slice(&handle.to_be_bytes());
         }
-        repeated.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        repeated.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(refusal(&repeated), Some(RecordDefect::RepeatedRootIndex));
     }
 
     #[test]
     fn decoder_refuses_an_entry_for_another_identifier() {
         let mut bytes = golden();
-        bytes[32] ^= 0x01;
+        bytes[N_KEPT + 2] ^= 0x01;
         assert_eq!(refusal(&bytes), Some(RecordDefect::IdentifierMismatch));
     }
 
     #[test]
     fn decoder_refuses_a_duplicate_digest_within_a_list() {
         let mut bytes = golden();
-        bytes.truncate(bytes.len() - 2);
-        bytes[30..32].copy_from_slice(&2u16.to_be_bytes());
-        let entry = bytes[32..104].to_vec();
+        bytes.truncate(bytes.len() - 4);
+        bytes[N_KEPT..N_KEPT + 2].copy_from_slice(&2u16.to_be_bytes());
+        let entry = bytes[N_KEPT + 2..N_KEPT + 2 + ENTRY_BYTES].to_vec();
         bytes.extend_from_slice(&entry);
-        bytes.extend_from_slice(&[0x00, 0x00]);
+        bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
         assert_eq!(refusal(&bytes), Some(RecordDefect::DuplicateDigest));
     }
 

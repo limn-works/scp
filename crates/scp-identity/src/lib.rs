@@ -51,10 +51,10 @@ pub use dht::{
     verify_self_certification,
 };
 pub use kel::{
-    CleanupFailure, CreateError, Created, CreationId, ErasedKeyCustody, ErasedNextSetCustody,
-    EventOutcome, GroupSigners, Identity, IdentityConfig, IdentityError, KeptComposition,
-    KeyCustodySlot, NextSetCustodySlot, PendingEvent, RecordLock, ScpIdentity, SignerPlan,
-    UndestroyedKey, Unfinished, parse_identifier, verify_did,
+    CleanupFailure, CreateError, Created, CreationId, ErasedBackupCeremony, ErasedKeyCustody,
+    ErasedNextSetCustody, EventOutcome, GroupSigners, Identity, IdentityConfig, IdentityError,
+    KeptComposition, KeyCustodySlot, NextSetCustodySlot, PendingEvent, RecordLock, ScpIdentity,
+    SignerPlan, UndestroyedKey, Unfinished, parse_identifier, verify_did,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use push_verify::TestPushVerifier;

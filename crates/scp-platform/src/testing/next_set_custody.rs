@@ -34,25 +34,42 @@ use crate::traits::{
 
 /// In-memory [`NextSetCustody`] for tests: software P-256 keys, raw-arm
 /// signatures, [`PreRotationCustodyKind::InMemory`].
-#[derive(Default)]
 pub struct InMemoryNextSetCustody {
     keys: Mutex<HashMap<u64, P256SecretKey>>,
     next_id: AtomicU64,
+    /// Drawn at construction, because the custody keeps no durable store
+    /// (`09-security-model.md` §9.7.4.1, "Handles and the custody id").
+    custody_id: [u8; 16],
+}
+
+impl Default for InMemoryNextSetCustody {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl std::fmt::Debug for InMemoryNextSetCustody {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InMemoryNextSetCustody")
             .field("next_id", &self.next_id)
+            .field("custody_id", &self.custody_id)
             .finish_non_exhaustive()
     }
 }
 
 impl InMemoryNextSetCustody {
-    /// An empty custody.
+    /// An empty custody with a fresh custody id from the operating system's
+    /// CSPRNG.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        use rand::RngCore as _;
+        let mut custody_id = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut custody_id);
+        Self {
+            keys: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(0),
+            custody_id,
+        }
     }
 
     /// Signs `digest` with the key under `member`, giving the raw form.
@@ -149,6 +166,10 @@ impl NextSetCustody for InMemoryNextSetCustody {
     fn custody_kind(&self) -> PreRotationCustodyKind {
         PreRotationCustodyKind::InMemory
     }
+
+    fn custody_id(&self) -> [u8; 16] {
+        self.custody_id
+    }
 }
 
 // `scp_testing::next_set_custody_conformance!` runs the spec 16 §16.12.3a
@@ -164,6 +185,16 @@ mod tests {
         assert_eq!(
             InMemoryNextSetCustody::new().custody_kind(),
             PreRotationCustodyKind::InMemory
+        );
+    }
+
+    #[test]
+    fn each_custody_draws_its_own_id() {
+        let first = InMemoryNextSetCustody::new();
+        assert_eq!(first.custody_id(), first.custody_id());
+        assert_ne!(
+            first.custody_id(),
+            InMemoryNextSetCustody::new().custody_id()
         );
     }
 }

@@ -11,11 +11,13 @@ use scp_platform::{
 };
 
 use super::create::PendingEvent;
+use scp_kel::prerotation_commitment;
+
 use super::device_record::{
-    EventRef, delete_device_record, read_device_record, write_device_record,
+    EventRef, NextSetEntry, delete_device_record, read_device_record, write_device_record,
 };
 use super::error::UndestroyedKey;
-use super::{Identity, IdentityConfig, IdentityError};
+use super::{Identity, IdentityConfig, IdentityError, NextSetCustodySlot};
 
 impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
     /// Discards this device's `PendingSignatureRecord` for `pending` and, on
@@ -25,7 +27,7 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
     /// On the composing device of an inception, where the record holds no
     /// `PendingSignatureRecord`, the inception's own included, and no other
     /// `KeptComposition`, it first destroys the keys that composition
-    /// minted, the next-set member, `#0` and `#active`, then removes the
+    /// minted, each next-set member, `#0` and `#active`, then removes the
     /// device record, because an inception never published installs those
     /// keys on no chain. Otherwise it removes only this event's entries and
     /// destroys no key, because a `PendingSignatureRecord` records a
@@ -41,8 +43,14 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
     /// - [`IdentityError::NoPendingSignature`] where this device holds
     ///   neither a `PendingSignatureRecord` nor a `KeptComposition` for the
     ///   event.
+    /// - [`IdentityError::NextSetConfigMismatch`] where, on an inception, the
+    ///   config has no slot at a next-set entry's member index, the slot's
+    ///   custody id differs from the entry's, or the slot reveals a key with
+    ///   another commitment; no key is destroyed and the record stays as it
+    ///   was.
     /// - [`IdentityError::CustodySigningFailed`] where a custody fails to
-    ///   destroy a key; the record then stays as it was, naming every key.
+    ///   reveal or destroy a key; the record then still names every key left
+    ///   live.
     /// - [`IdentityError::PersistFailed`] where the device record cannot be
     ///   read or written, or the runtime cancelled the task.
     pub fn abandon_pending(
@@ -82,8 +90,8 @@ pub(super) fn all_destroyed(
 
 /// The body of `abandon_pending`, which the `create` guard, `create`'s
 /// cleanup and `abandon_unfinished` also run. Returns every key it failed
-/// to destroy; where that list is not empty the record stays as it was,
-/// naming every key.
+/// to destroy; where that list is not empty the record still names every
+/// key left live.
 ///
 /// Holds the config's record lock across the read, the destroys and the
 /// write, so two abandons in one process lose no update (§17.3). Destroys
@@ -104,9 +112,10 @@ pub(super) async fn abandon_composition<S: EncryptedStorage + Clone>(
         event_digest: *event_digest,
     };
     let _held = config.record_lock.hold().await;
-    let Some(mut record) = read_device_record(&config.persistence, identifier).await? else {
+    let Some(stored) = read_device_record(&config.persistence, identifier).await? else {
         return Err(not_held);
     };
+    let mut record = stored.clone();
     let names = |entry: &EventRef| entry.event_digest == *event_digest;
     let kept = record.kept.iter().position(names);
     let signed = record.pending.iter().position(names);
@@ -127,42 +136,166 @@ pub(super) async fn abandon_composition<S: EncryptedStorage + Clone>(
     let unsigned_inception =
         !released && record.kept.is_empty() && composition.is_some_and(|entry| entry.sequence == 0);
     if unsigned_inception {
-        let keys: Vec<KeyHandle> = record
+        // `destroy_keys` checks every next-set entry before any destroy.
+        // Where a member's destroy fails, the record keeps only the entries
+        // of the members left live; the record goes once every key is gone.
+        let mut stored = stored;
+        let entries: Vec<NamedNextKey> = stored.next.iter().map(NamedNextKey::from).collect();
+        let roots: Vec<KeyHandle> = stored
             .root
             .iter()
             .map(|(_, handle)| *handle)
-            .chain(record.active)
+            .chain(stored.active)
             .collect();
-        let undestroyed = destroy_keys(config, &record.next, &keys).await;
-        if !undestroyed.is_empty() {
-            return Ok(undestroyed);
+        let undestroyed = destroy_keys(config, &entries, &roots).await?;
+        if undestroyed.is_empty() {
+            delete_device_record(&config.persistence, identifier).await?;
+        } else {
+            stored.next.retain(|entry| still_live(&undestroyed, entry));
+            write_device_record(&config.persistence, identifier, &stored).await?;
         }
-        delete_device_record(&config.persistence, identifier).await?;
-        return Ok(vec![]);
+        return Ok(undestroyed);
     }
     write_device_record(&config.persistence, identifier, &record).await?;
     Ok(vec![])
 }
 
-/// Destroys each next-set member and each key, attempting every handle, and
-/// returns every one it failed to destroy. A handle the custody no longer
-/// holds counts as destroyed, which a custody that never reissues an id
-/// makes safe (`16-test-infrastructure.md` §16.12.3, §16.12.3a).
-pub(super) async fn destroy_keys<S: EncryptedStorage + Clone>(
+/// Whether `entry`'s member is among the keys a destroy left live.
+fn still_live(undestroyed: &[UndestroyedKey], entry: &NextSetEntry) -> bool {
+    undestroyed.contains(&UndestroyedKey::NextSetMember {
+        member: entry.member,
+        handle: entry.handle,
+    })
+}
+
+/// One next-set key a record names: its member index, the id of the custody
+/// that issued its handle, the handle, and, for a device-record entry, the
+/// commitment the inception fixed (§17.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct NamedNextKey {
+    pub(super) member: u8,
+    pub(super) custody_id: [u8; 16],
+    pub(super) handle: NextSetKeyHandle,
+    /// `None` for a creation-record entry, which carries no commitment.
+    pub(super) commitment: Option<[u8; 32]>,
+}
+
+impl From<&NextSetEntry> for NamedNextKey {
+    fn from(entry: &NextSetEntry) -> Self {
+        Self {
+            member: entry.member,
+            custody_id: entry.custody_id,
+            handle: entry.handle,
+            commitment: Some(entry.commitment),
+        }
+    }
+}
+
+/// The one path that destroys a recorded next-set key (`03-identity.md`
+/// §3.10.10; `09-security-model.md` §9.7.4.1, "Handles and the custody id").
+///
+/// It first checks every key, and destroys none where one fails: the
+/// config's slot at the key's member index must exist, its custody id must
+/// equal the recorded one, and where the key carries a commitment and the
+/// slot reveals a key under the handle, that key's commitment must equal it.
+/// It then destroys every key through its slot, attempting each, and returns
+/// every one left live. A handle the custody no longer holds counts as
+/// destroyed, which the equal custody id and the never-reissue contract make
+/// true.
+///
+/// # Errors
+///
+/// - [`IdentityError::NextSetConfigMismatch`] for the first key whose slot is
+///   missing, carries another custody id, or reveals another commitment.
+/// - [`IdentityError::CustodySigningFailed`] where a reveal fails with a
+///   custody error other than `HandleNotFound`.
+pub(super) async fn destroy_next_keys<S: EncryptedStorage + Clone>(
     config: &IdentityConfig<S>,
-    next: &[NextSetKeyHandle],
-    keys: &[KeyHandle],
-) -> Vec<UndestroyedKey> {
+    keys: &[NamedNextKey],
+) -> Result<Vec<UndestroyedKey>, IdentityError> {
+    let mut slots = Vec::with_capacity(keys.len());
+    for key in keys {
+        slots.push(checked_slot(config, key).await?);
+    }
     let mut undestroyed = Vec::new();
-    for handle in next {
-        match config.next_set_custody.destroy(handle).await {
+    for (slot, key) in slots.into_iter().zip(keys) {
+        match slot.destroy(&key.handle).await {
             Ok(()) | Err(NextSetCustodyError::HandleNotFound) => {}
             Err(error) => {
-                tracing::error!(%error, handle = handle.id(), "destroying a next-set member failed");
-                undestroyed.push(UndestroyedKey::NextSetMember(*handle));
+                tracing::error!(%error, member = key.member, handle = key.handle.id(), "destroying a next-set member failed");
+                undestroyed.push(UndestroyedKey::NextSetMember {
+                    member: key.member,
+                    handle: key.handle,
+                });
             }
         }
     }
+    Ok(undestroyed)
+}
+
+/// The slot that issued `key`, refusing as [`destroy_next_keys`] states.
+async fn checked_slot<'a, S: EncryptedStorage + Clone>(
+    config: &'a IdentityConfig<S>,
+    key: &NamedNextKey,
+) -> Result<&'a NextSetCustodySlot, IdentityError> {
+    let member = key.member;
+    let mismatch = IdentityError::NextSetConfigMismatch { member };
+    let Some(slot) = config.next_set.get(usize::from(member)) else {
+        tracing::error!(member, "no slot holds a next-set member's index");
+        return Err(mismatch);
+    };
+    if slot.custody_id() != key.custody_id {
+        tracing::error!(
+            member,
+            "a next-set slot's custody did not issue the record's handle"
+        );
+        return Err(mismatch);
+    }
+    let Some(commitment) = key.commitment else {
+        return Ok(slot);
+    };
+    match slot.reveal_public_key(&key.handle).await {
+        Ok(point) if prerotation_commitment(&point) == commitment => Ok(slot),
+        Ok(_) => {
+            tracing::error!(
+                member,
+                "a next-set slot holds a key the record's commitment does not name"
+            );
+            Err(mismatch)
+        }
+        // The custody that issued the handle no longer holds it, so the key
+        // is destroyed (§9.7.4.1, "Handles and the custody id").
+        Err(NextSetCustodyError::HandleNotFound) => Ok(slot),
+        Err(error) => {
+            tracing::error!(%error, member, handle = key.handle.id(), "revealing a next-set member failed");
+            Err(IdentityError::CustodySigningFailed)
+        }
+    }
+}
+
+/// Destroys every recorded next-set key through [`destroy_next_keys`], then
+/// each root and `#active` key, and returns every key left live.
+///
+/// # Errors
+///
+/// [`destroy_next_keys`]'s refusals, before any key is destroyed.
+pub(super) async fn destroy_keys<S: EncryptedStorage + Clone>(
+    config: &IdentityConfig<S>,
+    next: &[NamedNextKey],
+    keys: &[KeyHandle],
+) -> Result<Vec<UndestroyedKey>, IdentityError> {
+    let mut undestroyed = destroy_next_keys(config, next).await?;
+    undestroyed.extend(destroy_root_keys(config, keys).await);
+    Ok(undestroyed)
+}
+
+/// Destroys each root and `#active` key, returning every one left live. A
+/// key the custody no longer holds counts as destroyed.
+async fn destroy_root_keys<S: EncryptedStorage + Clone>(
+    config: &IdentityConfig<S>,
+    keys: &[KeyHandle],
+) -> Vec<UndestroyedKey> {
+    let mut undestroyed = Vec::new();
     for key in keys {
         match config.custody.destroy_key(key).await {
             Ok(()) | Err(PlatformError::KeyNotFound) => {}

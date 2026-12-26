@@ -8,9 +8,9 @@ use std::future::Future;
 use scp_did::Identifier;
 use scp_platform::EncryptedStorage;
 
-use super::abandon::{abandon_composition, all_destroyed, destroy_keys};
+use super::abandon::{NamedNextKey, abandon_composition, all_destroyed, destroy_keys};
 use super::creation_record::{
-    CreationId, delete_creation_record, list_creations, read_creation_record,
+    CreationId, CreationRecord, delete_creation_record, list_creations, read_creation_record,
 };
 use super::device_record::{DEVICE_RECORD_PREFIX, DEVICE_RECORD_SUFFIX, read_device_record};
 use super::{Identity, IdentityConfig, IdentityError, parse_identifier};
@@ -42,22 +42,34 @@ pub enum Unfinished {
 impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
     /// Lists every creation record and every `KeptComposition` the config's
     /// store holds (§17.3): creations first, in key order, then each
-    /// identity's compositions.
+    /// identity's compositions. A creation record that names an identifier
+    /// whose device record exists is deleted and not listed, because that
+    /// creation finished and its device record owns the keys (§17.3, "One
+    /// record owns a key").
     ///
     /// # Errors
     ///
-    /// [`IdentityError::PersistFailed`] where the store cannot be listed or
-    /// read, or a key under a record prefix is not one `create` writes.
+    /// [`IdentityError::PersistFailed`] where the store cannot be listed,
+    /// read or written, or a key under a record prefix is not one `create`
+    /// writes.
     pub fn unfinished(
         config: &IdentityConfig<S>,
     ) -> impl Future<Output = Result<Vec<Unfinished>, IdentityError>> + Send + 'static {
-        let store = config.persistence.clone();
+        let config = config.clone();
         async move {
-            let mut items: Vec<Unfinished> = list_creations(&store)
-                .await?
-                .into_iter()
-                .map(Unfinished::Creation)
-                .collect();
+            let store = &config.persistence;
+            let mut items: Vec<Unfinished> = Vec::new();
+            for creation in list_creations(store).await? {
+                let _held = config.record_lock.hold().await;
+                let Some(record) = read_creation_record(store, creation).await? else {
+                    continue;
+                };
+                if finished(store, &record).await? {
+                    delete_creation_record(store, creation).await?;
+                    continue;
+                }
+                items.push(Unfinished::Creation(creation));
+            }
             let keys = store
                 .list_keys(DEVICE_RECORD_PREFIX)
                 .await
@@ -79,7 +91,7 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
                     tracing::error!(key, %error, "a device-record key names no identifier");
                     IdentityError::PersistFailed
                 })?;
-                let Some(record) = read_device_record(&store, &identifier).await? else {
+                let Some(record) = read_device_record(store, &identifier).await? else {
                     continue;
                 };
                 items.extend(record.kept.iter().map(|entry| {
@@ -94,9 +106,10 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
         }
     }
 
-    /// Abandons one listed item. For a creation it destroys every key the
-    /// record names, treating a handle its custody no longer holds as
-    /// destroyed, then deletes the record; for a composition it runs
+    /// Abandons one listed item. For a creation it checks every next-set
+    /// entry's slot, destroys every key the record names, treating a handle
+    /// the issuing custody no longer holds as destroyed, then deletes the
+    /// record; for a composition it runs
     /// [`abandon_pending`](Self::abandon_pending)'s body.
     ///
     /// Must be awaited inside a Tokio runtime: the work runs in a spawned
@@ -106,11 +119,18 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
     /// # Errors
     ///
     /// - [`IdentityError::NoUnfinishedCreation`] where the store holds no
-    ///   record for the creation, so nothing was destroyed.
+    ///   record for the creation, or holds one that names an identifier whose
+    ///   device record exists, which it deletes; nothing was destroyed.
     /// - [`IdentityError::NoPendingSignature`] where the device record holds
     ///   no entry for the composition.
+    /// - [`IdentityError::NextSetConfigMismatch`] where a record names a
+    ///   next-set member the config has no slot for, or one whose slot's
+    ///   custody id differs from the recorded one, or, for a composition, a
+    ///   slot that reveals a key with another commitment; no key is
+    ///   destroyed.
     /// - [`IdentityError::CustodySigningFailed`] where a custody fails to
-    ///   destroy a key; the record then stays, naming every key.
+    ///   reveal or destroy a key; the record then stays, naming every key
+    ///   left live.
     /// - [`IdentityError::PersistFailed`] where a record cannot be read,
     ///   written or removed, or the runtime cancelled the task.
     pub fn abandon_unfinished(
@@ -142,19 +162,70 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
 
 /// Destroys every key `creation`'s record names, then deletes the record,
 /// all under the record lock, so a `create` still running finds the record
-/// gone at its next rewrite and cleans up after itself (§17.3).
+/// gone at its next rewrite and cleans up after itself (§17.3). The next-set
+/// keys go through `destroy_next_keys`, which refuses a missing slot or a
+/// slot of another custody before any destroy. A record whose creation
+/// finished destroys nothing: it is deleted, and the call refuses.
 async fn abandon_creation<S: EncryptedStorage + Clone>(
     config: &IdentityConfig<S>,
     creation: CreationId,
 ) -> Result<(), IdentityError> {
     let _held = config.record_lock.hold().await;
-    let Some(record) = read_creation_record(&config.persistence, creation).await? else {
+    let store = &config.persistence;
+    let Some(record) = read_creation_record(store, creation).await? else {
         return Err(IdentityError::NoUnfinishedCreation);
     };
-    let next: Vec<_> = record.next.into_iter().collect();
-    let undestroyed = destroy_keys(config, &next, &record.keys).await;
+    if finished(store, &record).await? {
+        return drop_finished(store, creation).await;
+    }
+    let next: Vec<NamedNextKey> = record
+        .next
+        .iter()
+        .flat_map(|entry| {
+            entry.handles().map(|(member, handle)| NamedNextKey {
+                member,
+                custody_id: entry.custody_id,
+                handle,
+                commitment: None,
+            })
+        })
+        .collect();
+    let undestroyed = destroy_keys(config, &next, &record.keys).await?;
     if !undestroyed.is_empty() {
         return Err(IdentityError::CustodySigningFailed);
     }
-    delete_creation_record(&config.persistence, creation).await
+    delete_creation_record(store, creation).await
+}
+
+/// Deletes the creation record of a finished creation, whose device record
+/// owns every key, destroys no key, and refuses with
+/// `NoUnfinishedCreation` (§17.3, "One record owns a key").
+///
+/// # Errors
+///
+/// [`IdentityError::NoUnfinishedCreation`] once the record is gone;
+/// [`IdentityError::PersistFailed`] where the delete fails.
+async fn drop_finished<S: EncryptedStorage>(
+    store: &S,
+    creation: CreationId,
+) -> Result<(), IdentityError> {
+    delete_creation_record(store, creation).await?;
+    Err(IdentityError::NoUnfinishedCreation)
+}
+
+/// Whether `record` names an identifier whose device record exists: the
+/// creation finished, its delete was interrupted, and the device record owns
+/// every key (§17.3, "One record owns a key").
+///
+/// # Errors
+///
+/// [`IdentityError::PersistFailed`] where the device record cannot be read.
+async fn finished<S: EncryptedStorage>(
+    store: &S,
+    record: &CreationRecord,
+) -> Result<bool, IdentityError> {
+    match &record.identifier {
+        Some(identifier) => Ok(read_device_record(store, identifier).await?.is_some()),
+        None => Ok(false),
+    }
 }

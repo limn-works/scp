@@ -21,22 +21,27 @@ use scp_did::{
     Identifier, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole, check_headless_next_set,
     quorums_overlap,
 };
+use scp_kel::constants::MAX_NEXT_SET_SIZE;
 use scp_kel::{
     CheckStep, Continuation, CustodyProbe, EncodedPreimage, EventPreimage, InceptionFields,
     KeyStateSnapshot, SignatureForm, SignerGroup, SigningChange, derive_identifier,
     encode_preimage, prerotation_commitment,
 };
 use scp_platform::{
-    EncryptedStorage, KeyHandle, KeyType, NextSetKeyHandle, PreRotationCustodyKind, PublicKey,
+    BackupRequest, EncryptedStorage, KeyHandle, KeyType, NextSetCustodyError, NextSetKeyHandle,
+    PreRotationCustodyKind, PublicKey, RestorePurpose,
 };
 
-use super::abandon::{abandon_composition, destroy_keys};
+use super::abandon::{NamedNextKey, abandon_composition, destroy_keys};
 use super::creation_record::{
-    CreationId, CreationRecord, delete_creation_record, read_creation_record, write_creation_record,
+    CreationId, CreationRecord, MemberHandles, delete_creation_record, read_creation_record,
+    write_creation_record,
 };
-use super::device_record::{DeviceRecord, EventRef, read_device_record, write_device_record};
+use super::device_record::{
+    DeviceRecord, EventRef, NextSetEntry, read_device_record, write_device_record,
+};
 use super::error::{CleanupFailure, CreateError, UndestroyedKey};
-use super::slot::KeyCustodySlot;
+use super::slot::{ErasedBackupCeremony, KeyCustodySlot, NextSetCustodySlot};
 use super::unfinished::KeptComposition;
 use super::{Identity, IdentityConfig, IdentityError, ScpIdentity};
 
@@ -100,13 +105,35 @@ pub struct Created<S: EncryptedStorage + Clone> {
 }
 
 /// What the synchronous checks hand the spawned task.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct CheckedPlan {
     /// The form the root member's signature takes.
     pub(super) root_form: SignatureForm,
-    /// The method the next-set custody runs, as the commitment entry
-    /// declares it.
-    pub(super) next_custody_type: CustodyType,
+    /// Each next-set member's method, in list order, as its commitment
+    /// entry declares it.
+    pub(super) members: Vec<CustodyType>,
+    /// The next threshold the next-set check read from
+    /// `IdentityConfig.next_threshold`, which the commitment list carries.
+    pub(super) next_threshold: u32,
+    /// Each member's ceremony and its request, in list order, `None` for a
+    /// `Custom` slot: the one request the next-set check read, which reaches
+    /// `seal_backup` (§3.10.10).
+    pub(super) requests: Vec<Option<CeremonyPlan>>,
+}
+
+/// A `Copyable` slot's ceremony and the request the next-set check read
+/// from it once.
+pub(super) struct CeremonyPlan {
+    ceremony: ErasedBackupCeremony,
+    request: BackupRequest,
+}
+
+impl std::fmt::Debug for CeremonyPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CeremonyPlan")
+            .field("request", &self.request)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
@@ -115,15 +142,15 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
     /// (`17-persistence-and-storage.md` §17.3) before it returns
     /// (`09-security-model.md` §9.7.4.2 R10).
     ///
-    /// Before any key exists, `create` refuses a next-set custody whose
-    /// method the config's profile does not admit as the next set's one
-    /// member (§9.7.4.1 item 4; on `Headless`, the floor rule of "The
-    /// headless floor in a set"), then a plan other than one `installed_root`
-    /// member at root index 0. It then generates the next-set member, confirms
-    /// the member signs (§9.7.4.1 item 5(d)), mints `#0` and `#active`,
-    /// composes the inception, and writes the device record. A creation record names each
-    /// key before the next is generated, and `create` deletes it once the
-    /// device record names every key.
+    /// Before any key exists, `create` runs the next-set check of
+    /// `03-identity.md` §3.10.10 (§9.7.4.1 item 4; on `Headless`, the floor
+    /// rule of "The headless floor in a set"), then refuses a plan other than
+    /// one `installed_root` member at root index 0. It then generates the
+    /// next-set members in list order and confirms each signs
+    /// (§9.7.4.1 item 5(d)) before it generates the next, mints `#0` and
+    /// `#active`, composes the inception, and writes the device record. A
+    /// creation record names each key before the next is generated, and
+    /// `create` deletes it once the device record names every key.
     ///
     /// On a failure or a panic after the first key, `create` destroys every
     /// key it minted, removes its records, and then returns the error or
@@ -141,16 +168,26 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
     /// # Errors
     ///
     /// [`CreateError::error`] is:
-    /// - On `Headless`: [`IdentityError::MethodNotOfferedOnProfile`] where
-    ///   the next-set custody declares no method, or one the table does not
-    ///   offer on `Headless`; [`IdentityError::NoIndependentSubstrate`] where
-    ///   its method is offered there only beside the floor, so the one member
-    ///   is not the floor.
-    /// - On another profile: [`IdentityError::MethodNotOfferedOnProfile`]
-    ///   where the next-set custody's method is not admitted on
-    ///   `config.profile` and another method is admitted there, shipped or
-    ///   caller-supplied; [`IdentityError::NoIndependentSubstrate`] where no
-    ///   method is admitted there.
+    /// - [`IdentityError::IllegalKeyEvent`] at `Content` where `next_set`
+    ///   holds no member or more than `MAX_NEXT_SET_SIZE`, or
+    ///   `next_threshold` lies outside 1 to the member count.
+    /// - On `Headless`, the floor rule's refusals in its order:
+    ///   [`IdentityError::ThresholdAdmitsDisjointQuorums`] where
+    ///   `next_threshold` is at or below half the member count;
+    ///   [`IdentityError::MethodNotOfferedOnProfile`] where a member declares
+    ///   no method, or one the table does not offer on `Headless`;
+    ///   [`IdentityError::NoIndependentSubstrate`] where no member is the
+    ///   floor, or the members that are not the floor reach `next_threshold`.
+    /// - On another profile, for the first member in list order whose method
+    ///   is not admitted on `config.profile`:
+    ///   [`IdentityError::MethodNotOfferedOnProfile`] where another method is
+    ///   admitted there, shipped or caller-supplied, and
+    ///   [`IdentityError::NoIndependentSubstrate`] where none is; then
+    ///   [`IdentityError::ThresholdAdmitsDisjointQuorums`] where
+    ///   `next_threshold` is at or below half the member count.
+    /// - [`IdentityError::BackupCeremonyMismatch`] for the first member whose
+    ///   slot arm does not match its method: a copyable method outside a
+    ///   `Copyable` slot, or another method inside one.
     /// - [`IdentityError::SignatureSetIncomplete`] for a plan other than one
     ///   `installed_root` member at index 0, and for `SignerPlan::ThisSdk`.
     /// - [`IdentityError::ThresholdAdmitsDisjointQuorums`] for an
@@ -159,8 +196,12 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
     /// - [`IdentityError::IllegalKeyEvent`] where the composed inception
     ///   fails R2 or R3's check order.
     /// - [`IdentityError::CustodySigningFailed`] where a custody fails to
-    ///   generate, reveal or probe a key, or the probe signature does not
-    ///   verify.
+    ///   generate, reveal or probe a key, or a member's probe signature does
+    ///   not verify against that member's public key, or a copyable member's
+    ///   probe handle is not destroyed.
+    /// - [`IdentityError::BackupNotConfirmed`] where a copyable member's
+    ///   `seal_backup` fails, its ceremony returns no material, or `restore`
+    ///   refuses the material.
     /// - [`IdentityError::PersistFailed`] where a record cannot be written,
     ///   the creation record is gone because `abandon_unfinished` abandoned
     ///   the creation, a device record already exists for the identifier,
@@ -217,19 +258,138 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
     }
 }
 
-/// The refusals `create` runs before any key exists, in order: the
-/// method-by-profile check (§9.7.4.1 item 4), then the plan's shape and the
-/// threshold rule (item 3). Returns the checked plan.
+/// The refusals `create` runs before any key exists, in order: the next-set
+/// check (`03-identity.md` §3.10.10; §9.7.4.1 item 4), then the plan's shape
+/// and the threshold rule (item 3). Reads `config.next_threshold` once, and
+/// the checked plan carries that value to the commitment list.
 pub(super) fn check_create<S: EncryptedStorage + Clone>(
     config: &IdentityConfig<S>,
     signers: SignerPlan,
 ) -> Result<CheckedPlan, IdentityError> {
-    let next_custody_type = check_offer(config.next_set_custody.custody_kind(), &config.profile)?;
+    let next_threshold = config.next_threshold;
+    check_next_set_size(&config.next_set, next_threshold)?;
+    let members = check_offer(&config.next_set, next_threshold, &config.profile)?;
+    let requests = check_ceremonies(&config.next_set)?;
     let root_form = check_plan(signers)?;
     Ok(CheckedPlan {
         root_form,
-        next_custody_type,
+        members,
+        next_threshold,
+        requests,
     })
+}
+
+/// The first step of the next-set check (`03-identity.md` §3.10.10,
+/// "`create`'s first check is the next-set check"): the set's size and the
+/// threshold's range, as content refusals.
+fn check_next_set_size(
+    next_set: &[NextSetCustodySlot],
+    next_threshold: u32,
+) -> Result<(), IdentityError> {
+    let content = IdentityError::IllegalKeyEvent {
+        stage: CheckStep::Content,
+    };
+    let count = next_set.len();
+    if !(1..=MAX_NEXT_SET_SIZE as usize).contains(&count)
+        || !usize::try_from(next_threshold).is_ok_and(|threshold| (1..=count).contains(&threshold))
+    {
+        tracing::error!(
+            count,
+            next_threshold,
+            "the next set's size or threshold is out of range"
+        );
+        return Err(content);
+    }
+    Ok(())
+}
+
+/// The method-by-profile step of the next-set check (§9.7.4.1 item 4):
+/// on `Headless` the headless floor rule over the members' methods, which
+/// checks the threshold before any method, so a set that is both
+/// under-thresholded and not offered gives `ThresholdAdmitsDisjointQuorums`;
+/// otherwise each member's method in list order, then quorum overlap.
+/// Returns each member's declared method, in list order. A kind that
+/// declares no method names no method the table offers on `Headless`.
+fn check_offer(
+    next_set: &[NextSetCustodySlot],
+    next_threshold: u32,
+    profile: &CustodyProfile,
+) -> Result<Vec<CustodyType>, IdentityError> {
+    let count = next_set.len();
+    if matches!(profile, CustodyProfile::Headless) {
+        if !quorums_overlap(count, next_threshold) {
+            return Err(IdentityError::ThresholdAdmitsDisjointQuorums);
+        }
+        let members = next_set
+            .iter()
+            .map(|slot| {
+                slot.custody_kind()
+                    .declared_custody_type()
+                    .ok_or(IdentityError::MethodNotOfferedOnProfile)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        check_headless_next_set(&members, next_threshold).map_err(headless_refusal)?;
+        return Ok(members);
+    }
+    let members = next_set
+        .iter()
+        .map(|slot| check_offer_off_headless(slot.custody_kind(), profile, admitted_on))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !quorums_overlap(count, next_threshold) {
+        return Err(IdentityError::ThresholdAdmitsDisjointQuorums);
+    }
+    Ok(members)
+}
+
+/// The last step of the next-set check: each member's slot arm, and each
+/// `Copyable` slot's ceremony request against the slot's custody kind.
+/// Reads each ceremony's request once and returns it, `None` for a
+/// `Custom` slot; that one value reaches `seal_backup`.
+fn check_ceremonies(
+    next_set: &[NextSetCustodySlot],
+) -> Result<Vec<Option<CeremonyPlan>>, IdentityError> {
+    let mut requests = Vec::with_capacity(next_set.len());
+    for (slot, member) in next_set.iter().zip(0u8..) {
+        let kind = slot.custody_kind();
+        if copyable(kind) != slot.ceremony().is_some() {
+            tracing::error!(
+                member,
+                ?kind,
+                "a next-set member sits in a slot of the wrong arm"
+            );
+            return Err(IdentityError::BackupCeremonyMismatch { member });
+        }
+        let plan = slot.ceremony().map(|ceremony| CeremonyPlan {
+            ceremony: ceremony.clone(),
+            request: ceremony.request(),
+        });
+        if let Some(plan) = &plan
+            && plan.request.custody_kind() != kind
+        {
+            tracing::error!(member, ?kind, requested = ?plan.request.custody_kind(), "a ceremony requests another method than its custody's");
+            return Err(IdentityError::BackupCeremonyMismatch { member });
+        }
+        requests.push(plan);
+    }
+    Ok(requests)
+}
+
+/// Whether `kind` is one of the three copyable methods, whose member needs a
+/// `Copyable` slot and its ceremony (§9.7.4.1 item 4, "Headless methods").
+/// Every arm names its kinds, so a kind added to the enum fails to compile
+/// here until someone decides its arm.
+const fn copyable(kind: PreRotationCustodyKind) -> bool {
+    match kind {
+        PreRotationCustodyKind::EncryptedOfflineBackup
+        | PreRotationCustodyKind::ShamirSecretSharing
+        | PreRotationCustodyKind::PaperBackupBip39 => true,
+        PreRotationCustodyKind::InMemory
+        | PreRotationCustodyKind::HardwareSecurityKey
+        | PreRotationCustodyKind::SecondaryDeviceEnclave
+        | PreRotationCustodyKind::PlatformCloudKeyStore
+        | PreRotationCustodyKind::Callback
+        | PreRotationCustodyKind::IndependentPrincipalBackend => false,
+    }
 }
 
 /// An inception has one group, `installed_root`, and this SDK mints one root
@@ -255,29 +415,6 @@ fn check_plan(signers: SignerPlan) -> Result<SignatureForm, IdentityError> {
         }
         _ => Err(IdentityError::SignatureSetIncomplete),
     }
-}
-
-/// The method-by-profile check (§9.7.4.1 item 4): the custody's declared
-/// method must be admitted on `profile` as the next set's one member.
-/// Returns the method the commitment entry declares.
-///
-/// On `Headless` the one member is the floor, so the check is the floor
-/// rule of "The headless floor in a set" over a set of one at threshold 1,
-/// and a kind that declares no method names no method the table offers
-/// there. On another profile, [`check_offer_off_headless`] runs under
-/// [`admitted_as_sole_member`], this build's admission table.
-fn check_offer(
-    kind: PreRotationCustodyKind,
-    profile: &CustodyProfile,
-) -> Result<CustodyType, IdentityError> {
-    if matches!(profile, CustodyProfile::Headless) {
-        let custody_type = kind
-            .declared_custody_type()
-            .ok_or(IdentityError::MethodNotOfferedOnProfile)?;
-        check_headless_next_set(&[custody_type], 1).map_err(headless_refusal)?;
-        return Ok(custody_type);
-    }
-    check_offer_off_headless(kind, profile, admitted_as_sole_member)
 }
 
 /// The method-by-profile check on a profile other than `Headless`, under the
@@ -327,10 +464,10 @@ fn headless_refusal(refusal: HeadlessNextSetError) -> IdentityError {
     }
 }
 
-/// Whether `custody_type` may hold the next set's one member on `profile`,
-/// a profile other than `Headless`: the SDK admits it, shipped or
-/// caller-supplied (`CustodyOffer::admits`).
-fn admitted_as_sole_member(custody_type: CustodyType, profile: &CustodyProfile) -> bool {
+/// Whether `custody_type` may hold a next-set member on `profile`, a profile
+/// other than `Headless`: the SDK admits it, shipped or caller-supplied
+/// (`CustodyOffer::admits`).
+fn admitted_on(custody_type: CustodyType, profile: &CustodyProfile) -> bool {
     custody_type.offered_on(profile).admits()
 }
 
@@ -338,8 +475,11 @@ fn admitted_as_sole_member(custody_type: CustodyType, profile: &CustodyProfile) 
 /// panic in the composition loses none of them.
 #[derive(Debug, Default, Clone)]
 pub(super) struct Minted {
-    /// The next-set member.
-    next: Option<NextSetKeyHandle>,
+    /// The identifier whose device record the composition is about to
+    /// write, once it is (§17.3, "One record owns a key").
+    identifier: Option<Identifier>,
+    /// Each next-set member's handles, in mint order.
+    next: Vec<MemberHandles>,
     /// `#0`, then `#active`.
     keys: Vec<KeyHandle>,
     /// The inception whose device record names every key, once written.
@@ -350,17 +490,52 @@ impl Minted {
     /// The creation record naming every key minted so far.
     fn record(&self) -> CreationRecord {
         CreationRecord {
-            next: self.next,
+            identifier: self.identifier,
+            next: self.next.clone(),
             keys: self.keys.clone(),
         }
     }
 
     /// Every key minted so far, as undestroyed keys.
     fn all(&self) -> Vec<UndestroyedKey> {
-        self.next
-            .map(UndestroyedKey::NextSetMember)
+        self.next_handles()
             .into_iter()
+            .map(|key| UndestroyedKey::NextSetMember {
+                member: key.member,
+                handle: key.handle,
+            })
             .chain(self.keys.iter().copied().map(UndestroyedKey::Key))
+            .collect()
+    }
+
+    /// Names `probe` as `member`'s probe handle. The member's generated
+    /// handle is always named first; were it absent, the probe handle is
+    /// named as the member's only handle, so no minted handle goes unnamed.
+    fn note_probe(&mut self, member: u8, custody_id: [u8; 16], probe: NextSetKeyHandle) {
+        match self.next.iter_mut().find(|entry| entry.member == member) {
+            Some(entry) => entry.probe = Some(probe),
+            None => self.next.push(MemberHandles {
+                member,
+                custody_id,
+                generated: probe,
+                probe: None,
+            }),
+        }
+    }
+
+    /// Every next-set handle minted so far, with its member index and
+    /// custody id.
+    fn next_handles(&self) -> Vec<NamedNextKey> {
+        self.next
+            .iter()
+            .flat_map(|entry| {
+                entry.handles().map(|(member, handle)| NamedNextKey {
+                    member,
+                    custody_id: entry.custody_id,
+                    handle,
+                    commitment: None,
+                })
+            })
             .collect()
     }
 }
@@ -415,18 +590,31 @@ pub(super) async fn compose_inception<S: EncryptedStorage + Clone + 'static>(
         let _held = config.record_lock.hold().await;
         write_creation_record(&config.persistence, creation, &minted.record()).await
     };
-    let next: Vec<NextSetKeyHandle> = minted.next.into_iter().collect();
-    let (undestroyed, records_clean) = match minted.recorded {
+    let abandoned = match minted.recorded {
         Some((identifier, event_digest)) => {
             match abandon_composition(&config, &identifier, &event_digest).await {
-                Ok(undestroyed) => (undestroyed, true),
+                Ok(undestroyed) => Some(undestroyed),
                 Err(abandon) => {
                     tracing::error!(code = abandon.code(), "removing the device record failed");
-                    (destroy_keys(&config, &next, &minted.keys).await, false)
+                    None
                 }
             }
         }
-        None => (destroy_keys(&config, &next, &minted.keys).await, true),
+        None => None,
+    };
+    let records_clean = minted.recorded.is_none() || abandoned.is_some();
+    let undestroyed = match abandoned {
+        Some(undestroyed) => undestroyed,
+        // A refused check destroys none, so every key stays live.
+        None => destroy_keys(&config, &minted.next_handles(), &minted.keys)
+            .await
+            .unwrap_or_else(|refused| {
+                tracing::error!(
+                    code = refused.code(),
+                    "the cleanup's next-set check refused"
+                );
+                minted.all()
+            }),
     };
     let removed = undestroyed.is_empty() && records_clean && {
         let _held = config.record_lock.hold().await;
@@ -496,25 +684,31 @@ async fn require_creation_record<S: EncryptedStorage + Clone>(
     Ok(())
 }
 
-/// Step 5 of §2.6: the inception preimage over `#0`, `#active` and the
-/// next-set member's commitment, each entry declaring its own key's custody
-/// type. Returns the preimage and the commitment it binds.
+/// Step 5 of §2.6: the inception preimage over `#0`, `#active` and one
+/// commitment entry per next-set member, in list order, each entry declaring
+/// its own key's custody type, under the next threshold the next-set check
+/// read. Returns the preimage and the commitment it binds.
 async fn compose_preimage(
     custody: &KeyCustodySlot,
     plan: CheckedPlan,
     root: KeyHandle,
     active: KeyHandle,
-    next_point: &[u8; 33],
+    next_points: &[[u8; 33]],
 ) -> Result<(EncodedPreimage, FixedCommitment), IdentityError> {
     let root_point = compressed_point(custody.public_key(&root).await, "#0")?;
     let active_point = compressed_point(custody.public_key(&active).await, "#active")?;
     let commitment = FixedCommitment {
-        commitments: vec![CommitmentEntry {
-            commitment: prerotation_commitment(next_point),
-            custody_type: plan.next_custody_type,
-            key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
-        }],
-        next_threshold: 1,
+        commitments: plan
+            .members
+            .iter()
+            .zip(next_points)
+            .map(|(&custody_type, point)| CommitmentEntry {
+                commitment: prerotation_commitment(point),
+                custody_type,
+                key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+            })
+            .collect(),
+        next_threshold: plan.next_threshold,
     };
     let encoded = inception_preimage(&InceptionDraft {
         root: current_entry(
@@ -533,12 +727,12 @@ async fn compose_preimage(
     Ok((encoded, commitment))
 }
 
-/// Steps 1 to 6 of §2.6: the creation record, the next-set member and its
-/// probe, `#0` and `#active`, the inception, and the device-record write
-/// that supersedes the creation record.
+/// Steps 1 to 6 of §2.6: the creation record, each next-set member and its
+/// probe in list order, `#0` and `#active`, the inception, and the
+/// device-record write that supersedes the creation record.
 async fn compose_keys_and_record<S: EncryptedStorage + Clone>(
     config: IdentityConfig<S>,
-    plan: CheckedPlan,
+    mut plan: CheckedPlan,
     creation: CreationId,
     shared: SharedMinted,
 ) -> Result<(ScpIdentity, PendingEvent), IdentityError> {
@@ -546,27 +740,64 @@ async fn compose_keys_and_record<S: EncryptedStorage + Clone>(
     // creation that reached a generation (§17.3).
     write_creation_record(&config.persistence, creation, &CreationRecord::default()).await?;
 
-    let next_set = &config.next_set_custody;
-    let next = next_set
-        .generate()
-        .await
-        .map_err(|error| custody_failed("generating the next-set member", &error))?;
-    note_minted(&config, creation, &shared, |minted| {
-        minted.next = Some(next);
-    })
-    .await?;
-    let next_point = next_set
-        .reveal_public_key(&next)
-        .await
-        .map_err(|error| custody_failed("revealing the next-set member", &error))?;
-    let probe =
-        CustodyProbe::fresh().map_err(|error| custody_failed("drawing the probe nonce", &error))?;
-    next_set
-        .sign_probe(&next, &probe)
-        .await
-        .map_err(|error| custody_failed("signing the reachability probe", &error))?
-        .verify(&probe, &next_point)
-        .map_err(|error| custody_failed("verifying the reachability probe", &error))?;
+    // Each member is generated, named and probed before the next is
+    // generated (§9.7.4.1 item 5, steps (c) and (d)).
+    let requests = std::mem::take(&mut plan.requests);
+    let mut next = Vec::with_capacity(config.next_set.len());
+    let mut next_points = Vec::with_capacity(config.next_set.len());
+    for ((slot, ceremony), member) in config.next_set.iter().zip(requests).zip(0u8..) {
+        let custody_id = slot.custody_id();
+        let handle = slot
+            .generate()
+            .await
+            .map_err(|error| custody_failed("generating a next-set member", &error))?;
+        note_minted(&config, creation, &shared, |minted| {
+            minted.next.push(MemberHandles {
+                member,
+                custody_id,
+                generated: handle,
+                probe: None,
+            });
+        })
+        .await?;
+        // A `Custom` member's own key signs the probe; a `Copyable` member's
+        // restored copy does, and is destroyed once the probe verifies.
+        let (point, restored) = match ceremony {
+            None => (reveal_member(slot, &handle).await?, None),
+            Some(plan) => {
+                let copy = CopyableMember {
+                    member,
+                    custody_id,
+                    handle,
+                };
+                let (point, probe) =
+                    restore_copy(&config, creation, &shared, slot, plan, copy).await?;
+                (point, Some(probe))
+            }
+        };
+        let probe = CustodyProbe::fresh()
+            .map_err(|error| custody_failed("drawing the probe nonce", &error))?;
+        slot.sign_probe(&restored.unwrap_or(handle), &probe)
+            .await
+            .map_err(|error| custody_failed("signing the reachability probe", &error))?
+            .verify(&probe, &point)
+            .map_err(|error| custody_failed("verifying the reachability probe", &error))?;
+        if let Some(restored) = restored {
+            slot.destroy(&restored)
+                .await
+                .map_err(|error| custody_failed("destroying the probe handle", &error))?;
+        }
+        next.push(NextSetEntry {
+            member,
+            custody_id,
+            handle,
+            commitment: prerotation_commitment(&point),
+        });
+        next_points.push(point);
+    }
+    // Every member's committed key is still there before the root keys
+    // exist or the preimage is composed (§3.10.10).
+    confirm_every_member(&config, &next, &next_points).await?;
 
     let custody = &config.custody;
     let root = custody
@@ -582,45 +813,23 @@ async fn compose_keys_and_record<S: EncryptedStorage + Clone>(
         minted.keys.push(active);
     })
     .await?;
-    let (encoded, commitment) = compose_preimage(custody, plan, root, active, &next_point).await?;
+    let (encoded, commitment) = compose_preimage(custody, plan, root, active, &next_points).await?;
     let preimage = encoded.signed_preimage();
     SigningChange::inception(&preimage)?;
-    let identifier = derive_identifier(encoded.preimage()).map_err(|error| {
-        tracing::error!(%error, "the composed inception derives no identifier");
-        IdentityError::IllegalKeyEvent {
-            stage: CheckStep::InceptionBinding,
-        }
-    })?;
+    let identifier = inception_identifier(&encoded)?;
     let event_digest = encoded.event_digest();
-
-    let record = DeviceRecord {
-        root: vec![(0, root)],
-        active: Some(active),
-        next: vec![next],
-        kept: vec![EventRef {
-            identifier,
-            sequence: 0,
-            event_digest,
-        }],
-        pending: vec![],
-    };
+    let record = inception_record(root, active, next, identifier, event_digest);
     {
         let _held = config.record_lock.hold().await;
         require_creation_record(&config, creation).await?;
-        // A fresh inception derives an identifier no record names; a record
-        // already there is never overwritten, because its keys would be lost.
-        if read_device_record(&config.persistence, &identifier)
-            .await?
-            .is_some()
-        {
-            tracing::error!(%identifier, "a device record already exists for a fresh inception");
-            return Err(IdentityError::PersistFailed);
-        }
+        refuse_existing_record(&config, &identifier).await?;
+        // The creation record names the identifier before the device record
+        // exists, so once both exist the device record alone owns the keys
+        // (§17.3, "One record owns a key").
+        let named = name_identifier(&shared, identifier);
+        write_creation_record(&config.persistence, creation, &named).await?;
         write_device_record(&config.persistence, &identifier, &record).await?;
-        shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .recorded = Some((identifier, event_digest));
+        lock_minted(&shared).recorded = Some((identifier, event_digest));
         // The device record now names every key, and supersedes the
         // creation record.
         delete_creation_record(&config.persistence, creation).await?;
@@ -642,6 +851,188 @@ async fn compose_keys_and_record<S: EncryptedStorage + Clone>(
         },
         pending,
     ))
+}
+
+/// A copyable member's index, custody id and generated key.
+struct CopyableMember {
+    member: u8,
+    custody_id: [u8; 16],
+    handle: NextSetKeyHandle,
+}
+
+/// The identifier the composed inception derives (§9.7.4.2).
+fn inception_identifier(encoded: &EncodedPreimage) -> Result<Identifier, IdentityError> {
+    derive_identifier(encoded.preimage()).map_err(|error| {
+        tracing::error!(%error, "the composed inception derives no identifier");
+        IdentityError::IllegalKeyEvent {
+            stage: CheckStep::InceptionBinding,
+        }
+    })
+}
+
+/// The device record an inception's composition writes (§17.3).
+fn inception_record(
+    root: KeyHandle,
+    active: KeyHandle,
+    next: Vec<NextSetEntry>,
+    identifier: Identifier,
+    event_digest: [u8; 32],
+) -> DeviceRecord {
+    DeviceRecord {
+        root: vec![(0, root)],
+        active: Some(active),
+        next,
+        kept: vec![EventRef {
+            identifier,
+            sequence: 0,
+            event_digest,
+        }],
+        pending: vec![],
+        own_host: vec![],
+    }
+}
+
+/// Refuses a fresh inception whose identifier a device record already
+/// names, which is never overwritten, because its keys would be lost.
+async fn refuse_existing_record<S: EncryptedStorage + Clone>(
+    config: &IdentityConfig<S>,
+    identifier: &Identifier,
+) -> Result<(), IdentityError> {
+    if read_device_record(&config.persistence, identifier)
+        .await?
+        .is_some()
+    {
+        tracing::error!(%identifier, "a device record already exists for a fresh inception");
+        return Err(IdentityError::PersistFailed);
+    }
+    Ok(())
+}
+
+/// The minted keys, whoever held the lock when it was poisoned.
+fn lock_minted(shared: &SharedMinted) -> std::sync::MutexGuard<'_, Minted> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Records `identifier` among the minted keys and returns the creation
+/// record that names it.
+fn name_identifier(shared: &SharedMinted, identifier: Identifier) -> CreationRecord {
+    let mut minted = lock_minted(shared);
+    minted.identifier = Some(identifier);
+    minted.record()
+}
+
+/// The public key of a next-set member.
+async fn reveal_member(
+    slot: &NextSetCustodySlot,
+    handle: &NextSetKeyHandle,
+) -> Result<[u8; 33], IdentityError> {
+    slot.reveal_public_key(handle)
+        .await
+        .map_err(|error| custody_failed("revealing a next-set member", &error))
+}
+
+/// Step (c) of §9.7.4.1 item 5 for a copyable member: seals the key with
+/// the request the next-set check read, hands the artifact to the host,
+/// restores what the host kept under `RestorePurpose::Probe` against the
+/// sealed key's commitment, refuses a restored handle equal to the
+/// generated one, and names the probe handle in the creation record.
+/// `compose_keys_and_record` has the probe handle sign the probe and
+/// destroys it, and [`confirm_every_member`] later requires the generated
+/// handle to reveal the member's key (§3.10.10). Returns the member's
+/// public key and the probe handle.
+async fn restore_copy<S: EncryptedStorage + Clone>(
+    config: &IdentityConfig<S>,
+    creation: CreationId,
+    shared: &SharedMinted,
+    slot: &NextSetCustodySlot,
+    plan: CeremonyPlan,
+    copy: CopyableMember,
+) -> Result<([u8; 33], NextSetKeyHandle), IdentityError> {
+    let CopyableMember {
+        member,
+        custody_id,
+        handle,
+    } = copy;
+    let CeremonyPlan { ceremony, request } = plan;
+    let not_confirmed = |what: &str, error: &dyn std::fmt::Display| {
+        tracing::error!(member, what, %error, "a copyable member's backup was not confirmed");
+        IdentityError::BackupNotConfirmed { member }
+    };
+    // A seal failure is the custody's (§3.10.10).
+    let artifact = slot
+        .seal_backup(&handle, request)
+        .await
+        .map_err(|error| custody_failed("sealing a copyable member", &error))?;
+    // A sealed key keeps its public key (§9.7.4.1, "The sealing window").
+    let point = reveal_member(slot, &handle).await?;
+    let material = ceremony
+        .hand_over(artifact)
+        .await
+        .map_err(|error| not_confirmed("the host ceremony", &error))?;
+    let probe = slot
+        .restore(
+            material,
+            prerotation_commitment(&point),
+            RestorePurpose::Probe,
+        )
+        .await
+        .map_err(|error| not_confirmed("restoring the probe handle", &error))?;
+    // Destroying a probe handle equal to the generated one would destroy the
+    // committed key (§9.7.4.1, "Restore").
+    if probe == handle {
+        return Err(not_confirmed(
+            "restoring the probe handle",
+            &"restore returned the generated handle",
+        ));
+    }
+    note_minted(config, creation, shared, |minted| {
+        minted.note_probe(member, custody_id, probe);
+    })
+    .await?;
+    Ok((point, probe))
+}
+
+/// Reveals every member's generated handle once, before the preimage is
+/// composed, and requires the point that member committed to (§3.10.10).
+///
+/// One custody may serve more than one member, and a restore that hands a
+/// later member's probe an earlier member's handle lets that probe's
+/// destroy take a committed key no check of the later member reveals. A
+/// `Copyable` member found holding another point or no key gives
+/// `BackupNotConfirmed`, because its ceremony's restore and probe destroy
+/// are the steps that touch a committed key; a `Custom` member gives
+/// `CustodySigningFailed`, because no ceremony ran against its custody, so
+/// the loss is the custody's own.
+async fn confirm_every_member<S: EncryptedStorage + Clone>(
+    config: &IdentityConfig<S>,
+    next: &[NextSetEntry],
+    points: &[[u8; 33]],
+) -> Result<(), IdentityError> {
+    for ((slot, entry), point) in config.next_set.iter().zip(next).zip(points) {
+        let member = entry.member;
+        let lost = |what: &dyn std::fmt::Display| {
+            tracing::error!(member, %what, "a next-set member's committed key is gone or changed");
+            if slot.ceremony().is_some() {
+                IdentityError::BackupNotConfirmed { member }
+            } else {
+                IdentityError::CustodySigningFailed
+            }
+        };
+        match slot.reveal_public_key(&entry.handle).await {
+            Ok(after) if after == *point => {}
+            Ok(_) => return Err(lost(&"another point")),
+            Err(NextSetCustodyError::HandleNotFound) => {
+                return Err(lost(&NextSetCustodyError::HandleNotFound));
+            }
+            Err(error) => {
+                return Err(custody_failed(
+                    "revealing a next-set member before the preimage",
+                    &error,
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The inputs of an inception preimage.

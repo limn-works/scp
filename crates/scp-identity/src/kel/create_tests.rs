@@ -4,11 +4,14 @@
 
 #![cfg(test)]
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use rand::RngCore;
+use scp_crypto::p256::P256SecretKey;
 use scp_did::{
     CustodyProfile, CustodyType, EntryRole, FixedCommitment, Identifier, KeyCondition, KeyRole,
 };
@@ -21,16 +24,22 @@ use scp_platform::in_memory::InMemoryStorage;
 use scp_platform::sqlite::SqliteStorage;
 use scp_platform::testing::{InMemoryKeyCustody, InMemoryNextSetCustody};
 use scp_platform::{
-    BackupArtifact, BackupRequest, CustodyType as PlatformCustodyType, KeyCustody, KeyHandle,
-    KeyType, NextSetCustody, NextSetCustodyError, NextSetKeyHandle, PlatformError,
-    PreRotationCustodyKind, Pseudonym, PublicKey, RestoreMaterial, RestorePurpose, SharedSecret,
-    Signature, Storage,
+    BackupArtifact, BackupCeremony, BackupCeremonyError, BackupRequest,
+    CustodyType as PlatformCustodyType, KeyCustody, KeyHandle, KeyType, NextSetCustody,
+    NextSetCustodyError, NextSetKeyHandle, PassphraseSource, PlatformError, PreRotationCustodyKind,
+    Pseudonym, PublicKey, RestoreMaterial, RestorePurpose, SharedSecret, Signature, Storage,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
-use super::super::device_record::{EventRef, read_device_record, write_device_record};
+use super::super::creation_record::{
+    CREATION_PREFIX, CreationRecord, MemberHandles, list_creations, read_creation_record,
+    write_creation_record,
+};
+use super::super::device_record::{
+    DEVICE_RECORD_SUFFIX, EventRef, read_device_record, write_device_record,
+};
 use super::*;
 use crate::kel::{
     KeptComposition, KeyCustodySlot, NextSetCustodySlot, RecordLock, UndestroyedKey, Unfinished,
@@ -71,6 +80,32 @@ struct Rec {
     /// `active_held` before it mints anything.
     hold_active_generate: AtomicBool,
     active_held: Notify,
+    /// A copyable custody's `sign_probe` never returns while set, and
+    /// notifies `probe_held` first.
+    hold_probe: AtomicBool,
+    probe_held: Notify,
+    /// The purpose and expected commitment of each `restore` call.
+    restores: Mutex<Vec<(RestorePurpose, [u8; 32])>>,
+    /// A copyable custody's `seal_backup` fails while set.
+    fail_seal: AtomicBool,
+    /// A copyable custody's `reveal_public_key` fails with a custody error
+    /// while set.
+    fail_reveal: AtomicBool,
+    /// A copyable custody's `restore` returns the sealed key's own handle
+    /// while set.
+    restore_returns_sealed: AtomicBool,
+    /// A copyable custody holding two sealed keys stores a probe restore
+    /// under the earlier key's handle, replacing that key, while set.
+    restore_takes_earlier_handle: AtomicBool,
+    /// A custom member's custody destroys the member's key once its probe
+    /// is signed, while set.
+    probe_forgets_key: AtomicBool,
+    /// A copyable custody's destroy of a probe handle also destroys the
+    /// sealed key while set.
+    probe_destroy_takes_sealed: AtomicBool,
+    /// A copyable custody's destroy of a probe handle replaces the sealed
+    /// key's public key with another while set.
+    probe_destroy_swaps_sealed: AtomicBool,
 }
 
 impl Rec {
@@ -268,7 +303,15 @@ impl KeyEventSigner for RecordingNextSetCustody {
             let _destroyed = self.inner.destroy(&other).await;
             return signature;
         }
-        self.inner.sign_probe(member, probe).await
+        let signature = self.inner.sign_probe(member, probe).await;
+        if self.rec.probe_forgets_key.load(Ordering::SeqCst) {
+            self.inner
+                .destroy(member)
+                .await
+                .map_err(|_| KeyEventSignError::MemberNotFound)?;
+            lock(&self.rec.next_destroyed).push(*member);
+        }
+        signature
     }
 }
 
@@ -326,6 +369,10 @@ impl NextSetCustody for RecordingNextSetCustody {
     fn custody_kind(&self) -> PreRotationCustodyKind {
         self.kind
     }
+
+    fn custody_id(&self) -> [u8; 16] {
+        self.inner.custody_id()
+    }
 }
 
 fn store() -> Store {
@@ -346,12 +393,377 @@ fn config_over<S: scp_platform::EncryptedStorage + Clone>(
             inner: InMemoryKeyCustody::new(),
             rec: Arc::clone(rec),
         }),
-        next_set_custody: NextSetCustodySlot::custom(RecordingNextSetCustody {
-            inner: InMemoryNextSetCustody::new(),
+        next_set: vec![member(rec, kind)],
+        next_threshold: 1,
+        persistence,
+        profile,
+        record_lock: RecordLock::new(),
+    }
+}
+
+/// The slot arm `create` admits for `kind`: a `Copyable` slot with a
+/// ceremony that returns the sealed material for a copyable kind, and a
+/// `Custom` slot otherwise, each over a recording custody that reports
+/// `kind`.
+fn member(rec: &Arc<Rec>, kind: PreRotationCustodyKind) -> NextSetCustodySlot {
+    if copyable(kind) {
+        copyable_slot(rec, kind, CeremonyMode::Returns)
+    } else {
+        custom_slot(rec, kind)
+    }
+}
+
+/// A `Custom` slot over a recording in-memory custody that reports `kind`.
+fn custom_slot(rec: &Arc<Rec>, kind: PreRotationCustodyKind) -> NextSetCustodySlot {
+    NextSetCustodySlot::custom(RecordingNextSetCustody {
+        inner: InMemoryNextSetCustody::new(),
+        rec: Arc::clone(rec),
+        kind,
+    })
+}
+
+/// A `Copyable` slot over a [`CopyableCustody`] that reports `kind`, with a
+/// ceremony that answers by `mode`.
+fn copyable_slot(
+    rec: &Arc<Rec>,
+    kind: PreRotationCustodyKind,
+    mode: CeremonyMode,
+) -> NextSetCustodySlot {
+    NextSetCustodySlot::copyable(
+        CopyableCustody::new(rec, kind),
+        TestCeremony {
+            mode,
+            kind,
+            rec: Arc::clone(rec),
+        },
+    )
+}
+
+/// One key a [`CopyableCustody`] holds.
+enum CopyEntry {
+    /// Generated and not sealed: it neither reveals nor signs.
+    Generated(P256SecretKey),
+    /// Sealed: the scalar is wiped and the public key kept.
+    Sealed([u8; 33]),
+    /// Restored under `RestorePurpose::Probe`, and whether its one probe
+    /// signature is spent.
+    Probe(P256SecretKey, bool),
+}
+
+/// A copyable next-set custody under the sealing window of
+/// `09-security-model.md` §9.7.4.1: `seal_backup` emits the scalar as paper
+/// words in hexadecimal and wipes it, `reveal_public_key` before the seal is
+/// refused, and `restore` refuses material whose key's commitment is not
+/// the expected one, unless `ignore_commitment` is set.
+struct CopyableCustody {
+    keys: Mutex<HashMap<u64, CopyEntry>>,
+    next_id: AtomicU64,
+    rec: Arc<Rec>,
+    kind: PreRotationCustodyKind,
+    ignore_commitment: bool,
+    custody_id: [u8; 16],
+}
+
+impl CopyableCustody {
+    fn new(rec: &Arc<Rec>, kind: PreRotationCustodyKind) -> Self {
+        let mut custody_id = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut custody_id);
+        Self {
+            keys: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(0),
             rec: Arc::clone(rec),
             kind,
+            ignore_commitment: false,
+            custody_id,
+        }
+    }
+
+    /// The handle of the one sealed key, if any.
+    fn sealed(&self) -> Option<NextSetKeyHandle> {
+        lock(&self.keys)
+            .iter()
+            .find(|(_, entry)| matches!(entry, CopyEntry::Sealed(_)))
+            .map(|(id, _)| NextSetKeyHandle::new(*id))
+    }
+
+    fn insert(&self, entry: CopyEntry) -> NextSetKeyHandle {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        lock(&self.keys).insert(id, entry);
+        let handle = NextSetKeyHandle::new(id);
+        lock(&self.rec.next).push(handle);
+        handle
+    }
+}
+
+/// A fresh P-256 key.
+fn fresh_key() -> Result<P256SecretKey, NextSetCustodyError> {
+    let mut scalar = Zeroizing::new([0u8; 32]);
+    for _ in 0..16 {
+        rand::rngs::OsRng
+            .try_fill_bytes(scalar.as_mut())
+            .map_err(|error| NextSetCustodyError::Unavailable(error.to_string()))?;
+        if let Ok(key) = P256SecretKey::from_scalar_bytes(&scalar) {
+            return Ok(key);
+        }
+    }
+    Err(NextSetCustodyError::Unavailable(
+        "no valid scalar".to_owned(),
+    ))
+}
+
+/// Paper words carrying `key`'s scalar in hexadecimal.
+fn words_of(key: &P256SecretKey) -> Zeroizing<String> {
+    Zeroizing::new(hex::encode(*key.to_scalar_bytes()))
+}
+
+impl KeyEventSigner for CopyableCustody {
+    type Member = NextSetKeyHandle;
+
+    async fn sign_change(
+        &self,
+        _member: &NextSetKeyHandle,
+        _change: &SigningChange,
+    ) -> Result<IndexedSignature, KeyEventSignError> {
+        Err(KeyEventSignError::Unsupported(
+            "the test copyable custody signs probes only",
+        ))
+    }
+
+    async fn sign_probe(
+        &self,
+        member: &NextSetKeyHandle,
+        probe: &CustodyProbe,
+    ) -> Result<ProbeSignature, KeyEventSignError> {
+        self.rec.call("sign_probe");
+        if self.rec.hold_probe.load(Ordering::SeqCst) {
+            self.rec.probe_held.notify_one();
+            std::future::pending::<()>().await;
+        }
+        let signed = match lock(&self.keys).get_mut(&member.id()) {
+            Some(CopyEntry::Probe(key, spent)) if !*spent => {
+                *spent = true;
+                scp_crypto::p256::sign_prehash_rfc6979(key, &probe.raw_digest())
+            }
+            _ => return Err(KeyEventSignError::MemberNotFound),
+        };
+        let signature = signed.map_err(|_| KeyEventSignError::Unsupported("signing failed"))?;
+        Ok(ProbeSignature::raw(signature))
+    }
+}
+
+impl NextSetCustody for CopyableCustody {
+    async fn generate(&self) -> Result<NextSetKeyHandle, NextSetCustodyError> {
+        self.rec.call("generate");
+        let handle = self.insert(CopyEntry::Generated(fresh_key()?));
+        self.rec.generated.notify_one();
+        if self.rec.hold_generate.load(Ordering::SeqCst) {
+            self.rec.release.notified().await;
+        }
+        Ok(handle)
+    }
+
+    async fn reveal_public_key(
+        &self,
+        handle: &NextSetKeyHandle,
+    ) -> Result<[u8; 33], NextSetCustodyError> {
+        self.rec.call("reveal_public_key");
+        if self.rec.fail_reveal.load(Ordering::SeqCst) {
+            return Err(NextSetCustodyError::Unavailable("injected".to_owned()));
+        }
+        match lock(&self.keys).get(&handle.id()) {
+            Some(CopyEntry::Sealed(point)) => {
+                *lock(&self.rec.revealed) = Some(*point);
+                Ok(*point)
+            }
+            Some(CopyEntry::Probe(key, _)) => Ok(key.public_key().to_compressed()),
+            Some(CopyEntry::Generated(_)) => {
+                Err(NextSetCustodyError::Unavailable("not sealed".to_owned()))
+            }
+            None => Err(NextSetCustodyError::HandleNotFound),
+        }
+    }
+
+    async fn destroy(&self, handle: &NextSetKeyHandle) -> Result<(), NextSetCustodyError> {
+        self.rec.call("destroy");
+        if self.rec.fail_next_destroy.load(Ordering::SeqCst) {
+            return Err(NextSetCustodyError::Unavailable("injected".to_owned()));
+        }
+        let removed = lock(&self.keys)
+            .remove(&handle.id())
+            .ok_or(NextSetCustodyError::HandleNotFound)?;
+        lock(&self.rec.next_destroyed).push(*handle);
+        if matches!(removed, CopyEntry::Probe(..))
+            && let Some(sealed) = self.sealed()
+        {
+            if self.rec.probe_destroy_takes_sealed.load(Ordering::SeqCst) {
+                lock(&self.keys).remove(&sealed.id());
+                lock(&self.rec.next_destroyed).push(sealed);
+            } else if self.rec.probe_destroy_swaps_sealed.load(Ordering::SeqCst) {
+                let other = fresh_key()?.public_key().to_compressed();
+                lock(&self.keys).insert(sealed.id(), CopyEntry::Sealed(other));
+            }
+        }
+        Ok(())
+    }
+
+    async fn seal_backup(
+        &self,
+        handle: &NextSetKeyHandle,
+        request: BackupRequest,
+    ) -> Result<BackupArtifact, NextSetCustodyError> {
+        self.rec.call("seal_backup");
+        if self.rec.fail_seal.load(Ordering::SeqCst) {
+            return Err(NextSetCustodyError::Unavailable("injected".to_owned()));
+        }
+        // The double seals every method as paper words.
+        if request.custody_kind() != self.kind {
+            return Err(NextSetCustodyError::MethodNotOffered);
+        }
+        let (point, words) = match lock(&self.keys).get(&handle.id()) {
+            Some(CopyEntry::Generated(key)) => (key.public_key().to_compressed(), words_of(key)),
+            Some(_) => {
+                return Err(NextSetCustodyError::Unavailable(
+                    "sealed already".to_owned(),
+                ));
+            }
+            None => return Err(NextSetCustodyError::HandleNotFound),
+        };
+        // The seal wipes the scalar and keeps the public key.
+        lock(&self.keys).insert(handle.id(), CopyEntry::Sealed(point));
+        Ok(BackupArtifact::Paper { words })
+    }
+
+    async fn restore(
+        &self,
+        material: RestoreMaterial,
+        expected_commitment: [u8; 32],
+        purpose: RestorePurpose,
+    ) -> Result<NextSetKeyHandle, NextSetCustodyError> {
+        self.rec.call("restore");
+        lock(&self.rec.restores).push((purpose, expected_commitment));
+        let RestoreMaterial::Paper { words } = material else {
+            return Err(NextSetCustodyError::MethodNotOffered);
+        };
+        let mut scalar = Zeroizing::new([0u8; 32]);
+        hex::decode_to_slice(words.as_bytes(), scalar.as_mut())
+            .map_err(|_| NextSetCustodyError::Unavailable("words".to_owned()))?;
+        let key = P256SecretKey::from_scalar_bytes(&scalar)
+            .map_err(|_| NextSetCustodyError::Unavailable("scalar".to_owned()))?;
+        if !self.ignore_commitment
+            && prerotation_commitment(&key.public_key().to_compressed()) != expected_commitment
+        {
+            return Err(NextSetCustodyError::Unavailable("commitment".to_owned()));
+        }
+        if self.rec.restore_returns_sealed.load(Ordering::SeqCst)
+            && let Some(sealed) = self.sealed()
+        {
+            return Ok(sealed);
+        }
+        if self.rec.restore_takes_earlier_handle.load(Ordering::SeqCst) {
+            let mut sealed: Vec<u64> = lock(&self.keys)
+                .iter()
+                .filter(|(_, entry)| matches!(entry, CopyEntry::Sealed(_)))
+                .map(|(id, _)| *id)
+                .collect();
+            sealed.sort_unstable();
+            if let [earlier, _, ..] = sealed[..] {
+                lock(&self.keys).insert(earlier, CopyEntry::Probe(key, false));
+                return Ok(NextSetKeyHandle::new(earlier));
+            }
+        }
+        Ok(self.insert(CopyEntry::Probe(key, false)))
+    }
+
+    fn custody_kind(&self) -> PreRotationCustodyKind {
+        self.kind
+    }
+
+    fn custody_id(&self) -> [u8; 16] {
+        self.custody_id
+    }
+}
+
+/// How a [`TestCeremony`] answers `hand_over`.
+#[derive(Clone)]
+enum CeremonyMode {
+    /// Returns the material the artifact carries.
+    Returns,
+    /// The host's user declines.
+    Declines,
+    /// Returns the paper words of another key.
+    OtherKey,
+    /// Requests a Shamir split, which a paper custody does not seal.
+    RequestsShamir,
+}
+
+/// A host ceremony that keeps the paper words the custody sealed, and
+/// records its `hand_over` call.
+struct TestCeremony {
+    mode: CeremonyMode,
+    /// The method its custody declares, which `request` names unless the
+    /// mode says otherwise.
+    kind: PreRotationCustodyKind,
+    rec: Arc<Rec>,
+}
+
+impl BackupCeremony for TestCeremony {
+    fn request(&self) -> BackupRequest {
+        self.rec.call("request");
+        match (&self.mode, self.kind) {
+            (CeremonyMode::RequestsShamir, _)
+            | (_, PreRotationCustodyKind::ShamirSecretSharing) => BackupRequest::Shamir,
+            (_, PreRotationCustodyKind::EncryptedOfflineBackup) => BackupRequest::Encrypted {
+                passphrase: PassphraseSource::Generate,
+            },
+            _ => BackupRequest::Paper,
+        }
+    }
+
+    async fn hand_over(
+        &self,
+        artifact: BackupArtifact,
+    ) -> Result<RestoreMaterial, BackupCeremonyError> {
+        self.rec.call("hand_over");
+        match (&self.mode, artifact) {
+            (CeremonyMode::Declines, _) => Err(BackupCeremonyError::Declined),
+            (CeremonyMode::OtherKey, _) => {
+                let other =
+                    fresh_key().map_err(|error| BackupCeremonyError::Failed(error.to_string()))?;
+                Ok(RestoreMaterial::Paper {
+                    words: words_of(&other),
+                })
+            }
+            (CeremonyMode::Returns, BackupArtifact::Paper { words }) => {
+                Ok(RestoreMaterial::Paper { words })
+            }
+            (CeremonyMode::Returns | CeremonyMode::RequestsShamir, other) => Err(
+                BackupCeremonyError::Failed(format!("a paper ceremony received {other:?}")),
+            ),
+        }
+    }
+}
+
+/// Generate calls summed over every recorder.
+fn generate_calls(recs: &[&Arc<Rec>]) -> usize {
+    recs.iter().map(|rec| rec.generate_calls()).sum()
+}
+
+/// A config over `next_set` at `next_threshold`, whose key custody records
+/// into `keys`.
+fn set_config(
+    keys: &Arc<Rec>,
+    next_set: Vec<NextSetCustodySlot>,
+    next_threshold: u32,
+    profile: CustodyProfile,
+) -> IdentityConfig<Store> {
+    IdentityConfig {
+        custody: KeyCustodySlot::custom(RecordingKeyCustody {
+            inner: InMemoryKeyCustody::new(),
+            rec: Arc::clone(keys),
         }),
-        persistence,
+        next_set,
+        next_threshold,
+        persistence: store(),
         profile,
         record_lock: RecordLock::new(),
     }
@@ -444,7 +856,8 @@ async fn device_record_alone<S: Storage>(store: &S) -> TestResult {
     Ok(())
 }
 
-// AC1, AC2.
+// AC1, AC2. The member is revealed again, after the last member and before
+// the root keys (03-identity.md §3.10.10).
 #[tokio::test]
 async fn create_groups_returns_awaiting_signatures() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -455,6 +868,7 @@ async fn create_groups_returns_awaiting_signatures() -> TestResult {
             "generate",
             "reveal_public_key",
             "sign_probe",
+            "reveal_public_key",
             "generate_key_event_keypair",
             "generate_keypair",
         ]
@@ -829,8 +1243,8 @@ async fn create_fails_closed_without_independent_substrate() -> TestResult {
 }
 
 // SCP-311 criterion 2: a caller-supplied custody declaring the floor kind is
-// admitted on Headless, and `create` runs through the probe to the device
-// record.
+// admitted on Headless, and `create` runs through the probe and the reveal
+// of every member (03-identity.md §3.10.10) to the device record.
 #[tokio::test]
 async fn create_on_headless_admits_the_floor_kind() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -848,6 +1262,7 @@ async fn create_on_headless_admits_the_floor_kind() -> TestResult {
             "generate",
             "reveal_public_key",
             "sign_probe",
+            "reveal_public_key",
             "generate_key_event_keypair",
             "generate_keypair",
         ]
@@ -952,26 +1367,37 @@ async fn a_method_not_offered_where_another_is_gives_1121() -> TestResult {
     Ok(())
 }
 
+/// The next-set check over one member of `kind` at threshold 1 on
+/// `profile`, giving the member's declared method.
+fn offer_of(
+    kind: PreRotationCustodyKind,
+    profile: &CustodyProfile,
+) -> Result<CustodyType, IdentityError> {
+    let slot = member(&Arc::new(Rec::default()), kind);
+    let members = super::check_offer(&[slot], 1, profile)?;
+    Ok(members[0])
+}
+
 // The offer check reads the profile: Passkey on Headless is never the floor.
 #[test]
 fn the_offer_check_follows_the_profile() {
     let passkey = PreRotationCustodyKind::PlatformCloudKeyStore;
     assert_eq!(
-        check_offer(passkey, &CustodyProfile::Desktop),
+        offer_of(passkey, &CustodyProfile::Desktop),
         Ok(CustodyType::Passkey)
     );
     assert_eq!(
-        check_offer(passkey, &CustodyProfile::Mobile),
+        offer_of(passkey, &CustodyProfile::Mobile),
         Ok(CustodyType::Passkey)
     );
     assert_eq!(
-        check_offer(passkey, &CustodyProfile::Headless),
+        offer_of(passkey, &CustodyProfile::Headless),
         Err(IdentityError::MethodNotOfferedOnProfile)
     );
     // On Headless the floor kind is admitted and declares `Hsm`, whatever
     // this build ships, because the caller supplied the custody.
     assert_eq!(
-        check_offer(
+        offer_of(
             PreRotationCustodyKind::IndependentPrincipalBackend,
             &CustodyProfile::Headless
         ),
@@ -980,7 +1406,7 @@ fn the_offer_check_follows_the_profile() {
     // A conforming hardware token is admitted while this build ships none,
     // because the caller supplied the custody.
     assert_eq!(
-        check_offer(
+        offer_of(
             PreRotationCustodyKind::HardwareSecurityKey,
             &CustodyProfile::Desktop
         ),
@@ -1005,16 +1431,16 @@ fn off_headless_the_refusal_reads_what_the_profile_offers() -> TestResult {
     };
     let software = PreRotationCustodyKind::InMemory;
     assert_eq!(
-        check_offer(software, &browser("login.example.com")?),
+        offer_of(software, &browser("login.example.com")?),
         Err(IdentityError::MethodNotOfferedOnProfile)
     );
     let outside = browser("evil.com")?;
     assert_eq!(
-        check_offer(PreRotationCustodyKind::HardwareSecurityKey, &outside),
+        offer_of(PreRotationCustodyKind::HardwareSecurityKey, &outside),
         Ok(CustodyType::Fido2Token)
     );
     assert_eq!(
-        check_offer(software, &outside),
+        offer_of(software, &outside),
         Err(IdentityError::MethodNotOfferedOnProfile)
     );
     Ok(())
@@ -1057,7 +1483,7 @@ fn off_headless_a_table_that_admits_nothing_gives_1100() {
     }
 }
 
-// AC9.
+// AC7.
 #[tokio::test]
 async fn scp_identity_holds_handles_and_the_commitment_list() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -1075,7 +1501,7 @@ async fn scp_identity_holds_handles_and_the_commitment_list() -> TestResult {
     Ok(())
 }
 
-// AC17.
+// AC15.
 #[tokio::test]
 async fn a_probe_signed_by_another_key_gives_1111() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -1095,7 +1521,7 @@ async fn a_probe_signed_by_another_key_gives_1111() -> TestResult {
     Ok(())
 }
 
-// AC18.
+// AC16.
 #[tokio::test]
 async fn create_persists_kept_composition_before_returning() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -1108,7 +1534,11 @@ async fn create_persists_kept_composition_before_returning() -> TestResult {
     let keys = identity.scp_identity();
     assert_eq!(record.root, [(0, keys.identity_key)]);
     assert_eq!(record.active, Some(keys.active_signing_key));
-    assert_eq!(record.next, lock(&rec.next).clone());
+    let handles: Vec<NextSetKeyHandle> = record.next.iter().map(|entry| entry.handle).collect();
+    assert_eq!(handles, lock(&rec.next).clone());
+    let point = (*lock(&rec.revealed)).ok_or("no point revealed")?;
+    assert_eq!(record.next[0].member, 0);
+    assert_eq!(record.next[0].commitment, prerotation_commitment(&point));
     assert_eq!(
         record.kept,
         [EventRef {
@@ -1155,7 +1585,7 @@ fn sqlite(dir: &TempDir) -> Result<Arc<EncryptingAdapter<SqliteStorage>>, Platfo
     )))
 }
 
-// AC18.
+// AC16.
 #[tokio::test]
 async fn device_record_written_by_create_is_read_by_a_second_writer() -> TestResult {
     let dir = TempDir::new("two-writer");
@@ -1167,7 +1597,7 @@ async fn device_record_written_by_create_is_read_by_a_second_writer() -> TestRes
         sqlite(&dir)?,
     );
     let custody = a.custody.clone();
-    let next_set_custody = a.next_set_custody.clone();
+    let next_set = a.next_set.clone();
     let record_lock = a.record_lock.clone();
     let Created {
         identity, outcome, ..
@@ -1177,7 +1607,8 @@ async fn device_record_written_by_create_is_read_by_a_second_writer() -> TestRes
 
     let b = IdentityConfig {
         custody: custody.clone(),
-        next_set_custody: next_set_custody.clone(),
+        next_set: next_set.clone(),
+        next_threshold: 1,
         persistence: sqlite(&dir)?,
         profile: CustodyProfile::Desktop,
         record_lock,
@@ -1192,7 +1623,7 @@ async fn device_record_written_by_create_is_read_by_a_second_writer() -> TestRes
     Ok(())
 }
 
-// AC19.
+// AC17.
 #[tokio::test]
 async fn abandon_pending_destroys_every_key_then_refuses() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -1218,7 +1649,7 @@ async fn abandon_pending_destroys_every_key_then_refuses() -> TestResult {
     Ok(())
 }
 
-// AC19.
+// AC17.
 #[tokio::test]
 async fn a_failed_destroy_keeps_the_record() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -1240,7 +1671,7 @@ async fn a_failed_destroy_keeps_the_record() -> TestResult {
     Ok(())
 }
 
-// AC19.
+// AC17.
 #[tokio::test]
 async fn an_unknown_digest_gives_1120() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -1269,7 +1700,7 @@ async fn an_unknown_digest_gives_1120() -> TestResult {
     Ok(())
 }
 
-// AC20: a caller that drops `create` while the next-set member is being
+// AC18: a caller that drops `create` while the next-set member is being
 // generated leaves no key and no record.
 #[tokio::test]
 async fn dropping_create_during_generate_destroys_every_key() -> TestResult {
@@ -1294,7 +1725,7 @@ async fn dropping_create_during_generate_destroys_every_key() -> TestResult {
     Ok(())
 }
 
-// AC20 (call A): a result the task sent but nobody took is abandoned too.
+// AC18 (call A): a result the task sent but nobody took is abandoned too.
 #[tokio::test]
 async fn dropping_create_after_the_send_destroys_every_key() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -1321,7 +1752,7 @@ async fn dropping_create_after_the_send_destroys_every_key() -> TestResult {
     Ok(())
 }
 
-// AC19: a `PendingSignatureRecord`, or a `KeptComposition` past the
+// AC17: a `PendingSignatureRecord`, or a `KeptComposition` past the
 // inception, is removed from the record and destroys no key.
 #[tokio::test]
 async fn abandoning_a_signed_or_later_event_rewrites_the_record() -> TestResult {
@@ -1366,7 +1797,7 @@ async fn abandoning_a_signed_or_later_event_rewrites_the_record() -> TestResult 
     Ok(())
 }
 
-// AC19: a device that signed its own inception holds a
+// AC17: a device that signed its own inception holds a
 // `PendingSignatureRecord` for it; abandoning the inception then removes
 // both entries and destroys no key, because the released signature can
 // complete the event (`17-persistence-and-storage.md` §17.3).
@@ -1433,7 +1864,13 @@ struct FaultStore {
     inner: Arc<InMemoryStorage>,
     puts: Arc<AtomicUsize>,
     fail_put: Arc<AtomicUsize>,
+    /// The raw creation-record entries the store held when a device record
+    /// was put.
+    creation_at_device_put: Arc<Mutex<Vec<RawEntry>>>,
 }
+
+/// One stored key and its raw value.
+type RawEntry = (String, Vec<u8>);
 
 impl Storage for FaultStore {
     async fn store(&self, key: &str, data: &[u8]) -> Result<(), PlatformError> {
@@ -1441,6 +1878,15 @@ impl Storage for FaultStore {
         tokio::task::yield_now().await;
         if put == self.fail_put.load(Ordering::SeqCst) {
             return Err(PlatformError::StorageError("injected".to_owned()));
+        }
+        if key.ends_with(DEVICE_RECORD_SUFFIX) {
+            let mut held = Vec::new();
+            for creation in self.inner.list_keys(CREATION_PREFIX).await? {
+                if let Some(bytes) = self.inner.retrieve(&creation).await? {
+                    held.push((creation, bytes));
+                }
+            }
+            *lock(&self.creation_at_device_put) = held;
         }
         self.inner.store(key, data).await
     }
@@ -1475,6 +1921,7 @@ fn fault_store() -> (FaultStore, FaultStored) {
         inner: Arc::new(InMemoryStorage::new()),
         puts: Arc::new(AtomicUsize::new(0)),
         fail_put: Arc::new(AtomicUsize::new(0)),
+        creation_at_device_put: Arc::new(Mutex::new(Vec::new())),
     };
     let store = Arc::new(EncryptingAdapter::new(
         faults.clone(),
@@ -1495,7 +1942,7 @@ fn desktop_over<S: scp_platform::EncryptedStorage + Clone>(
     )
 }
 
-// AC21: the creation record exists before the first key, and `unfinished`
+// AC19: the creation record exists before the first key, and `unfinished`
 // lists it while the composition runs.
 #[tokio::test]
 async fn the_creation_record_precedes_the_first_key() -> TestResult {
@@ -1528,17 +1975,17 @@ async fn the_creation_record_precedes_the_first_key() -> TestResult {
     Ok(())
 }
 
-// AC21: a put that fails at any step leaves no key and no record.
+// AC19: a put that fails at any step leaves no key and no record.
 #[tokio::test]
 async fn a_failed_put_at_each_step_leaves_no_key_and_no_record() -> TestResult {
     // A clean create puts the empty creation record, one rewrite per key,
-    // and the device record.
+    // the rewrite naming the identifier, and the device record.
     let rec = Arc::new(Rec::default());
     let (faults, store) = fault_store();
     created(desktop_over(&rec, store)).await?;
-    assert_eq!(faults.puts.load(Ordering::SeqCst), 5);
+    assert_eq!(faults.puts.load(Ordering::SeqCst), 6);
 
-    for put in 1..=5 {
+    for put in 1..=6 {
         let rec = Arc::new(Rec::default());
         let (faults, store) = fault_store();
         faults.fail_put.store(put, Ordering::SeqCst);
@@ -1554,7 +2001,7 @@ async fn a_failed_put_at_each_step_leaves_no_key_and_no_record() -> TestResult {
     Ok(())
 }
 
-// AC21: `abandon_unfinished` on a creation still running makes it clean up
+// AC19: `abandon_unfinished` on a creation still running makes it clean up
 // after itself.
 #[tokio::test]
 async fn abandoning_a_running_creation_stops_it() -> TestResult {
@@ -1584,7 +2031,7 @@ async fn abandoning_a_running_creation_stops_it() -> TestResult {
     Ok(())
 }
 
-// AC21: a cleanup that fails to destroy keys reports every one, the creation
+// AC19: a cleanup that fails to destroy keys reports every one, the creation
 // record names them, and `abandon_unfinished` destroys them.
 #[tokio::test]
 async fn a_failed_cleanup_is_listed_and_abandoned() -> TestResult {
@@ -1610,7 +2057,10 @@ async fn a_failed_cleanup_is_listed_and_abandoned() -> TestResult {
     assert_eq!(
         undestroyed,
         [
-            UndestroyedKey::NextSetMember(next),
+            UndestroyedKey::NextSetMember {
+                member: 0,
+                handle: next,
+            },
             UndestroyedKey::Key(root)
         ]
     );
@@ -1653,7 +2103,7 @@ impl<F: Future> Future for SpawnOn<F> {
     }
 }
 
-// AC21: a runtime that shuts down mid-create cancels the task before any
+// AC19: a runtime that shuts down mid-create cancels the task before any
 // cleanup runs. `create` then reports every minted key as possibly live,
 // never an empty list, and `unfinished` lists the creation that names them.
 #[tokio::test]
@@ -1694,7 +2144,10 @@ async fn a_cancelled_create_reports_every_minted_key() -> TestResult {
     assert_eq!(
         minted,
         [
-            UndestroyedKey::NextSetMember(next),
+            UndestroyedKey::NextSetMember {
+                member: 0,
+                handle: next,
+            },
             UndestroyedKey::Key(root)
         ]
     );
@@ -1707,7 +2160,7 @@ async fn a_cancelled_create_reports_every_minted_key() -> TestResult {
     Ok(())
 }
 
-// AC21: a composition whose abandon failed is listed, and
+// AC19: a composition whose abandon failed is listed, and
 // `abandon_unfinished` finishes it.
 #[tokio::test]
 async fn a_kept_composition_is_listed_and_abandoned() -> TestResult {
@@ -1799,7 +2252,7 @@ async fn each_key_entry_declares_its_own_custody_type() -> TestResult {
     Ok(())
 }
 
-// AC19: a next-set destroy that fails still lets every other key go, and a
+// AC17: a next-set destroy that fails still lets every other key go, and a
 // retry counts the keys already destroyed as destroyed.
 #[tokio::test]
 async fn a_partial_destroy_failure_then_a_retry_destroys_every_key() -> TestResult {
@@ -1826,7 +2279,7 @@ async fn a_partial_destroy_failure_then_a_retry_destroys_every_key() -> TestResu
     Ok(())
 }
 
-// A key its custody no longer holds counts as destroyed.
+// A root key its custody no longer holds counts as destroyed.
 #[tokio::test]
 async fn a_key_destroyed_beforehand_counts_as_destroyed() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -1836,11 +2289,432 @@ async fn a_key_destroyed_beforehand_counts_as_destroyed() -> TestResult {
         .custody
         .destroy_key(&identity.scp_identity().identity_key)
         .await?;
-    let next = *lock(&rec.next).first().ok_or("no next-set member")?;
-    config.next_set_custody.destroy(&next).await?;
     Identity::abandon_pending(&config, &pending).await?;
     assert_eq!(rec.live(), 0);
     assert!(records(&config.persistence).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 9: an abandonment interrupted after a member's destroy
+// leaves the entry naming a destroyed key; the retry finds the custody id
+// equal and the handle gone, counts the key destroyed, and finishes
+// (§17.3; §9.7.4.1, "Handles and the custody id").
+#[tokio::test]
+async fn an_interrupted_member_destroy_is_finished_by_the_retry() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let first = Arc::new(Rec::default());
+    let second = Arc::new(Rec::default());
+    let config = two_floor_members(&keys, &first, &second);
+    let (_, pending) = created(config.clone()).await?;
+    // The crash: member 0's key is destroyed, and the record still names it.
+    let next = *lock(&first.next).first().ok_or("no member 0")?;
+    config.next_set[0].destroy(&next).await?;
+    Identity::abandon_pending(&config, &pending).await?;
+    assert_eq!(first.live() + second.live() + keys.live(), 0);
+    assert!(records(&config.persistence).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 9: a slot over another custody, whose handle space also
+// holds a key under the record's handle, gives 1135 before any destroy, so
+// neither that custody's key nor any recorded key is destroyed.
+#[tokio::test]
+async fn a_slot_of_another_custody_destroys_nothing_and_gives_1135() -> TestResult {
+    let rec = Arc::new(Rec::default());
+    let config = desktop(&rec);
+    let (identity, pending) = created(config.clone()).await?;
+    let stranger = Arc::new(Rec::default());
+    let mut other = config.clone();
+    other.next_set[0] = custom_slot(&stranger, PreRotationCustodyKind::PlatformCloudKeyStore);
+    // The stranger issues the same id the record names, for its own key.
+    let foreign = other.next_set[0].generate().await?;
+    assert_eq!(Some(&foreign), lock(&rec.next).first());
+    let before = read_device_record(&config.persistence, identity.identifier()).await?;
+    let error = Identity::abandon_pending(&other, &pending)
+        .await
+        .err()
+        .ok_or("abandon over another custody succeeded")?;
+    assert_eq!(error, IdentityError::NextSetConfigMismatch { member: 0 });
+    assert_eq!(error.code(), "SCP-IDENT-1135");
+    assert_eq!(
+        stranger.count("destroy") + stranger.count("reveal_public_key"),
+        0
+    );
+    assert_eq!(stranger.live_next(), 1);
+    assert_eq!(rec.count("destroy_key") + rec.count("destroy"), 0);
+    let after = read_device_record(&config.persistence, identity.identifier()).await?;
+    assert_eq!(after, before);
+    Ok(())
+}
+
+// SCP-391 criterion 9: with the custody id equal, a slot that reveals a key
+// whose commitment differs from the record's still gives 1135 before any
+// destroy.
+#[tokio::test]
+async fn a_record_commitment_the_slot_does_not_hold_gives_1135() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let first = Arc::new(Rec::default());
+    let second = Arc::new(Rec::default());
+    let config = two_floor_members(&keys, &first, &second);
+    let (identity, pending) = created(config.clone()).await?;
+    let mut record = read_device_record(&config.persistence, identity.identifier())
+        .await?
+        .ok_or("no device record")?;
+    record.next[1].commitment = [0; 32];
+    write_device_record(&config.persistence, identity.identifier(), &record).await?;
+    let error = Identity::abandon_pending(&config, &pending)
+        .await
+        .err()
+        .ok_or("abandon succeeded")?;
+    assert_eq!(error, IdentityError::NextSetConfigMismatch { member: 1 });
+    assert_eq!(first.count("destroy") + second.count("destroy"), 0);
+    assert_eq!(keys.count("destroy_key"), 0);
+    Ok(())
+}
+
+// SCP-391 criterion 9: a reveal that fails with a custody error other than
+// `HandleNotFound` gives 1111 before any destroy.
+#[tokio::test]
+async fn a_failed_reveal_during_abandonment_gives_1111_and_destroys_nothing() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let floor = Arc::new(Rec::default());
+    let copy = Arc::new(Rec::default());
+    let slot = copyable_slot(
+        &copy,
+        PreRotationCustodyKind::PaperBackupBip39,
+        CeremonyMode::Returns,
+    );
+    let config = floor_and_copyable(&keys, &floor, slot);
+    let (identity, pending) = created(config.clone()).await?;
+    copy.fail_reveal.store(true, Ordering::SeqCst);
+    let before = read_device_record(&config.persistence, identity.identifier()).await?;
+    let error = Identity::abandon_pending(&config, &pending)
+        .await
+        .err()
+        .ok_or("abandon succeeded")?;
+    assert_eq!(error, IdentityError::CustodySigningFailed);
+    assert_eq!(
+        floor.count("destroy") + copy.count("destroy"),
+        1,
+        "the probe handle only"
+    );
+    assert_eq!(keys.count("destroy_key"), 0);
+    let after = read_device_record(&config.persistence, identity.identifier()).await?;
+    assert_eq!(after, before);
+    copy.fail_reveal.store(false, Ordering::SeqCst);
+    Identity::abandon_pending(&config, &pending).await?;
+    assert_eq!(floor.live() + copy.live() + keys.live(), 0);
+    Ok(())
+}
+
+/// A Headless config over two floor members, each in its own in-memory
+/// custody recording into its own recorder, at threshold 2.
+fn two_floor_members(
+    keys: &Arc<Rec>,
+    first: &Arc<Rec>,
+    second: &Arc<Rec>,
+) -> IdentityConfig<Store> {
+    let floor = PreRotationCustodyKind::IndependentPrincipalBackend;
+    let set = vec![member(first, floor), member(second, floor)];
+    set_config(keys, set, 2, CustodyProfile::Headless)
+}
+
+// SCP-391 criterion 9: two custodies issue handles from separate spaces, so
+// a config whose slots are swapped holds another key under each record
+// handle; abandonment checks every commitment before any destroy, destroys
+// nothing, and leaves the record as it was. In the original order each
+// custody destroys exactly its own member.
+#[tokio::test]
+async fn swapped_slots_destroy_nothing_and_give_1135() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let first = Arc::new(Rec::default());
+    let second = Arc::new(Rec::default());
+    let config = two_floor_members(&keys, &first, &second);
+    let (identity, pending) = created(config.clone()).await?;
+    let before = read_device_record(&config.persistence, identity.identifier()).await?;
+    let mut swapped = config.clone();
+    swapped.next_set.swap(0, 1);
+    let error = Identity::abandon_pending(&swapped, &pending)
+        .await
+        .err()
+        .ok_or("abandon over swapped slots succeeded")?;
+    assert_eq!(error, IdentityError::NextSetConfigMismatch { member: 0 });
+    assert_eq!(first.count("destroy") + second.count("destroy"), 0);
+    assert_eq!(keys.count("destroy_key"), 0);
+    let after = read_device_record(&config.persistence, identity.identifier()).await?;
+    assert_eq!(after, before);
+    Identity::abandon_pending(&config, &pending).await?;
+    assert_eq!(first.count("destroy"), 1);
+    assert_eq!(second.count("destroy"), 1);
+    assert_eq!(*lock(&first.next_destroyed), *lock(&first.next));
+    assert_eq!(*lock(&second.next_destroyed), *lock(&second.next));
+    assert_eq!(first.live() + second.live() + keys.live(), 0);
+    assert!(records(&config.persistence).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 9: where a member's destroy fails, the record keeps
+// only that member's entry beside the composition, and a retry finishes.
+#[tokio::test]
+async fn a_failed_member_destroy_leaves_only_its_entry() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let first = Arc::new(Rec::default());
+    let second = Arc::new(Rec::default());
+    let config = two_floor_members(&keys, &first, &second);
+    let (identity, pending) = created(config.clone()).await?;
+    second.fail_next_destroy.store(true, Ordering::SeqCst);
+    let error = Identity::abandon_pending(&config, &pending)
+        .await
+        .err()
+        .ok_or("abandon succeeded")?;
+    assert_eq!(error, IdentityError::CustodySigningFailed);
+    let left = read_device_record(&config.persistence, identity.identifier())
+        .await?
+        .ok_or("the record is gone")?;
+    let members: Vec<u8> = left.next.iter().map(|entry| entry.member).collect();
+    assert_eq!(members, [1]);
+    assert_eq!(left.kept.len(), 1, "the composition stays for the retry");
+    assert_eq!(first.live_next(), 0);
+    second.fail_next_destroy.store(false, Ordering::SeqCst);
+    Identity::abandon_pending(&config, &pending).await?;
+    assert_eq!(first.live() + second.live() + keys.live(), 0);
+    assert!(records(&config.persistence).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 9: a creation record naming a member the config has no
+// slot for destroys no key.
+#[tokio::test]
+async fn abandoning_a_creation_without_its_member_slot_gives_1135() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let first = Arc::new(Rec::default());
+    let second = Arc::new(Rec::default());
+    let config = two_floor_members(&keys, &first, &second);
+    let store = config.persistence.clone();
+    // A creation that minted both members and stopped, as a crash leaves it.
+    let creation = CreationId::fresh()?;
+    let mut record = CreationRecord::default();
+    for (slot, member) in config.next_set.iter().zip(0u8..) {
+        record.next.push(MemberHandles {
+            member,
+            custody_id: slot.custody_id(),
+            generated: slot.generate().await?,
+            probe: None,
+        });
+    }
+    write_creation_record(&store, creation, &record).await?;
+    let mut short = config.clone();
+    short.next_set.truncate(1);
+    assert_eq!(
+        Identity::unfinished(&short).await?,
+        [Unfinished::Creation(creation)]
+    );
+    let error = Identity::abandon_unfinished(&short, &Unfinished::Creation(creation))
+        .await
+        .err()
+        .ok_or("abandon succeeded")?;
+    assert_eq!(error, IdentityError::NextSetConfigMismatch { member: 1 });
+    assert_eq!(first.count("destroy") + second.count("destroy"), 0);
+    assert_eq!(records(&store).await?.len(), 1);
+    Identity::abandon_unfinished(&config, &Unfinished::Creation(creation)).await?;
+    assert_eq!(first.live_next() + second.live_next(), 0);
+    assert!(records(&store).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 9: a creation record read under a reordered config
+// meets a slot whose custody id differs from the entry's, so nothing is
+// destroyed and the record stays; under the original config each custody
+// destroys exactly its own member.
+#[tokio::test]
+async fn a_reordered_config_over_a_creation_record_gives_1135() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let first = Arc::new(Rec::default());
+    let second = Arc::new(Rec::default());
+    let config = two_floor_members(&keys, &first, &second);
+    let store = config.persistence.clone();
+    let creation = CreationId::fresh()?;
+    let mut record = CreationRecord::default();
+    for (slot, member) in config.next_set.iter().zip(0u8..) {
+        record.next.push(MemberHandles {
+            member,
+            custody_id: slot.custody_id(),
+            generated: slot.generate().await?,
+            probe: None,
+        });
+    }
+    // Both custodies issued id 0, so a reordered slot holds a key under it.
+    assert_eq!(record.next[0].generated, record.next[1].generated);
+    write_creation_record(&store, creation, &record).await?;
+    let mut reordered = config.clone();
+    reordered.next_set.swap(0, 1);
+    let error = Identity::abandon_unfinished(&reordered, &Unfinished::Creation(creation))
+        .await
+        .err()
+        .ok_or("abandon over a reordered config succeeded")?;
+    assert_eq!(error, IdentityError::NextSetConfigMismatch { member: 0 });
+    assert_eq!(first.count("destroy") + second.count("destroy"), 0);
+    assert_eq!(first.live_next() + second.live_next(), 2);
+    assert_eq!(
+        read_creation_record(&store, creation).await?,
+        Some(record.clone())
+    );
+    Identity::abandon_unfinished(&config, &Unfinished::Creation(creation)).await?;
+    assert_eq!(*lock(&first.next_destroyed), *lock(&first.next));
+    assert_eq!(*lock(&second.next_destroyed), *lock(&second.next));
+    assert!(records(&store).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 9: a creation abandonment interrupted after a destroy
+// leaves the record naming a destroyed key, and the retry counts it
+// destroyed and finishes.
+#[tokio::test]
+async fn an_interrupted_creation_abandonment_is_finished_by_the_retry() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let first = Arc::new(Rec::default());
+    let second = Arc::new(Rec::default());
+    let config = two_floor_members(&keys, &first, &second);
+    let store = config.persistence.clone();
+    let creation = CreationId::fresh()?;
+    let mut record = CreationRecord::default();
+    for (slot, member) in config.next_set.iter().zip(0u8..) {
+        record.next.push(MemberHandles {
+            member,
+            custody_id: slot.custody_id(),
+            generated: slot.generate().await?,
+            probe: None,
+        });
+    }
+    write_creation_record(&store, creation, &record).await?;
+    config.next_set[0]
+        .destroy(&record.next[0].generated)
+        .await?;
+    Identity::abandon_unfinished(&config, &Unfinished::Creation(creation)).await?;
+    assert_eq!(first.live_next() + second.live_next(), 0);
+    assert!(records(&store).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 10 (§17.3, "One record owns a key"): a creation record
+// that names an identifier whose device record exists is a finished
+// creation; `unfinished` deletes it and lists only the composition, and
+// `abandon_unfinished` handed it destroys nothing and gives 1122.
+#[tokio::test]
+async fn a_creation_record_beside_its_device_record_is_deleted_not_abandoned() -> TestResult {
+    let set = TwoMembers::new();
+    let config = set.config();
+    let store = config.persistence.clone();
+    let (identity, pending) = created(config.clone()).await?;
+    let device = read_device_record(&store, identity.identifier())
+        .await?
+        .ok_or("no device record")?;
+    // The record `create` wrote before its device record, left by a crash
+    // before the delete.
+    let copy = lock(&set.copy.next).clone();
+    let record = CreationRecord {
+        identifier: Some(*identity.identifier()),
+        next: device
+            .next
+            .iter()
+            .map(|entry| MemberHandles {
+                member: entry.member,
+                custody_id: entry.custody_id,
+                generated: entry.handle,
+                probe: (entry.member == 1).then(|| copy[1]),
+            })
+            .collect(),
+        keys: device
+            .root
+            .iter()
+            .map(|(_, key)| *key)
+            .chain(device.active)
+            .collect(),
+    };
+    let stale = CreationId::fresh()?;
+    write_creation_record(&store, stale, &record).await?;
+    let handed = CreationId::fresh()?;
+    write_creation_record(&store, handed, &record).await?;
+
+    let error = Identity::abandon_unfinished(&config, &Unfinished::Creation(handed))
+        .await
+        .err()
+        .ok_or("abandoning a finished creation succeeded")?;
+    assert_eq!(error, IdentityError::NoUnfinishedCreation);
+    assert_eq!(read_creation_record(&store, handed).await?, None);
+    assert_eq!(
+        Identity::unfinished(&config).await?,
+        [Unfinished::Composition(KeptComposition {
+            identifier: *identity.identifier(),
+            sequence: 0,
+            event_digest: pending.event_digest,
+        })]
+    );
+    assert_eq!(read_creation_record(&store, stale).await?, None);
+    assert_eq!(
+        set.floor.count("destroy") + set.keys.count("destroy_key"),
+        0
+    );
+    assert_eq!(set.copy.count("destroy"), 1, "the probe handle only");
+    assert_eq!(set.floor.live_next() + set.copy.live_next(), 2);
+    Identity::abandon_pending(&config, &pending).await?;
+    assert_eq!(set.live(), 0);
+    Ok(())
+}
+
+// SCP-391 criterion 10: a creation record that names an identifier with no
+// device record is listed and abandoned as a creation.
+#[tokio::test]
+async fn a_creation_record_naming_an_unwritten_identifier_is_a_creation() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let first = Arc::new(Rec::default());
+    let second = Arc::new(Rec::default());
+    let config = two_floor_members(&keys, &first, &second);
+    let store = config.persistence.clone();
+    let creation = CreationId::fresh()?;
+    let mut record = CreationRecord {
+        identifier: Some(scp_did::Identifier::from_bytes([0x5c; 32])),
+        ..CreationRecord::default()
+    };
+    for (slot, member) in config.next_set.iter().zip(0u8..) {
+        record.next.push(MemberHandles {
+            member,
+            custody_id: slot.custody_id(),
+            generated: slot.generate().await?,
+            probe: None,
+        });
+    }
+    write_creation_record(&store, creation, &record).await?;
+    let listed = Identity::unfinished(&config).await?;
+    assert_eq!(listed, [Unfinished::Creation(creation)]);
+    Identity::abandon_unfinished(&config, &listed[0]).await?;
+    assert_eq!(first.live_next() + second.live_next(), 0);
+    assert!(records(&store).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 10: `create` names the identifier in the creation record
+// before it writes the device record: the creation record the store holds at
+// the device record's put already names it.
+#[tokio::test]
+async fn the_creation_record_names_the_identifier_before_the_device_record() -> TestResult {
+    let rec = Arc::new(Rec::default());
+    let (faults, store) = fault_store();
+    let (identity, _) = created(desktop_over(&rec, store)).await?;
+    let snapshot = lock(&faults.creation_at_device_put).clone();
+    assert_eq!(snapshot.len(), 1, "one creation record at the device put");
+    let held = InMemoryStorage::new();
+    for (key, bytes) in &snapshot {
+        held.store(key, bytes).await?;
+    }
+    let held = EncryptingAdapter::new(held, Zeroizing::new([3; 32]));
+    let [creation] = list_creations(&held).await?[..] else {
+        return Err("no creation record".into());
+    };
+    let record = read_creation_record(&held, creation)
+        .await?
+        .ok_or("no creation record")?;
+    assert_eq!(record.identifier, Some(*identity.identifier()));
     Ok(())
 }
 
@@ -1948,6 +2822,10 @@ impl NextSetCustody for TwinNextSet {
     fn custody_kind(&self) -> PreRotationCustodyKind {
         PreRotationCustodyKind::PlatformCloudKeyStore
     }
+
+    fn custody_id(&self) -> [u8; 16] {
+        self.0.inner.custody_id()
+    }
 }
 
 fn twin_config(
@@ -1961,7 +2839,8 @@ fn twin_config(
             inner: InMemoryKeyCustody::from_seed_bytes([8; 32]),
             rec: Arc::clone(rec),
         }),
-        next_set_custody: NextSetCustodySlot::custom(TwinNextSet(Arc::clone(twins))),
+        next_set: vec![NextSetCustodySlot::custom(TwinNextSet(Arc::clone(twins)))],
+        next_threshold: 1,
         persistence,
         profile: CustodyProfile::Desktop,
         record_lock,
@@ -2076,5 +2955,1019 @@ async fn abandoning_the_inception_beside_another_entry_keeps_that_entry() -> Tes
     assert_eq!(left.pending, [other]);
     assert_eq!(rec.count("destroy") + rec.count("destroy_key"), 0);
     assert_eq!(rec.live(), 3);
+    Ok(())
+}
+
+// SCP-391 criterion 1: every field is named, so a field added or removed
+// breaks this destructure.
+#[test]
+fn identity_config_destructures_exhaustively() {
+    let rec = Arc::new(Rec::default());
+    let IdentityConfig {
+        custody: _,
+        next_set,
+        next_threshold,
+        persistence: _,
+        profile,
+        record_lock: _,
+    } = desktop(&rec);
+    assert_eq!(next_set.len(), 1);
+    assert_eq!(next_threshold, 1);
+    assert_eq!(profile, CustodyProfile::Desktop);
+}
+
+/// The refusal of `create` over `config`, run over a fault store in place
+/// of the config's store, with the recorders it must leave untouched; the
+/// store must see zero writes.
+async fn refused(
+    config: IdentityConfig<Store>,
+    recs: &[&Arc<Rec>],
+) -> Result<IdentityError, Box<dyn std::error::Error>> {
+    let (faults, persistence) = fault_store();
+    let IdentityConfig {
+        custody,
+        next_set,
+        next_threshold,
+        persistence: _,
+        profile,
+        record_lock,
+    } = config;
+    let config = IdentityConfig {
+        custody,
+        next_set,
+        next_threshold,
+        persistence: persistence.clone(),
+        profile,
+        record_lock,
+    };
+    let error = Identity::create(config, one_root())
+        .await
+        .err()
+        .ok_or("create succeeded")?
+        .error;
+    assert_eq!(generate_calls(recs), 0, "{error:?}");
+    assert_eq!(faults.puts.load(Ordering::SeqCst), 0, "{error:?}");
+    assert!(records(&persistence).await?.is_empty(), "{error:?}");
+    Ok(error)
+}
+
+// SCP-391 criterion 2: an empty or oversized set and a threshold outside 1
+// to the member count are content refusals before any key.
+#[tokio::test]
+async fn next_set_size_and_threshold_refusals_mint_no_key() -> TestResult {
+    let floor = PreRotationCustodyKind::IndependentPrincipalBackend;
+    let content = IdentityError::IllegalKeyEvent {
+        stage: CheckStep::Content,
+    };
+    // The headless floor rule also refuses an empty set, so the empty set
+    // runs on Desktop too, where no later check would.
+    let cases = [
+        (0, 1, CustodyProfile::Headless),
+        (0, 1, CustodyProfile::Desktop),
+        (17, 9, CustodyProfile::Headless),
+        (1, 0, CustodyProfile::Headless),
+        (2, 3, CustodyProfile::Headless),
+    ];
+    for (count, threshold, profile) in cases {
+        let keys = Arc::new(Rec::default());
+        let next = Arc::new(Rec::default());
+        let set = (0..count).map(|_| member(&next, floor)).collect();
+        let config = set_config(&keys, set, threshold, profile.clone());
+        let error = refused(config, &[&keys, &next]).await?;
+        assert_eq!(
+            error, content,
+            "{count} members at {threshold} on {profile:?}"
+        );
+    }
+    Ok(())
+}
+
+// SCP-391 criterion 2: sixteen floor members at nine pass the check and
+// reach generation, one member at a time.
+#[tokio::test]
+async fn sixteen_members_reach_generation() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let next = Arc::new(Rec::default());
+    let set = (0..16)
+        .map(|_| member(&next, PreRotationCustodyKind::IndependentPrincipalBackend))
+        .collect();
+    let config = set_config(&keys, set, 9, CustodyProfile::Headless);
+    let (_, pending) = created(config).await?;
+    assert_eq!(next.count("generate"), 16);
+    let fields = pending
+        .preimage
+        .strip_prefix(SEPARATOR)
+        .ok_or("no separator")?;
+    let decoded = decode_preimage(fields)?;
+    let Some(Continuation::FixesCommitment(fixed)) = &decoded.preimage().continuation else {
+        return Err("the inception fixes no commitment".into());
+    };
+    assert_eq!(fixed.commitments.len(), 16);
+    assert_eq!(fixed.next_threshold, 9);
+    Ok(())
+}
+
+// SCP-391 criterion 2: off Headless, every member's method is checked, so a
+// refused second member stops `create` before any key.
+#[tokio::test]
+async fn a_member_the_profile_does_not_admit_mints_no_key() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let first = Arc::new(Rec::default());
+    let second = Arc::new(Rec::default());
+    let set = vec![
+        member(&first, PreRotationCustodyKind::PlatformCloudKeyStore),
+        member(&second, PreRotationCustodyKind::InMemory),
+    ];
+    let config = set_config(&keys, set, 2, CustodyProfile::Desktop);
+    let error = refused(config, &[&keys, &first, &second]).await?;
+    assert_eq!(error, IdentityError::MethodNotOfferedOnProfile);
+    assert_eq!(error.code(), "SCP-IDENT-1121");
+    Ok(())
+}
+
+// SCP-391 criterion 2: two of four admits two disjoint quorums.
+#[tokio::test]
+async fn two_of_four_admits_disjoint_quorums() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let next = Arc::new(Rec::default());
+    let set = (0..4)
+        .map(|_| member(&next, PreRotationCustodyKind::PlatformCloudKeyStore))
+        .collect();
+    let config = set_config(&keys, set, 2, CustodyProfile::Desktop);
+    let error = refused(config, &[&keys, &next]).await?;
+    assert_eq!(error, IdentityError::ThresholdAdmitsDisjointQuorums);
+    Ok(())
+}
+
+// SCP-391 criterion 3: the floor rule over the members' methods on
+// Headless, one case per set the criterion lists.
+#[tokio::test]
+async fn headless_next_set_cases() -> TestResult {
+    use PreRotationCustodyKind as Kind;
+    let cases: [(&[Kind], u32, Option<IdentityError>); 5] = [
+        (&[Kind::IndependentPrincipalBackend], 1, None),
+        (
+            &[
+                Kind::IndependentPrincipalBackend,
+                Kind::IndependentPrincipalBackend,
+                Kind::EncryptedOfflineBackup,
+            ],
+            2,
+            None,
+        ),
+        (
+            &[Kind::EncryptedOfflineBackup],
+            1,
+            Some(IdentityError::NoIndependentSubstrate),
+        ),
+        (
+            &[
+                Kind::IndependentPrincipalBackend,
+                Kind::EncryptedOfflineBackup,
+                Kind::ShamirSecretSharing,
+            ],
+            2,
+            Some(IdentityError::NoIndependentSubstrate),
+        ),
+        (
+            &[
+                Kind::IndependentPrincipalBackend,
+                Kind::PlatformCloudKeyStore,
+            ],
+            2,
+            Some(IdentityError::MethodNotOfferedOnProfile),
+        ),
+    ];
+    for (kinds, threshold, expected) in cases {
+        let keys = Arc::new(Rec::default());
+        let next = Arc::new(Rec::default());
+        let set = kinds.iter().map(|&kind| member(&next, kind)).collect();
+        let config = set_config(&keys, set, threshold, CustodyProfile::Headless);
+        match expected {
+            None => {
+                created(config)
+                    .await
+                    .map_err(|error| format!("{kinds:?} at {threshold}: {error}"))?;
+                assert_eq!(next.count("generate"), kinds.len(), "{kinds:?}");
+            }
+            Some(expected) => {
+                let error = refused(config, &[&keys, &next]).await?;
+                assert_eq!(error, expected, "{kinds:?} at {threshold}");
+            }
+        }
+    }
+    Ok(())
+}
+
+// SCP-391 criterion 4: a copyable method outside a `Copyable` slot is
+// refused, after every earlier check passes.
+#[tokio::test]
+async fn a_copyable_member_in_a_custom_slot_is_refused() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let next = Arc::new(Rec::default());
+    let set = vec![
+        member(&next, PreRotationCustodyKind::IndependentPrincipalBackend),
+        custom_slot(&next, PreRotationCustodyKind::EncryptedOfflineBackup),
+    ];
+    let config = set_config(&keys, set, 2, CustodyProfile::Headless);
+    let error = refused(config, &[&keys, &next]).await?;
+    assert_eq!(error, IdentityError::BackupCeremonyMismatch { member: 1 });
+    assert_eq!(error.code(), "SCP-IDENT-1133");
+    Ok(())
+}
+
+// SCP-391 criterion 4: a method that is not copyable inside a `Copyable`
+// slot is refused.
+#[tokio::test]
+async fn a_floor_member_in_a_copyable_slot_is_refused() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let next = Arc::new(Rec::default());
+    let set = vec![
+        member(&next, PreRotationCustodyKind::IndependentPrincipalBackend),
+        copyable_slot(
+            &next,
+            PreRotationCustodyKind::IndependentPrincipalBackend,
+            CeremonyMode::Returns,
+        ),
+    ];
+    let config = set_config(&keys, set, 2, CustodyProfile::Headless);
+    let error = refused(config, &[&keys, &next]).await?;
+    assert_eq!(error, IdentityError::BackupCeremonyMismatch { member: 1 });
+    Ok(())
+}
+
+// SCP-391 criterion 6: member 0 confirms it signs before member 1 is
+// generated, and member 1's failed probe destroys both members before any
+// operational key exists.
+#[tokio::test]
+async fn a_second_member_probe_failure_destroys_both_members() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let first = Arc::new(Rec::default());
+    let second = Arc::new(Rec::default());
+    second.probe_with_other_key.store(true, Ordering::SeqCst);
+    second.hold_generate.store(true, Ordering::SeqCst);
+    let floor = PreRotationCustodyKind::IndependentPrincipalBackend;
+    let set = vec![member(&first, floor), member(&second, floor)];
+    let config = set_config(&keys, set, 2, CustodyProfile::Headless);
+    let task = tokio::spawn(Identity::create(config, one_root()));
+    second.generated.notified().await;
+    assert_eq!(
+        first.calls(),
+        ["generate", "reveal_public_key", "sign_probe"]
+    );
+    second.release.notify_one();
+    let error = task.await?.err().ok_or("create succeeded")?;
+    assert_eq!(error.error, IdentityError::CustodySigningFailed);
+    assert_eq!(first.count("generate") + second.count("generate"), 2);
+    assert_eq!(*lock(&first.next_destroyed), *lock(&first.next));
+    assert_eq!(*lock(&second.next_destroyed), *lock(&second.next));
+    assert_eq!(first.live_next() + second.live_next(), 0);
+    assert_eq!(keys.count("generate_key_event_keypair"), 0);
+    assert_eq!(keys.count("generate_keypair"), 0);
+    Ok(())
+}
+
+/// The commitment list of `pending`'s inception.
+fn commitment_list(pending: &PendingEvent) -> Result<FixedCommitment, Box<dyn std::error::Error>> {
+    let fields = pending
+        .preimage
+        .strip_prefix(SEPARATOR)
+        .ok_or("no separator")?;
+    let decoded = decode_preimage(fields)?;
+    let Some(Continuation::FixesCommitment(fixed)) = &decoded.preimage().continuation else {
+        return Err("the inception fixes no commitment".into());
+    };
+    Ok(fixed.clone())
+}
+
+// SCP-391 criterion 7: one entry per member in list order, each with its
+// own method and its own key's commitment, under the configured threshold.
+#[tokio::test]
+async fn the_commitment_list_follows_the_next_set() -> TestResult {
+    use PreRotationCustodyKind as Kind;
+    let keys = Arc::new(Rec::default());
+    let recs: Vec<Arc<Rec>> = (0..3).map(|_| Arc::new(Rec::default())).collect();
+    let kinds = [
+        Kind::IndependentPrincipalBackend,
+        Kind::EncryptedOfflineBackup,
+        Kind::IndependentPrincipalBackend,
+    ];
+    let set = recs
+        .iter()
+        .zip(kinds)
+        .map(|(rec, kind)| member(rec, kind))
+        .collect();
+    let config = set_config(&keys, set, 2, CustodyProfile::Headless);
+    let (_, pending) = created(config).await?;
+    let fixed = commitment_list(&pending)?;
+    assert_eq!(fixed.next_threshold, 2);
+    let types: Vec<CustodyType> = fixed
+        .commitments
+        .iter()
+        .map(|entry| entry.custody_type)
+        .collect();
+    assert_eq!(
+        types,
+        [
+            CustodyType::Hsm,
+            CustodyType::EncryptedOfflineBackup,
+            CustodyType::Hsm
+        ]
+    );
+    for (entry, rec) in fixed.commitments.iter().zip(&recs) {
+        let point = (*lock(&rec.revealed)).ok_or("a member revealed no point")?;
+        assert_eq!(entry.commitment, prerotation_commitment(&point));
+    }
+    Ok(())
+}
+
+// SCP-391 criterion 11: the threshold the check read is the one the
+// inception carries.
+#[tokio::test]
+async fn a_threshold_of_two_over_three_reaches_the_preimage() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let next = Arc::new(Rec::default());
+    let set = (0..3)
+        .map(|_| member(&next, PreRotationCustodyKind::IndependentPrincipalBackend))
+        .collect();
+    let config = set_config(&keys, set, 2, CustodyProfile::Headless);
+    let (_, pending) = created(config).await?;
+    let fixed = commitment_list(&pending)?;
+    assert_eq!(fixed.commitments.len(), 3);
+    assert_eq!(fixed.next_threshold, 2);
+    Ok(())
+}
+
+/// A Headless config over a floor member recording into `floor` and a
+/// copyable member, kind `EncryptedOfflineBackup`, in slot `copyable`, at
+/// threshold 2.
+fn floor_and_copyable(
+    keys: &Arc<Rec>,
+    floor: &Arc<Rec>,
+    copyable: NextSetCustodySlot,
+) -> IdentityConfig<Store> {
+    let set = vec![
+        member(floor, PreRotationCustodyKind::IndependentPrincipalBackend),
+        copyable,
+    ];
+    set_config(keys, set, 2, CustodyProfile::Headless)
+}
+
+// SCP-391 criteria 4 and 5: the next-set check reads the ceremony's request
+// once; the copyable member seals, reveals its sealed key, hands the
+// artifact to the host, restores it under `Probe` against the sealed key's
+// commitment, probes the restored handle, destroys it, and reveals the
+// generated key again.
+#[tokio::test]
+async fn a_copyable_member_runs_the_ceremony_in_order() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let floor = Arc::new(Rec::default());
+    let copy = Arc::new(Rec::default());
+    let slot = copyable_slot(
+        &copy,
+        PreRotationCustodyKind::EncryptedOfflineBackup,
+        CeremonyMode::Returns,
+    );
+    let config = floor_and_copyable(&keys, &floor, slot);
+    let store = config.persistence.clone();
+    let (identity, pending) = created(config).await?;
+    assert_eq!(
+        copy.calls(),
+        [
+            "request",
+            "generate",
+            "seal_backup",
+            "reveal_public_key",
+            "hand_over",
+            "restore",
+            "sign_probe",
+            "destroy",
+            "reveal_public_key",
+        ]
+    );
+    let fixed = commitment_list(&pending)?;
+    assert_eq!(
+        *lock(&copy.restores),
+        [(RestorePurpose::Probe, fixed.commitments[1].commitment)]
+    );
+    let minted = lock(&copy.next).clone();
+    assert_eq!(minted.len(), 2, "the generated and the probe handle");
+    assert_eq!(*lock(&copy.next_destroyed), [minted[1]]);
+    assert_eq!(copy.live_next(), 1, "the generated key alone stays live");
+    let record = read_device_record(&store, identity.identifier())
+        .await?
+        .ok_or("no device record")?;
+    assert_eq!(record.next[1].member, 1);
+    assert_eq!(record.next[1].handle, minted[0]);
+    assert_eq!(record.next[1].commitment, fixed.commitments[1].commitment);
+    Ok(())
+}
+
+/// Runs `create` over a floor member and the copyable `slot`, expecting
+/// `expected` with no key left live and no record left behind.
+async fn copyable_refusal(
+    copy: &Arc<Rec>,
+    slot: NextSetCustodySlot,
+    expected: IdentityError,
+) -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let floor = Arc::new(Rec::default());
+    let config = floor_and_copyable(&keys, &floor, slot);
+    let store = config.persistence.clone();
+    let error = Identity::create(config, one_root())
+        .await
+        .err()
+        .ok_or("create succeeded")?;
+    assert_eq!(error.error, expected);
+    assert!(error.cleanup.is_none(), "{:?}", error.cleanup);
+    assert_eq!(floor.live_next() + copy.live_next() + keys.live(), 0);
+    assert_eq!(floor.count("generate"), 1);
+    assert_eq!(keys.generate_calls(), 0);
+    assert!(records(&store).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 5: a declined ceremony gives 1134 and destroys both
+// members.
+#[tokio::test]
+async fn a_declined_ceremony_gives_1134_and_no_live_key() -> TestResult {
+    let copy = Arc::new(Rec::default());
+    let slot = copyable_slot(
+        &copy,
+        PreRotationCustodyKind::PaperBackupBip39,
+        CeremonyMode::Declines,
+    );
+    copyable_refusal(&copy, slot, IdentityError::BackupNotConfirmed { member: 1 }).await?;
+    assert_eq!(copy.count("restore"), 0);
+    assert_eq!(
+        IdentityError::BackupNotConfirmed { member: 1 }.code(),
+        "SCP-IDENT-1134"
+    );
+    Ok(())
+}
+
+// SCP-391 criterion 5: material of another key fails the commitment check
+// in `restore`, which gives 1134.
+#[tokio::test]
+async fn material_of_another_key_gives_1134_and_no_live_key() -> TestResult {
+    let copy = Arc::new(Rec::default());
+    let slot = copyable_slot(
+        &copy,
+        PreRotationCustodyKind::ShamirSecretSharing,
+        CeremonyMode::OtherKey,
+    );
+    copyable_refusal(&copy, slot, IdentityError::BackupNotConfirmed { member: 1 }).await?;
+    assert_eq!(copy.count("restore"), 1);
+    assert_eq!(copy.count("sign_probe"), 0);
+    Ok(())
+}
+
+// SCP-391 criterion 4: a ceremony whose request names a method other than
+// its custody's kind is refused before any key, its request read once.
+#[tokio::test]
+async fn a_ceremony_requesting_another_method_is_refused() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let floor = Arc::new(Rec::default());
+    let copy = Arc::new(Rec::default());
+    let slot = copyable_slot(
+        &copy,
+        PreRotationCustodyKind::PaperBackupBip39,
+        CeremonyMode::RequestsShamir,
+    );
+    let config = floor_and_copyable(&keys, &floor, slot);
+    let error = refused(config, &[&keys, &floor, &copy]).await?;
+    assert_eq!(error, IdentityError::BackupCeremonyMismatch { member: 1 });
+    assert_eq!(error.code(), "SCP-IDENT-1133");
+    assert_eq!(copy.count("request"), 1);
+    Ok(())
+}
+
+// SCP-391 criterion 5: a `restore` that hands back the generated handle is
+// refused before any probe, because destroying it would destroy the
+// committed key.
+#[tokio::test]
+async fn a_restore_returning_the_generated_handle_gives_1134() -> TestResult {
+    let copy = Arc::new(Rec::default());
+    copy.restore_returns_sealed.store(true, Ordering::SeqCst);
+    let slot = copyable_slot(
+        &copy,
+        PreRotationCustodyKind::PaperBackupBip39,
+        CeremonyMode::Returns,
+    );
+    copyable_refusal(&copy, slot, IdentityError::BackupNotConfirmed { member: 1 }).await?;
+    assert_eq!(copy.count("sign_probe"), 0);
+    assert_eq!(lock(&copy.next).len(), 1, "no probe handle was minted");
+    Ok(())
+}
+
+// SCP-391 criterion 5: a probe-handle destroy that destroyed the generated
+// key fails the post-probe reveal with 1134.
+#[tokio::test]
+async fn a_probe_destroy_that_takes_the_generated_key_gives_1134() -> TestResult {
+    let copy = Arc::new(Rec::default());
+    copy.probe_destroy_takes_sealed
+        .store(true, Ordering::SeqCst);
+    let slot = copyable_slot(
+        &copy,
+        PreRotationCustodyKind::PaperBackupBip39,
+        CeremonyMode::Returns,
+    );
+    copyable_refusal(&copy, slot, IdentityError::BackupNotConfirmed { member: 1 }).await?;
+    assert_eq!(copy.count("sign_probe"), 1);
+    Ok(())
+}
+
+// SCP-391 criterion 5: two copyable members share one custody, and that
+// custody's `restore` for the second member returns the first member's
+// handle. The second member's probe verifies and its destroy takes the
+// first member's committed key, which only the reveal of every member
+// before the preimage finds: 1134 for the first member, and every minted
+// key destroyed.
+#[tokio::test]
+async fn a_shared_custody_restoring_an_earlier_members_handle_gives_1134() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let floor = Arc::new(Rec::default());
+    let copy = Arc::new(Rec::default());
+    copy.restore_takes_earlier_handle
+        .store(true, Ordering::SeqCst);
+    let kind = PreRotationCustodyKind::PaperBackupBip39;
+    let first = copyable_slot(&copy, kind, CeremonyMode::Returns);
+    let NextSetCustodySlot::Copyable { custody, .. } = &first else {
+        return Err("copyable_slot built another arm".into());
+    };
+    let second = NextSetCustodySlot::Copyable {
+        custody: custody.clone(),
+        ceremony: ErasedBackupCeremony::new(TestCeremony {
+            mode: CeremonyMode::Returns,
+            kind,
+            rec: Arc::clone(&copy),
+        }),
+    };
+    let set = vec![
+        member(&floor, PreRotationCustodyKind::IndependentPrincipalBackend),
+        first,
+        second,
+    ];
+    let config = set_config(&keys, set, 3, CustodyProfile::Headless);
+    let store = config.persistence.clone();
+    let error = Identity::create(config, one_root())
+        .await
+        .err()
+        .ok_or("create succeeded")?;
+    assert_eq!(error.error, IdentityError::BackupNotConfirmed { member: 1 });
+    assert!(error.cleanup.is_none(), "{:?}", error.cleanup);
+    assert_eq!(copy.count("sign_probe"), 2, "both probes verified");
+    assert_eq!(floor.live_next() + copy.live_next() + keys.live(), 0);
+    assert!(records(&store).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 5: a `Custom` member whose key its custody loses after
+// the probe is found by the reveal before the preimage and gets 1111,
+// because no ceremony ran against that custody; every minted key is
+// destroyed.
+#[tokio::test]
+async fn a_custom_member_lost_before_the_preimage_gives_1111() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let first = Arc::new(Rec::default());
+    let second = Arc::new(Rec::default());
+    second.probe_forgets_key.store(true, Ordering::SeqCst);
+    let config = two_floor_members(&keys, &first, &second);
+    let store = config.persistence.clone();
+    let error = Identity::create(config, one_root())
+        .await
+        .err()
+        .ok_or("create succeeded")?;
+    assert_eq!(error.error, IdentityError::CustodySigningFailed);
+    assert!(error.cleanup.is_none(), "{:?}", error.cleanup);
+    assert_eq!(first.live_next() + second.live_next() + keys.live(), 0);
+    assert!(records(&store).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 5: a generated handle that reveals another point after
+// the probe handle's destroy fails `create` with 1134 at the reveal before
+// the preimage.
+#[tokio::test]
+async fn a_generated_key_that_changes_after_the_probe_gives_1134() -> TestResult {
+    let copy = Arc::new(Rec::default());
+    copy.probe_destroy_swaps_sealed
+        .store(true, Ordering::SeqCst);
+    let slot = copyable_slot(
+        &copy,
+        PreRotationCustodyKind::PaperBackupBip39,
+        CeremonyMode::Returns,
+    );
+    copyable_refusal(&copy, slot, IdentityError::BackupNotConfirmed { member: 1 }).await?;
+    Ok(())
+}
+
+// SCP-391 criterion 5: a seal failure is a custody failure, 1111, and the
+// ceremony is never reached.
+#[tokio::test]
+async fn a_failed_seal_gives_1111() -> TestResult {
+    let copy = Arc::new(Rec::default());
+    copy.fail_seal.store(true, Ordering::SeqCst);
+    let slot = copyable_slot(
+        &copy,
+        PreRotationCustodyKind::PaperBackupBip39,
+        CeremonyMode::Returns,
+    );
+    copyable_refusal(&copy, slot, IdentityError::CustodySigningFailed).await?;
+    assert_eq!(copy.count("hand_over"), 0);
+    Ok(())
+}
+
+// SCP-391 criterion 6: a copyable member at index 0 whose ceremony passed is
+// destroyed, its probe handle included, when a later member's probe fails.
+#[tokio::test]
+async fn a_copyable_first_member_is_destroyed_when_a_later_member_fails() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let copy = Arc::new(Rec::default());
+    let floor = Arc::new(Rec::default());
+    floor.probe_with_other_key.store(true, Ordering::SeqCst);
+    let set = vec![
+        copyable_slot(
+            &copy,
+            PreRotationCustodyKind::PaperBackupBip39,
+            CeremonyMode::Returns,
+        ),
+        member(&floor, PreRotationCustodyKind::IndependentPrincipalBackend),
+    ];
+    let config = set_config(&keys, set, 2, CustodyProfile::Headless);
+    let store = config.persistence.clone();
+    let error = Identity::create(config, one_root())
+        .await
+        .err()
+        .ok_or("create succeeded")?;
+    assert_eq!(error.error, IdentityError::CustodySigningFailed);
+    assert!(error.cleanup.is_none(), "{:?}", error.cleanup);
+    assert_eq!(
+        lock(&copy.next).len(),
+        2,
+        "the generated and the probe handle"
+    );
+    assert_eq!(copy.live_next() + floor.live_next() + keys.live(), 0);
+    assert_eq!(keys.generate_calls(), 0);
+    assert!(records(&store).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 5: a custody whose `restore` skips the commitment check
+// returns another key, and the probe, verified against the member's own
+// public key, catches it.
+#[tokio::test]
+async fn a_restore_that_ignores_the_commitment_is_caught_by_the_probe() -> TestResult {
+    let copy = Arc::new(Rec::default());
+    let mut custody = CopyableCustody::new(&copy, PreRotationCustodyKind::EncryptedOfflineBackup);
+    custody.ignore_commitment = true;
+    let slot = NextSetCustodySlot::copyable(
+        custody,
+        TestCeremony {
+            mode: CeremonyMode::OtherKey,
+            kind: PreRotationCustodyKind::EncryptedOfflineBackup,
+            rec: Arc::clone(&copy),
+        },
+    );
+    copyable_refusal(&copy, slot, IdentityError::CustodySigningFailed).await?;
+    assert_eq!(copy.count("sign_probe"), 1);
+    assert_eq!(lock(&copy.next).len(), 2, "the probe handle was minted");
+    Ok(())
+}
+
+/// The recorders of a two-member set: the key custody's, the floor
+/// member's and the copyable member's.
+struct TwoMembers {
+    keys: Arc<Rec>,
+    floor: Arc<Rec>,
+    copy: Arc<Rec>,
+}
+
+impl TwoMembers {
+    fn new() -> Self {
+        Self {
+            keys: Arc::new(Rec::default()),
+            floor: Arc::new(Rec::default()),
+            copy: Arc::new(Rec::default()),
+        }
+    }
+
+    /// A Headless config over a floor member and a copyable member at
+    /// threshold 2, persisting into `persistence`.
+    fn config_over<S: scp_platform::EncryptedStorage + Clone>(
+        &self,
+        persistence: S,
+    ) -> IdentityConfig<S> {
+        IdentityConfig {
+            custody: KeyCustodySlot::custom(RecordingKeyCustody {
+                inner: InMemoryKeyCustody::new(),
+                rec: Arc::clone(&self.keys),
+            }),
+            next_set: vec![
+                member(
+                    &self.floor,
+                    PreRotationCustodyKind::IndependentPrincipalBackend,
+                ),
+                member(&self.copy, PreRotationCustodyKind::EncryptedOfflineBackup),
+            ],
+            next_threshold: 2,
+            persistence,
+            profile: CustodyProfile::Headless,
+            record_lock: RecordLock::new(),
+        }
+    }
+
+    fn config(&self) -> IdentityConfig<Store> {
+        self.config_over(store())
+    }
+
+    /// Every key left live across the three custodies.
+    fn live(&self) -> usize {
+        self.keys.live() + self.floor.live() + self.copy.live()
+    }
+
+    /// The floor member's handle, and the copyable member's generated and
+    /// probe handles, as far as each was minted.
+    fn next_minted(&self) -> Vec<UndestroyedKey> {
+        let floor = lock(&self.floor.next).clone();
+        let copy = lock(&self.copy.next).clone();
+        floor
+            .into_iter()
+            .map(|handle| UndestroyedKey::NextSetMember { member: 0, handle })
+            .chain(
+                copy.into_iter()
+                    .map(|handle| UndestroyedKey::NextSetMember { member: 1, handle }),
+            )
+            .collect()
+    }
+}
+
+// SCP-391 criterion 10, with SCP-006 AC18: dropping `create` while the
+// copyable member is being generated leaves no key and no record.
+#[tokio::test]
+async fn dropping_create_during_generate_destroys_every_key_two_members() -> TestResult {
+    let set = TwoMembers::new();
+    set.copy.hold_generate.store(true, Ordering::SeqCst);
+    let config = set.config();
+    let store = config.persistence.clone();
+    let mut create = Box::pin(Identity::create(config, one_root()));
+    tokio::select! {
+        biased;
+        () = set.copy.generated.notified() => {}
+        _ = &mut create => return Err("create finished before generate returned".into()),
+    }
+    drop(create);
+    set.copy.release.notify_one();
+    eventually("the composition to be abandoned", || {
+        set.keys.count("destroy_key") == 2 && set.live() == 0
+    })
+    .await?;
+    records_reach(&store, 0).await?;
+    assert_eq!(set.floor.count("destroy"), 1);
+    assert_eq!(
+        set.copy.count("destroy"),
+        2,
+        "the probe and the generated key"
+    );
+    Ok(())
+}
+
+// SCP-391 criterion 10, with SCP-006 AC18: a result the task sent but nobody
+// took is abandoned too.
+#[tokio::test]
+async fn dropping_create_after_the_send_destroys_every_key_two_members() -> TestResult {
+    let set = TwoMembers::new();
+    set.copy.hold_generate.store(true, Ordering::SeqCst);
+    let config = set.config();
+    let store = config.persistence.clone();
+    let mut create = Box::pin(Identity::create(config, one_root()));
+    tokio::select! {
+        biased;
+        () = set.copy.generated.notified() => {}
+        _ = &mut create => return Err("create finished before generate returned".into()),
+    }
+    set.copy.release.notify_one();
+    device_record_alone(&store).await?;
+    assert_eq!(set.live(), 4, "two members and two root keys");
+    drop(create);
+    eventually("the composition to be abandoned", || set.live() == 0).await?;
+    records_reach(&store, 0).await?;
+    assert_eq!(set.keys.count("destroy_key"), 2);
+    Ok(())
+}
+
+// SCP-391 criterion 10, with SCP-006 AC19: the creation record exists before
+// the first member, and `unfinished` lists it while the composition runs.
+#[tokio::test]
+async fn the_creation_record_precedes_the_first_key_two_members() -> TestResult {
+    let set = TwoMembers::new();
+    set.floor.hold_generate.store(true, Ordering::SeqCst);
+    let config = set.config();
+    let store = config.persistence.clone();
+    let task = tokio::spawn(Identity::create(config.clone(), one_root()));
+    set.floor.generated.notified().await;
+    let listed = Identity::unfinished(&config).await?;
+    assert!(
+        matches!(listed.as_slice(), [Unfinished::Creation(_)]),
+        "{listed:?}"
+    );
+    assert_eq!(set.copy.generate_calls(), 0);
+    set.floor.release.notify_one();
+    let Created { identity, .. } = task.await??;
+    assert_eq!(records(&store).await?.len(), 1);
+    let record = read_device_record(&store, identity.identifier())
+        .await?
+        .ok_or("no device record")?;
+    assert_eq!(
+        Identity::unfinished(&config).await?,
+        [Unfinished::Composition(KeptComposition {
+            identifier: *identity.identifier(),
+            sequence: 0,
+            event_digest: record.kept[0].event_digest,
+        })]
+    );
+    Ok(())
+}
+
+// SCP-391 criterion 10, with SCP-006 AC19: a put that fails at any step,
+// the copyable member's probe-handle rewrite included, leaves no key and no
+// record.
+#[tokio::test]
+async fn a_failed_put_at_each_step_leaves_no_key_and_no_record_two_members() -> TestResult {
+    // A clean create puts the empty creation record, one rewrite per key
+    // (each member, the probe handle, `#0` and `#active`), the rewrite
+    // naming the identifier, and the device record.
+    let set = TwoMembers::new();
+    let (faults, store) = fault_store();
+    created(set.config_over(store)).await?;
+    assert_eq!(faults.puts.load(Ordering::SeqCst), 8);
+
+    for put in 1..=8 {
+        let set = TwoMembers::new();
+        let (faults, store) = fault_store();
+        faults.fail_put.store(put, Ordering::SeqCst);
+        let error = Identity::create(set.config_over(store.clone()), one_root())
+            .await
+            .err()
+            .ok_or("create succeeded")?;
+        assert_eq!(error.error, IdentityError::PersistFailed, "put {put}");
+        assert_eq!(error.cleanup, None, "put {put}");
+        assert_eq!(set.live(), 0, "put {put}");
+        assert!(records(&store).await?.is_empty(), "put {put}");
+    }
+    Ok(())
+}
+
+// SCP-391 criterion 10, with SCP-006 AC19: `abandon_unfinished` on a
+// creation still running destroys each member through its own slot, and the
+// creation cleans up after itself.
+#[tokio::test]
+async fn abandoning_a_running_creation_stops_it_two_members() -> TestResult {
+    let set = TwoMembers::new();
+    set.copy.hold_generate.store(true, Ordering::SeqCst);
+    let config = set.config();
+    let store = config.persistence.clone();
+    let task = tokio::spawn(Identity::create(config.clone(), one_root()));
+    set.copy.generated.notified().await;
+    let listed = Identity::unfinished(&config).await?;
+    let [creation] = listed.as_slice() else {
+        return Err(format!("{listed:?}").into());
+    };
+    Identity::abandon_unfinished(&config, creation).await?;
+    // Member 0 was named, so the abandon destroyed it through slot 0;
+    // member 1's `generate` has not returned, so no record names it yet and
+    // the creation's own cleanup destroys it (§17.3).
+    assert_eq!(set.floor.live_next(), 0);
+    assert_eq!(set.copy.count("destroy"), 0);
+    set.copy.release.notify_one();
+    let error = task.await?.err().ok_or("create succeeded")?;
+    assert_eq!(error.error, IdentityError::PersistFailed);
+    assert_eq!(error.cleanup, None);
+    assert_eq!(set.live(), 0);
+    assert!(records(&store).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 10, with SCP-006 AC19: a cleanup that fails to destroy
+// keys reports every one, the creation record names each member's handles,
+// the copyable member's probe handle included, and `abandon_unfinished`
+// destroys them.
+#[tokio::test]
+async fn a_failed_cleanup_is_listed_and_abandoned_two_members() -> TestResult {
+    let set = TwoMembers::new();
+    set.keys.fail_active_generate.store(true, Ordering::SeqCst);
+    set.floor.fail_next_destroy.store(true, Ordering::SeqCst);
+    set.keys.fail_key_destroy.store(true, Ordering::SeqCst);
+    let config = set.config();
+    let error = Identity::create(config.clone(), one_root())
+        .await
+        .err()
+        .ok_or("create succeeded")?;
+    assert_eq!(error.error, IdentityError::CustodySigningFailed);
+    let Some(CleanupFailure::Incomplete {
+        creation,
+        undestroyed,
+    }) = error.cleanup.map(|cleanup| *cleanup)
+    else {
+        return Err("the cleanup reported no incomplete cleanup".into());
+    };
+    let floor = *lock(&set.floor.next).first().ok_or("no member 0")?;
+    let root = *lock(&set.keys.keys).first().ok_or("no #0")?;
+    assert_eq!(
+        undestroyed,
+        [
+            UndestroyedKey::NextSetMember {
+                member: 0,
+                handle: floor,
+            },
+            UndestroyedKey::Key(root)
+        ]
+    );
+    let copy = lock(&set.copy.next).clone();
+    let record = read_creation_record(&config.persistence, creation)
+        .await?
+        .ok_or("no creation record")?;
+    assert_eq!(
+        record.next,
+        [
+            MemberHandles {
+                member: 0,
+                custody_id: config.next_set[0].custody_id(),
+                generated: floor,
+                probe: None,
+            },
+            MemberHandles {
+                member: 1,
+                custody_id: config.next_set[1].custody_id(),
+                generated: copy[0],
+                probe: Some(copy[1]),
+            }
+        ]
+    );
+    let listed = Unfinished::Creation(creation);
+    assert_eq!(Identity::unfinished(&config).await?, [listed]);
+
+    set.floor.fail_next_destroy.store(false, Ordering::SeqCst);
+    set.keys.fail_key_destroy.store(false, Ordering::SeqCst);
+    Identity::abandon_unfinished(&config, &listed).await?;
+    assert_eq!(set.live(), 0);
+    assert!(records(&config.persistence).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 10, with SCP-006 AC19: a runtime that shuts down
+// mid-create cancels the task before any cleanup runs, held at `#active`
+// and held inside the copyable member's `sign_probe`. `create` reports every
+// minted key, the copyable member's generated and probe handles included,
+// and `unfinished` lists the creation that names them.
+#[tokio::test]
+async fn a_cancelled_create_reports_every_minted_key_two_members() -> TestResult {
+    for inside_the_probe in [false, true] {
+        let set = TwoMembers::new();
+        let held = if inside_the_probe {
+            set.copy.hold_probe.store(true, Ordering::SeqCst);
+            &set.copy.probe_held
+        } else {
+            set.keys.hold_active_generate.store(true, Ordering::SeqCst);
+            &set.keys.active_held
+        };
+        let config = set.config();
+        let doomed = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let mut create = SpawnOn {
+            handle: doomed.handle().clone(),
+            future: Box::pin(Identity::create(config.clone(), one_root())),
+        };
+        tokio::select! {
+            biased;
+            () = held.notified() => {}
+            _ = &mut create => return Err("create finished before the hold".into()),
+        }
+        doomed.shutdown_background();
+
+        let error = create.await.err().ok_or("create succeeded")?;
+        assert_eq!(error.error, IdentityError::PersistFailed);
+        let Some(CleanupFailure::NotAttempted {
+            creation,
+            composition,
+            minted,
+        }) = error.cleanup.map(|cleanup| *cleanup)
+        else {
+            return Err("the cancelled create did not report NotAttempted".into());
+        };
+        assert_eq!(composition, None);
+        let mut expected = set.next_minted();
+        assert_eq!(expected.len(), 3, "member 0, and member 1's two handles");
+        let roots: Vec<KeyHandle> = lock(&set.keys.keys).clone();
+        expected.extend(roots.into_iter().map(UndestroyedKey::Key));
+        assert_eq!(minted, expected, "inside the probe: {inside_the_probe}");
+        let listed = Unfinished::Creation(creation);
+        assert_eq!(Identity::unfinished(&config).await?, [listed]);
+        Identity::abandon_unfinished(&config, &listed).await?;
+        assert_eq!(set.live(), 0, "inside the probe: {inside_the_probe}");
+        assert!(records(&config.persistence).await?.is_empty());
+    }
     Ok(())
 }
