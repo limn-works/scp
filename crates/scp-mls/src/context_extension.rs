@@ -44,11 +44,16 @@
 //! unless the joiner's leaf supports *every* extension present in the group's
 //! `group_context`, so a leaf built elsewhere that omits `0xFF02` cannot join.
 //!
-//! The `0xFF02` type is deliberately **not** additionally placed in a
-//! `RequiredCapabilitiesExtension`. `valn0502` already guarantees every member
-//! supports it, so a `RequiredCapabilities` entry would be redundant, and it
-//! would pull `0xFF02` into the stricter GroupContextExtensions-proposal
-//! validation machinery for no benefit.
+//! Every group also lists `0xFF01` and `0xFF02` as extension types and
+//! `0xF000` as a proposal type in its `RequiredCapabilities` extension
+//! (`05-contexts.md` §5.13.3, "The type names the rule set";
+//! `create_group_inner` writes it at founding). openmls then refuses any leaf
+//! that does not declare all three (RFC 9420 §7.3 and §11.1). The `0xFF02`
+//! entry is required, not redundant: openmls accepts a
+//! `GroupContextExtensions` proposal only when its `RequiredCapabilities`
+//! lists every non-default extension the proposal carries (`valn1001`), and
+//! every key-position Commit carries such a proposal with the `0xFF02`
+//! extension.
 //!
 //! See spec §5.13.3 and `.docs/specs/05-contexts.md`.
 

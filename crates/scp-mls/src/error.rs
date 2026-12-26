@@ -392,6 +392,11 @@ pub enum MlsError {
     /// The key-position Commit's outer envelope could not be built.
     #[error("framing the key-position commit: {0}")]
     KeyPositionCommitFrame(scp_protocol::envelope::outer::MalformedFrame),
+
+    /// A key-position Commit was asked of a group that already holds a
+    /// pending Commit, which the committer would otherwise clear.
+    #[error("the group already holds a pending commit")]
+    CommitAlreadyPending,
 }
 
 /// Why a governance leaf block failed to seal or open

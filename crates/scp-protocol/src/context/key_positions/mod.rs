@@ -27,10 +27,9 @@
 //! `scp-mls` reads a received Commit's advances and proposal counts
 //! (`StagedGovernanceCommit::key_history_advances` and
 //! `StagedGovernanceCommit::commit_contents`) and packs a sender's advances
-//! (`commit_key_positions`). The two [`EpochTree`]s and the [`LeafOwner`]s a
-//! received Commit needs are filled by SCP-406, which makes group members
-//! key-event identities. The Commit dispatch path that calls these
-//! functions is SCP-404.
+//! (`commit_key_positions`). The Commit dispatch path that calls these
+//! functions, fills the two [`EpochTree`]s and the [`LeafOwner`]s a received
+//! Commit needs, and calls the committer on the sender side is SCP-404.
 
 mod advance;
 mod apply;

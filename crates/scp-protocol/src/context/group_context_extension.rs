@@ -192,6 +192,13 @@ pub enum ScpContextBindingError {
     /// Canonical decoding of extension bytes failed.
     #[error("canonical deserialization failed: {0}")]
     DeserializationFailed(String),
+
+    /// The extension bytes decode, but are not the RFC 8785 form of the value
+    /// they decode to: an escaped character, whitespace, another key order or
+    /// an unknown key (spec §5.13.3, "Serialization": "A member rejects an
+    /// extension that writes any member in another form").
+    #[error("the extension is not written in its canonical form")]
+    NotCanonicalForm,
 }
 
 // ---------------------------------------------------------------------------
@@ -424,11 +431,17 @@ impl ScpContextExtension {
     /// are not valid canonical JSON for this type, including bytes that omit a
     /// field such as `creation_timestamp_secs` (spec §5.13.3 rule 1), or
     /// [`ScpContextBindingError::CreationTimestampOutOfRange`] if the decoded
-    /// `creation_timestamp_secs` exceeds [`MAX_CREATION_TIMESTAMP_SECS`].
+    /// `creation_timestamp_secs` exceeds [`MAX_CREATION_TIMESTAMP_SECS`], or
+    /// [`ScpContextBindingError::NotCanonicalForm`] if the bytes are not
+    /// [`Self::to_canonical_bytes`] of the value they decode to, which refuses
+    /// every other writing of every member at once.
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, ScpContextBindingError> {
         let extension: Self = serde_json::from_slice(bytes)
             .map_err(|e| ScpContextBindingError::DeserializationFailed(e.to_string()))?;
         check_creation_timestamp_range(extension.creation_timestamp_secs)?;
+        if extension.to_canonical_bytes()? != bytes {
+            return Err(ScpContextBindingError::NotCanonicalForm);
+        }
         Ok(extension)
     }
 
@@ -826,6 +839,50 @@ mod tests {
         let mut expected = root_fixture();
         expected.key_positions_hash[31] = 0x6a;
         assert_eq!(with(Some(serde_json::json!(lower))), Ok(expected));
+    }
+
+    /// Bytes that decode to an extension but are not its RFC 8785 form are
+    /// refused, whichever member they write differently: an escaped hex
+    /// digit, added whitespace, an unknown key, or keys out of order
+    /// (§5.13.3 "Serialization": "A member rejects an extension that writes
+    /// any member in another form").
+    #[test]
+    fn an_extension_written_in_another_form_is_refused() {
+        let canonical = String::from_utf8(root_fixture().to_canonical_bytes().unwrap()).unwrap();
+        let member = format!(
+            "\"key_positions_hash\":\"{}\"",
+            hex::encode(root_fixture().key_positions_hash)
+        );
+        assert!(canonical.contains(&format!(",{member}")), "{canonical}");
+        let escaped = canonical.replacen(
+            "\"key_positions_hash\":\"6",
+            "\"key_positions_hash\":\"\\u0036",
+            1,
+        );
+        let spaced = canonical.replacen('{', "{ ", 1);
+        let unknown = format!("{},\"zz_unknown\":0}}", &canonical[..canonical.len() - 1]);
+        let reordered = canonical.replacen(&format!(",{member}"), "", 1).replacen(
+            '{',
+            &format!("{{{member},"),
+            1,
+        );
+        for (what, bytes) in [
+            ("an escaped hex digit", escaped),
+            ("added whitespace", spaced),
+            ("an unknown key", unknown),
+            ("keys out of order", reordered),
+        ] {
+            assert_ne!(bytes, canonical, "{what}");
+            assert_eq!(
+                ScpContextExtension::from_canonical_bytes(bytes.as_bytes()),
+                Err(ScpContextBindingError::NotCanonicalForm),
+                "{what} must be refused"
+            );
+        }
+        assert_eq!(
+            ScpContextExtension::from_canonical_bytes(canonical.as_bytes()),
+            Ok(root_fixture())
+        );
     }
 
     /// Every constructor commits `genesis.key_positions.hash()`, the

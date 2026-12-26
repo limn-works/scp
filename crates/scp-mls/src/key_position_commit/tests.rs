@@ -8,9 +8,12 @@
 //! over them, which must derive the leaves the committer's own
 //! `apply_commit` derived.
 //!
-//! The groups' leaves name `did:dht` identities, which key positions do not
-//! record, so every `EpochTree` here is built from test identifiers by leaf
-//! index (the ruling that leaves the tree fill to SCP-406).
+//! Every group is founded by `create_group_with_context` and joined through
+//! key packages from `generate_key_package_with_context_params`, so its
+//! `RequiredCapabilities` is the production founding list. The groups' leaves
+//! name `did:dht` identities, which key positions do not record, so every
+//! `EpochTree` here is built from test identifiers by leaf index; the
+//! dispatch path that fills the trees from the tree itself is SCP-404's.
 
 use std::cell::RefCell;
 
@@ -61,7 +64,9 @@ use crate::group::{
     generate_key_package_with_context_params, join_group,
 };
 
-const CTX: &str = "ctx:key-positions";
+/// The context id, in the `"ctx-" ‖ 64 lowercase hex` form of
+/// `05-contexts.md` §5.16.6, the length every context id has.
+const CTX: &str = "ctx-6b6579706f736974696f6e736b6579706f736974696f6e736b6579706f7369";
 
 /// The outer envelope's 32-byte routing id.
 const ROUTING_ID: [u8; 32] = [0x52; 32];
@@ -81,18 +86,30 @@ fn wrapping_key(name: &str) -> TestResult<[u8; 65]> {
     Ok(uncompressed_point_for(&cred(name)?.did))
 }
 
-/// The `0xFF02` extension the groups are founded on.
+/// The `0xFF02` extension the groups are founded on: a root context.
 fn founding_extension() -> TestResult<ScpContextExtension> {
-    Ok(ScpContextExtension::for_root(ScpContextGenesis {
+    let ceiling = ceiling();
+    let positions = KeyPositions::default();
+    Ok(ScpContextExtension::for_root(genesis(
+        &ceiling, &positions,
+    ))?)
+}
+
+/// The genesis inputs every test context shares.
+fn genesis<'a>(
+    ceiling: &'a CapabilityCeiling,
+    positions: &'a KeyPositions,
+) -> ScpContextGenesis<'a> {
+    ScpContextGenesis {
         context_id: CTX.to_owned(),
         creator_did: scp_did::DID::from("did:dht:z6Mkalice".to_owned()),
         creation_timestamp_secs: 1_700_000_000,
         mode: ContextMode::Encrypted,
         governance: &GovernanceModel::SingleAdmin,
         ceiling_policy: CeilingPolicy::Immutable,
-        ceiling: &ceiling(),
-        key_positions: &KeyPositions::default(),
-    })?)
+        ceiling,
+        key_positions: positions,
+    }
 }
 
 fn ceiling() -> CapabilityCeiling {
@@ -114,63 +131,30 @@ struct Group {
 
 /// A context group as `create_group_with_context` founds it.
 fn founded() -> TestResult<ScpMlsGroup> {
+    founded_on(&founding_extension()?)
+}
+
+/// A context group on `extension`, as `create_group_with_context` founds it.
+fn founded_on(extension: &ScpContextExtension) -> TestResult<ScpMlsGroup> {
     Ok(create_group_with_context(
         &cred("alice")?,
         &wrapping_key("alice")?,
-        &founding_extension()?,
+        extension,
         &SystemClock,
     )?)
 }
 
-/// The creator's one-member Commit that sets the group's
-/// `RequiredCapabilities` to extension types `0xFF01` and `0xFF02`.
-///
-/// openmls accepts a `GroupContextExtensions` proposal only when every
-/// extension it carries is a default type or listed in the proposal's
-/// `RequiredCapabilities` (`valn1001`). `create_group_with_context` lists
-/// `0xFF01` alone, and spec 05 §5.13.3 rule 11 keeps `RequiredCapabilities`
-/// unchanged in every proposal, so on a group so founded openmls refuses
-/// every key-position Commit
-/// (`a_group_whose_required_capabilities_omit_0xff02_refuses_the_commit`).
-/// Listing `0xFF02` at founding is SCP-405's, not this story's; these tests
-/// found their groups with it through this setup Commit.
-fn require_context_extension(group: &mut ScpMlsGroup) -> TestResult {
-    use openmls::prelude::{ExtensionType, RequiredCapabilitiesExtension};
-    let mut extensions = group.inner()?.extensions().clone();
-    extensions.add_or_replace(Extension::RequiredCapabilities(
-        RequiredCapabilitiesExtension::new(
-            &[
-                ExtensionType::Unknown(crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE),
-                ExtensionType::Unknown(SCP_CONTEXT_EXTENSION_TYPE_ID),
-            ],
-            &[],
-            &[],
-        ),
-    ))?;
-    let aad = seal_block(group, &GovernanceLeafBlockInput::empty(CTX))?;
-    let failed = |e: String| MlsError::CommitProcessingFailed(e);
-    build_own_commit(group, aad, |g, provider, signer| {
-        g.commit_builder()
-            .propose_group_context_extensions(extensions)
-            .map_err(|e| failed(e.to_string()))?
-            .load_psks(provider.storage())
-            .map_err(|e| failed(e.to_string()))?
-            .build(provider.rand(), provider.crypto(), signer, |_| true)
-            .map_err(|e| failed(e.to_string()))?
-            .stage_commit(provider)
-            .map_err(|e| failed(e.to_string()))
-    })?;
-    admit_and_merge_own_commit(group, &SystemClock, || Ok(()))?;
-    Ok(())
+/// A context group of `size` leaves as production founds it: the creator
+/// adds `size − 1` members in one Commit with no `UpdatePath`, so every
+/// parent node stays blank, and the first two added members join from its
+/// Welcome.
+fn group_of(size: u32) -> TestResult<Group> {
+    group_on(size, &founding_extension()?)
 }
 
-/// A context group of `size` leaves whose `RequiredCapabilities` lists
-/// `0xFF02` ([`require_context_extension`]): the creator then adds
-/// `size − 1` members in one Commit with no `UpdatePath`, so every parent node
-/// stays blank, and the first two added members join from its Welcome.
-fn group_of(size: u32) -> TestResult<Group> {
-    let mut committer = founded()?;
-    require_context_extension(&mut committer)?;
+/// [`group_of`] on `extension`.
+fn group_on(size: u32, extension: &ScpContextExtension) -> TestResult<Group> {
+    let mut committer = founded_on(extension)?;
     let mut joiners = Vec::new();
     let mut key_packages: Vec<KeyPackage> = Vec::new();
     for index in 1..size {
@@ -556,13 +540,23 @@ fn commit(
     node_blob_sizes: &[Option<u64>],
     leaves: BlockLeaves,
 ) -> TestResult<Committed> {
+    commit_input(group, positions, input(frames, node_blob_sizes), leaves)
+}
+
+/// [`commit`] with the whole input given.
+fn commit_input(
+    group: &mut Group,
+    positions: &KeyPositions,
+    input: KeyPositionCommitInput<'_>,
+    leaves: BlockLeaves,
+) -> TestResult<Committed> {
     let committer = Committer::of(group, positions.clone())?;
-    let bodies = bodies(frames)?;
+    let bodies = bodies(input.advances)?;
     let merged = RefCell::new(None);
     let result = commit_key_positions(
         &mut group.committer,
         CTX,
-        input(frames, node_blob_sizes),
+        input,
         &mut |n| {
             let (prefix, positions) = committer
                 .prefix(&bodies, n, leaves)
@@ -656,6 +650,13 @@ fn path_ciphertexts(group: &ScpMlsGroup) -> TestResult<usize> {
 /// one 262,144-byte blob from a 96-leaf tree whose `UpdatePath` carries the
 /// most ciphertexts RFC 9420 §4.1.2 allows.
 ///
+/// What else a real Commit carries, each at its widest: the committer's
+/// replacement leaf carries the `0xFF03` attestation besides `0xFF01`; the
+/// context is a child of two parents, every context id in the 68-character
+/// form of `05-contexts.md` §5.16.6; and the outer envelope carries a 32-byte
+/// recipient hint. Spec 05 states no largest parent count, so two parents
+/// stand for the bridge case and the packer's measurement covers the rest.
+///
 /// Tree layout. The creator added the 95 other members in one Commit with no
 /// `UpdatePath`, so every parent node is blank and no leaf is unmerged
 /// under a non-blank node. The committer's `UpdatePath` encrypts its path secret to
@@ -665,18 +666,41 @@ fn path_ciphertexts(group: &ScpMlsGroup) -> TestResult<usize> {
 /// more: a non-blank copath node would stand for every leaf beneath it.
 #[test]
 fn worst_case_key_position_commit_fits_the_blob() -> TestResult {
-    let mut group = group_of(96)?;
+    let ceiling = ceiling();
+    let no_positions = KeyPositions::default();
+    let child = ScpContextExtension::for_child(
+        genesis(&ceiling, &no_positions),
+        vec![
+            format!("ctx-{}", "70".repeat(32)),
+            format!("ctx-{}", "71".repeat(32)),
+        ],
+        [0x72; 32],
+    )?;
+    assert_eq!(child.parent_context_ids.len(), 2);
+    let mut group = group_on(96, &child)?;
     let frames = thirteen_frames_at_the_byte_cap()?;
     let frames = decoded(&frames)?;
     let total: usize = bodies(&frames)?.iter().map(Vec::len).sum();
     assert_eq!(total, MAX_KEY_ADVANCE_BYTES_PER_COMMIT);
     assert_eq!(path_ciphertexts(&group.committer)?, 95);
     let positions = KeyPositions::default();
-    let committed = commit(
+    let attestation = attestation_extension()?;
+    let leaf = LeafNodeParameters::builder()
+        .with_capabilities(crate::capabilities::scp_leaf_capabilities())
+        .with_extensions(Extensions::from_vec(vec![
+            crate::wrapping_extension::make_wrapping_key_extension(&wrapping_key("alice")?),
+            attestation,
+        ])?)
+        .build();
+    let hint = [0x48; 32];
+    let committed = commit_input(
         &mut group,
         &positions,
-        &frames,
-        &[None],
+        KeyPositionCommitInput {
+            recipient_hint: Some(&hint),
+            replace_own_leaf: Some(leaf),
+            ..input(&frames, &[None])
+        },
         BlockLeaves::Largest,
     )?;
     assert_eq!(committed.result.carried, 13);
@@ -688,6 +712,26 @@ fn worst_case_key_position_commit_fits_the_blob() -> TestResult {
         262_144 - committed.result.blob_len
     );
     receive_at_both(&mut group, &committed, &positions)
+}
+
+/// The committer's `0xFF03` attestation (`09-security-model.md` §9.5.2) at
+/// its real size: the committer's DID, four 65-byte keys, `#active`, two
+/// timestamps and a 64-byte signature. The receivers read no attestation
+/// on an `UpdatePath` leaf, so the signature is not one.
+fn attestation_extension() -> TestResult<Extension> {
+    let point = |seed: u8| scp_crypto::p256::testing::valid_uncompressed_point(seed);
+    let attestation = crate::keypackage_attestation::KeyPackageAttestation {
+        did: cred("alice")?.did,
+        leaf_signature_key: point(0x31),
+        leaf_encryption_key: point(0x32),
+        init_key: point(0x33),
+        wrapping_key: wrapping_key("alice")?,
+        signing_key_id: scp_did::SigningKeyId::Active,
+        issued_at: 1_700_000_000,
+        expires_at: 1_700_086_400,
+        signature: [0x5a; 64],
+    };
+    Ok(attestation.make_attestation_extension())
 }
 
 /// A first advance whose body is `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` + 1
@@ -737,7 +781,36 @@ fn a_smaller_node_blob_size_carries_fewer_advances() -> TestResult {
     assert_eq!(committed.result.budget, 131_072);
     assert!(committed.result.blob_len <= 131_072);
     assert_eq!(committed.result.blob.len(), committed.result.blob_len);
-    receive_at_both(&mut group, &committed, &positions)
+    receive_at_both(&mut group, &committed, &positions)?;
+    let one_more = frames
+        .get(..=committed.result.carried)
+        .ok_or("one more advance")?;
+    assert!(
+        unbounded_blob_len(96, one_more, BlockLeaves::Largest)? > 131_072,
+        "one more advance than the packer carried would have fit"
+    );
+    Ok(())
+}
+
+/// The framed length of the Commit carrying all of `frames` on a fresh
+/// group of `size`, measured with no budget to stop the packer. Every fresh
+/// group of one size has the same all-blank layout, and padding fixes the
+/// Commit's length, so the length is the one the tested group would give.
+fn unbounded_blob_len(
+    size: u32,
+    frames: &[KeyEventFrame<'_>],
+    leaves: BlockLeaves,
+) -> TestResult<usize> {
+    let mut group = group_of(size)?;
+    let committed = commit(
+        &mut group,
+        &KeyPositions::default(),
+        frames,
+        &[Some(u64::MAX)],
+        leaves,
+    )?;
+    assert_eq!(committed.result.carried, frames.len());
+    Ok(committed.result.blob_len)
 }
 
 /// The tree that P2 grows past W's: W's blob left a margin of about 81,700
@@ -766,6 +839,13 @@ fn advances_that_do_not_fit_wait_for_the_next_commit() -> TestResult {
     assert!(first.result.carried < 13, "{}", first.result.carried);
     assert!(first.result.blob_len <= 262_144);
     receive_at_both(&mut group, &first, &before)?;
+    let one_more = frames
+        .get(..=first.result.carried)
+        .ok_or("one more advance")?;
+    assert!(
+        unbounded_blob_len(P2_TREE_SIZE, one_more, BlockLeaves::Derived)? > 262_144,
+        "one more advance than the first Commit carried would have fit"
+    );
 
     let rest = frames.get(first.result.carried..).ok_or("the rest")?;
     let second = commit(
@@ -974,8 +1054,11 @@ fn a_replacement_leaf_with_the_scp_capabilities_is_committed() -> TestResult {
     receive_at_both(&mut group, &outcome, &positions)
 }
 
-/// Every leaf declares proposal type `0xF000`, so openmls stages a
-/// key-position Commit at both receivers with no `UnsupportedProposalType`.
+/// On a group `create_group_with_context` founds, joined through key packages
+/// from `generate_key_package_with_context_params`, a key-position Commit is
+/// accepted at both receivers: every leaf declares proposal type `0xF000`
+/// (no `UnsupportedProposalType`), and the founded `RequiredCapabilities`
+/// lists `0xFF02` (no `ExtensionNotInRequiredCapabilities`).
 #[test]
 fn a_key_position_commit_is_accepted_by_openmls() -> TestResult {
     let frames = small_frames(1, 40)?;
@@ -1013,25 +1096,270 @@ fn receivers_derive_the_committers_leaves() -> TestResult {
     receive_at_both(&mut group, &committed, &positions)
 }
 
-/// On a group whose `RequiredCapabilities` omits `0xFF02`, as
-/// `create_group_with_context` founds it, openmls refuses the Commit's
-/// `GroupContextExtensions` proposal (`valn1001`); the refusal reaches the
-/// caller and nothing is merged.
+/// A group `create_group_with_context` founds lists exactly `0xFF01` and
+/// `0xFF02` as extension types and `0xF000` as a proposal type in its
+/// `RequiredCapabilities` (`05-contexts.md` §5.13.3, "The type names the rule
+/// set").
 #[test]
-fn a_group_whose_required_capabilities_omit_0xff02_refuses_the_commit() -> TestResult {
-    let frames = small_frames(1, 60)?;
-    let frames = decoded(&frames)?;
-    let committer = founded()?;
-    let mut group = Group {
-        committer,
-        receivers: [founded()?, founded()?],
-        size: 1,
-    };
-    let refused = refusal(&mut group, &frames, &[None], None, &ROUTING_ID)?;
+fn a_founded_group_requires_exactly_the_scp_types() -> TestResult {
+    use openmls::prelude::{ExtensionType, ProposalType};
+    let group = founded()?;
+    let inner = group.inner()?;
+    let required = inner
+        .extensions()
+        .required_capabilities()
+        .ok_or("the founded group carries RequiredCapabilities")?;
+    assert_eq!(
+        required.extension_types(),
+        [
+            ExtensionType::Unknown(crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE),
+            ExtensionType::Unknown(SCP_CONTEXT_EXTENSION_TYPE_ID),
+        ]
+    );
+    assert_eq!(
+        required.proposal_types(),
+        [ProposalType::Custom(
+            scp_protocol::context::key_positions::KEY_HISTORY_ADVANCE_PROPOSAL_TYPE
+        )]
+    );
+    assert!(required.credential_types().is_empty());
+    Ok(())
+}
+
+/// An Add of a key package whose leaf declares `0xFF01` and `0xFF02` but not
+/// proposal type `0xF000` is refused on a founded group, so no member can
+/// join that would refuse the group's key-position Commits. The same
+/// key package declaring `0xF000` is accepted, so the refusal is the missing
+/// proposal type's.
+#[test]
+fn an_add_whose_leaf_lacks_0xf000_is_refused_on_a_founded_group() -> TestResult {
+    let mut group = founded()?;
+    let epoch = group.epoch()?;
+    let refused = crate::group::add_member(
+        &mut group,
+        key_package_declaring(None)?,
+        &GovernanceLeafBlockInput::empty(CTX),
+        &SystemClock,
+    )
+    .err()
+    .ok_or("an Add lacking 0xF000 was accepted")?;
+    println!("an Add lacking 0xF000: {refused:?}");
     assert!(
-        matches!(&refused, MlsError::CommitProcessingFailed(reason) if reason.contains("required capabilties")),
+        matches!(&refused, MlsError::AddMemberFailed(_)),
         "{refused:?}"
     );
+    assert_untouched(&group, epoch)?;
+
+    let advance = [openmls::prelude::ProposalType::Custom(
+        scp_protocol::context::key_positions::KEY_HISTORY_ADVANCE_PROPOSAL_TYPE,
+    )];
+    crate::group::add_member(
+        &mut group,
+        key_package_declaring(Some(&advance))?,
+        &GovernanceLeafBlockInput::empty(CTX),
+        &SystemClock,
+    )?;
+    Ok(())
+}
+
+/// A key package for "bob" built through openmls's own builder, whose leaf
+/// declares `0xFF01`, `0xFF02` and `proposals`, and carries a wrapping key.
+fn key_package_declaring(
+    proposals: Option<&[openmls::prelude::ProposalType]>,
+) -> TestResult<openmls::prelude::KeyPackageIn> {
+    use openmls::prelude::{BasicCredential, CredentialType, CredentialWithKey, ExtensionType};
+    let provider = crate::InMemoryMlsProvider::default();
+    let signer = openmls_basic_credential::SignatureKeyPair::new(
+        crate::group::SCP_CIPHERSUITE.signature_algorithm(),
+    )?;
+    let bundle = KeyPackage::builder()
+        .leaf_node_capabilities(Capabilities::new(
+            None,
+            Some(&[crate::group::SCP_CIPHERSUITE]),
+            Some(&[
+                ExtensionType::Unknown(crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE),
+                ExtensionType::Unknown(SCP_CONTEXT_EXTENSION_TYPE_ID),
+            ]),
+            proposals,
+            Some(&[CredentialType::Basic]),
+        ))
+        .leaf_node_extensions(Extensions::single(
+            crate::wrapping_extension::make_wrapping_key_extension(&wrapping_key("bob")?),
+        )?)
+        .key_package_lifetime(crate::lifetime::key_package_lifetime(&SystemClock))
+        .build(
+            crate::group::SCP_CIPHERSUITE,
+            &provider,
+            &signer,
+            CredentialWithKey {
+                credential: BasicCredential::new(cred("bob")?.to_bytes()?).into(),
+                signature_key: signer.to_public_vec().into(),
+            },
+        )?;
+    Ok(bundle.key_package().clone().into())
+}
+
+/// Each receiver applies a key-position Commit's advances to its own
+/// positions, merges the leaves the Commit's block carries, and reaches the
+/// `key_positions_hash` the Commit's extension commits (`05-contexts.md`
+/// §5.13.3 rule 11, "Key positions"). Two Commits run in turn, so the
+/// second starts from the positions the first merged.
+#[test]
+fn a_receivers_merged_positions_hash_to_the_commits_key_positions_hash() -> TestResult {
+    let mut group = group_of(3)?;
+    let first_frames = small_frames(1, 80)?;
+    let first_frames = decoded(&first_frames)?;
+    let first = commit(
+        &mut group,
+        &KeyPositions::default(),
+        &first_frames,
+        &[None],
+        BlockLeaves::Derived,
+    )?;
+    let after_first = receive_and_merge(&mut group, &first, &KeyPositions::default())?;
+    assert_ne!(after_first.hash(), KeyPositions::default().hash());
+
+    let second_frames = small_frames(1, 81)?;
+    let second_frames = decoded(&second_frames)?;
+    let second = commit(
+        &mut group,
+        &first.positions,
+        &second_frames,
+        &[None],
+        BlockLeaves::Derived,
+    )?;
+    let after_second = receive_and_merge(&mut group, &second, &after_first)?;
+    assert_ne!(after_second.hash(), after_first.hash());
+    Ok(())
+}
+
+/// Both receivers stage a Commit whose block carries the derived leaves,
+/// apply its advances to `positions`, verify each received leaf against the
+/// leaf they derive, merge, and check that the merged positions' hash is the
+/// `key_positions_hash` the merged group context carries. Returns the merged
+/// positions, which both receivers reach.
+fn receive_and_merge(
+    group: &mut Group,
+    committed: &Committed,
+    positions: &KeyPositions,
+) -> TestResult<KeyPositions> {
+    let governance = governance()?;
+    let tree = tree_of(group.size)?;
+    let mut reached = Vec::new();
+    for receiver in &mut group.receivers {
+        let staged = receive_commit(receiver, CTX, &committed.result.commit_bytes)?;
+        let advances = staged.key_history_advances();
+        let body = GovernanceBody::decode(staged.body())?;
+        let applied = positions.apply_commit(KeyPositionCommit {
+            sending_epoch: staged.sending_epoch(),
+            governance: &governance,
+            tree: &tree,
+            sender_leaf_index: staged.sender_leaf_index().u32(),
+            contents: staged.commit_contents(Some(&body)),
+            advances: &advances,
+        })?;
+        let GovernanceBody::NoProposal { leaves, .. } = &body else {
+            return Err("a key-position block carries no proposal".into());
+        };
+        assert_eq!(leaves.len(), applied.derived_leaves().len());
+        let events: Vec<Event> = leaves
+            .iter()
+            .zip(applied.derived_leaves())
+            .zip(1..)
+            .map(|((bytes, payload), sequence)| {
+                Ok(
+                    ReceivedLeaf::decode(bytes)?.verify_context_leaf(&ContextLeafInputs {
+                        event_type: EventType::KeyPositionRecorded,
+                        actor_did: Actor::Identity(COMMITTER),
+                        timestamp: 1_700_000_000,
+                        sequence,
+                        payload: payload.encode(),
+                        prev_hash: [0; 32],
+                    })?,
+                )
+            })
+            .collect::<TestResult<_>>()?;
+        let owners: Vec<LeafOwner<'_>> = events.iter().map(classify_leaf).collect();
+        let merged = applied.merge(KeyPositionMerge {
+            leaves: &owners,
+            created_tree: &tree,
+        })?;
+        staged.merge(receiver)?;
+        let committed_hash = receiver
+            .group_context_extension()?
+            .ok_or("the merged group carries 0xFF02")?
+            .key_positions_hash;
+        assert_eq!(
+            merged.hash(),
+            committed_hash,
+            "the receiver's merged positions are the ones the Commit committed"
+        );
+        reached.push(merged);
+    }
+    let [a, b]: [KeyPositions; 2] = reached.try_into().map_err(|_| "two receivers")?;
+    assert_eq!(a.hash(), b.hash());
+    Ok(a)
+}
+
+/// A Commit whose framed length is exactly the budget is carried: the fit
+/// check admits a blob equal to the smallest node's `max_blob_size`, which a
+/// node accepts (§9.7.1 "Packing (sender rule)").
+#[test]
+fn a_blob_exactly_at_the_budget_is_carried() -> TestResult {
+    let frames = small_frames(2, 90)?;
+    let frames = decoded(&frames)?;
+    let measured = unbounded_blob_len(3, &frames, BlockLeaves::Derived)?;
+    let mut group = group_of(3)?;
+    let positions = KeyPositions::default();
+    let at_budget = commit(
+        &mut group,
+        &positions,
+        &frames,
+        &[Some(u64::try_from(measured)?)],
+        BlockLeaves::Derived,
+    )?;
+    assert_eq!(at_budget.result.carried, 2);
+    assert_eq!(at_budget.result.blob_len, measured);
+    receive_at_both(&mut group, &at_budget, &positions)
+}
+
+/// A key-position Commit asked of a group that already holds a pending
+/// Commit is refused before any build, and the pending Commit stays.
+#[test]
+fn a_group_with_a_pending_commit_refuses_and_keeps_it() -> TestResult {
+    let frames = small_frames(1, 95)?;
+    let frames = decoded(&frames)?;
+    let mut group = group_of(3)?;
+    let aad = seal_block(&group.committer, &GovernanceLeafBlockInput::empty(CTX))?;
+    build_own_commit(&mut group.committer, aad, |g, provider, signer| {
+        g.commit_builder()
+            .force_self_update(true)
+            .load_psks(provider.storage())
+            .map_err(|e| MlsError::CommitProcessingFailed(e.to_string()))?
+            .build(provider.rand(), provider.crypto(), signer, |_| true)
+            .map_err(|e| MlsError::CommitProcessingFailed(e.to_string()))?
+            .stage_commit(provider)
+            .map_err(|e| MlsError::CommitProcessingFailed(e.to_string()))
+    })?;
+    assert!(group.committer.inner()?.pending_commit().is_some());
+    let extensions = group.committer.inner()?.extensions().clone();
+    let refused = commit_key_positions(
+        &mut group.committer,
+        CTX,
+        input(&frames, &[None]),
+        &mut |_| {
+            Ok(KeyPositionPrefix {
+                block_body: Vec::new(),
+                group_context_extensions: extensions.clone(),
+            })
+        },
+        &SystemClock,
+    );
+    assert!(
+        matches!(refused, Err(MlsError::CommitAlreadyPending)),
+        "{refused:?}"
+    );
+    assert!(group.committer.inner()?.pending_commit().is_some());
     Ok(())
 }
 

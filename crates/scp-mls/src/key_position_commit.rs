@@ -107,6 +107,8 @@ pub struct KeyPositionCommitResult {
 ///
 /// # Errors
 ///
+/// - [`MlsError::CommitAlreadyPending`] when the group already holds a
+///   pending Commit, before any build and leaving that Commit in place;
 /// - [`MlsError::NoPublishNode`] when `node_blob_sizes` is empty, and
 ///   [`MlsError::NoKeyAdvance`] when `advances` is, both before any build;
 /// - [`MlsError::KeyAdvanceBody`] when an advance's body would pass
@@ -122,7 +124,9 @@ pub struct KeyPositionCommitResult {
 /// - any error of `prefix`, of [`seal_block`], of the Commit build, of the
 ///   Commit's admission, or of the merge.
 ///
-/// Every error leaves the group in its epoch with no pending Commit.
+/// Every other error leaves the group in its epoch with no pending Commit:
+/// every step from the Commit build to the merge returns through one arm
+/// that clears the pending Commit.
 pub fn commit_key_positions(
     group: &mut ScpMlsGroup,
     context_id: &str,
@@ -138,6 +142,9 @@ pub fn commit_key_positions(
         blob_ttl,
         replace_own_leaf,
     } = input;
+    if group.inner()?.pending_commit().is_some() {
+        return Err(MlsError::CommitAlreadyPending);
+    }
     let budget = budget(node_blob_sizes)?;
     if advances.is_empty() {
         return Err(MlsError::NoKeyAdvance);
@@ -156,37 +163,55 @@ pub fn commit_key_positions(
         let prefix_bodies = bodies.get(..n).ok_or_else(|| {
             MlsError::CommitProcessingFailed(format!("prefix of {n} past the advances"))
         })?;
-        let built = build_prefix_commit(group, context_id, &leaf, prefix_bodies, derived)?;
-        let framed = frame(routing_id, recipient_hint, blob_ttl, &built.commit_bytes);
-        match framed {
-            Ok(blob) if fits(blob.len(), budget) => {
-                let (admission, ()) = admit_and_merge_own_commit(group, clock, || Ok(()))?;
-                return Ok(KeyPositionCommitResult {
-                    carried: n,
+        let attempt = (|| {
+            let built = build_prefix_commit(group, context_id, &leaf, prefix_bodies, derived)?;
+            let blob = frame(routing_id, recipient_hint, blob_ttl, &built.commit_bytes)?;
+            if !fits(blob.len(), budget) {
+                return Ok(Attempt::OverBudget {
                     blob_len: blob.len(),
-                    budget,
-                    commit_bytes: built.commit_bytes,
-                    blob,
-                    group_info_bytes: built.group_info_bytes,
-                    members: admission.members,
                 });
             }
-            Ok(blob) => {
+            let (admission, ()) = admit_and_merge_own_commit(group, clock, || Ok(()))?;
+            Ok(Attempt::Merged(KeyPositionCommitResult {
+                carried: n,
+                blob_len: blob.len(),
+                budget,
+                commit_bytes: built.commit_bytes,
+                blob,
+                group_info_bytes: built.group_info_bytes,
+                members: admission.members,
+            }))
+        })();
+        match attempt {
+            Ok(Attempt::Merged(result)) => return Ok(result),
+            Ok(Attempt::OverBudget { blob_len }) => {
                 clear_pending_commit(group)?;
                 if n == 1 {
-                    return Err(MlsError::KeyAdvanceDoesNotFit {
-                        budget,
-                        blob_len: blob.len(),
-                    });
+                    return Err(MlsError::KeyAdvanceDoesNotFit { budget, blob_len });
                 }
                 n -= 1;
             }
-            Err(frame_error) => {
-                clear_pending_commit(group)?;
-                return Err(frame_error);
+            // The one exit for every error from the build to the merge.
+            // openmls records the pending Commit inside `stage_commit`, before
+            // steps that can still fail, so any of them can leave it in place;
+            // with none pending at entry, every pending Commit here is this
+            // call's.
+            Err(error) => {
+                clear_pending_commit(group).map_err(|clear| {
+                    MlsError::StorageError(format!("{clear}; after the commit failed: {error}"))
+                })?;
+                return Err(error);
             }
         }
     }
+}
+
+/// One prefix length's outcome.
+enum Attempt {
+    /// The Commit fit and merged.
+    Merged(KeyPositionCommitResult),
+    /// The framed Commit was over the budget; it is still pending.
+    OverBudget { blob_len: usize },
 }
 
 /// The smallest of `node_blob_sizes`, each `None` counted as
@@ -251,7 +276,7 @@ struct BuiltCommit {
 
 /// Seals `derived.block_body` and builds the pending Commit carrying
 /// `bodies`, `derived.group_context_extensions` and a forced self-update.
-/// A failure after the build clears the pending Commit.
+/// An error can leave the Commit pending; the caller clears it.
 fn build_prefix_commit(
     group: &mut ScpMlsGroup,
     context_id: &str,
@@ -292,22 +317,13 @@ fn build_prefix_commit(
             .map_err(|e| failed(e.to_string()))
     })?;
     let (commit, _welcome, group_info) = bundle.into_contents();
-    let serialized = serialize_out(&commit, "key-position commit").and_then(|commit_bytes| {
-        Ok(BuiltCommit {
-            commit_bytes,
-            group_info_bytes: group_info
-                .as_ref()
-                .map(|info| serialize_out(info, "key-position group info"))
-                .transpose()?,
-        })
-    });
-    match serialized {
-        Ok(built) => Ok(built),
-        Err(error) => {
-            clear_pending_commit(group)?;
-            Err(error)
-        }
-    }
+    Ok(BuiltCommit {
+        commit_bytes: serialize_out(&commit, "key-position commit")?,
+        group_info_bytes: group_info
+            .as_ref()
+            .map(|info| serialize_out(info, "key-position group info"))
+            .transpose()?,
+    })
 }
 
 /// The Commit framed in its outer envelope, as the node receives it.

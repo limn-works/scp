@@ -633,9 +633,27 @@ pub fn create_group_with_raw_context_params(
 /// configured capabilities (`OpenMLS` `valn0107`).
 ///
 /// Every group's `group_context` carries a `RequiredCapabilities` extension
-/// listing `0xFF01`, so openmls itself refuses a leaf that cannot carry a
-/// wrapping key (`valn0103`, RFC 9420 §11.1). This is defence in depth behind
-/// [`crate::admission`], which requires the key to be present.
+/// listing `0xFF01` and `0xFF02` as extension types and `0xF000` as a
+/// proposal type (`05-contexts.md` §5.13.3, "The type names the rule set"),
+/// so openmls refuses a leaf that does not declare all three (`valn0103`,
+/// RFC 9420 §7.3 and §11.1). The `0xFF02` entry is also what lets a
+/// `GroupContextExtensions` proposal carry the context extension (openmls
+/// `valn1001`), which every key-position Commit does. The `0xFF01` entry is
+/// defence in depth behind [`crate::admission`], which requires the key to
+/// be present.
+/// The extension types every group requires of every leaf:
+/// `scp_wrapping_key` (`0xFF01`) and `scp_context_params` (`0xFF02`).
+const FOUNDING_REQUIRED_EXTENSION_TYPES: [ExtensionType; 2] = [
+    ExtensionType::Unknown(crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE),
+    ExtensionType::Unknown(scp_protocol::context::SCP_CONTEXT_EXTENSION_TYPE_ID),
+];
+
+/// The proposal type every group requires of every leaf: `KeyHistoryAdvance`
+/// (`0xF000`, `09-security-model.md` §9.18.7).
+const FOUNDING_REQUIRED_PROPOSAL_TYPES: [ProposalType; 1] = [ProposalType::Custom(
+    scp_protocol::context::key_positions::KEY_HISTORY_ADVANCE_PROPOSAL_TYPE,
+)];
+
 fn create_group_inner(
     credential: &ScpCredential,
     group_context_extensions: Option<Extensions<GroupContext>>,
@@ -696,10 +714,8 @@ fn create_group_inner(
     gc_extensions
         .add(Extension::RequiredCapabilities(
             RequiredCapabilitiesExtension::new(
-                &[ExtensionType::Unknown(
-                    crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE,
-                )],
-                &[],
+                &FOUNDING_REQUIRED_EXTENSION_TYPES,
+                &FOUNDING_REQUIRED_PROPOSAL_TYPES,
                 &[],
             ),
         ))
