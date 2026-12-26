@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
-use scp_did::{CustodyProfile, RpOrigin, RpOriginConfig};
+use scp_did::{
+    CopyableMethod, CopyableRefusal, CustodyProfile, IsolationDomain, PaperCustodian,
+    PassphraseResidence, RpOrigin, RpOriginConfig, ShareDomain,
+};
 use scp_kel::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, SigningChange,
     prerotation_commitment,
@@ -18,9 +21,8 @@ use scp_kel::{
 use zeroize::Zeroizing;
 
 use super::{
-    HeadlessBackupConfig, HeadlessBackupCustody, HeadlessBackupError, HeadlessBackupMethod,
-    HeadlessRecord, IsolationDomain, PaperCustodian, PassphraseResidence, ShareDomain, bip39,
-    encrypted, shamir,
+    HeadlessBackupConfig, HeadlessBackupCustody, HeadlessBackupError, HeadlessRecord,
+    NextSetCustodyClaims, bip39, encrypted, shamir,
 };
 use crate::encrypted::EncryptedStorage;
 use crate::error::PlatformError;
@@ -51,13 +53,19 @@ const ORDER: &str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc6
 const ORDER_PLUS_1: &str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632552";
 
 /// An encrypted store double whose writes, reads and existence checks fail,
-/// stall or lie on request.
+/// hold or lie on request, with the instance's claim table for it.
 #[derive(Default)]
 struct TestStore {
     map: Mutex<HashMap<String, Vec<u8>>>,
     fail_writes: AtomicBool,
-    stall_writes: AtomicBool,
+    /// A write waits for `release` before it commits.
+    hold_before_commit: AtomicBool,
+    /// A write commits, signals `committed`, then waits for `release`.
+    hold_after_commit: AtomicBool,
+    committed: tokio::sync::Notify,
+    release: tokio::sync::Notify,
     report_exists: AtomicBool,
+    claims: NextSetCustodyClaims,
 }
 
 impl TestStore {
@@ -90,21 +98,22 @@ impl Storage for TestStore {
         key: &str,
         data: &[u8],
     ) -> impl Future<Output = Result<(), PlatformError>> + Send {
-        let stall = self.stall_writes.load(Ordering::SeqCst);
-        let result = if self.fail_writes.load(Ordering::SeqCst) {
-            Err(PlatformError::StorageError("injected write failure".into()))
-        } else if stall {
-            Ok(())
-        } else {
-            self.locked().map(|mut map| {
-                map.insert(key.to_owned(), data.to_vec());
-            })
-        };
+        let (key, data) = (key.to_owned(), data.to_vec());
         async move {
-            if stall {
-                std::future::pending::<()>().await;
+            if self.hold_before_commit.load(Ordering::SeqCst) {
+                self.release.notified().await;
             }
-            result
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(PlatformError::StorageError("injected write failure".into()));
+            }
+            self.locked().map(|mut map| {
+                map.insert(key, data);
+            })?;
+            if self.hold_after_commit.load(Ordering::SeqCst) {
+                self.committed.notify_one();
+                self.release.notified().await;
+            }
+            Ok(())
         }
     }
 
@@ -155,25 +164,26 @@ fn array<const N: usize>(text: &str) -> Result<[u8; N], Box<dyn std::error::Erro
     <[u8; N]>::try_from(bytes.as_slice()).map_err(|_| "fixture length".into())
 }
 
-const SHAMIR: HeadlessBackupMethod = HeadlessBackupMethod::Shamir {
+const SHAMIR: CopyableMethod = CopyableMethod::Shamir {
     shares: [ShareDomain::Independent; 5],
 };
-const PAPER: HeadlessBackupMethod = HeadlessBackupMethod::Paper {
+const PAPER: CopyableMethod = CopyableMethod::Paper {
     custodian: PaperCustodian::Human,
 };
-const ENCRYPTED: HeadlessBackupMethod = HeadlessBackupMethod::Encrypted {
+const ENCRYPTED: CopyableMethod = CopyableMethod::Encrypted {
     passphrase: PassphraseResidence::EnteredAtEachRecovery,
 };
 
 fn config(
     store: &Arc<TestStore>,
-    method: HeadlessBackupMethod,
+    method: CopyableMethod,
     record: HeadlessRecord,
 ) -> Result<HeadlessBackupConfig<Arc<TestStore>>, Box<dyn std::error::Error + Send + Sync>> {
     Ok(HeadlessBackupConfig {
         profile: CustodyProfile::Headless,
         method,
         store: Arc::clone(store),
+        claims: store.claims.clone(),
         record,
         runtime: tokio::runtime::Handle::try_current()?,
     })
@@ -181,14 +191,14 @@ fn config(
 
 async fn create(
     store: &Arc<TestStore>,
-    method: HeadlessBackupMethod,
+    method: CopyableMethod,
 ) -> Result<HeadlessBackupCustody<Arc<TestStore>>, Box<dyn std::error::Error + Send + Sync>> {
     Ok(HeadlessBackupCustody::open(config(store, method, HeadlessRecord::Create)?).await?)
 }
 
 async fn reopen(
     store: &Arc<TestStore>,
-    method: HeadlessBackupMethod,
+    method: CopyableMethod,
     custody_id: [u8; 16],
 ) -> Result<HeadlessBackupCustody<Arc<TestStore>>, HeadlessBackupError> {
     let config = config(store, method, HeadlessRecord::Reopen { custody_id })
@@ -196,13 +206,13 @@ async fn reopen(
     HeadlessBackupCustody::open(config).await
 }
 
-fn request(method: HeadlessBackupMethod) -> BackupRequest {
+fn request(method: CopyableMethod) -> BackupRequest {
     match method {
-        HeadlessBackupMethod::Encrypted { .. } => BackupRequest::Encrypted {
+        CopyableMethod::Encrypted { .. } => BackupRequest::Encrypted {
             passphrase: PassphraseSource::Generate,
         },
-        HeadlessBackupMethod::Shamir { .. } => BackupRequest::Shamir,
-        HeadlessBackupMethod::Paper { .. } => BackupRequest::Paper,
+        CopyableMethod::Shamir { .. } => BackupRequest::Shamir,
+        CopyableMethod::Paper { .. } => BackupRequest::Paper,
     }
 }
 
@@ -240,7 +250,7 @@ fn browser() -> Result<CustodyProfile, Box<dyn std::error::Error + Send + Sync>>
 /// Generates and seals a key, returning its handle, artifact and point.
 async fn sealed(
     custody: &HeadlessBackupCustody<Arc<TestStore>>,
-    method: HeadlessBackupMethod,
+    method: CopyableMethod,
 ) -> Result<(NextSetKeyHandle, BackupArtifact, [u8; 33]), Box<dyn std::error::Error + Send + Sync>>
 {
     let handle = custody.generate().await?;
@@ -261,7 +271,7 @@ async fn shamir_offered_with_three_independent_shares() -> TestResult {
         ShareDomain::Independent,
         ShareDomain::Independent,
     ];
-    let custody = create(&store, HeadlessBackupMethod::Shamir { shares }).await?;
+    let custody = create(&store, CopyableMethod::Shamir { shares }).await?;
     assert_eq!(
         custody.custody_kind(),
         PreRotationCustodyKind::ShamirSecretSharing
@@ -281,13 +291,15 @@ async fn shamir_refused_with_two_independent_shares() -> TestResult {
     ];
     let outcome = HeadlessBackupCustody::open(config(
         &store,
-        HeadlessBackupMethod::Shamir { shares },
+        CopyableMethod::Shamir { shares },
         HeadlessRecord::Create,
     )?)
     .await;
     assert_eq!(
         outcome.err(),
-        Some(HeadlessBackupError::TooFewIndependentShares { independent: 2 })
+        Some(HeadlessBackupError::NotOffered(
+            CopyableRefusal::TooFewIndependentShares { independent: 2 }
+        ))
     );
     assert!(store.keys().is_empty(), "a refused open writes no record");
     Ok(())
@@ -296,14 +308,16 @@ async fn shamir_refused_with_two_independent_shares() -> TestResult {
 #[tokio::test]
 async fn shamir_refused_with_every_share_local() -> TestResult {
     let store = Arc::new(TestStore::default());
-    let method = HeadlessBackupMethod::Shamir {
+    let method = CopyableMethod::Shamir {
         shares: [ShareDomain::OperationalHost; 5],
     };
     let outcome =
         HeadlessBackupCustody::open(config(&store, method, HeadlessRecord::Create)?).await;
     assert_eq!(
         outcome.err(),
-        Some(HeadlessBackupError::TooFewIndependentShares { independent: 0 })
+        Some(HeadlessBackupError::NotOffered(
+            CopyableRefusal::TooFewIndependentShares { independent: 0 }
+        ))
     );
     Ok(())
 }
@@ -322,14 +336,16 @@ async fn paper_offered_as_human_custody() -> TestResult {
 #[tokio::test]
 async fn paper_refused_on_unattended_server() -> TestResult {
     let store = Arc::new(TestStore::default());
-    let method = HeadlessBackupMethod::Paper {
+    let method = CopyableMethod::Paper {
         custodian: PaperCustodian::UnattendedServer,
     };
     let outcome =
         HeadlessBackupCustody::open(config(&store, method, HeadlessRecord::Create)?).await;
     assert_eq!(
         outcome.err(),
-        Some(HeadlessBackupError::PaperOnUnattendedServer)
+        Some(HeadlessBackupError::NotOffered(
+            CopyableRefusal::PaperOnUnattendedServer
+        ))
     );
     Ok(())
 }
@@ -342,7 +358,7 @@ async fn encrypted_offered_with_kek_isolation() -> TestResult {
         IsolationDomain::SecondDevice,
     ] {
         let store = Arc::new(TestStore::default());
-        let method = HeadlessBackupMethod::Encrypted {
+        let method = CopyableMethod::Encrypted {
             passphrase: PassphraseResidence::KekIsolated { domain },
         };
         let custody = create(&store, method).await?;
@@ -368,14 +384,16 @@ async fn encrypted_offered_when_entered_at_each_recovery() -> TestResult {
 #[tokio::test]
 async fn encrypted_refused_when_server_reachable() -> TestResult {
     let store = Arc::new(TestStore::default());
-    let method = HeadlessBackupMethod::Encrypted {
+    let method = CopyableMethod::Encrypted {
         passphrase: PassphraseResidence::ServerReachable,
     };
     let outcome =
         HeadlessBackupCustody::open(config(&store, method, HeadlessRecord::Create)?).await;
     assert_eq!(
         outcome.err(),
-        Some(HeadlessBackupError::ServerReachablePassphrase)
+        Some(HeadlessBackupError::NotOffered(
+            CopyableRefusal::ServerReachablePassphrase
+        ))
     );
     assert!(store.keys().is_empty());
     Ok(())
@@ -520,10 +538,10 @@ async fn sealing_window_holds_for_each_method() -> TestResult {
             Err(KeyEventSignError::NotRestored)
         ));
         let other = match method {
-            HeadlessBackupMethod::Shamir { .. } | HeadlessBackupMethod::Encrypted { .. } => {
+            CopyableMethod::Shamir { .. } | CopyableMethod::Encrypted { .. } => {
                 BackupRequest::Paper
             }
-            HeadlessBackupMethod::Paper { .. } => BackupRequest::Shamir,
+            CopyableMethod::Paper { .. } => BackupRequest::Shamir,
         };
         assert!(matches!(
             custody.seal_backup(&handle, other).await,
@@ -655,12 +673,12 @@ async fn restore_refuses_commitment_mismatch_and_kind_mismatch() -> TestResult {
             }
         }
         let foreign = match method {
-            HeadlessBackupMethod::Shamir { .. } | HeadlessBackupMethod::Encrypted { .. } => {
+            CopyableMethod::Shamir { .. } | CopyableMethod::Encrypted { .. } => {
                 RestoreMaterial::Paper {
                     words: Zeroizing::new(WORDS.to_owned()),
                 }
             }
-            HeadlessBackupMethod::Paper { .. } => RestoreMaterial::Shamir {
+            CopyableMethod::Paper { .. } => RestoreMaterial::Shamir {
                 shares: [
                     Zeroizing::new(array(SHARES_245[0])?),
                     Zeroizing::new(array(SHARES_245[1])?),
@@ -1037,19 +1055,36 @@ async fn open_reports_a_failing_store() -> TestResult {
     Ok(())
 }
 
+/// The handles the stored record names sealed.
+fn recorded(
+    store: &TestStore,
+    custody_id: &[u8; 16],
+) -> Result<Vec<u64>, Box<dyn std::error::Error + Send + Sync>> {
+    let key = super::record_key(custody_id)?;
+    let bytes = store.locked()?.get(&key).cloned().ok_or("no record")?;
+    let value: super::RecordValue = crate::store_value::from_stored_value_bytes(&bytes)?;
+    Ok(value.sealed.iter().map(|entry| entry.handle).collect())
+}
+
+/// A seal whose caller stops waiting before its record write commits, and
+/// whose write then fails, leaves the key generated and the record without
+/// it: the unit changes neither.
 #[tokio::test]
-async fn cancelled_seal_returns_the_key_to_generated() -> TestResult {
+async fn cancelled_seal_whose_write_then_fails_leaves_the_key_generated() -> TestResult {
     let store = Arc::new(TestStore::default());
     let custody = create(&store, SHAMIR).await?;
     let handle = custody.generate().await?;
-    store.stall_writes.store(true, Ordering::SeqCst);
+    store.hold_before_commit.store(true, Ordering::SeqCst);
     let outcome = tokio::time::timeout(
         Duration::from_millis(200),
         custody.seal_backup(&handle, BackupRequest::Shamir),
     )
     .await;
-    assert!(outcome.is_err(), "the stalled seal was cancelled");
-    store.stall_writes.store(false, Ordering::SeqCst);
+    assert!(outcome.is_err(), "the held seal was cancelled");
+    store.hold_before_commit.store(false, Ordering::SeqCst);
+    store.fail_writes.store(true, Ordering::SeqCst);
+    store.release.notify_one();
+    // The reveal waits for the unit to release the slots.
     assert!(matches!(
         custody.reveal_public_key(&handle).await,
         Err(NextSetCustodyError::BackupNotSealed)
@@ -1058,8 +1093,98 @@ async fn cancelled_seal_returns_the_key_to_generated() -> TestResult {
         custody.sign_change(&handle, &change()?).await,
         Err(KeyEventSignError::NotRestored)
     ));
+    assert!(recorded(&store, &custody.custody_id())?.is_empty());
+    store.fail_writes.store(false, Ordering::SeqCst);
     custody.seal_backup(&handle, BackupRequest::Shamir).await?;
     custody.reveal_public_key(&handle).await?;
+    Ok(())
+}
+
+/// A seal whose caller stops waiting after its record write committed still
+/// marks the key sealed in memory, so a later destroy removes the record's
+/// entry and a reopen finds no key under the handle.
+#[tokio::test]
+async fn cancelled_seal_after_the_write_commits_seals_memory_and_record() -> TestResult {
+    let store = Arc::new(TestStore::default());
+    let custody = create(&store, SHAMIR).await?;
+    let custody_id = custody.custody_id();
+    let handle = custody.generate().await?;
+    store.hold_after_commit.store(true, Ordering::SeqCst);
+    tokio::select! {
+        _ = custody.seal_backup(&handle, BackupRequest::Shamir) => {
+            return Err("the seal returned while its write was held".into());
+        }
+        () = store.committed.notified() => {}
+    }
+    store.hold_after_commit.store(false, Ordering::SeqCst);
+    store.release.notify_one();
+    let point = custody.reveal_public_key(&handle).await?;
+    assert_eq!(recorded(&store, &custody_id)?, vec![handle.id()]);
+    custody.destroy(&handle).await?;
+    assert!(recorded(&store, &custody_id)?.is_empty());
+    drop(custody);
+    let reopened = reopen(&store, SHAMIR, custody_id).await?;
+    assert!(matches!(
+        reopened.reveal_public_key(&handle).await,
+        Err(NextSetCustodyError::HandleNotFound)
+    ));
+    assert_eq!(point.len(), 33);
+    Ok(())
+}
+
+/// A destroy whose caller stops waiting after its record write committed
+/// still removes the key from memory, so memory, the record and a reopen
+/// all find no key under the handle.
+#[tokio::test]
+async fn cancelled_destroy_after_the_write_commits_removes_memory_and_record() -> TestResult {
+    let store = Arc::new(TestStore::default());
+    let custody = create(&store, PAPER).await?;
+    let custody_id = custody.custody_id();
+    let (handle, _, _) = sealed(&custody, PAPER).await?;
+    store.hold_after_commit.store(true, Ordering::SeqCst);
+    tokio::select! {
+        _ = custody.destroy(&handle) => {
+            return Err("the destroy returned while its write was held".into());
+        }
+        () = store.committed.notified() => {}
+    }
+    store.hold_after_commit.store(false, Ordering::SeqCst);
+    store.release.notify_one();
+    assert!(matches!(
+        custody.reveal_public_key(&handle).await,
+        Err(NextSetCustodyError::HandleNotFound)
+    ));
+    assert!(recorded(&store, &custody_id)?.is_empty());
+    drop(custody);
+    let reopened = reopen(&store, PAPER, custody_id).await?;
+    assert!(matches!(
+        reopened.reveal_public_key(&handle).await,
+        Err(NextSetCustodyError::HandleNotFound)
+    ));
+    Ok(())
+}
+
+/// A second open of a live custody id is refused until the first custody
+/// drops (`17-persistence-and-storage.md` §17.3).
+#[tokio::test]
+async fn second_open_of_a_live_custody_id_is_refused() -> TestResult {
+    let store = Arc::new(TestStore::default());
+    let first = create(&store, SHAMIR).await?;
+    let custody_id = first.custody_id();
+    assert_eq!(
+        reopen(&store, SHAMIR, custody_id).await.err(),
+        Some(HeadlessBackupError::CustodyLive)
+    );
+    // A clone of the table is the same table.
+    let mut cloned = config(&store, SHAMIR, HeadlessRecord::Reopen { custody_id })?;
+    cloned.claims = store.claims.clone();
+    assert_eq!(
+        HeadlessBackupCustody::open(cloned).await.err(),
+        Some(HeadlessBackupError::CustodyLive)
+    );
+    drop(first);
+    let reopened = reopen(&store, SHAMIR, custody_id).await?;
+    assert_eq!(reopened.custody_id(), custody_id);
     Ok(())
 }
 

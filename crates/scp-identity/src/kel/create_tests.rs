@@ -13,7 +13,9 @@ use std::time::Duration;
 use rand::RngCore;
 use scp_crypto::p256::P256SecretKey;
 use scp_did::{
-    CustodyProfile, CustodyType, EntryRole, FixedCommitment, Identifier, KeyCondition, KeyRole,
+    CopyableDeclaration, CopyableMethod, CustodyProfile, CustodyType, EntryRole, FixedCommitment,
+    Identifier, IsolationDomain, KeyCondition, KeyRole, PaperCustodian, PassphraseResidence,
+    ShareDomain,
 };
 use scp_kel::{
     Continuation, CustodyProbe, EventKind, IndexedSignature, KeyEventSignError, KeyEventSigner,
@@ -370,6 +372,10 @@ impl NextSetCustody for RecordingNextSetCustody {
         self.kind
     }
 
+    fn copyable_declaration(&self) -> CopyableDeclaration {
+        conforming(self.kind)
+    }
+
     fn custody_id(&self) -> [u8; 16] {
         self.inner.custody_id()
     }
@@ -422,6 +428,34 @@ fn custom_slot(rec: &Arc<Rec>, kind: PreRotationCustodyKind) -> NextSetCustodySl
     })
 }
 
+/// A conforming declaration of `kind`'s method on `Headless`, or
+/// `NotCopyable` for a kind that is not copyable.
+const fn conforming(kind: PreRotationCustodyKind) -> CopyableDeclaration {
+    match kind {
+        PreRotationCustodyKind::EncryptedOfflineBackup => {
+            CopyableDeclaration::Copyable(CopyableMethod::Encrypted {
+                passphrase: PassphraseResidence::EnteredAtEachRecovery,
+            })
+        }
+        PreRotationCustodyKind::ShamirSecretSharing => {
+            CopyableDeclaration::Copyable(CopyableMethod::Shamir {
+                shares: [ShareDomain::Independent; 5],
+            })
+        }
+        PreRotationCustodyKind::PaperBackupBip39 => {
+            CopyableDeclaration::Copyable(CopyableMethod::Paper {
+                custodian: PaperCustodian::Human,
+            })
+        }
+        PreRotationCustodyKind::InMemory
+        | PreRotationCustodyKind::HardwareSecurityKey
+        | PreRotationCustodyKind::SecondaryDeviceEnclave
+        | PreRotationCustodyKind::PlatformCloudKeyStore
+        | PreRotationCustodyKind::Callback
+        | PreRotationCustodyKind::IndependentPrincipalBackend => CopyableDeclaration::NotCopyable,
+    }
+}
+
 /// A `Copyable` slot over a [`CopyableCustody`] that reports `kind`, with a
 /// ceremony that answers by `mode`.
 fn copyable_slot(
@@ -460,6 +494,9 @@ struct CopyableCustody {
     next_id: AtomicU64,
     rec: Arc<Rec>,
     kind: PreRotationCustodyKind,
+    /// What the custody states about its method; [`conforming`] of `kind`
+    /// unless a test sets another.
+    declaration: CopyableDeclaration,
     ignore_commitment: bool,
     custody_id: [u8; 16],
 }
@@ -473,6 +510,7 @@ impl CopyableCustody {
             next_id: AtomicU64::new(0),
             rec: Arc::clone(rec),
             kind,
+            declaration: conforming(kind),
             ignore_commitment: false,
             custody_id,
         }
@@ -676,6 +714,10 @@ impl NextSetCustody for CopyableCustody {
 
     fn custody_kind(&self) -> PreRotationCustodyKind {
         self.kind
+    }
+
+    fn copyable_declaration(&self) -> CopyableDeclaration {
+        self.declaration
     }
 
     fn custody_id(&self) -> [u8; 16] {
@@ -2823,6 +2865,10 @@ impl NextSetCustody for TwinNextSet {
         PreRotationCustodyKind::PlatformCloudKeyStore
     }
 
+    fn copyable_declaration(&self) -> CopyableDeclaration {
+        CopyableDeclaration::NotCopyable
+    }
+
     fn custody_id(&self) -> [u8; 16] {
         self.0.inner.custody_id()
     }
@@ -3360,6 +3406,118 @@ async fn a_copyable_member_runs_the_ceremony_in_order() -> TestResult {
     assert_eq!(record.next[1].member, 1);
     assert_eq!(record.next[1].handle, minted[0]);
     assert_eq!(record.next[1].commitment, fixed.commitments[1].commitment);
+    Ok(())
+}
+
+/// A `Copyable` slot whose custody reports the kind `method` declares and
+/// states `declaration`, with a ceremony that returns the artifact.
+fn declared_slot(
+    rec: &Arc<Rec>,
+    method: CopyableMethod,
+    declaration: CopyableDeclaration,
+) -> NextSetCustodySlot {
+    let kind = match method {
+        CopyableMethod::Encrypted { .. } => PreRotationCustodyKind::EncryptedOfflineBackup,
+        CopyableMethod::Shamir { .. } => PreRotationCustodyKind::ShamirSecretSharing,
+        CopyableMethod::Paper { .. } => PreRotationCustodyKind::PaperBackupBip39,
+    };
+    let mut custody = CopyableCustody::new(rec, kind);
+    custody.declaration = declaration;
+    NextSetCustodySlot::copyable(
+        custody,
+        TestCeremony {
+            mode: CeremonyMode::Returns,
+            kind,
+            rec: Arc::clone(rec),
+        },
+    )
+}
+
+/// Spec 09 §9.7.4.1 item 4 and spec 03 §3.10.10: `create` on `Headless`
+/// refuses a caller-supplied copyable custody whose declaration does not
+/// conform, before any key, and admits each conforming declaration.
+#[tokio::test]
+async fn create_decides_each_copyable_declaration() -> TestResult {
+    use ShareDomain::{Independent, OperationalHost};
+    let two_independent = CopyableMethod::Shamir {
+        shares: [
+            Independent,
+            Independent,
+            OperationalHost,
+            OperationalHost,
+            OperationalHost,
+        ],
+    };
+    let server_reachable = CopyableMethod::Encrypted {
+        passphrase: PassphraseResidence::ServerReachable,
+    };
+    let unattended = CopyableMethod::Paper {
+        custodian: PaperCustodian::UnattendedServer,
+    };
+    let refused = [
+        (
+            two_independent,
+            CopyableDeclaration::Copyable(two_independent),
+        ),
+        (
+            server_reachable,
+            CopyableDeclaration::Copyable(server_reachable),
+        ),
+        (unattended, CopyableDeclaration::Copyable(unattended)),
+        (two_independent, CopyableDeclaration::NotCopyable),
+        (
+            unattended,
+            CopyableDeclaration::Copyable(CopyableMethod::Encrypted {
+                passphrase: PassphraseResidence::EnteredAtEachRecovery,
+            }),
+        ),
+    ];
+    for (method, declaration) in refused {
+        let (keys, floor, copy) = (
+            Arc::new(Rec::default()),
+            Arc::new(Rec::default()),
+            Arc::new(Rec::default()),
+        );
+        let config = floor_and_copyable(&keys, &floor, declared_slot(&copy, method, declaration));
+        let error = Identity::create(config, one_root())
+            .await
+            .err()
+            .ok_or("create succeeded")?;
+        assert_eq!(
+            error.error,
+            IdentityError::MethodNotOfferedOnProfile,
+            "{declaration:?}"
+        );
+        assert_eq!(floor.count("generate") + copy.count("generate"), 0);
+    }
+    for method in [
+        CopyableMethod::Encrypted {
+            passphrase: PassphraseResidence::KekIsolated {
+                domain: IsolationDomain::SecondDevice,
+            },
+        },
+        CopyableMethod::Shamir {
+            shares: [
+                Independent,
+                Independent,
+                Independent,
+                OperationalHost,
+                OperationalHost,
+            ],
+        },
+        CopyableMethod::Paper {
+            custodian: PaperCustodian::Human,
+        },
+    ] {
+        let (keys, floor, copy) = (
+            Arc::new(Rec::default()),
+            Arc::new(Rec::default()),
+            Arc::new(Rec::default()),
+        );
+        let slot = declared_slot(&copy, method, CopyableDeclaration::Copyable(method));
+        created(floor_and_copyable(&keys, &floor, slot)).await?;
+        assert_eq!(copy.live_next(), 1, "{method:?}");
+    }
     Ok(())
 }
 

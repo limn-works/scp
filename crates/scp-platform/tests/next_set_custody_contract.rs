@@ -82,6 +82,10 @@ impl NextSetCustody for Complete {
         PreRotationCustodyKind::Callback
     }
 
+    fn copyable_declaration(&self) -> scp_did::CopyableDeclaration {
+        scp_did::CopyableDeclaration::NotCopyable
+    }
+
     fn custody_id(&self) -> [u8; 16] {
         [0x5a; 16]
     }

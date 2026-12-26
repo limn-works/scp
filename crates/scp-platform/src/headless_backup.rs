@@ -88,20 +88,34 @@
 //! operating system's CSPRNG and draws again on 0 or on an id the custody
 //! holds or records (see [`NextSetKeyHandle`]).
 //!
-//! **One lock.** One `tokio::sync::Mutex` guards the key slots. A seal holds
-//! it from its window check through its record write, so a concurrent seal,
-//! destroy or signature of the same custody waits, and a seal cancelled at
-//! any await leaves the key unsealed and signing nothing.
+//! **One lock, one unit per record write.** One `tokio::sync::Mutex` guards
+//! the key slots. A seal and a destroy each run in one task spawned on the
+//! config's runtime, which owns the lock guard from the window check through
+//! the record write and the slot change, and the caller awaits that task. A
+//! concurrent seal, destroy or signature of the same custody waits, and a
+//! caller that stops waiting leaves the task to finish both the write and the
+//! slot change, so the record and memory name the same sealed keys
+//! (`17-persistence-and-storage.md` §17.3). A sealed key whose caller stopped
+//! waiting has lost its artifact; destroying it rewrites the record.
+//!
+//! **One live custody per custody id.** [`HeadlessBackupCustody::open`]
+//! claims the custody id in the [`NextSetCustodyClaims`] table the instance
+//! injects and refuses an id a live custody of that table holds; the claim
+//! releases when the custody drops.
 
 mod bip39;
 mod encrypted;
 mod shamir;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use rand::RngCore as _;
 use scp_crypto::p256::{P256PublicKey, P256SecretKey};
-use scp_did::CustodyProfile;
+use scp_did::{
+    CopyableDeclaration, CopyableMethod, CopyableRefusal, CustodyProfile,
+    check_copyable_declaration,
+};
 use scp_kel::{
     CustodyProbe, IndexedSignature, KeyEventSignError, KeyEventSigner, ProbeSignature,
     SigningChange, prerotation_commitment,
@@ -115,7 +129,7 @@ use crate::store_value::{from_stored_value_bytes, sanitize_key_component, to_sto
 use crate::traits::{
     ArtifactRefusal, BackupArtifact, BackupRequest, NextSetCustody, NextSetCustodyError,
     NextSetKeyHandle, PassphraseSource, PreRotationCustodyKind, RestoreMaterial, RestorePurpose,
-    SHAMIR_SHARE_COUNT, SHAMIR_THRESHOLD, generate_p256_os_rng, sign_key_event_digest,
+    generate_p256_os_rng, sign_key_event_digest,
 };
 
 /// How many times one handle draw retries a CSPRNG value that is 0 or held.
@@ -129,13 +143,17 @@ pub struct HeadlessBackupConfig<S: EncryptedStorage> {
     /// refuses every profile but [`CustodyProfile::Headless`], the one profile
     /// `09-security-model.md` §9.7.4.1 item 4 offers the copyable methods on.
     pub profile: CustodyProfile,
-    /// The method and the caller's statement of where its artifact lives.
-    pub method: HeadlessBackupMethod,
+    /// The method and the caller's statement of where its artifact lives,
+    /// which [`check_copyable_declaration`] decides.
+    pub method: CopyableMethod,
     /// The instance's encrypted store, which holds the durable record.
     pub store: S,
+    /// The instance's table of live custody ids for `store`
+    /// (`17-persistence-and-storage.md` §17.3, next-set custody record).
+    pub claims: NextSetCustodyClaims,
     /// Whether to create the custody's record or reopen an existing one.
     pub record: HeadlessRecord,
-    /// The runtime whose blocking pool runs the codecs.
+    /// The runtime that runs the codecs and each record write's unit.
     pub runtime: tokio::runtime::Handle,
 }
 
@@ -154,121 +172,70 @@ pub enum HeadlessRecord {
     },
 }
 
-/// The copyable method a [`HeadlessBackupCustody`] seals by.
+/// The custody kind `method` declares.
+const fn method_kind(method: CopyableMethod) -> PreRotationCustodyKind {
+    match method {
+        CopyableMethod::Encrypted { .. } => PreRotationCustodyKind::EncryptedOfflineBackup,
+        CopyableMethod::Shamir { .. } => PreRotationCustodyKind::ShamirSecretSharing,
+        CopyableMethod::Paper { .. } => PreRotationCustodyKind::PaperBackupBip39,
+    }
+}
+
+/// The custody ids the live [`HeadlessBackupCustody`] values of one instance
+/// store hold (`17-persistence-and-storage.md` §17.3, next-set custody
+/// record).
 ///
-/// Each arm carries the caller's statement of where the method's artifact
-/// resides, which the method's condition in `09-security-model.md` §9.7.4.1
-/// item 4 reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum HeadlessBackupMethod {
-    /// The encrypted offline backup: where its passphrase, or the key that
-    /// encrypts it, resides.
-    Encrypted {
-        /// The passphrase's residence.
-        passphrase: PassphraseResidence,
-    },
-    /// The 3-of-5 Shamir split: where each of the five shares resides, in
-    /// share order.
-    Shamir {
-        /// Each share's domain.
-        shares: [ShareDomain; SHAMIR_SHARE_COUNT],
-    },
-    /// The 24-word BIP39 paper backup: who keeps the words.
-    Paper {
-        /// The words' custodian.
-        custodian: PaperCustodian,
-    },
+/// The instance that owns a store keeps one table for it and passes a clone
+/// into every [`HeadlessBackupConfig`] over that store. Each custody writes
+/// its record from its own memory, so two live custodies of one id would
+/// drop each other's sealed entries; [`HeadlessBackupCustody::open`] refuses
+/// the second with [`HeadlessBackupError::CustodyLive`]. The same design as
+/// the callback custody's namespace table in `scp-ffi-common`: a value the
+/// instance injects, never a process-wide one. Clones share one table.
+#[derive(Clone, Debug, Default)]
+pub struct NextSetCustodyClaims {
+    // A std lock, never held across an await, because the claim's `Drop`
+    // releases it synchronously.
+    live: Arc<std::sync::Mutex<HashSet<[u8; 16]>>>,
 }
 
-impl HeadlessBackupMethod {
-    /// The custody kind this method declares.
-    const fn kind(self) -> PreRotationCustodyKind {
-        match self {
-            Self::Encrypted { .. } => PreRotationCustodyKind::EncryptedOfflineBackup,
-            Self::Shamir { .. } => PreRotationCustodyKind::ShamirSecretSharing,
-            Self::Paper { .. } => PreRotationCustodyKind::PaperBackupBip39,
-        }
+impl NextSetCustodyClaims {
+    /// A table with no live custody id.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Refuses a declaration under which the method does not conform on
-    /// `Headless` (`09-security-model.md` §9.7.4.1 item 4, "Headless
-    /// methods").
-    fn check(self) -> Result<(), HeadlessBackupError> {
-        match self {
-            Self::Encrypted {
-                passphrase: PassphraseResidence::ServerReachable,
-            } => Err(HeadlessBackupError::ServerReachablePassphrase),
-            Self::Paper {
-                custodian: PaperCustodian::UnattendedServer,
-            } => Err(HeadlessBackupError::PaperOnUnattendedServer),
-            Self::Encrypted {
-                passphrase:
-                    PassphraseResidence::KekIsolated { .. } | PassphraseResidence::EnteredAtEachRecovery,
-            }
-            | Self::Paper {
-                custodian: PaperCustodian::Human,
-            } => Ok(()),
-            Self::Shamir { shares } => {
-                let independent = shares
-                    .iter()
-                    .filter(|domain| **domain == ShareDomain::Independent)
-                    .count();
-                if independent < SHAMIR_THRESHOLD {
-                    return Err(HeadlessBackupError::TooFewIndependentShares { independent });
-                }
-                Ok(())
-            }
+    fn live(&self) -> std::sync::MutexGuard<'_, HashSet<[u8; 16]>> {
+        // A poisoned table is still consistent: the lock guards a plain set
+        // that no panic leaves half-written.
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Claims `custody_id` until the returned claim drops.
+    fn claim(&self, custody_id: [u8; 16]) -> Result<Claim, HeadlessBackupError> {
+        if !self.live().insert(custody_id) {
+            return Err(HeadlessBackupError::CustodyLive);
         }
+        Ok(Claim {
+            table: self.clone(),
+            custody_id,
+        })
     }
 }
 
-/// Where an encrypted offline backup's passphrase, or the key that encrypts
-/// it, resides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PassphraseResidence {
-    /// A key-encryption key in an isolation domain the operational host
-    /// cannot read protects the passphrase.
-    KekIsolated {
-        /// The domain.
-        domain: IsolationDomain,
-    },
-    /// The user supplies the passphrase at each recovery, and nothing the
-    /// server can reach persists it.
-    EnteredAtEachRecovery,
-    /// The server can reach the passphrase, which makes the backup equal to
-    /// in-memory custody and does not conform.
-    ServerReachable,
+/// Holds one custody id in its table until it drops.
+struct Claim {
+    table: NextSetCustodyClaims,
+    custody_id: [u8; 16],
 }
 
-/// The isolation a passphrase's key-encryption key inherits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum IsolationDomain {
-    /// A key management service.
-    Kms,
-    /// A hardware security module.
-    Hsm,
-    /// A second device.
-    SecondDevice,
-}
-
-/// Where one Shamir share resides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ShareDomain {
-    /// Inside the operational host's blast radius: the host, or a store
-    /// whose compromise follows from the host's.
-    OperationalHost,
-    /// In a domain whose compromise is independent of the operational
-    /// host's.
-    Independent,
-}
-
-/// Who keeps a paper backup's words.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PaperCustodian {
-    /// A human writes the words down and keeps them.
-    Human,
-    /// The unattended server holds the words, which does not conform.
-    UnattendedServer,
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.table.live().remove(&self.custody_id);
+    }
 }
 
 /// Why [`HeadlessBackupCustody::open`] built no custody.
@@ -279,20 +246,13 @@ pub enum HeadlessBackupError {
     /// method.
     #[error("the copyable next-set methods are offered on the Headless profile only")]
     NotHeadless,
-    /// The server can reach the encrypted backup's passphrase.
-    #[error("an encrypted backup whose passphrase the server can reach does not conform")]
-    ServerReachablePassphrase,
-    /// Fewer than three Shamir shares reside outside the operational host's
-    /// blast radius, so the host's adversary gathers three.
-    #[error("{independent} Shamir shares reside in independent domains; 3 are required")]
-    TooFewIndependentShares {
-        /// How many shares the config places in an independent domain.
-        independent: usize,
-    },
-    /// A paper backup is human custody, never a substrate the unattended
-    /// server holds.
-    #[error("a paper backup is human custody, never held by the unattended server")]
-    PaperOnUnattendedServer,
+    /// The method's declaration does not conform on `Headless`.
+    #[error("the copyable method is not offered: {0}")]
+    NotOffered(#[from] CopyableRefusal),
+    /// Another live custody over the same store's claim table holds the
+    /// custody id.
+    #[error("a live next-set custody already holds this custody id")]
+    CustodyLive,
     /// `Create` found a record under the drawn custody id.
     #[error("a next-set custody record already exists under the drawn id")]
     RecordExists,
@@ -357,101 +317,18 @@ struct SealedEntry {
     public_key: Vec<u8>,
 }
 
-/// The headless copyable next-set custody (`09-security-model.md` §9.7.4.1
-/// item 4). [`open`](Self::open) builds it; the module docs state where each
-/// copy of a key lives.
-pub struct HeadlessBackupCustody<S: EncryptedStorage> {
+/// What a record write's unit needs, shared with the spawned task.
+struct Record<S> {
     store: S,
-    runtime: tokio::runtime::Handle,
-    method: HeadlessBackupMethod,
     custody_id: [u8; 16],
-    record_key: String,
-    slots: Mutex<HashMap<u64, Slot>>,
+    kind: PreRotationCustodyKind,
+    key: String,
 }
 
-impl<S: EncryptedStorage> std::fmt::Debug for HeadlessBackupCustody<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HeadlessBackupCustody")
-            .field("method", &self.method)
-            .field("custody_id", &lower_hex(&self.custody_id))
-            .finish_non_exhaustive()
-    }
-}
-
-impl<S: EncryptedStorage> HeadlessBackupCustody<S> {
-    /// Builds the custody, after checking the profile and the method's
-    /// declaration, and creates or reopens its durable record.
-    ///
-    /// # Errors
-    ///
-    /// - [`HeadlessBackupError::NotHeadless`] off the `Headless` profile.
-    /// - [`HeadlessBackupError::TooFewIndependentShares`] and
-    ///   [`HeadlessBackupError::PaperOnUnattendedServer`] for a declaration
-    ///   under which the method does not conform.
-    /// - [`HeadlessBackupError::RecordExists`] when `Create` finds a record;
-    ///   [`HeadlessBackupError::RecordMissing`],
-    ///   [`HeadlessBackupError::RecordMalformed`] and
-    ///   [`HeadlessBackupError::RecordMethodMismatch`] when `Reopen` finds
-    ///   none, a malformed one, or one of another kind.
-    /// - [`HeadlessBackupError::Storage`] and
-    ///   [`HeadlessBackupError::Unavailable`] when the store or the CSPRNG
-    ///   fails.
-    pub async fn open(config: HeadlessBackupConfig<S>) -> Result<Self, HeadlessBackupError> {
-        let HeadlessBackupConfig {
-            profile,
-            method,
-            store,
-            record,
-            runtime,
-        } = config;
-        if profile != CustodyProfile::Headless {
-            tracing::error!(%profile, "a headless next-set custody was opened off Headless");
-            return Err(HeadlessBackupError::NotHeadless);
-        }
-        method.check()?;
-        let kind = method.kind();
-        let (custody_id, slots) = match record {
-            HeadlessRecord::Create => {
-                let mut custody_id = [0u8; 16];
-                rand::rngs::OsRng
-                    .try_fill_bytes(&mut custody_id)
-                    .map_err(|e| HeadlessBackupError::Unavailable(e.to_string()))?;
-                let key = record_key(&custody_id).map_err(HeadlessBackupError::Storage)?;
-                if store.exists(&key).await.map_err(|e| open_storage(&e))? {
-                    return Err(HeadlessBackupError::RecordExists);
-                }
-                let bytes = encode_record(custody_id, kind, &HashMap::new())
-                    .map_err(HeadlessBackupError::Storage)?;
-                store
-                    .store(&key, &bytes)
-                    .await
-                    .map_err(|e| open_storage(&e))?;
-                (custody_id, HashMap::new())
-            }
-            HeadlessRecord::Reopen { custody_id } => {
-                let key = record_key(&custody_id).map_err(HeadlessBackupError::Storage)?;
-                let bytes = store
-                    .retrieve(&key)
-                    .await
-                    .map_err(|e| open_storage(&e))?
-                    .ok_or(HeadlessBackupError::RecordMissing)?;
-                (custody_id, decode_record(&bytes, custody_id, kind)?)
-            }
-        };
-        let record_key = record_key(&custody_id).map_err(HeadlessBackupError::Storage)?;
-        Ok(Self {
-            store,
-            runtime,
-            method,
-            custody_id,
-            record_key,
-            slots: Mutex::new(slots),
-        })
-    }
-
-    /// Writes the record: every sealed slot, with `sealing` added and
-    /// `removing` left out.
-    async fn write_record(
+impl<S: EncryptedStorage> Record<S> {
+    /// Writes the record: every sealed slot of `slots`, with `sealing`
+    /// added and `removing` left out.
+    async fn write(
         &self,
         slots: &HashMap<u64, Slot>,
         sealing: Option<(u64, [u8; 33])>,
@@ -468,17 +345,147 @@ impl<S: EncryptedStorage> HeadlessBackupCustody<S> {
         if let Some((id, point)) = sealing {
             sealed.insert(id, Slot::Sealed(point));
         }
-        let bytes = encode_record(self.custody_id, self.method.kind(), &sealed)
+        let bytes = encode_record(self.custody_id, self.kind, &sealed)
             .map_err(NextSetCustodyError::Storage)?;
-        self.store
-            .store(&self.record_key, &bytes)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "writing the next-set custody record failed");
-                NextSetCustodyError::Storage(e.to_string())
-            })
+        self.store.store(&self.key, &bytes).await.map_err(|e| {
+            tracing::error!(error = %e, "writing the next-set custody record failed");
+            NextSetCustodyError::Storage(e.to_string())
+        })
     }
+}
 
+/// The key slots, shared with each spawned unit that changes one.
+type Slots = Arc<Mutex<HashMap<u64, Slot>>>;
+
+/// The headless copyable next-set custody (`09-security-model.md` §9.7.4.1
+/// item 4). [`open`](Self::open) builds it; the module docs state where each
+/// copy of a key lives.
+pub struct HeadlessBackupCustody<S: EncryptedStorage> {
+    record: Arc<Record<S>>,
+    runtime: tokio::runtime::Handle,
+    method: CopyableMethod,
+    slots: Slots,
+    // Declared last, so the slots and the record drop before the custody id
+    // is released and a later open builds the only live custody.
+    _claim: Claim,
+}
+
+impl<S: EncryptedStorage> std::fmt::Debug for HeadlessBackupCustody<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeadlessBackupCustody")
+            .field("method", &self.method)
+            .field("custody_id", &lower_hex(&self.record.custody_id))
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: EncryptedStorage + 'static> HeadlessBackupCustody<S> {
+    /// Builds the custody, after checking the profile and the method's
+    /// declaration, claims its custody id, and creates or reopens its
+    /// durable record.
+    ///
+    /// # Errors
+    ///
+    /// - [`HeadlessBackupError::NotHeadless`] off the `Headless` profile.
+    /// - [`HeadlessBackupError::NotOffered`] for a declaration under which
+    ///   the method does not conform ([`check_copyable_declaration`]).
+    /// - [`HeadlessBackupError::CustodyLive`] while another live custody of
+    ///   `claims` holds the custody id.
+    /// - [`HeadlessBackupError::RecordExists`] when `Create` finds a record;
+    ///   [`HeadlessBackupError::RecordMissing`],
+    ///   [`HeadlessBackupError::RecordMalformed`] and
+    ///   [`HeadlessBackupError::RecordMethodMismatch`] when `Reopen` finds
+    ///   none, a malformed one, or one of another kind.
+    /// - [`HeadlessBackupError::Storage`] and
+    ///   [`HeadlessBackupError::Unavailable`] when the store or the CSPRNG
+    ///   fails.
+    pub async fn open(config: HeadlessBackupConfig<S>) -> Result<Self, HeadlessBackupError> {
+        let HeadlessBackupConfig {
+            profile,
+            method,
+            store,
+            claims,
+            record,
+            runtime,
+        } = config;
+        if profile != CustodyProfile::Headless {
+            tracing::error!(%profile, "a headless next-set custody was opened off Headless");
+            return Err(HeadlessBackupError::NotHeadless);
+        }
+        check_copyable_declaration(
+            Some(method.custody_type()),
+            CopyableDeclaration::Copyable(method),
+        )?;
+        let kind = method_kind(method);
+        let custody_id = match record {
+            HeadlessRecord::Create => {
+                let mut custody_id = [0u8; 16];
+                rand::rngs::OsRng
+                    .try_fill_bytes(&mut custody_id)
+                    .map_err(|e| HeadlessBackupError::Unavailable(e.to_string()))?;
+                custody_id
+            }
+            HeadlessRecord::Reopen { custody_id } => custody_id,
+        };
+        let claim = claims.claim(custody_id)?;
+        let key = record_key(&custody_id).map_err(HeadlessBackupError::Storage)?;
+        let record_store = Arc::new(Record {
+            store,
+            custody_id,
+            kind,
+            key,
+        });
+        let slots = match record {
+            HeadlessRecord::Create => {
+                // The existence check and the write run as one unit, so a
+                // caller that stops waiting leaves a record or none, never a
+                // write still pending against a released claim.
+                let unit = Arc::clone(&record_store);
+                runtime
+                    .spawn(async move {
+                        if unit
+                            .store
+                            .exists(&unit.key)
+                            .await
+                            .map_err(|e| open_storage(&e))?
+                        {
+                            return Err(HeadlessBackupError::RecordExists);
+                        }
+                        let bytes = encode_record(unit.custody_id, unit.kind, &HashMap::new())
+                            .map_err(HeadlessBackupError::Storage)?;
+                        unit.store
+                            .store(&unit.key, &bytes)
+                            .await
+                            .map_err(|e| open_storage(&e))
+                    })
+                    .await
+                    .map_err(|e| {
+                        tracing::error!(error = %e, "the next-set record task did not finish");
+                        HeadlessBackupError::Unavailable("the record task did not finish".into())
+                    })??;
+                HashMap::new()
+            }
+            HeadlessRecord::Reopen { custody_id } => {
+                let bytes = record_store
+                    .store
+                    .retrieve(&record_store.key)
+                    .await
+                    .map_err(|e| open_storage(&e))?
+                    .ok_or(HeadlessBackupError::RecordMissing)?;
+                decode_record(&bytes, custody_id, kind)?
+            }
+        };
+        Ok(Self {
+            record: record_store,
+            runtime,
+            method,
+            slots: Arc::new(Mutex::new(slots)),
+            _claim: claim,
+        })
+    }
+}
+
+impl<S: EncryptedStorage> HeadlessBackupCustody<S> {
     /// Signs `digest` with the key under `member`: a `Rotation` restore
     /// signs both kinds; a `Probe` restore signs one probe, giving up its
     /// scalar before it signs and dropping it once the signature exists.
@@ -655,10 +662,10 @@ fn open_material(
     }
 }
 
-/// A blocking-pool task that did not finish.
+/// A codec or record task that did not finish.
 fn join_failed(error: &tokio::task::JoinError) -> NextSetCustodyError {
-    tracing::error!(%error, "a next-set codec task did not finish");
-    NextSetCustodyError::Unavailable("the codec task did not finish".into())
+    tracing::error!(%error, "a next-set custody task did not finish");
+    NextSetCustodyError::Unavailable("the custody task did not finish".into())
 }
 
 impl<S: EncryptedStorage> KeyEventSigner for HeadlessBackupCustody<S> {
@@ -687,7 +694,7 @@ impl<S: EncryptedStorage> KeyEventSigner for HeadlessBackupCustody<S> {
     }
 }
 
-impl<S: EncryptedStorage> NextSetCustody for HeadlessBackupCustody<S> {
+impl<S: EncryptedStorage + 'static> NextSetCustody for HeadlessBackupCustody<S> {
     async fn generate(&self) -> Result<NextSetKeyHandle, NextSetCustodyError> {
         let key =
             generate_p256_os_rng().map_err(|e| NextSetCustodyError::Unavailable(e.to_string()))?;
@@ -710,16 +717,25 @@ impl<S: EncryptedStorage> NextSetCustody for HeadlessBackupCustody<S> {
     }
 
     async fn destroy(&self, handle: &NextSetKeyHandle) -> Result<(), NextSetCustodyError> {
-        let mut slots = self.slots.lock().await;
         let id = handle.id();
-        match slots.get(&id) {
-            None => return Err(NextSetCustodyError::HandleNotFound),
-            Some(Slot::Sealed(_)) => self.write_record(&slots, None, Some(id)).await?,
-            Some(_) => {}
-        }
-        slots.remove(&id);
-        drop(slots);
-        Ok(())
+        let slots = Arc::clone(&self.slots);
+        let record = Arc::clone(&self.record);
+        // One unit: a caller that stops waiting leaves the task to rewrite
+        // the record and remove the slot, or to do neither.
+        self.runtime
+            .spawn(async move {
+                let mut slots = slots.lock_owned().await;
+                match slots.get(&id) {
+                    None => return Err(NextSetCustodyError::HandleNotFound),
+                    Some(Slot::Sealed(_)) => record.write(&slots, None, Some(id)).await?,
+                    Some(_) => {}
+                }
+                slots.remove(&id);
+                drop(slots);
+                Ok(())
+            })
+            .await
+            .map_err(|e| join_failed(&e))?
     }
 
     async fn seal_backup(
@@ -727,29 +743,41 @@ impl<S: EncryptedStorage> NextSetCustody for HeadlessBackupCustody<S> {
         handle: &NextSetKeyHandle,
         request: BackupRequest,
     ) -> Result<BackupArtifact, NextSetCustodyError> {
-        if request.custody_kind() != self.method.kind() {
+        if request.custody_kind() != method_kind(self.method) {
             return Err(NextSetCustodyError::MethodNotOffered);
         }
         let id = handle.id();
-        let mut slots = self.slots.lock().await;
-        let (scalar, point) = match slots.get(&id) {
-            None => return Err(NextSetCustodyError::HandleNotFound),
-            Some(Slot::Generated(key)) => (key.to_scalar_bytes(), key.public_key().to_compressed()),
-            Some(_) => return Err(NextSetCustodyError::BackupWindowClosed),
-        };
-        let artifact = self
-            .runtime
-            .spawn_blocking(move || {
-                seal_artifact(&request, &scalar, &prerotation_commitment(&point))
+        let slots = Arc::clone(&self.slots);
+        let record = Arc::clone(&self.record);
+        let runtime = self.runtime.clone();
+        // One unit from the window check to the slot change: a caller that
+        // stops waiting leaves the task to seal the key and record it, or to
+        // do neither, and the artifact it emits then drops unreturned.
+        self.runtime
+            .spawn(async move {
+                let mut slots = slots.lock_owned().await;
+                let (scalar, point) = match slots.get(&id) {
+                    None => return Err(NextSetCustodyError::HandleNotFound),
+                    Some(Slot::Generated(key)) => {
+                        (key.to_scalar_bytes(), key.public_key().to_compressed())
+                    }
+                    Some(_) => return Err(NextSetCustodyError::BackupWindowClosed),
+                };
+                let artifact = runtime
+                    .spawn_blocking(move || {
+                        seal_artifact(&request, &scalar, &prerotation_commitment(&point))
+                    })
+                    .await
+                    .map_err(|e| join_failed(&e))??;
+                // The key stays `Generated` until the record names it sealed,
+                // so a failed write leaves it sealable and drops the artifact.
+                record.write(&slots, Some((id, point)), None).await?;
+                slots.insert(id, Slot::Sealed(point));
+                drop(slots);
+                Ok(artifact)
             })
             .await
-            .map_err(|e| join_failed(&e))??;
-        // The key stays `Generated` until the record names it sealed, so a
-        // failed write leaves it sealable and drops the artifact.
-        self.write_record(&slots, Some((id, point)), None).await?;
-        slots.insert(id, Slot::Sealed(point));
-        drop(slots);
-        Ok(artifact)
+            .map_err(|e| join_failed(&e))?
     }
 
     async fn restore(
@@ -758,7 +786,7 @@ impl<S: EncryptedStorage> NextSetCustody for HeadlessBackupCustody<S> {
         expected_commitment: [u8; 32],
         purpose: RestorePurpose,
     ) -> Result<NextSetKeyHandle, NextSetCustodyError> {
-        if material.custody_kind() != self.method.kind() {
+        if material.custody_kind() != method_kind(self.method) {
             return Err(NextSetCustodyError::MethodNotOffered);
         }
         let scalar = self
@@ -786,11 +814,15 @@ impl<S: EncryptedStorage> NextSetCustody for HeadlessBackupCustody<S> {
     }
 
     fn custody_kind(&self) -> PreRotationCustodyKind {
-        self.method.kind()
+        method_kind(self.method)
+    }
+
+    fn copyable_declaration(&self) -> CopyableDeclaration {
+        CopyableDeclaration::Copyable(self.method)
     }
 
     fn custody_id(&self) -> [u8; 16] {
-        self.custody_id
+        self.record.custody_id
     }
 }
 

@@ -6,10 +6,11 @@
 
 use std::sync::Arc;
 
+use scp_did::{CopyableMethod, PaperCustodian, PassphraseResidence, ShareDomain};
 use scp_platform::encrypting_adapter::EncryptingAdapter;
 use scp_platform::headless_backup::{
-    HeadlessBackupConfig, HeadlessBackupCustody, HeadlessBackupError, HeadlessBackupMethod,
-    HeadlessRecord, PaperCustodian, PassphraseResidence, ShareDomain,
+    HeadlessBackupConfig, HeadlessBackupCustody, HeadlessBackupError, HeadlessRecord,
+    NextSetCustodyClaims,
 };
 use scp_platform::in_memory::InMemoryStorage;
 use zeroize::Zeroizing;
@@ -18,7 +19,7 @@ type Store = Arc<EncryptingAdapter<InMemoryStorage>>;
 
 /// A fresh custody of `method` over a fresh store, on the test's runtime.
 async fn custody(
-    method: HeadlessBackupMethod,
+    method: CopyableMethod,
 ) -> Result<HeadlessBackupCustody<Store>, HeadlessBackupError> {
     let runtime = tokio::runtime::Handle::try_current()
         .map_err(|e| HeadlessBackupError::Unavailable(e.to_string()))?;
@@ -29,6 +30,7 @@ async fn custody(
             InMemoryStorage::new(),
             Zeroizing::new([3; 32]),
         )),
+        claims: NextSetCustodyClaims::new(),
         record: HeadlessRecord::Create,
         runtime,
     })
@@ -36,25 +38,25 @@ async fn custody(
 }
 
 mod encrypted {
-    use super::{HeadlessBackupMethod, PassphraseResidence, custody};
+    use super::{CopyableMethod, PassphraseResidence, custody};
 
-    scp_testing::next_set_custody_conformance!(async custody(HeadlessBackupMethod::Encrypted {
+    scp_testing::next_set_custody_conformance!(async custody(CopyableMethod::Encrypted {
         passphrase: PassphraseResidence::EnteredAtEachRecovery,
     }));
 }
 
 mod shamir {
-    use super::{HeadlessBackupMethod, ShareDomain, custody};
+    use super::{CopyableMethod, ShareDomain, custody};
 
-    scp_testing::next_set_custody_conformance!(async custody(HeadlessBackupMethod::Shamir {
+    scp_testing::next_set_custody_conformance!(async custody(CopyableMethod::Shamir {
         shares: [ShareDomain::Independent; 5],
     }));
 }
 
 mod paper {
-    use super::{HeadlessBackupMethod, PaperCustodian, custody};
+    use super::{CopyableMethod, PaperCustodian, custody};
 
-    scp_testing::next_set_custody_conformance!(async custody(HeadlessBackupMethod::Paper {
+    scp_testing::next_set_custody_conformance!(async custody(CopyableMethod::Paper {
         custodian: PaperCustodian::Human,
     }));
 }

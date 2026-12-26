@@ -918,8 +918,8 @@ mod tests {
     use scp_kel::prerotation_commitment;
     use scp_platform::encrypting_adapter::EncryptingAdapter;
     use scp_platform::headless_backup::{
-        HeadlessBackupConfig, HeadlessBackupCustody, HeadlessBackupError, HeadlessBackupMethod,
-        HeadlessRecord, ShareDomain,
+        HeadlessBackupConfig, HeadlessBackupCustody, HeadlessBackupError, HeadlessRecord,
+        NextSetCustodyClaims,
     };
     use scp_platform::in_memory::InMemoryStorage;
     use scp_platform::testing::InMemoryNextSetCustody;
@@ -1132,6 +1132,16 @@ mod tests {
             }
         }
 
+        fn copyable_declaration(&self) -> scp_did::CopyableDeclaration {
+            if self.headless() {
+                scp_did::CopyableDeclaration::Copyable(scp_did::CopyableMethod::Encrypted {
+                    passphrase: scp_did::PassphraseResidence::EnteredAtEachRecovery,
+                })
+            } else {
+                self.inner.copyable_declaration()
+            }
+        }
+
         fn custody_id(&self) -> [u8; 16] {
             let destroyed = self
                 .destroyed
@@ -1196,10 +1206,11 @@ mod tests {
                 .map_err(|e| HeadlessBackupError::Unavailable(e.to_string()))?;
             let inner = HeadlessBackupCustody::open(HeadlessBackupConfig {
                 profile: scp_did::CustodyProfile::Headless,
-                method: HeadlessBackupMethod::Shamir {
-                    shares: [ShareDomain::Independent; 5],
+                method: scp_did::CopyableMethod::Shamir {
+                    shares: [scp_did::ShareDomain::Independent; 5],
                 },
                 store,
+                claims: NextSetCustodyClaims::new(),
                 record: HeadlessRecord::Create,
                 runtime,
             })
@@ -1370,6 +1381,10 @@ mod tests {
 
         fn custody_kind(&self) -> PreRotationCustodyKind {
             self.inner.custody_kind()
+        }
+
+        fn copyable_declaration(&self) -> scp_did::CopyableDeclaration {
+            self.inner.copyable_declaration()
         }
 
         fn custody_id(&self) -> [u8; 16] {

@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use scp_did::{
     CommitmentEntry, CustodyProfile, CustodyType, EntryRole, FixedCommitment, HeadlessNextSetError,
-    Identifier, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole, check_headless_next_set,
-    quorums_overlap,
+    Identifier, KeyAlgorithm, KeyCondition, KeyEntry, KeyRole, check_copyable_declaration,
+    check_headless_next_set, quorums_overlap,
 };
 use scp_kel::constants::MAX_NEXT_SET_SIZE;
 use scp_kel::{
@@ -323,9 +323,11 @@ fn check_offer(
         let members = next_set
             .iter()
             .map(|slot| {
-                slot.custody_kind()
+                let custody = slot
+                    .custody_kind()
                     .declared_custody_type()
-                    .ok_or(IdentityError::MethodNotOfferedOnProfile)
+                    .ok_or(IdentityError::MethodNotOfferedOnProfile)?;
+                check_declaration(slot, custody)
             })
             .collect::<Result<Vec<_>, _>>()?;
         check_headless_next_set(&members, next_threshold).map_err(headless_refusal)?;
@@ -333,7 +335,10 @@ fn check_offer(
     }
     let members = next_set
         .iter()
-        .map(|slot| check_offer_off_headless(slot.custody_kind(), profile, admitted_on))
+        .map(|slot| {
+            let custody = check_offer_off_headless(slot.custody_kind(), profile, admitted_on)?;
+            check_declaration(slot, custody)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     if !quorums_overlap(count, next_threshold) {
         return Err(IdentityError::ThresholdAdmitsDisjointQuorums);
@@ -443,6 +448,21 @@ fn check_offer_off_headless(
     } else {
         IdentityError::NoIndependentSubstrate
     })
+}
+
+/// The copyable-method condition of §9.7.4.1 item 4 on a member whose kind
+/// declares `custody`: its custody's declaration must match that kind and,
+/// for a copyable method, conform. The one condition function decides it;
+/// a refusal is `MethodNotOfferedOnProfile`.
+fn check_declaration(
+    slot: &NextSetCustodySlot,
+    custody: CustodyType,
+) -> Result<CustodyType, IdentityError> {
+    check_copyable_declaration(Some(custody), slot.copyable_declaration()).map_err(|refusal| {
+        tracing::error!(%refusal, %custody, "a next-set member's method declaration is not offered");
+        IdentityError::MethodNotOfferedOnProfile
+    })?;
+    Ok(custody)
 }
 
 /// The `IdentityError` each refusal of the headless floor rule maps to

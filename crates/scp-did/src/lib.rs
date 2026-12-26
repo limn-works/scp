@@ -22,6 +22,7 @@
 //! (`09-security-model.md` §9.7.4.2).
 
 pub mod attestation;
+mod copyable;
 mod custody_offer;
 pub mod document;
 mod identifier;
@@ -29,6 +30,11 @@ mod key_state;
 mod node_id;
 mod node_url;
 
+pub use copyable::{
+    CopyableDeclaration, CopyableMethod, CopyableRefusal, IsolationDomain, PaperCustodian,
+    PassphraseResidence, SHAMIR_SHARE_COUNT, SHAMIR_THRESHOLD, ShareDomain,
+    check_copyable_declaration,
+};
 pub use custody_offer::{
     CustodyCoResidence, CustodyColumn, CustodyCopyHolder, CustodyDisclosure,
     CustodyDisclosureError, CustodyFourCellOutcome, CustodyOffer, CustodyProfile,

@@ -1646,11 +1646,11 @@ pub const SHAMIR_SHARE_BYTES: usize = 34;
 
 /// The number of Shamir shares a seal emits (`09-security-model.md`
 /// §9.7.4.1 item 4, the 3-of-5 split).
-pub const SHAMIR_SHARE_COUNT: usize = 5;
+pub const SHAMIR_SHARE_COUNT: usize = scp_did::SHAMIR_SHARE_COUNT;
 
 /// The number of Shamir shares a restore combines (`09-security-model.md`
 /// §9.7.4.1 item 4, the 3-of-5 split).
-pub const SHAMIR_THRESHOLD: usize = 3;
+pub const SHAMIR_THRESHOLD: usize = scp_did::SHAMIR_THRESHOLD;
 
 /// Where the passphrase of an encrypted offline backup comes from
 /// (`09-security-model.md` §9.7.4.1 item 4, the sealing window).
@@ -1962,6 +1962,10 @@ pub enum BackupCeremonyError {
 ///         PreRotationCustodyKind::Callback
 ///     }
 ///
+///     fn copyable_declaration(&self) -> scp_did::CopyableDeclaration {
+///         scp_did::CopyableDeclaration::NotCopyable
+///     }
+///
 ///     fn custody_id(&self) -> [u8; 16] {
 ///         // A fixed id keeps the example short; a real custody draws its
 ///         // id from the OS CSPRNG once per key store.
@@ -2042,6 +2046,10 @@ pub enum BackupCeremonyError {
 ///
 ///     fn custody_kind(&self) -> PreRotationCustodyKind {
 ///         PreRotationCustodyKind::Callback
+///     }
+///
+///     fn copyable_declaration(&self) -> scp_did::CopyableDeclaration {
+///         scp_did::CopyableDeclaration::NotCopyable
 ///     }
 ///
 ///     fn custody_id(&self) -> [u8; 16] {
@@ -2150,6 +2158,16 @@ pub trait NextSetCustody: Send + Sync + scp_kel::KeyEventSigner<Member = NextSet
     /// passes the profile check falsely and signs a false method into the
     /// identity's log.
     fn custody_kind(&self) -> PreRotationCustodyKind;
+
+    /// What this custody states about its method (`09-security-model.md`
+    /// §9.7.4.1 item 4, "Headless methods"): for a copyable
+    /// [`custody_kind`](Self::custody_kind), where its passphrase, its shares
+    /// or its words reside; for every other kind,
+    /// [`CopyableDeclaration::NotCopyable`](scp_did::CopyableDeclaration::NotCopyable).
+    /// `Identity::create` decides it with
+    /// [`scp_did::check_copyable_declaration`] against the kind and refuses
+    /// a member whose declaration does not match or does not conform.
+    fn copyable_declaration(&self) -> scp_did::CopyableDeclaration;
 
     /// This custody's id: 16 bytes it draws from the operating system's
     /// CSPRNG once, when it creates its key store, and returns unchanged for
