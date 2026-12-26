@@ -679,6 +679,10 @@ def self_test() -> None:
     # AES-128, GCM and RFC 8291 message encryption (§25.30).
     webpush_self_test()
 
+    # GF(2^8) and BIP39 for the headless backups (§25.40).
+    check_gf256()
+    check_bip39_against_trezor()
+
 
 # ---------------------------------------------------------------------------
 # §25.2 Reference key material
@@ -5263,6 +5267,201 @@ def emit_submissions() -> None:
     emit_hex("vector_116.submission_hash", sha256(submission))
 
 
+# --- §25.40 Vectors 142-143: headless copyable next-set backups
+# (`09-security-model.md` §9.7.4.1 item 4) ---
+#
+# Vector 142 is the 3-of-5 Shamir split of a next-set scalar over GF(2^8) and
+# Vector 143 its 24-word BIP39 paper backup. Both carry the scalar of §25.2's
+# tertiary key, Vector 41's pre-rotation key. The BIP39 English list is the
+# in-tree file the Rust codec reads with `include_str!`, so one file serves both
+# implementations, and the generator refuses a copy whose SHA-256 differs.
+BIP39_ENGLISH_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "crates",
+    "scp-platform",
+    "src",
+    "headless_backup",
+    "english.txt",
+)
+BIP39_ENGLISH_SHA256 = "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda"
+SHAMIR_VERSION = 0x01
+SHAMIR_REDUCTION = 0x11B
+
+
+def bip39_english() -> list[str]:
+    with open(BIP39_ENGLISH_PATH, "rb") as handle:
+        raw = handle.read()
+    assert hexs(sha256(raw)) == BIP39_ENGLISH_SHA256, "the BIP39 English list changed"
+    words = raw.decode("ascii").split("\n")
+    assert words[-1] == "", "the BIP39 English list does not end in a line feed"
+    words = words[:-1]
+    assert len(words) == 2048 and words == sorted(words), "the BIP39 English list"
+    return words
+
+
+BIP39_WORDS = bip39_english()
+
+
+def bip39_encode(entropy: bytes) -> str:
+    """BIP39: the entropy, then the first len/32 bits of its SHA-256, read as
+    11-bit word indices, most significant first."""
+    bits = len(entropy) * 8
+    assert bits in (128, 256), "bip39_encode: entropy length"
+    checksum_bits = bits // 32
+    value = (int.from_bytes(entropy, "big") << checksum_bits) | (
+        sha256(entropy)[0] >> (8 - checksum_bits)
+    )
+    count = (bits + checksum_bits) // 11
+    return " ".join(
+        BIP39_WORDS[(value >> (11 * (count - 1 - i))) & 0x7FF] for i in range(count)
+    )
+
+
+def bip39_decode(words: str) -> bytes:
+    """The inverse of `bip39_encode`; raises on an unknown word or a bad checksum."""
+    names = words.split()
+    count = len(names)
+    assert count in (12, 24), "bip39_decode: word count"
+    value = 0
+    for name in names:
+        value = (value << 11) | BIP39_WORDS.index(name)
+    checksum_bits = count * 11 // 33
+    entropy = (value >> checksum_bits).to_bytes(count * 11 * 32 // 33 // 8, "big")
+    assert value & ((1 << checksum_bits) - 1) == sha256(entropy)[0] >> (
+        8 - checksum_bits
+    ), "bip39_decode: checksum"
+    return entropy
+
+
+def check_bip39_against_trezor() -> None:
+    # The 12-word and 24-word English cases of the Trezor reference vectors,
+    # https://github.com/trezor/python-mnemonic/blob/master/vectors.json.
+    cases = (
+        ("00" * 16, "abandon " * 11 + "about"),
+        ("7f" * 16, "legal winner thank year wave sausage worth useful legal winner thank yellow"),
+        ("80" * 16, "letter advice cage absurd amount doctor acoustic avoid letter advice cage above"),
+        ("ff" * 16, "zoo " * 11 + "wrong"),
+        ("00" * 32, "abandon " * 23 + "art"),
+        ("7f" * 32, "legal winner thank year wave sausage worth useful " * 2
+         + "legal winner thank year wave sausage worth title"),
+        ("80" * 32, "letter advice cage absurd amount doctor acoustic avoid " * 2
+         + "letter advice cage absurd amount doctor acoustic bless"),
+        ("ff" * 32, "zoo " * 23 + "vote"),
+        ("9e885d952ad362caeb4efe34a8e91bd2",
+         "ozone drill grab fiber curtain grace pudding thank cruise elder eight picnic"),
+        ("68a79eaca2324873eacc50cb9c6eca8cc68ea5d936f98787c60c7ebc74e6ce7c",
+         "hamster diagram private dutch cause delay private meat slide toddler razor "
+         "book happy fancy gospel tennis maple dilemma loan word shrug inflict delay length"),
+        ("f30f8c1da665478f49b001d94c5fc452",
+         "vessel ladder alter error federal sibling chat ability sun glass valve picture"),
+        ("f585c11aec520db57dd353c69554b21a89b20fb0650966fa0a9d6f74fd989d8f",
+         "void come effort suffer camp survey warrior heavy shoot primary clutch crush "
+         "open amazing screen patrol group space point ten exist slush involve unfold"),
+    )
+    for entropy_hex, words in cases:
+        entropy = bytes.fromhex(entropy_hex)
+        assert bip39_encode(entropy) == words, f"Trezor BIP39 {entropy_hex}"
+        assert bip39_decode(words) == entropy, f"Trezor BIP39 decode {entropy_hex}"
+
+
+def gf256_mul(a: int, b: int) -> int:
+    """GF(2^8) multiplication under 0x11B, shift-and-add."""
+    product = 0
+    for _ in range(8):
+        if b & 1:
+            product ^= a
+        a <<= 1
+        if a & 0x100:
+            a ^= SHAMIR_REDUCTION
+        b >>= 1
+    return product
+
+
+def gf256_inv(a: int) -> int:
+    assert a != 0, "gf256_inv(0)"
+    result = 1
+    for _ in range(254):
+        result = gf256_mul(result, a)
+    return result
+
+
+def check_gf256() -> None:
+    # FIPS 197 §4.2: {57} • {83} = {c1} and {57} • {13} = {fe} under 0x11B.
+    assert gf256_mul(0x57, 0x83) == 0xC1, "GF(2^8) {57}.{83}"
+    assert gf256_mul(0x57, 0x13) == 0xFE, "GF(2^8) {57}.{13}"
+    for a in range(1, 256):
+        assert gf256_mul(a, gf256_inv(a)) == 1, f"GF(2^8) inverse of {a:#04x}"
+
+
+def shamir_split_with(secret: bytes, coefficients: bytes) -> list[bytes]:
+    """Five 34-byte shares: byte i of the secret is the constant term of
+    s_i + a1_i·x + a2_i·x^2, a1 = coefficients[0..32], a2 = coefficients[32..64]."""
+    assert len(secret) == 32 and len(coefficients) == 64, "shamir_split_with"
+    shares = []
+    for x in range(1, 6):
+        x2 = gf256_mul(x, x)
+        y = bytes(
+            secret[i] ^ gf256_mul(coefficients[i], x) ^ gf256_mul(coefficients[32 + i], x2)
+            for i in range(32)
+        )
+        shares.append(bytes([SHAMIR_VERSION, x]) + y)
+    return shares
+
+
+def shamir_combine(shares: list[bytes]) -> bytes:
+    """Lagrange interpolation at 0 over three shares."""
+    assert len(shares) == 3, "shamir_combine: three shares"
+    xs = [share[1] for share in shares]
+    assert all(share[0] == SHAMIR_VERSION for share in shares), "shamir_combine: version"
+    assert all(1 <= x <= 5 for x in xs) and len(set(xs)) == 3, "shamir_combine: x"
+    weights = []
+    for j, xj in enumerate(xs):
+        weight = 1
+        for m, xm in enumerate(xs):
+            if m != j:
+                weight = gf256_mul(weight, gf256_mul(xm, gf256_inv(xm ^ xj)))
+        weights.append(weight)
+    secret = bytearray(32)
+    for share, weight in zip(shares, weights):
+        for i in range(32):
+            secret[i] ^= gf256_mul(share[2 + i], weight)
+    return bytes(secret)
+
+
+def fixture_bytes(label: str) -> bytes:
+    """SHA-256 of `"SCP test vector "` followed by the label, as §25.38 states."""
+    return sha256(b"SCP test vector " + label.encode())
+
+
+def emit_headless_backups() -> None:
+    section("§25.40 Vectors 142-143 headless copyable next-set backups")
+    scalar = REF_KEY_3.private_bytes
+    commitment = sha256(PREROTATION_SEPARATOR + REF_KEY_3.compressed)
+    emit_hex("vector_142.scalar", scalar)
+    emit_hex("vector_142.commitment", commitment)
+
+    # --- Vector 142: the 3-of-5 Shamir split. ---
+    coefficients = fixture_bytes("Shamir a1") + fixture_bytes("Shamir a2")
+    shares = shamir_split_with(scalar, coefficients)
+    emit_hex("vector_142.coefficients", coefficients)
+    for x, share in enumerate(shares, start=1):
+        emit_hex(f"vector_142.share_{x}", share)
+    for first in range(5):
+        for second in range(first + 1, 5):
+            for third in range(second + 1, 5):
+                trio = [shares[first], shares[second], shares[third]]
+                assert shamir_combine(trio) == scalar, f"vector_142: {first} {second} {third}"
+                assert shamir_combine(trio[::-1]) == scalar, "vector_142: order"
+    emit_hex("vector_142.combined_from_2_4_5", shamir_combine([shares[1], shares[3], shares[4]]))
+
+    # --- Vector 143: the 24-word paper backup. ---
+    words = bip39_encode(scalar)
+    assert len(words.split(" ")) == 24 and bip39_decode(words) == scalar, "vector_143"
+    emit("vector_143.words", words)
+    emit_hex("vector_143.checksum", sha256(scalar)[:1])
+    emit_hex("vector_143.word_list_sha256", bytes.fromhex(BIP39_ENGLISH_SHA256))
+
+
 def main() -> int:
     self_test()
     _LINES.append("SCP §25 test vectors — ECDSA on NIST P-256, RFC 6979, SHA-256")
@@ -5303,6 +5502,7 @@ def main() -> int:
     emit_context_leaf_leaf()
     emit_join_key_and_carrier()
     emit_submissions()
+    emit_headless_backups()
     print("\n".join(_LINES))
     return 0
 

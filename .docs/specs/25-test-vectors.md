@@ -3523,3 +3523,50 @@ envelope (233 bytes):
 submission_hash:
   0x6d5fb73bc1b34c189bc3cb70f4ca7cff8ac80042bed25618b7df0ab10f49ca26
 ```
+
+## 25.40 Headless Copyable Next-Set Backups (`09-security-model.md` §9.7.4.1 item 4)
+
+Each vector backs up the scalar of §25.2's tertiary key, which is Vector 41's pre-rotation key, so the key's pre-rotation commitment is Vector 41's `prerotation_commitment`. Each fixture named here is SHA-256 of `"SCP test vector "` followed by the label in quotes, as in §25.38. A `restore` of each artifact against the commitment below returns a handle whose key reveals §25.2's `public_3_compressed`.
+
+```
+scalar:
+  0x55118deda48fbb900efe9692e644dc5971211c8d3dfcc50f117d842c6056be4f
+commitment:
+  0x421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb
+```
+
+### Vector 142: a 3-of-5 Shamir split
+
+The split runs over GF(2^8) under the reduction polynomial 0x11B. Byte i of the scalar is the constant term of `s_i + a1_i·x + a2_i·x^2`, where `a1` is the first 32 coefficient bytes, the fixture "Shamir a1", and `a2` the last 32, the fixture "Shamir a2". Share x is the version byte 0x01, then x, then the 32 values of those polynomials at x. Every one of the ten sets of three shares reconstructs the scalar by Lagrange interpolation at 0, in any order; the vector prints the reconstruction from shares 2, 4 and 5.
+
+```
+coefficients (64 bytes, a1 then a2):
+  9bf0d9839f84abcfa848c478e401f3424742779eb0e0df2e94b892efd9027300
+  1b7be3f89738e61e1478ed21967790f441929b361734a69003e2b7afc9f170cd
+share_1 (34 bytes):
+  0x0101d59ab796ac33f641b2cebfcb9432bfef77f1f0259a28bcb18627a16c70a5bd82
+share_2:
+  0x0102141d853deb7c436d15959ce65b815720e0dba8721af7ce252eb35163c0bb8356
+share_3:
+  0x01039496bf46e3c00ebca9a5b5bf29f73496e60b44dabd23b79bb9e97423d048809b
+share_4:
+  0x0104a40d76ce5d04c37ac304f94ff871fe930ad1a88ea03c1a7447097fa30dd7282b
+share_5:
+  0x010524864cb555b88eab7f34d0168a079d250c01442607e863cad0535ae31d242be6
+combined from shares 2, 4 and 5:
+  0x55118deda48fbb900efe9692e644dc5971211c8d3dfcc50f117d842c6056be4f
+```
+
+### Vector 143: a 24-word paper backup
+
+The 32-byte scalar is the BIP39 entropy. Its checksum is the first byte of SHA-256 of the scalar, and the 264 bits of scalar and checksum, read as 24 indices of 11 bits each, most significant first, name the words of the BIP39 English list. The list is `crates/scp-platform/src/headless_backup/english.txt`, the BIP-0039 file, whose SHA-256 the vector prints. The words are joined by single ASCII spaces.
+
+```
+checksum:
+  0x74
+word_list_sha256:
+  0x2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda
+words:
+  fence midnight kiwi empower wing siege desk spot napkin cram damage real
+  bamboo mixture crunch sauce shallow joy garage analyst ship clip weird update
+```
