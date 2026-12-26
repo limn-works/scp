@@ -1490,12 +1490,16 @@ order by the UTF-8 bytes of the identifier: contested,linear,unheld
 key_positions_hash = SHA-256(JCS(positions)):
   0xb1837fbf04f94c85b64ceb74e75e4eb51afb69f13378a2daeac46d286f5a0d27
 
-reseated:  ["scp:enj27ejbilkxpwnnr33gqabqefwajgjsoltnfgl464kdwnt67tha",[[2,"dfe2fcbda22289e6a431b91dc065ff2842235cefa3b69b6436ac18ff51246539"]],null,[],null,null,[9,1,"e917a900d4403397bc6eaa58d6e6f5e060dc8efb2936029c48cb07c1208ea423"],[7,2,true]]
+reseated:  ["scp:enj27ejbilkxpwnnr33gqabqefwajgjsoltnfgl464kdwnt67tha",[[2,"dfe2fcbda22289e6a431b91dc065ff2842235cefa3b69b6436ac18ff51246539"]],null,[],null,null,[9,1,"e917a900d4403397bc6eaa58d6e6f5e060dc8efb2936029c48cb07c1208ea423"],[7,2,true,5]]
 key_positions_hash with the reseated position in place of the linear one:
-  0xfe9a8f0536340dd168a318427a3e77f3e46cd81edd424c14ebde3a0f2025516c
+  0x946d1bed3f0ddba09020252c9582a1ac6774180343bfcf9093aee64d9032652b
+
+reseated_unplaced:  ["scp:enj27ejbilkxpwnnr33gqabqefwajgjsoltnfgl464kdwnt67tha",[[2,"dfe2fcbda22289e6a431b91dc065ff2842235cefa3b69b6436ac18ff51246539"]],null,[],null,null,[9,1,"e917a900d4403397bc6eaa58d6e6f5e060dc8efb2936029c48cb07c1208ea423"],[7,2,true,null]]
+key_positions_hash with the reseated_unplaced position in place of the linear one:
+  0x27c281a258720edf23ae1c9ea1c96119b4450a2588bffe6b1a85ac90eb3dbc9d
 ```
 
-The `reseated` position is the Linear position with `reseat` [7, 2, true]: `request_seq` 7 differs from `count` 2, so an implementation that writes the triple in any order other than `[request_seq, count, open]` gives a different hash.
+The `reseated` position is the Linear position with `reseat` [7, 2, true, 5]: `request_seq` 7, `count` 2 and `leaf_index` 5 differ, so an implementation that writes the four fields in any order other than `[request_seq, count, open, leaf_index]` gives a different hash. The `reseated_unplaced` position is the same position with `leaf_index` null, the value after a Remove of the re-seated leaf.
 
 **The `KeyPositionRecorded` payload of the unheld position.** The six-item array `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6 defines, `[identifier, heads, contested_since, presented, pending_since, staged_by]`, each header and integer in its shortest MessagePack form, with `presented` in ascending digest order and `staged_by` present, 229 bytes:
 

@@ -472,6 +472,37 @@ impl Identity {
         Ok(self)
     }
 
+    /// The log extended by an abandoning `CommitmentRollover`: it reveals
+    /// the key the standing commitment names, signed by it and by the
+    /// standing root, and declares the identity terminal (§9.7.4.2 R4), so
+    /// the key state from it on carries an `Abandoned` commitment.
+    ///
+    /// # Errors
+    ///
+    /// A signing, encoding or key-event-log error, boxed, and an error when
+    /// the identity came from [`incept_from`], which knows no next key.
+    pub fn abandon(mut self) -> TestResult<Self> {
+        let next = self
+            .next
+            .take()
+            .ok_or("abandon reveals the next key, and incept_from received only its commitment")?;
+        let encoded = encode_preimage(&EventPreimage::commitment_rollover(
+            CommitmentRolloverFields {
+                identifier: self.identifier,
+                sequence: u64::try_from(self.units.len())?,
+                predecessor_digest: self.head,
+                reveal_group: root_group(),
+                standing_root_group: root_group(),
+                revealed_keys: vec![next.public_key().to_compressed()],
+                continuation: Continuation::Abandons,
+            },
+        ))?;
+        let unit = unit(&encoded, &[&next, &self.root])?;
+        self.units.push(unit);
+        self.head = encoded.event_digest();
+        Ok(self)
+    }
+
     /// Every `Current` entry but the `Host` entry of `host_seed`'s key, in
     /// snapshot order, and that entry.
     fn without_current_host(&self, host_seed: u8) -> TestResult<(Vec<KeyEntry>, KeyEntry)> {

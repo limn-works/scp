@@ -15,13 +15,19 @@
 //! `RootRecovery{Lost}` ranks 2.
 
 mod advance;
+mod authority;
 mod classes;
+mod entry;
 mod merge;
+mod own_device;
 mod pending;
+mod reseat;
+mod signatures;
+mod standing;
 mod structural;
 mod vectors;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use scp_did::Identifier;
 use scp_event_log::leaf::{Actor, ContextLeafInputs, Event};
@@ -31,8 +37,10 @@ use scp_event_log::payload::{
 use scp_event_log::{EventPayload, EventType};
 
 use super::{
-    CommitContents, Entry, EpochTree, KeyAdvanceError, KeyHistoryAdvance, KeyMergeError,
-    KeyPosition, KeyPositionCommit, KeyPositionMerge, KeyPositions, SeatError,
+    Adder, AttestedKey, CommitContents, Entry, EpochTree, KeyAdvanceError, KeyHistoryAdvance,
+    KeyMergeError, KeyPosition, KeyPositionCommit, KeyPositionMerge, KeyPositions, LeafChanges,
+    LeafEntry, LeafEntryError, LeafEntryVerdict, LeafStanding, MergedPositions, ReseatPlacement,
+    SeatError, check_leaf_entry,
 };
 use crate::context::governance::state::{GenesisGovernance, GovernanceState};
 use crate::context::governance::wire::{GovernanceBody, encode_action};
@@ -42,7 +50,7 @@ use crate::context::outlets::OutletRegistrationPolicy;
 use crate::context::params::MemoryScope;
 use crate::context::roles::{Capability, CapabilityCeiling, RoleDefinition};
 use crate::node::key_events::encode_key_event_frame;
-use crate::test_kel::{Identity, TestResult, incept};
+use crate::test_kel::{Identity, TestResult, incept, point};
 
 /// Every [`EventType`] variant. The macro also builds a `match` over the
 /// same names with no catch-all arm, so a variant missing from the list does
@@ -219,6 +227,14 @@ struct Commit {
     /// epoch's tree, or `None` when the Commit changes no leaf.
     created: Option<Vec<Identifier>>,
     advances: Vec<Vec<u8>>,
+    /// The Commit's sender leaf index: 1, the committer's, or 0, the context
+    /// leaf's, for an executing Commit.
+    sender_leaf_index: u32,
+    /// The leaf indices of the sending epoch's tree the Commit removes.
+    removed: Vec<u32>,
+    /// The re-seat the Commit carries: the identity, the request's
+    /// `request_seq`, and the new leaf's index.
+    reseat: Option<(Identifier, u64, u32)>,
 }
 
 impl Commit {
@@ -233,6 +249,9 @@ impl Commit {
             holders: holders.to_vec(),
             created: None,
             advances,
+            sender_leaf_index: 1,
+            removed: Vec::new(),
+            reseat: None,
         }
     }
 }
@@ -403,8 +422,21 @@ fn key_position_contents(body: &GovernanceBody) -> CommitContents<'_> {
 struct Receivers {
     first: KeyPositions,
     second: KeyPositions,
+    /// The two receivers' merged positions for the last merged Commit, which
+    /// the leaf-placing checks read.
+    merged: (MergedPositions, MergedPositions),
     created_epoch: u64,
     created_holders: Vec<Identifier>,
+}
+
+/// Positions no Commit merged yet, as the leaf checks of a test before any
+/// Commit read them.
+fn unmerged(positions: &KeyPositions) -> MergedPositions {
+    MergedPositions {
+        positions: positions.clone(),
+        reattached: BTreeSet::new(),
+        reseat_before: std::collections::BTreeMap::new(),
+    }
 }
 
 impl Receivers {
@@ -427,8 +459,10 @@ impl Receivers {
                 chains: None,
             },
         );
+        let first = KeyPositions::default();
         Ok(Self {
-            first: KeyPositions::default(),
+            merged: (unmerged(&first), unmerged(&second)),
+            first,
             second,
             created_epoch: 0,
             created_holders: Vec::new(),
@@ -455,7 +489,7 @@ impl Receivers {
             sending_epoch: commit.epoch,
             governance: &governance,
             tree: &tree,
-            sender_leaf_index: 1,
+            sender_leaf_index: commit.sender_leaf_index,
             contents: key_position_contents(&block),
             advances: &advances,
         };
@@ -480,9 +514,22 @@ impl Receivers {
         let derived = first.derived_leaves().to_vec();
         let events = leaves(&derived, commit.committer)?;
         let owners: Vec<LeafOwner<'_>> = events.iter().map(classify_leaf).collect();
+        let reseat = commit
+            .reseat
+            .as_ref()
+            .map(|(identifier, request_seq, leaf_index)| ReseatPlacement {
+                identifier,
+                request_seq: *request_seq,
+                leaf_index: *leaf_index,
+            });
         let merge = KeyPositionMerge {
             leaves: &owners,
             created_tree: &created_tree,
+            leaf_changes: LeafChanges {
+                committer_leaf_index: commit.sender_leaf_index,
+                removed: &commit.removed,
+                reseat,
+            },
         };
         let (first, second) = match (first.merge(merge), second.merge(merge)) {
             (Ok(first), Ok(second)) => (first, second),
@@ -498,8 +545,21 @@ impl Receivers {
             let identifier = payload.identifier();
             assert_eq!(first.position(identifier), second.position(identifier));
         }
-        self.first = first;
-        self.second = second;
+        // The merged positions are not `Clone`: the leaf checks of a test
+        // read a second merge of the same Commit.
+        let again = |positions: &KeyPositions| -> TestResult<MergedPositions> {
+            let applied = positions
+                .apply_commit(input)
+                .map_err(|error| format!("{error:?}"))?;
+            Ok(applied.merge(merge).map_err(|error| format!("{error:?}"))?)
+        };
+        self.merged = (again(&self.first)?, again(&self.second)?);
+        assert_eq!(
+            self.merged.0, first,
+            "a second merge differs from the first"
+        );
+        self.first = first.install_epoch();
+        self.second = second.install_epoch();
         self.created_epoch = commit.epoch.saturating_add(1);
         self.created_holders.clone_from(created_holders);
         Ok(Ok(derived))
@@ -628,5 +688,149 @@ impl Receivers {
     /// The first receiver's `key_positions_hash`; the second's differs by W.
     fn hash(&self) -> [u8; 32] {
         self.first.hash()
+    }
+}
+
+/// The `active_key_algorithm` byte of ECDSA P-256 with SHA-256 (§9.18.17).
+const P256: u8 = 0x01;
+
+/// The attested key of a leaf of `identifier` under `key`, attested with
+/// algorithm `0x01`.
+const fn attested<'a>(identifier: &'a Identifier, key: &'a [u8; 33]) -> AttestedKey<'a> {
+    AttestedKey {
+        identifier,
+        active_key: key,
+        active_key_algorithm: P256,
+    }
+}
+
+/// The compressed points of `seeds`, the keys a test's leaves name.
+fn points<const N: usize>(seeds: [u8; N]) -> [[u8; 33]; N] {
+    seeds.map(point)
+}
+
+/// Receivers that hold `identity`'s log as its position, staged at epoch 1
+/// by [`committer`] and seated by an Add in epoch 2: the identity holds a
+/// leaf, its staging is cleared, and the created epoch is 3.
+fn held_by(identity: &Identity) -> TestResult<Receivers> {
+    let mut receivers = Receivers::new()?;
+    receivers.commit(&Commit::at(1, &[], vec![tail(identity, 0)?]))?;
+    receivers.seat(&identity.identifier)?;
+    Ok(receivers)
+}
+
+impl Receivers {
+    /// The tree the last merged Commit created, with [`committer`] at leaf
+    /// index 1.
+    fn created_tree(&self) -> EpochTree {
+        tree_of(committer(), &self.created_holders)
+    }
+
+    /// The standing both receivers give `key` in the epoch and tree the last
+    /// merged Commit created. Asserts that the two agree.
+    fn standing(&self, key: AttestedKey<'_>) -> LeafStanding {
+        self.standing_in(key, &self.created_tree(), self.created_epoch)
+    }
+
+    /// The standing both receivers give `key` in `epoch`, whose tree is
+    /// `tree`. Asserts that the two agree.
+    fn standing_in(&self, key: AttestedKey<'_>, tree: &EpochTree, epoch: u64) -> LeafStanding {
+        let first = self.first.leaf_standing(key, tree, epoch);
+        assert_eq!(
+            first,
+            self.second.leaf_standing(key, tree, epoch),
+            "the two receivers judge the leaf differently"
+        );
+        first
+    }
+}
+
+/// The proposer of an executed `AddMember` and the sending-epoch governance
+/// state in which it joined in the role its grant names, from which an
+/// Add's [`Adder`] borrows.
+struct AdderFixture {
+    proposer: Identifier,
+    governance: GovernanceState,
+}
+
+impl AdderFixture {
+    /// The proposer `proposer`, whose role grants `grant`, in the fixture's
+    /// `Majority` context.
+    fn proposer(proposer: Identifier, grant: Grant) -> TestResult<Self> {
+        Ok(Self {
+            proposer,
+            governance: governance(proposer, grant)?,
+        })
+    }
+
+    /// The Add's adder.
+    const fn adder(&self) -> Adder<'_> {
+        Adder {
+            proposer: &self.proposer,
+            governance: &self.governance,
+        }
+    }
+}
+
+impl Receivers {
+    /// Seats `identifier` by an Add the context leaf executes, and returns
+    /// that Commit.
+    fn seat_by_context_leaf(&mut self, identifier: &Identifier) -> TestResult<Commit> {
+        let commit = Commit {
+            sender_leaf_index: 0,
+            ..self.seat_commit(identifier)
+        };
+        let subject = *identifier;
+        let leaves = move |_: &[KeyPositionRecordedPayload], _: Identifier| {
+            Ok(vec![membership_leaf(
+                EventType::MemberJoined,
+                1,
+                &subject,
+                "plain",
+            )?])
+        };
+        match self.run(&commit, &leaves)? {
+            Ok(_) => Ok(commit),
+            Err(refusal) => Err(format!("the seat is refused: {refusal:?}").into()),
+        }
+    }
+
+    /// The index of `identifier`'s last leaf in the tree the last merged
+    /// Commit created.
+    fn last_leaf_of(&self, identifier: &Identifier) -> TestResult<u32> {
+        let members = self
+            .created_holders
+            .iter()
+            .filter(|holder| **holder != committer());
+        let position = members
+            .enumerate()
+            .filter(|(_, holder)| *holder == identifier)
+            .map(|(index, _)| index)
+            .last()
+            .ok_or("the identity holds no leaf")?;
+        Ok(u32::try_from(position)?.saturating_add(2))
+    }
+
+    /// The verdict both receivers give `entry` in the epoch and tree the
+    /// last merged Commit created. Asserts that the two agree.
+    fn entry(&self, entry: LeafEntry<'_>) -> Result<LeafEntryVerdict, LeafEntryError> {
+        self.entry_in(entry, &self.created_tree(), self.created_epoch)
+    }
+
+    /// The verdict both receivers give `entry` in `epoch`, whose tree is
+    /// `tree`. Asserts that the two agree.
+    fn entry_in(
+        &self,
+        entry: LeafEntry<'_>,
+        tree: &EpochTree,
+        epoch: u64,
+    ) -> Result<LeafEntryVerdict, LeafEntryError> {
+        let first = check_leaf_entry(&self.merged.0, tree, entry, epoch);
+        assert_eq!(
+            first,
+            check_leaf_entry(&self.merged.1, tree, entry, epoch),
+            "the two receivers check the leaf differently"
+        );
+        first
     }
 }

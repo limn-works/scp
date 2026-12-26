@@ -14,7 +14,7 @@
 //! Commit's advances in proposal order, each against the position the
 //! advances before it left, without changing the positions it was called
 //! on; and [`AppliedKeyPositions::merge`], the only path from its result to
-//! the next [`KeyPositions`], checks the Commit's leaves, seats each identity
+//! the [`MergedPositions`] the next epoch installs, checks the Commit's leaves, seats each identity
 //! a `MemberJoined` or `MemberReset` leaf names, and deletes the bytes of
 //! every position the created epoch does not hold. Both read the Commit's
 //! bytes, the receiver's sending-epoch governance state, the two trees and
@@ -29,17 +29,27 @@
 //! `StagedGovernanceCommit::commit_contents`) and packs a sender's advances
 //! (`commit_key_positions`). The Commit dispatch path that calls these
 //! functions, fills the two [`EpochTree`]s and the [`LeafOwner`]s a received
-//! Commit needs, and calls the committer on the sender side is SCP-404.
+//! Commit needs, and calls the committer on the sender side is SCP-406.
+//!
+//! Every leaf check reads the positions and a leaf's attested key
+//! ([`AttestedKey`]), which SCP-405 decodes from the `0xFF03` body:
+//! [`KeyPositions::leaf_standing`] gives a leaf's standing (§9.7.1,
+//! "Current").
 
 mod advance;
 mod apply;
+mod authority;
 mod classes;
+mod entry;
 mod error;
 mod merge;
+mod own_device;
 mod position;
+mod reseat;
+mod standing;
 mod tree;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use scp_did::Identifier;
@@ -48,12 +58,24 @@ use scp_kel::ValidatedChain;
 use sha2::{Digest, Sha256};
 
 pub use advance::KeyHistoryAdvance;
-pub use classes::{CommitClassError, CommitContents, Forbidden};
-pub use error::{
-    AdvanceDecodeError, AdvanceTooLarge, EpochTreeError, IntegerField, KeyAdvanceError,
-    KeyMergeError, SeatError,
+pub use authority::{
+    AuthorityInput, CommitSender, ProposalByReference, ProposalKind, ProposalSender,
+    check_authority, signer_leaf_is_current,
 };
+pub use classes::{
+    CommitClassError, CommitContents, Forbidden, GROUP_CONTEXT_EXTENSIONS_PER_COMMIT,
+};
+pub use entry::{
+    Adder, LeafEntry, LeafEntryVerdict, LeafRole, LeafSite, ReplacedLeaf, check_leaf_entry,
+};
+pub use error::{
+    AdvanceDecodeError, AdvanceTooLarge, AuthorityError, EpochTreeError, IntegerField,
+    KeyAdvanceError, KeyMergeError, LeafEntryError, OwnDeviceError, ReseatError, SeatError,
+};
+pub use own_device::{OwnDeviceCommit, check_own_device_commit};
 pub use position::{KeyPosition, PositionShape, RecoveredAt, Reseat};
+pub use reseat::{PlacedLeaf, check_reseat_per_recovery};
+pub use standing::{AttestedKey, LeafStanding, StaleCause, installing_sequence};
 pub use tree::{EpochTree, EpochTreeFields, EpochTreeLeaf};
 
 use crate::context::governance::state::GovernanceState;
@@ -79,6 +101,11 @@ pub const MAX_PENDING_POSITIONS: usize = 13;
 /// (§9.18.17).
 pub const MAX_STAGED_EPOCHS: u64 = 64;
 
+/// The most leaves one identity holds after an Add, a reset re-add, a
+/// re-seat or an own-device Commit, whatever their standing (§9.7.1, "The
+/// leaf count"; §9.18.17).
+pub const MAX_LEAVES_PER_IDENTITY: usize = 10;
+
 /// One position and the chain bytes this member keeps for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
@@ -98,6 +125,106 @@ struct Entry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyPositions {
     entries: BTreeMap<String, Entry>,
+}
+
+/// The positions after one Commit's advances and seating: what
+/// [`AppliedKeyPositions::merge`] returns.
+///
+/// The leaf-placing checks ([`check_leaf_entry`], [`check_own_device_commit`],
+/// [`check_reseat_per_recovery`]) read this type, and the authority checks
+/// ([`check_authority`], [`signer_leaf_is_current`]) read the positions at
+/// the Commit's sending epoch, a [`KeyPositions`], so a caller cannot pass
+/// one where the other belongs. [`Self::install_epoch`] is the one way from
+/// this type to the next epoch's [`KeyPositions`], and it consumes the
+/// value. The type is not `Clone`, so a caller cannot keep merged positions
+/// beside the installed ones and judge authority on them:
+///
+/// ```compile_fail,E0599
+/// use scp_protocol::context::key_positions::MergedPositions;
+/// fn keep(merged: &MergedPositions) -> MergedPositions {
+///     MergedPositions::clone(merged)
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "the merged positions become the next epoch's only through `install_epoch`"]
+pub struct MergedPositions {
+    positions: KeyPositions,
+    /// The identities this Commit seated from a non-empty `presented`, whose
+    /// Add needs a proposer holding `member:invite` (§9.7.1, "Checks before
+    /// the leaf check").
+    reattached: BTreeSet<Identifier>,
+    /// Each identity whose `reseat` the Commit's transitions changed, with
+    /// its `reseat` after the advances and before those transitions: the
+    /// value "One re-seat per recovery" reads for the tree before the
+    /// Commit.
+    reseat_before: BTreeMap<Identifier, Option<Reseat>>,
+}
+
+impl MergedPositions {
+    /// The position recorded for `identifier` after the Commit.
+    #[must_use]
+    pub fn position(&self, identifier: &Identifier) -> Option<&KeyPosition> {
+        self.positions.position(identifier)
+    }
+
+    /// `key_positions_hash` of the positions after the Commit
+    /// (`05-contexts.md` §5.13.3).
+    #[must_use]
+    pub fn hash(&self) -> [u8; 32] {
+        self.positions.hash()
+    }
+
+    /// The positions the epoch the Commit creates starts from, once the
+    /// Commit's leaf checks have passed.
+    #[must_use]
+    pub fn install_epoch(self) -> KeyPositions {
+        self.positions
+    }
+
+    /// Whether this Commit seated `identifier` from a non-empty `presented`.
+    fn reattached(&self, identifier: &Identifier) -> bool {
+        self.reattached.contains(identifier)
+    }
+
+    /// `identifier`'s `reseat` after the Commit's advances and before its
+    /// `reseat` transitions.
+    fn reseat_before(&self, identifier: &Identifier) -> Option<Reseat> {
+        self.reseat_before.get(identifier).map_or_else(
+            || {
+                self.positions
+                    .position(identifier)
+                    .and_then(KeyPosition::reseat)
+            },
+            |before| *before,
+        )
+    }
+}
+
+/// A re-seat Commit's Add, as the `reseat` transitions read it (§9.7.1, "A
+/// newer request supersedes").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReseatPlacement<'a> {
+    /// The re-seated identity.
+    pub identifier: &'a Identifier,
+    /// The re-seat request's `request_seq`.
+    pub request_seq: u64,
+    /// The index, in the tree the Commit creates, at which the Add places
+    /// the new leaf.
+    pub leaf_index: u32,
+}
+
+/// What a Commit does to the tree's leaves, as the `reseat` transitions of
+/// §9.7.1 "A newer request supersedes" read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeafChanges<'a> {
+    /// The committer's leaf index in the sending epoch's tree.
+    pub committer_leaf_index: u32,
+    /// The leaf indices, in the sending epoch's tree, that the Commit's
+    /// Removes take. A replacement by `UpdatePath` or Update proposal keeps
+    /// its index and is no Remove.
+    pub removed: &'a [u32],
+    /// The re-seat the Commit carries, or `None`.
+    pub reseat: Option<ReseatPlacement<'a>>,
 }
 
 /// One Commit as the key positions read it: a flat input to
@@ -122,7 +249,7 @@ pub struct KeyPositionCommit<'a> {
 
 /// The positions after one Commit's advances, not yet merged. Only
 /// [`KeyPositions::apply_commit`] builds one, and only [`Self::merge`] turns
-/// it into the next [`KeyPositions`].
+/// it into the [`MergedPositions`].
 #[derive(Debug, Clone)]
 pub struct AppliedKeyPositions<'a> {
     positions: KeyPositions,
@@ -147,6 +274,8 @@ pub struct KeyPositionMerge<'a> {
     pub leaves: &'a [LeafOwner<'a>],
     /// The tree of the epoch the Commit creates.
     pub created_tree: &'a EpochTree,
+    /// What the Commit does to the tree's leaves.
+    pub leaf_changes: LeafChanges<'a>,
 }
 
 impl AppliedKeyPositions<'_> {

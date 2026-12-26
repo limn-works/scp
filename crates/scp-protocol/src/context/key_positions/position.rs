@@ -75,18 +75,28 @@ pub struct Reseat {
     request_seq: SafeInteger,
     count: SafeInteger,
     open: bool,
+    leaf_index: Option<u32>,
 }
 
 impl Reseat {
     /// The latest re-seat request's `request_seq`, the number of re-seats
-    /// for the recovery, and whether the latest re-seated leaf has committed
-    /// nothing yet.
+    /// for the recovery, whether the latest re-seated leaf has committed
+    /// nothing yet, and the index at which the latest re-seat's Add placed
+    /// its leaf, or `None` once a Commit removed that leaf.
+    ///
+    /// A leaf index is a 32-bit MLS `LeafIndex` (RFC 9420 §4.1), within
+    /// 2^53 − 1.
     ///
     /// # Errors
     ///
     /// [`UnsafeInteger`] when `request_seq` or `count` is above 2^53 − 1
     /// (`05-contexts.md` §5.13.3, "Key positions").
-    pub const fn new(request_seq: u64, count: u64, open: bool) -> Result<Self, UnsafeInteger> {
+    pub const fn new(
+        request_seq: u64,
+        count: u64,
+        open: bool,
+        leaf_index: Option<u32>,
+    ) -> Result<Self, UnsafeInteger> {
         let request_seq = match SafeInteger::new(request_seq) {
             Ok(value) => value,
             Err(error) => return Err(error),
@@ -99,6 +109,7 @@ impl Reseat {
             request_seq,
             count,
             open,
+            leaf_index,
         })
     }
 
@@ -118,6 +129,31 @@ impl Reseat {
     #[must_use]
     pub const fn open(&self) -> bool {
         self.open
+    }
+
+    /// The index at which the latest re-seat's Add placed its leaf, or
+    /// `None` once a Commit that is no re-seat for the recovery removed it.
+    #[must_use]
+    pub const fn leaf_index(&self) -> Option<u32> {
+        self.leaf_index
+    }
+
+    /// The leaf index whose leaf counts as cut off by the recovery: the
+    /// re-seated leaf while `open` is true (§9.7.1, "A newer request
+    /// supersedes").
+    #[must_use]
+    pub const fn open_leaf_index(&self) -> Option<u32> {
+        if self.open { self.leaf_index } else { None }
+    }
+
+    /// This value with `open` set to `open`.
+    pub(super) const fn with_open(self, open: bool) -> Self {
+        Self { open, ..self }
+    }
+
+    /// This value with `leaf_index` set to `leaf_index`.
+    pub(super) const fn with_leaf_index(self, leaf_index: Option<u32>) -> Self {
+        Self { leaf_index, ..self }
     }
 }
 
@@ -184,19 +220,24 @@ impl KeyPosition {
         Ok(())
     }
 
-    /// Stores `recovered_at`. A value other than the one held sets `reseat`
-    /// to null (§9.7.1, "A newer request supersedes": "An advance that moves
-    /// `recovered_at` sets `reseat` to null").
+    /// Stores `recovered_at`, the one write of the field. When the recovery
+    /// it names changes (another `seq` or event digest, or a recovery
+    /// appearing or vanishing), `reseat` becomes null (§9.7.1, "A newer
+    /// request supersedes": "An advance that moves `recovered_at` sets
+    /// `reseat` to null"); when it names the same recovery, `reseat` is kept.
     pub(super) fn set_recovered_at(&mut self, recovered_at: Option<RecoveredAt>) {
-        if recovered_at != self.recovered_at {
+        let names = |recovered: Option<RecoveredAt>| {
+            recovered.map(|recovered| (recovered.seq(), recovered.event_digest()))
+        };
+        if names(recovered_at) != names(self.recovered_at) {
             self.reseat = None;
         }
         self.recovered_at = recovered_at;
     }
 
-    /// Stores `reseat`, the field a re-seat (SCP-403) sets and no advance
-    /// sets.
-    #[cfg(test)]
+    /// Stores `reseat`, which only the transitions of §9.7.1 "A newer
+    /// request supersedes" set ([`super::LeafChanges`]), besides an advance
+    /// that moves `recovered_at`.
     pub(super) const fn set_reseat(&mut self, reseat: Option<Reseat>) {
         self.reseat = reseat;
     }
@@ -329,6 +370,8 @@ impl KeyPosition {
                 integer(out, reseat.count());
                 out.push(',');
                 out.push_str(if reseat.open { "true" } else { "false" });
+                out.push(',');
+                optional_integer(out, reseat.leaf_index.map(u64::from));
                 out.push(']');
             }
             None => out.push_str("null"),

@@ -106,6 +106,15 @@ impl EpochTree {
         self.holders.contains(identifier)
     }
 
+    /// The leaves `identifier` holds, the context leaf excluded.
+    #[must_use]
+    pub fn leaves_of(&self, identifier: &Identifier) -> usize {
+        self.members
+            .values()
+            .filter(|holder| *holder == identifier)
+            .count()
+    }
+
     /// The sender at `leaf_index`, or `None` when no leaf sits there.
     pub(super) fn sender(&self, leaf_index: u32) -> Option<Sender> {
         if leaf_index == self.context_leaf_index {

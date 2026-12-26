@@ -145,11 +145,7 @@ fn position_from(element: &Value) -> TestResult<KeyPosition> {
     };
     let reseat = match &element[7] {
         Value::Null => None,
-        triple => Some(Reseat::new(
-            triple[0].as_u64().ok_or("a request_seq")?,
-            triple[1].as_u64().ok_or("a count")?,
-            triple[2].as_bool().ok_or("open")?,
-        )?),
+        fields => Some(reseat_of(fields)?),
     };
     let tips = pairs(&element[1])?;
     let heads = match (element[2].as_u64(), <[HeadPair; 1]>::try_from(tips)) {
@@ -173,6 +169,72 @@ fn position_from(element: &Value) -> TestResult<KeyPosition> {
     position.set_recovered_at(recovered_at);
     position.set_reseat(reseat);
     Ok(position)
+}
+
+/// `reseat`'s four fields, `[request_seq, count, open, leaf_index]`, with
+/// `leaf_index` null or a 32-bit leaf index (`05-contexts.md` §5.13.3).
+fn reseat_of(fields: &Value) -> TestResult<Reseat> {
+    let [request_seq, count, open, leaf_index] = fields
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or("reseat is an array")?
+    else {
+        return Err("reseat has four fields".into());
+    };
+    let leaf_index = match leaf_index {
+        Value::Null => None,
+        index => Some(u32::try_from(
+            index.as_u64().ok_or("leaf_index is an integer")?,
+        )?),
+    };
+    Ok(Reseat::new(
+        request_seq.as_u64().ok_or("a request_seq")?,
+        count.as_u64().ok_or("a count")?,
+        open.as_bool().ok_or("open")?,
+        leaf_index,
+    )?)
+}
+
+/// `reseat`'s `leaf_index` reads null, 0 and the largest leaf index, and
+/// the position's hash element writes each as RFC 8785 does; a negative
+/// index, one above the largest, a string, and a three-field `reseat` are
+/// refused.
+#[test]
+fn reseat_leaf_index_reads_null_zero_and_the_largest_index() -> TestResult {
+    let identifier = Identifier::from_bytes([0x42; 32]);
+    for (value, expected) in [
+        (json!(null), None),
+        (json!(0), Some(0)),
+        (json!(u32::MAX), Some(u32::MAX)),
+    ] {
+        let reseat = reseat_of(&json!([7, 2, true, value]))?;
+        assert_eq!(reseat.leaf_index(), expected, "{value}");
+        let mut position = KeyPosition::new(
+            identifier,
+            Heads::Linear(HeadPair {
+                seq: 2,
+                event_digest: [0x01; 32],
+            }),
+        )
+        .map_err(|_| "a safe position")?;
+        position.set_recovered_at(Some(RecoveredAt::new(9, 1, [0x02; 32])?));
+        position.set_reseat(Some(reseat));
+        let elements = Value::Array(vec![element_value(&position)]);
+        assert_eq!(
+            positions_of(vec![position]).canonical_form().into_bytes(),
+            jcs::to_vec(&elements, IntegerBound::Safe)?,
+            "{value}"
+        );
+    }
+    for malformed in [
+        json!([7, 2, true, -1]),
+        json!([7, 2, true, u64::from(u32::MAX) + 1]),
+        json!([7, 2, true, "5"]),
+        json!([7, 2, true]),
+    ] {
+        assert!(reseat_of(&malformed).is_err(), "{malformed}");
+    }
+    Ok(())
 }
 
 /// The element of `position` §5.13.3 hashes, built as a JSON value
@@ -199,7 +261,8 @@ fn element_value(position: &KeyPosition) -> Value {
         position.reseat().map(|reseat| json!([
             reseat.request_seq(),
             reseat.count(),
-            reseat.open()
+            reseat.open(),
+            reseat.leaf_index()
         ])),
     ])
 }
@@ -420,7 +483,9 @@ fn vector_80_key_positions_hash() -> TestResult {
     let linear = position_line(label, "linear")?;
     let unheld = position_line(label, "unheld")?;
     let reseated = position_line(label, "reseated")?;
-    assert_eq!(reseated.reseat(), Some(Reseat::new(7, 2, true)?));
+    assert_eq!(reseated.reseat(), Some(Reseat::new(7, 2, true, Some(5))?));
+    let unplaced = position_line(label, "reseated_unplaced")?;
+    assert_eq!(unplaced.reseat(), Some(Reseat::new(7, 2, true, None)?));
     let expected = hex32(&block_value(
         label,
         "key_positions_hash = SHA-256(JCS(positions)):",
@@ -432,8 +497,14 @@ fn vector_80_key_positions_hash() -> TestResult {
         label,
         "key_positions_hash with the reseated position in place of the linear one:",
     )?)?;
-    let positions = positions_of(vec![unheld.clone(), contested, reseated]);
+    let positions = positions_of(vec![unheld.clone(), contested.clone(), reseated]);
     assert_eq!(positions.hash(), reseated_hash);
+    let unplaced_hash = hex32(&block_value(
+        label,
+        "key_positions_hash with the reseated_unplaced position in place of the linear one:",
+    )?)?;
+    let positions = positions_of(vec![unheld.clone(), contested, unplaced]);
+    assert_eq!(positions.hash(), unplaced_hash);
 
     let resolved_label = "**A Linear position with no recovery, as a hash fixture.**";
     let resolved = position_line(resolved_label, "resolved")?;
@@ -498,7 +569,13 @@ fn extension_carries_vector_80_key_positions_hash() -> TestResult {
 fn the_hash_preimage_is_the_jcs_form_of_the_elements() -> TestResult {
     let label = "**`key_positions_hash` over three positions.**";
     let mut all = Vec::new();
-    for name in ["contested", "linear", "unheld", "reseated"] {
+    for name in [
+        "contested",
+        "linear",
+        "unheld",
+        "reseated",
+        "reseated_unplaced",
+    ] {
         all.push(position_line(label, name)?);
     }
     all.push(position_line(
@@ -526,11 +603,11 @@ fn every_position_integer_is_bounded_at_its_write() -> TestResult {
     const OVER: u64 = 1 << 53;
     let over = UnsafeInteger { value: OVER };
     RecoveredAt::new(MAX, MAX, [0; 32])?;
-    Reseat::new(MAX, MAX, true)?;
+    Reseat::new(MAX, MAX, true, Some(u32::MAX))?;
     assert_eq!(RecoveredAt::new(OVER, 1, [0; 32]), Err(over));
     assert_eq!(RecoveredAt::new(1, OVER, [0; 32]), Err(over));
-    assert_eq!(Reseat::new(OVER, 1, true), Err(over));
-    assert_eq!(Reseat::new(1, OVER, true), Err(over));
+    assert_eq!(Reseat::new(OVER, 1, true, None), Err(over));
+    assert_eq!(Reseat::new(1, OVER, true, None), Err(over));
 
     let identifier = Identifier::from_bytes([0x42; 32]);
     let pair = |seq| HeadPair {

@@ -3507,7 +3507,7 @@ def position_element(
     pending_since: int | None = None,
     staged_by: str | None = None,
     recovered_at: tuple[int, int, bytes] | None = None,
-    reseat: tuple[int, int, bool] | None = None,
+    reseat: tuple[int, int, bool, int | None] | None = None,
 ) -> list:
     """`05-contexts.md` §5.13.3 "Key positions": one element of `positions`,
     `[identifier, heads, contested_since, presented, pending_since, staged_by,
@@ -3723,21 +3723,23 @@ def emit_key_positions() -> None:
     )
     emit_hex("vector_80.key_positions_hash", key_positions_hash(positions))
 
-    # The Linear position with a non-null `reseat` whose `request_seq` (7)
-    # differs from its `count` (2), so an implementation that writes the
-    # triple in any order other than [request_seq, count, open] gives another
-    # hash.
-    reseated = position_element(
-        fixture_identifier("key position linear"),
-        [(2, fixture_digest("key position linear head"))],
-        recovered_at=(9, 1, fixture_digest("key position linear recovery")),
-        reseat=(7, 2, True),
-    )
-    emit("vector_80.position_linear_reseated", jcs(reseated).decode())
-    emit_hex(
-        "vector_80.key_positions_hash_reseated",
-        key_positions_hash([contested, reseated, unheld]),
-    )
+    # The Linear position with a non-null `reseat` whose `request_seq` (7),
+    # `count` (2) and `leaf_index` (5) differ, so an implementation that
+    # writes the four fields in any order other than [request_seq, count,
+    # open, leaf_index] gives another hash; then the same position with
+    # `leaf_index` null, as a Remove of the re-seated leaf leaves it.
+    for name, leaf_index in (("reseated", 5), ("reseated_unplaced", None)):
+        reseated = position_element(
+            fixture_identifier("key position linear"),
+            [(2, fixture_digest("key position linear head"))],
+            recovered_at=(9, 1, fixture_digest("key position linear recovery")),
+            reseat=(7, 2, True, leaf_index),
+        )
+        emit(f"vector_80.position_linear_{name}", jcs(reseated).decode())
+        emit_hex(
+            f"vector_80.key_positions_hash_{name}",
+            key_positions_hash([contested, reseated, unheld]),
+        )
 
     leaf = key_position_recorded_payload(unheld)
     emit("vector_80.leaf_unheld_len", len(leaf))

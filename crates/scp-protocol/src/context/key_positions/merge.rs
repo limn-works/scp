@@ -14,12 +14,18 @@ use scp_event_log::payload::Heads;
 
 use super::apply::{Epochs, rank, write_heads};
 use super::error::SeatError;
-use super::{AppliedKeyPositions, EpochTree, KeyMergeError, KeyPositionMerge, KeyPositions, held};
+use std::collections::BTreeMap;
+
+use super::{
+    AppliedKeyPositions, EpochTree, KeyMergeError, KeyPositionMerge, KeyPositions, LeafChanges,
+    MergedPositions, Reseat, held,
+};
 use crate::context::leaf_owner::{KeyPositionLeaf, LeafOwner, SeatKind};
 
 impl AppliedKeyPositions<'_> {
     /// Merges the Commit: the only path from [`super::KeyPositions::apply_commit`]'s
-    /// result to the next [`KeyPositions`]. SCP-404 runs it for every
+    /// result to the [`MergedPositions`] the leaf checks read and the next
+    /// epoch installs. SCP-406 runs it for every
     /// Commit, one with no advance included.
     ///
     /// In order:
@@ -33,19 +39,25 @@ impl AppliedKeyPositions<'_> {
     /// 3. Each identity a `MemberJoined` or `MemberReset` leaf names is
     ///    seated, in leaf order (§9.7.1, "Checks before the leaf check" and
     ///    "What an Add or reset re-add of X records").
-    /// 4. The chain bytes of every position not held at the created epoch,
+    /// 4. A re-seat carries no advance (`05-contexts.md` §5.16.7), and the
+    ///    `reseat` transitions of §9.7.1 "A newer request supersedes" apply
+    ///    ([`LeafChanges`]) to the positions after the advances, whose
+    ///    `set_recovered_at` already nulled every `reseat` whose recovery
+    ///    moved (rule 11 orders the advances, the Adds, then the change to
+    ///    a `reseat` field).
+    /// 5. The chain bytes of every position not held at the created epoch,
     ///    under `created_tree`, are deleted, and every position keeps its
     ///    digests (§9.7.1, "Bytes follow the held set").
     ///
     /// The leaf envelope's `sequence`, `prev_hash`, `signing_key_id` and
-    /// signature are checked by SCP-335 and SCP-336's verifier, which SCP-404
+    /// signature are checked by SCP-335 and SCP-336's verifier, which SCP-406
     /// runs on the same leaves.
     ///
     /// # Errors
     ///
     /// The [`KeyMergeError`] of the first step that fails. The positions the
     /// Commit was applied to are unchanged.
-    pub fn merge(self, merge: KeyPositionMerge<'_>) -> Result<KeyPositions, KeyMergeError> {
+    pub fn merge(self, merge: KeyPositionMerge<'_>) -> Result<MergedPositions, KeyMergeError> {
         let received = self.recorded_leaves(merge.leaves)?;
         self.check_recorded(&received)?;
         let epochs = Epochs {
@@ -53,10 +65,17 @@ impl AppliedKeyPositions<'_> {
             created: self.created_epoch,
         };
         let mut positions = self.positions;
+        let mut reattached = std::collections::BTreeSet::new();
         for leaf in merge.leaves {
             match leaf {
                 LeafOwner::GovernanceAndSeat { seat, .. } => {
                     let identifier = seat.identifier().map_err(KeyMergeError::Seat)?;
+                    if positions
+                        .position(&identifier)
+                        .is_some_and(|position| !position.presented().is_empty())
+                    {
+                        reattached.insert(identifier);
+                    }
                     positions = positions
                         .seated(&identifier, seat.kind(), self.tree, epochs)
                         .map_err(KeyMergeError::Seat)?;
@@ -64,8 +83,20 @@ impl AppliedKeyPositions<'_> {
                 LeafOwner::Governance(_) | LeafOwner::KeyPositions(_) | LeafOwner::Unfolded(_) => {}
             }
         }
+        if self.advanced
+            && let Some(placement) = merge.leaf_changes.reseat
+        {
+            return Err(KeyMergeError::ReseatWithAdvance {
+                identifier: *placement.identifier,
+            });
+        }
+        let reseat_before = positions.reseat_transitions(merge.leaf_changes)?;
         positions.release_unheld(merge.created_tree, self.created_epoch.get());
-        Ok(positions)
+        Ok(MergedPositions {
+            positions,
+            reattached,
+            reseat_before,
+        })
     }
 
     /// The Commit's `KeyPositionRecorded` leaves, in block order, after
@@ -182,5 +213,73 @@ impl KeyPositions {
                 entry.chains = None;
             }
         }
+    }
+}
+
+impl KeyPositions {
+    /// Applies the Commit's `reseat` transitions (§9.7.1, "A newer request
+    /// supersedes") and returns, for each identity whose `reseat` they
+    /// change, its value before them.
+    ///
+    /// For every recorded `reseat`: the Commit of the leaf at `leaf_index`
+    /// sets `open` false; a Remove of that leaf sets `leaf_index` to null,
+    /// unless the Commit is a re-seat of the same identity, whose Add sets
+    /// the field anew. A replacement is no Remove, so it keeps both. Then a
+    /// re-seat sets `request_seq`, adds 1 to `count`, sets `open` true and
+    /// records its Add's leaf index.
+    fn reseat_transitions(
+        &mut self,
+        changes: LeafChanges<'_>,
+    ) -> Result<BTreeMap<Identifier, Option<Reseat>>, KeyMergeError> {
+        let mut before = BTreeMap::new();
+        for entry in self.entries.values_mut() {
+            let position = &mut entry.position;
+            let Some(recorded) = position.reseat() else {
+                continue;
+            };
+            let identifier = *position.identifier();
+            let mut after = recorded;
+            if recorded.leaf_index() == Some(changes.committer_leaf_index) {
+                after = after.with_open(false);
+            }
+            let reseated_again = changes
+                .reseat
+                .is_some_and(|placement| *placement.identifier == identifier);
+            if !reseated_again
+                && recorded
+                    .leaf_index()
+                    .is_some_and(|index| changes.removed.contains(&index))
+            {
+                after = after.with_leaf_index(None);
+            }
+            if after != recorded {
+                before.insert(identifier, Some(recorded));
+                position.set_reseat(Some(after));
+            }
+        }
+        if let Some(placement) = changes.reseat {
+            let identifier = *placement.identifier;
+            let position = self
+                .entries
+                .get_mut(&identifier.to_string())
+                .map(|entry| &mut entry.position)
+                .filter(|position| position.recovered_at().is_some())
+                .ok_or(KeyMergeError::ReseatWithoutRecovery { identifier })?;
+            let prior = position.reseat();
+            let count = prior
+                .map_or(0, |reseat| reseat.count())
+                .checked_add(1)
+                .ok_or(KeyMergeError::ReseatUnsafeInteger { identifier })?;
+            let reseat = Reseat::new(
+                placement.request_seq,
+                count,
+                true,
+                Some(placement.leaf_index),
+            )
+            .map_err(|_| KeyMergeError::ReseatUnsafeInteger { identifier })?;
+            before.entry(identifier).or_insert(prior);
+            position.set_reseat(Some(reseat));
+        }
+        Ok(before)
     }
 }

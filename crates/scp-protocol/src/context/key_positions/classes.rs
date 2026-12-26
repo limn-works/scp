@@ -17,6 +17,14 @@
 
 use crate::context::governance::wire::GovernanceBody;
 
+/// The number of `GroupContextExtensions` proposals every Commit carries.
+///
+/// It is the one proposal `05-contexts.md` §5.13.3 rule 11 derives
+/// (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.1). The class
+/// check, the own-device check and the authority check read this one
+/// constant.
+pub const GROUP_CONTEXT_EXTENSIONS_PER_COMMIT: usize = 1;
+
 /// What a decoded Commit carries besides its advances and leaves, as the
 /// class check reads it.
 #[derive(Debug, Clone, Copy)]
@@ -90,7 +98,7 @@ pub(super) fn check_key_position_class(
                 Some(Forbidden::Add)
             } else if contents.removes > 0 {
                 Some(Forbidden::Remove)
-            } else if contents.group_context_extensions == 1 {
+            } else if contents.group_context_extensions == GROUP_CONTEXT_EXTENSIONS_PER_COMMIT {
                 None
             } else {
                 Some(Forbidden::GroupContextExtensions {

@@ -291,6 +291,29 @@ pub enum KeyMergeError {
     /// A `MemberJoined` or `MemberReset` leaf's identity cannot be seated.
     #[error(transparent)]
     Seat(SeatError),
+    /// A re-seat names an identity whose position records no
+    /// `recovered_at`, so the re-seat names no recovery (§9.7.1, "A newer
+    /// request supersedes").
+    #[error("the re-seat of {identifier} names no recorded recovery")]
+    ReseatWithoutRecovery {
+        /// The re-seated identity.
+        identifier: Identifier,
+    },
+    /// A re-seat placement in a Commit that carries a `KeyHistoryAdvance`
+    /// (`05-contexts.md` §5.16.7: "A re-seat Commit carries no
+    /// `KeyHistoryAdvance`").
+    #[error("the re-seat of {identifier} sits in a Commit that carries an advance")]
+    ReseatWithAdvance {
+        /// The re-seated identity.
+        identifier: Identifier,
+    },
+    /// A re-seat's `request_seq`, or the `count` it reaches, is above
+    /// 2^53 − 1 (`05-contexts.md` §5.13.3, "Key positions").
+    #[error("the re-seat of {identifier} records an integer above 2^53 - 1")]
+    ReseatUnsafeInteger {
+        /// The re-seated identity.
+        identifier: Identifier,
+    },
 }
 
 /// Why the identity a `MemberJoined` or `MemberReset` leaf names cannot be
@@ -377,5 +400,152 @@ pub enum EpochTreeError {
     NoContextLeaf {
         /// The context leaf index.
         context_leaf_index: u32,
+    },
+}
+
+/// Why [`super::check_leaf_entry`] rejects a placed leaf (§9.7.1,
+/// "Seating").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum LeafEntryError {
+    /// The created tree holds no leaf of the attested identity at the
+    /// leaf's index.
+    #[error("the created tree holds no leaf of the attested identity at index {leaf_index}")]
+    LeafNotInTree {
+        /// The leaf's index.
+        leaf_index: u32,
+    },
+    /// A replacement leaf's attestation binds an identifier other than the
+    /// leaf it replaces (§9.7.1, "Seating").
+    #[error("a replacement leaf binds another identifier than the leaf it replaces")]
+    ReplacementChangesIdentity,
+    /// A leaf naming `#host` sits at a member's index (§9.7.1, "The context
+    /// leaf").
+    #[error("a host-role leaf sits outside the context leaf index")]
+    HostOutsideContextLeaf,
+    /// A leaf naming `#active` sits at the context leaf index.
+    #[error("an active-role leaf sits at the context leaf index")]
+    ActiveAtContextLeaf,
+    /// The Add seats a non-empty `presented`, and the proposer of its
+    /// `AddMember` does not hold `member:invite` at the sending epoch,
+    /// suspension included (§9.7.1, "Checks before the leaf check").
+    #[error("the proposer of the Add does not hold member:invite")]
+    AdderWithoutMemberInvite,
+    /// The identity holds more than [`super::MAX_LEAVES_PER_IDENTITY`] leaves after
+    /// the Commit, whatever their standing (§9.7.1, "The leaf count").
+    #[error("the identity holds {after} leaves after the Commit")]
+    TooManyLeaves {
+        /// The identity's leaves in the created tree.
+        after: usize,
+    },
+    /// No position is recorded for the identity.
+    #[error("no key position is recorded for the identity")]
+    NoPosition,
+    /// The position still has `presented` tips at a site other than an Add,
+    /// the one site that seats them.
+    #[error("the position has presented tips and the leaf is not placed by an Add")]
+    PresentedOnNonAdd,
+    /// The position is Contested and the site adds a leaf.
+    #[error("the identity's position is Contested, so no leaf of it is added")]
+    ContestedAdd,
+    /// The position is Contested and the replacement names another key.
+    #[error("the identity's position is Contested, so a replacement keeps the replaced key")]
+    ContestedKeyChange,
+    /// The leaf is not current at the position after the Commit.
+    #[error("the leaf is not current at its identity's position: {0:?}")]
+    NotCurrent(super::StaleCause),
+}
+
+/// Why [`super::check_own_device_commit`] rejects an own-device Commit
+/// (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6, "With
+/// own-device changes").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum OwnDeviceError {
+    /// The Commit carries a `KeyHistoryAdvance`, a proposal record, or a
+    /// number of `GroupContextExtensions` proposals other than the one step
+    /// 1.1 derives.
+    #[error("an own-device Commit carries a proposal or an advance")]
+    CarriesProposalOrAdvance,
+    /// The Commit's block is not the empty block.
+    #[error("an own-device Commit carries a block that is not empty")]
+    BlockNotEmpty,
+    /// The Commit carries no Add and no Remove.
+    #[error("an own-device Commit carries no Add and no Remove")]
+    NoDeviceChange,
+    /// The committer's epoch-`E` leaf is not current.
+    #[error("the committer's leaf is not current: {0:?}")]
+    CommitterNotCurrent(super::LeafStanding),
+    /// An Add places a leaf binding an identity other than the committer's.
+    #[error("Add {index} places a leaf of another identity")]
+    AddForOtherIdentity {
+        /// The Add's position among the Commit's Adds.
+        index: usize,
+    },
+    /// An Add places a leaf that is not current.
+    #[error("Add {index} places a leaf that is not current: {standing:?}")]
+    AddNotCurrent {
+        /// The Add's position among the Commit's Adds.
+        index: usize,
+        /// The added leaf's standing.
+        standing: super::LeafStanding,
+    },
+    /// A Remove takes a leaf of an identity other than the committer's.
+    #[error("Remove {index} takes a leaf of another identity")]
+    RemoveOfOtherIdentity {
+        /// The Remove's position among the Commit's Removes.
+        index: usize,
+    },
+    /// A Remove takes a current leaf.
+    #[error("Remove {index} takes a current leaf")]
+    RemoveOfCurrentLeaf {
+        /// The Remove's position among the Commit's Removes.
+        index: usize,
+    },
+    /// The identity holds more than [`super::MAX_LEAVES_PER_IDENTITY`]
+    /// leaves after the Commit, whatever their standing.
+    #[error("the identity holds {after} leaves after the Commit")]
+    TooManyLeaves {
+        /// The identity's leaves in the created tree.
+        after: usize,
+    },
+}
+
+/// Why [`super::check_authority`] rejects a Commit at `E` (§9.7.1,
+/// "Authority from current leaves").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AuthorityError {
+    /// The committer's leaf is not current at `E`, and the Commit carries
+    /// more than its own leaf replacement and a key-position Commit's
+    /// advances.
+    #[error("the committer's leaf is not current: {0:?}")]
+    CommitterNotCurrent(super::LeafStanding),
+    /// A proposal included by reference comes from a leaf that is not
+    /// current at `E`, and is not an Update the exception admits.
+    #[error("proposal {index} comes from a leaf that is not current: {standing:?}")]
+    ProposalFromNonCurrentLeaf {
+        /// The proposal's position among those included by reference.
+        index: usize,
+        /// The sender leaf's standing at `E`.
+        standing: super::LeafStanding,
+    },
+    /// A proposal included by reference has a sender type other than
+    /// `member`.
+    #[error("proposal {index} has a sender type other than member")]
+    NonMemberSender {
+        /// The proposal's position among those included by reference.
+        index: usize,
+    },
+}
+
+/// Why [`super::check_reseat_per_recovery`] rejects a Commit (§9.7.1, "One
+/// re-seat per recovery").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ReseatError {
+    /// After the Commit the identity holds a leaf its latest recorded
+    /// `RootRecovery` cut off and no leaf attested under a key installed at
+    /// or above it, and before the Commit it held one.
+    #[error("the Commit takes {identifier}'s last post-recovery leaf while a cut-off leaf remains")]
+    LastPostRecoveryLeafRemoved {
+        /// The identity.
+        identifier: Identifier,
     },
 }
