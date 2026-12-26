@@ -6,17 +6,26 @@
 //! - [`kind`]: which §9.10.12 record kind a blob is at its routing id.
 //! - [`list`]: the node-list record and its `0x06` frame at `scp:nls:`
 //!   (§9.6.3).
+//! - [`accept`]: a party's acceptance of that record under §9.6.3's three
+//!   steps, over a port to the nodes it reads.
 //!
 //! These are pure types and codecs. A node holds no key and signs nothing
 //! (§9.7.4.2 definitions), so no type here carries a node key or a node
 //! signature.
 
+pub mod accept;
 pub mod frame;
 pub mod key_events;
 pub mod kind;
 pub mod list;
 pub mod service;
 
+pub use accept::{
+    AcceptedNodeList, AcceptedSigners, AdoptedStates, NoPendingPage, NodeListPointer,
+    NodeListRejection, NodeListSource, NodeListState, OperatorFloor, OperatorUnresolved, PageBlob,
+    PageQuery, PageRequest, PageWalk, PendingOperator, PersistedListError, Refresh, RefreshOutcome,
+    RefreshRun, ShortRead, SignerCheck, SourceWalk, accept_adopted, check_own_signatures,
+};
 pub use frame::{
     FramePrefixError, MAX_RECORD_FRAME_VALUE_LEN, RECORD_FRAME_PREFIX_LEN, join_frame, split_frame,
 };

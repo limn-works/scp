@@ -791,7 +791,7 @@ fn record_sig_request_signs_a_node_list_record_under_a_carried_assignment() -> T
     let received = decode(&record.encode_frame())?;
     assert_eq!(received.encode_frame(), record.encode_frame());
     received.record_sigs()[0].verify_own_key(&received)?;
-    received.assignments()[0].verify_retained(&received, &id.retained()?)?;
+    received.assignments()[0].accept_current(ReaderGenesis::Held(&genesis), &state)?;
     Ok(())
 }
 

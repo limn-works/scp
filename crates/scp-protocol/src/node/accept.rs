@@ -1,0 +1,629 @@
+//! Node-list acceptance: the three steps of `09-security-model.md` §9.6.3.
+//!
+//! The module performs no I/O and holds no async function: each check runs
+//! over bytes and chains its caller read, and the caller drives the reads.
+//!
+//! - [`SignerCheck`] decides §9.6.3 step 2, operators and signatures, one
+//!   operator's chains at a time in the order it names. A reader feeds it
+//!   the [`ResolvedState`] it adopted for each operator
+//!   ([`accept_adopted`]); a node's admission feeds it the chains the node
+//!   retains for each operator ("What a node keeps"). It is the one
+//!   implementation of that step.
+//! - [`NodeListSource`] is the port the native and the browser transports
+//!   implement: one QUERY page from one node. [`PageWalk`] decides each
+//!   page's query and when a source is exhausted under §9.7.4.2 R9.
+//! - [`RefreshRun`] runs one refresh: step 1 on every record the sources
+//!   served, the operators' resolution from every source, then steps 2 and
+//!   3 over every served record and the one the party adopted.
+//! - [`NodeListState`] is what a party persists between launches: the
+//!   adopted record, each operator's adopted head, and each operator's
+//!   current assignment.
+
+use std::collections::BTreeMap;
+
+use scp_did::{Identifier, NodeUrl};
+use scp_kel::{ChainView, ResolvedState};
+
+use super::list::{NodeListError, ReceivedNodeListRecord};
+use crate::context::acceptance::counts;
+use crate::context::chain::RecordSigError;
+use crate::context::genesis::{CommitmentMismatch, CommittedGenesis};
+use crate::context::host_assignment::{
+    HostAssignment, HostAssignmentError, VerifiedAssignment, current_assignment_in,
+};
+
+mod persist;
+mod refresh;
+mod walk;
+
+pub use persist::PersistedListError;
+pub use refresh::{
+    NoPendingPage, OperatorUnresolved, PageRequest, Refresh, RefreshOutcome, RefreshRun, ShortRead,
+};
+pub use walk::{NodeListSource, PageBlob, PageQuery, PageWalk, SourceWalk};
+
+/// The pointer a release carries to the node-list context
+/// (`09-security-model.md` §9.6.4).
+///
+/// It names the context's `genesis_hash`, the
+/// bootstrap nodes a party with no list fetches from, and the lowest list
+/// sequence the release accepts. It carries no operator list: the record's
+/// own `operator_set` commits to `genesis_hash`.
+///
+/// ```compile_fail,E0560
+/// let _ = scp_protocol::node::NodeListPointer {
+///     genesis_hash: [0; 32],
+///     bootstrap: Vec::new(),
+///     min_list_sequence: 1,
+///     operators: Vec::new(),
+/// };
+/// ```
+///
+/// The positive control:
+///
+/// ```
+/// let _ = scp_protocol::node::NodeListPointer {
+///     genesis_hash: [0; 32],
+///     bootstrap: Vec::new(),
+///     min_list_sequence: 1,
+/// };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeListPointer {
+    /// The node-list context's `genesis_hash`.
+    pub genesis_hash: [u8; 32],
+    /// The bootstrap nodes, each a canonical node URL.
+    pub bootstrap: Vec<NodeUrl>,
+    /// The lowest record sequence a party accepts.
+    pub min_list_sequence: u64,
+}
+
+/// Why a party refuses a node-list record (`09-security-model.md` §9.6.3).
+///
+/// No variant carries bytes from the input; an operator is named by its
+/// identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NodeListRejection {
+    /// The record carries no record signature: a node refuses it before
+    /// it reads any key-event log ("What a node keeps").
+    #[error("the node-list record carries no record signature")]
+    Unsigned,
+    /// A record signature's operator and host key are those of no carried
+    /// assignment ("What a node keeps").
+    #[error("a record signature's host key is one no carried assignment names")]
+    UnassignedSignature,
+    /// A record signature does not verify under its own host key ("What a
+    /// node keeps").
+    #[error("a record signature does not verify: {0}")]
+    Signature(RecordSigError),
+    /// The record does not decode, including its own commitment check and
+    /// the operator-set rules of step 1, and the URL rules of step 3.
+    #[error("the node-list record does not decode: {0}")]
+    Decode(NodeListError),
+    /// Step 1: the record's `operator_set` and `rest_digest` do not commit
+    /// to the pointer's `genesis_hash`.
+    #[error("the record's operator set does not commit to the pointer's genesis hash: {0}")]
+    Commitment(CommitmentMismatch),
+    /// Step 2: no key state of the operator was held or resolved.
+    #[error("no key state of operator {operator} is held")]
+    OperatorUnresolved {
+        /// The operator.
+        operator: Identifier,
+    },
+    /// Step 2: the operator's carried assignment does not verify, is void,
+    /// or names a host pair its key state does not list.
+    #[error("operator {operator}'s carried assignment is refused: {cause}")]
+    Assignment {
+        /// The operator.
+        operator: Identifier,
+        /// Why.
+        cause: HostAssignmentError,
+    },
+    /// Step 2: the operator's carried assignment is not its current
+    /// assignment, whatever the record's sequence.
+    #[error("operator {operator}'s carried assignment is not its current assignment")]
+    NotCurrentAssignment {
+        /// The operator.
+        operator: Identifier,
+    },
+    /// Step 2: fewer than `operator_threshold` distinct operators' record
+    /// signatures verify under host keys the carried assignments name, each
+    /// `Current` in a host role.
+    #[error(
+        "{counted} record signatures by distinct operators under host keys `Current` in a host \
+         role, below the operator threshold {threshold}"
+    )]
+    BelowThreshold {
+        /// The distinct operators counted.
+        counted: u32,
+        /// The operator set's `operator_threshold`.
+        threshold: u32,
+    },
+    /// Step 3: the record's sequence is below the party's floor for the
+    /// `genesis_hash`.
+    #[error("sequence {sequence} is below the floor {floor}")]
+    BelowFloor {
+        /// The record's sequence.
+        sequence: u64,
+        /// The party's floor.
+        floor: u64,
+    },
+    /// Step 3: the record's sequence is below the pointer's
+    /// `min_list_sequence`.
+    #[error("sequence {sequence} is below the release's min_list_sequence {min_list_sequence}")]
+    BelowReleaseFloor {
+        /// The record's sequence.
+        sequence: u64,
+        /// The pointer's `min_list_sequence`.
+        min_list_sequence: u64,
+    },
+}
+
+/// The one state a reader adopted for each operator, which it feeds step 2
+/// through [`accept_adopted`].
+#[derive(Debug, Clone, Default)]
+pub struct AdoptedStates {
+    states: BTreeMap<Identifier, ResolvedState>,
+}
+
+impl AdoptedStates {
+    /// Keys each state by its own identifier.
+    #[must_use]
+    pub fn new(states: impl IntoIterator<Item = ResolvedState>) -> Self {
+        Self {
+            states: states
+                .into_iter()
+                .map(|state| (*state.identifier(), state))
+                .collect(),
+        }
+    }
+
+    /// The state adopted for `operator`.
+    #[must_use]
+    pub fn get(&self, operator: &Identifier) -> Option<&ResolvedState> {
+        self.states.get(operator)
+    }
+}
+
+/// What step 2 accepted: each carried assignment, as its operator's current
+/// assignment, the counted signers, and every chain it read.
+#[derive(Debug, Clone)]
+pub struct AcceptedSigners<C> {
+    assignments: Vec<VerifiedAssignment>,
+    counted: Vec<(Identifier, [u8; 33])>,
+    chains: BTreeMap<Identifier, Vec<C>>,
+}
+
+impl<C> AcceptedSigners<C> {
+    /// Each carried assignment, verified as its operator's current
+    /// assignment, in the record's order.
+    #[must_use]
+    pub fn assignments(&self) -> &[VerifiedAssignment] {
+        &self.assignments
+    }
+
+    /// The (`operator`, `host_key`) of each counted record signature, in
+    /// ascending byte order of operators.
+    #[must_use]
+    pub fn counted(&self) -> &[(Identifier, [u8; 33])] {
+        &self.counted
+    }
+
+    /// Every chain step 2 read, by operator, so a caller reads no log twice.
+    #[must_use]
+    pub fn into_chains(self) -> BTreeMap<Identifier, Vec<C>> {
+        self.chains
+    }
+}
+
+/// The checks "What a node keeps" runs before it reads any key-event log.
+///
+/// Each is for availability only: the record carries a record signature, and
+/// each record signature verifies under its own host key, which a carried
+/// assignment of its operator names.
+///
+/// # Errors
+///
+/// [`NodeListRejection::Unsigned`], [`NodeListRejection::UnassignedSignature`]
+/// and [`NodeListRejection::Signature`], for the first signature that fails.
+pub fn check_own_signatures(record: &ReceivedNodeListRecord) -> Result<(), NodeListRejection> {
+    if record.record_sigs().is_empty() {
+        return Err(NodeListRejection::Unsigned);
+    }
+    for sig in record.record_sigs() {
+        if !record.assignments().iter().any(|assignment| {
+            assignment.operator == sig.operator && assignment.host_key == sig.host_key
+        }) {
+            return Err(NodeListRejection::UnassignedSignature);
+        }
+        sig.verify_own_key(record)
+            .map_err(NodeListRejection::Signature)?;
+    }
+    Ok(())
+}
+
+/// The verdict on one carried assignment under one chain: the verified
+/// assignment, or the rejection the chain gives.
+fn accepted_under<C: ChainView>(
+    assignment: &HostAssignment,
+    genesis_hash: &[u8; 32],
+    held: &[HostAssignment],
+    chain: &C,
+) -> Result<VerifiedAssignment, NodeListRejection> {
+    let operator = assignment.operator;
+    let verified = assignment
+        .accept_current_in(genesis_hash, chain)
+        .map_err(|cause| NodeListRejection::Assignment { operator, cause })?;
+    // The pool the current assignment is decided over: every held
+    // assignment of the operator that still verifies at this chain, and this
+    // one (`05-contexts.md` §5.16.5 "Host assignment").
+    let mut pool: Vec<VerifiedAssignment> = held
+        .iter()
+        .filter(|other| other.operator == operator)
+        .filter_map(|other| other.accept_current_in(genesis_hash, chain).ok())
+        .collect();
+    pool.push(verified);
+    match current_assignment_in(genesis_hash, &pool, chain) {
+        Ok(current)
+            if current
+                .assignment()
+                .is_same_assignment(assignment, genesis_hash) =>
+        {
+            Ok(verified)
+        }
+        _ => Err(NodeListRejection::NotCurrentAssignment { operator }),
+    }
+}
+
+/// `09-security-model.md` §9.6.3 step 2 for one record in one context,
+/// fed one operator's chains at a time.
+///
+/// Every carried assignment verifies under its operator's `#active` key
+/// `Current` at a chain fed for that operator, is not void, and is the
+/// operator's current assignment over `held` and itself; and at least
+/// `operator_threshold` of the record's signatures, by distinct operators,
+/// verify under host keys those assignments name, each `Current` in a host
+/// role at that chain's head.
+///
+/// The decoder of [`ReceivedNodeListRecord`] already refused an assignment
+/// whose operator `operator_set` does not list and two assignments of one
+/// operator. A reader feeds the one state it adopted per operator and passes
+/// the assignments of the records it accepted before as `held`; a node
+/// feeds every chain it retains and passes the assignments of the records it
+/// holds at the routing id, and an assignment passes under any one chain
+/// that passes it.
+///
+/// The order bounds the work a party with no operator key can cause:
+/// [`SignerCheck::begin`] counts the signatures whose operator and host key
+/// a carried assignment names before any chain is read, and refuses a count
+/// below the threshold; then [`SignerCheck::next_operator`] names the
+/// operators of those assignments first, each once, and the first
+/// assignment that fails refuses the record, so the caller reads no further
+/// chain.
+#[derive(Debug)]
+pub struct SignerCheck<'r, C> {
+    record: &'r ReceivedNodeListRecord,
+    genesis_hash: [u8; 32],
+    held: Vec<HostAssignment>,
+    /// Each named signature's index and the assignment that names it.
+    named: Vec<(usize, HostAssignment)>,
+    /// The carried assignments in the order their operators are read.
+    order: Vec<HostAssignment>,
+    next: usize,
+    read: BTreeMap<Identifier, Vec<C>>,
+    /// Per operator, the chains that pass its assignment, by index.
+    passing: BTreeMap<Identifier, Vec<usize>>,
+    verified: BTreeMap<Identifier, VerifiedAssignment>,
+}
+
+impl<'r, C: ChainView> SignerCheck<'r, C> {
+    /// Runs the checks that read no chain.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeListRejection::Commitment`] when the record is of another
+    /// context than `genesis`, and [`NodeListRejection::BelowThreshold`]
+    /// when fewer than `operator_threshold` signatures name a carried
+    /// assignment.
+    pub fn begin(
+        record: &'r ReceivedNodeListRecord,
+        genesis: &CommittedGenesis,
+        held: &[HostAssignment],
+    ) -> Result<Self, NodeListRejection> {
+        let genesis_hash = *genesis.genesis_hash();
+        if *record.genesis_hash() != genesis_hash {
+            return Err(NodeListRejection::Commitment(CommitmentMismatch));
+        }
+        let operator_set = record.operator_set();
+        let threshold = operator_set.operator_threshold();
+        let carried = record.assignments();
+        // The decoder keeps the signatures in ascending operator order with
+        // no operator twice, so each named signature is a distinct
+        // operator's.
+        let named: Vec<(usize, HostAssignment)> = record
+            .record_sigs()
+            .iter()
+            .enumerate()
+            .filter(|(_, sig)| operator_set.operators().contains(&sig.operator))
+            .filter_map(|(at, sig)| {
+                carried
+                    .iter()
+                    .find(|assignment| {
+                        assignment.operator == sig.operator && assignment.host_key == sig.host_key
+                    })
+                    .map(|assignment| (at, *assignment))
+            })
+            .collect();
+        let named_count = u32::try_from(named.len()).unwrap_or(u32::MAX);
+        if named_count < threshold {
+            return Err(NodeListRejection::BelowThreshold {
+                counted: named_count,
+                threshold,
+            });
+        }
+        let order: Vec<HostAssignment> = named
+            .iter()
+            .map(|(_, assignment)| *assignment)
+            .chain(carried.iter().copied().filter(|assignment| {
+                !named
+                    .iter()
+                    .any(|(_, first)| first.operator == assignment.operator)
+            }))
+            .collect();
+        Ok(Self {
+            record,
+            genesis_hash,
+            held: held.to_vec(),
+            named,
+            order,
+            next: 0,
+            read: BTreeMap::new(),
+            passing: BTreeMap::new(),
+            verified: BTreeMap::new(),
+        })
+    }
+
+    /// The operator whose chains [`Self::offer`] takes next, or `None` once
+    /// every carried assignment's operator was fed.
+    #[must_use]
+    pub fn next_operator(&self) -> Option<PendingOperator> {
+        self.order.get(self.next).map(|assignment| PendingOperator {
+            index: self.next,
+            operator: assignment.operator,
+        })
+    }
+
+    /// Checks `pending`'s carried assignment under `chains`, every chain the
+    /// caller holds for that operator.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeListRejection::OperatorUnresolved`] for no chain, or for a
+    /// `pending` that is not the operator [`Self::next_operator`] names now;
+    /// and the first chain's [`NodeListRejection::Assignment`] or
+    /// [`NodeListRejection::NotCurrentAssignment`] when no chain passes the
+    /// assignment. The caller then reads no further chain.
+    pub fn offer(
+        &mut self,
+        pending: &PendingOperator,
+        chains: Vec<C>,
+    ) -> Result<(), NodeListRejection> {
+        let operator = pending.operator;
+        let Some(assignment) = self
+            .order
+            .get(self.next)
+            .copied()
+            .filter(|assignment| pending.index == self.next && assignment.operator == operator)
+        else {
+            return Err(NodeListRejection::OperatorUnresolved { operator });
+        };
+        if chains.is_empty() {
+            return Err(NodeListRejection::OperatorUnresolved { operator });
+        }
+        let mut first_refusal = None;
+        let mut passed = Vec::new();
+        for (at, chain) in chains.iter().enumerate() {
+            match accepted_under(&assignment, &self.genesis_hash, &self.held, chain) {
+                Ok(accepted) => {
+                    self.verified.entry(operator).or_insert(accepted);
+                    passed.push(at);
+                }
+                Err(refusal) => {
+                    first_refusal.get_or_insert(refusal);
+                }
+            }
+        }
+        if passed.is_empty() {
+            return Err(first_refusal.unwrap_or(NodeListRejection::OperatorUnresolved { operator }));
+        }
+        self.passing.insert(operator, passed);
+        self.read.insert(operator, chains);
+        self.next += 1;
+        Ok(())
+    }
+
+    /// Counts the named signatures once every operator was fed.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeListRejection::OperatorUnresolved`] naming the next operator
+    /// when one was not fed, and [`NodeListRejection::BelowThreshold`] when
+    /// fewer than `operator_threshold` signatures count.
+    pub fn finish(self) -> Result<AcceptedSigners<C>, NodeListRejection> {
+        if let Some(pending) = self.next_operator() {
+            return Err(NodeListRejection::OperatorUnresolved {
+                operator: pending.operator,
+            });
+        }
+        let threshold = self.record.operator_set().operator_threshold();
+        let counted = count_signatures(self.record, &self.named, &self.read, &self.passing);
+        let counted_len = u32::try_from(counted.len()).unwrap_or(u32::MAX);
+        if counted_len < threshold {
+            return Err(NodeListRejection::BelowThreshold {
+                counted: counted_len,
+                threshold,
+            });
+        }
+        Ok(AcceptedSigners {
+            assignments: self
+                .record
+                .assignments()
+                .iter()
+                .filter_map(|assignment| self.verified.get(&assignment.operator).copied())
+                .collect(),
+            counted,
+            chains: self.read,
+        })
+    }
+}
+
+/// Step 2 over the one state a reader adopted for each operator: a
+/// [`SignerCheck`] fed from `states`, an operator with no adopted state fed
+/// no chain.
+///
+/// # Errors
+///
+/// As [`SignerCheck::begin`], [`SignerCheck::offer`] and
+/// [`SignerCheck::finish`].
+pub fn accept_adopted(
+    record: &ReceivedNodeListRecord,
+    genesis: &CommittedGenesis,
+    held: &[HostAssignment],
+    states: &AdoptedStates,
+) -> Result<AcceptedSigners<ResolvedState>, NodeListRejection> {
+    let mut check = SignerCheck::begin(record, genesis, held)?;
+    while let Some(pending) = check.next_operator() {
+        let chains = states
+            .get(pending.operator())
+            .cloned()
+            .into_iter()
+            .collect();
+        check.offer(&pending, chains)?;
+    }
+    check.finish()
+}
+
+/// The operator a [`SignerCheck`] takes chains for next. Only
+/// [`SignerCheck::next_operator`] makes one, and [`SignerCheck::offer`]
+/// refuses one it did not name for the operator it takes now.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PendingOperator {
+    index: usize,
+    operator: Identifier,
+}
+
+impl PendingOperator {
+    /// The operator whose chains the caller reads.
+    #[must_use]
+    pub const fn operator(&self) -> &Identifier {
+        &self.operator
+    }
+}
+
+/// The named signatures of `record` that count: each once, under the host
+/// key its assignment names, where any chain of its operator that passed
+/// that assignment lists the key `Current` at its head.
+fn count_signatures<C: ChainView>(
+    record: &ReceivedNodeListRecord,
+    named: &[(usize, HostAssignment)],
+    read: &BTreeMap<Identifier, Vec<C>>,
+    passing: &BTreeMap<Identifier, Vec<usize>>,
+) -> Vec<(Identifier, [u8; 33])> {
+    let record_digest = record.node_list_digest();
+    let mut counted: Vec<(Identifier, [u8; 33])> = Vec::new();
+    for (at, assignment) in named {
+        let Some(sig) = record.record_sigs().get(*at) else {
+            continue;
+        };
+        let held_chains = read.get(&sig.operator).map_or(&[][..], Vec::as_slice);
+        let counts_once = passing.get(&sig.operator).is_some_and(|indices| {
+            indices.iter().any(|index| {
+                held_chains.get(*index).is_some_and(|chain| {
+                    counts(sig, &record_digest, &assignment.host_key, chain, None)
+                })
+            })
+        });
+        if counts_once {
+            counted.push((sig.operator, sig.host_key));
+        }
+    }
+    counted
+}
+
+/// A node list a party accepted under §9.6.3: the record, its sequence and
+/// URLs, and the genesis it was accepted under. Only [`RefreshRun`] and
+/// [`NodeListState::decode`] construct it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedNodeList {
+    record: ReceivedNodeListRecord,
+    genesis: CommittedGenesis,
+}
+
+impl AcceptedNodeList {
+    /// The record's sequence.
+    #[must_use]
+    pub const fn sequence(&self) -> u64 {
+        self.record.sequence()
+    }
+
+    /// The record's URLs, in ascending byte order.
+    #[must_use]
+    pub fn urls(&self) -> &[NodeUrl] {
+        self.record.urls()
+    }
+
+    /// The record's `node_list_digest`.
+    #[must_use]
+    pub const fn node_list_digest(&self) -> [u8; 32] {
+        self.record.node_list_digest()
+    }
+
+    /// The node-list context's `genesis_hash`.
+    #[must_use]
+    pub const fn genesis_hash(&self) -> &[u8; 32] {
+        self.genesis.genesis_hash()
+    }
+
+    /// The accepted record.
+    #[must_use]
+    pub const fn record(&self) -> &ReceivedNodeListRecord {
+        &self.record
+    }
+}
+
+/// An operator's adopted head, persisted as its floor for later launches
+/// (§9.6.3 step 3), and its current assignment in the node-list context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperatorFloor {
+    /// The preimage digest of the adopted head.
+    pub head: [u8; 32],
+    /// The adopted head's sequence.
+    pub sequence: u64,
+    /// The operator's current assignment as the last accepted record
+    /// carried it.
+    pub assignment: Option<HostAssignment>,
+}
+
+/// What a party holds of the node list between refreshes and launches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeListState {
+    adopted: Option<AcceptedNodeList>,
+    operators: BTreeMap<Identifier, OperatorFloor>,
+}
+
+impl NodeListState {
+    /// The list the party adopted, or `None` where it holds none.
+    #[must_use]
+    pub const fn adopted(&self) -> Option<&AcceptedNodeList> {
+        self.adopted.as_ref()
+    }
+
+    /// Each operator's persisted floor.
+    #[must_use]
+    pub const fn operators(&self) -> &BTreeMap<Identifier, OperatorFloor> {
+        &self.operators
+    }
+}
+
+#[cfg(test)]
+mod tests;
