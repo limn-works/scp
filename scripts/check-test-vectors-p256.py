@@ -121,6 +121,14 @@ FOREIGN: dict[str, tuple[str, frozenset[str]]] = {
         "the root 0xFF02 extension's canonical-bytes KAT, pinned by this file's own tests",
         frozenset({"622a77f585d7e1b4"}),
     ),
+    "crates/scp-protocol/src/context/params.rs": (
+        "ContextParams::TEST_METADATA_KEY, the for_test fixture's context metadata key",
+        frozenset({"098092733757e581"}),
+    ),
+    "crates/scp-protocol/src/context/params/wire/tests.rs": (
+        "ContextParams::TEST_METADATA_KEY, the for_test fixture's context metadata key",
+        frozenset({"098092733757e581"}),
+    ),
     "crates/scp-crypto/src/p256.rs": (
         "RFC 6979 A.2.5, RFC 7515 A.3, the ECDH vector, P-256 constants",
         frozenset(
