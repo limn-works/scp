@@ -3334,7 +3334,7 @@ Baseline frame body: 3044 bytes, SHA-256
 
 ### Vector 112: a close notice
 
-Vector 111's context closes by its TTL close at chain position 3, the Commit after the founding Commit, sent in epoch 1 by the context leaf at leaf index 0. The item is not a Commit any member could merge: its two MLS-encrypted fields are fixed bytes, `encrypted_sender_data` the fixture "encrypted sender data" and the content ciphertext SHA-256(`SCP test vector private message ciphertext`) twice. `group_id` is SHA-256("SCP-MLS-GROUP-ID-V1:" ‖ `genesis_hash` ‖ `context_metadata_key`) over Vector 111's genesis record and `c` (`05-contexts.md` §5.16.2, "Start"), the governance-leaf key the first 16 bytes of SHA-256(`SCP test vector governance leaf key`) in place of the exporter output, and the block nonce the first 12 bytes of SHA-256(`SCP test vector governance leaf nonce`). The vector covers the governance block, the item, its chain entry, the notice, its seal, and check 11's replay: the generator opens the seal, reads `group_id` and `epoch` from the item, rebuilds the block's additional data, opens the block under the notice's key, checks the zero padding and the canonical body, finds exactly one `ContextExpired` leaf, and checks that a key with one bit changed fails the AEAD check. The seal's salt is the fixture "close notice seal salt".
+Vector 111's context closes by its TTL close at chain position 3, the Commit after the founding Commit, sent in epoch 1 by the context leaf at leaf index 0. The item is not a Commit any member could merge: its two MLS-encrypted fields are fixed bytes, `encrypted_sender_data` the fixture "encrypted sender data" and the content ciphertext SHA-256(`SCP test vector private message ciphertext`) twice. `group_id` is SHA-256("SCP-MLS-GROUP-ID-V1:" ‖ `genesis_hash` ‖ `context_metadata_key`) over Vector 111's genesis record and `c` (`05-contexts.md` §5.16.2, "Start"), the governance-leaf key the first 16 bytes of SHA-256(`SCP test vector governance leaf key`) in place of the exporter output, and the block nonce the first 12 bytes of SHA-256(`SCP test vector governance leaf nonce`). The vector covers the governance block, the item, its chain entry, the notice, its seal, and check 11's replay: the generator opens the seal, reads `group_id` and `epoch` from the item, rebuilds the block's additional data, opens the block under the notice's key, checks the zero padding and the canonical body, finds exactly one `ContextExpired` leaf, and checks that a key with one bit changed fails the AEAD check. The notice travels in one blob, so it is sealed as `0x00 ‖ notice` (`05-contexts.md` §5.16.7, "Records larger than one blob"), and the replay reads the notice after that form byte. The seal's salt is the fixture "close notice seal salt". The block body and the chain entry are printed in full, so an implementation rebuilds the item from them and the fixtures.
 
 A vector built from the Rust implementation must cover what this one cannot: a TTL-close Commit of a group its context leaf founded, processed by a second member, with the governance-leaf key taken from that group's MLS exporter before the merge and the notice built from that member's state; and the founding Commit's item at position 2, whose `entry_digest_2` replaces Vector 103's fixture.
 
@@ -3346,7 +3346,13 @@ ContextExpired, sequence 4 (256 bytes):
   65366338373764363036623061363165306231323532ce6553ff100491c40691ce6553ff10dc0020450b5662ccf7cc80cc9d7272ccd06874cca4ccd7cca6cce5
   cced05cca74fcce4ccf1ccdb05ccc61b014e501cccb12bc440000000000000000000000000000000000000000000000000000000000000000000000000000000
   00000000000000000000000000000000000000000000000000a423637478c4200000000000000000000000000000000000000000000000000000000000000000
-block body: 264 bytes; block additional data:
+block body (264 bytes):
+  94c09091c5010099ae436f6e7465787445787069726564d9446374782d6338303538393461353131646530363065323239303933363033633263326561636162
+  3130666166366265366338373764363036623061363165306231323532ce6553ff100491c40691ce6553ff10dc0020450b5662ccf7cc80cc9d7272ccd06874cc
+  a4ccd7cca6cce5cced05cca74fcce4ccf1ccdb05ccc61b014e501cccb12bc4400000000000000000000000000000000000000000000000000000000000000000
+  0000000000000000000000000000000000000000000000000000000000000000a423637478c42000000000000000000000000000000000000000000000000000
+  0000000000000090
+block additional data:
   534350470100000020a66f23318d38b2cc12a20a25bea0845ca7620695c3eb6c6254dfb7f74a7be199000000000000000100000000
 governance block: 32805 bytes, SHA-256
   0xa1c8c4a218a33e9f6e4e7121e09cdc04cd98c8f6002df2632b834e81ecbd03d7
@@ -3357,12 +3363,20 @@ entry_digest_3:
   0x6e4af001b891394695125ddcb0889ae88abb13aa7471bf10d27d1ed6de074c7b
 chain entry: 430 bytes, SHA-256
   0xbb425ff681018146c81275a68aea4f24da037209f7b1a745dc0ca29d4f455ca4
+chain entry (430 bytes):
+  36fdc5571e7567818d59a3dec5de6ba1465f22322c24af575034b61fd04be9cd000000000000000357bf21f5b8d14cc3739959f6a36cf10bd677f7e514a549ac
+  23b353adf6a3f1cbe44033964f27d0246091c804c8a851cd71f911fa6b1ca4ee762f61297f66aac100000002142516f4db11b332ec8b26c5c241726e66993f9e
+  473589bcd0bfff073143cd4003ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c97baa60666438799244bdc285f830059f419b35
+  a0918eb77771e493217b2fbc080101f91b160da76245031af3befccae0676cd9d1408b28baeb0d1c3ad35e89250662be847afac2f70314d6c2e4f60728e59366
+  8ded1c4e4df52de98ef4f1cf88441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d239103c68778428c14523e6b1ee0a0e46dfb3097cb
+  cb385e485ce12908de822877d25e9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1a7b4f1decaa18416eb0ab35955737a4c6245
+  5a807dc68f196dc57289d1e088673f19e2ba9181f2ade4bb8e2cb610e55e396ca236c8463ce2e938f50feb425e49
 notice: 33841 bytes, SHA-256
   0x48bdc9bd1f60576241d74248a085f7b5153235a6048b88bd7cded9994131c121
 seal key:
   0xc9647da5d8394e33a8a24f86346978596cba87393925ae47f11b14fb3c9eb195
-sealed notice: 33889 bytes, SHA-256
-  0x8aa62591483f460a236716b1d8c910b09406f4e00238ad2919544cff70bf0784
+sealed notice 0x00 ‖ notice: 33890 bytes, SHA-256
+  0xf0d56f06a6653304d8f59cd79a0a5f7685e7929a0210fd6da41ce57a6f9a5137
 ```
 
 ### Vector 113: founding evidence over an off-shape baseline
@@ -3412,11 +3426,11 @@ leaf_hash:
 
 ## 25.39 Join-Time Keys, Head Routes, Large Records, Context Records and Proofs (`05-contexts.md` §5.16.3, §5.16.6, §5.16.7; `09-security-model.md` §9.5, §9.9.3, §9.18.11)
 
-Both vectors use §25.37's context. `genesis_hash` is Vector 101's, `join_key` is the fixture "join key" that Vector 111 commits, and every other 32-byte input named "fixture" is SHA-256 of `"SCP test vector "` followed by the label in quotes. The generator computes `genesis_hash`, the genesis record and `c` by calling Vector 101's and Vector 111's own functions, so a change to the genesis construction reaches both vectors.
+Its vectors use §25.37's context. `genesis_hash` is Vector 101's, `join_key` is the fixture "join key" that Vector 111 commits, and every other 32-byte input named "fixture" is SHA-256 of `"SCP test vector "` followed by the label in quotes. The generator computes `genesis_hash`, the genesis record and `c` by calling Vector 101's and Vector 111's own functions, so a change to the genesis construction reaches every vector here.
 
-### Vector 119: the join-time key, its six seals and its grant
+### Vector 119: the join-time key, its eight seals and its grant
 
-`join_key_hash` = SHA-256(`"SCP-CONTEXT-JOIN-KEY-V1:"` ‖ `join_key`) and `head_route` = SHA-256(`"SCP-CONTEXT-HEADS-V1:"` ‖ `join_key` ‖ `genesis_hash`). Each label `L` of the six seals HEAD, DIVERGENCE, RESUBMIT, EVIDENCE, FOUNDING and CLOSE seals the 29 ASCII bytes "SCP test vector sealed record" under the salt fixture "seal salt `l`", where `l` is `L` in lower case: the seal key is HKDF-SHA256(salt, `join_key`, `"SCP-CONTEXT-L-SEAL-V1"`, 32), and the sealed value is salt ‖ AES-256-GCM(seal key, nonce 0^96, aad = `genesis_hash`, plaintext), 77 bytes.
+`join_key_hash` = SHA-256(`"SCP-CONTEXT-JOIN-KEY-V1:"` ‖ `join_key`) and `head_route` = SHA-256(`"SCP-CONTEXT-HEADS-V1:"` ‖ `join_key` ‖ `genesis_hash`). Each label `L` of the eight seals HEAD, DIVERGENCE, RESUBMIT, EVIDENCE, FOUNDING, CLOSE, REATTEST and MISCONDUCT seals the 29 ASCII bytes "SCP test vector sealed record" under the salt fixture "seal salt `l`", where `l` is `L` in lower case: the seal key is HKDF-SHA256(salt, `join_key`, `"SCP-CONTEXT-L-SEAL-V1"`, 32), and the sealed value is salt ‖ AES-256-GCM(seal key, nonce 0^96, aad = `genesis_hash`, plaintext), 77 bytes.
 
 The grant seals `join_key` to the joiner "genesis operator member" at `p_add` 3. The recipient key, standing for the `0xFF01` key of the joiner's leaf, is the §25.2 reference key; the HPKE ephemeral key is the §25.2 secondary key. `info` = `"SCP-CONTEXT-JOIN-KEY-GRANT-V1:"` ‖ `genesis_hash` ‖ BE64(3) ‖ joiner, 102 bytes, and `aad` is empty. `join_key_seal` = `enc` (65) ‖ `ct` (48), 113 bytes, under RFC 9180 Base mode with DHKEM(P-256, HKDF-SHA256), HKDF-SHA256 and AES-128-GCM. The generator computes the grant from RFC 9180's key schedule and first reproduces RFC 9180 Appendix A.3.1's `enc` and sequence-0 ciphertext with the same code.
 
@@ -3459,6 +3473,16 @@ CLOSE seal key:
 CLOSE sealed (77 bytes):
   456cb8d548295b12a6573af22381f7d504f7bf0c44be01dcbf98dab11b0ab3fc1734b1e5f9ceaa278e5e26e500b06de36afa73bf0f244ebe1da33f68686bb0c5
   9cba9d2946b11ba2741cab7987
+REATTEST seal key:
+  0xd7df77070d9afd296f9d01a598b10d50ccdcd7879b42b8960e885c9dea4c8420
+REATTEST sealed (77 bytes):
+  e8556d575c1eb2eb447b265601359c36aa4840988a081a81e49ef659ef1c4967d179095afd3fa89b0b0b7de6fd7ed88500c1547e415947e32957650bb7c1599a
+  7aa5ca58cde5077dae77fc6b93
+MISCONDUCT seal key:
+  0x7cac410acd27d0e366905a7cf96774e9a046999e6575fe2923aba156944437cb
+MISCONDUCT sealed (77 bytes):
+  9ad7e09756a81ac23293857c8f48cb1c4a500896fd02b424cfbce75ea1e564bde18f281b45f885b9cf6519beaf62f592762309f8e588e636dcac3ec968d3ec6b
+  dea70344b6b841e5879e90ae07
 joiner:
   0x142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40
 recipient public key:
@@ -3506,6 +3530,49 @@ first blob 0x01 ‖ BE32(len A) ‖ A ‖ manifest: 2864 bytes, SHA-256
   0xdf23c0cfb532cdc13c1ca9b4ad86ef9634c230d9b566598b0be915c4e8b17af4
 sealed first blob: 2912 bytes, SHA-256
   0xe154588b7c6276ba5f1f9b5466110170e7a20196ad7d938b4857d58d9d4fec33
+```
+
+### Vector 121: a head record and a divergence post
+
+The head record (`05-contexts.md` §5.16.7, "Heads") names position 3 of Vector 111's context: `entry_digest` is Vector 112's `entry_digest_3`, `last_sent_sequence` is 7, `member` is the member operator "genesis operator member", `leaf_index` is 1, and `key_state_head` is the fixture "member genesis head", which Vector 101 gives the member operator. The §25.2 secondary key, the member operator's `#active` key in Vector 101, signs `head_digest` = SHA-256(`"SCP-CONTEXT-HEAD-V1:"` ‖ `genesis_hash` ‖ BE64(3) ‖ `entry_digest_3` ‖ BE64(7) ‖ `member` ‖ BE32(1) ‖ `key_state_head`). `e` is Vector 112's 430-byte chain entry, so the record is 180 + 4 + 430 = 614 bytes. The divergence post ("Divergence post") is BE32(430) ‖ `e`, 434 bytes. Each is sealed as `0x00 ‖ R` under its head-route label, HEAD and DIVERGENCE, with the salt fixtures "head record seal salt" and "divergence post seal salt".
+
+```
+head record head_digest:
+  0xc8bebdb82a8f58190ebef291f5f71afe0abb0320be222ea4229001254513c20a
+head record signature:
+  b870da60bbdc9c32be4d4b9e6f8fcceedcbf39da9b2739ae9dd4beb5195adbb50aee376d1f51bf4a45dab2035fbf6d285ddfbed5cab080d6058bf2a007be728d
+head record (614 bytes):
+  00000000000000036e4af001b891394695125ddcb0889ae88abb13aa7471bf10d27d1ed6de074c7b0000000000000007142516f4db11b332ec8b26c5c241726e
+  66993f9e473589bcd0bfff073143cd40000000017baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc08b870da60bbdc9c32be4d4b9e
+  6f8fcceedcbf39da9b2739ae9dd4beb5195adbb50aee376d1f51bf4a45dab2035fbf6d285ddfbed5cab080d6058bf2a007be728d000001ae36fdc5571e756781
+  8d59a3dec5de6ba1465f22322c24af575034b61fd04be9cd000000000000000357bf21f5b8d14cc3739959f6a36cf10bd677f7e514a549ac23b353adf6a3f1cb
+  e44033964f27d0246091c804c8a851cd71f911fa6b1ca4ee762f61297f66aac100000002142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff07
+  3143cd4003ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c97baa60666438799244bdc285f830059f419b35a0918eb77771e493
+  217b2fbc080101f91b160da76245031af3befccae0676cd9d1408b28baeb0d1c3ad35e89250662be847afac2f70314d6c2e4f60728e593668ded1c4e4df52de9
+  8ef4f1cf88441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d239103c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908
+  de822877d25e9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1a7b4f1decaa18416eb0ab35955737a4c62455a807dc68f196dc5
+  7289d1e088673f19e2ba9181f2ade4bb8e2cb610e55e396ca236c8463ce2e938f50feb425e49
+head record sealed under HEAD (663 bytes):
+  3af879e7a98b6ea854bda2f3d065c4e8268922349d6bf20d31627febb3ecae138340a153186e634371b461b4ea77bd09a0de57ba958ffb1b7571c51328fe148d
+  93b348002b47fd868698b8406048294406ae7078bf9ce0a5ad7f89de790545d4a5c2b568657d7a101dc4abb953ee5d5fd49be33ae4309523fd36b900e3255585
+  bc6a032838dbaf329ccc09e54001119aac7b25442d8ef29d05b8b89774d66abd8e0ee6ffbfb946e937f648d14020d6c9e94c96a44a0a5f0d070d0aa0be0c0c57
+  0e9d25f0f63f25db33828e1ede89f8c10d31d45e7b4e8fc8786552f2e1606b39c86c4838f39fd7b350897cc524fee611d548d1211f561dd80fda91a14f5ed82e
+  22d08230c592ae428bdcf7e68748d765fa7006aa4c6fb416aeab403b8274881b45a7223394519651b80de45417b55f4918344c72c1799cec79476de0dbf3ebff
+  8bdd70375b00ee6e90bbe12783b272bf8f3d069deba6e8ee72d2970f48f151e31b945db508437bfe51681ea62b0b1f7234a2e509b7e524df9ef34496a8d9268b
+  6cecb3753b735a7f62f1a49c44b3acb8541dae5ec765951d80d20cddf7e2157e6e68f4259a0d17776dddba03abdc91979a2179ba05c22d5dc29a9e1fc0a6253d
+  d9d316dfdfe95bdcfdb8749297b911d304cb34f1e4602a14752326a61c5a18abef2cfb1c2feea448e9031d0d369ee46e7d75d7480ace80d2e7b95edc3c32191f
+  47a25d92ee02b445b94591a9de62c394c47e6138eecbf8db0e0e3118f6c12bc804ec2e5a0b1b605d4820d2c11c09fb470fcbca382c688e900049fb819484dd32
+  9018f4c75e3b9916fe3b49b8de6f727c3df2bdb27b6fb57d340fc7fac8806afcf987dfb193e65c8d1bd7cef5a5f6c0814df71ea5161dc23594c6b42fbfa5b4dd
+  8f3ea824f571b41dd5796dd0c3d9f7e9b3d85383330a56
+divergence post sealed under DIVERGENCE (483 bytes):
+  eff40322c358fae15b318517a76b601b5e886f104dc856cbe269293c63dbd166207d4fe4fe23f5979992e29f522298dc47823ad7ccf1de6dd9be1e1120186c94
+  f583d0697aeb6e764968cc9a9ebebdc3e6894cb8656e415674b7e38c4e4ebb82e6fc4236314d3006e1f8f3a9b8317cae9f8f115ec042e28af077214722482d91
+  12ace4205685498c8d17fb839b9b8c8fcd7d9e477e20108bb2def84d8c78b58a0ce3aff6fc8f3628684201d53770195609d9047fb4856dc0d5a2b9cf343bc5fe
+  e0efddb0ac0b99d5c030e4e7ca7371da75c4c39d2e798db106f3e5e14c1730e637f5dca931f7bc4a087a3c219063e00622b84834c7d99cb8ffa78dc60a5c76df
+  767b48c7446846293c38ed6f70702a5c7f78b06b3c082a5088d6c93daef67937cc00f3a273559104b944d15df5a88ccfb48b9bfa2c14f508583107d900b37a01
+  95f2738d77d61cc7dc2e7cf802c3207f299c772f877d89890013b50bf3b2eb14fe1fe036b00f86fc991c72af7cffc0752da28e433825eb24800c735de3085068
+  25088c68813586f54e57679922b98c64990ae5fae3a2547ba1d09d0cf82e38f625d33b01fb9b3d2d1ab56a00ebbf2dbd9ce65345d587f871d120a5f02149bb24
+  2df0a32ca92a41fdc5a7a416f1e89055ef4b0eb6e32a374eb4f89d91138883eb879202
 ```
 
 ## 25.38 Submissions, Record Signatures, Answers and Address Records (`05-contexts.md` §5.16.5, §5.16.7)

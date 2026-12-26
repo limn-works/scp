@@ -1,16 +1,20 @@
 //! Tests of the head-route records, their seal and the head-route reader
-//! (`05-contexts.md` §5.16.7; spec 25 Vectors 103, 112, 119 and 121).
+//! (`05-contexts.md` §5.16.7; spec 25 Vectors 103, 112 and 121).
 
 use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::KeyCondition;
 
 use super::*;
 use crate::context::chain::{ChainEntry, ChainEntryFields, RECORD_SIG_LEN, RecordSig};
+use crate::context::join_key::JoinKeySeal;
 use crate::context::record_carrier::{
     CarrierRead, CarrierRecord, MAX_RECORD_CHUNK_BYTES, PostedRecord, ReadPost,
 };
 use crate::context::submission::MAX_ITEM_BYTES;
-use crate::context::test_fixtures::{TestOperator, fixture, fixture_key, two_operators};
+use crate::context::test_fixtures::{
+    SECONDARY_SCALAR, TestOperator, VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_MEMBER_ASSIGNMENT,
+    fixture, fixture_key, scalar_key, spec_bytes, two_operators, vector_101_genesis_hash,
+};
 use crate::test_kel::{Identity, TestResult, incept, key, point};
 
 /// A chain entry at `position` of the context `genesis_hash` with `count`
@@ -1234,6 +1238,244 @@ fn close_notice_chunk_opens_under_no_head_route_label() -> TestResult {
             posted: CarrierKind::CloseNotice,
             read: CarrierKind::FoundingEvidence,
         })
+    );
+    Ok(())
+}
+
+/// Spec 25 Vector 112's `entry_digest_3`.
+const VECTOR_112_ENTRY_DIGEST_3: &str =
+    "6e4af001b891394695125ddcb0889ae88abb13aa7471bf10d27d1ed6de074c7b";
+
+/// Spec 25 Vector 101's member operator, "genesis operator member".
+const VECTOR_101_MEMBER: &str = "142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40";
+
+fn array32(hex_value: &str) -> TestResult<[u8; 32]> {
+    Ok(hex::decode(hex_value)?
+        .try_into()
+        .map_err(|_| "not 32 bytes")?)
+}
+
+/// `0x00 ‖ record` sealed under `label` with the salt fixture `salt`, as
+/// the generator seals it.
+fn sealed_single(label: SealLabel, salt: &str, record: &[u8]) -> TestResult<Vec<u8>> {
+    let key = fixture_key();
+    let mut plaintext = vec![0x00];
+    plaintext.extend_from_slice(record);
+    Ok(
+        JoinKeySeal::new(&key, vector_101_genesis_hash()?).seal_with_fixed_salt(
+            label,
+            &fixture(salt),
+            &plaintext,
+        )?,
+    )
+}
+
+/// Spec 25 Vector 121's head record: its fields, its `head_digest`, its
+/// signature under the §25.2 secondary key, its bytes, and its seal.
+#[test]
+fn head_record_matches_vector_121() -> TestResult {
+    let genesis_hash = vector_101_genesis_hash()?;
+    let bytes = spec_bytes("head record (614 bytes):")?;
+    assert_eq!(bytes.len(), 614);
+    let record = HeadRecord::decode(genesis_hash, &bytes)?;
+    let fields = record.fields();
+    assert_eq!(fields.position, 3);
+    assert_eq!(fields.entry_digest, array32(VECTOR_112_ENTRY_DIGEST_3)?);
+    assert_eq!(fields.last_sent_sequence, 7);
+    assert_eq!(fields.member.as_bytes(), &array32(VECTOR_101_MEMBER)?);
+    assert_eq!(fields.leaf_index, 1);
+    assert_eq!(fields.key_state_head, fixture("member genesis head"));
+    assert_eq!(
+        hex::encode(fields.head_digest()),
+        "c8bebdb82a8f58190ebef291f5f71afe0abb0320be222ea4229001254513c20a"
+    );
+    assert_eq!(
+        record.entry().encode(),
+        spec_bytes("chain entry (430 bytes):")?
+    );
+    assert_eq!(record.entry().entry_digest(), fields.entry_digest);
+    let member_key = scalar_key(SECONDARY_SCALAR)?;
+    verify_prehash_strict(
+        &member_key.public_key(),
+        &fields.head_digest(),
+        record.signature(),
+    )?;
+    assert_eq!(
+        sign_prehash_rfc6979(&member_key, &fields.head_digest())?,
+        *record.signature()
+    );
+    assert_eq!(
+        record.signature()[..],
+        spec_bytes("head record signature:")?[..]
+    );
+    assert_eq!(record.encode(), bytes);
+    let sealed = sealed_single(SealLabel::Head, "head record seal salt", &bytes)?;
+    assert_eq!(
+        sealed,
+        spec_bytes("head record sealed under HEAD (663 bytes):")?
+    );
+    let key = fixture_key();
+    let HeadRouteRecord::Head(read) =
+        HeadRouteSeal::new(&key, genesis_hash).open_head_route_blob(&sealed)?
+    else {
+        return Err("Vector 121's head record read as another kind".into());
+    };
+    assert_eq!(read, record);
+    Ok(())
+}
+
+/// Spec 25 Vector 121's divergence post: `BE32(430) ‖ e` and its seal.
+#[test]
+fn divergence_post_matches_vector_121() -> TestResult {
+    let entry_bytes = spec_bytes("chain entry (430 bytes):")?;
+    let post = DivergencePost::new(ReceivedChainEntry::decode(&entry_bytes)?);
+    let bytes = post.encode();
+    assert_eq!(bytes.len(), 434);
+    assert_eq!(bytes[..4], 430u32.to_be_bytes());
+    assert_eq!(bytes[4..], entry_bytes[..]);
+    let sealed = sealed_single(SealLabel::Divergence, "divergence post seal salt", &bytes)?;
+    assert_eq!(
+        sealed,
+        spec_bytes("divergence post sealed under DIVERGENCE (483 bytes):")?
+    );
+    let key = fixture_key();
+    let HeadRouteRecord::Divergence(read) =
+        HeadRouteSeal::new(&key, vector_101_genesis_hash()?).open_head_route_blob(&sealed)?
+    else {
+        return Err("Vector 121's divergence post read as another kind".into());
+    };
+    assert_eq!(read, post);
+    Ok(())
+}
+
+/// Spec 25 Vector 103: the 160 bytes decode and encode back, the digest is
+/// the vector's, and the signature verifies under the §25.2 reference key.
+#[test]
+fn founding_confirmation_matches_vector_103() -> TestResult {
+    let bytes = spec_bytes("founding_confirmation (160 bytes):")?;
+    let confirmation = FoundingConfirmation::decode(&bytes)?;
+    assert_eq!(confirmation.encode()[..], bytes[..]);
+    assert_eq!(
+        confirmation.entry_digest_2,
+        fixture("founding entry digest 2")
+    );
+    assert_eq!(confirmation.key_state_head, fixture("admin genesis head"));
+    let digest = confirmation.founding_digest(&vector_101_genesis_hash()?);
+    assert_eq!(
+        hex::encode(digest),
+        "47a7670135cadb298848e66ddb734ee16d43623f7dbd991f80df6130af962a3e"
+    );
+    let admin_key = scalar_key(crate::context::test_fixtures::REFERENCE_SCALAR)?;
+    verify_prehash_strict(&admin_key.public_key(), &digest, &confirmation.signature)?;
+    Ok(())
+}
+
+/// RFC 9420 §2.1.2's variable-length size, then `data`.
+fn mls_opaque(data: &[u8]) -> TestResult<Vec<u8>> {
+    let len = u32::try_from(data.len())?;
+    let mut out = match len {
+        0..64 => vec![u8::try_from(len)?],
+        64..16_384 => (0x4000 | u16::try_from(len)?).to_be_bytes().to_vec(),
+        _ => (0x8000_0000 | len).to_be_bytes().to_vec(),
+    };
+    out.extend_from_slice(data);
+    Ok(out)
+}
+
+/// Vector 112's item, rebuilt as the generator builds it from the printed
+/// block body and additional data and the fixtures.
+fn vector_112_item(leaf_key: &[u8; 16]) -> TestResult<Vec<u8>> {
+    use aes_gcm::aead::{Aead, Payload};
+    use aes_gcm::{Aes128Gcm, KeyInit, Nonce};
+    let body = spec_bytes("block body (264 bytes):")?;
+    let aad = spec_bytes("block additional data:")?;
+    let group_id = spec_bytes("group_id:")?;
+    let mut plaintext = u32::try_from(body.len())?.to_be_bytes().to_vec();
+    plaintext.extend_from_slice(&body);
+    plaintext.resize(32_768, 0);
+    let nonce = &Sha256::digest(b"SCP test vector governance leaf nonce")[..12];
+    let sealed_block = Aes128Gcm::new(leaf_key.into())
+        .encrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: &plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| "AES-128-GCM refused the block")?;
+    let mut block = b"SCPG\x01".to_vec();
+    block.extend_from_slice(nonce);
+    block.extend_from_slice(&u32::try_from(sealed_block.len())?.to_be_bytes());
+    block.extend_from_slice(&sealed_block);
+    assert_eq!(block.len(), 32_805);
+    let mut mls = vec![0x00, 0x01, 0x00, 0x02];
+    mls.extend_from_slice(&mls_opaque(&group_id)?);
+    mls.extend_from_slice(&1u64.to_be_bytes());
+    mls.push(0x03);
+    mls.extend_from_slice(&mls_opaque(&block)?);
+    mls.extend_from_slice(&mls_opaque(&fixture("encrypted sender data"))?);
+    let ciphertext = Sha256::digest(b"SCP test vector private message ciphertext");
+    mls.extend_from_slice(&mls_opaque(
+        &[ciphertext.as_slice(), ciphertext.as_slice()].concat(),
+    )?);
+    let mut item = vec![0x03];
+    item.extend_from_slice(&12u32.to_be_bytes());
+    item.extend_from_slice(&[0u8; 12]);
+    item.extend_from_slice(&u32::try_from(mls.len())?.to_be_bytes());
+    item.extend_from_slice(&mls);
+    Ok(item)
+}
+
+/// Spec 25 Vector 112's close notice: the item rebuilt from the printed
+/// block body, its item hash, the entry and notice hashes, each accessor,
+/// and the notice sealed as `0x00 ‖ notice` under CLOSE.
+#[test]
+fn close_notice_matches_vector_112() -> TestResult {
+    let mut leaf_key = Zeroizing::new([0u8; 16]);
+    leaf_key.copy_from_slice(&Sha256::digest(b"SCP test vector governance leaf key")[..16]);
+    let item = vector_112_item(&leaf_key)?;
+    assert_eq!(item.len(), 32_975);
+    let mut item_preimage = b"SCP-CONTEXT-ITEM-V1:\x10".to_vec();
+    item_preimage.extend_from_slice(&item);
+    assert_eq!(
+        hex::encode(Sha256::digest(&item_preimage)),
+        "57bf21f5b8d14cc3739959f6a36cf10bd677f7e514a549ac23b353adf6a3f1cb"
+    );
+    let entry_bytes = spec_bytes("chain entry (430 bytes):")?;
+    assert_eq!(
+        hex::encode(Sha256::digest(&entry_bytes)),
+        "bb425ff681018146c81275a68aea4f24da037209f7b1a745dc0ca29d4f455ca4"
+    );
+    let entry = ReceivedChainEntry::decode(&entry_bytes)?;
+    assert_eq!(hex::encode(entry.entry_digest()), VECTOR_112_ENTRY_DIGEST_3);
+    let assignments = vec![
+        HostAssignment::decode(&hex::decode(VECTOR_111_MEMBER_ASSIGNMENT)?)?,
+        HostAssignment::decode(&hex::decode(VECTOR_111_ADMIN_ASSIGNMENT)?)?,
+    ];
+    let notice = CloseNotice::new(CloseNoticeConfig {
+        entry: entry.clone(),
+        item: ItemBytes::new(&item)?,
+        leaf_key: leaf_key.clone(),
+        sender_leaf_index: 0,
+        assignments: assignments.clone(),
+    })?;
+    let bytes = notice.encode();
+    assert_eq!(bytes.len(), 33_841);
+    assert_eq!(
+        hex::encode(Sha256::digest(&bytes)),
+        "48bdc9bd1f60576241d74248a085f7b5153235a6048b88bd7cded9994131c121"
+    );
+    let decoded = CloseNotice::decode(&bytes)?;
+    assert_eq!(decoded.entry(), &entry);
+    assert_eq!(decoded.item(), &item[..]);
+    assert!(decoded.leaf_key() == &*leaf_key, "leaf_key differs");
+    assert_eq!(decoded.sender_leaf_index(), 0);
+    assert_eq!(decoded.assignments(), &assignments[..]);
+    let sealed = sealed_single(SealLabel::Close, "close notice seal salt", &bytes)?;
+    assert_eq!(sealed.len(), 33_890);
+    assert_eq!(
+        hex::encode(Sha256::digest(&sealed)),
+        "f0d56f06a6653304d8f59cd79a0a5f7685e7929a0210fd6da41ce57a6f9a5137"
     );
     Ok(())
 }

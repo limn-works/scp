@@ -1280,7 +1280,9 @@ mod tests {
     use crate::context::evidence::{Evidence, FoundingCondition, FoundingEvidenceFields};
     use crate::context::head_route::carried_label;
     use crate::context::join_key::{JoinKey, JoinKeySeal};
-    use crate::context::test_fixtures::{fixture, fixture_key, vector_101_genesis_hash};
+    use crate::context::test_fixtures::{
+        fixture, fixture_key, spec_block, vector_101_genesis_hash,
+    };
     use crate::test_kel::TestResult;
 
     fn evidence_seal(key: &JoinKey) -> HeadRouteSeal<'_> {
@@ -2072,22 +2074,6 @@ mod tests {
             Err(CarrierError::NotFoundingEvidence)
         );
         Ok(())
-    }
-
-    /// Spec 25, read for the two inputs of Vector 120 too long to repeat
-    /// here: Vector 101's genesis record and Vector 111's `c`.
-    const SPEC_25: &str = include_str!("../../../../.docs/specs/25-test-vectors.md");
-
-    /// The lines under `header` in spec 25 that carry its two-space indent,
-    /// joined with the indent removed.
-    fn spec_block(header: &str) -> TestResult<String> {
-        let mut lines = SPEC_25.lines().skip_while(|line| *line != header);
-        if lines.next().is_none() {
-            return Err(format!("spec 25 has no line {header:?}").into());
-        }
-        Ok(lines
-            .map_while(|line| line.strip_prefix("  "))
-            .collect::<String>())
     }
 
     /// Founding evidence's seal, EVIDENCE-CHUNK for each chunk and EVIDENCE
