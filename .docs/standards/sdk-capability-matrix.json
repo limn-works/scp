@@ -206,7 +206,8 @@
           "python": true,
           "typescript": true,
           "kotlin": true,
-          "swift": true
+          "swift": true,
+          "notes": "Context creation (spec 05 §5.12.3.5, RCTX-003). Every SDK create type takes a required epochRetention, the governance policy as a tagged union of the four GovernanceModelConfig variants, and the outlet registration policy, none with a default. The creator encodes c, the RFC 8785 bytes of ContextParams, once in builder::create_context (GenesisParams::encode); the context handle, the snapshot and the invitation bundle store those bytes, params_hash is SHA-256 of them, and import, restore and Welcome join parse them with ContextParams::from_wire and never re-encode. The context metadata key is drawn at creation and never crosses a bridge. Creation refuses a non-empty consequence_rules list, a parents entry with a power flag set, a non-empty requires_approval_for, or an on_sever other than preserve_membership, each as CreationFailed. capability_requirements, metadata_visibility and projection_policy keep their genesis values: no GovernanceAction changes them."
         },
         {
           "name": "join",
@@ -382,7 +383,7 @@
           "typescript": true,
           "kotlin": false,
           "swift": true,
-          "notes": "ContextParams now carries optional consequence_rules JSON field (ADR-017, #1531). PyO3, NAPI, and UniFFI bridges parse and persist the field; PyO3/NAPI/UniFFI Swift SDK wrappers expose it via params struct field. Kotlin SDK has no Context wrapper that surfaces ContextParams construction.",
+          "notes": "ContextParams carries an optional consequence_rules JSON field (ADR-017). The PyO3, NAPI and UniFFI bridges parse it and the Python, TypeScript and Swift wrappers expose it as a params field, but spec 05 §5.12.3.5 fixes consequence_rules at [], so creation refuses a non-empty list with CreationFailed (RCTX-003). Kotlin SDK has no Context wrapper that surfaces ContextParams construction.",
           "exemptions": {
             "kotlin": "Kotlin SDK exposes ContextParams via UniFFI generated bindings only; no idiomatic wrapper accepts consequence_rules"
           }
