@@ -32,7 +32,7 @@ mod admission;
 pub mod quota;
 mod selection;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, PoisonError};
 
 use async_trait::async_trait;
@@ -50,7 +50,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 pub use quota::{QuotaClass, QuotaLimit, QuotaLimits};
 
 use admission::Selection;
-use selection::{LogCache, storage_refusal};
+use selection::{Kept, LogCache, storage_refusal};
 
 /// How many identities' replayed key-event logs the store caches.
 const LOG_CACHE_CAPACITY: usize = 1024;
@@ -175,14 +175,17 @@ impl NodePublicRecords {
     }
 
     /// Stores `publish` where `selection` keeps it, charges the retained
-    /// class with what the selection keeps, and deletes every held record
-    /// the selection drops. The record takes the admission counter one above
+    /// class with what the selection keeps, and settles every held record
+    /// ([`settle_held`]). The record takes the admission counter one above
     /// every counter `selection.held` carries (§9.10.12 "Held earliest is
-    /// admission order").
+    /// admission order") and, in the same write, the branch mark the
+    /// selection keeps it under (§9.10.12 "Per-operator branch bound").
     ///
-    /// The arriving record is stored before any held record is deleted, so a
+    /// The arriving record is stored before any held record is settled, so a
     /// failure partway leaves the node holding more than its selection, never
-    /// less; the next write at the routing id deletes the remainder.
+    /// less: a held record left with a branch the arriving record took loses
+    /// it to that record again under the tie rule at the next write here,
+    /// which settles the remainder.
     ///
     /// The caller holds the routing id's [`LockKey::Retained`] lock.
     async fn commit(
@@ -201,12 +204,12 @@ impl NodePublicRecords {
                 "this node already holds the record",
             ));
         }
-        if !selection.kept.contains(&publish.blob_id) {
+        let Some(&branches) = selection.kept.get(&publish.blob_id) else {
             return Err(PublicRecordRefusal::new(
                 code::DID_RECORD_REJECTED,
                 "the record's selection keeps a record this node already holds in its place",
             ));
-        }
+        };
         self.terms
             .quotas
             .charge(QuotaClass::RetainedPublicRecords, selection.kept.len())?;
@@ -238,13 +241,16 @@ impl NodePublicRecords {
                     publish.routing_id,
                     publish.blob_id,
                     publish.recipient_hint,
-                    StoredLifetime::Retained { admission },
+                    StoredLifetime::Retained {
+                        admission,
+                        branches,
+                    },
                     publish.blob,
                 )
                 .await
                 .map_err(|e| storage_refusal("storing the record", &e))?
         };
-        drop_unselected(storage, &selection.held, &selection.kept).await?;
+        settle_held(storage, &selection.held, &selection.kept).await?;
         Ok(stored)
     }
 
@@ -263,21 +269,46 @@ impl NodePublicRecords {
         let _routing = self.locks.lock(LockKey::Retained(routing)).await;
         let service =
             admission::reselect_service_records(storage, &self.logs, identifier, &routing).await?;
-        drop_unselected(storage, &service.held, &service.kept).await
+        settle_held(storage, &service.held, &service.kept).await
     }
 }
 
-/// Deletes every record of `held` that `kept` does not name.
-async fn drop_unselected(
+/// Deletes every record of `held` that `kept` does not name, and rewrites
+/// the branch mark of every one `kept` keeps under another mark: a held
+/// branch another record took leaves it, and a branch no retained chain
+/// lists any more leaves it (§9.10.12 "Per-operator branch bound").
+///
+/// # Errors
+///
+/// `5000` on a storage failure, or when a held record the caller's routing
+/// lock covers is no longer stored as a retained record.
+async fn settle_held(
     storage: &dyn BlobStorage,
     held: &[StoredBlob],
-    kept: &BTreeSet<[u8; 32]>,
+    kept: &Kept,
 ) -> Result<(), PublicRecordRefusal> {
-    for dropped in held.iter().filter(|held| !kept.contains(&held.blob_id)) {
-        storage
-            .delete(&dropped.blob_id)
-            .await
-            .map_err(|e| storage_refusal("deleting a record the selection drops", &e))?;
+    for record in held {
+        match kept.get(&record.blob_id) {
+            None => {
+                storage
+                    .delete(&record.blob_id)
+                    .await
+                    .map_err(|e| storage_refusal("deleting a record the selection drops", &e))?;
+            }
+            Some(&branches) if branches != record.lifetime.branches() => {
+                let rewritten = storage
+                    .set_branches(&record.blob_id, branches)
+                    .await
+                    .map_err(|e| storage_refusal("rewriting a record's branch mark", &e))?;
+                if !rewritten {
+                    return Err(PublicRecordRefusal::internal(
+                        "rewriting a record's branch mark",
+                        &"a held record is no longer stored as a retained record",
+                    ));
+                }
+            }
+            Some(_) => {}
+        }
     }
     Ok(())
 }
@@ -309,13 +340,14 @@ impl PublicRecordStore for NodePublicRecords {
                     admission::admit_service_record(storage, &self.logs, &publish).await?;
                 self.commit(storage, publish, selection).await
             }
-            // Stub — see SCP-399. SCP-394's description deletes the node-list
-            // record that carried a node binding, and no type encodes the
-            // record until SCP-399, so every `0x06` frame is refused here.
-            NodeRecordKind::NodeList => Err(PublicRecordRefusal::new(
-                code::DID_RECORD_REJECTED,
-                "this node admits no node-list record",
-            )),
+            // The node reselects a `scp:nls:` routing id on every write at
+            // it and on no key-event write, so a branch whose host key its
+            // operator dropped stays until the next write here (§9.10.12
+            // "Per-operator branch bound").
+            NodeRecordKind::NodeList => {
+                let selection = admission::admit_node_list(storage, &self.logs, &publish).await?;
+                self.commit(storage, publish, selection).await
+            }
             // Stub — see SCP-374
             NodeRecordKind::KeyPackageSet => Err(PublicRecordRefusal::new(
                 code::KEY_PACKAGE_REJECTED,

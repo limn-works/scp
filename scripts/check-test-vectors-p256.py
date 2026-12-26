@@ -42,6 +42,14 @@ enforces two inclusions:
    so pass a value the generator itself computed wrongly, as it did when it
    hashed the identifier before Vector 41 had set it.
 
+5. Vector 49 is the node-list record of `09-security-model.md` §9.6.3, whose
+   entries are URLs and nothing else: this check fails when the generator
+   emits a `vector_49` label naming a field of the withdrawn layout, whose
+   entries carried node bindings (`binding`, `possession`, `operator_sig`,
+   `url_hash`, `governor`), and when it emits no `vector_49` label at all.
+   Inclusions 1 and 2 would pass such a field, because the spec could print
+   it too.
+
 The check fails when either inclusion finds no candidate at all, so an empty
 generator run or a renamed test file cannot pass it.
 
@@ -442,6 +450,45 @@ def bridge_target_problems(generated: str) -> list[str]:
     return found
 
 
+VECTOR_49_LABEL_RE = re.compile(r"^(vector_49\.[\w.]+) = ", re.MULTILINE)
+# Fields of the withdrawn node-list layout, whose entries carried node
+# bindings (`09-security-model.md` §9.6.3 defines entries as URLs only).
+WITHDRAWN_NODE_LIST_FIELDS = (
+    "binding",
+    "possession",
+    "operator_sig",
+    "url_hash",
+    "governor",
+)
+
+
+def node_list_problems(generated: str) -> list[str]:
+    """Refuses every Vector 49 label that names a field of the withdrawn
+    node-list layout, and a generator run that emits no Vector 49 label."""
+    labels = VECTOR_49_LABEL_RE.findall(generated)
+    if not labels:
+        return ["the generator emits no vector_49 label"]
+    return [
+        f"{label}: a §9.6.3 node-list entry is a URL and carries no {field}"
+        for label in labels
+        for field in WITHDRAWN_NODE_LIST_FIELDS
+        if field in label
+    ]
+
+
+def plant_node_binding(generated: str) -> str:
+    """Adds a withdrawn-layout node binding to Vector 49's first entry, after
+    `vector_49.url_0`."""
+    marker = "vector_49.url_0 = "
+    binding = hashlib.sha256(b"\x00").hexdigest()
+    lines = []
+    for line in generated.splitlines():
+        lines.append(line)
+        if line.startswith(marker):
+            lines.append(f"vector_49.entry_0.binding = 0x{binding}")
+    return "\n".join(lines)
+
+
 def load_rust_tests() -> dict[str, str]:
     """Returns every tracked Rust file by repository path."""
     listed = subprocess.run(
@@ -515,7 +562,11 @@ def self_test(generated: str) -> int:
     """Plants one changed digit per case and requires a report that names the plant."""
     spec = SPEC.read_text(encoding="utf-8")
     rust_tests = load_rust_tests()
-    if problems(generated, spec, rust_tests) or bridge_target_problems(generated):
+    if (
+        problems(generated, spec, rust_tests)
+        or bridge_target_problems(generated)
+        or node_list_problems(generated)
+    ):
         print("self-test: the unmodified tree must pass first", file=sys.stderr)
         return 1
     runs = spec_hex_runs(spec)
@@ -642,6 +693,14 @@ def self_test(generated: str) -> int:
             bridge_target_problems(without_lines(generated, "vector_48.entry_")),
             "emits no vector_48 entry field",
         ),
+        "a withdrawn-layout node binding on a Vector 49 entry": (
+            node_list_problems(plant_node_binding(generated)),
+            "vector_49.entry_0.binding",
+        ),
+        "a generator run that emits no Vector 49 label": (
+            node_list_problems(without_lines(generated, "vector_49.")),
+            "emits no vector_49 label",
+        ),
     }
     missed = [
         name
@@ -664,6 +723,7 @@ def main(argv: list[str]) -> int:
         return 2
     found = problems(generated, SPEC.read_text(encoding="utf-8"), load_rust_tests())
     found += bridge_target_problems(generated)
+    found += node_list_problems(generated)
     for line in found:
         print(line, file=sys.stderr)
     if found:

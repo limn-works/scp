@@ -45,12 +45,13 @@ pub fn system_clock() -> ClockFn {
 /// How long a node keeps a blob (`09-security-model.md` §9.10.12).
 ///
 /// A blob under the shared TTL expires `ttl` seconds after it is stored. The
-/// retained kinds are `scp:did:`, `scp:svc:` and `scp:nls:`, and a node's
-/// admission refuses every `scp:nls:` frame, so only the first two are
-/// stored. A retained record carries no TTL: TTL purge never removes it, and
-/// only the node's public-record selection drops it. It carries the node's admission counter instead, which
-/// every backend persists with it (§9.10.12 "Held earliest is admission
-/// order").
+/// retained kinds are `scp:did:`, `scp:svc:` and `scp:nls:`. A retained
+/// record carries no TTL: TTL purge never removes it, and only the node's
+/// public-record selection drops it. It carries the node's admission counter
+/// instead (§9.10.12 "Held earliest is admission order") and its branch mark
+/// (§9.10.12 "Per-operator branch bound"), which every backend persists with
+/// it in the write that stores it (spec §17.7 "Retained records and the
+/// lifetime filter").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StoredLifetime {
     /// Expires this many seconds after `stored_at`.
@@ -60,6 +61,12 @@ pub enum StoredLifetime {
         /// The order the node admitted the record in at its routing id: one
         /// above every counter the node held there when it stored it.
         admission: u64,
+        /// The branch mark: bit `i` is set when the node's selection keeps
+        /// the record under the branch of its `i`-th `record_sig`. A frame
+        /// carries at most `MAX_OPERATORS` (16) `record_sig`s, so 16 bits
+        /// hold every branch. A kind whose selection keeps no branches
+        /// stores 0.
+        branches: u16,
     },
 }
 
@@ -78,7 +85,17 @@ impl StoredLifetime {
     pub const fn admission(self) -> Option<u64> {
         match self {
             Self::Ttl(_) => None,
-            Self::Retained { admission } => Some(admission),
+            Self::Retained { admission, .. } => Some(admission),
+        }
+    }
+
+    /// The branch mark of a retained record; 0 on a TTL blob, which no
+    /// selection keeps under a branch.
+    #[must_use]
+    pub const fn branches(self) -> u16 {
+        match self {
+            Self::Ttl(_) => 0,
+            Self::Retained { branches, .. } => branches,
         }
     }
 
@@ -97,19 +114,29 @@ impl StoredLifetime {
         }
     }
 
-    /// The lifetime a stored row's `blob_ttl` and `admission` columns read
-    /// back as: a TTL alone is a TTL blob and a counter alone a retained
-    /// record.
+    /// The lifetime a stored row's `blob_ttl`, `admission` and `branches`
+    /// columns read back as: a TTL alone is a TTL blob and a counter alone a
+    /// retained record, which carries the mark.
     ///
     /// # Errors
     ///
-    /// [`StorageError::Internal`] for a row carrying both or neither, which
-    /// no store writes; a damaged row never reads as a record TTL purge
-    /// must keep.
-    pub fn from_columns(ttl: Option<u32>, admission: Option<u64>) -> Result<Self, StorageError> {
+    /// [`StorageError::Internal`] for a row carrying both a TTL and a
+    /// counter or neither, or a TTL row with a branch mark, which no store
+    /// writes; a damaged row never reads as a record TTL purge must keep.
+    pub fn from_columns(
+        ttl: Option<u32>,
+        admission: Option<u64>,
+        branches: u16,
+    ) -> Result<Self, StorageError> {
         match (ttl, admission) {
+            (Some(_), None) if branches != 0 => Err(StorageError::Internal(
+                "a stored TTL blob carries a branch mark".to_owned(),
+            )),
             (Some(ttl), None) => Ok(Self::Ttl(ttl)),
-            (None, Some(admission)) => Ok(Self::Retained { admission }),
+            (None, Some(admission)) => Ok(Self::Retained {
+                admission,
+                branches,
+            }),
             (Some(_), Some(_)) => Err(StorageError::Internal(
                 "a stored blob carries both a TTL and an admission counter".to_owned(),
             )),
@@ -395,6 +422,19 @@ pub trait BlobStorage: Send + Sync {
     /// the blob was found and removed.
     async fn delete(&self, blob_id: &[u8; 32]) -> Result<bool, StorageError>;
 
+    /// Rewrites the branch mark of the retained record `blob_id`
+    /// ([`StoredLifetime::Retained`]'s `branches`), leaving its routing id,
+    /// body, `stored_at` and admission counter as they are (spec §17.7
+    /// "Retained records and the lifetime filter").
+    ///
+    /// Returns `false` when no retained record has that `blob_id`; a TTL
+    /// blob carries no mark and is left untouched.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::Internal`] when the backend fails the write.
+    async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError>;
+
     /// Removes all blobs whose TTL has expired, and no retained blob.
     /// Returns the number of blobs purged.
     async fn purge_expired(&self) -> Result<usize, StorageError>;
@@ -606,6 +646,20 @@ impl BlobStorage for InMemoryBlobStorage {
             .get(blob_id)
             .filter(|entry| !entry.expired(now))
             .map(|entry| entry.stored_blob.clone()))
+    }
+
+    async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
+        let mut blobs = self.blobs.write().await;
+        let Some(entry) = blobs.get_mut(blob_id) else {
+            return Ok(false);
+        };
+        match &mut entry.stored_blob.lifetime {
+            StoredLifetime::Retained { branches: mark, .. } => {
+                *mark = branches;
+                Ok(true)
+            }
+            StoredLifetime::Ttl(_) => Ok(false),
+        }
     }
 
     async fn query(
@@ -908,7 +962,7 @@ impl From<super::local_cache::LocalBlobCache<Self>> for BlobStorageBackend {
 }
 
 /// Dispatch macro — generates a match arm for every `BlobStorageBackend` variant,
-/// forwarding to the inner implementation. Keeps the 7 trait methods DRY.
+/// forwarding to the inner implementation. Keeps the 8 trait methods DRY.
 macro_rules! dispatch {
     ($self:expr, $method:ident ( $($arg:expr),* $(,)? )) => {
         match $self {
@@ -961,6 +1015,10 @@ impl BlobStorage for BlobStorageBackend {
 
     async fn delete(&self, blob_id: &[u8; 32]) -> Result<bool, StorageError> {
         dispatch!(self, delete(blob_id))
+    }
+
+    async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
+        dispatch!(self, set_branches(blob_id, branches))
     }
 
     async fn purge_expired(&self) -> Result<usize, StorageError> {

@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS blobs (
     recipient_hint BYTEA,
     blob_ttl INTEGER,
     admission BIGINT,
+    branches INTEGER NOT NULL DEFAULT 0,
     stored_at BIGINT NOT NULL,
     expires_at BIGINT,
     blob BYTEA NOT NULL
@@ -160,8 +161,8 @@ impl BlobStorage for PostgresBlobStore {
             .map_err(|e| StorageError::Internal(format!("admission counter out of range: {e}")))?;
 
         sqlx::query(
-            "INSERT INTO blobs (blob_id, routing_id, recipient_hint, blob_ttl, admission, stored_at, expires_at, blob) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+            "INSERT INTO blobs (blob_id, routing_id, recipient_hint, blob_ttl, admission, stored_at, expires_at, blob, branches) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
              ON CONFLICT (blob_id) DO UPDATE SET \
                routing_id = EXCLUDED.routing_id, \
                recipient_hint = EXCLUDED.recipient_hint, \
@@ -169,7 +170,8 @@ impl BlobStorage for PostgresBlobStore {
                admission = EXCLUDED.admission, \
                stored_at = EXCLUDED.stored_at, \
                expires_at = EXCLUDED.expires_at, \
-               blob = EXCLUDED.blob",
+               blob = EXCLUDED.blob, \
+               branches = EXCLUDED.branches",
         )
         .bind(blob_id.as_slice())
         .bind(routing_id.as_slice())
@@ -179,6 +181,7 @@ impl BlobStorage for PostgresBlobStore {
         .bind(u64_to_i64(stored_at))
         .bind(lifetime.expires_at(stored_at).map(u64_to_i64))
         .bind(&blob)
+        .bind(i32::from(lifetime.branches()))
         .execute(&self.pool)
         .await
         .map_err(|e| StorageError::Internal(format!("postgres store: {e}")))?;
@@ -197,7 +200,7 @@ impl BlobStorage for PostgresBlobStore {
         let now = self.now();
 
         let row = sqlx::query(
-            "SELECT routing_id, recipient_hint, blob_ttl, admission, stored_at, blob \
+            "SELECT routing_id, recipient_hint, blob_ttl, admission, branches, stored_at, blob \
              FROM blobs WHERE blob_id = $1 AND (expires_at IS NULL OR expires_at > $2)",
         )
         .bind(blob_id.as_slice())
@@ -243,7 +246,7 @@ impl BlobStorage for PostgresBlobStore {
         // runtime value reaches the SQL text and `AssertSqlSafe` asserts nothing
         // a reader cannot check here; every value is a bind parameter.
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT blob_id, recipient_hint, blob_ttl, admission, stored_at, blob \
+            "SELECT blob_id, recipient_hint, blob_ttl, admission, branches, stored_at, blob \
              FROM blobs \
              WHERE routing_id = $1 AND (expires_at IS NULL OR expires_at > $2) \
                AND {} \
@@ -291,6 +294,17 @@ impl BlobStorage for PostgresBlobStore {
             .await
             .map_err(|e| StorageError::Internal(format!("postgres delete: {e}")))?;
 
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
+        let result =
+            sqlx::query("UPDATE blobs SET branches = $2 WHERE blob_id = $1 AND blob_ttl IS NULL")
+                .bind(blob_id.as_slice())
+                .bind(i32::from(branches))
+                .execute(&self.pool)
+                .await
+                .map_err(|e| StorageError::Internal(format!("postgres set branches: {e}")))?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -378,9 +392,12 @@ fn read_lifetime(row: &sqlx::postgres::PgRow) -> Result<StoredLifetime, StorageE
         .map(u64::try_from)
         .transpose()
         .map_err(|e| StorageError::Internal(format!("admission counter out of range: {e}")))?;
+    let branches = u16::try_from(row.get::<i32, _>("branches"))
+        .map_err(|e| StorageError::Internal(format!("branch mark out of range: {e}")))?;
     StoredLifetime::from_columns(
         row.get::<Option<i32>, _>("blob_ttl").map(i32_to_u32),
         admission,
+        branches,
     )
 }
 
@@ -710,7 +727,10 @@ mod tests {
                 routing_id,
                 retained_id,
                 None,
-                crate::native::storage::StoredLifetime::Retained { admission: 0 },
+                crate::native::storage::StoredLifetime::Retained {
+                    admission: 0,
+                    branches: 0,
+                },
                 retained.clone(),
             )
             .await
@@ -741,7 +761,10 @@ mod tests {
         assert_eq!(held.blob, retained);
         assert_eq!(
             held.lifetime,
-            crate::native::storage::StoredLifetime::Retained { admission: 0 }
+            crate::native::storage::StoredLifetime::Retained {
+                admission: 0,
+                branches: 0
+            }
         );
         assert!(storage.get(&ttl_id).await.unwrap().is_none());
     }

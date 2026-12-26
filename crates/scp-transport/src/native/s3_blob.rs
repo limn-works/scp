@@ -82,6 +82,9 @@ const RETAIN_VALUE: &str = "true";
 const RETAIN_KEY: &str = "retain";
 /// The metadata key a retained record's admission counter rides under.
 const ADMISSION_KEY: &str = "admission";
+/// The metadata key a retained record's branch mark rides under; a TTL blob
+/// carries none.
+const BRANCHES_KEY: &str = "branches";
 
 /// The routing-index class segment of a lifetime: `r` retained, `t` TTL.
 const fn class_segment(lifetime: StoredLifetime) -> &'static str {
@@ -139,8 +142,8 @@ fn object_metadata(
 }
 
 /// Writes a blob's lifetime into its object metadata: `blob_ttl` and
-/// `expires_at` for a TTL blob, `retain` and `admission` for a retained
-/// record.
+/// `expires_at` for a TTL blob, `retain`, `admission` and `branches` for a
+/// retained record.
 fn insert_lifetime_metadata(
     metadata: &mut HashMap<String, String>,
     lifetime: StoredLifetime,
@@ -154,9 +157,13 @@ fn insert_lifetime_metadata(
                 stored_at.saturating_add(u64::from(ttl)).to_string(),
             );
         }
-        StoredLifetime::Retained { admission } => {
+        StoredLifetime::Retained {
+            admission,
+            branches,
+        } => {
             metadata.insert(RETAIN_KEY.to_owned(), RETAIN_VALUE.to_owned());
             metadata.insert(ADMISSION_KEY.to_owned(), admission.to_string());
+            metadata.insert(BRANCHES_KEY.to_owned(), branches.to_string());
         }
     }
 }
@@ -164,22 +171,31 @@ fn insert_lifetime_metadata(
 /// Reads a blob's lifetime back from its object metadata.
 ///
 /// An object must carry exactly one of `blob_ttl` and `retain=true`, and an
-/// `admission` counter exactly when it carries `retain=true`; any other
-/// object is refused, so a damaged object never reads as a record TTL purge
-/// must keep.
+/// `admission` counter and a `branches` mark exactly when it carries
+/// `retain=true`; any other object is refused, so a damaged object never
+/// reads as a record TTL purge must keep.
 fn lifetime_from_metadata(
     metadata: &HashMap<String, String>,
 ) -> Result<StoredLifetime, StorageError> {
     let admission = metadata.get(ADMISSION_KEY);
+    let branches = metadata.get(BRANCHES_KEY);
     match (metadata.get("blob_ttl"), metadata.get(RETAIN_KEY)) {
-        (Some(_), None) if admission.is_some() => Err(StorageError::Internal(
-            "metadata carries blob_ttl and an admission counter".to_owned(),
-        )),
+        (Some(_), None) if admission.is_some() || branches.is_some() => {
+            Err(StorageError::Internal(
+                "metadata carries blob_ttl and an admission counter or a branch mark".to_owned(),
+            ))
+        }
         (Some(ttl), None) => Ok(StoredLifetime::Ttl(S3BlobStore::parse_u32(ttl)?)),
         (None, Some(retain)) if retain == RETAIN_VALUE => Ok(StoredLifetime::Retained {
             admission: S3BlobStore::parse_u64(admission.ok_or_else(|| {
                 StorageError::Internal("a retained object carries no admission counter".to_owned())
             })?)?,
+            branches: branches
+                .ok_or_else(|| {
+                    StorageError::Internal("a retained object carries no branch mark".to_owned())
+                })?
+                .parse::<u16>()
+                .map_err(|e| StorageError::Internal(format!("invalid branch mark: {e}")))?,
         }),
         (None, Some(_)) => Err(StorageError::Internal(
             "invalid retain value in metadata".to_owned(),
@@ -730,8 +746,12 @@ impl S3BlobStore {
         let mut routing_metadata = HashMap::new();
         routing_metadata.insert("stored_at".to_owned(), meta.stored_at.to_string());
         match meta.lifetime {
-            StoredLifetime::Retained { admission } => {
+            StoredLifetime::Retained {
+                admission,
+                branches,
+            } => {
                 routing_metadata.insert(ADMISSION_KEY.to_owned(), admission.to_string());
+                routing_metadata.insert(BRANCHES_KEY.to_owned(), branches.to_string());
             }
             StoredLifetime::Ttl(_) => {
                 if let Some(expires_at) = meta.lifetime.expires_at(meta.stored_at) {
@@ -973,6 +993,41 @@ impl BlobStorage for S3BlobStore {
         Ok(true)
     }
 
+    async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
+        let Some(mut metadata) = self.head_blob(blob_id).await? else {
+            return Ok(false);
+        };
+        let lifetime = lifetime_from_metadata(&metadata)?;
+        let StoredLifetime::Retained { admission, .. } = lifetime else {
+            return Ok(false);
+        };
+        let rewritten = StoredLifetime::Retained {
+            admission,
+            branches,
+        };
+        let stored_at = Self::parse_u64(Self::require_metadata(&metadata, "stored_at")?)?;
+        insert_lifetime_metadata(&mut metadata, rewritten, stored_at);
+        // The object copies onto itself with its metadata replaced, so the
+        // body never leaves the store; then the routing index entry, an empty
+        // object, is put again with the new mark.
+        let blob_key = self.blob_key(blob_id);
+        self.client
+            .copy_object()
+            .bucket(&self.bucket)
+            .key(&blob_key)
+            .copy_source(format!("{}/{blob_key}", self.bucket))
+            .metadata_directive(aws_sdk_s3::types::MetadataDirective::Replace)
+            .set_metadata(Some(metadata.clone()))
+            .send()
+            .await
+            .map_err(|e| {
+                StorageError::Internal(format!("S3 metadata rewrite failed for {blob_key}: {e}"))
+            })?;
+        let meta = Self::metadata_from_response(&metadata, None)?;
+        self.write_indexes(&meta, None).await?;
+        Ok(true)
+    }
+
     async fn purge_expired(&self) -> Result<usize, StorageError> {
         let now = self.now();
         let prefix = expiry_list_prefix(&self.prefix);
@@ -1192,7 +1247,10 @@ mod tests {
 
     #[test]
     fn retained_lifetime_writes_retain_admission_and_no_expiry() {
-        let metadata = lifetime_round_trip(StoredLifetime::Retained { admission: 42 });
+        let metadata = lifetime_round_trip(StoredLifetime::Retained {
+            admission: 42,
+            branches: 0,
+        });
         assert_eq!(metadata.get(RETAIN_KEY).map(String::as_str), Some("true"));
         assert_eq!(metadata.get(ADMISSION_KEY).map(String::as_str), Some("42"));
         assert!(!metadata.contains_key("blob_ttl"));
@@ -1308,7 +1366,10 @@ mod tests {
                 routing_id,
                 retained_id,
                 None,
-                crate::native::storage::StoredLifetime::Retained { admission: 0 },
+                crate::native::storage::StoredLifetime::Retained {
+                    admission: 0,
+                    branches: 0,
+                },
                 retained.clone(),
             )
             .await
@@ -1339,7 +1400,10 @@ mod tests {
         assert_eq!(held.blob, retained);
         assert_eq!(
             held.lifetime,
-            crate::native::storage::StoredLifetime::Retained { admission: 0 }
+            crate::native::storage::StoredLifetime::Retained {
+                admission: 0,
+                branches: 0
+            }
         );
         assert!(storage.get(&ttl_id).await.unwrap().is_none());
     }
@@ -1646,7 +1710,10 @@ mod tests {
                 second,
                 blob_id,
                 None,
-                StoredLifetime::Retained { admission: 0 },
+                StoredLifetime::Retained {
+                    admission: 0,
+                    branches: 0,
+                },
                 data,
             )
             .await
@@ -1659,7 +1726,14 @@ mod tests {
         assert!(keys_under(&store, &expiry).await.is_empty());
         assert_eq!(
             keys_under(&store, &store.routing_class_prefix(&second, "r")).await,
-            vec![store.routing_key(&second, StoredLifetime::Retained { admission: 0 }, &blob_id)],
+            vec![store.routing_key(
+                &second,
+                StoredLifetime::Retained {
+                    admission: 0,
+                    branches: 0
+                },
+                &blob_id
+            )],
         );
     }
 
@@ -1680,7 +1754,10 @@ mod tests {
                 routing_id,
                 retained_id,
                 None,
-                StoredLifetime::Retained { admission: 0 },
+                StoredLifetime::Retained {
+                    admission: 0,
+                    branches: 0,
+                },
                 retained,
             )
             .await

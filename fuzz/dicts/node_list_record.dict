@@ -1,0 +1,7 @@
+# fuzz_node_list_record: the §9.10.12 0x06 frame of a §9.6.3 node-list record.
+version="\x06"
+separator="SCP-NODE-LIST-V1:"
+scheme="wss://"
+path="/scp/v1"
+count_two="\x00\x00\x00\x02"
+count_sixteen="\x00\x00\x00\x10"

@@ -27,8 +27,9 @@
 //! Beside those 19 it checks the retained record and the query of §17.7: a
 //! retained record survives every purge and keeps its admission counter,
 //! `after_blob` cursors at tied seconds, out-of-order stores served in query
-//! order, the lifetime filter applied before the limit, and an overwrite that
-//! leaves no index entry of the blob it replaces.
+//! order, the lifetime filter applied before the limit, an overwrite that
+//! leaves no index entry of the blob it replaces, and a branch mark that
+//! round-trips and that `set_branches` rewrites.
 //!
 //! See spec section 17.11 "Extension Points", subsection "Custom `BlobStore`
 //! Adapters", which lists the same tests.
@@ -886,14 +887,20 @@ macro_rules! blob_store_conformance {
                         routing_id,
                         retained_id,
                         None,
-                        scp_transport::native::storage::StoredLifetime::Retained { admission: 7 },
+                        scp_transport::native::storage::StoredLifetime::Retained {
+                            admission: 7,
+                            branches: 0,
+                        },
                         retained.clone(),
                     )
                     .await
                     .expect("retained store should succeed");
                 assert_eq!(
                     stored.lifetime,
-                    scp_transport::native::storage::StoredLifetime::Retained { admission: 7 }
+                    scp_transport::native::storage::StoredLifetime::Retained {
+                        admission: 7,
+                        branches: 0
+                    }
                 );
                 let ttl_data = vec![0x54; 16];
                 let ttl_id = sha256_blob_id(&ttl_data);
@@ -926,7 +933,10 @@ macro_rules! blob_store_conformance {
                 assert_eq!(held.blob, retained);
                 assert_eq!(
                     held.lifetime,
-                    scp_transport::native::storage::StoredLifetime::Retained { admission: 7 }
+                    scp_transport::native::storage::StoredLifetime::Retained {
+                        admission: 7,
+                        branches: 0
+                    }
                 );
                 assert!(
                     store
@@ -1122,7 +1132,10 @@ macro_rules! blob_store_conformance {
                             &clock,
                             base + u64::from(offset),
                             routing_id,
-                            StoredLifetime::Retained { admission },
+                            StoredLifetime::Retained {
+                                admission,
+                                branches: 0,
+                            },
                             vec![0xE0, offset],
                         )
                         .await,
@@ -1134,7 +1147,13 @@ macro_rules! blob_store_conformance {
                         .await
                         .expect("get should succeed")
                         .expect("the retained record is held");
-                    assert_eq!(held.lifetime, StoredLifetime::Retained { admission });
+                    assert_eq!(
+                        held.lifetime,
+                        StoredLifetime::Retained {
+                            admission,
+                            branches: 0
+                        }
+                    );
                 }
                 let queried = store
                     .query(
@@ -1150,7 +1169,8 @@ macro_rules! blob_store_conformance {
                     counters
                         .iter()
                         .map(|admission| StoredLifetime::Retained {
-                            admission: *admission
+                            admission: *admission,
+                            branches: 0,
                         })
                         .collect::<Vec<_>>(),
                 );
@@ -1190,6 +1210,7 @@ macro_rules! blob_store_conformance {
                             routing_id,
                             StoredLifetime::Retained {
                                 admission: u64::from(byte),
+                                branches: 0,
                             },
                             vec![0xE2, byte],
                         )
@@ -1243,7 +1264,10 @@ macro_rules! blob_store_conformance {
                     &clock,
                     base + 1,
                     second,
-                    StoredLifetime::Retained { admission: 3 },
+                    StoredLifetime::Retained {
+                        admission: 3,
+                        branches: 0,
+                    },
                     data.clone(),
                 )
                 .await;
@@ -1267,8 +1291,116 @@ macro_rules! blob_store_conformance {
                     .expect("get should succeed")
                     .expect("the retained overwrite survives the purge");
                 assert_eq!(held.routing_id, second);
-                assert_eq!(held.lifetime, StoredLifetime::Retained { admission: 3 });
+                assert_eq!(
+                    held.lifetime,
+                    StoredLifetime::Retained {
+                        admission: 3,
+                        branches: 0
+                    }
+                );
                 assert_eq!(held.blob, data);
+            }
+
+            /// §17.7 "Retained records and the lifetime filter": a retained
+            /// record's branch mark round-trips through `get` and `query`,
+            /// and `set_branches` rewrites it and nothing else: not the body,
+            /// the routing id, `stored_at` or the admission counter. It
+            /// rewrites no TTL blob and no absent one.
+            #[tokio::test]
+            async fn branch_mark_round_trips_and_rewrites() {
+                use scp_transport::native::storage::{LifetimeFilter, StoredLifetime};
+                let (store, clock) = $factory;
+                let routing_id = [0xE5; 32];
+                let base = clock.load(Ordering::Relaxed);
+                let data = vec![0xE5; 8];
+                let id = store_lifetime(
+                    &store,
+                    &clock,
+                    base,
+                    routing_id,
+                    StoredLifetime::Retained {
+                        admission: 9,
+                        branches: 0b1000_0000_0000_0101,
+                    },
+                    data.clone(),
+                )
+                .await;
+                let ttl = store_lifetime(
+                    &store,
+                    &clock,
+                    base + 1,
+                    routing_id,
+                    StoredLifetime::Ttl(3600),
+                    vec![0xE6; 8],
+                )
+                .await;
+                let read = |blob: &scp_transport::native::storage::StoredBlob| {
+                    (
+                        blob.routing_id,
+                        blob.stored_at,
+                        blob.lifetime,
+                        blob.blob.clone(),
+                    )
+                };
+                let held = store.get(&id).await.expect("get").expect("held");
+                assert_eq!(
+                    read(&held),
+                    (
+                        routing_id,
+                        base,
+                        StoredLifetime::Retained {
+                            admission: 9,
+                            branches: 0b1000_0000_0000_0101,
+                        },
+                        data.clone(),
+                    )
+                );
+                assert!(
+                    store
+                        .set_branches(&id, 0b0100)
+                        .await
+                        .expect("set_branches should succeed")
+                );
+                let rewritten = (
+                    routing_id,
+                    base,
+                    StoredLifetime::Retained {
+                        admission: 9,
+                        branches: 0b0100,
+                    },
+                    data,
+                );
+                let held = store.get(&id).await.expect("get").expect("held");
+                assert_eq!(read(&held), rewritten);
+                let queried = store
+                    .query(
+                        &routing_id,
+                        scp_transport::native::storage::QueryCursor::All,
+                        LifetimeFilter::Retained,
+                        100,
+                    )
+                    .await
+                    .expect("query should succeed");
+                assert_eq!(
+                    queried.iter().map(read).collect::<Vec<_>>(),
+                    vec![rewritten]
+                );
+                assert!(
+                    !store
+                        .set_branches(&ttl, 1)
+                        .await
+                        .expect("set_branches should succeed"),
+                    "a TTL blob carries no branch mark"
+                );
+                let ttl_blob = store.get(&ttl).await.expect("get").expect("held");
+                assert_eq!(ttl_blob.lifetime, StoredLifetime::Ttl(3600));
+                assert!(
+                    !store
+                        .set_branches(&[0xEE; 32], 1)
+                        .await
+                        .expect("set_branches should succeed"),
+                    "no record has that blob_id"
+                );
             }
         }
     };

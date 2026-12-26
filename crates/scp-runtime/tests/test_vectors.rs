@@ -49,9 +49,9 @@ use scp_protocol::envelope::padding::{BUCKET_SIZES, pad_to_bucket, strip_padding
 use scp_protocol::envelope::{InnerEnvelopeParams, MessageType};
 use scp_protocol::identity::attestation::IdentityLinkAttestation;
 use scp_protocol::node::{
-    SERVICE_RECORD_FRAME_VERSION, ServiceEntry, ServiceRecord, ServiceRecordDecodeError,
-    ServiceRecordVerifyError, decode_service_record_frame, encode_service_record,
-    encode_service_record_frame, join_frame,
+    NodeRecordKind, ReceivedNodeListRecord, SERVICE_RECORD_FRAME_VERSION, ServiceEntry,
+    ServiceRecord, ServiceRecordDecodeError, ServiceRecordVerifyError, classify_node_record,
+    decode_service_record_frame, encode_service_record, encode_service_record_frame, join_frame,
 };
 use scp_protocol::test_kel::{Identity, Inception, incept_from};
 use scp_protocol::trust::capability_definition::CapabilityDefinition;
@@ -1783,7 +1783,7 @@ fn vector_48_frame(fields: &[u8]) -> Vec<u8> {
     value.extend_from_slice(&unhex(V48_SIGNATURE_HEX));
     join_frame(
         SERVICE_RECORD_FRAME_VERSION,
-        &Identifier::from_bytes(unhex32(V48_IDENTIFIER_HEX)),
+        &unhex32(V48_IDENTIFIER_HEX),
         &value,
     )
 }
@@ -1976,5 +1976,42 @@ fn vector_48_node_urls_skip_entry_3() {
             "wss://node.example.com/scp/v1",
             "wss://node2.example.com/scp/v1"
         ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// §25.27 Vector 49: the node-list record (`09-security-model.md` §9.6.3)
+// ---------------------------------------------------------------------------
+
+const V49_FRAME_HEX: &str = "0636fdc5571e7567818d59a3dec5de6ba1465f22322c24af575034b61fd04be9cd0000000200000002142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d2391441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d2391d9d94d59516fbabfb6bda952c4144a990d99d1068bbde9a5e6f036696eb61d0e000000000000000100000002142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40000000000000000003ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c9026a67d189fe170b3b647b4102d77cddcafeacd1a3f56b8a24f6a3297c8966e55b7baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc08e4030b7046169ab4cd6a835630281eeeac7842bededfe53b5bd21becdccb4096583038f4a880f7569c996e89fe108612052604c30e40575d6fbec4f2731956f8441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d2391000000000000000003c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e03fdeba79445f14f211706b10c1fd7e7124f7fd8cfbd21860a20183f2238f9d5d69ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db148e4748316caee7e63b038e9afec7feb6091b1c045560b6e0014365a6e24b6c1135f8ddab79801500edf361a7db54b59ff4f667e46f4dec61f62e52a0b6a55c9000000020000001d7773733a2f2f6e6f64652e6578616d706c652e636f6d2f7363702f76310000001e7773733a2f2f6e6f6465322e6578616d706c652e636f6d2f7363702f763100000002142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd4003ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c97baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc088769dafee80143f426cce46d0d0e95e61f239252d3df22fb4b494161ba746e170a94f9333ddd0433987b0e4dfbb30b904e5992eb83db400ca3eee878b08296f9441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d239103c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1329fbc31a1528ad4a894f7663149ef71c9296a22ba1d4921c2fe97937104cda05c099aeaf7fa1035f433a0e864d189602640b1afc34d13fc778a8f57ff4ad8b3";
+const V49_NODE_LIST_DIGEST_HEX: &str =
+    "f6199a7e3669c9ab3b9c8a65b17f0688160c4b9def5ac7f045c5c2ce12d28ee5";
+const V49_ROUTING_ID_HEX: &str = "1c996aef377ab2e7e552253b4760316e00939142a5d4788a085be5ae489e2f84";
+const V101_GENESIS_HASH_HEX: &str =
+    "36fdc5571e7567818d59a3dec5de6ba1465f22322c24af575034b61fd04be9cd";
+
+/// Vector 49's frame decodes through the public API to Vector 101's
+/// `genesis_hash` and the printed `node_list_digest`, re-encodes to its
+/// bytes, and classifies as a node list at `SHA-256("scp:nls:" ‖
+/// genesis_hash)`, the printed routing id.
+#[test]
+fn vector_49_node_list_record() {
+    let frame = unhex(V49_FRAME_HEX);
+    let record = ReceivedNodeListRecord::decode_frame(&frame).unwrap();
+    assert_eq!(record.genesis_hash(), &unhex32(V101_GENESIS_HASH_HEX));
+    assert_eq!(record.node_list_digest(), unhex32(V49_NODE_LIST_DIGEST_HEX));
+    assert_eq!(record.sequence(), 1);
+    assert_eq!(record.encode_frame(), frame);
+    let mut preimage = b"scp:nls:".to_vec();
+    preimage.extend_from_slice(record.genesis_hash());
+    let routing = unhex32(V49_ROUTING_ID_HEX);
+    assert_eq!(sha256(&preimage), routing);
+    assert_eq!(
+        NodeRecordKind::NodeList.routing_id_for(record.genesis_hash()),
+        routing
+    );
+    assert_eq!(
+        classify_node_record(&routing, &frame),
+        Some(NodeRecordKind::NodeList)
     );
 }

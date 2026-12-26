@@ -2,20 +2,23 @@
 //! "Selection: what the node keeps").
 //!
 //! Every selection is a function of the records stored at one routing id, in
-//! admission order, and the key-event chains the node holds, so a node
-//! recomputes it from storage on each write and keeps no index beside the
-//! blob store. Each `select_*`
-//! function returns the `blob_id`s the selection keeps; the caller deletes
-//! every other retained record at that routing id.
+//! admission order, their branch marks, and the key-event chains the node
+//! holds, so a node recomputes it from storage on each write and keeps no
+//! index beside the blob store. A branch mark is the per-operator branch
+//! bound's recorded decision (§9.10.12 "Per-operator branch bound"), stored
+//! with its record. Each `select_*` function returns the `blob_id`s the
+//! selection keeps; the caller deletes every other retained record at that
+//! routing id.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::PoisonError;
 
-use scp_did::Identifier;
+use scp_did::{EntryRole, Identifier, KeyCondition};
 use scp_kel::{FrameRefusal, HoldOutcome, RetainedChain, RetainedLog, RoutingKind, routing_id};
+use scp_protocol::context::genesis::MAX_OPERATORS;
 use scp_protocol::node::{
-    FrameEvent, KeyEventFrame, ServiceRecordFrame, decode_key_event_frame,
-    decode_service_record_frame,
+    FrameEvent, KeyEventFrame, MAX_ADDRESS_BRANCHES_PER_OPERATOR, ReceivedNodeListRecord,
+    ServiceRecordFrame, decode_key_event_frame, decode_service_record_frame,
 };
 use scp_relay_client::code;
 use scp_transport::native::public_records::PublicRecordRefusal;
@@ -453,4 +456,225 @@ pub(super) fn decode_service_records(
                 .map_err(|e| corrupt("service", &e))
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Per-operator branch bound (`scp:nls:`, and `scp:cad:` when it lands)
+// ---------------------------------------------------------------------------
+
+/// A branch's key: the signing operator and its host key.
+pub(super) type BranchKey = (Identifier, [u8; 33]);
+
+/// A record carries at most [`MAX_OPERATORS`] `record_sig`s, one bit of a
+/// stored branch mark each.
+const _: () = assert!(MAX_OPERATORS <= u16::BITS as usize);
+
+/// What a selection keeps: each kept record's `blob_id` and the branch mark
+/// it is kept under (bit `i` for the branch of its `i`-th `record_sig`), 0 for
+/// a kind whose selection keeps no branches.
+pub(super) type Kept = BTreeMap<[u8; 32], u16>;
+
+/// `blob_ids` as a selection of a kind that keeps no branches.
+pub(super) fn unbranched(blob_ids: BTreeSet<[u8; 32]>) -> Kept {
+    blob_ids.into_iter().map(|blob_id| (blob_id, 0)).collect()
+}
+
+/// One record a kind holds under one signing key: a candidate for the
+/// branch that key opens at the routing id (§9.10.12 "Per-operator branch
+/// bound").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BranchRecord {
+    /// The operator whose host key signed.
+    pub(super) operator: Identifier,
+    /// The signing host key: the branch's key.
+    pub(super) host_key: [u8; 33],
+    /// The record's own sequence.
+    pub(super) sequence: u64,
+    /// The record's admission counter (§9.10.12 "Held earliest is
+    /// admission order").
+    pub(super) admission: u64,
+    /// The record's `blob_id`.
+    pub(super) blob_id: [u8; 32],
+    /// The position of the branch's `record_sig` in the record: its bit in
+    /// the record's branch mark.
+    pub(super) index: u8,
+    /// The record digest its `record_sig`s sign (`node_list_digest` for
+    /// `scp:nls:`).
+    pub(super) record_digest: [u8; 32],
+    /// The (operator, host key) signers of every `record_sig` the record
+    /// carries.
+    pub(super) signers: BTreeSet<BranchKey>,
+}
+
+impl BranchRecord {
+    const fn key(&self) -> BranchKey {
+        (self.operator, self.host_key)
+    }
+}
+
+/// Whether `candidate` takes `best`'s place on their branch: a higher
+/// sequence, or one sequence and one record digest with a signer set that
+/// strictly contains `best`'s (§9.10.12 "Per-operator branch bound", the tie
+/// rule). A party with no key can strip `record_sig`s from a frame but
+/// cannot add one, so a stripped copy never takes the full frame's place.
+fn displaces(candidate: &BranchRecord, best: &BranchRecord) -> bool {
+    candidate.sequence > best.sequence
+        || (candidate.sequence == best.sequence
+            && candidate.record_digest == best.record_digest
+            && candidate.signers.len() > best.signers.len()
+            && candidate.signers.is_superset(&best.signers))
+}
+
+/// Whether `chain`'s head lists `host_key` `Current` in a host role.
+fn host_current_at_head(chain: &RetainedChain, host_key: &[u8; 33]) -> bool {
+    chain.key_state().keys.iter().any(|entry| {
+        entry.key == *host_key
+            && entry.condition == KeyCondition::Current
+            && matches!(entry.role, EntryRole::Host { .. })
+    })
+}
+
+/// The indices of `operator`'s retained chains at whose head `host_key` is
+/// `Current` in a host role: the chains a branch under that key counts
+/// against.
+pub(super) fn listing_chains(
+    chains: &BTreeMap<Identifier, Vec<RetainedChain>>,
+    operator: &Identifier,
+    host_key: &[u8; 33],
+) -> Vec<usize> {
+    chains.get(operator).map_or_else(Vec::new, |held| {
+        held.iter()
+            .enumerate()
+            .filter(|(_, chain)| host_current_at_head(chain, host_key))
+            .map(|(at, _)| at)
+            .collect()
+    })
+}
+
+/// The records the per-operator branch bound keeps and the branches it keeps
+/// each under, from `held`, the branch records of the branches the stored
+/// branch marks at the routing id carry ([`held_node_list_branches`]), and
+/// `arriving`, every branch record of the arriving record, with `chains` the
+/// chains the node retains per operator.
+///
+/// Per (operator, host key), the branch's record is the one
+/// [`displaces`] leaves standing when the branch's records are read in
+/// admission order, the arriving record last (§9.10.12, the tie rule). A
+/// branch is held exactly when a stored mark carries it, never because a
+/// stored record's `record_sig` names it, so a branch the bound refused
+/// stays unheld until an arriving record opens it under the bound. A held
+/// branch is kept while one chain of its operator lists its host key
+/// `Current` in a host role, whatever the chains count, because the bound
+/// applies only to a new branch. A branch only `arriving` names is kept only
+/// when one such chain counts fewer than
+/// [`MAX_ADDRESS_BRANCHES_PER_OPERATOR`] branches after the held branches are
+/// counted. A branch counts against each chain that lists its key, and a
+/// branch no chain lists is dropped. A record is kept when one of its
+/// branches keeps it, under the mark of the branches that keep it; a held
+/// branch a record takes moves to that record's mark.
+pub(super) fn select_branches(
+    held: &[BranchRecord],
+    arriving: &[BranchRecord],
+    chains: &BTreeMap<Identifier, Vec<RetainedChain>>,
+) -> Kept {
+    let held_keys: BTreeSet<BranchKey> = held.iter().map(BranchRecord::key).collect();
+    let mut in_order: Vec<&BranchRecord> = held.iter().collect();
+    in_order.sort_unstable_by_key(|record| (record.admission, record.blob_id));
+    let mut best: BTreeMap<BranchKey, &BranchRecord> = BTreeMap::new();
+    for record in in_order.into_iter().chain(arriving) {
+        let standing = best.entry(record.key()).or_insert(record);
+        if displaces(record, standing) {
+            *standing = record;
+        }
+    }
+    let (held_branches, new_branches): (Vec<_>, Vec<_>) = best
+        .into_iter()
+        .partition(|(key, _)| held_keys.contains(key));
+    let mut counts: BTreeMap<(Identifier, usize), usize> = BTreeMap::new();
+    let mut kept = Kept::new();
+    for (bounded, (_, record)) in held_branches
+        .into_iter()
+        .map(|branch| (false, branch))
+        .chain(new_branches.into_iter().map(|branch| (true, branch)))
+    {
+        let listing = listing_chains(chains, &record.operator, &record.host_key);
+        let room = listing.iter().any(|at| {
+            counts.get(&(record.operator, *at)).copied().unwrap_or(0)
+                < MAX_ADDRESS_BRANCHES_PER_OPERATOR
+        });
+        if listing.is_empty() || (bounded && !room) {
+            continue;
+        }
+        for at in listing {
+            *counts.entry((record.operator, at)).or_insert(0) += 1;
+        }
+        *kept.entry(record.blob_id).or_insert(0) |= 1 << record.index;
+    }
+    kept
+}
+
+// ---------------------------------------------------------------------------
+// scp:nls:
+// ---------------------------------------------------------------------------
+
+/// The branch records of one node-list record: one per record signature
+/// whose operator and host key a carried assignment names (§9.10.12, the
+/// `scp:nls:` row). Admission refused every record holding any other
+/// record signature, or one that does not verify under its own host key.
+pub(super) fn node_list_branches(
+    blob_id: [u8; 32],
+    admission: u64,
+    record: &ReceivedNodeListRecord,
+) -> impl Iterator<Item = BranchRecord> + '_ {
+    (0u8..)
+        .zip(record.record_sigs())
+        .filter(|(_, sig)| {
+            record.assignments().iter().any(|assignment| {
+                assignment.operator == sig.operator && assignment.host_key == sig.host_key
+            })
+        })
+        .map(move |(index, sig)| BranchRecord {
+            operator: sig.operator,
+            host_key: sig.host_key,
+            sequence: record.sequence(),
+            admission,
+            blob_id,
+            index,
+            record_digest: record.node_list_digest(),
+            signers: record
+                .record_sigs()
+                .iter()
+                .map(|sig| (sig.operator, sig.host_key))
+                .collect(),
+        })
+}
+
+/// The branch records of the branches the node holds at a `scp:nls:`
+/// routing id: of each stored record, the branches its stored branch mark
+/// carries and no other (§9.10.12 "Per-operator branch bound": a branch is
+/// held exactly when a stored record carries it).
+///
+/// # Errors
+///
+/// `5000` for a stored record that does not decode or has no counter.
+pub(super) fn held_node_list_branches(
+    stored: &[StoredBlob],
+) -> Result<Vec<BranchRecord>, PublicRecordRefusal> {
+    let mut held = Vec::new();
+    for blob in stored {
+        let admission = blob.lifetime.admission().ok_or_else(|| {
+            PublicRecordRefusal::internal(
+                "decoding a stored record",
+                &"a retained node-list record has no admission counter",
+            )
+        })?;
+        let mark = blob.lifetime.branches();
+        let record = ReceivedNodeListRecord::decode_frame(&blob.blob)
+            .map_err(|e| corrupt("node-list", &e))?;
+        held.extend(
+            node_list_branches(blob.blob_id, admission, &record)
+                .filter(|branch| mark & (1 << branch.index) != 0),
+        );
+    }
+    Ok(held)
 }

@@ -14076,7 +14076,7 @@
       "acceptanceCriteria": [
         "One `scp-node` integration test per kind (`scp:did:`, `scp:svc:`) shows admission and selection as the `09-security-model.md` §9.10.12 per-kind table states: a record the table admits is stored and served, and a record it refuses is answered with the code the table names",
         "Codes 4040 and 4044 keep their meaning and their numbers: a test per code",
-        "`retain` is required on `scp:did:`, `scp:svc:` and `scp:nls:`, and the node refuses a retained kind without `retain`, `retain` on any other kind, and `retain` together with `blob_ttl`: one test per refusal, `node_refuses_a_node_list_frame_on_both_paths` deciding `scp:nls:` (`09-security-model.md` §9.10.12)",
+        "`retain` is required on `scp:did:`, `scp:svc:` and `scp:nls:`, and the node refuses a retained kind without `retain`, `retain` on any other kind, and `retain` together with `blob_ttl`: one test per refusal, `nls_without_retain_is_refused_with_4003` and `nls_with_retain_and_blob_ttl_is_refused_with_4003` deciding `scp:nls:` (`09-security-model.md` §9.10.12)",
         "`BlobStorage::store` takes `retain`, and every backend (`combined.rs`, `local_cache.rs`, `postgres_blob.rs`, `redb_blob.rs`, `s3_blob.rs`, `sqlite_blob.rs`) keeps a retained record past every TTL purge: one test per backend",
         "The four quota classes exist, each keyed on routing id with no stored value; a write past a class's limit is refused and leaves the other three classes' counts unchanged: a test per class (`09-security-model.md` §9.18.B)",
         "A QUERY carrying `after_blob` returns only the blobs whose (`stored_at`, `blob_id`) pair sorts strictly after (`since`, `after_blob`); a QUERY carrying `after_blob` without `since` receives `ERR` `4002`; a query and a backfill are served in ascending (`stored_at`, `blob_id`) order: a test per boundary, one for the refusal, and one that stores blobs out of order (`10-infrastructure-and-self-hosting.md` §10.4.1)",
@@ -14191,9 +14191,10 @@
         "crates/scp-identity/src/relay_querier.rs",
         "crates/scp-transport/src/native/relay_querier.rs",
         "crates/scp-transport/src/native/relay_publisher.rs",
-        "crates/scp-transport/src/config.rs"
+        "crates/scp-transport/src/config.rs",
+        "crates/scp-node/src/public_records/admission.rs"
       ],
-      "description": "`IdentityBackend` is sealed, and `NodeNetwork` is its one implementation (`03-identity.md` §3.10.10). The network starts from `NODE_LIST_POINTER {genesis_hash, bootstrap, min_list_sequence}` (`09-security-model.md` §9.6.4), fetches the node-list record, and accepts it in the three steps of §9.6.3: commitment, operators and signatures, order and adoption. `NodeClient` speaks the frames spec 10 §10.4.1 lists. The relay-era resolution types this replaces, which the withdrawn SCP-RELAYRES stories shipped, are deleted with their tests. Renaming the `scp-relay-client` crate and its wire types belongs to the relay crate deletion (context-operation plan D8); this story extends the wire types in place. Node backend execution plan code PR C6.",
+      "description": "`IdentityBackend` is sealed, and `NodeNetwork` is its one implementation (`03-identity.md` §3.10.10). The network starts from `NODE_LIST_POINTER {genesis_hash, bootstrap, min_list_sequence}` (`09-security-model.md` §9.6.4), fetches the node-list record, and accepts it in the three steps of §9.6.3: commitment, operators and signatures, order and adoption. `NodeClient` speaks the frames spec 10 §10.4.1 lists. The relay-era resolution types this replaces, which the withdrawn SCP-RELAYRES stories shipped, are deleted with their tests. Renaming the `scp-relay-client` crate and its wire types belongs to the relay crate deletion (context-operation plan D8); this story extends the wire types in place. Node backend execution plan code PR C6. Its former criteria on the `scp:nls:` per-operator branch bound and on bytes past the last `record_sig` are SCP-399's, which builds and tests them.",
       "acceptanceCriteria": [
         "`IdentityBackend: sealed::Sealed`, and `NodeNetwork` is the only type that implements it: a `compile_fail` doctest implements it outside the crate",
         "`NodeNetwork::new(storage, client)` is `pub` and takes no URL and no list; `NodeNetwork::with_pointer` exists only under `#[cfg(any(test, feature = \"testing\"))]` (`03-identity.md` §3.10.10)",
@@ -14201,14 +14202,13 @@
         "One test per acceptance step of `09-security-model.md` §9.6.3, each against `AdversarialNode`: a record whose `operator_set` and `rest_digest` do not recompute the pointer's `genesis_hash` is refused, and so is one whose own `genesis_hash` differs from the pointer's; an `operator_set` with `n` 0 or 17, a repeated or unsorted operator, a threshold outside 1 to `n`, or a `leaf_operator` outside the set is refused; a record carrying an assignment whose operator the set does not list, or two assignments of one operator, is refused; a record with fewer than `operator_threshold` valid `record_sig`s by distinct operators under host keys its assignments name is refused; a record whose URLs are not canonical or not strictly ascending is refused; a record below the persisted sequence or below `min_list_sequence` is refused; adoption persists the record and each operator's head, and a restart reads them back",
         "A record signed by a threshold of operators outside the genesis operator set is refused even when every signature verifies, because no succession record exists (`09-security-model.md` §9.6.3, \"Operator changes\"): a test",
         "The reader's node-list floor follows `09-security-model.md` §9.6.3 steps 2 and 3, one test each: a record signed under a host key whose assignment is no longer its operator's current assignment is refused whatever its sequence; once the adopted record stops passing step 2 (its host key dropped), the reader drops it and its floor and adopts the highest-sequence record that passes, so a record at sequence 2^64−1 under a dropped key binds nothing; and among two records of one sequence that pass step 2 the reader adopts the lower `node_list_digest` whichever it adopted first: one test adopts the higher-digest record and then receives the lower, one receives both together, and both readers end on the lower",
-        "A node's `scp:nls:` selection keeps what `09-security-model.md` §9.7.4.2 R9's `scp:nls:` bullet states: a write that would give one operator's retained chain more than `MAX_ADDRESS_BRANCHES_PER_OPERATOR` node-list branches is refused, while another operator's branch is admitted: one test each (`09-security-model.md` §9.10.12)",
         "`NodeClient` sends PUBLISH (`retain`, `delete_token_hash`, `write_key`), QUERY (`since`, `after_blob`, `limit`), SUBSCRIBE, UNSUBSCRIBE, DELETE (`delete_token` or `write_key`), ACK, PING and the bridge frames, and reads OK, ERR, BLOB, the `query_complete` EVENT (`count` only), the `backfill_complete` EVENT and PONG; `crates/scp-relay-client/src/protocol.rs` gains every field it lacks, and one round-trip test per message checks its fields against `10-infrastructure-and-self-hosting.md` §10.4.1",
-        "`NodeListRecord` decoding refuses a record carrying any byte past its last `record_sig`: a test",
         "`node_list()`, the pure `fallback_set(&AcceptedNodeList, Option<&VerifiedServiceRecord>)` and `read_policy(&NodeUrl)` exist on the trait, each with a test (`03-identity.md` §3.10.10)",
         "The node-list acceptance logic this story builds compiles for `wasm32-unknown-unknown`, takes every node query through a port that the native transport and a browser transport each implement, and pulls in no `tokio` with the \"full\" feature set: a CI wasm job runs `cargo check --target wasm32-unknown-unknown` on the crate that holds the logic, and a `cargo tree` test on that crate for the wasm32 target shows no `tokio` \"full\" feature and no `mio`",
         "`git grep -e TransportRelayQuerier -e RealMultiRelayQuerier -e TransportRelayPublisher -e DefaultRelayResolver -e FALLBACK_RELAYS -e SCP-RELAYRES -- crates bindings` prints nothing, and the tests of those types are deleted with them",
         "No `unwrap()` or `expect()` in library code",
-        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+        "CI-feature `cargo clippy` over the touched crates and their tests passes",
+        "Node admission of a node-list record calls the same `09-security-model.md` §9.6.3 step-2 function a reader calls, with the chains the node retains as its state, and that function verifies first the assignments the frame's `record_sig`s name; `crates/scp-node/src/public_records/admission.rs` holds no threshold count and no assignment loop of its own: one test each that a copy whose signers include a host key no longer `Current` does not displace the record at the previous sequence, that a frame whose carried assignment is not its operator's current assignment is refused, and that a frame carrying `n − t` copied honest assignments and `t` forged ones is refused after one key-event log read"
       ],
       "actionItems": [
         "Seal `IdentityBackend` in `crates/scp-identity/src/backend.rs` and add `NodeNetwork` under `crates/scp-identity/src/network/`.",
@@ -15372,7 +15372,41 @@
         "crates/scp-node/tests/public_records.rs",
         "crates/scp-runtime/tests/test_vectors.rs",
         "scripts/gen-test-vectors-p256.py",
-        ".docs/specs/25-test-vectors.md"
+        ".docs/specs/25-test-vectors.md",
+        "crates/scp-protocol/src/context/genesis.rs",
+        "crates/scp-protocol/src/context/genesis/tests.rs",
+        "crates/scp-protocol/src/node/frame.rs",
+        "crates/scp-protocol/src/node/kind.rs",
+        "crates/scp-protocol/src/node/key_events.rs",
+        "crates/scp-protocol/src/node/service.rs",
+        "crates/scp-protocol/src/context/chain.rs",
+        "crates/scp-protocol/src/context/chain/tests.rs",
+        "crates/scp-protocol/src/context/host_assignment.rs",
+        "crates/scp-protocol/src/context/host_assignment/tests.rs",
+        "crates/scp-protocol/src/context/mod.rs",
+        "crates/scp-protocol/src/crypto/anchored_key.rs",
+        "crates/scp-transport/src/native/public_records.rs",
+        ".docs/specs/05-contexts.md",
+        ".docs/specs/09-security-model.md",
+        "scripts/check-test-vectors-p256.py",
+        "fuzz/Cargo.toml",
+        "fuzz/README.md",
+        "fuzz/fuzz_targets/fuzz_node_list_record.rs",
+        "fuzz/dicts/node_list_record.dict",
+        "fuzz/corpus/fuzz_node_list_record/",
+        ".github/workflows/fuzz.yml",
+        ".docs/standards/rust.md",
+        "crates/scp-protocol/src/node/list/tests.rs",
+        "crates/scp-protocol/src/context/test_fixtures.rs",
+        "crates/scp-transport/src/native/storage.rs",
+        "crates/scp-transport/src/native/sqlite_blob.rs",
+        "crates/scp-transport/src/native/sql_blob.rs",
+        "crates/scp-transport/src/native/postgres_blob.rs",
+        "crates/scp-transport/src/native/redb_blob.rs",
+        "crates/scp-transport/src/native/s3_blob.rs",
+        "crates/scp-transport/src/native/combined.rs",
+        "crates/scp-testing/src/conformance/blob_store.rs",
+        ".docs/specs/17-persistence-and-storage.md"
       ],
       "description": "The node-list record of `09-security-model.md` §9.6.3 carries the operator set and genesis commitment that RCTX-064 encodes and the host assignments that RCTX-006 encodes, so this story waits on both codecs. SCP-394 deletes the node-list record that carries a node binding, and no type encodes a node-list record from SCP-394 until this story lands. This story encodes the §9.6.3 layout under the existing `SCP-NODE-LIST-V1:` separator and `0x06` frame, re-derives Vector 49, and admits a `0x06` frame at a node as §9.10.12 states. File locations and function names are indicators.",
       "acceptanceCriteria": [
@@ -15381,17 +15415,24 @@
         "The `SCP-NODE-LIST-V1` sites stay (`09-security-model.md` §9.18.2)",
         "A node retains `scp:nls:`, the third of the three kinds it retains beside `scp:did:` and `scp:svc:`: a node test stores a `retain` PUBLISH at `scp:nls:` with no TTL (`09-security-model.md` §9.10.12)",
         "One `scp-node` integration test for `scp:nls:` shows admission and selection as the `09-security-model.md` §9.10.12 per-kind table states: a record the table admits is stored and served, and a record it refuses is answered with the code the table names",
-        "Every retained `scp:nls:` record carries the persisted per-routing-id admission order, and every \"held earliest\" tie-break of §9.10.12 reads it, never `stored_at` or `blob_id`: a test at an `scp:nls:` held-sequence tie keeps the first admitted",
+        "Every retained `scp:nls:` record carries the persisted per-routing-id admission order, and every \"held earliest\" tie-break of §9.10.12 reads it, never `stored_at` or `blob_id`: of two records at one sequence on one branch that share `node_list_digest`, the node keeps the one whose (`operator`, `host_key`) `record_sig` signers strictly contain the other's, and otherwise the first admitted (§9.10.12 \"Per-operator branch bound\", the tie rule): `nls_tie_at_one_sequence_keeps_the_first_admitted`, `nls_full_record_displaces_its_stripped_copies`, `nls_stripped_copy_after_the_full_record_is_refused`, `nls_incomparable_signer_sets_each_keep_a_branch`, `nls_two_digests_at_one_sequence_keep_the_first_admitted`",
         "No `unwrap()` or `expect()` in library code",
-        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+        "CI-feature `cargo clippy` over the touched crates and their tests passes",
+        "`split_frame` returns the raw 32-byte field of a node record frame and each frame decoder types it: the `0x06` decoder and `NodeRecordKind::routing_id_for` read it as the node-list context's `genesis_hash` (`09-security-model.md` §9.10.12), and no node-list type holds it as an `Identifier` (indicator test `node_list_frame_field_is_a_genesis_hash`; `each_kind_classifies_only_at_its_own_derivation` kept)",
+        "A node-list record is signed only through `RecordSigRequest` under a `CurrentAssignment` the record carries (`05-contexts.md` §5.16.5 \"Record signature\"): `RecordSigRequest::new` refuses a current assignment the record does not carry (`NotCarried`), an assignment in force for a node-list record and a current assignment for a chain entry (`RuleMismatch`) (indicator tests `record_sig_request_signs_a_node_list_record_under_a_carried_assignment`, `record_sig_request_refuses_a_current_assignment_the_record_does_not_carry`, `record_sig_request_refuses_an_assignment_in_force_for_a_node_list_record`, `record_sig_request_refuses_a_current_assignment_for_a_chain_entry`)",
+        "A node verifies each `record_sig` only through `ReceivedRecordSig::verify_own_key` and each carried assignment only through `HostAssignment::verify_retained`; the rustdoc of both says the check is for availability only (`09-security-model.md` §9.6.3 \"What a node keeps\"), and no reader's acceptance path calls either: `git grep -n -e verify_own_key -e verify_retained -- crates` lists only `crates/scp-protocol` and `crates/scp-node/src/public_records/`",
+        "`fuzz_node_list_record` decodes arbitrary bytes without panic, and every frame it accepts re-encodes to its input (`fuzz/AGENTS.md`, invariant I1); `cd fuzz && cargo check` builds it",
+        "One function in `context/genesis.rs` decides whether `operator_set` and `rest_digest` commit to a `genesis_hash` and returns a typed refusal when they do not (`05-contexts.md` §5.16.6 \"Public commitment\"); the node-list decoder calls it and compares no hash itself, and `git grep -n genesis_hash_from_commitment -- crates/scp-protocol/src/node` prints one line outside test code, in `NodeListRecord::new` (indicator tests: the commitment check accepts Vector 101's three values and refuses each with one byte changed or with another operator set)",
+        "A node's `scp:nls:` selection keeps what `09-security-model.md` §9.7.4.2 R9's `scp:nls:` bullet states: a write that would give one operator's retained chain more than `MAX_ADDRESS_BRANCHES_PER_OPERATOR` node-list branches is refused while another operator's branch is admitted, and the bound applies only to a branch the arriving record opens, so a branch the node already holds stays while a retained chain of its operator lists its host key `Current` in a host role, and a branch is held exactly when the selection's recorded branch mark on a stored record carries it, never because a stored record's signer names it (`09-security-model.md` §9.10.12; `17-persistence-and-storage.md` §17.7): `nls_keeps_at_most_four_branches_per_operator_chain`, `nls_counts_the_branch_bound_per_operator`, `nls_bound_never_evicts_a_held_branch_on_a_forked_log`, `nls_a_refused_branch_stays_unheld_across_writes`, `nls_a_record_kept_through_two_branches_loses_one_and_stays`, and the blob-store conformance test `branch_mark_round_trips_and_rewrites`",
+        "`NodeListRecord` decoding refuses a record carrying any byte past its last `record_sig` (`09-security-model.md` §9.10.12): `decode_refuses_trailing_bytes_and_each_truncation`",
+        "A node admits a `0x06` frame only when the `record_sig`s it carries, after each verifies under its own host key and a carried assignment names it, are by at least `operator_threshold` distinct operators of the record's own `operator_set`, and it counts them before it reads any key-event log; otherwise `4040` (`09-security-model.md` §9.6.3 \"What a node keeps\", §9.10.12 the `scp:nls:` row): `nls_refuses_a_copy_below_the_operator_threshold`"
       ],
       "actionItems": [
         "Encode `NodeListRecord` and the node's `0x06` admission to §9.6.3 and §9.10.12.",
         "Re-derive Vector 49 with the generator, re-pin spec 25, and update the Rust tests that cite it."
       ],
       "blockedBy": [
-        "SCP-394",
-        "RCTX-006"
+        "RCTX-008"
       ],
       "sources": [
         {

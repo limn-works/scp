@@ -11,7 +11,7 @@
 
 use scp_crypto::p256::P256PublicKey;
 use scp_did::{EntryRole, Identifier, KeyCondition, KeyEntry};
-use scp_kel::ResolvedState;
+use scp_kel::{ResolvedState, RetainedChain};
 
 /// The `#active` key a log-anchored signature verifies under, and whether
 /// the signer's chain lists that key `Compromised`.
@@ -119,6 +119,29 @@ pub(crate) fn active_at(
         .map_or(AnchoredKey::Uncompromised(key), |from| {
             AnchoredKey::Compromised { key, from }
         }))
+}
+
+/// The `#active` key `Current` at the event of a chain a node retains for
+/// `signer` whose §9.5.1 preimage digest is `key_state_head`, when `chain`
+/// is `signer`'s.
+///
+/// A node reads it to check, for availability only, an assignment a record
+/// carries (`09-security-model.md` §9.6.3 "What a node keeps"). A later
+/// rotation or `Compromised` mark of the key leaves the answer unchanged,
+/// because whether an assignment is void is a reader's test.
+pub(crate) fn retained_active_at(
+    chain: &RetainedChain,
+    signer: &Identifier,
+    key_state_head: &[u8; 32],
+) -> Result<P256PublicKey, AnchoredKeyError> {
+    if chain.identifier() != signer {
+        return Err(AnchoredKeyError::IdentityMismatch);
+    }
+    let state = chain
+        .key_state_at(key_state_head)
+        .map_err(|_| AnchoredKeyError::HeadNotOnChain)?;
+    let entry = active_entry(&state.keys)?;
+    P256PublicKey::from_sec1(&entry.key).map_err(|_| AnchoredKeyError::ActiveKey)
 }
 
 /// The current-key class: the `#active` key `Current` at the head of

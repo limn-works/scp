@@ -809,7 +809,7 @@ One adapter covers the entire S3-compatible ecosystem: AWS S3, MinIO, Ceph, Seaw
 ```
 {bucket}/
   blobs/{blob_id_hex}                    # blob content
-  routing/{routing_id_hex}/r/{blob_id_hex} # routing index of a retained record (empty object, metadata has stored_at and admission)
+  routing/{routing_id_hex}/r/{blob_id_hex} # routing index of a retained record (empty object, metadata has stored_at, admission and branches)
   routing/{routing_id_hex}/t/{blob_id_hex} # routing index of a TTL blob (empty object, metadata has stored_at and expires_at)
   expiry/{expires_at}/{blob_id_hex}      # expiry index (for efficient TTL enforcement via prefix listing)
 ```
@@ -825,6 +825,7 @@ CREATE TABLE blobs (
     stored_at INTEGER NOT NULL,
     expires_at INTEGER,        -- NULL: never expires
     admission INTEGER,         -- a retained record's admission counter; NULL on a TTL blob
+    branches INTEGER NOT NULL DEFAULT 0, -- a retained record's branch mark; 0 on a TTL blob
     blob BLOB NOT NULL
 ) WITHOUT ROWID;
 
@@ -832,7 +833,7 @@ CREATE INDEX idx_routing ON blobs (routing_id, stored_at, blob_id);
 CREATE INDEX idx_expiry ON blobs (expires_at);
 ```
 
-**Retained records and the lifetime filter.** A retained record (`09-security-model.md` §9.10.12) carries no TTL and an admission counter, the order the node admitted it in at its routing id, which every backend persists with the record: the `admission` column here and in PostgreSQL, the serialized `StoredBlob` in redb, and the routing object's metadata in S3. `BlobStorage::query` takes a lifetime filter (any, retained only, TTL only) that every backend applies before its limit, inside the query: the SQL backends in the `WHERE` clause, redb and the in-memory store before they copy a body, and S3 by listing only the class prefix the filter names (`r/` or `t/`) and reading each routing object's metadata before any body, so S3 reads no body of a blob the filter drops or the limit cuts. An overwrite of a `blob_id` leaves no routing or expiry index entry of the blob it replaces (S3 deletes those objects, redb those multimap entries), and S3's TTL purge re-reads a blob's metadata before it deletes it and skips a retained or unexpired blob.
+**Retained records and the lifetime filter.** A retained record (`09-security-model.md` §9.10.12) carries no TTL and an admission counter, the order the node admitted it in at its routing id, which every backend persists with the record: the `admission` column here and in PostgreSQL, the serialized `StoredBlob` in redb, and the routing object's metadata in S3. A retained record also carries its branch mark, the bound's recorded decision of `09-security-model.md` §9.10.12 "Per-operator branch bound": for a kind whose selection keeps branches (`scp:cad:` and `scp:nls:`), bit `i` is set when the selection keeps the record under the branch of its `i`-th `record_sig`, and the mark is 0 for every other kind and for a TTL blob. Every backend writes the mark in the write that stores the record (the `branches` column here and in PostgreSQL, the serialized `StoredBlob` in redb, and the blob and routing objects' metadata in S3), and `BlobStorage::set_branches` rewrites it for a stored retained record. `BlobStorage::query` takes a lifetime filter (any, retained only, TTL only) that every backend applies before its limit, inside the query: the SQL backends in the `WHERE` clause, redb and the in-memory store before they copy a body, and S3 by listing only the class prefix the filter names (`r/` or `t/`) and reading each routing object's metadata before any body, so S3 reads no body of a blob the filter drops or the limit cuts. An overwrite of a `blob_id` leaves no routing or expiry index entry of the blob it replaces (S3 deletes those objects, redb those multimap entries), and S3's TTL purge re-reads a blob's metadata before it deletes it and skips a retained or unexpired blob.
 
 ### RedbBlobStore
 
@@ -1082,7 +1083,7 @@ Implement the 5 required async methods of the `BlobStorage` trait (`store`, `get
 blob_store_conformance!(|| MyCustomBlobStore::new(clock.clone()));
 ```
 
-The conformance suite generates 28 tests: store/retrieve roundtrip, missing blob returns None, TTL expiry, query by routing_id in stored_at order, query with since filter, query with limit, delete removes blob, store returns SHA-256 blob_id, concurrent store + purge safety, purge removes only expired blobs, query for unknown routing_id returns empty, streaming store roundtrip, streaming get roundtrip, full streaming roundtrip, streaming empty body, content_length hint is advisory, streaming get for nonexistent blob, streaming-stored blob findable via query, streaming get for expired blob, a retained record survives every purge, four `after` cursor cases over blobs tied at one second (the cursor's own blob, the last tied blob, below every tied blob, above every tied blob), blobs stored out of order served ascending, the admission counter round-trips (0, an interior value, `i64::MAX`), the lifetime filter applies before the limit, and an overwrite leaves no index of the replaced blob.
+The conformance suite generates 29 tests: store/retrieve roundtrip, missing blob returns None, TTL expiry, query by routing_id in stored_at order, query with since filter, query with limit, delete removes blob, store returns SHA-256 blob_id, concurrent store + purge safety, purge removes only expired blobs, query for unknown routing_id returns empty, streaming store roundtrip, streaming get roundtrip, full streaming roundtrip, streaming empty body, content_length hint is advisory, streaming get for nonexistent blob, streaming-stored blob findable via query, streaming get for expired blob, a retained record survives every purge, four `after` cursor cases over blobs tied at one second (the cursor's own blob, the last tied blob, below every tied blob, above every tied blob), blobs stored out of order served ascending, the admission counter round-trips (0, an interior value, `i64::MAX`), the lifetime filter applies before the limit, an overwrite leaves no index of the replaced blob, and a retained record's branch mark round-trips through `get` and `query` and `set_branches` rewrites it.
 
 ## 17.12 Third-Party Adapter Candidates
 
