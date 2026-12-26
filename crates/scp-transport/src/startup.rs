@@ -3146,6 +3146,8 @@ mod push_tests {
                 scp_relay_client::PublishTtl::of::<3600>(),
             ),
             blob: vec![0xC1],
+            delete_token_hash: None,
+            write_key: None,
         };
         sink.send(Message::Binary(publish.to_bytes().unwrap()))
             .await

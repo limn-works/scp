@@ -33,6 +33,7 @@ use scp_relay_client::code;
 use scp_relay_client::{
     BlobLifetime, ClientMessage, DEFAULT_QUERY_LIMIT, MAX_BLOB_SIZE, MAX_QUERY_LIMIT, RelayMessage,
 };
+use scp_relay_client::{DeleteProof, NodeEvent};
 
 // ---------------------------------------------------------------------------
 // Session-scoped types
@@ -326,14 +327,18 @@ impl<S: BlobStorage + 'static> WebTransportSessionHandler<S> {
                 routing_id,
                 recipient_hint,
                 lifetime,
+                delete_token_hash: _,
+                write_key,
                 blob,
             } => {
+                // Stub — see SCP-343: the node stores no delete claim, so the blob stays until its TTL ends.
                 let response = self
                     .handle_publish_inner(
                         ref_id.clone(),
                         *routing_id,
                         *recipient_hint,
                         *lifetime,
+                        *write_key,
                         blob,
                     )
                     .await?;
@@ -365,8 +370,8 @@ impl<S: BlobStorage + 'static> WebTransportSessionHandler<S> {
                     .await?;
                 Ok(DispatchResult::Multi(messages))
             }
-            ClientMessage::Delete { ref_id, blob_id } => {
-                let response = self.handle_delete_inner(ref_id.clone(), *blob_id).await?;
+            ClientMessage::Delete { ref_id, proof } => {
+                let response = self.handle_delete_inner(ref_id.clone(), *proof).await?;
                 Ok(DispatchResult::Single(response))
             }
             ClientMessage::Ping { ts } => {
@@ -395,6 +400,7 @@ impl<S: BlobStorage + 'static> WebTransportSessionHandler<S> {
         routing_id: [u8; 32],
         recipient_hint: Option<[u8; 32]>,
         lifetime: BlobLifetime,
+        write_key: Option<[u8; 32]>,
         blob: &[u8],
     ) -> Result<RelayMessage, WebTransportSessionError> {
         // Check publish rate limit (shared per-IP across transports).
@@ -447,6 +453,7 @@ impl<S: BlobStorage + 'static> WebTransportSessionHandler<S> {
             routing_id,
             recipient_hint,
             lifetime,
+            write_key.as_ref(),
             blob,
         )
         .await
@@ -594,7 +601,7 @@ impl<S: BlobStorage + 'static> WebTransportSessionHandler<S> {
 
             messages.push(RelayMessage::Event {
                 ref_id,
-                event_type: "backfill_complete".to_string(),
+                event: NodeEvent::BackfillComplete { routing_id },
             });
         }
 
@@ -697,14 +704,12 @@ impl<S: BlobStorage + 'static> WebTransportSessionHandler<S> {
             }
         };
 
+        let served = blobs.len();
         let mut messages = Vec::with_capacity(blobs.len() + 1);
         messages.extend(blobs.into_iter().map(public_records::blob_message));
 
         // Emit query_complete event.
-        messages.push(RelayMessage::Event {
-            ref_id,
-            event_type: "query_complete".to_string(),
-        });
+        messages.push(public_records::query_complete(ref_id, served));
 
         Ok(messages)
     }
@@ -714,17 +719,16 @@ impl<S: BlobStorage + 'static> WebTransportSessionHandler<S> {
     // -----------------------------------------------------------------------
 
     /// Handles a DELETE operation: `4041` for a retained record (§9.10.12),
-    /// `5000` when storage fails, `OK` otherwise.
+    /// `4043` for every other proof, `5000` when storage fails.
     async fn handle_delete_inner(
         &self,
         ref_id: Option<String>,
-        blob_id: [u8; 32],
+        proof: DeleteProof,
     ) -> Result<RelayMessage, WebTransportSessionError> {
         Ok(
             match public_records::delete_blob(
-                &self.config.public_records,
                 self.storage.as_ref(),
-                &blob_id,
+                &proof,
                 &self.publish_rate_limiter,
                 self.remote_ip,
             )
@@ -1114,6 +1118,8 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
                 blob: vec![],
+                delete_token_hash: None,
+                write_key: None,
             })
             .await;
         assert!(result.is_ok());
@@ -1130,6 +1136,8 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
                 blob: vec![0u8; MAX_BLOB_SIZE + 1],
+                delete_token_hash: None,
+                write_key: None,
             })
             .await;
         assert!(result.is_ok());
@@ -1161,6 +1169,8 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
                 blob: blob_data,
+                delete_token_hash: None,
+                write_key: None,
             })
             .await;
 
@@ -1333,35 +1343,38 @@ mod tests {
         assert!(messages.len() >= 2);
         // Last message is query_complete.
         match messages.last().unwrap() {
-            RelayMessage::Event {
-                ref_id, event_type, ..
-            } => {
+            RelayMessage::Event { ref_id, event, .. } => {
                 assert_eq!(*ref_id, Some("q-1".to_owned()));
-                assert_eq!(event_type, "query_complete");
+                assert!(matches!(event, NodeEvent::QueryComplete { .. }));
             }
             other => panic!("expected Event(query_complete), got {:?}", other),
         }
     }
 
     #[tokio::test]
-    async fn delete_returns_ok() {
+    /// ADR-004 operation 5: a token DELETE that matches no stored claim is
+    /// `4043` with its `ref`.
+    async fn delete_without_a_matching_claim_is_4043() {
         let mut handler = make_handler();
         handler.mark_active();
 
         let result = handler
             .dispatch_message_multi(&ClientMessage::Delete {
                 ref_id: Some("del-1".to_owned()),
-                blob_id: [0x66; 32],
+                proof: DeleteProof::Token {
+                    blob_id: [0x66; 32],
+                    delete_token: [7; 32],
+                },
             })
             .await;
 
         assert!(result.is_ok());
         match unwrap_single(result.unwrap()) {
-            RelayMessage::Ok { ref_id, blob_id } => {
+            RelayMessage::Err { ref_id, code, .. } => {
                 assert_eq!(ref_id, Some("del-1".to_owned()));
-                assert_eq!(blob_id, None);
+                assert_eq!(code, code::DELETE_UNAUTHORIZED);
             }
-            other => panic!("expected Ok, got {:?}", other),
+            other => panic!("expected Err, got {:?}", other),
         }
     }
 
@@ -1404,6 +1417,8 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
                 blob: b"published-blob".to_vec(),
+                delete_token_hash: None,
+                write_key: None,
             })
             .await;
 
@@ -1477,6 +1492,8 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
                 blob: vec![0x42; 64],
+                delete_token_hash: None,
+                write_key: None,
             })
             .await
             .unwrap();
@@ -1532,6 +1549,8 @@ mod tests {
                     recipient_hint: None,
                     lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                     blob,
+                    delete_token_hash: None,
+                    write_key: None,
                 })
                 .await
                 .unwrap();

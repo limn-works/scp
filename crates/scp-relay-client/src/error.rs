@@ -69,6 +69,14 @@ pub mod code {
     /// identity (`10-infrastructure-and-self-hosting.md` §10.7.1).
     pub const KEY_PACKAGE_REJECTED: u16 = 4042;
 
+    /// A write the node refuses for want of its proof (ADR-004 operations 1
+    /// and 5).
+    ///
+    /// That is a `DELETE` whose token matches no claim of a stored blob, a
+    /// PUBLISH or `DELETE` whose `write_key` does not open the routing id's
+    /// guard, or a write-key `DELETE` at a routing id that carries no guard.
+    pub const DELETE_UNAUTHORIZED: u16 = 4043;
+
     /// A node refused a key-event frame that passed admission because an
     /// event in it fails R3.
     ///
@@ -195,6 +203,16 @@ pub enum RelayProtocolError {
         /// Which forbidden combination it carries.
         error: crate::protocol::LifetimeError,
     },
+
+    /// A `DELETE` whose four proof fields name no
+    /// [`DeleteProof`](crate::DeleteProof) (ADR-004 operation 5).
+    #[error("DELETE proof: {error}")]
+    DeleteProof {
+        /// The DELETE's `ref`, when it fits `MAX_REF_ID_LEN`.
+        ref_id: Option<String>,
+        /// Why the fields name no proof.
+        error: crate::protocol::DeleteProofError,
+    },
 }
 
 impl RelayProtocolError {
@@ -206,6 +224,7 @@ impl RelayProtocolError {
     pub const fn code(&self) -> u16 {
         match self {
             Self::Lifetime { error, .. } => error.code(),
+            Self::DeleteProof { error, .. } => error.code(),
             Self::ValidationFailed(_) => code::INVALID_FIELD,
             Self::SerializationFailed(_)
             | Self::DeserializationFailed(_)
@@ -217,7 +236,7 @@ impl RelayProtocolError {
     #[must_use]
     pub fn ref_id(&self) -> Option<String> {
         match self {
-            Self::Lifetime { ref_id, .. } => ref_id.clone(),
+            Self::Lifetime { ref_id, .. } | Self::DeleteProof { ref_id, .. } => ref_id.clone(),
             Self::SerializationFailed(_)
             | Self::DeserializationFailed(_)
             | Self::ValidationFailed(_)
@@ -252,6 +271,7 @@ mod tests {
             code::PUSH_REGISTRATION_STALE,
             code::PUSH_NOT_SUPPORTED,
             code::PUSH_REGISTRATION_LIMIT,
+            code::DELETE_UNAUTHORIZED,
         ];
 
         for c in client_codes {

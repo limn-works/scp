@@ -910,6 +910,8 @@ impl NativeRelayClient {
             recipient_hint: None,
             lifetime: scp_relay_client::BlobLifetime::Ttl(blob_ttl),
             blob,
+            delete_token_hash: None,
+            write_key: None,
         };
 
         let response = self.send_request(msg).await?;
@@ -1299,6 +1301,8 @@ impl NativeRelayClient {
             recipient_hint: None,
             lifetime: scp_relay_client::BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
             blob: payload,
+            delete_token_hash: None,
+            write_key: None,
         };
 
         let response = self.send_request(msg).await?;
@@ -1335,6 +1339,7 @@ fn assign_ref_id(msg: &mut ClientMessage, ref_id: &str) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use scp_relay_client::NodeEvent;
 
     #[test]
     fn assign_ref_id_sets_publish_ref_id() {
@@ -1346,6 +1351,8 @@ mod tests {
                 scp_relay_client::PublishTtl::of::<3600>(),
             ),
             blob: vec![0x01],
+            delete_token_hash: None,
+            write_key: None,
         };
         assign_ref_id(&mut msg, "test-1");
         match msg {
@@ -1869,6 +1876,8 @@ mod tests {
                 scp_relay_client::PublishTtl::of::<3600>(),
             ),
             blob: vec![0x01],
+            delete_token_hash: None,
+            write_key: None,
         };
 
         let result = tokio::spawn(async move { client.send_request(msg).await });
@@ -1904,6 +1913,8 @@ mod tests {
                     3600,
                 >()),
                 blob: vec![i],
+                delete_token_hash: None,
+                write_key: None,
             };
 
             let result = tokio::spawn(async move { client.send_request(msg).await });
@@ -1957,6 +1968,8 @@ mod tests {
                 scp_relay_client::PublishTtl::of::<3600>(),
             ),
             blob: vec![0xDE, 0xAD],
+            delete_token_hash: None,
+            write_key: None,
         };
 
         let response = client.send_request(msg).await.unwrap();
@@ -2299,7 +2312,7 @@ mod tests {
                     .collect();
                 out.push(RelayMessage::Event {
                     ref_id: ref_id.clone(),
-                    event_type: "query_complete".to_string(),
+                    event: NodeEvent::QueryComplete { count: 0 },
                 });
                 out
             }
@@ -2433,7 +2446,7 @@ mod tests {
         let url = start_scripted_relay(|msg| match msg {
             ClientMessage::Publish { ref_id, .. } => vec![RelayMessage::Event {
                 ref_id: ref_id.clone(),
-                event_type: "unexpected".to_string(),
+                event: NodeEvent::QueryComplete { count: 0 },
             }],
             _ => Vec::new(),
         })

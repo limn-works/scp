@@ -48,7 +48,7 @@ use tokio_util::sync::CancellationToken;
 
 use zeroize::Zeroizing;
 
-use scp_relay_client::{ClientMessage, RelayMessage};
+use scp_relay_client::{ClientMessage, NodeEvent, RelayMessage};
 
 use super::client::{NativeRelayClient, SubscriptionMessage};
 use crate::cover_traffic::{
@@ -555,6 +555,8 @@ impl TransportAdapter for NativeRelayAdapter {
                 recipient_hint,
                 lifetime: scp_relay_client::BlobLifetime::Ttl(blob_ttl),
                 blob,
+                delete_token_hash: None,
+                write_key: None,
             };
 
             let response = self.client.send_request(msg).await?;
@@ -614,25 +616,17 @@ impl TransportAdapter for NativeRelayAdapter {
         Box::pin(async move { self.client.query(&routing_id_bytes, since).await })
     }
 
-    /// Requests deletion of a blob via DELETE.
-    fn delete(&self, blob_id: &BlobId) -> BoxFuture<'_, Result<(), TransportError>> {
-        let blob_id_bytes = *blob_id.as_bytes();
-        Box::pin(async move {
-            let msg = ClientMessage::Delete {
-                ref_id: None,
-                blob_id: blob_id_bytes,
-            };
-
-            let response = self.client.send_request(msg).await?;
-
-            match response {
-                RelayMessage::Err { code, msg, .. } => {
-                    Err(TransportError::SendFailed(relay_error_text(code, &msg)))
-                }
-                // Best-effort: treat all non-error responses as success.
-                _ => Ok(()),
-            }
-        })
+    /// Sends no DELETE and returns [`TransportError::no_delete_token`]: a
+    /// DELETE presents the token the blob's PUBLISH drew (ADR-004
+    /// operation 5), and this adapter holds none.
+    ///
+    /// # Errors
+    ///
+    /// Always [`TransportError::NotSupported`].
+    fn delete(&self, _blob_id: &BlobId) -> BoxFuture<'_, Result<(), TransportError>> {
+        // A DELETE proves a claim with the token the blob's PUBLISH drew
+        // (ADR-004 operation 5); this adapter draws and keeps none.
+        Box::pin(async { Err(TransportError::no_delete_token()) })
     }
 
     /// Publishes a raw public-record blob (a DID-record frame, §9.10.12) via
@@ -743,10 +737,14 @@ fn relay_message_to_event(msg: RelayMessage) -> Option<TransportEvent> {
                 TransportEvent::Envelope,
             ),
         ),
-        RelayMessage::Event { event_type, .. } => match event_type.as_str() {
-            "backfill_complete" => Some(TransportEvent::BackfillComplete),
-            _ => None,
-        },
+        RelayMessage::Event {
+            event: NodeEvent::BackfillComplete { .. },
+            ..
+        } => Some(TransportEvent::BackfillComplete),
+        RelayMessage::Event {
+            event: NodeEvent::QueryComplete { .. },
+            ..
+        } => None,
         RelayMessage::Err { code, msg, .. } => {
             if code == scp_relay_client::code::SHUTTING_DOWN {
                 Some(TransportEvent::Terminated {
@@ -811,7 +809,9 @@ mod tests {
     fn relay_backfill_complete_to_event() {
         let msg = RelayMessage::Event {
             ref_id: None,
-            event_type: "backfill_complete".to_string(),
+            event: NodeEvent::BackfillComplete {
+                routing_id: [0; 32],
+            },
         };
 
         let event = relay_message_to_event(msg);
@@ -822,7 +822,7 @@ mod tests {
     fn relay_query_complete_returns_none() {
         let msg = RelayMessage::Event {
             ref_id: None,
-            event_type: "query_complete".to_string(),
+            event: NodeEvent::QueryComplete { count: 0 },
         };
 
         let event = relay_message_to_event(msg);
@@ -898,7 +898,9 @@ mod tests {
     fn subscription_relay_delegates_to_relay_message_to_event() {
         let relay_msg = RelayMessage::Event {
             ref_id: None,
-            event_type: "backfill_complete".to_string(),
+            event: NodeEvent::BackfillComplete {
+                routing_id: [0; 32],
+            },
         };
         let msg = SubscriptionMessage::Relay(relay_msg);
         let event = subscription_message_to_event(msg);

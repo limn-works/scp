@@ -1034,7 +1034,10 @@ macro_rules! transport_conformance {
 
             #[tokio::test]
             async fn delete_removes_blob() {
-                // Store, delete, query, verify blob is gone.
+                // Store, delete, query: a delete that returns Ok removed the
+                // blob. An adapter that holds no delete token for the blob
+                // sends no DELETE and returns a typed error
+                // (ADR-004 operation 5), and the blob stays.
             }
 
             #[tokio::test]

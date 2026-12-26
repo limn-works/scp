@@ -43,7 +43,9 @@ use crate::native::storage::BlobStorage;
 use crate::native::storage::QueryCursor;
 use crate::relay::push_gate;
 use crate::relay::rate_limit::{self, ConnectionTracker, PublishRateLimiter};
-use scp_relay_client::{BlobLifetime, ClientMessage, DEFAULT_QUERY_LIMIT, RelayMessage};
+use scp_relay_client::{
+    BlobLifetime, ClientMessage, DEFAULT_QUERY_LIMIT, DeleteProof, RelayMessage,
+};
 
 /// Configuration for the UDP/DTLS listener.
 ///
@@ -783,13 +785,17 @@ async fn dispatch_client_message<S: BlobStorage + 'static>(
             routing_id,
             recipient_hint,
             lifetime,
+            delete_token_hash: _,
+            write_key,
             blob,
         } => {
+            // Stub — see SCP-343: the node stores no delete claim, so the blob stays until its TTL ends.
             handle_udp_publish(
                 ref_id,
                 routing_id,
                 recipient_hint,
                 lifetime,
+                write_key,
                 &blob,
                 sessions,
                 &remote_addr,
@@ -818,17 +824,8 @@ async fn dispatch_client_message<S: BlobStorage + 'static>(
             )
             .await;
         }
-        ClientMessage::Delete { ref_id, blob_id } => {
-            handle_udp_delete(
-                ref_id,
-                blob_id,
-                sessions,
-                &remote_addr,
-                storage,
-                relay_config,
-                rate_limiter,
-            )
-            .await;
+        ClientMessage::Delete { ref_id, proof } => {
+            handle_udp_delete(ref_id, proof, sessions, &remote_addr, storage, rate_limiter).await;
         }
         ClientMessage::Subscribe { ref_id, .. } => {
             let err = RelayMessage::Err {
@@ -878,6 +875,7 @@ async fn handle_udp_publish<S: BlobStorage>(
     routing_id: [u8; 32],
     recipient_hint: Option<[u8; 32]>,
     lifetime: BlobLifetime,
+    write_key: Option<[u8; 32]>,
     blob: &[u8],
     sessions: &Arc<RwLock<HashMap<SocketAddr, DtlsSession>>>,
     remote_addr: &SocketAddr,
@@ -924,6 +922,7 @@ async fn handle_udp_publish<S: BlobStorage>(
         routing_id,
         recipient_hint,
         lifetime,
+        write_key.as_ref(),
         blob,
     )
     .await
@@ -1013,46 +1012,38 @@ async fn handle_udp_query<S: BlobStorage>(
         }
     };
 
+    let served = blobs.len();
     for stored in blobs {
         send_dtls_response(sessions, remote_addr, &public_records::blob_message(stored)).await;
     }
 
-    let event = RelayMessage::Event {
-        ref_id,
-        event_type: "query_complete".to_string(),
-    };
+    let event = public_records::query_complete(ref_id, served);
     send_dtls_response(sessions, remote_addr, &event).await;
 }
 
 /// Handles a DELETE operation over UDP/DTLS: `4041` for a retained record
-/// (§9.10.12), `5000` when storage fails, `OK` otherwise.
+/// (§9.10.12), `4043` for every other proof, `5000` when storage fails.
 async fn handle_udp_delete<S: BlobStorage>(
     ref_id: Option<String>,
-    blob_id: [u8; 32],
+    proof: DeleteProof,
     sessions: &Arc<RwLock<HashMap<SocketAddr, DtlsSession>>>,
     remote_addr: &SocketAddr,
     storage: &Arc<S>,
-    config: &RelayConfig,
     rate_limiter: &PublishRateLimiter,
 ) {
-    let reply = match public_records::delete_blob(
-        &config.public_records,
-        storage.as_ref(),
-        &blob_id,
-        rate_limiter,
-        remote_addr.ip(),
-    )
-    .await
-    {
-        Ok(()) => RelayMessage::Ok {
-            ref_id,
-            blob_id: None,
-        },
-        Err(refusal) => {
-            let (code, msg) = refusal.into_parts();
-            RelayMessage::Err { ref_id, code, msg }
-        }
-    };
+    let reply =
+        match public_records::delete_blob(storage.as_ref(), &proof, rate_limiter, remote_addr.ip())
+            .await
+        {
+            Ok(()) => RelayMessage::Ok {
+                ref_id,
+                blob_id: None,
+            },
+            Err(refusal) => {
+                let (code, msg) = refusal.into_parts();
+                RelayMessage::Err { ref_id, code, msg }
+            }
+        };
     send_dtls_response(sessions, remote_addr, &reply).await;
 }
 
@@ -1441,6 +1432,8 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: blob_data.clone(),
+            delete_token_hash: None,
+            write_key: None,
         };
 
         let response = send_and_recv(&client, &publish_msg).await;
@@ -1482,11 +1475,12 @@ mod tests {
 
         let event_response = recv_msg(&client).await;
         match &event_response {
-            RelayMessage::Event {
-                ref_id, event_type, ..
-            } => {
+            RelayMessage::Event { ref_id, event, .. } => {
                 assert_eq!(ref_id.as_deref(), Some("qry-1"));
-                assert_eq!(event_type, "query_complete");
+                assert!(matches!(
+                    event,
+                    scp_relay_client::NodeEvent::QueryComplete { .. }
+                ));
             }
             other => panic!("expected query_complete Event, got: {other:?}"),
         }
@@ -1495,24 +1489,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_returns_ok() {
+    /// ADR-004 operation 5: a write-key DELETE at a routing id that carries
+    /// no guard is `4043` with its `ref`.
+    async fn write_key_delete_without_a_guard_is_4043() {
         let (handle, addr, _storage) = start_test_listener().await;
         let client = create_dtls_client(addr).await;
 
         let delete_msg = ClientMessage::Delete {
             ref_id: Some("del-1".to_string()),
-            blob_id: [0xBB; 32],
+            proof: DeleteProof::WriteKey {
+                routing_id: [0xBB; 32],
+                write_key: [7; 32],
+            },
         };
 
         let response = send_and_recv(&client, &delete_msg).await;
         match &response {
-            RelayMessage::Ok {
-                ref_id,
-                blob_id: None,
-            } => {
+            RelayMessage::Err { ref_id, code, .. } => {
                 assert_eq!(ref_id.as_deref(), Some("del-1"));
+                assert_eq!(*code, scp_relay_client::code::DELETE_UNAUTHORIZED);
             }
-            other => panic!("expected Ok without blob_id, got: {other:?}"),
+            other => panic!("expected ERR, got: {other:?}"),
         }
 
         handle.shutdown();
@@ -1603,6 +1600,8 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: oversized_blob,
+            delete_token_hash: None,
+            write_key: None,
         };
 
         let response = send_and_recv(&client, &publish_msg).await;
@@ -1653,9 +1652,12 @@ mod tests {
 
         let response = send_and_recv(&client, &query_msg).await;
         match &response {
-            RelayMessage::Event { ref_id, event_type } => {
+            RelayMessage::Event { ref_id, event } => {
                 assert_eq!(ref_id.as_deref(), Some("empty-q"));
-                assert_eq!(event_type, "query_complete");
+                assert!(matches!(
+                    event,
+                    scp_relay_client::NodeEvent::QueryComplete { .. }
+                ));
             }
             other => panic!("expected query_complete Event for empty query, got: {other:?}"),
         }
@@ -1719,6 +1721,8 @@ mod tests {
             recipient_hint: Some(hint),
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: vec![0xAB, 0xCD],
+            delete_token_hash: None,
+            write_key: None,
         };
 
         let response = send_and_recv(&client, &publish_msg).await;
@@ -1761,7 +1765,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_then_query_returns_empty() {
+    async fn a_token_delete_without_a_matching_claim_keeps_the_blob() {
         let (handle, addr, _storage) = start_test_listener().await;
         let client = create_dtls_client(addr).await;
 
@@ -1774,6 +1778,8 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: vec![0x99],
+            delete_token_hash: None,
+            write_key: None,
         };
         let pub_resp = send_and_recv(&client, &publish_msg).await;
         let blob_id = match pub_resp {
@@ -1783,15 +1789,24 @@ mod tests {
             other => panic!("expected Ok with blob_id, got: {other:?}"),
         };
 
-        // Delete the blob.
+        // A token DELETE matches no stored claim, so the node keeps the blob.
         let delete_msg = ClientMessage::Delete {
             ref_id: None,
-            blob_id,
+            proof: DeleteProof::Token {
+                blob_id,
+                delete_token: [7; 32],
+            },
         };
         let del_resp = send_and_recv(&client, &delete_msg).await;
-        assert!(matches!(del_resp, RelayMessage::Ok { .. }));
+        assert!(matches!(
+            del_resp,
+            RelayMessage::Err {
+                code: scp_relay_client::code::DELETE_UNAUTHORIZED,
+                ..
+            }
+        ));
 
-        // Query should return empty.
+        // The query still serves the blob.
         let query_msg = ClientMessage::Query {
             ref_id: None,
             routing_id,
@@ -1800,12 +1815,10 @@ mod tests {
             limit: None,
         };
         let response = send_and_recv(&client, &query_msg).await;
-        match &response {
-            RelayMessage::Event { event_type, .. } if event_type == "query_complete" => {
-                // Good -- no blobs returned.
-            }
-            other => panic!("expected query_complete (empty), got: {other:?}"),
-        }
+        assert!(
+            matches!(&response, RelayMessage::Blob { blob_id: served, .. } if *served == blob_id),
+            "{response:?}"
+        );
 
         handle.shutdown();
     }
@@ -1835,6 +1848,8 @@ mod tests {
                     recipient_hint: None,
                     lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                     blob: vec![0x42; 64],
+                    delete_token_hash: None,
+                    write_key: None,
                 },
             )
             .await;
@@ -1877,7 +1892,10 @@ mod tests {
         loop {
             match recv_msg(client).await {
                 RelayMessage::Blob { .. } => queried += 1,
-                RelayMessage::Event { event_type, .. } if event_type == "query_complete" => {
+                RelayMessage::Event {
+                    event: scp_relay_client::NodeEvent::QueryComplete { .. },
+                    ..
+                } => {
                     return queried;
                 }
                 other => panic!("QUERY returned {other:?}"),
@@ -1907,6 +1925,8 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                 blob: vec![0x42; 64],
+                delete_token_hash: None,
+                write_key: None,
             },
         )
         .await;
@@ -1951,6 +1971,8 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
             blob: vec![0x42; 64],
+            delete_token_hash: None,
+            write_key: None,
         };
 
         for rid in [
@@ -2035,6 +2057,8 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                 blob: vec![0x42; 64],
+                delete_token_hash: None,
+                write_key: None,
             };
             let response = send_and_recv(&client, &publish).await;
             assert!(
@@ -2087,6 +2111,8 @@ mod tests {
                     recipient_hint: None,
                     lifetime: BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
                     blob,
+                    delete_token_hash: None,
+                    write_key: None,
                 },
             )
             .await;

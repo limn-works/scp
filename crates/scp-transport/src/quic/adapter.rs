@@ -31,7 +31,7 @@ use crate::quic::streams::{LENGTH_PREFIX_SIZE, MAX_FRAME_SIZE};
 use crate::subscription::{MAX_TRANSPORT_SUBSCRIPTIONS, TransportSubscriptionMap};
 use crate::traits::{BlobId, RoutingId, SubscriptionStream, TransportAdapter, TransportEvent};
 use scp_relay_client::relay_error_text;
-use scp_relay_client::{ClientMessage, RelayMessage};
+use scp_relay_client::{ClientMessage, NodeEvent, RelayMessage};
 
 /// A boxed, pinned, `Send`-safe future -- the return type for all
 /// [`TransportAdapter`] methods to ensure the trait is dyn-compatible.
@@ -349,6 +349,8 @@ impl TransportAdapter for QuicAdapter {
                 recipient_hint,
                 lifetime: scp_relay_client::BlobLifetime::Ttl(blob_ttl),
                 blob,
+                delete_token_hash: None,
+                write_key: None,
             };
 
             let (mut send, mut recv) = connection
@@ -585,7 +587,10 @@ impl TransportAdapter for QuicAdapter {
                         }
                         envelopes.push(OuterEnvelope::unframe_mls_message(&blob)?);
                     }
-                    RelayMessage::Event { event_type, .. } if event_type == "query_complete" => {
+                    RelayMessage::Event {
+                        event: NodeEvent::QueryComplete { .. },
+                        ..
+                    } => {
                         break;
                     }
                     RelayMessage::Err { code, msg, .. } => {
@@ -601,44 +606,17 @@ impl TransportAdapter for QuicAdapter {
         })
     }
 
-    /// Request deletion of a blob via a QUIC bidirectional stream.
-    ///
-    /// Opens a new bidirectional stream, sends a DELETE frame, receives
-    /// ACK/ERR, and closes the stream (section 10.14.1).
+    /// Sends no DELETE and returns [`TransportError::no_delete_token`]: a
+    /// DELETE presents the token the blob's PUBLISH drew (ADR-004
+    /// operation 5), and this adapter holds none.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::NotConnected`] if no active connection,
-    /// [`TransportError::SendFailed`] if the delete request fails.
-    fn delete(&self, blob_id: &BlobId) -> BoxFuture<'_, Result<(), TransportError>> {
-        let blob_id_bytes = *blob_id.as_bytes();
-        Box::pin(async move {
-            let connection = self.get_connection().await?;
-
-            let msg = ClientMessage::Delete {
-                ref_id: None,
-                blob_id: blob_id_bytes,
-            };
-
-            let (mut send, mut recv) = connection
-                .open_bi()
-                .await
-                .map_err(|e| TransportError::SendFailed(format!("failed to open stream: {e}")))?;
-
-            Self::write_client_message(&mut send, &msg).await?;
-            send.finish()
-                .map_err(|e| TransportError::SendFailed(format!("failed to finish stream: {e}")))?;
-
-            let response = Self::read_relay_message(&mut recv).await?;
-
-            match response {
-                RelayMessage::Err { code, msg, .. } => {
-                    Err(TransportError::SendFailed(relay_error_text(code, &msg)))
-                }
-                // Best-effort: treat all non-error responses as success.
-                _ => Ok(()),
-            }
-        })
+    /// Always [`TransportError::NotSupported`].
+    fn delete(&self, _blob_id: &BlobId) -> BoxFuture<'_, Result<(), TransportError>> {
+        // A DELETE proves a claim with the token the blob's PUBLISH drew
+        // (ADR-004 operation 5); this adapter draws and keeps none.
+        Box::pin(async { Err(TransportError::no_delete_token()) })
     }
 }
 
@@ -920,10 +898,10 @@ fn map_subscribe_relay_message(
                 TransportEvent::Envelope,
             ))
         }
-        RelayMessage::Event { event_type, .. } => match event_type.as_str() {
-            "backfill_complete" => Some(TransportEvent::BackfillComplete),
-            _ => None,
-        },
+        RelayMessage::Event {
+            event: NodeEvent::BackfillComplete { .. },
+            ..
+        } => Some(TransportEvent::BackfillComplete),
         RelayMessage::Err { code, msg, .. } => Some(TransportEvent::Error(
             TransportError::ProtocolError(relay_error_text(code, &msg)),
         )),
@@ -1176,14 +1154,19 @@ mod tests {
     // Integration tests: delete
     // -----------------------------------------------------------------------
 
+    /// The adapter holds no delete token, so `delete` sends no DELETE and
+    /// returns the typed refusal (ADR-004 operation 5).
     #[tokio::test]
-    async fn delete_returns_ok() {
+    async fn delete_without_a_token_is_refused_before_sending() {
         let (handle, addr, certs, _storage, _subs) = start_test_listener();
         let adapter = connect_adapter(addr, &certs).await;
 
         let blob_id = BlobId::new([0xDD; 32]);
         let result = adapter.delete(&blob_id).await;
-        assert!(result.is_ok(), "delete should succeed: {result:?}");
+        assert!(
+            matches!(&result, Err(TransportError::NotSupported(_))),
+            "{result:?}"
+        );
 
         handle.shutdown();
     }
@@ -1311,8 +1294,8 @@ mod tests {
 
         let result = adapter.delete(&BlobId::new([0xFF; 32])).await;
         assert!(
-            matches!(result, Err(TransportError::NotConnected)),
-            "expected NotConnected, got {result:?}"
+            matches!(result, Err(TransportError::NotSupported(_))),
+            "expected the no-token refusal, got {result:?}"
         );
 
         handle.shutdown();
@@ -1507,17 +1490,19 @@ mod tests {
         let expected = [0xAAu8; 32];
         let backfill = RelayMessage::Event {
             ref_id: None,
-            event_type: "backfill_complete".to_string(),
+            event: NodeEvent::BackfillComplete {
+                routing_id: [0; 32],
+            },
         };
         assert!(matches!(
             map_subscribe_relay_message(backfill, &expected),
             Some(TransportEvent::BackfillComplete)
         ));
 
-        let unknown = RelayMessage::Event {
+        let query_complete = RelayMessage::Event {
             ref_id: None,
-            event_type: "made_up_event".to_string(),
+            event: NodeEvent::QueryComplete { count: 0 },
         };
-        assert!(map_subscribe_relay_message(unknown, &expected).is_none());
+        assert!(map_subscribe_relay_message(query_complete, &expected).is_none());
     }
 }

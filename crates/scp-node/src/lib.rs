@@ -8034,6 +8034,8 @@ mod tests {
                 scp_relay_client::PublishTtl::of::<3600>(),
             ),
             blob: vec![1],
+            delete_token_hash: None,
+            write_key: None,
         };
         ws.send(Message::Binary(
             publish.to_bytes().expect("PUBLISH encodes"),
@@ -8137,6 +8139,8 @@ mod tests {
                     3600,
                 >()),
                 blob: vec![1],
+                delete_token_hash: None,
+                write_key: None,
             },
         )
         .await;
@@ -8165,9 +8169,10 @@ mod tests {
         loop {
             match recv_node_relay(&mut ws).await {
                 scp_relay_client::RelayMessage::Blob { .. } => blobs += 1,
-                scp_relay_client::RelayMessage::Event { event_type, .. }
-                    if event_type == "query_complete" =>
-                {
+                scp_relay_client::RelayMessage::Event {
+                    event: scp_relay_client::NodeEvent::QueryComplete { .. },
+                    ..
+                } => {
                     return blobs;
                 }
                 other => panic!("QUERY answered {other:?}"),
@@ -8196,9 +8201,10 @@ mod tests {
             match recv_node_relay(&mut ws).await {
                 scp_relay_client::RelayMessage::Ok { .. } => {}
                 scp_relay_client::RelayMessage::Blob { .. } => blobs += 1,
-                scp_relay_client::RelayMessage::Event { event_type, .. }
-                    if event_type == "backfill_complete" =>
-                {
+                scp_relay_client::RelayMessage::Event {
+                    event: scp_relay_client::NodeEvent::BackfillComplete { .. },
+                    ..
+                } => {
                     return blobs;
                 }
                 other => panic!("SUBSCRIBE answered {other:?}"),

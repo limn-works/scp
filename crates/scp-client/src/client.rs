@@ -1137,6 +1137,8 @@ impl ScpClient {
                 recipient_hint: None,
                 lifetime: scp_relay_client::BlobLifetime::Ttl(publish_ttl),
                 blob: blob.clone(),
+                delete_token_hash: None,
+                write_key: None,
             }
             .to_bytes()
             .map_err(|e| ClientError::Codec(format!("serializing PUBLISH: {e}")))?;

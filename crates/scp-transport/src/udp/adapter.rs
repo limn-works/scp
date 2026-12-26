@@ -33,7 +33,7 @@ use super::dtls::AsyncDtlsSession;
 use crate::error::TransportError;
 use crate::traits::{BlobId, RoutingId, SubscriptionStream, TransportAdapter};
 use scp_relay_client::relay_error_text;
-use scp_relay_client::{ClientMessage, RelayMessage};
+use scp_relay_client::{ClientMessage, NodeEvent, RelayMessage};
 
 /// A boxed, pinned, `Send`-safe future -- the return type for all
 /// [`TransportAdapter`] methods to ensure the trait is dyn-compatible.
@@ -256,6 +256,8 @@ impl TransportAdapter for UdpDtlsAdapter {
                 recipient_hint,
                 lifetime: scp_relay_client::BlobLifetime::Ttl(blob_ttl),
                 blob,
+                delete_token_hash: None,
+                write_key: None,
             };
 
             let response = self.send_request(&msg).await?;
@@ -354,7 +356,10 @@ impl TransportAdapter for UdpDtlsAdapter {
 
                     Ok(vec![envelope])
                 }
-                RelayMessage::Event { event_type, .. } if event_type == "query_complete" => {
+                RelayMessage::Event {
+                    event: NodeEvent::QueryComplete { .. },
+                    ..
+                } => {
                     // No results.
                     Ok(Vec::new())
                 }
@@ -368,29 +373,17 @@ impl TransportAdapter for UdpDtlsAdapter {
         })
     }
 
-    /// Requests deletion of a blob via DELETE datagram.
+    /// Sends no DELETE and returns [`TransportError::no_delete_token`]: a
+    /// DELETE presents the token the blob's PUBLISH drew (ADR-004
+    /// operation 5), and this adapter holds none.
     ///
-    /// Best-effort: the relay may ignore this request. The caller should not
-    /// assume the blob is actually deleted after this returns successfully.
-    fn delete(&self, blob_id: &BlobId) -> BoxFuture<'_, Result<(), TransportError>> {
-        let blob_id_bytes = *blob_id.as_bytes();
-
-        Box::pin(async move {
-            let msg = ClientMessage::Delete {
-                ref_id: None,
-                blob_id: blob_id_bytes,
-            };
-
-            let response = self.send_request(&msg).await?;
-
-            match response {
-                RelayMessage::Err { code, msg, .. } => {
-                    Err(TransportError::SendFailed(relay_error_text(code, &msg)))
-                }
-                // Best-effort: treat all non-error responses as success.
-                _ => Ok(()),
-            }
-        })
+    /// # Errors
+    ///
+    /// Always [`TransportError::NotSupported`].
+    fn delete(&self, _blob_id: &BlobId) -> BoxFuture<'_, Result<(), TransportError>> {
+        // A DELETE proves a claim with the token the blob's PUBLISH drew
+        // (ADR-004 operation 5); this adapter draws and keeps none.
+        Box::pin(async { Err(TransportError::no_delete_token()) })
     }
 }
 
@@ -559,18 +552,19 @@ mod tests {
         }
     }
 
+    /// The adapter holds no delete token, so `delete` sends no DELETE and
+    /// returns the typed refusal (ADR-004 operation 5).
     #[tokio::test]
-    async fn delete_fails_when_not_connected() {
+    async fn delete_without_a_token_is_refused_before_sending() {
         let addr: SocketAddr = "127.0.0.1:9443".parse().unwrap();
         let adapter = UdpDtlsAdapter::new(addr).unwrap();
         let blob_id = BlobId::new([0xEE; 32]);
 
         let result = adapter.delete(&blob_id).await;
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            TransportError::NotConnected => {}
-            other => panic!("expected NotConnected, got: {other:?}"),
-        }
+        assert!(
+            matches!(&result, Err(TransportError::NotSupported(_))),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]

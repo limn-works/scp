@@ -222,6 +222,8 @@ async fn ws_publish(ws: &mut WsStream, routing_id: [u8; 32], blob: Vec<u8>) {
         recipient_hint: None,
         lifetime: scp_relay_client::BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
         blob,
+        delete_token_hash: None,
+        write_key: None,
     };
     ws_send(ws, &publish).await;
     let resp = ws_recv(ws).await.expect("publish must respond");
@@ -318,6 +320,8 @@ async fn websocket_subscriber_receives_quic_publish() {
         recipient_hint: None,
         lifetime: scp_relay_client::BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<3600>()),
         blob: payload.clone(),
+        delete_token_hash: None,
+        write_key: None,
     };
     let pub_responses = quic_send_and_recv(&quic_conn, &publish).await;
     assert_eq!(

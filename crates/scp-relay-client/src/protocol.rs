@@ -26,6 +26,8 @@
 //!
 //! See ADR-004 in `.docs/adrs/phase-1.md` for the full wire format specification.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use super::error::{RelayProtocolError, code};
@@ -356,6 +358,400 @@ mod byte_array_32_opt {
 }
 
 // ---------------------------------------------------------------------------
+// DELETE proof
+// ---------------------------------------------------------------------------
+
+/// The one proof a `DELETE` carries (ADR-004 operation 5).
+///
+/// On the wire it is four optional fields: `blob_id` and `delete_token` for
+/// [`Token`](Self::Token), `routing_id` and `write_key` for
+/// [`WriteKey`](Self::WriteKey). A decoder refuses a `DELETE` carrying
+/// neither pair whole ([`DeleteProofError::Incomplete`], `4002`) and one
+/// carrying fields of both pairs ([`DeleteProofError::BothPairs`], `4003`),
+/// so no decoded `DELETE` holds a half pair or two proofs.
+///
+/// `Debug` prints the public half of each pair and `<redacted>` for the
+/// `delete_token` or `write_key`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "DeleteFields", into = "DeleteFields")]
+pub enum DeleteProof {
+    /// The token whose hash a PUBLISH of `blob_id` carried as
+    /// `delete_token_hash`.
+    Token {
+        /// The blob to delete.
+        blob_id: [u8; 32],
+        /// The token the publisher drew for that PUBLISH.
+        delete_token: [u8; 32],
+    },
+    /// The write key of the guarded `routing_id`, which deletes every blob
+    /// stored there.
+    WriteKey {
+        /// The guarded routing id.
+        routing_id: [u8; 32],
+        /// The key whose hash is the routing id's guard.
+        write_key: [u8; 32],
+    },
+}
+
+/// What `Debug` prints in place of a secret: a `delete_token` or a
+/// `write_key`.
+const REDACTED: &str = "<redacted>";
+
+/// The `Debug` stand-in for a secret field.
+struct Redacted;
+
+impl fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(REDACTED)
+    }
+}
+
+impl fmt::Debug for DeleteProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Token { blob_id, .. } => f
+                .debug_struct("Token")
+                .field("blob_id", blob_id)
+                .field("delete_token", &Redacted)
+                .finish(),
+            Self::WriteKey { routing_id, .. } => f
+                .debug_struct("WriteKey")
+                .field("routing_id", routing_id)
+                .field("write_key", &Redacted)
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for ClientMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Publish {
+                ref_id,
+                routing_id,
+                recipient_hint,
+                lifetime,
+                delete_token_hash,
+                write_key,
+                blob,
+            } => f
+                .debug_struct("Publish")
+                .field("ref_id", ref_id)
+                .field("routing_id", routing_id)
+                .field("recipient_hint", recipient_hint)
+                .field("lifetime", lifetime)
+                .field("delete_token_hash", delete_token_hash)
+                .field("write_key", &write_key.as_ref().map(|_| Redacted))
+                .field("blob", blob)
+                .finish(),
+            Self::Subscribe {
+                ref_id,
+                routing_id,
+                since,
+            } => f
+                .debug_struct("Subscribe")
+                .field("ref_id", ref_id)
+                .field("routing_id", routing_id)
+                .field("since", since)
+                .finish(),
+            Self::Unsubscribe { ref_id, routing_id } => f
+                .debug_struct("Unsubscribe")
+                .field("ref_id", ref_id)
+                .field("routing_id", routing_id)
+                .finish(),
+            Self::Query {
+                ref_id,
+                routing_id,
+                since,
+                after_blob,
+                limit,
+            } => f
+                .debug_struct("Query")
+                .field("ref_id", ref_id)
+                .field("routing_id", routing_id)
+                .field("since", since)
+                .field("after_blob", after_blob)
+                .field("limit", limit)
+                .finish(),
+            Self::Delete { ref_id, proof } => f
+                .debug_struct("Delete")
+                .field("ref_id", ref_id)
+                .field("proof", proof)
+                .finish(),
+            Self::Ack { blob_id } => f.debug_struct("Ack").field("blob_id", blob_id).finish(),
+            Self::Ping { ts } => f.debug_struct("Ping").field("ts", ts).finish(),
+            Self::BridgeRegister {
+                ref_id,
+                routing_id,
+                public_key,
+                signature,
+                timestamp,
+                target_relay_hint,
+            } => f
+                .debug_struct("BridgeRegister")
+                .field("ref_id", ref_id)
+                .field("routing_id", routing_id)
+                .field("public_key", public_key)
+                .field("signature", signature)
+                .field("timestamp", timestamp)
+                .field("target_relay_hint", target_relay_hint)
+                .finish(),
+            Self::BridgeData {
+                ref_id,
+                target_routing_id,
+                payload,
+            } => f
+                .debug_struct("BridgeData")
+                .field("ref_id", ref_id)
+                .field("target_routing_id", target_routing_id)
+                .field("payload", payload)
+                .finish(),
+        }
+    }
+}
+
+/// Why a `DELETE`'s four fields name no [`DeleteProof`] (ADR-004 operation
+/// 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DeleteProofError {
+    /// Neither the token pair nor the write-key pair is whole, and no field
+    /// of the other pair is present.
+    #[error("a DELETE carries blob_id with delete_token, or routing_id with write_key")]
+    Incomplete,
+    /// Fields of both pairs are present.
+    #[error("a DELETE carries fields of one proof only")]
+    BothPairs,
+}
+
+impl DeleteProofError {
+    /// The ADR-004 code a node answers with: `4002` for
+    /// [`Incomplete`](Self::Incomplete), `4003` for
+    /// [`BothPairs`](Self::BothPairs).
+    #[must_use]
+    pub const fn code(self) -> u16 {
+        match self {
+            Self::Incomplete => code::MISSING_FIELD,
+            Self::BothPairs => code::INVALID_FIELD,
+        }
+    }
+}
+
+impl DeleteProof {
+    /// The proof the four wire fields name.
+    ///
+    /// # Errors
+    ///
+    /// [`DeleteProofError::BothPairs`] when fields of both pairs are
+    /// present, and [`DeleteProofError::Incomplete`] when neither pair is
+    /// whole.
+    pub const fn from_fields(
+        blob_id: Option<[u8; 32]>,
+        delete_token: Option<[u8; 32]>,
+        routing_id: Option<[u8; 32]>,
+        write_key: Option<[u8; 32]>,
+    ) -> Result<Self, DeleteProofError> {
+        let token_side = blob_id.is_some() || delete_token.is_some();
+        let key_side = routing_id.is_some() || write_key.is_some();
+        if token_side && key_side {
+            return Err(DeleteProofError::BothPairs);
+        }
+        match (blob_id, delete_token, routing_id, write_key) {
+            (Some(blob_id), Some(delete_token), None, None) => Ok(Self::Token {
+                blob_id,
+                delete_token,
+            }),
+            (None, None, Some(routing_id), Some(write_key)) => Ok(Self::WriteKey {
+                routing_id,
+                write_key,
+            }),
+            _ => Err(DeleteProofError::Incomplete),
+        }
+    }
+}
+
+/// The four wire fields [`DeleteProof`] maps to; never a public value.
+#[derive(Serialize, Deserialize)]
+struct DeleteFields {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "byte_array_32_opt"
+    )]
+    blob_id: Option<[u8; 32]>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "byte_array_32_opt"
+    )]
+    delete_token: Option<[u8; 32]>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "byte_array_32_opt"
+    )]
+    routing_id: Option<[u8; 32]>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "byte_array_32_opt"
+    )]
+    write_key: Option<[u8; 32]>,
+}
+
+impl TryFrom<DeleteFields> for DeleteProof {
+    type Error = DeleteProofError;
+
+    fn try_from(fields: DeleteFields) -> Result<Self, DeleteProofError> {
+        Self::from_fields(
+            fields.blob_id,
+            fields.delete_token,
+            fields.routing_id,
+            fields.write_key,
+        )
+    }
+}
+
+impl From<DeleteProof> for DeleteFields {
+    fn from(proof: DeleteProof) -> Self {
+        match proof {
+            DeleteProof::Token {
+                blob_id,
+                delete_token,
+            } => Self {
+                blob_id: Some(blob_id),
+                delete_token: Some(delete_token),
+                routing_id: None,
+                write_key: None,
+            },
+            DeleteProof::WriteKey {
+                routing_id,
+                write_key,
+            } => Self {
+                blob_id: None,
+                delete_token: None,
+                routing_id: Some(routing_id),
+                write_key: Some(write_key),
+            },
+        }
+    }
+}
+
+/// The proof refusal a `DELETE` that failed to decode carries, if that is
+/// why it failed: the frame decodes as a map with `op: "DELETE"` whose four
+/// proof fields name no [`DeleteProof`].
+fn delete_refusal(bytes: &[u8]) -> Option<RelayProtocolError> {
+    #[derive(Deserialize)]
+    struct Probe {
+        op: String,
+        #[serde(rename = "ref", default)]
+        ref_id: Option<String>,
+        #[serde(flatten)]
+        fields: DeleteFields,
+    }
+    let probe: Probe = rmp_serde::from_slice(bytes).ok()?;
+    if probe.op != "DELETE" {
+        return None;
+    }
+    let error = DeleteProof::try_from(probe.fields).err()?;
+    Some(RelayProtocolError::DeleteProof {
+        // An over-long `ref` is not echoed; the reply carries none.
+        ref_id: probe.ref_id.filter(|id| id.len() <= MAX_REF_ID_LEN),
+        error,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// EVENT
+// ---------------------------------------------------------------------------
+
+/// The two events a node sends (ADR-004 relay-to-client `EVENT`).
+///
+/// On the wire each is the `type` key and the one field that type carries.
+/// A decoder refuses an `EVENT` of another type, and one that lacks its
+/// type's field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "EventFields", into = "EventFields")]
+pub enum NodeEvent {
+    /// `query_complete`: the node sent every BLOB of the QUERY page.
+    QueryComplete {
+        /// How many BLOBs the node sent for the page.
+        count: u32,
+    },
+    /// `backfill_complete`: the node sent every stored blob a SUBSCRIBE
+    /// with `since` asked for.
+    BackfillComplete {
+        /// The routing id of that subscription.
+        routing_id: [u8; 32],
+    },
+}
+
+/// The wire `type` of [`NodeEvent::QueryComplete`].
+const QUERY_COMPLETE: &str = "query_complete";
+/// The wire `type` of [`NodeEvent::BackfillComplete`].
+const BACKFILL_COMPLETE: &str = "backfill_complete";
+
+/// Why an `EVENT`'s fields name no [`NodeEvent`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+enum EventError {
+    /// The `type` is neither ADR-004 event.
+    #[error("unknown EVENT type")]
+    UnknownType,
+    /// The type's field is absent.
+    #[error("the EVENT lacks the field its type carries")]
+    MissingField,
+}
+
+/// The wire fields [`NodeEvent`] maps to; never a public value.
+#[derive(Serialize, Deserialize)]
+struct EventFields {
+    #[serde(rename = "type")]
+    event_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    count: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "byte_array_32_opt"
+    )]
+    routing_id: Option<[u8; 32]>,
+}
+
+impl TryFrom<EventFields> for NodeEvent {
+    type Error = EventError;
+
+    fn try_from(fields: EventFields) -> Result<Self, EventError> {
+        match fields.event_type.as_str() {
+            QUERY_COMPLETE => fields
+                .count
+                .map(|count| Self::QueryComplete { count })
+                .ok_or(EventError::MissingField),
+            BACKFILL_COMPLETE => fields
+                .routing_id
+                .map(|routing_id| Self::BackfillComplete { routing_id })
+                .ok_or(EventError::MissingField),
+            _ => Err(EventError::UnknownType),
+        }
+    }
+}
+
+impl From<NodeEvent> for EventFields {
+    fn from(event: NodeEvent) -> Self {
+        match event {
+            NodeEvent::QueryComplete { count } => Self {
+                event_type: QUERY_COMPLETE.to_owned(),
+                count: Some(count),
+                routing_id: None,
+            },
+            NodeEvent::BackfillComplete { routing_id } => Self {
+                event_type: BACKFILL_COMPLETE.to_owned(),
+                count: None,
+                routing_id: Some(routing_id),
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ClientMessage
 // ---------------------------------------------------------------------------
 
@@ -380,7 +776,10 @@ mod byte_array_32_opt {
 /// | [`BridgeData`](ClientMessage::BridgeData) | `BRIDGE_DATA` | Send proxied data through a bridge (section 10.12.4) |
 ///
 /// See ADR-004 in `.docs/adrs/phase-1.md` for the full specification.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` prints neither a PUBLISH's `write_key` nor a DELETE's proof
+/// secret: each shows as `<redacted>` when present.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub enum ClientMessage {
     /// Publish a blob to subscribers of a routing ID.
@@ -411,6 +810,27 @@ pub enum ClientMessage {
         /// `retain: true` (`09-security-model.md` §9.10.12).
         #[serde(flatten)]
         lifetime: BlobLifetime,
+
+        /// `SHA-256("scp-relay-delete-v1:" || blob_id || delete_token)`, the
+        /// delete claim the publisher holds the token of (ADR-004 operation
+        /// 1, `10-infrastructure-and-self-hosting.md` §10.4 **Deletion is
+        /// bound to the publisher**).
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "byte_array_32_opt"
+        )]
+        delete_token_hash: Option<[u8; 32]>,
+
+        /// The write key of a guarded routing id (ADR-004 operation 1,
+        /// `10-infrastructure-and-self-hosting.md` §10.4 **Identity private
+        /// state**).
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "byte_array_32_opt"
+        )]
+        write_key: Option<[u8; 32]>,
 
         /// The opaque blob content. 1--262144 bytes (256 KB).
         /// Bounded to 512 KiB on deserialization to prevent OOM (#347).
@@ -484,7 +904,7 @@ pub enum ClientMessage {
         limit: Option<u32>,
     },
 
-    /// Request deletion of a blob by its ID.
+    /// Request deletion under one [`DeleteProof`] (ADR-004 operation 5).
     ///
     /// Best-effort: the relay is untrusted and may not comply.
     #[serde(rename = "DELETE")]
@@ -493,9 +913,10 @@ pub enum ClientMessage {
         #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
         ref_id: Option<String>,
 
-        /// SHA-256 hash identifying the blob (32 bytes).
-        #[serde(with = "serde_bytes")]
-        blob_id: [u8; 32],
+        /// The token pair or the write-key pair, on the wire as the four
+        /// optional ADR-004 fields.
+        #[serde(flatten)]
+        proof: DeleteProof,
     },
 
     /// Delivery acknowledgement (fire-and-forget, no relay response).
@@ -623,6 +1044,7 @@ impl ClientMessage {
         }
         rmp_serde::from_slice(bytes).map_err(|e| {
             lifetime_refusal(bytes)
+                .or_else(|| delete_refusal(bytes))
                 .unwrap_or_else(|| RelayProtocolError::DeserializationFailed(e.to_string()))
         })
     }
@@ -791,23 +1213,18 @@ pub enum RelayMessage {
         blob: Vec<u8>,
     },
 
-    /// Protocol event notification.
-    ///
-    /// Known event types:
-    /// - `"backfill_complete"` -- all stored blobs for a subscription have
-    ///   been delivered.
-    /// - `"query_complete"` -- all matching blobs for a query have been
-    ///   delivered.
+    /// Protocol event notification: one of the two ADR-004 events,
+    /// [`NodeEvent`].
     #[serde(rename = "EVENT")]
     Event {
         /// Echoed client request ID.
         #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
         ref_id: Option<String>,
 
-        /// Event type identifier (e.g., `"backfill_complete"`,
-        /// `"query_complete"`).
-        #[serde(rename = "type")]
-        event_type: String,
+        /// The event, on the wire as its `type` and the field that type
+        /// carries.
+        #[serde(flatten)]
+        event: NodeEvent,
     },
 
     /// Keepalive response echoing the client's timestamp.
@@ -922,6 +1339,8 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(PublishTtl::new(ttl).unwrap()),
             blob: vec![0x01],
+            delete_token_hash: None,
+            write_key: None,
         };
         let decoded = ClientMessage::from_bytes(&msg.to_bytes().unwrap()).unwrap();
         assert_eq!(decoded, msg);
@@ -939,6 +1358,8 @@ mod tests {
             recipient_hint: Some([0xBB; 32]),
             lifetime: BlobLifetime::Ttl(PublishTtl::of::<3600>()),
             blob: vec![0x01, 0x02, 0x03],
+            delete_token_hash: None,
+            write_key: None,
         };
 
         let bytes = msg.to_bytes().unwrap();
@@ -954,6 +1375,8 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(PublishTtl::of::<1>()),
             blob: vec![0xFF],
+            delete_token_hash: None,
+            write_key: None,
         };
 
         let bytes = msg.to_bytes().unwrap();
@@ -1033,7 +1456,10 @@ mod tests {
     fn delete_roundtrip() {
         let msg = ClientMessage::Delete {
             ref_id: Some("del-1".to_string()),
-            blob_id: [0x66; 32],
+            proof: DeleteProof::Token {
+                blob_id: [0x66; 32],
+                delete_token: [0x67; 32],
+            },
         };
 
         let bytes = msg.to_bytes().unwrap();
@@ -1208,7 +1634,9 @@ mod tests {
     fn event_roundtrip() {
         let msg = RelayMessage::Event {
             ref_id: Some("sub-1".to_string()),
-            event_type: "backfill_complete".to_string(),
+            event: NodeEvent::BackfillComplete {
+                routing_id: [0x11; 32],
+            },
         };
 
         let bytes = msg.to_bytes().unwrap();
@@ -1220,7 +1648,7 @@ mod tests {
     fn event_query_complete_roundtrip() {
         let msg = RelayMessage::Event {
             ref_id: Some("q-1".to_string()),
-            event_type: "query_complete".to_string(),
+            event: NodeEvent::QueryComplete { count: 7 },
         };
 
         let bytes = msg.to_bytes().unwrap();
@@ -1357,6 +1785,8 @@ mod tests {
             recipient_hint: None,
             lifetime,
             blob: vec![1, 2, 3],
+            delete_token_hash: None,
+            write_key: None,
         }
     }
 
@@ -1494,6 +1924,8 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(PublishTtl::of::<3600>()),
             blob: vec![0x01],
+            delete_token_hash: None,
+            write_key: None,
         };
         assert!(msg.validate().is_ok());
     }
@@ -1506,6 +1938,8 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(PublishTtl::of::<60>()),
             blob: vec![0x00; MAX_BLOB_SIZE + 1],
+            delete_token_hash: None,
+            write_key: None,
         };
         let err = msg.validate().unwrap_err();
         assert!(err.to_string().contains("blob must be"));
@@ -1519,6 +1953,8 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(PublishTtl::of::<60>()),
             blob: vec![],
+            delete_token_hash: None,
+            write_key: None,
         };
         let err = msg.validate().unwrap_err();
         assert!(err.to_string().contains("blob must be"));
@@ -1561,6 +1997,8 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(PublishTtl::MIN),
             blob: vec![0x01],
+            delete_token_hash: None,
+            write_key: None,
         };
         assert!(msg.validate().is_ok());
 
@@ -1571,6 +2009,8 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(PublishTtl::MAX),
             blob: vec![0x01],
+            delete_token_hash: None,
+            write_key: None,
         };
         assert!(msg.validate().is_ok());
     }
@@ -1583,6 +2023,8 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(PublishTtl::of::<60>()),
             blob: vec![0x01],
+            delete_token_hash: None,
+            write_key: None,
         };
         let err = msg.validate().unwrap_err();
         assert!(err.to_string().contains("ref_id"));
@@ -1596,6 +2038,8 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(PublishTtl::of::<60>()),
             blob: vec![0x01],
+            delete_token_hash: None,
+            write_key: None,
         };
         assert!(msg.validate().is_ok());
     }
@@ -1773,6 +2217,8 @@ mod tests {
                     recipient_hint: None,
                     lifetime: BlobLifetime::Ttl(PublishTtl::of::<1>()),
                     blob: vec![0x01],
+                    delete_token_hash: None,
+                    write_key: None,
                 },
                 "PUBLISH",
             ),
@@ -1804,7 +2250,10 @@ mod tests {
             (
                 ClientMessage::Delete {
                     ref_id: None,
-                    blob_id: [0; 32],
+                    proof: DeleteProof::Token {
+                        blob_id: [0; 32],
+                        delete_token: [0; 32],
+                    },
                 },
                 "DELETE",
             ),
@@ -1872,7 +2321,7 @@ mod tests {
             (
                 RelayMessage::Event {
                     ref_id: None,
-                    event_type: "test".to_string(),
+                    event: NodeEvent::QueryComplete { count: 0 },
                 },
                 "EVENT",
             ),
@@ -1921,6 +2370,8 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(PublishTtl::of::<60>()),
             blob: vec![0xAB; MAX_BLOB_SIZE],
+            delete_token_hash: None,
+            write_key: None,
         };
 
         let bytes = msg.to_bytes().unwrap();
@@ -2012,6 +2463,8 @@ mod tests {
             recipient_hint: None,
             lifetime: BlobLifetime::Ttl(PublishTtl::of::<60>()),
             blob: vec![0x01],
+            delete_token_hash: None,
+            write_key: None,
         };
         let bytes = msg.to_bytes().unwrap();
         let map: std::collections::BTreeMap<String, rmpv::Value> =
@@ -2033,7 +2486,9 @@ mod tests {
         // ADR-004 specifies the wire field name is "type", not "event_type".
         let msg = RelayMessage::Event {
             ref_id: Some("evt-1".to_string()),
-            event_type: "backfill_complete".to_string(),
+            event: NodeEvent::BackfillComplete {
+                routing_id: [0x22; 32],
+            },
         };
         let bytes = msg.to_bytes().unwrap();
         let map: std::collections::BTreeMap<String, rmpv::Value> =
@@ -2112,6 +2567,8 @@ mod tests {
                 recipient_hint: None,
                 lifetime: BlobLifetime::Ttl(PublishTtl::of::<1>()),
                 blob: vec![0x01],
+                delete_token_hash: None,
+                write_key: None,
             },
             ClientMessage::Subscribe {
                 ref_id: Some("r".into()),
@@ -2131,7 +2588,10 @@ mod tests {
             },
             ClientMessage::Delete {
                 ref_id: Some("r".into()),
-                blob_id: [0; 32],
+                proof: DeleteProof::Token {
+                    blob_id: [0; 32],
+                    delete_token: [0; 32],
+                },
             },
             ClientMessage::BridgeRegister {
                 ref_id: Some("r".into()),
@@ -2174,6 +2634,7 @@ mod tests {
             "type".to_string(),
             rmpv::Value::String("query_complete".into()),
         );
+        map.insert("count".to_string(), rmpv::Value::from(3_u32));
 
         let bytes = rmp_serde::to_vec_named(&map).unwrap();
         let msg = RelayMessage::from_bytes(&bytes).unwrap();
@@ -2182,8 +2643,352 @@ mod tests {
             msg,
             RelayMessage::Event {
                 ref_id: Some("evt-deser".to_string()),
-                event_type: "query_complete".to_string(),
+                event: NodeEvent::QueryComplete { count: 3 },
             }
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Wire fields of every frame the node client sends and reads
+    // (`10-infrastructure-and-self-hosting.md` §10.4.1, ADR-004 tables)
+    // -----------------------------------------------------------------------
+
+    fn bin(byte: u8) -> rmpv::Value {
+        rmpv::Value::Binary(vec![byte; 32])
+    }
+
+    /// A frame encoded from ADR-004's field names, independently of the
+    /// serde derives under test.
+    fn spec_frame(op: &str, fields: &[(&str, rmpv::Value)]) -> Vec<u8> {
+        let mut entries = vec![(rmpv::Value::from("op"), rmpv::Value::from(op))];
+        for (key, value) in fields {
+            entries.push((rmpv::Value::from(*key), value.clone()));
+        }
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(&mut bytes, &rmpv::Value::Map(entries)).unwrap();
+        bytes
+    }
+
+    fn as_map(bytes: &[u8]) -> std::collections::BTreeMap<String, rmpv::Value> {
+        rmp_serde::from_slice(bytes).unwrap()
+    }
+
+    /// The spec frame decodes to `expected`, and `expected` encodes to
+    /// exactly the spec frame's keys and values.
+    fn check_client(op: &str, fields: &[(&str, rmpv::Value)], expected: &ClientMessage) {
+        let frame = spec_frame(op, fields);
+        assert_eq!(&ClientMessage::from_bytes(&frame).unwrap(), expected);
+        assert_eq!(as_map(&expected.to_bytes().unwrap()), as_map(&frame));
+    }
+
+    fn check_relay(op: &str, fields: &[(&str, rmpv::Value)], expected: &RelayMessage) {
+        let frame = spec_frame(op, fields);
+        assert_eq!(&RelayMessage::from_bytes(&frame).unwrap(), expected);
+        assert_eq!(as_map(&expected.to_bytes().unwrap()), as_map(&frame));
+    }
+
+    #[test]
+    fn wire_round_trip_publish() {
+        check_client(
+            "PUBLISH",
+            &[
+                ("ref", rmpv::Value::from("p")),
+                ("routing_id", bin(1)),
+                ("recipient_hint", bin(2)),
+                ("retain", rmpv::Value::from(true)),
+                ("delete_token_hash", bin(3)),
+                ("write_key", bin(4)),
+                ("blob", rmpv::Value::Binary(vec![9, 8])),
+            ],
+            &ClientMessage::Publish {
+                ref_id: Some("p".into()),
+                routing_id: [1; 32],
+                recipient_hint: Some([2; 32]),
+                lifetime: BlobLifetime::Retained,
+                delete_token_hash: Some([3; 32]),
+                write_key: Some([4; 32]),
+                blob: vec![9, 8],
+            },
+        );
+    }
+
+    #[test]
+    fn wire_round_trip_query() {
+        check_client(
+            "QUERY",
+            &[
+                ("routing_id", bin(1)),
+                ("since", rmpv::Value::from(17_u64)),
+                ("after_blob", bin(5)),
+                ("limit", rmpv::Value::from(250_u32)),
+            ],
+            &ClientMessage::Query {
+                ref_id: None,
+                routing_id: [1; 32],
+                since: Some(17),
+                after_blob: Some([5; 32]),
+                limit: Some(250),
+            },
+        );
+    }
+
+    #[test]
+    fn wire_round_trip_subscribe() {
+        check_client(
+            "SUBSCRIBE",
+            &[("routing_id", bin(6)), ("since", rmpv::Value::from(40_u64))],
+            &ClientMessage::Subscribe {
+                ref_id: None,
+                routing_id: [6; 32],
+                since: Some(40),
+            },
+        );
+    }
+
+    #[test]
+    fn wire_round_trip_unsubscribe() {
+        check_client(
+            "UNSUBSCRIBE",
+            &[("ref", rmpv::Value::from("u")), ("routing_id", bin(7))],
+            &ClientMessage::Unsubscribe {
+                ref_id: Some("u".into()),
+                routing_id: [7; 32],
+            },
+        );
+    }
+
+    #[test]
+    fn wire_round_trip_delete_token() {
+        check_client(
+            "DELETE",
+            &[("blob_id", bin(8)), ("delete_token", bin(9))],
+            &ClientMessage::Delete {
+                ref_id: None,
+                proof: DeleteProof::Token {
+                    blob_id: [8; 32],
+                    delete_token: [9; 32],
+                },
+            },
+        );
+    }
+
+    #[test]
+    fn wire_round_trip_delete_write_key() {
+        check_client(
+            "DELETE",
+            &[("routing_id", bin(10)), ("write_key", bin(11))],
+            &ClientMessage::Delete {
+                ref_id: None,
+                proof: DeleteProof::WriteKey {
+                    routing_id: [10; 32],
+                    write_key: [11; 32],
+                },
+            },
+        );
+    }
+
+    #[test]
+    fn wire_round_trip_ack() {
+        check_client(
+            "ACK",
+            &[("blob_id", bin(12))],
+            &ClientMessage::Ack { blob_id: [12; 32] },
+        );
+    }
+
+    #[test]
+    fn wire_round_trip_ping() {
+        check_client(
+            "PING",
+            &[("ts", rmpv::Value::from(99_u64))],
+            &ClientMessage::Ping { ts: 99 },
+        );
+    }
+
+    #[test]
+    fn wire_round_trip_ok() {
+        check_relay(
+            "OK",
+            &[("ref", rmpv::Value::from("o")), ("blob_id", bin(13))],
+            &RelayMessage::Ok {
+                ref_id: Some("o".into()),
+                blob_id: Some([13; 32]),
+            },
+        );
+    }
+
+    #[test]
+    fn wire_round_trip_err() {
+        check_relay(
+            "ERR",
+            &[
+                ("code", rmpv::Value::from(4043_u16)),
+                ("msg", rmpv::Value::from("no")),
+            ],
+            &RelayMessage::Err {
+                ref_id: None,
+                code: code::DELETE_UNAUTHORIZED,
+                msg: "no".into(),
+            },
+        );
+    }
+
+    #[test]
+    fn wire_round_trip_blob() {
+        check_relay(
+            "BLOB",
+            &[
+                ("routing_id", bin(14)),
+                ("blob_id", bin(15)),
+                ("recipient_hint", bin(16)),
+                ("blob_ttl", rmpv::Value::from(60_u32)),
+                ("stored_at", rmpv::Value::from(1_000_u64)),
+                ("blob", rmpv::Value::Binary(vec![1])),
+            ],
+            &RelayMessage::Blob {
+                routing_id: [14; 32],
+                blob_id: [15; 32],
+                recipient_hint: Some([16; 32]),
+                blob_ttl: Some(60),
+                stored_at: 1_000,
+                blob: vec![1],
+            },
+        );
+    }
+
+    #[test]
+    fn wire_round_trip_query_complete() {
+        check_relay(
+            "EVENT",
+            &[
+                ("ref", rmpv::Value::from("q")),
+                ("type", rmpv::Value::from("query_complete")),
+                ("count", rmpv::Value::from(3_u32)),
+            ],
+            &RelayMessage::Event {
+                ref_id: Some("q".into()),
+                event: NodeEvent::QueryComplete { count: 3 },
+            },
+        );
+    }
+
+    #[test]
+    fn wire_round_trip_backfill_complete() {
+        check_relay(
+            "EVENT",
+            &[
+                ("type", rmpv::Value::from("backfill_complete")),
+                ("routing_id", bin(17)),
+            ],
+            &RelayMessage::Event {
+                ref_id: None,
+                event: NodeEvent::BackfillComplete {
+                    routing_id: [17; 32],
+                },
+            },
+        );
+    }
+
+    #[test]
+    fn wire_round_trip_pong() {
+        check_relay(
+            "PONG",
+            &[("ts", rmpv::Value::from(5_u64))],
+            &RelayMessage::Pong { ts: 5 },
+        );
+    }
+
+    /// ADR-004 operation 5: a `DELETE` with neither pair whole is `4002`,
+    /// one field of each side included in no case.
+    #[test]
+    fn delete_proof_neither_pair_4002() {
+        for fields in [
+            vec![],
+            vec![("blob_id", bin(1))],
+            vec![("delete_token", bin(2))],
+            vec![("routing_id", bin(3))],
+            vec![("write_key", bin(4))],
+        ] {
+            let mut with_ref = vec![("ref", rmpv::Value::from("d"))];
+            with_ref.extend(fields);
+            let error = ClientMessage::from_bytes(&spec_frame("DELETE", &with_ref)).unwrap_err();
+            assert_eq!(error.code(), code::MISSING_FIELD);
+            assert_eq!(error.ref_id().as_deref(), Some("d"));
+        }
+    }
+
+    /// ADR-004 operation 5: a `DELETE` carrying fields of both pairs is
+    /// `4003`, whole pairs included.
+    #[test]
+    fn delete_proof_both_pairs_4003() {
+        for fields in [
+            vec![("blob_id", bin(1)), ("write_key", bin(4))],
+            vec![("delete_token", bin(2)), ("routing_id", bin(3))],
+            vec![
+                ("blob_id", bin(1)),
+                ("delete_token", bin(2)),
+                ("routing_id", bin(3)),
+                ("write_key", bin(4)),
+            ],
+        ] {
+            let error = ClientMessage::from_bytes(&spec_frame("DELETE", &fields)).unwrap_err();
+            assert_eq!(error.code(), code::INVALID_FIELD);
+        }
+    }
+
+    /// An `EVENT` of a type ADR-004 does not define, and one lacking its
+    /// type's field, decode to no message.
+    #[test]
+    fn event_of_unknown_type_or_missing_field_is_refused() {
+        for fields in [
+            vec![("type", rmpv::Value::from("other"))],
+            vec![("type", rmpv::Value::from("query_complete"))],
+            vec![("type", rmpv::Value::from("backfill_complete"))],
+            vec![
+                ("type", rmpv::Value::from("query_complete")),
+                ("routing_id", bin(1)),
+            ],
+        ] {
+            assert!(matches!(
+                RelayMessage::from_bytes(&spec_frame("EVENT", &fields)),
+                Err(RelayProtocolError::DeserializationFailed(_))
+            ));
+        }
+    }
+
+    /// `Debug` of a PUBLISH and of each DELETE proof shows no secret byte.
+    #[test]
+    fn debug_redacts_write_key_and_delete_token() {
+        let secret = [0xA5_u8; 32];
+        let secret_text = format!("{secret:?}");
+        for msg in [
+            ClientMessage::Publish {
+                ref_id: None,
+                routing_id: [1; 32],
+                recipient_hint: None,
+                lifetime: BlobLifetime::Retained,
+                delete_token_hash: None,
+                write_key: Some(secret),
+                blob: vec![1],
+            },
+            ClientMessage::Delete {
+                ref_id: None,
+                proof: DeleteProof::Token {
+                    blob_id: [1; 32],
+                    delete_token: secret,
+                },
+            },
+            ClientMessage::Delete {
+                ref_id: None,
+                proof: DeleteProof::WriteKey {
+                    routing_id: [1; 32],
+                    write_key: secret,
+                },
+            },
+        ] {
+            let text = format!("{msg:?}");
+            assert!(!text.contains(&secret_text), "a secret reached Debug");
+            assert!(text.contains(REDACTED));
+        }
     }
 }

@@ -381,6 +381,8 @@ impl Client {
             recipient_hint: None,
             lifetime,
             blob,
+            delete_token_hash: None,
+            write_key: None,
         })
         .await;
         self.reply(&reference).await
@@ -397,6 +399,8 @@ impl Client {
             recipient_hint: None,
             lifetime: BlobLifetime::Retained,
             blob,
+            delete_token_hash: None,
+            write_key: None,
         }
         .to_bytes()
         .unwrap();
@@ -825,6 +829,7 @@ async fn admit_retained(
         routing_id,
         None,
         BlobLifetime::Retained,
+        None,
         blob,
     )
     .await
