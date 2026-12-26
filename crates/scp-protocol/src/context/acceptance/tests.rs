@@ -7,6 +7,7 @@ use scp_did::KeyCondition;
 use super::*;
 use crate::context::answer::Receipt;
 use crate::context::chain::{ChainEntry, ChainEntryFields, RecordSig};
+use crate::context::genesis::ReaderGenesis;
 use crate::context::host_assignment::{HostAssignment, VerifiedAssignment, current_assignment};
 use crate::context::test_fixtures::{CarryingRecord, TestOperator, fixture, two_operators};
 use crate::test_kel::{TestResult, incept, key};
@@ -82,8 +83,12 @@ impl Ctx {
                 let state = op.state()?;
                 let verified: VerifiedAssignment = op
                     .assignment(&self.genesis_hash, 1)?
-                    .accept_current(&self.genesis, &state)?;
-                Ok(current_assignment(&self.genesis, &[verified], &state)?)
+                    .accept_current(ReaderGenesis::Held(&self.genesis), &state)?;
+                Ok(current_assignment(
+                    ReaderGenesis::Held(&self.genesis),
+                    &[verified],
+                    &state,
+                )?)
             })
             .collect()
     }

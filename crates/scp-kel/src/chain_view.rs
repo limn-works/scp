@@ -1,0 +1,91 @@
+//! The facts of one key-event chain that a check reads over a chain a party
+//! resolved and over a chain a validating store retains.
+//!
+//! Sources: `09-security-model.md` §9.6.3 step 2 and "What a node keeps";
+//! `05-contexts.md` §5.16.5 "Host assignment"; `03-identity.md` §3.10.10
+//! `ResolvedState` and `RetainedChain`.
+//!
+//! A reader decides §9.6.3 step 2 over the [`ResolvedState`](crate::ResolvedState)
+//! of each operator, and a node decides the same step over the
+//! [`RetainedChain`](crate::RetainedChain)s it retains for each operator. One
+//! decision reads both through [`ChainView`], which only those two types
+//! implement, so no caller hands in a chain that no resolution accepted and
+//! no store retained.
+
+use scp_did::{Identifier, KeyEntry};
+
+use crate::NotOnChain;
+
+pub mod sealed {
+    /// The seal of [`ChainView`](super::ChainView): only scp-kel's own chain
+    /// types implement it.
+    pub trait Sealed {}
+}
+
+/// The facts of one validated key-event chain.
+///
+/// They are its identity, the keys listed at its head and at a past event,
+/// the position of an event, and the three lookups the void rule of
+/// `05-contexts.md` §5.16.5 composes.
+///
+/// Sealed: [`ResolvedState`](crate::ResolvedState) and
+/// [`RetainedChain`](crate::RetainedChain) are its implementors, and no type
+/// outside this crate implements it:
+///
+/// ```compile_fail,E0277
+/// struct Fake;
+/// fn reads(_: &impl scp_kel::ChainView) {}
+/// reads(&Fake);
+/// ```
+///
+/// The positive control:
+///
+/// ```
+/// fn reads(chain: &impl scp_kel::ChainView) -> u64 {
+///     chain.head_sequence()
+/// }
+/// fn resolved(state: &scp_kel::ResolvedState) -> u64 {
+///     reads(state)
+/// }
+/// ```
+pub trait ChainView: sealed::Sealed {
+    /// The identifier the chain's inception recomputes to.
+    fn identifier(&self) -> &Identifier;
+
+    /// The sequence of the chain's head event.
+    fn head_sequence(&self) -> u64;
+
+    /// The keys the chain's head event lists, in snapshot order.
+    fn head_keys(&self) -> &[KeyEntry];
+
+    /// The keys listed at the chain's event whose preimage digest
+    /// (`09-security-model.md` §9.5.1) is `digest`: that position's latest
+    /// snapshot, whatever events follow it (§9.7.4.2 R8).
+    ///
+    /// # Errors
+    ///
+    /// [`NotOnChain`] where no event of the chain has that digest.
+    fn keys_at(&self, digest: &[u8; 32]) -> Result<Vec<KeyEntry>, NotOnChain>;
+
+    /// The sequence of the chain's event whose preimage digest is `digest`.
+    ///
+    /// # Errors
+    ///
+    /// [`NotOnChain`] where no event of the chain has that digest.
+    fn sequence_of(&self, digest: &[u8; 32]) -> Result<u64, NotOnChain>;
+
+    /// The `from` of the `Compromised` entry an event of the chain lists for
+    /// `key`, a SEC1 compressed point, wherever on the chain that event sits,
+    /// or `None`.
+    fn compromised_from(&self, key: &[u8; 33]) -> Option<u64>;
+
+    /// The sequence of the last `RootRecovery` event on the chain, or `None`
+    /// when the chain holds none.
+    fn latest_root_recovery(&self) -> Option<u64>;
+
+    /// The smallest sequence above `after` of an event of the chain that
+    /// lists `key` in a condition other than `Current`, or `None` when none
+    /// does. A key list names a dropped key only in the event that drops it
+    /// (§9.7.4.2 R8), and a key's drop is final in every role.
+    fn first_non_current_after(&self, key: &[u8; 33], after: u64) -> Option<u64>;
+}

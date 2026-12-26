@@ -25,7 +25,7 @@
 
 use scp_crypto::p256::verify_prehash_strict;
 use scp_did::Identifier;
-use scp_kel::ResolvedState;
+use scp_kel::{ChainView, ResolvedState};
 
 use super::chain::{ReceivedRecordSig, SignedRecord, SignerRule, signer_digest};
 use super::genesis::OperatorSet;
@@ -250,17 +250,22 @@ fn signers_of(
 }
 
 /// Whether `sig` meets §5.16.5's three conditions for its operator, read
-/// from that operator's own key state only.
-fn counts(
+/// from that operator's own key state only: `host_key` is the host key the
+/// operator's signer assignment names, and `last_head` the key-state head of
+/// the last record accepted from that operator, where condition 3 binds.
+///
+/// Live acceptance and `09-security-model.md` §9.6.3 step 2, over a chain a
+/// party resolved or a chain a node retains, all count here.
+pub(crate) fn counts<S: ChainView + ?Sized>(
     sig: &ReceivedRecordSig,
     record_digest: &[u8; 32],
-    signer: &Signer,
-    state: &ResolvedState,
-    last_head: Option<&LastAcceptedHead>,
+    host_key: &[u8; 33],
+    state: &S,
+    last_head: Option<&[u8; 32]>,
 ) -> bool {
     // Condition 2: the signer assignment names the host key, and the
     // operator's own state lists it `Current` in a host role.
-    if sig.host_key != signer.host_key {
+    if sig.host_key != *host_key {
         return false;
     }
     let Ok(entry) = current_host(state, &sig.operator, &sig.host_key) else {
@@ -272,7 +277,7 @@ fn counts(
         return false;
     };
     if let Some(last) = last_head {
-        match state.sequence_of(&last.key_state_head) {
+        match state.sequence_of(last) {
             Ok(floor) if at >= floor => {}
             _ => return false,
         }
@@ -355,7 +360,13 @@ pub fn accept_live(
             .last_accepted_heads
             .iter()
             .find(|head| head.operator == sig.operator);
-        if counts(sig, &record_digest, signer, state, last_head) {
+        if counts(
+            sig,
+            &record_digest,
+            &signer.host_key,
+            state,
+            last_head.map(|head| &head.key_state_head),
+        ) {
             counted.push((sig.operator, sig.host_key));
         }
     }

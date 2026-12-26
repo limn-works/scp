@@ -611,6 +611,33 @@ fn operator_set_hash_refuses_mismatched_assignments() -> TestResult {
     Ok(())
 }
 
+/// `09-security-model.md` §9.6.3 step 1: Vector 101's set and remainder
+/// digest commit to Vector 101's `genesis_hash`, so `CommittedGenesis`
+/// holds it.
+#[test]
+fn committed_genesis_vector_101() -> TestResult {
+    let committed = CommittedGenesis::verify(
+        &vector_101_set()?,
+        &hex32(VECTOR_101_REST_DIGEST)?,
+        &hex32(VECTOR_101_GENESIS_HASH)?,
+    )?;
+    assert_eq!(committed.genesis_hash(), &hex32(VECTOR_101_GENESIS_HASH)?);
+    Ok(())
+}
+
+/// Step 1 against the pointer: a hash other than the one the set and
+/// remainder digest recompute builds no `CommittedGenesis`.
+#[test]
+fn committed_genesis_refuses_other_hash() -> TestResult {
+    let mut other = hex32(VECTOR_101_GENESIS_HASH)?;
+    other[31] ^= 0x01;
+    assert_eq!(
+        CommittedGenesis::verify(&vector_101_set()?, &hex32(VECTOR_101_REST_DIGEST)?, &other),
+        Err(CommitmentMismatch)
+    );
+    Ok(())
+}
+
 /// Vector 112's `group_id`: Vector 101's `genesis_hash` and Vector 111's
 /// `context_metadata_key`.
 #[test]
@@ -625,6 +652,24 @@ fn mls_group_id_matches_vector_112() -> TestResult {
     Ok(())
 }
 
+/// One operator changed: the set commits to another hash.
+#[test]
+fn committed_genesis_refuses_changed_set() -> TestResult {
+    let admin = fixture("genesis operator admin");
+    let mut operators = vec![admin, fixture("operator claimant")];
+    operators.sort();
+    let changed = OperatorSet::new(2, &operators, admin)?;
+    assert_eq!(
+        CommittedGenesis::verify(
+            &changed,
+            &hex32(VECTOR_101_REST_DIGEST)?,
+            &hex32(VECTOR_101_GENESIS_HASH)?
+        ),
+        Err(CommitmentMismatch)
+    );
+    Ok(())
+}
+
 /// Two metadata keys over one `genesis_hash` give two group IDs, and so do
 /// two `genesis_hash` values under one key.
 #[test]
@@ -634,5 +679,17 @@ fn group_id_differs_by_metadata_key() -> TestResult {
     let other_key = ContextMetadataKey::from_bytes([0x12; 32]);
     assert_ne!(mls_group_id(&hash, &key), mls_group_id(&hash, &other_key));
     assert_ne!(mls_group_id(&hash, &key), mls_group_id(&[0x61; 32], &key));
+    Ok(())
+}
+
+/// `rest_digest` changed: the commitment is another hash.
+#[test]
+fn committed_genesis_refuses_changed_rest() -> TestResult {
+    let mut rest = hex32(VECTOR_101_REST_DIGEST)?;
+    rest[0] ^= 0x80;
+    assert_eq!(
+        CommittedGenesis::verify(&vector_101_set()?, &rest, &hex32(VECTOR_101_GENESIS_HASH)?),
+        Err(CommitmentMismatch)
+    );
     Ok(())
 }

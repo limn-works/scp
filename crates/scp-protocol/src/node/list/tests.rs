@@ -14,7 +14,7 @@ use crate::context::chain::{
     ChainEntry, ChainEntryFields, RecordSigRequest, RecordSigRequestConfig, RecordSigRequestError,
     SigningAssignment,
 };
-use crate::context::genesis::genesis_hash_from_commitment;
+use crate::context::genesis::{ReaderGenesis, genesis_hash_from_commitment};
 use crate::context::host_assignment::{AssignmentInForce, AssignmentKeyField, current_assignment};
 use crate::context::submission::HeldGenesis;
 use crate::context::test_fixtures::{
@@ -775,8 +775,8 @@ fn record_sig_request_signs_a_node_list_record_under_a_carried_assignment() -> T
     let genesis = HeldGenesis::for_testing(*record.genesis_hash());
     let state = id.resolved()?;
     let current = current_assignment(
-        &genesis,
-        &[assignment.accept_current(&genesis, &state)?],
+        ReaderGenesis::Held(&genesis),
+        &[assignment.accept_current(ReaderGenesis::Held(&genesis), &state)?],
         &state,
     )?;
     let request = RecordSigRequest::new(RecordSigRequestConfig {

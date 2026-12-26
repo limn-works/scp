@@ -6,12 +6,14 @@
 //!
 //! A verifier that takes a bare key trusts its caller to have read the key
 //! at the right position of the right identity's log. These functions read
-//! the key from a [`ResolvedState`], which only the verdict classifier
-//! constructs, and refuse another identity's state and a head off its chain.
+//! the key from a [`ChainView`]: a `ResolvedState`, which only the verdict
+//! classifier constructs, or a `RetainedChain`, which only a validating
+//! store's log constructs. They refuse another identity's state and a head
+//! off its chain.
 
 use scp_crypto::p256::P256PublicKey;
 use scp_did::{EntryRole, Identifier, KeyCondition, KeyEntry};
-use scp_kel::{ResolvedState, RetainedChain};
+use scp_kel::{ChainView, RetainedChain};
 
 /// The `#active` key a log-anchored signature verifies under, and whether
 /// the signer's chain lists that key `Compromised`.
@@ -95,24 +97,24 @@ pub(crate) enum AnchoredHost {
 /// `resolved` is `signer`'s.
 ///
 /// `resolved` is the key state a party's resolution of `signer` accepted
-/// (§9.7.4.2 R14), read at a past position through
-/// [`ResolvedState::key_state_at`]. The result names
+/// (§9.7.4.2 R14), or a chain a node retains for `signer`, read at a past
+/// position through [`ChainView::keys_at`]. The result names
 /// a `Compromised` entry for the key on any event of the chain, before or
 /// after `key_state_head`; whether the verifier's first-seen record admits
 /// it is the caller's to decide, because only the caller knows when it
 /// first verified the object.
-pub(crate) fn active_at(
-    resolved: &ResolvedState,
+pub(crate) fn active_at<S: ChainView + ?Sized>(
+    resolved: &S,
     signer: &Identifier,
     key_state_head: &[u8; 32],
 ) -> Result<AnchoredKey, AnchoredKeyError> {
     if resolved.identifier() != signer {
         return Err(AnchoredKeyError::IdentityMismatch);
     }
-    let state = resolved
-        .key_state_at(key_state_head)
+    let keys = resolved
+        .keys_at(key_state_head)
         .map_err(|_| AnchoredKeyError::HeadNotOnChain)?;
-    let entry = active_entry(&state.keys)?;
+    let entry = active_entry(&keys)?;
     let key = P256PublicKey::from_sec1(&entry.key).map_err(|_| AnchoredKeyError::ActiveKey)?;
     Ok(resolved
         .compromised_from(&entry.key)
@@ -146,14 +148,14 @@ pub(crate) fn retained_active_at(
 
 /// The current-key class: the `#active` key `Current` at the head of
 /// `resolved`'s chain, when `resolved` is `signer`'s.
-pub(crate) fn current_active(
-    resolved: &ResolvedState,
+pub(crate) fn current_active<S: ChainView + ?Sized>(
+    resolved: &S,
     signer: &Identifier,
 ) -> Result<P256PublicKey, AnchoredKeyError> {
     if resolved.identifier() != signer {
         return Err(AnchoredKeyError::IdentityMismatch);
     }
-    let entry = active_entry(&resolved.key_state().keys)?;
+    let entry = active_entry(resolved.head_keys())?;
     P256PublicKey::from_sec1(&entry.key).map_err(|_| AnchoredKeyError::ActiveKey)
 }
 
@@ -166,8 +168,8 @@ pub(crate) fn current_active(
 /// The identity check comes first, so another identity's log that lists the
 /// same key bytes decides nothing about `operator`'s host key. The result
 /// names a `Compromised` entry for the host key on any event of the chain.
-pub(crate) fn host_entry_at(
-    resolved: &ResolvedState,
+pub(crate) fn host_entry_at<S: ChainView + ?Sized>(
+    resolved: &S,
     operator: &Identifier,
     key_state_head: &[u8; 32],
     host_key: &[u8; 33],
@@ -175,10 +177,10 @@ pub(crate) fn host_entry_at(
     if resolved.identifier() != operator {
         return Err(AnchoredKeyError::IdentityMismatch);
     }
-    let state = resolved
-        .key_state_at(key_state_head)
+    let keys = resolved
+        .keys_at(key_state_head)
         .map_err(|_| AnchoredKeyError::HeadNotOnChain)?;
-    let entry = current_host_entry(&state.keys, host_key)?;
+    let entry = current_host_entry(&keys, host_key)?;
     Ok(resolved
         .compromised_from(host_key)
         .map_or(AnchoredHost::Uncompromised(entry), |from| {
@@ -190,15 +192,15 @@ pub(crate) fn host_entry_at(
 /// is `host_key`, when `resolved` is `operator`'s (`05-contexts.md` §5.16.5,
 /// "A host key that a current assignment names counts only while it stays
 /// `Current` in its operator's host role").
-pub(crate) fn current_host(
-    resolved: &ResolvedState,
+pub(crate) fn current_host<S: ChainView + ?Sized>(
+    resolved: &S,
     operator: &Identifier,
     host_key: &[u8; 33],
 ) -> Result<HostEntry, AnchoredKeyError> {
     if resolved.identifier() != operator {
         return Err(AnchoredKeyError::IdentityMismatch);
     }
-    current_host_entry(&resolved.key_state().keys, host_key)
+    current_host_entry(resolved.head_keys(), host_key)
 }
 
 /// The one entry of `keys` that lists `host_key` `Current` in a `Host` role.
