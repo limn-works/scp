@@ -1248,7 +1248,9 @@ macro_rules! key_custody_conformance {
 
 ### 16.12.3a `next_set_custody_conformance!()`
 
-The macro runs against every `NextSetCustody` implementor (`09-security-model.md` §9.7.4.1, §9.7.4.2 R10). Its argument is an expression that builds a fresh custody over a fresh key store, as `key_custody_conformance!`'s is; each test evaluates it once, except `distinct_custodies_draw_distinct_ids`, which evaluates it twice. A headless custody refuses `reveal_public_key`, `sign_change` and `sign_probe` until its key is sealed (§9.7.4.1 item 4, the sealing window), so on a headless custody the first five cases seal each key they generate before they reveal or sign with it.
+The macro runs against every `NextSetCustody` implementor (`09-security-model.md` §9.7.4.1, §9.7.4.2 R10). Its argument is an expression that builds a fresh custody over a fresh key store, as `key_custody_conformance!`'s is; each test evaluates it once, except `distinct_custodies_draw_distinct_ids`, which evaluates it twice. A headless custody refuses `reveal_public_key`, `sign_change` and `sign_probe` until its key is sealed (§9.7.4.1 item 4, the sealing window), so on a headless custody the first five cases seal each key they generate before they reveal or sign with it, and sign through the handle a `Rotation` restore of the artifact returns, because a sealed key's own handle signs nothing.
+
+The macro takes a second form, `next_set_custody_conformance!(async $constructor)`, for a custody whose constructor opens a store. There the expression is a future that yields `Result<C, E>` with `E: Debug`, and each test fails with a `ConformanceFailure` naming the constructor when the future yields `Err`, because the workspace lints deny `expect` in tests. The first form is the second with its expression wrapped in a future that always yields `Ok`.
 
 ```rust
 /// scp-testing/src/conformance/next_set_custody.rs
@@ -1343,6 +1345,19 @@ macro_rules! next_set_custody_conformance {
                 // custody holds, the sealed key's included; `destroy` of a
                 // probe handle whose one `sign_probe` has returned succeeds,
                 // and the sealed key still reveals its point afterwards. On a
+                // custody that is not headless, `restore` returns
+                // `NextSetCustodyError::MethodNotOffered`
+                // (`09-security-model.md` §9.7.4.1 item 4, restore).
+            }
+
+            #[tokio::test]
+            async fn probe_restore_refuses_sign_change() {
+                // On a headless custody, a handle `restore` returns under
+                // `RestorePurpose::Probe` refuses `sign_change` with
+                // `KeyEventSignError::NotRestored` from the moment `restore`
+                // returns, answers one `sign_probe` whose signature verifies
+                // under the sealed key's point, and then refuses both
+                // signatures with `KeyEventSignError::NotRestored`. On a
                 // custody that is not headless, `restore` returns
                 // `NextSetCustodyError::MethodNotOffered`
                 // (`09-security-model.md` §9.7.4.1 item 4, restore).
