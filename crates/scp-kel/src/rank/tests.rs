@@ -685,14 +685,14 @@ fn composite_tie_takes_the_earliest_fork() -> TestResult {
     Ok(())
 }
 
-/// `latest_root_recovery` names the later of two `RootRecovery` events on
+/// `latest_root_recovery_at` names the later of two `RootRecovery` events on
 /// one chain, by sequence and digest, and not the first.
 #[test]
-fn latest_root_recovery_names_the_later_of_two_recoveries() -> TestResult {
+fn latest_root_recovery_at_names_the_later_of_two_recoveries() -> TestResult {
     let mut keys = Keys::new()?;
     let branch = Branch::of(&mut keys, &[Kind::CoSigns, Kind::KeyState, Kind::Lost], 1)?;
     assert_eq!(
-        branch.chain.latest_root_recovery(),
+        branch.chain.latest_root_recovery_at(),
         Some(crate::RootRecoveryAt {
             sequence: 3,
             digest: branch.head(),
@@ -703,7 +703,7 @@ fn latest_root_recovery_names_the_later_of_two_recoveries() -> TestResult {
         .prefix(1)
         .ok_or("a prefix through the first recovery")?;
     assert_eq!(
-        first.latest_root_recovery(),
+        first.latest_root_recovery_at(),
         Some(crate::RootRecoveryAt {
             sequence: 1,
             digest: first.head_digest(),

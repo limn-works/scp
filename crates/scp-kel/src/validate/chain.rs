@@ -337,11 +337,13 @@ impl ValidatedChain {
             .map(|event| event.digest)
     }
 
-    /// The latest `RootRecovery` on the chain, or `None` when the chain holds
-    /// none: what a key position's `recovered_at` names on its sole head
-    /// chain (`09-security-model.md` §9.7.1, "`recovered_at`").
+    /// The sequence and preimage digest of the latest `RootRecovery` on the
+    /// chain, or `None` when the chain holds none: what a key position's
+    /// `recovered_at` names on its sole head chain (`09-security-model.md`
+    /// §9.7.1, "`recovered_at`"), and the one scan a
+    /// [`ResolvedState`](crate::ResolvedState) reads for its latest recovery.
     #[must_use]
-    pub fn latest_root_recovery(&self) -> Option<RootRecoveryAt> {
+    pub fn latest_root_recovery_at(&self) -> Option<RootRecoveryAt> {
         std::iter::once(&self.state.inception)
             .chain(&self.state.later)
             .rev()
@@ -729,19 +731,19 @@ mod tests {
     }
 
     #[test]
-    fn latest_root_recovery_names_the_recovery_event() {
+    fn latest_root_recovery_at_names_the_recovery_event() {
         let v54 = unit(V54_PREIMAGE, V54_SIGNATURE_FIELD);
         let (chain, _) = on_v41(&v54);
         let digest = chain.head_digest();
         assert_eq!(
-            chain.latest_root_recovery(),
+            chain.latest_root_recovery_at(),
             Some(RootRecoveryAt {
                 sequence: 1,
                 digest
             })
         );
         let v41 = chain.prefix(0).unwrap();
-        assert_eq!(v41.latest_root_recovery(), None);
+        assert_eq!(v41.latest_root_recovery_at(), None);
     }
 
     #[test]

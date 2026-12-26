@@ -440,7 +440,7 @@ pub(super) fn write_heads(
     let recovered_at = match chains.as_slice() {
         [head_chain] => Some(
             head_chain
-                .latest_root_recovery()
+                .latest_root_recovery_at()
                 .map(|recovery| match position.recovered_at() {
                     Some(held)
                         if held.seq() == recovery.sequence
