@@ -644,30 +644,46 @@
       "status": "pending",
       "files": [
         "crates/scp-protocol/src/context/refusal_reason.rs",
-        "crates/scp-protocol/src/context/mod.rs"
+        "crates/scp-protocol/src/context/mod.rs",
+        "crates/scp-protocol/src/context/answer.rs",
+        "crates/scp-protocol/src/context/answer/tests.rs",
+        "crates/scp-protocol/src/context/address_record.rs",
+        "crates/scp-protocol/src/context/address_record/tests.rs",
+        "crates/scp-protocol/src/context/acceptance.rs",
+        "crates/scp-protocol/src/context/acceptance/tests.rs",
+        "crates/scp-protocol/src/context/test_fixtures.rs",
+        "fuzz/fuzz_targets/fuzz_context_answers.rs",
+        "fuzz/dicts/fuzz_context_answers.dict",
+        "fuzz/corpus/fuzz_context_answers/"
       ],
       "description": "`05-contexts.md` §5.16.5 \"Receipt and refusal\" and \"Address record\": a running context answers each submission with a receipt (`\"SCP-CONTEXT-RECEIPT-V2:\"`) or a refusal (`\"SCP-CONTEXT-REFUSAL-V2:\"`) carrying a reason code, and publishes address records (`\"SCP-CONTEXT-ADDRESS-V3:\"`) that name its `NodeAddress` with an optional `bridge`. A reader selects among address records as §5.16.5 states, and rejects one without a valid host-assignment signature chain. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "The receipt (`\"SCP-CONTEXT-RECEIPT-V2:\"`) and the refusal (`\"SCP-CONTEXT-REFUSAL-V2:\"`) match vectors.",
         "Reason codes 1, 2 and 4 to 14 decode, and every other value is rejected.",
         "The address record `\"SCP-CONTEXT-ADDRESS-V3:\"` encodes a `NodeAddress` with an optional `bridge`.",
-        "A reader selects among address records as §5.16.5 states.",
+        "A reader accepts a live record's `record_sig` set as §5.16.5 'Acceptance' states for a live record, one test per condition, and accepts and selects among address records as §5.16.5 'Address record' states.",
         "An address record without a valid host-assignment signature chain is rejected.",
         "A record stays live for a member that adopts another identity's key state listing the record's signing host key `Compromised`, and stops being live once that member adopts the signing operator's own key state listing it other than `Current`: a test per case (`05-contexts.md` §5.16.5, \"Acceptance\").",
         "A reader counts an assignment toward an operator's current assignment only from its verified chain or a record it accepted: a test publishes an address record that carries a higher-ordered assignment and fails acceptance, and asserts the honest address record and `Accept` are still accepted (`05-contexts.md` §5.16.5, \"Host assignment\").",
-        "The receipt decoder refuses a receipt that carries more than `MAX_OPERATORS` record signatures before it reads them (`receipt_record_sigs_over_max_operators_rejected`, a boundary table at 15, 16 and 17 signatures)."
+        "The receipt decoder refuses a receipt that carries more than `MAX_OPERATORS` record signatures before it reads them (`receipt_record_sigs_over_max_operators_rejected`, a boundary table at 15, 16 and 17 signatures).",
+        "An address record whose assignments name an identity outside the operator set in force at the reader's verified head, or omit one of its operators, is rejected, whatever its sequence: `stranger_address_record_at_max_sequence_loses_selection`, `address_record_omitting_an_operator_rejected`, `address_record_naming_one_operator_twice_rejected`.",
+        "One function computes the nodes an address record is published to and queried from: the nodes the operators' service records list as `SCPNode` entries, and every entry of the accepted node list when those records together list none; the running context's publish and the member client's query both call it, one test per case."
       ],
       "actionItems": [
         "Add the receipt, refusal, reason-code and address-record codecs and the selection rule.",
         "Add the vectors and tests the criteria name."
       ],
       "blockedBy": [
-        "RCTX-008"
+        "SCP-399"
       ],
       "sources": [
         {
           "file": ".docs/specs/05-contexts.md",
           "section": "### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.7 Member Client"
         }
       ],
       "details": {}
@@ -733,7 +749,7 @@
       ],
       "description": "`05-contexts.md` §5.16.5 \"Acceptance\", \"Head re-attestation\" and \"Attribution\", and `09-security-model.md` §9.9.3: a chain entry is accepted live or log-anchored under the §5.16.5 rules; a head is re-attested under `\"SCP-CONTEXT-HEAD-REATTEST-V1:\"`; an equivocation proof (two entries for one position, each with `operator_threshold` signers) and a drop proof (a receipt plus a different entry) verify from their bytes, the assignments they carry and the signers' key-event logs and name each operator that signed both. Founding evidence in hash form is verified by recomputing `baseline_digest`. The founding-evidence tag 0x04 vector waits on the `ContextParams` form (plan section 2.3); this story covers the form. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "Live acceptance and log-anchored acceptance accept and reject as §5.16.5 states, one test per rule.",
+        "Log-anchored acceptance accepts and rejects as §5.16.5 states, one test per rule, and every live check calls RCTX-009's live-acceptance function.",
         "`head_reattest_digest(genesis_hash, position, entry_digest, operator, key_state_head)` under `\"SCP-CONTEXT-HEAD-REATTEST-V1:\"` matches Vector 123. `HeadReattestation::verify` rejects entries out of ascending byte order of `operator` or naming one operator twice, drops each entry whose signature does not verify under the `#active` key its operator's log lists `Current` at its `key_state_head` or whose key is marked `Compromised` outside first-seen, and counts the re-attestation when the remaining entries name at least `operator_threshold` distinct operators of the set in force at the re-attested entry. `covers` accepts each entry at or below the re-attested position whose previous-entry digests link it to the re-attested entry. One test each: a re-attestation of a host-change record by a threshold of `#active` keys (counted); one with `operator_threshold − 1` signatures (refused); one with two signatures from one operator (refused); one in which one entry fails and the rest reach the threshold (counted); one under an `#active` key later marked `Compromised` (refused outside first-seen); one under a host key in place of `#active` (refused); `covered_entry_under_later_compromised_key_accepted`; `uncovered_entry_under_compromised_key_refused`.",
         "A member client signs a re-attestation only of an `entry_digest` its verified chain holds at that position, and of a move record only when that record links to its verified chain's last entry, carries its own operator's newest assignment, and carries every other assignment verified under `#active` and ordered above the one in force: a test per refusal; and posts a new post before its previous post expires, until its running context serves a re-attestation that counts and covers that entry: a test with an injected clock.",
         "A member client whose operator drops, as `Compromised`, the `#active` key that signed one of its `reattest_post`s signs and posts a new `reattest_post` at its new `key_state_head` for the latest head re-attestation its running context served it, and a collector replaces that operator's entry with it: a test marks the signing `#active` key `Compromised` after the running context served a re-attestation that counts, and asserts the new post and the replaced entry (`05-contexts.md` §5.16.5, \"Head re-attestation\").",
@@ -927,7 +943,7 @@
         "`host_key_generate(operator)` records that operator beside the generated pair, in a record the host computer keeps beside its custody, and returns and displays, beside the pair's public keys, the `host_key_fingerprint` of the pair for that operator: a test checks the returned value against a fixed-input value (`05-contexts.md` §5.16.5, \"Host key\").",
         "Start check 3 refuses an assignment naming a key the host computer holds for another operator with `StartError::HostKeyHeldForAnother { operator, host_key }`, and one naming a key the host computer does not hold with `StartError::HostKeyNotHeld { operator, host_key }`: a test per variant, the first listing O1's pair in O2's log (`05-contexts.md` §5.16.2 \"Start\", §5.16.5 \"Host key\").",
         "A running context requests each record signature from the signing operator's assignment in force at that record's position (an `AssignmentInForce`), never from that operator's current assignment, and the host runtime's only signing operation for a host key takes a `RecordSigRequest`, refuses when the host computer's record names another operator for that pair or holds no such pair, signs `RecordSigRequest::digest()`, and returns `request.signed(signature)`: a test asserts each refusal, and a test in which the operator holds a valid assignment ordered above the one in force, which no host-change record carries yet, asserts that the entry is signed under the assignment in force and that a member accepts it (`05-contexts.md` §5.16.5, \"Host key\", \"Record signature\").",
-        "After start, the running context publishes an address record and accepts connections.",
+        "After start, the running context publishes an address record to the nodes RCTX-009's address-record node set names and accepts connections; a context whose operators' service records list no node publishes to the node list's nodes, and a reader querying them finds the record (`start_publishes_address_record_to_node_list_when_operators_list_no_node`).",
         "A host key that stops being `Current` or assigned stops submissions with a typed error to the host.",
         "`scp_node::host::start_context` reaches the lifecycle domain helper, and `pipeline_wiring.rs` asserts that step.",
         "`context_start`, `context_stop` and `host_key_generate` are exported on PyO3, napi and UniFFI (macOS), wrapped in Python, TypeScript-on-Node, Swift macOS and Kotlin JVM, and listed as three host rows in the capability matrix.",
@@ -1746,7 +1762,8 @@
         "The member side of the handshake, modes 0x01 and 0x03, completes against the running context.",
         "Every submission kind a member sends goes in its §5.16.5 form; the member client sends member Commits from RCTX-043 on.",
         "Offline, submissions queue; on reconnect the member client catches up first and re-encrypts queued messages at the current epoch with a fresh head (`offline_queue_reencrypts_messages_after_reconnect`).",
-        "`context_connect` is exported on every bridge, wrapped in every SDK and listed in the capability matrix."
+        "`context_connect` is exported on every bridge, wrapped in every SDK and listed in the capability matrix.",
+        "The member client queries a context's address records from the nodes RCTX-009's address-record node set names, one test with operators that list no node."
       ],
       "actionItems": [
         "Add the member side of the link handshake and the submission encoders.",

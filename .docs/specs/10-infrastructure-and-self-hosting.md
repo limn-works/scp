@@ -892,7 +892,7 @@ Peers that fail to connect to a stale node address re-resolve the identity's ser
 ```rust
 impl ApplicationNodeBuilder {
     /// Zero-config NAT-traversed mode. No domain, no TLS, no .well-known/scp.
-    /// Probes NAT, attempts Tiers 1-3, and the operator's identity writes a ws:// node URL into its service record.
+    /// Probes NAT, attempts Tiers 1-3, and the operator's identity writes a ws:// node URL into its service record at Tier 1 or 2, and none at Tier 3 (§10.12.7).
     pub fn no_domain(mut self) -> Self;
 
     /// Override the STUN endpoint used for NAT type probing.
@@ -912,7 +912,7 @@ impl ApplicationNodeBuilder {
 3. Attempt Tier 1 (UPnP/NAT-PMP port mapping).
 4. If Tier 1 fails and NAT is non-symmetric, attempt Tier 2 (STUN hole punching).
 5. If Tier 2 fails or NAT is symmetric, register with a bridge node (Tier 3).
-6. The operator's identity writes a `ws://` node URL (Tiers 1-2) or a `wss://` bridge URL (Tier 3) into its service record.
+6. At Tier 1 or 2, the operator's identity writes a `ws://` node URL into its service record. At Tier 3, it writes no URL for this node into its service record (§10.12.7); each context this node runs carries the tier 3 address in its address record (§10.12.4 step 4).
 7. Do NOT serve `.well-known/scp` — there is no domain to serve it from. Discovery runs through the operator's service record on the SCP node network alone (`03-identity.md` §3.10.13).
 
 **Behavior when `.domain()` is set:**
