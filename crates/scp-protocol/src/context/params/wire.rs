@@ -151,7 +151,7 @@ impl ContextParams {
     /// # Errors
     ///
     /// Returns the [`ContextParamsWireError`] of the first check `c` fails.
-    pub fn from_wire(c: &[u8]) -> WireResult<Self> {
+    pub(crate) fn from_wire(c: &[u8]) -> WireResult<Self> {
         if c.len() > MAX_CONTEXT_PARAMS_BYTES {
             return Err(ContextParamsWireError::TooLarge { len: c.len() });
         }
@@ -189,7 +189,7 @@ impl ContextParams {
     /// such as a TTL with a fraction of a second, a repeated list element,
     /// or a consequence rule, or when the written bytes fail a check of
     /// [`from_wire`](Self::from_wire).
-    pub fn to_wire(&self) -> WireResult<Vec<u8>> {
+    pub(crate) fn to_wire(&self) -> WireResult<Vec<u8>> {
         if !self.consequence_rules.is_empty() {
             return Err(invalid(
                 "consequence_rules",
@@ -204,6 +204,20 @@ impl ContextParams {
             .collect();
         for (name, value) in self.stream_members() {
             members.insert(name.to_owned(), Value::from(value));
+        }
+        for (member, path, list) in NESTED_LISTS {
+            if let Some(value) = members.get_mut(member) {
+                visit_list(value, path, &mut |elements| {
+                    *elements = sorted_elements(list, std::mem::take(elements))?;
+                    Ok(())
+                })?;
+            }
+        }
+        // Sorting each requirement's `trusted_verifiers` changes the
+        // requirement's RFC 8785 form, the key the requirement list sorts by.
+        if let Some(Value::Array(requirements)) = members.get_mut("capability_requirements") {
+            *requirements =
+                sorted_elements("capability_requirements", std::mem::take(requirements))?;
         }
         let c = jcs::to_vec(&Value::Object(members), IntegerBound::Safe)
             .map_err(|_| ContextParamsWireError::IntegerOutOfRange)?;
@@ -320,7 +334,8 @@ impl ContextParams {
 /// invitation bundle, the context handle and the persisted snapshot) holds
 /// this type, so `params_hash` is SHA-256 of the bytes a reader received and
 /// no path re-encodes a parsed value. Its serde form is `c` itself, and its
-/// deserializer runs [`ContextParams::from_wire`].
+/// deserializer runs [`GenesisParams::from_wire`]. [`GenesisParams::from_wire`]
+/// and [`GenesisParams::encode`] are the only readers and writers of `c`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenesisParams {
     c: Vec<u8>,
@@ -328,7 +343,8 @@ pub struct GenesisParams {
 }
 
 impl GenesisParams {
-    /// Reads `c` (spec 05 §5.12.3.5 "Acceptance").
+    /// Reads `c`, after the acceptance checks of spec 05 §5.12.3.5
+    /// "Acceptance", in that order.
     ///
     /// # Errors
     ///
@@ -344,7 +360,10 @@ impl GenesisParams {
     ///
     /// # Errors
     ///
-    /// Returns the [`ContextParamsWireError`] of [`ContextParams::to_wire`].
+    /// Returns a [`ContextParamsWireError`] when a value has no form in `c`,
+    /// such as a TTL with a fraction of a second, a repeated list element,
+    /// or a consequence rule, or when the written bytes fail a check of
+    /// [`Self::from_wire`].
     pub fn encode(params: &ContextParams) -> WireResult<Self> {
         Self::from_wire(params.to_wire()?)
     }
@@ -433,6 +452,11 @@ fn element_key(name: &'static str, element: &Value) -> WireResult<Vec<u8>> {
 /// `elements` as a JSON array in the order of general rule 7, refusing a
 /// repeat.
 fn sorted_list(name: &'static str, elements: Vec<Value>) -> WireResult<Value> {
+    sorted_elements(name, elements).map(Value::Array)
+}
+
+/// `elements` in the order of general rule 7, refusing a repeat.
+fn sorted_elements(name: &'static str, elements: Vec<Value>) -> WireResult<Vec<Value>> {
     let mut keyed = elements
         .into_iter()
         .map(|e| Ok((element_key(name, &e)?, e)))
@@ -441,7 +465,7 @@ fn sorted_list(name: &'static str, elements: Vec<Value>) -> WireResult<Value> {
     if keyed.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return Err(ContextParamsWireError::ListNotCanonical { name });
     }
-    Ok(Value::Array(keyed.into_iter().map(|(_, e)| e).collect()))
+    Ok(keyed.into_iter().map(|(_, e)| e).collect())
 }
 
 /// Refuses an array that is out of the order of general rule 7 or repeats
@@ -453,6 +477,88 @@ fn check_sorted(name: &'static str, elements: &[Value]) -> WireResult<()> {
         .collect::<WireResult<Vec<_>>>()?;
     if keys.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(ContextParamsWireError::ListNotCanonical { name });
+    }
+    Ok(())
+}
+
+/// Every list general rule 7 orders inside a member of `c`, as the member's
+/// name, the path from the member's value to the list, and the name a
+/// refusal gives the list. A path step `*` enters each element of an array
+/// and any other step the object member of that name; a step that meets
+/// `null`, or a variant without that member, reaches no list. An inner list
+/// comes before the list that holds it, so the encoder sorts the inner one
+/// first and the outer one by the forms that sorting gives.
+const NESTED_LISTS: [(&str, &[&str], &str); 5] = [
+    (
+        "capability_requirements",
+        &["*", "trusted_verifiers"],
+        "capability_requirements.trusted_verifiers",
+    ),
+    (
+        "economic_policy",
+        &["payment_adapters"],
+        "economic_policy.payment_adapters",
+    ),
+    (
+        "economic_policy",
+        &["pricing_formula", "variables", "*", "Step", "thresholds"],
+        "economic_policy.pricing_formula.variables.Step.thresholds",
+    ),
+    (
+        "economic_policy",
+        &["pricing_formula", "variables"],
+        "economic_policy.pricing_formula.variables",
+    ),
+    (
+        "projection_policy",
+        &["overrides"],
+        "projection_policy.overrides",
+    ),
+];
+
+/// Calls `on_list` on each list `path` reaches from `value` (see
+/// [`NESTED_LISTS`]). A value of another shape than the path expects is left
+/// to the member's own decode to refuse.
+fn visit_list(
+    value: &mut Value,
+    path: &[&str],
+    on_list: &mut dyn FnMut(&mut Vec<Value>) -> WireResult<()>,
+) -> WireResult<()> {
+    match (path.split_first(), value) {
+        (None, Value::Array(elements)) => on_list(elements),
+        (Some((&"*", rest)), Value::Array(elements)) => elements
+            .iter_mut()
+            .try_for_each(|element| visit_list(element, rest, on_list)),
+        (Some((step, rest)), Value::Object(object)) => object
+            .get_mut(*step)
+            .map_or(Ok(()), |inner| visit_list(inner, rest, on_list)),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses a member of `c` that holds a [`NESTED_LISTS`] list out of general
+/// rule 7's order or with a repeat, and a projection policy whose
+/// `overrides` name one `did` twice (spec 05 §5.12.3.5 `projection_policy`
+/// row).
+fn check_nested_lists(members: &Members) -> WireResult<()> {
+    for (member, path, list) in NESTED_LISTS {
+        let mut value = members.get(member).clone();
+        visit_list(&mut value, path, &mut |elements| {
+            check_sorted(list, elements)
+        })?;
+    }
+    if let Some(Value::Array(overrides)) = members.get("projection_policy").get("overrides") {
+        let mut dids = std::collections::BTreeSet::new();
+        for entry in overrides {
+            if let Some(did) = entry.get("did").and_then(Value::as_str)
+                && !dids.insert(did)
+            {
+                return Err(invalid(
+                    "projection_policy",
+                    &format!("overrides name {did:?} twice"),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -719,6 +825,7 @@ fn decode_template(members: &Members) -> WireResult<Option<TemplateId>> {
 }
 
 fn decode_members(members: &Members) -> WireResult<ContextParams> {
+    check_nested_lists(members)?;
     let consequence_rules = members.array("consequence_rules")?;
     if !consequence_rules.is_empty() {
         return Err(invalid(

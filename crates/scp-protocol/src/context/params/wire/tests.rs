@@ -444,3 +444,172 @@ fn gated_broadcast_c_fixed_bytes() -> TestResult {
     assert_eq!(parsed.to_wire(), Ok(c));
     Ok(())
 }
+
+/// Two `did:key` trusted verifiers, which the canonical-identifier parser
+/// accepts under `testing`, in ascending order.
+const VERIFIER_A: &str = "did:key:1111111111111111111111111111111111111111111111111111111111111111";
+const VERIFIER_B: &str = "did:key:2222222222222222222222222222222222222222222222222222222222222222";
+
+/// A `ChallengeVerified` requirement naming `verifiers` in the order given.
+fn requirement_member(verifiers: &[&str]) -> Value {
+    json!([{
+        "capability": "scp:capability:code-review/v1",
+        "verification_level": "ChallengeVerified",
+        "trusted_verifiers": verifiers,
+        "retry_cap": null,
+    }])
+}
+
+/// An economic policy whose `payment_adapters`, `variables` and the
+/// `thresholds` of its `Step` variable are the values given.
+fn economic_member(adapters: &[&str], variables: Value) -> Result<Value, serde_json::Error> {
+    let mut policy = serde_json::to_value(step_priced_policy()?)?;
+    policy["payment_adapters"] = json!(adapters);
+    policy["pricing_formula"]["variables"] = variables;
+    Ok(policy)
+}
+
+/// A projection policy whose `overrides` are the `(did, rule)` pairs given.
+fn projection_member(overrides: &[(&str, &str)]) -> Value {
+    let overrides: Vec<Value> = overrides
+        .iter()
+        .map(|(did, rule)| json!({"did": did, "rule": rule}))
+        .collect();
+    json!({"default_rule": "Gated", "overrides": overrides})
+}
+
+/// General rule 7 inside a member: `from_wire` refuses each nested list of
+/// `c` out of its order, naming the list, and reads the same list in order.
+#[test]
+fn from_wire_rejects_each_unsorted_nested_list() -> TestResult {
+    let step =
+        |thresholds: Value| json!({"Step": {"metric": "MemberCount", "thresholds": thresholds}});
+    let linear = |metric: &str| json!({"Linear": {"metric": metric, "coefficient": "1000000"}});
+    let in_order = [
+        (
+            "capability_requirements",
+            requirement_member(&[VERIFIER_A, VERIFIER_B]),
+            requirement_member(&[VERIFIER_B, VERIFIER_A]),
+            "capability_requirements.trusted_verifiers",
+        ),
+        (
+            "economic_policy",
+            economic_member(&["lightning", "x402"], json!([step(json!([[10, "5"]]))]))?,
+            economic_member(&["x402", "lightning"], json!([step(json!([[10, "5"]]))]))?,
+            "economic_policy.payment_adapters",
+        ),
+        (
+            "economic_policy",
+            economic_member(&[], json!([step(json!([[10, "3"], [50, "5"]]))]))?,
+            economic_member(&[], json!([step(json!([[50, "5"], [10, "3"]]))]))?,
+            "economic_policy.pricing_formula.variables.Step.thresholds",
+        ),
+        (
+            "economic_policy",
+            economic_member(&[], json!([linear("MemberCount"), linear("StorageUsage")]))?,
+            economic_member(&[], json!([linear("StorageUsage"), linear("MemberCount")]))?,
+            "economic_policy.pricing_formula.variables",
+        ),
+        (
+            "projection_policy",
+            projection_member(&[(VERIFIER_A, "Public"), (VERIFIER_B, "Gated")]),
+            projection_member(&[(VERIFIER_B, "Gated"), (VERIFIER_A, "Public")]),
+            "projection_policy.overrides",
+        ),
+    ];
+    for (member, sorted, unsorted, list) in in_order {
+        assert!(
+            ContextParams::from_wire(&with_member(member, sorted)?).is_ok(),
+            "{list} in order is read"
+        );
+        assert_eq!(
+            ContextParams::from_wire(&with_member(member, unsorted)?),
+            Err(ContextParamsWireError::ListNotCanonical { name: list }),
+            "{list} out of order is refused"
+        );
+    }
+    Ok(())
+}
+
+/// A nested list that repeats an element is refused like one out of order.
+#[test]
+fn from_wire_rejects_a_repeat_in_a_nested_list() -> TestResult {
+    let repeated = with_member(
+        "economic_policy",
+        economic_member(&["x402", "x402"], json!([]))?,
+    )?;
+    assert_eq!(
+        ContextParams::from_wire(&repeated),
+        Err(ContextParamsWireError::ListNotCanonical {
+            name: "economic_policy.payment_adapters"
+        })
+    );
+    Ok(())
+}
+
+/// The `projection_policy` row: `overrides` name no `did` twice, even with
+/// two different rules, whose forms differ and so pass general rule 7.
+#[test]
+fn from_wire_rejects_projection_overrides_naming_one_did_twice() -> TestResult {
+    let twice = with_member(
+        "projection_policy",
+        projection_member(&[(VERIFIER_A, "Gated"), (VERIFIER_A, "Public")]),
+    )?;
+    assert!(matches!(
+        ContextParams::from_wire(&twice),
+        Err(ContextParamsWireError::InvalidMember {
+            name: "projection_policy",
+            ..
+        })
+    ));
+    Ok(())
+}
+
+/// The creator side: `to_wire` sorts every nested list, the inner one first,
+/// so parameters written in any order encode to the one `c` that reads back.
+#[test]
+fn to_wire_sorts_every_nested_list() -> TestResult {
+    let mut members = fixture_members()?;
+    members.insert(
+        "capability_requirements".to_owned(),
+        requirement_member(&[VERIFIER_B, VERIFIER_A]),
+    );
+    members.insert(
+        "economic_policy".to_owned(),
+        economic_member(
+            &["x402", "lightning"],
+            json!([
+                {"Step": {"metric": "MemberCount", "thresholds": [[50, "5"], [10, "3"]]}},
+                {"Linear": {"metric": "ContextMessageRate", "coefficient": "1"}},
+            ]),
+        )?,
+    );
+    members.insert(
+        "projection_policy".to_owned(),
+        projection_member(&[(VERIFIER_B, "Gated"), (VERIFIER_A, "Public")]),
+    );
+    // The unsorted members decode as a `ContextParams` through serde, the
+    // way an SDK caller writes them; `to_wire` then gives them their order.
+    let mut params = ContextParams::for_test();
+    params.capability_requirements =
+        serde_json::from_value(members["capability_requirements"].clone())?;
+    params.economic_policy = serde_json::from_value(members["economic_policy"].clone())?;
+    params.projection_policy = serde_json::from_value(members["projection_policy"].clone())?;
+    let c = params.to_wire()?;
+    let text = String::from_utf8(c.clone())?;
+    assert!(text.contains(&format!(
+        r#""trusted_verifiers":["{VERIFIER_A}","{VERIFIER_B}"]"#
+    )));
+    assert!(text.contains(r#""payment_adapters":["lightning","x402"]"#));
+    assert!(text.contains(r#""thresholds":[[10,"3"],[50,"5"]]"#));
+    assert!(
+        text.find(r#"{"Linear""#) < text.find(r#"{"Step""#),
+        "variables sort by their forms: {text}"
+    );
+    assert!(text.contains(&format!(
+        r#""overrides":[{{"did":"{VERIFIER_A}","rule":"Public"}},{{"did":"{VERIFIER_B}","rule":"Gated"}}]"#
+    )));
+    let parsed = ContextParams::from_wire(&c)?;
+    assert_eq!(parsed.to_wire(), Ok(c));
+    Ok(())
+}
