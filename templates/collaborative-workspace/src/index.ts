@@ -117,10 +117,10 @@ export async function runWorkspace(
       outletRegistrationPolicy: { rules: [] },
       mode: "Encrypted",
       ceilingPolicy: "governed",
-      ttl: WORKSPACE_TTL_SECS,
+      ttlSeconds: WORKSPACE_TTL_SECS,
     };
 
-    const ctx = await scp.contextCreate(admin, JSON.stringify(contextParams));
+    const ctx = await scp.contextCreate(admin, contextParams);
     log("context", `Context ID: ${ctx.contextId}`);
     log("context", `Initial members: ${await scp.contextMemberCount(ctx)}`);
 
