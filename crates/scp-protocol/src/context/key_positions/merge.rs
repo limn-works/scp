@@ -15,7 +15,7 @@ use scp_event_log::payload::Heads;
 use super::apply::{Epochs, rank, write_heads};
 use super::error::SeatError;
 use super::{AppliedKeyPositions, EpochTree, KeyMergeError, KeyPositionMerge, KeyPositions, held};
-use crate::context::leaf_owner::{KeyPositionLeaf, LeafOwner};
+use crate::context::leaf_owner::{KeyPositionLeaf, LeafOwner, SeatKind};
 
 impl AppliedKeyPositions<'_> {
     /// Merges the Commit: the only path from [`super::KeyPositions::apply_commit`]'s
@@ -58,7 +58,7 @@ impl AppliedKeyPositions<'_> {
                 LeafOwner::GovernanceAndSeat { seat, .. } => {
                     let identifier = seat.identifier().map_err(KeyMergeError::Seat)?;
                     positions = positions
-                        .seated(&identifier, self.tree, epochs)
+                        .seated(&identifier, seat.kind(), self.tree, epochs)
                         .map_err(KeyMergeError::Seat)?;
                 }
                 LeafOwner::Governance(_) | LeafOwner::KeyPositions(_) | LeafOwner::Unfolded(_) => {}
@@ -120,14 +120,16 @@ impl KeyPositions {
     /// The positions after seating `identifier`, and `self` unchanged
     /// (§9.7.1, "Checks before the leaf check", "What an Add or reset re-add
     /// of X records"). The position must exist, be held at the sending epoch
-    /// under the sending tree `tree`, be Linear, and have its chain bytes
-    /// kept. When `presented` is non-empty, `heads` becomes the `presented`
+    /// under the sending tree `tree`, be Linear, have an empty `presented`
+    /// when `kind` is a reset re-add, and have its chain bytes kept. When
+    /// `presented` is non-empty, `heads` becomes the `presented`
     /// tips ranked as "Re-attach" ranks them, with "Status" read against the
     /// position before the Commit, `presented` is emptied, and the chains
     /// through the remaining heads are kept. Staging is cleared.
     fn seated(
         &self,
         identifier: &Identifier,
+        kind: SeatKind,
         tree: &EpochTree,
         epochs: Epochs,
     ) -> Result<Self, SeatError> {
@@ -145,6 +147,14 @@ impl KeyPositions {
             return Err(SeatError::Contested {
                 identifier: *identifier,
             });
+        }
+        match kind {
+            SeatKind::Reset if !before.presented().is_empty() => {
+                return Err(SeatError::ResetWithPresented {
+                    identifier: *identifier,
+                });
+            }
+            SeatKind::Reset | SeatKind::Joined => {}
         }
         let chains = entry.chains.clone().ok_or(SeatError::ChainBytesAbsent {
             identifier: *identifier,

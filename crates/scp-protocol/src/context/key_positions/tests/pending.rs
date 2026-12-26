@@ -191,6 +191,61 @@ fn a_leaf_holders_inception_does_not_count_against_the_cap() -> TestResult {
     Ok(())
 }
 
+/// A Commit that stages nothing is never refused by the cap. E1: A stages
+/// 13. E2: A incepts Y, which holds a leaf. E3: B's Remove of Y, with no
+/// advance, is accepted, and Y is then pending with A as `staged_by`, so A
+/// holds 14 pending. E4: A's own Commit with no advance is accepted, and so
+/// is A's Add of a position A staged. A's next Commit that stages one more
+/// is refused.
+#[test]
+fn a_remove_at_the_cap_does_not_refuse_later_commits() -> TestResult {
+    let all = identities(14)?;
+    let (a, b) = (member(0xA1), member(0xB2));
+    let y = incept(210, 211, 212)?;
+    let mut receivers = Receivers::new()?;
+    receivers.commit(&staging(a, 1, &all[..13])?)?;
+    receivers.commit(&Commit {
+        committer: a,
+        ..Commit::at(2, &[a, y.identifier], vec![tail(&y, 0)?])
+    })?;
+    receivers.commit(&Commit {
+        committer: b,
+        created: Some(vec![a]),
+        ..Commit::at(3, &[a, y.identifier], Vec::new())
+    })?;
+    assert_eq!(receivers.position(&y.identifier)?.staged_by(), Some(&a));
+    assert!(receivers.keeps_bytes(&y.identifier)?);
+    receivers.commit(&Commit {
+        committer: a,
+        ..Commit::at(4, &[a], Vec::new())
+    })?;
+    let seated = all[0].identifier;
+    let add = Commit {
+        committer: a,
+        ..receivers.seat_commit(&seated)
+    };
+    let joined = move |_: &[scp_event_log::payload::KeyPositionRecordedPayload], _| {
+        Ok(vec![super::membership_leaf(
+            EventType::MemberJoined,
+            1,
+            &seated,
+            "plain",
+        )?])
+    };
+    receivers
+        .run(&add, &joined)?
+        .map_err(|refusal| format!("A's Add is refused: {refusal:?}"))?;
+    assert_eq!(receivers.position(&seated)?.staging(), None);
+    assert_eq!(
+        receivers.refuse(&staging(a, 6, &all[13..])?)?,
+        KeyAdvanceError::PendingCap {
+            staged_by: a,
+            count: MAX_PENDING_POSITIONS + 1,
+        }
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // AC3: per-stager pending
 // ---------------------------------------------------------------------------
@@ -704,5 +759,45 @@ fn a_member_reset_leaf_seats_its_identity() -> TestResult {
         .run(&commit, &leaves)?
         .map_err(|refusal| format!("{refusal:?}"))?;
     assert_eq!(receivers.position(&x.identifier)?.staging(), None);
+    Ok(())
+}
+
+/// A reset re-add of an identity whose position has `presented` tips is
+/// refused: a Commit that seats them is an Add (§9.7.1, "Checks before the
+/// leaf check").
+#[test]
+fn a_reset_of_an_identity_with_presented_tips_is_refused() -> TestResult {
+    let prefix = identity_x(5)?;
+    let a = prefix.clone().rotate(40)?;
+    let b = prefix.rotate(41)?;
+    let mut receivers = Receivers::new()?;
+    receivers.commit(&Commit::at(1, &[a.identifier], vec![tail(&a, 0)?]))?;
+    receivers.seat(&a.identifier)?;
+    receivers.membership(&[], 2)?;
+    receivers.commit(&Commit::at(2, &[], vec![tail(&b, 0)?]))?;
+    assert_eq!(
+        receivers.position(&a.identifier)?.presented(),
+        [head_of(&b)?]
+    );
+    let commit = receivers.next_commit();
+    let subject = a.identifier;
+    let leaves = move |_: &[scp_event_log::payload::KeyPositionRecordedPayload], _| {
+        Ok(vec![super::context_leaf(
+            EventType::MemberReset,
+            1,
+            scp_event_log::payload::encode_payload(&scp_event_log::payload::MemberResetPayload {
+                subject_did: subject.to_string(),
+                last_known_epoch: None,
+                reset_counter: None,
+                reason: "Corrupted".to_owned(),
+            })?,
+        )?])
+    };
+    assert_eq!(
+        receivers.refuse_merge(&commit, &leaves)?,
+        super::super::KeyMergeError::Seat(SeatError::ResetWithPresented {
+            identifier: a.identifier
+        })
+    );
     Ok(())
 }

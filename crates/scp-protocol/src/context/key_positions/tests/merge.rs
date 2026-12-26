@@ -9,10 +9,11 @@ use scp_event_log::{EventPayload, EventType};
 
 use super::super::KeyMergeError;
 use super::{
-    Commit, Receivers, TestResult, committer, context_leaf, genesis, identity_x, member,
-    membership_leaf, recorded, recorded_leaf, tail,
+    Commit, Receivers, TestResult, committer, context_leaf, every_event_type, genesis, identity_x,
+    member, membership_leaf, recorded, recorded_leaf, tail,
 };
 use crate::context::governance::state::GovernanceState;
+use crate::context::leaf_owner::{LeafOwner, classify_leaf};
 
 /// A Commit carrying an advance for X, X holding a leaf.
 fn advancing() -> TestResult<(Commit, scp_did::Identifier)> {
@@ -24,24 +25,17 @@ fn advancing() -> TestResult<(Commit, scp_did::Identifier)> {
 }
 
 /// Beside an advance, every leaf type other than `KeyPositionRecorded` is
-/// refused, each naming its type: the classes whose block is the
-/// key-position block, and the leaves that name no class.
+/// refused, each naming its type, and the Commit with only its derived
+/// `KeyPositionRecorded` leaves is accepted. The types come from
+/// [`every_event_type`], so a new variant is tested here once it compiles.
 #[test]
-fn a_leaf_other_than_key_position_recorded_beside_an_advance_is_refused() -> TestResult {
+fn only_key_position_recorded_rides_beside_an_advance() -> TestResult {
     let (commit, _) = advancing()?;
-    for other in [
-        EventType::Checkpoint,
-        EventType::TokenRevoked,
-        EventType::OutletRegistered,
-        EventType::ContextExpired,
-        EventType::MemberLeft,
-        EventType::ConsequenceEnforced,
-        EventType::TtlExtended,
-        EventType::GovernanceActionExecuted,
-        EventType::CeilingModificationPending,
-        EventType::MemberJoined,
-        EventType::MemberReset,
-    ] {
+    for other in every_event_type() {
+        if other == EventType::KeyPositionRecorded {
+            Receivers::new()?.commit(&commit)?;
+            continue;
+        }
         let leaves = move |derived: &[KeyPositionRecordedPayload], committer| {
             let mut leaves = recorded(derived, committer)?;
             leaves.push(context_leaf(other, 9, EventPayload { data: vec![0xC0] })?);
@@ -52,6 +46,22 @@ fn a_leaf_other_than_key_position_recorded_beside_an_advance_is_refused() -> Tes
             receivers.refuse_merge(&commit, &leaves)?,
             KeyMergeError::ForeignLeaf { event_type: other },
             "{other:?}"
+        );
+    }
+    Ok(())
+}
+
+/// `classify_leaf` gives a leaf both owners, the governance state and
+/// seating, exactly when its type is `MemberJoined` or `MemberReset`, over
+/// every type [`every_event_type`] lists.
+#[test]
+fn only_joined_and_reset_seat() -> TestResult {
+    for event_type in every_event_type() {
+        let leaf = context_leaf(event_type, 1, EventPayload { data: vec![0xC0] })?;
+        assert_eq!(
+            matches!(classify_leaf(&leaf), LeafOwner::GovernanceAndSeat { .. }),
+            matches!(event_type, EventType::MemberJoined | EventType::MemberReset),
+            "{event_type:?}"
         );
     }
     Ok(())

@@ -95,8 +95,10 @@ pub struct KeyPositionSeat<'a> {
 
 /// The two leaf types that seat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SeatKind {
+pub(crate) enum SeatKind {
+    /// A `MemberJoined` leaf: an Add.
     Joined,
+    /// A `MemberReset` leaf: a reset re-add.
     Reset,
 }
 
@@ -105,6 +107,11 @@ impl<'a> KeyPositionSeat<'a> {
     #[must_use]
     pub const fn leaf(&self) -> &'a Event {
         self.leaf
+    }
+
+    /// Whether the leaf is an Add's or a reset re-add's.
+    pub(crate) const fn kind(&self) -> SeatKind {
+        self.kind
     }
 
     /// The identity the leaf's `subject_did` names.
