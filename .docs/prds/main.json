@@ -15385,7 +15385,7 @@
       "gate": "gate-kel",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-protocol/src/node/list.rs",
         "crates/scp-protocol/src/node/mod.rs",
