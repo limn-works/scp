@@ -40,7 +40,7 @@ use scp_protocol::context::key_positions::{
 };
 use scp_protocol::context::leaf_owner::{LeafOwner, classify_leaf};
 use scp_protocol::context::outlets::OutletRegistrationPolicy;
-use scp_protocol::context::params::{CeilingPolicy, ContextMode, GovernanceModel, MemoryScope};
+use scp_protocol::context::params::{CeilingPolicy, ContextMode, MemoryScope};
 use scp_protocol::context::roles::{Capability, CapabilityCeiling};
 use scp_protocol::context::{
     SCP_CONTEXT_EXTENSION_TYPE_ID, ScpContextExtension, ScpContextGenesis,
@@ -90,13 +90,24 @@ fn wrapping_key(name: &str) -> TestResult<[u8; 65]> {
 fn founding_extension() -> TestResult<ScpContextExtension> {
     let ceiling = ceiling();
     let positions = KeyPositions::default();
+    let governance = admin_policy();
     Ok(ScpContextExtension::for_root(genesis(
-        &ceiling, &positions,
+        &governance,
+        &ceiling,
+        &positions,
     ))?)
+}
+
+/// The single-admin policy of the test contexts' creator.
+fn admin_policy() -> GovernanceModelConfig {
+    GovernanceModelConfig::SingleAdmin {
+        admin_did: scp_did::DID::from("did:dht:z6Mkalice".to_owned()),
+    }
 }
 
 /// The genesis inputs every test context shares.
 fn genesis<'a>(
+    governance: &'a GovernanceModelConfig,
     ceiling: &'a CapabilityCeiling,
     positions: &'a KeyPositions,
 ) -> ScpContextGenesis<'a> {
@@ -105,7 +116,7 @@ fn genesis<'a>(
         creator_did: scp_did::DID::from("did:dht:z6Mkalice".to_owned()),
         creation_timestamp_secs: 1_700_000_000,
         mode: ContextMode::Encrypted,
-        governance: &GovernanceModel::SingleAdmin,
+        governance,
         ceiling_policy: CeilingPolicy::Immutable,
         ceiling,
         key_positions: positions,
@@ -225,6 +236,7 @@ fn tree_of(size: u32) -> TestResult<EpochTree> {
 /// holds `member:invite`.
 fn governance() -> TestResult<GovernanceState> {
     let genesis = GenesisGovernance {
+        mode: ContextMode::Encrypted,
         custom_roles: Vec::new(),
         ceiling: ceiling(),
         model: GovernanceModelConfig::Majority {
@@ -668,8 +680,9 @@ fn path_ciphertexts(group: &ScpMlsGroup) -> TestResult<usize> {
 fn worst_case_key_position_commit_fits_the_blob() -> TestResult {
     let ceiling = ceiling();
     let no_positions = KeyPositions::default();
+    let governance = admin_policy();
     let child = ScpContextExtension::for_child(
-        genesis(&ceiling, &no_positions),
+        genesis(&governance, &ceiling, &no_positions),
         vec![
             format!("ctx-{}", "70".repeat(32)),
             format!("ctx-{}", "71".repeat(32)),

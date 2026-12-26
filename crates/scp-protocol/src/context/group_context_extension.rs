@@ -1544,7 +1544,7 @@ mod tests {
 
     fn policy_hash(gov: &GovernanceModelConfig) -> [u8; 32] {
         let cap = ceiling(&[Capability::MessagesRead, Capability::GovernanceVote]);
-        ScpContextExtension::for_root(genesis_at(TEST_T0, gov, &cap))
+        ScpContextExtension::for_root(genesis_at(TEST_T0, gov, &cap, &KeyPositions::default()))
             .unwrap()
             .governance_policy_hash
     }
