@@ -1045,7 +1045,7 @@ pub mod identifier_text_list_option {
 /// holding an upper-case or non-hex character, is refused, as is any value
 /// that is not a string (`05-contexts.md` §5.13.3, "Serialization": "A member
 /// rejects an extension that writes any member in another form").
-pub mod lower_hex_32 {
+pub(crate) mod lower_hex_32 {
     use std::fmt;
 
     use serde::de::{self, Visitor};
