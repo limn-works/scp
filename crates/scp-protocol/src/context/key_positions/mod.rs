@@ -23,10 +23,14 @@
 //!
 //! What this module does not build: the leaf envelope around each payload
 //! (`sequence`, `prev_hash` and the committer's signature) and the step 1.6
-//! pipeline that decodes a received Commit's block are SCP-335 and SCP-336;
-//! the `0xF000` proposals in `scp-mls`, the accessors that fill
-//! [`KeyPositionCommit`] and the packer are SCP-401's third part; and the
-//! Commit dispatch path that calls these functions is SCP-404.
+//! pipeline that decodes a received Commit's block are SCP-335 and SCP-336.
+//! `scp-mls` reads a received Commit's advances and proposal counts
+//! (`StagedGovernanceCommit::key_history_advances` and
+//! `StagedGovernanceCommit::commit_contents`) and packs a sender's advances
+//! (`commit_key_positions`). The two [`EpochTree`]s and the [`LeafOwner`]s a
+//! received Commit needs are filled by SCP-406, which makes group members
+//! key-event identities. The Commit dispatch path that calls these
+//! functions is SCP-404.
 
 mod advance;
 mod apply;

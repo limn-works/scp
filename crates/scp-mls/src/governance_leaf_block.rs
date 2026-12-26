@@ -37,13 +37,16 @@
 use openmls::group::{ExportedSecret, GroupExport};
 use openmls::prelude::ContentType;
 use openmls::prelude::{
-    LeafNodeIndex, Member, MlsGroup, ProcessedMessageContent, ProtocolMessage, StagedCommit,
+    LeafNodeIndex, Member, MlsGroup, ProcessedMessageContent, Proposal, ProtocolMessage,
+    StagedCommit,
 };
 use openmls_traits::OpenMlsProvider;
 use openmls_traits::crypto::OpenMlsCrypto;
 use openmls_traits::random::OpenMlsRand;
 use openmls_traits::types::AeadType;
 use scp_protocol::context::GOVERNANCE_LEAF_BLOCK_LEN;
+use scp_protocol::context::governance::wire::GovernanceBody;
+use scp_protocol::context::key_positions::{CommitContents, KEY_HISTORY_ADVANCE_PROPOSAL_TYPE};
 use zeroize::Zeroizing;
 
 use crate::InMemoryMlsProvider;
@@ -491,6 +494,50 @@ impl StagedGovernanceCommit {
     #[must_use]
     pub const fn members(&self) -> &MemberLeaves {
         &self.members
+    }
+
+    /// The payload of every `KeyHistoryAdvance` proposal the Commit carries
+    /// (custom proposal type `0xF000`), in the Commit's proposal order: the
+    /// advances `KeyPositionCommit` reads (`09-security-model.md` §9.7.1).
+    #[must_use]
+    pub fn key_history_advances(&self) -> Vec<&[u8]> {
+        self.staged
+            .queued_proposals()
+            .filter_map(|queued| match queued.proposal() {
+                Proposal::Custom(custom)
+                    if custom.proposal_type() == KEY_HISTORY_ADVANCE_PROPOSAL_TYPE =>
+                {
+                    Some(custom.payload())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What the key-position Commit class check reads besides the advances
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6): `body`,
+    /// the caller's decoding of [`Self::body`] (`None` for the empty block),
+    /// and the number of Add, Remove and `GroupContextExtensions` proposals
+    /// the Commit carries.
+    #[must_use]
+    pub fn commit_contents<'a>(&self, body: Option<&'a GovernanceBody>) -> CommitContents<'a> {
+        let mut contents = CommitContents {
+            body,
+            adds: 0,
+            removes: 0,
+            group_context_extensions: 0,
+        };
+        for queued in self.staged.queued_proposals() {
+            match queued.proposal() {
+                Proposal::Add(_) => contents.adds += 1,
+                Proposal::Remove(_) => contents.removes += 1,
+                Proposal::GroupContextExtensions(_) => contents.group_context_extensions += 1,
+                // Step 1.6 counts only these three types; an advance is read
+                // by `key_history_advances`.
+                _ => {}
+            }
+        }
+        contents
     }
 
     /// Merges the Commit, advancing `group` to the next epoch, and returns the
@@ -1471,6 +1518,101 @@ mod tests {
         let members = staged.merge(&mut f.bob).unwrap();
         assert_eq!(members, update.members);
         assert_view_was_pre_commit(&f, &tree);
+    }
+
+    /// The committer commits each of `advances` as a `KeyHistoryAdvance`
+    /// proposal (`0xF000`), in order, beside one `GroupContextExtensions`
+    /// proposal of its unchanged extensions and a forced self-update, with
+    /// `block` as the block body, and merges it. Returns the Commit's bytes.
+    fn key_advance_commit(group: &mut ScpMlsGroup, advances: &[&[u8]], block: &[u8]) -> Vec<u8> {
+        use openmls::prelude::CustomProposal;
+        let aad = seal_block(group, &with_body(block)).unwrap();
+        let extensions = inner(group).extensions().clone();
+        let failed = |e: String| MlsError::CommitProcessingFailed(e);
+        let bundle = build_own_commit(group, aad, |g, provider, signer| {
+            g.commit_builder()
+                .consume_proposal_store(false)
+                .force_self_update(true)
+                .add_proposals(advances.iter().map(|advance| {
+                    Proposal::Custom(Box::new(CustomProposal::new(
+                        KEY_HISTORY_ADVANCE_PROPOSAL_TYPE,
+                        advance.to_vec(),
+                    )))
+                }))
+                .propose_group_context_extensions(extensions)
+                .map_err(|e| failed(e.to_string()))?
+                .load_psks(provider.storage())
+                .map_err(|e| failed(e.to_string()))?
+                .build(provider.rand(), provider.crypto(), signer, |_| true)
+                .map_err(|e| failed(e.to_string()))?
+                .stage_commit(provider)
+                .map_err(|e| failed(e.to_string()))
+        })
+        .unwrap();
+        let commit = bundle.into_commit();
+        let (_, bytes) = crate::group::admit_and_merge_own_commit(group, &SystemClock, || {
+            crate::group::serialize_out(&commit, "key advance commit")
+        })
+        .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn advances_are_read_in_proposal_order() {
+        let mut f = fixture();
+        let first = body(300);
+        let second: Vec<u8> = body(17).into_iter().rev().collect();
+        let commit = key_advance_commit(&mut f.alice, &[&first, &second], &body(12));
+        for receiver in [&mut f.bob, &mut f.carol] {
+            let staged = receive_commit(receiver, CTX, &commit).unwrap();
+            assert_eq!(
+                staged.key_history_advances(),
+                vec![first.as_slice(), second.as_slice()]
+            );
+            staged.merge(receiver).unwrap();
+        }
+    }
+
+    /// The counts `commit_contents` reads for an Add Commit, a Remove Commit
+    /// and a key-position Commit, and the body it is given passed through.
+    #[test]
+    fn commit_contents_counts_adds_removes_and_context_extension_proposals() {
+        let counts = |staged: &StagedGovernanceCommit, body: Option<&GovernanceBody>| {
+            let contents = staged.commit_contents(body);
+            assert!(std::ptr::eq(
+                contents.body.map_or(std::ptr::null(), std::ptr::from_ref),
+                body.map_or(std::ptr::null(), std::ptr::from_ref)
+            ));
+            (
+                contents.adds,
+                contents.removes,
+                contents.group_context_extensions,
+            )
+        };
+        let decoded = GovernanceBody::NoProposal {
+            leaves: Vec::new(),
+            reset_requests: Vec::new(),
+        };
+
+        let mut f = fixture();
+        let (dave_kp, _, _) = kp("dave");
+        let add = add_member(&mut f.alice, dave_kp.into(), &empty(), &SystemClock).unwrap();
+        let staged = receive_commit(&mut f.bob, CTX, &add.commit_bytes).unwrap();
+        assert!(staged.key_history_advances().is_empty());
+        assert_eq!(counts(&staged, None), (1, 0, 0));
+
+        let mut f = fixture();
+        let carol = LeafNodeIndex::new(own_index(&f.carol));
+        let remove = remove_member(&mut f.alice, carol, &empty(), &SystemClock).unwrap();
+        let staged = receive_commit(&mut f.bob, CTX, &remove.commit_bytes).unwrap();
+        assert!(staged.key_history_advances().is_empty());
+        assert_eq!(counts(&staged, Some(&decoded)), (0, 1, 0));
+
+        let mut f = fixture();
+        let commit = key_advance_commit(&mut f.alice, &[&body(40)], &body(12));
+        let staged = receive_commit(&mut f.bob, CTX, &commit).unwrap();
+        assert_eq!(staged.key_history_advances().len(), 1);
+        assert_eq!(counts(&staged, Some(&decoded)), (0, 0, 1));
     }
 
     #[test]
