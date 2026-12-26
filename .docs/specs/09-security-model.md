@@ -3678,6 +3678,7 @@ Both seeds go through the `"SCP-PSEUDONYM-P256-V1"` seed-to-scalar step above. T
 | Max outlet interfaces per context | 256 | Hard cap on registered outlet interfaces | §6.2 |
 | Freeze timeout | 172,800s (48h) | Frozen context auto-unfreezes after this period | §5.6 |
 | `SINGLE_ADMIN_VOTING_WINDOW_SECS` | 172,800s (48h) | Voting window of an `ExtendTtl` or `PromoteContext` proposal under `SingleAdmin`, whose governance policy carries no `voting_window_secs` | `05-contexts.md` §5.9.1, §5.10.1 |
+| `STANDING_PAIR_EPOCH_RETENTION` | 8 | The `epoch_retention` every standing pair's genesis `c` carries. Only the instantiating party builds a pair's genesis, and the other party auto-joins a known peer, so the protocol fixes the value instead of letting one peer set how many epoch secrets the other keeps. 8 is above the 2 past epochs the shipped MLS configuration keeps, which leaves room for a member that was offline across several periodic Updates. | `05-contexts.md` §5.15.8, §5.16.2 item 11 |
 | Default context verification window | 300s (5 min) | Grace period for context close verification | §5.6 |
 | Outlet lifecycle default timeout | 30,000ms (30s) | Default outlet invocation timeout | §6.2 |
 | Outlet lifecycle max timeout | 300,000ms (5 min) | Hard protocol maximum for outlet invocation timeout | §6.2 |
