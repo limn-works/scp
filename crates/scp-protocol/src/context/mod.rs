@@ -68,7 +68,7 @@ pub use address_record::{
 };
 pub use answer::{
     AnswerError, AnswerField, RECEIPT_TAG, REFUSAL_TAG, Receipt, ReceiptFields, ReceivedReceipt,
-    ReceivedRefusal, Refusal, RefusalDetail, RefusalFields, receipt_digest, refusal_digest,
+    ReceivedRefusal, Refusal, RefusalDetail, RefusalFields,
 };
 pub use broadcast::{
     AuthorState, BroadcastAdmission, BroadcastContext, BroadcastContextSnapshot, KeyRequestDecision,

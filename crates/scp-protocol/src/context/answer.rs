@@ -42,7 +42,7 @@ const REQUEST_SEQ_LEN: u32 = 8;
 
 /// `receipt_digest` of §5.16.5.
 #[must_use]
-pub fn receipt_digest(
+pub(crate) fn receipt_digest(
     genesis_hash: &[u8; 32],
     position: u64,
     submission_hash: &[u8; 32],
@@ -57,7 +57,7 @@ pub fn receipt_digest(
 
 /// `refusal_digest` of §5.16.5.
 #[must_use]
-pub fn refusal_digest(fields: &RefusalFields) -> [u8; 32] {
+pub(crate) fn refusal_digest(fields: &RefusalFields) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(REFUSAL_TAG);
     hasher.update(fields.genesis_hash);
