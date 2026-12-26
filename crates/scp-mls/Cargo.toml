@@ -80,6 +80,8 @@ uuid = { version = "1", features = ["v4", "js"] }
 scp-crypto = { path = "../scp-crypto", features = ["testing"] }
 scp-did = { path = "../scp-did", features = ["testing"] }
 scp-protocol = { path = "../scp-protocol", features = ["testing"] }
+# Event-log leaves and payloads the key-position committer tests build.
+scp-event-log = { path = "../scp-event-log" }
 openmls_basic_credential = { workspace = true, features = ["test-utils"] }
 rand = { workspace = true }
 bs58 = { workspace = true }

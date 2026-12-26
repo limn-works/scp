@@ -29,6 +29,8 @@
 //! - [`encrypt`] — Application-message encrypt/decrypt over the MLS group.
 //! - [`ratchet`] — Update proposals and MLS message serialization.
 //! - [`key_package`] — Single-use `KeyPackage` buffer management.
+//! - [`key_position_commit`] — Commits a member's `KeyHistoryAdvance`s, packed
+//!   to the smallest blob size among its nodes (spec 09 §9.7.1).
 //! - [`lifetime`] — `KeyPackage` `Lifetime` minting/validation via the injected
 //!   [`scp_clock::Clock`] (ADR-057 Prereq-1).
 //! - [`wrapping_extension`] — `scp_wrapping_key` `LeafNode` extension helpers.
@@ -66,6 +68,7 @@ pub mod error;
 pub mod governance_leaf_block;
 pub mod group;
 pub mod key_package;
+pub mod key_position_commit;
 pub mod keypackage_attestation;
 pub mod lifetime;
 pub mod provider;
