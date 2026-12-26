@@ -4161,8 +4161,7 @@ pub struct ContextHandle {
     pub(crate) session_store: tokio::sync::Mutex<scp_core::context::outlets::SessionStore>,
     /// Optional economic policy as a JSON string (§19.3, ADR-033).
     pub(crate) economic_policy: std::sync::Mutex<Option<String>>,
-    /// Core context parameters, retained for `finalize_close` (`memory_scope`
-    /// governs key destruction) and `restore_context`.
+    /// Core context parameters, retained for `restore_context`.
     pub(crate) core_context_params: scp_core::context::ContextParams,
     /// Monotonic identifier of the bridge instance that minted this handle.
     ///
@@ -12836,28 +12835,16 @@ impl Scp {
         let context_id = handle.context_id.clone();
         let handle_ref = handle.clone();
 
-        // Use the handle's stored core_context_params (which carries correct
-        // memory_scope) instead of ContextParams::for_test(). memory_scope
-        // governs key destruction behavior in finalize_close — Ephemeral scope
-        // destroys keys, Full scope retains them.
-        let core_params = handle.core_context_params.clone();
-
+        // The context's actor finalizes the close from its own state, its
+        // memory scope included; the command names only the context.
         runtime()
             .spawn(async move {
                 let sup = bi.context_manager_or_error()?;
-                let genesis = scp_core::context::GenesisParams::encode(&core_params)
-                    .map_err(|e| ScpError::from(scp_core::context::ContextError::from(e)))?;
-                let core_handle = scp_core::context::ContextHandle::new(context_id, genesis);
-                let _ = core_handle.transition_to(&scp_core::context::ContextState::Active);
-                let _ = core_handle.transition_to(&scp_core::context::ContextState::Closing);
-
                 {
                     use scp_core::context::actor::commands::{TtlCloseCommand, TtlContextPayload};
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let cmd = TtlCloseCommand::FinalizeClose {
-                        payload: Box::new(TtlContextPayload {
-                            context_id: core_handle.context_id().to_owned(),
-                        }),
+                        payload: Box::new(TtlContextPayload { context_id }),
                         reply: tx,
                     };
                     sup.dispatch_ttl_close_command(cmd)
