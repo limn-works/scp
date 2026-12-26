@@ -89,8 +89,9 @@ use super::push::{
     SendDeferral, compact_jws_bytes, read_bounded, transport_error_kind,
 };
 use super::push_endpoint::{
-    CheckedResolver, EndpointError, Nat64Prefixes, OwnAddresses, ParsedEndpoint, parse_endpoint,
+    CheckedResolver, EndpointError, OwnAddresses, ParsedEndpoint, parse_endpoint,
 };
+use crate::address::Nat64Prefixes;
 use crate::backoff::ReconnectBackoff;
 
 /// The plaintext of every `WebPush` wake (§10.7.1 step 5).
