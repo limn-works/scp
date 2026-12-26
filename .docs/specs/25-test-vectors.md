@@ -3077,11 +3077,15 @@ signature:
 
 ### Vector 109: an equivocation proof with full signature sets
 
-Two chain entries of Vector 101's context at position 7, with `previous_hash` the fixture "equivocation previous entry" and item hashes the fixtures "equivocation item a" and "equivocation item b". Each entry carries a record signature of both genesis operators, in ascending byte order of operators, each under a host key that HKDF derives from the §25.2 tertiary seed under the label `SCP test vector host key admin` or `... member`, with the operator's genesis key-state head. `e1` is the entry whose `entry_digest` sorts first.
+Two chain entries of Vector 101's context at position 7, with `previous_hash` the fixture "equivocation previous entry" and item hashes the fixtures "equivocation item a" and "equivocation item b". Each entry carries a record signature of both genesis operators, in ascending byte order of operators, each under a host key that HKDF derives from the §25.2 tertiary seed under the label `SCP test vector host key admin` or `... member`, with the operator's genesis key-state head. `e1` is the entry whose `entry_digest` sorts first. Each host key's private scalar is printed beside it, so an implementation whose key derivation takes no arbitrary label can sign under that host key.
 
 ```
 host key, member: 0x03ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c9
+host private scalar, member:
+  0xb787bf39f3fe57004e8b12dcf73af1b455c35e7a76ae12cd2f700ac3fd2a7ef4
 host key, admin:  0x03c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e
+host private scalar, admin:
+  0x0faadf2e078d21c26a9c7532546c7261b031835705bb36a3ca8db457921e8c5f
 entry_digest e1:
   0x1cdd216f031fd346dad36633084816ed64b8b9a65c9db3136397fb1f68dabb7a
 chain_entry e1: 430 bytes, SHA-256
@@ -3406,7 +3410,7 @@ join_key_seal (113 bytes):
 
 ### Vector 120: founding evidence one byte past one chunk
 
-The record `R` is founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) of 261121 bytes, `MAX_RECORD_CHUNK_BYTES` + 1. Its `g` is Vector 101's genesis record and its `c` is the `c` Vector 111 prints. `si`, `se` and `bh` are the fixtures "carrier start item", "carrier start entry" and "carrier baseline hash form". `v` holds field 1, the fixture "carrier governance state", field 7, the fixture "carrier host assignments", and field 8, 258209 bytes of 0x6f. `A` is BE32-length-prefixed `g`, `c`, `si`, `se` and `bh`, 2815 bytes. `R` is longer than `MAX_RECORD_CHUNK_BYTES`, so it travels as a first blob and splits into two chunks of 261,120 bytes and 1 byte. Each chunk is sealed under the EVIDENCE-CHUNK seal (`SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1`) and the first blob under the EVIDENCE seal, each with a fixed salt: the fixtures "carrier chunk 0 salt", "carrier chunk 1 salt" and "carrier first blob salt".
+The record `R` is founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) of 261121 bytes, `MAX_RECORD_CHUNK_BYTES` + 1. Its `g` is Vector 101's genesis record and its `c` is the `c` Vector 111 prints. `si` and `bh` are the fixtures "carrier start item" and "carrier baseline hash form", and `se` is empty, which the second condition allows; a non-empty `se` is a `chain_entry` that a reader decodes. `v` holds field 1, the fixture "carrier governance state", field 7, the fixture "carrier host assignments", and field 8, 258241 bytes of 0x6f. `A` is BE32-length-prefixed `g`, `c`, `si`, `se` and `bh`, 2783 bytes. `R` is longer than `MAX_RECORD_CHUNK_BYTES`, so it travels as a first blob and splits into two chunks of 261,120 bytes and 1 byte. Each chunk is sealed under the EVIDENCE-CHUNK seal (`SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1`) and the first blob under the EVIDENCE seal, each with a fixed salt: the fixtures "carrier chunk 0 salt", "carrier chunk 1 salt" and "carrier first blob salt".
 
 ```
 genesis record (g, 446 bytes):
@@ -3418,24 +3422,24 @@ genesis record (g, 446 bytes):
   7035ee32def5f8cb32cd705dfc55c1fbc60343748df011711a98625e4abb45c4c1427eb72768c916d37f64eb0bfb11795fddb42ac96752aca89974637f095d7a
   af81083b42a84cdd6cd67e313964bdff3d5f0d3b2d25f0ee097e83471b6d4980f0f2f46b78530ff00d0b732ed78938d331f3e1a820332a03d6143a5e6af5
 evidence_hash of R:
-  0x5ecb57ab0d834126dcf2a580cc70ecadd45497f17e1bb04867cb9a6e44129227
+  0x37b919aefb7d26cb5aa90d803d0a8a67ff17bb5fa623134e1afce7d02a9fb2f4
 manifest (76 bytes):
-  000000000003fc0100000002e984b4298994230f5d0232442a16990795ac46f74b6b4b6e467cba5f08589ff520578162ed575b928071a0600de4a91220d2df42
+  000000000003fc0100000002a3725f533e826ae474b25ea2eb857d62c5e1cf64882be93a1056c0eb62b9ac1120578162ed575b928071a0600de4a91220d2df42
   058d97bffb1e91a865e4ef34
 manifest_hash:
-  0x25c5d79b8c901d9e176165afeffcb9cf9d7fdfa47c59e9704400dae5a5eef303
+  0xb5d9e3cd6b87f66e0091365aea0a3141f1b3e2121916a334c90083727556d55f
 chunk_route_0:
-  0x60712b80f23b63fbcfcd1e7bd4620d0764b819d4690741d221fe81db063bd922
+  0x46bf3fe154737e93ae0eff2aec187c809fb1629ada4993faeea2fe26dd0d5baf
 chunk_route_1:
-  0xb2f8e232a9f2ee537088d7903a972341a382718aa1f52607bc86bd69eb57c2c1
+  0xdeab8cdae151d2e2f65886fb780bdad604858223a5953983c036223ad19db378
 sealed chunk 0: 261168 bytes, SHA-256
-  0xe984b4298994230f5d0232442a16990795ac46f74b6b4b6e467cba5f08589ff5
+  0xa3725f533e826ae474b25ea2eb857d62c5e1cf64882be93a1056c0eb62b9ac11
 sealed chunk 1: 49 bytes, SHA-256
   0x20578162ed575b928071a0600de4a91220d2df42058d97bffb1e91a865e4ef34
-first blob 0x01 ‖ BE32(len A) ‖ A ‖ manifest: 2896 bytes, SHA-256
-  0x34e66efad38528ef6d425b227319f0119508bdc8fb48e723cab2be8d99784753
-sealed first blob: 2944 bytes, SHA-256
-  0x0dc0634d1f392ef1531170c4febd8dc34df38036fa7f1766828bc2b5ec424f3d
+first blob 0x01 ‖ BE32(len A) ‖ A ‖ manifest: 2864 bytes, SHA-256
+  0xdf23c0cfb532cdc13c1ca9b4ad86ef9634c230d9b566598b0be915c4e8b17af4
+sealed first blob: 2912 bytes, SHA-256
+  0xe154588b7c6276ba5f1f9b5466110170e7a20196ad7d938b4857d58d9d4fec33
 ```
 
 ## 25.38 Submissions, Record Signatures, Answers and Address Records (`05-contexts.md` §5.16.5, §5.16.7)

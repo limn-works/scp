@@ -4532,6 +4532,9 @@ def emit_context_leaf_commits() -> None:
     entries.sort()
     for op in order:
         emit_hex(f"vector_109.host_key_{ops[op][0]}", hosts[op].compressed)
+        # The private scalar, so a test signs record signatures under this
+        # host key without a seed label scp-crypto's `SeedLabel` lacks.
+        emit_hex(f"vector_109.host_scalar_{ops[op][0]}", hosts[op].d.to_bytes(32, "big"))
     for i, (digest, entry) in enumerate(entries, 1):
         emit_hex(f"vector_109.entry_digest_{i}", digest)
         emit(f"vector_109.chain_entry_{i}_len", len(entry))
@@ -5109,7 +5112,9 @@ def emit_join_key_and_carrier() -> None:
     # --- Vector 120: founding evidence one byte past one chunk.
     c = context_params_c()
     si = fixture_digest("carrier start item")
-    se = fixture_digest("carrier start entry")
+    # The second condition allows an empty `se` (09-security-model.md
+    # §9.9.3), and a non-empty `se` is a chain entry a reader decodes.
+    se = b""
     bh = fixture_digest("carrier baseline hash form")
     head = length_prefixed(genesis_record, c, si, se, bh)
     record_len = MAX_RECORD_CHUNK_BYTES + 1

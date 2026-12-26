@@ -25,7 +25,7 @@
 //! content type (an `external` or `new_member_proposal` sender sends only
 //! proposals, a `new_member_commit` sender only commits).
 
-use super::Reader;
+use crate::bytes::Reader;
 
 /// The RFC 9420 `ProtocolVersion` `mls10`.
 const MLS10: u16 = 1;
@@ -127,7 +127,7 @@ pub enum MlsHeaderError {
 /// An RFC 9420 §2.1.2 variable-length size: one, two or four bytes by the
 /// top two bits of the first, each the shortest that holds its value.
 fn read_varint(reader: &mut Reader<'_>) -> Result<usize, MlsHeaderError> {
-    let first = reader.u8().ok_or(MlsHeaderError::Truncated)?;
+    let first = reader.byte().ok_or(MlsHeaderError::Truncated)?;
     let (len, floor) = match first >> 6 {
         0 => return Ok(usize::from(first)),
         1 => (2, 1 << 6),
@@ -152,12 +152,12 @@ fn read_opaque<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], MlsHeaderError> 
 }
 
 fn read_sender(reader: &mut Reader<'_>) -> Result<MlsSender, MlsHeaderError> {
-    match reader.u8().ok_or(MlsHeaderError::Truncated)? {
+    match reader.byte().ok_or(MlsHeaderError::Truncated)? {
         1 => Ok(MlsSender::Member(
-            reader.u32().ok_or(MlsHeaderError::Truncated)?,
+            reader.be32().ok_or(MlsHeaderError::Truncated)?,
         )),
         2 => Ok(MlsSender::External(
-            reader.u32().ok_or(MlsHeaderError::Truncated)?,
+            reader.be32().ok_or(MlsHeaderError::Truncated)?,
         )),
         3 => Ok(MlsSender::NewMemberProposal),
         4 => Ok(MlsSender::NewMemberCommit),
@@ -186,7 +186,7 @@ const fn check_public(
 }
 
 fn read_content_type(reader: &mut Reader<'_>) -> Result<MlsContentType, MlsHeaderError> {
-    match reader.u8().ok_or(MlsHeaderError::Truncated)? {
+    match reader.byte().ok_or(MlsHeaderError::Truncated)? {
         1 => Ok(MlsContentType::Application),
         2 => Ok(MlsContentType::Proposal),
         3 => Ok(MlsContentType::Commit),
@@ -221,7 +221,7 @@ impl MlsMessageHeader<'_> {
             return Err(MlsHeaderError::UnsupportedWireFormat(wire_format));
         }
         let group_id = read_opaque(&mut reader)?;
-        let epoch = reader.u64().ok_or(MlsHeaderError::Truncated)?;
+        let epoch = reader.be64().ok_or(MlsHeaderError::Truncated)?;
         let (framing, content_type, authenticated_data) = if wire_format == 1 {
             let sender = read_sender(&mut reader)?;
             let authenticated_data = read_opaque(&mut reader)?;

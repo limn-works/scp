@@ -94,7 +94,7 @@ cargo fuzz list
 
 ## Target Inventory
 
-All 37 targets, grouped by tier and trust boundary.
+All 38 targets, grouped by tier and trust boundary.
 
 **Trust boundaries:**
 - **B1** — Relay wire protocol (any unauthenticated TCP connection)
@@ -118,6 +118,7 @@ Highest priority. Raw bytes + dictionary. Any of these panicking is a P0 securit
 | `fuzz_record_carrier` | B2 | Raw bytes | `record_carrier.dict` | 256 KiB |
 | `fuzz_context_evidence` | B2 | Raw bytes | `context_evidence.dict` | 256 KiB |
 | `fuzz_context_submission` | B1 | Raw bytes | `fuzz_context_submission.dict` | 128 KiB |
+| `fuzz_context_chain` | B1 | Raw bytes | `fuzz_context_chain.dict` | 8 KiB |
 
 ### Tier 2 — Parsers & Content Trust Boundaries (5 min nightly)
 

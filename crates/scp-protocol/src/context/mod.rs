@@ -30,8 +30,10 @@ pub mod state_machine;
 pub mod state_wrap;
 pub mod submission;
 pub mod templates;
-// Running-context codecs (05-contexts.md §5.16.7).
+// Running-context codecs (05-contexts.md §5.16.5, §5.16.7).
+pub mod chain;
 pub mod evidence;
+pub mod host_assignment;
 pub mod join_key;
 pub mod record_carrier;
 #[cfg(test)]
@@ -54,6 +56,12 @@ pub use broadcast::{
     AuthorState, BroadcastAdmission, BroadcastContext, BroadcastContextSnapshot, KeyRequestDecision,
 };
 pub use broadcast_content::{BroadcastContent, BroadcastContentError};
+pub use chain::{
+    ChainEntry, ChainEntryFields, ChainError, ChainField, ChainItem, CountedRecordSig,
+    ENTRY0_PREVIOUS, HostKeyStanding, RECORD_SIG_LEN, ReceivedChainEntry, ReceivedRecordSig,
+    RecordSig, RecordSigError, RecordSigRequest, RecordSigRequestConfig, RecordSigRequestError,
+    SignedRecord, StaleCause, item_hash,
+};
 pub use export::{EXPORT_SCOPE_TAG_FULL, EXPORT_SCOPE_TAG_PUBLIC};
 pub use governance::{
     AccessScope, CheckpointAttestationStatus, ConflictResolution, CosignedCheckpoint,
@@ -68,6 +76,11 @@ pub use governance::{GovernanceEngineRawKey, sign_vote};
 pub use group_context_extension::{
     CREATION_TIMESTAMP_FUTURE_BOUND_SECS, MAX_CREATION_TIMESTAMP_SECS,
     SCP_CONTEXT_EXTENSION_TYPE_ID, ScpContextBindingError, ScpContextExtension, ScpContextGenesis,
+};
+pub use host_assignment::{
+    AnchoredAssignment, AssignmentInForce, AssignmentKeyField, CurrentAssignment, HOST_ASSIGN_TAG,
+    HOST_ASSIGNMENT_LEN, HostAssignment, HostAssignmentError, NoCurrentAssignment,
+    VerifiedAssignment, VoidCause, current_assignment, void_cause,
 };
 pub use invitation_bundle::{
     InvitationBundle, InvitationBundleError, InvitationKeyMaterial, JoinResponse,
@@ -96,12 +109,13 @@ pub use state_machine::transition;
 pub use submission::{
     AadForm, AdKind, CheckInput, CheckedContextCommit, CheckedKind, CheckedSubmission, CommitClass,
     CommitSide, ContextCommitItem, ContextLeafCommitAad, FirstSeen, GOVERNANCE_LEAF_BLOCK_LEN,
-    HeaderField, HeldGenesis, ItemKind, MEMBER_COMMIT_AAD_LEN, MemberCommitAad, MessageAad,
-    MlsContentType, MlsFraming, MlsHeaderError, MlsMessageHeader, MlsSender, ReceiptSubject,
-    RejoinProof, ReseatRequest, SUBMISSION_VERSION, SUBMIT_AD_LEN, SUBMIT_AD_TAG,
-    SUBSCRIBER_SUBMIT_TAG, SenderRole, SideError, SideField, Submission, SubmissionError,
-    SubmissionField, SubmissionKind, SubmitAd, SubmitAdFields, SubscriberEnvelope,
-    SubscriberSignatureError,
+    HeaderField, HeldGenesis, ItemBuf, ItemBytes, ItemKind, ItemTooLong, MAX_ITEM_BYTES,
+    MEMBER_COMMIT_AAD_LEN, MemberCommitAad, MessageAad, MlsContentType, MlsFraming, MlsHeaderError,
+    MlsMessageHeader, MlsSender, ReceiptSubject, RejoinProof, ReseatRequest, SUBMISSION_VERSION,
+    SUBMIT_AD_LEN, SUBMIT_AD_TAG, SUBSCRIBER_SUBMIT_TAG, SenderRole, SideError, SideField,
+    Submission, SubmissionError, SubmissionField, SubmissionKind, SubmitAd, SubmitAdFields,
+    SubscriberEnvelope, SubscriberEnvelopeFields, SubscriberSignatureError,
+    UnsignedSubscriberEnvelope,
 };
 pub use templates::{TemplateError, template_params, validate_against_template};
 

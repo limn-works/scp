@@ -6,14 +6,15 @@
 //! error. The misuses the types forbid are `compile_fail` doctests on the
 //! items they name: implementing `RecordSeal` or `HeadCheck` (E0277), an
 //! evidence seal in a bundle read (E0277), swapping `genesis_hash` and
-//! `joiner` in `JoinKeyGrantInfo` (E0308), an `Equivocation` literal (E0451),
+//! `joiner` in `JoinKeyGrantInfo` (E0308), an `Equivocation`, `DropEvidence`
+//! or `ObservationEvidence` literal (E0451),
 //! and a chunk route from an unauthorized `FirstBlob` (E0599). `cargo
 //! nextest` runs no doctest, so this file holds the positive control of
 //! each: the form beside the forbidden one compiles and runs.
 
 use scp_crypto::p256::P256SecretKey;
 use scp_did::Identifier;
-use scp_protocol::context::evidence::{Evidence, EvidenceError};
+use scp_protocol::context::evidence::{DropEvidence, Evidence, EvidenceError, ObservationEvidence};
 use scp_protocol::context::join_key::{
     GrantRecipient, JoinKey, JoinKeyError, JoinKeyGrantInfo, open_join_key_grant,
     seal_join_key_grant,
@@ -107,6 +108,29 @@ fn equivocation_refuses_one_entry_twice_and_non_entries() {
     let mut other = entry.clone();
     other[50] = 0x02;
     assert!(Evidence::equivocation(entry, other).is_ok());
+}
+
+/// Drop and observation evidence over bytes that are no chain entry is
+/// refused; the positive control is the checked constructor each E0451
+/// doctest leaves as the only way to build one.
+#[test]
+fn drop_and_observation_refuse_non_entries() {
+    let entry = {
+        let mut entry = vec![0x01; 104];
+        entry.extend_from_slice(&0u32.to_be_bytes());
+        entry
+    };
+    let non_entry = b"no chain entry".to_vec();
+    assert_eq!(
+        DropEvidence::new(b"r".to_vec(), non_entry.clone(), b"s".to_vec()),
+        Err(EvidenceError::MalformedChainEntry)
+    );
+    assert_eq!(
+        ObservationEvidence::new(non_entry, b"i".to_vec()),
+        Err(EvidenceError::MalformedChainEntry)
+    );
+    assert!(DropEvidence::new(b"r".to_vec(), entry.clone(), b"s".to_vec()).is_ok());
+    assert!(ObservationEvidence::new(entry, b"i".to_vec()).is_ok());
 }
 
 /// `ConsentCheck` is the carrier's one open trait: a caller outside the crate

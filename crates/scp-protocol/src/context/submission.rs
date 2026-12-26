@@ -25,6 +25,7 @@ use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
 use super::refusal_reason::RefusalReason;
+use crate::bytes::{Reader, be32_len, put_var};
 
 mod kind;
 mod mls_header;
@@ -35,7 +36,107 @@ use kind::SubmissionPairing;
 pub use kind::{AdKind, CommitClass, ItemKind, SubmissionKind};
 pub use mls_header::{MlsContentType, MlsFraming, MlsHeaderError, MlsMessageHeader, MlsSender};
 pub use side::{CommitSide, RejoinProof, ReseatRequest, SideError, SideField};
-pub use subscriber::{SUBSCRIBER_SUBMIT_TAG, SubscriberEnvelope, SubscriberSignatureError};
+pub use subscriber::{
+    SUBSCRIBER_SUBMIT_TAG, SubscriberEnvelope, SubscriberEnvelopeFields, SubscriberSignatureError,
+    UnsignedSubscriberEnvelope,
+};
+
+/// The longest submission or context-leaf item a running context accepts
+/// and a member keeps (`09-security-model.md` §9.18.11; `05-contexts.md`
+/// §5.16.5 "Submission").
+pub const MAX_ITEM_BYTES: usize = 1_060_925_243;
+
+/// An item longer than [`MAX_ITEM_BYTES`]; it carries the item's length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("item of {0} bytes exceeds MAX_ITEM_BYTES")]
+pub struct ItemTooLong(pub usize);
+
+impl From<ItemTooLong> for SubmissionError {
+    fn from(error: ItemTooLong) -> Self {
+        Self::TooLong(error.0)
+    }
+}
+
+/// The one comparison of a length with [`MAX_ITEM_BYTES`]; only
+/// [`ItemBytes::new`], `ItemBuf::new` and `ItemBuf::output` call it.
+const fn check_item_len(len: usize) -> Result<(), ItemTooLong> {
+    if len > MAX_ITEM_BYTES {
+        return Err(ItemTooLong(len));
+    }
+    Ok(())
+}
+
+/// Bytes no longer than [`MAX_ITEM_BYTES`], the only input an item decoder
+/// takes.
+///
+/// §5.16.5 "Submission": a running context refuses, and every member
+/// rejects, a submission or a context leaf's item longer than the bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItemBytes<'a>(&'a [u8]);
+
+impl<'a> ItemBytes<'a> {
+    /// Takes `bytes` as an item.
+    ///
+    /// # Errors
+    ///
+    /// [`ItemTooLong`] for bytes longer than [`MAX_ITEM_BYTES`].
+    pub const fn new(bytes: &'a [u8]) -> Result<Self, ItemTooLong> {
+        match check_item_len(bytes.len()) {
+            Ok(()) => Ok(Self(bytes)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The item's bytes.
+    #[must_use]
+    pub const fn as_slice(&self) -> &'a [u8] {
+        self.0
+    }
+}
+
+/// An encoded item no longer than [`MAX_ITEM_BYTES`], the only output an
+/// item encoder returns, so no producer builds an item a receiver refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemBuf(Vec<u8>);
+
+impl ItemBuf {
+    /// The empty output buffer of an encoder whose item is `parts` long in
+    /// total, allocated only after that length passes [`check_item_len`],
+    /// so an over-length item is refused before its bytes are copied. A
+    /// sum past `usize::MAX` is refused as `usize::MAX` bytes.
+    fn output(parts: &[usize]) -> Result<Vec<u8>, ItemTooLong> {
+        let len = parts
+            .iter()
+            .try_fold(0usize, |sum, &part| sum.checked_add(part))
+            .unwrap_or(usize::MAX);
+        check_item_len(len)?;
+        Ok(Vec::with_capacity(len))
+    }
+
+    /// Takes `bytes` as an encoded item.
+    fn new(bytes: Vec<u8>) -> Result<Self, ItemTooLong> {
+        check_item_len(bytes.len())?;
+        Ok(Self(bytes))
+    }
+
+    /// The item as decoder input.
+    #[must_use]
+    pub fn as_item(&self) -> ItemBytes<'_> {
+        ItemBytes(&self.0)
+    }
+
+    /// The item's bytes.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The item's bytes, owned.
+    #[must_use]
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
+}
 
 /// The domain separator that opens `ad`.
 pub const SUBMIT_AD_TAG: &[u8; 17] = b"SCP-SUBMIT-AD-V1:";
@@ -218,6 +319,10 @@ pub enum SubmissionField {
 /// count, a kind or a class.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SubmissionError {
+    /// The submission is longer than [`MAX_ITEM_BYTES`]; it carries its
+    /// length.
+    #[error("submission of {0} bytes exceeds MAX_ITEM_BYTES")]
+    TooLong(usize),
     /// The bytes end before the named field does.
     #[error("submission ends inside {0:?}")]
     Truncated(SubmissionField),
@@ -554,76 +659,21 @@ impl SubmissionError {
     }
 }
 
-/// A cursor over bytes a peer sent. Every read compares the length it needs
-/// with the bytes left before it reads, so no read runs past the input and
-/// no length prefix allocates beyond it.
-pub(crate) struct Reader<'a> {
-    bytes: &'a [u8],
-}
-
-impl<'a> Reader<'a> {
-    pub(crate) const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes }
-    }
-
-    /// The bytes not yet read.
-    pub(crate) const fn remaining(&self) -> usize {
-        self.bytes.len()
-    }
-
-    /// The next `n` bytes, or `None` when fewer remain.
-    pub(crate) const fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        if self.bytes.len() < n {
-            return None;
-        }
-        let (head, rest) = self.bytes.split_at(n);
-        self.bytes = rest;
-        Some(head)
-    }
-
-    /// The next `N` bytes as an array.
-    pub(crate) fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
-        self.take(N).and_then(|bytes| bytes.try_into().ok())
-    }
-
-    /// The next byte.
-    pub(crate) fn u8(&mut self) -> Option<u8> {
-        self.array::<1>().map(|[byte]| byte)
-    }
-
-    /// The next `BE32`.
-    pub(crate) fn u32(&mut self) -> Option<u32> {
-        self.array().map(u32::from_be_bytes)
-    }
-
-    /// The next `BE64`.
-    pub(crate) fn u64(&mut self) -> Option<u64> {
-        self.array().map(u64::from_be_bytes)
-    }
-
-    /// The next `BE32(len) ‖ bytes`: `cut_prefix` when the prefix itself is
-    /// cut short, `cut_body` when the prefix names more bytes than remain.
-    pub(crate) fn prefixed<E>(&mut self, cut_prefix: E, cut_body: E) -> Result<&'a [u8], E> {
-        let Some(len) = self.u32() else {
-            return Err(cut_prefix);
-        };
-        let Ok(len) = usize::try_from(len) else {
-            return Err(cut_body);
-        };
-        self.take(len).ok_or(cut_body)
-    }
-}
-
-/// `BE32(len(field)) ‖ field` appended to `out`.
-pub(crate) fn put_prefixed<E>(
-    out: &mut Vec<u8>,
-    field: &[u8],
-    too_long: impl FnOnce() -> E,
-) -> Result<(), E> {
-    let len = u32::try_from(field.len()).map_err(|_| too_long())?;
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(field);
-    Ok(())
+/// The next `BE32(len) ‖ bytes` from `reader`: `cut_prefix` when the
+/// prefix itself is cut short, `cut_body` when the prefix names more bytes
+/// than remain.
+pub(super) fn read_var<'a, E>(
+    reader: &mut Reader<'a>,
+    cut_prefix: E,
+    cut_body: E,
+) -> Result<&'a [u8], E> {
+    let Some(len) = reader.be32() else {
+        return Err(cut_prefix);
+    };
+    usize::try_from(len)
+        .ok()
+        .and_then(|len| reader.take(len))
+        .ok_or(cut_body)
 }
 
 /// The 99-byte header that a kind 0x01, 0x02 or 0x03 submission's
@@ -784,9 +834,11 @@ impl Submission {
     /// # Errors
     ///
     /// [`SubmissionError::FieldTooLong`] when `side` or `mls` is longer than
-    /// a `BE32` length holds.
-    pub fn encode(&self) -> Result<Vec<u8>, SubmissionError> {
-        let mut out = Vec::with_capacity(SUBMISSION_FIXED_LEN + self.side.len() + self.mls.len());
+    /// a `BE32` length holds, and [`SubmissionError::TooLong`] for a
+    /// submission longer than [`MAX_ITEM_BYTES`].
+    pub fn encode(&self) -> Result<ItemBuf, SubmissionError> {
+        check_field_lens(&self.side, &self.mls)?;
+        let mut out = ItemBuf::output(&[SUBMISSION_FIXED_LEN, self.side.len(), self.mls.len()])?;
         out.push(SUBMISSION_VERSION);
         out.push(self.kind.byte());
         out.push(self.kind.class_byte());
@@ -794,16 +846,14 @@ impl Submission {
         out.extend_from_slice(self.sender.as_bytes());
         out.extend_from_slice(&self.leaf_index.to_be_bytes());
         out.extend_from_slice(&self.sender_seq.to_be_bytes());
-        put_prefixed(&mut out, &self.side, || {
-            SubmissionError::FieldTooLong(SubmissionField::Side)
-        })?;
-        put_prefixed(&mut out, &self.mls, || {
-            SubmissionError::FieldTooLong(SubmissionField::Mls)
-        })?;
-        Ok(out)
+        put_var(&mut out, &self.side)
+            .ok_or(SubmissionError::FieldTooLong(SubmissionField::Side))?;
+        put_var(&mut out, &self.mls).ok_or(SubmissionError::FieldTooLong(SubmissionField::Mls))?;
+        Ok(ItemBuf::new(out)?)
     }
 
-    /// Reads a submission.
+    /// Reads a submission. [`ItemBytes`] holds the bytes to
+    /// [`MAX_ITEM_BYTES`], so no field is read from a longer input.
     ///
     /// # Errors
     ///
@@ -812,23 +862,23 @@ impl Submission {
     /// [`SubmissionError::UnknownKind`] for a kind byte outside 0x01 to 0x05,
     /// [`SubmissionError::KindClass`] for a class its kind does not carry,
     /// and [`SubmissionError::TrailingBytes`].
-    pub fn decode(bytes: &[u8]) -> Result<Self, SubmissionError> {
+    pub fn decode(bytes: ItemBytes<'_>) -> Result<Self, SubmissionError> {
         use SubmissionError::Truncated as Cut;
         use SubmissionField as F;
-        let mut reader = Reader::new(bytes);
-        let version = reader.u8().ok_or(Cut(F::Version))?;
+        let mut reader = Reader::new(bytes.as_slice());
+        let version = reader.byte().ok_or(Cut(F::Version))?;
         if version != SUBMISSION_VERSION {
             return Err(SubmissionError::UnsupportedVersion(version));
         }
-        let kind = reader.u8().ok_or(Cut(F::Kind))?;
-        let class = reader.u8().ok_or(Cut(F::Class))?;
+        let kind = reader.byte().ok_or(Cut(F::Kind))?;
+        let class = reader.byte().ok_or(Cut(F::Class))?;
         let kind = SubmissionKind::decode(kind, class)?;
         let genesis_hash = reader.array().ok_or(Cut(F::GenesisHash))?;
         let sender = Identifier::from_bytes(reader.array().ok_or(Cut(F::Sender))?);
-        let leaf_index = reader.u32().ok_or(Cut(F::LeafIndex))?;
-        let sender_seq = reader.u64().ok_or(Cut(F::SenderSeq))?;
-        let side = reader.prefixed(Cut(F::SideLength), Cut(F::Side))?;
-        let mls = reader.prefixed(Cut(F::MlsLength), Cut(F::Mls))?;
+        let leaf_index = reader.be32().ok_or(Cut(F::LeafIndex))?;
+        let sender_seq = reader.be64().ok_or(Cut(F::SenderSeq))?;
+        let side = read_var(&mut reader, Cut(F::SideLength), Cut(F::Side))?;
+        let mls = read_var(&mut reader, Cut(F::MlsLength), Cut(F::Mls))?;
         if reader.remaining() != 0 {
             return Err(SubmissionError::TrailingBytes(reader.remaining()));
         }
@@ -959,7 +1009,10 @@ impl Submission {
             SubmissionPairing::Inner => {
                 self.check_zero_sender_seq_and_no_mls()?;
                 let in_inner = |error| SubmissionError::Inner(Box::new(error));
-                let inner = Self::decode(&self.side).map_err(in_inner)?;
+                let inner = ItemBytes::new(&self.side)
+                    .map_err(SubmissionError::from)
+                    .and_then(Self::decode)
+                    .map_err(in_inner)?;
                 if !inner.kind.pairing().carries_ad() {
                     return Err(SubmissionError::InnerKind(inner.kind));
                 }
@@ -1015,9 +1068,10 @@ impl Submission {
     ///
     /// # Errors
     ///
-    /// [`SubmissionError::FieldTooLong`], as [`Self::encode`] returns it.
+    /// [`SubmissionError::FieldTooLong`] and [`SubmissionError::TooLong`],
+    /// as [`Self::encode`] returns them.
     pub fn submission_hash(&self) -> Result<[u8; 32], SubmissionError> {
-        Ok(Sha256::digest(self.encode()?).into())
+        Ok(Sha256::digest(self.encode()?.as_slice()).into())
     }
 }
 
@@ -1033,43 +1087,57 @@ pub struct ContextCommitItem {
     pub mls: Vec<u8>,
 }
 
+/// A context Commit item's bytes besides `side` and `mls`: the class byte
+/// and two `BE32` lengths.
+const CONTEXT_COMMIT_FIXED_LEN: usize = 1 + 4 + 4;
+
+/// Refuses a `side` or `mls` longer than a `BE32` length holds, before an
+/// encoder sizes its output, so that refusal keeps its precedence over
+/// [`SubmissionError::TooLong`].
+fn check_field_lens(side: &[u8], mls: &[u8]) -> Result<(), SubmissionError> {
+    be32_len(side.len()).ok_or(SubmissionError::FieldTooLong(SubmissionField::Side))?;
+    be32_len(mls.len()).ok_or(SubmissionError::FieldTooLong(SubmissionField::Mls))?;
+    Ok(())
+}
+
 impl ContextCommitItem {
     /// The item's bytes.
     ///
     /// # Errors
     ///
     /// [`SubmissionError::FieldTooLong`] when `side` or `mls` is longer than
-    /// a `BE32` length holds.
-    pub fn encode(&self) -> Result<Vec<u8>, SubmissionError> {
-        let mut out = Vec::with_capacity(9 + self.side.len() + self.mls.len());
+    /// a `BE32` length holds, and [`SubmissionError::TooLong`] for an item
+    /// longer than [`MAX_ITEM_BYTES`].
+    pub fn encode(&self) -> Result<ItemBuf, SubmissionError> {
+        check_field_lens(&self.side, &self.mls)?;
+        let mut out =
+            ItemBuf::output(&[CONTEXT_COMMIT_FIXED_LEN, self.side.len(), self.mls.len()])?;
         out.push(self.class.code());
-        put_prefixed(&mut out, &self.side, || {
-            SubmissionError::FieldTooLong(SubmissionField::Side)
-        })?;
-        put_prefixed(&mut out, &self.mls, || {
-            SubmissionError::FieldTooLong(SubmissionField::Mls)
-        })?;
-        Ok(out)
+        put_var(&mut out, &self.side)
+            .ok_or(SubmissionError::FieldTooLong(SubmissionField::Side))?;
+        put_var(&mut out, &self.mls).ok_or(SubmissionError::FieldTooLong(SubmissionField::Mls))?;
+        Ok(ItemBuf::new(out)?)
     }
 
-    /// Reads a context Commit item.
+    /// Reads a context Commit item. [`ItemBytes`] holds the bytes to
+    /// [`MAX_ITEM_BYTES`].
     ///
     /// # Errors
     ///
     /// [`SubmissionError::Truncated`] naming the field the bytes end inside,
     /// [`SubmissionError::KindClass`] for a class outside 1 to 3, and
     /// [`SubmissionError::TrailingBytes`].
-    pub fn decode(bytes: &[u8]) -> Result<Self, SubmissionError> {
+    pub fn decode(bytes: ItemBytes<'_>) -> Result<Self, SubmissionError> {
         use SubmissionError::Truncated as Cut;
         use SubmissionField as F;
-        let mut reader = Reader::new(bytes);
-        let class = reader.u8().ok_or(Cut(F::Class))?;
+        let mut reader = Reader::new(bytes.as_slice());
+        let class = reader.byte().ok_or(Cut(F::Class))?;
         let class = CommitClass::from_code(class).ok_or(SubmissionError::KindClass {
             kind: ItemKind::ContextCommit.byte(),
             class,
         })?;
-        let side = reader.prefixed(Cut(F::SideLength), Cut(F::Side))?;
-        let mls = reader.prefixed(Cut(F::MlsLength), Cut(F::Mls))?;
+        let side = read_var(&mut reader, Cut(F::SideLength), Cut(F::Side))?;
+        let mls = read_var(&mut reader, Cut(F::MlsLength), Cut(F::Mls))?;
         if reader.remaining() != 0 {
             return Err(SubmissionError::TrailingBytes(reader.remaining()));
         }

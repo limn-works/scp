@@ -14,8 +14,9 @@ use std::time::SystemTime;
 
 use scp_kel::{
     Continuation, EncodedPreimage, EventPreimage, InceptionFields, KeyStateFields,
-    KeyStateSnapshot, ResolutionInput, ResolutionVerdict, ResolvedState, SignatureForm,
-    SignerGroup, SourceExhaustion, SourceRead, classify, encode_preimage, prerotation_commitment,
+    KeyStateSnapshot, ResolutionInput, ResolutionVerdict, ResolvedState, RootRecoveryFields,
+    SignatureForm, SignerGroup, SignerGroupRole, SourceExhaustion, SourceRead, StandingRootSigning,
+    classify, encode_preimage, prerotation_commitment,
 };
 use sha2::{Digest, Sha256};
 
@@ -34,10 +35,13 @@ pub fn point(seed: u8) -> [u8; 33] {
     key(seed).public_key().to_compressed()
 }
 
-/// One identity: its root key, its log, and the digest and snapshot of the
+/// One identity: its root key, the next key its standing commitment names
+/// when the builder knows it, its log, and the digest and snapshot of the
 /// log's last event.
 pub struct Identity {
     root: P256SecretKey,
+    /// `None` after [`incept_from`], which receives only the commitment.
+    next: Option<P256SecretKey>,
     /// The identity's identifier.
     pub identifier: Identifier,
     units: Vec<Vec<u8>>,
@@ -65,14 +69,43 @@ fn root_group() -> SignerGroup {
     }
 }
 
-/// `BE32(len) ‖ signed preimage ‖ the root key's raw signature`.
-fn unit(encoded: &EncodedPreimage, root: &P256SecretKey) -> TestResult<Vec<u8>> {
+/// `BE32(len) ‖ signed preimage ‖` one raw signature per signer, in signer
+/// group order.
+fn unit(encoded: &EncodedPreimage, signers: &[&P256SecretKey]) -> TestResult<Vec<u8>> {
     let signed = encoded.signed_preimage();
-    let signature = sign_prehash_rfc6979(root, &Sha256::digest(&signed).into())?;
+    let digest: [u8; 32] = Sha256::digest(&signed).into();
     let mut unit = u32::try_from(signed.len())?.to_be_bytes().to_vec();
     unit.extend_from_slice(&signed);
-    unit.extend_from_slice(&signature);
+    for signer in signers {
+        unit.extend_from_slice(&sign_prehash_rfc6979(signer, &digest)?);
+    }
     Ok(unit)
+}
+
+/// A commitment to the one next key `next_seed` names, at threshold 1.
+fn fixes(next_seed: u8) -> Continuation {
+    Continuation::FixesCommitment(FixedCommitment {
+        commitments: vec![CommitmentEntry {
+            commitment: prerotation_commitment(&point(next_seed)),
+            custody_type: CustodyType::Software,
+            key_algorithm: KeyAlgorithm::EcdsaP256Sha256,
+        }],
+        next_threshold: 1,
+    })
+}
+
+/// `entry` listed in `condition`, a `Compromised` entry naming `sequence`
+/// as its `from`, as §9.12 step 1 has a controller write it.
+const fn dropped_at(entry: KeyEntry, condition: KeyCondition, sequence: u64) -> KeyEntry {
+    KeyEntry {
+        condition,
+        compromised_from: if matches!(condition, KeyCondition::Compromised) {
+            sequence
+        } else {
+            0
+        },
+        ..entry
+    }
 }
 
 /// An inception with one root member at threshold 1, one `#active` key and
@@ -82,13 +115,15 @@ fn unit(encoded: &EncodedPreimage, root: &P256SecretKey) -> TestResult<Vec<u8>> 
 ///
 /// A signing, encoding or key-event-log error, boxed.
 pub fn incept(root_seed: u8, active_seed: u8, next_seed: u8) -> TestResult<Identity> {
-    incept_from(Inception {
+    let mut identity = incept_from(Inception {
         root: key(root_seed),
         active: point(active_seed),
         host: None,
         commitment: prerotation_commitment(&point(next_seed)),
         custody_type: CustodyType::Software,
-    })
+    })?;
+    identity.next = Some(key(next_seed));
+    Ok(identity)
 }
 
 /// What [`incept_from`] writes: one root member at threshold 1, one
@@ -153,9 +188,10 @@ pub fn incept_from(inception: Inception) -> TestResult<Identity> {
         .inception_identifier()
         .ok_or("an inception derives its identifier")?;
     Ok(Identity {
-        units: vec![unit(&encoded, &root)?],
+        units: vec![unit(&encoded, &[&root])?],
         head: encoded.event_digest(),
         root,
+        next: None,
         identifier,
         snapshot,
     })
@@ -199,18 +235,186 @@ impl Identity {
             EntryRole::Active,
             KeyCondition::Current,
         ));
+        snapshot.keys.extend(
+            dropped
+                .into_iter()
+                .map(|entry| dropped_at(entry, condition, sequence)),
+        );
+        self.append(snapshot)
+    }
+
+    /// The log extended by a `KeyState` that keeps every `Current` entry and
+    /// installs one `Host` key per `(key_seed, wrap_seed)` pair, each `Current`
+    /// with `point(wrap_seed)` as its host wrapping key.
+    ///
+    /// # Errors
+    ///
+    /// A signing, encoding or key-event-log error, boxed.
+    pub fn install_hosts(self, hosts: &[(u8, u8)]) -> TestResult<Self> {
+        let mut snapshot = self.snapshot.clone();
         snapshot
             .keys
-            .extend(dropped.into_iter().map(|entry| KeyEntry {
-                condition,
-                compromised_from: if condition == KeyCondition::Compromised {
-                    sequence
-                } else {
-                    0
-                },
-                ..entry
+            .retain(|entry| entry.condition == KeyCondition::Current);
+        snapshot
+            .keys
+            .extend(hosts.iter().map(|&(key_seed, wrap_seed)| {
+                entry(
+                    point(key_seed),
+                    EntryRole::Host {
+                        wrap_key: point(wrap_seed),
+                    },
+                    KeyCondition::Current,
+                )
             }));
         self.append(snapshot)
+    }
+
+    /// The log extended by a `KeyState` that keeps every other `Current`
+    /// entry and lists the `Host` entry of `host_seed`'s key in `condition`;
+    /// a `Compromised` entry names this event's own sequence as its `from`.
+    /// R3 discards a `Superseded` drop that installs no successor in the
+    /// role, so a `Superseded` host key goes through [`Self::rotate_host`].
+    ///
+    /// # Errors
+    ///
+    /// A signing, encoding or key-event-log error, boxed, and an error when
+    /// no `Current` `Host` entry lists that key.
+    pub fn drop_host(self, host_seed: u8, condition: KeyCondition) -> TestResult<Self> {
+        let sequence = u64::try_from(self.units.len())?;
+        let (kept, host) = self.without_current_host(host_seed)?;
+        let mut snapshot = self.snapshot.clone();
+        snapshot.keys = kept;
+        snapshot.keys.push(dropped_at(host, condition, sequence));
+        self.append(snapshot)
+    }
+
+    /// The log extended by a `KeyState` that keeps every other `Current`
+    /// entry, installs `new_seed`'s key as a `Host` entry with
+    /// `point(new_wrap_seed)` as its host wrapping key, and drops
+    /// `old_seed`'s host key `Superseded`.
+    ///
+    /// # Errors
+    ///
+    /// A signing, encoding or key-event-log error, boxed, and an error when
+    /// no `Current` `Host` entry lists `old_seed`'s key.
+    pub fn rotate_host(self, old_seed: u8, new_seed: u8, new_wrap_seed: u8) -> TestResult<Self> {
+        let (kept, old) = self.without_current_host(old_seed)?;
+        let mut snapshot = self.snapshot.clone();
+        snapshot.keys = kept;
+        snapshot.keys.push(entry(
+            point(new_seed),
+            EntryRole::Host {
+                wrap_key: point(new_wrap_seed),
+            },
+            KeyCondition::Current,
+        ));
+        snapshot
+            .keys
+            .push(dropped_at(old, KeyCondition::Superseded, 0));
+        self.append(snapshot)
+    }
+
+    /// The log extended by a `RootRecovery{CoSigns}` that reveals the key
+    /// the standing commitment names, installs `new_root_seed`'s key as the
+    /// one root member, commits to `next_seed`'s key, and drops the old root
+    /// member `Superseded`. With `active_seed`, it installs that key as
+    /// `#active` and drops the old `#active` `Superseded`; with `None`, it
+    /// keeps the `#active` key `Current`. Every other `Current` entry stays.
+    /// The revealed key, the new root and the old root sign, in that group
+    /// order (§9.7.4.2).
+    ///
+    /// # Errors
+    ///
+    /// A signing, encoding or key-event-log error, boxed, and an error when
+    /// the identity came from [`incept_from`], which knows no next key.
+    pub fn recover(
+        mut self,
+        new_root_seed: u8,
+        active_seed: Option<u8>,
+        next_seed: u8,
+    ) -> TestResult<Self> {
+        let new_root = key(new_root_seed);
+        let (dropped, kept): (Vec<KeyEntry>, Vec<KeyEntry>) = self
+            .snapshot
+            .keys
+            .iter()
+            .copied()
+            .filter(|entry| entry.condition == KeyCondition::Current)
+            .partition(|entry| {
+                entry.role == EntryRole::RootMember
+                    || (active_seed.is_some() && entry.role == EntryRole::Active)
+            });
+        let mut snapshot = self.snapshot.clone();
+        snapshot.keys = kept;
+        snapshot.keys.push(entry(
+            point(new_root_seed),
+            EntryRole::RootMember,
+            KeyCondition::Current,
+        ));
+        if let Some(seed) = active_seed {
+            snapshot
+                .keys
+                .push(entry(point(seed), EntryRole::Active, KeyCondition::Current));
+        }
+        snapshot.keys.extend(
+            dropped
+                .into_iter()
+                .map(|entry| dropped_at(entry, KeyCondition::Superseded, 0)),
+        );
+        let next = self
+            .next
+            .as_ref()
+            .ok_or("recover reveals the next key, and incept_from received only its commitment")?;
+        let preimage = EventPreimage::root_recovery(RootRecoveryFields {
+            identifier: self.identifier,
+            sequence: u64::try_from(self.units.len())?,
+            predecessor_digest: self.head,
+            standing_root_signing: StandingRootSigning::CoSigns {
+                standing_root_group: root_group(),
+            },
+            reveal_group: root_group(),
+            replacement_root_group: root_group(),
+            revealed_keys: vec![next.public_key().to_compressed()],
+            key_state: snapshot.clone(),
+            continuation: fixes(next_seed),
+        });
+        let roles = preimage
+            .signer_group_roles()
+            .ok_or("a RootRecovery names its signer groups")?;
+        let signers: Vec<&P256SecretKey> = roles
+            .iter()
+            .map(|role| match role {
+                SignerGroupRole::Reveal => next,
+                SignerGroupRole::ReplacementRoot => &new_root,
+                SignerGroupRole::Root | SignerGroupRole::StandingRoot => &self.root,
+            })
+            .collect();
+        let encoded = encode_preimage(&preimage)?;
+        let unit = unit(&encoded, &signers)?;
+        self.units.push(unit);
+        self.head = encoded.event_digest();
+        self.snapshot = snapshot;
+        self.root = new_root;
+        self.next = Some(key(next_seed));
+        Ok(self)
+    }
+
+    /// Every `Current` entry but the `Host` entry of `host_seed`'s key, in
+    /// snapshot order, and that entry.
+    fn without_current_host(&self, host_seed: u8) -> TestResult<(Vec<KeyEntry>, KeyEntry)> {
+        let host_key = point(host_seed);
+        let (hosts, kept): (Vec<KeyEntry>, Vec<KeyEntry>) = self
+            .snapshot
+            .keys
+            .iter()
+            .copied()
+            .filter(|entry| entry.condition == KeyCondition::Current)
+            .partition(|entry| {
+                entry.key == host_key && matches!(entry.role, EntryRole::Host { .. })
+            });
+        let [host] = <[KeyEntry; 1]>::try_from(hosts)
+            .map_err(|_| "no single Current Host entry lists the key")?;
+        Ok((kept, host))
     }
 
     /// The log extended by a root-signed `KeyState` carrying `snapshot`.
@@ -223,7 +427,7 @@ impl Identity {
             key_state: snapshot.clone(),
             seals: Vec::new(),
         }))?;
-        self.units.push(unit(&encoded, &self.root)?);
+        self.units.push(unit(&encoded, &[&self.root])?);
         self.head = encoded.event_digest();
         self.snapshot = snapshot;
         Ok(self)
@@ -319,5 +523,109 @@ impl Identity {
     /// A signing, encoding or key-event-log error, boxed.
     pub fn replayed(&self) -> TestResult<scp_kel::ReplayedState> {
         Ok(scp_kel::replay(&self.chain()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The entry the head's key state lists for `key`.
+    fn listed(state: &ResolvedState, key: &[u8; 33]) -> TestResult<KeyEntry> {
+        Ok(*state
+            .key_state()
+            .keys
+            .iter()
+            .find(|entry| entry.key == *key)
+            .ok_or("the head lists the key")?)
+    }
+
+    /// `drop_host` lists the host key `Retired` or `Compromised` at its own
+    /// sequence, and a `Compromised` drop names that sequence as `from`.
+    #[test]
+    fn drop_host_lists_the_host_key_in_its_condition() -> TestResult {
+        for condition in [KeyCondition::Retired, KeyCondition::Compromised] {
+            let dropped = incept(0x01, 0x02, 0x03)?
+                .install_hosts(&[(0x04, 0x05), (0x06, 0x07)])?
+                .drop_host(0x04, condition)?;
+            let state = dropped.resolved()?;
+            assert_eq!(listed(&state, &point(0x04))?.condition, condition);
+            assert_eq!(
+                listed(&state, &point(0x06))?.condition,
+                KeyCondition::Current
+            );
+            assert_eq!(
+                state.compromised_from(&point(0x04)),
+                (condition == KeyCondition::Compromised).then_some(2)
+            );
+        }
+        Ok(())
+    }
+
+    /// `rotate_host` installs the new pair `Current` and drops the old host
+    /// key `Superseded`.
+    #[test]
+    fn rotate_host_installs_the_new_pair_and_supersedes_the_old() -> TestResult {
+        let rotated = incept(0x01, 0x02, 0x03)?
+            .install_hosts(&[(0x04, 0x05)])?
+            .rotate_host(0x04, 0x08, 0x09)?;
+        let state = rotated.resolved()?;
+        let new = listed(&state, &point(0x08))?;
+        assert_eq!(new.condition, KeyCondition::Current);
+        assert_eq!(
+            new.role,
+            EntryRole::Host {
+                wrap_key: point(0x09)
+            }
+        );
+        assert_eq!(
+            listed(&state, &point(0x04))?.condition,
+            KeyCondition::Superseded
+        );
+        Ok(())
+    }
+
+    /// `recover` with `None` keeps the `#active` key `Current` and the host
+    /// keys standing; with a seed it supersedes the old `#active`. Both
+    /// replace the root, and a second recovery reveals the key the first
+    /// committed to.
+    #[test]
+    fn recover_replaces_the_root_and_keeps_or_replaces_active() -> TestResult {
+        let kept = incept(0x01, 0x02, 0x03)?
+            .install_hosts(&[(0x04, 0x05)])?
+            .recover(0x0a, None, 0x0b)?;
+        let state = kept.resolved()?;
+        assert_eq!(state.head_sequence(), 2);
+        assert_eq!(listed(&state, &point(0x0a))?.role, EntryRole::RootMember);
+        assert_eq!(
+            listed(&state, &point(0x02))?.condition,
+            KeyCondition::Current
+        );
+        assert_eq!(
+            listed(&state, &point(0x04))?.condition,
+            KeyCondition::Current
+        );
+        assert_eq!(
+            listed(&state, &point(0x01))?.condition,
+            KeyCondition::Superseded
+        );
+
+        let replaced = incept(0x01, 0x02, 0x03)?
+            .recover(0x0a, Some(0x0c), 0x0b)?
+            .recover(0x0d, None, 0x0e)?;
+        let state = replaced.resolved()?;
+        assert_eq!(state.head_sequence(), 2);
+        for (seed, condition) in [
+            (0x0a, KeyCondition::Superseded),
+            (0x0c, KeyCondition::Current),
+            (0x0d, KeyCondition::Current),
+        ] {
+            assert_eq!(listed(&state, &point(seed))?.condition, condition);
+        }
+        assert_eq!(
+            listed(&state, &point(0x0c))?.condition,
+            KeyCondition::Current
+        );
+        Ok(())
     }
 }
