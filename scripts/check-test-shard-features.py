@@ -78,6 +78,15 @@ from pathlib import Path
 import tomllib
 import yaml
 
+# libyaml's parser when PyYAML carries it, about 13 times as fast over ci.yml as the
+# pure-Python one. Both build the same documents.
+YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def load_yaml(source: object) -> object:
+    return yaml.load(source, Loader=YAML_LOADER)
+
+
 JOB = "rust-test"
 READER_JOB = "rust-test-prose"
 AXIS = "leg"
@@ -483,13 +492,13 @@ def leg_lines(document: dict) -> list[str]:
 
 
 def legs(workflow: Path) -> int:
-    for line in leg_lines(yaml.safe_load(workflow.read_text(encoding="utf-8"))):
+    for line in leg_lines(load_yaml(workflow.read_text(encoding="utf-8"))):
         print(line)
     return 0
 
 
 def check(workflow: Path) -> int:
-    document = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+    document = load_yaml(workflow.read_text(encoding="utf-8"))
     canonical_features, shards = read_shards(document)
     members = workspace_members()
     failures = coverage_failures(members, shards)
@@ -544,7 +553,7 @@ def check(workflow: Path) -> int:
 
 
 def suggest(workflow: Path) -> int:
-    document = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+    document = load_yaml(workflow.read_text(encoding="utf-8"))
     canonical_features, shards = read_shards(document)
     canonical, error = resolve(["--workspace"], canonical_features.split(","))
     if canonical is None:
@@ -621,7 +630,7 @@ def self_test() -> int:
         failures += not ok
         print(f"  {'ok  ' if ok else 'FAIL'}  {name}{'' if ok else f' -> {detail}'}")
 
-    base = yaml.safe_load(SELF_TEST_WORKFLOW)
+    base = load_yaml(SELF_TEST_WORKFLOW)
     canonical, shards = read_shards(base)
     expect("reads TEST_FEATURES", canonical == "a/x,b/y", canonical)
     expect(
@@ -636,7 +645,7 @@ def self_test() -> int:
         leg_lines(base),
     )
     try:
-        leg_lines(yaml.safe_load(SELF_TEST_WORKFLOW.replace("-p c", "-p c --lib")))
+        leg_lines(load_yaml(SELF_TEST_WORKFLOW.replace("-p c", "-p c --lib")))
         refused = "printed"
     except CheckError as error:
         refused = str(error)
@@ -691,7 +700,7 @@ def self_test() -> int:
             "--workspace",
         ),
     ):
-        mutant = yaml.safe_load(SELF_TEST_WORKFLOW)
+        mutant = load_yaml(SELF_TEST_WORKFLOW)
         mutant["jobs"]["rust-test"]["steps"][2]["run"] = run
         try:
             read_shards(mutant)
@@ -699,7 +708,7 @@ def self_test() -> int:
         except CheckError as error:
             expect(f"{label} is rejected", needle in str(error), error)
 
-    mutant = yaml.safe_load(SELF_TEST_WORKFLOW)
+    mutant = load_yaml(SELF_TEST_WORKFLOW)
     mutant["jobs"]["rust-test"]["steps"][2]["if"] = (
         "matrix.leg == 'one' || matrix.leg == 'two'"
     )
@@ -709,7 +718,7 @@ def self_test() -> int:
     except CheckError as error:
         expect("a shard step two legs run is rejected", "is not" in str(error), error)
 
-    mutant = yaml.safe_load(SELF_TEST_WORKFLOW)
+    mutant = load_yaml(SELF_TEST_WORKFLOW)
     del mutant["jobs"]["rust-test"]["env"]
     try:
         read_shards(mutant)
@@ -849,7 +858,7 @@ def self_test() -> int:
         "terminal escapes" in colored,
         colored,
     )
-    reader = yaml.safe_load(
+    reader = load_yaml(
         SELF_TEST_WORKFLOW
         + f"""
   {READER_JOB}:

@@ -15,7 +15,7 @@
  *   no call;
  * - a `testing` addon reaches the provider, so the provider records a call.
  *
- * Job `rust-test-napi-production` in `.github/workflows/ci.yml` builds the
+ * Job `rust-shipped-napi-addon` in `.github/workflows/ci.yml` builds the
  * shipped addon and runs this file with `SCP_EXPECT_SHIPPED_ADDON=1`, which
  * fails the file when the addon carries the testing-only method or does not
  * load, so that run cannot pass through the `testing` branch or a skipped

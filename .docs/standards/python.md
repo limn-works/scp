@@ -234,7 +234,7 @@ pytest bindings/python/tests/ -v --asyncio-mode=auto
 | ruff (lint+format) | ubuntu-latest | 3.12 | Every PR |
 | pyi-generated (`.pyi` ↔ PyO3 signature parity) | ubuntu-latest | 3.12 | Every PR |
 | test | ubuntu-latest, macos-latest | 3.12, 3.13 | Every PR |
-| rust-build-pyo3-production (`scp-ffi` library with the wheel's `[tool.maturin] features`, vendored OpenSSL) | ubuntu-latest | 3.12 | Every PR that changes Rust or `bindings/python/` |
+| rust-build-pyo3-wheel-features (`scp-ffi` library with the wheel's `[tool.maturin] features`, vendored OpenSSL) | ubuntu-latest | 3.12 | Every PR that changes Rust or `bindings/python/` |
 | python-wheel-build (`ci.yml`: a debug wheel with the wheel's `[tool.maturin] features`, installed; every `scp_sdk` module imported; readelf shows no dynamic libcrypto or libssl) | ubuntu-latest | 3.10, 3.12 | Every PR that changes Rust or `bindings/python/` |
 | python-wheels (`build-matrix.yml`) | ubuntu-latest (x86_64, aarch64), macos-latest (universal2), windows-latest | 3.10, 3.11, 3.12, 3.13 | Tagged release |
 | publish (PyPI) | ubuntu-latest | 3.12 | Tagged release |

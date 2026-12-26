@@ -137,9 +137,8 @@
 #      `scripts/tests/ci-gate/run-tests.sh` in `ci-workflow-selftest-docs` and
 #      `ci-workflow-selftest`; and `scripts/tests/signing-guard/run-tests.sh` in
 #      `ci-workflow-selftest`. The
-#      fix-round-check one runs the whole gate list below twice against this repository,
-#      so running it from inside this script would run that list three times in one
-#      invocation.
+#      fix-round-check one runs the whole gate list below against this repository, so
+#      running it from inside this script would run that list twice in one invocation.
 #      TWO OF THESE SUITES read a workflow file of this repository rather than one their
 #      own fixture wrote: `scripts/tests/ci-gate/run-tests.sh`, whose
 #      `ci_gate_selftest.py` resolves `REPO / ".github/workflows/ci.yml"` and asserts the
@@ -195,8 +194,8 @@
 #      `scripts/check-examples-compile.sh`, or any other GATES_NOT_RUN entry this run never
 #      starts, gets one more line naming that edit, whatever it compiled.
 #   9. `scripts/check-build-script-rerun.py`, which GATES_NOT_RUN below lists and which
-#      the `rust-build-pyo3-production`, `rust-test-napi-production` and
-#      `rust-build-uniffi-production` jobs run after their builds. It runs a `cargo build`,
+#      the `rust-build-pyo3-production`, `rust-shipped-napi-addon` and
+#      `rust-build-uniffi-library` jobs run after their builds. It runs a `cargo build`,
 #      makes a file in each package whose build script ran newer than that run, and builds
 #      again, failing when the second build recompiles a workspace unit. Both builds are
 #      item 1's `cargo build`, so no run starts it, and a branch that edits it gets the
@@ -545,7 +544,7 @@ UNRUN_LANES=(
     "bindings/swift/|SwiftLint, SwiftFormat and swift build, which the swift-lint and swift-build-test jobs of .github/workflows/ci.yml run, and scripts/tests/xcframework-cwd/run-tests.sh, which the toolchain-wiring-cases job runs against bindings/swift/build-xcframework.sh and scripts/generate-uniffi-kotlin.sh"
     "fuzz/|cargo check inside fuzz/ on the nightly fuzz/rust-toolchain.toml names, which the fuzz-build job of .github/workflows/ci.yml runs"
     ".github/|scripts/tests/ci-gate/run-tests.sh, whose docs group the ci-workflow-selftest-docs job and whose rest group the ci-workflow-selftest job of .github/workflows/ci.yml run and whose ci_gate_selftest.py asserts the job structure this repository's own workflow files declare, scripts/tests/fix-round-check/run-tests.sh, which the fix-round-check-selftest job runs and whose case 23 reads .github/workflows/ci.yml itself, so adding a suite invocation to that file turns that case red, scripts/tests/rust-toolchain-action/run-tests.sh, which the toolchain-wiring-cases job runs against .github/actions/rust-toolchain/install.sh, the toolchain install step every Rust job of .github/workflows/ci.yml runs, and scripts/tests/cargo-fetch-action/run-tests.sh, which the toolchain-wiring-cases job runs against .github/actions/cargo-fetch/fetch.sh, the step every Rust job runs to download its crates and take cargo offline. Those four are every suite a change under .github/ can turn red: every other suite the ci-workflow-selftest and toolchain-wiring-cases jobs run feeds its gate a workflow file its own fixture wrote. Three gates this run did start read a workflow file, each for rules of its own and none as coverage of a workflow edit: scripts/check-workflow-compile-steps.py reads every workflow for its cache-group and bindgen rules, scripts/check-toolchain-wiring.sh reads them for its container-build and paths-filter rules, and scripts/check-shipped-feature-graph.sh reads build-matrix.yml and release.yml for the cargo invocations that ship an artifact"
-    "scripts/|the suites that .github/workflows/ci.yml runs over this directory: scripts/check-test-shard-features.py and its --self-test in the rust-test job, scripts/check-build-script-rerun.py and its --self-test in the rust-build-pyo3-production job and without it in the rust-test-napi-production and rust-build-uniffi-production jobs, scripts/check-publish-graph.py --self-test in the protocol-deps job, scripts/check-test-vectors-p256.py --self-test in the test-vectors job, scripts/tests/cross-layer/run-tests.sh in the cross-layer job, scripts/tests/bridge-symmetry/run-tests.sh in the bridge-symmetry job, scripts/test_check_sdk_coverage.py, scripts/tests/call-invariants/ and scripts/tests/summarize-cargo-timings/ in the sdk-coverage job, scripts/tests/toolchain-wiring/run-tests.sh, scripts/tests/pre-commit-merge/run-tests.sh, scripts/tests/rust-toolchain-action/run-tests.sh, scripts/tests/cargo-fetch-action/run-tests.sh, scripts/tests/pre-commit-clippy-scope/run-tests.sh, scripts/tests/xcframework-cwd/run-tests.sh and scripts/tests/workflow-compile-steps/run-tests.sh in the toolchain-wiring-cases job, scripts/tests/fix-round-check/run-tests.sh in the fix-round-check-selftest job, scripts/tests/agent-verdict-criterion/run-tests.sh in the agent-verdict-criterion job, scripts/tests/examples-compile/run-tests.sh in the rust-clippy job, scripts/tests/examples-typecheck/run-tests.sh in the examples-typecheck job, scripts/tests/deleted-primitives/run-tests.sh in the deleted-primitives job, scripts/tests/standalone-crates/run-tests.sh in the standalone-crates job, scripts/tests/deny-bans/run-tests.sh in the rust-deny job, scripts/tests/ci-gate/run-tests.sh in the ci-workflow-selftest-docs and ci-workflow-selftest jobs, scripts/tests/signing-guard/run-tests.sh, scripts/tests/native-c-lock-change/run-tests.sh and scripts/assert-no-dynamic-libcrypto.sh --self-test in the ci-workflow-selftest job. Four more programs under this directory run in a job of .github/workflows/ci.yml and are neither a gate nor a suite: scripts/generate-uniffi-kotlin.sh, which the uniffi-cdylib-linux job starts to generate the Kotlin bindings of artifact uniffi-kotlin-linux, scripts/uniffi-bindgen.sh, which the kotlin-android-instrumented job starts to generate the Kotlin bindings from its Android cdylib and which scripts/tests/ci-gate/run-tests.sh tests, scripts/ci-aggregate-result.py, which the ci job starts to judge every other job's result and which scripts/tests/ci-gate/run-tests.sh tests, and scripts/native-c-lock-change.py, which the changes job starts to set its native-c output and which scripts/tests/native-c-lock-change/run-tests.sh tests. Running a gate below against this repository's own files is not running that gate's fixture suite, which is the program that proves the gate still rejects what it exists to reject"
+    "scripts/|the suites that .github/workflows/ci.yml runs over this directory: scripts/check-test-shard-features.py and its --self-test in the rust-test job, scripts/check-build-script-rerun.py and its --self-test in the rust-build-pyo3-production job and without it in the rust-shipped-napi-addon and rust-build-uniffi-library jobs, scripts/check-publish-graph.py --self-test in the protocol-deps job, scripts/check-test-vectors-p256.py --self-test in the test-vectors job, scripts/tests/cross-layer/run-tests.sh in the cross-layer job, scripts/tests/bridge-symmetry/run-tests.sh in the bridge-symmetry job, scripts/test_check_sdk_coverage.py, scripts/tests/call-invariants/ and scripts/tests/summarize-cargo-timings/ in the sdk-coverage job, scripts/tests/toolchain-wiring/run-tests.sh, scripts/tests/pre-commit-merge/run-tests.sh, scripts/tests/rust-toolchain-action/run-tests.sh, scripts/tests/cargo-fetch-action/run-tests.sh, scripts/tests/pre-commit-clippy-scope/run-tests.sh, scripts/tests/xcframework-cwd/run-tests.sh and scripts/tests/workflow-compile-steps/run-tests.sh in the toolchain-wiring-cases job, scripts/tests/fix-round-check/run-tests.sh in the fix-round-check-selftest job, scripts/tests/agent-verdict-criterion/run-tests.sh in the agent-verdict-criterion job, scripts/tests/examples-compile/run-tests.sh in the rust-clippy job, scripts/tests/examples-typecheck/run-tests.sh in the examples-typecheck job, scripts/tests/deleted-primitives/run-tests.sh in the deleted-primitives job, scripts/tests/standalone-crates/run-tests.sh in the standalone-crates job, scripts/tests/deny-bans/run-tests.sh in the rust-deny job, scripts/tests/ci-gate/run-tests.sh in the ci-workflow-selftest-docs and ci-workflow-selftest jobs, scripts/tests/signing-guard/run-tests.sh, scripts/tests/native-c-lock-change/run-tests.sh and scripts/assert-no-dynamic-libcrypto.sh --self-test in the ci-workflow-selftest job. Four more programs under this directory run in a job of .github/workflows/ci.yml and are neither a gate nor a suite: scripts/generate-uniffi-kotlin.sh, which the uniffi-cdylib-linux job starts to generate the Kotlin bindings of artifact uniffi-kotlin-linux, scripts/uniffi-bindgen.sh, which the kotlin-android-instrumented job starts to generate the Kotlin bindings from its Android cdylib and which scripts/tests/ci-gate/run-tests.sh tests, scripts/ci-aggregate-result.py, which the ci job starts to judge every other job's result and which scripts/tests/ci-gate/run-tests.sh tests, and scripts/native-c-lock-change.py, which the changes job starts to set its native-c output and which scripts/tests/native-c-lock-change/run-tests.sh tests. Running a gate below against this repository's own files is not running that gate's fixture suite, which is the program that proves the gate still rejects what it exists to reject"
 )
 
 if [[ $changed_rc -eq 0 ]]; then
@@ -1025,7 +1024,7 @@ GATES_NOT_RUN=(
     # Runs a cargo build twice and compiles every workspace unit a stale build script
     # leaves dirty, so it takes the shared target directory's build lock, which the
     # criterion above GATES excludes. The rust-build-pyo3-production,
-    # rust-test-napi-production and rust-build-uniffi-production jobs of
+    # rust-shipped-napi-addon and rust-build-uniffi-library jobs of
     # .github/workflows/ci.yml run it on the builds they already compile.
     scripts/check-build-script-rerun.py
     # Runs `cargo clippy` and `cargo test` over every standalone crate under templates/
@@ -1101,24 +1100,53 @@ for f in scripts/check-*; do
 done
 
 printf '\n── gates: %d enforcement scripts that compile nothing and take no build lock\n' "${#GATES[@]}"
+
+# Run one gate and leave its output and exit code in $GATE_OUT, under the gate's own path.
+#
+# Each gate carries a 300-second bound for the same reason the metadata call above
+# carries a 60-second one: the gates that start `cargo tree` pass no `--offline`, and
+# a cargo command on this machine can sit in a queue for half an hour. A gate that
+# does not finish proved nothing, so the run reports that rather than waiting. The
+# bound is 300 seconds rather than 60 because the slowest gate measured on 2026-09-13
+# took 12.9 seconds and the whole set took 47.
+run_gate() {
+    local g=$1 runner
+    case $g in
+        *.py) runner=$PYTHON ;;
+        *) runner=bash ;;
+    esac
+    mkdir -p "$GATE_OUT/$(dirname "$g")"
+    "$TIMEOUT" 300 "$runner" "$g" > "$GATE_OUT/$g.out" 2>&1
+    printf '%s' "$?" > "$GATE_OUT/$g.rc"
+}
+export -f run_gate
+GATE_OUT=$(mktemp -d)
+export GATE_OUT PYTHON TIMEOUT
+trap 'rm -rf "$GATE_OUT"' EXIT
+
+# Every gate reads the tree and writes nothing in it, so the gates run at once, one per
+# processor. The loop after this one reports them in the order GATES lists them.
+present_gates=()
+for g in "${GATES[@]}"; do
+    [[ -f $g ]] && present_gates+=("$g")
+done
+if [[ ${#present_gates[@]} -gt 0 ]]; then
+    # The single quotes hand `$1` to the inner bash.
+    # shellcheck disable=SC2016
+    printf '%s\n' "${present_gates[@]}" |
+        xargs -n 1 -P "$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf 4)" bash -c 'run_gate "$1"' run_gate
+fi
+
 for g in "${GATES[@]}"; do
     if [[ ! -f $g ]]; then
         printf '  MISSING %s — this list names a gate the repository does not hold.\n' "$g" >&2
         gate_failures=$((gate_failures + 1))
         continue
     fi
-    case $g in
-        *.py) runner=("$PYTHON" "$g") ;;
-        *) runner=(bash "$g") ;;
-    esac
-    # Each gate carries a 300-second bound for the same reason the metadata call above
-    # carries a 60-second one: the gates that start `cargo tree` pass no `--offline`, and
-    # a cargo command on this machine can sit in a queue for half an hour. A gate that
-    # does not finish proved nothing, so the run reports that rather than waiting. The
-    # bound is 300 seconds rather than 60 because the slowest gate measured on 2026-09-13
-    # took 12.9 seconds and the whole set took 47.
-    out=$("$TIMEOUT" 300 "${runner[@]}" 2>&1)
-    gate_rc=$?
+    # A gate that left no exit code, because its process died before writing one, fails.
+    out=$(cat "$GATE_OUT/$g.out" 2>/dev/null)
+    gate_rc=$(cat "$GATE_OUT/$g.rc" 2>/dev/null) || gate_rc=1
+    [[ $gate_rc =~ ^[0-9]+$ ]] || gate_rc=1
     if [[ $gate_rc -eq 0 ]]; then
         gate_ran=$((gate_ran + 1))
     elif [[ $gate_rc -eq 124 ]]; then

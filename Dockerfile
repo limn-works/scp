@@ -89,6 +89,11 @@ RUN cargo chef prepare --recipe-path recipe.json
 
 # Stage 3: Builder — cook deps then build
 FROM chef AS builder
+# The release profile's opt-level, which cargo reads from this variable in every command
+# below. The default is the profile's own, so an image built without the argument is the
+# release build. CI passes 0: it runs neither binary, and what its build proves (the
+# image assembles, both binaries compile and link on this base) holds at any level.
+ARG CARGO_PROFILE_RELEASE_OPT_LEVEL=3
 # The CI fetch step's own script, so a container build downloads its crates the way every
 # CI job does: one `cargo fetch --locked` that retries far longer than cargo's default,
 # then cargo offline for every later command. Without it, `cargo chef cook` downloads on

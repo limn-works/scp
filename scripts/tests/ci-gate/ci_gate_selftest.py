@@ -135,7 +135,7 @@ nothing:
                against the `merge_group` ref, so following that header would
                have left every queue entry waiting on a status no run reports.
   needs-condition
-               Five jobs build one bridge artifact each and upload it, and six
+               Five jobs build one bridge artifact each and upload it, and other
                jobs download what they build instead of compiling their own.
                GitHub skips a job when any job in its `needs` list is skipped,
                so a producer whose `if:` is narrower than one consumer's skips
@@ -316,15 +316,15 @@ nothing:
                LIMIT: cargo run inside a repository script a step starts is
                not read.
   matrix-axis
-               Job rust-test-optional-features runs its commands on three
+               Job rust-test-optional-features runs its commands on eight
                legs, one per value of a matrix `group` axis, and jobs
                rust-clippy and rust-test-macos run on the values of a `leg`
                axis that names one list for push and another for every other
                event. GitHub runs a leg whose value no step names and reports
                it green over none of the gated commands, and it skips a step
                whose value the axis lacks on every leg, so deleting
-               `platform-testing` from the `group` axis would have dropped
-               eight commands from every run while `ci` passed. A step gated
+               `platform` from the `group` axis would have dropped
+               three commands from every run while `ci` passed. A step gated
                with `if: matrix.<axis> == '<value>'`, or an `||` of such
                comparisons, must name a value each event's list holds. The
                check reports a step gated that way on an axis the job's matrix
@@ -480,6 +480,7 @@ import tempfile
 import time
 import tomllib
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
 
@@ -489,6 +490,25 @@ REPO = Path(__file__).resolve().parents[3]
 WORKFLOW = REPO / ".github/workflows/ci.yml"
 COMPILE_TIMINGS = REPO / ".github/workflows/compile-timings.yml"
 AGGREGATE = REPO / "scripts/ci-aggregate-result.py"
+
+# libyaml's parser when PyYAML carries it, about 13 times as fast over ci.yml as the
+# pure-Python one. Both build the same documents.
+YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def load_yaml(source: str) -> object:
+    return yaml.load(source, Loader=YAML_LOADER)
+
+
+@functools.lru_cache(maxsize=None)
+def parse_toml(text: str) -> dict:
+    """Parse one TOML document, once per distinct text.
+
+    The crate walks below read the same few dozen manifests tens of thousands of
+    times. Callers share the returned document, so none may edit it; one that plants
+    a mutation copies the document first.
+    """
+    return tomllib.loads(text)
 
 # A ci.yml job whose work is a script or a lint finishes in under a minute; one
 # compiling a workspace takes about twenty. A ceiling exists so that a hang
@@ -948,12 +968,15 @@ NOT_ON_PUSH_FILTER_JOBS = (
     "fuzz-build",
     "kotlin-android-instrumented",
     "kotlin-lint",
+    "kotlin-release-jars",
     "kotlin-test",
     "protocol-deps",
     "python-lint",
     "python-test",
     "python-wheel-build",
     "rust-build-pyo3-production",
+    "rust-build-pyo3-wheel-features",
+    "rust-build-uniffi-library",
     "rust-build-uniffi-production",
     "rust-clippy",
     "rust-deny",
@@ -961,6 +984,7 @@ NOT_ON_PUSH_FILTER_JOBS = (
     "rust-doc",
     "rust-doctest",
     "rust-fmt",
+    "rust-shipped-napi-addon",
     "rust-test",
     "rust-test-macos",
     "rust-test-napi-production",
@@ -1006,6 +1030,7 @@ RUST_ONLY_RUNS = {
     "fuzz-build": False,
     "kotlin-android-instrumented": False,
     "kotlin-lint": False,
+    "kotlin-release-jars": True,
     "kotlin-test": True,
     "napi-addon": True,
     "pyo3-module": True,
@@ -1014,6 +1039,8 @@ RUST_ONLY_RUNS = {
     "python-test": True,
     "python-wheel-build": True,
     "rust-build-pyo3-production": True,
+    "rust-build-pyo3-wheel-features": True,
+    "rust-build-uniffi-library": True,
     "rust-build-uniffi-production": True,
     "rust-clippy": True,
     "rust-deny": True,
@@ -1027,6 +1054,7 @@ RUST_ONLY_RUNS = {
     "rust-test-prose": False,
     "rust-test-optional-features": True,
     "rust-test-macos": True,
+    "rust-shipped-napi-addon": True,
     "rust-test-napi-production": True,
     "scaffold-typescript-web-check": False,
     "standalone-crates": True,
@@ -1059,6 +1087,7 @@ PYTHON_ONLY_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.fromke
         "bridge-parity-swift",
         # Its `python` clause predates the producer split and is kept so the Kotlin
         # suite runs on every change it ran on before.
+        "kotlin-release-jars",
         "kotlin-test",
         "napi-addon",
         "pyo3-module",
@@ -1066,7 +1095,7 @@ PYTHON_ONLY_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.fromke
         "python-lint",
         "python-test",
         "python-wheel-build",
-        "rust-build-pyo3-production",
+        "rust-build-pyo3-wheel-features",
         # Producer of the UniFFI cdylib and Kotlin bindings kotlin-test and
         # bridge-parity-kotlin download.
         "uniffi-cdylib-linux",
@@ -1389,6 +1418,16 @@ def run_aggregate(needs: dict, event_name: str | None) -> tuple[int, str]:
     return proc.returncode, proc.stdout + proc.stderr
 
 
+def run_aggregates(cases: list[tuple[dict, str | None]]) -> list[tuple[int, str]]:
+    """Run an aggregate over each (`needs`, event) pair, one per CPU at a time.
+
+    Each run is its own process with its own environment, so the runs share nothing.
+    Results come back in the order of `cases`.
+    """
+    with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
+        return list(pool.map(lambda case: run_aggregate(*case), cases))
+
+
 def build_needs(jobs: dict, scenario: Scenario) -> dict:
     """Report a result per dependency, taking SCENARIOS as ground truth.
 
@@ -1526,7 +1565,7 @@ def paths_filter_steps(doc: dict) -> list[FilterStep]:
                     job_id,
                     job,
                     step.get("id"),
-                    yaml.safe_load((step.get("with") or {})["filters"]),
+                    load_yaml((step.get("with") or {})["filters"]),
                 )
             )
     return steps
@@ -1591,14 +1630,14 @@ def workspace_dependency_specs(manifest: Path) -> tuple[dict, Path]:
     contributes its directory to a closure.
     """
     resolved = manifest.resolve()
-    document = tomllib.loads(resolved.read_text())
+    document = parse_toml(resolved.read_text())
     if "workspace" in document:
         return document["workspace"].get("dependencies") or {}, resolved.parent
     for directory in resolved.parent.parents:
         candidate = directory / "Cargo.toml"
         if not candidate.is_file():
             continue
-        parsed = tomllib.loads(candidate.read_text())
+        parsed = parse_toml(candidate.read_text())
         if "workspace" in parsed:
             return parsed["workspace"].get("dependencies") or {}, directory
     return {}, resolved.parent
@@ -1627,7 +1666,7 @@ def path_dependency_closure(manifest: Path, root: Path | None = None) -> set[str
     seen = {manifest.resolve()}
     while pending:
         current = pending.pop()
-        document = tomllib.loads(current.read_text())
+        document = parse_toml(current.read_text())
         inherited, inherited_base = workspace_dependency_specs(current)
         tables = [
             document.get("dependencies") or {},
@@ -1734,7 +1773,7 @@ def workspace_member_directories(root: Path | None = None) -> set[str]:
     against the tree; every entry this repository writes today is a literal path.
     """
     root = (REPO if root is None else root).resolve()
-    document = tomllib.loads((root / "Cargo.toml").read_text())
+    document = parse_toml((root / "Cargo.toml").read_text())
     members: set[str] = set()
     for entry in document["workspace"]["members"]:
         if "*" in entry:
@@ -1751,7 +1790,7 @@ def workspace_member_names(root: Path | None = None) -> set[str]:
     """Return the `[package] name` of every directory workspace_member_directories lists."""
     root = (REPO if root is None else root).resolve()
     return {
-        tomllib.loads((root / directory / "Cargo.toml").read_text())["package"]["name"]
+        parse_toml((root / directory / "Cargo.toml").read_text())["package"]["name"]
         for directory in workspace_member_directories(root)
     }
 
@@ -1893,7 +1932,7 @@ def check_workspace_scope_detects_a_narrowed_filter(
     for path, _ in documents:
         # Re-parsed rather than mutated in place, so this mutation reaches no
         # other check reading the same document.
-        doc = yaml.safe_load(path.read_text())
+        doc = load_yaml(path.read_text())
         for job_id, _keys, patterns in workspace_scoped_jobs(doc):
             sample = min(members)
             narrowed = {
@@ -1979,7 +2018,7 @@ def check_rustdoc_lint_reaches_every_member(root: Path | None = None) -> None:
     member entry lands.
     """
     root = (REPO if root is None else root).resolve()
-    root_document = tomllib.loads((root / "Cargo.toml").read_text())
+    root_document = parse_toml((root / "Cargo.toml").read_text())
     level = rustdoc_lint_level(root_document)
     check(
         f"Cargo.toml: [workspace.lints.rustdoc] sets {RUSTDOC_LINT} to "
@@ -1990,7 +2029,7 @@ def check_rustdoc_lint_reaches_every_member(root: Path | None = None) -> None:
         f"member's `#![allow]` lower it back to a warning)",
     )
     for member in sorted(workspace_member_directories(root)):
-        member_document = tomllib.loads((root / member / "Cargo.toml").read_text())
+        member_document = parse_toml((root / member / "Cargo.toml").read_text())
         check(
             f"{member}/Cargo.toml: [lints] workspace = true",
             inherits_workspace_lints(member_document),
@@ -2074,7 +2113,7 @@ def check_private_items_detects_a_dropped_flag(
     printing `ok` over every command in the repository.
     """
     for path, _ in documents:
-        doc = yaml.safe_load(path.read_text())
+        doc = load_yaml(path.read_text())
         for job_id, command in rustdoc_commands(doc):
             stripped = " ".join(
                 token
@@ -2582,7 +2621,7 @@ def testing_edge(manifest: Path, package: str, *, selected: bool) -> str | None:
     feature activates it; this reader counts both unconditionally, which errs
     toward reporting a gap rather than toward passing one.
     """
-    document = tomllib.loads(manifest.read_text())
+    document = parse_toml(manifest.read_text())
     inherited, _ = workspace_dependency_specs(manifest)
     sections = ALWAYS_BUILT_SECTIONS + ((DEV_SECTION,) if selected else ())
     tables = [document.get(section) or {} for section in sections]
@@ -2625,11 +2664,11 @@ def member_manifests(root: Path) -> dict[str, Path]:
     raises here — a future glob fails this self-test loudly rather than
     dropping members from every scan built on this map.
     """
-    document = tomllib.loads((root / "Cargo.toml").read_text())
+    document = parse_toml((root / "Cargo.toml").read_text())
     members: dict[str, Path] = {}
     for entry in document["workspace"]["members"]:
         manifest = root / entry / "Cargo.toml"
-        name = tomllib.loads(manifest.read_text())["package"]["name"]
+        name = parse_toml(manifest.read_text())["package"]["name"]
         members[name] = manifest
     return members
 
@@ -2637,7 +2676,7 @@ def member_manifests(root: Path) -> dict[str, Path]:
 def dev_path_dependency_manifests(manifest: Path) -> set[Path]:
     """Return the manifest of every crate `manifest`'s dev sections reach by path."""
     inherited, inherited_base = workspace_dependency_specs(manifest)
-    document = tomllib.loads(manifest.read_text())
+    document = parse_toml(manifest.read_text())
     tables = [document.get("dev-dependencies") or {}]
     for target in (document.get("target") or {}).values():
         tables.append(target.get("dev-dependencies") or {})
@@ -2795,7 +2834,7 @@ def owning_package(source: Path) -> str:
     for directory in source.parents:
         manifest = directory / "Cargo.toml"
         if manifest.is_file():
-            table = tomllib.loads(manifest.read_text()).get("package")
+            table = parse_toml(manifest.read_text()).get("package")
             if table and "name" in table:
                 return str(table["name"])
         # The root manifest declares a virtual workspace and no package, so the
@@ -3479,7 +3518,7 @@ def check_filter_key_agreement_detects_a_rename(
     for path, _ in documents:
         # Re-parsed rather than mutated in place, so this mutation reaches no
         # other check reading the same document.
-        for step in paths_filter_steps(yaml.safe_load(path.read_text())):
+        for step in paths_filter_steps(load_yaml(path.read_text())):
             if step.step_id is None:
                 continue
             referenced = filter_step_references(step.job, step.step_id)
@@ -4676,6 +4715,27 @@ def parse_condition(expression: str) -> tuple:
     return tree
 
 
+CHANGES_OUTPUT_PREFIX = "needs.changes.outputs."
+
+
+@functools.lru_cache(maxsize=None)
+def condition_outputs(expression: str) -> tuple[str, ...]:
+    """The `changes` outputs one `if:` expression reads, in the order it names them."""
+
+    def operands(node: tuple) -> list[str]:
+        if node[0] in ("or", "and"):
+            return [token for part in node[1] for token in operands(part)]
+        return [node[1], node[2]]
+
+    return tuple(
+        dict.fromkeys(
+            token[len(CHANGES_OUTPUT_PREFIX) :]
+            for token in operands(parse_condition(expression))
+            if token.startswith(CHANGES_OUTPUT_PREFIX)
+        )
+    )
+
+
 def selects(expression: str, outputs: dict[str, str], event_name: str) -> bool:
     """Report whether one `if:` expression selects a job under one set of inputs.
 
@@ -4686,7 +4746,24 @@ def selects(expression: str, outputs: dict[str, str], event_name: str) -> bool:
     guessing. Every operand is resolved whatever the other comparisons answer, so a
     filter output `changes` never published raises even behind a false
     `github.event_name != 'push' &&`.
+
+    The answer depends on the event and on the outputs the expression reads, and on no
+    other output, so `evaluate_condition` runs once per distinct set of those.
     """
+    read = []
+    for key in condition_outputs(expression):
+        if key not in outputs:
+            raise ValueError(f"filter output `changes` never published: {key!r}")
+        read.append((key, outputs[key]))
+    return evaluate_condition(expression, tuple(read), event_name)
+
+
+@functools.lru_cache(maxsize=None)
+def evaluate_condition(
+    expression: str, read: tuple[tuple[str, str], ...], event_name: str
+) -> bool:
+    """Evaluate one `if:` expression given each `changes` output it reads."""
+    outputs = dict(read)
 
     def operand(token: str) -> str:
         quoted = re.fullmatch(r"'([^']*)'", token)
@@ -4705,12 +4782,8 @@ def selects(expression: str, outputs: dict[str, str], event_name: str) -> bool:
             # draft run therefore has no job whose skip a merge could ride, which is
             # the state this check looks for.
             return "false"
-        prefix = "needs.changes.outputs."
-        if token.startswith(prefix):
-            key = token[len(prefix) :]
-            if key not in outputs:
-                raise ValueError(f"filter output `changes` never published: {key!r}")
-            return outputs[key]
+        if token.startswith(CHANGES_OUTPUT_PREFIX):
+            return outputs[token[len(CHANGES_OUTPUT_PREFIX) :]]
         raise ValueError(f"operand this check cannot read: {token!r}")
 
     def value(node: tuple) -> bool:
@@ -4918,8 +4991,8 @@ def check_dependency_conditions_detect_a_narrowed_producer(doc: dict) -> None:
     """Narrowing one producer's condition by one clause is caught above.
 
     Each (producer, clause) pair below is a producer whose `if:` carries that clause
-    for bridge-parity-kotlin alone: uniffi-cdylib-linux's other consumer, kotlin-test,
-    needs only `kotlin || rust` for its own tests, so the `python` clause is the one an
+    for bridge-parity-kotlin alone: uniffi-cdylib-linux's other consumers,
+    kotlin-test and kotlin-release-jars, need only `kotlin || rust` for their own tasks, so the `python` clause is the one an
     edit scoped to the Kotlin lane would drop.
     """
     for producer_id, clause in (
@@ -5709,6 +5782,75 @@ def wrapper_key_gaps(action: dict) -> list[str]:
     return gaps
 
 
+# What rust-cache v2.9.3 puts before the target directories in the path list it saves
+# (`cachePaths` in its src/config.ts), under the cargo home.
+RUST_CACHE_HOME_PATHS = ("bin", ".crates.toml", ".crates2.json", "registry", "git")
+
+
+def check_rust_cache_fallback(action: dict) -> None:
+    """Hold RUST_CACHE_ACTION_FILE's fallback restore to what makes it safe and useful.
+
+    CRITERION: the step with id `fallback` runs only for a step that saves nothing; it
+    prints rust-cache's own path list, in order, when no target directory exists, and
+    prints nothing when one does; and the restore after it reads that list and the group
+    prefix rust-cache's own key starts with. A path list that differs in any entry has
+    another version in the cache service, so every fallback would miss and stay green.
+    """
+    steps = action["runs"]["steps"]
+    fallback = next((step for step in steps if step.get("id") == "fallback"), {})
+    check(
+        "the cache fallback runs only for a step that saves nothing",
+        fallback.get("if") == "inputs.save-if != 'true'",
+        f"its `if:` is {fallback.get('if')!r}",
+    )
+    prefix = "${{ steps.manifest.outputs.group-prefix }}"
+    restores = [step for step in steps if remote_name(step) == "actions/cache/restore"]
+    inputs = (restores[0].get("with") or {}) if len(restores) == 1 else {}
+    cache = next(step for step in steps if remote_name(step) == RUST_CACHE_UPSTREAM)
+    check(
+        "the cache fallback restores rust-cache's paths under the group's prefix",
+        inputs.get("path") == "${{ steps.fallback.outputs.paths }}"
+        and inputs.get("restore-keys") == prefix
+        and str(cache["with"]["prefix-key"]).startswith(prefix),
+        f"{len(restores)} restore step(s) with inputs {inputs}",
+    )
+    with tempfile.TemporaryDirectory() as scratch:
+        workspace = Path(scratch) / "workspace"
+        workspace.mkdir()
+        expected = [f"{scratch}/cargo/{entry}" for entry in RUST_CACHE_HOME_PATHS] + [
+            f"{workspace}/target",
+            f"{workspace}/tools/uniffi-bindgen/target",
+        ]
+        for label, restored, paths in (
+            ("prints rust-cache's path list after a miss", None, expected),
+            ("prints nothing after a hit", "tools/uniffi-bindgen/target", []),
+        ):
+            if restored:
+                (workspace / restored).mkdir(parents=True)
+            output = Path(scratch) / "output"
+            output.write_text("")
+            ran = subprocess.run(
+                ["bash", "-c", str(fallback.get("run"))],
+                env={
+                    "PATH": os.environ["PATH"],
+                    "RUNNER_OS": "Linux",
+                    "CARGO_HOME": f"{scratch}/cargo",
+                    "GITHUB_WORKSPACE": str(workspace),
+                    "GITHUB_OUTPUT": str(output),
+                    "CACHE_TARGETS": "./target\ntools/uniffi-bindgen/target\n",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            printed = [line for line in output.read_text().splitlines() if line.startswith("/")]
+            check(
+                f"the cache fallback {label}",
+                ran.returncode == 0 and printed == paths,
+                f"exit {ran.returncode}, printed {printed}, expected {paths}: {ran.stderr}",
+            )
+
+
 PYO3_CONFIG_FILE = "pyo3-build-config.txt"
 PYO3_PURGE_STEP_NAME = "Drop pyo3 build configuration recorded for another interpreter"
 MANIFEST_TARGETS = "${{ steps.manifest.outputs.targets }}"
@@ -6043,7 +6185,7 @@ def check_pyo3_build_config_purge() -> None:
     The restored tree is data, so the step must not follow it outside target/ or let it
     write workflow commands.
     """
-    action = yaml.safe_load(RUST_CACHE_ACTION_FILE.read_text())
+    action = load_yaml(RUST_CACHE_ACTION_FILE.read_text())
     gaps = pyo3_purge_gaps(action)
     check(
         f"{RUST_CACHE_ACTION} drops only restored pyo3 runs recording another lib_dir, "
@@ -6306,7 +6448,7 @@ def check_pyo3_layout_step() -> None:
     rust-cache keeps a `pyo3-build-config-<hash>` directory across a pyo3 bump, so the
     step must read the run cargo reports the build used, not any run under target/.
     """
-    doc = yaml.safe_load((REPO / ".github/workflows/ci.yml").read_text())
+    doc = load_yaml((REPO / ".github/workflows/ci.yml").read_text())
     gaps = pyo3_layout_gaps(doc)
     check(
         f"ci.yml job {PYO3_LAYOUT_JOB} checks, after its build, that pyo3-build-config "
@@ -6362,7 +6504,7 @@ def wrapper_warm_key_gaps(script: str, groups: set[str], warm_text: str) -> list
     """
     written = {
         str((step.get("with") or {}).get("shared-key"))
-        for job in (yaml.safe_load(warm_text).get("jobs") or {}).values()
+        for job in (load_yaml(warm_text).get("jobs") or {}).values()
         for step in job.get("steps") or []
         if str(step.get("uses") or "") == RUST_CACHE_ACTION
     }
@@ -6581,7 +6723,7 @@ def check_cache_key(documents: list[tuple[Path, dict]]) -> None:
         f"{direct_rust_cache_gaps(documents, actions)}",
     )
 
-    action = yaml.safe_load(RUST_CACHE_ACTION_FILE.read_text())
+    action = load_yaml(RUST_CACHE_ACTION_FILE.read_text())
     gaps = wrapper_key_gaps(action)
     check(
         f"{RUST_CACHE_ACTION} puts the manifest digest into rust-cache's prefix-key",
@@ -6600,6 +6742,7 @@ def check_cache_key(documents: list[tuple[Path, dict]]) -> None:
             bool(wrapper_key_gaps(mutated)),
             f"{label}: wrapper_key_gaps returned nothing",
         )
+    check_rust_cache_fallback(action)
     check_pyo3_build_config_purge()
     check_pyo3_layout_step()
 
@@ -7426,11 +7569,11 @@ def cargo_workspace() -> tuple[dict[str, str], frozenset[str], frozenset[str]]:
     A package is a pyo3 package when any dependency table of its manifest, target
     tables included, names a crate in PYO3_CRATES or another pyo3 package.
     """
-    root = tomllib.loads((REPO / "Cargo.toml").read_text())["workspace"]
+    root = parse_toml((REPO / "Cargo.toml").read_text())["workspace"]
     members: dict[str, str] = {}
     depends: dict[str, set[str]] = {}
     for member in root["members"]:
-        manifest = tomllib.loads((REPO / member / "Cargo.toml").read_text())
+        manifest = parse_toml((REPO / member / "Cargo.toml").read_text())
         name = manifest["package"]["name"]
         members[posixpath.normpath(member)] = name
         depends[name] = manifest_dependencies(manifest)
@@ -7480,7 +7623,7 @@ def directory_compiles_pyo3(directory: str | None) -> bool:
             return members[directory] in pyo3
         manifest = REPO / directory / "Cargo.toml"
         if manifest.is_file():
-            deps = manifest_dependencies(tomllib.loads(manifest.read_text()))
+            deps = manifest_dependencies(parse_toml(manifest.read_text()))
             return bool(deps & (PYO3_CRATES | pyo3))
         directory = posixpath.dirname(directory)
 
@@ -7573,7 +7716,7 @@ def maturin_compiles_pyo3(tokens: list[str], cwd: str | None) -> bool:
         return True
     pyproject = REPO / cwd / "pyproject.toml"
     if pyproject.is_file():
-        tool = tomllib.loads(pyproject.read_text()).get("tool", {}).get("maturin", {})
+        tool = parse_toml(pyproject.read_text()).get("tool", {}).get("maturin", {})
         if "manifest-path" in tool:
             return directory_compiles_pyo3(manifest_directory(cwd, tool["manifest-path"]))
     return directory_compiles_pyo3(cwd)
@@ -8332,7 +8475,7 @@ def check_artifact_cache_keys(doc: dict) -> None:
                 for step in job.get("steps") or []:
                     if not str(step.get("uses") or "").startswith("dorny/paths-filter"):
                         continue
-                    filters = yaml.safe_load(step["with"]["filters"])
+                    filters = load_yaml(step["with"]["filters"])
                     step["with"]["filters"] = yaml.safe_dump(
                         {
                             key: [
@@ -9346,7 +9489,7 @@ def push_writer_gaps(doc: dict, warm: dict | None = None) -> list[str]:
     assignments = condition_assignments(doc)
     holders = cache_writers(doc)
     if warm is None:
-        warm = yaml.safe_load(CACHE_WARM_WORKFLOW.read_text())
+        warm = load_yaml(CACHE_WARM_WORKFLOW.read_text())
     warmed = warm_pushed_caches(warm)
     for cache in sorted(SHARED_KEY_CACHES):
         pushed = cache in warmed
@@ -9690,8 +9833,7 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
             ),
         ),
     ),
-    # Job rust-test-optional-features, whose `group` axis runs the transport
-    # group's commands on four legs. The table pins every command of every group,
+    # Job rust-test-optional-features, whose `group` axis has eight legs. The table pins every command of every group,
     # as the one-leg job ran them.
     (
         ("rust-test-optional-features",),
@@ -11074,7 +11216,7 @@ def check_macos_bridge_mutants(doc: dict) -> None:
             for step in mutant["jobs"]["changes"]["steps"]
             if str(step.get("uses") or "").startswith("dorny/paths-filter")
         )
-        filters = yaml.safe_load(step["with"]["filters"])
+        filters = load_yaml(step["with"]["filters"])
         for key, pattern in patterns.items():
             check(f"filter {key} lists {pattern} for the mutant", pattern in filters[key])
             filters[key] = [entry for entry in filters[key] if entry != pattern]
@@ -11375,7 +11517,7 @@ def rust_prose_reader_targets(
         if crate is None:
             found.append(f"{source}: no Cargo.toml above it under crates/")
             continue
-        manifest = tomllib.loads((REPO / crate / "Cargo.toml").read_text(encoding="utf-8")) if (
+        manifest = parse_toml((REPO / crate / "Cargo.toml").read_text(encoding="utf-8")) if (
             f"{crate}/Cargo.toml" in tracked and (REPO / crate / "Cargo.toml").exists()
         ) else {}
         package = str((manifest.get("package") or {}).get("name") or posixpath.basename(crate))
@@ -11539,7 +11681,7 @@ def check_every_path_routed(doc: dict) -> None:
         for step in mutant["jobs"]["changes"]["steps"]
         if str(step.get("uses") or "").startswith("dorny/paths-filter")
     )
-    filters = yaml.safe_load(step["with"]["filters"])
+    filters = load_yaml(step["with"]["filters"])
     check("filter code lists 'scripts/**' for the mutant", "scripts/**" in filters["code"])
     filters["code"] = [entry for entry in filters["code"] if entry != "scripts/**"]
     step["with"]["filters"] = yaml.safe_dump(filters)
@@ -11656,7 +11798,7 @@ def check_every_path_routed(doc: dict) -> None:
         for step in mutant["jobs"]["changes"]["steps"]
         if str(step.get("uses") or "").startswith("dorny/paths-filter")
     )
-    filters = yaml.safe_load(step["with"]["filters"])
+    filters = load_yaml(step["with"]["filters"])
     dropped = (".docs/adrs/**", "bindings/python/scp_sdk/**")
     check(
         f"filters rust-prose and rust list {dropped} for the mutant",
@@ -12122,7 +12264,7 @@ def check_binding_test_reads(doc: dict, paths: list[str]) -> None:
         for step in mutant["jobs"]["changes"]["steps"]
         if str(step.get("uses") or "").startswith("dorny/paths-filter")
     )
-    filters = yaml.safe_load(step["with"]["filters"])
+    filters = load_yaml(step["with"]["filters"])
     check("filter rust lists 'tests/conformance/**' for the mutant", "tests/conformance/**" in filters["rust"])
     filters["rust"] = [entry for entry in filters["rust"] if entry != "tests/conformance/**"]
     step["with"]["filters"] = yaml.safe_dump(filters)
@@ -12389,7 +12531,7 @@ def check_script_reads(doc: dict, paths: list[str]) -> None:
         for step in mutant["jobs"]["changes"]["steps"]
         if str(step.get("uses") or "").startswith("dorny/paths-filter")
     )
-    filters = yaml.safe_load(step["with"]["filters"])
+    filters = load_yaml(step["with"]["filters"])
     check(
         "filter rust lists 'scripts/check-examples-compile.sh' for the mutant",
         "scripts/check-examples-compile.sh" in filters["rust"],
@@ -12455,7 +12597,7 @@ def unclassified_actions(permitted: dict[str, str], table: dict[str, CacheSaving
 def local_actions() -> dict[str, dict]:
     """Every local composite action, by the `uses:` that calls it."""
     return {
-        f"./{path.parent.relative_to(REPO).as_posix()}": yaml.safe_load(path.read_text()) or {}
+        f"./{path.parent.relative_to(REPO).as_posix()}": load_yaml(path.read_text()) or {}
         for path in sorted((REPO / ".github/actions").glob("*/action.y*ml"))
     }
 
@@ -13034,7 +13176,7 @@ def check_matrix_axis_controls(doc: dict) -> None:
         )
 
     for job_id, axis_name, kept, dropped_value in (
-        ("rust-test-optional-features", "group", "transport", "platform-testing"),
+        ("rust-test-optional-features", "group", "transport", "platform"),
         ("rust-clippy", "leg", "workspace", "examples"),
         ("rust-test-macos", "leg", "platform", "transport-network"),
     ):
@@ -13254,7 +13396,7 @@ class Inputs(NamedTuple):
 
 
 def load_inputs() -> Inputs:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = load_yaml(WORKFLOW.read_text())
     # GitHub Actions runs a workflow file whose extension is `.yml` or `.yaml`,
     # and scripts/check-toolchain-wiring.sh enumerates both. This glob read
     # `.yml` alone, so a workflow written with the other spelling would have
@@ -13262,7 +13404,7 @@ def load_inputs() -> Inputs:
     # here carries that spelling today, which is why widening the glob changes
     # no result.
     documents = [
-        (path, yaml.safe_load(path.read_text()))
+        (path, load_yaml(path.read_text()))
         for path in sorted(
             set((REPO / ".github/workflows").glob("*.yml"))
             | set((REPO / ".github/workflows").glob("*.yaml"))
@@ -13560,7 +13702,7 @@ def load_module(name: str, path: Path):
 @functools.cache
 def locked_version(crate: str) -> str | None:
     """The version of `crate` the workspace's Cargo.lock records, if it records one."""
-    lock = tomllib.loads((REPO / "Cargo.lock").read_text())
+    lock = parse_toml((REPO / "Cargo.lock").read_text())
     versions = {p["version"] for p in lock.get("package", []) if p.get("name") == crate}
     return versions.pop() if len(versions) == 1 else None
 
@@ -13758,7 +13900,7 @@ def local_action_gaps(label: str, uses: str) -> list[str]:
     found = next((f for f in files if f.is_file()), None)
     if found is None:
         return [f"{label} uses {uses}, which has no action.yml"]
-    using = str(((yaml.safe_load(found.read_text()) or {}).get("runs") or {}).get("using"))
+    using = str(((load_yaml(found.read_text()) or {}).get("runs") or {}).get("using"))
     if using != "composite":
         return [
             f"{label} uses {uses}, a {using!r} action; only composite local actions are "
@@ -13866,7 +14008,7 @@ def local_action_steps(uses: str) -> list:
     )
     if found is None:
         return []
-    runs = (yaml.safe_load(found.read_text()) or {}).get("runs") or {}
+    runs = (load_yaml(found.read_text()) or {}).get("runs") or {}
     steps = runs.get("steps") if runs.get("using") == "composite" else None
     return steps if isinstance(steps, list) else []
 
@@ -14077,7 +14219,7 @@ def download_step_lists(
             effective = {**job, "env": {**workflow_env, **job_env}}
             found.append((f"{path.name}:{job_id}", job.get("steps"), effective))
     for action in sorted((REPO / ".github/actions").glob("*/action.y*ml")):
-        doc = yaml.safe_load(action.read_text()) or {}
+        doc = load_yaml(action.read_text()) or {}
         found.append(
             (str(action.relative_to(REPO)), (doc.get("runs") or {}).get("steps"), None)
         )
@@ -15938,14 +16080,14 @@ def unlinted_features(
 def run_linted_features(inputs: Inputs) -> None:
     print("linted-features — every feature of " + ", ".join(LINTED_FEATURE_CRATES) + " is in a clippy command")
     for package in LINTED_FEATURE_CRATES:
-        manifest = tomllib.loads((REPO / "crates" / package / "Cargo.toml").read_text())
+        manifest = parse_toml((REPO / "crates" / package / "Cargo.toml").read_text())
         features = manifest["features"]
         missing = unlinted_features(inputs.workflow, package, features, gated=gated_targets(manifest))
         unbuildable = sorted(f for p, f in UNBUILDABLE_FEATURES if p == package)
         for name in unbuildable:
             print(f"  NOT LINTED: {package} feature {name}: no build compiles its target-gated code")
         check(f"every buildable {package} feature is linted by a clippy command", missing == unbuildable, f"{missing}")
-    features = tomllib.loads((REPO / "crates/scp-transport/Cargo.toml").read_text())["features"]
+    features = parse_toml((REPO / "crates/scp-transport/Cargo.toml").read_text())["features"]
     check("the scp-transport manifest names upnp", "upnp" in features, f"{sorted(features)}")
     mutant = copy.deepcopy(inputs.workflow)
     for job in mutant["jobs"].values():
@@ -15985,7 +16127,7 @@ def run_linted_features(inputs: Inputs) -> None:
     missing = unlinted_features(synthetic(command), "x", toy, wasm)
     check("a wasm32-target command lints a wasm32-gated feature", missing == ["c"], f"{missing}")
 
-    node = tomllib.loads((REPO / "crates/scp-node/Cargo.toml").read_text())
+    node = parse_toml((REPO / "crates/scp-node/Cargo.toml").read_text())
     node_gated = gated_targets(node)
     check(
         "the scp-node manifest gates its binary and both binary-spawning tests on node-bin",
@@ -16096,7 +16238,7 @@ def run_downloaded_addon(inputs: Inputs) -> None:
     )
     check_napi_consumer_assertion_fragments(workflow, napi_artifacts)
     check_napi_shipped_expectation_controls(
-        workflow, napi_artifacts, "rust-test-napi-production"
+        workflow, napi_artifacts, "rust-shipped-napi-addon"
     )
     check_artifact_names_reach_a_consumer(
         workflow, napi_artifacts, NAPI_UPLOAD_FILENAME
@@ -16125,7 +16267,7 @@ def run_profile_env(inputs: Inputs) -> None:
     print("profile-env — CARGO_PROFILE_* is set for the whole workflow or not at all")
     check_profile_env_is_workflow_level(workflow, "ci.yml")
     check_profile_env_is_workflow_level(
-        yaml.safe_load(COMPILE_TIMINGS.read_text()), "compile-timings.yml"
+        load_yaml(COMPILE_TIMINGS.read_text()), "compile-timings.yml"
     )
 
 
@@ -16619,7 +16761,7 @@ def run_python_fanout(inputs: Inputs) -> None:
     jobs = inputs.jobs
     python_pr = SCENARIOS["python-only, pull_request"]
     print("python-fanout — a change under bindings/python/ runs the wheel-features build")
-    # rust-build-pyo3-production builds scp-ffi with bindings/python/pyproject.toml's
+    # rust-build-pyo3-wheel-features builds scp-ffi with bindings/python/pyproject.toml's
     # [tool.maturin] features, so an edit to that file alone must run it.
     # SCENARIOS says it runs on a python-only change, so reporting it `skipped`
     # must reach an aggregate as one named failure. Dropping
@@ -16628,7 +16770,7 @@ def run_python_fanout(inputs: Inputs) -> None:
     needs = build_needs(jobs, python_pr)
     code, out = run_aggregate(needs, python_pr.event)
     check("python-only change, every selected job passed -> exit 0", code == 0, out)
-    for job_id in ("rust-build-pyo3-production", "python-test"):
+    for job_id in ("rust-build-pyo3-wheel-features", "python-test"):
         needs = build_needs(jobs, python_pr)
         needs[job_id]["result"] = "skipped"
         code, out = run_aggregate(needs, python_pr.event)
@@ -16717,30 +16859,27 @@ def run_push_skips(inputs: Inputs) -> None:
     for scenario in (docs_push, rust_push, python_push):
         code, out = run_aggregate(build_needs(jobs, scenario), scenario.event)
         check(f"{scenario.name}, every non-writer skipped -> exit 0", code == 0, out)
+    # (scenario, the job reported skipped, the words before its id in the check's name)
+    skipped: list[tuple[Scenario, str, str]] = []
     for scenario in (docs_push, rust_push):
         for job_id in sorted(cache_writers(workflow)):
-            if not scenario.runs.get(job_id, True):
-                continue
-            needs = build_needs(jobs, scenario)
-            needs[job_id]["result"] = "skipped"
-            code, out = run_aggregate(needs, scenario.event)
-            check(
-                f"{scenario.name}, writer {job_id} skipped -> exit 1 naming it",
-                code == 1 and job_id in out,
-                f"exit {code}: {out}",
-            )
+            if scenario.runs.get(job_id, True):
+                skipped.append((scenario, job_id, "writer"))
     for scenario in (s for s in SCENARIOS.values() if s.event != "push"):
         for job_id in NOT_ON_PUSH_JOBS + NOT_ON_PUSH_FILTER_JOBS:
-            if not scenario.runs[job_id]:
-                continue
-            needs = build_needs(jobs, scenario)
-            needs[job_id]["result"] = "skipped"
-            code, out = run_aggregate(needs, scenario.event)
-            check(
-                f"{scenario.name}, push-skipped {job_id} skipped -> exit 1 naming it",
-                code == 1 and job_id in out,
-                f"exit {code}: {out}",
-            )
+            if scenario.runs[job_id]:
+                skipped.append((scenario, job_id, "push-skipped"))
+    cases = []
+    for scenario, job_id, _ in skipped:
+        needs = build_needs(jobs, scenario)
+        needs[job_id]["result"] = "skipped"
+        cases.append((needs, scenario.event))
+    for (scenario, job_id, role), (code, out) in zip(skipped, run_aggregates(cases), strict=True):
+        check(
+            f"{scenario.name}, {role} {job_id} skipped -> exit 1 naming it",
+            code == 1 and job_id in out,
+            f"exit {code}: {out}",
+        )
 
     # merge_group names whichever event a merge queue runs, so it gates every
     # merge. cross-layer skips there because it diffs against a pull request's

@@ -510,6 +510,24 @@ run_fixture() {
     printf '%s' $? > "$harness/rc.txt"
 }
 
+# Run a fixture's own copy of the script against `scp-clock`, with one step's stub failing.
+#
+#   $1 the fixture directory, which this function builds
+#   $2 $3 $4 the last three arguments of `write_stubs`
+#
+# Cases 2, 5 and 6 each assert what the runner does with one failing step, and no assertion
+# of theirs reads a verdict a gate reached over this repository. The fixture's gates are the
+# empty files `build_fixture` plants, so the real gates run once per suite, in case 3.
+# Running them in all four cases took 372 seconds of a 429-second job on a 4-vCPU runner.
+run_failing_step() {
+    local root=$1 harness="$1.harness"
+    build_fixture "$root"
+    write_stubs "$harness" "$PIN_CHANNEL" "$2" "$3" "$4"
+    write_no_package_metadata "$harness"
+    PATH="$harness/bin:$PATH" bash "$root/scripts/fix-round-check.sh" scp-clock > "$harness/out.txt" 2>&1
+    printf '%s' $? > "$harness/rc.txt"
+}
+
 report() {
     local name=$1 ok=$2 detail=$3
     if [[ $ok -eq 0 ]]; then
@@ -591,19 +609,19 @@ fi
 
 case_2() {
 # ── Case 2: the propagation ──────────────────────────────────────────────────────────
-run_case failing-compile "$PIN_CHANNEL" 1
-rc=$(cat "$WORK/failing-compile/rc.txt")
+run_failing_step "$WORK/failing-compile" 1 0 ""
+rc=$(cat "$WORK/failing-compile.harness/rc.txt")
 if [[ $rc -eq 0 ]]; then
     report "case 2 exits non-zero when cargo check fails" 1 "the script exited 0"
 else
     report "case 2 exits non-zero when cargo check fails" 0 ""
 fi
-if grep -q 'compile FAILED' "$WORK/failing-compile/out.txt"; then
+if grep -q 'compile FAILED' "$WORK/failing-compile.harness/out.txt"; then
     report "case 2 names the compile step as failed" 0 ""
 else
-    report "case 2 names the compile step as failed" 1 "the summary holds no 'compile FAILED': $(output_tail 3 "$WORK/failing-compile/out.txt")"
+    report "case 2 names the compile step as failed" 1 "the summary holds no 'compile FAILED': $(output_tail 3 "$WORK/failing-compile.harness/out.txt")"
 fi
-if grep -q '^check ' "$WORK/failing-compile/cargo.log"; then
+if grep -q '^check ' "$WORK/failing-compile.harness/cargo.log"; then
     report "case 2 ran cargo check" 0 ""
 else
     report "case 2 ran cargo check" 1 "the stub cargo log holds no check invocation"
@@ -649,22 +667,22 @@ case_5() {
 # step's `run_step` call with a bare `cargo fmt --all -- --check` followed by
 # `RAN+=("format ok 0s")` drops that step's failure on the floor, and every other assertion
 # in this file still passes.
-run_case failing-format "$PIN_CHANNEL" 0 1
-rc=$(cat "$WORK/failing-format/rc.txt")
+run_failing_step "$WORK/failing-format" 0 1 ""
+rc=$(cat "$WORK/failing-format.harness/rc.txt")
 if [[ $rc -eq 0 ]]; then
     report "case 5 exits non-zero when cargo fmt fails" 1 "the script exited 0"
 else
     report "case 5 exits non-zero when cargo fmt fails" 0 ""
 fi
-if grep -q 'format FAILED' "$WORK/failing-format/out.txt"; then
+if grep -q 'format FAILED' "$WORK/failing-format.harness/out.txt"; then
     report "case 5 names the format step as failed" 0 ""
 else
-    report "case 5 names the format step as failed" 1 "the summary holds no 'format FAILED': $(output_tail 3 "$WORK/failing-format/out.txt")"
+    report "case 5 names the format step as failed" 1 "the summary holds no 'format FAILED': $(output_tail 3 "$WORK/failing-format.harness/out.txt")"
 fi
-if grep -q 'compile ok' "$WORK/failing-format/out.txt"; then
+if grep -q 'compile ok' "$WORK/failing-format.harness/out.txt"; then
     report "case 5 leaves the passing compile step reported as passing" 0 ""
 else
-    report "case 5 leaves the passing compile step reported as passing" 1 "the summary holds no 'compile ok': $(output_tail 3 "$WORK/failing-format/out.txt")"
+    report "case 5 leaves the passing compile step reported as passing" 1 "the summary holds no 'compile ok': $(output_tail 3 "$WORK/failing-format.harness/out.txt")"
 fi
 }
 
@@ -675,27 +693,27 @@ case_6() {
 # gate. The mutation it kills: deleting `FAILED=1` from the gate-failure branch of
 # `scripts/fix-round-check.sh` lets a run print every failing gate, report the count in its
 # summary, and still exit 0, which every other assertion in this file permits.
-run_case failing-gate "$PIN_CHANNEL" 0 0 1
-rc=$(cat "$WORK/failing-gate/rc.txt")
+run_failing_step "$WORK/failing-gate" 0 0 1
+rc=$(cat "$WORK/failing-gate.harness/rc.txt")
 if [[ $rc -eq 0 ]]; then
     report "case 6 exits non-zero when a gate fails" 1 "the script exited 0"
 else
     report "case 6 exits non-zero when a gate fails" 0 ""
 fi
-if grep -qE 'gates [0-9]+/[0-9]+ passed, [0-9]+ FAILED' "$WORK/failing-gate/out.txt"; then
+if grep -qE 'gates [0-9]+/[0-9]+ passed, [0-9]+ FAILED' "$WORK/failing-gate.harness/out.txt"; then
     report "case 6 counts the failing gates in the summary" 0 ""
 else
-    report "case 6 counts the failing gates in the summary" 1 "the summary holds no gate-failure count: $(output_tail 3 "$WORK/failing-gate/out.txt")"
+    report "case 6 counts the failing gates in the summary" 1 "the summary holds no gate-failure count: $(output_tail 3 "$WORK/failing-gate.harness/out.txt")"
 fi
-if grep -q 'compile ok' "$WORK/failing-gate/out.txt"; then
+if grep -q 'compile ok' "$WORK/failing-gate.harness/out.txt"; then
     report "case 6 leaves the compile step reported as passing" 0 ""
 else
-    report "case 6 leaves the compile step reported as passing" 1 "the summary holds no 'compile ok': $(output_tail 3 "$WORK/failing-gate/out.txt")"
+    report "case 6 leaves the compile step reported as passing" 1 "the summary holds no 'compile ok': $(output_tail 3 "$WORK/failing-gate.harness/out.txt")"
 fi
 # The stub python3.12 refuses `-P -c 'import tomllib'` like every other call, so the
 # preflight names the interpreter as the reason the owner gate fails. Deleting that
 # preflight branch from `scripts/fix-round-check.sh` turns this assertion red.
-if grep -qF 'python3.12 is not on PATH or cannot import tomllib, which scripts/check-shipped-feature-graph.sh' "$WORK/failing-gate/out.txt"; then
+if grep -qF 'python3.12 is not on PATH or cannot import tomllib, which scripts/check-shipped-feature-graph.sh' "$WORK/failing-gate.harness/out.txt"; then
     report "case 6 names python3.12 without tomllib as the cause of the owner gate's failure" 0 ""
 else
     report "case 6 names python3.12 without tomllib as the cause of the owner gate's failure" 1 "the output holds no tomllib preflight line"
@@ -703,8 +721,8 @@ fi
 # The detail every failed assertion in this file prints names each gate the run reported
 # as failing and carries that gate's own output. The run's last three lines are NOT CHECKED
 # lines and name no gate, so a detail cut back to `tail` fails both assertions below.
-DETAIL6=$(output_tail 3 "$WORK/failing-gate/out.txt")
-FAILED_GATES6=$(grep -E '^  (FAILED|TIMED OUT after [0-9]+s|MISSING|UNCLASSIFIED) scripts/' "$WORK/failing-gate/out.txt")
+DETAIL6=$(output_tail 3 "$WORK/failing-gate.harness/out.txt")
+FAILED_GATES6=$(grep -E '^  (FAILED|TIMED OUT after [0-9]+s|MISSING|UNCLASSIFIED) scripts/' "$WORK/failing-gate.harness/out.txt")
 UNNAMED6=""
 while IFS= read -r g; do
     [[ -n $g ]] || continue
@@ -1814,10 +1832,9 @@ fi
 # ── Running the cases ─────────────────────────────────────────────────────────────────
 # Every case above builds its own stub directory under $WORK, and every fixture case its
 # own fixture and `<fixture>.harness` directory, so no case reads a file another case
-# writes and the cases run at the same time. Cases 2, 3, 5 and 6 each run every gate in
-# the runner's GATES array against this repository, about 67 seconds apiece on a CI
-# runner, and run one after another they made this suite the slowest job on a pull
-# request's critical path.
+# writes and the cases run at the same time. Case 3 runs every gate in the runner's
+# GATES array against this repository, about 67 seconds on a CI runner when the gates
+# run one after another, so the other cases run beside it.
 #
 # CASES is every case in the order this file declares them, which is the order their
 # output prints in. UNITS groups them into the subshells that run concurrently: a unit

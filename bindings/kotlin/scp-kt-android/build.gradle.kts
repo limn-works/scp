@@ -13,28 +13,37 @@ plugins {
     id("signing")
 }
 
-// The directory cargo compiles `libscp_ffi_uniffi` into, asked of `cargo metadata`
-// exactly as `:scp-kt` does (a shared `build.target-dir` puts it outside this
-// checkout). The provider runs only when a test task reads it.
+private val workspaceRoot: File = rootProject.projectDir.parentFile.parentFile
+
+// The directory cargo compiles `libscp_ffi_uniffi` into: `CARGO_TARGET_DIR` when it is
+// set, else what `cargo metadata` answers, exactly as `:scp-kt` resolves it (a shared
+// `build.target-dir` puts it outside this checkout). The provider runs only when a test
+// task reads it.
 val cargoTargetDir: Provider<String> =
     providers
-        .exec {
-            workingDir = rootProject.projectDir.parentFile.parentFile
-            commandLine(
-                "cargo",
-                "metadata",
-                "--manifest-path",
-                "crates/scp-ffi/uniffi/Cargo.toml",
-                "--format-version",
-                "1",
-                "--no-deps",
-            )
-        }.standardOutput.asText
-        .map { json ->
-            val metadata = groovy.json.JsonSlurper().parseText(json) as Map<*, *>
-            metadata["target_directory"] as? String
-                ?: throw GradleException("cargo metadata named no target_directory")
-        }
+        .environmentVariable("CARGO_TARGET_DIR")
+        .filter { value -> value.isNotEmpty() }
+        .map { value -> workspaceRoot.resolve(value).path }
+        .orElse(
+            providers
+                .exec {
+                    workingDir = workspaceRoot
+                    commandLine(
+                        "cargo",
+                        "metadata",
+                        "--manifest-path",
+                        "crates/scp-ffi/uniffi/Cargo.toml",
+                        "--format-version",
+                        "1",
+                        "--no-deps",
+                    )
+                }.standardOutput.asText
+                .map { json ->
+                    val metadata = groovy.json.JsonSlurper().parseText(json) as Map<*, *>
+                    metadata["target_directory"] as? String
+                        ?: throw GradleException("cargo metadata named no target_directory")
+                },
+        )
 
 // Passes `-Djna.library.path` to the unit-test JVM (same shape as `:scp-kt`).
 class JnaLibraryPath(
