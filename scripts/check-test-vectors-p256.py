@@ -119,7 +119,7 @@ FOREIGN: dict[str, tuple[str, frozenset[str]]] = {
     ),
     "crates/scp-protocol/src/context/group_context_extension.rs": (
         "the root 0xFF02 canonical-bytes test value, whose form differs from spec 25 Vector 111",
-        frozenset({"622a77f585d7e1b4"}),
+        frozenset({"3fddafd76d002c9d"}),
     ),
     "crates/scp-protocol/src/context/params.rs": (
         "ContextParams::TEST_METADATA_KEY, the for_test fixture's context metadata key",
