@@ -317,3 +317,148 @@ fn divergence_post_posts_single_under_divergence_label() -> TestResult {
     );
     Ok(())
 }
+
+/// The founding confirmation `operator` signs with `#active` seed `active`,
+/// naming `operator`'s head.
+fn confirmation(operator: &Identity, active: u8) -> TestResult<FoundingConfirmation> {
+    confirmation_at(operator, operator.head, active)
+}
+
+fn confirmation_at(
+    operator: &Identity,
+    key_state_head: [u8; 32],
+    active: u8,
+) -> TestResult<FoundingConfirmation> {
+    let mut confirmation = FoundingConfirmation {
+        operator: operator.identifier,
+        key_state_head,
+        entry_digest_2: fixture("head route entry digest 2"),
+        signature: [0; SIGNATURE_LEN],
+    };
+    confirmation.signature =
+        sign_prehash_rfc6979(&key(active), &confirmation.founding_digest(&genesis()))?;
+    Ok(confirmation)
+}
+
+#[test]
+fn founding_confirmation_verifies_log_anchored() -> TestResult {
+    let operator = member(0x61)?;
+    let confirmation = confirmation(&operator, 0x62)?;
+    confirmation.verify_log_anchored(&genesis(), &operator.resolved()?)?;
+    let bytes = confirmation.encode();
+    assert_eq!(FoundingConfirmation::decode(&bytes)?, confirmation);
+    Ok(())
+}
+
+/// The operator rotates `#active` after signing; the confirmation, read at
+/// its `key_state_head`, still verifies.
+#[test]
+fn founding_confirmation_verifies_after_later_rotation() -> TestResult {
+    let operator = member(0x61)?;
+    let confirmation = confirmation(&operator, 0x62)?;
+    let rotated = operator.rotate(0x65)?;
+    confirmation.verify_log_anchored(&genesis(), &rotated.resolved()?)?;
+    Ok(())
+}
+
+/// Signed by the later `#active` while naming the earlier head: the key
+/// `Current` at that head did not sign.
+#[test]
+fn founding_confirmation_rejects_key_not_current_at_head() -> TestResult {
+    let operator = member(0x61)?;
+    let first_head = operator.head;
+    let rotated = operator.rotate(0x65)?;
+    let confirmation = confirmation_at(&rotated, first_head, 0x65)?;
+    assert_eq!(
+        confirmation.verify_log_anchored(&genesis(), &rotated.resolved()?),
+        Err(HeadRouteError::Signature(P256Error::VerificationFailed))
+    );
+    // The same key at the head where it is `Current` verifies.
+    confirmation_at(&rotated, rotated.head, 0x65)?
+        .verify_log_anchored(&genesis(), &rotated.resolved()?)?;
+    Ok(())
+}
+
+/// A later `KeyState` drops the signing key `Compromised`: refused, naming
+/// the position.
+#[test]
+fn founding_confirmation_rejects_compromised_active() -> TestResult {
+    let operator = member(0x61)?;
+    let confirmation = confirmation(&operator, 0x62)?;
+    let compromised = operator.rotate_dropping(0x65, KeyCondition::Compromised)?;
+    assert_eq!(
+        confirmation.verify_log_anchored(&genesis(), &compromised.resolved()?),
+        Err(HeadRouteError::CompromisedActive { from: 1 })
+    );
+    let superseded = member(0x61)?.rotate_dropping(0x65, KeyCondition::Superseded)?;
+    confirmation.verify_log_anchored(&genesis(), &superseded.resolved()?)?;
+    Ok(())
+}
+
+#[test]
+fn founding_confirmation_rejects_other_genesis() -> TestResult {
+    let operator = member(0x61)?;
+    let confirmation = confirmation(&operator, 0x62)?;
+    assert_eq!(
+        confirmation.verify_log_anchored(&fixture("another genesis"), &operator.resolved()?),
+        Err(HeadRouteError::Signature(P256Error::VerificationFailed))
+    );
+    assert_ne!(
+        confirmation.founding_digest(&genesis()),
+        confirmation.founding_digest(&fixture("another genesis"))
+    );
+    Ok(())
+}
+
+#[test]
+fn founding_confirmation_rejects_other_identitys_state() -> TestResult {
+    let operator = member(0x61)?;
+    let confirmation = confirmation(&operator, 0x62)?;
+    let other = member(0x71)?;
+    assert_eq!(
+        confirmation.verify_log_anchored(&genesis(), &other.resolved()?),
+        Err(HeadRouteError::Key(AnchoredKeyError::IdentityMismatch))
+    );
+    Ok(())
+}
+
+#[test]
+fn founding_confirmation_rejects_other_length() -> TestResult {
+    let bytes = confirmation(&member(0x61)?, 0x62)?.encode();
+    let mut long = bytes.to_vec();
+    long.push(0);
+    for (input, refusal) in [
+        (&bytes[..159], Some(159)),
+        (&bytes[..], None),
+        (&long[..], Some(161)),
+    ] {
+        assert_eq!(
+            FoundingConfirmation::decode(input).err(),
+            refusal.map(|found| HeadRouteError::Length {
+                expected: FOUNDING_CONFIRMATION_LEN,
+                found,
+            })
+        );
+    }
+    Ok(())
+}
+
+/// A founding confirmation posts in one blob under FOUNDING.
+#[test]
+fn founding_confirmation_posts_single_under_founding_label() -> TestResult {
+    let key = fixture_key();
+    let seal = HeadRouteSeal::new(&key, genesis());
+    let confirmation = confirmation(&member(0x61)?, 0x62)?;
+    let PostedRecord::Single { blob } = (CarrierRecord::FoundingConfirmation {
+        confirmation: &confirmation,
+        seal: &seal,
+    })
+    .post()?
+    else {
+        return Err("a founding confirmation was chunked".into());
+    };
+    let opened = seal.open_under(SealLabel::Founding, &blob)?;
+    assert_eq!(opened[0], 0x00);
+    assert_eq!(opened[1..], confirmation.encode()[..]);
+    Ok(())
+}

@@ -33,6 +33,15 @@ use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at};
 /// The domain separator of `head_digest`.
 pub const HEAD_TAG: &[u8; 20] = b"SCP-CONTEXT-HEAD-V1:";
 
+/// The domain separator of `founding_digest`.
+pub const FOUNDING_OK_TAG: &[u8; 27] = b"SCP-CONTEXT-FOUNDING-OK-V1:";
+
+/// The length of a founding confirmation: `operator`, `key_state_head`,
+/// `entry_digest_2` and the 64-byte signature.
+pub const FOUNDING_CONFIRMATION_LEN: usize = 32 + 32 + 32 + SIGNATURE_LEN;
+
+const _: () = assert!(FOUNDING_CONFIRMATION_LEN == 160);
+
 /// The bytes of a head record before `BE32(len(e))`: `BE64(position)`,
 /// `entry_digest`, `BE64(last_sent_sequence)`, `member`, `BE32(leaf_index)`,
 /// `key_state_head` and the 64-byte signature.
@@ -414,6 +423,110 @@ impl DivergencePost {
     pub const fn entry(&self) -> &ReceivedChainEntry {
         &self.entry
     }
+}
+
+/// An operator's founding confirmation (§5.16.7, "Founding confirmation").
+///
+/// Its `#active` key, `Current` at `key_state_head`, signs `founding_digest`
+/// over the context's `entry_digest_2`. Its fields are public because every
+/// value of them is well formed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FoundingConfirmation {
+    /// The confirming operator.
+    pub operator: Identifier,
+    /// The key-state head of the operator's log whose `#active` key signs.
+    pub key_state_head: [u8; 32],
+    /// The `entry_digest` at position 2 the operator confirms.
+    pub entry_digest_2: [u8; 32],
+    /// The signature over `founding_digest`.
+    pub signature: [u8; SIGNATURE_LEN],
+}
+
+impl FoundingConfirmation {
+    /// Reads a founding confirmation.
+    ///
+    /// # Errors
+    ///
+    /// [`HeadRouteError::Length`] unless `bytes` is exactly
+    /// [`FOUNDING_CONFIRMATION_LEN`] bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, HeadRouteError> {
+        let bytes: &[u8; FOUNDING_CONFIRMATION_LEN] =
+            bytes.try_into().map_err(|_| HeadRouteError::Length {
+                expected: FOUNDING_CONFIRMATION_LEN,
+                found: bytes.len(),
+            })?;
+        let (operator, rest) = bytes.split_at(32);
+        let (key_state_head, rest) = rest.split_at(32);
+        let (entry_digest_2, signature) = rest.split_at(32);
+        Ok(Self {
+            operator: Identifier::from_bytes(to_array(operator)),
+            key_state_head: to_array(key_state_head),
+            entry_digest_2: to_array(entry_digest_2),
+            signature: to_array(signature),
+        })
+    }
+
+    /// The confirmation's 160 bytes.
+    #[must_use]
+    pub fn encode(&self) -> [u8; FOUNDING_CONFIRMATION_LEN] {
+        let mut out = [0u8; FOUNDING_CONFIRMATION_LEN];
+        out[..32].copy_from_slice(self.operator.as_bytes());
+        out[32..64].copy_from_slice(&self.key_state_head);
+        out[64..96].copy_from_slice(&self.entry_digest_2);
+        out[96..].copy_from_slice(&self.signature);
+        out
+    }
+
+    /// `founding_digest = SHA-256("SCP-CONTEXT-FOUNDING-OK-V1:" ‖
+    /// genesis_hash ‖ operator ‖ key_state_head ‖ entry_digest_2)`.
+    #[must_use]
+    pub fn founding_digest(&self, genesis_hash: &[u8; 32]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(FOUNDING_OK_TAG);
+        hasher.update(genesis_hash);
+        hasher.update(self.operator.as_bytes());
+        hasher.update(self.key_state_head);
+        hasher.update(self.entry_digest_2);
+        hasher.finalize().into()
+    }
+
+    /// Verifies the confirmation as log-anchored evidence for the context
+    /// `genesis_hash` (§5.16.6 check 10, `09-security-model.md` §9.7.1):
+    /// the operator's `#active` key `Current` at `key_state_head` of
+    /// `operator_state`, read only when `operator_state` is the operator's,
+    /// signs `founding_digest` in low-S form. A later rotation leaves it
+    /// valid; a `Compromised` mark of that key anywhere on the chain refuses
+    /// it, because check 10 counts confirmations no verifier first saw.
+    ///
+    /// # Errors
+    ///
+    /// [`HeadRouteError::Key`], [`HeadRouteError::Signature`], and
+    /// [`HeadRouteError::CompromisedActive`].
+    pub fn verify_log_anchored(
+        &self,
+        genesis_hash: &[u8; 32],
+        operator_state: &ResolvedState,
+    ) -> Result<(), HeadRouteError> {
+        match verify_anchored(
+            operator_state,
+            &self.operator,
+            &self.key_state_head,
+            &self.founding_digest(genesis_hash),
+            &self.signature,
+        )? {
+            ActiveKeyStanding::Uncompromised => Ok(()),
+            ActiveKeyStanding::Compromised { from } => {
+                Err(HeadRouteError::CompromisedActive { from })
+            }
+        }
+    }
+}
+
+/// The `N` bytes of `bytes`, which the caller split at `N`.
+fn to_array<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    out.copy_from_slice(bytes);
+    out
 }
 
 /// The one log-anchored check of a head-route record's `#active`

@@ -24,7 +24,7 @@
 use sha2::{Digest, Sha256};
 
 use super::evidence::{EvidenceError, FoundingEvidence, founding_head_fields};
-use super::head_route::{DivergencePost, HeadRecord, HeadRouteSeal};
+use super::head_route::{DivergencePost, FoundingConfirmation, HeadRecord, HeadRouteSeal};
 use super::join_key::SealLabel;
 use crate::bytes::{Reader, be32_len, put_var};
 
@@ -447,6 +447,15 @@ pub enum CarrierRecord<'a> {
         /// The member's head-route seal.
         seal: &'a HeadRouteSeal<'a>,
     },
+    /// An operator's founding confirmation (§5.16.7, "Founding
+    /// confirmation"), posted in one blob under
+    /// `SCP-CONTEXT-FOUNDING-SEAL-V1`.
+    FoundingConfirmation {
+        /// The signed confirmation.
+        confirmation: &'a FoundingConfirmation,
+        /// The operator's head-route seal.
+        seal: &'a HeadRouteSeal<'a>,
+    },
 }
 
 impl CarrierRecord<'_> {
@@ -478,6 +487,9 @@ impl CarrierRecord<'_> {
             }
             Self::DivergencePost { post, seal } => {
                 post_single(seal, SealLabel::Divergence, &post.encode())
+            }
+            Self::FoundingConfirmation { confirmation, seal } => {
+                post_single(seal, SealLabel::Founding, &confirmation.encode())
             }
         }
     }
