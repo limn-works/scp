@@ -37,7 +37,7 @@ export async function runAgent(
       epochRetention: 8,
       outletRegistrationPolicy: { rules: [] },
     };
-    const ctx = await scp.contextCreate(identity, JSON.stringify(params));
+    const ctx = await scp.contextCreate(identity, params);
     console.log(`Created context: ${ctx.contextId}`);
 
     console.log("\nAgent complete.");

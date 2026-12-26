@@ -33,6 +33,7 @@ import type {
 import {
   allValid,
   encodeCapabilityRequirements,
+  encodeOutletRegistrationPolicy,
   NON_CANONICAL_IDENTIFIER_CODE,
 } from "../src/types";
 import { HARNESS_IN_MEMORY_CUSTODY } from "./harness-custody";
@@ -950,14 +951,126 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       );
     });
 
-    // The typed policy is its wire form (P1): the shared fixture type-checks
-    // as an `OutletRegistrationPolicy`, creates a context through the bridge's
-    // decoder, and comes back unchanged from the policy's own serde decoder
-    // inside a `ContextParams` record.
+    // The bridge reads every member the TypeScript `ContextParams` declares,
+    // under the same name, and refuses any other: a misspelled member would
+    // otherwise leave the member the caller meant at its absent value.
+    test("create refuses a params member the bridge does not read, naming it", async () => {
+      const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      const base = {
+        governance: { model: "single_admin" },
+        epochRetention: 8,
+        outletRegistrationPolicy: { rules: [] },
+        ceiling: ["messages:read"],
+      };
+      for (const misspelled of ["ttl", "memoryscope", "capability_requirements"]) {
+        const err = await napi
+          .contextCreate(admin, JSON.stringify({ ...base, [misspelled]: 1 }))
+          .then(
+            () => undefined,
+            (e: unknown) => e,
+          );
+        expect(err).toBeInstanceOf(Error);
+        expect((err as Error).message).toMatch(/SCP-VALID-7000/);
+        expect((err as Error).message).toContain(`"${misspelled}"`);
+      }
+    });
+
+    // Genesis outlets are unsupported (SCP-342): the bridge reads `outlets`
+    // and refuses a non-empty list rather than dropping it.
+    test("create refuses a non-empty outlets list", async () => {
+      const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      await expect(
+        napi.contextCreate(
+          admin,
+          JSON.stringify({
+            governance: { model: "single_admin" },
+            epochRetention: 8,
+            outletRegistrationPolicy: { rules: [] },
+            ceiling: ["messages:read"],
+            outlets: ["weather"],
+          }),
+        ),
+      ).rejects.toThrow(/SCP-VALID-7000.*weather|weather.*SCP-VALID-7000/s);
+    });
+
+    // A custom role the creator declares reaches the context's role state: a
+    // member can be moved to it, and to no role the params do not define.
+    test("create carries the declared roles into the context", async () => {
+      const ceiling = ["messages:read", "messages:write", "role:assign", "governance:propose"];
+      const run = async (roles: Record<string, string[]> | undefined) => {
+        const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+        const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+        const ctx = await napi.contextCreate(
+          admin,
+          JSON.stringify({
+            governance: { model: "single_admin" },
+            epochRetention: 8,
+            outletRegistrationPolicy: { rules: [] },
+            ceiling,
+            ...(roles === undefined ? {} : { roles }),
+          }),
+        );
+        await napi.contextJoin(ctx, member.did);
+        const proposed = await napi
+          .contextGovernancePropose(
+            ctx,
+            JSON.stringify({ ChangeRole: { did: member.did, new_role: "curator" } }),
+            admin.did,
+          )
+          .then(
+            () => true,
+            () => false,
+          );
+        return { proposed, role: await napi.contextMemberRole(ctx, member.did) };
+      };
+      expect(await run({ curator: ["messages:read"] })).toEqual({
+        proposed: true,
+        role: { kind: "Custom", name: "curator" },
+      });
+      expect((await run(undefined)).role).not.toEqual({ kind: "Custom", name: "curator" });
+    });
+
+    // The typed policy encodes to the shared fixture's wire form byte for
+    // byte, the bytes the Python and UniFFI bindings write for the same rule
+    // (P1); that wire form creates a context through the bridge's decoder and
+    // comes back unchanged from the policy's own serde decoder inside a
+    // `ContextParams` record.
     test("outlet registration policy round-trips the shared fixture", async () => {
       const fixturePath = join(REPO, FIXTURES, OUTLET_POLICY_FIXTURE);
-      const policy: OutletRegistrationPolicy = JSON.parse(await Bun.file(fixturePath).text());
-      expect(policy.rules[1]?.requires).toBe("Vote");
+      const wire = JSON.parse(await Bun.file(fixturePath).text());
+      const typed: OutletRegistrationPolicy = {
+        rules: [
+          {
+            requires: { Role: ["admin", "moderator"] },
+            changes: ["Remove", "Update"],
+            updatedFields: ["Cost", "Operator"],
+            kinds: [],
+            readsAny: [],
+            capabilitiesAny: ["messages:read"],
+            priceAbove: null,
+            payeeDiffers: false,
+            dynamicPrice: true,
+            operatorNotIn: [
+              "scp:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "scp:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba",
+            ],
+          },
+          {
+            requires: "Vote",
+            changes: ["Add"],
+            updatedFields: [],
+            kinds: ["Action", "Query"],
+            readsAny: ["messages", "membership"],
+            capabilitiesAny: [],
+            priceAbove: { currency: "USD", amount: 1000n },
+            payeeDiffers: true,
+            dynamicPrice: false,
+            operatorNotIn: null,
+          },
+        ],
+      };
+      const policy = encodeOutletRegistrationPolicy(typed);
+      expect(JSON.stringify(policy)).toBe(JSON.stringify(wire));
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       await napi.contextCreate(
         admin,
@@ -980,7 +1093,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         ).toBeNull();
         // The decoder is strict: a list out of canonical order is refused.
         const reversed = {
-          rules: [{ ...policy.rules[0], changes: ["Update", "Remove"] }, policy.rules[1]],
+          rules: [{ ...wire.rules[0], changes: ["Update", "Remove"] }, wire.rules[1]],
         };
         expect(() =>
           scp.validateContextParams(

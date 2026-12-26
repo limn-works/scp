@@ -285,16 +285,13 @@ suite.describe("identityCreateWithCustody", () => {
         );
         let caught: unknown;
         try {
-          await scp.contextCreate(
-            identity,
-            JSON.stringify({
-              governance: { model: "single_admin" },
-              epochRetention: 8,
-              outletRegistrationPolicy: { rules: [] },
-              ceiling: ["messages:read"],
-              memoryScope: "ephemeral",
-            }),
-          );
+          await scp.contextCreate(identity, {
+            governance: { model: "single_admin" },
+            epochRetention: 8,
+            outletRegistrationPolicy: { rules: [] },
+            ceiling: ["messages:read"],
+            memoryScope: "ephemeral",
+          });
         } catch (err) {
           caught = err;
         }
@@ -315,16 +312,13 @@ suite.describe("identityCreateWithCustody", () => {
         const identity = await scp.identityCreateWithCustody(new CryptoKeychain("legacy32"));
         let caught: unknown;
         try {
-          await scp.contextCreate(
-            identity,
-            JSON.stringify({
-              governance: { model: "single_admin" },
-              epochRetention: 8,
-              outletRegistrationPolicy: { rules: [] },
-              ceiling: ["messages:read"],
-              memoryScope: "ephemeral",
-            }),
-          );
+          await scp.contextCreate(identity, {
+            governance: { model: "single_admin" },
+            epochRetention: 8,
+            outletRegistrationPolicy: { rules: [] },
+            ceiling: ["messages:read"],
+            memoryScope: "ephemeral",
+          });
         } catch (err) {
           caught = err;
         }
@@ -360,16 +354,13 @@ suite.describe("identityCreateWithCustody", () => {
       const scp = sqliteScp(dir);
       try {
         const identity = await scp.identityCreateWithCustody(new CryptoKeychain());
-        const ctx = await scp.contextCreate(
-          identity,
-          JSON.stringify({
-            governance: { model: "single_admin" },
-            epochRetention: 8,
-            outletRegistrationPolicy: { rules: [] },
-            ceiling: ["messages:read", "context:close"],
-            memoryScope: "ephemeral",
-          }),
-        );
+        const ctx = await scp.contextCreate(identity, {
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read", "context:close"],
+          memoryScope: "ephemeral",
+        });
 
         const data = await scp.contextExport(ctx);
         expect(data.length).toBeGreaterThan(0);
@@ -397,16 +388,13 @@ suite.describe("identityCreateWithCustody", () => {
       const scp = sqliteScp(dir);
       try {
         const identity = await scp.identityCreateWithCustody(new CryptoKeychain());
-        const ctx = await scp.contextCreate(
-          identity,
-          JSON.stringify({
-            ceiling: ["messages:read", "messages:write", "governance:propose", "member:ban"],
-            memoryScope: "ephemeral",
-            governance: { model: "single_admin" },
-            epochRetention: 8,
-            outletRegistrationPolicy: { rules: [] },
-          }),
-        );
+        const ctx = await scp.contextCreate(identity, {
+          ceiling: ["messages:read", "messages:write", "governance:propose", "member:ban"],
+          memoryScope: "ephemeral",
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+        });
         const response = await scp.contextGovernancePropose(
           ctx,
           JSON.stringify({
@@ -428,16 +416,13 @@ suite.describe("identityCreateWithCustody", () => {
       const scp = sqliteScp(dir);
       try {
         const identity = await scp.identityCreateWithCustody(new CryptoKeychain());
-        const ctx = await scp.contextCreate(
-          identity,
-          JSON.stringify({
-            ceiling: ["messages:read", "messages:write"],
-            memoryScope: "ephemeral",
-            governance: { model: "single_admin" },
-            epochRetention: 8,
-            outletRegistrationPolicy: { rules: [] },
-          }),
-        );
+        const ctx = await scp.contextCreate(identity, {
+          ceiling: ["messages:read", "messages:write"],
+          memoryScope: "ephemeral",
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+        });
         await scp.contextSend(ctx, identity.did, new TextEncoder().encode("sign-only send"));
       } finally {
         await scp.shutdown(1000).catch(() => {});
@@ -481,16 +466,13 @@ suite.describe("identityCreateWithCustody", () => {
           // The identity key was minted by the first instance; its record
           // lives under the stored namespace, so the loaded adapter resolves
           // it, and the proposal signs through `provider`.
-          const ctx = await second.contextCreate(
-            loaded,
-            JSON.stringify({
-              ceiling: ["messages:read", "messages:write", "governance:propose", "member:ban"],
-              memoryScope: "ephemeral",
-              governance: { model: "single_admin" },
-              epochRetention: 8,
-              outletRegistrationPolicy: { rules: [] },
-            }),
-          );
+          const ctx = await second.contextCreate(loaded, {
+            ceiling: ["messages:read", "messages:write", "governance:propose", "member:ban"],
+            memoryScope: "ephemeral",
+            governance: { model: "single_admin" },
+            epochRetention: 8,
+            outletRegistrationPolicy: { rules: [] },
+          });
           const signsBefore = provider.signCalls;
           const response = await second.contextGovernancePropose(
             ctx,

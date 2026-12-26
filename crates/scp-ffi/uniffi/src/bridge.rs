@@ -4161,7 +4161,10 @@ pub struct ContextHandle {
     pub(crate) session_store: tokio::sync::Mutex<scp_core::context::outlets::SessionStore>,
     /// Optional economic policy as a JSON string (§19.3, ADR-033).
     pub(crate) economic_policy: std::sync::Mutex<Option<String>>,
-    /// Core context parameters, retained for `restore_context`.
+    /// The context's parameters when the handle was minted. `context_join`
+    /// reads their `mode` to decide whether the joiner derives a member
+    /// pseudonym (an encrypted context) or joins without one (a broadcast
+    /// context, spec §5.14).
     pub(crate) core_context_params: scp_core::context::ContextParams,
     /// Monotonic identifier of the bridge instance that minted this handle.
     ///
@@ -19924,6 +19927,58 @@ mod tests {
             ))
             .unwrap(),
             decoded
+        );
+    }
+
+    /// The record built field by field, with a `u64` amount, writes the
+    /// shared fixture's bytes: the bytes the TypeScript and Python SDKs write
+    /// for the same two rules, so the bridge reads one form from every
+    /// binding.
+    #[test]
+    fn outlet_registration_policy_record_built_by_hand_writes_the_fixture_bytes() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../common/tests/fixtures/outlet_registration_policy.json"
+        ))
+        .unwrap();
+        let record = OutletRegistrationPolicy {
+            rules: vec![
+                OutletRegistrationRule {
+                    changes: vec![OutletChange::Remove, OutletChange::Update],
+                    updated_fields: vec![OutletField::Cost, OutletField::Operator],
+                    kinds: vec![],
+                    reads_any: vec![],
+                    capabilities_any: vec!["messages:read".to_owned()],
+                    price_above: None,
+                    payee_differs: false,
+                    dynamic_price: true,
+                    operator_not_in: Some(vec![
+                        "scp:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                        "scp:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba".to_owned(),
+                    ]),
+                    requires: OutletApproval::Role {
+                        roles: vec!["admin".to_owned(), "moderator".to_owned()],
+                    },
+                },
+                OutletRegistrationRule {
+                    changes: vec![OutletChange::Add],
+                    updated_fields: vec![],
+                    kinds: vec![OutletKind::Action, OutletKind::Query],
+                    reads_any: vec![OutletReadArea::Messages, OutletReadArea::Membership],
+                    capabilities_any: vec![],
+                    price_above: Some(OutletPriceFloor {
+                        currency: "USD".to_owned(),
+                        amount: 1000,
+                    }),
+                    payee_differs: true,
+                    dynamic_price: false,
+                    operator_not_in: None,
+                    requires: OutletApproval::Vote,
+                },
+            ],
+        };
+        assert_eq!(
+            serde_json::to_string(&record.to_wire()).unwrap(),
+            serde_json::to_string(&fixture).unwrap()
         );
     }
 

@@ -337,26 +337,23 @@ suite.describe("reserve → invite → join handshake", () => {
         // below declares `governance:propose`; a ceiling without it cannot
         // invite. Mirrors the PyO3 reference
         // `test_invite_member_seals_for_single_admin_context`.
-        const ctx = await scp.contextCreate(
-          creator,
-          JSON.stringify({
-            ceiling: [
-              "messages:read",
-              "messages:write",
-              "role:assign",
-              "member:invite",
-              "member:remove",
-              "governance:propose",
-              "governance:vote",
-              "context:close",
-            ],
-            memoryScope: "ephemeral",
-            mode: "Encrypted",
-            governance: { model: "single_admin" },
-            epochRetention: 8,
-            outletRegistrationPolicy: { rules: [] },
-          }),
-        );
+        const ctx = await scp.contextCreate(creator, {
+          ceiling: [
+            "messages:read",
+            "messages:write",
+            "role:assign",
+            "member:invite",
+            "member:remove",
+            "governance:propose",
+            "governance:vote",
+            "context:close",
+          ],
+          memoryScope: "ephemeral",
+          mode: "Encrypted",
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+        });
 
         // The invitee reserves a single-use KeyPackage (declares the 0xFF02
         // context-binding extension) and hands the PUBLIC bytes to the creator.
@@ -395,17 +392,14 @@ suite.describe("reserve → invite → join handshake", () => {
       try {
         const creator = await createInMemoryIdentity(scp);
         const invitee = await createInMemoryIdentity(scp);
-        const ctx = await scp.contextCreate(
-          creator,
-          JSON.stringify({
-            ceiling: ["messages:read"],
-            memoryScope: "ephemeral",
-            mode: "Encrypted",
-            governance: { model: "single_admin" },
-            epochRetention: 8,
-            outletRegistrationPolicy: { rules: [] },
-          }),
-        );
+        const ctx = await scp.contextCreate(creator, {
+          ceiling: ["messages:read"],
+          memoryScope: "ephemeral",
+          mode: "Encrypted",
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+        });
         const reservation = await scp.reserveKeyPackage(invitee.did);
 
         // Well-formed DID that is not custodied on this instance: the invite is
@@ -526,24 +520,22 @@ suite.describe("reserve → invite → join handshake", () => {
       try {
         const bob = await createInMemoryIdentity(bobScp);
         const alice = await createInMemoryIdentity(aliceScp);
-        const ctx = await bobScp.contextCreate(
-          bob,
-          JSON.stringify({
-            ceiling: [
-              "messages:read",
-              "messages:write",
-              "role:assign",
-              "member:invite",
-              "governance:propose",
-              "governance:vote",
-            ],
-            memoryScope: "ephemeral",
-            mode: "Encrypted",
-            governance: { model: "single_admin" },
-            epochRetention: 8,
-            outletRegistrationPolicy: { rules: [] },
-          }),
-        );
+        const ctx = await bobScp.contextCreate(bob, {
+          ceiling: [
+            "messages:read",
+            "messages:write",
+            "role:assign",
+            "member:invite",
+            "governance:propose",
+            "governance:vote",
+          ],
+          memoryScope: "ephemeral",
+          mode: "Encrypted",
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ttlSeconds: 3600,
+        });
 
         const reservation = await aliceScp.reserveKeyPackage(alice.did);
         // Bob verifies the KeyPackage's attestation against alice's resolved
@@ -567,6 +559,11 @@ suite.describe("reserve → invite → join handshake", () => {
         expect(joined).toBeInstanceOf(Context);
         expect(joined.contextId).toBe(ctx.contextId);
         expect(joined.identityDid).toBe(alice.did);
+        // The joiner's handle reads the params the invitation carried, so the
+        // TTL bob's create named reached the context's metadata.
+        expect((joined._rawHandle as unknown as { ttlSeconds: bigint | null }).ttlSeconds).toBe(
+          3600n,
+        );
       } finally {
         await aliceScp.shutdown(1000).catch(() => {});
         await bobScp.shutdown(1000).catch(() => {});

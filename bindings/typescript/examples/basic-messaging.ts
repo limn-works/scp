@@ -25,14 +25,14 @@ async function main(): Promise<void> {
     // Alice creates a context and Bob joins it.
     const ctx = await scp.contextCreate(
       alice,
-      JSON.stringify({
+      {
         ceiling: ["messages:read", "messages:write", "member:invite"],
         memoryScope: "ephemeral",
         governance: { model: "single_admin" },
         epochRetention: 8,
         outletRegistrationPolicy: { rules: [] },
-        ttl: 3600,
-      }),
+        ttlSeconds: 3600,
+      },
     );
     console.log(`Context ID: ${ctx.contextId}`);
 

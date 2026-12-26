@@ -35,15 +35,15 @@ async function main(): Promise<void> {
     // 4. Create a broadcast context.
     const ctx = await scp.contextCreate(
       publisher,
-      JSON.stringify({
+      {
         ceiling: ["messages:read", "messages:write", "member:invite"],
         memoryScope: "ephemeral",
         governance: { model: "single_admin" },
         epochRetention: 8,
         outletRegistrationPolicy: { rules: [] },
-        mode: "broadcast",
-        ttl: 300,
-      }),
+        mode: "Broadcast",
+        ttlSeconds: 300,
+      },
     );
     console.log(`Broadcast context created: ${ctx.contextId}`);
 

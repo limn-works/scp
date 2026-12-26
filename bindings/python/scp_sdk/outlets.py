@@ -33,7 +33,7 @@ import asyncio
 import enum
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, TypeAlias, final
 
 from scp_sdk.errors import (
@@ -186,6 +186,10 @@ class OutletField(enum.Enum):
     Catalog = "Catalog"
 
 
+#: The largest ``u64``, the largest amount a price floor carries.
+_U64_MAX = 2**64 - 1
+
+
 @dataclass(frozen=True)
 class OutletPriceFloor:
     """The price a rule's ``price_above`` compares a cost against (spec 05 §5.4)."""
@@ -218,32 +222,34 @@ OutletApproval: TypeAlias = OutletApprovalVote | OutletApprovalRole
 class OutletRegistrationRule:
     """One rule of an :class:`OutletRegistrationPolicy` (spec 05 §5.4).
 
-    A condition left empty, false, or ``None`` holds for every change. Lists
-    may come in any order; the bridge sorts them and refuses a repeat.
+    Every condition is required, with no default (``construction.md``:
+    required choices are required fields). An empty list, ``False``, or
+    ``None`` holds for every change. Lists may come in any order; the bridge
+    sorts them and refuses a repeat.
     """
 
     #: What a change the rule matches needs.
     requires: OutletApproval
     #: The changes the rule reads; empty reads every change.
-    changes: list[OutletChange] = field(default_factory=list)
+    changes: list[OutletChange]
     #: An Update matches only when it changes one of these terms.
-    updated_fields: list[OutletField] = field(default_factory=list)
+    updated_fields: list[OutletField]
     #: Holds for a header of one of these kinds; empty holds for either.
-    kinds: list[OutletKind] = field(default_factory=list)
+    kinds: list[OutletKind]
     #: Holds for a header that reads one of these areas; empty holds for any.
-    reads_any: list[OutletReadArea] = field(default_factory=list)
+    reads_any: list[OutletReadArea]
     #: Holds for a header declaring a capability one of these covers or is
     #: covered by; each is a canonical §5.3.1 name.
-    capabilities_any: list[str] = field(default_factory=list)
+    capabilities_any: list[str]
     #: Holds for a positive cost above the floor or in another currency.
-    price_above: OutletPriceFloor | None = None
+    price_above: OutletPriceFloor | None
     #: Holds for a cost whose payee is not the header's operator.
-    payee_differs: bool = False
+    payee_differs: bool
     #: Holds for a cost that carries a cost formula.
-    dynamic_price: bool = False
+    dynamic_price: bool
     #: Holds for a header whose operator is not listed; each entry is an
     #: identifier in its ``scp:`` text form (spec 03 §3.1).
-    operator_not_in: list[str] | None = None
+    operator_not_in: list[str] | None
 
     def to_wire(self) -> dict[str, Any]:
         """The rule's wire form (spec 05 §5.4)."""
@@ -256,6 +262,15 @@ class OutletRegistrationRule:
         bits = 0
         for area in self.reads_any:
             bits |= _READ_AREA_BITS[area]
+        floor = self.price_above
+        if floor is not None and (
+            isinstance(floor.amount, bool)
+            or not isinstance(floor.amount, int)
+            or not 0 <= floor.amount <= _U64_MAX
+        ):
+            raise _policy_error(
+                f"a price floor's amount is an int from 0 to 2**64 - 1, got {floor.amount!r}"
+            )
         return {
             "capabilities_any": list(self.capabilities_any),
             "changes": [c.value for c in self.changes],
@@ -264,8 +279,8 @@ class OutletRegistrationRule:
             "operator_not_in": None if self.operator_not_in is None else list(self.operator_not_in),
             "payee_differs": self.payee_differs,
             "price_above": None
-            if self.price_above is None
-            else {"amount": str(self.price_above.amount), "currency": self.price_above.currency},
+            if floor is None
+            else {"amount": str(floor.amount), "currency": floor.currency},
             "reads_any": bits,
             "requires": requires,
             "updated_fields": [f.value for f in self.updated_fields],

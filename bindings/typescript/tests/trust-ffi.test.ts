@@ -169,17 +169,14 @@ suite.describe("Trust FFI call-through", (scp) => {
       requirements: readonly CapabilityRequirement[],
     ): Promise<{ context: Awaited<ReturnType<SCP["contextCreate"]>>; creator: Identity }> {
       const creator = await createInMemoryIdentity(live);
-      const context = await live.contextCreate(
-        creator,
-        JSON.stringify({
-          ceiling: ["messages:read", "messages:write", "governance:propose"],
-          memoryScope: "ephemeral",
-          governance: { model: "single_admin" },
-          epochRetention: 8,
-          outletRegistrationPolicy: { rules: [] },
-          capabilityRequirements: requirements,
-        }),
-      );
+      const context = await live.contextCreate(creator, {
+        ceiling: ["messages:read", "messages:write", "governance:propose"],
+        memoryScope: "ephemeral",
+        governance: { model: "single_admin" },
+        epochRetention: 8,
+        outletRegistrationPolicy: { rules: [] },
+        capabilityRequirements: requirements,
+      });
       return { context, creator };
     }
 
@@ -339,16 +336,13 @@ suite.describe("Trust FFI call-through", (scp) => {
       ]);
       let caught: unknown;
       try {
-        await live.contextCreate(
-          creator,
-          JSON.stringify({
-            governance: { model: "single_admin" },
-            epochRetention: 8,
-            outletRegistrationPolicy: { rules: [] },
-            ceiling: ["messages:read"],
-            capabilityRequirements: wire,
-          }),
-        );
+        await live.contextCreate(creator, {
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+          capabilityRequirements: wire as unknown as readonly CapabilityRequirement[],
+        });
       } catch (e) {
         caught = e;
       }

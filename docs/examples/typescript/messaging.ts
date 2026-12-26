@@ -124,7 +124,7 @@ export async function messagingExample(
       epochRetention: 8,
       outletRegistrationPolicy: { rules: [] },
     };
-    const ctx = await aliceNode.contextCreate(alice, JSON.stringify(params));
+    const ctx = await aliceNode.contextCreate(alice, params);
     console.log(`\nContext: ${ctx.contextId}`);
 
     // 4. Bob reserves a KeyPackage, Alice seals an invitation to it, and Bob

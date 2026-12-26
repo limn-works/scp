@@ -139,14 +139,15 @@ export interface ContextParams {
    */
   readonly ceiling: readonly string[];
   /**
-   * Outlet definitions to register at context creation. The bridge refuses a
-   * non-empty list: genesis outlets are not yet supported (SCP-342).
+   * Names of outlets to register at context creation. The bridge refuses a
+   * non-empty list with `SCP-VALID-7000`: genesis outlets are not yet
+   * supported (SCP-342).
    */
-  readonly outlets?: readonly OutletDefinition[];
-  /** Role definitions: role name to capability list mapping. */
+  readonly outlets?: readonly string[];
+  /** Custom role definitions: role name to capability list mapping (spec 05 §5.5.1). */
   readonly roles?: Readonly<Record<string, readonly string[]>>;
   /** Time-to-live in seconds. Omit for persistent contexts. */
-  readonly ttl?: number;
+  readonly ttlSeconds?: number;
   /** Memory scope for context data retention. */
   readonly memoryScope?: "ephemeral" | "summary" | "full";
   /**
@@ -1002,12 +1003,16 @@ export type OutletField =
   | "Cost"
   | "Catalog";
 
-/** The price a rule's `price_above` compares a cost against (spec 05 §5.4). */
+/** The price a rule's `priceAbove` compares a cost against (spec 05 §5.4). */
 export interface OutletPriceFloor {
   /** The ISO 4217 or §19.15.1 currency code, such as `"USD"`. */
   readonly currency: string;
-  /** The amount in the currency's smallest unit, as a decimal string. */
-  readonly amount: string;
+  /**
+   * The amount in the currency's smallest unit. A `bigint`, as every other
+   * 64-bit amount in this SDK is, so the full `u64` range survives the trip
+   * to the bridge (ADR-060).
+   */
+  readonly amount: bigint;
 }
 
 /**
@@ -1018,46 +1023,105 @@ export interface OutletPriceFloor {
 export type OutletApproval = "Vote" | { readonly Role: readonly string[] };
 
 /**
- * One rule of an {@link OutletRegistrationPolicy}, in its wire form (spec 05
- * §5.4). A condition left empty, `false`, `0`, or `null` holds for every
- * change. Lists may come in any order; the bridge sorts them and refuses a
- * repeat with `SCP-VALID-7000`.
+ * One rule of an {@link OutletRegistrationPolicy} (spec 05 §5.4). Every
+ * condition is required, with no default: an empty list, `false` or `null`
+ * holds for every change. Lists may come in any order; the bridge sorts them
+ * and refuses a repeat with `SCP-VALID-7000`. The SDK writes the rule's wire
+ * form itself ({@link encodeOutletRegistrationPolicy}).
  */
 export interface OutletRegistrationRule {
-  /** Holds for a header declaring a capability one of these covers or is covered by. */
-  readonly capabilities_any: readonly string[];
-  /** The changes the rule reads; empty reads every change. */
-  readonly changes: readonly OutletChange[];
-  /** Holds for a cost that carries a cost formula. */
-  readonly dynamic_price: boolean;
-  /** Holds for a header of one of these kinds; empty holds for either. */
-  readonly kinds: readonly OutletKind[];
-  /** Holds for a header whose operator is not listed; each is an `scp:` identifier (spec 03 §3.1). */
-  readonly operator_not_in: readonly string[] | null;
-  /** Holds for a cost whose payee is not the header's operator. */
-  readonly payee_differs: boolean;
-  /** Holds for a positive cost above the floor or in another currency. */
-  readonly price_above: OutletPriceFloor | null;
-  /**
-   * Holds for a header that reads one of these areas: the `reads_context`
-   * bits of spec 05 §5.4.1, messages `0x01`, event log `0x02`, membership
-   * `0x04`, outlet registry `0x08`; `0` holds for any header.
-   */
-  readonly reads_any: number;
   /** What a change the rule matches needs. */
   readonly requires: OutletApproval;
+  /** The changes the rule reads; empty reads every change. */
+  readonly changes: readonly OutletChange[];
   /** An `Update` matches only when it changes one of these terms. */
-  readonly updated_fields: readonly OutletField[];
+  readonly updatedFields: readonly OutletField[];
+  /** Holds for a header of one of these kinds; empty holds for either. */
+  readonly kinds: readonly OutletKind[];
+  /** Holds for a header that reads one of these areas (spec 05 §5.4.1 `reads_context`); empty holds for any. */
+  readonly readsAny: readonly OutletReadArea[];
+  /** Holds for a header declaring a capability one of these covers or is covered by. */
+  readonly capabilitiesAny: readonly string[];
+  /** Holds for a positive cost above the floor or in another currency. */
+  readonly priceAbove: OutletPriceFloor | null;
+  /** Holds for a cost whose payee is not the header's operator. */
+  readonly payeeDiffers: boolean;
+  /** Holds for a cost that carries a cost formula. */
+  readonly dynamicPrice: boolean;
+  /** Holds for a header whose operator is not listed; each is an `scp:` identifier (spec 03 §3.1). */
+  readonly operatorNotIn: readonly string[] | null;
 }
 
 /**
- * Which outlet changes need a vote (spec 05 §5.4), in its wire form: the JSON
- * of this object is what the bridge decodes. `{ rules: [] }` lets every
+ * Which outlet changes need a vote (spec 05 §5.4). `{ rules: [] }` lets every
  * `outlet:register` holder commit every change; every matching rule applies
  * and none loosens another.
  */
 export interface OutletRegistrationPolicy {
   readonly rules: readonly OutletRegistrationRule[];
+}
+
+/** The `reads_context` bit of each area (spec 05 §5.4.1). */
+const OUTLET_READ_AREA_BITS: Readonly<Record<OutletReadArea, number>> = {
+  messages: 0x01,
+  event_log: 0x02,
+  membership: 0x04,
+  outlet_registry: 0x08,
+};
+
+/** The largest `u64`, the largest amount a price floor carries. */
+const U64_MAX = 18_446_744_073_709_551_615n;
+
+function invalidOutletPolicy(detail: string): ValidationError {
+  return new ValidationError(`invalid outlet registration policy: ${detail}`, "SCP-VALID-7000");
+}
+
+/**
+ * Returns the wire form of `policy` (spec 05 §5.4), the object the bridge
+ * decodes: each rule's members under their snake_case wire names in
+ * ascending order, `reads_any` as the `reads_context` bit set, and a price
+ * floor's amount as its decimal string.
+ *
+ * @throws ValidationError `SCP-VALID-7000` when the policy has no `rules`
+ *   list, a read area is unknown, or a price floor's amount is not a
+ *   `bigint` from 0 to 2^64 − 1.
+ */
+export function encodeOutletRegistrationPolicy(policy: OutletRegistrationPolicy): {
+  readonly rules: readonly Record<string, unknown>[];
+} {
+  if (policy === null || typeof policy !== "object" || !Array.isArray(policy.rules)) {
+    throw invalidOutletPolicy("expected { rules: OutletRegistrationRule[] }");
+  }
+  return {
+    rules: (policy.rules as readonly OutletRegistrationRule[]).map((rule) => {
+      let readsAny = 0;
+      for (const area of rule.readsAny) {
+        const bit = OUTLET_READ_AREA_BITS[area];
+        if (bit === undefined) throw invalidOutletPolicy(`unknown read area ${String(area)}`);
+        readsAny |= bit;
+      }
+      const floor = rule.priceAbove;
+      if (
+        floor !== null &&
+        (typeof floor.amount !== "bigint" || floor.amount < 0n || floor.amount > U64_MAX)
+      ) {
+        throw invalidOutletPolicy("a price floor's amount is a bigint from 0 to 2^64 - 1");
+      }
+      return {
+        capabilities_any: [...rule.capabilitiesAny],
+        changes: [...rule.changes],
+        dynamic_price: rule.dynamicPrice,
+        kinds: [...rule.kinds],
+        operator_not_in: rule.operatorNotIn === null ? null : [...rule.operatorNotIn],
+        payee_differs: rule.payeeDiffers,
+        price_above:
+          floor === null ? null : { amount: floor.amount.toString(), currency: floor.currency },
+        reads_any: readsAny,
+        requires: rule.requires,
+        updated_fields: [...rule.updatedFields],
+      };
+    }),
+  };
 }
 
 /** One entry of an outlet's message catalog (spec sections 5.4.1, 5.4.4). */

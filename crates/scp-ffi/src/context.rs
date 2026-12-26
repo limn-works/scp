@@ -858,6 +858,7 @@ impl PyContextParams {
     /// implemented by a parallel subagent) and uses `PyO3` extraction directly.
     #[allow(clippy::too_many_lines)] // Flat field-by-field extraction with validation.
     fn from_py_dict(dict: &Bound<'_, PyDict>) -> PyResult<Self> {
+        refuse_unknown_params_keys(dict)?;
         // ceiling: list[str], required and non-empty (construction.md M2).
         //
         // An absent key or a `None` value declares no ceiling, which would
@@ -1245,6 +1246,54 @@ impl PyContextParams {
 /// and `outlet_registration_policy`, a dict in the policy's wire form
 /// `{"rules": [...]}` (spec 05 §5.4). An absent, `None`, or malformed value
 /// raises `ValidationError` with `SCP-VALID-7000`.
+/// Every key `PyContextParams::from_py_dict` reads; any other is refused.
+const CONTEXT_PARAMS_KEYS: &[&str] = &[
+    "allow_automatic_access_revocation",
+    "capability_requirements",
+    "ceiling",
+    "ceiling_policy",
+    "consequence_rules",
+    "economic_policy",
+    "epoch_retention",
+    "governance",
+    "max_chain_depth",
+    "max_nesting_depth",
+    "memory_scope",
+    "min_protocol_version",
+    "mode",
+    "outlet_registration_policy",
+    "outlets",
+    "promotion_policy",
+    "pseudonym_rotation",
+    "roles",
+    "session_cap",
+    "template_id",
+    "ttl",
+];
+
+/// Refuses a params key `from_py_dict` does not read, such as a misspelled
+/// one, which would otherwise leave the key the caller meant at its absent
+/// value with no error: `ValidationError` `SCP-VALID-7000` naming the key.
+/// A key that is not a `str` is refused the same way.
+fn refuse_unknown_params_keys(dict: &Bound<'_, PyDict>) -> PyResult<()> {
+    for key in dict.keys() {
+        let known = key
+            .extract::<String>()
+            .ok()
+            .filter(|name| CONTEXT_PARAMS_KEYS.contains(&name.as_str()));
+        if known.is_none() {
+            return Err(crate::error::ScpPyError::ValidationError {
+                message: format!(
+                    "unknown context params key {key:?}; the keys are {CONTEXT_PARAMS_KEYS:?}"
+                ),
+                code: codes::VALID_7000.to_owned(),
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn required_creation_members(
     dict: &Bound<'_, PyDict>,
 ) -> PyResult<(

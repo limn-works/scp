@@ -29,13 +29,13 @@ console.log(`DID: ${identity.did}`);
 // Create an encrypted context that this identity administers.
 const ctx = await scp.contextCreate(
   identity,
-  JSON.stringify({
+  {
     ceiling: ["messages:read", "messages:write", "context:close"],
     memoryScope: "ephemeral",
     governance: { model: "single_admin" },
     epochRetention: 8,
     outletRegistrationPolicy: { rules: [] },
-  }),
+  },
 );
 console.log(`Context: ${ctx.contextId}`);
 
@@ -108,13 +108,13 @@ const identity = await scp.identityCreate("encrypted_file");
 try {
   await scp.contextCreate(
     identity,
-    JSON.stringify({
+    {
       ceiling: ["messages:read"],
       memoryScope: "ephemeral",
       governance: { model: "dictator" },
       epochRetention: 8,
       outletRegistrationPolicy: { rules: [] },
-    }),
+    },
   );
 } catch (e) {
   if (!(e instanceof ValidationError)) throw e;

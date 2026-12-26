@@ -16,13 +16,13 @@
  * try {
  *   const identity = await scp.identityCreate("encrypted_file");
  *
- *   const ctx = await scp.contextCreate(identity, JSON.stringify({
+ *   const ctx = await scp.contextCreate(identity, {
  *     governance: { model: "single_admin" },
  *     epochRetention: 8,
  *     outletRegistrationPolicy: { rules: [] },
  *     ceiling: ["messages:read", "messages:write"],
  *     memoryScope: "ephemeral",
- *   }));
+ *   });
  *   try {
  *     await scp.contextSend(ctx, identity.did, new TextEncoder().encode("hello world"));
  *   } finally {

@@ -561,14 +561,30 @@ fn parse_context_params(params_json: &str, creator: &DID) -> napi::Result<Parsed
     // `Null` for any key of a non-object value, so an array, string, number,
     // bool, or `null` would otherwise build a context from the defaults of
     // every field that the caller never declared.
-    if !params.is_object() {
+    let Some(members) = params.as_object() else {
         return Err(NapiError::from(ScpNapiError::Validation {
             message: format!(
                 "params_json must be a JSON object of context parameters, got {params}"
             ),
             code: codes::VALID_7000.to_owned(),
         }));
+    };
+    // A member this bridge does not read, such as a misspelled one, would
+    // otherwise leave the member the caller meant at its absent value with
+    // no error.
+    if let Some(unknown) = members
+        .keys()
+        .find(|key| !CONTEXT_PARAMS_MEMBERS.contains(&key.as_str()))
+    {
+        return Err(NapiError::from(ScpNapiError::Validation {
+            message: format!(
+                "unknown context params member {unknown:?}; the members are {CONTEXT_PARAMS_MEMBERS:?}"
+            ),
+            code: codes::VALID_7000.to_owned(),
+        }));
     }
+    let roles = parse_roles(&params["roles"])?;
+    let outlets = parse_outlet_names(&params["outlets"])?;
 
     let mode_str = params["mode"].as_str().unwrap_or("Encrypted").to_owned();
     // ceiling: string[], required and non-empty (construction.md M2).
@@ -773,8 +789,8 @@ fn parse_context_params(params_json: &str, creator: &DID) -> napi::Result<Parsed
         outlet_registration_policy,
         // Named so a new common field does not compile until this bridge
         // reads it.
-        roles: Vec::new(),
-        outlets: Vec::new(),
+        roles,
+        outlets,
         template_id: None,
     };
 
@@ -798,6 +814,91 @@ fn parse_context_params(params_json: &str, creator: &DID) -> napi::Result<Parsed
         governance,
         economic_policy,
     })
+}
+
+/// Every top-level member `parse_context_params` reads, under the names the
+/// TypeScript `ContextParams` declares; any other member is refused.
+const CONTEXT_PARAMS_MEMBERS: &[&str] = &[
+    "allowAutomaticAccessRevocation",
+    "capabilityRequirements",
+    "ceiling",
+    "ceilingPolicy",
+    "consequenceRules",
+    "economicPolicy",
+    "epochRetention",
+    "governance",
+    "maxChainDepth",
+    "maxNestingDepth",
+    "memoryScope",
+    "minProtocolVersion",
+    "mode",
+    "outletRegistrationPolicy",
+    "outlets",
+    "promotionPolicy",
+    "pseudonymRotation",
+    "roles",
+    "sessionCap",
+    "ttlSeconds",
+];
+
+/// Parses the `roles` member, `{ [role]: string[] }` (spec 05 §5.5.1):
+/// absent or `null` declares no custom role; any other shape, and any
+/// capability that is not a string, is `SCP-VALID-7000`. The common builder
+/// parses each capability.
+fn parse_roles(value: &serde_json::Value) -> napi::Result<Vec<(String, Vec<String>)>> {
+    let invalid = |detail: String| {
+        NapiError::from(ScpNapiError::Validation {
+            message: format!(
+                "roles must map each role name to a list of capability strings: {detail}"
+            ),
+            code: codes::VALID_7000.to_owned(),
+        })
+    };
+    match value {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .map(|(name, caps)| {
+                let caps = caps
+                    .as_array()
+                    .ok_or_else(|| invalid(format!("role {name:?} maps to {caps}")))?
+                    .iter()
+                    .map(|cap| {
+                        cap.as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| invalid(format!("role {name:?} lists {cap}")))
+                    })
+                    .collect::<napi::Result<Vec<String>>>()?;
+                Ok((name.clone(), caps))
+            })
+            .collect(),
+        other => Err(invalid(format!("got {other}"))),
+    }
+}
+
+/// Parses the `outlets` member, a list of outlet names: absent or `null` is
+/// none. The common builder refuses a non-empty list (genesis outlets are
+/// unsupported); a list entry that is not a string, or another shape, is
+/// `SCP-VALID-7000` here.
+fn parse_outlet_names(value: &serde_json::Value) -> napi::Result<Vec<String>> {
+    let invalid = |detail: String| {
+        NapiError::from(ScpNapiError::Validation {
+            message: format!("outlets must be a list of outlet names: {detail}"),
+            code: codes::VALID_7000.to_owned(),
+        })
+    };
+    match value {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Array(names) => names
+            .iter()
+            .map(|name| {
+                name.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid(format!("got {name}")))
+            })
+            .collect(),
+        other => Err(invalid(format!("got {other}"))),
+    }
 }
 
 /// Parses the `pseudonymRotation` value of a context-params JSON (spec 09

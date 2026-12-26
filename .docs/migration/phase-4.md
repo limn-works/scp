@@ -94,7 +94,7 @@ const params: ContextParams = {
 const scp = new SCP({ storage: { type: "in_memory" } });
 try {
   const identity = await scp.identityCreate("encrypted_file");
-  const ctx = await scp.contextCreate(identity, JSON.stringify(params));
+  const ctx = await scp.contextCreate(identity, params);
 } finally {
   await scp.shutdown(5);
 }

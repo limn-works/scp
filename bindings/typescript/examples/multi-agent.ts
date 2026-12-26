@@ -73,7 +73,7 @@ async function main(): Promise<void> {
     // Coordinator creates the context with agent capabilities.
     const ctx = await scp.contextCreate(
       coordinator,
-      JSON.stringify({
+      {
         ceiling: [
           "messages:read",
           "messages:write",
@@ -89,7 +89,7 @@ async function main(): Promise<void> {
         governance: { model: "single_admin" },
         epochRetention: 8,
         outletRegistrationPolicy: { rules: [] },
-      }),
+      },
     );
     console.log(`Context created: ${ctx.contextId}`);
 

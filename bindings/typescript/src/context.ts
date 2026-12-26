@@ -280,7 +280,7 @@ export function _validateDeployId(deployId: string): void {
  * Callers invoke lifecycle directly:
  *
  * ```typescript
- * const ctx = await scp.contextCreate(identity, paramsJson);
+ * const ctx = await scp.contextCreate(identity, params);
  * try {
  *   await scp.contextSend(ctx, identity.did, payload);
  * } finally {

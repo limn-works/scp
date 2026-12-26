@@ -187,6 +187,80 @@ class TestPyContextParams:
         assert json.loads(params.outlet_registration_policy) == fixture
         assert params.epoch_retention == 8
 
+    def test_outlet_registration_rule_built_by_hand_writes_the_fixture_bytes(self) -> None:
+        """Two rules built field by field, with an ``int`` amount, write the
+        shared fixture's bytes: the bytes the TypeScript and UniFFI bindings
+        write for the same rules, so the bridge reads one form from every
+        binding (spec 05 §5.4)."""
+        from scp_sdk.outlets import (
+            OutletApprovalRole,
+            OutletApprovalVote,
+            OutletChange,
+            OutletField,
+            OutletKind,
+            OutletPriceFloor,
+            OutletReadArea,
+            OutletRegistrationRule,
+        )
+
+        fixture = json.loads((_REPO / OUTLET_POLICY_FIXTURE).read_text())
+        policy = OutletRegistrationPolicy(
+            rules=[
+                OutletRegistrationRule(
+                    requires=OutletApprovalRole(roles=["admin", "moderator"]),
+                    changes=[OutletChange.Remove, OutletChange.Update],
+                    updated_fields=[OutletField.Cost, OutletField.Operator],
+                    kinds=[],
+                    reads_any=[],
+                    capabilities_any=["messages:read"],
+                    price_above=None,
+                    payee_differs=False,
+                    dynamic_price=True,
+                    operator_not_in=[
+                        "scp:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "scp:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba",
+                    ],
+                ),
+                OutletRegistrationRule(
+                    requires=OutletApprovalVote(),
+                    changes=[OutletChange.Add],
+                    updated_fields=[],
+                    kinds=[OutletKind.Action, OutletKind.Query],
+                    reads_any=[OutletReadArea.Messages, OutletReadArea.Membership],
+                    capabilities_any=[],
+                    price_above=OutletPriceFloor(currency="USD", amount=1000),
+                    payee_differs=True,
+                    dynamic_price=False,
+                    operator_not_in=None,
+                ),
+            ]
+        )
+        compact = {"separators": (",", ":"), "ensure_ascii": False}
+        assert json.dumps(policy.to_wire(), **compact) == json.dumps(fixture, **compact)
+
+    def test_outlet_registration_rule_requires_every_condition(self) -> None:
+        """A rule names every condition: none has a default."""
+        from scp_sdk.outlets import OutletApprovalVote, OutletRegistrationRule
+
+        with pytest.raises(TypeError):
+            OutletRegistrationRule(requires=OutletApprovalVote())  # type: ignore[call-arg]
+
+    def test_misspelled_params_key_is_refused_naming_it(self) -> None:
+        """A key the bridge does not read, such as a misspelled one, raises
+        ``ValidationError`` ``SCP-VALID-7000`` naming the key, so the key the
+        caller meant is never left at its absent value."""
+        base = {
+            "ceiling": ["messages:read"],
+            "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": {"rules": []},
+        }
+        for misspelled in ("ttl_seconds", "memoryScope", "epochRetention"):
+            with pytest.raises(ValidationError) as caught:
+                _scp_core.PyContextParams({**base, misspelled: 1})
+            assert caught.value.code == "SCP-VALID-7000"
+            assert f"'{misspelled}'" in str(caught.value)
+
     def test_min_protocol_version_none_when_absent(self) -> None:
         params = _scp_core.PyContextParams(
             {

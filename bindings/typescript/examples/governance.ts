@@ -32,7 +32,7 @@ async function main(): Promise<void> {
     // 4. Create a context with governance enabled.
     const ctx = await scp.contextCreate(
       admin,
-      JSON.stringify({
+      {
         ceiling: [
           "messages:read",
           "messages:write",
@@ -44,8 +44,8 @@ async function main(): Promise<void> {
         governance: { model: "single_admin" },
         epochRetention: 8,
         outletRegistrationPolicy: { rules: [] },
-        ttl: 600,
-      }),
+        ttlSeconds: 600,
+      },
     );
     console.log(`Governed context created: ${ctx.contextId}`);
 

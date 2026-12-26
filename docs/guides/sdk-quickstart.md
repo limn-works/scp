@@ -246,7 +246,7 @@ const params: ContextParams = {
   epochRetention: 8,
   outletRegistrationPolicy: { rules: [] },
 };
-const ctx = await scp.contextCreate(identity, JSON.stringify(params));
+const ctx = await scp.contextCreate(identity, params);
 console.log(`Context ID: ${ctx.contextId}`);
 ```
 

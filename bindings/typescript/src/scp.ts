@@ -84,6 +84,7 @@ import type {
   ChallengeResponse,
   ChallengeVerification,
   ConsequenceRule,
+  ContextParams,
   CreateChallengeConfig,
   EventLogEntry,
   GovernanceActionResult,
@@ -115,6 +116,7 @@ import {
   encodeConsequenceRules,
   encodeEventLogEntries,
   encodeMerkleRoot,
+  encodeOutletRegistrationPolicy,
   encodeParticipationProfile,
   encodeRequireParticipation,
   encodeTestCases,
@@ -270,120 +272,42 @@ function identityHandle(method: string, param: string, value: unknown): BridgeId
   return value._rawHandle;
 }
 
-/** The params field the SDK encodes before `contextCreate` reaches the bridge. */
-const CAPABILITY_REQUIREMENTS_FIELD = "capabilityRequirements";
-
-/** Returns the index of the first non-whitespace character at or after `i`. */
-function skipJsonWhitespace(text: string, i: number): number {
-  let at = i;
-  while (at < text.length && " \t\n\r".includes(text.charAt(at))) at++;
-  return at;
-}
-
-/** Returns the index just past the JSON string whose opening quote is at `i`. */
-function endOfJsonString(text: string, i: number): number {
-  let at = i + 1;
-  while (text.charAt(at) !== '"') at += text.charAt(at) === "\\" ? 2 : 1;
-  return at + 1;
-}
-
 /**
- * Returns the index just past the JSON value that starts at `i` in `text`,
- * which the caller has already checked parses. A string ends at its closing
- * quote; an object or array at its matching bracket; a number or literal at
- * the next delimiter.
- */
-function endOfJsonValue(text: string, i: number): number {
-  let depth = 0;
-  let at = i;
-  while (at < text.length) {
-    const ch = text.charAt(at);
-    if (ch === '"') {
-      at = endOfJsonString(text, at);
-      if (depth === 0) return at;
-      continue;
-    }
-    if (ch === "{" || ch === "[") {
-      depth++;
-    } else if (ch === "}" || ch === "]") {
-      if (depth <= 1) return depth === 0 ? at : at + 1;
-      depth--;
-    } else if (depth === 0 && (ch === "," || " \t\n\r".includes(ch))) {
-      return at;
-    }
-    at++;
-  }
-  return at;
-}
-
-/**
- * Returns the `[start, end)` source span of each value the top-level object
- * in `text` holds under `key`, comparing keys as `JSON.parse` decodes them.
- * `text` must already parse as a JSON object.
- */
-function topLevelValueSpans(text: string, key: string): [number, number][] {
-  const spans: [number, number][] = [];
-  let at = skipJsonWhitespace(text, 0) + 1;
-  for (;;) {
-    at = skipJsonWhitespace(text, at);
-    if (text.charAt(at) === "}") return spans;
-    const keyEnd = endOfJsonValue(text, at);
-    const name: unknown = JSON.parse(text.slice(at, keyEnd));
-    at = skipJsonWhitespace(text, keyEnd) + 1;
-    const valueStart = skipJsonWhitespace(text, at);
-    const valueEnd = endOfJsonValue(text, valueStart);
-    if (name === key) spans.push([valueStart, valueEnd]);
-    at = skipJsonWhitespace(text, valueEnd);
-    if (text.charAt(at) === ",") at++;
-  }
-}
-
-/**
- * Returns the params JSON `contextCreate` sends to the bridge: `paramsJson`
- * with the value of its top-level `capabilityRequirements`, a list of typed
- * {@link CapabilityRequirement}s, replaced by the wire-form JSON string
- * {@link encodeCapabilityRequirements} returns. Every other byte of
- * `paramsJson` reaches the bridge as the caller wrote it, so an integer
- * above 2^53 keeps its value.
+ * Returns the params JSON `contextCreate` sends to the bridge: `params` with
+ * its typed `capabilityRequirements` replaced by the wire-form JSON string
+ * {@link encodeCapabilityRequirements} returns and its typed
+ * `outletRegistrationPolicy` replaced by the wire form
+ * {@link encodeOutletRegistrationPolicy} returns. Every other member reaches
+ * the bridge as written, and the bridge refuses a member it does not read.
  *
- * Params JSON that does not parse to an object, or that names no
- * requirements, goes to the bridge unchanged, so the bridge reports its
- * other defects with its own codes.
- *
- * @throws ValidationError `SCP-VALID-7001` when `capabilityRequirements` is
- *   not a list, such as a JSON string of the wire form;
- *   {@link INVALID_REQUIREMENT_CODE} or `SCP-VALID-7001` for an entry
+ * @throws ValidationError `SCP-VALID-7000` when `params` is not an object or
+ *   its outlet registration policy is malformed; `SCP-VALID-7001` when
+ *   `capabilityRequirements` is not a list, such as a JSON string of the wire
+ *   form; {@link INVALID_REQUIREMENT_CODE} or `SCP-VALID-7001` for an entry
  *   {@link encodeCapabilityRequirements} refuses.
  */
-function encodeContextParamsJson(paramsJson: string): string {
-  let params: unknown;
-  try {
-    params = JSON.parse(paramsJson);
-  } catch {
-    return paramsJson;
-  }
+function encodeContextParams(params: ContextParams): string {
   if (params === null || typeof params !== "object" || Array.isArray(params)) {
-    return paramsJson;
+    throw new ValidationError(
+      `contextCreate() params must be a ContextParams object, got ${describeArgument(params)}`,
+      "SCP-VALID-7000",
+    );
   }
-  let encoded = paramsJson;
-  // Right to left, so each replacement leaves the earlier spans in place.
-  for (const [start, end] of topLevelValueSpans(
-    paramsJson,
-    CAPABILITY_REQUIREMENTS_FIELD,
-  ).reverse()) {
-    // Only the requirements are parsed: they are typed SDK values, which
-    // encodeCapabilityRequirements reads as JavaScript values.
-    const requirements: unknown = JSON.parse(paramsJson.slice(start, end));
-    if (requirements === null) continue;
-    if (!Array.isArray(requirements)) {
+  const { capabilityRequirements, outletRegistrationPolicy, ...rest } = params;
+  const wire: Record<string, unknown> = { ...rest };
+  if (capabilityRequirements !== undefined && capabilityRequirements !== null) {
+    if (!Array.isArray(capabilityRequirements)) {
       throw new ValidationError(
-        `contextCreate() params.capabilityRequirements must be a list of CapabilityRequirement, got ${JSON.stringify(requirements)}`,
+        `contextCreate() params.capabilityRequirements must be a list of CapabilityRequirement, got ${JSON.stringify(capabilityRequirements)}`,
         "SCP-VALID-7001",
       );
     }
-    encoded = `${encoded.slice(0, start)}${JSON.stringify(encodeCapabilityRequirements(requirements))}${encoded.slice(end)}`;
+    wire.capabilityRequirements = encodeCapabilityRequirements(capabilityRequirements);
   }
-  return encoded;
+  if (outletRegistrationPolicy !== undefined && outletRegistrationPolicy !== null) {
+    wire.outletRegistrationPolicy = encodeOutletRegistrationPolicy(outletRegistrationPolicy);
+  }
+  return JSON.stringify(wire);
 }
 
 /** Returns the bridge handle of a `TransportManager`, or throws `SCP-VALID-7005`. */
@@ -1965,22 +1889,23 @@ export class SCP {
   // ───────────────────────────────────────────────────────────────────────
 
   /**
-   * Creates a context owned by `identity` from `paramsJson`, the JSON of a
-   * {@link ContextParams}.
+   * Creates a context owned by `identity` from `params`.
    *
-   * The SDK encodes `capabilityRequirements` itself, from the typed
-   * {@link CapabilityRequirement}s, to the bridge's wire form.
+   * The SDK writes the bridge's JSON itself: it encodes the typed
+   * {@link CapabilityRequirement}s and the typed outlet registration policy
+   * to their wire forms.
    *
    * @throws ValidationError `SCP-VALID-7005` when `identity` is not an
    *   `Identity` this SDK returned; {@link INVALID_REQUIREMENT_CODE} for a
    *   `ChallengeVerified` requirement with no trusted verifier;
    *   `SCP-VALID-7001` when `capabilityRequirements` is not a list of typed
-   *   requirements. The bridge refuses other malformed params with its own
-   *   codes.
+   *   requirements; `SCP-VALID-7000` for a member the bridge does not read,
+   *   such as a misspelled one, and for a missing required member. The
+   *   bridge refuses other malformed params with its own codes.
    */
-  async contextCreate(identity: Identity, paramsJson: string): Promise<Context> {
+  async contextCreate(identity: Identity, params: ContextParams): Promise<Context> {
     const rawIdentity = identityHandle("contextCreate", "identity", identity);
-    const bridgeParamsJson = encodeContextParamsJson(paramsJson);
+    const bridgeParamsJson = encodeContextParams(params);
     try {
       const raw = await (
         this.#native.contextCreate as (id: unknown, p: string) => Promise<unknown>
