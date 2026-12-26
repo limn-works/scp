@@ -40,12 +40,15 @@ use std::sync::{Arc, PoisonError, RwLock, Weak};
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use scp_clock::Clock;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+#[cfg(test)]
+use tokio::sync::mpsc;
+use tokio::sync::{broadcast, oneshot, watch};
 use tokio_util::task::TaskTracker;
 
 use super::actor::{
-    self, ActorExit, NoAnswer, PendingStart, RunningContextActor, StartRefused, StopFailure, Unsent,
+    self, ActorExit, NoAnswer, PendingStart, RunningContextActor, StartRefused, StopFailure,
 };
+#[cfg(test)]
 use super::commands::RunningContextCommand;
 use super::domain::{
     RunningContextDeps, RunningContextDomain, RunningContextReopen, RunningContextState,
@@ -181,10 +184,16 @@ impl ExitReport {
 enum Phase {
     /// The actor runs and takes commands.
     Live {
+        /// The mailbox's sender. Only the test command uses the mailbox, so
+        /// a production build keeps no sender, and its actor waits on its
+        /// stop signal alone.
+        #[cfg(test)]
         inbox: mpsc::Sender<RunningContextCommand>,
-        /// Whether a stop or the drain has claimed it: set before `Stop` is
-        /// sent, so a later stop awaits the first one's outcome.
-        stopping: bool,
+        /// The actor's stop signal until a stop or the drain claims it: the
+        /// first claim takes it and fires it, which never waits and never
+        /// fails for capacity, and a later claim awaits the first one's
+        /// outcome.
+        stop: Option<oneshot::Sender<()>>,
     },
     /// The actor crashed, and its watchdog is respawning it.
     Respawning,
@@ -197,16 +206,13 @@ struct Registered {
     /// never removes a later registration of the same genesis hash.
     instance: u64,
     phase: Phase,
-    /// The only sender of the context's outcome, which its watchdog
-    /// publishes once it has removed this entry.
-    published: watch::Sender<Option<ExitReport>>,
+    /// The context's outcome, which its watchdog publishes once it has
+    /// removed this entry.
+    outcome: Outcome,
 }
 
-/// A stop that claimed a registered context, ready to send and await.
+/// A stop that claimed a registered context, ready to await its outcome.
 struct ClaimedStop {
-    instance: u64,
-    /// `Some` when this stop sends `Stop`; `None` when an earlier stop did.
-    inbox: Option<mpsc::Sender<RunningContextCommand>>,
     exit: watch::Receiver<Option<ExitReport>>,
 }
 
@@ -218,9 +224,9 @@ enum Unclaimed {
     Respawning(watch::Receiver<Option<ExitReport>>),
 }
 
-/// A respawn's actor, spawned.
+/// An actor, spawned, with the live phase that reaches it.
 struct SpawnedActor {
-    inbox: mpsc::Sender<RunningContextCommand>,
+    live: Phase,
     join: tokio::task::JoinHandle<ActorExit>,
     started: Arc<AtomicBool>,
 }
@@ -237,7 +243,47 @@ enum Respawn {
     /// The drain began first: the reopened store was ended with this
     /// outcome and no actor started.
     RefusedByDrain(Result<(), StopFailure>),
+    /// Every outside handle to the host dropped before the respawn spawned
+    /// its actor; the reopened store was ended.
+    HostGone,
 }
+
+mod outcome {
+    //! The publisher of a registered context's outcome, private to this
+    //! module so that only an owner of the publisher can publish.
+
+    use tokio::sync::watch;
+
+    use super::ExitReport;
+
+    /// The only sender of a registered context's outcome. Publishing takes
+    /// it by value, so only the owner of a registry entry removed from the
+    /// registry publishes; a borrow of a registered entry only subscribes.
+    #[derive(Debug)]
+    pub(super) struct Outcome {
+        sender: watch::Sender<Option<ExitReport>>,
+    }
+
+    impl Outcome {
+        /// A publisher with no outcome yet, and its first subscriber.
+        pub(super) fn new() -> (Self, watch::Receiver<Option<ExitReport>>) {
+            let (sender, receiver) = watch::channel(None);
+            (Self { sender }, receiver)
+        }
+
+        /// A subscriber of the outcome.
+        pub(super) fn subscribe(&self) -> watch::Receiver<Option<ExitReport>> {
+            self.sender.subscribe()
+        }
+
+        /// Publishes `report` to every subscriber, then drops the sender.
+        pub(super) fn publish(self, report: ExitReport) {
+            self.sender.send_replace(Some(report));
+        }
+    }
+}
+
+use outcome::Outcome;
 
 /// The context host's runtime: one actor per running context, keyed by its
 /// store's genesis hash (module documentation above).
@@ -293,8 +339,9 @@ impl<D: RunningContextDomain> ContextHostSupervisor<D> {
     /// # Errors
     ///
     /// [`HostStartError::AlreadyRunning`] when a running context with this
-    /// genesis hash is registered, [`HostStartError::ActorCrashed`] while
-    /// its respawn runs, and [`HostStartError::HostShutDown`] once the drain
+    /// genesis hash is registered (a respawned actor included),
+    /// [`HostStartError::ActorCrashed`] while its respawn reopens its store,
+    /// and [`HostStartError::HostShutDown`] once the drain
     /// has begun; each ends the refused store first.
     /// [`HostStartError::Refused`] with the domain's refusal, after which the
     /// actor ended the store and exited, and no entry is left;
@@ -343,20 +390,19 @@ impl<D: RunningContextDomain> ContextHostSupervisor<D> {
     /// [`HostError::NotRunning`] when no running context with this genesis
     /// hash is registered and it has no crash on record;
     /// [`HostError::ContextPoisoned`] when it is poisoned;
-    /// [`HostError::ActorCrashed`] while its respawn runs and after its last
-    /// respawn failed; [`HostError::StopFailed`] when the flush or the close
+    /// [`HostError::ActorCrashed`] while its respawn reopens its store and
+    /// after its last respawn failed; [`HostError::StopFailed`] when the flush or the close
     /// failed, after which the actor exited and the store's keys dropped;
-    /// [`HostError::NotTaken`] when the mailbox stayed full, after which
-    /// nothing changed; [`HostError::Unanswered`] when the outcome did not
-    /// arrive within the reply timeout; [`HostError::ActorGone`] when the
-    /// actor panicked.
+    /// [`HostError::Unanswered`] when the outcome did not arrive within the
+    /// reply timeout after the stop signal fired; [`HostError::ActorGone`]
+    /// when the actor panicked.
     pub async fn dispatch_stop_context(&self, genesis_hash: [u8; 32]) -> Result<(), HostError> {
         let claimed = match self.claim_stop(genesis_hash) {
             Ok(claimed) => claimed,
             Err(Unclaimed::Respawning(_)) => return Err(HostError::ActorCrashed { genesis_hash }),
             Err(Unclaimed::Absent) => return Err(self.absent(genesis_hash)),
         };
-        self.finish_stop(genesis_hash, claimed).await
+        Self::finish_stop(genesis_hash, claimed).await
     }
 
     /// Drains the host for node shutdown (ADR-048 §5, as amended
@@ -388,14 +434,7 @@ impl<D: RunningContextDomain> ContextHostSupervisor<D> {
             .into_iter()
             .filter_map(|genesis_hash| match self.claim_stop(genesis_hash) {
                 Ok(claimed) => Some((genesis_hash, claimed)),
-                Err(Unclaimed::Respawning(exit)) => Some((
-                    genesis_hash,
-                    ClaimedStop {
-                        instance: 0,
-                        inbox: None,
-                        exit,
-                    },
-                )),
+                Err(Unclaimed::Respawning(exit)) => Some((genesis_hash, ClaimedStop { exit })),
                 Err(Unclaimed::Absent) => None,
             })
             .collect();
@@ -486,80 +525,37 @@ impl<D: RunningContextDomain> ContextHostSupervisor<D> {
     }
 
     /// Claims the registered context `genesis_hash` for a stop, under its
-    /// shard lock: the first claim marks it stopping and sends `Stop`; a
-    /// later claim awaits the first one's outcome.
+    /// shard lock: the first claim takes the actor's stop signal and fires
+    /// it; a later claim awaits the first one's outcome.
     fn claim_stop(&self, genesis_hash: [u8; 32]) -> Result<ClaimedStop, Unclaimed> {
         let mut entry = self
             .actors
             .get_mut(&genesis_hash)
             .ok_or(Unclaimed::Absent)?;
-        let Registered {
-            instance,
-            phase,
-            published,
-        } = &mut *entry;
-        let inbox = match phase {
-            Phase::Live { inbox, stopping } => {
-                if *stopping {
-                    None
-                } else {
-                    *stopping = true;
-                    Some(inbox.clone())
+        let Registered { phase, outcome, .. } = &mut *entry;
+        let exit = outcome.subscribe();
+        let claimed = match phase {
+            Phase::Live { stop, .. } => {
+                if let Some(stop) = stop.take() {
+                    // A send fails only when the actor already exited; its
+                    // watchdog publishes how.
+                    let _exited = stop.send(());
                 }
+                Ok(ClaimedStop { exit })
             }
-            Phase::Respawning => {
-                let respawning = Unclaimed::Respawning(published.subscribe());
-                drop(entry);
-                return Err(respawning);
-            }
-        };
-        let claimed = ClaimedStop {
-            instance: *instance,
-            inbox,
-            exit: published.subscribe(),
+            Phase::Respawning => Err(Unclaimed::Respawning(exit)),
         };
         drop(entry);
-        Ok(claimed)
+        claimed
     }
 
-    /// Sends a claimed stop's `Stop`, when it owes one, and awaits the
-    /// published outcome.
-    async fn finish_stop(
-        &self,
-        genesis_hash: [u8; 32],
-        claimed: ClaimedStop,
-    ) -> Result<(), HostError> {
-        let ClaimedStop {
-            instance,
-            inbox,
-            mut exit,
-        } = claimed;
-        if let Some(inbox) = inbox {
-            match actor::send(&inbox, RunningContextCommand::Stop).await {
-                Err(Unsent::Full) => {
-                    self.release_stop(genesis_hash, instance);
-                    return Err(HostError::NotTaken);
-                }
-                // A closed inbox means the actor has exited; its watchdog
-                // publishes how.
-                Ok(()) | Err(Unsent::Closed) => {}
-            }
-        }
+    /// Awaits a claimed stop's published outcome.
+    async fn finish_stop(genesis_hash: [u8; 32], claimed: ClaimedStop) -> Result<(), HostError> {
+        let ClaimedStop { mut exit } = claimed;
         match await_exit(&mut exit).await {
             Ok(report) => report.stop_outcome(genesis_hash),
             Err(NoAnswer::Late) => Err(HostError::Unanswered),
             Err(NoAnswer::Dropped) => Err(HostError::ActorGone),
-        }
-    }
-
-    /// Clears the stopping mark of a stop whose `Stop` was not taken, so a
-    /// later stop sends one.
-    fn release_stop(&self, genesis_hash: [u8; 32], instance: u64) {
-        if let Some(mut entry) = self.actors.get_mut(&genesis_hash)
-            && entry.instance == instance
-            && let Phase::Live { stopping, .. } = &mut entry.phase
-        {
-            *stopping = false;
         }
     }
 
@@ -572,12 +568,11 @@ impl<D: RunningContextDomain> ContextHostSupervisor<D> {
         progress: watch::Sender<DrainProgress>,
     ) -> DrainReport {
         let progress = &progress;
-        let host = &self;
         futures::future::join_all(
             claims
                 .into_iter()
                 .map(|(genesis_hash, claimed)| async move {
-                    let outcome = host.drain_one(genesis_hash, claimed).await;
+                    let outcome = Self::drain_one(genesis_hash, claimed).await;
                     progress.send_modify(|heard| {
                         heard.pending.remove(&genesis_hash);
                         if let Err(error) = outcome {
@@ -598,22 +593,8 @@ impl<D: RunningContextDomain> ContextHostSupervisor<D> {
     /// Stops one context for the drain. The drain waits without the reply
     /// timeout, because its caller's deadline bounds it; a context that was
     /// no longer running is not a failure.
-    async fn drain_one(
-        &self,
-        genesis_hash: [u8; 32],
-        claimed: ClaimedStop,
-    ) -> Result<(), HostError> {
-        let ClaimedStop {
-            instance,
-            inbox,
-            mut exit,
-        } = claimed;
-        if let Some(inbox) = inbox
-            && actor::send(&inbox, RunningContextCommand::Stop).await == Err(Unsent::Full)
-        {
-            self.release_stop(genesis_hash, instance);
-            return Err(HostError::NotTaken);
-        }
+    async fn drain_one(genesis_hash: [u8; 32], claimed: ClaimedStop) -> Result<(), HostError> {
+        let ClaimedStop { mut exit } = claimed;
         let report = exit
             .wait_for(Option::is_some)
             .await
@@ -663,18 +644,18 @@ impl<D: RunningContextDomain> ContextHostSupervisor<D> {
             .crash_records
             .remove(&genesis_hash)
             .map(|(_, record)| record);
-        let (inbox, mailbox) = actor::mailbox();
-        let (published, exit) = watch::channel(None);
+        let (outcome, exit) = Outcome::new();
         let instance = self.next_instance.fetch_add(1, Ordering::Relaxed);
+        let SpawnedActor {
+            live,
+            join,
+            started,
+        } = self.spawn_actor(store, start);
         drop(vacant.insert(Registered {
             instance,
-            phase: Phase::Live {
-                inbox,
-                stopping: false,
-            },
-            published,
+            phase: live,
+            outcome,
         }));
-        let (join, started) = self.spawn_actor(store, mailbox, start);
         let watchdog = Watchdog {
             host: Arc::downgrade(self),
             genesis_hash,
@@ -686,25 +667,36 @@ impl<D: RunningContextDomain> ContextHostSupervisor<D> {
         Ok(exit)
     }
 
-    /// Spawns an actor over `store` with its start. The caller holds the
-    /// spawn gate's read lock.
-    fn spawn_actor(
-        &self,
-        store: ContextSealedStorage,
-        mailbox: mpsc::Receiver<RunningContextCommand>,
-        start: PendingStart<D>,
-    ) -> (tokio::task::JoinHandle<ActorExit>, Arc<AtomicBool>) {
+    /// Spawns an actor over `store` with its start, with a new mailbox and
+    /// stop signal, and returns the live phase that holds the stop signal.
+    /// The caller holds the spawn gate's read lock.
+    fn spawn_actor(&self, store: ContextSealedStorage, start: PendingStart<D>) -> SpawnedActor {
         let genesis_hash = *store.genesis_hash();
         let started = Arc::new(AtomicBool::new(false));
+        let (inbox, mailbox) = actor::mailbox();
+        let (stop, stop_signal) = oneshot::channel();
         let actor = RunningContextActor::new(
             Arc::clone(&self.domain),
             RunningContextDeps::new(store, Arc::clone(&self.clock)),
             RunningContextState::new(genesis_hash),
             mailbox,
+            stop_signal,
             self.events.clone(),
             Arc::clone(&started),
         );
-        (self.tracker.spawn(actor.run(start)), started)
+        // A production build has no command, so it drops the mailbox's
+        // sender here; the actor then waits on its stop signal alone.
+        #[cfg(not(test))]
+        drop(inbox);
+        SpawnedActor {
+            live: Phase::Live {
+                #[cfg(test)]
+                inbox,
+                stop: Some(stop),
+            },
+            join: self.tracker.spawn(actor.run(start)),
+            started,
+        }
     }
 
     /// Marks the registration `instance` of `genesis_hash` as respawning,
@@ -721,14 +713,8 @@ impl<D: RunningContextDomain> ContextHostSupervisor<D> {
         let Some(mut entry) = self.actors.get_mut(&genesis_hash) else {
             return false;
         };
-        let crash = entry.instance == instance
-            && matches!(
-                entry.phase,
-                Phase::Live {
-                    stopping: false,
-                    ..
-                }
-            );
+        let crash =
+            entry.instance == instance && matches!(entry.phase, Phase::Live { stop: Some(_), .. });
         if crash {
             entry.phase = Phase::Respawning;
         }
@@ -754,21 +740,26 @@ impl<D: RunningContextDomain> ContextHostSupervisor<D> {
 
     /// Respawns the crashed registration `instance` of `genesis_hash`
     /// through a `Resume` start: reopens its store, checks that the store is
-    /// the crashed context's, spawns a new actor under the same entry, and
-    /// awaits its start. Every refused or reopened store is ended here or by
-    /// the actor.
-    async fn respawn(&self, genesis_hash: [u8; 32], instance: u64) -> Respawn {
-        let RunningContextStart { store, input } = match self.reopen.reopen(genesis_hash).await {
-            Ok(start) => start,
-            Err(refusal) => {
-                tracing::error!(
-                    actor_kind = "running_context",
-                    genesis_hash = hex::encode(genesis_hash),
-                    error = %refusal,
-                    "running context respawn: the store's reopen was refused"
-                );
-                return Respawn::Failed;
-            }
+    /// the crashed context's, spawns a new actor and makes the same entry
+    /// live with it before the actor can report `Started`, and awaits its
+    /// start. A stop or the drain that claims the entry from then on stops
+    /// the respawned actor. The reopen and the start's reply are each bounded
+    /// by [`RESPAWN_BOUND`], and an elapsed bound is a failed respawn. The
+    /// respawn holds the host only through `host`, a `Weak`, and upgrades it
+    /// only for the synchronous steps, so dropping every outside handle to
+    /// the host during a respawn drops the host. Every refused, reopened or
+    /// late store is ended here or by its actor.
+    async fn respawn(
+        host: &Weak<Self>,
+        reopen: Arc<dyn RunningContextReopen<D>>,
+        tracker: TaskTracker,
+        genesis_hash: [u8; 32],
+        instance: u64,
+    ) -> Respawn {
+        let Some(RunningContextStart { store, input }) =
+            Self::reopen_bounded(reopen, &tracker, genesis_hash).await
+        else {
+            return Respawn::Failed;
         };
         if *store.genesis_hash() != genesis_hash {
             let store_genesis = hex::encode(store.genesis_hash());
@@ -783,26 +774,26 @@ impl<D: RunningContextDomain> ContextHostSupervisor<D> {
             return Respawn::Failed;
         }
         let (reply, answer) = oneshot::channel();
-        let SpawnedActor {
-            inbox,
-            join,
-            started,
-        } = match self.spawn_unless_draining(store, PendingStart { input, reply }) {
+        let Some(live) = host.upgrade() else {
+            let lock = lock_after(&store.end().await);
+            tracing::error!(
+                actor_kind = "running_context",
+                genesis_hash = hex::encode(genesis_hash),
+                ?lock,
+                "running context respawn: the context host dropped before the respawn spawned"
+            );
+            return Respawn::HostGone;
+        };
+        let spawned =
+            live.spawn_live_unless_draining(store, PendingStart { input, reply }, instance);
+        drop(live);
+        let (join, started) = match spawned {
             Ok(spawned) => spawned,
             Err(store) => return Respawn::RefusedByDrain(stop_after_drain(store.end().await)),
         };
-        match answer.await {
-            Ok(Ok(())) => {
-                if self.go_live(genesis_hash, instance, inbox.clone()) {
-                    // The drain began during the respawn's start, and awaits
-                    // this context's end: stop what the respawn started. A
-                    // fresh mailbox has room, and a closed one means the
-                    // actor already exited, which the watchdog reads next.
-                    let _sent_or_exited = actor::send(&inbox, RunningContextCommand::Stop).await;
-                }
-                Respawn::Running { join, started }
-            }
-            Ok(Err(StartRefused { refusal, end })) => {
+        match tokio::time::timeout(RESPAWN_BOUND, answer).await {
+            Ok(Ok(Ok(()))) => Respawn::Running { join, started },
+            Ok(Ok(Err(StartRefused { refusal, end }))) => {
                 tracing::error!(
                     actor_kind = "running_context",
                     genesis_hash = hex::encode(genesis_hash),
@@ -815,23 +806,94 @@ impl<D: RunningContextDomain> ContextHostSupervisor<D> {
                 let _refused_exit = join.await;
                 Respawn::Failed
             }
-            Err(_panicked) => {
+            Ok(Err(_panicked)) => {
                 // The actor ended its store and resumed its panic, which its
                 // join reports; the payload is not read.
                 let _panicked_exit = join.await;
                 Respawn::Failed
             }
+            Err(_elapsed) => {
+                tracing::error!(
+                    actor_kind = "running_context",
+                    genesis_hash = hex::encode(genesis_hash),
+                    "running context respawn: the Resume start did not answer within the respawn bound"
+                );
+                // Claiming the entry fires the late actor's stop signal: it
+                // stops once its start returns and ends its store, and its
+                // task stays tracked, so the drain awaits it. With the host
+                // gone, the entry dropped with it, and the dropped signal
+                // ends the actor the same way.
+                if let Some(live) = host.upgrade() {
+                    drop(live.claim_stop(genesis_hash));
+                }
+                Respawn::Failed
+            }
         }
     }
 
-    /// Spawns a respawn's actor under the spawn gate's read lock, or hands
-    /// `store` back when the drain has begun. Synchronous, so the lock is
-    /// never held across an `.await`.
-    fn spawn_unless_draining(
+    /// Reopens the store of `genesis_hash` on a tracked task, bounded by
+    /// [`RESPAWN_BOUND`]. `None` is a failed reopen: refused, panicked, or
+    /// late, in which case a tracked task ends the store when it arrives.
+    async fn reopen_bounded(
+        reopen: Arc<dyn RunningContextReopen<D>>,
+        tracker: &TaskTracker,
+        genesis_hash: [u8; 32],
+    ) -> Option<RunningContextStart<D>> {
+        let mut reopening = tracker.spawn(async move { reopen.reopen(genesis_hash).await });
+        match tokio::time::timeout(RESPAWN_BOUND, &mut reopening).await {
+            Ok(Ok(Ok(start))) => Some(start),
+            Ok(Ok(Err(refusal))) => {
+                tracing::error!(
+                    actor_kind = "running_context",
+                    genesis_hash = hex::encode(genesis_hash),
+                    error = %refusal,
+                    "running context respawn: the store's reopen was refused"
+                );
+                None
+            }
+            Ok(Err(join_error)) => {
+                tracing::error!(
+                    actor_kind = "running_context",
+                    genesis_hash = hex::encode(genesis_hash),
+                    failure = ?JoinFailure::from_join_error(&join_error),
+                    "running context respawn: the store's reopen did not return; payload intentionally not logged"
+                );
+                None
+            }
+            Err(_elapsed) => {
+                tracing::error!(
+                    actor_kind = "running_context",
+                    genesis_hash = hex::encode(genesis_hash),
+                    "running context respawn: the store's reopen did not answer within the respawn bound"
+                );
+                drop(tracker.spawn(async move {
+                    if let Ok(Ok(late)) = reopening.await {
+                        let lock = lock_after(&late.store.end().await);
+                        tracing::error!(
+                            actor_kind = "running_context",
+                            genesis_hash = hex::encode(genesis_hash),
+                            ?lock,
+                            "running context respawn: a late reopened store was ended"
+                        );
+                    }
+                }));
+                None
+            }
+        }
+    }
+
+    /// Spawns a respawn's actor and makes the registration `instance` of
+    /// its genesis hash live with it, under the spawn gate's read lock and
+    /// the entry's shard lock, or hands `store` back when the drain has
+    /// begun. The entry is live before the actor runs, so no `Started` of a
+    /// respawn precedes it. Synchronous, so no lock is held across an
+    /// `.await`.
+    fn spawn_live_unless_draining(
         &self,
         store: ContextSealedStorage,
         start: PendingStart<D>,
-    ) -> Result<SpawnedActor, ContextSealedStorage> {
+        instance: u64,
+    ) -> Result<(tokio::task::JoinHandle<ActorExit>, Arc<AtomicBool>), ContextSealedStorage> {
         let gate = self
             .spawn_gate
             .read()
@@ -840,39 +902,26 @@ impl<D: RunningContextDomain> ContextHostSupervisor<D> {
             drop(gate);
             return Err(store);
         }
-        let (inbox, mailbox) = actor::mailbox();
-        let (join, started) = self.spawn_actor(store, mailbox, start);
-        drop(gate);
-        Ok(SpawnedActor {
-            inbox,
+        let genesis_hash = *store.genesis_hash();
+        // Only the watchdog running this respawn removes the entry, so it
+        // is still this registration's.
+        let Some(mut entry) = self
+            .actors
+            .get_mut(&genesis_hash)
+            .filter(|entry| entry.instance == instance)
+        else {
+            drop(gate);
+            return Err(store);
+        };
+        let SpawnedActor {
+            live,
             join,
             started,
-        })
-    }
-
-    /// Makes a respawned registration live again with `inbox`. When the drain
-    /// began meanwhile, marks it stopping and returns `true`.
-    fn go_live(
-        &self,
-        genesis_hash: [u8; 32],
-        instance: u64,
-        inbox: mpsc::Sender<RunningContextCommand>,
-    ) -> bool {
-        let gate = self
-            .spawn_gate
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let draining = *gate;
-        if let Some(mut entry) = self.actors.get_mut(&genesis_hash)
-            && entry.instance == instance
-        {
-            entry.phase = Phase::Live {
-                inbox,
-                stopping: draining,
-            };
-        }
+        } = self.spawn_actor(store, start);
+        entry.phase = live;
+        drop(entry);
         drop(gate);
-        draining
+        Ok((join, started))
     }
 
     /// Removes the entry of `genesis_hash` when it is still the registration
@@ -896,7 +945,7 @@ impl<D: RunningContextDomain> ContextHostSupervisor<D> {
             );
         }
         let event = report.event(genesis_hash);
-        removed.published.send_replace(Some(report));
+        removed.outcome.publish(report);
         let _no_subscriber = self.events.send(event);
     }
 }
@@ -955,6 +1004,11 @@ fn stop_after_drain(end: StoreEnd) -> Result<(), StopFailure> {
         }),
     }
 }
+
+/// The bound on each step of a respawn that awaits code outside the host:
+/// the store's reopen and the `Resume` start's reply, the bound a user
+/// start's reply has.
+pub(super) const RESPAWN_BOUND: std::time::Duration = REPLY_TIMEOUT;
 
 /// Awaits the published outcome of an actor's exit, bounding the wait by
 /// [`REPLY_TIMEOUT`].
@@ -1029,7 +1083,28 @@ impl<D: RunningContextDomain> Watchdog<D> {
                 genesis_hash: self.genesis_hash,
                 poisoned: false,
             });
-            match host.respawn(self.genesis_hash, self.instance).await {
+            let reopen = Arc::clone(&host.reopen);
+            let tracker = host.tracker.clone();
+            // The respawn awaits with no strong reference to the host
+            // (ADR-049 Decision 16, item 4).
+            drop(host);
+            let respawned = ContextHostSupervisor::respawn(
+                &self.host,
+                reopen,
+                tracker,
+                self.genesis_hash,
+                self.instance,
+            )
+            .await;
+            let Some(host) = self.host.upgrade() else {
+                tracing::error!(
+                    actor_kind = "running_context",
+                    genesis_hash = hex::encode(self.genesis_hash),
+                    "running context respawn ended after its context host dropped"
+                );
+                return;
+            };
+            match respawned {
                 Respawn::Running {
                     join: respawned,
                     started: respawned_started,
@@ -1061,6 +1136,9 @@ impl<D: RunningContextDomain> Watchdog<D> {
                     );
                     return;
                 }
+                // The host is gone, so the upgrade above failed; this arm
+                // keeps the match exhaustive.
+                Respawn::HostGone => return,
             }
         }
     }
@@ -1071,7 +1149,7 @@ fn exit_report(outcome: Result<ActorExit, tokio::task::JoinError>) -> ExitReport
     match outcome {
         Ok(ActorExit::StartRefused) => ExitReport::StartRefused,
         Ok(ActorExit::Stopped(outcome)) => ExitReport::Stopped(outcome),
-        Ok(ActorExit::InboxClosed) => ExitReport::Exited { panicked: false },
+        Ok(ActorExit::Abandoned) => ExitReport::Exited { panicked: false },
         Err(error) => ExitReport::Exited {
             panicked: JoinFailure::from_join_error(&error) == JoinFailure::Panicked,
         },

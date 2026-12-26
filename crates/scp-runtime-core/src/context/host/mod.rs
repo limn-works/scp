@@ -17,7 +17,8 @@
 //!   └─ actor → RunningContextDomain::start(input)
 //!        (scp-runtime-lifecycle's RunningContextHandler) → HostEvent::Started
 //! ContextHostSupervisor::dispatch_stop_context(genesis_hash)
-//!   └─ Stop command → actor → RunningContextDomain::flush → store end
+//!   └─ stop signal, outside the mailbox → actor → RunningContextDomain::flush
+//!      → store end
 //!   └─ watchdog removes the entry, publishes the outcome,
 //!      HostEvent::StoppedByHost or HostEvent::StopFailed
 //! ContextHostSupervisor::drain_with_deadline(deadline, on_late)
@@ -25,7 +26,8 @@
 //!      awaits every task
 //! watchdog, on a crash (a panic after the start, before any stop)
 //!   └─ CrashWindow::record → HostEvent::Crashed; below the threshold
-//!      RunningContextReopen::reopen → a new actor's `Resume` start
+//!      RunningContextReopen::reopen → a new actor's `Resume` start, each
+//!      bounded by the reply timeout, holding the host only as a Weak
 //! ```
 //!
 //! A started running context is one actor that owns its open sealed store

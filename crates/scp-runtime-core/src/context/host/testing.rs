@@ -58,6 +58,13 @@ impl TestStoreHost {
         })
     }
 
+    /// The connection fence every store this custody creates or opens is
+    /// tracked by, so a test can begin the fence's exit.
+    #[must_use]
+    pub const fn fence(&self) -> &ConnectionFence {
+        &self.fence
+    }
+
     fn config(&self, path: &Path, genesis_hash: [u8; 32]) -> ContextStoreConfig {
         ContextStoreConfig {
             path: path.to_path_buf(),

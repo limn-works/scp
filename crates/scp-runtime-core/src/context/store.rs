@@ -99,8 +99,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+use self::sealed::{Closing, SealedStore, StorageKey, StoredWrap};
 pub use self::sealed::{ContextStoreError, FreshStorageKey, ObjectKind, WRITE_BOUND};
-use self::sealed::{SealedStore, StorageKey, StoredWrap};
 use crate::crypto::wrapping::{KeyAgreementCustody, custody_bounded};
 
 mod sealed;
@@ -297,7 +297,8 @@ enum Body {
     Closed,
     /// The body is on a blocking task, or was lost with one that panicked
     /// or was cancelled, which reported [`ContextStoreError::BlockingTaskFailed`]
-    /// once.
+    /// once, or dropped after a close that leaked its connection with its
+    /// file lock.
     Lost,
 }
 
@@ -546,18 +547,23 @@ impl ContextSealedStorage {
     /// # Errors
     ///
     /// [`ContextStoreError::WalNotTruncated`] and the `SQLite` errors of the
-    /// truncate, and [`ContextStoreError::Connection`] when `SQLite` refuses
-    /// the close, after each of which the store stays open with its body;
+    /// truncate, after each of which the store stays open with its body;
+    /// [`ContextStoreError::Connection`] when `SQLite` refuses the close or
+    /// the connection fence has begun the process's exit, after which the
+    /// connection is leaked with its file lock and the body has dropped;
     /// [`ContextStoreError::StoreClosed`] on a handle a panicked or
-    /// cancelled operation lost; and [`ContextStoreError::BlockingTaskFailed`].
+    /// cancelled operation lost, or a close leaked; and
+    /// [`ContextStoreError::BlockingTaskFailed`].
     pub async fn close(&mut self) -> Result<(), ContextStoreError> {
         #[cfg(feature = "testing")]
         if let Some(probe) = self.probe.as_mut()
             && probe.note_close()
         {
-            return self.close_with(|_| Err(CloseProbe::armed_failure())).await;
+            return self
+                .close_with(|body| Closing::Kept(body, CloseProbe::armed_failure()))
+                .await;
         }
-        self.close_with(|body| body.close()).await
+        self.close_with(SealedStore::close).await
     }
 
     /// Ends the store: runs [`Self::close`], and when that close fails, ends
@@ -589,26 +595,29 @@ impl ContextSealedStorage {
                 }
             }
             Body::Closed => StoreLock::Released,
-            // The body dropped with a panicked or cancelled operation, which
-            // reported nothing of how its connection ended.
+            // The close leaked the connection with its lock, or the body
+            // dropped with a panicked or cancelled operation, which reported
+            // nothing of how its connection ended.
             Body::Lost => StoreLock::HeldUntilProcessExit,
         }
     }
 
-    /// [`Self::close`], with `close` closing the body's connection. On its
-    /// success the body drops on the blocking pool and the handle becomes
-    /// [`Body::Closed`]; on its failure the handle keeps the body.
+    /// [`Self::close`], with `close` ending the body on the blocking pool.
+    /// A close that ended the connection leaves the handle [`Body::Closed`];
+    /// one that kept it leaves the body; one that leaked it leaves
+    /// [`Body::Lost`], which [`Self::end`] reports as a held lock.
     async fn close_with(
         &mut self,
-        close: impl FnOnce(&mut SealedStore) -> Result<(), ContextStoreError> + Send + 'static,
+        close: impl FnOnce(Box<SealedStore>) -> Closing + Send + 'static,
     ) -> Result<(), ContextStoreError> {
         self.take_back().await?;
         if matches!(self.body, Body::Closed) {
             return Ok(());
         }
-        self.hand_off(move |mut body| match close(&mut body) {
-            Ok(()) => (Body::Closed, Ok(())),
-            Err(error) => (Body::Open(body), Err(error)),
+        self.hand_off(move |body| match close(body) {
+            Closing::Closed => (Body::Closed, Ok(())),
+            Closing::Kept(body, error) => (Body::Open(body), Err(error)),
+            Closing::Leaked(error) => (Body::Lost, Err(error)),
         })
         .await
     }
@@ -634,18 +643,38 @@ impl ContextSealedStorage {
 }
 
 impl Drop for ContextSealedStorage {
-    /// Drops an open body on the blocking pool when a tokio runtime is
-    /// current, because its connection's close runs `SQLite` file work (a
-    /// write-ahead-log checkpoint), which no async worker thread runs; with
-    /// no runtime current, it drops here. This covers a handle dropped open:
-    /// a panic that unwinds its owner, or a future dropped before it ended
-    /// the store.
+    /// Drops an open body, and the body an operation's task holds, on the
+    /// blocking pool when a tokio runtime is current, because a
+    /// connection's close runs `SQLite` file work (a write-ahead-log
+    /// checkpoint), which no async worker thread runs. A dropped
+    /// `JoinHandle` of a finished task drops the task's output on the
+    /// dropping thread, so a spawned task awaits an operation's task and
+    /// drops the body it returns on the blocking pool. With no runtime
+    /// current, the open body drops here and the operation's task keeps its
+    /// output. This covers a handle dropped open: a panic that unwinds its
+    /// owner, or a future dropped before it ended the store, with or without
+    /// an operation in flight.
     fn drop(&mut self) {
-        if let Body::Open(body) = std::mem::replace(&mut self.body, Body::Closed) {
-            match tokio::runtime::Handle::try_current() {
-                Ok(runtime) => drop(runtime.spawn_blocking(move || drop(body))),
-                Err(_) => drop(body),
-            }
+        let open = match std::mem::replace(&mut self.body, Body::Closed) {
+            Body::Open(body) => Some(body),
+            Body::Closed | Body::Lost => None,
+        };
+        let in_flight = self.in_flight.take();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            drop(open);
+            drop(in_flight);
+            return;
+        };
+        if let Some(body) = open {
+            drop(runtime.spawn_blocking(move || drop(body)));
+        }
+        if let Some(task) = in_flight {
+            drop(runtime.spawn(async move {
+                // A task that panicked or was cancelled has no body to drop.
+                if let Ok(body) = task.await {
+                    drop(tokio::task::spawn_blocking(move || drop(body)));
+                }
+            }));
         }
     }
 }

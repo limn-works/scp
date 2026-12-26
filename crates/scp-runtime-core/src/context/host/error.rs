@@ -1,10 +1,9 @@
 //! The context host's errors.
 //!
 //! No variant carries a key or a decrypted value; a store error carries only
-//! what `ContextStoreError` carries. A delivery failure says whether the
-//! command reached the actor: [`HostError::NotTaken`] means nothing
-//! happened, and a retry is safe; `Unanswered` means the actor took the
-//! command and its outcome arrives as a [`HostEvent`](super::HostEvent);
+//! what `ContextStoreError` carries. A stop always reaches the actor,
+//! because its signal travels outside the mailbox: `Unanswered` means the
+//! signal fired and the outcome arrives as a [`HostEvent`](super::HostEvent);
 //! `ActorGone` means the actor panicked before it reported an outcome.
 
 use std::sync::Arc;
@@ -28,8 +27,9 @@ pub enum HostStartError<R> {
     #[error("the context host is draining and starts no context")]
     HostShutDown,
 
-    /// A respawn of this context is running (ADR-049 Decision 10). The
-    /// refused store closed; a start after the respawn ends can succeed.
+    /// A respawn of this context is reopening its store (ADR-049 Decision
+    /// 10). The refused store closed; a start after the respawn ends can
+    /// succeed.
     #[error("context {} is respawning after a crash", hex::encode(genesis_hash))]
     ActorCrashed {
         /// The store's genesis hash.
@@ -106,9 +106,10 @@ pub enum HostError {
         genesis_hash: [u8; 32],
     },
 
-    /// The context's actor crashed and its respawn is running, or its last
-    /// respawn failed below the crash threshold (ADR-049 Decision 10). A
-    /// stop during a respawn can be retried once the respawn ends.
+    /// The context's actor crashed and its respawn is reopening its store,
+    /// or its last respawn failed below the crash threshold (ADR-049
+    /// Decision 10). A stop during a respawn can be retried once the respawn
+    /// has spawned its actor.
     #[error(
         "context {} crashed and is respawning or failed to respawn",
         hex::encode(genesis_hash)
@@ -130,15 +131,10 @@ pub enum HostError {
         genesis_hash: [u8; 32],
     },
 
-    /// The actor's mailbox stayed full for the send timeout: the stop did
-    /// not reach the actor, and a retry is safe.
-    #[error("the running context's actor did not take the command in time")]
-    NotTaken,
-
-    /// The actor took the stop and reported no outcome within the reply
+    /// The stop signal fired and no outcome was published within the reply
     /// timeout. Its outcome arrives as an event: `StoppedByHost`,
     /// `StopFailed`, or `ActorExited`.
-    #[error("the running context's actor took the stop and did not answer in time")]
+    #[error("the running context's actor was signalled to stop and did not answer in time")]
     Unanswered,
 
     /// The actor panicked before it reported the stop's outcome; the host
