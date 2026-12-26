@@ -861,6 +861,47 @@ pub struct ContextParams {
     pub parents: Vec<GenesisParent>,
 }
 
+/// The members of a context's parameters that governance changes after
+/// genesis.
+///
+/// §5.10 promotion sets `memory_scope` to `Full` and clears `ttl`, and an
+/// executed `ModifyPseudonymRotationPolicy` replaces `pseudonym_rotation`
+/// (ADR-031 amendment of 2026-10-12).
+///
+/// The genesis bytes `c` never change (spec 05 §5.12.3.5), so these values
+/// travel beside `c`: a snapshot stores them and restore applies them, and an
+/// invitation bundle carries them under its signature so a joiner holds the
+/// values in effect when it was invited (spec 05 §5.12.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovernedParams {
+    /// The memory scope in effect.
+    pub memory_scope: MemoryScope,
+    /// The TTL in effect; `None` for a context created without one or
+    /// promoted.
+    pub ttl: Option<Duration>,
+    /// The pseudonym rotation policy in effect.
+    pub pseudonym_rotation: Option<PseudonymRotationPolicy>,
+}
+
+impl GovernedParams {
+    /// The governed values of `params`.
+    #[must_use]
+    pub const fn of(params: &ContextParams) -> Self {
+        Self {
+            memory_scope: params.memory_scope,
+            ttl: params.ttl,
+            pseudonym_rotation: params.pseudonym_rotation,
+        }
+    }
+
+    /// Writes these values into `params`.
+    pub const fn apply_to(&self, params: &mut ContextParams) {
+        params.memory_scope = self.memory_scope;
+        params.ttl = self.ttl;
+        params.pseudonym_rotation = self.pseudonym_rotation;
+    }
+}
+
 /// The 32-byte `context_metadata_key` of a context's genesis parameters
 /// (spec 05 §5.12.3, spec 09 §9.10.4.B).
 ///

@@ -56,7 +56,7 @@ fn import_test_snapshot(
         context_id: context_id.to_owned(),
         creation_timestamp_secs: 1_700_000_000,
         state: ContextState::Active,
-        governed_params: scp_runtime_core::context::GovernedParams::of(&context_params),
+        governed_params: scp_protocol::context::GovernedParams::of(&context_params),
         context_params: scp_protocol::context::GenesisParams::encode(&context_params)
             .expect("genesis c"),
         membership: MembershipState::new(),
@@ -67,7 +67,6 @@ fn import_test_snapshot(
         registered_outlets: Vec::new(),
         outlet_interfaces: Vec::new(),
         threshold_value: 0,
-        capability_requirements: scp_protocol::trust::CapabilityRequirements::default(),
         pruning_policy: None,
         governance_model_config: None,
         economic_policy: None,

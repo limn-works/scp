@@ -249,13 +249,14 @@ pub fn context_params(state: &PerContextState) -> ContextParams {
     state.handle.params().clone()
 }
 
-/// Returns a clone of the context's live capability requirements, the
-/// Class-S governance field (spec 07 §7.3.4.4).
+/// Returns a clone of the context's capability requirements (spec 07
+/// §7.3.4.4): the list its genesis parameters `c` hold, which no
+/// `GovernanceAction` changes, read from the context's handle.
 #[must_use]
 pub fn capability_requirements(
     state: &PerContextState,
 ) -> scp_protocol::trust::CapabilityRequirements {
-    state.governance().class_s.capability_requirements.clone()
+    state.handle.params().capability_requirements.clone()
 }
 
 /// Returns a clone of the role state for a context.

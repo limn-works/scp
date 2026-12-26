@@ -742,9 +742,6 @@ fn strip_snapshot_for_public(snapshot: &ContextSnapshot) -> Result<ContextSnapsh
         read_exclusion_list: HashSet::new(),
         outlet_interfaces: Vec::new(),
         threshold_value: 0,
-        // Admission requirements are public context parameters (legibility
-        // before opt-in), so the public scope carries the live list.
-        capability_requirements: snapshot.capability_requirements.clone(),
         pruning_policy: None,
         governance_model_config: None,
         economic_policy: snapshot.economic_policy.clone(),
@@ -1097,9 +1094,9 @@ mod tests {
                 &ContextParams::for_test_by(&DID::from(TEST_CREATOR_DID)),
             )
             .expect("genesis c"),
-            governed_params: crate::context::GovernedParams::of(&ContextParams::for_test_by(
-                &DID::from(TEST_CREATOR_DID),
-            )),
+            governed_params: scp_protocol::context::GovernedParams::of(
+                &ContextParams::for_test_by(&DID::from(TEST_CREATOR_DID)),
+            ),
             membership: MembershipState::new(),
             role_state,
             event_log_merkle_root: [0u8; 32],
@@ -1108,7 +1105,6 @@ mod tests {
             registered_outlets: Vec::new(),
             outlet_interfaces: Vec::new(),
             threshold_value: 0,
-            capability_requirements: scp_protocol::trust::CapabilityRequirements::default(),
             pruning_policy: None,
             governance_model_config: None,
             economic_policy: None,

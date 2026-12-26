@@ -61,7 +61,9 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 
 use scp_protocol::context::params;
-use scp_protocol::context::{ContextError, ContextParams, ContextState, GenesisParams, transition};
+use scp_protocol::context::{
+    ContextError, ContextParams, ContextState, GenesisParams, GovernedParams, transition,
+};
 
 // §7.3.8: the caveat/CID coupling type the FFI bridges mint from the validated
 // invocation UCAN and thread into `Supervisor::invoke_outlet_with_economy`.
@@ -123,46 +125,6 @@ pub struct ContextHandle {
     /// the FFI mutating path (`transition_to` through `&self`) and the close
     /// path observe the same cell.
     inner: Arc<ArcSwap<ContextState>>,
-}
-
-/// The members of a context's parameters that governance changes after
-/// genesis.
-///
-/// §5.10 promotion sets `memory_scope` to `Full` and clears `ttl`, and an
-/// executed `ModifyPseudonymRotationPolicy` replaces `pseudonym_rotation`
-/// (ADR-031 amendment of 2026-10-12).
-///
-/// The genesis bytes `c` never change (spec 05 §5.12.3.5), so a snapshot
-/// stores these values beside `c` and restore applies them to the parameters
-/// `c` holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct GovernedParams {
-    /// The memory scope in effect.
-    pub memory_scope: params::MemoryScope,
-    /// The TTL in effect; `None` for a context created without one or
-    /// promoted.
-    pub ttl: Option<std::time::Duration>,
-    /// The pseudonym rotation policy in effect.
-    pub pseudonym_rotation: Option<params::PseudonymRotationPolicy>,
-}
-
-impl GovernedParams {
-    /// The governed values of `params`.
-    #[must_use]
-    pub const fn of(params: &ContextParams) -> Self {
-        Self {
-            memory_scope: params.memory_scope,
-            ttl: params.ttl,
-            pseudonym_rotation: params.pseudonym_rotation,
-        }
-    }
-
-    /// Writes these values into `params`.
-    pub const fn apply_to(&self, params: &mut ContextParams) {
-        params.memory_scope = self.memory_scope;
-        params.ttl = self.ttl;
-        params.pseudonym_rotation = self.pseudonym_rotation;
-    }
 }
 
 impl ContextHandle {

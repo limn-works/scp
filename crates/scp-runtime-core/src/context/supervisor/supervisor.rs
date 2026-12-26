@@ -16628,7 +16628,7 @@ impl Supervisor {
         proposer_signer: &crate::context::actor::signer::CommandSigner,
     ) -> Result<InviteMemberOutcome, ContextError> {
         use scp_protocol::context::governance::GovernanceAction;
-        use scp_protocol::context::{InvitationBundle, InvitationKeyMaterial};
+        use scp_protocol::context::{GovernedParams, InvitationBundle, InvitationKeyMaterial};
         use scp_protocol::crypto::envelope_seal;
 
         // 1. Live params — the authenticated authority source — and the
@@ -16808,6 +16808,7 @@ impl Supervisor {
                 welcome_message,
                 key_material,
                 context_params: genesis,
+                governed: GovernedParams::of(&params),
                 metadata_snapshot,
                 signature: Vec::new(),
             };
@@ -17207,10 +17208,13 @@ impl Supervisor {
         let context_id = bundle.context_id.clone();
         let creator_did = bundle.creator_did.clone();
         // The bundle's `c` bytes, which `InvitationBundle::from_wire_bytes`
-        // read with `ContextParams::from_wire` (spec 05 §5.12.3.5); the
-        // joiner keeps them unchanged and reads the parameters they hold.
+        // read with `GenesisParams::from_wire` (spec 05 §5.12.3.5); the joiner
+        // keeps them unchanged. The parameters it enforces are the ones `c`
+        // holds with the signed governed values applied, the inviter's live
+        // parameters when it built the bundle (spec 05 §5.12.3.1); the
+        // joiner's handle builds them from these two values.
         let genesis = bundle.context_params.clone();
-        let params = genesis.params().clone();
+        let governed = bundle.governed;
         // §5.12.3.1: the creator-signed bundle names the relays that host the
         // context; the joiner stores that set (PUSH-025).
         let relay_urls = bundle.relay_urls.clone();
@@ -17271,7 +17275,7 @@ impl Supervisor {
         // params may be §5.10-promoted, so it runs with `Existing` and skips
         // the template check.
         crate::context::params_validation::validate_params(
-            &params,
+            &bundle.params(),
             crate::context::params_validation::ParamsOrigin::Existing,
         )
         .map_err(|e| ContextError::CreationFailed(e.to_string()))?;
@@ -17416,7 +17420,10 @@ impl Supervisor {
                             .map_err(|e| e.to_string()),
                         &context_id,
                         creator_did.as_ref(),
-                        &params,
+                        // The binding reads the mode, ceiling, ceiling policy,
+                        // governance and parents, none a governed value, so
+                        // the genesis parameters answer it.
+                        genesis.params(),
                         deps.clock.now_secs(),
                         None,
                         "spawn-from-Welcome",
@@ -17461,6 +17468,7 @@ impl Supervisor {
                         WelcomeBundleFacts {
                             context_id: &context_id,
                             genesis: &genesis,
+                            governed,
                             creator_did: &creator_did,
                             relay_urls: &relay_urls,
                         },
@@ -17734,10 +17742,20 @@ impl Supervisor {
         let WelcomeBundleFacts {
             context_id,
             genesis,
+            governed,
             creator_did,
             relay_urls,
         } = bundle;
-        let params = genesis.params();
+        // The joiner's handle holds `c` unchanged and the governed values the
+        // inviter's bundle carried, so every reader of its parameters reads
+        // the values in effect, as a restore does.
+        let handle = crate::context::ContextHandle::restored(
+            context_id.to_owned(),
+            genesis.clone(),
+            &governed,
+        );
+        let params = handle.params().clone();
+        let params = &params;
 
         // NOTE: the reversible legible-param validations
         // (`check_version_compatibility` / `validate_governance_model`) are run by
@@ -17793,7 +17811,7 @@ impl Supervisor {
             created_at: deps.clock.now_secs(),
             creation_timestamp_secs,
             generation: 0,
-            handle: crate::context::ContextHandle::new(context_id.to_owned(), genesis.clone()),
+            handle,
             membership,
             members: initial_members.clone(),
             // Shared fresh-context governance bucket — identical to the create
@@ -19870,6 +19888,9 @@ struct WelcomeBundleFacts<'a> {
     /// The bundle's genesis bytes `c` and the parameters they parse to; the
     /// joiner's handle holds these bytes unchanged (spec 05 §5.12.3.5).
     genesis: &'a scp_protocol::context::GenesisParams,
+    /// The governed values the bundle carries, which the joiner's handle
+    /// applies to the parameters `c` holds.
+    governed: scp_protocol::context::GovernedParams,
     creator_did: &'a DID,
     relay_urls: &'a [String],
 }

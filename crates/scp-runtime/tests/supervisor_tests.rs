@@ -5490,7 +5490,7 @@ fn import_test_snapshot(
         context_id: context_id.to_owned(),
         creation_timestamp_secs: 1_700_000_000,
         state: ContextState::Active,
-        governed_params: scp_runtime_core::context::GovernedParams::of(&context_params),
+        governed_params: scp_protocol::context::GovernedParams::of(&context_params),
         context_params: scp_protocol::context::GenesisParams::encode(&context_params)
             .expect("genesis c"),
         membership: MembershipState::new(),
@@ -5501,7 +5501,6 @@ fn import_test_snapshot(
         registered_outlets: Vec::new(),
         outlet_interfaces: Vec::new(),
         threshold_value: 0,
-        capability_requirements: scp_protocol::trust::CapabilityRequirements::default(),
         pruning_policy: None,
         governance_model_config: None,
         economic_policy: None,
@@ -6031,6 +6030,112 @@ async fn imported_snapshot_with_out_of_ceiling_grant_is_denied() {
         "the importer masks the role by the ceiling in effect"
     );
     assert!(rs.member_has_capability(member, &Capability::MessagesRead));
+}
+
+/// A one-entry capability requirement list (spec 07 §7.3.4.4).
+fn one_requirement() -> scp_protocol::trust::CapabilityRequirements {
+    vec![
+        scp_protocol::trust::RawCapabilityRequirement {
+            capability: "scp:capability:schema-validation/v1"
+                .parse()
+                .expect("capability URI"),
+            verification_level: scp_protocol::trust::VerificationLevel::SelfAttested,
+            trusted_verifiers: Vec::new(),
+            retry_cap: None,
+        }
+        .try_into()
+        .expect("valid requirement"),
+    ]
+    .try_into()
+    .expect("valid list")
+}
+
+/// An imported context enforces the capability requirements its exported
+/// `c` lists: the one copy of the list is the genesis parameters', and the
+/// admission read answers it.
+#[tokio::test]
+async fn import_enforces_the_capability_requirements_c_lists() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use scp_protocol::context::params::ContextParams;
+
+    let supervisor = supervisor_with_clock_persistence_and_merkle_log(
+        Arc::new(scp_clock::SystemClock),
+        Box::new(MapPersistence::default()),
+    );
+    let creator = "did:key:requirements-import-creator";
+    let context_id = "requirements-import-ctx";
+    let mut snapshot = import_test_snapshot(context_id, creator);
+    let requirements = one_requirement();
+    snapshot
+        .set_params_for_test(&ContextParams {
+            ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
+            capability_requirements: requirements.clone(),
+            ..ContextParams::for_test_by(&DID::from(creator))
+        })
+        .expect("c");
+    let event_log_data = create_event_log_data(
+        &scp_runtime_core::context::state::context_id_to_bytes(context_id),
+        &[scp_event_log::EventType::ContextCreated],
+    )
+    .await;
+    let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+    let export = scp_runtime_core::context::export_import::create_export(
+        snapshot,
+        event_log_data,
+        DID(creator.to_owned()),
+        scp_runtime_core::context::export_import::ExportScope::Full,
+        &scp_clock::SystemClock,
+        |hash: &[u8; 32]| Ok::<_, scp_crypto::CustodyFailure>(signing_key.sign(hash).to_bytes()),
+    )
+    .expect("build a valid signed export");
+    supervisor
+        .import_context(export, &signing_key.verifying_key(), None)
+        .await
+        .expect("the export imports");
+    assert!(!requirements.is_empty(), "non-vacuity");
+    assert_eq!(
+        supervisor
+            .capability_requirements_checked(context_id)
+            .await
+            .expect("the admission read answers"),
+        requirements
+    );
+}
+
+/// A restored context enforces the capability requirements its stored `c`
+/// lists: restore rebuilds the handle from `c`, and the admission read
+/// answers its list.
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_enforces_the_capability_requirements_c_lists() {
+    let sup = supervisor_with_clock_and_persistence(
+        Arc::new(TestClock::new(1_700_000_000)),
+        Box::new(MapPersistence::default()),
+    );
+    let identity = sup.node_identity().unwrap();
+    let ctx = hex::encode([0xC5u8; 32]);
+    let requirements = one_requirement();
+    sup.create_context(
+        ctx.clone(),
+        scp_protocol::context::ContextParams {
+            ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
+            capability_requirements: requirements.clone(),
+            ..scp_protocol::context::ContextParams::for_test_by(&identity)
+        },
+        identity,
+        None,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert!(sup.despawn_actor(&ctx).await);
+    sup.restore_context(&ctx).await.unwrap();
+    assert_eq!(
+        sup.capability_requirements_checked(&ctx)
+            .await
+            .expect("the admission read answers"),
+        requirements
+    );
 }
 
 /// A member, other than the creator, that each role-state refusal case admits.

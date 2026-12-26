@@ -238,6 +238,7 @@ mod tests {
             },
             context_params: scp_protocol::context::GenesisParams::encode(&params)
                 .expect("genesis c"),
+            governed: scp_protocol::context::GovernedParams::of(&params),
             metadata_snapshot: snapshot,
             signature: vec![0u8; 64],
         };

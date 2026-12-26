@@ -58,7 +58,7 @@ pub const MAX_OUTLET_INTERFACES: usize = 256;
 impl ContextSnapshot {
     /// The context's parameters when the snapshot was taken: the genesis
     /// parameters `c` holds with the values governance changed since
-    /// applied ([`GovernedParams`](crate::context::GovernedParams)).
+    /// applied ([`GovernedParams`](scp_protocol::context::GovernedParams)).
     #[must_use]
     pub fn current_params(&self) -> ContextParams {
         let mut params = self.context_params.params().clone();
@@ -80,7 +80,7 @@ impl ContextSnapshot {
         params: &ContextParams,
     ) -> Result<(), scp_protocol::context::ContextParamsWireError> {
         self.context_params = GenesisParams::encode(params)?;
-        self.governed_params = crate::context::GovernedParams::of(params);
+        self.governed_params = scp_protocol::context::GovernedParams::of(params);
         Ok(())
     }
 
@@ -725,12 +725,12 @@ pub struct ContextSnapshot {
     pub state: ContextState,
     /// The context's creation parameters as the bytes `c` the creator wrote
     /// (spec 05 §5.12.3.5), immutable after creation. Restore and import read
-    /// them with `ContextParams::from_wire` and never re-encode them.
+    /// them with `GenesisParams::from_wire` and never re-encode them.
     pub context_params: GenesisParams,
     /// The values governance changed since genesis (§5.10 promotion, the
     /// pseudonym rotation policy), which `context_params` does not hold;
     /// restore applies them to the parameters `c` holds.
-    pub governed_params: crate::context::GovernedParams,
+    pub governed_params: scp_protocol::context::GovernedParams,
     /// The membership state (members, roles, sequence numbers).
     pub membership: MembershipState,
     /// The stored role state: ceiling, assignments, members, signer set,
@@ -826,12 +826,6 @@ pub struct ContextSnapshot {
     /// snapshot without it fails to decode, so restore never reads an absent
     /// threshold as zero. The signer set it counts is `role_state.signers`.
     pub threshold_value: u32,
-    /// The live capability requirements (spec 07 §7.3.4.4), seeded from the
-    /// genesis `context_params`. No Commit changes them, so every member, a
-    /// Welcome joiner included, holds the genesis list (`00-open-questions.md`
-    /// "Governance actions for capability requirements, metadata visibility
-    /// and projection policy").
-    pub capability_requirements: scp_protocol::trust::CapabilityRequirements,
     /// Pruning policy override (ADR-030 §6).
     #[serde(default)]
     pub pruning_policy: Option<PruningPolicy>,
@@ -1609,10 +1603,6 @@ pub struct GovernanceClassS {
     /// Validates that each spending UCAN nonce is used at most once, preventing
     /// replay attacks where a valid spending UCAN is resubmitted.
     pub spending_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker<Arc<dyn Clock>>,
-    /// The live capability requirements (spec 07 §7.3.4.4), which admission
-    /// reads. Every member, a Welcome joiner included, seeds them from the
-    /// genesis `ContextParams`, and no `GovernanceAction` changes them.
-    pub capability_requirements: scp_protocol::trust::CapabilityRequirements,
 }
 
 /// Lossless, `Clone`-able mirror of [`GovernanceClassS`] (ADR-049 §9).
@@ -1640,8 +1630,6 @@ pub(crate) struct GovernanceClassSSnapshot {
     /// `(nonce → (first_seen_secs, token_expiry_secs))` entries of the
     /// `spending_nonce_tracker`, projected via `snapshot_entries`.
     pub(crate) spending_nonce_tracker_entries: HashMap<String, (u64, u64)>,
-    /// Mirror of [`GovernanceClassS::capability_requirements`].
-    pub(crate) capability_requirements: scp_protocol::trust::CapabilityRequirements,
 }
 
 #[allow(
@@ -1658,7 +1646,6 @@ impl GovernanceClassS {
             threshold_value: self.threshold_value,
             spending_nonce_tracker_context_id: self.spending_nonce_tracker.context_id().to_owned(),
             spending_nonce_tracker_entries: self.spending_nonce_tracker.snapshot_entries(),
-            capability_requirements: self.capability_requirements.clone(),
         }
     }
 
@@ -1677,7 +1664,6 @@ impl GovernanceClassS {
             threshold_value,
             spending_nonce_tracker_context_id,
             spending_nonce_tracker_entries,
-            capability_requirements,
         } = snap;
         *self = Self {
             executed_proposals,
@@ -1687,7 +1673,6 @@ impl GovernanceClassS {
                 Arc::clone(clock),
                 spending_nonce_tracker_entries,
             ),
-            capability_requirements,
         };
     }
 }
@@ -1867,7 +1852,6 @@ impl GovernanceState {
                     context_id.to_owned(),
                     clock,
                 ),
-                capability_requirements: scp_protocol::trust::CapabilityRequirements::default(),
             },
         }
     }
@@ -2236,9 +2220,6 @@ pub fn fresh_governance_state(
                 context_id.to_owned(),
                 clock,
             ),
-            // Spec 07 §7.3.4.4: no Commit changes the list, so the creator
-            // and a Welcome joiner both hold the one the genesis `c` carries.
-            capability_requirements: params.capability_requirements.clone(),
         },
     }
 }

@@ -581,7 +581,7 @@ fn three_fields(
 ) {
     let params = cell.handle.params();
     (
-        cell.governance().class_s.capability_requirements.clone(),
+        params.capability_requirements.clone(),
         params.metadata_visibility.clone(),
         params.projection_policy.clone(),
     )
@@ -610,7 +610,7 @@ fn three_field_state(byte: u8) -> PerContextState {
     .try_into()
     .expect("valid list");
     let params = ContextParams {
-        capability_requirements: requirements.clone(),
+        capability_requirements: requirements,
         metadata_visibility: MetadataVisibilityPolicy {
             member_count: FieldVisibility::MemberOnly,
             ..MetadataVisibilityPolicy::default()
@@ -630,7 +630,6 @@ fn three_field_state(byte: u8) -> PerContextState {
         .handle
         .transition_to(&scp_protocol::context::ContextState::Active)
         .expect("transition to Active");
-    state.governance_mut().class_s.capability_requirements = requirements;
     state.membership.add_member(
         DID(THREE_FIELD_MEMBER.to_owned()),
         "member".to_owned(),

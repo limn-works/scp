@@ -1713,7 +1713,7 @@ pub async fn create_context(
     let (handle, created_owned_crypto) = deps
         .create_context(
             context_id.clone(),
-            params.clone(),
+            params,
             scp_runtime_core::context::builder::ContextCreator {
                 did: creator_did.as_ref(),
                 wrapping_public_key: &wrapping_public_key,
@@ -1721,6 +1721,12 @@ pub async fn create_context(
             creation_timestamp_secs,
         )
         .await?;
+    // The builder encoded the caller's value once as `c` and the handle holds
+    // the parameters `c` parses to, the value every joiner and every restore
+    // reads (spec 05 §5.12.3.5). From here on the creator reads that value,
+    // never the caller's: the caller's lists in their written order, for one,
+    // are not the canonical order `c` holds.
+    let params = handle.params().clone();
     // The genesis role state of `params`: its ceiling, custom roles and
     // `Threshold` signer set (spec 05 §5.3.2 step 8, ADR-031 §6), the same
     // state a Welcome joiner builds and a restore derives its role definitions
@@ -2276,7 +2282,7 @@ pub async fn import_context(
 
     // 4. Reconstruct the ContextHandle.
     // The snapshot's genesis bytes `c`, which its decode read with
-    // `ContextParams::from_wire`, and the values governance changed since.
+    // `GenesisParams::from_wire`, and the values governance changed since.
     let handle = ContextHandle::restored(
         context_id.clone(),
         export.snapshot.context_params.clone(),
@@ -2530,7 +2536,6 @@ pub async fn import_context(
                         .collect()
                 },
                 threshold_value: export.snapshot.threshold_value,
-                capability_requirements: export.snapshot.capability_requirements,
                 // IMPORT path (not restore): start with a FRESH spending-
                 // nonce tracker.
                 spending_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker::new(
@@ -3245,7 +3250,6 @@ pub async fn restore_context(
                             .collect()
                     },
                     threshold_value: ctx_snapshot.threshold_value,
-                    capability_requirements: ctx_snapshot.capability_requirements,
                     spending_nonce_tracker:
                         scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot(
                             context_id.to_owned(),

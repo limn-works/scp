@@ -169,6 +169,7 @@ fn signed_bundle(
             sender_key_seed: None,
         },
         context_params: scp_protocol::context::GenesisParams::encode(params).expect("genesis c"),
+        governed: scp_protocol::context::GovernedParams::of(params),
         metadata_snapshot: build_metadata_snapshot(params, facts),
         signature: vec![],
     };
@@ -916,10 +917,6 @@ async fn welcome_joiner_holds_the_genesis_capability_requirements() {
     assert!(
         !params.capability_requirements.is_empty(),
         "non-vacuity: the genesis list is not the empty default"
-    );
-    assert_eq!(
-        snapshot.capability_requirements, params.capability_requirements,
-        "the joiner's persisted live list is the genesis list"
     );
     assert_eq!(
         snapshot.context_params.params().capability_requirements,
@@ -2297,7 +2294,7 @@ async fn tamper_governance_mismatch_is_refused_before_install() {
 /// `good` as its `Threshold` signers, and asserts the join refuses it naming
 /// `says` before the KeyPackage consume, with no actor and no snapshot.
 ///
-/// No `GenesisParams` holds such a policy (`ContextParams::from_wire` refuses
+/// No `GenesisParams` holds such a policy (`GenesisParams::from_wire` refuses
 /// it under the signer rule of spec 05 §5.13.3), so the test writes the
 /// honest bundle's wire form and replaces the signer list inside its `c`
 /// bytes, as a hostile inviter would. Non-vacuity: the honest wire form
@@ -2813,6 +2810,7 @@ async fn structurally_inconsistent_bundle_is_rejected() {
             sender_key_seed: None,
         },
         context_params: scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+        governed: scp_protocol::context::GovernedParams::of(&params),
         metadata_snapshot: snapshot,
         signature: vec![],
     };
@@ -2982,6 +2980,210 @@ async fn invite_member_round_trip_stands_up_a_bidirectional_joiner() {
         Some(1),
         "bob's joined MLS group is installed at the joined absolute epoch (1)"
     );
+}
+
+/// Alice invites Bob into her live context `ctx_id` through the production
+/// `invite_member` path, and Bob joins from that invitation on his own
+/// supervisor, which this returns.
+async fn invite_bob_and_join(alice_sup: &Arc<Supervisor>, ctx_id: &str) -> Arc<Supervisor> {
+    let alice = DID::from(ALICE_DID);
+    let bob = DID::from(BOB_DID);
+    let (bob_sup, _bob_crypto) = bob_supervisor(None);
+    let (reservation_id, kp_public_bytes) = reserve_bob_kp(&bob_sup, &bob).await;
+    let InviteMemberOutcome::Sealed { bundle, .. } = alice_sup
+        .invite_member(
+            ctx_id.to_owned(),
+            alice.clone(),
+            bob.clone(),
+            kp_public_bytes,
+            &CommandSigner::local_ed25519(alice_signing_key().clone()),
+        )
+        .await
+        .expect("alice seals an invitation for bob");
+    let _ = wrapping_point(&bob_sup, &bob).await;
+    bob_sup
+        .spawn_actor_from_welcome(
+            bob,
+            WelcomeJoinRequest {
+                context_id: ctx_id.to_owned(),
+                creator_did: alice,
+                sealed_bundle_enc: bundle.enc,
+                sealed_bundle_ct: bundle.ciphertext,
+                reservation_id,
+                local_pseudonym: some_pseudonym(),
+            },
+        )
+        .await
+        .expect("bob joins from alice's invitation");
+    bob_sup
+}
+
+/// A context promoted before the invite (spec 05 §5.10) reaches the joiner
+/// promoted: the invitation carries the governed values beside `c`, which
+/// never changes, so the joiner holds no TTL and full memory, as the
+/// inviter does, and not the TTL and ephemeral memory `c` records.
+#[tokio::test]
+async fn welcome_joiner_holds_a_promotion_executed_before_the_invite() {
+    use scp_protocol::context::governance::GovernanceAction;
+    use scp_protocol::context::{MemoryScope, PromotionPolicy};
+
+    let ctx_id = ctx_hex(0xd8);
+    let alice = DID::from(ALICE_DID);
+    let (alice_sup, _alice_crypto) = alice_supervisor();
+    let params = ContextParams {
+        ttl: Some(std::time::Duration::from_secs(3600)),
+        memory_scope: MemoryScope::Ephemeral,
+        promotion_policy: PromotionPolicy::Promotable,
+        ..joiner_params()
+    };
+    alice_sup
+        .create_context(
+            ctx_id.clone(),
+            params,
+            alice.clone(),
+            some_pseudonym(),
+            Vec::new(),
+        )
+        .await
+        .expect("alice creates a context with a TTL");
+    alice_sup
+        .propose_governance_action(
+            &ctx_id,
+            &alice,
+            GovernanceAction::PromoteContext,
+            &CommandSigner::local_ed25519(alice_signing_key().clone()),
+        )
+        .await
+        .expect("alice, the only member, promotes the context");
+    let promoted = alice_sup
+        .context_params(&ctx_id)
+        .await
+        .expect("alice's params");
+    assert_eq!(promoted.ttl, None, "the promotion executed");
+    assert_eq!(promoted.memory_scope, MemoryScope::Full);
+    assert!(
+        alice_sup
+            .genesis_params(&ctx_id)
+            .await
+            .expect("alice's genesis")
+            .params()
+            .ttl
+            .is_some(),
+        "c keeps the genesis TTL"
+    );
+
+    let bob_sup = invite_bob_and_join(&alice_sup, &ctx_id).await;
+    let joined = bob_sup.context_params(&ctx_id).await.expect("bob's params");
+    assert_eq!(joined.ttl, None);
+    assert_eq!(joined.memory_scope, MemoryScope::Full);
+}
+
+/// A pseudonym rotation policy governance replaced before the invite reaches
+/// the joiner as replaced (spec 09 §9.10.4.1).
+#[tokio::test]
+async fn welcome_joiner_holds_a_rotation_policy_governance_replaced_before_the_invite() {
+    use scp_protocol::context::PseudonymRotationPolicy;
+    use scp_protocol::context::governance::GovernanceAction;
+
+    let ctx_id = ctx_hex(0xd9);
+    let alice = DID::from(ALICE_DID);
+    let (alice_sup, _alice_crypto) = alice_supervisor();
+    alice_sup
+        .create_context(
+            ctx_id.clone(),
+            joiner_params(),
+            alice.clone(),
+            some_pseudonym(),
+            Vec::new(),
+        )
+        .await
+        .expect("alice creates the context");
+    let policy = PseudonymRotationPolicy {
+        interval_secs: Some(3600),
+        on_membership_change: true,
+    };
+    assert_ne!(joiner_params().pseudonym_rotation, Some(policy));
+    alice_sup
+        .propose_governance_action(
+            &ctx_id,
+            &alice,
+            GovernanceAction::ModifyPseudonymRotationPolicy {
+                new_policy: Some(policy),
+            },
+            &CommandSigner::local_ed25519(alice_signing_key().clone()),
+        )
+        .await
+        .expect("alice replaces the rotation policy");
+
+    let bob_sup = invite_bob_and_join(&alice_sup, &ctx_id).await;
+    let joined = bob_sup.context_params(&ctx_id).await.expect("bob's params");
+    assert_eq!(joined.pseudonym_rotation, Some(policy));
+}
+
+/// A creator's requirement list given out of canonical order: the creator
+/// reads the list `c` holds, in the canonical order of spec 05 §5.12.3.5
+/// general rule 7, so the creator and a Welcome joiner answer the same list in
+/// the same order, and neither answers the caller's order.
+#[tokio::test]
+async fn creator_and_welcome_joiner_answer_one_requirement_order_from_unsorted_input() {
+    let requirement = |uri: &str| -> scp_protocol::trust::CapabilityRequirement {
+        scp_protocol::trust::RawCapabilityRequirement {
+            capability: uri.parse().expect("capability URI"),
+            verification_level: scp_protocol::trust::VerificationLevel::SelfAttested,
+            trusted_verifiers: Vec::new(),
+            retry_cap: None,
+        }
+        .try_into()
+        .expect("valid requirement")
+    };
+    let pair = vec![
+        requirement("scp:capability:code-review/v1"),
+        requirement("scp:capability:bias-resistance/v1"),
+    ];
+    let canonical = scp_protocol::context::GenesisParams::encode(&ContextParams {
+        capability_requirements: pair.try_into().expect("valid list"),
+        ..joiner_params()
+    })
+    .expect("genesis c")
+    .params()
+    .capability_requirements
+    .clone();
+    let mut unsorted: Vec<_> = canonical.as_slice().to_vec();
+    unsorted.reverse();
+    let unsorted: scp_protocol::trust::CapabilityRequirements =
+        unsorted.try_into().expect("valid list");
+    assert_ne!(
+        unsorted, canonical,
+        "non-vacuity: the input is out of canonical order"
+    );
+
+    let ctx_id = ctx_hex(0xda);
+    let alice = DID::from(ALICE_DID);
+    let (alice_sup, _alice_crypto) = alice_supervisor();
+    alice_sup
+        .create_context(
+            ctx_id.clone(),
+            ContextParams {
+                capability_requirements: unsorted,
+                ..joiner_params()
+            },
+            alice,
+            some_pseudonym(),
+            Vec::new(),
+        )
+        .await
+        .expect("alice creates the context");
+    let bob_sup = invite_bob_and_join(&alice_sup, &ctx_id).await;
+    let creator = alice_sup
+        .capability_requirements_checked(&ctx_id)
+        .await
+        .expect("the creator's admission read answers");
+    let joiner = bob_sup
+        .capability_requirements_checked(&ctx_id)
+        .await
+        .expect("the joiner's admission read answers");
+    assert_eq!(creator, canonical);
+    assert_eq!(joiner, canonical);
 }
 
 /// `invite_member` seals the context's stored relay set (§5.12.3.1

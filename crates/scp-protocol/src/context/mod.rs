@@ -111,12 +111,12 @@ pub use nesting::{compute_ceiling_intersection, validate_child_ttl, validate_nes
 pub use node_address::{NODE_BRIDGE_LEN, NodeAddress, NodeAddressError, NodeBridge};
 pub use params::{
     CONTEXT_PARAMS_MEMBERS, Capability, CeilingPolicy, ContextMode, ContextParams,
-    ContextParamsWireError, FieldVisibility, GenesisParams, MAX_CONTEXT_PARAMS_BYTES,
-    MAX_CONTEXT_PARAMS_DEPTH, MemoryScope, MetadataVisibilityPolicy, OutletRegistrationTerms,
-    PSEUDONYM_MIN_ROTATION_INTERVAL_SECS, PredecessorRoot, ProjectionOverride, ProjectionPolicy,
-    ProjectionRule, PromotionPolicy, PseudonymRotationPolicy, PseudonymRotationPolicyError,
-    PublicGovernanceModel, PublicMetadata, RoleDefinition, RuntimeMetadata, TemplateId,
-    decode_protocol_version, encode_protocol_version,
+    ContextParamsWireError, FieldVisibility, GenesisParams, GovernedParams,
+    MAX_CONTEXT_PARAMS_BYTES, MAX_CONTEXT_PARAMS_DEPTH, MemoryScope, MetadataVisibilityPolicy,
+    OutletRegistrationTerms, PSEUDONYM_MIN_ROTATION_INTERVAL_SECS, PredecessorRoot,
+    ProjectionOverride, ProjectionPolicy, ProjectionRule, PromotionPolicy, PseudonymRotationPolicy,
+    PseudonymRotationPolicyError, PublicGovernanceModel, PublicMetadata, RoleDefinition,
+    RuntimeMetadata, TemplateId, decode_protocol_version, encode_protocol_version,
 };
 pub use refusal_reason::{RefusalReason, UnknownRefusalReason};
 pub use roles::{
