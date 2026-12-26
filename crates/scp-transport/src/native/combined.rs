@@ -431,6 +431,10 @@ impl BlobStorage for CombinedNodeStorage {
         sql_blob::delete(&*self.lock_conn()?, blob_id)
     }
 
+    async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
+        sql_blob::set_branches(&*self.lock_conn()?, blob_id, branches)
+    }
+
     async fn purge_expired(&self) -> Result<usize, StorageError> {
         let now = (self.clock)();
         sql_blob::purge_expired(&*self.lock_conn()?, now)

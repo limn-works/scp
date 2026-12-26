@@ -229,6 +229,10 @@ impl<S: BlobStorage> BlobStorage for LocalBlobCache<S> {
         Ok(removed)
     }
 
+    async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
+        self.inner.set_branches(blob_id, branches).await
+    }
+
     async fn purge_expired(&self) -> Result<usize, StorageError> {
         let purged = self.inner.purge_expired().await?;
         if purged > 0 {

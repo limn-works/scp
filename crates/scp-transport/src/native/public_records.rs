@@ -585,7 +585,10 @@ mod tests {
                 routing_id,
                 blob_id,
                 None,
-                StoredLifetime::Retained { admission: 0 },
+                StoredLifetime::Retained {
+                    admission: 0,
+                    branches: 0,
+                },
                 blob.clone(),
             )
             .await?;
@@ -609,7 +612,13 @@ mod tests {
         .await;
         assert_eq!(code_of(result), Some(code::DID_RECORD_REJECTED));
         let held = storage.get(&blob_id).await?.ok_or("the record is gone")?;
-        assert_eq!(held.lifetime, StoredLifetime::Retained { admission: 0 });
+        assert_eq!(
+            held.lifetime,
+            StoredLifetime::Retained {
+                admission: 0,
+                branches: 0
+            }
+        );
         assert_eq!(held.routing_id, routing_id);
         Ok(())
     }
@@ -727,7 +736,10 @@ mod tests {
                 [4; 32],
                 [5; 32],
                 None,
-                StoredLifetime::Retained { admission: 0 },
+                StoredLifetime::Retained {
+                    admission: 0,
+                    branches: 0,
+                },
                 b"r".to_vec(),
             )
             .await?;

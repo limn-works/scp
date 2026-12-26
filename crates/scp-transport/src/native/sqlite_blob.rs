@@ -38,6 +38,7 @@ use super::storage::{
 ///     recipient_hint BLOB,
 ///     blob_ttl INTEGER,          -- NULL: a retained record
 ///     admission INTEGER,         -- a retained record's admission counter; NULL on a TTL blob
+///     branches INTEGER NOT NULL DEFAULT 0, -- a retained record's branch mark; 0 on a TTL blob
 ///     stored_at INTEGER NOT NULL,
 ///     expires_at INTEGER,        -- NULL: never expires
 ///     blob BLOB NOT NULL
@@ -212,6 +213,11 @@ impl BlobStorage for SqliteBlobStore {
     async fn delete(&self, blob_id: &[u8; 32]) -> Result<bool, StorageError> {
         let _gate = self.gate.lock().await;
         sql_blob::delete(&*self.lock_conn()?, blob_id)
+    }
+
+    async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
+        let _gate = self.gate.lock().await;
+        sql_blob::set_branches(&*self.lock_conn()?, blob_id, branches)
     }
 
     async fn purge_expired(&self) -> Result<usize, StorageError> {

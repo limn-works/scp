@@ -8,6 +8,7 @@
 //! only where the selection keeps it, and deletes every held record the
 //! selection drops.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use scp_did::Identifier;
@@ -20,9 +21,9 @@ use scp_transport::native::public_records::{PublicRecordRefusal, RetainedPublish
 use scp_transport::native::storage::{BlobStorage, StoredBlob};
 
 use super::selection::{
-    BranchRecord, HeldLog, LogCache, decode_node_lists, decode_service_records, frame_refusal,
-    held_log, held_log_from, listing_chains, load_retained, next_admission, node_list_branches,
-    select_branches, select_key_events, select_service_records,
+    BranchRecord, HeldLog, Kept, LogCache, decode_service_records, frame_refusal, held_log,
+    held_log_from, held_node_list_branches, listing_chains, load_retained, next_admission,
+    node_list_branches, select_branches, select_key_events, select_service_records, unbranched,
 };
 
 /// What a kind's selection keeps at one routing id after a write.
@@ -31,8 +32,9 @@ pub(super) struct Selection {
     /// order.
     pub(super) held: Vec<StoredBlob>,
     /// The `blob_id`s the selection keeps, the arriving record's included
-    /// where the selection keeps it.
-    pub(super) kept: BTreeSet<[u8; 32]>,
+    /// where the selection keeps it, each with the branch mark it is kept
+    /// under.
+    pub(super) kept: Kept,
 }
 
 /// `4040` with `msg`.
@@ -74,7 +76,7 @@ pub(super) async fn admit_key_events(
             "the retention bounds keep no chain the frame extends",
         ));
     }
-    let kept = select_key_events(&held.retained(), held.frames());
+    let kept = unbranched(select_key_events(&held.retained(), held.frames()));
     Ok((identifier, held, Selection { held: stored, kept }))
 }
 
@@ -108,7 +110,7 @@ pub(super) async fn admit_service_record(
     let held = load_retained(storage, &publish.routing_id).await?;
     let mut records = decode_service_records(&held)?;
     records.push((publish.blob_id, record));
-    let kept = select_service_records(&records, &chains);
+    let kept = unbranched(select_service_records(&records, &chains));
     Ok(Selection { held, kept })
 }
 
@@ -128,32 +130,38 @@ pub(super) async fn reselect_service_records(
     if held.is_empty() {
         return Ok(Selection {
             held,
-            kept: BTreeSet::new(),
+            kept: Kept::new(),
         });
     }
     let chains = held_log(storage, logs, identifier).await?.retained();
-    let kept = select_service_records(&decode_service_records(&held)?, &chains);
+    let kept = unbranched(select_service_records(
+        &decode_service_records(&held)?,
+        &chains,
+    ));
     Ok(Selection { held, kept })
 }
 
 /// `scp:nls:` admission (§9.10.12, the `scp:nls:` row; `09-security-model.md`
 /// §9.6.3 "What a node keeps"), in order of cost, so a frame a publisher
-/// with no key writes costs no key-event log read. First the checks that
-/// read nothing: the frame decodes as one node-list record (the decoder
-/// checks the commitment, the operator set, the assignments' operators, the
-/// URLs and the record signatures' order), it carries at least one
-/// `record_sig`, a carried assignment names each `record_sig`'s operator and
-/// host key, and each `record_sig` verifies under its own host key. Then
-/// the node loads the logs of the operators that carry an assignment and of
-/// the operators of the branches it holds, and checks each carried
-/// assignment under a chain it retains for its operator. Then the selection
-/// runs over the held records and the arriving one. Every check is for
-/// availability only.
+/// with no key writes costs no key-event log read, and a forged one at most
+/// one. First the checks that read nothing: the frame decodes as one
+/// node-list record (the decoder checks the commitment, the operator set,
+/// the assignments' operators, the URLs and the record signatures' order),
+/// it carries at least one `record_sig`, a carried assignment names each
+/// `record_sig`'s operator and host key, each `record_sig` verifies under its
+/// own host key, and those `record_sig`s are by at least `operator_threshold`
+/// distinct operators of the record's own `operator_set`. Then each carried
+/// assignment in turn: the node loads its operator's log and checks the
+/// assignment under a chain it retains for that operator, refusing at the
+/// first failure. Then it loads the logs of the operators of the branches it
+/// holds that no assignment named, and the selection runs over the held
+/// branches and the arriving record's. Every check is for availability only.
 ///
 /// # Errors
 ///
 /// `4040` for a frame that does not decode, carries no `record_sig`, or
 /// carries one that no carried assignment names or that does not verify;
+/// for `record_sig`s by fewer than `operator_threshold` distinct operators;
 /// for an assignment whose operator's log the node does not hold or that
 /// verifies under no retained chain; and for a record the selection does
 /// not keep, with its cause. `5000` on a storage failure.
@@ -178,30 +186,31 @@ pub(super) async fn admit_node_list(
         sig.verify_own_key(&record)
             .map_err(|e| rejected(format!("a record signature does not verify: {e}")))?;
     }
-    let held = load_retained(storage, &publish.routing_id).await?;
-    let admission = next_admission(&held)?;
-    let stored = decode_node_lists(&held)?;
-    let held_branches: Vec<BranchRecord> = stored
+    let operator_set = record.operator_set();
+    let signing_operators: BTreeSet<Identifier> = record
+        .record_sigs()
         .iter()
-        .flat_map(|(blob_id, at, held)| node_list_branches(*blob_id, *at, held))
+        .map(|sig| sig.operator)
+        .filter(|operator| operator_set.operators().contains(operator))
         .collect();
-    let arriving: Vec<BranchRecord> =
-        node_list_branches(publish.blob_id, admission, &record).collect();
-    let operators: BTreeSet<Identifier> = record
-        .assignments()
-        .iter()
-        .map(|assignment| assignment.operator)
-        .chain(held_branches.iter().map(|branch| branch.operator))
-        .collect();
-    let chains = operator_chains(storage, logs, &operators).await?;
+    if !u32::try_from(signing_operators.len())
+        .is_ok_and(|count| count >= operator_set.operator_threshold())
+    {
+        return Err(rejected(
+            "the record signatures are by fewer distinct operators than the operator threshold",
+        ));
+    }
+    let mut chains: BTreeMap<Identifier, Vec<RetainedChain>> = BTreeMap::new();
     for assignment in record.assignments() {
-        let held = chains
-            .get(&assignment.operator)
-            .filter(|held| !held.is_empty())
-            .ok_or_else(|| {
-                rejected("this node holds no key-event log of an assignment's operator")
-            })?;
-        if !held
+        let retained = held_log(storage, logs, &assignment.operator)
+            .await?
+            .retained();
+        if retained.is_empty() {
+            return Err(rejected(
+                "this node holds no key-event log of an assignment's operator",
+            ));
+        }
+        if !retained
             .iter()
             .any(|chain| assignment.verify_retained(&record, chain).is_ok())
         {
@@ -209,10 +218,21 @@ pub(super) async fn admit_node_list(
                 "a carried assignment verifies under no chain this node retains for its operator",
             ));
         }
+        chains.insert(assignment.operator, retained);
     }
+    let held = load_retained(storage, &publish.routing_id).await?;
+    let admission = next_admission(&held)?;
+    let held_branches = held_node_list_branches(&held)?;
+    for branch in &held_branches {
+        if let Entry::Vacant(slot) = chains.entry(branch.operator) {
+            slot.insert(held_log(storage, logs, &branch.operator).await?.retained());
+        }
+    }
+    let arriving: Vec<BranchRecord> =
+        node_list_branches(publish.blob_id, admission, &record).collect();
     let kept = select_branches(&held_branches, &arriving, &chains);
     let already_held = held.iter().any(|stored| stored.blob_id == publish.blob_id);
-    if !already_held && !kept.contains(&publish.blob_id) {
+    if !already_held && !kept.contains_key(&publish.blob_id) {
         return Err(rejected(dropped_cause(&held_branches, &arriving, &chains)));
     }
     Ok(Selection { held, kept })
@@ -244,22 +264,4 @@ fn dropped_cause(
     } else {
         "the record's selection keeps a record this node already holds in its place"
     }
-}
-
-/// The chains the node retains for each of `operators`.
-///
-/// # Errors
-///
-/// `5000` on a storage failure.
-async fn operator_chains(
-    storage: &dyn BlobStorage,
-    logs: &LogCache,
-    operators: &BTreeSet<Identifier>,
-) -> Result<BTreeMap<Identifier, Vec<RetainedChain>>, PublicRecordRefusal> {
-    let mut chains = BTreeMap::new();
-    for operator in operators {
-        let held = held_log(storage, logs, operator).await?.retained();
-        chains.insert(*operator, held);
-    }
-    Ok(chains)
 }

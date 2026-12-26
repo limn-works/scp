@@ -406,6 +406,12 @@ impl BlobStorage for MyBlobStore {
         todo!()
     }
 
+    async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
+        // Rewrite a retained record's branch mark and nothing else.
+        // Return false when no retained record has that blob_id.
+        todo!()
+    }
+
     async fn purge_expired(&self) -> Result<usize, StorageError> {
         let now = (self.clock)();
         // Remove all blobs where stored_at + blob_ttl <= now.

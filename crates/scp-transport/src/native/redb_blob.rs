@@ -35,8 +35,8 @@ const ROUTING_TABLE: MultimapTableDefinition<&[u8; 32], &[u8; 32]> =
 ///
 /// Stored as `MessagePack` in the blobs table. Fields mirror [`StoredBlob`]
 /// plus `expires_at` for TTL enforcement. A retained record has no
-/// `blob_ttl` and no `expires_at`, and carries its `admission` counter; a TTL
-/// blob carries no counter. The body is borrowed from the table's value, so
+/// `blob_ttl` and no `expires_at`, and carries its `admission` counter and
+/// its `branches` mark; a TTL blob carries no counter and a mark of 0. The body is borrowed from the table's value, so
 /// reading a blob's metadata copies no body.
 #[derive(Debug, Serialize, Deserialize)]
 struct SerializedBlob<'a> {
@@ -45,6 +45,7 @@ struct SerializedBlob<'a> {
     recipient_hint: Option<[u8; 32]>,
     blob_ttl: Option<u32>,
     admission: Option<u64>,
+    branches: u16,
     stored_at: u64,
     expires_at: Option<u64>,
     #[serde(borrow)]
@@ -57,13 +58,14 @@ fn decode(value: &[u8]) -> Result<SerializedBlob<'_>, StorageError> {
 }
 
 impl SerializedBlob<'_> {
-    /// The stored lifetime its `blob_ttl` and `admission` read back as.
+    /// The stored lifetime its `blob_ttl`, `admission` and `branches` read
+    /// back as.
     ///
     /// # Errors
     ///
     /// [`StorageError::Internal`] for an entry carrying both or neither.
     fn lifetime(&self) -> Result<StoredLifetime, StorageError> {
-        StoredLifetime::from_columns(self.blob_ttl, self.admission)
+        StoredLifetime::from_columns(self.blob_ttl, self.admission, self.branches)
     }
 
     /// Converts to a [`StoredBlob`], copying the body.
@@ -204,6 +206,7 @@ impl BlobStorage for RedbBlobStore {
             recipient_hint,
             blob_ttl: lifetime.ttl(),
             admission: lifetime.admission(),
+            branches: lifetime.branches(),
             stored_at,
             expires_at: lifetime.expires_at(stored_at),
             blob: serde_bytes::Bytes::new(&blob),
@@ -396,6 +399,43 @@ impl BlobStorage for RedbBlobStore {
             .map_err(|e| StorageError::Internal(format!("redb commit: {e}")))?;
 
         Ok(true)
+    }
+
+    async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
+        let db = self.db.lock().await;
+        // The read and the rewrite share one write transaction, so no other
+        // write lands between them.
+        let write_txn = db
+            .begin_write()
+            .map_err(|e| StorageError::Internal(format!("redb begin_write: {e}")))?;
+        let rewritten = {
+            let mut blobs_table = write_txn
+                .open_table(BLOBS_TABLE)
+                .map_err(|e| StorageError::Internal(format!("redb open blobs: {e}")))?;
+            let serialized = {
+                let Some(value) = blobs_table
+                    .get(blob_id)
+                    .map_err(|e| StorageError::Internal(format!("redb get: {e}")))?
+                else {
+                    return Ok(false);
+                };
+                let mut entry = decode(value.value())?;
+                if !entry.lifetime()?.is_retained() {
+                    return Ok(false);
+                }
+                entry.branches = branches;
+                rmp_serde::to_vec(&entry)
+                    .map_err(|e| StorageError::Internal(format!("msgpack encode: {e}")))?
+            };
+            blobs_table
+                .insert(blob_id, serialized.as_slice())
+                .map_err(|e| StorageError::Internal(format!("redb insert blob: {e}")))?;
+            true
+        };
+        write_txn
+            .commit()
+            .map_err(|e| StorageError::Internal(format!("redb commit: {e}")))?;
+        Ok(rewritten)
     }
 
     async fn purge_expired(&self) -> Result<usize, StorageError> {

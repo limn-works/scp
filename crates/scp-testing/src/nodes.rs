@@ -703,7 +703,10 @@ async fn write_unadmitted(
                 record.routing_id,
                 Sha256::digest(&record.blob).into(),
                 None,
-                StoredLifetime::Retained { admission },
+                StoredLifetime::Retained {
+                    admission,
+                    branches: 0,
+                },
                 record.blob.clone(),
             )
             .await
@@ -1145,7 +1148,10 @@ fn serve_page(
             served: StoredBlob {
                 blob_id,
                 stored_at,
-                lifetime: StoredLifetime::Retained { admission: 0 },
+                lifetime: StoredLifetime::Retained {
+                    admission: 0,
+                    branches: 0,
+                },
                 recipient_hint: None,
                 blob: blob.clone(),
                 ..last.served.clone()
@@ -1465,7 +1471,10 @@ async fn to_client_from_node(
             blob_id,
             recipient_hint,
             lifetime: blob_ttl.map_or(
-                StoredLifetime::Retained { admission: 0 },
+                StoredLifetime::Retained {
+                    admission: 0,
+                    branches: 0,
+                },
                 StoredLifetime::Ttl,
             ),
             stored_at,

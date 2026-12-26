@@ -6,7 +6,8 @@
 //! A retained record (`09-security-model.md` §9.10.12) stores NULL in
 //! `blob_ttl` and `expires_at` and its admission counter in `admission`: no
 //! live-row check expires it and TTL purge never deletes it. A TTL blob
-//! stores NULL in `admission`. Queries return rows in ascending
+//! stores NULL in `admission`. A retained record's branch mark rides in
+//! `branches`, which is 0 on a TTL blob. Queries return rows in ascending
 //! (`stored_at`, `blob_id`) order, resume after a [`QueryCursor`], and apply
 //! a [`LifetimeFilter`] in the `WHERE` clause.
 
@@ -23,6 +24,7 @@ pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS blobs (
         recipient_hint BLOB,
         blob_ttl INTEGER,
         admission INTEGER,
+        branches INTEGER NOT NULL DEFAULT 0,
         stored_at INTEGER NOT NULL,
         expires_at INTEGER,
         blob BLOB NOT NULL
@@ -32,7 +34,8 @@ pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS blobs (
     CREATE INDEX IF NOT EXISTS idx_expiry ON blobs (expires_at);";
 
 /// The columns [`read_row`] reads, in order.
-const COLUMNS: &str = "routing_id, blob_id, recipient_hint, blob_ttl, admission, stored_at, blob";
+const COLUMNS: &str =
+    "routing_id, blob_id, recipient_hint, blob_ttl, admission, stored_at, blob, branches";
 
 /// The live-row predicate over `?2 = now`: a retained row never expires.
 const LIVE: &str = "(expires_at IS NULL OR expires_at > ?2)";
@@ -58,7 +61,8 @@ fn column32(
 }
 
 /// Reads a row of [`COLUMNS`]. A row carrying both a TTL and an admission
-/// counter, or neither, fails as a conversion error.
+/// counter, or neither, or a TTL with a branch mark, fails as a conversion
+/// error.
 fn read_row(row: &scp_sqlite_pools::Row<'_>) -> Result<StoredBlob, scp_sqlite_pools::SqliteError> {
     let recipient_hint = match row.get::<_, Option<Vec<u8>>>(2)? {
         Some(_) => Some(column32(row, 2, "recipient_hint")?),
@@ -68,13 +72,15 @@ fn read_row(row: &scp_sqlite_pools::Row<'_>) -> Result<StoredBlob, scp_sqlite_po
         routing_id: column32(row, 0, "routing_id")?,
         blob_id: column32(row, 1, "blob_id")?,
         recipient_hint,
-        lifetime: StoredLifetime::from_columns(row.get(3)?, row.get(4)?).map_err(|e| {
-            scp_sqlite_pools::SqliteError::FromSqlConversionFailure(
-                4,
-                scp_sqlite_pools::types::Type::Integer,
-                e.into(),
-            )
-        })?,
+        lifetime: StoredLifetime::from_columns(row.get(3)?, row.get(4)?, row.get(7)?).map_err(
+            |e| {
+                scp_sqlite_pools::SqliteError::FromSqlConversionFailure(
+                    4,
+                    scp_sqlite_pools::types::Type::Integer,
+                    e.into(),
+                )
+            },
+        )?,
         stored_at: row.get(5)?,
         blob: row.get(6)?,
     })
@@ -84,8 +90,8 @@ fn read_row(row: &scp_sqlite_pools::Row<'_>) -> Result<StoredBlob, scp_sqlite_po
 pub(super) fn store(conn: &Connection, stored: StoredBlob) -> Result<StoredBlob, StorageError> {
     conn.execute(
         "INSERT OR REPLACE INTO blobs
-            (blob_id, routing_id, recipient_hint, blob_ttl, admission, stored_at, expires_at, blob)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            (blob_id, routing_id, recipient_hint, blob_ttl, admission, stored_at, expires_at, blob, branches)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         scp_sqlite_pools::params![
             stored.blob_id.as_slice(),
             stored.routing_id.as_slice(),
@@ -95,6 +101,7 @@ pub(super) fn store(conn: &Connection, stored: StoredBlob) -> Result<StoredBlob,
             stored.stored_at,
             stored.lifetime.expires_at(stored.stored_at),
             stored.blob,
+            stored.lifetime.branches(),
         ],
     )
     .map_err(|e| internal("insert", &e))?;
@@ -164,6 +171,21 @@ pub(super) fn delete(conn: &Connection, blob_id: &[u8; 32]) -> Result<bool, Stor
     )
     .map(|n| n > 0)
     .map_err(|e| internal("delete", &e))
+}
+
+/// Rewrites a retained record's branch mark; `true` when a retained row
+/// with that id was rewritten.
+pub(super) fn set_branches(
+    conn: &Connection,
+    blob_id: &[u8; 32],
+    branches: u16,
+) -> Result<bool, StorageError> {
+    conn.execute(
+        "UPDATE blobs SET branches = ?2 WHERE blob_id = ?1 AND blob_ttl IS NULL",
+        scp_sqlite_pools::params![blob_id.as_slice(), branches],
+    )
+    .map(|n| n > 0)
+    .map_err(|e| internal("set branches", &e))
 }
 
 /// Deletes every expired TTL blob, and no retained one.
