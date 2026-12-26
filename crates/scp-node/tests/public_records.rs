@@ -1850,22 +1850,35 @@ async fn nls_refuses_an_assignment_whose_signature_fails_with_4040() {
         .await;
 }
 
-/// N10: an assignment whose operator's log the node does not hold.
+/// N10: a record carrying two assignments, where the node holds A's log and
+/// not B's. A's branch alone would be kept, so only the admission check
+/// refuses the record.
 ///
 /// Mutant (run, then restored): admission accepts an operator with no held
 /// log.
 #[tokio::test]
 async fn nls_refuses_an_assignment_of_an_operator_with_no_held_log_with_4040() {
     let a = Operator::new(0x50, 1);
-    let context = NodeListContext::new(&[&a]);
+    let b = Operator::new(0x70, 1);
+    let context = NodeListContext::new(&[&a, &b]);
     let node = Direct::new(terms(QuotaLimits::UNBOUNDED));
+    assert_eq!(
+        node.retain(a.did_routing(), a.inception_frame()).await,
+        Reply::Ok
+    );
     let record = context.record(
         1,
         URL,
-        &[Signer {
-            operator: &a,
-            host: 0,
-        }],
+        &[
+            Signer {
+                operator: &a,
+                host: 0,
+            },
+            Signer {
+                operator: &b,
+                host: 0,
+            },
+        ],
     );
     assert_eq!(
         node.retain(context.routing(), record).await,
@@ -1890,31 +1903,26 @@ async fn nls_refuses_a_record_sig_that_does_not_verify_with_4040() {
     world.assert_refused(record).await;
 }
 
-/// N12: a record signature under a host key of the operator that no carried
-/// assignment names.
+/// N12: a record carrying A's assignment, signed under A's host key and
+/// under B's host key, which no carried assignment names. A's branch alone
+/// would be kept, so only the admission check refuses the record.
 ///
 /// Mutant (run, then restored): admission skips the check that a carried
 /// assignment names each record signature's host key.
 #[tokio::test]
 async fn nls_refuses_a_record_sig_whose_host_key_no_assignment_names_with_4040() {
     let world = NodeListWorld::new().await;
-    let assignment = world.context.assignment(
-        &Signer {
-            operator: &world.a,
-            host: 0,
-        },
-        &world.a.active,
-    );
-    let other_host = Signer {
+    let a = Signer {
         operator: &world.a,
-        host: 1,
+        host: 0,
+    };
+    let assignment = world.context.assignment(&a, &world.a.active);
+    let b = Signer {
+        operator: &world.b,
+        host: 0,
     };
     world
-        .assert_refused(
-            world
-                .context
-                .signed(1, URL, vec![assignment], &[other_host]),
-        )
+        .assert_refused(world.context.signed(1, URL, vec![assignment], &[a, b]))
         .await;
 }
 
