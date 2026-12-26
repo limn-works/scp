@@ -8,11 +8,13 @@
 //! record of where or when a leaf was placed, so two leaves under one key
 //! share a verdict and placing one leaf changes no other leaf's verdict.
 
-use scp_did::{EntryRole, Identifier, KeyAlgorithm, KeyCondition, KeyState, StandingCommitment};
+use scp_did::{EntryRole, Identifier, KeyAlgorithm, KeyCondition, StandingCommitment};
 use scp_event_log::payload::Heads;
 use scp_kel::{ValidatedChain, key_state_at, replay};
 
-use super::{EpochTree, KeyPositions, held};
+use scp_event_log::payload::HeadPair;
+
+use super::{Entry, EpochTree, KeyPositions, held};
 
 /// The key a leaf's verified `0xFF03` attestation names, with the identity
 /// it binds (`09-security-model.md` §9.5.2 fields 1, 7 and 8). SCP-405
@@ -44,6 +46,21 @@ pub enum LeafStanding {
 
 /// The first condition of "Current" a leaf fails, in the order
 /// [`KeyPositions::leaf_standing`] checks them.
+///
+/// That order is not the order §9.7.1 "Current" lists the conditions in.
+/// The spec lists held, Linear and `presented` empty; the leaf-key rule;
+/// no abandoning `CommitmentRollover`; the recovery rule. The code finds
+/// the position's own conditions and the missing chain first, then the
+/// algorithm byte, then abandonment, and the recovery rule and the key's
+/// role last. The recovery rule and the role, two of the causes an
+/// Update's current replacement overrides ("stale by the leaf-key rule or
+/// cut off by a recovery", §9.7.1 "Authority from current leaves"), are
+/// therefore named only when no other condition fails. The algorithm byte,
+/// the third such cause, is named before abandonment: an abandoned leaf
+/// under another algorithm is reported `AlgorithmUnsupported`, and its
+/// Update is still refused, because an abandoned position makes no
+/// replacement current. Every order gives the same `Current` verdict; only
+/// the cause named differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaleCause {
     /// No position is recorded for the identity.
@@ -72,8 +89,8 @@ impl KeyPositions {
     /// The standing of the leaf whose attestation names `key`, in `epoch`,
     /// whose tree is `tree` (§9.7.1, "Current").
     ///
-    /// The checks run in this order, and the first that fails names the
-    /// verdict: a position is recorded; it is held; it is Linear, else the
+    /// The checks run in this order, which is not the spec's (see
+    /// [`StaleCause`] for why), and the first that fails names the verdict: a position is recorded; it is held; it is Linear, else the
     /// leaf is [`LeafStanding::Contested`]; `presented` is empty; the head
     /// chain is kept; `active_key_algorithm` is `0x01`; the head chain
     /// carries no abandoning `CommitmentRollover`; the recovery rule; the
@@ -103,11 +120,7 @@ impl KeyPositions {
         if !position.presented().is_empty() {
             return LeafStanding::Stale(StaleCause::Presented);
         }
-        let Some(chain) = entry.chains.as_deref().and_then(|chains| {
-            chains.iter().find(|chain| {
-                chain.head_sequence() == head.seq && chain.head_digest() == head.event_digest
-            })
-        }) else {
+        let Some(chain) = head_chain(entry, head) else {
             return LeafStanding::Stale(StaleCause::ChainBytesAbsent);
         };
         if key.active_key_algorithm != KeyAlgorithm::EcdsaP256Sha256.to_byte() {
@@ -138,6 +151,39 @@ impl KeyPositions {
     }
 }
 
+impl KeyPositions {
+    /// Whether the event that installed `key` lies at or above the latest
+    /// `RootRecovery` on its identity's head chain (§9.7.1, "One re-seat
+    /// per recovery": a leaf "attested under a key installed at or above
+    /// R"), or `None` when the rule names no R for the identity: no
+    /// position, a Contested position, no kept head chain, or no
+    /// `RootRecovery` on it.
+    pub(super) fn installed_at_or_above_recovery(&self, key: AttestedKey<'_>) -> Option<bool> {
+        let entry = self.entries.get(&key.identifier.to_string())?;
+        let Heads::Linear(head) = entry.position.heads() else {
+            return None;
+        };
+        let chain = head_chain(entry, head)?;
+        let recovery = chain.latest_root_recovery_at()?;
+        Some(
+            installing_sequence(chain, key.active_key)
+                .is_some_and(|installed| installed >= recovery.sequence),
+        )
+    }
+}
+
+/// The kept chain through `head`, or `None` when the member keeps none.
+fn head_chain<'e>(entry: &'e Entry, head: &HeadPair) -> Option<&'e ValidatedChain> {
+    entry.chains.as_deref().and_then(|chains| {
+        chains
+            .iter()
+            .find(|chain| {
+                chain.head_sequence() == head.seq && chain.head_digest() == head.event_digest
+            })
+            .map(std::sync::Arc::as_ref)
+    })
+}
+
 /// The role a key must hold `Current` for the leaf-key rule: today `#active`
 /// alone (§9.7.1: "Per-device key state plugs in here and nowhere else").
 /// A `Host` key attests only a context leaf, which the leaf-key rule does
@@ -165,19 +211,15 @@ pub fn installing_sequence(chain: &ValidatedChain, key: &[u8; 33]) -> Option<u64
     let mut listed_before = false;
     for (seq, digest) in (0_u64..).zip(chain.event_digests()) {
         let state = key_state_at(chain, &digest).ok()?;
-        let listed = lists_current(state.key_state(), key);
+        let listed = state
+            .key_state()
+            .keys
+            .iter()
+            .any(|entry| entry.key == *key && entry.condition == KeyCondition::Current);
         if listed && !listed_before {
             installed = Some(seq);
         }
         listed_before = listed;
     }
     installed
-}
-
-/// Whether `state` lists `key` `Current`, in any role.
-fn lists_current(state: &KeyState, key: &[u8; 33]) -> bool {
-    state
-        .keys
-        .iter()
-        .any(|entry| entry.key == *key && entry.condition == KeyCondition::Current)
 }

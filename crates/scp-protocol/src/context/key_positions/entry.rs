@@ -4,14 +4,16 @@
 //!
 //! Every path that places a leaf calls [`check_leaf_entry`]: the creation
 //! Commit, an Add, a reset re-add, an own-device Add, a re-seat, an
-//! `UpdatePath` and an Update proposal. It reads the positions after the
-//! Commit's advances and seating, the tree the Commit creates, and, for an
-//! Add, the sending-epoch tree and governance state that decide whether the
-//! adder holds `member:invite`. It reads no resolver, clock, relay or node.
+//! `UpdatePath` and an Update proposal. It reads the [`MergedPositions`],
+//! the tree the Commit creates, and, for an Add, the proposer of the
+//! executed `AddMember` and the sending-epoch governance state. It reads no
+//! committer capability, and no resolver, clock or node.
+
+use scp_did::Identifier;
 
 use super::standing::{AttestedKey, LeafStanding, StaleCause};
 use super::tree::Sender;
-use super::{EpochTree, KeyPositions, LeafEntryError, MAX_LEAVES_PER_IDENTITY};
+use super::{EpochTree, LeafEntryError, MAX_LEAVES_PER_IDENTITY, MergedPositions};
 use crate::context::governance::state::GovernanceState;
 use crate::context::roles::Capability;
 
@@ -28,18 +30,20 @@ pub enum LeafRole {
 /// The leaf an `UpdatePath` or an Update proposal replaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplacedLeaf<'a> {
+    /// The identifier the replaced leaf's attestation binds, which the
+    /// replacement's must equal (§9.7.1, "Seating").
+    pub identifier: &'a Identifier,
     /// The `active_key` the replaced leaf's attestation names.
     pub active_key: &'a [u8; 33],
 }
 
-/// Who added the leaf of an Add: the Commit's sender in the sending-epoch
-/// tree, and the governance state that decides its grant.
+/// Who added the leaf of an Add: the proposer of the `AddMember` the
+/// executing Commit carries, and the governance state that decides its
+/// grant (§9.7.1, "Checks before the leaf check").
 #[derive(Debug, Clone, Copy)]
 pub struct Adder<'a> {
-    /// The sending epoch's tree.
-    pub sending_tree: &'a EpochTree,
-    /// The Commit's sender leaf index in `sending_tree`.
-    pub sender_leaf_index: u32,
+    /// The `AddMember` proposal's proposer.
+    pub proposer: &'a Identifier,
     /// The receiver's governance state at the sending epoch.
     pub governance: &'a GovernanceState,
 }
@@ -108,31 +112,53 @@ pub enum LeafEntryVerdict {
 /// `merged` is the `Ok` of [`super::AppliedKeyPositions::merge`] for the
 /// Commit, `created_tree` the tree the Commit creates, and `epoch` the epoch
 /// it creates. In order:
-/// 1. The leaf's index: at the context leaf index a `#host` leaf returns
+/// 1. A replacement binds the identifier of the leaf it replaces.
+/// 2. The leaf's index: at the context leaf index a `#host` leaf returns
 ///    [`LeafEntryVerdict::ContextLeaf`] and an `#active` leaf is refused;
 ///    elsewhere a `#host` leaf is refused, and the leaf at the index must
 ///    belong to the attested identity.
-/// 2. An Add's adder holds `member:invite` in the sending-epoch governance
-///    state, unless the context leaf sent the Add, which the form of its
-///    Commit authorizes (`07-trust-validation-and-capabilities.md` §7.3.1.1
-///    step 2).
-/// 3. A site that adds a leaf leaves the identity at most
+/// 3. An Add that this Commit seated from a non-empty `presented` has a
+///    proposer holding `member:invite` in the sending-epoch governance
+///    state, suspension included. No other Add reads a capability here:
+///    `07-trust-validation-and-capabilities.md` §7.3.1.1 step 2 authorizes
+///    it.
+/// 4. A site that adds a leaf leaves the identity at most
 ///    `MAX_LEAVES_PER_IDENTITY` leaves.
-/// 4. A position is recorded; it has no `presented` tip unless the site is
+/// 5. A position is recorded; it has no `presented` tip unless the site is
 ///    an Add; when it is Contested, a replacement keeps the replaced key and
 ///    no other site places a leaf.
-/// 5. The leaf is current ([`KeyPositions::leaf_standing`]).
+/// 6. The leaf is current ([`super::KeyPositions::leaf_standing`]).
+///
+/// The positions at the sending epoch are not merged positions, so they do
+/// not compile in `merged`'s place:
+///
+/// ```compile_fail,E0308
+/// use scp_protocol::context::key_positions::{
+///     check_leaf_entry, EpochTree, KeyPositions, LeafEntry, LeafEntryError, LeafEntryVerdict,
+/// };
+/// fn judge(
+///     at_e: &KeyPositions,
+///     tree: &EpochTree,
+///     entry: LeafEntry<'_>,
+/// ) -> Result<LeafEntryVerdict, LeafEntryError> {
+///     check_leaf_entry(at_e, tree, entry, 1)
+/// }
+/// ```
 ///
 /// # Errors
 ///
 /// The [`LeafEntryError`] of the first check that fails.
 pub fn check_leaf_entry(
-    merged: &KeyPositions,
+    merged: &MergedPositions,
     created_tree: &EpochTree,
     entry: LeafEntry<'_>,
     epoch: u64,
 ) -> Result<LeafEntryVerdict, LeafEntryError> {
     let identifier = entry.key.identifier;
+    let replaced = entry.site.replaced();
+    if replaced.is_some_and(|replaced| replaced.identifier != identifier) {
+        return Err(LeafEntryError::ReplacementChangesIdentity);
+    }
     match (created_tree.sender(entry.leaf_index), entry.role) {
         (Some(Sender::ContextLeaf), LeafRole::Host) => return Ok(LeafEntryVerdict::ContextLeaf),
         (Some(Sender::ContextLeaf), LeafRole::Active) => {
@@ -148,25 +174,14 @@ pub fn check_leaf_entry(
             });
         }
     }
-    if let LeafSite::Add(adder) = entry.site {
-        match adder.sending_tree.sender(adder.sender_leaf_index) {
-            None => {
-                return Err(LeafEntryError::AdderNotInTree {
-                    leaf_index: adder.sender_leaf_index,
-                });
-            }
-            Some(Sender::ContextLeaf) => {}
-            Some(Sender::Member(sender)) => {
-                if !adder
-                    .governance
-                    .holds(&sender.to_string(), &Capability::MemberInvite)
-                {
-                    return Err(LeafEntryError::AdderWithoutMemberInvite);
-                }
-            }
-        }
+    if let LeafSite::Add(adder) = entry.site
+        && merged.reattached(identifier)
+        && !adder
+            .governance
+            .holds(&adder.proposer.to_string(), &Capability::MemberInvite)
+    {
+        return Err(LeafEntryError::AdderWithoutMemberInvite);
     }
-    let replaced = entry.site.replaced();
     if replaced.is_none() {
         let after = created_tree.leaves_of(identifier);
         if after > MAX_LEAVES_PER_IDENTITY {
@@ -179,7 +194,10 @@ pub fn check_leaf_entry(
     if !position.presented().is_empty() && !matches!(entry.site, LeafSite::Add(_)) {
         return Err(LeafEntryError::PresentedOnNonAdd);
     }
-    match merged.leaf_standing(entry.key, created_tree, epoch) {
+    match merged
+        .positions
+        .leaf_standing(entry.key, created_tree, epoch)
+    {
         LeafStanding::Current => Ok(LeafEntryVerdict::Seated),
         LeafStanding::Contested => match replaced {
             Some(replaced) if replaced.active_key == entry.key.active_key => {

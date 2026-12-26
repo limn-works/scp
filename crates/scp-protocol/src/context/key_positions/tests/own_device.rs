@@ -53,10 +53,10 @@ impl Receivers {
         tree_at_e: &EpochTree,
         commit: OwnDeviceCommit<'_>,
     ) -> Result<(), OwnDeviceError> {
-        let first = check_own_device_commit(&self.first, tree_at_e, commit, self.created_epoch);
+        let first = check_own_device_commit(&self.merged.0, tree_at_e, commit, self.created_epoch);
         assert_eq!(
             first,
-            check_own_device_commit(&self.second, tree_at_e, commit, self.created_epoch),
+            check_own_device_commit(&self.merged.1, tree_at_e, commit, self.created_epoch),
             "the two receivers check the own-device Commit differently"
         );
         first
@@ -209,7 +209,10 @@ fn a_device_is_revoked_by_a_rotation_then_a_remove() -> TestResult {
     assert_eq!(
         receivers.entry_in(
             LeafEntry {
-                site: LeafSite::UpdatePath(ReplacedLeaf { active_key: &k }),
+                site: LeafSite::UpdatePath(ReplacedLeaf {
+                    identifier: &x.identifier,
+                    active_key: &k,
+                }),
                 role: LeafRole::Active,
                 key: device,
                 leaf_index: 3,
@@ -263,7 +266,7 @@ fn the_leaf_cap_counts_cut_off_leaves() -> TestResult {
         Ok(())
     );
 
-    let add = AdderFixture::of(&Commit::at(3, &[], Vec::new()))?;
+    let add = AdderFixture::proposer(committer(), super::Grant::Invite)?;
     assert_eq!(
         receivers.entry_in(
             LeafEntry {

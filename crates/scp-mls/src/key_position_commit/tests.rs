@@ -423,7 +423,7 @@ impl Committer {
                 .encode()?,
                 group_context_extensions: with_extension(&self.extensions, &extension)?,
             },
-            merged,
+            merged.install_epoch(),
         ))
     }
 }
@@ -1294,7 +1294,7 @@ fn receive_and_merge(
             committed_hash,
             "the receiver's merged positions are the ones the Commit committed"
         );
-        reached.push(merged);
+        reached.push(merged.install_epoch());
     }
     let [a, b]: [KeyPositions; 2] = reached.try_into().map_err(|_| "two receivers")?;
     assert_eq!(a.hash(), b.hash());

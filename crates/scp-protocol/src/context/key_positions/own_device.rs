@@ -10,7 +10,10 @@
 //! derives nothing.
 
 use super::standing::{AttestedKey, LeafStanding};
-use super::{EpochTree, KeyPositions, MAX_LEAVES_PER_IDENTITY, OwnDeviceError};
+use super::{
+    EpochTree, GROUP_CONTEXT_EXTENSIONS_PER_COMMIT, MAX_LEAVES_PER_IDENTITY, MergedPositions,
+    OwnDeviceError,
+};
 use crate::context::governance::wire::GovernanceBody;
 
 /// One own-device Commit, as [`check_own_device_commit`] reads it.
@@ -33,9 +36,11 @@ pub struct OwnDeviceCommit<'a> {
     pub created_tree: &'a EpochTree,
 }
 
-/// Checks an own-device Commit at epoch `E`, whose tree is `tree_at_e` and
-/// whose positions are `positions_at_e`. An own-device Commit carries no
-/// advance, so X's position after it is its position at `E`.
+/// Checks an own-device Commit at epoch `E` against its merged positions.
+///
+/// `tree_at_e` is `E`'s tree and `merged` the [`MergedPositions`] the
+/// Commit's merge returned. An own-device Commit carries no advance, so X's
+/// position after it is its position at `E`.
 ///
 /// In order:
 /// 1. Its contents: no `KeyHistoryAdvance`, no proposal record, exactly the
@@ -52,12 +57,13 @@ pub struct OwnDeviceCommit<'a> {
 ///
 /// The [`OwnDeviceError`] of the first check that fails.
 pub fn check_own_device_commit(
-    positions_at_e: &KeyPositions,
+    merged: &MergedPositions,
     tree_at_e: &EpochTree,
     commit: OwnDeviceCommit<'_>,
     epoch_e: u64,
 ) -> Result<(), OwnDeviceError> {
-    if commit.advances > 0 || commit.group_context_extensions != 1 {
+    if commit.advances > 0 || commit.group_context_extensions != GROUP_CONTEXT_EXTENSIONS_PER_COMMIT
+    {
         return Err(OwnDeviceError::CarriesProposalOrAdvance);
     }
     match commit.body {
@@ -71,7 +77,7 @@ pub fn check_own_device_commit(
         return Err(OwnDeviceError::NoDeviceChange);
     }
     let x = commit.committer.identifier;
-    let standing = |key: AttestedKey<'_>| positions_at_e.leaf_standing(key, tree_at_e, epoch_e);
+    let standing = |key: AttestedKey<'_>| merged.positions.leaf_standing(key, tree_at_e, epoch_e);
     if let Err(standing) = current(standing(commit.committer)) {
         return Err(OwnDeviceError::CommitterNotCurrent(standing));
     }

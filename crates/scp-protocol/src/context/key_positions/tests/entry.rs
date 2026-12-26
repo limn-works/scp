@@ -16,15 +16,15 @@ use super::super::{
 };
 use super::standing::{recovered_x, recovery_recorded};
 use super::{
-    AdderFixture, Commit, Grant, Receivers, TestResult, attested, body, check_leaf_entry,
-    committer, head_of, held_by, identity_x, incept, member, points, tail, tree_of,
+    AdderFixture, Commit, Grant, Receivers, TestResult, attested, body, committer, head_of,
+    held_by, identity_x, incept, member, points, tail, tree_of,
 };
 use crate::context::key_positions::{AttestedKey, EpochTree};
 
-/// The Add every Add row reads: [`committer`], holding `member:invite`,
-/// sending from a tree that holds it alone.
+/// The Add every Add row reads: an `AddMember` whose proposer,
+/// [`committer`], holds `member:invite`.
 fn inviting() -> TestResult<AdderFixture> {
-    AdderFixture::of(&Commit::at(1, &[], Vec::new()))
+    AdderFixture::proposer(committer(), Grant::Invite)
 }
 
 /// One leaf of `key` at `leaf_index`, naming `#active`, placed by `site`.
@@ -39,8 +39,13 @@ const fn active<'a>(site: LeafSite<'a>, key: AttestedKey<'a>, leaf_index: u32) -
 
 /// Every site that places a leaf, the two replacements replacing a leaf of
 /// `replaced`; the Add's adder is `adder`'s.
-fn every_site<'a>(adder: &'a AdderFixture, replaced: &'a [u8; 33]) -> [LeafSite<'a>; 7] {
+fn every_site<'a>(
+    adder: &'a AdderFixture,
+    identifier: &'a scp_did::Identifier,
+    replaced: &'a [u8; 33],
+) -> [LeafSite<'a>; 7] {
     let replaced = ReplacedLeaf {
+        identifier,
         active_key: replaced,
     };
     [
@@ -106,7 +111,10 @@ fn an_update_current_only_after_its_commits_extend() -> TestResult {
     let x = identity_x(3)?;
     let extended = x.clone().rotate(40)?;
     let [old, new] = points([12, 40]);
-    let replaced = ReplacedLeaf { active_key: &old };
+    let replaced = ReplacedLeaf {
+        identifier: &x.identifier,
+        active_key: &old,
+    };
 
     let mut receivers = held_by(&x)?;
     let index = receivers.last_leaf_of(&x.identifier)?;
@@ -150,6 +158,7 @@ fn a_contested_identity_keeps_its_key_and_takes_no_add() -> TestResult {
     );
     let [under_a, under_b] = points([40, 41]);
     let kept = ReplacedLeaf {
+        identifier: &a.identifier,
         active_key: &under_a,
     };
     for site in [LeafSite::UpdatePath(kept), LeafSite::UpdateProposal(kept)] {
@@ -207,19 +216,19 @@ fn an_abandoned_identity_takes_no_add() -> TestResult {
 }
 
 /// (h): after X leaves, a re-presentation that holds X's recorded head
-/// re-attaches, and the Add of X that follows is seated, both through
-/// `apply_commit` and `merge`.
+/// re-attaches, and the Add of X the context leaf executes is seated, both
+/// through `apply_commit` and `merge`.
 #[test]
 fn a_re_attached_identity_is_seated_by_its_add() -> TestResult {
     let x = identity_x(3)?;
     let mut receivers = held_by(&x)?;
     receivers.membership(&[], 4)?;
     receivers.commit(&Commit::at(4, &[], vec![tail(&x, 0)?]))?;
-    let add = receivers.seat_as(&x.identifier, Grant::Invite)?;
+    receivers.seat_by_context_leaf(&x.identifier)?;
     let position = receivers.position(&x.identifier)?;
     assert_eq!(position.heads(), &Heads::Linear(head_of(&x)?));
     assert!(position.presented().is_empty());
-    let adder = AdderFixture::of(&add)?;
+    let adder = inviting()?;
     let current = points([12])[0];
     assert_eq!(
         receivers.entry(active(
@@ -247,55 +256,19 @@ fn presented_below_the_head() -> TestResult<(Receivers, scp_did::Identifier, sup
     Ok((receivers, a.identifier, b))
 }
 
-/// (i): the re-seat below the head. An Add of X from a committer holding
-/// `member:invite` moves `heads` to the `presented` tip, empties
-/// `presented`, clears staging, and seats a current leaf; the same Add from
-/// a committer without `member:invite` is refused.
+/// (i): the re-seat below the head, in the fixture's `Majority` context.
+/// The context leaf executes an `AddMember` of X, whose `presented` holds
+/// B's tip; the approvals suffice. With a proposer that holds
+/// `member:invite`, the Add moves `heads` to the `presented` tip, empties
+/// `presented`, clears staging, and seats a current leaf. With a proposer
+/// that lacks it, or whose `member:invite` is suspended, the leaf check
+/// rejects the same Add.
 #[test]
 fn an_add_seats_a_presented_tip_below_the_head() -> TestResult {
     let latest = points([42])[0];
-
-    let (mut receivers, x, b) = presented_below_the_head()?;
-    let add = receivers.seat_as(&x, Grant::Invite)?;
-    let position = receivers.position(&x)?;
-    assert_eq!(position.heads(), &Heads::Linear(head_of(&b)?));
-    assert!(position.presented().is_empty());
-    assert_eq!(position.staging(), None);
-    let adder = AdderFixture::of(&add)?;
-    let entry = active(
-        LeafSite::Add(adder.adder()),
-        attested(&x, &latest),
-        receivers.last_leaf_of(&x)?,
-    );
-    assert_eq!(receivers.entry(entry), Ok(LeafEntryVerdict::Seated));
-    assert_eq!(
-        receivers.standing(attested(&x, &latest)),
-        super::LeafStanding::Current
-    );
-
-    let (mut receivers, x, _) = presented_below_the_head()?;
-    let add = receivers.seat_as(&x, Grant::NoInvite)?;
-    let adder = AdderFixture::of(&add)?;
-    assert_eq!(
-        receivers.entry(active(
-            LeafSite::Add(adder.adder()),
-            attested(&x, &latest),
-            receivers.last_leaf_of(&x)?
-        )),
-        Err(LeafEntryError::AdderWithoutMemberInvite)
-    );
-    Ok(())
-}
-
-/// (n): every Add, `presented` empty included, needs an adder holding
-/// `member:invite` at the sending epoch: one without it and one whose
-/// `member:invite` is suspended are refused, and a holder is seated. An Add
-/// the context leaf sends is authorized by its Commit's form.
-#[test]
-fn every_add_needs_an_adder_holding_member_invite() -> TestResult {
-    let y = incept(0x31, 0x32, 0x33)?;
-    let key = points([0x32])[0];
+    let proposer = member(0x0B);
     for (grant, expected) in [
+        (Grant::Invite, Ok(LeafEntryVerdict::Seated)),
         (
             Grant::NoInvite,
             Err(LeafEntryError::AdderWithoutMemberInvite),
@@ -304,42 +277,50 @@ fn every_add_needs_an_adder_holding_member_invite() -> TestResult {
             Grant::Suspended,
             Err(LeafEntryError::AdderWithoutMemberInvite),
         ),
-        (Grant::Invite, Ok(LeafEntryVerdict::Seated)),
     ] {
+        let (mut receivers, x, b) = presented_below_the_head()?;
+        receivers.seat_by_context_leaf(&x)?;
+        let position = receivers.position(&x)?;
+        assert_eq!(position.heads(), &Heads::Linear(head_of(&b)?));
+        assert!(position.presented().is_empty());
+        assert_eq!(position.staging(), None);
+        let adder = AdderFixture::proposer(proposer, grant)?;
+        let entry = active(
+            LeafSite::Add(adder.adder()),
+            attested(&x, &latest),
+            receivers.last_leaf_of(&x)?,
+        );
+        assert_eq!(receivers.entry(entry), expected, "{grant:?}");
+        assert_eq!(
+            receivers.standing(attested(&x, &latest)),
+            super::LeafStanding::Current
+        );
+    }
+    Ok(())
+}
+
+/// (n): the leaf check reads no capability at an Add of an identity whose
+/// `presented` is empty: an `AddMember` whose proposer lacks
+/// `member:invite`, or holds it suspended, passes the leaf check, because
+/// spec 07 §7.3.1.1 step 2 authorizes it.
+#[test]
+fn an_add_without_presented_tips_reads_no_capability() -> TestResult {
+    let y = incept(0x31, 0x32, 0x33)?;
+    let key = points([0x32])[0];
+    for grant in [Grant::NoInvite, Grant::Suspended, Grant::Invite] {
         let mut receivers = Receivers::new()?;
         receivers.commit(&Commit::at(1, &[], vec![tail(&y, 0)?]))?;
         assert!(receivers.position(&y.identifier)?.presented().is_empty());
-        let add = receivers.seat_as(&y.identifier, grant)?;
-        let adder = AdderFixture::of(&add)?;
-        let index = receivers.last_leaf_of(&y.identifier)?;
+        receivers.seat_by_context_leaf(&y.identifier)?;
+        let adder = AdderFixture::proposer(member(0x0B), grant)?;
         assert_eq!(
             receivers.entry(active(
                 LeafSite::Add(adder.adder()),
                 attested(&y.identifier, &key),
-                index
+                receivers.last_leaf_of(&y.identifier)?
             )),
-            expected,
+            Ok(LeafEntryVerdict::Seated),
             "{grant:?}"
-        );
-        let mut from_context_leaf = adder.adder();
-        from_context_leaf.sender_leaf_index = 0;
-        let mut from_nowhere = adder.adder();
-        from_nowhere.sender_leaf_index = 9;
-        assert_eq!(
-            receivers.entry(active(
-                LeafSite::Add(from_context_leaf),
-                attested(&y.identifier, &key),
-                index
-            )),
-            Ok(LeafEntryVerdict::Seated)
-        );
-        assert_eq!(
-            receivers.entry(active(
-                LeafSite::Add(from_nowhere),
-                attested(&y.identifier, &key),
-                index
-            )),
-            Err(LeafEntryError::AdderNotInTree { leaf_index: 9 })
         );
     }
     Ok(())
@@ -347,7 +328,8 @@ fn every_add_needs_an_adder_holding_member_invite() -> TestResult {
 
 /// (l): an Add whose `presented` tips tie under R6 leaves the merged
 /// position Contested, and the check on the merged positions refuses the
-/// Add.
+/// Add. The positions before the merge are another type, so the check
+/// cannot read them (the `compile_fail` doctest on `check_leaf_entry`).
 #[test]
 fn an_add_whose_presented_tips_tie_is_refused() -> TestResult {
     let prefix = identity_x(5)?;
@@ -359,13 +341,12 @@ fn an_add_whose_presented_tips_tie_is_refused() -> TestResult {
     receivers.commit(&Commit::at(4, &[], vec![tail(&a, 0)?]))?;
     receivers.commit(&Commit::at(5, &[], vec![tail(&b, 6)?]))?;
     assert_eq!(receivers.position(&a.identifier)?.presented().len(), 2);
-    let before = receivers.first.clone();
-    let add = receivers.seat_as(&a.identifier, Grant::Invite)?;
+    receivers.seat_by_context_leaf(&a.identifier)?;
     assert_eq!(
         receivers.position(&a.identifier)?.shape(),
         PositionShape::Contested
     );
-    let adder = AdderFixture::of(&add)?;
+    let adder = inviting()?;
     let under_a = points([40])[0];
     let entry = active(
         LeafSite::Add(adder.adder()),
@@ -373,17 +354,55 @@ fn an_add_whose_presented_tips_tie_is_refused() -> TestResult {
         receivers.last_leaf_of(&a.identifier)?,
     );
     assert_eq!(receivers.entry(entry), Err(LeafEntryError::ContestedAdd));
-    // The positions before the merge give another verdict: the check reads
-    // the merged positions for every Add.
+    Ok(())
+}
+
+/// (o): at both replacement sites, a replacement whose attestation binds
+/// another identifier than the replaced leaf's is refused, though the
+/// replacement is current at its own identity's position: the trace in
+/// which the holder of X's cut-off leaf replaces it by a leaf attesting Y.
+#[test]
+fn a_replacement_keeps_the_replaced_leafs_identity() -> TestResult {
+    let x = recovered_x()?;
+    let y = super::incept(0x31, 0x32, 0x33)?;
+    let mut receivers = recovery_recorded(&x)?;
+    receivers.commit(&Commit::at(
+        3,
+        &[x.identifier, y.identifier],
+        vec![tail(&y, 0)?],
+    ))?;
+    let [k1, ys] = points([41, 0x32]);
+    let tree = tree_of(committer(), &[y.identifier]);
+    let epoch = receivers.created_epoch;
+    let as_y = attested(&y.identifier, &ys);
     assert_eq!(
-        check_leaf_entry(
-            &before,
-            &receivers.created_tree(),
-            entry,
-            receivers.created_epoch
-        ),
-        Err(LeafEntryError::NotCurrent(StaleCause::Presented))
+        receivers.standing_in(as_y, &tree, epoch),
+        super::LeafStanding::Current
     );
+    let replaced = ReplacedLeaf {
+        identifier: &x.identifier,
+        active_key: &k1,
+    };
+    let keeps = ReplacedLeaf {
+        identifier: &y.identifier,
+        active_key: &k1,
+    };
+    for (changes, kept) in [
+        (LeafSite::UpdatePath(replaced), LeafSite::UpdatePath(keeps)),
+        (
+            LeafSite::UpdateProposal(replaced),
+            LeafSite::UpdateProposal(keeps),
+        ),
+    ] {
+        assert_eq!(
+            receivers.entry_in(active(changes, as_y, 2), &tree, epoch),
+            Err(LeafEntryError::ReplacementChangesIdentity)
+        );
+        assert_eq!(
+            receivers.entry_in(active(kept, as_y, 2), &tree, epoch),
+            Ok(LeafEntryVerdict::Seated)
+        );
+    }
     Ok(())
 }
 
@@ -493,6 +512,7 @@ fn rows() -> TestResult<Vec<Row>> {
     let (presenting, presented, _) = presented_below_the_head()?;
     let nobody = member(0x99);
     let crowded = [id; MAX_LEAVES_PER_IDENTITY + 1];
+    let tenth = [id; MAX_LEAVES_PER_IDENTITY];
     Ok(vec![
         Row::new("current", held_by(&x)?, id, 12, seated),
         Row::new(
@@ -566,6 +586,10 @@ fn rows() -> TestResult<Vec<Row>> {
                 }),
             )
         },
+        Row {
+            tree: EpochTree::for_test(&[&[committer()], tenth.as_slice()].concat()),
+            ..Row::new("ten leaves", held_by(&x)?, id, 12, seated)
+        },
     ])
 }
 
@@ -583,7 +607,7 @@ fn every_site_runs_the_same_current_check() -> TestResult {
             active_key_algorithm: row.algorithm,
             ..attested(&row.identifier, &row.key)
         };
-        for site in every_site(&adder, &other) {
+        for site in every_site(&adder, &row.identifier, &other) {
             let expected = match (&site, row.add) {
                 (LeafSite::Add(_), Some(add)) => add,
                 _ if replaces(&site) => row.replacements,
@@ -619,6 +643,7 @@ fn a_cut_off_leaf_is_replaced_only_by_a_current_leaf() -> TestResult {
     let cut_off = Err(LeafEntryError::NotCurrent(StaleCause::CutOffByRecovery));
     for (leaf_index, replaced) in [(2, &k), (3, &k1)] {
         let replaced = ReplacedLeaf {
+            identifier: &x.identifier,
             active_key: replaced,
         };
         for site in [
@@ -650,7 +675,10 @@ fn a_cut_off_leaf_is_replaced_only_by_a_current_leaf() -> TestResult {
         created: Some(vec![x.identifier]),
         ..Commit::at(3, &[x.identifier], vec![body(&x, 12, 13)?])
     })?;
-    let replaced = ReplacedLeaf { active_key: &k1 };
+    let replaced = ReplacedLeaf {
+        identifier: &x.identifier,
+        active_key: &k1,
+    };
     let index = receivers.last_leaf_of(&x.identifier)?;
     assert_eq!(
         receivers.entry(active(

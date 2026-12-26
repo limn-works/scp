@@ -3,15 +3,16 @@
 //! §7.3.1.1 step 2).
 //!
 //! A leaf that is not current at `E` authorizes nothing in the group. Every
-//! check here reads `E`'s tree and the recorded positions at `E`, never the
-//! positions after the Commit's own advances, so an advance in the Commit
-//! being judged makes no sender current.
+//! check here reads `E`'s tree and the recorded positions at `E`, a
+//! [`KeyPositions`], never the [`super::MergedPositions`] after the
+//! Commit's own advances, so an advance in the Commit being judged makes no
+//! sender current.
 
 use super::standing::{AttestedKey, LeafStanding, StaleCause};
-use super::{AuthorityError, CommitContents, EpochTree, KeyPositions};
+use super::{AuthorityError, EpochTree, GROUP_CONTEXT_EXTENSIONS_PER_COMMIT, KeyPositions};
 use crate::context::governance::wire::GovernanceBody;
 
-/// The type of a proposal a Commit includes by reference.
+/// The type of a proposal a Commit carries, by reference or by value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProposalKind<'a> {
     /// An Add.
@@ -75,10 +76,12 @@ pub struct AuthorityInput<'a> {
     pub committer: CommitSender<'a>,
     /// The proposals the Commit includes by reference, in order.
     pub by_reference: &'a [ProposalByReference<'a>],
-    /// The block and the proposal counts the Commit carries by value.
-    pub contents: CommitContents<'a>,
-    /// The number of `KeyHistoryAdvance` proposals the Commit carries.
-    pub advances: usize,
+    /// The kind of every proposal the Commit carries by value, in order, the
+    /// rule-11 `GroupContextExtensions` proposal and every
+    /// `KeyHistoryAdvance` included.
+    pub by_value: &'a [ProposalKind<'a>],
+    /// The governance block's body, or `None` for the empty block.
+    pub body: Option<&'a GovernanceBody>,
 }
 
 /// Whether `signer`'s leaf is current at its identity's recorded position at
@@ -104,13 +107,34 @@ pub fn signer_leaf_is_current(
 ///
 /// In order:
 /// 1. A committer leaf that is not current may carry only its own leaf
-///    replacement, or the `KeyHistoryAdvance`s of a key-position Commit
-///    with it: no proposal by reference, no Add, no Remove, no proposal
-///    record and no reset request. Whether that replacement is current is
-///    Seating's check ([`super::check_leaf_entry`]).
-/// 2. Each proposal by reference has a member sender whose leaf is current,
-///    except an Update whose replacement is current and whose sender is
-///    stale only by the leaf-key rule or cut off by a recovery.
+///    replacement, with the one rule-11 `GroupContextExtensions` proposal
+///    and the empty block, or with the `KeyHistoryAdvance`s of a
+///    key-position Commit: no proposal by reference and no proposal of any
+///    other kind by value. Whether that replacement is current, or keeps
+///    the key of a Contested position, is Seating's check
+///    ([`super::check_leaf_entry`]).
+/// 2. Each proposal by reference has a member sender whose leaf is current.
+///    The one exception is an Update whose replacement binds the sender's
+///    identifier and whose sender is stale only by the leaf-key rule or cut
+///    off by a recovery, with a current replacement, or whose sender's
+///    position is Contested, where Seating decides whether the replacement
+///    keeps the key.
+///
+/// The merged positions are not the positions at `E`, so they do not
+/// compile in `positions_at_e`'s place:
+///
+/// ```compile_fail,E0308
+/// use scp_protocol::context::key_positions::{
+///     check_authority, AuthorityError, AuthorityInput, EpochTree, MergedPositions,
+/// };
+/// fn judge(
+///     merged: &MergedPositions,
+///     tree: &EpochTree,
+///     input: AuthorityInput<'_>,
+/// ) -> Result<(), AuthorityError> {
+///     check_authority(merged, tree, input, 1)
+/// }
+/// ```
 ///
 /// # Errors
 ///
@@ -139,7 +163,14 @@ pub fn check_authority(
         let sender_standing = standing(sender);
         let exempt = match proposal.kind {
             ProposalKind::Update { replacement } => {
-                stale_by_key_or_cut_off(sender_standing) && current(replacement)
+                replacement.identifier == sender.identifier
+                    && match sender_standing {
+                        LeafStanding::Contested => true,
+                        LeafStanding::Stale(cause) => {
+                            stale_by_key_or_cut_off(cause) && current(replacement)
+                        }
+                        LeafStanding::Current => false,
+                    }
             }
             ProposalKind::Add
             | ProposalKind::Remove
@@ -160,33 +191,47 @@ pub fn check_authority(
 }
 
 /// Whether the Commit carries nothing but its committer's own leaf
-/// replacement, with or without the `KeyHistoryAdvance`s and the rule-11
-/// `GroupContextExtensions` proposal of a key-position Commit.
-const fn replacement_and_advances_only(input: &AuthorityInput<'_>) -> bool {
-    let contents = &input.contents;
-    if !input.by_reference.is_empty() || contents.adds > 0 || contents.removes > 0 {
+/// replacement: no proposal by reference, and by value exactly the one
+/// rule-11 `GroupContextExtensions` proposal, with either the empty block
+/// and no advance, or a key-position Commit's block and its
+/// `KeyHistoryAdvance`s.
+fn replacement_and_advances_only(input: &AuthorityInput<'_>) -> bool {
+    if !input.by_reference.is_empty() {
         return false;
     }
-    match (contents.body, input.advances) {
-        (None, 0) => contents.group_context_extensions == 0,
-        (Some(GovernanceBody::NoProposal { reset_requests, .. }), 1..) => {
-            reset_requests.is_empty() && contents.group_context_extensions == 1
+    let mut group_context_extensions = 0_usize;
+    let mut advances = 0_usize;
+    for kind in input.by_value {
+        match kind {
+            ProposalKind::GroupContextExtensions => group_context_extensions += 1,
+            ProposalKind::KeyHistoryAdvance => advances += 1,
+            ProposalKind::Add
+            | ProposalKind::Remove
+            | ProposalKind::Update { .. }
+            | ProposalKind::PreSharedKey
+            | ProposalKind::ReInit
+            | ProposalKind::Other(_) => return false,
         }
+    }
+    if group_context_extensions != GROUP_CONTEXT_EXTENSIONS_PER_COMMIT {
+        return false;
+    }
+    match (input.body, advances) {
+        (None, 0) => true,
+        (Some(GovernanceBody::NoProposal { reset_requests, .. }), 1..) => reset_requests.is_empty(),
         (None | Some(GovernanceBody::NoProposal { .. } | GovernanceBody::Proposal { .. }), _) => {
             false
         }
     }
 }
 
-/// Whether `standing` is stale only by the leaf-key rule, or cut off by a
-/// recovery: the two causes an Update's current replacement overrides.
-const fn stale_by_key_or_cut_off(standing: LeafStanding) -> bool {
+/// Whether `cause` is stale only by the leaf-key rule, or cut off by a
+/// recovery: the causes an Update's current replacement overrides.
+const fn stale_by_key_or_cut_off(cause: StaleCause) -> bool {
     matches!(
-        standing,
-        LeafStanding::Stale(
-            StaleCause::NotCurrentInRole
-                | StaleCause::AlgorithmUnsupported
-                | StaleCause::CutOffByRecovery
-        )
+        cause,
+        StaleCause::NotCurrentInRole
+            | StaleCause::AlgorithmUnsupported
+            | StaleCause::CutOffByRecovery
     )
 }

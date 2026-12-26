@@ -391,12 +391,10 @@ pub enum LeafEntryError {
         /// The leaf's index.
         leaf_index: u32,
     },
-    /// An Add's sender leaf index names no leaf of the sending-epoch tree.
-    #[error("the Add's sender leaf index {leaf_index} names no leaf")]
-    AdderNotInTree {
-        /// The sender leaf index.
-        leaf_index: u32,
-    },
+    /// A replacement leaf's attestation binds an identifier other than the
+    /// leaf it replaces (§9.7.1, "Seating").
+    #[error("a replacement leaf binds another identifier than the leaf it replaces")]
+    ReplacementChangesIdentity,
     /// A leaf naming `#host` sits at a member's index (§9.7.1, "The context
     /// leaf").
     #[error("a host-role leaf sits outside the context leaf index")]
@@ -404,10 +402,10 @@ pub enum LeafEntryError {
     /// A leaf naming `#active` sits at the context leaf index.
     #[error("an active-role leaf sits at the context leaf index")]
     ActiveAtContextLeaf,
-    /// The adder of an Add does not hold `member:invite` at the sending
-    /// epoch, suspension included (§9.7.1, "Checks before the leaf check":
-    /// "Its adder holds `member:invite`").
-    #[error("the adder does not hold member:invite")]
+    /// The Add seats a non-empty `presented`, and the proposer of its
+    /// `AddMember` does not hold `member:invite` at the sending epoch,
+    /// suspension included (§9.7.1, "Checks before the leaf check").
+    #[error("the proposer of the Add does not hold member:invite")]
     AdderWithoutMemberInvite,
     /// The identity holds more than [`super::MAX_LEAVES_PER_IDENTITY`] leaves after
     /// the Commit, whatever their standing (§9.7.1, "The leaf count").
@@ -512,5 +510,19 @@ pub enum AuthorityError {
     NonMemberSender {
         /// The proposal's position among those included by reference.
         index: usize,
+    },
+}
+
+/// Why [`super::check_reseat_per_recovery`] rejects a Commit (§9.7.1, "One
+/// re-seat per recovery").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ReseatError {
+    /// After the Commit the identity holds a leaf its latest recorded
+    /// `RootRecovery` cut off and no leaf attested under a key installed at
+    /// or above it, and before the Commit it held one.
+    #[error("the Commit takes {identifier}'s last post-recovery leaf while a cut-off leaf remains")]
+    LastPostRecoveryLeafRemoved {
+        /// The identity.
+        identifier: Identifier,
     },
 }

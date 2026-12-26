@@ -36,7 +36,7 @@ const DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/context/key_po
 
 /// The external items the verifier may name, each a whole-segment prefix of
 /// a path that names the item or one of its associated items.
-const ITEMS: [&str; 47] = [
+const ITEMS: [&str; 46] = [
     // The governance state that decides the committer's grant, and the
     // decoded block the class check reads.
     "crate::context::governance::state::GovernanceState",
@@ -61,7 +61,6 @@ const ITEMS: [&str; 47] = [
     "scp_did::EntryRole",
     "scp_did::KeyAlgorithm",
     "scp_did::KeyCondition",
-    "scp_did::KeyState",
     "scp_did::StandingCommitment",
     "scp_event_log::EventType",
     "scp_event_log::leaf::Actor",

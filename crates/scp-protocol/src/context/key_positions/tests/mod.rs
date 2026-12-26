@@ -21,12 +21,13 @@ mod entry;
 mod merge;
 mod own_device;
 mod pending;
+mod reseat;
 mod signatures;
 mod standing;
 mod structural;
 mod vectors;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use scp_did::Identifier;
 use scp_event_log::leaf::{Actor, ContextLeafInputs, Event};
@@ -38,7 +39,7 @@ use scp_event_log::{EventPayload, EventType};
 use super::{
     Adder, AttestedKey, CommitContents, Entry, EpochTree, KeyAdvanceError, KeyHistoryAdvance,
     KeyMergeError, KeyPosition, KeyPositionCommit, KeyPositionMerge, KeyPositions, LeafEntry,
-    LeafEntryError, LeafEntryVerdict, LeafStanding, SeatError, check_leaf_entry,
+    LeafEntryError, LeafEntryVerdict, LeafStanding, MergedPositions, SeatError, check_leaf_entry,
 };
 use crate::context::governance::state::{GenesisGovernance, GovernanceState};
 use crate::context::governance::wire::{GovernanceBody, encode_action};
@@ -225,6 +226,9 @@ struct Commit {
     /// epoch's tree, or `None` when the Commit changes no leaf.
     created: Option<Vec<Identifier>>,
     advances: Vec<Vec<u8>>,
+    /// The Commit's sender leaf index: 1, the committer's, or 0, the context
+    /// leaf's, for an executing Commit.
+    sender_leaf_index: u32,
 }
 
 impl Commit {
@@ -239,6 +243,7 @@ impl Commit {
             holders: holders.to_vec(),
             created: None,
             advances,
+            sender_leaf_index: 1,
         }
     }
 }
@@ -409,8 +414,20 @@ fn key_position_contents(body: &GovernanceBody) -> CommitContents<'_> {
 struct Receivers {
     first: KeyPositions,
     second: KeyPositions,
+    /// The two receivers' merged positions for the last merged Commit, which
+    /// the leaf-placing checks read.
+    merged: (MergedPositions, MergedPositions),
     created_epoch: u64,
     created_holders: Vec<Identifier>,
+}
+
+/// Positions no Commit merged yet, as the leaf checks of a test before any
+/// Commit read them.
+fn unmerged(positions: &KeyPositions) -> MergedPositions {
+    MergedPositions {
+        positions: positions.clone(),
+        reattached: BTreeSet::new(),
+    }
 }
 
 impl Receivers {
@@ -433,8 +450,10 @@ impl Receivers {
                 chains: None,
             },
         );
+        let first = KeyPositions::default();
         Ok(Self {
-            first: KeyPositions::default(),
+            merged: (unmerged(&first), unmerged(&second)),
+            first,
             second,
             created_epoch: 0,
             created_holders: Vec::new(),
@@ -461,7 +480,7 @@ impl Receivers {
             sending_epoch: commit.epoch,
             governance: &governance,
             tree: &tree,
-            sender_leaf_index: 1,
+            sender_leaf_index: commit.sender_leaf_index,
             contents: key_position_contents(&block),
             advances: &advances,
         };
@@ -504,8 +523,9 @@ impl Receivers {
             let identifier = payload.identifier();
             assert_eq!(first.position(identifier), second.position(identifier));
         }
-        self.first = first;
-        self.second = second;
+        self.merged = (first.clone(), second.clone());
+        self.first = first.install_epoch();
+        self.second = second.install_epoch();
         self.created_epoch = commit.epoch.saturating_add(1);
         self.created_holders.clone_from(created_holders);
         Ok(Ok(derived))
@@ -691,38 +711,39 @@ impl Receivers {
     }
 }
 
-/// The sending-epoch tree and governance state of a Commit, from which an
+/// The proposer of an executed `AddMember` and the sending-epoch governance
+/// state in which it joined in the role its grant names, from which an
 /// Add's [`Adder`] borrows.
 struct AdderFixture {
-    tree: EpochTree,
+    proposer: Identifier,
     governance: GovernanceState,
 }
 
 impl AdderFixture {
-    /// The fixture of `commit`, whose committer sits at leaf index 1.
-    fn of(commit: &Commit) -> TestResult<Self> {
+    /// The proposer `proposer`, whose role grants `grant`, in the fixture's
+    /// `Majority` context.
+    fn proposer(proposer: Identifier, grant: Grant) -> TestResult<Self> {
         Ok(Self {
-            tree: tree_of(commit.committer, &commit.holders),
-            governance: governance(commit.committer, commit.grant)?,
+            proposer,
+            governance: governance(proposer, grant)?,
         })
     }
 
-    /// The Add's adder: the committer at leaf index 1.
+    /// The Add's adder.
     const fn adder(&self) -> Adder<'_> {
         Adder {
-            sending_tree: &self.tree,
-            sender_leaf_index: 1,
+            proposer: &self.proposer,
             governance: &self.governance,
         }
     }
 }
 
 impl Receivers {
-    /// Seats `identifier` by an Add committed by [`committer`] with
-    /// `grant`, and returns that Commit.
-    fn seat_as(&mut self, identifier: &Identifier, grant: Grant) -> TestResult<Commit> {
+    /// Seats `identifier` by an Add the context leaf executes, and returns
+    /// that Commit.
+    fn seat_by_context_leaf(&mut self, identifier: &Identifier) -> TestResult<Commit> {
         let commit = Commit {
-            grant,
+            sender_leaf_index: 0,
             ..self.seat_commit(identifier)
         };
         let subject = *identifier;
@@ -770,10 +791,10 @@ impl Receivers {
         tree: &EpochTree,
         epoch: u64,
     ) -> Result<LeafEntryVerdict, LeafEntryError> {
-        let first = check_leaf_entry(&self.first, tree, entry, epoch);
+        let first = check_leaf_entry(&self.merged.0, tree, entry, epoch);
         assert_eq!(
             first,
-            check_leaf_entry(&self.second, tree, entry, epoch),
+            check_leaf_entry(&self.merged.1, tree, entry, epoch),
             "the two receivers check the leaf differently"
         );
         first

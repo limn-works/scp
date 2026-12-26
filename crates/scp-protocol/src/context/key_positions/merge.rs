@@ -14,12 +14,16 @@ use scp_event_log::payload::Heads;
 
 use super::apply::{Epochs, rank, write_heads};
 use super::error::SeatError;
-use super::{AppliedKeyPositions, EpochTree, KeyMergeError, KeyPositionMerge, KeyPositions, held};
+use super::{
+    AppliedKeyPositions, EpochTree, KeyMergeError, KeyPositionMerge, KeyPositions, MergedPositions,
+    held,
+};
 use crate::context::leaf_owner::{KeyPositionLeaf, LeafOwner, SeatKind};
 
 impl AppliedKeyPositions<'_> {
     /// Merges the Commit: the only path from [`super::KeyPositions::apply_commit`]'s
-    /// result to the next [`KeyPositions`]. SCP-406 runs it for every
+    /// result to the [`MergedPositions`] the leaf checks read and the next
+    /// epoch installs. SCP-406 runs it for every
     /// Commit, one with no advance included.
     ///
     /// In order:
@@ -45,7 +49,7 @@ impl AppliedKeyPositions<'_> {
     ///
     /// The [`KeyMergeError`] of the first step that fails. The positions the
     /// Commit was applied to are unchanged.
-    pub fn merge(self, merge: KeyPositionMerge<'_>) -> Result<KeyPositions, KeyMergeError> {
+    pub fn merge(self, merge: KeyPositionMerge<'_>) -> Result<MergedPositions, KeyMergeError> {
         let received = self.recorded_leaves(merge.leaves)?;
         self.check_recorded(&received)?;
         let epochs = Epochs {
@@ -53,10 +57,17 @@ impl AppliedKeyPositions<'_> {
             created: self.created_epoch,
         };
         let mut positions = self.positions;
+        let mut reattached = std::collections::BTreeSet::new();
         for leaf in merge.leaves {
             match leaf {
                 LeafOwner::GovernanceAndSeat { seat, .. } => {
                     let identifier = seat.identifier().map_err(KeyMergeError::Seat)?;
+                    if positions
+                        .position(&identifier)
+                        .is_some_and(|position| !position.presented().is_empty())
+                    {
+                        reattached.insert(identifier);
+                    }
                     positions = positions
                         .seated(&identifier, seat.kind(), self.tree, epochs)
                         .map_err(KeyMergeError::Seat)?;
@@ -65,7 +76,10 @@ impl AppliedKeyPositions<'_> {
             }
         }
         positions.release_unheld(merge.created_tree, self.created_epoch.get());
-        Ok(positions)
+        Ok(MergedPositions {
+            positions,
+            reattached,
+        })
     }
 
     /// The Commit's `KeyPositionRecorded` leaves, in block order, after
