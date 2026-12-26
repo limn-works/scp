@@ -24,7 +24,8 @@
 use sha2::{Digest, Sha256};
 
 use super::evidence::{EvidenceError, FoundingEvidence, founding_head_fields};
-use super::join_key::{JoinKey, JoinKeySeal, SealLabel};
+use super::head_route::{HeadRecord, HeadRouteSeal};
+use super::join_key::SealLabel;
 use crate::bytes::{Reader, be32_len, put_var};
 
 /// One chunk of a record larger than one blob, the longest `R` of the single
@@ -117,7 +118,7 @@ pub struct HeadRefusal;
 /// The private halves of [`RecordSeal`] and [`HeadCheck`]: only this crate
 /// can implement them, and only this crate can call a seal, because
 /// [`sealed::Token`] has no constructor outside it.
-mod sealed {
+pub(crate) mod sealed {
     use super::{HeadRefusal, RecordSealError};
 
     /// The proof that a seal call comes from this crate.
@@ -165,7 +166,7 @@ use sealed::{Part, TOKEN};
 /// The seal every blob of a `K` record posts under.
 ///
 /// Only `scp-protocol` implements it: founding evidence's is
-/// [`EvidenceSeal`], and an invitation bundle's HPKE seal (§5.12.3.1) is
+/// [`HeadRouteSeal`], and an invitation bundle's HPKE seal (§5.12.3.1) is
 /// RCTX-013's. No caller outside the crate can seal or open a blob through
 /// it, and no crate outside it can implement it, so no caller can post a
 /// record in plaintext. The bypass names the private supertrait, whose
@@ -235,58 +236,6 @@ pub trait ConsentCheck {
     /// [`HeadRefusal`] when the invitee does not consent.
     fn accept(&self, structural: &[u8]) -> Result<(), HeadRefusal>;
 }
-
-/// Founding evidence's seal: the old context's join-time key, bound to that
-/// context's genesis hash.
-///
-/// It seals with label `SCP-CONTEXT-EVIDENCE-SEAL-V1` for the
-/// blob at the head route and `SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1` for each
-/// chunk (§5.16.7, "Join-time key").
-#[derive(Debug, Clone, Copy)]
-pub struct EvidenceSeal<'a>(JoinKeySeal<'a>);
-
-impl<'a> EvidenceSeal<'a> {
-    /// The seal of founding evidence posted at the head route of the context
-    /// whose join-time key is `key` and whose genesis hash is `genesis_hash`.
-    #[must_use]
-    pub const fn new(key: &'a JoinKey, genesis_hash: [u8; 32]) -> Self {
-        Self(JoinKeySeal::new(key, genesis_hash))
-    }
-}
-
-/// The label of each part of founding evidence.
-const fn evidence_label(part: Part) -> SealLabel {
-    match part {
-        Part::Route => SealLabel::Evidence,
-        Part::Chunk => SealLabel::EvidenceChunk,
-    }
-}
-
-impl sealed::SealBlobs for EvidenceSeal<'_> {
-    fn seal(
-        &self,
-        _: sealed::Token,
-        part: Part,
-        plaintext: &[u8],
-    ) -> Result<Vec<u8>, RecordSealError> {
-        self.0
-            .seal(evidence_label(part), plaintext)
-            .map_err(|_| RecordSealError)
-    }
-
-    fn open(
-        &self,
-        _: sealed::Token,
-        part: Part,
-        sealed: &[u8],
-    ) -> Result<Vec<u8>, RecordSealError> {
-        self.0
-            .open(evidence_label(part), sealed)
-            .map_err(|_| RecordSealError)
-    }
-}
-
-impl RecordSeal<FoundingEvidenceKind> for EvidenceSeal<'_> {}
 
 /// Why a record could not be posted or read.
 ///
@@ -482,6 +431,14 @@ pub enum CarrierRecord<'a> {
         /// The old context's evidence seal.
         seal: &'a dyn RecordSeal<FoundingEvidenceKind>,
     },
+    /// A head record (§5.16.7, "Heads"), posted in one blob under
+    /// `SCP-CONTEXT-HEAD-SEAL-V1`.
+    HeadRecord {
+        /// The head record with its appended chain entry.
+        record: &'a HeadRecord,
+        /// The member's head-route seal.
+        seal: &'a HeadRouteSeal<'a>,
+    },
 }
 
 impl CarrierRecord<'_> {
@@ -493,7 +450,9 @@ impl CarrierRecord<'_> {
     ///
     /// [`CarrierError::RecordFields`] when the record does not encode,
     /// [`CarrierError::HeadTooLarge`] or [`CarrierError::RecordTooLarge`]
-    /// past the carrier's bounds, and [`CarrierError::Seal`] when the seal
+    /// past the carrier's bounds, [`CarrierError::SingleTooLarge`] for a kind
+    /// the carrier table does not name whose record exceeds
+    /// [`MAX_RECORD_CHUNK_BYTES`], and [`CarrierError::Seal`] when the seal
     /// fails.
     pub fn post(&self) -> Result<PostedRecord, CarrierError> {
         match self {
@@ -506,8 +465,30 @@ impl CarrierRecord<'_> {
                     *seal,
                 )
             }
+            Self::HeadRecord { record, seal } => {
+                post_single(seal, SealLabel::Head, &record.encode())
+            }
         }
     }
+}
+
+/// Seals `record` of a kind that travels in one blob only, as `0x00 ‖ R`
+/// under `label` (§5.16.7, "Join-time key"): its kind has no row in the
+/// carrier table, so a record longer than [`MAX_RECORD_CHUNK_BYTES`] is
+/// refused.
+fn post_single(
+    seal: &HeadRouteSeal<'_>,
+    label: SealLabel,
+    record: &[u8],
+) -> Result<PostedRecord, CarrierError> {
+    if !u64::try_from(record.len()).is_ok_and(travels_single) {
+        return Err(CarrierError::SingleTooLarge(record.len()));
+    }
+    Ok(PostedRecord::Single {
+        blob: seal
+            .seal_under(label, &encode_single(record))
+            .map_err(|_| CarrierError::Seal)?,
+    })
 }
 
 /// Seals `record` of `kind` with `head_fields` as `A`: the step every
@@ -593,25 +574,25 @@ pub(crate) fn post_record(
 /// variant:
 ///
 /// ```compile_fail,E0277
+/// use scp_protocol::context::head_route::HeadRouteSeal;
 /// use scp_protocol::context::record_carrier::{
-///     CarrierRead, ConsentCheck, EvidenceSeal, HeadCheck, InvitationBundleKind,
+///     CarrierRead, ConsentCheck, HeadCheck, InvitationBundleKind,
 /// };
 /// fn bundle<'a>(
 ///     check: &'a dyn HeadCheck<InvitationBundleKind>,
 ///     consent: &'a dyn ConsentCheck,
-///     seal: &'a EvidenceSeal<'a>,
+///     seal: &'a HeadRouteSeal<'a>,
 /// ) -> CarrierRead<'a> {
 ///     CarrierRead::InvitationBundle { check, consent, seal }
 /// }
 /// ```
 ///
 /// ```
-/// use scp_protocol::context::record_carrier::{
-///     CarrierRead, EvidenceSeal, FoundingEvidenceKind, HeadCheck,
-/// };
+/// use scp_protocol::context::head_route::HeadRouteSeal;
+/// use scp_protocol::context::record_carrier::{CarrierRead, FoundingEvidenceKind, HeadCheck};
 /// fn evidence<'a>(
 ///     check: &'a dyn HeadCheck<FoundingEvidenceKind>,
-///     seal: &'a EvidenceSeal<'a>,
+///     seal: &'a HeadRouteSeal<'a>,
 /// ) -> CarrierRead<'a> {
 ///     CarrierRead::FoundingEvidence { check, seal }
 /// }
@@ -1077,11 +1058,13 @@ mod tests {
     use super::testing::{PassingCheck, PlainSeal};
     use super::*;
     use crate::context::evidence::{Evidence, FoundingCondition, FoundingEvidenceFields};
+    use crate::context::head_route::evidence_label;
+    use crate::context::join_key::{JoinKey, JoinKeySeal};
     use crate::context::test_fixtures::{fixture, fixture_key, vector_101_genesis_hash};
     use crate::test_kel::TestResult;
 
-    fn evidence_seal(key: &JoinKey) -> EvidenceSeal<'_> {
-        EvidenceSeal::new(key, fixture("carrier genesis"))
+    fn evidence_seal(key: &JoinKey) -> HeadRouteSeal<'_> {
+        HeadRouteSeal::new(key, fixture("carrier genesis"))
     }
 
     /// A read of founding evidence that passes every `A`.
@@ -1211,7 +1194,7 @@ mod tests {
         else {
             return Err("a record within one chunk was chunked".into());
         };
-        let opened = seal.0.open(SealLabel::Evidence, &blob)?;
+        let opened = seal.open_under(SealLabel::Evidence, &blob)?;
         assert_eq!(opened[0], 0x00);
         assert_eq!(opened[1..], record[..]);
         assert!(matches!(
@@ -1911,7 +1894,7 @@ mod tests {
 
     /// Spec 25 Vector 120: founding evidence one byte past one chunk, posted
     /// under fixed salts, read back through every carrier step under the
-    /// production [`EvidenceSeal`].
+    /// production [`HeadRouteSeal`].
     #[test]
     fn carrier_matches_vector_120() -> TestResult {
         let evidence = vector_120_evidence()?;
@@ -1969,8 +1952,8 @@ mod tests {
             );
         }
 
-        let seal = EvidenceSeal::new(&key, genesis_hash);
-        let opened = seal.0.open(SealLabel::Evidence, &first_blob)?;
+        let seal = HeadRouteSeal::new(&key, genesis_hash);
+        let opened = seal.open_under(SealLabel::Evidence, &first_blob)?;
         assert_eq!(opened.len(), 2864);
         assert_eq!(
             sha256_hex(&opened),
@@ -2065,9 +2048,12 @@ mod tests {
                 Some(CarrierError::Open)
             );
         }
-        let opened = seal.0.open(SealLabel::EvidenceChunk, &chunks[1].blob)?;
+        let opened = seal.open_under(SealLabel::EvidenceChunk, &chunks[1].blob)?;
         assert_eq!(opened.len(), 1);
-        assert!(seal.0.open(SealLabel::EvidenceChunk, &first_blob).is_err());
+        assert!(
+            seal.open_under(SealLabel::EvidenceChunk, &first_blob)
+                .is_err()
+        );
         Ok(())
     }
 

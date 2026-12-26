@@ -172,7 +172,6 @@ impl fmt::Debug for JoinKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SealLabel {
     /// A head record (§5.16.7, "Heads").
-    #[cfg(test)]
     Head,
     /// A divergence post (§5.16.7, "Divergence post").
     #[cfg(test)]
@@ -199,7 +198,6 @@ impl SealLabel {
     #[must_use]
     pub(crate) const fn as_bytes(self) -> &'static [u8] {
         match self {
-            #[cfg(test)]
             Self::Head => b"SCP-CONTEXT-HEAD-SEAL-V1",
             #[cfg(test)]
             Self::Divergence => b"SCP-CONTEXT-DIVERGENCE-SEAL-V1",
@@ -429,6 +427,11 @@ impl<'a> JoinKeySeal<'a> {
     /// `genesis_hash`, which every seal binds as the AEAD additional data.
     pub(crate) const fn new(key: &'a JoinKey, genesis_hash: [u8; 32]) -> Self {
         Self { key, genesis_hash }
+    }
+
+    /// The genesis hash every seal binds.
+    pub(crate) const fn genesis_hash(&self) -> &[u8; 32] {
+        &self.genesis_hash
     }
 
     /// Seals `plaintext` under `label` with a fresh 32-byte salt.

@@ -154,10 +154,11 @@ mod with_doubles {
     use scp_protocol::context::evidence::{
         EvidenceError, FoundingCondition, FoundingEvidence, FoundingEvidenceFields,
     };
+    use scp_protocol::context::head_route::HeadRouteSeal;
     use scp_protocol::context::join_key::JoinKey;
     use scp_protocol::context::record_carrier::testing::{PassingCheck, PlainSeal};
     use scp_protocol::context::record_carrier::{
-        AuthorizedHead, CarrierError, CarrierRead, CarrierRecord, ConsentCheck, EvidenceSeal,
+        AuthorizedHead, CarrierError, CarrierRead, CarrierRecord, ConsentCheck,
         FoundingEvidenceKind, HeadRefusal, MAX_RECORD_CHUNK_BYTES, PostedChunk, PostedRecord,
         ReadPost, RecordSeal,
     };
@@ -189,7 +190,7 @@ mod with_doubles {
     fn evidence_reads_only_under_its_own_key_and_only_at_its_own_part() -> TestResult {
         let key = JoinKey::generate()?;
         let genesis_hash = [0x11; 32];
-        let seal = EvidenceSeal::new(&key, genesis_hash);
+        let seal = HeadRouteSeal::new(&key, genesis_hash);
         let evidence = chunked_evidence()?;
         let PostedRecord::Chunked { first_blob, chunks } = (CarrierRecord::FoundingEvidence {
             evidence: &evidence,
@@ -201,7 +202,7 @@ mod with_doubles {
         };
         let other_key = JoinKey::generate()?;
         for (reader_key, reader_genesis) in [(&other_key, genesis_hash), (&key, [0x22; 32])] {
-            let other = EvidenceSeal::new(reader_key, reader_genesis);
+            let other = HeadRouteSeal::new(reader_key, reader_genesis);
             assert_eq!(
                 evidence_read_under(&other, &first_blob).err(),
                 Some(CarrierError::Open)
