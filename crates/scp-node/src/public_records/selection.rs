@@ -11,11 +11,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::PoisonError;
 
-use scp_did::Identifier;
+use scp_did::{EntryRole, Identifier, KeyCondition};
 use scp_kel::{FrameRefusal, HoldOutcome, RetainedChain, RetainedLog, RoutingKind, routing_id};
 use scp_protocol::node::{
-    FrameEvent, KeyEventFrame, ServiceRecordFrame, decode_key_event_frame,
-    decode_service_record_frame,
+    FrameEvent, KeyEventFrame, MAX_ADDRESS_BRANCHES_PER_OPERATOR, ReceivedNodeListRecord,
+    ServiceRecordFrame, decode_key_event_frame, decode_service_record_frame,
 };
 use scp_relay_client::code;
 use scp_transport::native::public_records::PublicRecordRefusal;
@@ -451,6 +451,152 @@ pub(super) fn decode_service_records(
             decode_service_record_frame(&blob.blob)
                 .map(|record| (blob.blob_id, record))
                 .map_err(|e| corrupt("service", &e))
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Per-operator branch bound (`scp:nls:`, and `scp:cad:` when it lands)
+// ---------------------------------------------------------------------------
+
+/// One record a kind holds under one signing key: a candidate for the
+/// branch that key opens at the routing id (§9.10.12 "Per-operator branch
+/// bound").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BranchRecord {
+    /// The operator whose host key signed.
+    pub(super) operator: Identifier,
+    /// The signing host key: the branch's key.
+    pub(super) host_key: [u8; 33],
+    /// The record's own sequence.
+    pub(super) sequence: u64,
+    /// The record's admission counter (§9.10.12 "Held earliest is
+    /// admission order").
+    pub(super) admission: u64,
+    /// The record's `blob_id`.
+    pub(super) blob_id: [u8; 32],
+}
+
+/// Whether `chain`'s head lists `host_key` `Current` in a host role.
+fn host_current_at_head(chain: &RetainedChain, host_key: &[u8; 33]) -> bool {
+    chain.key_state().keys.iter().any(|entry| {
+        entry.key == *host_key
+            && entry.condition == KeyCondition::Current
+            && matches!(entry.role, EntryRole::Host { .. })
+    })
+}
+
+/// The records the per-operator branch bound keeps among `records`, with
+/// `chains` the chains the node retains per operator.
+///
+/// Per (operator, host key), the branch's record is the highest-sequence
+/// one, and of two at one sequence the one admitted first. A branch counts
+/// against each chain of its operator at whose head its host key is
+/// `Current` in a host role, and branches are taken in the order they were
+/// first held: a branch is kept only when one such chain counts fewer than
+/// [`MAX_ADDRESS_BRANCHES_PER_OPERATOR`] branches, and a branch whose host
+/// key no such chain lists is dropped. A record is kept when one of its
+/// branches keeps it. The arriving record carries the highest admission
+/// counter, so a branch it opens is taken last and is the one the bound
+/// refuses.
+pub(super) fn select_branches(
+    records: &[BranchRecord],
+    chains: &BTreeMap<Identifier, Vec<RetainedChain>>,
+) -> BTreeSet<[u8; 32]> {
+    // (operator, host key) -> (first admission, best record).
+    let mut branches: BTreeMap<(Identifier, [u8; 33]), (u64, BranchRecord)> = BTreeMap::new();
+    for record in records {
+        branches
+            .entry((record.operator, record.host_key))
+            .and_modify(|(first, best)| {
+                *first = (*first).min(record.admission);
+                let wins = record.sequence > best.sequence
+                    || (record.sequence == best.sequence && record.admission < best.admission);
+                if wins {
+                    *best = *record;
+                }
+            })
+            .or_insert((record.admission, *record));
+    }
+    let mut ordered: Vec<(u64, BranchRecord)> = branches.into_values().collect();
+    ordered.sort_unstable_by_key(|(first, best)| (*first, best.operator, best.host_key));
+    let mut counts: BTreeMap<(Identifier, usize), usize> = BTreeMap::new();
+    let mut kept = BTreeSet::new();
+    for (_, best) in ordered {
+        let Some(operator_chains) = chains.get(&best.operator) else {
+            continue;
+        };
+        let listing: Vec<usize> = operator_chains
+            .iter()
+            .enumerate()
+            .filter(|(_, chain)| host_current_at_head(chain, &best.host_key))
+            .map(|(at, _)| at)
+            .collect();
+        let room = listing.iter().any(|at| {
+            counts.get(&(best.operator, *at)).copied().unwrap_or(0)
+                < MAX_ADDRESS_BRANCHES_PER_OPERATOR
+        });
+        if !room {
+            continue;
+        }
+        for at in listing {
+            *counts.entry((best.operator, at)).or_insert(0) += 1;
+        }
+        kept.insert(best.blob_id);
+    }
+    kept
+}
+
+// ---------------------------------------------------------------------------
+// scp:nls:
+// ---------------------------------------------------------------------------
+
+/// The branch records of one node-list record: one per record signature
+/// whose operator and host key a carried assignment names (§9.10.12, the
+/// `scp:nls:` row). Admission refused every record holding any other
+/// record signature, or one that does not verify under its own host key.
+pub(super) fn node_list_branches(
+    blob_id: [u8; 32],
+    admission: u64,
+    record: &ReceivedNodeListRecord,
+) -> impl Iterator<Item = BranchRecord> + '_ {
+    record
+        .record_sigs()
+        .iter()
+        .filter(|sig| {
+            record.assignments().iter().any(|assignment| {
+                assignment.operator == sig.operator && assignment.host_key == sig.host_key
+            })
+        })
+        .map(move |sig| BranchRecord {
+            operator: sig.operator,
+            host_key: sig.host_key,
+            sequence: record.sequence(),
+            admission,
+            blob_id,
+        })
+}
+
+/// Decodes every stored node-list record with its admission counter.
+///
+/// # Errors
+///
+/// `5000` for a stored record that does not decode or has no counter.
+pub(super) fn decode_node_lists(
+    stored: &[StoredBlob],
+) -> Result<Vec<([u8; 32], u64, ReceivedNodeListRecord)>, PublicRecordRefusal> {
+    stored
+        .iter()
+        .map(|blob| {
+            let admission = blob.lifetime.admission().ok_or_else(|| {
+                PublicRecordRefusal::internal(
+                    "decoding a stored record",
+                    &"a retained node-list record has no admission counter",
+                )
+            })?;
+            ReceivedNodeListRecord::decode_frame(&blob.blob)
+                .map(|record| (blob.blob_id, admission, record))
+                .map_err(|e| corrupt("node-list", &e))
         })
         .collect()
 }

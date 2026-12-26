@@ -8,18 +8,21 @@
 //! only where the selection keeps it, and deletes every held record the
 //! selection drops.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use scp_did::Identifier;
-use scp_kel::HoldOutcome;
-use scp_protocol::node::{decode_key_event_frame, decode_service_record_frame};
+use scp_kel::{HoldOutcome, RetainedChain};
+use scp_protocol::node::{
+    ReceivedNodeListRecord, decode_key_event_frame, decode_service_record_frame,
+};
 use scp_relay_client::code;
 use scp_transport::native::public_records::{PublicRecordRefusal, RetainedPublish};
 use scp_transport::native::storage::{BlobStorage, StoredBlob};
 
 use super::selection::{
-    HeldLog, LogCache, decode_service_records, frame_refusal, held_log, held_log_from,
-    load_retained, next_admission, select_key_events, select_service_records,
+    HeldLog, LogCache, decode_node_lists, decode_service_records, frame_refusal, held_log,
+    held_log_from, load_retained, next_admission, node_list_branches, select_branches,
+    select_key_events, select_service_records,
 };
 
 /// What a kind's selection keeps at one routing id after a write.
@@ -131,4 +134,88 @@ pub(super) async fn reselect_service_records(
     let chains = held_log(storage, logs, identifier).await?.retained();
     let kept = select_service_records(&decode_service_records(&held)?, &chains);
     Ok(Selection { held, kept })
+}
+
+/// `scp:nls:` admission (§9.10.12, the `scp:nls:` row; `09-security-model.md`
+/// §9.6.3 "What a node keeps"): the frame decodes as one node-list record,
+/// whose decoder checks the commitment, the operator set, the assignments'
+/// operators, the URLs and the record signatures' order; each carried
+/// assignment verifies under a chain the node retains for its operator; and
+/// each record signature verifies under its own host key, which a carried
+/// assignment names. Then the selection runs over the held records and the
+/// arriving one. Every check is for availability only.
+///
+/// # Errors
+///
+/// `4040` for a frame that does not decode, an assignment whose operator's
+/// log the node does not hold or that verifies under no retained chain, a
+/// record signature that does not verify or that no carried assignment
+/// names, and (from the caller's commit) a record the selection would not
+/// keep; `5000` on a storage failure.
+pub(super) async fn admit_node_list(
+    storage: &dyn BlobStorage,
+    logs: &LogCache,
+    publish: &RetainedPublish,
+) -> Result<Selection, PublicRecordRefusal> {
+    let record = ReceivedNodeListRecord::decode_frame(&publish.blob)
+        .map_err(|e| rejected(format!("the node-list record does not decode: {e}")))?;
+    let chains = operator_chains(storage, logs, &record).await?;
+    for assignment in record.assignments() {
+        let held = chains
+            .get(&assignment.operator)
+            .filter(|held| !held.is_empty())
+            .ok_or_else(|| {
+                rejected("this node holds no key-event log of an assignment's operator")
+            })?;
+        if !held
+            .iter()
+            .any(|chain| assignment.verify_retained(&record, chain).is_ok())
+        {
+            return Err(rejected(
+                "a carried assignment verifies under no chain this node retains for its operator",
+            ));
+        }
+    }
+    for sig in record.record_sigs() {
+        sig.verify_own_key(&record)
+            .map_err(|e| rejected(format!("a record signature does not verify: {e}")))?;
+        if !record.assignments().iter().any(|assignment| {
+            assignment.operator == sig.operator && assignment.host_key == sig.host_key
+        }) {
+            return Err(rejected(
+                "a record signature's host key is one no carried assignment names",
+            ));
+        }
+    }
+    let held = load_retained(storage, &publish.routing_id).await?;
+    let admission = next_admission(&held)?;
+    let stored = decode_node_lists(&held)?;
+    let branches: Vec<_> = stored
+        .iter()
+        .flat_map(|(blob_id, at, held)| node_list_branches(*blob_id, *at, held))
+        .chain(node_list_branches(publish.blob_id, admission, &record))
+        .collect();
+    let kept = select_branches(&branches, &chains);
+    Ok(Selection { held, kept })
+}
+
+/// The chains the node retains for each operator of `record`'s operator
+/// set. Every record at one `scp:nls:` routing id commits to one
+/// `genesis_hash`, so to one operator set, and the map covers the operators
+/// of every record the selection reads.
+///
+/// # Errors
+///
+/// `5000` on a storage failure.
+async fn operator_chains(
+    storage: &dyn BlobStorage,
+    logs: &LogCache,
+    record: &ReceivedNodeListRecord,
+) -> Result<BTreeMap<Identifier, Vec<RetainedChain>>, PublicRecordRefusal> {
+    let mut chains = BTreeMap::new();
+    for operator in record.operator_set().operators() {
+        let held = held_log(storage, logs, operator).await?.retained();
+        chains.insert(*operator, held);
+    }
+    Ok(chains)
 }
