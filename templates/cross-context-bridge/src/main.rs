@@ -66,8 +66,7 @@ use scp_core::store::context::{ProtocolRepositoryContextBridge, ProtocolReposito
 use scp_core::store::ProtocolRepository;
 use scp_did::DID;
 use scp_identity::dht::ScpIdentity;
-use scp_identity::relay_querier::RealMultiRelayQuerier;
-use scp_identity::{DidCache, DualLayerResolver, IdentityError};
+use scp_identity::{DidCache, DualLayerResolver, IdentityError, NoOpRelayQuerier};
 use scp_node::self_host::{
     build_pkarr_client, colocated_document_vm_key_resolver, open_sqlite, resolve_storage_key,
     validate_storage_path, HostSiteError, SELF_HOST_DRAIN_DEADLINE,
@@ -76,7 +75,6 @@ use scp_platform::sqlite::{SqliteKeyCustody, SqliteStorage};
 use scp_platform::{CustodySigner, KeyCustody, PlatformError};
 use scp_sqlite_pools::ConnectionFence;
 use scp_transport::native::adapter::{CoverTraffic, NativeRelayAdapter};
-use scp_transport::native::TransportRelayQuerier;
 use scp_transport::profile::TransportProfile;
 use scp_transport::provider::RelayTransportProvider;
 use scp_transport::relay::connection::{RelayUrlSource, SourcedRelayUrl};
@@ -295,18 +293,15 @@ async fn build_supervisor(
             ProtocolRepositoryEventLogBridge::new(Arc::clone(&storage.repository)),
         )));
 
-    // One connection carries the contexts; a second, which publishes nothing,
-    // answers DID-record queries for governance key resolution (§3.10.4).
+    // One connection carries the contexts. DID records resolve from the DHT
+    // layer alone: no node-record querier exists until the node network
+    // lands (story SCP-368), so the relay layer answers the honest absent
+    // state.
     let transport: Box<dyn ContextTransportProvider> = Box::new(RelayTransportProvider::new(
         connect(transport_url, CoverTraffic::FromProfile).await?,
     ));
-    let querier = Arc::new(TransportRelayQuerier::new());
-    querier.bind(
-        transport_url,
-        Arc::new(connect(transport_url, CoverTraffic::Off).await?),
-    );
     let resolver = Arc::new(DualLayerResolver::without_healing(
-        Arc::new(RealMultiRelayQuerier::new(querier)),
+        Arc::new(NoOpRelayQuerier),
         build_pkarr_client(&[]).map_err(BridgeError::DhtClient)?,
         did_cache,
         vec![transport_url.to_owned()],
