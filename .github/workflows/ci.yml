@@ -5650,12 +5650,13 @@ jobs:
           path: bindings/swift
       # `--build-tests` compiles the library and the test bundle in one pass. A plain
       # `swift build` first left `swift test` to plan again and recompile the module.
+      # `--disable-index-store` skips the symbol index a debug build writes for editors.
       - name: Build Swift package
         working-directory: bindings/swift
-        run: swift build --build-tests
+        run: swift build --build-tests --disable-index-store
       - name: Run Swift tests
         working-directory: bindings/swift
-        run: swift test --skip-build
+        run: swift test --skip-build --disable-index-store
 
   # ── Native C sources on release targets ────────────────────────────
   # The bundled SQLCipher and OpenSSL C sources compile on every target a pull
@@ -6279,7 +6280,7 @@ jobs:
       - name: Build Swift parity runner
         run: |
           cd bindings/python/tests/bridge_parity/helpers/swift_bridge_runner
-          swift build
+          swift build --disable-index-store
       - name: Run parity tests (UniFFI Swift only)
         env:
           SCP_PARITY_SWIFT_RUNNER: ${{ github.workspace }}/bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/.build/debug/swift-bridge-runner
