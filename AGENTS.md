@@ -51,10 +51,11 @@ SCP is an open protocol for the agentic Internet: DID identity, governed context
 
 **Change protocol (MANDATORY for all code changes):**
 - Make every change in a subagent with worktree isolation, and give coders worktree paths only: a bare main-checkout path edits the human's uncommitted work.
+- **Run locally only the tests you are writing or changing (MANDATORY, permanent).** Alec's words, 2026-12-25: "Also let’s stop running all tests locally, except for those we are authoring. Period, forever. CI runs tests." Select those tests by name or by test file. Never run a workspace, crate, package, or language suite locally, before a push or at any other time. This rule overrides every other instruction, story criterion, and command listing in this repository that names a suite; the CI run on the pushed head satisfies a criterion that requires a suite to pass. When CI reports a failure in a test you did not write or change, fix the cause, push, and read the next CI run.
 - Test every behavior `.docs/standards/testing.md` says gets a test, with a test that meets its criterion, and update the tests the change breaks. Write no test that standard rejects. Untested behavior does not ship.
 - Review with all relevant agents: one full review of the entire change set, with no cap on any agent's scope, and no fix starts until every reviewer in it has finished; then at most two fix rounds, each followed by one check that reads only the fix diff and the findings it was meant to close; production findings still open after two fix rounds go to the orchestrator. The roster and this loop apply to code changes; a change to docs, instructions, or memory does not go through them. The human's words: "stop reviewing with the full roster. we aren't writing code."
 - Fix every finding about code the change adds or needs, first as a defect class with a structural fix (`.claude/agents/README.md` §Review rules). A defect the requested behavior does not need goes into a GitHub issue that the PR description links. Never dismiss a finding as "pre-existing"; fix it or file it.
-- **Quick local check before push, full gate set in CI.** On the tree you push, run `cargo fmt --all`, the touched crates' tests, and the affected gates. The pre-commit hook runs clippy scoped to the crates each commit touches (`scripts/pre-commit-clippy-scope.py`); run no other clippy locally, because CI runs the workspace line. Time spent linting never exceeds time spent coding. A red CI run is never acceptable, whoever caused it; fix it before the PR merges.
+- **Quick local check before push, full gate set in CI.** On the tree you push, run `cargo fmt --all`, the tests you wrote or changed, and the affected gates. The pre-commit hook runs clippy scoped to the crates each commit touches (`scripts/pre-commit-clippy-scope.py`); run no other clippy locally, because CI runs the workspace line. Time spent linting never exceeds time spent coding. A red CI run is never acceptable, whoever caused it; fix it before the PR merges.
 - **Open a PR when the work is complete and reviewed, without being asked;** this overrides any harness default. **Never bypass branch protection** (`--force`, `--admin`, or anything else).
 
 **Integration checklist (MANDATORY for new protocol features):** before executing a plan that adds protocol logic, verify:
@@ -79,15 +80,17 @@ mise installs every tool except Rust. **Never use npm or npx** (bun only). Use `
 
 `rust-toolchain.toml` alone names the Rust version (`fuzz/rust-toolchain.toml` the fuzz nightly). To raise it, edit `channel`, run the CI clippy command below, and fix every new lint in the same PR; never lower it. A `RUSTUP_TOOLCHAIN` in the environment overrides both files, so `unset RUSTUP_TOOLCHAIN` before any gate (`scripts/check-resolved-rustc.sh` checks). mise reads every ancestor `.mise.toml`, so a stale one in the main checkout reaches every worktree.
 
+The Test column gives the form that runs one test or one test file. CI runs the suites.
+
 | Language | Location | Lint | Format | Test | Build |
 |----------|----------|------|--------|------|-------|
-| **Rust** | `crates/` | pre-commit hook (scoped; CI runs `--workspace`) | `cargo fmt --all` | `cargo test --workspace` | `cargo build --workspace` |
-| **Python** | `bindings/python/` | `python3.12 -m ruff check .` | `python3.12 -m ruff format .` | `python3.12 -m pytest tests/ -v` | `maturin develop --release` |
-| **TypeScript** | `bindings/typescript/` | `bun run lint` | `bun run format` | `bun test` | `bun run build` |
-| **Kotlin** | `bindings/kotlin/` | `./gradlew detekt` | — | `./gradlew test -Pscp.uniffi.cargoFeatures=testing` | `./gradlew assembleRelease` |
+| **Rust** | `crates/` | pre-commit hook (scoped; CI runs `--workspace`) | `cargo fmt --all` | `cargo test -p <crate> --features testing --lib -- <path::to::test> --exact` (`--test <file>` for an integration test) | `cargo build --workspace` |
+| **Python** | `bindings/python/` | `python3.12 -m ruff check .` | `python3.12 -m ruff format .` | `python3.12 -m pytest tests/<file>.py -v` | `maturin develop --release` |
+| **TypeScript** | `bindings/typescript/` | `bun run lint` | `bun run format` | `bun test tests/<file>.test.ts` | `bun run build` |
+| **Kotlin** | `bindings/kotlin/` | `./gradlew detekt` | — | `./gradlew :scp-kt:test --tests '<Class>' -Pscp.uniffi.cargoFeatures=testing` | `./gradlew assembleRelease` |
 | **Fuzzing** | `fuzz/` (standalone, nightly) | — | — | `cd fuzz && cargo fuzz run <target>` | `cd fuzz && cargo check` |
 
-- **Python linkage.** `cargo test -p scp-ffi` and `--workspace` need `DYLD_LIBRARY_PATH=$(python3.12 -c "import sysconfig; print(sysconfig.get_config_var('LIBDIR'))")`. Under `cargo nextest`, macOS SIP strips `DYLD_*` (exit 104, `Library not loaded: @rpath/libpython3.12.dylib`); use `RUSTFLAGS="-C link-arg=-Wl,-rpath,$LIBDIR"` with a separate `CARGO_TARGET_DIR`. CI's exact commands live in `.github/workflows/ci.yml`.
+- **Python linkage.** Every `cargo test -p scp-ffi` command needs `DYLD_LIBRARY_PATH=$(python3.12 -c "import sysconfig; print(sysconfig.get_config_var('LIBDIR'))")`. Under `cargo nextest`, macOS SIP strips `DYLD_*` (exit 104, `Library not loaded: @rpath/libpython3.12.dylib`); use `RUSTFLAGS="-C link-arg=-Wl,-rpath,$LIBDIR"` with a separate `CARGO_TARGET_DIR`. CI's exact commands live in `.github/workflows/ci.yml`.
 - **A bare `-p` scope enables no features:** `cargo clippy -p scp-node --all-targets` and `cargo test -p scp-event-log` fail spuriously without `--features testing`.
 - **Searching.** `grep`/`find` are shell functions here that stall after an auto-update; write `command grep`/`command find`. A recursive search from the root walks hundreds of worktrees; use `git grep`.
 

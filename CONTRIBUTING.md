@@ -18,14 +18,15 @@ Read `.docs/architecture.md` for system overview and `.docs/specs/` for protocol
    git worktree add .worktrees/<branch-name> -b <type>/<description>
    ```
 3. **Write code.** Follow the standards for your language. No stubs, no partial implementations.
-4. **Run a quick local check** before pushing: `cargo fmt --all`, `cargo clippy` with the CI feature set scoped to the crates your change touches, the tests of those crates, and the gate scripts your change affects. For example, a change to `scp-runtime` alone runs:
+4. **Run a quick local check** before pushing: `cargo fmt --all`, `cargo clippy` with the CI feature set scoped to the crates your change touches, the tests you wrote or changed, and the gate scripts your change affects. Do not run a crate's or the workspace's full suite locally; CI runs it. For example, a change to `scp-runtime` alone runs:
    ```bash
    cargo fmt --all
    cargo clippy -p scp-runtime --all-targets \
      --features scp-runtime/testing,scp-runtime/saga-witness-test-mint \
      -- -D warnings
-   cargo nextest run -p scp-runtime \
-     --features scp-runtime/testing,scp-runtime/saga-witness-test-mint
+   cargo nextest run --no-tests=fail -p scp-runtime \
+     --features scp-runtime/testing,scp-runtime/saga-witness-test-mint \
+     -E 'test(=<path::to::your_test>)'
    ```
 5. **Commit atomically** with conventional commit messages.
 6. **Push and open a PR.** CI runs the full gate set on the pushed head. Fix every failing job before the PR merges.

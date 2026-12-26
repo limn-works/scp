@@ -50,7 +50,7 @@ use super::{
     MAX_OUTLET_NAME_BYTES, MAX_OUTLET_SCHEMA_BYTES, MAX_OUTLET_TEST_VECTOR_VALUE_BYTES,
     MAX_OUTLET_TEST_VECTORS, OutletError, OutletId, OutletKind,
 };
-use crate::context::roles::{Capability, is_outlet_id};
+use crate::context::roles::{Capability, canonical_capability, is_outlet_id};
 
 /// The areas of context content an outlet's executor reads (§5.4.1
 /// `ContextReadAreas`): a bit set over [`Self::MESSAGES`],
@@ -572,19 +572,6 @@ fn check_catalog(catalog: &[MessageTemplate]) -> Result<(), RegistrationError> {
         }
     }
     Ok(())
-}
-
-/// The capability `name` names when `name` is its canonical §5.3.1 form, the
-/// form [`Capability`]'s `Display` writes, and a ceiling admits it as an entry
-/// (§5.3.1.1); `None` for an alias, a misspelling, a name that parses to no
-/// capability, a custom name that spells a built-in, and a name holding a
-/// control, whitespace or HTML-special character. A declared capability and a
-/// policy's `capabilities_any` entry are each one, so neither admits a name a
-/// ceiling refuses.
-pub(super) fn canonical_capability(name: &str) -> Option<Capability> {
-    Capability::new(name).filter(|capability| {
-        capability.to_string() == name && capability.validate_as_ceiling_entry().is_ok()
-    })
 }
 
 /// §5.4.1's bounds on `declared_capabilities`: each a canonical §5.3.1 name,
@@ -1232,6 +1219,20 @@ mod tests {
         );
     }
 
+    /// A custom capability is declared in its §5.3.1.1 colon form, the form
+    /// `Capability::name` writes.
+    #[test]
+    fn a_custom_declared_capability_in_its_colon_form_is_accepted() {
+        let mut custom = terms(Vec::new());
+        custom.declared_capabilities = vec!["payments:read".to_owned()];
+        assert_eq!(
+            OutletRegistrationTerms::try_new(custom)
+                .unwrap()
+                .declared_capabilities,
+            ["payments:read".to_owned()]
+        );
+    }
+
     #[test]
     fn a_declared_capability_that_is_no_canonical_name_is_refused() {
         for name in ["", "outlet:invoke:search", "tool:register", "messages_read"] {
@@ -1246,16 +1247,18 @@ mod tests {
         }
     }
 
-    /// A name a ceiling refuses is no declared capability (§5.3.1.1): a
-    /// custom name spelling the built-in `outlet:call:*` or `messages:read`
-    /// in another form, and one holding a control or HTML-special character.
+    /// A name a ceiling refuses is no declared capability (§5.3.1.1): the
+    /// log form `custom:{name}` of a custom capability, including ones that
+    /// spell the built-in `outlet:call:*` or `messages:read`, and a custom
+    /// name holding a control or HTML-special character.
     #[test]
     fn a_declared_capability_a_ceiling_refuses_is_refused() {
         for name in [
+            "custom:payments:read",
             "custom:outlet_call:*",
             "custom:messages:read",
-            "custom:a\nb",
-            "custom:<b>",
+            "pay\nments:read",
+            "pay<b>:read",
         ] {
             let mut refused = terms(Vec::new());
             refused.declared_capabilities = vec![name.to_owned()];
@@ -1270,17 +1273,16 @@ mod tests {
 
     #[test]
     fn declared_capabilities_over_2048_bytes_are_refused_and_2048_accepted() {
-        // Each `custom:p:<6 digits>` name is 15 bytes, 16 with its fixstr
-        // header; 16 or more entries take the 3-byte array 16 header.
+        // Each `p:<6 digits>` name is 8 bytes, 9 with its fixstr header; 16
+        // or more entries take the 3-byte array 16 header.
         let names = |count: usize, last_len: usize| -> Vec<String> {
-            let mut names: Vec<String> =
-                (0..count - 1).map(|i| format!("custom:p:{i:06}")).collect();
-            names.push(format!("custom:p:{}", "z".repeat(last_len - 9)));
+            let mut names: Vec<String> = (0..count - 1).map(|i| format!("p:{i:06}")).collect();
+            names.push(format!("p:{}", "z".repeat(last_len - 2)));
             names
         };
-        // 3 + 127 * 16 = 2035; the last entry, 12 bytes with its header, ends at 2047.
+        // 3 + 226 * 9 = 2037; the last entry, 11 bytes with its header, ends at 2048.
         let mut at_bound = terms(Vec::new());
-        at_bound.declared_capabilities = names(128, 12);
+        at_bound.declared_capabilities = names(227, 10);
         assert_eq!(
             super::super::hash::capabilities_messagepack(&at_bound.declared_capabilities).len(),
             2048
@@ -1288,7 +1290,7 @@ mod tests {
         OutletRegistrationTerms::try_new(at_bound).unwrap();
 
         let mut over = terms(Vec::new());
-        over.declared_capabilities = names(128, 13);
+        over.declared_capabilities = names(227, 11);
         refused_both_ways(
             over,
             &RegistrationError::CapabilitiesTooLarge { actual: 2049 },

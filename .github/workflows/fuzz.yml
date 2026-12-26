@@ -188,6 +188,10 @@ jobs:
             dict: key_position_payload.dict
             max_len: 1024
             time: 300
+          - target: fuzz_governance_state_value
+            dict: governance_state_value.dict
+            max_len: 65536
+            time: 300
           # ADR-057 §Prereq-4: a tampered or malformed MLS ciphertext must yield a
           # typed error, never a panic. No dictionary: the input is raw MLS wire
           # ciphertext and the target self-generates a valid frame to tamper. It

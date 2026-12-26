@@ -3241,7 +3241,7 @@ log_head_hash:
   0x50f5cebd2af16a7a4dada7c6b8cacb8d2ba3b4e607a18d695b4bf5e07b107dc9
 ```
 
-The position-2 governance state, with its nine members, and the ceiling, in their RFC 8785 forms:
+The position-2 governance state, with its nine members, in its RFC 8785 form, the SHA-256 of that form (the extension's `governance_state_hash`), and the ceiling in its RFC 8785 form:
 
 ```
 governance_state:
@@ -3254,6 +3254,8 @@ governance_state:
   90d456fb0e4bd3bb550d50418c4012d6db1c440ff125e9259273fe9d2b1f7287bba7338045914776dd8b30a7568b5383b4daf4d7a0f38c5d07dd0bd0f48b8747
   88866b8f9fe9dab0eb2127b2061949efd915610"],"pseudonym_rotation":null,"roles":[],"ttl_deadline":1700003600,"ucan_revocations":[],"
   voters":["scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq"]}
+governance_state_hash:
+  0x6d3d4499c63ba8c021b434fd1474b1fdcd52a4dff51f3cb1e997495057f78db7
 capability_ceiling:
   ["governance:propose","governance:vote","member:invite","member:remove","messages:read","messages:write","metadata:edit","outlet
   :call:*","outlet:query:*","role:assign"]

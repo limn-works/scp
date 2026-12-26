@@ -15,8 +15,8 @@ exports flat free functions prefixed with the noun (`context_governance_propose`
   source file it sits in.** `evaluate_invitation` lives in `context.rs` and is membership.
 - **The JSON and the ratchet in `crates/scp-testing/tests/integration/ffi_conformance.rs` are
   one artifact split across two files.** `aliases_json_is_in_sync_with_parity_operations`
-  checks the operation-count floor, unique canonical names, and alias hygiene per bridge. Run
-  `cargo test -p scp-testing --test integration` after any matrix edit.
+  checks the operation-count floor, unique canonical names, and alias hygiene per bridge. CI
+  runs it on every matrix edit.
 
 ## The blind spot that is still open
 
