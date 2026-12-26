@@ -968,6 +968,7 @@ NOT_ON_PUSH_FILTER_JOBS = (
     "fuzz-build",
     "kotlin-android-instrumented",
     "kotlin-lint",
+    "kotlin-release-jars",
     "kotlin-test",
     "protocol-deps",
     "python-lint",
@@ -1029,6 +1030,7 @@ RUST_ONLY_RUNS = {
     "fuzz-build": False,
     "kotlin-android-instrumented": False,
     "kotlin-lint": False,
+    "kotlin-release-jars": True,
     "kotlin-test": True,
     "napi-addon": True,
     "pyo3-module": True,
@@ -1085,6 +1087,7 @@ PYTHON_ONLY_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.fromke
         "bridge-parity-swift",
         # Its `python` clause predates the producer split and is kept so the Kotlin
         # suite runs on every change it ran on before.
+        "kotlin-release-jars",
         "kotlin-test",
         "napi-addon",
         "pyo3-module",

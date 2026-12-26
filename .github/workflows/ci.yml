@@ -4644,14 +4644,7 @@ jobs:
         run: bun install --frozen-lockfile
       - name: Build (wasm-pack release + tsup + wasm asset copy)
         working-directory: bindings/typescript-wasm
-        # Both builds start here and wait on one cargo lock, so the second compiles while
-        # wasm-opt runs over the first. In a row they took 226 s.
-        run: |
-          bun run build:wasm:test > "$RUNNER_TEMP/test-wasm.log" 2>&1 &
-          test_wasm=$!
-          bun run build
-          wait "$test_wasm" || { cat "$RUNNER_TEMP/test-wasm.log"; exit 1; }
-          cat "$RUNNER_TEMP/test-wasm.log"
+        run: bun run build
       - name: Guards (--release-only + node-free bundle isolation)
         working-directory: bindings/typescript-wasm
         run: |
@@ -5132,9 +5125,8 @@ jobs:
   # workspace crate through scp-core.
   kotlin-test:
     # Job uniffi-cdylib-linux builds the UniFFI cdylib and the Kotlin bindings these
-    # tests load and compile against. This job builds no Rust and reads no cargo cache;
-    # it installs the pinned toolchain only for the `cargo metadata` call its Gradle
-    # build makes (see the step before `Run tests`).
+    # tests load and compile against. This job builds no Rust, reads no cargo cache
+    # and installs no Rust toolchain.
     # Its own tests need `kotlin || rust`. The `python` clause keeps the suite running
     # on every change it ran on when this job was also the producer.
     needs: [changes, uniffi-cdylib-linux]
@@ -5220,18 +5212,6 @@ jobs:
           # would otherwise rebuild the crate, so these tests compile against the
           # bindings uniffi-cdylib-linux uploads and load the cdylib it uploads.
           ./gradlew --parallel :scp-kt:test :scp-kt-android:testDebugUnitTest -Pscp.uniffi.prebuiltBindings=true
-      # release.yml's publish-maven step builds these four jars, and the Android javadoc
-      # jar resolves Dokka 1.4.32 through AGP, which no other task here resolves. Gradle
-      # checks every dependency they resolve against gradle/verification-metadata.xml,
-      # so a missing checksum fails here on the pull request instead of at publish.
-      - name: Build the javadoc and sources jars the release publishes
-        working-directory: bindings/kotlin
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target
-        run: >-
-          ./gradlew :scp-kt:javadocJar :scp-kt:sourcesJar
-          :scp-kt-android:javaDocReleaseJar :scp-kt-android:releaseSourcesJar
-          -Pscp.uniffi.prebuiltBindings=true
       # Gradle prints no test totals, so a change that moved this suite between jobs or
       # artifacts and lost tests would pass unseen. This step sums the JUnit XML each
       # test task wrote and prints one line per task, which a reviewer compares between
@@ -5263,6 +5243,85 @@ jobs:
                   f"{totals['skipped']} skipped"
               )
           PY
+
+  # The jars a release publishes and the attributes the scp-kt jar records. No test
+  # reads either, so they run beside kotlin-test and not after it.
+  kotlin-release-jars:
+    needs: [changes, uniffi-cdylib-linux]
+    if: >-
+      github.event_name != 'push' &&
+      (needs.changes.outputs.python == 'true' ||
+      needs.changes.outputs.kotlin == 'true' ||
+      needs.changes.outputs.rust == 'true')
+    name: Kotlin / release jars
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # cache-warm.yml's `gradle` job writes the Gradle home this job restores; its
+    # comment says why every Kotlin job shares this key.
+    env:
+      GRADLE_BUILD_ACTION_CACHE_KEY_JOB: kotlin
+    steps:
+      - name: Free disk space when the runner is short of it
+        run: |
+          # Conditional for the reason job rust-test's copy of this step states in
+          # full: the image these jobs run on reports `/dev/root 145G 40G 105G 28% /`
+          # AFTER the deletions, so about 85 GB was free before them, against the
+          # ~12 GB this workspace needs. The deletions reclaimed space nothing was
+          # short of and cost between 21 s and 2 min 12 s per job.
+          AVAILABLE_GB=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "available: ${AVAILABLE_GB}G"
+          if [ "$AVAILABLE_GB" -lt 40 ]; then
+            echo "under 40G — reclaiming the preinstalled SDK trees"
+            sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+            df -h /
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: java
+          version: "17"
+      # A package the runner image already holds at its pinned revision is kept from the
+      # image; every other package is downloaded and checked against a pinned SHA-256
+      # before it is unpacked. .github/actions/android-sdk/install.py states why.
+      - uses: ./.github/actions/android-sdk
+        with:
+          packages: platforms;android-35
+      # The artifact root is the workspace (see the upload in uniffi-cdylib-linux), so `.`
+      # restores `target/debug/libscp_ffi_uniffi.so` and the generated `scp.kt` to the
+      # paths the producer wrote them at. A missing artifact fails this step.
+      - name: Download UniFFI cdylib and Kotlin bindings
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: uniffi-kotlin-linux
+          path: .
+      # A download that left either file out or empty fails here, naming the file,
+      # rather than as a Gradle compile error or a JNA load error in a later step.
+      - name: Assert the downloaded cdylib and bindings are present
+        run: |
+          set -euo pipefail
+          for output in \
+            target/debug/libscp_ffi_uniffi.so \
+            bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal/uniffi/scp/scp.kt; do
+            if [ ! -s "$output" ]; then
+              echo "::error::artifact uniffi-kotlin-linux placed nothing at $output"
+              exit 1
+            fi
+          done
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+        with:
+          cache-read-only: true
+      # release.yml's publish-maven step builds these four jars, and the Android javadoc
+      # jar resolves Dokka 1.4.32 through AGP, which no other task here resolves. Gradle
+      # checks every dependency they resolve against gradle/verification-metadata.xml,
+      # so a missing checksum fails here on the pull request instead of at publish.
+      - name: Build the javadoc and sources jars the release publishes
+        working-directory: bindings/kotlin
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: >-
+          ./gradlew :scp-kt:javadocJar :scp-kt:sourcesJar
+          :scp-kt-android:javaDocReleaseJar :scp-kt-android:releaseSourcesJar
+          -Pscp.uniffi.prebuiltBindings=true
       # This step replaces the generator script with one that exits 0, so
       # `generateUniffiBindings` and `compileKotlin` run without a Rust toolchain
       # and the JAR must record `Scp-Uniffi-Bindings: generated`.
@@ -6402,6 +6461,7 @@ jobs:
       - kotlin-lint
       - uniffi-cdylib-linux
       - kotlin-test
+      - kotlin-release-jars
       - kotlin-android-instrumented
       - swift-lint
       - swift-build-test
