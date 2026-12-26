@@ -3,16 +3,18 @@
 //!
 //! A node tells a record kind from a blob under the shared TTL by two tests
 //! together: the frame's version byte, and the routing derivation the kind
-//! registers, computed over the frame's identifier field and compared with
-//! the routing id the blob is published at (§9.7.4.2 R13, §9.7.4 for the
+//! registers, computed over the frame's 32-byte field and compared with the
+//! routing id the blob is published at (§9.7.4.2 R13, §9.7.4 for the
 //! `KeyPackage` set). §9.10.12: "It can execute all three because it decodes
 //! the blob and confirms the routing id against the derivation the kind
 //! registers".
 //!
-//! A `0x06` frame at its own `scp:nls:` derivation classifies as
-//! [`NodeRecordKind::NodeList`], a retained kind, though no type encodes a
-//! node-list record: the node's admission refuses every such frame, so none
-//! falls to the TTL path.
+//! The field is an identifier in every frame but `0x06`, where it is the
+//! node-list context's `genesis_hash` (§9.10.12), so
+//! [`NodeRecordKind::routing_id_for`] types it per kind. A frame whose field
+//! does not derive the routing id it is published at is no kind at that
+//! routing id, so a `retain` PUBLISH of it is refused as for any blob that
+//! names no retained kind.
 
 use scp_did::Identifier;
 use scp_kel::{RoutingKind, node_list_routing_id, routing_id};
@@ -76,14 +78,20 @@ impl NodeRecordKind {
         }
     }
 
-    /// The routing id the kind's derivation yields for `identifier`.
+    /// The routing id the kind's derivation yields for a frame's 32-byte
+    /// `field`: for `0x06` the node-list context's `genesis_hash`
+    /// (`scp:nls:`), for every other kind an identifier.
     #[must_use]
-    pub fn routing_id_for(self, identifier: &Identifier) -> [u8; 32] {
+    pub fn routing_id_for(self, field: &[u8; 32]) -> [u8; 32] {
         match self {
-            Self::KeyEvents => routing_id(RoutingKind::KeyEvents, identifier),
-            Self::ServiceRecord => routing_id(RoutingKind::ServiceRecord, identifier),
-            Self::NodeList => node_list_routing_id(identifier.as_bytes()),
-            Self::KeyPackageSet => derive_key_package_routing_id(&identifier.to_string()),
+            Self::KeyEvents => routing_id(RoutingKind::KeyEvents, &Identifier::from_bytes(*field)),
+            Self::ServiceRecord => {
+                routing_id(RoutingKind::ServiceRecord, &Identifier::from_bytes(*field))
+            }
+            Self::NodeList => node_list_routing_id(field),
+            Self::KeyPackageSet => {
+                derive_key_package_routing_id(&Identifier::from_bytes(*field).to_string())
+            }
         }
     }
 }
@@ -94,7 +102,7 @@ impl NodeRecordKind {
 pub fn classify_node_record(routing: &[u8; 32], blob: &[u8]) -> Option<NodeRecordKind> {
     let kind = NodeRecordKind::from_version(*blob.first()?)?;
     split_frame(blob, kind.version())
-        .is_ok_and(|(identifier, _)| kind.routing_id_for(&identifier) == *routing)
+        .is_ok_and(|(field, _)| kind.routing_id_for(&field) == *routing)
         .then_some(kind)
 }
 
@@ -114,13 +122,13 @@ mod tests {
 
     #[test]
     fn each_kind_classifies_only_at_its_own_derivation() {
-        let identifier = Identifier::from_bytes([5; 32]);
+        let field = [5; 32];
         for kind in KINDS {
-            let blob = join_frame(kind.version(), &identifier, b"v");
-            let own = kind.routing_id_for(&identifier);
+            let blob = join_frame(kind.version(), &field, b"v");
+            let own = kind.routing_id_for(&field);
             assert_eq!(classify_node_record(&own, &blob), Some(kind));
             for other in KINDS.iter().filter(|other| **other != kind) {
-                let elsewhere = other.routing_id_for(&identifier);
+                let elsewhere = other.routing_id_for(&field);
                 assert_eq!(
                     classify_node_record(&elsewhere, &blob),
                     None,
@@ -128,6 +136,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The `0x06` frame's field is the node-list context's `genesis_hash`:
+    /// its routing id is `SHA-256("scp:nls:" ‖ genesis_hash)` over the raw
+    /// bytes, Vector 49's routing id for Vector 101's `genesis_hash`
+    /// (`25-test-vectors.md` §25.27), and a frame at that routing id
+    /// classifies as a node list.
+    #[test]
+    fn node_list_frame_field_is_a_genesis_hash() -> TestResult {
+        let genesis_hash: [u8; 32] =
+            hex::decode("36fdc5571e7567818d59a3dec5de6ba1465f22322c24af575034b61fd04be9cd")?
+                .try_into()
+                .map_err(|_| "not 32 bytes")?;
+        let routing: [u8; 32] =
+            hex::decode("1c996aef377ab2e7e552253b4760316e00939142a5d4788a085be5ae489e2f84")?
+                .try_into()
+                .map_err(|_| "not 32 bytes")?;
+        assert_eq!(
+            NodeRecordKind::NodeList.routing_id_for(&genesis_hash),
+            routing
+        );
+        assert_eq!(node_list_routing_id(&genesis_hash), routing);
+        let blob = join_frame(NODE_LIST_FRAME_VERSION, &genesis_hash, b"v");
+        assert_eq!(
+            classify_node_record(&routing, &blob),
+            Some(NodeRecordKind::NodeList)
+        );
+        Ok(())
     }
 
     #[test]

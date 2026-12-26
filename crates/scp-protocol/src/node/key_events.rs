@@ -199,7 +199,8 @@ const fn be_u32(bytes: &[u8]) -> u32 {
 ///
 /// [`KeyEventFrameError`] names the first rule the bytes break.
 pub fn decode_key_event_frame(bytes: &[u8]) -> Result<KeyEventFrame<'_>, KeyEventFrameError> {
-    let (identifier, value) = split_frame(bytes, KEY_EVENT_FRAME_VERSION)?;
+    let (field, value) = split_frame(bytes, KEY_EVENT_FRAME_VERSION)?;
+    let identifier = Identifier::from_bytes(field);
     if value.is_empty() {
         return Err(KeyEventFrameError::EmptyValue);
     }
@@ -310,7 +311,11 @@ pub fn encode_key_event_frame(
     if value.len() > MAX_RECORD_FRAME_VALUE_LEN {
         return Err(FramePrefixError::ValueTooLarge(value.len()).into());
     }
-    Ok(join_frame(KEY_EVENT_FRAME_VERSION, identifier, &value))
+    Ok(join_frame(
+        KEY_EVENT_FRAME_VERSION,
+        identifier.as_bytes(),
+        &value,
+    ))
 }
 
 #[cfg(test)]
@@ -322,12 +327,12 @@ mod tests {
         value.extend_from_slice(&last.to_be_bytes());
         value.extend_from_slice(&count.to_be_bytes());
         value.extend_from_slice(events);
-        join_frame(KEY_EVENT_FRAME_VERSION, &Identifier::ZERO, &value)
+        join_frame(KEY_EVENT_FRAME_VERSION, &[0; 32], &value)
     }
 
     #[test]
     fn an_empty_value_is_refused() {
-        let frame = join_frame(KEY_EVENT_FRAME_VERSION, &Identifier::ZERO, &[]);
+        let frame = join_frame(KEY_EVENT_FRAME_VERSION, &[0; 32], &[]);
         assert_eq!(
             decode_key_event_frame(&frame),
             Err(KeyEventFrameError::EmptyValue)
@@ -336,7 +341,7 @@ mod tests {
 
     #[test]
     fn a_value_shorter_than_its_header_is_refused() {
-        let frame = join_frame(KEY_EVENT_FRAME_VERSION, &Identifier::ZERO, &[0; 19]);
+        let frame = join_frame(KEY_EVENT_FRAME_VERSION, &[0; 32], &[0; 19]);
         assert_eq!(
             decode_key_event_frame(&frame),
             Err(KeyEventFrameError::ValueHeaderTruncated(19))

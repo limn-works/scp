@@ -579,7 +579,7 @@ impl ServiceRecordFrame {
 pub fn decode_service_record_frame(
     bytes: &[u8],
 ) -> Result<ServiceRecordFrame, ServiceRecordDecodeError> {
-    let (identifier, value) = split_frame(bytes, SERVICE_RECORD_FRAME_VERSION)?;
+    let (field, value) = split_frame(bytes, SERVICE_RECORD_FRAME_VERSION)?;
     let Some((fields, signature)) = value
         .len()
         .checked_sub(SIGNATURE_LEN)
@@ -588,7 +588,7 @@ pub fn decode_service_record_frame(
     else {
         return Err(ServiceRecordDecodeError::Truncated);
     };
-    if fields.first_chunk::<32>() != Some(identifier.as_bytes()) {
+    if fields.first_chunk::<32>() != Some(&field) {
         return Err(ServiceRecordDecodeError::FrameIdentifierMismatch);
     }
     let encoded = decode_service_record(fields)?;
@@ -632,7 +632,7 @@ pub fn encode_service_record_frame(
         signing_digest: encoded.signing_digest(),
         frame: join_frame(
             SERVICE_RECORD_FRAME_VERSION,
-            &encoded.record.identifier,
+            encoded.record.identifier.as_bytes(),
             &value,
         ),
         encoded,
@@ -771,7 +771,7 @@ mod tests {
         value.extend_from_slice(&signature(signer, record)?);
         Ok(join_frame(
             SERVICE_RECORD_FRAME_VERSION,
-            &record.identifier,
+            record.identifier.as_bytes(),
             &value,
         ))
     }
@@ -800,7 +800,7 @@ mod tests {
     fn raw_frame(fields: &[u8]) -> Vec<u8> {
         let mut value = fields.to_vec();
         value.extend_from_slice(&[0; SIGNATURE_LEN]);
-        join_frame(SERVICE_RECORD_FRAME_VERSION, &IDENTIFIER, &value)
+        join_frame(SERVICE_RECORD_FRAME_VERSION, IDENTIFIER.as_bytes(), &value)
     }
 
     /// `identifier ‖ BE64(1) ‖ BE32(count)`.
@@ -1250,7 +1250,7 @@ mod tests {
 
     #[test]
     fn a_value_shorter_than_header_and_signature_is_refused() {
-        let bytes = join_frame(SERVICE_RECORD_FRAME_VERSION, &Identifier::ZERO, &[0; 107]);
+        let bytes = join_frame(SERVICE_RECORD_FRAME_VERSION, &[0; 32], &[0; 107]);
         assert_eq!(
             decode_service_record_frame(&bytes),
             Err(ServiceRecordDecodeError::Truncated)
@@ -1268,7 +1268,7 @@ mod tests {
         );
         let mut value = encoded.fields().to_vec();
         value.extend_from_slice(&high);
-        let served = join_frame(SERVICE_RECORD_FRAME_VERSION, &IDENTIFIER, &value);
+        let served = join_frame(SERVICE_RECORD_FRAME_VERSION, IDENTIFIER.as_bytes(), &value);
         assert_eq!(
             decode_service_record_frame(&served)?.verify(&resolved()?),
             Err(ServiceRecordVerifyError::Signature(P256Error::HighS))

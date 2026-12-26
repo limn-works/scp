@@ -242,7 +242,7 @@ impl Identity {
         .unwrap();
         let mut value = encoded.fields().to_vec();
         value.extend_from_slice(&sign(signer, &encoded.signing_digest()));
-        join_frame(SERVICE_RECORD_FRAME_VERSION, &self.id, &value)
+        join_frame(SERVICE_RECORD_FRAME_VERSION, self.id.as_bytes(), &value)
     }
 }
 
@@ -760,7 +760,11 @@ async fn node_refuses_retain_at_the_deleted_prefixes() {
         let routing = routing_under(prefix, &subject.id);
         for blob in [
             subject.frame(&[&subject.inception]),
-            join_frame(old_version, &subject.id, b"a record of a deleted kind"),
+            join_frame(
+                old_version,
+                subject.id.as_bytes(),
+                b"a record of a deleted kind",
+            ),
         ] {
             assert_eq!(
                 client.retain(routing, blob).await,
@@ -784,10 +788,10 @@ async fn node_refuses_retain_on_a_key_package_set() {
     let node = start_node(terms(QuotaLimits::UNBOUNDED)).await;
     let mut client = Client::connect(&node).await;
     let subject = &world.subject;
-    let routing = NodeRecordKind::KeyPackageSet.routing_id_for(&subject.id);
+    let routing = NodeRecordKind::KeyPackageSet.routing_id_for(subject.id.as_bytes());
     let blob = join_frame(
         NodeRecordKind::KeyPackageSet.version(),
-        &subject.id,
+        subject.id.as_bytes(),
         b"a KeyPackage set",
     );
     assert_eq!(
@@ -817,7 +821,7 @@ async fn node_refuses_a_node_list_frame_on_both_paths() {
     let genesis_hash = [0x31; 32];
     let frame = join_frame(
         NodeRecordKind::NodeList.version(),
-        &Identifier::from_bytes(genesis_hash),
+        &genesis_hash,
         b"a node-list record",
     );
     let routing = node_list_routing_id(&genesis_hash);

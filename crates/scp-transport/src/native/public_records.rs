@@ -499,8 +499,8 @@ mod tests {
     /// A frame of `kind` and the routing id its derivation yields.
     fn record(kind: NodeRecordKind) -> ([u8; 32], Vec<u8>) {
         (
-            kind.routing_id_for(&SUBJECT),
-            scp_protocol::node::join_frame(kind.version(), &SUBJECT, b"value"),
+            kind.routing_id_for(SUBJECT.as_bytes()),
+            scp_protocol::node::join_frame(kind.version(), SUBJECT.as_bytes(), b"value"),
         )
     }
 

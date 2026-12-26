@@ -1783,7 +1783,7 @@ fn vector_48_frame(fields: &[u8]) -> Vec<u8> {
     value.extend_from_slice(&unhex(V48_SIGNATURE_HEX));
     join_frame(
         SERVICE_RECORD_FRAME_VERSION,
-        &Identifier::from_bytes(unhex32(V48_IDENTIFIER_HEX)),
+        &unhex32(V48_IDENTIFIER_HEX),
         &value,
     )
 }
