@@ -17,6 +17,8 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Context } from "../src/context";
 import { ContextError, ScpError } from "../src/errors";
 import type { BridgeContextHandle } from "../src/internal/bridge";
@@ -35,6 +37,15 @@ import {
 } from "../src/types";
 import { HARNESS_IN_MEMORY_CUSTODY } from "./harness-custody";
 import { napiSuite } from "./napi-guard";
+
+/** The repository root, three levels above this file. */
+const REPO = fileURLToPath(new URL("../../../", import.meta.url));
+
+/** The bridge fixtures directory, relative to the repository root. */
+const FIXTURES = "crates/scp-ffi/common/tests/fixtures";
+
+/** The shared outlet registration policy fixture, in {@link FIXTURES}. */
+const OUTLET_POLICY_FIXTURE = "outlet_registration_policy.json";
 
 /**
  * Generates a DHKEM(P-256) wrapping keypair (32-byte secret scalar + 65-byte
@@ -944,10 +955,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     // decoder, and comes back unchanged from the policy's own serde decoder
     // inside a `ContextParams` record.
     test("outlet registration policy round-trips the shared fixture", async () => {
-      const fixturePath = new URL(
-        "../../../crates/scp-ffi/common/tests/fixtures/outlet_registration_policy.json",
-        import.meta.url,
-      );
+      const fixturePath = join(REPO, FIXTURES, OUTLET_POLICY_FIXTURE);
       const policy: OutletRegistrationPolicy = JSON.parse(await Bun.file(fixturePath).text());
       expect(policy.rules[1]?.requires).toBe("Vote");
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);

@@ -120,13 +120,15 @@ final class OutletRegistrationPolicyTests: XCTestCase {
     /// written by hand, and the bridge creates a context from it through the
     /// policy's own decoder.
     func testOutletRegistrationPolicyRoundTripsTheSharedFixture() async throws {
-        let fixtureURL = URL(fileURLWithPath: #filePath)
+        let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent() // SCPTests
             .deletingLastPathComponent() // Tests
             .deletingLastPathComponent() // swift
             .deletingLastPathComponent() // bindings
             .deletingLastPathComponent() // repository root
-            .appendingPathComponent("crates/scp-ffi/common/tests/fixtures/outlet_registration_policy.json")
+        let fixtureURL = repoRoot.appendingPathComponent(
+            "crates/scp-ffi/common/tests/fixtures/outlet_registration_policy.json"
+        )
         let wire = try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(contentsOf: fixtureURL)) as? [String: Any]
         )

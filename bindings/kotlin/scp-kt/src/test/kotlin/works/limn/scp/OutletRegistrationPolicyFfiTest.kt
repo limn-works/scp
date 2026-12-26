@@ -49,6 +49,12 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.time.Duration.Companion.seconds
 
+/** The repository root: Gradle runs this module's tests in `bindings/kotlin/scp-kt`, three levels below it. */
+private val repositoryRoot = File(System.getProperty("user.dir")).parentFile.parentFile.parentFile
+
+/** The shared outlet registration policy fixture, relative to the repository root. */
+private const val OUTLET_POLICY_FIXTURE = "crates/scp-ffi/common/tests/fixtures/outlet_registration_policy.json"
+
 class OutletRegistrationPolicyFfiTest {
     companion object {
         private var nativeAvailable = false
@@ -181,15 +187,10 @@ class OutletRegistrationPolicyFfiTest {
             )
         }
 
-        private fun fixtureFile(): File {
-            var dir: File? = File("").absoluteFile
-            while (dir != null) {
-                val candidate = File(dir, "crates/scp-ffi/common/tests/fixtures/outlet_registration_policy.json")
-                if (candidate.isFile) return candidate
-                dir = dir.parentFile
+        private fun fixtureFile(): File =
+            repositoryRoot.resolve(OUTLET_POLICY_FIXTURE).also { file ->
+                check(file.isFile) { "outlet_registration_policy.json is missing at ${file.path}" }
             }
-            error("outlet_registration_policy.json not found above ${File("").absolutePath}")
-        }
     }
 
     private fun bridge(): CoroutineBridge =

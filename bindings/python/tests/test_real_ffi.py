@@ -43,6 +43,12 @@ from tests.harness_custody import (
     create_in_memory_native_identity,
 )
 
+#: The repository root, three levels above this file.
+_REPO = Path(__file__).resolve().parents[3]
+
+#: The shared outlet registration policy fixture, relative to the repository root.
+OUTLET_POLICY_FIXTURE = "crates/scp-ffi/common/tests/fixtures/outlet_registration_policy.json"
+
 # ---------------------------------------------------------------------------
 # Session-scoped relay fixture (started once, shut down after all tests)
 # ---------------------------------------------------------------------------
@@ -158,10 +164,7 @@ class TestPyContextParams:
             OutletReadArea,
         )
 
-        fixture_path = (
-            Path(__file__).resolve().parents[3]
-            / "crates/scp-ffi/common/tests/fixtures/outlet_registration_policy.json"
-        )
+        fixture_path = _REPO / OUTLET_POLICY_FIXTURE
         fixture = json.loads(fixture_path.read_text())
         policy = OutletRegistrationPolicy.from_wire(fixture)
         assert policy.to_wire() == fixture
