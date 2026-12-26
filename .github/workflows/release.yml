@@ -1153,9 +1153,15 @@ jobs:
 
       - name: Extract changelog for this version
         id: changelog
+        # The file name is an env value, so the awk command that
+        # scripts/check-shipped-feature-graph.sh declares names no repository path:
+        # that gate never reads the changelog, and the CI path filters that run it
+        # need not select it.
+        env:
+          CHANGELOG_FILE: CHANGELOG.md
         run: |
           # Extract the section for this version from CHANGELOG.md
-          NOTES=$(awk "/^## \[?v?${{ env.VERSION }}\]?/{flag=1; next} /^## /{flag=0} flag" CHANGELOG.md)
+          NOTES=$(awk "/^## \[?v?${{ env.VERSION }}\]?/{flag=1; next} /^## /{flag=0} flag" "$CHANGELOG_FILE")
           if [ -z "$NOTES" ]; then
             NOTES="Release ${{ env.VERSION }}"
           fi

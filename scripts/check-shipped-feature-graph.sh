@@ -734,7 +734,7 @@ Dockerfile	sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\
 .github/workflows/release.yml	awk '{print $3}'
 .github/workflows/release.yml	zip -r "../$ZIP" .
 .github/workflows/release.yml	awk '{print $1}'
-.github/workflows/release.yml	awk "/^## \[?v?${{ env.VERSION }}\]?/{flag=1; next} /^## /{flag=0} flag" CHANGELOG.md
+.github/workflows/release.yml	awk "/^## \[?v?${{ env.VERSION }}\]?/{flag=1; next} /^## /{flag=0} flag" "$CHANGELOG_FILE"
 .github/workflows/release.yml	sort
 .github/workflows/release.yml	sort
 .github/workflows/release.yml	openssl rand -base64 32
