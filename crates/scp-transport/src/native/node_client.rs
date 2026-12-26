@@ -73,7 +73,7 @@ pub trait NameResolver: Send + Sync + 'static {
 }
 
 /// The operating system's resolver: `ToSocketAddrs` on a blocking thread,
-/// at most [`SYSTEM_LOOKUP_PERMITS`] at once.
+/// at most `SYSTEM_LOOKUP_PERMITS` (16) at once.
 pub struct SystemResolver {
     permits: Arc<Semaphore>,
 }
@@ -158,7 +158,7 @@ pub enum DialError {
     /// `.well-known/scp` answered a status other than `2xx`, `3xx` or `404`.
     #[error("the node's .well-known/scp answered status {0}")]
     Status(u16),
-    /// `.well-known/scp` served more than [`WELL_KNOWN_MAX_BYTES`].
+    /// `.well-known/scp` served more than `WELL_KNOWN_MAX_BYTES` (64 KiB).
     #[error("the node's .well-known/scp document is too large")]
     BodyTooLarge,
 }

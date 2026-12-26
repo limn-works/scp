@@ -214,9 +214,8 @@ pub trait HealingPublisher: Send + Sync {
 }
 
 // `verify_relay_record` (imported from `crate::resolution`) is the single shared
-// BEP44-verify + UTF-8/JSON-deser + self-cert path used by both this resolver
-// and `RealMultiRelayQuerier`, ensuring relay and DHT records are validated
-// identically without duplication.
+// BEP44-verify + UTF-8/JSON-deser + self-cert path this resolver uses for both
+// relay and DHT records, so the two are validated identically.
 
 // ---------------------------------------------------------------------------
 // DualLayerResolver

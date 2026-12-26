@@ -193,7 +193,7 @@ impl RelayPublishOutcome {
 /// address: the routing ID is derived from the frame's own key
 /// ([`did_record_routing_id`](crate::did_record_routing_id)) rather than passed
 /// in, so a frame published at a mismatched routing ID is equally
-/// unrepresentable (SCP-RELAYRES-004).
+/// unrepresentable.
 pub trait RelayPublisher: Send + Sync {
     /// Publishes a DID-record frame to SCP relays at the routing ID derived from
     /// the frame's own key, with the given TTL.

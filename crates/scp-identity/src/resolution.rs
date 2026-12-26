@@ -14,7 +14,7 @@
 //! 1. Compute `did_routing_id = SHA-256("scp:did:" || did_string)`.
 //! 2. Extract `public_key` from the DID string (z-base-32 decode).
 //! 3. QUERY relay with `routing_id`, receiving ALL decodable candidates
-//!    (bounded — see [`RelayQuerier`] and [`crate::relay_querier::RealMultiRelayQuerier`]).
+//!    (bounded — see [`RelayQuerier`]).
 //! 4. For each candidate: verify BEP44 signature + UTF-8/JSON + self-cert
 //!    via [`verify_relay_record`].
 //! 5. Return the HIGHEST-SEQ valid candidate — iterating every candidate
@@ -132,9 +132,8 @@ pub trait RelayQuerier: Send + Sync {
     /// routing ID.
     ///
     /// Returns EVERY SCPR-decodable record stored at `routing_id`, **without**
-    /// verification (framing grants no authority, §9.10.12). The caller (the
-    /// [`RealMultiRelayQuerier`](crate::relay_querier::RealMultiRelayQuerier)
-    /// composer) BEP44-verifies each candidate and selects the **highest-seq
+    /// verification (framing grants no authority, §9.10.12). The caller
+    /// BEP44-verifies each candidate and selects the **highest-seq
     /// valid one** (§3.10.7).
     ///
     /// Returning a `Vec` — not a single record — is load-bearing: the
@@ -150,7 +149,7 @@ pub trait RelayQuerier: Send + Sync {
     ///
     /// Both variants are intra-relay suppression denial-of-service attacks
     /// (§3.10.8). The relay implementation MUST bound the number of candidates
-    /// it collects (see `TransportRelayQuerier`).
+    /// it collects.
     ///
     /// # Arguments
     ///
@@ -177,8 +176,7 @@ pub trait RelayQuerier: Send + Sync {
 /// Performs, in order: BEP44 signature verification against the DID's Ed25519
 /// key, UTF-8 + JSON deserialization, and the self-certification check (the
 /// document's identity key must match the DID suffix). This is the SINGLE shared
-/// verify path used by both the relay composer
-/// ([`RealMultiRelayQuerier`](crate::relay_querier::RealMultiRelayQuerier)) and
+/// verify path used by every relay-record reader, including
 /// the dual-layer resolver ([`crate::resolver::DualLayerResolver`]), so relay
 /// and DHT records are validated identically and the logic is not duplicated.
 ///
@@ -220,8 +218,9 @@ pub(crate) fn verify_relay_record(
 /// local map in place of a relay, so it is an in-memory identity-resolution
 /// backend, which the persistence spec §17.17.3 SCP-CAPSEL-8013 calls a
 /// security nullifier and SCP-CAPSEL-8012 forbids from being present in a
-/// shipped artifact. The production querier is
-/// `TransportRelayQuerier` in `scp-transport` (SCP-RELAYRES-002).
+/// shipped artifact. A production resolver wires
+/// [`NoOpRelayQuerier`](crate::resolver::NoOpRelayQuerier), which answers the
+/// honest absent state.
 #[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Default)]
 pub struct InMemoryRelayQuerier {

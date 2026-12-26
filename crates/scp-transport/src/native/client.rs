@@ -2036,12 +2036,11 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Raw-blob path end-to-end tests (SCP-RELAYRES-002)
+    // Raw-blob path end-to-end tests
     //
     // These drive the REAL `NativeRelayClient::query_raw` / `publish_raw` over a
-    // WebSocket against an in-process relay — the coverage that the unit-level
-    // `MockRawAdapter` tests (in `native::relay_querier`) cannot provide, because
-    // the mock bypasses `send_request`, the wire, and the collect loop entirely.
+    // WebSocket against an in-process relay: the wire, `send_request`, and the
+    // collect loop, which a mock adapter bypasses.
     // The CRITICAL these guard against: a QUERY's only ref_id-bearing response
     // is the terminal `query_complete`, which must terminate the collect loop.
     // -----------------------------------------------------------------------
@@ -2107,7 +2106,7 @@ mod tests {
         .encode()
     }
 
-    /// CRITICAL regression (SCP-RELAYRES-002): `publish_raw` then `query_raw`
+    /// CRITICAL regression: `publish_raw` then `query_raw`
     /// against a REAL in-process relay returns ALL published frames and
     /// terminates on `query_complete` — promptly, NOT on the 30s deadline (and
     /// well under the composer's 5s per-relay timeout). Before the fix,
@@ -2329,7 +2328,7 @@ mod tests {
         );
     }
 
-    /// RAII cleanup (SCP-RELAYRES-002 HIGH): a `query_raw` future dropped
+    /// RAII cleanup: a `query_raw` future dropped
     /// mid-flight (the composer cancels each per-relay query at 5s) must NOT leak
     /// its temporary subscription. The scripted relay sends a blob but NEVER
     /// `query_complete`, so `query_raw` blocks; we cancel it via a short timeout,

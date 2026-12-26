@@ -37,7 +37,6 @@ pub mod cache;
 pub mod dht;
 pub mod kel;
 pub mod push_verify;
-pub mod relay_querier;
 pub mod republish;
 pub mod resolution;
 pub mod resolver;
@@ -59,7 +58,6 @@ pub use kel::{
 #[cfg(any(test, feature = "testing"))]
 pub use push_verify::TestPushVerifier;
 pub use push_verify::{KelPushVerifier, PushMessage, PushSignatureVerifier, PushVerifyError};
-pub use relay_querier::RealMultiRelayQuerier;
 pub use republish::RepublishManager;
 // The three DID→`routing_id` derivations are re-exported SYMMETRICALLY: they
 // are one family (`did_routing_id` ∘ key ∘ frame, see `resolution`), and

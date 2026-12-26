@@ -59,15 +59,15 @@ startup = ["dep:tracing-subscriber", "push-store"]
 scp-core = { path = "../scp-core", version = "=0.1.0-beta.2" }
 scp-identity = { path = "../scp-identity", version = "=0.1.0-beta.2" }
 # The wasm-safe leaf that owns the DID-record relay frame (DidRecordV1,
-# §9.10.12). TransportRelayQuerier decodes raw QUERY blobs into it. Depending on
-# the leaf directly (rather than only via scp-core) is acyclic — scp-protocol has
-# no scp-transport edge (SCP-RELAYRES-002).
+# §9.10.12), which TransportRelayPublisher encodes, and the node-list record.
+# Depending on the leaf directly (rather than only via scp-core) is acyclic —
+# scp-protocol has no scp-transport edge.
 scp-protocol = { path = "../scp-protocol", version = "=0.1.0-beta.2" }
 # The push gate canonicalizes its own relay URL (09-security-model.md §9.18.2)
 # through scp-did, which owns the canonical relay URL.
 scp-did = { path = "../scp-did", version = "=0.1.0-beta.2" }
 # BEP44 signable-payload construction + Ed25519 signature verification for the
-# OPTIONAL validating-relay DID-record path (SCP-RELAYRES-003, §3.10.2). Default
+# OPTIONAL validating-relay DID-record path (§3.10.2). Default
 # features only — the `testing` feature (which compiles the InMemoryDhtClient
 # resolve nullifier, ADR-062 §Decision 1) is deliberately NOT enabled on this
 # shipped edge; only the pure `bep44_signable` / `verify_bep44_signature`
@@ -217,7 +217,7 @@ scp-testing = { path = "../scp-testing" }
 # Connections at Process Exit). Dev-only, so no shipped build contains it.
 scp-sqlite-pools = { path = "../scp-sqlite-pools", features = ["testing"] }
 # The BEP44 signable payload / verify helpers (scp-dht) are now a NORMAL
-# dependency (validating-relay path, SCP-RELAYRES-003).
+# dependency (validating-relay path).
 # The push gate tests (PUSH-007) wire `TestPushVerifier`, which checks a real
 # P-256 signature against a key the test supplies and compiles only under
 # `scp-identity/testing`. Dev-only, so no shipped build contains it.
