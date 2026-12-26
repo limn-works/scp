@@ -159,6 +159,14 @@ webpki-roots = "1"
 # judged address (`native::node_client`, spec §9.13). ring backend to match the
 # crate's single rustls provider; reqwest already depends on it.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# The node client's `.well-known/scp` GET: HTTP/1.1 over the TLS stream the
+# node client's one connect site opened to the judged address
+# (`native::node_client`, spec §9.13), so no second HTTP stack resolves a
+# name or reads a proxy variable. All three are already in the graph through
+# reqwest.
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
 # Async HTTPS client for two jobs. (1) Connect-time `.well-known/scp`
 # transport discovery (spec §10.5.1, §10.14.3 item 4), which runs only under
 # `quic`. (2) The relay push senders (`relay::push_apns`, `relay::push_fcm`,
