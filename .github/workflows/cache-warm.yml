@@ -462,9 +462,9 @@ jobs:
             --language kotlin \
             --out-dir bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal
 
-  # The Gradle user home that kotlin-lint, kotlin-test, kotlin-android-instrumented and
-  # bridge-parity-kotlin restore read-only. Each of those sets the same
-  # GRADLE_BUILD_ACTION_CACHE_KEY_JOB, so setup-gradle keys all five on one job name and
+  # The Gradle user home that kotlin-lint, kotlin-test, kotlin-release-jars,
+  # kotlin-android-instrumented and bridge-parity-kotlin restore read-only. Each of those sets the same
+  # GRADLE_BUILD_ACTION_CACHE_KEY_JOB, so setup-gradle keys all six on one job name and
   # each restores the entry this job writes, one entry instead of one per job and leg.
   # setup-gradle saves only on the default branch.
   gradle:

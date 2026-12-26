@@ -1832,10 +1832,9 @@ fi
 # ── Running the cases ─────────────────────────────────────────────────────────────────
 # Every case above builds its own stub directory under $WORK, and every fixture case its
 # own fixture and `<fixture>.harness` directory, so no case reads a file another case
-# writes and the cases run at the same time. Cases 2, 3, 5 and 6 each run every gate in
-# the runner's GATES array against this repository, about 67 seconds apiece on a CI
-# runner, and run one after another they made this suite the slowest job on a pull
-# request's critical path.
+# writes and the cases run at the same time. Case 3 runs every gate in the runner's
+# GATES array against this repository, about 67 seconds on a CI runner when the gates
+# run one after another, so the other cases run beside it.
 #
 # CASES is every case in the order this file declares them, which is the order their
 # output prints in. UNITS groups them into the subshells that run concurrently: a unit

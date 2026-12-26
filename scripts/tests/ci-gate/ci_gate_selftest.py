@@ -135,7 +135,7 @@ nothing:
                against the `merge_group` ref, so following that header would
                have left every queue entry waiting on a status no run reports.
   needs-condition
-               Five jobs build one bridge artifact each and upload it, and six
+               Five jobs build one bridge artifact each and upload it, and other
                jobs download what they build instead of compiling their own.
                GitHub skips a job when any job in its `needs` list is skipped,
                so a producer whose `if:` is narrower than one consumer's skips
@@ -316,15 +316,15 @@ nothing:
                LIMIT: cargo run inside a repository script a step starts is
                not read.
   matrix-axis
-               Job rust-test-optional-features runs its commands on three
+               Job rust-test-optional-features runs its commands on eight
                legs, one per value of a matrix `group` axis, and jobs
                rust-clippy and rust-test-macos run on the values of a `leg`
                axis that names one list for push and another for every other
                event. GitHub runs a leg whose value no step names and reports
                it green over none of the gated commands, and it skips a step
                whose value the axis lacks on every leg, so deleting
-               `platform-testing` from the `group` axis would have dropped
-               eight commands from every run while `ci` passed. A step gated
+               `platform` from the `group` axis would have dropped
+               three commands from every run while `ci` passed. A step gated
                with `if: matrix.<axis> == '<value>'`, or an `||` of such
                comparisons, must name a value each event's list holds. The
                check reports a step gated that way on an axis the job's matrix
@@ -1095,7 +1095,6 @@ PYTHON_ONLY_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.fromke
         "python-lint",
         "python-test",
         "python-wheel-build",
-        "rust-build-pyo3-production",
         "rust-build-pyo3-wheel-features",
         # Producer of the UniFFI cdylib and Kotlin bindings kotlin-test and
         # bridge-parity-kotlin download.
@@ -4992,8 +4991,8 @@ def check_dependency_conditions_detect_a_narrowed_producer(doc: dict) -> None:
     """Narrowing one producer's condition by one clause is caught above.
 
     Each (producer, clause) pair below is a producer whose `if:` carries that clause
-    for bridge-parity-kotlin alone: uniffi-cdylib-linux's other consumer, kotlin-test,
-    needs only `kotlin || rust` for its own tests, so the `python` clause is the one an
+    for bridge-parity-kotlin alone: uniffi-cdylib-linux's other consumers,
+    kotlin-test and kotlin-release-jars, need only `kotlin || rust` for their own tasks, so the `python` clause is the one an
     edit scoped to the Kotlin lane would drop.
     """
     for producer_id, clause in (
@@ -9834,8 +9833,7 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
             ),
         ),
     ),
-    # Job rust-test-optional-features, whose `group` axis runs the transport
-    # group's commands on four legs. The table pins every command of every group,
+    # Job rust-test-optional-features, whose `group` axis has eight legs. The table pins every command of every group,
     # as the one-leg job ran them.
     (
         ("rust-test-optional-features",),
@@ -16772,7 +16770,7 @@ def run_python_fanout(inputs: Inputs) -> None:
     needs = build_needs(jobs, python_pr)
     code, out = run_aggregate(needs, python_pr.event)
     check("python-only change, every selected job passed -> exit 0", code == 0, out)
-    for job_id in ("rust-build-pyo3-production", "rust-build-pyo3-wheel-features", "python-test"):
+    for job_id in ("rust-build-pyo3-wheel-features", "python-test"):
         needs = build_needs(jobs, python_pr)
         needs[job_id]["result"] = "skipped"
         code, out = run_aggregate(needs, python_pr.event)

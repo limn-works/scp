@@ -2216,9 +2216,11 @@ jobs:
   # writes on a push to `main` because it is the only job that builds them.
   #
   # Builds and tests the code that sits behind features `--workspace` never
-  # activates. One job id, three legs, one per group of commands, so the `ci`
+  # activates. One job id, eight legs, one per group of commands, so the `ci`
   # aggregate's `needs` names every leg through this one id. Each
-  # command runs in exactly one group. The groups were balanced on the macOS leg
+  # command runs in exactly one group. The job first had three groups, transport,
+  # node-relay and platform-testing, which later became the eight below. Those three
+  # were balanced on the macOS leg
   # of the single-step job this replaced, which took 12 min 11 s, 10 min 46 s of
   # it in its one test step (run 2026-10-03, job 111299315917): transport about
   # 4 min 0 s of cargo time (the scp-transport `combined,local-cache` run, the
@@ -2701,8 +2703,8 @@ jobs:
           # names only those tests: a shipped build refuses custody
           # "in_memory" with SCP-IDENT-1008, and refuses "encrypted_file" with
           # SCP-IDENT-1100 before the key file opens, from `identityCreate` and
-          # `identityCreateWithAgentKey` (spec 03 §3.2.2 and §3.10.10). The
-          # step after this one drives `identityCreateWithCustody`, which takes
+          # `identityCreateWithAgentKey` (spec 03 §3.2.2 and §3.10.10). Job
+          # rust-shipped-napi-addon drives `identityCreateWithCustody`, which takes
           # JS callbacks. A build that turned `scp-ffi-napi/testing`
           # on selects zero tests and `--no-tests=fail` exits 4. SCP-327: the
           # same build returns SCP-TRANS-5055 from `nodeStartInMemory` and
@@ -2801,8 +2803,8 @@ jobs:
   # Apple target, whose SQLCipher keeps CommonCrypto when an Apple host builds it.
   # Job rust-build-pyo3-wheel-features checks that split with `cargo tree` for each wheel
   # target and builds the library with exactly that list, read from the file, so a PR
-  # that breaks the OpenSSL or SQLCipher source build fails here instead of in the
-  # release run. The build covers the Linux x86_64 host only; the manylinux_2_28
+  # that breaks the OpenSSL or SQLCipher source build fails in that job instead of in the
+  # release run. That job's build covers the Linux x86_64 host only; the manylinux_2_28
   # container, the universal2 macOS build, and the Windows NASM build still run
   # only in `build-matrix.yml`.
   #
@@ -2814,9 +2816,7 @@ jobs:
   # crates/scp-ffi/src/scp.rs:536.
   rust-build-pyo3-production:
     needs: changes
-    # `python` too: the `python` filter covers `bindings/python/pyproject.toml`,
-    # whose `[tool.maturin] features` list the wheel step below builds.
-    if: github.event_name != 'push' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true')
+    if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / build + fail-closed test (pyo3 production config)
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -2959,7 +2959,8 @@ jobs:
   # resolution shares no compiled SCP crate with rust-build-pyo3-production's builds.
   rust-build-pyo3-wheel-features:
     needs: changes
-    # `python` too, for the reason rust-build-pyo3-production states.
+    # `python` too: the `python` filter covers `bindings/python/pyproject.toml`,
+    # whose `[tool.maturin] features` list the build step below reads.
     if: github.event_name != 'push' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true')
     name: Rust / build (pyo3 wheel features)
     runs-on: ubuntu-latest
@@ -4969,14 +4970,14 @@ jobs:
       # dependency on it.
       - run: ./gradlew :scp-kt-android:detekt
 
-  # Producer of artifact `uniffi-kotlin-linux`, which kotlin-test and
-  # bridge-parity-kotlin download: the `scp-ffi-uniffi --features testing` cdylib and
+  # Producer of artifact `uniffi-kotlin-linux`, which kotlin-test, kotlin-release-jars
+  # and bridge-parity-kotlin download: the `scp-ffi-uniffi --features testing` cdylib and
   # the Kotlin bindings uniffi-bindgen generates from it. Building them here, instead of
   # in kotlin-test, lets bridge-parity-kotlin start when this build ends rather than
   # when kotlin-test's Android setup and Gradle tests end, and runs it in parallel with
   # kotlin-test. The Kotlin parity runner stays in bridge-parity-kotlin, so this job
   # adds nothing ahead of kotlin-test beyond the cargo build kotlin-test ran before.
-  # The condition is the union of its two consumers' conditions: GitHub skips a job
+  # The condition is the union of its three consumers' conditions: GitHub skips a job
   # whose `needs` holds a skipped job, so a narrower condition here would skip a
   # consumer on a change it reads and fail the `ci` aggregator on that skip.
   uniffi-cdylib-linux:
@@ -5479,12 +5480,15 @@ jobs:
           cache-read-only: true
       # Dexing the external test dependencies reads neither the bindings nor the library
       # the steps below produce, so it starts here, and with it the Gradle daemon the
-      # instrumented step reuses. That step names a task that depends on this one, so a
-      # failure here is reported there and nothing reads this exit code.
+      # instrumented step reuses. `-x` keeps this build from generating bindings with
+      # cargo, and the command leaves `scp.uniffi.prebuiltBindings` unset because Gradle
+      # refuses to configure with it until `scp.kt` exists. The instrumented step builds
+      # everything it needs itself, so a failure here costs time and no test; that step
+      # prints the end of this log.
       - name: Start Gradle on the test dependencies
         working-directory: bindings/kotlin
         run: |
-          nohup ./gradlew :scp-kt-android:mergeExtDexDebugAndroidTest -Pscp.uniffi.prebuiltBindings=true \
+          nohup ./gradlew :scp-kt-android:mergeExtDexDebugAndroidTest -x :scp-kt:generateUniffiBindings \
             > "$RUNNER_TEMP/gradle-warm.log" 2>&1 < /dev/null &
       - name: Build the UniFFI cdylib for the emulator
         run: |
@@ -5545,6 +5549,8 @@ jobs:
           adb -s emulator-5554 shell settings put global window_animation_scale 0.0
           adb -s emulator-5554 shell settings put global transition_animation_scale 0.0
           adb -s emulator-5554 shell settings put global animator_duration_scale 0.0
+          echo "The end of the log of step 'Start Gradle on the test dependencies':"
+          tail -n 15 "$RUNNER_TEMP/gradle-warm.log"
           ./gradlew :scp-kt-android:connectedDebugAndroidTest -Pscp.uniffi.prebuiltBindings=true -Pandroid.testInstrumentationRunnerArguments.expectSoftwareKeyInfo=true
       # `BUILD SUCCESSFUL` proves nothing about what ran. This step fails unless every
       # expected test ran on this leg, none was skipped, and none failed.
@@ -5657,7 +5663,8 @@ jobs:
   # build-matrix.yml alone, which runs on a tag push or from release.yml: the Windows
   # MSVC wheel, the x86_64 half of the macOS universal2 wheel, and the manylinux
   # aarch64 wheel. These three jobs build those wheels the way build-matrix.yml's
-  # python-wheels and python-wheels-linux jobs do, for one interpreter, so a pull
+  # python-wheels and python-wheels-linux jobs do, for one interpreter and, in the
+  # aarch64 job, at the lower opt-levels its build step states, so a pull
   # request that changes a C-compiling package finds a compile failure before a tag
   # does. They run on a pull_request event only and only when output native-c is
   # true; a skipped job passes the `ci` aggregate, which evaluates this `if:`. They

@@ -2,18 +2,19 @@
 """Report how long recent CI runs took and which jobs decided it.
 
 Usage: python3.12 scripts/ci-speed-report.py [--runs N] [--event merge_group|pull_request]
+           [--caches]
 
 Reads the newest N successful runs of `.github/workflows/ci.yml` for one event through
 `gh api`, so `gh` must be signed in. For the set it prints:
 
-  * the median and 90th-percentile wall time, from the run's creation to its last job's
+  * the median and 90th-percentile wall time, from the run's start to its last job's
     end, against the five-minute target;
   * for each job, the median second at which it ended and how long it ran. The run ends
     when its last job does, so the job at the top of this list is the one to shorten;
   * the runs in which a job found no cargo cache, when `--caches` is given. That reads
     one job log per run and is slower.
 
-It changes nothing. The nightly CI speed check runs it and acts on what it prints.
+It changes nothing.
 """
 
 from __future__ import annotations
