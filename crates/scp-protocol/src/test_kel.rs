@@ -14,10 +14,9 @@ use std::time::SystemTime;
 
 use scp_kel::{
     CommitmentRolloverFields, Continuation, EncodedPreimage, EventPreimage, InceptionFields,
-    KeyStateFields,
-    KeyStateSnapshot, ResolutionInput, ResolutionVerdict, ResolvedState, RootRecoveryFields,
-    SignatureForm, SignerGroup, SignerGroupRole, SourceExhaustion, SourceRead, StandingRootSigning,
-    classify, encode_preimage, prerotation_commitment,
+    KeyStateFields, KeyStateSnapshot, ResolutionInput, ResolutionVerdict, ResolvedState,
+    RootRecoveryFields, SignatureForm, SignerGroup, SignerGroupRole, SourceExhaustion, SourceRead,
+    StandingRootSigning, classify, encode_preimage, prerotation_commitment,
 };
 use sha2::{Digest, Sha256};
 
@@ -489,6 +488,13 @@ impl Identity {
         let [host] = <[KeyEntry; 1]>::try_from(hosts)
             .map_err(|_| "no single Current Host entry lists the key")?;
         Ok((kept, host))
+    }
+
+    /// Each event unit of the log, `BE32(len) ‖ signed preimage ‖ signature
+    /// field`, from the inception.
+    #[must_use]
+    pub fn units(&self) -> &[Vec<u8>] {
+        &self.units
     }
 
     /// The log extended by a root-signed `KeyState` carrying `snapshot`.

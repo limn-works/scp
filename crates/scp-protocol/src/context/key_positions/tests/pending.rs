@@ -423,7 +423,7 @@ fn extending_a_presented_tip_replaces_it() -> TestResult {
 #[test]
 fn recovered_at_follows_the_head_chains_latest_recovery() -> TestResult {
     let prefix = identity_x(2)?;
-    let lost = prefix.clone().recover_lost(90, 91, 92)?;
+    let lost = prefix.clone().recover_lost(90, Some(91), 92)?;
     let mut receivers = Receivers::new()?;
     receivers.commit(&Commit::at(
         1,
@@ -452,7 +452,7 @@ fn recovered_at_follows_the_head_chains_latest_recovery() -> TestResult {
     assert_eq!(position.reseat(), Some(reseat));
 
     // A later recovery on the head chain is the one `recovered_at` names.
-    let second = extended.recover(95, 96, 97)?;
+    let second = extended.recover(95, Some(96), 97)?;
     receivers.commit(&Commit::at(
         9,
         &[prefix.identifier],
@@ -485,7 +485,7 @@ fn recovered_at_follows_the_head_chains_latest_recovery() -> TestResult {
 #[test]
 fn a_contested_result_leaves_recovered_at_unchanged() -> TestResult {
     let prefix = identity_x(2)?;
-    let recovery = prefix.clone().recover(90, 91, 92)?;
+    let recovery = prefix.clone().recover(90, Some(91), 92)?;
     let rollover = prefix.clone().rollover(94)?;
     let mut receivers = Receivers::new()?;
     receivers.commit(&Commit::at(
@@ -526,8 +526,8 @@ fn set_reseat(receivers: &mut Receivers, identity: &Identity, reseat: Reseat) ->
 #[test]
 fn a_recovery_at_the_same_seq_with_another_digest_moves_recovered_at() -> TestResult {
     let prefix = identity_x(2)?;
-    let lost = prefix.clone().recover_lost(90, 91, 92)?;
-    let cosigned = prefix.clone().recover(95, 96, 97)?;
+    let lost = prefix.clone().recover_lost(90, Some(91), 92)?;
+    let cosigned = prefix.clone().recover(95, Some(96), 97)?;
     let mut receivers = Receivers::new()?;
     receivers.commit(&Commit::at(
         1,
