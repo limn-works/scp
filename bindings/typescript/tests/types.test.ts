@@ -73,6 +73,8 @@ describe("type definitions", () => {
     const params: ContextParams = {
       ceiling: ["messages:read", "messages:write"],
       governance: { model: "single_admin" },
+      epochRetention: 8,
+      outletRegistrationPolicy: { rules: [] },
     };
     expect(params.ceiling).toHaveLength(2);
   });
@@ -82,7 +84,12 @@ describe("type definitions", () => {
     // because the directive below would then be unused. The real-addon test
     // in real-napi.test.ts checks the runtime rejection.
     // @ts-expect-error `ceiling` is required (construction.md M2).
-    const params: ContextParams = { mode: "Encrypted", governance: { model: "single_admin" } };
+    const params: ContextParams = {
+      mode: "Encrypted",
+      governance: { model: "single_admin" },
+      epochRetention: 8,
+      outletRegistrationPolicy: { rules: [] },
+    };
     expect(params.ceiling).toBeUndefined();
   });
 
@@ -113,6 +120,8 @@ describe("type definitions", () => {
       ttl: 300,
       memoryScope: "ephemeral",
       governance: { model: "single_admin" },
+      epochRetention: 8,
+      outletRegistrationPolicy: { rules: [] },
       mode: "Encrypted",
       ceilingPolicy: "immutable",
     };

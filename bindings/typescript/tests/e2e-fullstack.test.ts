@@ -91,6 +91,8 @@ suite.describe("A+ Full-stack encrypt/decrypt roundtrip", (addon) => {
             "context:close",
           ],
           governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
         }),
       );
 
@@ -144,6 +146,8 @@ suite.describe("A+ Full-stack encrypt/decrypt roundtrip", (addon) => {
             "context:close",
           ],
           governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
         }),
       );
 

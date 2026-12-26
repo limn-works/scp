@@ -10,12 +10,13 @@
 //! Requires the `resolvers` feature (scp-core dependency).
 
 use std::collections::HashSet;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use scp_core::context::ContextParams;
 use scp_core::context::governance::{GovernanceAction, GovernanceModelConfig};
 use scp_core::context::params::{
-    CeilingPolicy, ContextMode, MemoryScope, MetadataVisibilityPolicy, OutletRegistrationTerms,
+    CeilingPolicy, ContextMetadataKey, ContextMode, MemoryScope, MetadataVisibilityPolicy,
     PromotionPolicy, PseudonymRotationPolicy, RoleDefinition,
 };
 use scp_core::context::roles::Capability;
@@ -23,6 +24,7 @@ use scp_core::provenance::CounterpartyPolicy;
 use scp_core::trust::ConsequenceRule;
 use scp_core::trust::admission::CapabilityRequirements;
 use scp_did::DID;
+use scp_protocol::context::outlets::{OutletRegistrationHeader, OutletRegistrationPolicy};
 use scp_protocol::trust::{AdmissionError, CapabilityRequirement, RawCapabilityRequirement};
 
 use crate::error_codes::{VALID_7000, admission_error_code};
@@ -386,6 +388,88 @@ pub struct CommonContextParams {
     /// [`build_context_params`] rejects a policy that fails
     /// [`PseudonymRotationPolicy::validate`].
     pub pseudonym_rotation: Option<PseudonymRotationPolicy>,
+
+    /// How many epochs the context and its members keep (spec 05 §5.16.2
+    /// item 11). Required: each bridge parses it with
+    /// [`parse_epoch_retention`], which refuses an absent or zero value.
+    pub epoch_retention: NonZeroU32,
+
+    /// Which outlet changes need a vote (spec 05 §5.4). Required: each
+    /// bridge parses it with [`parse_outlet_registration_policy`] or builds
+    /// it from typed records, and no bridge supplies a default.
+    pub outlet_registration_policy: OutletRegistrationPolicy,
+}
+
+/// Parses a bridge's `epoch_retention` (spec 05 §5.16.2 item 11): an integer
+/// from 1 to 2^32−1, with no default.
+///
+/// # Errors
+///
+/// [`ContextParamsError::Invalid`] (`SCP-VALID-7000`) when the value is
+/// absent, zero, negative, or above 2^32−1.
+pub fn parse_epoch_retention(value: Option<i64>) -> Result<NonZeroU32, ContextParamsError> {
+    let value = value.ok_or_else(|| {
+        ContextParamsError::Invalid(
+            "epoch_retention is required: an integer from 1 to 4294967295 (spec 05 §5.16.2 \
+             item 11)"
+                .to_owned(),
+        )
+    })?;
+    u32::try_from(value)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .ok_or_else(|| {
+            ContextParamsError::Invalid(format!(
+                "epoch_retention {value} is out of range: an integer from 1 to 4294967295"
+            ))
+        })
+}
+
+/// Parses a bridge's `outlet_registration_policy`, a JSON object
+/// `{"rules":[…]}` whose rules take their wire form (spec 05 §5.4).
+///
+/// Each rule goes through the rule's own decoder, which refuses an unknown
+/// member and an out-of-range value, and the rules through
+/// [`OutletRegistrationPolicy::try_new`], which sorts every list into
+/// general rule 7's order and refuses a repeat, so a caller lists rules and
+/// their entries in any order.
+///
+/// # Errors
+///
+/// [`ContextParamsError::Invalid`] (`SCP-VALID-7000`) when the value is
+/// absent, is not an object holding exactly `rules`, or a rule or the policy
+/// is refused.
+pub fn parse_outlet_registration_policy(
+    value: Option<&serde_json::Value>,
+) -> Result<OutletRegistrationPolicy, ContextParamsError> {
+    let invalid = |detail: String| {
+        ContextParamsError::Invalid(format!("invalid outlet_registration_policy: {detail}"))
+    };
+    let value = value.ok_or_else(|| {
+        ContextParamsError::Invalid(
+            "outlet_registration_policy is required: name the policy, {\"rules\":[]} for none \
+             (spec 05 §5.4)"
+                .to_owned(),
+        )
+    })?;
+    let members = value
+        .as_object()
+        .ok_or_else(|| invalid(format!("expected an object {{\"rules\":[…]}}, got {value}")))?;
+    if let Some(unknown) = members.keys().find(|key| *key != "rules") {
+        return Err(invalid(format!("unknown member {unknown:?}")));
+    }
+    let rules = members
+        .get("rules")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| invalid("rules must be an array".to_owned()))?
+        .iter()
+        .enumerate()
+        .map(|(index, rule)| {
+            serde_json::from_value(rule.clone())
+                .map_err(|e| invalid(format!("rules[{index}]: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    OutletRegistrationPolicy::try_new(rules).map_err(|e| invalid(e.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -485,6 +569,17 @@ pub fn build_context_params(
         consequence_rules,
         allow_automatic_access_revocation: params.allow_automatic_access_revocation,
         pseudonym_rotation: params.pseudonym_rotation,
+        outlet_registration_policy: params.outlet_registration_policy.clone(),
+        // No bridge carries an extension; a bridge-created context has none.
+        extensions: Vec::new(),
+        epoch_retention: params.epoch_retention,
+        // The creator draws the key (spec 05 §5.12.3); it never crosses a
+        // bridge.
+        context_metadata_key: ContextMetadataKey::random(),
+        // A bridge creates a root context with no predecessor; migration and
+        // child creation build their own params.
+        predecessor_root: None,
+        parents: Vec::new(),
         // §9.18.B streaming ContextParams members (SCP-OUT-034) are not
         // projected onto the FFI `CommonContextParams` surface; a context
         // created through the bridges takes each member's protocol default.
@@ -499,6 +594,8 @@ pub fn build_context_params(
             ),
         max_concurrent_inbound_streams_per_outlet:
             scp_protocol::context::params::default_max_concurrent_inbound_streams_per_outlet(),
+        stream_seal_idle_secs: scp_protocol::context::params::default_stream_seal_idle_secs(),
+        stream_max_duration_secs: scp_protocol::context::params::default_stream_max_duration_secs(),
     };
     for rule in &built.consequence_rules {
         rule.validate_against_params(&built)
@@ -606,40 +703,93 @@ fn build_roles(roles: &[(String, Vec<String>)]) -> Result<Vec<RoleDefinition>, S
         .collect()
 }
 
-/// Refuses a name-only genesis outlet declaration, and accepts an empty one.
+/// Refuses a genesis outlet declaration, and accepts an empty one.
 ///
-/// `CommonContextParams::outlets` carries one string per outlet. A §5.4.1
-/// `OutletRegistration` carries an operator DID, an input schema, an output
-/// schema, an implementation hash, and the operator's signature over the
-/// canonical digest — none of which a name can supply. This function used to
-/// fabricate them: `did:key:placeholder` for the operator, `{}` for both
-/// schemas, 32 zero bytes for the implementation hash, and an empty signature.
-///
-/// Those fabricated values reached no live state while
-/// `state::fresh_governance_state` hard-set `registered_outlets` to an empty
-/// vec. GitHub #2020 made the creator seed the live registry from
-/// `ContextParams.outlets`, at which point a bridge caller passing an outlet
-/// name would install a registration naming an unresolvable operator into the
-/// registry that authorizes outlet invocation, and would append an event-log
-/// leaf asserting that an operator registered it. A fabricated grant that reads
-/// as a real one is worse than no grant, because a reader cannot detect it, so
-/// this path fails closed instead (GitHub #2250).
+/// `CommonContextParams::outlets` carries one name per outlet, and a name
+/// cannot be an `OutletRegistrationHeader`, which carries the hashes of a
+/// signed registration. Creation refuses genesis outlets in any case
+/// (`ContextError::GenesisOutletsUnsupported`), so a bridge refuses the
+/// names here, before it builds params (GitHub #2250).
+// Stub — see SCP-342: creation accepts genesis headers once a verified body
+// seeds the registry.
 ///
 /// # Errors
 ///
-/// Returns an error naming the fields the bridge surface cannot carry when
-/// `outlets` is non-empty.
-fn build_outlets(outlets: &[String]) -> Result<Vec<OutletRegistrationTerms>, String> {
+/// Returns an error naming the first outlet when `outlets` is non-empty.
+fn build_outlets(outlets: &[String]) -> Result<Vec<OutletRegistrationHeader>, String> {
     if let Some(first) = outlets.first() {
         return Err(format!(
-            "cannot declare genesis outlet {first:?}: the bridge's outlet parameter carries \
-             names only, and a §5.4.1 OutletRegistration also requires an operator DID, an \
-             input schema, an output schema, an implementation hash, and the operator's \
-             signature. Create the context with no outlets and register each one through the \
+            "cannot declare genesis outlet {first:?}: context creation takes no genesis \
+             outlets. Create the context with no outlets and register each one through the \
              outlet-registration governance action, which carries the full registration."
         ));
     }
     Ok(Vec::new())
+}
+
+// ---------------------------------------------------------------------------
+// Template inspection records (shared across all FFI bridges)
+// ---------------------------------------------------------------------------
+
+/// The member of a params JSON that holds the context metadata key, which
+/// never crosses a bridge (spec 05 §5.12.3).
+const METADATA_KEY_MEMBER: &str = "context_metadata_key";
+
+/// The SDK params record of `template` for `creator` with `epoch_retention`:
+/// the template's `ContextParams` as JSON, without `context_metadata_key`.
+///
+/// The template takes a key, so this draws one and drops it; the record a
+/// bridge returns holds no key (spec 05 §5.12.1).
+///
+/// # Errors
+///
+/// A message when the params do not serialize.
+pub fn template_record_json(
+    template: &scp_core::context::params::TemplateId,
+    creator: &DID,
+    epoch_retention: NonZeroU32,
+) -> Result<String, String> {
+    let params = scp_core::context::templates::template_params(
+        template,
+        creator,
+        epoch_retention,
+        ContextMetadataKey::random(),
+    );
+    let mut record = serde_json::to_value(&params)
+        .map_err(|e| format!("failed to serialize template params: {e}"))?;
+    if let Some(members) = record.as_object_mut() {
+        members.remove(METADATA_KEY_MEMBER);
+    }
+    serde_json::to_string(&record).map_err(|e| format!("failed to serialize template params: {e}"))
+}
+
+/// Parses an SDK params record, the JSON [`template_record_json`] returns,
+/// into `ContextParams` for an inspection export to check.
+///
+/// The record holds no metadata key, so this draws one that the check never
+/// reads and the caller drops. A record that carries a key is refused: a key
+/// never crosses a bridge.
+///
+/// # Errors
+///
+/// A message when the JSON is not a params record or carries
+/// `context_metadata_key`.
+pub fn params_from_record_json(json: &str) -> Result<ContextParams, String> {
+    let mut record: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid ContextParams JSON: {e}"))?;
+    let members = record
+        .as_object_mut()
+        .ok_or_else(|| "invalid ContextParams JSON: not an object".to_owned())?;
+    if members.contains_key(METADATA_KEY_MEMBER) {
+        return Err(format!(
+            "invalid ContextParams JSON: a params record holds no {METADATA_KEY_MEMBER}; the \
+             creator draws the key"
+        ));
+    }
+    let key = serde_json::to_value(ContextMetadataKey::random())
+        .map_err(|e| format!("failed to draw a metadata key: {e}"))?;
+    members.insert(METADATA_KEY_MEMBER.to_owned(), key);
+    serde_json::from_value(record).map_err(|e| format!("invalid ContextParams JSON: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -716,6 +866,8 @@ mod tests {
             outlets: Vec::new(),
             template_id: None,
             pseudonym_rotation: None,
+            epoch_retention: NonZeroU32::MIN,
+            outlet_registration_policy: OutletRegistrationPolicy::empty(),
         }
     }
 
@@ -1177,11 +1329,7 @@ mod tests {
     }
 
     /// A name-only genesis outlet declaration is refused rather than fabricated
-    /// (GitHub #2250). Before the refusal this call returned one
-    /// `OutletRegistration` whose operator DID was the literal
-    /// `did:key:placeholder`, whose schemas were both `{}`, and whose signature
-    /// was empty — values the creator now installs into the live authorization
-    /// registry.
+    /// into a header (GitHub #2250): creation takes no genesis outlets.
     #[test]
     fn name_only_genesis_outlet_declaration_is_refused() {
         let err = build_err(&CommonContextParams {
@@ -1193,8 +1341,8 @@ mod tests {
             "the refusal names the outlet it refused, got {err}"
         );
         assert!(
-            err.contains("operator DID"),
-            "the refusal names a field the bridge surface cannot carry, got {err}"
+            err.contains("takes no genesis outlets"),
+            "the refusal says creation takes none, got {err}"
         );
     }
 
@@ -1207,6 +1355,114 @@ mod tests {
             ..base()
         });
         assert!(ctx.outlets.is_empty());
+    }
+
+    /// An absent `outlet_registration_policy` is refused with SCP-VALID-7000,
+    /// as is one the policy's decoder refuses; the wire form of the empty
+    /// policy parses (spec 05 §5.4).
+    #[test]
+    fn build_context_params_rejects_missing_outlet_registration_policy() {
+        let missing = parse_outlet_registration_policy(None).unwrap_err();
+        assert_eq!(missing.code(), VALID_7000);
+        assert!(
+            missing
+                .to_string()
+                .contains("outlet_registration_policy is required")
+        );
+        let unknown = parse_outlet_registration_policy(Some(&serde_json::json!({
+            "rules": [],
+            "extra": 1
+        })))
+        .unwrap_err();
+        assert_eq!(unknown.code(), VALID_7000);
+        assert!(parse_outlet_registration_policy(Some(&serde_json::json!("none"))).is_err());
+        assert_eq!(
+            parse_outlet_registration_policy(Some(&serde_json::json!({"rules": []}))).unwrap(),
+            OutletRegistrationPolicy::empty()
+        );
+    }
+
+    /// The shared policy fixture every binding's round-trip test reads.
+    const POLICY_FIXTURE: &str = include_str!("../tests/fixtures/outlet_registration_policy.json");
+
+    /// The shared fixture, in wire form, decodes through the policy's own
+    /// decoder and through the bridges' parser to one policy, which writes
+    /// the fixture back.
+    #[test]
+    fn outlet_registration_policy_fixture_round_trips() {
+        let fixture: serde_json::Value = serde_json::from_str(POLICY_FIXTURE).unwrap();
+        let decoded: OutletRegistrationPolicy = serde_json::from_value(fixture.clone()).unwrap();
+        let parsed = parse_outlet_registration_policy(Some(&fixture)).unwrap();
+        assert_eq!(parsed, decoded);
+        assert_eq!(decoded.rules().len(), 2);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), fixture);
+        // The bridges' parser sorts what the wire decoder refuses unsorted.
+        let mut reversed = fixture;
+        reversed["rules"].as_array_mut().unwrap().reverse();
+        assert!(serde_json::from_value::<OutletRegistrationPolicy>(reversed.clone()).is_err());
+        assert_eq!(
+            parse_outlet_registration_policy(Some(&reversed)).unwrap(),
+            parsed
+        );
+    }
+
+    /// `epoch_retention` is required and lies in 1 to 2^32−1 (spec 05
+    /// §5.16.2 item 11); every refusal is SCP-VALID-7000.
+    #[test]
+    fn epoch_retention_is_required_and_in_range() {
+        for refused in [None, Some(0), Some(-1), Some(i64::from(u32::MAX) + 1)] {
+            let err = parse_epoch_retention(refused).unwrap_err();
+            assert_eq!(err.code(), VALID_7000, "{refused:?}");
+        }
+        assert_eq!(parse_epoch_retention(Some(1)).unwrap(), NonZeroU32::MIN);
+        assert_eq!(
+            parse_epoch_retention(Some(i64::from(u32::MAX)))
+                .unwrap()
+                .get(),
+            u32::MAX
+        );
+    }
+
+    /// The built params carry the caller's retention and policy, and each
+    /// build draws its own metadata key: the key never comes from a caller.
+    #[test]
+    fn build_carries_retention_and_policy_and_draws_the_key() {
+        let params = CommonContextParams {
+            epoch_retention: NonZeroU32::MIN.saturating_add(4),
+            ..base()
+        };
+        let first = build_ok(&params);
+        let second = build_ok(&params);
+        assert_eq!(first.epoch_retention.get(), 5);
+        assert_eq!(
+            first.outlet_registration_policy,
+            OutletRegistrationPolicy::empty()
+        );
+        assert_ne!(first.context_metadata_key, second.context_metadata_key);
+        assert!(first.extensions.is_empty() && first.parents.is_empty());
+        assert_eq!(first.predecessor_root, None);
+    }
+
+    /// A template record holds no metadata key, carries the caller's
+    /// retention, and parses back into params that pass the template check;
+    /// a record that carries a key is refused.
+    #[test]
+    fn template_record_holds_no_key_and_round_trips() {
+        use scp_core::context::params::TemplateId;
+        let retention = NonZeroU32::MIN.saturating_add(2);
+        let json =
+            template_record_json(&TemplateId::GroupDiscussion, &creator(), retention).unwrap();
+        let record: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(record.get(METADATA_KEY_MEMBER).is_none(), "{record}");
+        assert_eq!(record["epoch_retention"], serde_json::json!(3));
+        let params = params_from_record_json(&json).unwrap();
+        assert_eq!(params.epoch_retention, retention);
+        assert!(scp_core::context::templates::validate_against_template(&params).is_ok());
+
+        let mut keyed = record;
+        keyed[METADATA_KEY_MEMBER] = serde_json::json!("00".repeat(32));
+        let refused = params_from_record_json(&keyed.to_string()).unwrap_err();
+        assert!(refused.contains(METADATA_KEY_MEMBER), "{refused}");
     }
 
     #[test]

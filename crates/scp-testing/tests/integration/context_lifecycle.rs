@@ -215,6 +215,14 @@ async fn context_params_backward_compat() {
         "ttl": null,
         "memory_scope": "Ephemeral",
         "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkContextParamsCompat"}},
+        "outlet_registration_policy": {"rules": []},
+        "extensions": [],
+        "stream_seal_idle_secs": 45,
+        "stream_max_duration_secs": 900,
+        "epoch_retention": 8,
+        "context_metadata_key": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+        "predecessor_root": null,
+        "parents": [],
         "template_id": null
     }"#;
 
@@ -247,7 +255,12 @@ async fn all_template_ids() {
     ];
 
     for template in &templates {
-        let params = template_params(template, &scp_did::DID::from("did:dht:z6MkCreator"));
+        let params = template_params(
+            template,
+            &scp_did::DID::from("did:dht:z6MkCreator"),
+            scp_protocol::context::ContextParams::TEST_EPOCH_RETENTION,
+            scp_protocol::context::ContextParams::TEST_METADATA_KEY,
+        );
         // template_id in the returned params should match the input
         assert_eq!(
             params.template_id.as_ref(),

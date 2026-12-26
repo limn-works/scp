@@ -1732,6 +1732,10 @@ mod tests {
             allow_automatic_access_revocation: false,
             capability_requirements_json: None,
             pseudonym_rotation: None,
+            epoch_retention: 1,
+            outlet_registration_policy: crate::bridge::OutletRegistrationPolicy {
+                rules: Vec::new(),
+            },
         };
         rt().block_on(scp.context_create(Arc::clone(&identity), params))
             .expect("context_create must succeed");

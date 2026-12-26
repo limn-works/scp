@@ -27,6 +27,7 @@ import pytest
 from scp_sdk._extension import native_module
 from scp_sdk.errors import ContextError, ValidationError
 from scp_sdk.identity import Identity
+from scp_sdk.outlets import OutletRegistrationPolicy
 from scp_sdk.trust import (
     ADMISSION_REQUIREMENT_UNMET_CODE,
     ATTEMPT_OUT_OF_ORDER_CODE,
@@ -1997,6 +1998,8 @@ class TestTrustChallengeMethods:
                         "did:dht:zCreator",
                         {
                             "governance": {"model": "single_admin"},
+                            "epoch_retention": 8,
+                            "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
                             "ceiling": ["x"],
                             "capability_requirements": raw,
                         },
@@ -2133,6 +2136,8 @@ class TestTrustChallengeRealBridge:
             "ceiling": ["messages:read", "messages:write", "governance:propose"],
             "memory_scope": "ephemeral",
             "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
         }
         if requirements is not None:
             params["capability_requirements"] = requirements

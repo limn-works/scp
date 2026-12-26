@@ -87,6 +87,8 @@ struct MultiAgent {
             ],
             ceilingPolicy: .immutable,
             governance: .singleAdmin,
+            epochRetention: 8,
+            outletRegistrationPolicy: OutletRegistrationPolicy(rules: []),
             memoryScope: .ephemeral,
             ttlSeconds: 3600,
             promotable: false,

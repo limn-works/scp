@@ -732,6 +732,13 @@ pub const CTX_2146: &str = "SCP-CTX-2146";
 ///
 /// Raised by the `UniFFI` bridge itself; no `ContextError` maps to it.
 pub const CTX_2147: &str = "SCP-CTX-2147";
+/// Genesis outlets refused at creation.
+///
+/// Context creation was given a non-empty `ContextParams.outlets` list.
+/// Create the context with no outlets and register each after creation.
+///
+/// Maps from `ContextError::GenesisOutletsUnsupported`.
+pub const CTX_2148: &str = "SCP-CTX-2148";
 /// Media context error.
 pub const CTX_2500: &str = "SCP-CTX-2500";
 /// Media context key export error.

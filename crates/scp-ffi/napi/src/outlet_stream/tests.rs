@@ -249,6 +249,8 @@ async fn live_poll_next_drains_to_terminal() {
     // this list said.
     let params = serde_json::json!({
         "governance": {"model": "single_admin"},
+        "epochRetention": 8,
+        "outletRegistrationPolicy": {"rules": []},
         "ceiling": ["outlet:register", "outlet:call:*", "messages:read", "messages:write", "governance:propose"],
         "memoryScope": "ephemeral",
     })
@@ -937,6 +939,8 @@ mod streaming_vectors_live {
         // capability this list omits is one the registration no longer has.
         let params = serde_json::json!({
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["outlet:register", "outlet:call:*", "messages:read", "messages:write", "governance:propose"],
             "memoryScope": "ephemeral",
         })
@@ -1222,6 +1226,8 @@ mod xctx_streaming_saga_tests {
     ) -> NapiContextHandle {
         let params = serde_json::json!({
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": [
                 "governance:propose",
                 "outlet:interface",
@@ -1383,6 +1389,8 @@ mod xctx_streaming_saga_tests {
     ) -> NapiContextHandle {
         let params = serde_json::json!({
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": [
                 "context:close",
                 "governance:propose",

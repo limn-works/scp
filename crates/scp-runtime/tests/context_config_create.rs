@@ -139,10 +139,13 @@ async fn create_with_template_config_returns_active_handle() {
 
     let config = ContextConfig {
         ttl: Some(Duration::from_mins(5)),
-        ..ContextConfig::defaults(ContextCreation::Template {
-            template: TemplateId::BilateralEphemeral,
-            peer: None,
-        })
+        ..ContextConfig::defaults(
+            ContextCreation::Template {
+                template: TemplateId::BilateralEphemeral,
+                peer: None,
+            },
+            ContextParams::TEST_EPOCH_RETENTION,
+        )
     };
 
     let handle = manager
@@ -160,7 +163,12 @@ async fn create_with_template_config_returns_active_handle() {
 
     // The handle's params must match the equivalent `from_template` path with
     // the TTL applied — proving `create` is a front-end over the same engine.
-    let mut expected = ContextParams::from_template(TemplateId::BilateralEphemeral, &alice());
+    let mut expected = ContextParams::from_template(
+        TemplateId::BilateralEphemeral,
+        &alice(),
+        ContextParams::TEST_EPOCH_RETENTION,
+        handle.params().context_metadata_key.clone(),
+    );
     expected.ttl = Some(Duration::from_mins(5));
     assert_eq!(handle.params(), &expected);
 }
@@ -173,10 +181,13 @@ async fn create_matches_create_context_for_equivalent_inputs() {
 
     let config = ContextConfig {
         ttl: Some(Duration::from_mins(5)),
-        ..ContextConfig::defaults(ContextCreation::Template {
-            template: TemplateId::BilateralEphemeral,
-            peer: None,
-        })
+        ..ContextConfig::defaults(
+            ContextCreation::Template {
+                template: TemplateId::BilateralEphemeral,
+                peer: None,
+            },
+            ContextParams::TEST_EPOCH_RETENTION,
+        )
     };
     let (lowered_params, _peer) = config.clone().into_params(&alice());
 
@@ -198,7 +209,11 @@ async fn create_matches_create_context_for_equivalent_inputs() {
 
     assert_eq!(via_create.state(), ContextState::Active);
     assert_eq!(via_engine.state(), ContextState::Active);
-    assert_eq!(via_create.params(), via_engine.params());
+    // Each lowering draws its own `context_metadata_key` (spec 05
+    // §5.12.3.5), so the two handles agree on every other member.
+    let mut via_create_params = via_create.params().clone();
+    via_create_params.context_metadata_key = via_engine.params().context_metadata_key.clone();
+    assert_eq!(&via_create_params, via_engine.params());
 }
 
 /// A bilateral `peer` cannot be invited at this engine layer (invitation /
@@ -211,10 +226,13 @@ async fn create_with_template_peer_fails_loud_not_silent() {
     let manager = new_manager();
 
     let bob = DID::from("did:dht:z6MkBob");
-    let config = ContextConfig::defaults(ContextCreation::Template {
-        template: TemplateId::BilateralEphemeral,
-        peer: Some(bob),
-    });
+    let config = ContextConfig::defaults(
+        ContextCreation::Template {
+            template: TemplateId::BilateralEphemeral,
+            peer: Some(bob),
+        },
+        ContextParams::TEST_EPOCH_RETENTION,
+    );
 
     let result = manager
         .create("ctx-with-peer".into(), config, alice(), None, Vec::new())
@@ -246,10 +264,13 @@ async fn create_without_peer_succeeds() {
 
     // BilateralPersistent forbids a TTL, so `peer: None` + no TTL is the valid
     // minimal form — isolating that the guard rejects only `Some(peer)`.
-    let config = ContextConfig::defaults(ContextCreation::Template {
-        template: TemplateId::BilateralPersistent,
-        peer: None,
-    });
+    let config = ContextConfig::defaults(
+        ContextCreation::Template {
+            template: TemplateId::BilateralPersistent,
+            peer: None,
+        },
+        ContextParams::TEST_EPOCH_RETENTION,
+    );
 
     let handle = manager
         .create("ctx-no-peer".into(), config, alice(), None, Vec::new())
@@ -259,12 +280,17 @@ async fn create_without_peer_succeeds() {
 }
 
 fn explicit_config(ceiling: Vec<Capability>) -> ContextConfig {
-    ContextConfig::defaults(ContextCreation::Explicit {
-        ceiling,
-        roles: Vec::new(),
-        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
-        memory_scope: MemoryScope::Ephemeral,
-    })
+    ContextConfig::defaults(
+        ContextCreation::Explicit {
+            ceiling,
+            roles: Vec::new(),
+            governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+            memory_scope: MemoryScope::Ephemeral,
+            outlet_registration_policy:
+                scp_protocol::context::outlets::OutletRegistrationPolicy::empty(),
+        },
+        ContextParams::TEST_EPOCH_RETENTION,
+    )
 }
 
 /// An `Explicit` config with an empty ceiling describes a context no member

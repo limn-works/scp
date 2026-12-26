@@ -362,6 +362,14 @@ impl OutletRegistrationPolicy {
         Ok(Self { rules })
     }
 
+    /// The policy with no rule, under which an `outlet:register` holder
+    /// commits every change directly (§5.4). It is a value a creator names,
+    /// never one filled in for it: the type has no `Default`.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self { rules: Vec::new() }
+    }
+
     /// The rules, in general rule 7's order.
     #[must_use]
     pub fn rules(&self) -> &[OutletRegistrationRule] {

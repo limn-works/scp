@@ -204,6 +204,8 @@ private fun buildContextParams(
         ceiling = ceiling,
         ceilingPolicy = uniffi.scp.CeilingPolicy.IMMUTABLE,
         governance = uniffi.scp.GovernancePolicy.SingleAdmin,
+        epochRetention = 8u,
+        outletRegistrationPolicy = uniffi.scp.OutletRegistrationPolicy(rules = emptyList()),
         memoryScope = uniffi.scp.MemoryScope.EPHEMERAL,
         ttlSeconds = 0uL,
         promotable = false,

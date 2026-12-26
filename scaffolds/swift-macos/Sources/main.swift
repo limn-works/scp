@@ -36,6 +36,8 @@ let params = ContextParams(
     ceiling: ["messages:read", "messages:write", "role:assign"],
     ceilingPolicy: .immutable,
     governance: .singleAdmin,
+    epochRetention: 8,
+    outletRegistrationPolicy: OutletRegistrationPolicy(rules: []),
     memoryScope: .full,
     ttlSeconds: 0,
     promotable: false,

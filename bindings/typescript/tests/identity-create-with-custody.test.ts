@@ -289,6 +289,8 @@ suite.describe("identityCreateWithCustody", () => {
             identity,
             JSON.stringify({
               governance: { model: "single_admin" },
+              epochRetention: 8,
+              outletRegistrationPolicy: { rules: [] },
               ceiling: ["messages:read"],
               memoryScope: "ephemeral",
             }),
@@ -317,6 +319,8 @@ suite.describe("identityCreateWithCustody", () => {
             identity,
             JSON.stringify({
               governance: { model: "single_admin" },
+              epochRetention: 8,
+              outletRegistrationPolicy: { rules: [] },
               ceiling: ["messages:read"],
               memoryScope: "ephemeral",
             }),
@@ -360,6 +364,8 @@ suite.describe("identityCreateWithCustody", () => {
           identity,
           JSON.stringify({
             governance: { model: "single_admin" },
+            epochRetention: 8,
+            outletRegistrationPolicy: { rules: [] },
             ceiling: ["messages:read", "context:close"],
             memoryScope: "ephemeral",
           }),
@@ -397,6 +403,8 @@ suite.describe("identityCreateWithCustody", () => {
             ceiling: ["messages:read", "messages:write", "governance:propose", "member:ban"],
             memoryScope: "ephemeral",
             governance: { model: "single_admin" },
+            epochRetention: 8,
+            outletRegistrationPolicy: { rules: [] },
           }),
         );
         const response = await scp.contextGovernancePropose(
@@ -426,6 +434,8 @@ suite.describe("identityCreateWithCustody", () => {
             ceiling: ["messages:read", "messages:write"],
             memoryScope: "ephemeral",
             governance: { model: "single_admin" },
+            epochRetention: 8,
+            outletRegistrationPolicy: { rules: [] },
           }),
         );
         await scp.contextSend(ctx, identity.did, new TextEncoder().encode("sign-only send"));
@@ -477,6 +487,8 @@ suite.describe("identityCreateWithCustody", () => {
               ceiling: ["messages:read", "messages:write", "governance:propose", "member:ban"],
               memoryScope: "ephemeral",
               governance: { model: "single_admin" },
+              epochRetention: 8,
+              outletRegistrationPolicy: { rules: [] },
             }),
           );
           const signsBefore = provider.signCalls;

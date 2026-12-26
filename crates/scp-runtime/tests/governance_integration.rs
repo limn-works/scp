@@ -878,6 +878,10 @@ async fn governance_out_of_ceiling_create_child_context_rejected_native() {
             "mode": "Encrypted", "ceiling": [], "ceiling_policy": "Immutable",
             "promotion_policy": "NoPromotion", "roles": [], "outlets": [],
             "ttl": null, "memory_scope": "Ephemeral", "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkAlice"}},
+            "outlet_registration_policy": {"rules": []}, "extensions": [],
+            "stream_seal_idle_secs": 45, "stream_max_duration_secs": 900, "epoch_retention": 8,
+            "context_metadata_key": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "predecessor_root": null, "parents": [],
             "template_id": null
         }}
     }))

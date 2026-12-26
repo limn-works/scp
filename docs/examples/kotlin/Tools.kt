@@ -27,6 +27,7 @@ import uniffi.scp.KeyCustodyProvider
 import uniffi.scp.MemoryScope
 import uniffi.scp.OutletDefinition
 import uniffi.scp.OutletKind
+import uniffi.scp.OutletRegistrationPolicy
 import works.limn.scp.Capability
 import works.limn.scp.SCP
 import java.io.File
@@ -53,6 +54,8 @@ fun toolsExample(
             ceiling = listOf(Capability.MESSAGES_READ, Capability.OUTLET_REGISTER, Capability.OUTLET_QUERY_ALL),
             ceilingPolicy = CeilingPolicy.IMMUTABLE,
             governance = GovernancePolicy.SingleAdmin,
+            epochRetention = 8u,
+            outletRegistrationPolicy = OutletRegistrationPolicy(rules = emptyList()),
             memoryScope = MemoryScope.EPHEMERAL,
             ttlSeconds = 0uL,
             promotable = false,

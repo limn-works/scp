@@ -50,7 +50,7 @@ use scp_core::context::builder::{ContextEventLogProvider, ContextTransportProvid
 use scp_core::context::governance::GovernanceAction;
 use scp_core::context::outlets::interface::OutletInterface;
 use scp_core::context::outlets::{OutletKind, OutletRegistrationTerms, OutletSchema};
-use scp_core::context::params::GovernanceModel;
+use scp_core::context::governance::GovernanceModelConfig;
 use scp_core::context::persistence::ContextPersistence;
 use scp_core::context::providers::MerkleEventLogProvider;
 use scp_core::context::state::context_id_to_bytes;
@@ -378,6 +378,10 @@ fn translator_registration(operator_did: &DID, registered_at: u64) -> OutletRegi
     }
 }
 
+/// How many epochs a context this binary creates keeps (spec 05 §5.16.2
+/// item 11): the value spec 05's own `ContextParams` example uses.
+const EPOCH_RETENTION: std::num::NonZeroU32 = std::num::NonZeroU32::MIN.saturating_add(7);
+
 /// The current time in milliseconds since the Unix epoch.
 fn now_ms() -> Result<u64, BridgeError> {
     let elapsed = SystemTime::now()
@@ -407,7 +411,10 @@ async fn create_context(
     let params = ContextParams {
         mode: ContextMode::Encrypted,
         ceiling,
-        governance: GovernanceModel::SingleAdmin,
+        // Spec 05 §5.13.3: at creation the admin is the creator.
+        governance: GovernanceModelConfig::SingleAdmin {
+            admin_did: DID(operator.did.clone()),
+        },
         ceiling_policy: scp_core::context::params::CeilingPolicy::Immutable,
         promotion_policy: scp_core::context::params::PromotionPolicy::NoPromotion,
         roles: Vec::new(),
@@ -435,6 +442,15 @@ async fn create_context(
         max_concurrent_inbound_streams_per_origin_invoker: scp_core::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
         max_concurrent_inbound_streams_per_outlet: scp_core::context::params::default_max_concurrent_inbound_streams_per_outlet(),
         pseudonym_rotation: None,
+        outlet_registration_policy: scp_core::context::outlets::OutletRegistrationPolicy::empty(),
+        extensions: Vec::new(),
+        stream_seal_idle_secs: scp_core::context::params::default_stream_seal_idle_secs(),
+        stream_max_duration_secs: scp_core::context::params::default_stream_max_duration_secs(),
+        epoch_retention: EPOCH_RETENTION,
+        // The creator draws the key (spec 05 §5.12.3).
+        context_metadata_key: scp_core::context::params::ContextMetadataKey::random(),
+        predecessor_root: None,
+        parents: Vec::new(),
     };
     supervisor
         .create_context(

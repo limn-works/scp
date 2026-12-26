@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import time
+from pathlib import Path
 
 import pytest
 
@@ -35,6 +36,7 @@ except Exception as _exc:
 
 from scp_sdk import SCP, Context
 from scp_sdk.errors import ContextError, ScpError, ValidationError
+from scp_sdk.outlets import OutletRegistrationPolicy
 from tests.harness_custody import (
     create_in_memory_identity,
     create_in_memory_identity_with_agent_key,
@@ -136,10 +138,51 @@ class TestPyContextParams:
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
                 "min_protocol_version": (1, 2),
             }
         )
         assert params.min_protocol_version == (1, 2)
+
+    def test_outlet_registration_policy_round_trips_the_shared_fixture(self) -> None:
+        """The typed policy decoded from the shared fixture writes the fixture
+        back, and the bridge's decoder (the policy's own serde decoder behind
+        ``PyContextParams``) returns the same wire form (spec 05 §5.4)."""
+        from scp_sdk.outlets import (
+            OutletApprovalRole,
+            OutletApprovalVote,
+            OutletChange,
+            OutletField,
+            OutletKind,
+            OutletReadArea,
+        )
+
+        fixture_path = (
+            Path(__file__).resolve().parents[3]
+            / "crates/scp-ffi/common/tests/fixtures/outlet_registration_policy.json"
+        )
+        fixture = json.loads(fixture_path.read_text())
+        policy = OutletRegistrationPolicy.from_wire(fixture)
+        assert policy.to_wire() == fixture
+        first, second = policy.rules
+        assert first.requires == OutletApprovalRole(roles=["admin", "moderator"])
+        assert first.changes == [OutletChange.Remove, OutletChange.Update]
+        assert first.updated_fields == [OutletField.Cost, OutletField.Operator]
+        assert second.requires == OutletApprovalVote()
+        assert second.kinds == [OutletKind.Action, OutletKind.Query]
+        assert second.reads_any == [OutletReadArea.Messages, OutletReadArea.Membership]
+        assert second.price_above is not None and second.price_above.amount == 1000
+        params = _scp_core.PyContextParams(
+            {
+                "ceiling": ["messages:read"],
+                "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": policy.to_wire(),
+            }
+        )
+        assert json.loads(params.outlet_registration_policy) == fixture
+        assert params.epoch_retention == 8
 
     def test_min_protocol_version_none_when_absent(self) -> None:
         params = _scp_core.PyContextParams(
@@ -147,6 +190,8 @@ class TestPyContextParams:
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             }
         )
         assert params.min_protocol_version is None
@@ -157,6 +202,8 @@ class TestPyContextParams:
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
                 "min_protocol_version": (0, 0),
             }
         )
@@ -348,6 +395,8 @@ class TestContext:
                 "ceiling": ["messages:read", "messages:write"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         assert handle.context_id
@@ -359,10 +408,12 @@ class TestContext:
         refused with SCP-VALID-7000, and each well-formed policy creates."""
         identity = await create_in_memory_identity(scp)
         ceiling = ["messages:read", "governance:vote"]
+        required = {"epoch_retention": 8, "outlet_registration_policy": {"rules": []}}
         for params in (
-            {"ceiling": ceiling},
+            {"ceiling": ceiling, **required},
             {
                 "ceiling": ceiling,
+                **required,
                 "governance": {
                     "model": "threshold",
                     "signers": [],
@@ -385,7 +436,7 @@ class TestContext:
             {"model": "unanimity", "voting_window_secs": 172_800},
         ):
             handle = scp._native.context_create(
-                identity.did, {"ceiling": ceiling, "governance": governance}
+                identity.did, {"ceiling": ceiling, "governance": governance, **required}
             )
             assert handle.state == "active"
 
@@ -405,6 +456,8 @@ class TestContext:
                 ],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
 
@@ -430,6 +483,8 @@ class TestContext:
                 "ceiling": ["messages:read", "context:close"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         assert handle.state == "active"
@@ -444,6 +499,8 @@ class TestContext:
                 "ceiling": ["messages:read", "messages:write"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         # RelayTransportProvider is configured — send publishes through the relay.
@@ -465,6 +522,8 @@ class TestContext:
                 "ceiling": ["messages:read", "context:close"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         data = scp._native.context_export(handle.context_id)
@@ -495,6 +554,8 @@ class TestContext:
                 "ceiling": ["messages:read", "context:close"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
             },
         )
         data = scp._native.context_export(ctx.context_id)
@@ -521,6 +582,8 @@ class TestContext:
                 "ceiling": ["messages:read", "context:close"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
             },
         )
         data = scp._native.context_export(ctx.context_id)
@@ -544,6 +607,8 @@ class TestContext:
                 "ceiling": ["messages:read", "context:close"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         data = bytearray(scp._native.context_export(handle.context_id))
@@ -574,6 +639,8 @@ class TestContext:
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         events = scp._native.context_drain_events(handle)
@@ -587,6 +654,8 @@ class TestContext:
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         role = scp._native.context_member_role(handle, alice.did)
@@ -610,6 +679,8 @@ class TestOutlets:
                 "ceiling": ["messages:read", "outlet:call:*", "outlet:register"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         outlet_id = scp._native.outlet_register(
@@ -662,6 +733,8 @@ class TestOutlets:
                 "ceiling": ["messages:read", "outlet:call:*", "outlet:register"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         definition = OutletDefinition(
@@ -705,6 +778,8 @@ class TestUcan:
                 "ceiling": ["messages:read", "messages:write"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         token = scp._native.ucan_mint(
@@ -767,6 +842,8 @@ class TestUcan:
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         # Omitted presenting agent → the parameter is required, so PyO3 raises
@@ -800,6 +877,8 @@ class TestUcan:
                 "ceiling": ["messages:read", "messages:write"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         token = await scp.ucan_mint(handle.context_id, bob.did, ["messages:read"])
@@ -861,6 +940,8 @@ class TestUcan:
                 "ceiling": ["messages:read", "messages:write"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         # Token audience is Bob.
@@ -914,6 +995,8 @@ class TestUcan:
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         token = await scp.ucan_mint(handle.context_id, bob.did, ["messages:read"])
@@ -968,6 +1051,8 @@ class TestUcan:
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         token = await scp.ucan_mint(handle.context_id, bob.did, ["messages:read"])
@@ -1010,6 +1095,8 @@ class TestEventLog:
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         events = scp._native.event_log_query(handle.context_id)
@@ -1034,6 +1121,8 @@ class TestGovernanceExtendTtl:
                 "ceiling": ["messages:read", "governance:propose"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
                 "ttl": 3600.0,
             },
         )
@@ -1149,6 +1238,8 @@ class TestTrust:
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         # trust_query_score may fail without attestation data, but should not crash
@@ -1217,6 +1308,8 @@ class TestTrust:
                 "ceiling": ["messages:read", "messages:write"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
                 "capability_requirements": [
                     SelfAttested(capability="scp:capability:schema-validation/v1")
                 ],
@@ -1296,6 +1389,8 @@ class TestTrust:
                 ],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         context_id = handle.context_id
@@ -1329,6 +1424,14 @@ class TestTrust:
             "memory_scope": "Ephemeral",
             # A core `ContextParams`: the child's admin is the creating admin.
             "governance": {"SingleAdmin": {"admin_did": admin.did}},
+            "outlet_registration_policy": {"rules": []},
+            "extensions": [],
+            "stream_seal_idle_secs": 45,
+            "stream_max_duration_secs": 900,
+            "epoch_retention": 8,
+            "context_metadata_key": "5c" * 32,
+            "predecessor_root": None,
+            "parents": [],
             "template_id": None,
         }
         scp._native.governance_propose(
@@ -1396,6 +1499,8 @@ class TestTrust:
                 ],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         scp._native.context_join(handle, member.did)
@@ -1450,6 +1555,8 @@ class TestBroadcastKeyDistribution:
             author_did,
             {
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
                 "ceiling": ["messages:read"],
                 "memory_scope": "full",
                 "mode": "broadcast",

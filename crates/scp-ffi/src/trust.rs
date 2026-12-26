@@ -1917,6 +1917,7 @@ mod tests {
                     crate::runtime::single_admin_governance_for_test(py),
                 )
                 .unwrap();
+            crate::runtime::set_creation_members_for_test(&params).unwrap();
             params
                 .set_item("capability_requirements", requirements.to_string())
                 .unwrap();
@@ -2111,6 +2112,7 @@ mod tests {
                         crate::runtime::single_admin_governance_for_test(py),
                     )
                     .unwrap();
+                crate::runtime::set_creation_members_for_test(&params).unwrap();
                 let handle =
                     Py::new(py, scp.context_create(py, &creator, &params).unwrap()).unwrap();
                 let context_id: String = handle

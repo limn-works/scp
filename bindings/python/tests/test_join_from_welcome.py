@@ -29,6 +29,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from scp_sdk.context import Context
+from scp_sdk.outlets import OutletRegistrationPolicy
 from scp_sdk.scp import (
     Sealed,
     SealedInvitation,
@@ -365,6 +366,8 @@ class TestInviteMemberRealFfi:
             {
                 "mode": "encrypted",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
                 "ceiling": ["member:invite"],
             },
         )
@@ -406,6 +409,8 @@ class TestInviteMemberRealFfi:
             {
                 "mode": "encrypted",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
                 "ceiling": [
                     "messages:read",
                     "messages:write",

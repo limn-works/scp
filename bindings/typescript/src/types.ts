@@ -138,7 +138,10 @@ export interface ContextParams {
    * substituted.
    */
   readonly ceiling: readonly string[];
-  /** Outlet definitions to register at context creation. */
+  /**
+   * Outlet definitions to register at context creation. The bridge refuses a
+   * non-empty list: genesis outlets are not yet supported (SCP-342).
+   */
   readonly outlets?: readonly OutletDefinition[];
   /** Role definitions: role name to capability list mapping. */
   readonly roles?: Readonly<Record<string, readonly string[]>>;
@@ -152,6 +155,18 @@ export interface ContextParams {
    * policy is substituted.
    */
   readonly governance: GovernancePolicy;
+  /**
+   * How many epochs the context keeps (spec 05 §5.16.2 item 11), an integer
+   * from 1 to 2^32−1. Required: the bridge refuses params JSON without it, or
+   * with 0, with `SCP-VALID-7000`.
+   */
+  readonly epochRetention: number;
+  /**
+   * Which outlet changes need a vote (spec 05 §5.4). Required: the bridge
+   * refuses params JSON without it with `SCP-VALID-7000`, and no policy is
+   * substituted.
+   */
+  readonly outletRegistrationPolicy: OutletRegistrationPolicy;
   /** Context mode: encrypted MLS group or broadcast. */
   readonly mode?: "Encrypted" | "Broadcast";
   /** Ceiling policy: immutable or governed. */
@@ -970,6 +985,81 @@ export type OutletKind = "Query" | "Action";
  * bit set the registration signs.
  */
 export type OutletReadArea = "messages" | "event_log" | "membership" | "outlet_registry";
+
+/** A kind of outlet change an {@link OutletRegistrationRule} reads (spec 05 §5.4). */
+export type OutletChange = "Add" | "Update" | "Remove";
+
+/** A term of a registration header an `Update` can change (spec 05 §5.4). */
+export type OutletField =
+  | "Kind"
+  | "ReadsContext"
+  | "DeclaredCapabilities"
+  | "Name"
+  | "Description"
+  | "Operator"
+  | "Schema"
+  | "Implementation"
+  | "TestVectors"
+  | "Cost"
+  | "Catalog";
+
+/** The price a rule's `price_above` compares a cost against (spec 05 §5.4). */
+export interface OutletPriceFloor {
+  /** The ISO 4217 or §19.15.1 currency code, such as `"USD"`. */
+  readonly currency: string;
+  /** The amount in the currency's smallest unit, as a decimal string. */
+  readonly amount: string;
+}
+
+/**
+ * What a change a rule matches needs (spec 05 §5.4): `"Vote"`, a governance
+ * action; or `{ Role: [...] }`, a committer holding one of the roles, and a
+ * governance action for anyone else.
+ */
+export type OutletApproval = "Vote" | { readonly Role: readonly string[] };
+
+/**
+ * One rule of an {@link OutletRegistrationPolicy}, in its wire form (spec 05
+ * §5.4). A condition left empty, `false`, `0`, or `null` holds for every
+ * change. Lists may come in any order; the bridge sorts them and refuses a
+ * repeat with `SCP-VALID-7000`.
+ */
+export interface OutletRegistrationRule {
+  /** Holds for a header declaring a capability one of these covers or is covered by. */
+  readonly capabilities_any: readonly string[];
+  /** The changes the rule reads; empty reads every change. */
+  readonly changes: readonly OutletChange[];
+  /** Holds for a cost that carries a cost formula. */
+  readonly dynamic_price: boolean;
+  /** Holds for a header of one of these kinds; empty holds for either. */
+  readonly kinds: readonly OutletKind[];
+  /** Holds for a header whose operator is not listed; each is an `scp:` identifier (spec 03 §3.1). */
+  readonly operator_not_in: readonly string[] | null;
+  /** Holds for a cost whose payee is not the header's operator. */
+  readonly payee_differs: boolean;
+  /** Holds for a positive cost above the floor or in another currency. */
+  readonly price_above: OutletPriceFloor | null;
+  /**
+   * Holds for a header that reads one of these areas: the `reads_context`
+   * bits of spec 05 §5.4.1, messages `0x01`, event log `0x02`, membership
+   * `0x04`, outlet registry `0x08`; `0` holds for any header.
+   */
+  readonly reads_any: number;
+  /** What a change the rule matches needs. */
+  readonly requires: OutletApproval;
+  /** An `Update` matches only when it changes one of these terms. */
+  readonly updated_fields: readonly OutletField[];
+}
+
+/**
+ * Which outlet changes need a vote (spec 05 §5.4), in its wire form: the JSON
+ * of this object is what the bridge decodes. `{ rules: [] }` lets every
+ * `outlet:register` holder commit every change; every matching rule applies
+ * and none loosens another.
+ */
+export interface OutletRegistrationPolicy {
+  readonly rules: readonly OutletRegistrationRule[];
+}
 
 /** One entry of an outlet's message catalog (spec sections 5.4.1, 5.4.4). */
 export interface OutletMessageTemplate {

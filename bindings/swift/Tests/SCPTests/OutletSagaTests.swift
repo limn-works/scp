@@ -44,6 +44,8 @@ final class OutletSagaTests: XCTestCase {
             ceiling: ["messages:read", "messages:write", "outlet:call:*", "outlet:register", "context:close"],
             ceilingPolicy: .immutable,
             governance: .singleAdmin,
+            epochRetention: 8,
+            outletRegistrationPolicy: OutletRegistrationPolicy(rules: []),
             memoryScope: .ephemeral,
             ttlSeconds: 3600,
             promotable: false,

@@ -121,6 +121,8 @@ export async function messagingExample(
       memoryScope: "ephemeral",
       mode: "Encrypted",
       governance: { model: "single_admin" },
+      epochRetention: 8,
+      outletRegistrationPolicy: { rules: [] },
     };
     const ctx = await aliceNode.contextCreate(alice, JSON.stringify(params));
     console.log(`\nContext: ${ctx.contextId}`);

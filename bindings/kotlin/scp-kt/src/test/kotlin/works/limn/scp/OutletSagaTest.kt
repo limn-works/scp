@@ -39,6 +39,7 @@ import uniffi.scp.OutletDefinition
 import uniffi.scp.OutletKind
 import uniffi.scp.OutletMessageTemplate
 import uniffi.scp.OutletReadArea
+import uniffi.scp.OutletRegistrationPolicy
 import uniffi.scp.SagaResult
 import uniffi.scp.ScpException
 import uniffi.scp.StorageConfig
@@ -423,6 +424,8 @@ class OutletSagaTest {
                 ),
             ceilingPolicy = CeilingPolicy.IMMUTABLE,
             governance = GovernancePolicy.SingleAdmin,
+            epochRetention = 8u,
+            outletRegistrationPolicy = OutletRegistrationPolicy(rules = emptyList()),
             memoryScope = MemoryScope.EPHEMERAL,
             ttlSeconds = 3600uL,
             promotable = false,

@@ -33,8 +33,8 @@ import asyncio
 import enum
 import json
 import re
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, final
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Final, TypeAlias, final
 
 from scp_sdk.errors import (
     BRIDGE_ERROR_MAP,
@@ -141,6 +141,195 @@ class OutletReadArea(enum.Enum):
     EventLog = "event_log"
     Membership = "membership"
     OutletRegistry = "outlet_registry"
+
+
+#: The ``reads_context`` bit of each :class:`OutletReadArea` (spec 05 §5.4.1).
+_READ_AREA_BITS: Final = {
+    OutletReadArea.Messages: 0x01,
+    OutletReadArea.EventLog: 0x02,
+    OutletReadArea.Membership: 0x04,
+    OutletReadArea.OutletRegistry: 0x08,
+}
+
+#: The code a malformed outlet registration policy carries, the bridge's
+#: refusal code for a create parameter.
+INVALID_POLICY_CODE: Final = "SCP-VALID-7000"
+
+
+def _policy_error(detail: str) -> ValidationError:
+    return ValidationError(
+        f"invalid outlet registration policy: {detail}", code=INVALID_POLICY_CODE
+    )
+
+
+class OutletChange(enum.Enum):
+    """A kind of outlet change (spec 05 §5.4)."""
+
+    Add = "Add"
+    Update = "Update"
+    Remove = "Remove"
+
+
+class OutletField(enum.Enum):
+    """A term of a registration header an Update can change (spec 05 §5.4)."""
+
+    Kind = "Kind"
+    ReadsContext = "ReadsContext"
+    DeclaredCapabilities = "DeclaredCapabilities"
+    Name = "Name"
+    Description = "Description"
+    Operator = "Operator"
+    Schema = "Schema"
+    Implementation = "Implementation"
+    TestVectors = "TestVectors"
+    Cost = "Cost"
+    Catalog = "Catalog"
+
+
+@dataclass(frozen=True)
+class OutletPriceFloor:
+    """The price a rule's ``price_above`` compares a cost against (spec 05 §5.4)."""
+
+    #: The ISO 4217 or §19.15.1 currency code, such as ``"USD"``.
+    currency: str
+    #: The amount, in the currency's smallest unit.
+    amount: int
+
+
+@dataclass(frozen=True)
+class OutletApprovalVote:
+    """A change the rule matches executes only as a governance action."""
+
+
+@dataclass(frozen=True)
+class OutletApprovalRole:
+    """A committer holding one of ``roles`` commits the change; anyone else's
+    change executes only as a governance action."""
+
+    #: The roles that may commit the change.
+    roles: list[str]
+
+
+#: What a change a rule matches needs (spec 05 §5.4).
+OutletApproval: TypeAlias = OutletApprovalVote | OutletApprovalRole
+
+
+@dataclass(frozen=True, kw_only=True)
+class OutletRegistrationRule:
+    """One rule of an :class:`OutletRegistrationPolicy` (spec 05 §5.4).
+
+    A condition left empty, false, or ``None`` holds for every change. Lists
+    may come in any order; the bridge sorts them and refuses a repeat.
+    """
+
+    #: What a change the rule matches needs.
+    requires: OutletApproval
+    #: The changes the rule reads; empty reads every change.
+    changes: list[OutletChange] = field(default_factory=list)
+    #: An Update matches only when it changes one of these terms.
+    updated_fields: list[OutletField] = field(default_factory=list)
+    #: Holds for a header of one of these kinds; empty holds for either.
+    kinds: list[OutletKind] = field(default_factory=list)
+    #: Holds for a header that reads one of these areas; empty holds for any.
+    reads_any: list[OutletReadArea] = field(default_factory=list)
+    #: Holds for a header declaring a capability one of these covers or is
+    #: covered by; each is a canonical §5.3.1 name.
+    capabilities_any: list[str] = field(default_factory=list)
+    #: Holds for a positive cost above the floor or in another currency.
+    price_above: OutletPriceFloor | None = None
+    #: Holds for a cost whose payee is not the header's operator.
+    payee_differs: bool = False
+    #: Holds for a cost that carries a cost formula.
+    dynamic_price: bool = False
+    #: Holds for a header whose operator is not listed; each entry is an
+    #: identifier in its ``scp:`` text form (spec 03 §3.1).
+    operator_not_in: list[str] | None = None
+
+    def to_wire(self) -> dict[str, Any]:
+        """The rule's wire form (spec 05 §5.4)."""
+        if isinstance(self.requires, OutletApprovalVote):
+            requires: Any = "Vote"
+        elif isinstance(self.requires, OutletApprovalRole):
+            requires = {"Role": list(self.requires.roles)}
+        else:
+            raise _policy_error(f"requires must be an OutletApproval, got {self.requires!r}")
+        bits = 0
+        for area in self.reads_any:
+            bits |= _READ_AREA_BITS[area]
+        return {
+            "capabilities_any": list(self.capabilities_any),
+            "changes": [c.value for c in self.changes],
+            "dynamic_price": self.dynamic_price,
+            "kinds": [k.value for k in self.kinds],
+            "operator_not_in": None if self.operator_not_in is None else list(self.operator_not_in),
+            "payee_differs": self.payee_differs,
+            "price_above": None
+            if self.price_above is None
+            else {"amount": str(self.price_above.amount), "currency": self.price_above.currency},
+            "reads_any": bits,
+            "requires": requires,
+            "updated_fields": [f.value for f in self.updated_fields],
+        }
+
+    @classmethod
+    def from_wire(cls, data: Any) -> OutletRegistrationRule:
+        """Decode a rule from its wire form."""
+        if not isinstance(data, dict):
+            raise _policy_error(f"a rule must be an object, got {data!r}")
+        try:
+            requires_wire = data["requires"]
+            if requires_wire == "Vote":
+                requires: OutletApproval = OutletApprovalVote()
+            else:
+                requires = OutletApprovalRole(roles=list(requires_wire["Role"]))
+            floor = data["price_above"]
+            return cls(
+                requires=requires,
+                changes=[OutletChange(c) for c in data["changes"]],
+                updated_fields=[OutletField(f) for f in data["updated_fields"]],
+                kinds=[OutletKind(k) for k in data["kinds"]],
+                reads_any=[a for a, bit in _READ_AREA_BITS.items() if data["reads_any"] & bit],
+                capabilities_any=list(data["capabilities_any"]),
+                price_above=None
+                if floor is None
+                else OutletPriceFloor(currency=floor["currency"], amount=int(floor["amount"])),
+                payee_differs=bool(data["payee_differs"]),
+                dynamic_price=bool(data["dynamic_price"]),
+                operator_not_in=None
+                if data["operator_not_in"] is None
+                else list(data["operator_not_in"]),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise _policy_error(f"malformed rule {data!r}: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class OutletRegistrationPolicy:
+    """Which outlet changes need a vote (spec 05 §5.4).
+
+    A required member of every context's parameters, with no default:
+    ``OutletRegistrationPolicy(rules=[])`` lets every ``outlet:register``
+    holder commit every change. Every matching rule applies and none loosens
+    another.
+    """
+
+    #: The rules.
+    rules: list[OutletRegistrationRule]
+
+    def to_wire(self) -> dict[str, Any]:
+        """The policy's wire form ``{"rules": [...]}``, which the bridge decodes."""
+        return {"rules": [rule.to_wire() for rule in self.rules]}
+
+    @classmethod
+    def from_wire(cls, data: Any) -> OutletRegistrationPolicy:
+        """Decode a policy from its wire form ``{"rules": [...]}``."""
+        if (
+            not isinstance(data, dict)
+            or set(data) != {"rules"}
+            or not isinstance(data["rules"], list)
+        ):
+            raise _policy_error(f'expected {{"rules": [...]}}, got {data!r}')
+        return cls(rules=[OutletRegistrationRule.from_wire(rule) for rule in data["rules"]])
 
 
 @dataclass(frozen=True)

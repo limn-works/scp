@@ -1323,78 +1323,11 @@ pub(crate) async fn create_context(
             .await);
     }
 
-    // Step 8.5: Append one `OutletRegistered` leaf per genesis-declared outlet
-    // (§5.1/§5.12 "declared at creation"; GitHub #2020). The creator is the
-    // authoritative event-log writer, so these leaves are appended HERE — the
-    // same append boundary that just wrote `ContextCreated`/`MemberJoined` —
-    // reusing the exact `EventType::OutletRegistered` leaf that
-    // `governance_helpers::execute_register_outlet` emits for the runtime
-    // governance-registration path, so genesis-seeded and governance-registered
-    // outlets are UNIFORM authenticated log leaves (§5.4: "silent outlet
-    // modification is not possible — any change is visible to all context
-    // members"). The corresponding live-registry seed happens in
-    // `state::fresh_governance_state`, which seeds from `params.outlets` for THIS
-    // creator alone (`OutletRegistrySeed::GenesisDeclaration`) — see
-    // `OutletRegistrySeed::AwaitingLeafReplication` for what a Welcome-joiner
-    // installs instead, and for the replication code that does not exist yet.
-    // `actor_did` is the creator (the genesis declarant), and every leaf carries
-    // the convergent creator-assigned `creation_timestamp_secs` (§7.3.1,
-    // §9.9.3). A failure rolls back the whole creation, exactly like the leaves
-    // above.
-    //
-    // Stub — see SCP-342. This genesis path and `execute_register_outlet` both
-    // store `OutletRegistrationTerms`, which carry no operator signature, so
-    // neither verifies one; members verify a signed body once SCP-342 replaces
-    // this path.
-    //
-    // Each leaf carries the `OutletRegisteredEvent` for its own outlet, encoded
-    // by `scp_event_log::payload::encode_payload` — the same payload
-    // `execute_register_outlet` writes on the governance path. A leaf carrying
-    // `EventPayload::default()` would name no outlet, so a member reading the log
-    // could count registrations and never learn which outlets they registered
-    // (GitHub #2250).
-    let genesis_outlet_leaves: Result<(), ContextCreationError> = async {
-        for outlet in &params.outlets {
-            let event = scp_protocol::context::outlets::OutletRegisteredEvent {
-                outlet_id: outlet.outlet_id.clone(),
-                name: outlet.name.clone(),
-                description: outlet.description.clone(),
-                implementation_hash: outlet.implementation_hash,
-                operator_did: outlet.operator_did.clone(),
-                registrant_did: scp_did::DID(creator_did.to_owned()),
-                test_vector_count: outlet.test_vectors.len(),
-            };
-            let payload = scp_event_log::payload::encode_payload(&event).map_err(|e| {
-                ContextCreationError::CreationFailed(format!(
-                    "failed to encode the OutletRegistered payload for genesis outlet {:?}: {e}",
-                    outlet.outlet_id,
-                ))
-            })?;
-            event_log_provider
-                .append_event(
-                    &id_bytes,
-                    scp_event_log::EventType::OutletRegistered,
-                    creator_did,
-                    payload,
-                    creation_timestamp_secs,
-                )
-                .await?;
-        }
-        Ok(())
-    }
-    .await;
-    if let Err(e) = genesis_outlet_leaves {
-        // Dispose the born-but-never-seeded crypto before it drops on this
-        // rollback; the call is equivalent to that drop.
-        // `owned_crypto` is still live (returned to the caller on success at
-        // step 9), so it is the live owner here.
-        if let Some(mut owned) = owned_crypto {
-            owned.dispose_secrets();
-        }
-        return Err(receipt
-            .rollback(&id_bytes, transport, event_log_provider, e)
-            .await);
-    }
+    // Genesis outlets: `validate_params` refused a non-empty
+    // `params.outlets` before any state existed, so the founding region holds
+    // no `OutletRegistered` leaf.
+    // Stub — see SCP-342: the founding region appends one leaf per genesis
+    // header once a verified body seeds the registry.
 
     // Step 9: Return the handle plus the owned crypto material (Encrypted
     // mode) for the caller to seed onto the spawning actor. Broadcast contexts
@@ -1705,14 +1638,10 @@ mod tests {
         );
     }
 
-    /// Builds a registrable [`OutletRegistrationTerms`] fixture for genesis-outlet
-    /// tests (GitHub #2020).
-    ///
-    /// The schemas declare two properties each because
-    /// `state::validate_genesis_outlets` runs the §6.2/§9.2.1 specificity floor
-    /// (`MIN_SCHEMA_FIELDS == 2`) over every genesis declaration, so a fixture
-    /// with property-free schemas would be refused at creation.
-    fn outlet_fixture(outlet_id: &str) -> scp_protocol::context::outlets::OutletRegistrationTerms {
+    /// The registration header of a registrable outlet, for the genesis-outlet
+    /// refusal tests: creation refuses even a header whose terms
+    /// `register_outlet` would accept.
+    fn outlet_fixture(outlet_id: &str) -> scp_protocol::context::outlets::OutletRegistrationHeader {
         use scp_protocol::context::outlets::{OutletKind, OutletRegistrationTerms, OutletSchema};
         OutletRegistrationTerms {
             outlet_id: outlet_id.to_owned(),
@@ -1739,6 +1668,7 @@ mod tests {
             cost: None,
             registered_at: 0,
         }
+        .header_for_test()
     }
 
     /// Creates an encrypted context at `creation_ts` and returns its owned
@@ -1824,17 +1754,13 @@ mod tests {
         );
     }
 
-    /// §5.1/§5.12 (GitHub #2020): outlets declared in `ContextParams.outlets` at
-    /// genesis are INSTALLED — the creator's authoritative event log carries one
-    /// `OutletRegistered` leaf per genesis outlet (the same leaf
-    /// `execute_register_outlet` emits for the runtime governance path), attributed
-    /// to the creator at the convergent creation timestamp. Before the fix the
-    /// genesis path dropped `params.outlets` entirely, so NO leaves were emitted.
+    /// Creation refuses genesis outlets before it writes anything: a header
+    /// carries hashes and no body, so no member could seed its registry from
+    /// it (spec 05 §5.12.3.5 `outlets`; SCP-342 lifts the refusal).
     #[tokio::test]
-    async fn genesis_outlets_emit_outlet_registered_leaves_on_create() {
+    async fn create_context_refuses_genesis_outlets_and_writes_no_log() {
         use crate::context::providers::MerkleEventLogProvider;
 
-        const CREATION_TS: u64 = 1_000;
         let id = hex::encode([0x3bu8; 32]);
         let id_bytes = context_id_bytes(&id);
         let crypto = NodeMlsFactory::new(
@@ -1848,7 +1774,7 @@ mod tests {
             ..ceilinged_params()
         };
 
-        create_context(
+        let refused = create_context(
             id.clone(),
             params,
             &crypto,
@@ -1860,182 +1786,50 @@ mod tests {
                     .0
                     .as_bytes(),
             },
-            CREATION_TS,
+            1_000,
         )
-        .await
-        .expect("create_context should succeed with genesis outlets");
-
-        let entries = provider
-            .event_log_entries(&id_bytes)
-            .expect("entries readable")
-            .expect("log exists");
-
-        let outlet_leaves: Vec<_> = entries
-            .iter()
-            .filter(|e| e.event_type == scp_event_log::EventType::OutletRegistered)
-            .collect();
-        assert_eq!(
-            outlet_leaves.len(),
-            2,
-            "one OutletRegistered leaf per genesis outlet must be emitted on create"
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(ContextCreationError::StateTransition(
+                    scp_protocol::context::ContextError::GenesisOutletsUnsupported { count: 2 }
+                ))
+            ),
+            "got {refused:?}"
         );
-        for leaf in &outlet_leaves {
-            assert_eq!(
-                leaf.actor_did.0.as_str(),
-                TEST_DID,
-                "genesis outlet leaf is attributed to the creator (the genesis declarant)"
-            );
-            assert_eq!(
-                leaf.timestamp, CREATION_TS,
-                "genesis outlet leaf carries the convergent creation timestamp"
+        assert!(
+            provider
+                .event_log_entries(&id_bytes)
+                .expect("entries readable")
+                .is_none(),
+            "a refused creation leaves no event log"
+        );
+    }
+
+    /// One genesis header is refused, as is a list at the registry cap, and
+    /// the refusal names how many the params listed; an empty list passes.
+    #[test]
+    fn validate_params_refuses_any_genesis_outlet() {
+        for count in [1, crate::context::state::MAX_REGISTERED_OUTLETS] {
+            let params = ContextParams {
+                outlets: (0..count)
+                    .map(|i| outlet_fixture(&format!("outlet-{i}")))
+                    .collect(),
+                ..ceilinged_params()
+            };
+            let refused = validate_params(&params);
+            assert!(
+                matches!(
+                    &refused,
+                    Err(ContextCreationError::StateTransition(
+                        scp_protocol::context::ContextError::GenesisOutletsUnsupported { count: c }
+                    )) if *c == count
+                ),
+                "{count} genesis outlets: got {refused:?}"
             );
         }
-
-        // The leaves name WHICH outlets they registered. A leaf carrying
-        // `EventPayload::default()` passes every assertion above — two contexts
-        // with disjoint 2-outlet declarations would produce indistinguishable
-        // logs — so decode the payload and read the identities back out
-        // (GitHub #2250).
-        let mut registered: Vec<String> = outlet_leaves
-            .iter()
-            .map(|leaf| {
-                let event: scp_protocol::context::outlets::OutletRegisteredEvent =
-                    scp_event_log::payload::decode_payload(&leaf.payload)
-                        .expect("each OutletRegistered leaf carries a decodable payload");
-                assert_eq!(
-                    event.operator_did.0.as_str(),
-                    TEST_DID,
-                    "the leaf carries the declared operator DID"
-                );
-                assert_eq!(
-                    event.registrant_did.0.as_str(),
-                    TEST_DID,
-                    "the creator is the registrant of a genesis outlet"
-                );
-                assert_eq!(
-                    event.implementation_hash, [7u8; 32],
-                    "the leaf carries the declared implementation hash"
-                );
-                event.outlet_id
-            })
-            .collect();
-        registered.sort();
-        assert_eq!(
-            registered,
-            vec!["alpha".to_owned(), "beta".to_owned()],
-            "the leaves name the two declared outlets, so a reader learns which \
-             outlets the genesis declaration registered"
-        );
-    }
-
-    /// A genesis declaration carrying the FFI bridges' fabricated name-only
-    /// outlet — operator DID `did:key:placeholder`, two property-free schemas,
-    /// an all-zero implementation hash — is refused at creation, because the
-    /// creator installs `params.outlets` into the live authorization registry
-    /// and `registry::register_outlet` would refuse the same registration
-    /// (GitHub #2250).
-    #[test]
-    fn validate_params_rejects_a_genesis_outlet_registry_would_refuse() {
-        use scp_protocol::context::outlets::OutletSchema;
-
-        let mut degenerate = outlet_fixture("weather");
-        degenerate.schema = OutletSchema {
-            input_schema: serde_json::Value::Object(serde_json::Map::default()),
-            output_schema: serde_json::Value::Object(serde_json::Map::default()),
-            aggregate_schema: None,
-        };
-        let params = ContextParams {
-            outlets: vec![degenerate],
-            ..ceilinged_params()
-        };
-        let err = validate_params(&params)
-            .expect_err("property-free schemas fail the §6.2/§9.2.1 specificity floor");
-        let message = err.to_string();
-        assert!(
-            message.contains("weather"),
-            "the refusal names the outlet it refused, got {message}"
-        );
-
-        // A structurally valid pair of schemas that declares fewer than two
-        // properties on both sides fails the specificity floor.
-        let mut under_floor = outlet_fixture("weather");
-        under_floor.schema.input_schema = serde_json::json!({"type": "object"});
-        under_floor.schema.output_schema = serde_json::json!({"type": "object"});
-        let params = ContextParams {
-            outlets: vec![under_floor],
-            ..ceilinged_params()
-        };
-        assert!(
-            validate_params(&params).is_err(),
-            "schemas under the §6.2/§9.2.1 specificity floor must be refused at creation"
-        );
-
-        // The operator DID is checked too, on a declaration whose schemas pass.
-        let mut bad_operator = outlet_fixture("weather");
-        bad_operator.operator_did = "not-a-did".into();
-        let params = ContextParams {
-            outlets: vec![bad_operator],
-            ..ceilinged_params()
-        };
-        assert!(
-            validate_params(&params).is_err(),
-            "an operator DID that is not a DID must be refused at creation"
-        );
-    }
-
-    /// Two genesis outlets sharing one `outlet_id` are refused. `OutletRegistry`
-    /// is keyed by `outlet_id` and `GovernanceState::registered_outlets` is a
-    /// `Vec`, so a duplicate would install two entries under one id, and a later
-    /// removal would delete one and leave the other answering invocations the
-    /// context revoked (GitHub #2250).
-    #[test]
-    fn validate_params_rejects_duplicate_genesis_outlet_ids() {
-        let params = ContextParams {
-            outlets: vec![outlet_fixture("alpha"), outlet_fixture("alpha")],
-            ..ceilinged_params()
-        };
-        let err = validate_params(&params).expect_err("a duplicate outlet id must be refused");
-        assert!(
-            err.to_string().contains("more than once"),
-            "the refusal names the duplication, got {err}"
-        );
-    }
-
-    /// The genesis path enforces the SAME `MAX_REGISTERED_OUTLETS` bound as the
-    /// runtime governance-registration path (`execute_register_outlet`): a
-    /// `params.outlets` set larger than the cap is rejected at creation, so genesis
-    /// cannot bypass the per-context registry limit (GitHub #2020).
-    #[test]
-    fn validate_params_rejects_genesis_outlets_over_the_cap() {
-        let params = ContextParams {
-            outlets: (0..=crate::context::state::MAX_REGISTERED_OUTLETS)
-                .map(|i| outlet_fixture(&format!("outlet-{i}")))
-                .collect(),
-            ..ceilinged_params()
-        };
-        assert!(
-            params.outlets.len() > crate::context::state::MAX_REGISTERED_OUTLETS,
-            "fixture must exceed the cap"
-        );
-        assert!(
-            validate_params(&params).is_err(),
-            "a genesis outlet set exceeding MAX_REGISTERED_OUTLETS must be rejected at creation"
-        );
-    }
-
-    /// A genesis outlet set at exactly the cap is accepted (boundary check).
-    #[test]
-    fn validate_params_accepts_genesis_outlets_at_the_cap() {
-        let params = ContextParams {
-            outlets: (0..crate::context::state::MAX_REGISTERED_OUTLETS)
-                .map(|i| outlet_fixture(&format!("outlet-{i}")))
-                .collect(),
-            ..ceilinged_params()
-        };
-        assert!(
-            validate_params(&params).is_ok(),
-            "a genesis outlet set at exactly MAX_REGISTERED_OUTLETS must be accepted"
-        );
+        assert!(validate_params(&ceilinged_params()).is_ok());
     }
 
     /// Event log whose destroy fails.

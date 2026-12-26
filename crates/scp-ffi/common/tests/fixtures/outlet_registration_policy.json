@@ -1,0 +1,52 @@
+{
+  "rules": [
+    {
+      "capabilities_any": [
+        "messages:read"
+      ],
+      "changes": [
+        "Remove",
+        "Update"
+      ],
+      "dynamic_price": true,
+      "kinds": [],
+      "operator_not_in": [
+        "scp:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "scp:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba"
+      ],
+      "payee_differs": false,
+      "price_above": null,
+      "reads_any": 0,
+      "requires": {
+        "Role": [
+          "admin",
+          "moderator"
+        ]
+      },
+      "updated_fields": [
+        "Cost",
+        "Operator"
+      ]
+    },
+    {
+      "capabilities_any": [],
+      "changes": [
+        "Add"
+      ],
+      "dynamic_price": false,
+      "kinds": [
+        "Action",
+        "Query"
+      ],
+      "operator_not_in": null,
+      "payee_differs": true,
+      "price_above": {
+        "amount": "1000",
+        "currency": "USD"
+      },
+      "reads_any": 5,
+      "requires": "Vote",
+      "updated_fields": []
+    }
+  ]
+}

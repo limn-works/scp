@@ -18,6 +18,8 @@
  *
  *   const ctx = await scp.contextCreate(identity, JSON.stringify({
  *     governance: { model: "single_admin" },
+ *     epochRetention: 8,
+ *     outletRegistrationPolicy: { rules: [] },
  *     ceiling: ["messages:read", "messages:write"],
  *     memoryScope: "ephemeral",
  *   }));
@@ -328,11 +330,17 @@ export type {
   McpServerConfig,
   MemberRole,
   Message,
+  OutletApproval,
+  OutletChange,
   OutletCost,
   OutletDefinition,
+  OutletField,
   OutletKind,
   OutletMessageTemplate,
+  OutletPriceFloor,
   OutletReadArea,
+  OutletRegistrationPolicy,
+  OutletRegistrationRule,
   OutletSessionInvokeResult,
   OutletSessionResult,
   OutletVerificationResult,

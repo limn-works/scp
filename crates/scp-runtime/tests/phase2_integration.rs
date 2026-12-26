@@ -258,25 +258,28 @@ async fn phase2_end_to_end_integration() {
                 capabilities: HashSet::from([Capability::MessagesRead]),
             },
         ],
-        outlets: vec![OutletRegistrationTerms {
-            outlet_id: "calculator".to_owned(),
-            kind: scp_protocol::context::outlets::OutletKind::default(),
-            reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
-            declared_capabilities: Vec::new(),
-            name: "calculator".to_owned(),
-            description: "Calculator outlet".to_owned(),
-            schema: OutletSchema {
-                input_schema: serde_json::json!({"type": "object"}),
-                output_schema: serde_json::json!({"type": "object"}),
-                aggregate_schema: None,
-            },
-            implementation_hash: [0u8; 32],
-            test_vectors: vec![],
-            operator_did: "did:dht:z6MkTestOperator".into(),
-            cost: None,
-            message_catalog: Vec::new(),
-            registered_at: 0,
-        }],
+        outlets: vec![
+            OutletRegistrationTerms {
+                outlet_id: "calculator".to_owned(),
+                kind: scp_protocol::context::outlets::OutletKind::default(),
+                reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+                declared_capabilities: Vec::new(),
+                name: "calculator".to_owned(),
+                description: "Calculator outlet".to_owned(),
+                schema: OutletSchema {
+                    input_schema: serde_json::json!({"type": "object"}),
+                    output_schema: serde_json::json!({"type": "object"}),
+                    aggregate_schema: None,
+                },
+                implementation_hash: [0u8; 32],
+                test_vectors: vec![],
+                operator_did: "did:dht:z6MkTestOperator".into(),
+                cost: None,
+                message_catalog: Vec::new(),
+                registered_at: 0,
+            }
+            .header_for_test(),
+        ],
         ttl: Some(Duration::from_mins(5)), // 5 minutes
         memory_scope: MemoryScope::Ephemeral,
         ..ContextParams::for_test()
@@ -368,7 +371,7 @@ async fn phase2_end_to_end_integration() {
     assert_eq!(context.params().ttl, Some(Duration::from_mins(5)));
     assert_eq!(context.params().memory_scope, MemoryScope::Ephemeral);
     assert_eq!(context.params().outlets.len(), 1);
-    assert_eq!(context.params().outlets[0].name, "calculator");
+    assert_eq!(context.params().outlets[0].name(), "calculator");
 
     // -----------------------------------------------------------------------
     // Step 2: Context is assigned to 3 relays via TransportManager.

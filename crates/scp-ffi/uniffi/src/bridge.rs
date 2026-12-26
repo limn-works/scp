@@ -2274,6 +2274,14 @@ pub struct ContextParams {
     pub ceiling_policy: CeilingPolicy,
     /// Governance policy for this context (spec 05 §5.13.3). Required.
     pub governance: GovernancePolicy,
+    /// How many epochs the context and its members keep (spec 05 §5.16.2
+    /// item 11). Required, with no default; zero fails the create with
+    /// `SCP-VALID-7000`.
+    pub epoch_retention: u32,
+    /// Which outlet changes need a vote (spec 05 §5.4). Required, with no
+    /// default; an empty `rules` list lets every `outlet:register` holder
+    /// commit every change.
+    pub outlet_registration_policy: OutletRegistrationPolicy,
     /// Memory scope governing key destruction on close.
     pub memory_scope: MemoryScope,
     /// Optional time-to-live in seconds (0 = no TTL).
@@ -2317,6 +2325,225 @@ pub struct ContextParams {
     /// `interval_secs` must be at least 600; otherwise the create fails with
     /// `SCP-VALID-7000`.
     pub pseudonym_rotation: Option<PseudonymRotationPolicy>,
+}
+
+/// A kind of outlet change (spec 05 §5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum OutletChange {
+    /// A new outlet is registered.
+    Add,
+    /// A registered outlet's header is replaced.
+    Update,
+    /// A registered outlet is removed.
+    Remove,
+}
+
+/// A term of a registration header an Update can change (spec 05 §5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum OutletField {
+    /// The outlet kind.
+    Kind,
+    /// The areas the executor reads.
+    ReadsContext,
+    /// The declared capabilities.
+    DeclaredCapabilities,
+    /// The name.
+    Name,
+    /// The description.
+    Description,
+    /// The operator DID.
+    Operator,
+    /// The schemas.
+    Schema,
+    /// The implementation hash.
+    Implementation,
+    /// The test vectors.
+    TestVectors,
+    /// The cost.
+    Cost,
+    /// The message catalog.
+    Catalog,
+}
+
+/// The price a rule's `price_above` compares a cost against (spec 05 §5.4).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OutletPriceFloor {
+    /// The ISO 4217 or §19.15.1 currency code, such as `"USD"`.
+    pub currency: String,
+    /// The amount, in the currency's smallest unit.
+    pub amount: u64,
+}
+
+/// What a change a rule matches needs (spec 05 §5.4).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum OutletApproval {
+    /// The change executes only as a governance action.
+    Vote,
+    /// The committer holds one of `roles`, or the change executes only as a
+    /// governance action.
+    Role {
+        /// The roles that may commit the change.
+        roles: Vec<String>,
+    },
+}
+
+/// One rule of an [`OutletRegistrationPolicy`] (spec 05 §5.4). A condition
+/// left empty, false, or absent holds for every change. Lists may come in
+/// any order; creation sorts them and refuses a repeat.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OutletRegistrationRule {
+    /// The changes the rule reads; empty reads every change.
+    pub changes: Vec<OutletChange>,
+    /// An Update matches only when it changes one of these terms.
+    pub updated_fields: Vec<OutletField>,
+    /// Holds for a header of one of these kinds; empty holds for either.
+    pub kinds: Vec<OutletKind>,
+    /// Holds for a header that reads one of these areas; empty holds for any.
+    pub reads_any: Vec<OutletReadArea>,
+    /// Holds for a header declaring a capability one of these covers or is
+    /// covered by; each is a canonical §5.3.1 name.
+    pub capabilities_any: Vec<String>,
+    /// Holds for a positive cost above the floor or in another currency.
+    pub price_above: Option<OutletPriceFloor>,
+    /// Holds for a cost whose payee is not the header's operator.
+    pub payee_differs: bool,
+    /// Holds for a cost that carries a cost formula.
+    pub dynamic_price: bool,
+    /// Holds for a header whose operator is not listed; each entry is an
+    /// identifier in its `scp:` text form (spec 03 §3.1).
+    pub operator_not_in: Option<Vec<String>>,
+    /// What a change the rule matches needs.
+    pub requires: OutletApproval,
+}
+
+/// A context's outlet registration policy (spec 05 §5.4).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OutletRegistrationPolicy {
+    /// The rules; every matching rule applies and none loosens another.
+    pub rules: Vec<OutletRegistrationRule>,
+}
+
+impl OutletRegistrationPolicy {
+    /// The policy's wire form `{"rules":[…]}` (spec 05 §5.4), which
+    /// `scp_ffi_common::context_params::parse_outlet_registration_policy`
+    /// decodes: the one path every binding's policy takes.
+    fn to_wire(&self) -> serde_json::Value {
+        serde_json::json!({ "rules": self.rules.iter().map(OutletRegistrationRule::to_wire).collect::<Vec<_>>() })
+    }
+
+    /// The record of a decoded policy; the round-trip test reads it back.
+    #[cfg(test)]
+    fn from_core(policy: &scp_core::context::outlets::OutletRegistrationPolicy) -> Self {
+        Self {
+            rules: policy
+                .rules()
+                .iter()
+                .map(OutletRegistrationRule::from_core)
+                .collect(),
+        }
+    }
+}
+
+impl OutletRegistrationRule {
+    fn to_wire(&self) -> serde_json::Value {
+        let reads_any = self
+            .reads_any
+            .iter()
+            .map(|area| scp_core::context::outlets::ContextReadAreas::from(*area).bits())
+            .fold(0u8, |bits, bit| bits | bit);
+        serde_json::json!({
+            "changes": self.changes.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>(),
+            "updated_fields": self.updated_fields.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>(),
+            "kinds": self.kinds.iter().map(|k| format!("{k:?}")).collect::<Vec<_>>(),
+            "reads_any": reads_any,
+            "capabilities_any": self.capabilities_any,
+            "price_above": self.price_above.as_ref().map(|floor| serde_json::json!({
+                "currency": floor.currency,
+                "amount": floor.amount.to_string(),
+            })),
+            "payee_differs": self.payee_differs,
+            "dynamic_price": self.dynamic_price,
+            "operator_not_in": self.operator_not_in,
+            "requires": match &self.requires {
+                OutletApproval::Vote => serde_json::json!("Vote"),
+                OutletApproval::Role { roles } => serde_json::json!({ "Role": roles }),
+            },
+        })
+    }
+
+    #[cfg(test)]
+    fn from_core(rule: &scp_core::context::outlets::OutletRegistrationRule) -> Self {
+        use scp_core::context::outlets::{
+            ContextReadAreas, OutletApproval as Core, OutletChange as C, OutletField as F,
+        };
+        let areas = [
+            (ContextReadAreas::MESSAGES, OutletReadArea::Messages),
+            (ContextReadAreas::EVENT_LOG, OutletReadArea::EventLog),
+            (ContextReadAreas::MEMBERSHIP, OutletReadArea::Membership),
+            (
+                ContextReadAreas::OUTLET_REGISTRY,
+                OutletReadArea::OutletRegistry,
+            ),
+        ];
+        Self {
+            changes: rule
+                .changes
+                .iter()
+                .map(|change| match change {
+                    C::Add => OutletChange::Add,
+                    C::Update => OutletChange::Update,
+                    C::Remove => OutletChange::Remove,
+                })
+                .collect(),
+            updated_fields: rule
+                .updated_fields
+                .iter()
+                .map(|field| match field {
+                    F::Kind => OutletField::Kind,
+                    F::ReadsContext => OutletField::ReadsContext,
+                    F::DeclaredCapabilities => OutletField::DeclaredCapabilities,
+                    F::Name => OutletField::Name,
+                    F::Description => OutletField::Description,
+                    F::Operator => OutletField::Operator,
+                    F::Schema => OutletField::Schema,
+                    F::Implementation => OutletField::Implementation,
+                    F::TestVectors => OutletField::TestVectors,
+                    F::Cost => OutletField::Cost,
+                    F::Catalog => OutletField::Catalog,
+                })
+                .collect(),
+            kinds: rule
+                .kinds
+                .iter()
+                .map(|kind| match kind {
+                    scp_core::context::outlets::OutletKind::Query => OutletKind::Query,
+                    scp_core::context::outlets::OutletKind::Action => OutletKind::Action,
+                })
+                .collect(),
+            reads_any: areas
+                .into_iter()
+                .filter(|(bit, _)| rule.reads_any.bits() & bit.bits() != 0)
+                .map(|(_, area)| area)
+                .collect(),
+            capabilities_any: rule.capabilities_any.clone(),
+            price_above: rule.price_above.as_ref().map(|floor| OutletPriceFloor {
+                currency: floor.currency.to_string(),
+                amount: floor.amount.0,
+            }),
+            payee_differs: rule.payee_differs,
+            dynamic_price: rule.dynamic_price,
+            operator_not_in: rule
+                .operator_not_in
+                .as_ref()
+                .map(|listed| listed.iter().map(ToString::to_string).collect()),
+            requires: match &rule.requires {
+                Core::Vote => OutletApproval::Vote,
+                Core::Role { roles } => OutletApproval::Role {
+                    roles: roles.clone(),
+                },
+            },
+        }
+    }
 }
 
 /// When members of a context rotate their relay routing ID (spec 09
@@ -7625,6 +7852,10 @@ fn bridge_params_to_core(
         None
     };
 
+    let refused = |e: scp_ffi_common::context_params::ContextParamsError| ScpError::Validation {
+        msg: e.to_string(),
+        code: e.code().to_owned(),
+    };
     let common = scp_ffi_common::context_params::CommonContextParams {
         mode: mode_str.to_owned(),
         ceiling: params.ceiling.clone(),
@@ -7642,6 +7873,15 @@ fn bridge_params_to_core(
         allow_automatic_access_revocation: params.allow_automatic_access_revocation,
         capability_requirements_json: params.capability_requirements_json.clone(),
         pseudonym_rotation: params.pseudonym_rotation.map(Into::into),
+        epoch_retention: scp_ffi_common::context_params::parse_epoch_retention(Some(i64::from(
+            params.epoch_retention,
+        )))
+        .map_err(refused)?,
+        outlet_registration_policy:
+            scp_ffi_common::context_params::parse_outlet_registration_policy(Some(
+                &params.outlet_registration_policy.to_wire(),
+            ))
+            .map_err(refused)?,
         // Named so a new common field does not compile until this bridge
         // reads it.
         roles: Vec::new(),
@@ -10110,15 +10350,30 @@ pub fn metadata_record_from_json(json_str: String) -> Result<String, ScpError> {
 ///
 /// Every template governs under
 /// `SingleAdmin`, whose admin at creation is the creator (spec 05 §5.13.3).
+/// `epoch_retention` is the one member a template leaves to the caller (spec
+/// 05 §5.12.1); a zero is `SCP-VALID-7000`. The returned record holds no
+/// `context_metadata_key`: the creator draws it at creation.
 #[uniffi::export]
-pub fn template_get_params(template_id: String, creator_did: String) -> Result<String, ScpError> {
-    use scp_core::context::templates::template_params;
-
+pub fn template_get_params(
+    template_id: String,
+    creator_did: String,
+    epoch_retention: u32,
+) -> Result<String, ScpError> {
     let tid = parse_template_id_uniffi(&template_id)?;
     validate_did(&creator_did)?;
-    let params = template_params(&tid, &scp_did::DID(creator_did));
-    serde_json::to_string(&params).map_err(|e| ScpError::Validation {
-        msg: format!("failed to serialize template params: {e}"),
+    let retention =
+        scp_ffi_common::context_params::parse_epoch_retention(Some(i64::from(epoch_retention)))
+            .map_err(|e| ScpError::Validation {
+                msg: e.to_string(),
+                code: e.code().to_owned(),
+            })?;
+    scp_ffi_common::context_params::template_record_json(
+        &tid,
+        &scp_did::DID(creator_did),
+        retention,
+    )
+    .map_err(|msg| ScpError::Validation {
+        msg,
         code: codes::VALID_7001.to_owned(),
     })
 }
@@ -10130,10 +10385,12 @@ pub fn template_get_params(template_id: String, creator_did: String) -> Result<S
 pub fn validate_against_template(params_json: String) -> Result<Option<String>, ScpError> {
     use scp_core::context::templates::validate_against_template as core_validate;
 
-    let params: scp_core::context::ContextParams =
-        serde_json::from_str(&params_json).map_err(|e| ScpError::Validation {
-            msg: format!("invalid ContextParams JSON: {e}"),
-            code: codes::VALID_7001.to_owned(),
+    let params =
+        scp_ffi_common::context_params::params_from_record_json(&params_json).map_err(|msg| {
+            ScpError::Validation {
+                msg,
+                code: codes::VALID_7001.to_owned(),
+            }
         })?;
 
     match core_validate(&params) {
@@ -10149,10 +10406,12 @@ pub fn validate_against_template(params_json: String) -> Result<Option<String>, 
 pub fn validate_context_params(params_json: String) -> Result<Option<String>, ScpError> {
     use scp_core::context::templates::validate_context_params as core_validate;
 
-    let params: scp_core::context::ContextParams =
-        serde_json::from_str(&params_json).map_err(|e| ScpError::Validation {
-            msg: format!("invalid ContextParams JSON: {e}"),
-            code: codes::VALID_7001.to_owned(),
+    let params =
+        scp_ffi_common::context_params::params_from_record_json(&params_json).map_err(|msg| {
+            ScpError::Validation {
+                msg,
+                code: codes::VALID_7001.to_owned(),
+            }
         })?;
 
     match core_validate(&params) {
@@ -19695,6 +19954,29 @@ mod tests {
         );
     }
 
+    /// The shared policy fixture, decoded by the policy's own decoder,
+    /// becomes the Swift and Kotlin record, whose wire form is the fixture
+    /// and decodes back to the same policy.
+    #[test]
+    fn outlet_registration_policy_record_round_trips_the_shared_fixture() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../common/tests/fixtures/outlet_registration_policy.json"
+        ))
+        .unwrap();
+        let decoded: scp_core::context::outlets::OutletRegistrationPolicy =
+            serde_json::from_value(fixture.clone()).unwrap();
+        let record = OutletRegistrationPolicy::from_core(&decoded);
+        assert_eq!(record.rules.len(), 2);
+        assert_eq!(record.to_wire(), fixture);
+        assert_eq!(
+            scp_ffi_common::context_params::parse_outlet_registration_policy(Some(
+                &record.to_wire()
+            ))
+            .unwrap(),
+            decoded
+        );
+    }
+
     /// Returns a fresh `Scp` instance for tests. Phase 4 PR 4 demolition
     /// (#1549) deleted the free-function façade; tests now drive bridge
     /// logic through an owned `Scp` instance.
@@ -20355,6 +20637,8 @@ mod tests {
             allow_automatic_access_revocation: false,
             capability_requirements_json: None,
             pseudonym_rotation: None,
+            epoch_retention: 1,
+            outlet_registration_policy: OutletRegistrationPolicy { rules: Vec::new() },
         }
     }
 
@@ -34818,6 +35102,8 @@ mod tests {
                 allow_automatic_access_revocation: false,
                 capability_requirements_json: None,
                 pseudonym_rotation: None,
+                epoch_retention: 1,
+                outlet_registration_policy: OutletRegistrationPolicy { rules: Vec::new() },
             }
         }
 

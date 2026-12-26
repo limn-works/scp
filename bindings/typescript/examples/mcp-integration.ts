@@ -31,6 +31,8 @@ async function main(): Promise<void> {
         ceiling: ["messages:read", "messages:write", "outlet:call:*", "outlet:register"],
         memoryScope: "ephemeral",
         governance: { model: "single_admin" },
+        epochRetention: 8,
+        outletRegistrationPolicy: { rules: [] },
       }),
     );
 
