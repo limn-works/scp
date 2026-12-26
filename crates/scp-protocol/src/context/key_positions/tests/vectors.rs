@@ -450,6 +450,48 @@ fn vector_80_key_positions_hash() -> TestResult {
     Ok(())
 }
 
+/// An `0xFF02` extension founded on Vector 80's three positions carries
+/// their `key_positions_hash`, writes it as the 64 lowercase hexadecimal
+/// characters spec 25 prints, and reads it back unchanged
+/// (`05-contexts.md` §5.13.3 "Key positions" and "Serialization").
+#[test]
+fn extension_carries_vector_80_key_positions_hash() -> TestResult {
+    use crate::context::params::{CeilingPolicy, ContextMode, GovernanceModel};
+    use crate::context::roles::CapabilityCeiling;
+    use crate::context::{ScpContextExtension, ScpContextGenesis};
+
+    let label = "**`key_positions_hash` over three positions.**";
+    let printed = block_value(label, "key_positions_hash = SHA-256(JCS(positions)):")?;
+    let positions = positions_of(vec![
+        position_line(label, "unheld")?,
+        position_line(label, "contested")?,
+        position_line(label, "linear")?,
+    ]);
+    let extension = ScpContextExtension::for_root(ScpContextGenesis {
+        context_id: "ctx:vector-80".to_owned(),
+        creator_did: scp_did::DID::from("did:dht:z6MkVector80".to_owned()),
+        creation_timestamp_secs: 1_700_000_000,
+        mode: ContextMode::Encrypted,
+        governance: &GovernanceModel::SingleAdmin,
+        ceiling_policy: CeilingPolicy::Immutable,
+        ceiling: &CapabilityCeiling::new(std::iter::empty()),
+        key_positions: &positions,
+    })?;
+    assert_eq!(extension.key_positions_hash, hex32(&printed)?);
+
+    let bytes = extension.to_canonical_bytes()?;
+    let written: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(
+        written["key_positions_hash"],
+        Value::String(printed.trim_start_matches("0x").to_owned())
+    );
+    assert_eq!(
+        ScpContextExtension::from_canonical_bytes(&bytes)?,
+        extension
+    );
+    Ok(())
+}
+
 /// The hash writer's bytes are `jcs::to_vec` of the element list under
 /// `IntegerBound::Safe`, for every position Vector 80 prints.
 #[test]
