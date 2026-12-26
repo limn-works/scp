@@ -27,10 +27,10 @@ use super::acceptance::OperatorStates;
 use super::chain::{ChainError, HostKeyStanding, ReceivedChainEntry};
 use super::genesis::{MAX_OPERATORS, OperatorSet};
 use super::host_assignment::{HOST_ASSIGNMENT_LEN, HostAssignment, HostAssignmentError};
-use super::join_key::{JoinKey, JoinKeyError, JoinKeySeal, SealLabel};
+use super::join_key::{HEAD_ROUTE_LABELS, JoinKey, JoinKeyError, JoinKeySeal, SealLabel};
 use super::record_carrier::{
-    CarrierError, CarrierKind, CloseNoticeKind, FoundingEvidenceKind, HeadCheck, HeadRefusal,
-    RecordSeal, RecordSealError, sealed,
+    CarrierError, CarrierKind, CloseNoticeKind, Form, FoundingEvidenceKind, HeadCheck, HeadRefusal,
+    OpenedPost, RecordSeal, RecordSealError, read_form, sealed,
 };
 use super::submission::{ItemBytes, ItemTooLong, check_item_len};
 use crate::bytes::Reader;
@@ -47,6 +47,13 @@ pub const FOUNDING_OK_TAG: &[u8; 27] = b"SCP-CONTEXT-FOUNDING-OK-V1:";
 pub const FOUNDING_CONFIRMATION_LEN: usize = 32 + 32 + 32 + SIGNATURE_LEN;
 
 const _: () = assert!(FOUNDING_CONFIRMATION_LEN == 160);
+
+/// The length of a `reattest_post` (§5.16.5, "Head re-attestation"):
+/// `BE64(position)`, `entry_digest`, `operator`, `key_state_head` and the
+/// 64-byte signature.
+pub const REATTEST_POST_LEN: usize = 8 + 32 + 32 + 32 + SIGNATURE_LEN;
+
+const _: () = assert!(REATTEST_POST_LEN == 168);
 
 /// The bytes of a head record before `BE32(len(e))`: `BE64(position)`,
 /// `entry_digest`, `BE64(last_sent_sequence)`, `member`, `BE32(leaf_index)`,
@@ -857,6 +864,170 @@ impl sealed::CheckHead for CloseNoticeCheck<'_> {
 
 impl HeadCheck<CloseNoticeKind> for CloseNoticeCheck<'_> {}
 
+/// An operator's `reattest_post` (§5.16.5, "Head re-attestation").
+///
+/// It carries the operator's signature over the head re-attestation of the
+/// entry `entry_digest` at `position`. Its fields are public because every
+/// value of them is well formed; RCTX-011 signs and assembles it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReattestPost {
+    /// The re-attested entry's position.
+    pub position: u64,
+    /// The re-attested entry's `entry_digest`.
+    pub entry_digest: [u8; 32],
+    /// The signing operator.
+    pub operator: Identifier,
+    /// The key-state head of the operator's log whose `#active` key signs.
+    pub key_state_head: [u8; 32],
+    /// The signature over the head re-attestation digest.
+    pub signature: [u8; SIGNATURE_LEN],
+}
+
+impl ReattestPost {
+    /// Reads a `reattest_post`.
+    ///
+    /// # Errors
+    ///
+    /// [`HeadRouteError::Length`] unless `bytes` is exactly
+    /// [`REATTEST_POST_LEN`] bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, HeadRouteError> {
+        let bytes: &[u8; REATTEST_POST_LEN] =
+            bytes.try_into().map_err(|_| HeadRouteError::Length {
+                expected: REATTEST_POST_LEN,
+                found: bytes.len(),
+            })?;
+        let (position, rest) = bytes.split_at(8);
+        let (entry_digest, rest) = rest.split_at(32);
+        let (operator, rest) = rest.split_at(32);
+        let (key_state_head, signature) = rest.split_at(32);
+        Ok(Self {
+            position: u64::from_be_bytes(to_array(position)),
+            entry_digest: to_array(entry_digest),
+            operator: Identifier::from_bytes(to_array(operator)),
+            key_state_head: to_array(key_state_head),
+            signature: to_array(signature),
+        })
+    }
+
+    /// The post's 168 bytes.
+    #[must_use]
+    pub fn encode(&self) -> [u8; REATTEST_POST_LEN] {
+        let mut out = [0u8; REATTEST_POST_LEN];
+        out[..8].copy_from_slice(&self.position.to_be_bytes());
+        out[8..40].copy_from_slice(&self.entry_digest);
+        out[40..72].copy_from_slice(self.operator.as_bytes());
+        out[72..104].copy_from_slice(&self.key_state_head);
+        out[104..].copy_from_slice(&self.signature);
+        out
+    }
+}
+
+/// A blob read at a head route: the record of the one label that opened it.
+#[derive(Debug)]
+pub enum HeadRouteRecord {
+    /// A head record, under `SCP-CONTEXT-HEAD-SEAL-V1`.
+    Head(HeadRecord),
+    /// A divergence post, under `SCP-CONTEXT-DIVERGENCE-SEAL-V1`.
+    Divergence(DivergencePost),
+    /// A founding confirmation, under `SCP-CONTEXT-FOUNDING-SEAL-V1`.
+    Founding(FoundingConfirmation),
+    /// A close notice in one blob, under `SCP-CONTEXT-CLOSE-SEAL-V1`.
+    Close(CloseNotice),
+    /// A close notice's first blob, under `SCP-CONTEXT-CLOSE-SEAL-V1`, which
+    /// only `CarrierRead::CloseNotice` reads.
+    CloseFirst(OpenedPost),
+    /// A `reattest_post`, under `SCP-CONTEXT-REATTEST-SEAL-V1`.
+    Reattest(ReattestPost),
+    /// The opened `R` of a resubmission post, under
+    /// `SCP-CONTEXT-RESUBMIT-SEAL-V1`; RCTX-037 decodes it.
+    Resubmission(Vec<u8>),
+    /// The opened `R` of a context misconduct attestation, under
+    /// `SCP-CONTEXT-MISCONDUCT-SEAL-V1`; RCTX-061 decodes it.
+    Misconduct(Vec<u8>),
+    /// An opened evidence blob, single or first, under
+    /// `SCP-CONTEXT-EVIDENCE-SEAL-V1`, which only
+    /// `CarrierRead::FoundingEvidence` reads.
+    Evidence(OpenedPost),
+}
+
+/// The one label under which `open` opens a blob, from all eight
+/// head-route labels tried with no early exit, with the plaintext it opened
+/// to (§5.16.7, "Join-time key").
+///
+/// # Errors
+///
+/// [`HeadRouteError::Seal`] for an open that fails before its tag is
+/// checked, [`HeadRouteError::NoLabelOpens`] and
+/// [`HeadRouteError::SeveralLabelsOpen`].
+fn select_label(
+    mut open: impl FnMut(SealLabel) -> Result<Vec<u8>, JoinKeyError>,
+) -> Result<(SealLabel, Zeroizing<Vec<u8>>), HeadRouteError> {
+    let mut opened: Option<(SealLabel, Zeroizing<Vec<u8>>)> = None;
+    let mut count = 0usize;
+    let mut refusal = None;
+    for label in HEAD_ROUTE_LABELS {
+        match open(label) {
+            Ok(plaintext) => {
+                count += 1;
+                opened = Some((label, Zeroizing::new(plaintext)));
+            }
+            Err(JoinKeyError::Open) => {}
+            Err(error) => refusal = refusal.or(Some(error)),
+        }
+    }
+    if let Some(error) = refusal {
+        return Err(HeadRouteError::Seal(error));
+    }
+    match (count, opened) {
+        (1, Some(opened)) => Ok(opened),
+        (0, _) | (_, None) => Err(HeadRouteError::NoLabelOpens),
+        _ => Err(HeadRouteError::SeveralLabelsOpen),
+    }
+}
+
+/// Reads the plaintext that opened under `label` as that label's kind, by
+/// the carrier's form rule: `0x00 ‖ R` for every kind, or a first blob for
+/// evidence and a close notice, the two kinds the carrier table names here.
+fn read_opened(
+    genesis_hash: [u8; 32],
+    label: SealLabel,
+    opened: Zeroizing<Vec<u8>>,
+) -> Result<HeadRouteRecord, HeadRouteError> {
+    let form = read_form(&opened).map_err(HeadRouteError::Form)?;
+    let record = match (label, form) {
+        (SealLabel::Evidence, _) => {
+            return Ok(HeadRouteRecord::Evidence(OpenedPost::new(
+                CarrierKind::FoundingEvidence,
+                opened,
+            )));
+        }
+        (SealLabel::Close, Form::First(_)) => {
+            return Ok(HeadRouteRecord::CloseFirst(OpenedPost::new(
+                CarrierKind::CloseNotice,
+                opened,
+            )));
+        }
+        (_, Form::First(_)) => {
+            return Err(HeadRouteError::Form(CarrierError::UnknownForm(0x01)));
+        }
+        (_, Form::Single(record)) => record,
+    };
+    Ok(match label {
+        SealLabel::Head => HeadRouteRecord::Head(HeadRecord::decode(genesis_hash, record)?),
+        SealLabel::Divergence => HeadRouteRecord::Divergence(DivergencePost::decode(record)?),
+        SealLabel::Founding => HeadRouteRecord::Founding(FoundingConfirmation::decode(record)?),
+        SealLabel::Close => HeadRouteRecord::Close(CloseNotice::decode(record)?),
+        SealLabel::Reattest => HeadRouteRecord::Reattest(ReattestPost::decode(record)?),
+        SealLabel::Resubmit => HeadRouteRecord::Resubmission(record.to_vec()),
+        SealLabel::Misconduct => HeadRouteRecord::Misconduct(record.to_vec()),
+        // `select_label` tries head-route labels only; the evidence label
+        // returned above.
+        SealLabel::Evidence | SealLabel::EvidenceChunk | SealLabel::CloseChunk => {
+            return Err(HeadRouteError::NoLabelOpens);
+        }
+    })
+}
+
 /// The `N` bytes of `bytes`, which the caller split at `N`.
 fn to_array<const N: usize>(bytes: &[u8]) -> [u8; N] {
     let mut out = [0u8; N];
@@ -923,6 +1094,24 @@ impl<'a> HeadRouteSeal<'a> {
     #[must_use]
     pub const fn genesis_hash(&self) -> &[u8; 32] {
         self.0.genesis_hash()
+    }
+
+    /// Reads a blob found at the context's head route (§5.16.7, "Join-time
+    /// key"): it opens `sealed` under all eight head-route labels, keeps the
+    /// blob only when exactly one opens it, reads the plaintext's form, and
+    /// decodes `R` as that label's kind.
+    ///
+    /// # Errors
+    ///
+    /// [`HeadRouteError::NoLabelOpens`] and
+    /// [`HeadRouteError::SeveralLabelsOpen`], each a blob the reader
+    /// discards; [`HeadRouteError::Seal`] for bytes too short to be sealed;
+    /// [`HeadRouteError::Form`] for a plaintext that breaks the form rule,
+    /// a first blob of a kind that travels in one blob included; and the
+    /// kind's decoder's error.
+    pub fn open_head_route_blob(&self, sealed: &[u8]) -> Result<HeadRouteRecord, HeadRouteError> {
+        let (label, opened) = select_label(|label| self.0.open(label, sealed))?;
+        read_opened(*self.genesis_hash(), label, opened)
     }
 
     /// Seals `plaintext` under `label` with a fresh salt.

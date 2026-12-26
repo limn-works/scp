@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 use super::evidence::{EvidenceError, FoundingEvidence, founding_head_fields};
 use super::head_route::{
-    CloseNotice, DivergencePost, FoundingConfirmation, HeadRecord, HeadRouteSeal,
+    CloseNotice, DivergencePost, FoundingConfirmation, HeadRecord, HeadRouteSeal, ReattestPost,
     close_notice_head_fields,
 };
 use super::join_key::SealLabel;
@@ -364,10 +364,48 @@ pub enum CarrierError {
     /// A field `A` holds differs from that field of the reassembled record.
     #[error("A's field {0} differs from the reassembled record's")]
     FieldMismatch(usize),
+    /// An opened head-route post of one kind handed to a read of another.
+    #[error("an opened post of {posted:?} handed to a read of {read:?}")]
+    OtherKind {
+        /// The kind the post opened as.
+        posted: CarrierKind,
+        /// The kind the read names.
+        read: CarrierKind,
+    },
     /// The reader refuses an invitation bundle's first blob before it names
     /// any chunk route, until the bundle's seal and check exist (RCTX-013).
     #[error("invitation bundles are refused until their seal and check exist")]
     InvitationBundleRefused,
+}
+
+/// An opened blob's form (§5.16.7, "Records larger than one blob").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form<'b> {
+    /// `0x00 ‖ R`: the record `R`, at most [`MAX_RECORD_CHUNK_BYTES`] long.
+    Single(&'b [u8]),
+    /// `0x01 ‖ …`: a first blob, the bytes after its form byte.
+    First(&'b [u8]),
+}
+
+/// The one reading of an opened blob's form byte, which the carrier's reader
+/// and the head-route reader share.
+///
+/// # Errors
+///
+/// [`CarrierError::Empty`], [`CarrierError::SingleTooLarge`] and
+/// [`CarrierError::UnknownForm`].
+pub(crate) fn read_form(opened: &[u8]) -> Result<Form<'_>, CarrierError> {
+    match opened.split_first() {
+        None => Err(CarrierError::Empty),
+        Some((&SINGLE_FORM, record)) => {
+            if !u64::try_from(record.len()).is_ok_and(travels_single) {
+                return Err(CarrierError::SingleTooLarge(record.len()));
+            }
+            Ok(Form::Single(record))
+        }
+        Some((&FIRST_BLOB_FORM, after_form)) => Ok(Form::First(after_form)),
+        Some((&other, _)) => Err(CarrierError::UnknownForm(other)),
+    }
 }
 
 /// `0x00 ‖ R`, a record's single-blob form before its seal.
@@ -497,6 +535,14 @@ pub enum CarrierRecord<'a> {
         /// The member's head-route seal.
         seal: &'a HeadRouteSeal<'a>,
     },
+    /// An operator's `reattest_post` (§5.16.5, "Head re-attestation"),
+    /// posted in one blob under `SCP-CONTEXT-REATTEST-SEAL-V1`.
+    ReattestPost {
+        /// The signed post.
+        post: &'a ReattestPost,
+        /// The operator's head-route seal.
+        seal: &'a HeadRouteSeal<'a>,
+    },
 }
 
 impl CarrierRecord<'_> {
@@ -538,6 +584,9 @@ impl CarrierRecord<'_> {
                 &[&notice.entry().encode(), &notice.assignment_field()],
                 *seal,
             ),
+            Self::ReattestPost { post, seal } => {
+                post_single(seal, SealLabel::Reattest, &post.encode())
+            }
         }
     }
 }
@@ -734,20 +783,81 @@ impl<'a> CarrierRead<'a> {
         self.read_opened(&opened)
     }
 
+    /// Reads a blob the head-route reader opened
+    /// ([`HeadRouteSeal::open_head_route_blob`]), so a blob at a head route
+    /// opens once.
+    ///
+    /// # Errors
+    ///
+    /// [`CarrierError::OtherKind`] when the post opened as another kind than
+    /// this read names, and otherwise the [`CarrierError`] of the first rule
+    /// the opened bytes break.
+    pub fn read_opened_post(self, post: OpenedPost) -> Result<ReadPost<'a>, CarrierError> {
+        let OpenedPost { kind, opened } = post;
+        if kind != self.kind() {
+            return Err(CarrierError::OtherKind {
+                posted: kind,
+                read: self.kind(),
+            });
+        }
+        self.read_opened(&opened)
+    }
+
     /// Reads an opened blob.
     fn read_opened(self, opened: &[u8]) -> Result<ReadPost<'a>, CarrierError> {
-        match opened.first() {
-            None => Err(CarrierError::Empty),
-            Some(&SINGLE_FORM) => {
-                let record = &opened[1..];
-                if !u64::try_from(record.len()).is_ok_and(travels_single) {
-                    return Err(CarrierError::SingleTooLarge(record.len()));
-                }
-                Ok(ReadPost::Single(record.to_vec()))
-            }
-            Some(&FIRST_BLOB_FORM) => FirstBlob::parse(self, &opened[1..]).map(ReadPost::First),
-            Some(&other) => Err(CarrierError::UnknownForm(other)),
+        match read_form(opened)? {
+            Form::Single(record) => Ok(ReadPost::Single(record.to_vec())),
+            Form::First(after_form) => FirstBlob::parse(self, after_form).map(ReadPost::First),
         }
+    }
+}
+
+/// A blob opened at a head route under the label of a kind the carrier reads.
+///
+/// It holds the opened bytes with their form byte, which only
+/// [`CarrierRead::read_opened_post`] reads. Its fields are private, so no
+/// caller hands a read bytes that did not open under that kind's label:
+///
+/// ```compile_fail,E0451
+/// use scp_protocol::context::record_carrier::{CarrierKind, OpenedPost};
+/// fn forged() -> OpenedPost {
+///     OpenedPost {
+///         kind: CarrierKind::FoundingEvidence,
+///         opened: zeroize::Zeroizing::new(vec![0x00]),
+///     }
+/// }
+/// ```
+///
+/// ```
+/// use scp_protocol::context::record_carrier::{CarrierError, CarrierRead, OpenedPost, ReadPost};
+/// fn read<'a>(read: CarrierRead<'a>, post: OpenedPost) -> Result<ReadPost<'a>, CarrierError> {
+///     read.read_opened_post(post)
+/// }
+/// ```
+pub struct OpenedPost {
+    kind: CarrierKind,
+    opened: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl OpenedPost {
+    /// The opened blob of `kind`, form byte included.
+    pub(crate) const fn new(kind: CarrierKind, opened: zeroize::Zeroizing<Vec<u8>>) -> Self {
+        Self { kind, opened }
+    }
+
+    /// The kind whose label opened the blob.
+    #[must_use]
+    pub const fn kind(&self) -> CarrierKind {
+        self.kind
+    }
+}
+
+impl std::fmt::Debug for OpenedPost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedPost")
+            .field("kind", &self.kind)
+            .field("len", &self.opened.len())
+            .finish()
     }
 }
 
@@ -2190,6 +2300,39 @@ mod tests {
             seal.open_under(SealLabel::EvidenceChunk, &first_blob)
                 .is_err()
         );
+        Ok(())
+    }
+
+    /// A chunk of founding evidence found at the head route opens under none
+    /// of its eight labels and is discarded; the first blob opens once,
+    /// through the head-route reader, and the evidence read reads it.
+    #[test]
+    fn evidence_chunk_at_head_route_discarded() -> TestResult {
+        use crate::context::head_route::{HeadRouteError, HeadRouteRecord};
+        let key = fixture_key();
+        let seal = evidence_seal(&key);
+        let evidence = evidence(&head_refs(&evidence_head()), ONE_PAST_A_CHUNK)?;
+        let PostedRecord::Chunked { first_blob, chunks } = CarrierRecord::FoundingEvidence {
+            evidence: &evidence,
+            seal: &seal,
+        }
+        .post()?
+        else {
+            return Err("a record past one blob was posted whole".into());
+        };
+        for chunk in &chunks {
+            assert_eq!(
+                seal.open_head_route_blob(&chunk.blob).err(),
+                Some(HeadRouteError::NoLabelOpens)
+            );
+        }
+        let HeadRouteRecord::Evidence(post) = seal.open_head_route_blob(&first_blob)? else {
+            return Err("evidence read as another kind".into());
+        };
+        let ReadPost::First(first) = evidence_read(&seal).read_opened_post(post)? else {
+            return Err("a first blob read as a single blob".into());
+        };
+        assert_eq!(first.head_fields(), &evidence_head()[..]);
         Ok(())
     }
 

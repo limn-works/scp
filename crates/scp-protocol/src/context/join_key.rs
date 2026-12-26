@@ -164,11 +164,16 @@ impl fmt::Debug for JoinKey {
 /// another.
 ///
 /// Crate-private, because no public operation takes a label: each record
-/// kind's own seal type fixes its label, so no caller pairs a record with
-/// another kind's label. A label whose record kind has no seal entry yet is
-/// compiled for the vector tests only; the part that adds that kind's entry
-/// (head records, divergence posts, resubmissions, founding confirmations
-/// and close notices, RCTX-014) compiles its label in.
+/// kind's posting entry fixes its label, so no caller pairs a record with
+/// another kind's label. A caller outside the crate cannot name it:
+///
+/// ```compile_fail,E0603
+/// use scp_protocol::context::join_key::SealLabel;
+/// ```
+///
+/// ```
+/// use scp_protocol::context::join_key::JoinKey;
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SealLabel {
     /// A head record (§5.16.7, "Heads").
@@ -176,11 +181,13 @@ pub(crate) enum SealLabel {
     /// A divergence post (§5.16.7, "Divergence post").
     Divergence,
     /// A resubmission (§5.16.7, "Resubmission").
-    #[cfg(test)]
     Resubmit,
-    /// A context misconduct attestation (`09-security-model.md` §9.9.3 step 1),
-    /// or the first blob of one larger than one blob.
+    /// Evidence (`09-security-model.md` §9.9.3 step 1), or the first blob of
+    /// evidence larger than one blob.
     Evidence,
+    /// A context misconduct attestation (`07-trust-validation-and-capabilities.md`
+    /// §7.4.2).
+    Misconduct,
     /// A chunk of founding evidence larger than one blob (§5.16.7, "Records
     /// larger than one blob"), so a chunk opens under no head-route label.
     EvidenceChunk,
@@ -192,7 +199,24 @@ pub(crate) enum SealLabel {
     /// A chunk of a close notice larger than one blob (§5.16.7, "Records
     /// larger than one blob"), so a chunk opens under no head-route label.
     CloseChunk,
+    /// An operator's head re-attestation signature (§5.16.5, "Head
+    /// re-attestation").
+    Reattest,
 }
+
+/// The eight head-route labels, in the order §5.16.7 "Join-time key" lists
+/// them. The two chunk labels are not among them, because a chunk travels
+/// at a chunk route.
+pub(crate) const HEAD_ROUTE_LABELS: [SealLabel; 8] = [
+    SealLabel::Head,
+    SealLabel::Divergence,
+    SealLabel::Resubmit,
+    SealLabel::Evidence,
+    SealLabel::Misconduct,
+    SealLabel::Founding,
+    SealLabel::Close,
+    SealLabel::Reattest,
+];
 
 impl SealLabel {
     /// The label bytes §5.16.7 fixes; none ends in a colon.
@@ -201,13 +225,14 @@ impl SealLabel {
         match self {
             Self::Head => b"SCP-CONTEXT-HEAD-SEAL-V1",
             Self::Divergence => b"SCP-CONTEXT-DIVERGENCE-SEAL-V1",
-            #[cfg(test)]
             Self::Resubmit => b"SCP-CONTEXT-RESUBMIT-SEAL-V1",
             Self::Evidence => b"SCP-CONTEXT-EVIDENCE-SEAL-V1",
+            Self::Misconduct => b"SCP-CONTEXT-MISCONDUCT-SEAL-V1",
             Self::EvidenceChunk => b"SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1",
             Self::Founding => b"SCP-CONTEXT-FOUNDING-SEAL-V1",
             Self::Close => b"SCP-CONTEXT-CLOSE-SEAL-V1",
             Self::CloseChunk => b"SCP-CONTEXT-CLOSE-CHUNK-SEAL-V1",
+            Self::Reattest => b"SCP-CONTEXT-REATTEST-SEAL-V1",
         }
     }
 }

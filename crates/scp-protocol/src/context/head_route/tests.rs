@@ -867,3 +867,373 @@ fn close_notice_head_check_refuses_compromised_host_key() -> TestResult {
     );
     Ok(())
 }
+
+fn reattest_post() -> ReattestPost {
+    ReattestPost {
+        position: 12,
+        entry_digest: fixture("reattest entry digest"),
+        operator: Identifier::from_bytes(fixture("reattest operator")),
+        key_state_head: fixture("reattest key state head"),
+        signature: [0x5c; SIGNATURE_LEN],
+    }
+}
+
+#[test]
+fn reattest_post_round_trips_at_168_bytes() -> TestResult {
+    let post = reattest_post();
+    let bytes = post.encode();
+    assert_eq!(bytes.len(), 168);
+    assert_eq!(bytes[..8], 12u64.to_be_bytes());
+    assert_eq!(bytes[8..40], fixture("reattest entry digest"));
+    assert_eq!(bytes[40..72], fixture("reattest operator"));
+    assert_eq!(bytes[72..104], fixture("reattest key state head"));
+    assert_eq!(ReattestPost::decode(&bytes)?, post);
+    Ok(())
+}
+
+#[test]
+fn reattest_post_rejects_other_length() {
+    let bytes = reattest_post().encode();
+    let mut long = bytes.to_vec();
+    long.push(0);
+    for (input, refusal) in [
+        (&bytes[..167], Some(167)),
+        (&bytes[..], None),
+        (&long[..], Some(169)),
+    ] {
+        assert_eq!(
+            ReattestPost::decode(input).err(),
+            refusal.map(|found| HeadRouteError::Length {
+                expected: REATTEST_POST_LEN,
+                found,
+            })
+        );
+    }
+}
+
+/// Sealed under REATTEST, the reader returns a re-attestation post; the
+/// same bytes sealed under HEAD do not read as one.
+#[test]
+fn reattest_post_opens_only_under_its_label() -> TestResult {
+    let key = fixture_key();
+    let seal = HeadRouteSeal::new(&key, genesis());
+    let post = reattest_post();
+    let PostedRecord::Single { blob } = (CarrierRecord::ReattestPost {
+        post: &post,
+        seal: &seal,
+    })
+    .post()?
+    else {
+        return Err("a reattest post was chunked".into());
+    };
+    let HeadRouteRecord::Reattest(read) = seal.open_head_route_blob(&blob)? else {
+        return Err("a reattest post read as another kind".into());
+    };
+    assert_eq!(read, post);
+    assert_eq!(
+        seal.open_under(SealLabel::Head, &blob),
+        Err(JoinKeyError::Open)
+    );
+    let mut plaintext = vec![0x00];
+    plaintext.extend_from_slice(&post.encode());
+    let under_head = seal.seal_under(SealLabel::Head, &plaintext)?;
+    assert_eq!(
+        seal.open_head_route_blob(&under_head).err(),
+        Some(HeadRouteError::Truncated(HeadRouteField::Signature)),
+        "168 bytes under HEAD read as a head record"
+    );
+    Ok(())
+}
+
+/// One blob of each kind, posted through its `CarrierRecord` variant (or
+/// sealed under its label for the two kinds this part posts no entry for),
+/// returns its kind from the reader.
+#[test]
+fn head_route_blob_opens_under_its_one_label() -> TestResult {
+    let key = fixture_key();
+    let seal = HeadRouteSeal::new(&key, genesis());
+    let member = member(0x31)?;
+    let head = signed_head(&member, 0x32)?;
+    let divergence = DivergencePost::new(entry(genesis(), 5, 3)?);
+    let confirmation = confirmation(&member, 0x32)?;
+    let notice = notice_with(
+        entry(genesis(), 9, 2)?,
+        b"item",
+        vec![fake_assignment(0x10)],
+    )?;
+    let reattest = reattest_post();
+    let blobs = [
+        single(CarrierRecord::HeadRecord {
+            record: &head,
+            seal: &seal,
+        })?,
+        single(CarrierRecord::DivergencePost {
+            post: &divergence,
+            seal: &seal,
+        })?,
+        single(CarrierRecord::FoundingConfirmation {
+            confirmation: &confirmation,
+            seal: &seal,
+        })?,
+        single(CarrierRecord::CloseNotice {
+            notice: &notice,
+            seal: &seal,
+        })?,
+        single(CarrierRecord::ReattestPost {
+            post: &reattest,
+            seal: &seal,
+        })?,
+        seal.seal_under(SealLabel::Resubmit, b"\x00resubmission")?,
+        seal.seal_under(SealLabel::Misconduct, b"\x00attestation")?,
+        seal.seal_under(SealLabel::Evidence, b"\x00evidence")?,
+    ];
+    let read: Vec<HeadRouteRecord> = blobs
+        .iter()
+        .map(|blob| seal.open_head_route_blob(blob))
+        .collect::<Result<_, _>>()?;
+    let [
+        HeadRouteRecord::Head(read_head),
+        HeadRouteRecord::Divergence(read_divergence),
+        HeadRouteRecord::Founding(read_confirmation),
+        HeadRouteRecord::Close(read_notice),
+        HeadRouteRecord::Reattest(read_reattest),
+        HeadRouteRecord::Resubmission(read_resubmission),
+        HeadRouteRecord::Misconduct(read_misconduct),
+        HeadRouteRecord::Evidence(read_evidence),
+    ] = &read[..]
+    else {
+        return Err(format!("kinds read: {read:?}").into());
+    };
+    assert_eq!(read_head, &head);
+    assert_eq!(read_divergence, &divergence);
+    assert_eq!(read_confirmation, &confirmation);
+    assert_eq!(read_notice.encode(), notice.encode());
+    assert_eq!(read_reattest, &reattest);
+    assert_eq!(read_resubmission, b"resubmission");
+    assert_eq!(read_misconduct, b"attestation");
+    assert_eq!(read_evidence.kind(), CarrierKind::FoundingEvidence);
+    Ok(())
+}
+
+/// The blob of one single-blob post.
+fn single(record: CarrierRecord<'_>) -> TestResult<Vec<u8>> {
+    match record.post()? {
+        PostedRecord::Single { blob } => Ok(blob),
+        PostedRecord::Chunked { .. } => Err("a single-blob record was chunked".into()),
+    }
+}
+
+/// R3: each `CarrierRecord` variant this part adds posts under the label
+/// of its own kind, which the reader names.
+#[test]
+fn each_kind_posts_under_its_label() -> TestResult {
+    let key = fixture_key();
+    let seal = HeadRouteSeal::new(&key, genesis());
+    let member = member(0x31)?;
+    let head = signed_head(&member, 0x32)?;
+    let divergence = DivergencePost::new(entry(genesis(), 5, 3)?);
+    let confirmation = confirmation(&member, 0x32)?;
+    let notice = notice_with(
+        entry(genesis(), 9, 2)?,
+        b"item",
+        vec![fake_assignment(0x10)],
+    )?;
+    let reattest = reattest_post();
+    for (record, label) in [
+        (
+            CarrierRecord::HeadRecord {
+                record: &head,
+                seal: &seal,
+            },
+            SealLabel::Head,
+        ),
+        (
+            CarrierRecord::DivergencePost {
+                post: &divergence,
+                seal: &seal,
+            },
+            SealLabel::Divergence,
+        ),
+        (
+            CarrierRecord::FoundingConfirmation {
+                confirmation: &confirmation,
+                seal: &seal,
+            },
+            SealLabel::Founding,
+        ),
+        (
+            CarrierRecord::CloseNotice {
+                notice: &notice,
+                seal: &seal,
+            },
+            SealLabel::Close,
+        ),
+        (
+            CarrierRecord::ReattestPost {
+                post: &reattest,
+                seal: &seal,
+            },
+            SealLabel::Reattest,
+        ),
+    ] {
+        let blob = single(record)?;
+        let opened: Vec<SealLabel> = HEAD_ROUTE_LABELS
+            .into_iter()
+            .filter(|l| seal.open_under(*l, &blob).is_ok())
+            .collect();
+        assert_eq!(opened, [label]);
+    }
+    Ok(())
+}
+
+/// A blob sealed for another context, or under another join key, opens
+/// under no label and is discarded.
+#[test]
+fn head_route_blob_opening_under_no_label_discarded() -> TestResult {
+    let key = fixture_key();
+    let seal = HeadRouteSeal::new(&key, genesis());
+    let post = DivergencePost::new(entry(genesis(), 5, 3)?);
+    let blob = single(CarrierRecord::DivergencePost {
+        post: &post,
+        seal: &seal,
+    })?;
+    assert!(matches!(
+        seal.open_head_route_blob(&blob)?,
+        HeadRouteRecord::Divergence(_)
+    ));
+    let other_context = HeadRouteSeal::new(&key, fixture("another genesis"));
+    assert_eq!(
+        other_context.open_head_route_blob(&blob).err(),
+        Some(HeadRouteError::NoLabelOpens)
+    );
+    let other_key = JoinKey::generate()?;
+    assert_eq!(
+        HeadRouteSeal::new(&other_key, genesis())
+            .open_head_route_blob(&blob)
+            .err(),
+        Some(HeadRouteError::NoLabelOpens)
+    );
+    assert_eq!(
+        seal.open_head_route_blob(&[0u8; 47]).err(),
+        Some(HeadRouteError::Seal(JoinKeyError::SealTooShort(47)))
+    );
+    Ok(())
+}
+
+/// An opener that opens under HEAD and CLOSE: the blob names no kind. The
+/// selection tries all eight labels whatever opens.
+#[test]
+fn head_route_blob_opening_under_two_labels_discarded() {
+    let mut tried = Vec::new();
+    let selected = select_label(|label| {
+        tried.push(label);
+        if matches!(label, SealLabel::Head | SealLabel::Close) {
+            Ok(vec![0x00])
+        } else {
+            Err(JoinKeyError::Open)
+        }
+    });
+    assert_eq!(selected.err(), Some(HeadRouteError::SeveralLabelsOpen));
+    assert_eq!(tried, HEAD_ROUTE_LABELS);
+    let mut tried = Vec::new();
+    let one = select_label(|label| {
+        tried.push(label);
+        if label == SealLabel::Head {
+            Ok(vec![0x00])
+        } else {
+            Err(JoinKeyError::Open)
+        }
+    });
+    assert_eq!(one.ok().map(|(label, _)| label), Some(SealLabel::Head));
+    assert_eq!(tried, HEAD_ROUTE_LABELS);
+}
+
+/// A first blob under a label whose kind travels in one blob is refused by
+/// the form rule (ruling S10 (a)).
+#[test]
+fn head_route_first_blob_of_single_kind_refused() -> TestResult {
+    let key = fixture_key();
+    let seal = HeadRouteSeal::new(&key, genesis());
+    let record = signed_head(&member(0x31)?, 0x32)?.encode();
+    let mut first = vec![0x01];
+    first.extend_from_slice(&record);
+    assert_eq!(
+        seal.open_head_route_blob(&seal.seal_under(SealLabel::Head, &first)?)
+            .err(),
+        Some(HeadRouteError::Form(CarrierError::UnknownForm(0x01)))
+    );
+    let mut single = vec![0x00];
+    single.extend_from_slice(&record);
+    assert!(matches!(
+        seal.open_head_route_blob(&seal.seal_under(SealLabel::Head, &single)?)?,
+        HeadRouteRecord::Head(_)
+    ));
+    assert_eq!(
+        seal.open_head_route_blob(&seal.seal_under(SealLabel::Head, &[])?)
+            .err(),
+        Some(HeadRouteError::Form(CarrierError::Empty))
+    );
+    assert_eq!(
+        seal.open_head_route_blob(&seal.seal_under(SealLabel::Divergence, &[0x02])?)
+            .err(),
+        Some(HeadRouteError::Form(CarrierError::UnknownForm(0x02)))
+    );
+    Ok(())
+}
+
+/// A close notice's chunks open under no head-route label; its first blob
+/// reads as a close notice's first blob, which a close-notice read reads
+/// and a founding-evidence read refuses.
+#[test]
+fn close_notice_chunk_opens_under_no_head_route_label() -> TestResult {
+    let close = close_set()?;
+    let entry = signed_entry(genesis(), &[&close.operators[0], &close.operators[1]])?;
+    let notice = notice_with(
+        entry,
+        &vec![0x5a; MAX_RECORD_CHUNK_BYTES + 1_000],
+        close.assignments.clone(),
+    )?;
+    let key = fixture_key();
+    let seal = HeadRouteSeal::new(&key, genesis());
+    let PostedRecord::Chunked { first_blob, chunks } = (CarrierRecord::CloseNotice {
+        notice: &notice,
+        seal: &seal,
+    })
+    .post()?
+    else {
+        return Err("a notice past one blob was posted whole".into());
+    };
+    for chunk in &chunks {
+        assert_eq!(
+            seal.open_head_route_blob(&chunk.blob).err(),
+            Some(HeadRouteError::NoLabelOpens)
+        );
+    }
+    let HeadRouteRecord::CloseFirst(post) = seal.open_head_route_blob(&first_blob)? else {
+        return Err("a close notice's first blob read as another kind".into());
+    };
+    let check = close.check();
+    let read = CarrierRead::CloseNotice {
+        check: &check,
+        seal: &seal,
+    };
+    let ReadPost::First(first) = read.read_opened_post(post)? else {
+        return Err("a first blob read as a single blob".into());
+    };
+    assert_eq!(first.chunk_count(), 2);
+    let HeadRouteRecord::CloseFirst(post) = seal.open_head_route_blob(&first_blob)? else {
+        return Err("a close notice's first blob read as another kind".into());
+    };
+    let evidence_read = CarrierRead::FoundingEvidence {
+        check: &crate::context::record_carrier::testing::PassingCheck,
+        seal: &seal,
+    };
+    assert_eq!(
+        evidence_read.read_opened_post(post).err(),
+        Some(CarrierError::OtherKind {
+            posted: CarrierKind::CloseNotice,
+            read: CarrierKind::FoundingEvidence,
+        })
+    );
+    Ok(())
+}
