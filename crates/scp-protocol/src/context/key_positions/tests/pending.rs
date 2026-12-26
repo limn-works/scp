@@ -439,7 +439,7 @@ fn recovered_at_follows_the_head_chains_latest_recovery() -> TestResult {
         Some(recovery)
     );
 
-    let reseat = Reseat::new(7, 1, true)?;
+    let reseat = Reseat::new(7, 1, true, Some(3))?;
     set_reseat(&mut receivers, &prefix, reseat)?;
     let extended = lost.rotate(93)?;
     receivers.commit(&Commit::at(
@@ -504,8 +504,8 @@ fn a_contested_result_leaves_recovered_at_unchanged() -> TestResult {
     Ok(())
 }
 
-/// Writes `reseat` into both receivers' position for `identity`: the field
-/// a re-seat (SCP-403) sets, which no advance sets.
+/// Writes `reseat` into both receivers' position for `identity`, as a
+/// re-seat Commit's transition would.
 fn set_reseat(receivers: &mut Receivers, identity: &Identity, reseat: Reseat) -> TestResult {
     let key = identity.identifier.to_string();
     for positions in [&mut receivers.first, &mut receivers.second] {
@@ -539,7 +539,7 @@ fn a_recovery_at_the_same_seq_with_another_digest_moves_recovered_at() -> TestRe
         receivers.position(&prefix.identifier)?.recovered_at(),
         Some(RecoveredAt::new(5, 3, lost.head)?)
     );
-    set_reseat(&mut receivers, &prefix, Reseat::new(7, 1, true)?)?;
+    set_reseat(&mut receivers, &prefix, Reseat::new(7, 1, true, Some(3))?)?;
     receivers.commit(&Commit::at(
         8,
         &[prefix.identifier],

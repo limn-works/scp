@@ -74,7 +74,7 @@ pub use error::{
 };
 pub use own_device::{OwnDeviceCommit, check_own_device_commit};
 pub use position::{KeyPosition, PositionShape, RecoveredAt, Reseat};
-pub use reseat::check_reseat_per_recovery;
+pub use reseat::{PlacedLeaf, check_reseat_per_recovery};
 pub use standing::{AttestedKey, LeafStanding, StaleCause, installing_sequence};
 pub use tree::{EpochTree, EpochTreeFields, EpochTreeLeaf};
 
@@ -135,8 +135,17 @@ pub struct KeyPositions {
 /// ([`check_authority`], [`signer_leaf_is_current`]) read the positions at
 /// the Commit's sending epoch, a [`KeyPositions`], so a caller cannot pass
 /// one where the other belongs. [`Self::install_epoch`] is the one way from
-/// this type to the next epoch's [`KeyPositions`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// this type to the next epoch's [`KeyPositions`], and it consumes the
+/// value. The type is not `Clone`, so a caller cannot keep merged positions
+/// beside the installed ones and judge authority on them:
+///
+/// ```compile_fail,E0599
+/// use scp_protocol::context::key_positions::MergedPositions;
+/// fn keep(merged: &MergedPositions) -> MergedPositions {
+///     MergedPositions::clone(merged)
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
 #[must_use = "the merged positions become the next epoch's only through `install_epoch`"]
 pub struct MergedPositions {
     positions: KeyPositions,
@@ -144,6 +153,11 @@ pub struct MergedPositions {
     /// Add needs a proposer holding `member:invite` (§9.7.1, "Checks before
     /// the leaf check").
     reattached: BTreeSet<Identifier>,
+    /// Each identity whose `reseat` the Commit's transitions changed, with
+    /// its `reseat` after the advances and before those transitions: the
+    /// value "One re-seat per recovery" reads for the tree before the
+    /// Commit.
+    reseat_before: BTreeMap<Identifier, Option<Reseat>>,
 }
 
 impl MergedPositions {
@@ -171,6 +185,46 @@ impl MergedPositions {
     fn reattached(&self, identifier: &Identifier) -> bool {
         self.reattached.contains(identifier)
     }
+
+    /// `identifier`'s `reseat` after the Commit's advances and before its
+    /// `reseat` transitions.
+    fn reseat_before(&self, identifier: &Identifier) -> Option<Reseat> {
+        self.reseat_before.get(identifier).map_or_else(
+            || {
+                self.positions
+                    .position(identifier)
+                    .and_then(KeyPosition::reseat)
+            },
+            |before| *before,
+        )
+    }
+}
+
+/// A re-seat Commit's Add, as the `reseat` transitions read it (§9.7.1, "A
+/// newer request supersedes").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReseatPlacement<'a> {
+    /// The re-seated identity.
+    pub identifier: &'a Identifier,
+    /// The re-seat request's `request_seq`.
+    pub request_seq: u64,
+    /// The index, in the tree the Commit creates, at which the Add places
+    /// the new leaf.
+    pub leaf_index: u32,
+}
+
+/// What a Commit does to the tree's leaves, as the `reseat` transitions of
+/// §9.7.1 "A newer request supersedes" read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeafChanges<'a> {
+    /// The committer's leaf index in the sending epoch's tree.
+    pub committer_leaf_index: u32,
+    /// The leaf indices, in the sending epoch's tree, that the Commit's
+    /// Removes take. A replacement by `UpdatePath` or Update proposal keeps
+    /// its index and is no Remove.
+    pub removed: &'a [u32],
+    /// The re-seat the Commit carries, or `None`.
+    pub reseat: Option<ReseatPlacement<'a>>,
 }
 
 /// One Commit as the key positions read it: a flat input to
@@ -220,6 +274,8 @@ pub struct KeyPositionMerge<'a> {
     pub leaves: &'a [LeafOwner<'a>],
     /// The tree of the epoch the Commit creates.
     pub created_tree: &'a EpochTree,
+    /// What the Commit does to the tree's leaves.
+    pub leaf_changes: LeafChanges<'a>,
 }
 
 impl AppliedKeyPositions<'_> {

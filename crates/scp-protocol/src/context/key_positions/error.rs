@@ -291,6 +291,21 @@ pub enum KeyMergeError {
     /// A `MemberJoined` or `MemberReset` leaf's identity cannot be seated.
     #[error(transparent)]
     Seat(SeatError),
+    /// A re-seat names an identity whose position records no
+    /// `recovered_at`, so the re-seat names no recovery (§9.7.1, "A newer
+    /// request supersedes").
+    #[error("the re-seat of {identifier} names no recorded recovery")]
+    ReseatWithoutRecovery {
+        /// The re-seated identity.
+        identifier: Identifier,
+    },
+    /// A re-seat's `request_seq`, or the `count` it reaches, is above
+    /// 2^53 − 1 (`05-contexts.md` §5.13.3, "Key positions").
+    #[error("the re-seat of {identifier} records an integer above 2^53 - 1")]
+    ReseatUnsafeInteger {
+        /// The re-seated identity.
+        identifier: Identifier,
+    },
 }
 
 /// Why the identity a `MemberJoined` or `MemberReset` leaf names cannot be

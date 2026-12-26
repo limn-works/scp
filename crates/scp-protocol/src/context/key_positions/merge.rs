@@ -14,9 +14,11 @@ use scp_event_log::payload::Heads;
 
 use super::apply::{Epochs, rank, write_heads};
 use super::error::SeatError;
+use std::collections::BTreeMap;
+
 use super::{
-    AppliedKeyPositions, EpochTree, KeyMergeError, KeyPositionMerge, KeyPositions, MergedPositions,
-    held,
+    AppliedKeyPositions, EpochTree, KeyMergeError, KeyPositionMerge, KeyPositions, LeafChanges,
+    MergedPositions, Reseat, held,
 };
 use crate::context::leaf_owner::{KeyPositionLeaf, LeafOwner, SeatKind};
 
@@ -37,7 +39,9 @@ impl AppliedKeyPositions<'_> {
     /// 3. Each identity a `MemberJoined` or `MemberReset` leaf names is
     ///    seated, in leaf order (§9.7.1, "Checks before the leaf check" and
     ///    "What an Add or reset re-add of X records").
-    /// 4. The chain bytes of every position not held at the created epoch,
+    /// 4. The `reseat` transitions of §9.7.1 "A newer request supersedes"
+    ///    apply ([`LeafChanges`]).
+    /// 5. The chain bytes of every position not held at the created epoch,
     ///    under `created_tree`, are deleted, and every position keeps its
     ///    digests (§9.7.1, "Bytes follow the held set").
     ///
@@ -75,10 +79,12 @@ impl AppliedKeyPositions<'_> {
                 LeafOwner::Governance(_) | LeafOwner::KeyPositions(_) | LeafOwner::Unfolded(_) => {}
             }
         }
+        let reseat_before = positions.reseat_transitions(merge.leaf_changes)?;
         positions.release_unheld(merge.created_tree, self.created_epoch.get());
         Ok(MergedPositions {
             positions,
             reattached,
+            reseat_before,
         })
     }
 
@@ -196,5 +202,73 @@ impl KeyPositions {
                 entry.chains = None;
             }
         }
+    }
+}
+
+impl KeyPositions {
+    /// Applies the Commit's `reseat` transitions (§9.7.1, "A newer request
+    /// supersedes") and returns, for each identity whose `reseat` they
+    /// change, its value before them.
+    ///
+    /// For every recorded `reseat`: the Commit of the leaf at `leaf_index`
+    /// sets `open` false; a Remove of that leaf sets `leaf_index` to null,
+    /// unless the Commit is a re-seat of the same identity, whose Add sets
+    /// the field anew. A replacement is no Remove, so it keeps both. Then a
+    /// re-seat sets `request_seq`, adds 1 to `count`, sets `open` true and
+    /// records its Add's leaf index.
+    fn reseat_transitions(
+        &mut self,
+        changes: LeafChanges<'_>,
+    ) -> Result<BTreeMap<Identifier, Option<Reseat>>, KeyMergeError> {
+        let mut before = BTreeMap::new();
+        for entry in self.entries.values_mut() {
+            let position = &mut entry.position;
+            let Some(recorded) = position.reseat() else {
+                continue;
+            };
+            let identifier = *position.identifier();
+            let mut after = recorded;
+            if recorded.leaf_index() == Some(changes.committer_leaf_index) {
+                after = after.with_open(false);
+            }
+            let reseated_again = changes
+                .reseat
+                .is_some_and(|placement| *placement.identifier == identifier);
+            if !reseated_again
+                && recorded
+                    .leaf_index()
+                    .is_some_and(|index| changes.removed.contains(&index))
+            {
+                after = after.with_leaf_index(None);
+            }
+            if after != recorded {
+                before.insert(identifier, Some(recorded));
+                position.set_reseat(Some(after));
+            }
+        }
+        if let Some(placement) = changes.reseat {
+            let identifier = *placement.identifier;
+            let position = self
+                .entries
+                .get_mut(&identifier.to_string())
+                .map(|entry| &mut entry.position)
+                .filter(|position| position.recovered_at().is_some())
+                .ok_or(KeyMergeError::ReseatWithoutRecovery { identifier })?;
+            let prior = position.reseat();
+            let count = prior
+                .map_or(0, |reseat| reseat.count())
+                .checked_add(1)
+                .ok_or(KeyMergeError::ReseatUnsafeInteger { identifier })?;
+            let reseat = Reseat::new(
+                placement.request_seq,
+                count,
+                true,
+                Some(placement.leaf_index),
+            )
+            .map_err(|_| KeyMergeError::ReseatUnsafeInteger { identifier })?;
+            before.entry(identifier).or_insert(prior);
+            position.set_reseat(Some(reseat));
+        }
+        Ok(before)
     }
 }

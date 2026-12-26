@@ -38,8 +38,9 @@ use scp_event_log::{EventPayload, EventType};
 
 use super::{
     Adder, AttestedKey, CommitContents, Entry, EpochTree, KeyAdvanceError, KeyHistoryAdvance,
-    KeyMergeError, KeyPosition, KeyPositionCommit, KeyPositionMerge, KeyPositions, LeafEntry,
-    LeafEntryError, LeafEntryVerdict, LeafStanding, MergedPositions, SeatError, check_leaf_entry,
+    KeyMergeError, KeyPosition, KeyPositionCommit, KeyPositionMerge, KeyPositions, LeafChanges,
+    LeafEntry, LeafEntryError, LeafEntryVerdict, LeafStanding, MergedPositions, ReseatPlacement,
+    SeatError, check_leaf_entry,
 };
 use crate::context::governance::state::{GenesisGovernance, GovernanceState};
 use crate::context::governance::wire::{GovernanceBody, encode_action};
@@ -229,6 +230,11 @@ struct Commit {
     /// The Commit's sender leaf index: 1, the committer's, or 0, the context
     /// leaf's, for an executing Commit.
     sender_leaf_index: u32,
+    /// The leaf indices of the sending epoch's tree the Commit removes.
+    removed: Vec<u32>,
+    /// The re-seat the Commit carries: the identity, the request's
+    /// `request_seq`, and the new leaf's index.
+    reseat: Option<(Identifier, u64, u32)>,
 }
 
 impl Commit {
@@ -244,6 +250,8 @@ impl Commit {
             created: None,
             advances,
             sender_leaf_index: 1,
+            removed: Vec::new(),
+            reseat: None,
         }
     }
 }
@@ -427,6 +435,7 @@ fn unmerged(positions: &KeyPositions) -> MergedPositions {
     MergedPositions {
         positions: positions.clone(),
         reattached: BTreeSet::new(),
+        reseat_before: std::collections::BTreeMap::new(),
     }
 }
 
@@ -505,9 +514,22 @@ impl Receivers {
         let derived = first.derived_leaves().to_vec();
         let events = leaves(&derived, commit.committer)?;
         let owners: Vec<LeafOwner<'_>> = events.iter().map(classify_leaf).collect();
+        let reseat = commit
+            .reseat
+            .as_ref()
+            .map(|(identifier, request_seq, leaf_index)| ReseatPlacement {
+                identifier,
+                request_seq: *request_seq,
+                leaf_index: *leaf_index,
+            });
         let merge = KeyPositionMerge {
             leaves: &owners,
             created_tree: &created_tree,
+            leaf_changes: LeafChanges {
+                committer_leaf_index: commit.sender_leaf_index,
+                removed: &commit.removed,
+                reseat,
+            },
         };
         let (first, second) = match (first.merge(merge), second.merge(merge)) {
             (Ok(first), Ok(second)) => (first, second),
@@ -523,7 +545,19 @@ impl Receivers {
             let identifier = payload.identifier();
             assert_eq!(first.position(identifier), second.position(identifier));
         }
-        self.merged = (first.clone(), second.clone());
+        // The merged positions are not `Clone`: the leaf checks of a test
+        // read a second merge of the same Commit.
+        let again = |positions: &KeyPositions| -> TestResult<MergedPositions> {
+            let applied = positions
+                .apply_commit(input)
+                .map_err(|error| format!("{error:?}"))?;
+            Ok(applied.merge(merge).map_err(|error| format!("{error:?}"))?)
+        };
+        self.merged = (again(&self.first)?, again(&self.second)?);
+        assert_eq!(
+            self.merged.0, first,
+            "a second merge differs from the first"
+        );
         self.first = first.install_epoch();
         self.second = second.install_epoch();
         self.created_epoch = commit.epoch.saturating_add(1);

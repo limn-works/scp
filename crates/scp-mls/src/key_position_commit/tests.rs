@@ -36,7 +36,8 @@ use scp_protocol::context::governance::state::{GenesisGovernance, GovernanceStat
 use scp_protocol::context::governance::wire::GovernanceBody;
 use scp_protocol::context::key_positions::{
     CommitContents, EpochTree, EpochTreeFields, EpochTreeLeaf, KeyHistoryAdvance,
-    KeyPositionCommit, KeyPositionMerge, KeyPositions, MAX_KEY_ADVANCE_BYTES_PER_COMMIT,
+    KeyPositionCommit, KeyPositionMerge, KeyPositions, LeafChanges,
+    MAX_KEY_ADVANCE_BYTES_PER_COMMIT,
 };
 use scp_protocol::context::leaf_owner::{LeafOwner, classify_leaf};
 use scp_protocol::context::outlets::OutletRegistrationPolicy;
@@ -404,6 +405,11 @@ impl Committer {
         let merged = applied.merge(KeyPositionMerge {
             leaves: &owners,
             created_tree: &self.tree,
+            leaf_changes: LeafChanges {
+                committer_leaf_index: 0,
+                removed: &[],
+                reseat: None,
+            },
         })?;
         let block_leaves = match leaves {
             BlockLeaves::Derived => recorded.iter().map(|leaf| leaf.encode().to_vec()).collect(),
@@ -1283,6 +1289,11 @@ fn receive_and_merge(
         let merged = applied.merge(KeyPositionMerge {
             leaves: &owners,
             created_tree: &tree,
+            leaf_changes: LeafChanges {
+                committer_leaf_index: staged.sender_leaf_index().u32(),
+                removed: &[],
+                reseat: None,
+            },
         })?;
         staged.merge(receiver)?;
         let committed_hash = receiver
