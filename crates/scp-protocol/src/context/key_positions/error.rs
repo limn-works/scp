@@ -322,6 +322,14 @@ pub enum SeatError {
         /// The identity.
         identifier: Identifier,
     },
+    /// A reset re-add of an identity whose position has `presented` tips:
+    /// a Commit that seats them is an Add (§9.7.1, "Checks before the leaf
+    /// check": "When `presented` is non-empty, the Commit is an Add").
+    #[error("a reset re-add of {identifier}, whose position has presented tips")]
+    ResetWithPresented {
+        /// The identity.
+        identifier: Identifier,
+    },
     /// This member keeps none of the position's chain bytes, so seating
     /// would make a position held without them.
     #[error("the chain bytes of {identifier}'s position are absent")]
