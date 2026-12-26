@@ -19,7 +19,7 @@ use crate::context::leaf_owner::{KeyPositionLeaf, LeafOwner, SeatKind};
 
 impl AppliedKeyPositions<'_> {
     /// Merges the Commit: the only path from [`super::KeyPositions::apply_commit`]'s
-    /// result to the next [`KeyPositions`]. SCP-404 runs it for every
+    /// result to the next [`KeyPositions`]. SCP-406 runs it for every
     /// Commit, one with no advance included.
     ///
     /// In order:
@@ -38,7 +38,7 @@ impl AppliedKeyPositions<'_> {
     ///    digests (§9.7.1, "Bytes follow the held set").
     ///
     /// The leaf envelope's `sequence`, `prev_hash`, `signing_key_id` and
-    /// signature are checked by SCP-335 and SCP-336's verifier, which SCP-404
+    /// signature are checked by SCP-335 and SCP-336's verifier, which SCP-406
     /// runs on the same leaves.
     ///
     /// # Errors

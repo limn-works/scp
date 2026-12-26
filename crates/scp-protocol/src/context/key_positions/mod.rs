@@ -29,7 +29,12 @@
 //! `StagedGovernanceCommit::commit_contents`) and packs a sender's advances
 //! (`commit_key_positions`). The Commit dispatch path that calls these
 //! functions, fills the two [`EpochTree`]s and the [`LeafOwner`]s a received
-//! Commit needs, and calls the committer on the sender side is SCP-404.
+//! Commit needs, and calls the committer on the sender side is SCP-406.
+//!
+//! Every leaf check reads the positions and a leaf's attested key
+//! ([`AttestedKey`]), which SCP-405 decodes from the `0xFF03` body:
+//! [`KeyPositions::leaf_standing`] gives a leaf's standing (§9.7.1,
+//! "Current").
 
 mod advance;
 mod apply;
@@ -37,6 +42,7 @@ mod classes;
 mod error;
 mod merge;
 mod position;
+mod standing;
 mod tree;
 
 use std::collections::BTreeMap;
@@ -54,6 +60,7 @@ pub use error::{
     KeyMergeError, SeatError,
 };
 pub use position::{KeyPosition, PositionShape, RecoveredAt, Reseat};
+pub use standing::{AttestedKey, LeafStanding, StaleCause, installing_sequence};
 pub use tree::{EpochTree, EpochTreeFields, EpochTreeLeaf};
 
 use crate::context::governance::state::GovernanceState;

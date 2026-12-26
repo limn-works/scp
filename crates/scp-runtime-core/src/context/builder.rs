@@ -1194,7 +1194,7 @@ pub(crate) async fn create_context(
             // (spec §5.13.3 "Key positions"). The creator is a `did:dht`
             // identity with no key-event log, and `KeyPositions` records only
             // key-event identities, so the founding holds no position.
-            // Stub — see SCP-404
+            // Stub — see SCP-406
             let key_positions = scp_protocol::context::key_positions::KeyPositions::default();
             let context_extension =
                 ScpContextExtension::for_root(scp_protocol::context::ScpContextGenesis {

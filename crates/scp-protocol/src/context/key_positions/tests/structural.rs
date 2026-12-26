@@ -36,7 +36,7 @@ const DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/context/key_po
 
 /// The external items the verifier may name, each a whole-segment prefix of
 /// a path that names the item or one of its associated items.
-const ITEMS: [&str; 40] = [
+const ITEMS: [&str; 47] = [
     // The governance state that decides the committer's grant, and the
     // decoded block the class check reads.
     "crate::context::governance::state::GovernanceState",
@@ -56,6 +56,13 @@ const ITEMS: [&str; 40] = [
     "crate::node::key_events::KeyEventFrameError",
     "crate::node::key_events::decode_key_event_frame",
     "scp_did::Identifier",
+    // The key state a leaf's standing reads at the head (§9.7.1, "The
+    // leaf-key rule"; SCP-402).
+    "scp_did::EntryRole",
+    "scp_did::KeyAlgorithm",
+    "scp_did::KeyCondition",
+    "scp_did::KeyState",
+    "scp_did::StandingCommitment",
     "scp_event_log::EventType",
     "scp_event_log::leaf::Actor",
     "scp_event_log::payload::HeadPair",
@@ -75,6 +82,9 @@ const ITEMS: [&str; 40] = [
     "scp_kel::ValidatedChain",
     "scp_kel::resolve_set",
     "scp_kel::validate_entry",
+    // R8's key state at a chain position, which standing reads.
+    "scp_kel::key_state_at",
+    "scp_kel::replay",
     "std::collections::BTreeMap",
     "std::collections::BTreeSet",
     "std::sync::Arc",

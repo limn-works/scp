@@ -50,7 +50,7 @@ struct CommitView<'c> {
 impl KeyPositions {
     /// Applies one Commit's `KeyHistoryAdvance`s in proposal order, each
     /// against the position the advances before it left (§9.7.1). `self` is
-    /// unchanged, so a refused Commit leaves nothing behind. SCP-404 runs it
+    /// unchanged, so a refused Commit leaves nothing behind. SCP-406 runs it
     /// for every Commit, one with no advance included, and merges the result
     /// with [`AppliedKeyPositions::merge`].
     ///

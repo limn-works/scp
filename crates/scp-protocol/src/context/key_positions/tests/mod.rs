@@ -18,6 +18,8 @@ mod advance;
 mod classes;
 mod merge;
 mod pending;
+mod signatures;
+mod standing;
 mod structural;
 mod vectors;
 
@@ -31,8 +33,9 @@ use scp_event_log::payload::{
 use scp_event_log::{EventPayload, EventType};
 
 use super::{
-    CommitContents, Entry, EpochTree, KeyAdvanceError, KeyHistoryAdvance, KeyMergeError,
-    KeyPosition, KeyPositionCommit, KeyPositionMerge, KeyPositions, SeatError,
+    AttestedKey, CommitContents, Entry, EpochTree, KeyAdvanceError, KeyHistoryAdvance,
+    KeyMergeError, KeyPosition, KeyPositionCommit, KeyPositionMerge, KeyPositions, LeafStanding,
+    SeatError,
 };
 use crate::context::governance::state::{GenesisGovernance, GovernanceState};
 use crate::context::governance::wire::{GovernanceBody, encode_action};
@@ -42,7 +45,7 @@ use crate::context::outlets::OutletRegistrationPolicy;
 use crate::context::params::MemoryScope;
 use crate::context::roles::{Capability, CapabilityCeiling, RoleDefinition};
 use crate::node::key_events::encode_key_event_frame;
-use crate::test_kel::{Identity, TestResult, incept};
+use crate::test_kel::{Identity, TestResult, incept, point};
 
 /// Every [`EventType`] variant. The macro also builds a `match` over the
 /// same names with no catch-all arm, so a variant missing from the list does
@@ -628,5 +631,59 @@ impl Receivers {
     /// The first receiver's `key_positions_hash`; the second's differs by W.
     fn hash(&self) -> [u8; 32] {
         self.first.hash()
+    }
+}
+
+/// The `active_key_algorithm` byte of ECDSA P-256 with SHA-256 (§9.18.17).
+const P256: u8 = 0x01;
+
+/// The attested key of a leaf of `identifier` under `key`, attested with
+/// algorithm `0x01`.
+const fn attested<'a>(identifier: &'a Identifier, key: &'a [u8; 33]) -> AttestedKey<'a> {
+    AttestedKey {
+        identifier,
+        active_key: key,
+        active_key_algorithm: P256,
+    }
+}
+
+/// The compressed points of `seeds`, the keys a test's leaves name.
+fn points<const N: usize>(seeds: [u8; N]) -> [[u8; 33]; N] {
+    seeds.map(point)
+}
+
+/// Receivers that hold `identity`'s log as its position, staged at epoch 1
+/// by [`committer`] and seated by an Add in epoch 2: the identity holds a
+/// leaf, its staging is cleared, and the created epoch is 3.
+fn held_by(identity: &Identity) -> TestResult<Receivers> {
+    let mut receivers = Receivers::new()?;
+    receivers.commit(&Commit::at(1, &[], vec![tail(identity, 0)?]))?;
+    receivers.seat(&identity.identifier)?;
+    Ok(receivers)
+}
+
+impl Receivers {
+    /// The tree the last merged Commit created, with [`committer`] at leaf
+    /// index 1.
+    fn created_tree(&self) -> EpochTree {
+        tree_of(committer(), &self.created_holders)
+    }
+
+    /// The standing both receivers give `key` in the epoch and tree the last
+    /// merged Commit created. Asserts that the two agree.
+    fn standing(&self, key: AttestedKey<'_>) -> LeafStanding {
+        self.standing_in(key, &self.created_tree(), self.created_epoch)
+    }
+
+    /// The standing both receivers give `key` in `epoch`, whose tree is
+    /// `tree`. Asserts that the two agree.
+    fn standing_in(&self, key: AttestedKey<'_>, tree: &EpochTree, epoch: u64) -> LeafStanding {
+        let first = self.first.leaf_standing(key, tree, epoch);
+        assert_eq!(
+            first,
+            self.second.leaf_standing(key, tree, epoch),
+            "the two receivers judge the leaf differently"
+        );
+        first
     }
 }

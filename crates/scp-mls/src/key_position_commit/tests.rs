@@ -13,7 +13,7 @@
 //! `RequiredCapabilities` is the production founding list. The groups' leaves
 //! name `did:dht` identities, which key positions do not record, so every
 //! `EpochTree` here is built from test identifiers by leaf index; the
-//! dispatch path that fills the trees from the tree itself is SCP-404's.
+//! dispatch path that fills the trees from the tree itself is SCP-406's.
 
 use std::cell::RefCell;
 
