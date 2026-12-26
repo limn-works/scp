@@ -459,10 +459,13 @@ pub(super) fn decode_service_records(
 // Per-operator branch bound (`scp:nls:`, and `scp:cad:` when it lands)
 // ---------------------------------------------------------------------------
 
+/// A branch's key: the signing operator and its host key.
+pub(super) type BranchKey = (Identifier, [u8; 33]);
+
 /// One record a kind holds under one signing key: a candidate for the
 /// branch that key opens at the routing id (§9.10.12 "Per-operator branch
 /// bound").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BranchRecord {
     /// The operator whose host key signed.
     pub(super) operator: Identifier,
@@ -475,6 +478,31 @@ pub(super) struct BranchRecord {
     pub(super) admission: u64,
     /// The record's `blob_id`.
     pub(super) blob_id: [u8; 32],
+    /// The record digest its `record_sig`s sign (`node_list_digest` for
+    /// `scp:nls:`).
+    pub(super) record_digest: [u8; 32],
+    /// The (operator, host key) signers of every `record_sig` the record
+    /// carries.
+    pub(super) signers: BTreeSet<BranchKey>,
+}
+
+impl BranchRecord {
+    const fn key(&self) -> BranchKey {
+        (self.operator, self.host_key)
+    }
+}
+
+/// Whether `candidate` takes `best`'s place on their branch: a higher
+/// sequence, or one sequence and one record digest with a signer set that
+/// strictly contains `best`'s (§9.10.12 "Per-operator branch bound", the tie
+/// rule). A party with no key can strip `record_sig`s from a frame but
+/// cannot add one, so a stripped copy never takes the full frame's place.
+fn displaces(candidate: &BranchRecord, best: &BranchRecord) -> bool {
+    candidate.sequence > best.sequence
+        || (candidate.sequence == best.sequence
+            && candidate.record_digest == best.record_digest
+            && candidate.signers.len() > best.signers.len()
+            && candidate.signers.is_superset(&best.signers))
 }
 
 /// Whether `chain`'s head lists `host_key` `Current` in a host role.
@@ -486,63 +514,75 @@ fn host_current_at_head(chain: &RetainedChain, host_key: &[u8; 33]) -> bool {
     })
 }
 
-/// The records the per-operator branch bound keeps among `records`, with
-/// `chains` the chains the node retains per operator.
+/// The indices of `operator`'s retained chains at whose head `host_key` is
+/// `Current` in a host role: the chains a branch under that key counts
+/// against.
+pub(super) fn listing_chains(
+    chains: &BTreeMap<Identifier, Vec<RetainedChain>>,
+    operator: &Identifier,
+    host_key: &[u8; 33],
+) -> Vec<usize> {
+    chains.get(operator).map_or_else(Vec::new, |held| {
+        held.iter()
+            .enumerate()
+            .filter(|(_, chain)| host_current_at_head(chain, host_key))
+            .map(|(at, _)| at)
+            .collect()
+    })
+}
+
+/// The records the per-operator branch bound keeps, from `held`, the branch
+/// records of the records the node holds at the routing id, and `arriving`,
+/// the arriving record's, with `chains` the chains the node retains per
+/// operator.
 ///
-/// Per (operator, host key), the branch's record is the highest-sequence
-/// one, and of two at one sequence the one admitted first. A branch counts
-/// against each chain of its operator at whose head its host key is
-/// `Current` in a host role, and branches are taken in the order they were
-/// first held: a branch is kept only when one such chain counts fewer than
-/// [`MAX_ADDRESS_BRANCHES_PER_OPERATOR`] branches, and a branch whose host
-/// key no such chain lists is dropped. A record is kept when one of its
-/// branches keeps it. The arriving record carries the highest admission
-/// counter, so a branch it opens is taken last and is the one the bound
-/// refuses.
+/// Per (operator, host key), the branch's record is the one
+/// [`displaces`] leaves standing when the branch's records are read in
+/// admission order, the arriving record last. A branch `held` names is kept
+/// while one chain of its operator lists its host key `Current` in a host
+/// role, whatever the chains count, because the bound applies only to a
+/// new branch. A branch only `arriving` names is kept only when one such
+/// chain counts fewer than [`MAX_ADDRESS_BRANCHES_PER_OPERATOR`] branches
+/// after the held branches are counted. A branch counts against each chain
+/// that lists its key, and a branch no chain lists is dropped. A record is
+/// kept when one of its branches keeps it.
 pub(super) fn select_branches(
-    records: &[BranchRecord],
+    held: &[BranchRecord],
+    arriving: &[BranchRecord],
     chains: &BTreeMap<Identifier, Vec<RetainedChain>>,
 ) -> BTreeSet<[u8; 32]> {
-    // (operator, host key) -> (first admission, best record).
-    let mut branches: BTreeMap<(Identifier, [u8; 33]), (u64, BranchRecord)> = BTreeMap::new();
-    for record in records {
-        branches
-            .entry((record.operator, record.host_key))
-            .and_modify(|(first, best)| {
-                *first = (*first).min(record.admission);
-                let wins = record.sequence > best.sequence
-                    || (record.sequence == best.sequence && record.admission < best.admission);
-                if wins {
-                    *best = *record;
-                }
-            })
-            .or_insert((record.admission, *record));
+    let held_keys: BTreeSet<BranchKey> = held.iter().map(BranchRecord::key).collect();
+    let mut in_order: Vec<&BranchRecord> = held.iter().collect();
+    in_order.sort_unstable_by_key(|record| (record.admission, record.blob_id));
+    let mut best: BTreeMap<BranchKey, &BranchRecord> = BTreeMap::new();
+    for record in in_order.into_iter().chain(arriving) {
+        let standing = best.entry(record.key()).or_insert(record);
+        if displaces(record, standing) {
+            *standing = record;
+        }
     }
-    let mut ordered: Vec<(u64, BranchRecord)> = branches.into_values().collect();
-    ordered.sort_unstable_by_key(|(first, best)| (*first, best.operator, best.host_key));
+    let (held_branches, new_branches): (Vec<_>, Vec<_>) = best
+        .into_iter()
+        .partition(|(key, _)| held_keys.contains(key));
     let mut counts: BTreeMap<(Identifier, usize), usize> = BTreeMap::new();
     let mut kept = BTreeSet::new();
-    for (_, best) in ordered {
-        let Some(operator_chains) = chains.get(&best.operator) else {
-            continue;
-        };
-        let listing: Vec<usize> = operator_chains
-            .iter()
-            .enumerate()
-            .filter(|(_, chain)| host_current_at_head(chain, &best.host_key))
-            .map(|(at, _)| at)
-            .collect();
+    for (bounded, (_, record)) in held_branches
+        .into_iter()
+        .map(|branch| (false, branch))
+        .chain(new_branches.into_iter().map(|branch| (true, branch)))
+    {
+        let listing = listing_chains(chains, &record.operator, &record.host_key);
         let room = listing.iter().any(|at| {
-            counts.get(&(best.operator, *at)).copied().unwrap_or(0)
+            counts.get(&(record.operator, *at)).copied().unwrap_or(0)
                 < MAX_ADDRESS_BRANCHES_PER_OPERATOR
         });
-        if !room {
+        if listing.is_empty() || (bounded && !room) {
             continue;
         }
         for at in listing {
-            *counts.entry((best.operator, at)).or_insert(0) += 1;
+            *counts.entry((record.operator, at)).or_insert(0) += 1;
         }
-        kept.insert(best.blob_id);
+        kept.insert(record.blob_id);
     }
     kept
 }
@@ -574,6 +614,12 @@ pub(super) fn node_list_branches(
             sequence: record.sequence(),
             admission,
             blob_id,
+            record_digest: record.node_list_digest(),
+            signers: record
+                .record_sigs()
+                .iter()
+                .map(|sig| (sig.operator, sig.host_key))
+                .collect(),
         })
 }
 

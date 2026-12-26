@@ -1305,8 +1305,9 @@ async fn a_delete_racing_an_admission_leaves_the_retained_record() {
 // scp:nls: (`09-security-model.md` §9.6.3, §9.10.12)
 // ---------------------------------------------------------------------------
 
-/// A context operator whose inception lists `host_count` host pairs, each
-/// `Current`, beside a 1-of-1 root and one `#active` key.
+/// A context operator holding `host_count` host pairs, in ascending order of
+/// host key, whose inception lists the first `listed` of them `Current`
+/// beside a 1-of-1 root and one `#active` key.
 struct Operator {
     root: P256SecretKey,
     active: P256SecretKey,
@@ -1318,22 +1319,27 @@ struct Operator {
 
 impl Operator {
     fn new(seed: u8, host_count: u8) -> Self {
+        Self::listing(seed, host_count, usize::from(host_count))
+    }
+
+    fn listing(seed: u8, host_count: u8, listed: usize) -> Self {
         let root = key(seed);
         let active = key(seed.wrapping_add(1));
         let next = key(seed.wrapping_add(2));
-        let hosts: Vec<(P256SecretKey, [u8; 33])> = (0..host_count)
+        let mut hosts: Vec<(P256SecretKey, [u8; 33])> = (0..host_count)
             .map(|i| {
                 let host = key(seed.wrapping_add(3 + 2 * i));
                 let wrap = point(&key(seed.wrapping_add(4 + 2 * i)));
                 (host, wrap)
             })
             .collect();
+        hosts.sort_by_key(|(host, _)| point(host));
         let mut keys = vec![
             entry(point(&root), EntryRole::RootMember),
             entry(point(&active), EntryRole::Active),
         ];
         keys.extend(
-            hosts
+            hosts[..listed]
                 .iter()
                 .map(|(host, wrap)| entry(point(host), EntryRole::Host { wrap_key: *wrap })),
         );
@@ -1377,6 +1383,30 @@ impl Operator {
     /// The inception's key-event frame.
     fn inception_frame(&self) -> Vec<u8> {
         encode_key_event_frame(&self.id, 0, &[self.inception.unit.as_slice()]).unwrap()
+    }
+
+    /// A key-event frame of a `KeyState` at sequence 1 whose key state is
+    /// the inception's with `added` appended: two calls with different
+    /// entries give two forks.
+    fn extend_frame(&self, added: &[KeyEntry]) -> Vec<u8> {
+        let mut snapshot = self.snapshot.clone();
+        snapshot.keys.extend_from_slice(added);
+        let preimage = EventPreimage::key_state(KeyStateFields {
+            identifier: self.id,
+            sequence: 1,
+            predecessor_digest: self.inception.digest,
+            root_group: root_group(),
+            key_state: snapshot,
+            seals: Vec::new(),
+        });
+        let (unit, _, _) = signed_event(&preimage, &self.root);
+        encode_key_event_frame(&self.id, 1, &[unit.as_slice()]).unwrap()
+    }
+
+    /// The `Current` host entry of host pair `at`.
+    fn host_entry(&self, at: usize) -> KeyEntry {
+        let (host, wrap) = &self.hosts[at];
+        entry(point(host), EntryRole::Host { wrap_key: *wrap })
     }
 
     /// A key-event frame of a `KeyState` at sequence 1 that installs a new
@@ -2189,4 +2219,350 @@ async fn nls_full_retained_class_refuses_with_5001_and_leaves_ttl_writes() {
     );
     assert_eq!(client.ttl(routing, b"a ttl blob".to_vec()).await, Reply::Ok);
     assert_eq!(client.query(routing).await.len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// scp:nls: the tie rule, held branches and the check order
+// ---------------------------------------------------------------------------
+
+/// Three operators with one host pair each, a context over all three, and a
+/// node holding all three logs.
+struct ThreeOperators {
+    ops: [Operator; 3],
+    context: NodeListContext,
+    node: Direct,
+}
+
+impl ThreeOperators {
+    async fn new() -> Self {
+        let ops = [
+            Operator::new(0x50, 1),
+            Operator::new(0x70, 1),
+            Operator::new(0x90, 1),
+        ];
+        let context = NodeListContext::new(&[&ops[0], &ops[1], &ops[2]]);
+        let node = Direct::new(terms(QuotaLimits::UNBOUNDED));
+        for operator in &ops {
+            assert_eq!(
+                node.retain(operator.did_routing(), operator.inception_frame())
+                    .await,
+                Reply::Ok
+            );
+        }
+        Self { ops, context, node }
+    }
+
+    const fn signer(&self, at: usize) -> Signer<'_> {
+        Signer {
+            operator: &self.ops[at],
+            host: 0,
+        }
+    }
+
+    /// The record at `sequence` naming `url` that carries the assignments
+    /// of operators `carried` and is signed by operators `signing` only:
+    /// every choice of `signing` over one `carried` has one
+    /// `node_list_digest`.
+    fn frame(&self, sequence: u64, url: &str, carried: &[usize], signing: &[usize]) -> Vec<u8> {
+        let assignments = carried
+            .iter()
+            .map(|at| {
+                self.context
+                    .assignment(&self.signer(*at), &self.ops[*at].active)
+            })
+            .collect();
+        let signers: Vec<Signer<'_>> = signing.iter().map(|at| self.signer(*at)).collect();
+        self.context.signed(sequence, url, assignments, &signers)
+    }
+
+    async fn retain(&self, blob: Vec<u8>) -> Reply {
+        self.node.retain(self.context.routing(), blob).await
+    }
+
+    async fn held(&self) -> Vec<Vec<u8>> {
+        sorted(self.node.held(self.context.routing()).await)
+    }
+}
+
+/// F1: two single-signer copies cut from a record that operators 0 and 1
+/// sign arrive first, then the full record. The full record's signer set
+/// strictly contains each copy's at one `node_list_digest`, so it takes
+/// both branches, and the node serves it alone and deletes both copies
+/// (§9.10.12 "Per-operator branch bound", the tie rule).
+///
+/// Mutant (run, then restored): the superset comparison removed, so the
+/// held-earliest copies keep both branches and the full record is refused.
+#[tokio::test]
+async fn nls_full_record_displaces_its_stripped_copies() {
+    let world = ThreeOperators::new().await;
+    let full = world.frame(1, URL, &[0, 1], &[0, 1]);
+    assert_eq!(
+        world.retain(world.frame(1, URL, &[0, 1], &[0])).await,
+        Reply::Ok
+    );
+    assert_eq!(
+        world.retain(world.frame(1, URL, &[0, 1], &[1])).await,
+        Reply::Ok
+    );
+    assert_eq!(world.retain(full.clone()).await, Reply::Ok);
+    assert_eq!(world.held().await, vec![full]);
+}
+
+/// F1: the full record first, then a copy carrying one of its signatures:
+/// the copy's signer set does not contain the full record's, so the copy
+/// is refused with `4040` and the full record stays.
+#[tokio::test]
+async fn nls_stripped_copy_after_the_full_record_is_refused() {
+    let world = ThreeOperators::new().await;
+    let full = world.frame(1, URL, &[0, 1], &[0, 1]);
+    assert_eq!(world.retain(full.clone()).await, Reply::Ok);
+    assert_eq!(
+        world.retain(world.frame(1, URL, &[0, 1], &[0])).await,
+        Reply::Err(code::DID_RECORD_REJECTED)
+    );
+    assert_eq!(world.held().await, vec![full]);
+}
+
+/// F1: two frames of one digest whose signer sets do not nest, {0, 1} and
+/// then {0, 2}: the earlier keeps operator 0's branch, and the later is
+/// kept by operator 2's branch, so the node serves both.
+#[tokio::test]
+async fn nls_incomparable_signer_sets_each_keep_a_branch() {
+    let world = ThreeOperators::new().await;
+    let first = world.frame(1, URL, &[0, 1, 2], &[0, 1]);
+    let second = world.frame(1, URL, &[0, 1, 2], &[0, 2]);
+    assert_eq!(world.retain(first.clone()).await, Reply::Ok);
+    assert_eq!(world.retain(second.clone()).await, Reply::Ok);
+    assert_eq!(world.held().await, sorted(vec![first, second]));
+}
+
+/// F1: two records of different digests at one sequence, the later signed
+/// by a strict superset of the earlier's signers: on operator 0's branch
+/// the earlier stays, because the tie rule compares signer sets only at one
+/// digest, and the later is kept by operator 1's branch.
+///
+/// Mutant (run, then restored): the digest comparison removed from the tie
+/// rule, so the later takes operator 0's branch and the earlier is deleted.
+#[tokio::test]
+async fn nls_two_digests_at_one_sequence_keep_the_first_admitted() {
+    let world = ThreeOperators::new().await;
+    let first = world.frame(1, "wss://first.example.com/scp/v1", &[0], &[0]);
+    let second = world.frame(1, "wss://second.example.com/scp/v1", &[0, 1], &[0, 1]);
+    assert_eq!(world.retain(first.clone()).await, Reply::Ok);
+    assert_eq!(world.retain(second.clone()).await, Reply::Ok);
+    assert_eq!(world.held().await, sorted(vec![first, second]));
+}
+
+/// F2: the bound never evicts a branch the node holds. Operator A's log
+/// forks at sequence 1: chain C1 lists host key X (A's lowest host key)
+/// `Current`, and chain C2 lists X and the host keys a, b, c and d. Records
+/// under a, b, c and d fill C2; X's record is kept because C1 has room;
+/// a moves to sequence 2; an unrelated write moves b to sequence 2; and a
+/// still holds its branch, and a later record under a is admitted
+/// (§9.10.12 "Per-operator branch bound": the node keeps a *new* branch
+/// only when one such chain has room).
+///
+/// Mutant (run, then restored): the room check applied to held branches
+/// too, so a branch C2 has no room for is dropped at the next write.
+#[tokio::test]
+async fn nls_bound_never_evicts_a_held_branch_on_a_forked_log() {
+    let a = Operator::listing(0x50, 5, 1);
+    let context = NodeListContext::new(&[&a]);
+    let node = Direct::new(terms(QuotaLimits::UNBOUNDED));
+    assert_eq!(
+        node.retain(a.did_routing(), a.inception_frame()).await,
+        Reply::Ok
+    );
+    let unrelated = entry(
+        point(&key(0xE5)),
+        EntryRole::Host {
+            wrap_key: point(&key(0xE6)),
+        },
+    );
+    let c1 = a.extend_frame(&[unrelated]);
+    let c2 = a.extend_frame(&(1..5).map(|at| a.host_entry(at)).collect::<Vec<_>>());
+    for fork in [c1, c2] {
+        assert_eq!(node.retain(a.did_routing(), fork).await, Reply::Ok);
+    }
+    let record = |sequence: u64, host: usize| {
+        context.record(sequence, URL, &[Signer { operator: &a, host }])
+    };
+    let routing = context.routing();
+    for host in 1..5 {
+        assert_eq!(
+            node.retain(routing, record(1, host)).await,
+            Reply::Ok,
+            "host {host}"
+        );
+    }
+    assert_eq!(node.retain(routing, record(1, 0)).await, Reply::Ok);
+    assert_eq!(node.retain(routing, record(2, 1)).await, Reply::Ok);
+    assert_eq!(node.retain(routing, record(2, 2)).await, Reply::Ok);
+    assert_eq!(
+        sorted(node.held(routing).await),
+        sorted(vec![
+            record(2, 1),
+            record(2, 2),
+            record(1, 3),
+            record(1, 4),
+            record(1, 0)
+        ])
+    );
+    assert_eq!(node.retain(routing, record(3, 1)).await, Reply::Ok);
+    assert_eq!(
+        sorted(node.held(routing).await),
+        sorted(vec![
+            record(3, 1),
+            record(2, 2),
+            record(1, 3),
+            record(1, 4),
+            record(1, 0)
+        ])
+    );
+}
+
+/// A blob store that counts the queries at a set of routing ids: here, the
+/// `scp:did:` routing ids whose frames make up the key-event logs.
+struct CountingStorage {
+    inner: InMemoryBlobStorage,
+    watched: Vec<[u8; 32]>,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingStorage {
+    fn reads(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl BlobStorage for CountingStorage {
+    async fn store(
+        &self,
+        routing_id: [u8; 32],
+        blob_id: [u8; 32],
+        recipient_hint: Option<[u8; 32]>,
+        lifetime: StoredLifetime,
+        blob: Vec<u8>,
+    ) -> Result<StoredBlob, StorageError> {
+        self.inner
+            .store(routing_id, blob_id, recipient_hint, lifetime, blob)
+            .await
+    }
+
+    async fn get(&self, blob_id: &[u8; 32]) -> Result<Option<StoredBlob>, StorageError> {
+        self.inner.get(blob_id).await
+    }
+
+    async fn query(
+        &self,
+        routing_id: &[u8; 32],
+        cursor: QueryCursor,
+        filter: LifetimeFilter,
+        limit: u32,
+    ) -> Result<Vec<StoredBlob>, StorageError> {
+        if self.watched.contains(routing_id) {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.inner.query(routing_id, cursor, filter, limit).await
+    }
+
+    async fn delete(&self, blob_id: &[u8; 32]) -> Result<bool, StorageError> {
+        self.inner.delete(blob_id).await
+    }
+
+    async fn purge_expired(&self) -> Result<usize, StorageError> {
+        self.inner.purge_expired().await
+    }
+
+    async fn count(&self) -> Result<usize, StorageError> {
+        self.inner.count().await
+    }
+}
+
+/// F3: a frame with no `record_sig`, and a frame with no assignment whose
+/// one `record_sig` no assignment names, are refused with `4040` before the
+/// node reads any key-event log: a store that counts queries at the
+/// operators' `scp:did:` routing ids counts none.
+///
+/// Mutant (run, then restored): the logs loaded before the checks that read
+/// nothing, so the store counts a read.
+#[tokio::test]
+async fn nls_refuses_an_unsigned_or_unassigned_frame_before_reading_a_log() {
+    let world = NodeListWorld::new().await;
+    let counting = Arc::new(CountingStorage {
+        inner: InMemoryBlobStorage::with_clock(Arc::new(|| FIXED_NOW)),
+        watched: vec![world.a.did_routing(), world.b.did_routing()],
+        reads: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let node = Direct::over(counting.clone(), terms(QuotaLimits::UNBOUNDED));
+    for operator in [&world.a, &world.b] {
+        assert_eq!(
+            node.retain(operator.did_routing(), operator.inception_frame())
+                .await,
+            Reply::Ok
+        );
+    }
+    let before = counting.reads();
+    let a = Signer {
+        operator: &world.a,
+        host: 0,
+    };
+    let assignment = world.context.assignment(&a, &world.a.active);
+    let unsigned = world.context.signed(1, URL, vec![assignment], &[]);
+    let unassigned = world.context.signed(1, URL, Vec::new(), &[a]);
+    for frame in [unsigned, unassigned] {
+        assert_eq!(
+            node.retain(world.context.routing(), frame).await,
+            Reply::Err(code::DID_RECORD_REJECTED)
+        );
+    }
+    assert_eq!(counting.reads(), before);
+    assert!(node.held(world.context.routing()).await.is_empty());
+}
+
+impl NodeListWorld {
+    /// The refusal message `blob` is answered with at the routing id.
+    async fn refusal(&self, blob: Vec<u8>) -> String {
+        match self
+            .node
+            .store
+            .admit(&*self.node.storage, publish(self.context.routing(), blob))
+            .await
+        {
+            Ok(_) => panic!("the record was admitted"),
+            Err(refusal) => {
+                assert_eq!(refusal.code(), code::DID_RECORD_REJECTED);
+                refusal.msg().to_owned()
+            }
+        }
+    }
+}
+
+/// F5: a record the selection drops is refused with `4040` and a message
+/// naming its cause: a host key no retained chain lists `Current`, or a
+/// full per-operator branch bound, not a held record in its place.
+///
+/// Mutant (run, then restored): the cause check removed, so both refusals
+/// carry the held-record message.
+#[tokio::test]
+async fn nls_refusal_names_why_the_selection_drops_the_record() {
+    let world = NodeListWorld::new().await;
+    for host in 0..4 {
+        assert_eq!(world.retain(world.a_record(1, host, URL)).await, Reply::Ok);
+    }
+    let full = world.refusal(world.a_record(1, 4, URL)).await;
+    assert!(full.contains("branch bound"), "{full}");
+    assert_eq!(
+        world
+            .node
+            .retain(
+                world.b.did_routing(),
+                world.b.supersede_host_frame(0, &key(0xE0))
+            )
+            .await,
+        Reply::Ok
+    );
+    let not_current = world.refusal(world.b_record(1, URL)).await;
+    assert!(not_current.contains("`Current`"), "{not_current}");
 }
