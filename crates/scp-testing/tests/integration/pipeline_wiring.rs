@@ -10345,4 +10345,16 @@ fn invitation_bundle_hash_reads_sha256_of_stored_c() {
         !invite.contains("OsRng"),
         "invite_member must not draw a fresh metadata key per invitation"
     );
+    // Only the creator writes `c` (`builder::create_context`); no bridge
+    // re-encodes a parsed value to recover it.
+    for (bridge, src) in [
+        ("UniFFI", UNIFFI_BRIDGE_SRC),
+        ("NAPI", NAPI_CONTEXT_SRC),
+        ("PyO3", PYO3_CONTEXT_SRC),
+    ] {
+        assert!(
+            !strip_non_code(src).contains("GenesisParams::encode("),
+            "the {bridge} bridge must not re-encode c"
+        );
+    }
 }
