@@ -1,10 +1,10 @@
 //! The identity error of the key-event-log identity model
 //! (`03-identity.md` §3.10.10).
 //!
-//! The type carries twenty-five variants and no others. Their codes take
+//! The type carries twenty-six variants and no others. Their codes take
 //! `SCP-IDENT-1100` through `SCP-IDENT-1122`, where `SCP-IDENT-1105` is
 //! reserved and names no variant, and `SCP-IDENT-1133` through
-//! `SCP-IDENT-1135`. `SCP-IDENT-1123` through `SCP-IDENT-1126` are retired
+//! `SCP-IDENT-1136`. `SCP-IDENT-1123` through `SCP-IDENT-1126` are retired
 //! and never reused, and `SCP-IDENT-1127` through `SCP-IDENT-1132` belong to
 //! variants other stories add. The superseded `did:dht` model's error is
 //! [`crate::dht::IdentityError`], whose codes sit in `SCP-IDENT-1000` through
@@ -261,6 +261,13 @@ pub enum IdentityError {
         /// The member's index in `IdentityConfig.next_set`.
         member: u8,
     },
+
+    /// SCP-IDENT-1136. The node a read named answered nothing: the dial
+    /// failed or timed out, or the link closed before the answer
+    /// (`03-identity.md` §3.10.10, `read_policy`). A node that answers and
+    /// declares no write policy is `Ok(None)`, not this error.
+    #[error("the node answered nothing: the dial failed, timed out or closed")]
+    NodeUnreachable,
 }
 
 /// Why [`Identity::create`](super::Identity::create) failed
@@ -389,6 +396,7 @@ impl IdentityError {
             Self::BackupCeremonyMismatch { .. } => "SCP-IDENT-1133",
             Self::BackupNotConfirmed { .. } => "SCP-IDENT-1134",
             Self::NextSetConfigMismatch { .. } => "SCP-IDENT-1135",
+            Self::NodeUnreachable => "SCP-IDENT-1136",
         }
     }
 }
@@ -439,6 +447,7 @@ mod tests {
             IdentityError::BackupCeremonyMismatch { member: 1 },
             IdentityError::BackupNotConfirmed { member: 1 },
             IdentityError::NextSetConfigMismatch { member: 1 },
+            IdentityError::NodeUnreachable,
         ]
     }
 
@@ -468,11 +477,12 @@ mod tests {
             | IdentityError::NoUnfinishedCreation
             | IdentityError::BackupCeremonyMismatch { .. }
             | IdentityError::BackupNotConfirmed { .. }
-            | IdentityError::NextSetConfigMismatch { .. } => 25,
+            | IdentityError::NextSetConfigMismatch { .. }
+            | IdentityError::NodeUnreachable => 26,
         }
     }
 
-    /// The codes are 1100 to 1122 without the reserved 1105, and 1133 to 1135; the
+    /// The codes are 1100 to 1122 without the reserved 1105, and 1133 to 1136; the
     /// codes between belong to variants other stories add.
     #[test]
     fn codes_are_the_registered_set() {
@@ -482,7 +492,7 @@ mod tests {
         codes.sort_unstable();
         let expected: Vec<String> = (1100..=1122)
             .filter(|n| *n != 1105)
-            .chain(1133..=1135)
+            .chain(1133..=1136)
             .map(|n| format!("SCP-IDENT-{n}"))
             .collect();
         assert_eq!(codes, expected);

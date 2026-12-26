@@ -142,7 +142,9 @@ scp-runtime-core = { path = "../scp-runtime-core", features = ["testing"] }
 # tests included, wait for scp-runtime and scp-media to compile first.
 scp-media = { path = "../scp-media" }
 scp-mls = { path = "../scp-mls" }
-scp-protocol = { path = "../scp-protocol" }
+# `testing` compiles `scp_protocol::test_kel`, the key-event logs and keys the
+# node-reader tests build operators and node-list records from.
+scp-protocol = { path = "../scp-protocol", features = ["testing"] }
 scp-clock = { path = "../scp-clock" }
 # The integration tests `tests/integration/identity.rs`, `discovery.rs`, `agent_binding.rs`
 # and `encrypted_relay_roundtrip.rs` name `InMemoryDhtClient` or the in-memory `DidDht`
@@ -156,7 +158,9 @@ scp-platform = { path = "../scp-platform", features = ["testing", "encrypting"] 
 # The pool the persistence tests open `SqliteStorage` through (spec §17.6,
 # Connections at Process Exit).
 scp-sqlite-pools = { path = "../scp-sqlite-pools" }
-scp-transport = { path = "../scp-transport" }
+# `testing` compiles `NodeClient::with_request_deadline`, which the node-reader
+# tests shorten the request deadline with so a silent node times out in the test.
+scp-transport = { path = "../scp-transport", features = ["testing"] }
 scp-ffi-common = { path = "../scp-ffi/common", features = ["resolvers"] }
 # async-trait: the compromise-recovery integration test implements the async
 # `RecoveryBackend` trait (ADR-049 Decision 7) with a mock backend.
@@ -351,6 +355,10 @@ path = "tests/integration/ffi_conformance.rs"
 [[test]]
 name = "adversarial_node"
 path = "tests/integration/adversarial_node.rs"
+
+[[test]]
+name = "node_reader"
+path = "tests/integration/node_reader.rs"
 
 [[test]]
 name = "test_double_gating"

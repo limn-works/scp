@@ -30,8 +30,10 @@ push-store = ["dep:scp-sqlite-pools"]
 # `scp-relay` resolves no `webpush`. This crate's own tests compile the
 # sender without it.
 webpush = ["push-store"]
-# Compiles test-only arms: today the push store's in-memory arm, which is
-# durability-only (spec §17.17.2) and absent from every build without it.
+# Compiles test-only arms: the push store's in-memory arm, which is
+# durability-only (spec §17.17.2) and absent from every build without it, and
+# `NodeClient::with_request_deadline`, which the node-reader tests in
+# `scp-testing` shorten the request deadline with.
 testing = []
 postgres-blob = ["dep:sqlx"]
 s3-blob = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aws-smithy-http-client"]
@@ -63,6 +65,9 @@ scp-identity = { path = "../scp-identity", version = "=0.1.0-beta.2" }
 # Depending on the leaf directly (rather than only via scp-core) is acyclic —
 # scp-protocol has no scp-transport edge.
 scp-protocol = { path = "../scp-protocol", version = "=0.1.0-beta.2" }
+# `MaybeSend`, the bound the node-list port's futures carry, which
+# `native::node_reader` names on its `NodeListSource` impl.
+scp-kel = { path = "../scp-kel", version = "=0.1.0-beta.2" }
 # The push gate canonicalizes its own relay URL (09-security-model.md §9.18.2)
 # through scp-did, which owns the canonical relay URL.
 scp-did = { path = "../scp-did", version = "=0.1.0-beta.2" }
