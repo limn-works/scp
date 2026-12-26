@@ -443,15 +443,12 @@ debug-assertions = false
 # builds of the bridges (`bindings/typescript/AGENTS.md`, `.docs/standards/python.md`),
 # so a local run tests the artifact CI tests.
 # Opt-levels for those test bridges:
-#   - the three bridge crates scp-ffi, scp-ffi-napi and scp-ffi-uniffi: 0
-#     (Alec's ruling of 2026-10-09);
-#   - every other SCP workspace member: 1 (Alec's ruling of 2026-10-04);
-#   - every dependency: 3 (Alec's ruling of 2026-10-04).
-# Each bridge crate's build ends on one crate's codegen: rebuilding
-# scp-ffi-uniffi took about 105 s on a 3-vCPU macOS runner, of which
-# `cargo check` was about 12 s, so code generation at level 1 was most of it.
-# The bridge crates hold FFI glue; the protocol work they call compiles in the
-# other members at 1 and in dependencies at 3. Release builds,
+#   - every SCP workspace member: 0;
+#   - every dependency, the cryptography and SQLCipher among them: 3.
+# A CI run restores compiled dependencies from its cache and recompiles the members, so
+# the members' code generation is what each bridge job waits for. With the members at 1,
+# the macOS Python module took 303 s and the Linux one 238 s; at 0 they took 183 s and
+# 117 s, and the suites that load them took at most 5 s longer. Release builds,
 # `.github/workflows/release.yml`, `build-matrix.yml` and local-developer
 # commands keep `--release`.
 #
@@ -472,20 +469,11 @@ debug-assertions = false
 # environment, which overrides this key, so CI's bridge builds are unchanged.
 [profile.ci-bridge]
 inherits = "release"
-opt-level = 1
+opt-level = 0
 incremental = true
 
 [profile.ci-bridge.package."*"]
 opt-level = 3
-
-[profile.ci-bridge.package.scp-ffi]
-opt-level = 0
-
-[profile.ci-bridge.package.scp-ffi-napi]
-opt-level = 0
-
-[profile.ci-bridge.package.scp-ffi-uniffi]
-opt-level = 0
 
 # ── openmls pin ─────────────────────────────────────────────────────────────
 # RUSTSEC-2026-0387: crypto-bigint below 0.7.6 branches on secret data, and the
