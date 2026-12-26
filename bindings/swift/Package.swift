@@ -1,6 +1,12 @@
 // swift-tools-version: 6.2
 import PackageDescription
 
+// The DocC plugin adds the `swift package generate-documentation` command and links
+// nothing into SCP. SwiftPM still fetches and compiles it on every `swift build`, so the
+// merge queue's Swift job in .github/workflows/ci.yml sets this variable to 1 and builds
+// without it. Every other build leaves the variable unset or 0 and gets the plugin.
+let omitsDocCPlugin = Context.environment["SCP_SWIFT_OMIT_DOCC_PLUGIN"] == "1"
+
 let package = Package(
     name: "SCP",
     platforms: [
@@ -10,7 +16,7 @@ let package = Package(
     products: [
         .library(name: "SCP", targets: ["SCP"])
     ],
-    dependencies: [
+    dependencies: omitsDocCPlugin ? [] : [
         .package(url: "https://github.com/swiftlang/swift-docc-plugin", from: "1.4.3")
     ],
     targets: [

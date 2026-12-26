@@ -5644,6 +5644,10 @@ jobs:
     name: Swift / build + test
     runs-on: macos-latest
     timeout-minutes: 60
+    # Package.swift reads this variable. `1` leaves out the DocC plugin, whose fetch and
+    # compile held `swift build` for 16 to 35 s and which no step here runs.
+    env:
+      SCP_SWIFT_OMIT_DOCC_PLUGIN: "1"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # The Swift toolchain is the one the runner image ships, not a pinned download:
