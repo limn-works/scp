@@ -143,6 +143,10 @@ jobs:
             dict: record_carrier.dict
             max_len: 262144
             time: 900
+          - target: fuzz_head_route_records
+            dict: head_route_records.dict
+            max_len: 262144
+            time: 900
           - target: fuzz_context_evidence
             dict: context_evidence.dict
             max_len: 262144

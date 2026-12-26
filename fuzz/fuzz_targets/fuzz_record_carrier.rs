@@ -3,7 +3,7 @@
 
 //! B2, post-MLS plaintext: an opened blob a member reads from a context's
 //! head route, as a single blob or a first blob of a record larger than one
-//! blob, for both record kinds (`05-contexts.md` §5.16.7 "Records larger than
+//! blob, for each record kind (`05-contexts.md` §5.16.7 "Records larger than
 //! one blob"; `09-security-model.md` §9.18.11).
 //!
 //! I1: no input panics the reader. A single blob that reads carries a record
@@ -13,8 +13,9 @@
 //! longer than `MAX_RECORD_CHUNK_BYTES`, and
 //! `k = ⌈len(R) / MAX_RECORD_CHUNK_BYTES⌉`; its fields, `len(R)` and `k`
 //! re-encode to every input byte before the `k` chunk hashes, which follow
-//! them to the input's end. Authorizing founding evidence names exactly `k`
-//! chunk routes, and authorizing an invitation bundle is refused before any.
+//! them to the input's end. Authorizing founding evidence or a close notice
+//! names exactly `k` chunk routes, and authorizing an invitation bundle is
+//! refused before any.
 //!
 //! I2: an input whose first byte is 0xff picks a record length from its next
 //! four bytes, up to 2 × `MAX_RECORD_CHUNK_BYTES` + 1. Founding evidence of
@@ -50,11 +51,19 @@ fn read(kind: CarrierKind) -> CarrierRead<'static> {
             consent: &Consenting,
             seal: &PlainSeal,
         },
+        CarrierKind::CloseNotice => CarrierRead::CloseNotice {
+            check: &PassingCheck,
+            seal: &PlainSeal,
+        },
     }
 }
 
 fn read_any(data: &[u8]) {
-    for kind in [CarrierKind::FoundingEvidence, CarrierKind::InvitationBundle] {
+    for kind in [
+        CarrierKind::FoundingEvidence,
+        CarrierKind::InvitationBundle,
+        CarrierKind::CloseNotice,
+    ] {
         match read(kind).read(data) {
             Ok(ReadPost::Single(record)) => {
                 assert!(record.len() <= MAX_RECORD_CHUNK_BYTES);
@@ -86,7 +95,7 @@ fn read_any(data: &[u8]) {
                 assert_eq!(&data[..prefix.len()], prefix.as_slice());
                 assert_eq!(data.len(), prefix.len() + 32 * k);
                 match kind {
-                    CarrierKind::FoundingEvidence => {
+                    CarrierKind::FoundingEvidence | CarrierKind::CloseNotice => {
                         assert_eq!(first.authorize().unwrap().chunk_routes().len(), k);
                     }
                     CarrierKind::InvitationBundle => assert_eq!(

@@ -799,6 +799,49 @@ fn close_notice_chunked_round_trips() -> TestResult {
     Ok(())
 }
 
+/// A first blob whose `A` names another `e` than the reassembled notice's
+/// holds no record: `finish` compares each field of `A` with `R`'s.
+#[test]
+fn close_notice_finish_compares_a_with_r() -> TestResult {
+    use crate::context::record_carrier::{CarrierError, CarrierKind, post_record, testing};
+    let notice = notice_with(
+        entry(genesis(), 9, 2)?,
+        &vec![0x5a; MAX_RECORD_CHUNK_BYTES + 1_000],
+        vec![fake_assignment(0x10)],
+    )?;
+    let other_entry = entry(genesis(), 10, 2)?.encode();
+    let key = fixture_key();
+    let seal = HeadRouteSeal::new(&key, genesis());
+    for (entry_field, refusal) in [
+        (other_entry.as_slice(), Some(CarrierError::FieldMismatch(0))),
+        (&notice.entry().encode()[..], None),
+    ] {
+        let PostedRecord::Chunked { first_blob, chunks } = post_record(
+            CarrierKind::CloseNotice,
+            &notice.encode(),
+            &[entry_field, &notice.assignment_field()],
+            &seal,
+        )?
+        else {
+            return Err("a notice past one blob was posted whole".into());
+        };
+        let ReadPost::First(first) = (CarrierRead::CloseNotice {
+            check: &testing::PassingCheck,
+            seal: &seal,
+        })
+        .read(&first_blob)?
+        else {
+            return Err("a first blob read as a single blob".into());
+        };
+        let mut head = first.authorize()?;
+        for (index, chunk) in (0u32..).zip(&chunks) {
+            head.accept_chunk(index, &chunk.blob)?;
+        }
+        assert_eq!(head.finish().err(), refusal);
+    }
+    Ok(())
+}
+
 /// `e` signed by one of two operators at a threshold of 2 is refused before
 /// any chunk; signed by both, it passes.
 #[test]

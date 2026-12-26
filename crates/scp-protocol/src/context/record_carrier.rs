@@ -1725,13 +1725,12 @@ mod tests {
         Ok(())
     }
 
-    /// `post_record` refuses a record one byte past its kind's bound before
-    /// it reads any byte of it, so the zeroed allocation stays untouched.
-    #[test]
     /// The writer at each kind's record bound, without writing the record:
     /// under `RefusingSeal`, a record one byte under or at the bound passes
     /// the bound and fails at its first chunk's seal, so no byte of the zeroed
-    /// allocation is read; one byte over, the bound refuses it.
+    /// allocation is read; one byte over, the bound refuses it before it
+    /// reads any byte of the record.
+    #[test]
     fn post_refuses_a_record_over_its_kinds_bound() -> TestResult {
         let record = vec![0u8; 4_064 * 261_120 + 1];
         for kind in ALL_KINDS {
