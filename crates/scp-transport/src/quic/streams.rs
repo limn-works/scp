@@ -89,14 +89,6 @@ pub enum QuicClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
-
-    /// Request deletion of a blob by its ID.
-    #[serde(rename = "DELETE")]
-    Delete {
-        /// SHA-256 hash identifying the blob (32 bytes).
-        #[serde(with = "serde_bytes")]
-        blob_id: [u8; 32],
-    },
 }
 
 /// Relay-to-client frame received on a QUIC stream.
@@ -387,17 +379,6 @@ mod tests {
     }
 
     #[test]
-    fn encode_decode_delete_frame_roundtrip() {
-        let frame = QuicClientFrame::Delete {
-            blob_id: [0xDD; 32],
-        };
-        let encoded = encode_client_frame(&frame).unwrap();
-        let (_, payload) = decode_frame_from_buf(&encoded).unwrap().unwrap();
-        let decoded = decode_client_frame(&payload).unwrap();
-        assert_eq!(decoded, frame);
-    }
-
-    #[test]
     fn encode_decode_ok_relay_frame_roundtrip() {
         let frame = QuicRelayFrame::Ok {
             blob_id: Some([0xEE; 32]),
@@ -515,8 +496,9 @@ mod tests {
 
     #[test]
     fn multiple_frames_in_buffer() {
-        let frame1 = QuicClientFrame::Delete {
-            blob_id: [0x55; 32],
+        let frame1 = QuicClientFrame::Subscribe {
+            routing_id: [0x55; 32],
+            since: Some(7),
         };
         let frame2 = QuicClientFrame::Query {
             routing_id: [0x66; 32],

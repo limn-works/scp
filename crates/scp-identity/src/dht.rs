@@ -261,11 +261,10 @@ pub enum IdentityError {
 
     /// A relay querier has no live connection to the specified relay URL.
     ///
-    /// Returned by `TransportRelayQuerier` (SCP-RELAYRES-002) when the relay
-    /// connection pool does not hold an active connection to the requested
-    /// relay URL and cannot establish one in time. Callers (`RealMultiRelayQuerier`)
-    /// treat this as a soft failure and advance to the next relay in priority
-    /// order — identical to `RelayQueryFailed` in terms of fall-through behavior.
+    /// Returned when the relay connection pool does not hold an active
+    /// connection to the requested relay URL and cannot establish one in time.
+    /// Callers treat this as a soft failure and advance to the next relay in
+    /// priority order, as for `RelayQueryFailed`.
     #[error("relay not connected: {0}")]
     RelayNotConnected(String),
 

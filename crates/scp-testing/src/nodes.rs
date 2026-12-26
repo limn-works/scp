@@ -513,6 +513,20 @@ impl AdversarialNode {
             .map_err(AdversarialNodeError::Storage)
     }
 
+    /// Deletes `blob_id` from the blob store, never through the proxy or
+    /// the node's DELETE, which deletes no blob while the node stores no
+    /// delete claim (ADR-004 operation 5). Returns whether the store held it.
+    ///
+    /// # Errors
+    ///
+    /// [`AdversarialNodeError::Storage`] when the blob store fails the delete.
+    pub async fn delete_held(&self, blob_id: &[u8; 32]) -> Result<bool, AdversarialNodeError> {
+        self.storage
+            .delete(blob_id)
+            .await
+            .map_err(AdversarialNodeError::Storage)
+    }
+
     /// Makes the node close every proxied link, open now or opened later,
     /// by sending it a message past its size bound, which the node answers
     /// by dropping the connection. Each proxied connection then records

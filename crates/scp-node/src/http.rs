@@ -1659,8 +1659,9 @@ mod tests {
         dir: &std::path::Path,
     ) -> (scp_transport::relay::push_gate::PushRole, String) {
         use scp_sqlite_pools::AtRest;
+        use scp_transport::address::Nat64Prefixes;
         use scp_transport::relay::push::{VapidSubject, WebPushConfig, WebPushSender};
-        use scp_transport::relay::push_endpoint::{Nat64Prefixes, OwnAddresses};
+        use scp_transport::relay::push_endpoint::OwnAddresses;
         use scp_transport::relay::push_gate::{PushProviders, PushRole, PushSenders};
         use scp_transport::relay::push_store::PushRegistrationStore;
 

@@ -910,6 +910,8 @@ impl NativeRelayClient {
             recipient_hint: None,
             lifetime: scp_relay_client::BlobLifetime::Ttl(blob_ttl),
             blob,
+            delete_token_hash: None,
+            write_key: None,
         };
 
         let response = self.send_request(msg).await?;
@@ -1299,6 +1301,8 @@ impl NativeRelayClient {
             recipient_hint: None,
             lifetime: scp_relay_client::BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
             blob: payload,
+            delete_token_hash: None,
+            write_key: None,
         };
 
         let response = self.send_request(msg).await?;
@@ -1335,6 +1339,7 @@ fn assign_ref_id(msg: &mut ClientMessage, ref_id: &str) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use scp_relay_client::NodeEvent;
 
     #[test]
     fn assign_ref_id_sets_publish_ref_id() {
@@ -1346,6 +1351,8 @@ mod tests {
                 scp_relay_client::PublishTtl::of::<3600>(),
             ),
             blob: vec![0x01],
+            delete_token_hash: None,
+            write_key: None,
         };
         assign_ref_id(&mut msg, "test-1");
         match msg {
@@ -1869,6 +1876,8 @@ mod tests {
                 scp_relay_client::PublishTtl::of::<3600>(),
             ),
             blob: vec![0x01],
+            delete_token_hash: None,
+            write_key: None,
         };
 
         let result = tokio::spawn(async move { client.send_request(msg).await });
@@ -1904,6 +1913,8 @@ mod tests {
                     3600,
                 >()),
                 blob: vec![i],
+                delete_token_hash: None,
+                write_key: None,
             };
 
             let result = tokio::spawn(async move { client.send_request(msg).await });
@@ -1957,6 +1968,8 @@ mod tests {
                 scp_relay_client::PublishTtl::of::<3600>(),
             ),
             blob: vec![0xDE, 0xAD],
+            delete_token_hash: None,
+            write_key: None,
         };
 
         let response = client.send_request(msg).await.unwrap();
@@ -2023,12 +2036,11 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Raw-blob path end-to-end tests (SCP-RELAYRES-002)
+    // Raw-blob path end-to-end tests
     //
     // These drive the REAL `NativeRelayClient::query_raw` / `publish_raw` over a
-    // WebSocket against an in-process relay — the coverage that the unit-level
-    // `MockRawAdapter` tests (in `native::relay_querier`) cannot provide, because
-    // the mock bypasses `send_request`, the wire, and the collect loop entirely.
+    // WebSocket against an in-process relay: the wire, `send_request`, and the
+    // collect loop, which a mock adapter bypasses.
     // The CRITICAL these guard against: a QUERY's only ref_id-bearing response
     // is the terminal `query_complete`, which must terminate the collect loop.
     // -----------------------------------------------------------------------
@@ -2094,7 +2106,7 @@ mod tests {
         .encode()
     }
 
-    /// CRITICAL regression (SCP-RELAYRES-002): `publish_raw` then `query_raw`
+    /// CRITICAL regression: `publish_raw` then `query_raw`
     /// against a REAL in-process relay returns ALL published frames and
     /// terminates on `query_complete` — promptly, NOT on the 30s deadline (and
     /// well under the composer's 5s per-relay timeout). Before the fix,
@@ -2299,7 +2311,7 @@ mod tests {
                     .collect();
                 out.push(RelayMessage::Event {
                     ref_id: ref_id.clone(),
-                    event_type: "query_complete".to_string(),
+                    event: NodeEvent::QueryComplete { count: 0 },
                 });
                 out
             }
@@ -2316,7 +2328,7 @@ mod tests {
         );
     }
 
-    /// RAII cleanup (SCP-RELAYRES-002 HIGH): a `query_raw` future dropped
+    /// RAII cleanup: a `query_raw` future dropped
     /// mid-flight (the composer cancels each per-relay query at 5s) must NOT leak
     /// its temporary subscription. The scripted relay sends a blob but NEVER
     /// `query_complete`, so `query_raw` blocks; we cancel it via a short timeout,
@@ -2433,7 +2445,7 @@ mod tests {
         let url = start_scripted_relay(|msg| match msg {
             ClientMessage::Publish { ref_id, .. } => vec![RelayMessage::Event {
                 ref_id: ref_id.clone(),
-                event_type: "unexpected".to_string(),
+                event: NodeEvent::QueryComplete { count: 0 },
             }],
             _ => Vec::new(),
         })

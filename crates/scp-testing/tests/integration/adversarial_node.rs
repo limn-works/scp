@@ -165,6 +165,8 @@ impl Client {
             recipient_hint: None,
             lifetime,
             blob: blob.to_vec(),
+            delete_token_hash: None,
+            write_key: None,
         };
         (ref_id, message)
     }
@@ -284,8 +286,14 @@ impl Client {
     }
 }
 
-fn is_query_complete(end: &RelayMessage) -> bool {
-    matches!(end, RelayMessage::Event { event_type, .. } if event_type == "query_complete")
+const fn is_query_complete(end: &RelayMessage) -> bool {
+    matches!(
+        end,
+        RelayMessage::Event {
+            event: scp_relay_client::NodeEvent::QueryComplete { .. },
+            ..
+        }
+    )
 }
 
 const fn ttl() -> BlobLifetime {
@@ -767,7 +775,10 @@ async fn withhold_branch_filters_subscribe_backfill() -> TestResult {
     loop {
         match client.recv().await? {
             RelayMessage::Blob { blob, .. } => backfill.push(blob),
-            RelayMessage::Event { event_type, .. } if event_type == "backfill_complete" => break,
+            RelayMessage::Event {
+                event: scp_relay_client::NodeEvent::BackfillComplete { .. },
+                ..
+            } => break,
             _ => {}
         }
     }
@@ -1059,17 +1070,7 @@ async fn a_served_cursor_outlives_its_blob() -> TestResult {
     let served = &first.blobs[0];
     assert_eq!(served.blob_id, held[0].blob_id);
 
-    let ref_id = client.reference();
-    client
-        .send(&ClientMessage::Delete {
-            ref_id: Some(ref_id.clone()),
-            blob_id: served.blob_id,
-        })
-        .await?;
-    match client.recv().await? {
-        RelayMessage::Ok { ref_id: r, .. } if r.as_deref() == Some(ref_id.as_str()) => {}
-        other => return Err(format!("DELETE answered with {other:?}").into()),
-    }
+    assert!(node.delete_held(&served.blob_id).await?);
     assert_eq!(node.held(&OPAQUE_ROUTING).await?.len(), 2);
 
     let next = client

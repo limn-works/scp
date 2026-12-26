@@ -97,6 +97,19 @@ pub enum TransportError {
     MalformedFrame(#[source] std::sync::Arc<scp_core::envelope::MalformedFrame>),
 }
 
+impl TransportError {
+    /// The refusal an adapter's `delete` returns without sending a DELETE.
+    ///
+    /// A DELETE carries the `delete_token` whose hash the blob's PUBLISH
+    /// carried (ADR-004 operation 5); an adapter that holds no token for the
+    /// blob sends no DELETE and returns this typed error.
+    #[must_use]
+    pub fn no_delete_token() -> Self {
+        // Stub — see SCP-343
+        Self::NotSupported("this adapter holds no delete token for the blob".to_owned())
+    }
+}
+
 impl From<scp_core::envelope::MalformedFrame> for TransportError {
     fn from(e: scp_core::envelope::MalformedFrame) -> Self {
         Self::MalformedFrame(std::sync::Arc::new(e))

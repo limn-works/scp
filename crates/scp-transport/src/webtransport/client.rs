@@ -62,7 +62,7 @@ use crate::subscription::{
 };
 use crate::traits::{BlobId, RoutingId, SubscriptionStream, TransportAdapter, TransportEvent};
 use scp_relay_client::relay_error_text;
-use scp_relay_client::{ClientMessage, RelayMessage};
+use scp_relay_client::{ClientMessage, NodeEvent, RelayMessage};
 
 /// A boxed, pinned, `Send`-safe future -- the return type for all
 /// [`TransportAdapter`] methods to ensure the trait is dyn-compatible.
@@ -894,6 +894,8 @@ impl TransportAdapter for WebTransportAdapter {
                         routing_id,
                         recipient_hint,
                         lifetime: BlobLifetime::Ttl(blob_ttl),
+                        delete_token_hash: None,
+                        write_key: None,
                         blob,
                     };
 
@@ -1331,62 +1333,17 @@ impl TransportAdapter for WebTransportAdapter {
         })
     }
 
-    /// Requests deletion of a blob by its ID.
-    ///
-    /// Best-effort: untrusted transports may ignore this request.
-    ///
-    /// For WebTransport: opens a bidirectional stream, sends DELETE, awaits
-    /// ACK, closes stream.
-    ///
-    /// For WebSocket: sends DELETE frame, awaits ACK matched by ref_id.
+    /// Sends no DELETE and returns [`TransportError::no_delete_token`]: a
+    /// DELETE presents the token the blob's PUBLISH drew (ADR-004
+    /// operation 5), and this adapter holds none.
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::NotConnected`] if no transport is active.
-    fn delete(&self, blob_id: &BlobId) -> BoxFuture<'_, Result<(), TransportError>> {
-        let state = self.current_state();
-        let blob_id_bytes = *blob_id.as_bytes();
-
-        Box::pin(async move {
-            match state {
-                FallbackState::Connected(TransportKind::WebTransport) => {
-                    // WebTransport path: open bidi stream, send DELETE, await ACK.
-                    let frame = QuicClientFrame::Delete {
-                        blob_id: blob_id_bytes,
-                    };
-
-                    let response = self.wt_request_response(&frame).await?;
-
-                    match response {
-                        QuicRelayFrame::Err { code, msg } => {
-                            Err(TransportError::SendFailed(relay_error_text(code, &msg)))
-                        }
-                        // Best-effort: treat all non-error responses as success.
-                        _ => Ok(()),
-                    }
-                }
-                FallbackState::Connected(TransportKind::WebSocket) => {
-                    // WebSocket path: send DELETE frame, await ACK by ref_id.
-                    let ref_id = self.next_ref_id();
-
-                    let msg = ClientMessage::Delete {
-                        ref_id: Some(ref_id.clone()),
-                        blob_id: blob_id_bytes,
-                    };
-
-                    let response = self.ws_request_response(msg, ref_id).await?;
-
-                    match response {
-                        RelayMessage::Err { code, msg, .. } => {
-                            Err(TransportError::SendFailed(relay_error_text(code, &msg)))
-                        }
-                        // Best-effort: treat all non-error responses as success.
-                        _ => Ok(()),
-                    }
-                }
-                _ => Err(TransportError::NotConnected),
-            }
-        })
+    /// Always [`TransportError::NotSupported`].
+    fn delete(&self, _blob_id: &BlobId) -> BoxFuture<'_, Result<(), TransportError>> {
+        // A DELETE proves a claim with the token the blob's PUBLISH drew
+        // (ADR-004 operation 5); this adapter draws and keeps none.
+        Box::pin(async { Err(TransportError::no_delete_token()) })
     }
 }
 
@@ -1451,29 +1408,31 @@ fn dispatch_relay_message(
     // requested the backfill, identified via the subscribe ref_id -> routing_id
     // mapping. Falls back to broadcast only if no mapping exists (e.g.,
     // events without ref_id from older relays).
-    if let RelayMessage::Event { event_type, .. } = msg {
-        if event_type == "backfill_complete" {
-            // Try to route to the specific subscription via ref_id mapping.
-            let target_routing_id = ref_id.as_ref().and_then(|rid| {
-                subscribe_ref_ids
-                    .lock()
-                    .ok()
-                    .and_then(|guard| guard.get(rid).copied())
-            });
+    if let RelayMessage::Event {
+        event: NodeEvent::BackfillComplete { .. },
+        ..
+    } = msg
+    {
+        // Try to route to the specific subscription via ref_id mapping.
+        let target_routing_id = ref_id.as_ref().and_then(|rid| {
+            subscribe_ref_ids
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(rid).copied())
+        });
 
-            if let Some(routing_id) = target_routing_id {
-                // Scoped delivery: only the subscription that requested backfill.
-                let _ = subscriptions.with(&RoutingId::new(routing_id), |tx| {
-                    tx.unbounded_send(TransportEvent::BackfillComplete)
-                });
-            } else {
-                // Fallback: no ref_id mapping available. Broadcast to all
-                // subscriptions for backwards compatibility with relays that
-                // send backfill_complete without a ref_id.
-                subscriptions.for_each(|_rid, tx| {
-                    let _ = tx.unbounded_send(TransportEvent::BackfillComplete);
-                });
-            }
+        if let Some(routing_id) = target_routing_id {
+            // Scoped delivery: only the subscription that requested backfill.
+            let _ = subscriptions.with(&RoutingId::new(routing_id), |tx| {
+                tx.unbounded_send(TransportEvent::BackfillComplete)
+            });
+        } else {
+            // Fallback: no ref_id mapping available. Broadcast to all
+            // subscriptions for backwards compatibility with relays that
+            // send backfill_complete without a ref_id.
+            subscriptions.for_each(|_rid, tx| {
+                let _ = tx.unbounded_send(TransportEvent::BackfillComplete);
+            });
         }
     }
 }

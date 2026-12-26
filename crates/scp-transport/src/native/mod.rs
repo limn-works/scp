@@ -38,6 +38,7 @@ pub(crate) mod client;
 pub mod combined;
 #[cfg(feature = "local-cache")]
 pub mod local_cache;
+pub mod node_client;
 #[cfg(feature = "postgres-blob")]
 pub mod postgres_blob;
 pub mod public_records;
@@ -46,7 +47,6 @@ pub mod push_publisher;
 pub mod redb_blob;
 pub mod relay_persistence;
 pub mod relay_publisher;
-pub mod relay_querier;
 #[cfg(feature = "s3-blob")]
 pub mod s3_blob;
 pub mod server;
@@ -68,7 +68,6 @@ pub use adapter::NativeRelayAdapter;
 pub use cert_pin::{CertPinResult, CertificatePin};
 pub use push_publisher::TransportPushPublisher;
 pub use relay_publisher::TransportRelayPublisher;
-pub use relay_querier::TransportRelayQuerier;
 
 // ---------------------------------------------------------------------------
 // Late-bound relay set — shared by the DID-resolution READ and WRITE halves
@@ -81,14 +80,9 @@ use crate::traits::TransportAdapter;
 
 /// A late-bound `relay_url -> adapter` set.
 ///
-/// Both halves of Model B relay DID resolution — [`TransportRelayQuerier`]
-/// (READ, §3.10.4) and [`TransportRelayPublisher`] (WRITE, §3.10.5) — are
-/// constructed at FFI init, **before** any relay connection exists, so they hold
-/// their transports behind exactly this late-binding map. It lives here, once,
-/// rather than being duplicated in each: the two halves await the *same* relay
-/// connection set, so a divergence in how they hold it (locking, poisoning,
-/// rebind semantics) would be a divergence in when DID resolution and DID
-/// publishing are live.
+/// [`TransportRelayPublisher`] (the WRITE half of Model B relay DID
+/// resolution, §3.10.5) is constructed at FFI init, **before** any relay
+/// connection exists, so it holds its transports behind this late-binding map.
 ///
 /// # Locking discipline
 ///
@@ -107,9 +101,8 @@ pub(crate) struct BoundRelays {
 impl std::fmt::Debug for BoundRelays {
     /// Renders the poisoned state structurally and emits NOTHING to `tracing`.
     ///
-    /// `Debug::fmt` must stay side-effect-free. `TransportRelayPublisher` and
-    /// `TransportRelayQuerier` both derive `Debug`, so `{:?}` on either is public
-    /// API, and it is routinely invoked from inside a tracing event's own field
+    /// `Debug::fmt` must stay side-effect-free. `TransportRelayPublisher`
+    /// derives `Debug`, so `{:?}` on it is public API, and it is routinely invoked from inside a tracing event's own field
     /// formatting (`debug!(publisher = ?p)`) — emitting an event from there
     /// re-enters the subscriber while it is formatting, which a downstream
     /// subscriber holding a lock across `event()` would deadlock on. That is why

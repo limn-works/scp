@@ -332,6 +332,8 @@ mod tests {
                         scp_relay_client::PublishTtl::of::<60>(),
                     ),
                     blob: vec![0x42; 64],
+                    delete_token_hash: None,
+                    write_key: None,
                 })
                 .await
                 .unwrap();
@@ -431,6 +433,8 @@ mod tests {
                     scp_relay_client::PublishTtl::of::<60>(),
                 ),
                 blob: vec![0x42; 64],
+                delete_token_hash: None,
+                write_key: None,
             })
             .await
             .unwrap();
@@ -481,6 +485,8 @@ mod tests {
             recipient_hint: None,
             lifetime: scp_relay_client::BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
             blob: vec![0x42; 64],
+            delete_token_hash: None,
+            write_key: None,
         };
 
         for rid in [
@@ -578,6 +584,8 @@ mod tests {
                     scp_relay_client::PublishTtl::of::<60>(),
                 ),
                 blob: vec![0x42; 64],
+                delete_token_hash: None,
+                write_key: None,
             };
             let reply = session.dispatch_message_multi(&publish).await.unwrap();
             assert!(

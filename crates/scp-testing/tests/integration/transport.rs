@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::StreamExt;
 use scp_core::envelope::{self, OuterEnvelope};
+use scp_transport::TransportError;
 use scp_transport::native::NativeRelayAdapter;
 use scp_transport::native::server::{BridgeRole, RelayConfig, RelayServer, ShutdownHandle};
 use scp_transport::native::storage::{BlobStorage, BlobStorageBackend, InMemoryBlobStorage};
@@ -143,11 +144,11 @@ async fn query_returns_stored() {
 }
 
 // -----------------------------------------------------------------------
-// Test 5: delete_removes_blob
+// Test 5: delete_without_a_token_keeps_the_blob
 // -----------------------------------------------------------------------
 
 #[tokio::test]
-async fn delete_removes_blob() {
+async fn delete_without_a_token_keeps_the_blob() {
     let (shutdown, addr) = start_ephemeral_relay().await;
 
     let adapter = connect_adapter(addr).await;
@@ -161,15 +162,15 @@ async fn delete_removes_blob() {
     // Allow a brief moment for the relay to store the blob.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-    // Delete the blob.
-    adapter.delete(&blob_id).await.unwrap();
-
-    // Allow time for deletion to take effect.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-    // Query should return empty after deletion.
+    // The adapter holds no delete token, so it sends no DELETE (ADR-004
+    // operation 5) and the relay keeps the blob.
+    let refused = adapter.delete(&blob_id).await;
+    assert!(
+        matches!(&refused, Err(TransportError::NotSupported(_))),
+        "{refused:?}"
+    );
     let results = adapter.query(&routing_id, None).await.unwrap();
-    assert!(results.is_empty(), "query should return empty after delete");
+    assert_eq!(results.len(), 1, "the relay keeps the blob");
 
     shutdown.shutdown();
 }

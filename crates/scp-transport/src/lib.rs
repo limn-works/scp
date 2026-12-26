@@ -30,6 +30,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod address;
 pub mod backoff;
 #[cfg(feature = "coap")]
 pub mod coap;
@@ -69,7 +70,7 @@ pub mod webtransport;
 
 // Re-export primary types at the crate level for convenience.
 pub use backoff::ReconnectBackoff;
-pub use config::{DefaultRelayResolver, ResolveRelays, TransportConfig};
+pub use config::TransportConfig;
 pub use cover_traffic::{
     CoverAction, CoverTrafficConfig, CoverTrafficGenerator, CoverTrafficSender, pad_to_bucket,
 };

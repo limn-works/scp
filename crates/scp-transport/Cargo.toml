@@ -35,7 +35,7 @@ webpush = ["push-store"]
 testing = []
 postgres-blob = ["dep:sqlx"]
 s3-blob = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aws-smithy-http-client"]
-quic = ["dep:quinn", "dep:rustls", "dep:rcgen", "dep:webpki-roots"]
+quic = ["dep:quinn", "dep:rustls", "dep:rcgen"]
 udp = ["dep:openssl", "dep:socket2"]
 http3 = ["dep:h3", "dep:h3-quinn", "dep:quinn", "dep:rustls", "dep:http"]
 webtransport-wasm = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys", "dep:wasm-bindgen-futures", "dep:getrandom_02", "dep:getrandom_03"]
@@ -59,15 +59,15 @@ startup = ["dep:tracing-subscriber", "push-store"]
 scp-core = { path = "../scp-core", version = "=0.1.0-beta.2" }
 scp-identity = { path = "../scp-identity", version = "=0.1.0-beta.2" }
 # The wasm-safe leaf that owns the DID-record relay frame (DidRecordV1,
-# §9.10.12). TransportRelayQuerier decodes raw QUERY blobs into it. Depending on
-# the leaf directly (rather than only via scp-core) is acyclic — scp-protocol has
-# no scp-transport edge (SCP-RELAYRES-002).
+# §9.10.12), which TransportRelayPublisher encodes, and the node-list record.
+# Depending on the leaf directly (rather than only via scp-core) is acyclic —
+# scp-protocol has no scp-transport edge.
 scp-protocol = { path = "../scp-protocol", version = "=0.1.0-beta.2" }
 # The push gate canonicalizes its own relay URL (09-security-model.md §9.18.2)
 # through scp-did, which owns the canonical relay URL.
 scp-did = { path = "../scp-did", version = "=0.1.0-beta.2" }
 # BEP44 signable-payload construction + Ed25519 signature verification for the
-# OPTIONAL validating-relay DID-record path (SCP-RELAYRES-003, §3.10.2). Default
+# OPTIONAL validating-relay DID-record path (§3.10.2). Default
 # features only — the `testing` feature (which compiles the InMemoryDhtClient
 # resolve nullifier, ADR-062 §Decision 1) is deliberately NOT enabled on this
 # shipped edge; only the pure `bep44_signable` / `verify_bep44_signature`
@@ -149,12 +149,24 @@ socket2 = { version = "0.5", optional = true, features = ["all"] }
 h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std"] }
-# Mozilla CA root bundle for QUIC client TLS verification. quinn dropped the
-# `platform-verifier` feature (see the `quinn` dep note above), so the QUIC
-# client config must supply its own WebPKI root store. webpki-roots provides
-# the same trust anchors the OS/browser would use, without pulling in a second
-# crypto provider. Gated on `quic` to keep the default build lean.
-webpki-roots = { version = "1", optional = true }
+# Mozilla CA root bundle for client TLS verification: the QUIC client (quinn
+# dropped the `platform-verifier` feature, see the `quinn` dep note above) and
+# the node client's `wss` dial (`native::node_client`, spec §9.13) each supply
+# their own WebPKI root store. webpki-roots provides the same trust anchors the
+# OS/browser would use, without pulling in a second crypto provider.
+webpki-roots = "1"
+# TLS for the node client's `wss` dial over the TCP stream it connected to the
+# judged address (`native::node_client`, spec §9.13). ring backend to match the
+# crate's single rustls provider; reqwest already depends on it.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# The node client's `.well-known/scp` GET: HTTP/1.1 over the TLS stream the
+# node client's one connect site opened to the judged address
+# (`native::node_client`, spec §9.13), so no second HTTP stack resolves a
+# name or reads a proxy variable. All three are already in the graph through
+# reqwest.
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
 # Async HTTPS client for two jobs. (1) Connect-time `.well-known/scp`
 # transport discovery (spec §10.5.1, §10.14.3 item 4), which runs only under
 # `quic`. (2) The relay push senders (`relay::push_apns`, `relay::push_fcm`,
@@ -213,7 +225,7 @@ scp-testing = { path = "../scp-testing" }
 # Connections at Process Exit). Dev-only, so no shipped build contains it.
 scp-sqlite-pools = { path = "../scp-sqlite-pools", features = ["testing"] }
 # The BEP44 signable payload / verify helpers (scp-dht) are now a NORMAL
-# dependency (validating-relay path, SCP-RELAYRES-003).
+# dependency (validating-relay path).
 # The push gate tests (PUSH-007) wire `TestPushVerifier`, which checks a real
 # P-256 signature against a key the test supplies and compiles only under
 # `scp-identity/testing`. Dev-only, so no shipped build contains it.

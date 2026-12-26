@@ -53,7 +53,6 @@ use scp_transport::native::storage::{
 };
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -381,6 +380,8 @@ impl Client {
             recipient_hint: None,
             lifetime,
             blob,
+            delete_token_hash: None,
+            write_key: None,
         })
         .await;
         self.reply(&reference).await
@@ -397,6 +398,8 @@ impl Client {
             recipient_hint: None,
             lifetime: BlobLifetime::Retained,
             blob,
+            delete_token_hash: None,
+            write_key: None,
         }
         .to_bytes()
         .unwrap();
@@ -825,6 +828,7 @@ async fn admit_retained(
         routing_id,
         None,
         BlobLifetime::Retained,
+        None,
         blob,
     )
     .await
@@ -1181,141 +1185,6 @@ async fn the_log_cache_extends_a_prefix_and_rebuilds_on_divergence() {
             .await,
         Reply::Err(code::DID_RECORD_REJECTED)
     );
-}
-
-/// A blob store that, once armed, pauses the next `get` of one `blob_id`
-/// after reading it, until released.
-struct GatedStorage {
-    inner: InMemoryBlobStorage,
-    gate: Mutex<Option<Gate>>,
-}
-
-struct Gate {
-    blob_id: [u8; 32],
-    entered: oneshot::Sender<()>,
-    release: oneshot::Receiver<()>,
-}
-
-#[async_trait::async_trait]
-impl BlobStorage for GatedStorage {
-    async fn store(
-        &self,
-        routing_id: [u8; 32],
-        blob_id: [u8; 32],
-        recipient_hint: Option<[u8; 32]>,
-        lifetime: StoredLifetime,
-        blob: Vec<u8>,
-    ) -> Result<StoredBlob, StorageError> {
-        self.inner
-            .store(routing_id, blob_id, recipient_hint, lifetime, blob)
-            .await
-    }
-
-    async fn get(&self, blob_id: &[u8; 32]) -> Result<Option<StoredBlob>, StorageError> {
-        let read = self.inner.get(blob_id).await;
-        let armed = {
-            let mut gate = self.gate.lock().await;
-            if gate.as_ref().is_some_and(|gate| gate.blob_id == *blob_id) {
-                gate.take()
-            } else {
-                None
-            }
-        };
-        if let Some(gate) = armed {
-            gate.entered.send(()).unwrap();
-            gate.release.await.unwrap();
-        }
-        read
-    }
-
-    async fn query(
-        &self,
-        routing_id: &[u8; 32],
-        cursor: QueryCursor,
-        filter: LifetimeFilter,
-        limit: u32,
-    ) -> Result<Vec<StoredBlob>, StorageError> {
-        self.inner.query(routing_id, cursor, filter, limit).await
-    }
-
-    async fn delete(&self, blob_id: &[u8; 32]) -> Result<bool, StorageError> {
-        self.inner.delete(blob_id).await
-    }
-
-    async fn set_branches(&self, blob_id: &[u8; 32], branches: u16) -> Result<bool, StorageError> {
-        self.inner.set_branches(blob_id, branches).await
-    }
-
-    async fn purge_expired(&self) -> Result<usize, StorageError> {
-        self.inner.purge_expired().await
-    }
-
-    async fn count(&self) -> Result<usize, StorageError> {
-        self.inner.count().await
-    }
-}
-
-/// A DELETE that read a TTL copy of a record's bytes holds the record's
-/// `blob_id` until its delete lands, so an admission of the record waits
-/// for it and the record it stores survives (§17.7: DELETE removes no
-/// retained record).
-#[tokio::test]
-async fn a_delete_racing_an_admission_leaves_the_retained_record() {
-    let world = World::new();
-    let owner = &world.owner;
-    let frame = owner.frame(&[&owner.inception]);
-    let blob_id: [u8; 32] = Sha256::digest(&frame).into();
-    let gated = Arc::new(GatedStorage {
-        inner: InMemoryBlobStorage::with_clock(Arc::new(|| FIXED_NOW)),
-        gate: Mutex::new(None),
-    });
-    gated
-        .store(
-            [0x99; 32],
-            blob_id,
-            None,
-            StoredLifetime::Ttl(3600),
-            frame.clone(),
-        )
-        .await
-        .unwrap();
-    let node = Arc::new(Direct::over(
-        Arc::clone(&gated) as Arc<dyn BlobStorage>,
-        terms(QuotaLimits::UNBOUNDED),
-    ));
-
-    let (entered_tx, entered) = oneshot::channel();
-    let (release, release_rx) = oneshot::channel();
-    *gated.gate.lock().await = Some(Gate {
-        blob_id,
-        entered: entered_tx,
-        release: release_rx,
-    });
-    let delete = tokio::spawn({
-        let node = Arc::clone(&node);
-        async move { node.store.delete(&*node.storage, &blob_id).await }
-    });
-    // The DELETE has read the TTL copy and has not deleted it yet.
-    entered.await.unwrap();
-    let admit = tokio::spawn({
-        let node = Arc::clone(&node);
-        let routing = owner.did_routing();
-        let frame = frame.clone();
-        async move { node.retain(routing, frame).await }
-    });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!admit.is_finished(), "the admission waits for the DELETE");
-    release.send(()).unwrap();
-
-    delete.await.unwrap().unwrap();
-    assert_eq!(admit.await.unwrap(), Reply::Ok);
-    let held = gated
-        .get(&blob_id)
-        .await
-        .unwrap()
-        .expect("the record survives");
-    assert!(held.lifetime.is_retained());
-    assert_eq!(node.held(owner.did_routing()).await, vec![frame]);
 }
 
 // ---------------------------------------------------------------------------

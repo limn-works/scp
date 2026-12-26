@@ -4201,8 +4201,9 @@ mod tests {
     /// own-address set, over a SQLite store at `dir/push.sqlite`.
     async fn webpush_slot(dir: &std::path::Path) -> crate::config::PushSlot {
         use scp_sqlite_pools::AtRest;
+        use scp_transport::address::Nat64Prefixes;
         use scp_transport::relay::push::{VapidSubject, WebPushConfig, WebPushSender};
-        use scp_transport::relay::push_endpoint::{Nat64Prefixes, OwnAddresses};
+        use scp_transport::relay::push_endpoint::OwnAddresses;
         use scp_transport::relay::push_gate::PushSenders;
         use scp_transport::relay::push_store::PushRegistrationStore;
 
@@ -8033,6 +8034,8 @@ mod tests {
                 scp_relay_client::PublishTtl::of::<3600>(),
             ),
             blob: vec![1],
+            delete_token_hash: None,
+            write_key: None,
         };
         ws.send(Message::Binary(
             publish.to_bytes().expect("PUBLISH encodes"),
@@ -8136,6 +8139,8 @@ mod tests {
                     3600,
                 >()),
                 blob: vec![1],
+                delete_token_hash: None,
+                write_key: None,
             },
         )
         .await;
@@ -8164,9 +8169,10 @@ mod tests {
         loop {
             match recv_node_relay(&mut ws).await {
                 scp_relay_client::RelayMessage::Blob { .. } => blobs += 1,
-                scp_relay_client::RelayMessage::Event { event_type, .. }
-                    if event_type == "query_complete" =>
-                {
+                scp_relay_client::RelayMessage::Event {
+                    event: scp_relay_client::NodeEvent::QueryComplete { .. },
+                    ..
+                } => {
                     return blobs;
                 }
                 other => panic!("QUERY answered {other:?}"),
@@ -8195,9 +8201,10 @@ mod tests {
             match recv_node_relay(&mut ws).await {
                 scp_relay_client::RelayMessage::Ok { .. } => {}
                 scp_relay_client::RelayMessage::Blob { .. } => blobs += 1,
-                scp_relay_client::RelayMessage::Event { event_type, .. }
-                    if event_type == "backfill_complete" =>
-                {
+                scp_relay_client::RelayMessage::Event {
+                    event: scp_relay_client::NodeEvent::BackfillComplete { .. },
+                    ..
+                } => {
                     return blobs;
                 }
                 other => panic!("SUBSCRIBE answered {other:?}"),

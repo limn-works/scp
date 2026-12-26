@@ -1,13 +1,11 @@
 //! Production [`RelayPublisher`] over a live transport (§3.10.2, §3.10.5) — the
-//! WRITE half of Model B relay DID resolution (SCP-RELAYRES-004).
+//! WRITE half of Model B relay DID resolution.
 //!
 //! [`TransportRelayPublisher`] is the concrete, non-test implementation of the
 //! `scp-identity` [`RelayPublisher`]
 //! trait. It lives in `scp-transport` (not `scp-identity`) because only this
 //! crate can talk to a relay: `scp-transport` depends on `scp-identity`, so a
-//! relay-talking publisher in `scp-identity` would be a circular dependency
-//! (mirrors [`TransportRelayQuerier`](crate::native::TransportRelayQuerier), the
-//! READ counterpart).
+//! relay-talking publisher in `scp-identity` would be a circular dependency.
 //!
 //! # What it does
 //!
@@ -61,9 +59,7 @@ use crate::traits::{RoutingId, TransportAdapter};
 /// transport.
 ///
 /// A thin newtype over the shared late-bound
-/// `BoundRelays` set (the READ-half
-/// [`TransportRelayQuerier`](crate::native::TransportRelayQuerier) is the same
-/// shape over the same type). A publish with no bound relay — or one every bound
+/// `BoundRelays` set. A publish with no bound relay — or one every bound
 /// relay rejects — fails closed (see the module docs).
 #[derive(Debug, Default)]
 pub struct TransportRelayPublisher {

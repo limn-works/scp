@@ -13,7 +13,9 @@
 //!   record to the node's [`PublicRecordStore`] and every other blob to its
 //!   TTL path.
 //! - [`query_blobs`] and [`delete_blob`] serve QUERY and DELETE, refusing a
-//!   DELETE of a retained record with `4041`.
+//!   DELETE of a retained record with `4041` and every other DELETE with
+//!   `4043`, because the node stores no delete claim and no write-key guard
+//!   (ADR-004 operation 5).
 //!
 //! A server built with [`PublicRecords::Refused`] stores no retained record:
 //! every PUBLISH that sets `retain` is refused with `4040`. That is the
@@ -27,7 +29,9 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use scp_protocol::node::{NodeRecordKind, classify_node_record};
-use scp_relay_client::{BlobLifetime, RelayMessage, RelayProtocolError, code};
+use scp_relay_client::{
+    BlobLifetime, DeleteProof, NodeEvent, RelayMessage, RelayProtocolError, code,
+};
 
 use super::storage::{
     BlobStorage, LifetimeFilter, QueryCursor, StorageError, StoredBlob, StoredLifetime,
@@ -178,21 +182,6 @@ pub trait PublicRecordStore: Send + Sync {
         storage: &dyn BlobStorage,
         publish: TtlPublish,
     ) -> Result<StoredBlob, PublicRecordRefusal>;
-
-    /// Serves one DELETE of `blob_id` after its rate check: `4041` for a
-    /// retained record (§9.10.12), otherwise the delete. The store runs it
-    /// under the lock its admission takes for `blob_id`, so no admission
-    /// replaces a TTL copy with the retained record between the check and
-    /// the delete.
-    ///
-    /// # Errors
-    ///
-    /// `4041` for a retained record, or `5000` when storage fails.
-    async fn delete(
-        &self,
-        storage: &dyn BlobStorage,
-        blob_id: &[u8; 32],
-    ) -> Result<(), PublicRecordRefusal>;
 }
 
 /// Whether a server stores public records, and through which store.
@@ -229,6 +218,12 @@ impl fmt::Debug for PublicRecords {
 ///   with `4042`, a blob whose `blob_id` names a retained record with
 ///   `4040`, and every other blob goes to the TTL path.
 ///
+/// A PUBLISH carrying `write_key` is refused with `4043` before any of
+/// those, because the node installs no write-key guard (ADR-004 operation
+/// 1). The node stores no delete claim for a `delete_token_hash`, so the
+/// blob stays until its TTL ends (ADR-004 operation 5); the caller passes
+/// no hash here.
+///
 /// # Errors
 ///
 /// The [`PublicRecordRefusal`] whose code the `ERR` carries.
@@ -238,8 +233,16 @@ pub async fn admit_publish<S: BlobStorage>(
     routing_id: [u8; 32],
     recipient_hint: Option<[u8; 32]>,
     lifetime: BlobLifetime,
+    write_key: Option<&[u8; 32]>,
     blob: &[u8],
 ) -> Result<StoredBlob, PublicRecordRefusal> {
+    if write_key.is_some() {
+        // Stub — see SCP-373
+        return Err(PublicRecordRefusal::new(
+            code::DELETE_UNAUTHORIZED,
+            "this node installs no write-key guard",
+        ));
+    }
     let blob_id = *crate::traits::BlobId::from_sha256(blob).as_bytes();
     let kind = classify_node_record(&routing_id, blob);
     match lifetime {
@@ -328,6 +331,7 @@ pub fn decode_refusal(error: &RelayProtocolError) -> RelayMessage {
     tracing::debug!(code, error = ?error, "client message did not decode");
     let msg = match error {
         RelayProtocolError::Lifetime { .. } => "PUBLISH",
+        RelayProtocolError::DeleteProof { .. } => "DELETE",
         RelayProtocolError::SerializationFailed(_)
         | RelayProtocolError::DeserializationFailed(_)
         | RelayProtocolError::ValidationFailed(_)
@@ -382,6 +386,19 @@ pub fn blob_message(stored: StoredBlob) -> RelayMessage {
     }
 }
 
+/// The `query_complete` EVENT that closes a QUERY page whose `served`
+/// BLOBs the node sent (ADR-004 relay-to-client `EVENT`).
+#[must_use]
+pub fn query_complete(ref_id: Option<String>, served: usize) -> RelayMessage {
+    RelayMessage::Event {
+        ref_id,
+        event: NodeEvent::QueryComplete {
+            // `query_blobs` returns at most its `limit: u32` blobs.
+            count: u32::try_from(served).unwrap_or(u32::MAX),
+        },
+    }
+}
+
 /// The blobs a QUERY or a SUBSCRIBE backfill returns: none at a reserved
 /// push routing id (§10.7.1 "No blob storage"), otherwise the live blobs
 /// after `cursor` in ascending (`stored_at`, `blob_id`) order.
@@ -404,18 +421,21 @@ pub async fn query_blobs<S: BlobStorage + ?Sized>(
         .await
 }
 
-/// Serves one DELETE: the per-IP publish budget first, then the node's
-/// [`PublicRecordStore::delete`], or [`delete_unretained`] on a server that
-/// stores no public record.
+/// Serves one DELETE under its [`DeleteProof`] (ADR-004 operation 5): the
+/// per-IP publish budget first, then the proof.
+///
+/// The node stores no delete claim and no write-key guard, so no proof
+/// matches one and the node deletes nothing: a write-key DELETE gets
+/// `4043`; a token DELETE gets `4041` for a retained record and `4043`
+/// otherwise, a blob the node does not store included.
 ///
 /// # Errors
 ///
-/// `4020` over budget, `4041` for a retained record, or `5000` when storage
-/// fails, before or during the delete.
+/// `4020` over budget, `4041` for a retained record, `4043` for every other
+/// DELETE, or `5000` when storage fails while reading the blob.
 pub async fn delete_blob<S: BlobStorage>(
-    records: &PublicRecords,
     storage: &S,
-    blob_id: &[u8; 32],
+    proof: &DeleteProof,
     rate_limiter: &PublishRateLimiter,
     ip: IpAddr,
 ) -> Result<(), PublicRecordRefusal> {
@@ -425,38 +445,32 @@ pub async fn delete_blob<S: BlobStorage>(
             "delete rate limit exceeded",
         ));
     }
-    match records {
-        PublicRecords::Store(store) => store.delete(storage, blob_id).await,
-        PublicRecords::Refused => delete_unretained(storage, blob_id).await,
+    match proof {
+        DeleteProof::WriteKey { .. } => {
+            // Stub — see SCP-373
+            Err(PublicRecordRefusal::new(
+                code::DELETE_UNAUTHORIZED,
+                "the routing id carries no write-key guard",
+            ))
+        }
+        DeleteProof::Token { blob_id, .. } => {
+            let held = storage
+                .get(blob_id)
+                .await
+                .map_err(|e| PublicRecordRefusal::storage("reading the blob", &e))?;
+            if held.is_some_and(|held| held.lifetime.is_retained()) {
+                return Err(PublicRecordRefusal::new(
+                    code::RETAINED_RECORD,
+                    "the blob is a retained record",
+                ));
+            }
+            // Stub — see SCP-343
+            Err(PublicRecordRefusal::new(
+                code::DELETE_UNAUTHORIZED,
+                "no delete claim of a stored blob matches the token",
+            ))
+        }
     }
-}
-
-/// Deletes `blob_id` unless it is a retained record, which it refuses with
-/// `4041` (§9.10.12). A [`PublicRecordStore`] calls it under the lock its
-/// admission takes for `blob_id`.
-///
-/// # Errors
-///
-/// `4041` for a retained record, or `5000` when storage fails.
-pub async fn delete_unretained<S: BlobStorage + ?Sized>(
-    storage: &S,
-    blob_id: &[u8; 32],
-) -> Result<(), PublicRecordRefusal> {
-    let held = storage
-        .get(blob_id)
-        .await
-        .map_err(|e| PublicRecordRefusal::storage("reading the blob", &e))?;
-    if held.is_some_and(|held| held.lifetime.is_retained()) {
-        return Err(PublicRecordRefusal::new(
-            code::RETAINED_RECORD,
-            "the blob is a retained record",
-        ));
-    }
-    storage
-        .delete(blob_id)
-        .await
-        .map(|_| ())
-        .map_err(|e| PublicRecordRefusal::storage("deleting the blob", &e))
 }
 
 /// A PUBLISH frame whose `blob_ttl` is the raw wire value `blob_ttl`, in or
@@ -518,6 +532,7 @@ mod tests {
             routing_id,
             None,
             BlobLifetime::Retained,
+            None,
             &blob,
         )
         .await;
@@ -545,6 +560,7 @@ mod tests {
             [1; 32],
             None,
             BlobLifetime::Retained,
+            None,
             b"opaque",
         )
         .await;
@@ -567,6 +583,7 @@ mod tests {
                 routing_id,
                 None,
                 BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
+                None,
                 &blob,
             )
             .await;
@@ -607,6 +624,7 @@ mod tests {
             [2; 32],
             None,
             BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
+            None,
             &blob,
         )
         .await;
@@ -632,6 +650,7 @@ mod tests {
             [3; 32],
             None,
             BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
+            None,
             b"ciphertext",
         )
         .await?;
@@ -682,6 +701,7 @@ mod tests {
                 routing_id,
                 recipient_hint,
                 lifetime,
+                None,
                 &blob,
             )
             .await?;
@@ -726,8 +746,12 @@ mod tests {
         );
     }
 
+    /// ADR-004 operation 5 on a node that stores no delete claim and no
+    /// write-key guard: a token DELETE of a retained record is `4041`, of a
+    /// TTL blob or of a blob the node never stored `4043`, a write-key
+    /// DELETE `4043`, and the node deletes nothing.
     #[tokio::test]
-    async fn delete_refuses_a_retained_record_with_4041_and_deletes_a_ttl_blob() -> TestResult {
+    async fn delete_refuses_every_proof_and_deletes_nothing() -> TestResult {
         let storage = InMemoryBlobStorage::new();
         let limiter = PublishRateLimiter::new(100);
         let ip = IpAddr::from([127, 0, 0, 1]);
@@ -752,20 +776,56 @@ mod tests {
                 b"t".to_vec(),
             )
             .await?;
-
-        assert_eq!(
-            delete_blob(&PublicRecords::Refused, &storage, &[5; 32], &limiter, ip)
-                .await
-                .err()
-                .map(|r| r.code()),
-            Some(code::RETAINED_RECORD)
-        );
+        let token = |blob_id| DeleteProof::Token {
+            blob_id,
+            delete_token: [9; 32],
+        };
+        for (proof, expected) in [
+            (token([5; 32]), code::RETAINED_RECORD),
+            (token([6; 32]), code::DELETE_UNAUTHORIZED),
+            (token([7; 32]), code::DELETE_UNAUTHORIZED),
+            (
+                DeleteProof::WriteKey {
+                    routing_id: [4; 32],
+                    write_key: [9; 32],
+                },
+                code::DELETE_UNAUTHORIZED,
+            ),
+        ] {
+            assert_eq!(
+                delete_blob(&storage, &proof, &limiter, ip)
+                    .await
+                    .err()
+                    .map(|r| r.code()),
+                Some(expected),
+                "{proof:?}"
+            );
+        }
         assert!(storage.get(&[5; 32]).await?.is_some());
-        assert_eq!(
-            delete_blob(&PublicRecords::Refused, &storage, &[6; 32], &limiter, ip).await,
-            Ok(())
-        );
-        assert!(storage.get(&[6; 32]).await?.is_none());
+        assert!(storage.get(&[6; 32]).await?.is_some());
+        Ok(())
+    }
+
+    /// ADR-004 operation 1 on a node that installs no write-key guard: a
+    /// PUBLISH carrying `write_key` is `4043` and stores nothing.
+    #[tokio::test]
+    async fn a_publish_carrying_a_write_key_is_4043_and_stores_nothing() -> TestResult {
+        let storage = InMemoryBlobStorage::new();
+        let refusal = admit_publish(
+            &PublicRecords::Refused,
+            &storage,
+            [4; 32],
+            None,
+            BlobLifetime::Ttl(scp_relay_client::PublishTtl::of::<60>()),
+            Some(&[9; 32]),
+            b"t",
+        )
+        .await
+        .err()
+        .map(|r| r.code());
+        assert_eq!(refusal, Some(code::DELETE_UNAUTHORIZED));
+        let blob_id = *crate::traits::BlobId::from_sha256(b"t").as_bytes();
+        assert!(storage.get(&blob_id).await?.is_none());
         Ok(())
     }
 }

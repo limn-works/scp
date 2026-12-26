@@ -264,6 +264,8 @@ impl Relay {
                     DEFAULT_APP_DATA_BLOB_TTL_SECS,
                 >()),
                 blob,
+                delete_token_hash: None,
+                write_key: None,
             },
         );
     }

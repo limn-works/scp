@@ -18,7 +18,8 @@ mod untrusted_text;
 
 pub use error::{RelayProtocolError, code};
 pub use protocol::{
-    BlobLifetime, ClientMessage, DEFAULT_QUERY_LIMIT, LifetimeError, MAX_BLOB_SIZE, MAX_BLOB_TTL,
-    MAX_MESSAGE_SIZE, MAX_QUERY_LIMIT, MAX_REF_ID_LEN, MIN_BLOB_TTL, PublishTtl, RelayMessage,
+    BlobLifetime, ClientMessage, DEFAULT_QUERY_LIMIT, DeleteProof, DeleteProofError, LifetimeError,
+    MAX_BLOB_SIZE, MAX_BLOB_TTL, MAX_MESSAGE_SIZE, MAX_QUERY_LIMIT, MAX_REF_ID_LEN, MIN_BLOB_TTL,
+    NodeEvent, PublishTtl, RelayMessage,
 };
 pub use untrusted_text::{relay_error_text, sanitize_relay_text};

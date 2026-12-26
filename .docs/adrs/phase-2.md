@@ -1404,7 +1404,7 @@ Implement a complete addressability and deployment layer as specified in §18:
 
 4. **`WellKnownScp` type** serializes/deserializes the `.well-known/scp` JSON format. Fields: version, did, relay, optional contexts, optional relay_config. Validation rejects encrypted context IDs in contexts list. All optional fields behave correctly when absent.
 
-5. **`TransportConfig` struct** with relay_urls (explicit), bootstrap_domain (optional), dedup_cache_size, dedup_cache_ttl. `ResolveRelays` trait implements the bootstrap priority chain (§18.5.1). TransportManager accepts TransportConfig at initialization.
+5. **`TransportConfig` struct** with relay_urls (explicit), bootstrap_domain (optional), dedup_cache_size, dedup_cache_ttl. `ResolveRelays` trait implements the bootstrap priority chain (§18.5.1). TransportManager accepts TransportConfig at initialization. **Amendment (2026-12-26):** story SCP-368 deleted `ResolveRelays`, `DefaultRelayResolver` and its fallback relay list with the other relay-era resolution types; `18-addressability-and-deployment.md` §18.5.1 now states the node list and its bootstrap pointer, and `TransportConfig` stays.
 
 6. **`scp-node` crate** with `ApplicationNode` builder: `.domain()`, `.identity()` / `.generate_identity()`, `.storage()`, `.build()`. Build wires relay server start, service-record publication with `SCPNode` entries (amended 2026-12-20; was `SCPRelay`), storage initialization. `node.relay()`, `node.identity()`, `node.storage()` accessors work.
 

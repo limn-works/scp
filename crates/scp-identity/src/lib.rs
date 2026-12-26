@@ -37,7 +37,6 @@ pub mod cache;
 pub mod dht;
 pub mod kel;
 pub mod push_verify;
-pub mod relay_querier;
 pub mod republish;
 pub mod resolution;
 pub mod resolver;
@@ -59,18 +58,13 @@ pub use kel::{
 #[cfg(any(test, feature = "testing"))]
 pub use push_verify::TestPushVerifier;
 pub use push_verify::{KelPushVerifier, PushMessage, PushSignatureVerifier, PushVerifyError};
-pub use relay_querier::RealMultiRelayQuerier;
 pub use republish::RepublishManager;
 // The three DID→`routing_id` derivations are re-exported SYMMETRICALLY: they
 // are one family (`did_routing_id` ∘ key ∘ frame, see `resolution`), and
 // root-exporting only some of them would push consumers back to module paths
 // for the rest — the drift that let a production site re-inline the
 // composition.
-#[cfg(any(test, feature = "testing"))]
-pub use resolution::InMemoryRelayQuerier;
-pub use resolution::{
-    RelayQuerier, RelayQueryRecord, did_key_routing_id, did_record_routing_id, did_routing_id,
-};
+pub use resolution::{did_key_routing_id, did_record_routing_id, did_routing_id};
 pub use resolver::{
     DidResolver, DualLayerHealingPublisher, DualLayerResolver, HealingPublisher, MultiRelayQuerier,
     NoHealing, NoOpRelayQuerier, ResolutionSource, ResolvedDidDocument, StaleLayer,
