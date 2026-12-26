@@ -1543,7 +1543,7 @@
       "acceptanceCriteria": [
         "`reseat_digest` (`\"SCP-CONTEXT-RESEAT-V1:\"`) matches a vector.",
         "A recovered device submits kind 0x04 over a re-seat link, and the context leaf authors a kind-0x10 re-seat Commit carrying the request in `side` and delivers a Welcome on that link; another member's re-seat Commit is accepted under the same checks.",
-        "Checks 1 to 5 of \"Re-seat\" refuse with reason 8, one test each. Check 2 refuses a request whose `request_seq` is 2^53 and accepts one whose `request_seq` is 2^53 − 1 (`05-contexts.md` §5.13.3, \"Key positions\").",
+        "Checks 1 to 5 of \"Re-seat\" refuse with reason 8, one test each. Check 2 refuses a request whose `request_seq` is 2^53 and accepts one whose `request_seq` is 2^53 − 1 (`05-contexts.md` §5.13.3, \"Key positions\"). Check 4 also refuses a superseding request whose lost leaf is not the leaf at the `leaf_index` that the identity's `reseat` records when that index is not null, and every member rejects that re-seat Commit (`09-security-model.md` §9.7.1, 'A newer request supersedes'), one test each.",
         "Every MLS external Commit is refused.",
         "A member holding the group installs that Welcome only under the held-group Welcome rule.",
         "`pipeline_wiring.rs` asserts the lifecycle domain's re-seat step, and `context_reseat` is exported on every bridge, wrapped in every SDK and listed in the capability matrix.",
