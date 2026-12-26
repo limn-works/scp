@@ -638,42 +638,17 @@ impl TransportAdapter for CoapAdapter {
         })
     }
 
-    /// Requests deletion of a blob via CoAP DELETE (section 10.16.2 point 1).
+    /// Sends no DELETE and returns [`TransportError::no_delete_token`]: a
+    /// DELETE presents the token the blob's PUBLISH drew (ADR-004
+    /// operation 5), and this adapter holds none.
     ///
-    /// Maps to: `DELETE /scp/{hex(routing_id)}/{hex(blob_id)}`
-    /// Uses Confirmable (CON) messages for at-least-once delivery.
+    /// # Errors
     ///
-    /// Best-effort: the relay may ignore this request. The caller should not
-    /// assume the blob is actually deleted after this returns successfully.
-    fn delete(&self, blob_id: &BlobId) -> BoxFuture<'_, Result<(), TransportError>> {
-        let blob_id_bytes = *blob_id.as_bytes();
-
-        Box::pin(async move {
-            let token = Self::generate_token();
-            let msg_id = self.next_msg_id();
-
-            // DELETE requires routing_id in the URI path. Since the trait only
-            // provides blob_id, we use a zero routing_id. The relay should
-            // resolve the blob by blob_id alone.
-            let routing_id = [0u8; 32];
-
-            let packet = CoapRequestBuilder::delete(msg_id, &token, &routing_id, &blob_id_bytes);
-
-            let response = self.request(&packet).await?;
-
-            if CoapResponseParser::is_success(&response) {
-                debug!(
-                    blob_id = hex::encode(blob_id_bytes),
-                    "CoAP DELETE successful"
-                );
-                Ok(())
-            } else {
-                Err(TransportError::SendFailed(format!(
-                    "CoAP DELETE failed: {}",
-                    CoapResponseParser::error_description(&response)
-                )))
-            }
-        })
+    /// Always [`TransportError::NotSupported`].
+    fn delete(&self, _blob_id: &BlobId) -> BoxFuture<'_, Result<(), TransportError>> {
+        // A DELETE proves a claim with the token the blob's PUBLISH drew
+        // (ADR-004 operation 5); this adapter draws and keeps none.
+        Box::pin(async { Err(TransportError::no_delete_token()) })
     }
 }
 
@@ -896,17 +871,16 @@ mod tests {
     // ---- delete() ----
 
     #[tokio::test]
-    async fn delete_fails_when_not_connected() {
+    async fn delete_without_a_token_is_refused_before_sending() {
         let addr: SocketAddr = "127.0.0.1:5684".parse().unwrap();
         let adapter = CoapAdapter::new(addr).unwrap();
         let blob_id = BlobId::new([0xEE; 32]);
 
         let result = adapter.delete(&blob_id).await;
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            TransportError::NotConnected => {}
-            other => panic!("expected NotConnected, got: {other:?}"),
-        }
+        assert_eq!(
+            result.map_err(|e| e.to_string()),
+            Err(TransportError::no_delete_token().to_string())
+        );
     }
 
     // ---- Message ID generation ----

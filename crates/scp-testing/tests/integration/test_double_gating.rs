@@ -31,8 +31,7 @@ use std::path::{Path, PathBuf};
 /// journals no saga, so crash recovery replays nothing.
 /// `InMemorySequenceStore` forgets every DID sequence number on restart, so a
 /// node can republish at a sequence a resolver already saw.
-/// `InMemoryRelayQuerier` answers DID queries from a local map in place of a
-/// relay. `InMemoryPush` registers with a UUID that no push service issued, so
+/// `InMemoryPush` registers with a UUID that no push service issued, so
 /// it delivers no wake (ADR-062 §0, amended 2026-10-12).
 /// `InMemoryNextSetCustody` holds next-set keys in process memory beside the
 /// operational keys, so the §9.7.4.1 substrate isolation does not hold
@@ -49,7 +48,6 @@ const GATED_DOUBLES: &[&str] = &[
     "NoOpContextPersistence",
     "NoOpSagaJournal",
     "InMemorySequenceStore",
-    "InMemoryRelayQuerier",
     "InMemoryPush",
     "InMemoryNextSetCustody",
 ];

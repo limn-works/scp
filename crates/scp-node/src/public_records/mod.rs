@@ -22,8 +22,9 @@
 //!   identity's `scp:did:` routing id then takes the lock of the routing id it
 //!   reselects, the identity's `scp:svc:` id;
 //! - a TTL write holds a lock of its routing id that no retained write takes;
-//! - every write and DELETE of one `blob_id` holds that `blob_id`'s lock, the
-//!   innermost, around its read and its write of that blob.
+//! - every write of one `blob_id` holds that `blob_id`'s lock, the
+//!   innermost, around its read and its write of that blob (a DELETE deletes
+//!   nothing until the claim store of SCP-343 lands).
 //!
 //! No path takes a `scp:did:` lock while it holds another routing id's lock,
 //! and no path holds two `blob_id` locks, so the order is acyclic.
@@ -41,8 +42,7 @@ use scp_kel::{RoutingKind, routing_id};
 use scp_protocol::node::NodeRecordKind;
 use scp_relay_client::code;
 use scp_transport::native::public_records::{
-    PublicRecordRefusal, PublicRecordStore, RetainedPublish, TtlPublish, delete_unretained,
-    refuse_retained_copy,
+    PublicRecordRefusal, PublicRecordStore, RetainedPublish, TtlPublish, refuse_retained_copy,
 };
 use scp_transport::native::storage::{BlobStorage, StoredBlob, StoredLifetime};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -382,15 +382,6 @@ impl PublicRecordStore for NodePublicRecords {
             )
             .await
             .map_err(|e| storage_refusal("storing the blob", &e))
-    }
-
-    async fn delete(
-        &self,
-        storage: &dyn BlobStorage,
-        blob_id: &[u8; 32],
-    ) -> Result<(), PublicRecordRefusal> {
-        let _blob = self.locks.lock(LockKey::Blob(*blob_id)).await;
-        delete_unretained(storage, blob_id).await
     }
 }
 

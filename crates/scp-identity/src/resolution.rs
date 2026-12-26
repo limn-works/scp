@@ -14,7 +14,7 @@
 //! 1. Compute `did_routing_id = SHA-256("scp:did:" || did_string)`.
 //! 2. Extract `public_key` from the DID string (z-base-32 decode).
 //! 3. QUERY relay with `routing_id`, receiving ALL decodable candidates
-//!    (bounded — see [`RelayQuerier`]).
+//!    (bounded).
 //! 4. For each candidate: verify BEP44 signature + UTF-8/JSON + self-cert
 //!    via [`verify_relay_record`].
 //! 5. Return the HIGHEST-SEQ valid candidate — iterating every candidate
@@ -23,9 +23,10 @@
 //!    Caching and cross-layer seq arbitration are owned by
 //!    [`DualLayerResolver`](crate::resolver::DualLayerResolver) (§3.10.4/§3.10.7).
 //!
-//! The [`RelayQuerier`] trait abstracts relay QUERY operations so that
-//! `scp-core` does not depend on `scp-transport`. Production implementations
-//! live in `scp-transport`; tests use `InMemoryRelayQuerier`.
+//! [`MultiRelayQuerier`](crate::resolver::MultiRelayQuerier) is the relay
+//! layer the resolver reads; its production implementation is
+//! [`NoOpRelayQuerier`](crate::resolver::NoOpRelayQuerier), the honest absent
+//! state, since story SCP-368 deleted the relay-era queriers.
 
 use sha2::{Digest, Sha256};
 
@@ -101,75 +102,6 @@ pub fn did_record_routing_id(record: &DidRecordV1) -> [u8; 32] {
 // Relay-based DID resolution (§3.10.2, SCP-240)
 // ---------------------------------------------------------------------------
 
-/// A BEP44-signed blob returned by a relay QUERY operation.
-///
-/// This is the relay equivalent of [`DhtRecord`](scp_dht::DhtRecord).
-/// The blob contains the JSON-serialized DID document, a BEP44 Ed25519
-/// signature, and a monotonically increasing sequence number.
-#[derive(Debug, Clone)]
-pub struct RelayQueryRecord {
-    /// The serialized DID document bytes (JSON).
-    pub value: Vec<u8>,
-    /// The 64-byte Ed25519 signature over the BEP44 payload.
-    pub signature: [u8; 64],
-    /// The BEP44 sequence number.
-    ///
-    /// Deliberately `u64` despite BEP44's signed integer wire format. SCP never
-    /// publishes negative sequence numbers; the bencode encoder/decoder handles
-    /// `u64` ↔ `i64` transparently for values up to `i64::MAX`.
-    pub seq: u64,
-}
-
-/// Abstraction over relay QUERY operations for DID document resolution.
-///
-/// Production implementations (in `scp-transport`) send QUERY messages to SCP
-/// relays. Tests use `InMemoryRelayQuerier` backed by a `HashMap`.
-///
-/// This trait is defined in `scp-identity` so that the resolution logic does not
-/// depend on `scp-transport` (§3.10.12 phase integration).
-pub trait RelayQuerier: Send + Sync {
-    /// Queries a relay for **all** decodable public-record candidates at a
-    /// routing ID.
-    ///
-    /// Returns EVERY SCPR-decodable record stored at `routing_id`, **without**
-    /// verification (framing grants no authority, §9.10.12). The caller
-    /// BEP44-verifies each candidate and selects the **highest-seq
-    /// valid one** (§3.10.7).
-    ///
-    /// Returning a `Vec` — not a single record — is load-bearing: the
-    /// composer iterates every candidate and selects the highest-seq-valid
-    /// one, defeating both:
-    /// - A decodable-but-bad-signature blob co-located before the genuine
-    ///   record (an attacker plants a well-framed frame; `verify_relay_record`
-    ///   skips it).
-    /// - A stale-but-validly-signed blob co-located before the current record
-    ///   (an attacker replays an old triple; highest-seq selection skips it,
-    ///   since `seq` is inside the BEP44 signed payload and an attacker cannot
-    ///   forge a higher seq without the owner's private key).
-    ///
-    /// Both variants are intra-relay suppression denial-of-service attacks
-    /// (§3.10.8). The relay implementation MUST bound the number of candidates
-    /// it collects.
-    ///
-    /// # Arguments
-    ///
-    /// * `relay_url` — The relay endpoint URL.
-    /// * `routing_id` — The 32-byte routing ID to query.
-    ///
-    /// # Returns
-    ///
-    /// A (possibly empty) vector of every decodable, **unverified** candidate.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IdentityError::RelayQueryFailed`] if the query itself fails.
-    fn query(
-        &self,
-        relay_url: &str,
-        routing_id: &[u8; 32],
-    ) -> impl Future<Output = Result<Vec<RelayQueryRecord>, IdentityError>> + Send;
-}
-
 /// Verifies a raw relay `(value, signature, seq)` record against a DID and
 /// returns the deserialized [`DidDocument`] (§3.10.4/§9.6.1).
 ///
@@ -201,79 +133,6 @@ pub(crate) fn verify_relay_record(
     verify_self_certification(did, &document)?;
 
     Ok(document)
-}
-
-// ---------------------------------------------------------------------------
-// In-memory test implementation
-// ---------------------------------------------------------------------------
-
-/// In-memory relay querier for testing.
-///
-/// Stores blobs in a `HashMap` keyed by (`relay_url`, `routing_id`). Supports
-/// configuring per-relay responses for testing relay selection priority.
-///
-/// Multiple records may be stored at the same key (co-located candidates) via
-/// repeated `insert` calls; they are returned by `query` in insertion order.
-/// Compiled only under `cfg(test)` or the `testing` feature: it answers from a
-/// local map in place of a relay, so it is an in-memory identity-resolution
-/// backend, which the persistence spec §17.17.3 SCP-CAPSEL-8013 calls a
-/// security nullifier and SCP-CAPSEL-8012 forbids from being present in a
-/// shipped artifact. A production resolver wires
-/// [`NoOpRelayQuerier`](crate::resolver::NoOpRelayQuerier), which answers the
-/// honest absent state.
-#[cfg(any(test, feature = "testing"))]
-#[derive(Debug, Default)]
-pub struct InMemoryRelayQuerier {
-    /// Map from (`relay_url`, `routing_id`) to the ordered list of stored
-    /// records. `insert` appends, so a routing ID can hold multiple co-located
-    /// candidates (exercising the shadow-defeating `Vec` query contract).
-    #[allow(clippy::type_complexity)]
-    items: tokio::sync::Mutex<std::collections::HashMap<(String, [u8; 32]), Vec<RelayQueryRecord>>>,
-}
-
-#[cfg(any(test, feature = "testing"))]
-impl InMemoryRelayQuerier {
-    /// Creates a new empty in-memory relay querier.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            items: tokio::sync::Mutex::new(std::collections::HashMap::new()),
-        }
-    }
-
-    /// Appends a record for a specific relay and routing ID. Multiple records
-    /// may be stored at the same key (co-located candidates); they are returned
-    /// by `query` in insertion order.
-    pub async fn insert(&self, relay_url: &str, routing_id: &[u8; 32], record: RelayQueryRecord) {
-        let mut items = self.items.lock().await;
-        items
-            .entry((relay_url.to_owned(), *routing_id))
-            .or_default()
-            .push(record);
-    }
-}
-
-// Trait uses RPITIT with explicit `+ Send` bound; async fn in trait
-// does not guarantee Send futures, so manual impl Future is required.
-#[cfg(any(test, feature = "testing"))]
-#[allow(clippy::manual_async_fn)]
-impl RelayQuerier for InMemoryRelayQuerier {
-    fn query(
-        &self,
-        relay_url: &str,
-        routing_id: &[u8; 32],
-    ) -> impl Future<Output = Result<Vec<RelayQueryRecord>, IdentityError>> + Send {
-        async move {
-            let records = self
-                .items
-                .lock()
-                .await
-                .get(&(relay_url.to_owned(), *routing_id))
-                .cloned()
-                .unwrap_or_default();
-            Ok(records)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -430,41 +289,5 @@ mod tests {
         // The resolver drops the query-bearing entry and keeps the others.
         assert_eq!(resolved.service.len(), doc.service.len() - 1);
         assert_eq!(resolved.relay_services(), [plain]);
-    }
-
-    // ---- InMemoryRelayQuerier Vec-contract tests ----
-
-    /// The querier returns EVERY co-located record at a routing ID (append
-    /// semantics), so a caller can see a valid record even when a decodable but
-    /// otherwise-bad record was stored first (shadow-defeating `Vec` contract).
-    #[tokio::test]
-    async fn in_memory_querier_returns_all_colocated_records_in_order() {
-        let routing_id = did_routing_id("did:dht:zTest");
-        let rec = |seq: u8| RelayQueryRecord {
-            value: vec![seq],
-            signature: [seq; 64],
-            seq: u64::from(seq),
-        };
-
-        let querier = InMemoryRelayQuerier::new();
-        querier.insert("wss://r/scp/v1", &routing_id, rec(1)).await;
-        querier.insert("wss://r/scp/v1", &routing_id, rec(2)).await;
-
-        let out = RelayQuerier::query(&querier, "wss://r/scp/v1", &routing_id)
-            .await
-            .unwrap();
-        assert_eq!(out.len(), 2, "both co-located records returned");
-        assert_eq!(out[0].seq, 1);
-        assert_eq!(out[1].seq, 2);
-    }
-
-    /// An unknown routing ID yields an empty vector (not an error).
-    #[tokio::test]
-    async fn in_memory_querier_unknown_routing_id_is_empty() {
-        let querier = InMemoryRelayQuerier::new();
-        let out = RelayQuerier::query(&querier, "wss://r/scp/v1", &[9u8; 32])
-            .await
-            .unwrap();
-        assert!(out.is_empty());
     }
 }

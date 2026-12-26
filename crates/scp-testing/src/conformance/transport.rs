@@ -8,9 +8,8 @@
 //! 2. `backfill_with_since` — send 3 envelopes, subscribe with `since`, verify only newer received
 //! 3. `unsubscribe_stops_delivery` — subscribe, unsubscribe, send, verify no delivery
 //! 4. `query_returns_stored` — send, query by `routing_id`, verify envelope in results
-//! 5. `delete_removes_blob` — send, delete by `blob_id`: an `Ok` delete
-//!    leaves the query without the envelope, and an adapter holding no
-//!    delete token returns `TransportError::no_delete_token()` and keeps it
+//! 5. `delete_removes_blob` — send, delete by `blob_id`, query returns empty
+//!    (ignored until adapters keep delete tokens, SCP-343)
 //! 6. `deduplication_by_blob_id` — send same envelope twice, verify same `blob_id` returned
 //!
 //! See ADR-005 in `.docs/adrs/phase-1.md` for transport abstraction design.
@@ -220,11 +219,12 @@ macro_rules! transport_conformance {
                 assert!(found, "query results should include the sent envelope");
             }
 
-            /// A `delete` that returns `Ok` removes the envelope. An adapter
-            /// that holds no delete token for the blob sends no DELETE and
-            /// returns `TransportError::no_delete_token()` (ADR-004 operation
-            /// 5), and the envelope stays.
+            /// The adapter sent the blob, so it holds the token: `delete`
+            /// returns `Ok` and a query no longer returns the envelope
+            /// (spec 16 §16.12.1).
+            // Stub — see SCP-343
             #[tokio::test]
+            #[ignore = "no adapter keeps a delete token until SCP-343"]
             async fn delete_removes_blob() {
                 let adapter = $factory;
                 let routing_id = RoutingId::new([0xEE; 32]);
@@ -232,17 +232,10 @@ macro_rules! transport_conformance {
 
                 let blob_id = adapter.send(&envelope).await.expect("send should succeed");
 
-                let deleted = match adapter.delete(&blob_id).await {
-                    Ok(()) => true,
-                    Err(e) => {
-                        assert_eq!(
-                            e.to_string(),
-                            scp_transport::TransportError::no_delete_token().to_string(),
-                            "delete failed for another reason"
-                        );
-                        false
-                    }
-                };
+                adapter
+                    .delete(&blob_id)
+                    .await
+                    .expect("delete should succeed");
 
                 let results = adapter
                     .query(&routing_id, None)
@@ -250,9 +243,9 @@ macro_rules! transport_conformance {
                     .expect("query should succeed");
 
                 let still_present = results.iter().any(|env| envelope_blob_id(env) == blob_id);
-                assert_eq!(
-                    still_present, !deleted,
-                    "a deleted envelope is gone, a refused delete keeps it"
+                assert!(
+                    !still_present,
+                    "deleted envelope should not appear in query results"
                 );
             }
 

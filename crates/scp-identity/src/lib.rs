@@ -64,11 +64,7 @@ pub use republish::RepublishManager;
 // root-exporting only some of them would push consumers back to module paths
 // for the rest — the drift that let a production site re-inline the
 // composition.
-#[cfg(any(test, feature = "testing"))]
-pub use resolution::InMemoryRelayQuerier;
-pub use resolution::{
-    RelayQuerier, RelayQueryRecord, did_key_routing_id, did_record_routing_id, did_routing_id,
-};
+pub use resolution::{did_key_routing_id, did_record_routing_id, did_routing_id};
 pub use resolver::{
     DidResolver, DualLayerHealingPublisher, DualLayerResolver, HealingPublisher, MultiRelayQuerier,
     NoHealing, NoOpRelayQuerier, ResolutionSource, ResolvedDidDocument, StaleLayer,

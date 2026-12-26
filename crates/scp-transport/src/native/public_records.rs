@@ -182,24 +182,6 @@ pub trait PublicRecordStore: Send + Sync {
         storage: &dyn BlobStorage,
         publish: TtlPublish,
     ) -> Result<StoredBlob, PublicRecordRefusal>;
-
-    /// Deletes `blob_id` unless it is a retained record (`4041`, §9.10.12).
-    /// The store runs it under the lock its admission takes for `blob_id`,
-    /// so no admission replaces a TTL copy with the retained record between
-    /// the check and the delete.
-    ///
-    /// [`delete_blob`] does not call it: ADR-004 operation 5 deletes a blob
-    /// only once a DELETE presents its last delete claim, and the node
-    /// stores no claim yet (SCP-343).
-    ///
-    /// # Errors
-    ///
-    /// `4041` for a retained record, or `5000` when storage fails.
-    async fn delete(
-        &self,
-        storage: &dyn BlobStorage,
-        blob_id: &[u8; 32],
-    ) -> Result<(), PublicRecordRefusal>;
 }
 
 /// Whether a server stores public records, and through which store.
@@ -489,34 +471,6 @@ pub async fn delete_blob<S: BlobStorage>(
             ))
         }
     }
-}
-
-/// Deletes `blob_id` unless it is a retained record, which it refuses with
-/// `4041` (§9.10.12). A [`PublicRecordStore`] calls it under the lock its
-/// admission takes for `blob_id`.
-///
-/// # Errors
-///
-/// `4041` for a retained record, or `5000` when storage fails.
-pub async fn delete_unretained<S: BlobStorage + ?Sized>(
-    storage: &S,
-    blob_id: &[u8; 32],
-) -> Result<(), PublicRecordRefusal> {
-    let held = storage
-        .get(blob_id)
-        .await
-        .map_err(|e| PublicRecordRefusal::storage("reading the blob", &e))?;
-    if held.is_some_and(|held| held.lifetime.is_retained()) {
-        return Err(PublicRecordRefusal::new(
-            code::RETAINED_RECORD,
-            "the blob is a retained record",
-        ));
-    }
-    storage
-        .delete(blob_id)
-        .await
-        .map(|_| ())
-        .map_err(|e| PublicRecordRefusal::storage("deleting the blob", &e))
 }
 
 /// A PUBLISH frame whose `blob_ttl` is the raw wire value `blob_ttl`, in or
