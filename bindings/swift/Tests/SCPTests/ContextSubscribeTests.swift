@@ -36,7 +36,7 @@ final class ContextSubscribeTests: XCTestCase {
             sessionCap: nil,
             economicPolicy: nil,
             consequenceRulesJson: nil,
-            consequenceConfigJson: nil,
+            allowAutomaticAccessRevocation: false,
             capabilityRequirementsJson: nil,
             pseudonymRotation: nil
         )

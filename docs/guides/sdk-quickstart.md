@@ -269,7 +269,7 @@ let params = ContextParams(
     sessionCap: nil,
     economicPolicy: nil,
     consequenceRulesJson: nil,
-    consequenceConfigJson: nil,
+    allowAutomaticAccessRevocation: false,
     capabilityRequirementsJson: nil,
     pseudonymRotation: nil
 )
@@ -303,7 +303,7 @@ val params = ContextParams(
     sessionCap = null,
     economicPolicy = null,
     consequenceRulesJson = null,
-    consequenceConfigJson = null,
+    allowAutomaticAccessRevocation = false,
     capabilityRequirementsJson = null,
     pseudonymRotation = null,
 )

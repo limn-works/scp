@@ -58,7 +58,7 @@ fun main() =
                 sessionCap = null,
                 economicPolicy = null,
                 consequenceRulesJson = null,
-                consequenceConfigJson = null,
+                allowAutomaticAccessRevocation = false,
                 pseudonymRotation = null,
             )
         val handle = scp.contextCreate(identity, params)

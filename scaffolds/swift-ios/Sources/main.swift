@@ -47,7 +47,7 @@ let params = ContextParams(
     sessionCap: nil,
     economicPolicy: nil,
     consequenceRulesJson: nil,
-    consequenceConfigJson: nil,
+    allowAutomaticAccessRevocation: false,
     pseudonymRotation: nil
 )
 let handle = try await scp.contextCreate(identity: identity, params: params)
