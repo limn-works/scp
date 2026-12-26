@@ -3855,6 +3855,8 @@ jobs:
       - uses: ./.github/actions/cargo-fetch
         if: steps.artifact-cache.outputs.cache-hit != 'true'
       - name: Build PyO3 native module
+        env:
+          CARGO_PROFILE_CI_BRIDGE_OPT_LEVEL: '0'
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         run: |
           source .venv/bin/activate
@@ -3960,6 +3962,8 @@ jobs:
       - uses: ./.github/actions/cargo-fetch
         if: steps.artifact-cache.outputs.cache-hit != 'true'
       - name: Build NAPI native addon
+        env:
+          CARGO_PROFILE_CI_BRIDGE_OPT_LEVEL: '0'
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         run: |
           # `scp-ffi-napi/testing` compiles the in-memory DHT seam
@@ -4060,6 +4064,8 @@ jobs:
       - uses: ./.github/actions/cargo-fetch
         if: steps.artifact-cache.outputs.cache-hit != 'true'
       - name: Build XCFramework (dev mode — macOS arm64 only)
+        env:
+          CARGO_PROFILE_CI_BRIDGE_OPT_LEVEL: '0'
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         run: |
           touch "$RUNNER_TEMP/xcframework-build-start"
@@ -4198,6 +4204,8 @@ jobs:
       - uses: ./.github/actions/cargo-fetch
         if: steps.artifact-cache.outputs.cache-hit != 'true'
       - name: Build PyO3 native module
+        env:
+          CARGO_PROFILE_CI_BRIDGE_OPT_LEVEL: '0'
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         run: |
           source .venv/bin/activate
