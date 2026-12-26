@@ -35,7 +35,7 @@ webpush = ["push-store"]
 testing = []
 postgres-blob = ["dep:sqlx"]
 s3-blob = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aws-smithy-http-client"]
-quic = ["dep:quinn", "dep:rustls", "dep:rcgen", "dep:webpki-roots"]
+quic = ["dep:quinn", "dep:rustls", "dep:rcgen"]
 udp = ["dep:openssl", "dep:socket2"]
 http3 = ["dep:h3", "dep:h3-quinn", "dep:quinn", "dep:rustls", "dep:http"]
 webtransport-wasm = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys", "dep:wasm-bindgen-futures", "dep:getrandom_02", "dep:getrandom_03"]
@@ -149,12 +149,16 @@ socket2 = { version = "0.5", optional = true, features = ["all"] }
 h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std"] }
-# Mozilla CA root bundle for QUIC client TLS verification. quinn dropped the
-# `platform-verifier` feature (see the `quinn` dep note above), so the QUIC
-# client config must supply its own WebPKI root store. webpki-roots provides
-# the same trust anchors the OS/browser would use, without pulling in a second
-# crypto provider. Gated on `quic` to keep the default build lean.
-webpki-roots = { version = "1", optional = true }
+# Mozilla CA root bundle for client TLS verification: the QUIC client (quinn
+# dropped the `platform-verifier` feature, see the `quinn` dep note above) and
+# the node client's `wss` dial (`native::node_client`, spec §9.13) each supply
+# their own WebPKI root store. webpki-roots provides the same trust anchors the
+# OS/browser would use, without pulling in a second crypto provider.
+webpki-roots = "1"
+# TLS for the node client's `wss` dial over the TCP stream it connected to the
+# judged address (`native::node_client`, spec §9.13). ring backend to match the
+# crate's single rustls provider; reqwest already depends on it.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 # Async HTTPS client for two jobs. (1) Connect-time `.well-known/scp`
 # transport discovery (spec §10.5.1, §10.14.3 item 4), which runs only under
 # `quic`. (2) The relay push senders (`relay::push_apns`, `relay::push_fcm`,
