@@ -4982,9 +4982,7 @@ fn grafted_key_package_for_bob(bob_kp: &[u8], mallory_wrap: &[u8; 65]) -> Vec<u8
         signature_key: signer.to_public_vec().into(),
     };
     let bundle = KeyPackage::builder()
-        .leaf_node_capabilities(
-            scp_mls::keypackage_attestation::scp_capabilities_with_context_params_and_attestation(),
-        )
+        .leaf_node_capabilities(scp_mls::scp_leaf_capabilities())
         .leaf_node_extensions(extensions)
         .build(
             scp_mls::SCP_CIPHERSUITE,
@@ -5179,9 +5177,7 @@ async fn invite_member_rejects_a_key_package_without_a_wrapping_key() {
         signature_key: signer.to_public_vec().into(),
     };
     let bundle = KeyPackage::builder()
-        .leaf_node_capabilities(
-            scp_mls::keypackage_attestation::scp_capabilities_with_context_params_and_attestation(),
-        )
+        .leaf_node_capabilities(scp_mls::scp_leaf_capabilities())
         .build(
             scp_mls::SCP_CIPHERSUITE,
             &provider,

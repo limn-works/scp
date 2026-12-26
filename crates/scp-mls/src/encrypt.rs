@@ -1798,7 +1798,7 @@ mod tests {
             signature_key: signer.to_public_vec().into(),
         };
         KeyPackage::builder()
-            .leaf_node_capabilities(crate::wrapping_extension::scp_capabilities_with_wrapping_key())
+            .leaf_node_capabilities(crate::capabilities::scp_leaf_capabilities())
             .leaf_node_extensions(
                 openmls::prelude::Extensions::single(
                     crate::wrapping_extension::make_wrapping_key_extension(

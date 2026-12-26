@@ -61,7 +61,6 @@ use sha2::{Digest, Sha256};
 
 use crate::credential::ScpCredential;
 use crate::error::MlsError;
-use crate::wrapping_extension::{SCP_LEAF_CIPHERSUITES, SCP_LEAF_CREDENTIALS};
 
 /// Extension type ID for `scp_keypackage_attestation` in the RFC 9420 §17.3
 /// private-use range (§9.18.7).
@@ -703,30 +702,6 @@ pub fn verify_attestation(
     Ok(())
 }
 
-/// Builds [`Capabilities`] declaring `0xFF01`, `0xFF02` and `0xFF03`.
-///
-/// Those are every SCP `LeafNode` extension type a context-group leaf needs:
-/// `scp_wrapping_key` (`0xFF01`), the SCP context parameters (`0xFF02`), and
-/// `scp_keypackage_attestation` (`0xFF03`).
-///
-/// An attested `KeyPackage` that joins a context group must declare all
-/// three, because the group's context extension requires `0xFF02` of every
-/// member and the leaf carries `0xFF01` and `0xFF03` (`valn0107`).
-#[must_use]
-pub fn scp_capabilities_with_context_params_and_attestation() -> Capabilities {
-    Capabilities::new(
-        None, // default versions
-        Some(&SCP_LEAF_CIPHERSUITES),
-        Some(&[
-            ExtensionType::Unknown(crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE),
-            ExtensionType::Unknown(scp_protocol::context::SCP_CONTEXT_EXTENSION_TYPE_ID),
-            ExtensionType::Unknown(SCP_KEYPACKAGE_ATTESTATION_EXTENSION_TYPE),
-        ]),
-        None, // no proposal types beyond the RFC 9420 defaults
-        Some(&SCP_LEAF_CREDENTIALS),
-    )
-}
-
 /// The facts a `KeyPackage`'s leaf states, in the form §9.7.1 verifies.
 ///
 /// They are the SCP credential, the four 65-byte P-256 public keys, the
@@ -1249,33 +1224,6 @@ mod tests {
         );
         let extensions = Extensions::<LeafNode>::single(ext).unwrap();
         assert!(KeyPackageAttestation::extract_attestation(&extensions).is_err());
-    }
-
-    // -- capabilities --------------------------------------------------------
-
-    #[test]
-    fn capabilities_declare_attestation_and_wrapping_types() {
-        let caps = scp_capabilities_with_context_params_and_attestation();
-        crate::capability_lists::assert_exact(
-            &caps,
-            &[
-                crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE,
-                scp_protocol::context::SCP_CONTEXT_EXTENSION_TYPE_ID,
-                SCP_KEYPACKAGE_ATTESTATION_EXTENSION_TYPE,
-            ],
-        );
-        assert!(
-            caps.extensions().contains(&ExtensionType::Unknown(
-                SCP_KEYPACKAGE_ATTESTATION_EXTENSION_TYPE
-            )),
-            "capabilities must list scp_keypackage_attestation (0xFF03)"
-        );
-        assert!(
-            caps.extensions().contains(&ExtensionType::Unknown(
-                crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE
-            )),
-            "capabilities must also list scp_wrapping_key (0xFF01)"
-        );
     }
 
     // -- constant pins -------------------------------------------------------

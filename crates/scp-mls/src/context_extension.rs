@@ -37,16 +37,12 @@
 //!
 //! # Member capabilities and `RequiredCapabilities`
 //!
-//! Every member's leaf declares the `0xFF02` type in its [`Capabilities`]
-//! ([`scp_capabilities_with_context_params`]). This is **mandatory**, not
+//! Every member's leaf declares the `0xFF02` type in its capabilities
+//! ([`scp_leaf_capabilities`](crate::capabilities::scp_leaf_capabilities), the
+//! one set every leaf this crate builds declares). This is **mandatory**, not
 //! cosmetic: `OpenMLS` rejects an Add proposal (RFC 9420 §12.1.8.2, `valn0502`)
 //! unless the joiner's leaf supports *every* extension present in the group's
-//! `group_context`. A context-group joiner must therefore present a `KeyPackage`
-//! built by
-//! [`generate_key_package_with_context_params`](crate::group::generate_key_package_with_context_params),
-//! whose leaf declares `0xFF02`; a wrapping-key-only `KeyPackage` (which declares
-//! only `0xFF01`) is rejected. The creator's own leaf gets the declaration from
-//! [`create_group_with_context`](crate::group::create_group_with_context).
+//! `group_context`, so a leaf built elsewhere that omits `0xFF02` cannot join.
 //!
 //! The `0xFF02` type is deliberately **not** additionally placed in a
 //! `RequiredCapabilitiesExtension`. `valn0502` already guarantees every member
@@ -63,9 +59,6 @@ use scp_protocol::context::{SCP_CONTEXT_EXTENSION_TYPE_ID, ScpContextExtension};
 
 use crate::error::MlsError;
 use crate::group::ScpMlsGroup;
-use crate::wrapping_extension::{
-    SCP_LEAF_CIPHERSUITES, SCP_LEAF_CREDENTIALS, SCP_WRAPPING_KEY_EXTENSION_TYPE,
-};
 
 /// Builds an `Extension::Unknown` for the `scp_context_params` `group_context`
 /// extension from an [`ScpContextExtension`].
@@ -129,38 +122,6 @@ pub fn extract_context_params(
             Ok(Some(ext))
         }
     }
-}
-
-/// Builds [`Capabilities`] declaring support for both SCP extension types.
-///
-/// Declares the `scp_wrapping_key` `LeafNode` extension (`0xFF01`) and the
-/// `scp_context_params` `group_context` extension (`0xFF02`), in addition to the
-/// SCP ciphersuite defaults.
-///
-/// A context group carries both: a `0xFF01` `LeafNode` extension (each member's
-/// wrapping key) and a `0xFF02` `group_context` extension (the shared context
-/// parameters). Both declarations are required. `OpenMLS` validates (`valn0107`)
-/// that any extension present on a `LeafNode` has its type listed in that node's
-/// capabilities, so `0xFF01` is required for the wrapping-key leaf; and it
-/// rejects an Add proposal (`valn0502`) unless the joiner's leaf supports every
-/// `group_context` extension, so `0xFF02` is required to join a context group
-/// (spec §5.13.3, RFC 9420 §7.2, §12.1.8.2).
-///
-/// This is the context-group counterpart of
-/// [`scp_capabilities_with_wrapping_key`](crate::wrapping_extension::scp_capabilities_with_wrapping_key),
-/// which declares only `0xFF01` for wrapping-key-only groups.
-#[must_use]
-pub fn scp_capabilities_with_context_params() -> Capabilities {
-    Capabilities::new(
-        None, // default versions
-        Some(&SCP_LEAF_CIPHERSUITES),
-        Some(&[
-            ExtensionType::Unknown(SCP_WRAPPING_KEY_EXTENSION_TYPE),
-            ExtensionType::Unknown(SCP_CONTEXT_EXTENSION_TYPE_ID),
-        ]),
-        None, // no proposal types beyond the RFC 9420 defaults
-        Some(&SCP_LEAF_CREDENTIALS),
-    )
 }
 
 impl ScpMlsGroup {
@@ -284,21 +245,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn scp_capabilities_declares_both_scp_extension_types() {
-        let caps = scp_capabilities_with_context_params();
-        assert!(
-            caps.extensions()
-                .contains(&ExtensionType::Unknown(SCP_WRAPPING_KEY_EXTENSION_TYPE)),
-            "capabilities must declare the 0xFF01 wrapping-key extension type"
-        );
-        assert!(
-            caps.extensions()
-                .contains(&ExtensionType::Unknown(SCP_CONTEXT_EXTENSION_TYPE_ID)),
-            "capabilities must declare the 0xFF02 context-params extension type"
-        );
-    }
-
     // -----------------------------------------------------------------------
     // MLS group integration: creator read-back
     // -----------------------------------------------------------------------
@@ -338,13 +284,12 @@ mod tests {
         );
     }
 
-    /// Regression for the OpenMLS `valn0502` requirement: a wrapping-key-only
-    /// `KeyPackage` (leaf declares only `0xFF01`) cannot be added to a context
-    /// group, because its leaf does not support the `0xFF02` `group_context`
-    /// extension. Joiners must use
-    /// [`generate_key_package_with_context_params`](crate::group::generate_key_package_with_context_params).
+    /// Regression for the OpenMLS `valn0502` requirement: a `KeyPackage` whose
+    /// leaf omits `0xFF02` from its capabilities cannot be added to a context
+    /// group. No builder in this crate makes such a leaf, so the test builds
+    /// it through openmls's own `KeyPackage` builder.
     #[test]
-    fn wrapping_only_key_package_rejected_by_context_group() {
+    fn a_key_package_without_0xff02_is_rejected_by_a_context_group() {
         let alice_cred = test_credential("alice");
         let alice_wrapping = scp_crypto::p256::testing::valid_uncompressed_point(0xAA);
         let ctx_ext = sample_context_extension("ctx:valn0502");
@@ -356,11 +301,41 @@ mod tests {
         )
         .unwrap();
 
-        // Bob's key package declares only 0xFF01 (wrapping key), not 0xFF02.
-        let bob_cred = test_credential("bob");
-        let bob_wrapping = scp_crypto::p256::testing::valid_uncompressed_point(0xBB);
-        let (bob_kp, _bob_signer, _bob_provider) =
-            crate::group::generate_key_package(&bob_cred, &bob_wrapping, &SystemClock).unwrap();
+        let provider = crate::InMemoryMlsProvider::default();
+        let signer = openmls_basic_credential::SignatureKeyPair::new(
+            crate::group::SCP_CIPHERSUITE.signature_algorithm(),
+        )
+        .unwrap();
+        let bob_kp = KeyPackage::builder()
+            .leaf_node_capabilities(Capabilities::new(
+                None,
+                Some(&[crate::group::SCP_CIPHERSUITE]),
+                Some(&[ExtensionType::Unknown(
+                    crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE,
+                )]),
+                Some(&[ProposalType::Custom(
+                    scp_protocol::context::key_positions::KEY_HISTORY_ADVANCE_PROPOSAL_TYPE,
+                )]),
+                Some(&[CredentialType::Basic]),
+            ))
+            .leaf_node_extensions(
+                Extensions::single(crate::wrapping_extension::make_wrapping_key_extension(
+                    &scp_crypto::p256::testing::valid_uncompressed_point(0xBB),
+                ))
+                .unwrap(),
+            )
+            .key_package_lifetime(crate::lifetime::key_package_lifetime(&SystemClock))
+            .build(
+                crate::group::SCP_CIPHERSUITE,
+                &provider,
+                &signer,
+                CredentialWithKey {
+                    credential: BasicCredential::new(test_credential("bob").to_bytes().unwrap())
+                        .into(),
+                    signature_key: signer.to_public_vec().into(),
+                },
+            )
+            .unwrap();
         let bob_kp_in: KeyPackageIn = bob_kp.key_package().clone().into();
 
         match crate::group::add_member(&mut alice_group, bob_kp_in, &EMPTY_BLOCK, &SystemClock) {
@@ -374,41 +349,21 @@ mod tests {
 
     /// A `KeyPackage` from
     /// [`generate_key_package_with_context_params`](crate::group::generate_key_package_with_context_params)
-    /// declares both the `0xFF02` (`scp_context_params`) capability, which
-    /// `valn0502` checks when the KP is added to a context group, and the
-    /// `0xFF01` capability, and carries the `0xFF01` wrapping-key leaf
-    /// extension that admission requires (spec 09 §9.16.1).
+    /// declares [`scp_leaf_capabilities`](crate::capabilities::scp_leaf_capabilities),
+    /// whose `0xFF02` (`scp_context_params`) entry `valn0502` checks when the
+    /// KP is added to a context group, and carries the `0xFF01` wrapping-key
+    /// leaf extension that admission requires (spec 09 §9.16.1).
     #[test]
-    fn context_params_key_package_declares_both_capabilities_and_carries_wrapping_key() {
+    fn context_params_key_package_declares_the_scp_capabilities_and_carries_wrapping_key() {
         let cred = test_credential("kp-caps");
         let wrapping = scp_crypto::p256::testing::valid_uncompressed_point(0x5A);
         let (kp, _s, _p) =
             crate::group::generate_key_package_with_context_params(&cred, &wrapping, &SystemClock)
                 .unwrap();
-        let caps = kp.key_package().leaf_node().capabilities();
-        crate::capability_lists::assert_exact(
-            caps,
-            &[
-                SCP_WRAPPING_KEY_EXTENSION_TYPE,
-                SCP_CONTEXT_EXTENSION_TYPE_ID,
-            ],
+        assert_eq!(
+            kp.key_package().leaf_node().capabilities(),
+            &crate::capabilities::scp_leaf_capabilities()
         );
-        crate::capability_lists::assert_exact(
-            &scp_capabilities_with_context_params(),
-            &[
-                SCP_WRAPPING_KEY_EXTENSION_TYPE,
-                SCP_CONTEXT_EXTENSION_TYPE_ID,
-            ],
-        );
-        for ext in [
-            SCP_CONTEXT_EXTENSION_TYPE_ID,
-            SCP_WRAPPING_KEY_EXTENSION_TYPE,
-        ] {
-            assert!(
-                caps.extensions().contains(&ExtensionType::Unknown(ext)),
-                "the context KP must declare the {ext:#06x} capability"
-            );
-        }
         assert_eq!(
             crate::wrapping_extension::extract_wrapping_key(
                 kp.key_package().leaf_node().extensions()
