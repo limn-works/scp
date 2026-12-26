@@ -856,7 +856,8 @@ async fn device_record_alone<S: Storage>(store: &S) -> TestResult {
     Ok(())
 }
 
-// AC1, AC2.
+// AC1, AC2. The member is revealed again, after the last member and before
+// the root keys (03-identity.md §3.10.10).
 #[tokio::test]
 async fn create_groups_returns_awaiting_signatures() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -867,6 +868,7 @@ async fn create_groups_returns_awaiting_signatures() -> TestResult {
             "generate",
             "reveal_public_key",
             "sign_probe",
+            "reveal_public_key",
             "generate_key_event_keypair",
             "generate_keypair",
         ]
@@ -1241,8 +1243,8 @@ async fn create_fails_closed_without_independent_substrate() -> TestResult {
 }
 
 // SCP-311 criterion 2: a caller-supplied custody declaring the floor kind is
-// admitted on Headless, and `create` runs through the probe to the device
-// record.
+// admitted on Headless, and `create` runs through the probe and the reveal
+// of every member (03-identity.md §3.10.10) to the device record.
 #[tokio::test]
 async fn create_on_headless_admits_the_floor_kind() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -1260,6 +1262,7 @@ async fn create_on_headless_admits_the_floor_kind() -> TestResult {
             "generate",
             "reveal_public_key",
             "sign_probe",
+            "reveal_public_key",
             "generate_key_event_keypair",
             "generate_keypair",
         ]
@@ -1366,12 +1369,12 @@ async fn a_method_not_offered_where_another_is_gives_1121() -> TestResult {
 
 /// The next-set check over one member of `kind` at threshold 1 on
 /// `profile`, giving the member's declared method.
-fn check_offer(
+fn offer_of(
     kind: PreRotationCustodyKind,
     profile: &CustodyProfile,
 ) -> Result<CustodyType, IdentityError> {
     let slot = member(&Arc::new(Rec::default()), kind);
-    let members = check_next_set(&[slot], 1, profile)?.members;
+    let members = super::check_offer(&[slot], 1, profile)?;
     Ok(members[0])
 }
 
@@ -1380,21 +1383,21 @@ fn check_offer(
 fn the_offer_check_follows_the_profile() {
     let passkey = PreRotationCustodyKind::PlatformCloudKeyStore;
     assert_eq!(
-        check_offer(passkey, &CustodyProfile::Desktop),
+        offer_of(passkey, &CustodyProfile::Desktop),
         Ok(CustodyType::Passkey)
     );
     assert_eq!(
-        check_offer(passkey, &CustodyProfile::Mobile),
+        offer_of(passkey, &CustodyProfile::Mobile),
         Ok(CustodyType::Passkey)
     );
     assert_eq!(
-        check_offer(passkey, &CustodyProfile::Headless),
+        offer_of(passkey, &CustodyProfile::Headless),
         Err(IdentityError::MethodNotOfferedOnProfile)
     );
     // On Headless the floor kind is admitted and declares `Hsm`, whatever
     // this build ships, because the caller supplied the custody.
     assert_eq!(
-        check_offer(
+        offer_of(
             PreRotationCustodyKind::IndependentPrincipalBackend,
             &CustodyProfile::Headless
         ),
@@ -1403,7 +1406,7 @@ fn the_offer_check_follows_the_profile() {
     // A conforming hardware token is admitted while this build ships none,
     // because the caller supplied the custody.
     assert_eq!(
-        check_offer(
+        offer_of(
             PreRotationCustodyKind::HardwareSecurityKey,
             &CustodyProfile::Desktop
         ),
@@ -1428,16 +1431,16 @@ fn off_headless_the_refusal_reads_what_the_profile_offers() -> TestResult {
     };
     let software = PreRotationCustodyKind::InMemory;
     assert_eq!(
-        check_offer(software, &browser("login.example.com")?),
+        offer_of(software, &browser("login.example.com")?),
         Err(IdentityError::MethodNotOfferedOnProfile)
     );
     let outside = browser("evil.com")?;
     assert_eq!(
-        check_offer(PreRotationCustodyKind::HardwareSecurityKey, &outside),
+        offer_of(PreRotationCustodyKind::HardwareSecurityKey, &outside),
         Ok(CustodyType::Fido2Token)
     );
     assert_eq!(
-        check_offer(software, &outside),
+        offer_of(software, &outside),
         Err(IdentityError::MethodNotOfferedOnProfile)
     );
     Ok(())

@@ -14,8 +14,7 @@ use super::create::PendingEvent;
 use scp_kel::prerotation_commitment;
 
 use super::device_record::{
-    DeviceRecord, EventRef, NextSetEntry, delete_device_record, read_device_record,
-    write_device_record,
+    EventRef, NextSetEntry, delete_device_record, read_device_record, write_device_record,
 };
 use super::error::UndestroyedKey;
 use super::{Identity, IdentityConfig, IdentityError, NextSetCustodySlot};
@@ -137,57 +136,36 @@ pub(super) async fn abandon_composition<S: EncryptedStorage + Clone>(
     let unsigned_inception =
         !released && record.kept.is_empty() && composition.is_some_and(|entry| entry.sequence == 0);
     if unsigned_inception {
-        return destroy_inception(config, identifier, stored).await;
+        // `destroy_keys` checks every next-set entry before any destroy.
+        // Where a member's destroy fails, the record keeps only the entries
+        // of the members left live; the record goes once every key is gone.
+        let mut stored = stored;
+        let entries: Vec<NamedNextKey> = stored.next.iter().map(NamedNextKey::from).collect();
+        let roots: Vec<KeyHandle> = stored
+            .root
+            .iter()
+            .map(|(_, handle)| *handle)
+            .chain(stored.active)
+            .collect();
+        let undestroyed = destroy_keys(config, &entries, &roots).await?;
+        if undestroyed.is_empty() {
+            delete_device_record(&config.persistence, identifier).await?;
+        } else {
+            stored.next.retain(|entry| still_live(&undestroyed, entry));
+            write_device_record(&config.persistence, identifier, &stored).await?;
+        }
+        return Ok(undestroyed);
     }
     write_device_record(&config.persistence, identifier, &record).await?;
     Ok(vec![])
 }
 
-/// Destroys the keys an unsigned inception's device record names and then
-/// deletes the record (§17.3). `stored` is the record as the store holds it.
-///
-/// [`destroy_next_keys`] checks every next-set entry before it destroys any
-/// key. Where a member's destroy fails, the record is rewritten keeping only
-/// the entries of the members left live; `#0` and `#active` are destroyed
-/// either way, and the record is deleted only once every key is gone.
-///
-/// # Errors
-///
-/// - [`IdentityError::NextSetConfigMismatch`] or
-///   [`IdentityError::CustodySigningFailed`] from [`destroy_next_keys`]'s
-///   check; no key is destroyed and the record stays as it was.
-/// - [`IdentityError::PersistFailed`] where the rewrite or the delete fails.
-async fn destroy_inception<S: EncryptedStorage + Clone>(
-    config: &IdentityConfig<S>,
-    identifier: &Identifier,
-    mut stored: DeviceRecord,
-) -> Result<Vec<UndestroyedKey>, IdentityError> {
-    let named: Vec<NamedNextKey> = stored.next.iter().map(NamedNextKey::from).collect();
-    let mut undestroyed = destroy_next_keys(config, &named).await?;
-    if !undestroyed.is_empty() {
-        stored.next.retain(|entry| {
-            undestroyed.iter().any(|left| {
-                *left
-                    == UndestroyedKey::NextSetMember {
-                        member: entry.member,
-                        handle: entry.handle,
-                    }
-            })
-        });
-        write_device_record(&config.persistence, identifier, &stored).await?;
-    }
-    let keys: Vec<KeyHandle> = stored
-        .root
-        .iter()
-        .map(|(_, handle)| *handle)
-        .chain(stored.active)
-        .collect();
-    undestroyed.extend(destroy_root_keys(config, &keys).await);
-    if !undestroyed.is_empty() {
-        return Ok(undestroyed);
-    }
-    delete_device_record(&config.persistence, identifier).await?;
-    Ok(vec![])
+/// Whether `entry`'s member is among the keys a destroy left live.
+fn still_live(undestroyed: &[UndestroyedKey], entry: &NextSetEntry) -> bool {
+    undestroyed.contains(&UndestroyedKey::NextSetMember {
+        member: entry.member,
+        handle: entry.handle,
+    })
 }
 
 /// One next-set key a record names: its member index, the id of the custody

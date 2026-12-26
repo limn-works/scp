@@ -176,8 +176,7 @@ async fn abandon_creation<S: EncryptedStorage + Clone>(
         return Err(IdentityError::NoUnfinishedCreation);
     };
     if finished(store, &record).await? {
-        delete_creation_record(store, creation).await?;
-        return Err(IdentityError::NoUnfinishedCreation);
+        return drop_finished(store, creation).await;
     }
     let next: Vec<NamedNextKey> = record
         .next
@@ -196,6 +195,22 @@ async fn abandon_creation<S: EncryptedStorage + Clone>(
         return Err(IdentityError::CustodySigningFailed);
     }
     delete_creation_record(store, creation).await
+}
+
+/// Deletes the creation record of a finished creation, whose device record
+/// owns every key, destroys no key, and refuses with
+/// `NoUnfinishedCreation` (§17.3, "One record owns a key").
+///
+/// # Errors
+///
+/// [`IdentityError::NoUnfinishedCreation`] once the record is gone;
+/// [`IdentityError::PersistFailed`] where the delete fails.
+async fn drop_finished<S: EncryptedStorage>(
+    store: &S,
+    creation: CreationId,
+) -> Result<(), IdentityError> {
+    delete_creation_record(store, creation).await?;
+    Err(IdentityError::NoUnfinishedCreation)
 }
 
 /// Whether `record` names an identifier whose device record exists: the
