@@ -1,0 +1,11 @@
+# Receipts, refusals and address records (05-contexts.md §5.16.5).
+# The three domain separators their digests use:
+"SCP-CONTEXT-RECEIPT-V2:"
+"SCP-CONTEXT-REFUSAL-V2:"
+"SCP-CONTEXT-ADDRESS-V3:"
+# The route's URL parts (09-security-model.md §9.5.2):
+"wss://"
+"/scp/v1"
+# BE32 counts at and above MAX_OPERATORS (16):
+"\x00\x00\x00\x10"
+"\x00\x00\x00\x11"

@@ -160,6 +160,15 @@ impl HostAssignment {
         Ok(assignment)
     }
 
+    /// Whether `other` is this assignment: their `assignment_digest` values
+    /// for `genesis_hash` are equal, since the digest covers every field
+    /// but the signature (`05-contexts.md` §5.16.5 "Host assignment"). An
+    /// assignment signed again over the same fields is the same assignment.
+    #[must_use]
+    pub fn is_same_assignment(&self, other: &Self, genesis_hash: &[u8; 32]) -> bool {
+        self.assignment_digest(genesis_hash) == other.assignment_digest(genesis_hash)
+    }
+
     /// `assignment_digest` for the context `genesis_hash`, which the
     /// operator's `#active` key signs.
     #[must_use]
@@ -573,10 +582,11 @@ pub enum NoCurrentAssignment {
     #[error("a held assignment belongs to another context")]
     ContextMismatch,
     /// The two assignments hold the highest order among the operator's
-    /// non-void assignments and name different host keys: they void each
+    /// non-void assignments and have different `assignment_digest` values,
+    /// whichever field differs: they void each
     /// other and prove the operator's equivocation, and no lower-ordered
     /// assignment becomes current.
-    #[error("the highest-ordered assignments name different host keys")]
+    #[error("the highest-ordered assignments differ")]
     Equivocation(Box<(VerifiedAssignment, VerifiedAssignment)>),
     /// Every held assignment is void, or none is held.
     #[error("no held assignment is valid")]
@@ -589,7 +599,8 @@ pub enum NoCurrentAssignment {
 /// `operator_state` is the reader's adopted key-event log for the operator
 /// (`05-contexts.md` §5.16.5 "Host assignment"). The void test runs again on every held assignment, and the
 /// highest-ordered non-void assignment is current. Two non-void assignments
-/// at that order with different host keys leave no current assignment,
+/// at that order with different `assignment_digest` values, whichever
+/// field differs, leave no current assignment,
 /// whatever lower-ordered assignment is held, until the operator signs a
 /// valid assignment of a higher order.
 ///
@@ -647,8 +658,13 @@ pub fn current_assignment(
         }
         match top {
             Some(best) if verified.order < best.order => {}
+            // Two assignments at one order are rivals when their digests
+            // differ, whichever field differs.
             Some(best) if verified.order == best.order => {
-                if verified.host_key() != best.host_key() {
+                if !verified
+                    .assignment
+                    .is_same_assignment(&best.assignment, genesis.genesis_hash())
+                {
                     rival = Some(*verified);
                 }
             }

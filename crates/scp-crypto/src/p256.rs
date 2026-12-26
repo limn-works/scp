@@ -718,8 +718,68 @@ impl core::fmt::Debug for Hex<'_> {
 /// dev-dependencies enable, so no shipped build carries it.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
-    use super::{P256SecretKey, SeedLabel, UNCOMPRESSED_POINT_LEN};
+    use super::{
+        P256Error, P256SecretKey, SIGNATURE_LEN, SeedLabel, Signature, UNCOMPRESSED_POINT_LEN,
+        signature_to_raw,
+    };
+    use ::p256::ecdsa::signature::hazmat::RandomizedPrehashSigner;
+    use ::p256::elliptic_curve::rand_core::{TryCryptoRng, TryRng};
+    use core::convert::Infallible;
     use sha2::{Digest as _, Sha256};
+
+    /// A byte source that repeats `entropy`, which hedges an RFC 6979 nonce.
+    struct Repeat {
+        entropy: [u8; 32],
+        at: usize,
+    }
+
+    impl TryRng for Repeat {
+        type Error = Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+            let mut out = [0u8; 4];
+            self.try_fill_bytes(&mut out)?;
+            Ok(u32::from_le_bytes(out))
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+            let mut out = [0u8; 8];
+            self.try_fill_bytes(&mut out)?;
+            Ok(u64::from_le_bytes(out))
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+            for byte in dst {
+                *byte = self.entropy[self.at % 32];
+                self.at += 1;
+            }
+            Ok(())
+        }
+    }
+
+    impl TryCryptoRng for Repeat {}
+
+    /// A low-`s` signature of `digest` under `key`, its nonce hedged by
+    /// `entropy`.
+    ///
+    /// The RFC 6979 nonce takes `entropy` as its additional data, so each
+    /// `entropy` gives another valid signature over one digest, as a
+    /// randomized or hardware signer produces.
+    ///
+    /// # Errors
+    ///
+    /// [`P256Error::SigningFailed`] if the nonce yields `r = 0` or `s = 0`.
+    pub fn sign_prehash_hedged(
+        key: &P256SecretKey,
+        digest: &[u8; 32],
+        entropy: [u8; 32],
+    ) -> Result<[u8; SIGNATURE_LEN], P256Error> {
+        let signature: Signature = key
+            .0
+            .sign_prehash_with_rng(&mut Repeat { entropy, at: 0 }, digest)
+            .map_err(|_| P256Error::SigningFailed)?;
+        Ok(signature_to_raw(&signature.normalize_s()))
+    }
 
     /// A valid 65-byte uncompressed P-256 point (`0x04 ‖ x ‖ y`, on the
     /// curve), distinct per `seed`, for fixtures that need a wire key but not

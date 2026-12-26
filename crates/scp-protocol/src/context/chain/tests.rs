@@ -1002,10 +1002,10 @@ fn verify_own_key_refuses_another_record_key_or_high_s() -> TestResult {
 }
 
 /// Every count-prefixed list of record signatures reads through
-/// `read_record_sigs`. The chain-entry decoder and the node-list decoder
-/// each call it, and the only `ReceivedRecordSig::decode` call in either
-/// file is the one inside it, so no inline reader with its own bound can
-/// return.
+/// `read_record_sigs`. The chain-entry, node-list, receipt, refusal and
+/// address-record decoders each call it, and the only
+/// `ReceivedRecordSig::decode` call in those files is the one inside it,
+/// so no inline reader with its own bound can return.
 #[test]
 fn every_record_sig_list_reads_through_read_record_sigs() {
     let chain = include_str!("../chain.rs");
@@ -1021,4 +1021,10 @@ fn every_record_sig_list_reads_through_read_record_sigs() {
         .unwrap_or_default();
     assert!(reader.contains(decode));
     assert_eq!(list.matches(decode).count(), 0);
+    let answer = include_str!("../answer.rs");
+    let address = include_str!("../address_record.rs");
+    assert_eq!(answer.matches("read_record_sigs(&mut reader)").count(), 2);
+    assert_eq!(address.matches("read_record_sigs(&mut reader)").count(), 1);
+    assert_eq!(answer.matches(decode).count(), 0);
+    assert_eq!(address.matches(decode).count(), 0);
 }
