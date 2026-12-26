@@ -9,7 +9,7 @@
 //! positions of the last merged Commit.
 
 use super::super::{
-    AttestedKey, KeyMergeError, PlacedLeaf, PositionShape, Reseat, ReseatError,
+    AttestedKey, KeyMergeError, PlacedLeaf, PositionShape, RecoveredAt, Reseat, ReseatError,
     check_reseat_per_recovery,
 };
 use super::standing::{recovered_x, recovery_recorded};
@@ -352,5 +352,108 @@ fn a_contested_position_is_not_judged() -> TestResult {
     let l = at(2, attested(&a.identifier, &k1));
     let d = at(3, attested(&a.identifier, &k2));
     assert_eq!(receivers.reseat(&[l, d], &[l]), Ok(()));
+    Ok(())
+}
+
+/// X after a second `RootRecovery` R2 at 13, which keeps K″ `Current`,
+/// above the events the receivers of [`reseated`] hold.
+fn recovered_twice(x: &Identity) -> TestResult<Identity> {
+    x.clone().recover(0x53, None, 0x54)
+}
+
+/// X re-seats P, P commits, and a later Commit records R2: `recovered_at`
+/// moves, so `reseat` is null, and a re-seat for R2 records `request_seq`
+/// 0 and `count` 1 afresh.
+#[test]
+fn a_second_recovery_clears_reseat() -> TestResult {
+    let (mut receivers, x) = reseated()?;
+    let id = x.identifier;
+    receivers.commit(&Commit {
+        sender_leaf_index: 3,
+        ..Commit::at(5, &[id, id], Vec::new())
+    })?;
+    assert_eq!(
+        receivers.recorded_reseat(&x)?,
+        Some(Reseat::new(0, 1, false, Some(3))?)
+    );
+    let before = receivers.position(&id)?.recovered_at();
+    let twice = recovered_twice(&x)?;
+    receivers.commit(&Commit::at(6, &[id, id], vec![tail(&twice, 13)?]))?;
+    assert_ne!(receivers.position(&id)?.recovered_at(), before);
+    assert_eq!(receivers.recorded_reseat(&x)?, None);
+    receivers.commit(&Commit {
+        removed: vec![2],
+        reseat: Some((id, 0, 2)),
+        ..Commit::at(7, &[id, id], Vec::new())
+    })?;
+    assert_eq!(
+        receivers.recorded_reseat(&x)?,
+        Some(Reseat::new(0, 1, true, Some(2))?)
+    );
+    Ok(())
+}
+
+/// An advance that leaves `recovered_at` naming the same recovery keeps
+/// `reseat`, through the Commit path and at the position's one write of
+/// the field, which compares the named recovery and not the epoch.
+#[test]
+fn an_advance_naming_the_same_recovery_keeps_reseat() -> TestResult {
+    let (mut receivers, x) = reseated()?;
+    let id = x.identifier;
+    let rotated = x.clone().rotate(44)?;
+    receivers.commit(&Commit::at(5, &[id, id], vec![tail(&rotated, 13)?]))?;
+    assert_eq!(
+        receivers.recorded_reseat(&x)?,
+        Some(Reseat::new(0, 1, true, Some(3))?)
+    );
+
+    let mut position = receivers.position(&id)?;
+    let named = position.recovered_at().ok_or("R is recorded")?;
+    let reseat = position.reseat();
+    position.set_recovered_at(Some(RecoveredAt::new(
+        named.epoch() + 1,
+        named.seq(),
+        named.event_digest(),
+    )?));
+    assert_eq!(position.reseat(), reseat);
+    position.set_recovered_at(Some(RecoveredAt::new(
+        named.epoch(),
+        named.seq() + 1,
+        named.event_digest(),
+    )?));
+    assert_eq!(position.reseat(), None);
+    Ok(())
+}
+
+/// One Commit that records R2 and removes the open re-seated leaf P applies
+/// its advance first, which nulls `reseat`, so the removal finds no
+/// `reseat` and the Commit ends with `reseat` null (`05-contexts.md`
+/// §5.13.3 rule 11: the advances, the Adds, then the change to a `reseat`
+/// field). A re-seat placement in a Commit that carries an advance is
+/// refused, at both receivers, because a re-seat carries no advance
+/// (§5.16.7).
+#[test]
+fn a_commit_that_moves_recovered_at_applies_its_advance_first() -> TestResult {
+    let (mut receivers, x) = reseated()?;
+    let id = x.identifier;
+    let twice = recovered_twice(&x)?;
+    receivers.commit(&Commit {
+        removed: vec![3],
+        created: Some(vec![id]),
+        ..Commit::at(5, &[id, id], vec![tail(&twice, 13)?])
+    })?;
+    assert_eq!(receivers.recorded_reseat(&x)?, None);
+
+    let (mut receivers, x) = reseated()?;
+    let twice = recovered_twice(&x)?;
+    let refusal = receivers.refuse_merge(
+        &Commit {
+            removed: vec![2],
+            reseat: Some((id, 1, 2)),
+            ..Commit::at(5, &[id, id], vec![tail(&twice, 13)?])
+        },
+        &super::recorded,
+    )?;
+    assert_eq!(refusal, KeyMergeError::ReseatWithAdvance { identifier: id });
     Ok(())
 }

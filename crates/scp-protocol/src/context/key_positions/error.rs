@@ -299,6 +299,14 @@ pub enum KeyMergeError {
         /// The re-seated identity.
         identifier: Identifier,
     },
+    /// A re-seat placement in a Commit that carries a `KeyHistoryAdvance`
+    /// (`05-contexts.md` §5.16.7: "A re-seat Commit carries no
+    /// `KeyHistoryAdvance`").
+    #[error("the re-seat of {identifier} sits in a Commit that carries an advance")]
+    ReseatWithAdvance {
+        /// The re-seated identity.
+        identifier: Identifier,
+    },
     /// A re-seat's `request_seq`, or the `count` it reaches, is above
     /// 2^53 − 1 (`05-contexts.md` §5.13.3, "Key positions").
     #[error("the re-seat of {identifier} records an integer above 2^53 - 1")]

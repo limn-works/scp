@@ -220,11 +220,16 @@ impl KeyPosition {
         Ok(())
     }
 
-    /// Stores `recovered_at`. A value other than the one held sets `reseat`
-    /// to null (§9.7.1, "A newer request supersedes": "An advance that moves
-    /// `recovered_at` sets `reseat` to null").
+    /// Stores `recovered_at`, the one write of the field. When the recovery
+    /// it names changes (another `seq` or event digest, or a recovery
+    /// appearing or vanishing), `reseat` becomes null (§9.7.1, "A newer
+    /// request supersedes": "An advance that moves `recovered_at` sets
+    /// `reseat` to null"); when it names the same recovery, `reseat` is kept.
     pub(super) fn set_recovered_at(&mut self, recovered_at: Option<RecoveredAt>) {
-        if recovered_at != self.recovered_at {
+        let names = |recovered: Option<RecoveredAt>| {
+            recovered.map(|recovered| (recovered.seq(), recovered.event_digest()))
+        };
+        if names(recovered_at) != names(self.recovered_at) {
             self.reseat = None;
         }
         self.recovered_at = recovered_at;

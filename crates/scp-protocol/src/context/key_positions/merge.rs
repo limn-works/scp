@@ -39,8 +39,12 @@ impl AppliedKeyPositions<'_> {
     /// 3. Each identity a `MemberJoined` or `MemberReset` leaf names is
     ///    seated, in leaf order (§9.7.1, "Checks before the leaf check" and
     ///    "What an Add or reset re-add of X records").
-    /// 4. The `reseat` transitions of §9.7.1 "A newer request supersedes"
-    ///    apply ([`LeafChanges`]).
+    /// 4. A re-seat carries no advance (`05-contexts.md` §5.16.7), and the
+    ///    `reseat` transitions of §9.7.1 "A newer request supersedes" apply
+    ///    ([`LeafChanges`]) to the positions after the advances, whose
+    ///    `set_recovered_at` already nulled every `reseat` whose recovery
+    ///    moved (rule 11 orders the advances, the Adds, then the change to
+    ///    a `reseat` field).
     /// 5. The chain bytes of every position not held at the created epoch,
     ///    under `created_tree`, are deleted, and every position keeps its
     ///    digests (§9.7.1, "Bytes follow the held set").
@@ -78,6 +82,13 @@ impl AppliedKeyPositions<'_> {
                 }
                 LeafOwner::Governance(_) | LeafOwner::KeyPositions(_) | LeafOwner::Unfolded(_) => {}
             }
+        }
+        if self.advanced
+            && let Some(placement) = merge.leaf_changes.reseat
+        {
+            return Err(KeyMergeError::ReseatWithAdvance {
+                identifier: *placement.identifier,
+            });
         }
         let reseat_before = positions.reseat_transitions(merge.leaf_changes)?;
         positions.release_unheld(merge.created_tree, self.created_epoch.get());
