@@ -105,8 +105,9 @@ jobs:
           cargo nextest run --no-run -p scp-testing --features openmls_basic_credential/test-utils,serde_json/unbounded_depth,scp-core/outlet-capability-test-grant,tokio/test-util,scp-runtime/outlet-capability-test-grant,scp-runtime/saga-witness-test-mint,scp-platform/filesystem,scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing --test ffi_conformance --test trust
           cargo nextest run --no-run -p scp-event-log -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth --lib
           cargo nextest run --no-run -p scp-event-log --features scp-event-log/testing,serde_json/unbounded_depth --test test_vectors
-      # rust-test-napi-production, rust-build-pyo3-production,
-      # rust-build-uniffi-production and uniffi-cdylib-linux.
+      # rust-test-napi-production, rust-shipped-napi-addon, rust-build-pyo3-production,
+      # rust-build-pyo3-wheel-features, rust-build-uniffi-production, rust-build-uniffi-library
+      # and uniffi-cdylib-linux.
       - name: Compile the production-configuration bridges
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
@@ -125,6 +126,7 @@ jobs:
           cargo clippy -p scp-ffi-uniffi --all-targets --features server
           cargo test --no-run -p scp-ffi-uniffi --features server
           cargo nextest run --no-run -p scp-ffi-uniffi --features server --lib
+          ./scripts/uniffi-bindgen.sh --version > /dev/null 2>&1 &
           cargo build -p scp-ffi-uniffi --features testing
           ./scripts/generate-uniffi-kotlin.sh --skip-build --features=testing
       # rust-doctest: `-- --list` compiles every doctest and runs none.
@@ -567,8 +569,8 @@ jobs:
           cargo nextest run --no-run -p scp-transport --features sqlite-blob,redb-blob,postgres-blob,s3-blob,startup --lib
           cargo nextest run --no-run -p scp-transport --features sqlite-blob,redb-blob,postgres-blob,s3-blob,startup --test postgres_blob_fail_closed --test s3_blob_fail_closed
           cargo nextest run --no-run -p scp-transport --features sqlite-blob,redb-blob,postgres-blob,s3-blob,startup --test postgres_blob_conformance --test s3_blob_conformance
-      # rust-test-optional-features's `node-relay` leg.
-      - name: Compile every scp-node and scp-relay feature set the node-relay leg tests
+      # rust-test-optional-features's `node-transport` and `node-relay` legs.
+      - name: Compile every scp-node and scp-relay feature set the node-transport and node-relay legs test
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           cargo nextest run --no-run -p scp-node --features quic,testing --test quic_listener
@@ -577,8 +579,8 @@ jobs:
           cargo nextest run --no-run -p scp-node --features http3,testing --lib
           cargo nextest run --no-run -p scp-node --features cloud-blobs,testing --test storage_backend_selection
           cargo nextest run --no-run -p scp-relay --features cloud-blobs --test storage_backend
-      # rust-test-optional-features's `platform-testing` leg.
-      - name: Compile every scp-platform and scp-testing feature set the platform-testing leg tests
+      # rust-test-optional-features's `platform` and `testing` legs.
+      - name: Compile every scp-platform and scp-testing feature set the platform and testing legs test
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           cargo nextest run --no-run -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing --lib
