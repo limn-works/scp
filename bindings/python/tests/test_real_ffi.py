@@ -256,10 +256,9 @@ class TestPyContextParams:
             "outlet_registration_policy": {"rules": []},
         }
         for misspelled in ("ttl_seconds", "memoryScope", "epochRetention"):
-            with pytest.raises(ValidationError) as caught:
+            with pytest.raises(_scp_core.ValidationError, match="SCP-VALID-7000") as caught:
                 _scp_core.PyContextParams({**base, misspelled: 1})
-            assert caught.value.code == "SCP-VALID-7000"
-            assert f"'{misspelled}'" in str(caught.value)
+            assert f"unknown context params key '{misspelled}'" in str(caught.value)
 
     def test_min_protocol_version_none_when_absent(self) -> None:
         params = _scp_core.PyContextParams(
