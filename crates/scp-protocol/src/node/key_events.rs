@@ -113,7 +113,7 @@ impl<'a> KeyEventFrame<'a> {
 
     /// The events after the first, in ascending sequence order.
     #[must_use]
-    pub fn rest(&self) -> &[FrameEvent<'a>] {
+    pub(crate) fn rest(&self) -> &[FrameEvent<'a>] {
         &self.rest
     }
 

@@ -631,6 +631,15 @@ fn a_suspended_member_invite_grants_nothing() -> TestResult {
     Ok(())
 }
 
+/// A key for `index` from a space wider than [`crate::test_kel::key`]'s 256
+/// seeds: spec 25's seed-to-scalar rule over the seed `0xA5` followed by
+/// `index` big-endian, for a log that installs more keys than that names.
+fn wide_key(index: u32) -> scp_crypto::p256::P256SecretKey {
+    let mut seed = [0xA5; 32];
+    seed[28..].copy_from_slice(&index.to_be_bytes());
+    scp_crypto::p256::P256SecretKey::from_seed(scp_crypto::p256::SeedLabel::TestVectorKey, &seed)
+}
+
 /// Test 14. A 2,000-event history, staged over successive Commits each
 /// within 13 advances and 131,072 bytes, leaves X pending and Linear at event
 /// 1,999 when the Add's Commit is built, and the Add's seating clears the
@@ -640,9 +649,7 @@ fn a_two_thousand_event_history_is_staged_over_successive_commits() -> TestResul
     let mut x = incept(1, 2, 3)?;
     for index in 1..2_000u32 {
         x = x.rotate_to(
-            crate::test_kel::wide_key(index)
-                .public_key()
-                .to_compressed(),
+            wide_key(index).public_key().to_compressed(),
             scp_did::KeyCondition::Superseded,
         )?;
     }

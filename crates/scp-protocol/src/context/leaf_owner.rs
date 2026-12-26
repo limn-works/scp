@@ -120,7 +120,7 @@ impl<'a> KeyPositionSeat<'a> {
     ///
     /// [`SeatError::MalformedLeaf`] when the payload does not decode, or its
     /// `subject_did` is not an identifier's text form.
-    pub fn identifier(&self) -> Result<Identifier, SeatError> {
+    pub(crate) fn identifier(&self) -> Result<Identifier, SeatError> {
         let malformed = || SeatError::MalformedLeaf {
             event_type: self.leaf.event_type(),
         };
