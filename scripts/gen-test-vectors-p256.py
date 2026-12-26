@@ -11,7 +11,12 @@ MessagePack subset the SCP structures serializes into, and AES-128-GCM with
 the RFC 8291 WebPush message encryption and the RFC 9180 HPKE base-mode seal
 built on it.
 
-The script depends on nothing outside the Python standard library. Every
+The script depends on nothing outside the Python standard library, with one
+exception: Vector 141's Argon2id key (`17-persistence-and-storage.md` §17.8,
+64 MiB) comes from the `cryptography` package, because a pure-Python
+Argon2id took 45 seconds for that one derivation (measured 2026-12-25) and CI
+runs this script on every pull request. Without the package the script exits
+with an error that names it and prints no vector. Every
 public key it derives is computed twice, by two independent scalar
 multiplications (a Jacobian ladder and an affine double-and-add), and a third
 time through the `cryptography` package when that package imports. A mismatch
@@ -33,6 +38,7 @@ import hmac
 import json
 import os
 import sys
+import unicodedata
 
 # ---------------------------------------------------------------------------
 # NIST P-256 (secp256r1) domain parameters — FIPS 186-5 / SEC2 §2.4.2
@@ -682,6 +688,7 @@ def self_test() -> None:
     # GF(2^8) and BIP39 for the headless backups (§25.40).
     check_gf256()
     check_bip39_against_trezor()
+    check_argon2id_rfc9106()
 
 
 # ---------------------------------------------------------------------------
@@ -5433,12 +5440,116 @@ def fixture_bytes(label: str) -> bytes:
     return sha256(b"SCP test vector " + label.encode())
 
 
+# --- Argon2id (RFC 9106) through the `cryptography` package. ---
+
+ARGON2_MEMORY_KIB = 65536
+ARGON2_ITERATIONS = 3
+ARGON2_LANES = 1
+NEXT_SET_BACKUP_VERSION = 0x01
+NEXT_SET_BACKUP_AAD_PREFIX = b"SCP-NEXT-SET-BACKUP-V1:"
+
+
+def _argon2id_class():
+    """The `cryptography` package's Argon2id, or an exit naming the package."""
+    try:
+        from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+    except ImportError as exc:
+        raise SystemExit(
+            "gen-test-vectors-p256.py: Vector 141 derives its Argon2id key through the "
+            "`cryptography` package, which does not import; install it "
+            "(.github/requirements/python-test.txt pins it). No vector was printed."
+        ) from exc
+    return Argon2id
+
+
+def argon2id(
+    password: bytes,
+    salt: bytes,
+    *,
+    memory_kib: int = ARGON2_MEMORY_KIB,
+    iterations: int = ARGON2_ITERATIONS,
+    lanes: int = ARGON2_LANES,
+    secret: bytes | None = None,
+    ad: bytes | None = None,
+) -> bytes:
+    """Argon2id v0x13, a 32-byte tag; the defaults are the §17.8 parameters."""
+    return _argon2id_class()(
+        salt=salt,
+        length=32,
+        iterations=iterations,
+        lanes=lanes,
+        memory_cost=memory_kib,
+        ad=ad,
+        secret=secret,
+    ).derive(password)
+
+
+def check_argon2id_rfc9106() -> None:
+    """RFC 9106 §5.3, the Argon2id test vector."""
+    tag = argon2id(
+        b"\x01" * 32,
+        b"\x02" * 16,
+        memory_kib=32,
+        iterations=3,
+        lanes=4,
+        secret=b"\x03" * 8,
+        ad=b"\x04" * 12,
+    )
+    expected = "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
+    assert tag.hex() == expected, "Argon2id: RFC 9106 §5.3"
+
+
+def next_set_backup_seal(
+    scalar: bytes, passphrase: str, salt: bytes, nonce: bytes, commitment: bytes
+) -> tuple[bytes, bytes, bytes]:
+    """`09-security-model.md` §9.7.4.1 item 4, the encrypted offline backup:
+    the NFKD passphrase bytes, the Argon2id key, and the 77-byte backup."""
+    password = unicodedata.normalize("NFKD", passphrase).encode("utf-8")
+    assert password, "next_set_backup_seal: empty passphrase"
+    key = argon2id(password, salt)
+    aad = NEXT_SET_BACKUP_AAD_PREFIX + bytes([NEXT_SET_BACKUP_VERSION]) + commitment
+    sealed = aes_gcm_encrypt(key, nonce, scalar, aad)
+    backup = bytes([NEXT_SET_BACKUP_VERSION]) + salt + nonce + sealed
+    assert len(backup) == 77, "next_set_backup_seal: length"
+    assert aes_gcm_decrypt(key, nonce, sealed, aad) == scalar, "next_set_backup_seal: open"
+    return password, key, backup
+
+
 def emit_headless_backups() -> None:
-    section("§25.40 Vectors 142-143 headless copyable next-set backups")
+    section("§25.40 Vectors 141-143 headless copyable next-set backups")
     scalar = REF_KEY_3.private_bytes
     commitment = sha256(PREROTATION_SEPARATOR + REF_KEY_3.compressed)
     emit_hex("vector_142.scalar", scalar)
     emit_hex("vector_142.commitment", commitment)
+
+    # --- Vector 141: the encrypted offline backup. ---
+    salt = fixture_bytes("next-set backup salt")[:16]
+    nonce = fixture_bytes("next-set backup nonce")[:12]
+    nfc = "caf\u00e9"
+    nfd = "cafe\u0301"
+    assert nfc != nfd, "vector_141: the two forms differ"
+    password, key, backup = next_set_backup_seal(scalar, nfc, salt, nonce, commitment)
+    assert next_set_backup_seal(scalar, nfd, salt, nonce, commitment) == (
+        password,
+        key,
+        backup,
+    ), "vector_141: NFC and NFD derive one key"
+    aad = NEXT_SET_BACKUP_AAD_PREFIX + bytes([NEXT_SET_BACKUP_VERSION]) + commitment
+    other = NEXT_SET_BACKUP_AAD_PREFIX + bytes([NEXT_SET_BACKUP_VERSION]) + bytes(32)
+    assert aes_gcm_decrypt(key, nonce, backup[29:], other) is None, "vector_141: aad binds"
+    emit_hex("vector_141.salt", salt)
+    emit_hex("vector_141.nonce", nonce)
+    emit_hex("vector_141.passphrase_nfc_utf8", nfc.encode("utf-8"))
+    emit_hex("vector_141.passphrase_nfd_utf8", nfd.encode("utf-8"))
+    emit_hex("vector_141.passphrase_nfkd_utf8", password)
+    emit_hex("vector_141.associated_data", aad)
+    emit_hex("vector_141.key", key)
+    emit_hex("vector_141.backup", backup)
+    entropy = fixture_bytes("generated passphrase")[:16]
+    generated = bip39_encode(entropy)
+    assert len(generated.split(" ")) == 12, "vector_141: 12 words"
+    emit_hex("vector_141.generated_entropy", entropy)
+    emit("vector_141.generated_passphrase", generated)
 
     # --- Vector 142: the 3-of-5 Shamir split. ---
     coefficients = fixture_bytes("Shamir a1") + fixture_bytes("Shamir a2")

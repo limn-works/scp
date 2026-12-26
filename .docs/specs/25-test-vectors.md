@@ -3535,6 +3535,36 @@ commitment:
   0x421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb
 ```
 
+### Vector 141: an encrypted offline backup
+
+The salt is the first 16 bytes of the fixture "next-set backup salt" and the nonce the first 12 bytes of the fixture "next-set backup nonce". The passphrase is "café", given once in NFC (U+00E9) and once in NFD (U+0065 U+0301); both forms normalize under NFKD to one byte string, so they derive one key and seal one backup. The key is Argon2id over those bytes and the salt, with 65,536 KiB of memory, 3 iterations, parallelism 1, version 0x13 and a 32-byte output (`17-persistence-and-storage.md` §17.8). The associated data is `"SCP-NEXT-SET-BACKUP-V1:"`, the byte 0x01, then the commitment. The backup is the version byte 0x01, the salt, the nonce, the AES-256-GCM ciphertext of the scalar and the 16-byte tag, 77 bytes; under any other commitment its tag does not verify. The generated passphrase is the 12-word BIP39 English mnemonic of the first 16 bytes of the fixture "generated passphrase", the entropy a seal with `PassphraseSource::Generate` draws from the CSPRNG.
+
+```
+salt:
+  0x609e8876ba510e8285941f8b2e3647d8
+nonce:
+  0x7848cb9d4baa274d99f6b234
+passphrase_nfc_utf8:
+  0x636166c3a9
+passphrase_nfd_utf8:
+  0x63616665cc81
+passphrase_nfkd_utf8 (both forms):
+  0x63616665cc81
+associated_data (56 bytes):
+  0x5343502d4e4558542d5345542d4241434b55502d56313a01
+  421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb
+key:
+  0x34d1807cbc07fe92f742f3fc6cfc2600a197ff7a279678a53ad3f23c7ded788c
+backup (77 bytes):
+  0x01609e8876ba510e8285941f8b2e3647d87848cb9d4baa274d99f6b234
+  efb8762c2acde5730f2a2768c7683235eb2fea4c621a304b72a5a0057c24b0d4
+  6d1750c58f0e804aa8aadb893985c203
+generated_entropy:
+  0x1ac4509ab5a773735448b7d35b5350bb
+generated_passphrase:
+  bracket card chase hero jaguar rifle eye black spy surround stage jazz
+```
+
 ### Vector 142: a 3-of-5 Shamir split
 
 The split runs over GF(2^8) under the reduction polynomial 0x11B. Byte i of the scalar is the constant term of `s_i + a1_i·x + a2_i·x^2`, where `a1` is the first 32 coefficient bytes, the fixture "Shamir a1", and `a2` the last 32, the fixture "Shamir a2". Share x is the version byte 0x01, then x, then the 32 values of those polynomials at x. Every one of the ten sets of three shares reconstructs the scalar by Lagrange interpolation at 0, in any order; the vector prints the reconstruction from shares 2, 4 and 5.
