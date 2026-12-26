@@ -423,28 +423,16 @@ impl ReceivedChainEntry {
                 .array()
                 .ok_or(ChainError::Truncated(ChainField::PreviousHash))?,
         };
-        let count = reader
-            .be32()
-            .ok_or(ChainError::Truncated(ChainField::SignatureCount))?;
-        // A count that does not fit a `usize` is above the bound too.
-        if !usize::try_from(count).is_ok_and(|n| n <= MAX_OPERATORS) {
-            return Err(ChainError::TooManySignatures(count));
-        }
-        let mut signatures: Vec<ReceivedRecordSig> = Vec::new();
-        for _ in 0..count {
-            let raw: [u8; RECORD_SIG_LEN] = reader
-                .array()
-                .ok_or(ChainError::Truncated(ChainField::RecordSignature))?;
-            let sig = ReceivedRecordSig::decode(&raw).map_err(ChainError::RecordSig)?;
-            if let Some(last) = signatures.last() {
-                match last.operator.as_bytes().cmp(sig.operator.as_bytes()) {
-                    std::cmp::Ordering::Less => {}
-                    std::cmp::Ordering::Equal => return Err(ChainError::DuplicateOperator),
-                    std::cmp::Ordering::Greater => return Err(ChainError::SignatureOrder),
-                }
+        let signatures = read_record_sigs(&mut reader).map_err(|e| match e {
+            RecordSigListError::TruncatedCount => ChainError::Truncated(ChainField::SignatureCount),
+            RecordSigListError::TooMany(count) => ChainError::TooManySignatures(count),
+            RecordSigListError::TruncatedSignature => {
+                ChainError::Truncated(ChainField::RecordSignature)
             }
-            signatures.push(sig);
-        }
+            RecordSigListError::RecordSig(e) => ChainError::RecordSig(e),
+            RecordSigListError::Order => ChainError::SignatureOrder,
+            RecordSigListError::DuplicateOperator => ChainError::DuplicateOperator,
+        })?;
         if reader.remaining() != 0 {
             return Err(ChainError::TrailingBytes(reader.remaining()));
         }
@@ -857,6 +845,59 @@ impl RecordSigRequest {
             signature,
         })
     }
+}
+
+/// Why a count-prefixed list of record signatures does not read. Each
+/// record that carries such a list maps it into its own error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordSigListError {
+    /// The bytes end inside `BE32(k)`.
+    TruncatedCount,
+    /// `k` exceeds [`MAX_OPERATORS`].
+    TooMany(u32),
+    /// The bytes end inside a record signature.
+    TruncatedSignature,
+    /// A record signature does not decode.
+    RecordSig(RecordSigError),
+    /// A record signature's operator sorts before the one ahead of it.
+    Order,
+    /// Two record signatures name one operator.
+    DuplicateOperator,
+}
+
+/// Reads `BE32(k) ‖ k × record_sig` (`05-contexts.md` §5.16.5 "Record
+/// signature"), the one reader of every such list: a chain entry's, a
+/// node-list record's, and an address record's. `k` is checked against
+/// [`MAX_OPERATORS`] before any signature byte is read, and the signatures
+/// must stand in strictly ascending byte order of operators.
+///
+/// # Errors
+///
+/// A [`RecordSigListError`] naming the first rule the bytes break.
+pub(crate) fn read_record_sigs(
+    reader: &mut Reader<'_>,
+) -> Result<Vec<ReceivedRecordSig>, RecordSigListError> {
+    let k = reader.be32().ok_or(RecordSigListError::TruncatedCount)?;
+    // A count that does not fit a `usize` is above the bound too.
+    if !usize::try_from(k).is_ok_and(|k| k <= MAX_OPERATORS) {
+        return Err(RecordSigListError::TooMany(k));
+    }
+    let mut sigs: Vec<ReceivedRecordSig> = Vec::new();
+    for _ in 0..k {
+        let raw: [u8; RECORD_SIG_LEN] = reader
+            .array()
+            .ok_or(RecordSigListError::TruncatedSignature)?;
+        let sig = ReceivedRecordSig::decode(&raw).map_err(RecordSigListError::RecordSig)?;
+        if let Some(last) = sigs.last() {
+            match last.operator.as_bytes().cmp(sig.operator.as_bytes()) {
+                std::cmp::Ordering::Less => {}
+                std::cmp::Ordering::Equal => return Err(RecordSigListError::DuplicateOperator),
+                std::cmp::Ordering::Greater => return Err(RecordSigListError::Order),
+            }
+        }
+        sigs.push(sig);
+    }
+    Ok(sigs)
 }
 
 /// Why a record signature does not count.

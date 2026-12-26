@@ -34,10 +34,11 @@ use super::frame::{FramePrefixError, join_frame, split_frame};
 use super::kind::NODE_LIST_FRAME_VERSION;
 use crate::bytes::Reader;
 use crate::context::chain::{
-    RECORD_SIG_LEN, ReceivedRecordSig, RecordSig, RecordSigError, SignedRecord, SignerRule, sealed,
+    RECORD_SIG_LEN, ReceivedRecordSig, RecordSig, RecordSigError, RecordSigListError, SignedRecord,
+    SignerRule, read_record_sigs, sealed,
 };
 use crate::context::genesis::{
-    self, CommitmentMismatch, GenesisError, MAX_OPERATORS, OperatorSet, check_commitment,
+    self, CommitmentMismatch, GenesisError, OperatorSet, check_commitment,
 };
 use crate::context::host_assignment::{HOST_ASSIGNMENT_LEN, HostAssignment, HostAssignmentError};
 use crate::envelope::did_record::MAX_BLOB_SIZE;
@@ -203,7 +204,7 @@ impl Fields {
 
     /// The frame: `0x06 ‖ genesis_hash ‖` the rest of the record with
     /// `sigs` as its record signatures, in the order given. Every count fits
-    /// a `BE32`, because a record holds at most [`MAX_OPERATORS`]
+    /// a `BE32`, because a record holds at most [`MAX_OPERATORS`](genesis::MAX_OPERATORS)
     /// assignments and signatures and its URLs fit `Max blob size`.
     fn encode_frame(&self, sigs: &[[u8; RECORD_SIG_LEN]]) -> Vec<u8> {
         let mut value = self.operator_set.encode();
@@ -448,7 +449,7 @@ impl ReceivedNodeListRecord {
     /// sized from it; `rest_digest`; the genesis commitment of the frame's
     /// field; `sequence`; `m`, bounded by the operator count before any
     /// assignment is read; the assignments; `e`, bounded by the bytes left;
-    /// the URLs; `k`, bounded by [`MAX_OPERATORS`] before any signature is
+    /// the URLs; `k`, bounded by [`MAX_OPERATORS`](genesis::MAX_OPERATORS) before any signature is
     /// read; the record signatures; and no byte after them.
     ///
     /// # Errors
@@ -484,7 +485,7 @@ impl ReceivedNodeListRecord {
         }
         let assignments = read_assignments(&mut reader, &operator_set)?;
         let urls = read_urls(&mut reader)?;
-        let record_sigs = read_record_sigs(&mut reader)?;
+        let record_sigs = read_signatures(&mut reader)?;
         if reader.remaining() != 0 {
             return Err(NodeListError::TrailingBytes(reader.remaining()));
         }
@@ -634,37 +635,24 @@ fn read_urls(reader: &mut Reader<'_>) -> Result<Vec<NodeUrl>, NodeListError> {
     Ok(urls)
 }
 
-/// `BE32(k) ‖ k × record_sig`, with `k` bounded by [`MAX_OPERATORS`] before
-/// any signature byte is read, in strictly ascending operator order.
-fn read_record_sigs(reader: &mut Reader<'_>) -> Result<Vec<ReceivedRecordSig>, NodeListError> {
-    let k = reader
-        .be32()
-        .ok_or(NodeListError::Truncated(NodeListField::SignatureCount))?;
-    // A count that does not fit a `usize` is above the bound too.
-    if !usize::try_from(k).is_ok_and(|k| k <= MAX_OPERATORS) {
-        return Err(NodeListError::TooManySignatures(k));
-    }
-    let mut record_sigs: Vec<ReceivedRecordSig> = Vec::new();
-    for _ in 0..k {
-        let raw: [u8; RECORD_SIG_LEN] = reader
-            .array()
-            .ok_or(NodeListError::Truncated(NodeListField::RecordSignature))?;
-        let sig = ReceivedRecordSig::decode(&raw).map_err(NodeListError::RecordSig)?;
-        if let Some(last) = record_sigs.last() {
-            match last.operator.as_bytes().cmp(sig.operator.as_bytes()) {
-                std::cmp::Ordering::Less => {}
-                std::cmp::Ordering::Equal => {
-                    return Err(NodeListError::DuplicateSignatureOperator);
-                }
-                std::cmp::Ordering::Greater => return Err(NodeListError::SignatureOrder),
-            }
+/// `BE32(k) ‖ k × record_sig`, read by the one reader every record that
+/// carries such a list calls.
+fn read_signatures(reader: &mut Reader<'_>) -> Result<Vec<ReceivedRecordSig>, NodeListError> {
+    read_record_sigs(reader).map_err(|e| match e {
+        RecordSigListError::TruncatedCount => {
+            NodeListError::Truncated(NodeListField::SignatureCount)
         }
-        record_sigs.push(sig);
-    }
-    Ok(record_sigs)
+        RecordSigListError::TooMany(k) => NodeListError::TooManySignatures(k),
+        RecordSigListError::TruncatedSignature => {
+            NodeListError::Truncated(NodeListField::RecordSignature)
+        }
+        RecordSigListError::RecordSig(e) => NodeListError::RecordSig(e),
+        RecordSigListError::Order => NodeListError::SignatureOrder,
+        RecordSigListError::DuplicateOperator => NodeListError::DuplicateSignatureOperator,
+    })
 }
 
-/// An operator count, at most [`MAX_OPERATORS`], as a `u32`.
+/// An operator count, at most [`MAX_OPERATORS`](genesis::MAX_OPERATORS), as a `u32`.
 fn count_of(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
