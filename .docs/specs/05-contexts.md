@@ -1232,7 +1232,7 @@ Context creation requires specifying a ceiling, roles, governance model, memory 
 
 The protocol defines a set of well-known templates — named parameter bundles with fixed, predictable configurations. Templates are protocol-level identifiers, not SDK convenience wrappers. Both the creator and the joining party recognize the template ID and know exactly what it means without inspecting individual parameters.
 
-A template's `roles` line names the built-in roles its members hold; the template's `c` lists no built-in role in `roles` (§5.12.3.5).
+A template's `roles` line names the built-in roles its members hold; the template's `c` lists no built-in role in `roles` (§5.12.3.5). A template fixes every member of `c` except two that the creator supplies: `epoch_retention`, and `context_metadata_key`, which the creator draws (§5.12.3). Each member a block below does not list holds its §5.12.3.5 empty value or §9.18.B default: `outlet_registration_policy` `{"rules":[]}`, `extensions`, `parents`, `participation_requirements`, `capability_requirements` and `consequence_rules` `[]`, `predecessor_root` `null`, and every streaming member its §9.18.B default.
 
 ```
 Template: "scp:template/bilateral-ephemeral"
@@ -2489,6 +2489,7 @@ See ADR-049 for the reference-implementation mechanism and rejected alternatives
 A **standing pair** is the `bilateral-persistent` context two identities create on first contact (§5.12.6). It is one context with two members and one running context (§5.16), so its creation is ordinary single-context creation and not a cross-context saga (§5.15.4).
 
 - **Pair digest.** A standing pair's genesis record carries `pair_digest = SHA-256("SCP-STANDING-PAIR-V1:" ‖ id_lo ‖ id_hi)`, over both members' 32-byte identifiers in ascending byte order (§5.16.6). Its `context_id` derives from its `genesis_hash`, as every context's does, so no party computes a pair's `context_id` before a genesis record exists.
+- **Epoch retention.** A standing pair's `c` carries `epoch_retention` `STANDING_PAIR_EPOCH_RETENTION` (8, `09-security-model.md` §9.18.6), because only the instantiating party builds the pair's genesis, and the other party's epoch secrets are not that party's to size.
 - **Index.** Each member keeps a standing index from `pair_digest` to `context_id`. `standing_context(peer)` returns the indexed context, or starts the creation flow below when the index holds none.
 - **Who instantiates.** A genesis record for a pair is valid only when `id_lo` is one of its operators, or when it ends with `id_lo`'s consent over its `genesis_hash` (§5.16.6, "Standing pair"), and every operator of a pair's genesis is `id_lo` or `id_hi`. A party that runs no node on a computer instantiates no pair; as `id_lo` it signs consent over a genesis record that `id_hi` builds.
 - **First valid genesis.** Each party accepts the first valid genesis record for its pair that it joins, and indexes it. Two valid genesis records for one pair exist only when `id_lo` signed both, as operator or by consent, and the other party sees both genesis records.
@@ -2499,7 +2500,7 @@ A **standing pair** is the `bilateral-persistent` context two identities create 
 3. **Add.** A submits an Add of B from B's published KeyPackage. After it finalizes that Add, the running context delivers B's `InvitationBundle` to B's invitations routing ID (§5.12.3.3).
 4. **Consent gate on receipt.** B applies these checks, in order, before it installs anything:
    - (a-1) **Key-continuity standing.** B holds a resolution of A's key-event log that is fresh under `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS` (`09-security-model.md` §9.18.7) and reads A's `ContinuityStanding` (`09-security-model.md` §9.11). Where that resolution fails, or §9.11's gate list withholds the auto-accept, B routes the invitation to the manual path and surfaces the standing and its reason.
-   - (a0) **Pair agreement.** B recomputes `pair_digest` from its own identifier and A's, and rejects a bundle whose genesis record carries another `pair_digest` or is not valid for the pair.
+   - (a0) **Pair agreement.** B recomputes `pair_digest` from its own identifier and A's, and rejects a bundle whose genesis record carries another `pair_digest` or is not valid for the pair, or whose `c` carries an `epoch_retention` other than `STANDING_PAIR_EPOCH_RETENTION`.
    - (a) **Block list.** B refuses when A is globally blocked (§3.7.1 `is_globally_blocked`).
    - (b) **Default-deny for strangers.** B auto-joins only when A is on B's `known_did` allowlist (§5.12.2); otherwise B joins only after explicit human approval. A conformant SDK MUST NOT let an `AutoAcceptPolicy` override this deny, which carries the intent of §5.12.2's outlet-bearing rule, because the pair's `memory_scope` is `full` (§5.12.1).
 
