@@ -48,6 +48,8 @@
 //!   declares (§5.13.3, §9.18.7).
 //! - [`attested_key_package`] — Mints a `KeyPackage` whose leaf carries a
 //!   `0xFF03` attestation over the keys the leaf holds (§9.7.1).
+//! - [`leaf_attestation`] — The ten-field leaf attestation and its `0xFF03`
+//!   body (§9.5.2, ADR-066 decision 40), beside the eight-field type.
 //!
 //! See ADR-001 in `.docs/adrs/phase-1.md` for the MLS wrapper design and
 //! ADR-057 for the `scp-mls` extraction.
@@ -70,6 +72,7 @@ pub mod group;
 pub mod key_package;
 pub mod key_position_commit;
 pub mod keypackage_attestation;
+pub mod leaf_attestation;
 pub mod lifetime;
 pub mod provider;
 pub mod ratchet;
@@ -96,6 +99,9 @@ pub use keypackage_attestation::{
     MAX_ATTESTATION_KEY_RESOLUTION_STALENESS, MAX_KEYPACKAGE_ATTESTATION_LIFETIME,
     SCP_KEYPACKAGE_ATTESTATION_DOMAIN, SCP_KEYPACKAGE_ATTESTATION_EXTENSION_TYPE,
     require_active_signer,
+};
+pub use leaf_attestation::{
+    LeafAttestation, LeafAttestationDecodeError, LeafAttestationField, LeafSignatureInvalid,
 };
 
 // The MLS signing key pair appears in this crate's public op signatures

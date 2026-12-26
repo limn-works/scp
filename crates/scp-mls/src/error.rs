@@ -43,6 +43,11 @@ pub enum MlsError {
     #[error("attested key package build did not reproduce the attested leaf keys")]
     KeyPackageMintNonDeterministic,
 
+    /// A leaf's `0xFF03` attestation body does not decode as the ten-field
+    /// body of `09-security-model.md` §9.5.2.
+    #[error("leaf attestation decode: {0}")]
+    LeafAttestationDecode(#[from] crate::leaf_attestation::LeafAttestationDecodeError),
+
     /// The signature handed to an attested `KeyPackage` build does not verify
     /// under the attesting key over the attestation's signing hash (§9.7.1,
     /// §9.5.1), so the build refuses it and mints nothing.

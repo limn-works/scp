@@ -1,0 +1,398 @@
+//! The ten-field leaf attestation (`09-security-model.md` §9.5.2
+//! `KeyPackageAttestation`, §9.7.1; ADR-066 decision 40) and its `0xFF03`
+//! `LeafNode` extension body.
+//!
+//! A [`LeafAttestation`] binds a leaf's four public keys to the identity
+//! the leaf belongs to, names the role that signed it (`#active` on a
+//! member's leaf, `#host` on a context leaf) and carries that signer's
+//! compressed P-256 key, `active_key`, with its algorithm byte at preimage
+//! positions 7 and 8. The signature covers the §9.5.1 canonical hash of the
+//! ten fields under `"SCP-KEYPACKAGE-ATTESTATION-V1:"`. The extension body
+//! is the ten fields in preimage order, without the separator, followed by
+//! the raw 64-byte `r ‖ s` signature. Spec 25 §25.23 Vector 37 pins the
+//! bytes.
+//!
+//! The module sits beside the eight-field
+//! [`KeyPackageAttestation`](crate::keypackage_attestation::KeyPackageAttestation)
+//! that main's runtime still mints. It shares that module's constants
+//! ([`SCP_KEYPACKAGE_ATTESTATION_EXTENSION_TYPE`],
+//! [`SCP_KEYPACKAGE_ATTESTATION_DOMAIN`]), which stay when SCP-406 deletes
+//! the eight-field type. The decoder admits no eight-field body.
+
+use std::str::FromStr as _;
+
+use openmls::prelude::{Extension, Extensions, LeafNode, UnknownExtension};
+use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
+use scp_did::{Identifier, KeyAlgorithm};
+use scp_protocol::context::key_positions::{AttestedKey, LeafRole};
+use scp_protocol::crypto::canonical::{CanonicalField, canonical_hash_bytes};
+use sha2::{Digest as _, Sha256};
+
+use crate::keypackage_attestation::{
+    SCP_KEYPACKAGE_ATTESTATION_DOMAIN, SCP_KEYPACKAGE_ATTESTATION_EXTENSION_TYPE,
+};
+
+/// Bytes of an identifier's text form: `scp:` and 52 base32 characters
+/// (`03-identity.md` §3.1).
+const IDENTIFIER_TEXT_LEN: usize = 56;
+
+/// Bytes of an uncompressed SEC1 P-256 point (fields 2 to 5).
+const POINT_LEN: usize = 65;
+
+/// Bytes of a compressed SEC1 P-256 point (field 7).
+const COMPRESSED_POINT_LEN: usize = 33;
+
+/// Bytes of the raw `r ‖ s` signature.
+const SIGNATURE_LEN: usize = 64;
+
+/// The `signing_key_id` text of a member's leaf (§9.5.2 field 6).
+const ROLE_ACTIVE: &[u8] = b"#active";
+
+/// The `signing_key_id` text of a context leaf (§9.5.2 field 6,
+/// `05-contexts.md` §5.16.3).
+const ROLE_HOST: &[u8] = b"#host";
+
+/// The `signing_key_id` text a role encodes as.
+pub(crate) const fn role_text(role: LeafRole) -> &'static [u8] {
+    match role {
+        LeafRole::Active => ROLE_ACTIVE,
+        LeafRole::Host => ROLE_HOST,
+    }
+}
+
+/// The role a `signing_key_id` text names, or `None` for every text but
+/// `#active` and `#host`. The comparison is byte-exact.
+pub(crate) fn role_from_text(text: &[u8]) -> Option<LeafRole> {
+    if text == ROLE_ACTIVE {
+        Some(LeafRole::Active)
+    } else if text == ROLE_HOST {
+        Some(LeafRole::Host)
+    } else {
+        None
+    }
+}
+
+/// A leaf attestation: the ten fields of §9.5.2 and the signature over
+/// their canonical hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeafAttestation {
+    /// Field 1: the attested identity, encoded as its 56-byte `scp:` text
+    /// form under a 4-byte length prefix.
+    pub identifier: Identifier,
+    /// Field 2: the leaf `signature_key`, a 65-byte uncompressed P-256
+    /// point (RFC 9420 §5.1.2).
+    pub leaf_signature_key: [u8; 65],
+    /// Field 3: the leaf's ratchet-tree `encryption_key`, a 65-byte
+    /// DHKEM(P-256) key (RFC 9420 §7.2).
+    pub leaf_encryption_key: [u8; 65],
+    /// Field 4: the `KeyPackage` `init_key`; on a leaf with no
+    /// `KeyPackage` (a context leaf, an Update leaf) it carries
+    /// `leaf_encryption_key`.
+    pub init_key: [u8; 65],
+    /// Field 5: the value of the leaf's `scp_wrapping_key` (`0xFF01`)
+    /// extension (§9.16.1).
+    pub wrapping_key: [u8; 65],
+    /// Field 6: the role that signed, `#active` or `#host`.
+    pub role: LeafRole,
+    /// Field 7: the compressed SEC1 P-256 key that signed this attestation.
+    pub active_key: [u8; 33],
+    /// Field 8: the algorithm of `active_key`; only `0x01` decodes.
+    pub active_key_algorithm: KeyAlgorithm,
+    /// Field 9: Unix seconds, the leaf's `Lifetime.not_before`.
+    pub issued_at: u64,
+    /// Field 10: Unix seconds, the leaf's `Lifetime.not_after`.
+    pub expires_at: u64,
+    /// The raw low-`s` `r ‖ s` P-256 signature over
+    /// [`signing_hash`](Self::signing_hash).
+    pub signature: [u8; 64],
+}
+
+/// The field of a [`LeafAttestation`] body a decode error names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LeafAttestationField {
+    /// Field 1.
+    Identifier,
+    /// Field 2.
+    LeafSignatureKey,
+    /// Field 3.
+    LeafEncryptionKey,
+    /// Field 4.
+    InitKey,
+    /// Field 5.
+    WrappingKey,
+    /// Field 6.
+    Role,
+    /// Field 7.
+    ActiveKey,
+    /// Field 8.
+    ActiveKeyAlgorithm,
+    /// Field 9.
+    IssuedAt,
+    /// Field 10.
+    ExpiresAt,
+    /// The trailing signature.
+    Signature,
+}
+
+/// Why a `0xFF03` body does not decode to a [`LeafAttestation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum LeafAttestationDecodeError {
+    /// The body ends inside `field`.
+    #[error("leaf attestation body ends inside {field:?}")]
+    Truncated {
+        /// The field the body ends inside.
+        field: LeafAttestationField,
+    },
+    /// Bytes follow the signature.
+    #[error("leaf attestation body has {extra} byte(s) after the signature")]
+    TrailingBytes {
+        /// How many bytes follow the signature.
+        extra: usize,
+    },
+    /// Field 1's length prefix is not 56, or its text is not the canonical
+    /// `scp:` form of an identifier.
+    #[error("leaf attestation identifier is not a canonical 56-byte scp: identifier")]
+    IdentifierNotCanonical,
+    /// Field 6 is neither `#active` nor `#host`.
+    #[error("leaf attestation signing_key_id is neither #active nor #host")]
+    RoleUnknown,
+    /// One of fields 2 to 5 is not an uncompressed P-256 point.
+    #[error("leaf attestation {field:?} is not an uncompressed P-256 point")]
+    InvalidPoint {
+        /// The field that holds no point.
+        field: LeafAttestationField,
+    },
+    /// Field 7 is not a compressed P-256 point.
+    #[error("leaf attestation active_key is not a compressed P-256 point")]
+    ActiveKeyNotPoint,
+    /// Field 8 is not `0x01`.
+    #[error("leaf attestation active_key_algorithm {byte:#04x} is not 0x01")]
+    AlgorithmUnsupported {
+        /// The algorithm byte the body carries.
+        byte: u8,
+    },
+}
+
+/// The attestation's signature does not verify under its own `active_key`
+/// over its signing hash (§9.7.1 check 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("leaf attestation signature does not verify under its active_key")]
+pub struct LeafSignatureInvalid;
+
+impl LeafAttestation {
+    /// The identifier's text form, which fields 1 encodes.
+    fn identifier_text(&self) -> String {
+        self.identifier.to_string()
+    }
+
+    /// The ten fields in §9.5.2 order, encoded by the §9.5.1 builder: `text`
+    /// is field 1's identifier text.
+    fn fields_bytes(&self, domain: &[u8], text: &str) -> Vec<u8> {
+        let algorithm = [self.active_key_algorithm.to_byte()];
+        let fields = [
+            CanonicalField::VarBytes(text.as_bytes()),
+            CanonicalField::RawBytes(&self.leaf_signature_key),
+            CanonicalField::RawBytes(&self.leaf_encryption_key),
+            CanonicalField::RawBytes(&self.init_key),
+            CanonicalField::RawBytes(&self.wrapping_key),
+            CanonicalField::VarBytes(role_text(self.role)),
+            CanonicalField::RawBytes(&self.active_key),
+            CanonicalField::RawBytes(&algorithm),
+            CanonicalField::U64(self.issued_at),
+            CanonicalField::U64(self.expires_at),
+        ];
+        // The builder fails only on a variable field over `u32::MAX` bytes;
+        // the two variable fields here are 56 and at most 7 bytes.
+        canonical_hash_bytes(domain, &fields).unwrap_or_default()
+    }
+
+    /// The §9.5.1 signing preimage: the separator and the ten fields. Spec
+    /// 25 Vector 37's is 411 bytes.
+    fn signing_preimage(&self) -> Vec<u8> {
+        self.fields_bytes(SCP_KEYPACKAGE_ATTESTATION_DOMAIN, &self.identifier_text())
+    }
+
+    /// The 32-byte digest the attesting key signs: SHA-256 of the
+    /// separator and the ten fields (§9.5.1). The signature covers this
+    /// digest and nothing else.
+    #[must_use]
+    pub fn signing_hash(&self) -> [u8; 32] {
+        Sha256::digest(self.signing_preimage()).into()
+    }
+
+    /// The `0xFF03` extension body: the ten fields in preimage order, with
+    /// no separator, then the 64-byte signature. Spec 25 Vector 37's is 445
+    /// bytes.
+    #[must_use]
+    pub fn to_extension_body(&self) -> Vec<u8> {
+        let mut body = self.fields_bytes(b"", &self.identifier_text());
+        body.extend_from_slice(&self.signature);
+        body
+    }
+
+    /// Decodes a `0xFF03` extension body.
+    ///
+    /// Every read is bounds-checked, and field 1's length prefix must be 56
+    /// before its text is read, so no read reaches past the slice.
+    ///
+    /// # Errors
+    ///
+    /// The [`LeafAttestationDecodeError`] of the first field that fails, in
+    /// body order, or [`LeafAttestationDecodeError::TrailingBytes`] when
+    /// bytes follow the signature.
+    pub fn from_extension_body(body: &[u8]) -> Result<Self, LeafAttestationDecodeError> {
+        use LeafAttestationDecodeError as E;
+        use LeafAttestationField as F;
+
+        let mut reader = Reader { rest: body };
+
+        let identifier_len = reader.u32(F::Identifier)?;
+        if usize::try_from(identifier_len).ok() != Some(IDENTIFIER_TEXT_LEN) {
+            return Err(E::IdentifierNotCanonical);
+        }
+        let identifier_bytes = reader.take(IDENTIFIER_TEXT_LEN, F::Identifier)?;
+        let identifier = core::str::from_utf8(identifier_bytes)
+            .ok()
+            .and_then(|text| Identifier::from_str(text).ok())
+            .ok_or(E::IdentifierNotCanonical)?;
+
+        let leaf_signature_key = reader.point(F::LeafSignatureKey)?;
+        let leaf_encryption_key = reader.point(F::LeafEncryptionKey)?;
+        let init_key = reader.point(F::InitKey)?;
+        let wrapping_key = reader.point(F::WrappingKey)?;
+
+        let role_len = usize::try_from(reader.u32(F::Role)?).map_err(|_| E::RoleUnknown)?;
+        let role = role_from_text(reader.take(role_len, F::Role)?).ok_or(E::RoleUnknown)?;
+
+        let active_key = reader.array::<COMPRESSED_POINT_LEN>(F::ActiveKey)?;
+        P256PublicKey::from_sec1(&active_key).map_err(|_| E::ActiveKeyNotPoint)?;
+        let [algorithm_byte] = reader.array::<1>(F::ActiveKeyAlgorithm)?;
+        let active_key_algorithm =
+            KeyAlgorithm::try_from(algorithm_byte).map_err(|_| E::AlgorithmUnsupported {
+                byte: algorithm_byte,
+            })?;
+
+        let issued_at = u64::from_be_bytes(reader.array::<8>(F::IssuedAt)?);
+        let expires_at = u64::from_be_bytes(reader.array::<8>(F::ExpiresAt)?);
+        let signature = reader.array::<SIGNATURE_LEN>(F::Signature)?;
+
+        if !reader.rest.is_empty() {
+            return Err(E::TrailingBytes {
+                extra: reader.rest.len(),
+            });
+        }
+
+        Ok(Self {
+            identifier,
+            leaf_signature_key,
+            leaf_encryption_key,
+            init_key,
+            wrapping_key,
+            role,
+            active_key,
+            active_key_algorithm,
+            issued_at,
+            expires_at,
+            signature,
+        })
+    }
+
+    /// The `Extension::Unknown(0xFF03, …)` that carries
+    /// [`to_extension_body`](Self::to_extension_body) in a leaf.
+    #[must_use]
+    pub fn to_extension(&self) -> Extension {
+        Extension::Unknown(
+            SCP_KEYPACKAGE_ATTESTATION_EXTENSION_TYPE,
+            UnknownExtension(self.to_extension_body()),
+        )
+    }
+
+    /// Decodes the `0xFF03` extension of a leaf's extensions, or returns
+    /// `None` when the leaf carries none.
+    ///
+    /// # Errors
+    ///
+    /// The [`LeafAttestationDecodeError`] of
+    /// [`from_extension_body`](Self::from_extension_body) when the leaf
+    /// carries a `0xFF03` body that does not decode.
+    pub fn extract(
+        extensions: &Extensions<LeafNode>,
+    ) -> Result<Option<Self>, LeafAttestationDecodeError> {
+        extensions
+            .unknown(SCP_KEYPACKAGE_ATTESTATION_EXTENSION_TYPE)
+            .map(|extension| Self::from_extension_body(&extension.0))
+            .transpose()
+    }
+
+    /// Verifies the signature under the attestation's own `active_key` over
+    /// [`signing_hash`](Self::signing_hash), strict low-`s` (§9.7.1 check
+    /// 3). It decides nothing about whether `active_key` is current; the
+    /// key-position checks decide that.
+    ///
+    /// # Errors
+    ///
+    /// [`LeafSignatureInvalid`] when `active_key` is not a compressed P-256
+    /// point or the signature does not verify.
+    pub fn verify_signature(&self) -> Result<(), LeafSignatureInvalid> {
+        let key = P256PublicKey::from_sec1(&self.active_key).map_err(|_| LeafSignatureInvalid)?;
+        verify_prehash_strict(&key, &self.signing_hash(), &self.signature)
+            .map_err(|_| LeafSignatureInvalid)
+    }
+
+    /// The input SCP-402's leaf-standing and leaf-entry checks read: the
+    /// attested identity, `active_key` and its algorithm byte.
+    #[must_use]
+    pub const fn attested_key(&self) -> AttestedKey<'_> {
+        AttestedKey {
+            identifier: &self.identifier,
+            active_key: &self.active_key,
+            active_key_algorithm: self.active_key_algorithm.to_byte(),
+        }
+    }
+}
+
+/// A forward-only reader over a body; every read is a bounds-checked
+/// slice that names the field it reads.
+struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    const fn take(
+        &mut self,
+        len: usize,
+        field: LeafAttestationField,
+    ) -> Result<&'a [u8], LeafAttestationDecodeError> {
+        if self.rest.len() < len {
+            return Err(LeafAttestationDecodeError::Truncated { field });
+        }
+        let (head, tail) = self.rest.split_at(len);
+        self.rest = tail;
+        Ok(head)
+    }
+
+    fn array<const N: usize>(
+        &mut self,
+        field: LeafAttestationField,
+    ) -> Result<[u8; N], LeafAttestationDecodeError> {
+        let bytes = self.take(N, field)?;
+        <[u8; N]>::try_from(bytes).map_err(|_| LeafAttestationDecodeError::Truncated { field })
+    }
+
+    fn u32(&mut self, field: LeafAttestationField) -> Result<u32, LeafAttestationDecodeError> {
+        self.array::<4>(field).map(u32::from_be_bytes)
+    }
+
+    fn point(
+        &mut self,
+        field: LeafAttestationField,
+    ) -> Result<[u8; POINT_LEN], LeafAttestationDecodeError> {
+        let bytes = self.array::<POINT_LEN>(field)?;
+        P256PublicKey::from_uncompressed(&bytes)
+            .map_err(|_| LeafAttestationDecodeError::InvalidPoint { field })?;
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests;
