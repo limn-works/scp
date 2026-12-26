@@ -15,6 +15,7 @@
 //! at import.
 
 use scp_protocol::context::builder::ContextCreationError;
+use scp_protocol::context::nesting::OnSeverPolicy;
 use scp_protocol::context::roles::{
     CapabilityCeiling, CeilingEntryError, ContextRoleState, RoleError,
 };
@@ -25,7 +26,6 @@ use scp_protocol::context::{
     CeilingDeclaration, ContextError, ContextParams, PseudonymRotationPolicyError,
 };
 use scp_protocol::economy::policy::UnavailableMetricError;
-use scp_protocol::trust::consequence::ConsequenceValidationError;
 
 /// Where the params being validated come from, which decides whether the
 /// template check runs.
@@ -70,15 +70,25 @@ pub enum ParamsRejection {
     /// signer could vote (ADR-031 §6 amendment).
     #[error("governance invalid: a Threshold model needs governance:vote in the ceiling")]
     SignerCeiling,
-    /// A `consequence_rules` entry fails its shape check or the
-    /// `allow_automatic_access_revocation` eligibility gate.
-    #[error("consequence_rules[{index}] invalid: {source}")]
-    ConsequenceRule {
-        /// Index of the refused rule in `consequence_rules`.
-        index: usize,
-        /// The rule's validation error.
-        #[source]
-        source: ConsequenceValidationError,
+    /// `consequence_rules` is not empty. A context's genesis `c` holds `[]`
+    /// for it (spec 05 §5.12.3.5), so no context is created with a
+    /// consequence rule.
+    #[error("consequence_rules invalid: {count} given; a context is created with none")]
+    ConsequenceRules {
+        /// How many consequence rules the params listed.
+        count: usize,
+    },
+    /// A `parents` entry grants its parent a power or severs membership: `c`
+    /// admits only a configuration with `can_close_child`,
+    /// `can_evict_members` and `can_restrict_ceiling` false,
+    /// `requires_approval_for` empty, and `on_sever` `PreserveMembership`
+    /// (spec 05 §5.12.3.5, §5.13.4).
+    #[error("parents invalid: parent {context_id} sets {field}; context creation accepts none")]
+    ParentConfig {
+        /// The parent whose configuration is refused.
+        context_id: String,
+        /// The first refused field of that configuration.
+        field: &'static str,
     },
     /// `economic_policy`'s pricing formula reads a metric the runtime does not
     /// populate.
@@ -135,10 +145,12 @@ pub fn validate_params(
         &ceiling,
     )
     .map_err(|_| ParamsRejection::SignerCeiling)?;
-    for (index, rule) in params.consequence_rules.iter().enumerate() {
-        rule.validate_against_params(params)
-            .map_err(|source| ParamsRejection::ConsequenceRule { index, source })?;
+    if !params.consequence_rules.is_empty() {
+        return Err(ParamsRejection::ConsequenceRules {
+            count: params.consequence_rules.len(),
+        });
     }
+    check_parents(params)?;
     scp_protocol::economy::policy::validate_economic_policy_metrics(
         params.economic_policy.as_ref(),
     )
@@ -163,6 +175,32 @@ pub fn validate_params(
     validate_context_params(params).map_err(ParamsRejection::Params)?;
     if origin == ParamsOrigin::Creation && params.template_id.is_some() {
         validate_against_template(params).map_err(ParamsRejection::Template)?;
+    }
+    Ok(())
+}
+
+/// Refuses the first `parents` entry whose configuration `c` does not admit
+/// (spec 05 §5.12.3.5 `parents` row).
+fn check_parents(params: &ContextParams) -> Result<(), ParamsRejection> {
+    for parent in &params.parents {
+        let config = &parent.config;
+        let field = if config.can_close_child {
+            "can_close_child"
+        } else if config.can_evict_members {
+            "can_evict_members"
+        } else if config.can_restrict_ceiling {
+            "can_restrict_ceiling"
+        } else if !config.requires_approval_for.is_empty() {
+            "requires_approval_for"
+        } else if config.on_sever != OnSeverPolicy::PreserveMembership {
+            "on_sever"
+        } else {
+            continue;
+        };
+        return Err(ParamsRejection::ParentConfig {
+            context_id: parent.context_id.clone(),
+            field,
+        });
     }
     Ok(())
 }
@@ -218,8 +256,8 @@ impl From<ParamsRejection> for ContextCreationError {
             ParamsRejection::GenesisOutlets { count } => {
                 Self::StateTransition(ContextError::GenesisOutletsUnsupported { count })
             }
-            ParamsRejection::ConsequenceRule { source, .. } => {
-                Self::CreationFailed(source.to_string())
+            ParamsRejection::ConsequenceRules { .. } | ParamsRejection::ParentConfig { .. } => {
+                Self::CreationFailed(rejection.to_string())
             }
             ParamsRejection::EconomicPolicy(e) => Self::CreationFailed(e.to_string()),
             ParamsRejection::MemoryScope(e) => Self::CreationFailed(e.to_string()),
@@ -235,8 +273,9 @@ impl From<ParamsRejection> for ContextCreationError {
 #[cfg(any(test, feature = "testing"))]
 pub mod failing {
     use scp_did::DID;
+    use scp_protocol::context::nesting::{OnSeverPolicy, ParentGovernanceConfig};
     use scp_protocol::context::outlets::{OutletKind, OutletRegistrationTerms, OutletSchema};
-    use scp_protocol::context::params::TemplateId;
+    use scp_protocol::context::params::{GenesisParent, TemplateId};
     use scp_protocol::context::roles::{Capability, RoleDefinition};
     use scp_protocol::context::{
         ContextMode, ContextParams, GovernanceModelConfig, MemoryScope, PseudonymRotationPolicy,
@@ -348,12 +387,12 @@ pub mod failing {
     }
 
     scp_runtime_types::pub_under_testing! {
-        /// Fails `ConsequenceRule`: a capability suspension that names no
-        /// capability.
+        /// Fails `ConsequenceRules`: one consequence rule, which `c` cannot
+        /// carry.
         ///
         /// Core-internal; `pub` under `testing` for the runtime crates' tests (ADR-070 §5).
         #[must_use]
-        pub(crate) fn empty_suspension_rule(base: ContextParams) -> ContextParams {
+        pub(crate) fn consequence_rule(base: ContextParams) -> ContextParams {
             ContextParams {
                 consequence_rules: vec![ConsequenceRule {
                     trigger: ConsequenceTrigger::WarningCount,
@@ -454,6 +493,34 @@ pub mod failing {
     }
 
     scp_runtime_types::pub_under_testing! {
+        /// One parent whose configuration `edit` changes from the one `c`
+        /// admits; fails `ParentConfig` naming the field `edit` sets.
+        ///
+        /// Core-internal; `pub` under `testing` for the runtime crates' tests (ADR-070 §5).
+        #[must_use]
+        pub(crate) fn parent_with(
+            base: ContextParams,
+            edit: impl FnOnce(&mut ParentGovernanceConfig),
+        ) -> ContextParams {
+            let mut config = ParentGovernanceConfig {
+                can_close_child: false,
+                can_evict_members: false,
+                can_restrict_ceiling: false,
+                requires_approval_for: std::collections::BTreeSet::new(),
+                on_sever: OnSeverPolicy::PreserveMembership,
+            };
+            edit(&mut config);
+            ContextParams {
+                parents: vec![GenesisParent {
+                    config,
+                    context_id: "a".repeat(64),
+                }],
+                ..base
+            }
+        }
+    }
+
+    scp_runtime_types::pub_under_testing! {
         /// Fails `MemoryScope`: a Broadcast context whose memory is not `Full`
         /// (§5.11).
         ///
@@ -488,6 +555,7 @@ mod tests {
     use super::failing;
     use super::{ParamsOrigin, ParamsRejection, validate_params};
     use scp_protocol::context::builder::ContextCreationError;
+    use scp_protocol::context::nesting::{ApprovalRequirement, OnSeverPolicy};
     use scp_protocol::context::roles::{Capability, RoleError};
     use scp_protocol::context::{ContextError, ContextParams};
 
@@ -528,8 +596,8 @@ mod tests {
             ("signer ceiling", failing::voteless_threshold, |r| {
                 matches!(r, ParamsRejection::SignerCeiling)
             }),
-            ("consequence rule", failing::empty_suspension_rule, |r| {
-                matches!(r, ParamsRejection::ConsequenceRule { index: 0, .. })
+            ("consequence rule", failing::consequence_rule, |r| {
+                matches!(r, ParamsRejection::ConsequenceRules { count: 1 })
             }),
             (
                 "economic policy",
@@ -603,6 +671,82 @@ mod tests {
             ))
         ));
         assert!(validate_params(&params, ParamsOrigin::Existing).is_ok());
+    }
+
+    /// Asserts that creation refuses `params` with `ParentConfig` naming
+    /// `field`, and that the refusal reaches the create surface as
+    /// `CreationFailed` naming the field.
+    fn assert_creation_refuses_parent(params: &ContextParams, field: &str) {
+        let refused = validate_params(params, ParamsOrigin::Creation);
+        assert!(
+            matches!(&refused, Err(ParamsRejection::ParentConfig { field: f, .. }) if *f == field),
+            "got {refused:?}"
+        );
+        assert!(matches!(
+            refused.map_err(ContextCreationError::from),
+            Err(ContextCreationError::CreationFailed(reason)) if reason.contains(field)
+        ));
+    }
+
+    /// Creation refuses params with a consequence rule (spec 05 §5.12.3.5:
+    /// `c` holds `consequence_rules` `[]`).
+    #[test]
+    fn create_rejects_consequence_rule() {
+        let refused = validate_params(&failing::consequence_rule(base()), ParamsOrigin::Creation);
+        assert!(
+            matches!(refused, Err(ParamsRejection::ConsequenceRules { count: 1 })),
+            "got {refused:?}"
+        );
+        assert!(matches!(
+            refused.map_err(ContextCreationError::from),
+            Err(ContextCreationError::CreationFailed(reason)) if reason.contains("consequence_rules")
+        ));
+    }
+
+    /// Creation refuses a parent whose `on_sever` is not
+    /// `PreserveMembership`, for each other policy.
+    #[test]
+    fn create_rejects_on_sever_other_than_preserve_membership() {
+        for policy in [
+            OnSeverPolicy::EvictUniqueMembers,
+            OnSeverPolicy::CascadeClose,
+        ] {
+            let params = failing::parent_with(base(), |c| c.on_sever = policy);
+            assert_creation_refuses_parent(&params, "on_sever");
+        }
+        let admitted = failing::parent_with(base(), |_| {});
+        assert!(validate_params(&admitted, ParamsOrigin::Creation).is_ok());
+    }
+
+    /// Creation refuses a parent that may close the child.
+    #[test]
+    fn create_rejects_can_close_child() {
+        let params = failing::parent_with(base(), |c| c.can_close_child = true);
+        assert_creation_refuses_parent(&params, "can_close_child");
+    }
+
+    /// Creation refuses a parent that may evict the child's members.
+    #[test]
+    fn create_rejects_can_evict_members() {
+        let params = failing::parent_with(base(), |c| c.can_evict_members = true);
+        assert_creation_refuses_parent(&params, "can_evict_members");
+    }
+
+    /// Creation refuses a parent that may restrict the child's ceiling.
+    #[test]
+    fn create_rejects_can_restrict_ceiling() {
+        let params = failing::parent_with(base(), |c| c.can_restrict_ceiling = true);
+        assert_creation_refuses_parent(&params, "can_restrict_ceiling");
+    }
+
+    /// Creation refuses a parent whose approval a child operation needs.
+    #[test]
+    fn create_rejects_requires_approval_for() {
+        let params = failing::parent_with(base(), |c| {
+            c.requires_approval_for
+                .insert(ApprovalRequirement::MembershipChange);
+        });
+        assert_creation_refuses_parent(&params, "requires_approval_for");
     }
 
     /// The template check runs for params about to be created and not for

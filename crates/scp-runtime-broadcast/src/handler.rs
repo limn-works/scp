@@ -3133,16 +3133,16 @@ mod tests {
         |e| names("governance invalid")(e)
     );
     proposal_refuses!(
-        migration_refuses_an_invalid_consequence_rule,
+        migration_refuses_a_consequence_rule,
         ProposedArm::Migration,
-        scp_runtime_core::context::params_validation::failing::empty_suspension_rule,
-        |e| names("consequence_rules[0]")(e)
+        scp_runtime_core::context::params_validation::failing::consequence_rule,
+        |e| names("consequence_rules")(e)
     );
     proposal_refuses!(
-        child_refuses_an_invalid_consequence_rule,
+        child_refuses_a_consequence_rule,
         ProposedArm::Child,
-        scp_runtime_core::context::params_validation::failing::empty_suspension_rule,
-        |e| names("consequence_rules[0]")(e)
+        scp_runtime_core::context::params_validation::failing::consequence_rule,
+        |e| names("consequence_rules")(e)
     );
     proposal_refuses!(
         migration_refuses_an_unavailable_pricing_metric,
