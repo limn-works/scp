@@ -31,8 +31,8 @@ use scp_crypto::p256::{
     P256Error, P256PublicKey, P256SecretKey, SeedLabel, sign_prehash_rfc6979, verify_prehash_strict,
 };
 use scp_did::{
-    ABSENT_BRIDGE_TARGET, BridgeEndpoint, BridgeTarget, DID, Identifier, NodeUrl, RelayService,
-    SigningKeyId,
+    ABSENT_BRIDGE_TARGET, BridgeEndpoint, BridgeTarget, CustodyType, DID, Identifier, NodeUrl,
+    RelayService, SigningKeyId,
 };
 use scp_protocol::context::governance::wire;
 use scp_protocol::context::governance::{GovernanceAction, VoteType, vote_signing_digest};
@@ -48,6 +48,12 @@ use scp_protocol::envelope::inner::compute_canonical_hash;
 use scp_protocol::envelope::padding::{BUCKET_SIZES, pad_to_bucket, strip_padding};
 use scp_protocol::envelope::{InnerEnvelopeParams, MessageType};
 use scp_protocol::identity::attestation::IdentityLinkAttestation;
+use scp_protocol::node::{
+    SERVICE_RECORD_FRAME_VERSION, ServiceEntry, ServiceRecord, ServiceRecordDecodeError,
+    ServiceRecordVerifyError, decode_service_record_frame, encode_service_record,
+    encode_service_record_frame, join_frame,
+};
+use scp_protocol::test_kel::{Identity, Inception, incept_from};
 use scp_protocol::trust::capability_definition::CapabilityDefinition;
 use scp_protocol::trust::capability_registry::MinCases;
 use scp_protocol::trust::challenge::{
@@ -1076,8 +1082,8 @@ fn vector37_keypackage_attestation() {
 // Each test checks the production bytes against both the golden hex and a
 // layout the test assembles byte by byte. The registrant is the §25.1 sender
 // fixture in its 56-byte `scp:` text form, the encoding §9.5.2 fixes, so the
-// vectors stay valid when SCP-315 retypes the field. The bridge entry is
-// Vector 48's entry 3.
+// vectors stay valid when SCP-315 retypes the field. The bridge address is
+// Vector 70c's.
 
 const PUSH_TOKEN_HEX: &str = "0123456789abcdef";
 const PUSH_TIMESTAMP: u64 = 1_700_000_000;
@@ -1291,7 +1297,7 @@ fn push_registration_routing_id_matches_golden_vectors() {
     );
 }
 
-/// §9.18.2 **Tier 3 push routing ID** over Vector 48's bridge entry, and the
+/// §9.18.2 **Tier 3 push routing ID** over Vector 70c's bridge address, and the
 /// bridge relay's own `"scp-push-registration"` ID, which differs from it.
 #[test]
 fn tier3_push_routing_id_matches_golden_vector() {
@@ -1675,6 +1681,7 @@ fn domain_separators_are_all_unique() {
         "SCP-PUSH-DEREGISTER-V1:",
         "SCP-NODE-URL-ID-V1:",
         "SCP-NODE-LIST-V1:",
+        "SCP-SERVICE-RECORD-V1:",
     ];
 
     // HKDF/HMAC labels, used as info strings, salts, or trailing labels. A
@@ -1714,4 +1721,260 @@ fn domain_separators_are_all_unique() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// §25.28 Vector 48: the service record (`03-identity.md` §3.10.13)
+// ---------------------------------------------------------------------------
+//
+// The record's encoder, its decoder, its frame's signature check and its
+// node-URL reader (`18-addressability-and-deployment.md` §18.2.1) against the
+// bytes spec 25 prints. Every refusal below goes through
+// `decode_service_record_frame`, the decoder a node's `scp:svc:` admission
+// calls.
+
+const V48_IDENTIFIER_HEX: &str = "ebc1e8772eea5bd4c8c6e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f";
+const V48_ENTRIES_HEX: &str = "000000040000000b237363702d6e6f64652d31000000075343504e6f64650000001d7773733a2f2f6e6f64652e6578616d706c652e636f6d2f7363702f76310000000b237363702d6e6f64652d32000000075343504e6f64650000001e7773733a2f2f6e6f6465322e6578616d706c652e636f6d2f7363702f76310000001023707269766174652d73746174652d31000000144964656e746974795072697661746553746174650000001d7773733a2f2f6e6f64652e6578616d706c652e636f6d2f7363702f76310000000b237363702d6e6f64652d33000000075343504e6f6465000000287773733a2f2f6e6f6465332e6578616d706c652e636f6d2f7363702f76313f726567696f6e3d6575";
+const V48_PREIMAGE_HEX: &str = "5343502d534552564943452d5245434f52442d56313aebc1e8772eea5bd4c8c6e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f0000000000000004000000040000000b237363702d6e6f64652d31000000075343504e6f64650000001d7773733a2f2f6e6f64652e6578616d706c652e636f6d2f7363702f76310000000b237363702d6e6f64652d32000000075343504e6f64650000001e7773733a2f2f6e6f6465322e6578616d706c652e636f6d2f7363702f76310000001023707269766174652d73746174652d31000000144964656e746974795072697661746553746174650000001d7773733a2f2f6e6f64652e6578616d706c652e636f6d2f7363702f76310000000b237363702d6e6f64652d33000000075343504e6f6465000000287773733a2f2f6e6f6465332e6578616d706c652e636f6d2f7363702f76313f726567696f6e3d6575";
+const V48_CANONICAL_HASH_HEX: &str =
+    "9a96ed34fe8929cd1f5f4f2ac2190400615a8a7716ea1241d88648f02c5aad13";
+const V48_SIGNATURE_HEX: &str = "76a34c0b8224f54868ca513f0b27b0df03a4a3586a054627c27f874c60bc56f939a7a1a95d83633146830db0860aa1be0f24196302afe0b6b4b6b69c68349818";
+/// The separator's 22 bytes, then the identifier's 32 and the sequence's 8.
+const V48_SEPARATOR_LEN: usize = 22;
+const V48_COUNT_AT: usize = 40;
+/// `BE32(11) ‖ "#scp-node-1" ‖ BE32(7) ‖ "SCPNode" ‖ BE32(29) ‖ URL`.
+const V48_ENTRY_0_END: usize = 44 + 4 + 11 + 4 + 7 + 4 + 29;
+
+/// Vector 48's four entries, as spec 25 prints them.
+fn vector_48_record() -> ServiceRecord {
+    let entry = |id: &str, entry_type: &str, endpoint: &str| ServiceEntry {
+        id: id.to_owned(),
+        entry_type: entry_type.to_owned(),
+        service_endpoint: endpoint.to_owned(),
+    };
+    ServiceRecord {
+        identifier: Identifier::from_bytes(unhex32(V48_IDENTIFIER_HEX)),
+        sequence: 4,
+        entries: vec![
+            entry("#scp-node-1", "SCPNode", "wss://node.example.com/scp/v1"),
+            entry("#scp-node-2", "SCPNode", "wss://node2.example.com/scp/v1"),
+            entry(
+                "#private-state-1",
+                "IdentityPrivateState",
+                "wss://node.example.com/scp/v1",
+            ),
+            entry(
+                "#scp-node-3",
+                "SCPNode",
+                "wss://node3.example.com/scp/v1?region=eu",
+            ),
+        ],
+    }
+}
+
+/// The field bytes spec 25 prints: the preimage after its separator.
+fn vector_48_fields() -> Vec<u8> {
+    unhex(V48_PREIMAGE_HEX)[V48_SEPARATOR_LEN..].to_vec()
+}
+
+/// A frame over `fields` and Vector 48's printed signature.
+fn vector_48_frame(fields: &[u8]) -> Vec<u8> {
+    let mut value = fields.to_vec();
+    value.extend_from_slice(&unhex(V48_SIGNATURE_HEX));
+    join_frame(
+        SERVICE_RECORD_FRAME_VERSION,
+        &Identifier::from_bytes(unhex32(V48_IDENTIFIER_HEX)),
+        &value,
+    )
+}
+
+/// Spec 25 Vector 47a's commitment, the one next key Vector 41 commits to.
+const V47A_COMMITMENT_HEX: &str =
+    "421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb";
+
+/// Vector 41's log: root member 0 (§25.2's reference key) signs, in the raw
+/// form, an inception listing it and `#active`, §25.2's secondary key, both
+/// `Passkey`, committing to Vector 47a. Its identifier is Vector 48's.
+fn vector_41_identity() -> Identity {
+    let identity = incept_from(Inception {
+        root: reference_key_at(0),
+        active: unhex(REFERENCE_KEYS[1].2).try_into().unwrap(),
+        host: None,
+        commitment: unhex32(V47A_COMMITMENT_HEX),
+        custody_type: CustodyType::Passkey,
+    })
+    .unwrap();
+    assert_eq!(
+        hex::encode(identity.identifier.as_bytes()),
+        V48_IDENTIFIER_HEX
+    );
+    identity
+}
+
+/// `fields` with `extra` inserted at byte `at`.
+fn vector_48_fields_with(at: usize, extra: &[u8]) -> Vec<u8> {
+    let mut fields = vector_48_fields();
+    fields.splice(at..at, extra.iter().copied());
+    fields
+}
+
+/// `encode_service_record` over the four literal entries reproduces the
+/// `entries` field, the 332-byte preimage and the canonical hash.
+#[test]
+fn vector_48_entries_preimage_and_hash() {
+    let encoded = encode_service_record(&vector_48_record()).unwrap();
+    assert_eq!(
+        hex::encode(&encoded.fields()[V48_COUNT_AT..]),
+        V48_ENTRIES_HEX,
+        "entries field"
+    );
+    assert_eq!(hex::encode(encoded.signed_preimage()), V48_PREIMAGE_HEX);
+    assert_eq!(
+        hex::encode(encoded.signing_digest()),
+        V48_CANONICAL_HASH_HEX
+    );
+    assert_spec_preimage(
+        "vector_48",
+        V48_PREIMAGE_HEX,
+        332,
+        &encoded.signing_digest(),
+    );
+}
+
+/// The writer's join of Vector 48's record and printed signature, under the
+/// chain Vector 41's own log holds, yields the printed frame. A reader's
+/// decode and verify of that frame, under the state a resolution of the log
+/// accepts, verifies under the key that state designates, §25.2's secondary
+/// key (Vector 47b's point), and the state after the log rotates `#active`
+/// away refuses it.
+#[test]
+fn vector_48_signature_verifies_under_the_designated_key() {
+    let encoded = encode_service_record(&vector_48_record()).unwrap();
+    let secondary = reference_key_at(1);
+    assert_eq!(
+        hex::encode(sign_prehash_rfc6979(&secondary, &encoded.signing_digest()).unwrap()),
+        V48_SIGNATURE_HEX,
+        "RFC 6979 under the secondary key"
+    );
+    let signature: [u8; 64] = unhex(V48_SIGNATURE_HEX).try_into().unwrap();
+    let identity = vector_41_identity();
+    let written =
+        encode_service_record_frame(encoded, &signature, &identity.retained().unwrap()).unwrap();
+    assert_eq!(
+        written.frame(),
+        vector_48_frame(&vector_48_fields()).as_slice()
+    );
+    assert_eq!(written.sequence(), 4);
+    let frame = decode_service_record_frame(written.frame()).unwrap();
+    let read = frame.verify(&identity.resolved().unwrap()).unwrap();
+    assert_eq!(read.frame(), written.frame());
+    assert_eq!(
+        hex::encode(read.designated_key()),
+        REFERENCE_KEYS[1].2,
+        "the designated key"
+    );
+    assert_eq!(
+        frame.verify(&identity.rotate(7).unwrap().resolved().unwrap()),
+        Err(ServiceRecordVerifyError::Signature(
+            P256Error::VerificationFailed
+        ))
+    );
+}
+
+/// The printed frame, decoded and verified under the designated key, reads
+/// back the four literal entries, the identifier and sequence 4.
+#[test]
+fn vector_48_decoder_reparses_entries() {
+    let frame = decode_service_record_frame(&vector_48_frame(&vector_48_fields())).unwrap();
+    let read = frame
+        .verify(&vector_41_identity().resolved().unwrap())
+        .unwrap();
+    let record = vector_48_record();
+    assert_eq!(read.identifier(), record.identifier);
+    assert_eq!(read.sequence(), 4);
+    assert_eq!(read.entries(), record.entries.as_slice());
+}
+
+/// One byte after entry 3 is a byte past the last entry.
+#[test]
+fn vector_48_trailing_byte_refused() {
+    let mut fields = vector_48_fields();
+    fields.push(0);
+    assert_eq!(
+        decode_service_record_frame(&vector_48_frame(&fields)),
+        Err(ServiceRecordDecodeError::TrailingBytes)
+    );
+}
+
+/// A count of 5 over four entries leaves entry 4 unparsed; a count of 64,
+/// within the cap, implies more bytes than remain; a count of 65 passes the
+/// cap.
+#[test]
+fn vector_48_count_past_entries_refused() {
+    for (count, refusal) in [
+        (5u32, ServiceRecordDecodeError::EntryMalformed(4)),
+        (64, ServiceRecordDecodeError::CountPastEnd(64)),
+        (65, ServiceRecordDecodeError::TooManyEntries(65)),
+    ] {
+        let mut fields = vector_48_fields();
+        fields[V48_COUNT_AT..V48_COUNT_AT + 4].copy_from_slice(&count.to_be_bytes());
+        assert_eq!(
+            decode_service_record_frame(&vector_48_frame(&fields)),
+            Err(refusal),
+            "count {count}"
+        );
+    }
+}
+
+/// The relay-era layout signed a 32-byte `bridgeTarget` and a length-prefixed
+/// 33-byte `wrappingKey` after an `SCPRelay` entry's strings. After the last
+/// entry either field is bytes past it; after entry 0 either field becomes
+/// entry 1's first length or its first string, which does not parse.
+#[test]
+fn vector_48_relay_era_fields_refused() {
+    let bridge_target = unhex(ABSENT_SENTINEL_HEX);
+    let mut wrapping_key = 33u32.to_be_bytes().to_vec();
+    wrapping_key.extend_from_slice(&unhex(REFERENCE_KEYS[1].2));
+    let end = vector_48_fields().len();
+    for (at, extra, refusal) in [
+        (end, &bridge_target, ServiceRecordDecodeError::TrailingBytes),
+        (end, &wrapping_key, ServiceRecordDecodeError::TrailingBytes),
+        (
+            V48_ENTRY_0_END,
+            &bridge_target,
+            ServiceRecordDecodeError::EntryMalformed(1),
+        ),
+        (
+            V48_ENTRY_0_END,
+            &wrapping_key,
+            ServiceRecordDecodeError::EntryMalformed(1),
+        ),
+    ] {
+        assert_eq!(
+            decode_service_record_frame(&vector_48_frame(&vector_48_fields_with(at, extra))),
+            Err(refusal),
+            "{} bytes at {at}",
+            extra.len()
+        );
+    }
+}
+
+/// §18.2.1 over the verified record: entries 0 and 1, in that order. Entry
+/// 3's query gives it no canonical form, and entry 2 is not an `SCPNode`
+/// entry.
+#[test]
+fn vector_48_node_urls_skip_entry_3() {
+    let frame = decode_service_record_frame(&vector_48_frame(&vector_48_fields())).unwrap();
+    let urls = frame
+        .verify(&vector_41_identity().resolved().unwrap())
+        .unwrap()
+        .node_urls();
+    let urls: Vec<&str> = urls.iter().map(NodeUrl::as_str).collect();
+    assert_eq!(
+        urls,
+        [
+            "wss://node.example.com/scp/v1",
+            "wss://node2.example.com/scp/v1"
+        ]
+    );
 }

@@ -36,8 +36,8 @@ use scp_node::{ApplicationNode, DhtMode, IdentitySource, Node, NodeConfig, Reach
 use scp_platform::in_memory::InMemoryStorage;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_protocol::node::{
-    NodeRecordKind, ServiceEntry, classify_node_record, encode_key_event_frame,
-    encode_service_record_frame, join_frame, service_record_fields, service_record_signing_digest,
+    NodeRecordKind, SCP_NODE_TYPE, SERVICE_RECORD_FRAME_VERSION, ServiceEntry, ServiceRecord,
+    classify_node_record, encode_key_event_frame, encode_service_record, join_frame,
 };
 use scp_relay_client::{BlobLifetime, ClientMessage, RelayMessage, code};
 use scp_transport::native::public_records::{
@@ -225,20 +225,24 @@ impl Identity {
     }
 
     /// A service record at `sequence` naming the endpoint host `host`,
-    /// signed by `signer`: two hosts give two records at one sequence.
+    /// signed by `signer`: two hosts give two records at one sequence. The
+    /// frame is joined without the writer's check, as a publisher holding
+    /// any key can send it, so a node test can serve a record its identity
+    /// never designated a key for.
     fn service_record_at(&self, sequence: u64, signer: &P256SecretKey, host: &str) -> Vec<u8> {
-        let fields = service_record_fields(
-            &self.id,
+        let encoded = encode_service_record(&ServiceRecord {
+            identifier: self.id,
             sequence,
-            &[ServiceEntry {
+            entries: vec![ServiceEntry {
                 id: "#node".to_owned(),
-                entry_type: "SCPNode".to_owned(),
+                entry_type: SCP_NODE_TYPE.to_owned(),
                 service_endpoint: format!("wss://{host}.example.com/scp/v1"),
             }],
-        )
+        })
         .unwrap();
-        let signature = sign(signer, &service_record_signing_digest(&fields));
-        encode_service_record_frame(&self.id, &fields, &signature).unwrap()
+        let mut value = encoded.fields().to_vec();
+        value.extend_from_slice(&sign(signer, &encoded.signing_digest()));
+        join_frame(SERVICE_RECORD_FRAME_VERSION, &self.id, &value)
     }
 }
 
@@ -594,6 +598,59 @@ async fn svc_admits_the_designated_key_and_keeps_the_highest_sequence() {
         client.query(routing).await,
         vec![subject.service_record(2, &subject.active)]
     );
+}
+
+/// Two retained forks of one identity designate two `#active` keys. The
+/// node admits a record signed by either fork's key, whichever chain it
+/// holds first, and its selection keeps one record per designated key: a
+/// higher sequence under one key replaces that key's record and leaves the
+/// other key's record in place.
+#[tokio::test]
+async fn svc_admits_under_every_retained_fork_and_keeps_one_record_per_key() {
+    let world = World::new();
+    let node = start_node(terms(QuotaLimits::UNBOUNDED)).await;
+    let mut client = Client::connect(&node).await;
+    let subject = &world.subject;
+    let did = subject.did_routing();
+    let svc = routing_id(RoutingKind::ServiceRecord, &subject.id);
+    let (key_a, key_b) = (key(0xA1), key(0xA2));
+    let fork_a = subject.key_state(0xA1, &subject.root);
+    let fork_b = subject.key_state(0xA2, &subject.root);
+    for frame in [
+        subject.frame(&[&subject.inception]),
+        subject.frame(&[&fork_a]),
+        subject.frame(&[&fork_b]),
+    ] {
+        assert_eq!(client.retain(did, frame).await, Reply::Ok);
+    }
+
+    for signer in [&key_a, &key_b] {
+        assert_eq!(
+            client.retain(svc, subject.service_record(1, signer)).await,
+            Reply::Ok
+        );
+    }
+    let mut served = client.query(svc).await;
+    served.sort();
+    let mut expected = vec![
+        subject.service_record(1, &key_a),
+        subject.service_record(1, &key_b),
+    ];
+    expected.sort();
+    assert_eq!(served, expected);
+
+    assert_eq!(
+        client.retain(svc, subject.service_record(2, &key_b)).await,
+        Reply::Ok
+    );
+    let mut served = client.query(svc).await;
+    served.sort();
+    let mut expected = vec![
+        subject.service_record(1, &key_a),
+        subject.service_record(2, &key_b),
+    ];
+    expected.sort();
+    assert_eq!(served, expected);
 }
 
 // ---------------------------------------------------------------------------

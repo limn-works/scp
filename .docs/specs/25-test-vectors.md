@@ -1997,82 +1997,57 @@ The commitment is `SHA-256("SCP-PREROTATION-COMMITMENT-V1:" || pre_rotation_publ
 
 ### Vector 48: a service record signed by the designated operational key
 
-A service record is `(identifier, sequence, entries)`, and `03-identity.md` §3.10.13 states its preimage. The signer is the operational key Vector 41's key state designates for the service-record role, which is §25.2's secondary key. The record's sequence is its own and is unrelated to the key-event log's. Entry 3 is a tier 3 bridge entry (`18-addressability-and-deployment.md` §18.2.1) whose `bridgeTarget` is the identity routing ID of `10-infrastructure-and-self-hosting.md` §10.12.4.1 over Vector 41's identifier, and whose `wrappingKey` is the 33-byte SEC1 compressed public key of a fixture keypair, derived from the seed `SHA-256("scp-25-service-record-wrapping-key")` under the §25.2 seed-to-scalar rule. Vector 41's key state carries no wrapping-key entry, so this vector pins the entry's bytes and no key-state lookup. Entries 0 and 1 are `SCPRelay` entries carrying no `bridgeTarget` and no `wrappingKey`, so each signs the absent value `SHA-256(0x00)` bare for the target and under a 4-byte length for the key. Entry 2 is an `IdentityPrivateState` entry, which signs three strings and no further bytes.
+A service record is `(identifier, sequence, entries)`, and `03-identity.md` §3.10.13 states its preimage: every entry carries its `id`, `type` and `serviceEndpoint` under the variable-length rule and nothing after them. The signer is the operational key Vector 41's key state designates for the service-record role, which is §25.2's secondary key. The record's sequence is its own and is unrelated to the key-event log's. Entries 0 and 1 are `SCPNode` entries (`18-addressability-and-deployment.md` §18.2.1). Entry 2 is an `IdentityPrivateState` entry, whose target's derivation id every device derives from its URL (`03-identity.md` §3.7). Entry 3 is an `SCPNode` entry whose `serviceEndpoint` carries a query, so it has no canonical form under `09-security-model.md` §9.18.2: the signature covers it, and a reader keeps the record and routes to no node for that entry.
 
 ```
 identifier:    ebc1e8772eea5bd4c8c6e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f
 sequence:      4
 entry_count:   4
-  entry 0:  id "#scp-relay-1", type "SCPRelay", serviceEndpoint "wss://relay.example.com/scp/v1"
-            bridgeTarget (absent, SHA-256(0x00)):
-              6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d
-            wrappingKey (absent, SHA-256(0x00) under BE32(32)):
-              6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d
-  entry 1:  id "#scp-relay-2", type "SCPRelay", serviceEndpoint "wss://relay2.example.com/scp/v1"
-            bridgeTarget (absent, SHA-256(0x00)):
-              6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d
-            wrappingKey (absent, SHA-256(0x00) under BE32(32)):
-              6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d
-  entry 2:  id "#private-state-1", type "IdentityPrivateState", serviceEndpoint "wss://relay.example.com/scp/v1"
-  entry 3:  id "#scp-relay-3", type "SCPRelay", serviceEndpoint "wss://bridge.example.com/scp/v1"
-            bridgeTarget (SHA-256("scp:did:" || identifier)):
-              94eb996a4f3a053fe478587b4e2360352f1151a0698e660e1287953aeb57a34a
-            wrappingKey (33-byte compressed key under BE32(33)):
-              0205de7df5512de2c640fb2dce84659ae7bbae26e7add7fb557d02b00a809ce0ae
+  entry 0:  id "#scp-node-1", type "SCPNode", serviceEndpoint "wss://node.example.com/scp/v1"
+  entry 1:  id "#scp-node-2", type "SCPNode", serviceEndpoint "wss://node2.example.com/scp/v1"
+  entry 2:  id "#private-state-1", type "IdentityPrivateState", serviceEndpoint "wss://node.example.com/scp/v1"
+  entry 3:  id "#scp-node-3", type "SCPNode", serviceEndpoint "wss://node3.example.com/scp/v1?region=eu"
 
-entries field (475 bytes) = BE32(4) || each entry's id, type, serviceEndpoint
-under §9.5.1's variable-length rule, in that order and with no discriminator,
-then, for an SCPRelay entry only, its 32-byte bridgeTarget with no prefix and
-its wrappingKey under the variable-length rule:
-  000000040000000c237363702d72656c61792d310000000853435052656c6179
-  0000001e7773733a2f2f72656c61792e6578616d706c652e636f6d2f7363702f
-  76316e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617af
-  a01d000000206e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511
-  a30617afa01d0000000c237363702d72656c61792d320000000853435052656c
-  61790000001f7773733a2f2f72656c6179322e6578616d706c652e636f6d2f73
-  63702f76316e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a3
-  0617afa01d000000206e340b9cffb37a989ca544e6bb780a2c78901d3fb33738
-  768511a30617afa01d0000001023707269766174652d73746174652d31000000
-  144964656e746974795072697661746553746174650000001e7773733a2f2f72
-  656c61792e6578616d706c652e636f6d2f7363702f76310000000c237363702d
-  72656c61792d330000000853435052656c61790000001f7773733a2f2f627269
-  6467652e6578616d706c652e636f6d2f7363702f763194eb996a4f3a053fe478
-  587b4e2360352f1151a0698e660e1287953aeb57a34a000000210205de7df551
-  2de2c640fb2dce84659ae7bbae26e7add7fb557d02b00a809ce0ae
+entries field (270 bytes) = BE32(4) || each entry's id, type, serviceEndpoint
+under §9.5.1's variable-length rule, in that order, with no discriminator and
+nothing after them:
+  000000040000000b237363702d6e6f64652d31000000075343504e6f64650000
+  001d7773733a2f2f6e6f64652e6578616d706c652e636f6d2f7363702f763100
+  00000b237363702d6e6f64652d32000000075343504e6f64650000001e777373
+  3a2f2f6e6f6465322e6578616d706c652e636f6d2f7363702f76310000001023
+  707269766174652d73746174652d31000000144964656e746974795072697661
+  746553746174650000001d7773733a2f2f6e6f64652e6578616d706c652e636f
+  6d2f7363702f76310000000b237363702d6e6f64652d33000000075343504e6f
+  6465000000287773733a2f2f6e6f6465332e6578616d706c652e636f6d2f7363
+  702f76313f726567696f6e3d6575
 
 Address, SHA-256("scp:svc:" || identifier):
   c8ca542aacb0f03d558db14b461bf9f529814da927bf034c1330f3fa8c0b86c6
 
-Preimage (537 bytes = 22-byte separator + 515 field bytes):
+Preimage (332 bytes = 22-byte separator + 310 field bytes):
   5343502d534552564943452d5245434f52442d56313aebc1e8772eea5bd4c8c6
   e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f00000000000000040000
-  00040000000c237363702d72656c61792d310000000853435052656c61790000
-  001e7773733a2f2f72656c61792e6578616d706c652e636f6d2f7363702f7631
-  6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d
-  000000206e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a306
-  17afa01d0000000c237363702d72656c61792d320000000853435052656c6179
-  0000001f7773733a2f2f72656c6179322e6578616d706c652e636f6d2f736370
-  2f76316e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617
-  afa01d000000206e340b9cffb37a989ca544e6bb780a2c78901d3fb337387685
-  11a30617afa01d0000001023707269766174652d73746174652d310000001449
-  64656e746974795072697661746553746174650000001e7773733a2f2f72656c
-  61792e6578616d706c652e636f6d2f7363702f76310000000c237363702d7265
-  6c61792d330000000853435052656c61790000001f7773733a2f2f6272696467
-  652e6578616d706c652e636f6d2f7363702f763194eb996a4f3a053fe478587b
-  4e2360352f1151a0698e660e1287953aeb57a34a000000210205de7df5512de2
-  c640fb2dce84659ae7bbae26e7add7fb557d02b00a809ce0ae
+  00040000000b237363702d6e6f64652d31000000075343504e6f64650000001d
+  7773733a2f2f6e6f64652e6578616d706c652e636f6d2f7363702f7631000000
+  0b237363702d6e6f64652d32000000075343504e6f64650000001e7773733a2f
+  2f6e6f6465322e6578616d706c652e636f6d2f7363702f763100000010237072
+  69766174652d73746174652d31000000144964656e7469747950726976617465
+  53746174650000001d7773733a2f2f6e6f64652e6578616d706c652e636f6d2f
+  7363702f76310000000b237363702d6e6f64652d33000000075343504e6f6465
+  000000287773733a2f2f6e6f6465332e6578616d706c652e636f6d2f7363702f
+  76313f726567696f6e3d6575
 Canonical hash:
-  00068f72ac9651a85a642ba8c5e6cb28f5fd70d3aa2c461737e47e601acf137b
-Signature, secondary key (579 bytes on the wire):
-  5f7275e7f77dc20517e42627eb82d57e845052a45a972f4ef379913cc188e804
-  3e7778cb2adb208e93abcceb5f27396d81f06ba2a72d5778ac9bed6ddf065f33
+  9a96ed34fe8929cd1f5f4f2ac2190400615a8a7716ea1241d88648f02c5aad13
+Signature, secondary key (374 bytes on the wire):
+  76a34c0b8224f54868ca513f0b27b0df03a4a3586a054627c27f874c60bc56f9
+  39a7a1a95d83633146830db0860aa1be0f24196302afe0b6b4b6b69c68349818
 ```
 
 ### Vector 70: push signing bytes and push routing IDs
 
 `09-security-model.md` §9.5.2 states the `PushRegistration` and `PushDeregistration` signature preimages, and §9.18.2 states the two push routing ID derivations. A signer signs, and a relay verifies, the SHA-256 of a preimage. The registrant is the §25.1 sender fixture in its 56-byte `scp:` text form. The token is the 8 bytes `0123456789abcdef`. The registration carries the two routing IDs `SHA-256("SCP test vector push routing id 1")` and `SHA-256("SCP test vector push routing id 2")`, platform APNs (`0x01`) and timestamp 1700000000; the deregistration carries platform FCM (`0x02`) and timestamp 1700000300. Each preimage ends with the canonical relay URL under a 4-byte length and then `bridge_target`, 32 bare bytes.
 
-Relays A and B are reached at their `"scp-push-registration"` IDs, so each of their preimages ends with the absent value `SHA-256(0x00)`. The bridge entry is Vector 48's entry 3: its URL is the bridge relay's own, and its `bridgeTarget` is Vector 48's. Its preimages end with that target, and its push routing ID is the tier 3 form `SHA-256("scp-push-bridge:" || canonical bridge_url || bridge_target)`, which differs from the bridge relay's own `"scp-push-registration"` ID.
+Relays A and B are reached at their `"scp-push-registration"` IDs, so each of their preimages ends with the absent value `SHA-256(0x00)`. The bridge address is a `NodeAddress` whose `url` is the bridge node's URL `wss://bridge.example.com/scp/v1` and whose `bridge_target` is Vector 41's key-event routing id, the identity routing ID of `10-infrastructure-and-self-hosting.md` §10.12.4.1 (`09-security-model.md` §9.5.2, **NodeAddress**). Its preimages end with that target, and its push routing ID is the tier 3 form `SHA-256("scp-push-bridge:" || canonical bridge_url || bridge_target)`, which differs from the bridge relay's own `"scp-push-registration"` ID.
 
 ```
 70a — relay A, "wss://relay.example", no target
@@ -2114,8 +2089,8 @@ Relays A and B are reached at their `"scp-push-registration"` IDs, so each of th
       push routing ID, SHA-256("scp-push-registration" || url):
       b2f96d91d7b43038f18f9d1b686a5e033f8e07635e9baa819754d6a829942fcd
 
-70c — Vector 48's entry 3, "wss://bridge.example.com/scp/v1"
-      bridgeTarget:
+70c — the bridge address, "wss://bridge.example.com/scp/v1"
+      bridge_target:
       94eb996a4f3a053fe478587b4e2360352f1151a0698e660e1287953aeb57a34a
       PushRegistration preimage (237 bytes):
       5343502d505553482d52454749535445522d56313a000000387363703a687636

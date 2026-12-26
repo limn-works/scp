@@ -1356,6 +1356,8 @@ This test proves: context lifecycle works, roles enforce, outlets invoke, event 
 
 **Amended 2026-10-18.** A tier 3 bridge entry's routing target becomes its own field of the `SCPRelay` entry, `bridgeTarget`, and the entry's `serviceEndpoint` is the bridge relay's own URL. Alec wrote, on 2026-10-17: "Yes you can add push reg to the canonical form but maybe it's better as its own field..?" The push session reported that he then confirmed the separate field. He named no wire key and no preimage layout. The orchestrator chose the key `bridgeTarget`, matching the entry's other camelCase keys, and the signed layout of `03-identity.md` §3.10.13, in which only an `SCPRelay` entry signs the 32-byte target. `18-addressability-and-deployment.md` §18.2.1 defines `bridgeTarget` and the canonical-URL rule every `SCPRelay` entry's URL meets.
 
+**Amended 2026-12-20.** `18-addressability-and-deployment.md` §18.2.1 replaces the `SCPRelay` entry type with `SCPNode`, which names one node by URL and carries no other field, and a tier 3 bridge's `bridge_target` and `wrapping_key` travel in the context's `NodeAddress` (`09-security-model.md` §9.5.2; `10-infrastructure-and-self-hosting.md` §10.12.4), never in the service record. The `bridgeTarget` field of the 2026-10-18 amendment is withdrawn with the entry type.
+
 ### Context
 
 SCP's protocol layer (identity, contexts, relays, encryption) is fully specified. What's missing is how things get found and how complete applications get deployed. Today:
@@ -1371,7 +1373,7 @@ SCP-033 (TransportManager multi-relay) consumes an identity's published relay li
 
 Implement a complete addressability and deployment layer as specified in §18:
 
-1. **`SCPRelay` service-record entry type** (§18.2.1) — transport-layer relay URLs in the identity's service record, distinct from `SCPCapabilities` (ADR-020, application-layer). Signed by the operational key the key state designates for the service-record role.
+1. **`SCPNode` service-record entry type** (§18.2.1) — the URLs of the nodes that hold the identity's public records, in the identity's service record, distinct from `SCPCapabilities` (ADR-020, application-layer). Signed by the operational key the key state designates for the service-record role.
 2. **`.well-known/scp`** (§18.3) — advisory HTTP on-ramp for web discovery. NOT self-certifying. Clients MUST verify against the operator's resolved service record. Exposes relay URLs, the operator's identifier, relay config, and broadcast context IDs only.
 3. **Universal context URI** (§18.4) — `scp://context/<hex>?relay=<url>[&mode=...][&name=...]`. Discovery-only, no embedded key material. Legacy `scp://broadcast/...` accepted as alias.
 4. **Relay bootstrap priority chain** (§18.5) — explicit config → `.well-known/scp` → peer relay discovery → the community relay list. Closes §00 open question.
@@ -1379,7 +1381,7 @@ Implement a complete addressability and deployment layer as specified in §18:
 
 ### Rationale
 
-- **SCPRelay vs SCPCapabilities:** Different consumers, different purposes. TransportManager needs relay URLs (transport). Discovery Engine needs capability schemas (application). Conflating them forces both consumers to parse the same entry and filter. Separate types are cleaner.
+- **SCPNode vs SCPCapabilities:** Different consumers, different purposes. `NodeNetwork` needs node URLs (transport). Discovery Engine needs capability schemas (application). Conflating them forces both consumers to parse the same entry and filter. Separate types are cleaner.
 - **`.well-known/scp` is advisory, not trusted:** decision item 2 states why, and §18.3.2 states the verification chain that closes the gap.
 - **Context URIs are discovery-only:** Embedding key material in URIs creates a shareable key — anyone with the URI could derive access. MLS membership is a separate, governed flow. URIs point to metadata for inspection, not access.
 - **`ApplicationNode` is composition, not framework:** Prescribing an HTTP framework locks out existing ecosystems. Exposing axum Routers lets applications compose SCP infrastructure into their existing server architecture.
@@ -1387,16 +1389,16 @@ Implement a complete addressability and deployment layer as specified in §18:
 
 ### Dependencies
 
-- **ADR-063 (identity substrate):** `SCPRelay` is an entry type of the service record. Relay URL publication extends the service-record publish flow and appends no key event.
+- **ADR-063 (identity substrate):** `SCPNode` is an entry type of the service record. Node URL publication extends the service-record publish flow and appends no key event.
 - **ADR-004 (Native Relay):** The relay server in ApplicationNode implements ADR-004. The `wss://<host>/scp/v1` URL format comes from ADR-004. Relay operator config fields in `.well-known/scp` mirror ADR-004's configuration table.
 - **ADR-012 (TransportManager):** TransportConfig and relay bootstrap resolution wire into TransportManager initialization. Multi-relay fanout (ADR-012) is the federation mechanism (§18.7).
-- **ADR-020 (SCPCapabilities):** `SCPRelay` is distinguished from `SCPCapabilities` as a separate service-record entry type (§18.2.2).
+- **ADR-020 (SCPCapabilities):** `SCPNode` is distinguished from `SCPCapabilities` as a separate service-record entry type (§18.2.2).
 
 ### Acceptance Criteria
 
-1. **`SCPRelay` entry type** exists in the service record. `add_relay_service(relay)` adds an entry carrying a URL and, for a bridge, its `bridge_target`. `relay_services()` returns the entries a reader accepts under `18-addressability-and-deployment.md` §18.2.1, and `relay_service_urls()` returns their URLs. Serde roundtrip preserves `SCPRelay` entries alongside the other entry types `18-addressability-and-deployment.md` §18.2.2 lists. `PreRotationCommitment` is retired as an entry type, because the commitment is a field of the inception event and of every reveal-authorized event.
+1. **`SCPNode` entry type** exists in the service record. An entry carries one node's URL and nothing else, and a reader routes only to an entry whose URL has a canonical form whose path ends in `/scp/v1` (`18-addressability-and-deployment.md` §18.2.1); `03-identity.md` §3.10.13 states the entry's bytes. `PreRotationCommitment` is retired as an entry type, because the commitment is a field of the inception event and of every reveal-authorized event.
 
-2. **Service-record publish flow** accepts optional relay entries, each a URL and an optional `bridge_target`. When provided, the entries appear as `SCPRelay` entries in the published service record. The record's signature covers the entries, and the record's own monotonic sequence orders relay-list updates.
+2. **Service-record publish flow** accepts node entries, each a URL. When provided, the entries appear as `SCPNode` entries in the published service record. The record's signature covers the entries, and the record's own monotonic sequence orders updates to them.
 
 3. **`ScpUri` type** parses and serializes the universal context URI format: `scp://context/<hex>?relay=<url>[&relay=<url2>][&mode=...][&name=...]`. Legacy `scp://broadcast/<hex>?relay=<url>` accepted as alias. Invalid URIs return typed errors. Percent-encoding per RFC 3986. Parse/serialize roundtrip.
 
@@ -1404,7 +1406,7 @@ Implement a complete addressability and deployment layer as specified in §18:
 
 5. **`TransportConfig` struct** with relay_urls (explicit), bootstrap_domain (optional), dedup_cache_size, dedup_cache_ttl. `ResolveRelays` trait implements the bootstrap priority chain (§18.5.1). TransportManager accepts TransportConfig at initialization.
 
-6. **`scp-node` crate** with `ApplicationNode` builder: `.domain()`, `.identity()` / `.generate_identity()`, `.storage()`, `.build()`. Build wires relay server start, service-record publication with `SCPRelay` entries, storage initialization. `node.relay()`, `node.identity()`, `node.storage()` accessors work.
+6. **`scp-node` crate** with `ApplicationNode` builder: `.domain()`, `.identity()` / `.generate_identity()`, `.storage()`, `.build()`. Build wires relay server start, service-record publication with `SCPNode` entries (amended 2026-12-20; was `SCPRelay`), storage initialization. `node.relay()`, `node.identity()`, `node.storage()` accessors work.
 
    > **Superseded by ADR-052 (Unified Construction Pattern).** The fluent typestate builder (`.domain()/.identity()/.storage()/.build()`) mandated here is replaced by a flat `NodeConfig` config object constructed via `Node::start(config)` / `Node::start_for_testing(config)`. Only this AC is superseded; the rest of ADR-032 stands. See ADR-052 for the rationale and the full pattern.
 
@@ -1426,7 +1428,7 @@ Implement a complete addressability and deployment layer as specified in §18:
 
 | File | Change |
 |------|--------|
-| `scp-core/src/identity/document.rs` | Add SCPRelay service entry type |
+| `scp-core/src/identity/document.rs` | Add SCPNode service entry type (amended 2026-12-20; was SCPRelay) |
 | `scp-core/src/identity/dht.rs` | Wire relay URL publication into the service-record publish |
 | `scp-core/src/uri.rs` (new) | ScpUri type, parsing, serialization |
 | `scp-core/src/well_known.rs` (new) | WellKnownScp type, serialization |

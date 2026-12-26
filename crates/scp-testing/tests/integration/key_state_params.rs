@@ -92,7 +92,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-did/src/lib.rs",
         "use",
-        "19aeb61b37684782982162d2e0c025430db63ff6c9eaceb36e0e681da155d9b5",
+        "99929d7d7855063184d8d7b037f6daeea91f9bd49d402a787c04f840b6cb8162",
         "re-exports the type from its defining crate; takes no input",
     ),
     allow(

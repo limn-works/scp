@@ -2185,112 +2185,42 @@ def jcs(value: object) -> bytes:
 
 SERVICE_RECORD_SEPARATOR = "SCP-SERVICE-RECORD-V1:"
 SERVICE_RECORD_SEQUENCE = 4
-SERVICE_RECORD_RELAY_TYPE = "SCPRelay"
-# The absent `bridgeTarget` of an SCPRelay entry: §9.5.1's absent-optional
-# value for a fixed-length field, bare.
-SERVICE_RECORD_ABSENT_BRIDGE_TARGET = sha256(b"\x00")
-# The absent `wrappingKey` of an SCPRelay entry: §9.5.1's absent-optional
-# value for a variable-length field, SHA-256(0x00) under a 4-byte length.
-SERVICE_RECORD_ABSENT_WRAPPING_KEY = sha256(b"\x00")
-# The bridge entry's `wrappingKey`: a fixture key standing for the wrapping-key
-# entry of the node's device (`18-addressability-and-deployment.md` §18.2.1).
-# Vector 41's key state carries no wrapping-key entry, so the vector pins the
-# encoding and not a key-state lookup.
-SERVICE_RECORD_WRAPPING_KEY = keypair_from_seed(
-    sha256(b"scp-25-service-record-wrapping-key"),
-    TEST_VECTOR_KEY_LABEL,
-    "node device wrapping key",
-)
+SERVICE_RECORD_NODE_TYPE = "SCPNode"
+SERVICE_RECORD_PRIVATE_STATE_TYPE = "IdentityPrivateState"
+
+ServiceRecordEntry = tuple[str, str, str]
 
 
-def service_record_bridge_target(identifier: bytes) -> bytes:
-    """The bridge entry's target: the identity routing ID of §10.12.4.1,
-    SHA-256("scp:did:" || identifier) over Vector 41's 32 raw identifier bytes.
-
-    It reads the identifier as an argument, never at import, because
-    INCEPTION_IDENTIFIER is empty until Vector 41's emitter runs."""
-    assert len(identifier) == 32, (
-        f"vector_48: the bridgeTarget hashes Vector 41's 32-byte identifier, got {len(identifier)} bytes"
-    )
-    target = sha256(b"scp:did:" + identifier)
-    assert target != SERVICE_RECORD_ABSENT_BRIDGE_TARGET, (
-        "vector_48: a present bridgeTarget must differ from the absent sentinel"
-    )
-    return target
-
-
-ServiceRecordEntry = tuple[str, str, str, bytes | None, bytes | None]
-
-
-def service_record_entries(identifier: bytes) -> list[ServiceRecordEntry]:
+def service_record_entries() -> list[ServiceRecordEntry]:
     """Four entries in the order a record carries them, as (id, type,
-    serviceEndpoint, bridgeTarget, wrappingKey).
+    serviceEndpoint).
 
-    Each encodes its three strings under §9.5.1's variable-length rule, in the
-    order id, type, serviceEndpoint, and carries no type discriminator beside
-    them; an SCPRelay entry then encodes bridgeTarget as 32 bare bytes, where
-    SHA-256(0x00) means "no target", and wrappingKey under the variable-length
-    rule, where the 32 bytes SHA-256(0x00) mean "no key" (`03-identity.md`
-    §3.10.13)."""
+    Every entry type encodes its three strings under §9.5.1's variable-length
+    rule, in the order id, type, serviceEndpoint, and nothing after them
+    (`03-identity.md` §3.10.13). Entry 3's endpoint carries a query, so it has
+    no canonical form under `09-security-model.md` §9.18.2 step 3: the
+    signature covers it, and a reader routes to no node for that entry
+    (`18-addressability-and-deployment.md` §18.2.1)."""
     return [
-        ("#scp-relay-1", "SCPRelay", "wss://relay.example.com/scp/v1", None, None),
-        ("#scp-relay-2", "SCPRelay", "wss://relay2.example.com/scp/v1", None, None),
+        ("#scp-node-1", SERVICE_RECORD_NODE_TYPE, "wss://node.example.com/scp/v1"),
+        ("#scp-node-2", SERVICE_RECORD_NODE_TYPE, "wss://node2.example.com/scp/v1"),
         (
             "#private-state-1",
-            "IdentityPrivateState",
-            "wss://relay.example.com/scp/v1",
-            None,
-            None,
+            SERVICE_RECORD_PRIVATE_STATE_TYPE,
+            "wss://node.example.com/scp/v1",
         ),
-        (
-            "#scp-relay-3",
-            "SCPRelay",
-            "wss://bridge.example.com/scp/v1",
-            service_record_bridge_target(identifier),
-            SERVICE_RECORD_WRAPPING_KEY.compressed,
-        ),
+        ("#scp-node-3", SERVICE_RECORD_NODE_TYPE, "wss://node3.example.com/scp/v1?region=eu"),
     ]
 
 
-def service_record_entry_bridge_target(entry_type: str, bridge_target: bytes | None) -> bytes:
-    """The 32 bytes an SCPRelay entry signs after its strings; empty for any other type."""
-    if entry_type != SERVICE_RECORD_RELAY_TYPE:
-        assert bridge_target is None, "only an SCPRelay entry carries bridgeTarget"
-        return b""
-    if bridge_target is None:
-        return SERVICE_RECORD_ABSENT_BRIDGE_TARGET
-    assert len(bridge_target) == 32, len(bridge_target)
-    return bridge_target
-
-
-def service_record_entry_wrapping_key(
-    entry_type: str, bridge_target: bytes | None, wrapping_key: bytes | None
-) -> bytes:
-    """The value an SCPRelay entry signs as wrappingKey, before its length
-    prefix: the 33-byte compressed key, or SHA-256(0x00) when absent; empty for
-    any other type."""
-    if entry_type != SERVICE_RECORD_RELAY_TYPE:
-        assert wrapping_key is None, "only an SCPRelay entry carries wrappingKey"
-        return b""
-    if wrapping_key is None:
-        return SERVICE_RECORD_ABSENT_WRAPPING_KEY
-    assert bridge_target is not None, "only a bridge entry carries wrappingKey"
-    assert len(wrapping_key) == 33 and wrapping_key[0] in (2, 3), wrapping_key.hex()
-    return wrapping_key
-
-
 def service_record_entries_field(entries: list[ServiceRecordEntry]) -> bytes:
-    """The `entries` field: a 4-byte count, then each entry under its type's layout."""
+    """The `entries` field: a 4-byte count, then each entry's three strings and
+    nothing after them."""
     body = b""
-    for entry_id, entry_type, endpoint, bridge_target, wrapping_key in entries:
+    for entry in entries:
+        assert len(entry) == 3 and all(isinstance(text, str) for text in entry), entry
+        entry_id, entry_type, endpoint = entry
         body += var_field(entry_id) + var_field(entry_type) + var_field(endpoint)
-        if entry_type == SERVICE_RECORD_RELAY_TYPE:
-            body += service_record_entry_bridge_target(entry_type, bridge_target)
-            body += var_field(
-                service_record_entry_wrapping_key(entry_type, bridge_target, wrapping_key)
-            )
-        else:
-            assert bridge_target is None and wrapping_key is None, entry_type
     return u32(len(entries)) + body
 
 
@@ -2317,24 +2247,16 @@ def emit_commitment_and_service_record() -> None:
     # role, and §25.2's secondary key is that key.
     identifier = INCEPTION_IDENTIFIER
     assert len(identifier) == 32, "vector_48 runs after Vector 41 fixes the identifier"
-    record_entries = service_record_entries(identifier)
+    record_entries = service_record_entries()
     entries = service_record_entries_field(record_entries)
     fields = fixed_field(identifier) + u64(SERVICE_RECORD_SEQUENCE) + entries
     emit_hex("vector_48.identifier", identifier)
     emit("vector_48.sequence", SERVICE_RECORD_SEQUENCE)
     emit("vector_48.entry_count", len(record_entries))
-    for index, (entry_id, entry_type, endpoint, bridge_target, wrapping_key) in enumerate(
-        record_entries
-    ):
+    for index, (entry_id, entry_type, endpoint) in enumerate(record_entries):
         emit(f"vector_48.entry_{index}.id", entry_id)
         emit(f"vector_48.entry_{index}.type", entry_type)
         emit(f"vector_48.entry_{index}.serviceEndpoint", endpoint)
-        signed_target = service_record_entry_bridge_target(entry_type, bridge_target)
-        if signed_target:
-            emit_hex(f"vector_48.entry_{index}.bridgeTarget", signed_target)
-        signed_key = service_record_entry_wrapping_key(entry_type, bridge_target, wrapping_key)
-        if signed_key:
-            emit_hex(f"vector_48.entry_{index}.wrappingKey", signed_key)
     emit("vector_48.entries_len", len(entries))
     emit_hex("vector_48.entries", entries)
     emit("vector_48.field_bytes", len(fields))
@@ -3324,9 +3246,9 @@ def emit_challenge_vectors() -> None:
 
 # ---------------------------------------------------------------------------
 # §25.28 Vector 70: push signing bytes (`09-security-model.md` §9.5.2) and
-# push routing ids (§9.18.2), including a tier 3 bridge entry's. The bridge
-# entry is Vector 48's entry 3, so this emitter runs after Vector 41 sets
-# INCEPTION_IDENTIFIER.
+# push routing ids (§9.18.2), including a tier 3 bridge address's. The bridge
+# address's target is Vector 41's identity routing ID, so this emitter runs
+# after Vector 41 sets INCEPTION_IDENTIFIER.
 # ---------------------------------------------------------------------------
 
 PUSH_TOKEN = bytes.fromhex("0123456789abcdef")
@@ -3337,14 +3259,35 @@ PUSH_PLATFORM_APNS = 0x01
 PUSH_PLATFORM_FCM = 0x02
 PUSH_ROUTING_PREFIX = b"scp-push-registration"
 PUSH_BRIDGE_ROUTING_PREFIX = b"scp-push-bridge:"
+# The bridge node's URL of Vector 70c's `NodeAddress` (§9.5.2 **NodeAddress**).
+PUSH_BRIDGE_URL = "wss://bridge.example.com/scp/v1"
+# §9.5.1's absent value for the fixed-length `bridge_target`, bare.
+PUSH_ABSENT_BRIDGE_TARGET = sha256(b"\x00")
+
+
+def push_vector_bridge_target(identifier: bytes) -> bytes:
+    """Vector 70c's `bridge_target`: the identity routing ID of
+    `10-infrastructure-and-self-hosting.md` §10.12.4.1,
+    SHA-256("scp:did:" || identifier) over Vector 41's 32 raw identifier bytes.
+
+    It reads the identifier as an argument, never at import, because
+    INCEPTION_IDENTIFIER is empty until Vector 41's emitter runs."""
+    assert len(identifier) == 32, (
+        f"vector_70: the bridge_target hashes Vector 41's 32-byte identifier, got {len(identifier)} bytes"
+    )
+    target = sha256(b"scp:did:" + identifier)
+    assert target != PUSH_ABSENT_BRIDGE_TARGET, (
+        "vector_70: a present bridge_target must differ from the absent sentinel"
+    )
+    return target
 
 
 def push_bridge_target(bridge_target: bytes | None) -> bytes:
     """§9.5.2 `bridge_target`: 32 bare bytes, the target or SHA-256(0x00)."""
     if bridge_target is None:
-        return SERVICE_RECORD_ABSENT_BRIDGE_TARGET
+        return PUSH_ABSENT_BRIDGE_TARGET
     assert len(bridge_target) == 32, len(bridge_target)
-    assert bridge_target != SERVICE_RECORD_ABSENT_BRIDGE_TARGET
+    assert bridge_target != PUSH_ABSENT_BRIDGE_TARGET
     return bridge_target
 
 
@@ -3394,11 +3337,11 @@ def emit_push_signing_bytes() -> None:
         emit_hex("push.routing_id_" + tag, sha256(PUSH_ROUTING_PREFIX + relay.encode()))
     assert len(push_register_bytes(PUSH_RELAYS[0])) == 225
     assert len(push_deregister_bytes(PUSH_RELAYS[0])) == 159
-    assert push_register_bytes(PUSH_RELAYS[0])[-32:] == SERVICE_RECORD_ABSENT_BRIDGE_TARGET
+    assert push_register_bytes(PUSH_RELAYS[0])[-32:] == PUSH_ABSENT_BRIDGE_TARGET
 
-    # Vector 48's entry 3, the tier 3 bridge entry.
-    _id, entry_type, bridge_url, target, _key = service_record_entries(INCEPTION_IDENTIFIER)[3]
-    assert entry_type == SERVICE_RECORD_RELAY_TYPE and target is not None
+    # Vector 70c, the tier 3 bridge address.
+    bridge_url = PUSH_BRIDGE_URL
+    target = push_vector_bridge_target(INCEPTION_IDENTIFIER)
     emit("push.bridge_url", bridge_url)
     emit_hex("push.bridge_target", target)
     register = push_register_bytes(bridge_url, target)

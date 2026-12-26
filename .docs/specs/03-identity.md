@@ -804,7 +804,7 @@ A node operator that answers a resolution learns that the resolver's network add
 | `observe_self(identifier)` | actor, and the cadence task | Calls `observe` with the actor's retained log, then publishes what R10's arms name |
 | `recovery_begin(identifier, kind, signers)`, `recovery_resume(handle)` | actor | `begin` runs `observe` first, then the recovery helper in `scp-identity` |
 | `recovery_load_pending(identifier)`, `recovery_abort(identifier, composing_device)` | actor | `load_pending_recovery` and `abort_recovery` of `09-security-model.md` §9.7.4.2 R10, whose refusals `SCP-IDENT-1107` and `SCP-IDENT-1110` are unchanged |
-| `publish_service_record(identifier, entries)` | actor | Signs under the designated key, then calls `publish_service_record` |
+| `publish_service_record(identifier, entries)` | actor | Signs under the designated key, checks the signed record under the controller's own retained chain (§3.10.13 **Who signs it**), then calls `publish_service_record` |
 | `private_append(identifier, event)`, `private_sync(identifier)` | actor | §3.7, through `publish_private` and `read_private` |
 | `resolve(identifier)` | registry | `resolve` |
 | `node_list()`, `fallback_set(identifier)`, `read_policy(url)` | registry | Read-only |
@@ -1120,9 +1120,11 @@ pub trait IdentityBackend: sealed::Sealed + Send + Sync {
     fn read_service_record(&self, identifier: &Identifier)
         -> impl Future<Output = Result<ServiceRecordVerdict, IdentityError>> + Send;
 
-    /// Publishes the identity's service record under its designated key
-    /// (§3.10.13), addressing the same publication set `publish` addresses.
-    fn publish_service_record(&self, identifier: &Identifier, record: &[u8])
+    /// Publishes the identity's service record, signed under its designated
+    /// key and checked under the writer's own retained chain (§3.10.13 **Who
+    /// signs it**), to the same publication set `publish` addresses. Each
+    /// entry receives `record.frame()`, the signed frame a node stores.
+    fn publish_service_record(&self, identifier: &Identifier, record: &SignedServiceRecord)
         -> impl Future<Output = Result<PublishOutcome, IdentityError>> + Send;
 
     /// Reads one node's declared write policy from the `node_config` object
@@ -1174,7 +1176,7 @@ pub trait IdentityBackend: sealed::Sealed + Send + Sync {
 /// The fallback set of `09-security-model.md` §9.7.4.2's definitions: the
 /// entries of `list` that `record` does not name, or every entry where that
 /// set is empty or `record` is `None`. Pure.
-pub fn fallback_set(list: &AcceptedNodeList, record: Option<&ServiceRecord>) -> Vec<NodeUrl>;
+pub fn fallback_set(list: &AcceptedNodeList, record: Option<&VerifiedServiceRecord>) -> Vec<NodeUrl>;
 
 /// The first write to a private-state routing id carries `FirstWrite`, which
 /// stores `SHA-256(write_key)` at the node; every later append and every
@@ -1665,7 +1667,12 @@ impl ResolvedState {
 /// store's admission of a node-list record or entry (§9.10.12) has its own
 /// entry points, which take a `RetainedChain` and return admitted types that
 /// are distinct from a party's verified types, so no party consumer accepts a
-/// value a store verified.
+/// value a store verified. A writer checks its own service record before it
+/// publishes under the `RetainedChain` a `RetainedLog` over the controller's
+/// own retained log holds, the log the writer authored (§3.10.13 **Who signs
+/// it**), and receives a `SignedServiceRecord`: the frame to publish, with no
+/// entries a reader could take as verified. That check is the writer's own
+/// consistency check and no party's trust decision.
 pub struct RetainedChain { /* the validated chain, the replayed state, the identifier; private */ }
 
 impl RetainedChain {
@@ -1749,15 +1756,19 @@ pub struct ResolutionSources {
     pub head_provenance: HeadProvenance,
 }
 
-/// What a service-record read returned (§3.10.13). `Adopted` carries the
-/// record's encoded bytes, which is the form the designated key's signature
-/// covers and the form `publish_service_record` takes.
+/// What a service-record read returned (§3.10.13). `Adopted` carries a
+/// `VerifiedServiceRecord`, the only value from which a caller reads a
+/// record's entries: only verification under the `ResolvedState` of the
+/// identifier read builds one. A store's admission returns a distinct type,
+/// and so does the writer's check, whose `SignedServiceRecord` is the type
+/// `publish_service_record` takes.
 pub enum ServiceRecordVerdict {
-    /// The record's encoded bytes. A reader holding a `Contested` resolution
+    /// The record the reader verified. `record.frame()` gives the signed
+    /// frame bytes a node stores. A reader holding a `Contested` resolution
     /// verdict returns the retained record here where that record still meets
     /// both conditions §3.10.13 states, and the caller reads the contest off
     /// the resolution verdict it already holds.
-    Adopted { record: Vec<u8> },
+    Adopted { record: VerifiedServiceRecord },
     Rejected { cause: ServiceRecordRejection },
     Absent,
     /// The reader holds no accepted record and could not meet the
@@ -1882,11 +1893,11 @@ The routing derivation is a pure function in `scp-core`; the key-event record fr
 SHA-256("SCP-SERVICE-RECORD-V1:" ‖ identifier ‖ sequence ‖ entries)
 ```
 
-under the `09-security-model.md` §9.5.1 construction: the 32-byte identifier raw, `sequence` as an 8-byte big-endian `u64`, and `entries` under the repeated-field rule. **Every entry type carries its `id`, `type` and `serviceEndpoint` under the variable-length rule, in that order, and nothing after them.** An `IdentityPrivateState` entry carries no derivation id, because every device derives it from the entry's URL (§3.7, "Derivation id"). The binary reader rejects the whole record where an entry's bytes do not parse or bytes follow the last entry, because the signature covers every entry. Without this encoding two bindings compute two preimages over one record and neither's signature verifies at the other. `09-security-model.md` §9.18.2 registers the separator, `09-security-model.md` §9.7.1 classifies the record in the attestation class, and `25-test-vectors.md` §25.28 pins the bytes.
+under the `09-security-model.md` §9.5.1 construction: the 32-byte identifier raw, `sequence` as an 8-byte big-endian `u64`, and `entries` under the repeated-field rule. **Every entry type carries its `id`, `type` and `serviceEndpoint` under the variable-length rule, in that order, and nothing after them.** An `IdentityPrivateState` entry carries no derivation id, because every device derives it from the entry's URL (§3.7, "Derivation id"). The binary reader rejects the whole record where an entry's bytes do not parse or bytes follow the last entry, because the signature covers every entry. Without this encoding two bindings compute two preimages over one record and neither's signature verifies at the other. `09-security-model.md` §9.18.2 registers the separator, `09-security-model.md` §9.7.1 classifies the record in the attestation class, and `25-test-vectors.md` §25.28 pins the bytes. The entry layout changed before the protocol's first release, from one that carried relay fields and a derivation id to the three strings above, and the separator keeps its `-V1:` suffix under `09-security-model.md` §9.5.1's pre-release rule.
 
 **Where the record lives.** A service record is addressed at `SHA-256("scp:svc:" ‖ identifier_bytes)` over the identifier's 32 raw digest bytes (`09-security-model.md` §9.7.4.2 R13), distinct from the key-event record's address, so one QUERY returns records of one kind. **A reader refuses a record whose `identifier` is not the identifier it read**, whatever its signature, and returns `ServiceRecordVerdict::Rejected{IdentifierMismatch}` (§3.10.10). A node chooses what it serves at an address, so the address does not prove which identity a record names; the identifier inside the signed bytes does.
 
-**Who signs it.** The record carries a signature by the operational key the latest state-carrying key event designates for the service-record role, never by a root member. A reader verifies in two steps and never one: it verifies the key-event log under `09-security-model.md` §9.7.4.2 R2 and R3, reads the designation out of the verified chain, then verifies the record's signature against the designated key (`09-security-model.md` §9.6.3). R3 discards a state-carrying event whose designation names a key that event does not list `Current`, so the designated key is always one the current key state lists.
+**Who signs it.** The record carries a signature by the operational key the latest state-carrying key event designates for the service-record role, never by a root member. A reader verifies in two steps and never one: it verifies the key-event log under `09-security-model.md` §9.7.4.2 R2 and R3, reads the designation out of the verified chain, then verifies the record's signature against the designated key (`09-security-model.md` §9.6.3). R3 discards a state-carrying event whose designation names a key that event does not list `Current`, so the designated key is always one the current key state lists. **A writer checks its own record before it publishes, under its own retained chain**, the log it authored (§3.10.10 `RetainedChain`), with the same checks in the same order: the record's identifier is the chain's, then the chain's designated key verifies the signature. It resolves no state of its own over the network to do so, so a newly created identity, whose log no first-contact floor yet covers, publishes its service record.
 
 **A reader holding no accepted service record applies the first-contact floor to the record**, as §3.10.4 step 5 does to the key-event log, and returns the verdict §3.10.10 declares for a reader that cannot meet the floor. §3.10.10 states that verdict's shape and this paragraph states no field of it. A single node can serve a genuine record truncated to an older sequence exactly as it can serve a truncated chain, and such a reader holds no high-water mark to compare against.
 

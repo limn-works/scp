@@ -66,24 +66,11 @@ Major version changes use a new URL path (`/scp/v2`). A relay MAY serve multiple
 
 ## 13.3 Version Advertisement
 
-Implementations advertise their supported protocol version through three mechanisms, each serving a different discovery scenario:
+Implementations advertise their supported protocol version through three mechanisms, each serving a different discovery scenario. The service record advertises the major version alone, in the URL path; `.well-known/scp` and the relay handshake advertise the minor version and the extensions.
 
 ### 13.3.1 Service Record Entry
 
-The `SCPRelay` service-record entry (§18.2.1) carries a URL that encodes the major version in its path (`/scp/v1`), so major version advertisement needs no new field.
-
-For minor version advertisement, the `SCPRelay` entry gains an optional `scpVersion` property:
-
-```json
-{
-  "id": "#scp-relay-1",
-  "type": "SCPRelay",
-  "serviceEndpoint": "wss://relay.example.com/scp/v1",
-  "scpVersion": "1.0"
-}
-```
-
-When absent, `scpVersion` defaults to `"1.0"`. The value is a string in `"major.minor"` format. This tells peers the highest protocol version the relay supports within the URL path's major version.
+The `SCPNode` service-record entry (`18-addressability-and-deployment.md` §18.2.1) carries a URL that encodes the major version in its path (`/scp/v1`), so major version advertisement needs no new field. The entry advertises no minor version and no extension, because every entry carries its `id`, `type` and `serviceEndpoint` and nothing after them (`03-identity.md` §3.10.13): the record's signature covers those three strings alone, so a property beside them would reach a reader unauthenticated. A peer reads the minor version from `.well-known/scp` (§13.3.2) or from the relay handshake (§13.3.3).
 
 ### 13.3.2 .well-known/scp
 
@@ -231,10 +218,9 @@ The `scp:ext:` prefix is reserved for protocol-defined extensions. A third-party
 
 ### 13.7.2 Extension Advertisement
 
-Extensions are advertised through the same three mechanisms as protocol version (§13.3):
+Extensions are advertised through the two mechanisms of §13.3 that advertise the minor version. The service record advertises no extension, because an `SCPNode` entry carries its URL and nothing else (§13.3.1):
 
 - **Relay `hello` event:** `extensions` array lists supported relay-side extensions.
-- **Service record:** `SCPRelay` entry gains an optional `extensions` array.
 - **`.well-known/scp`:** `relay_config` gains optional `extensions` array.
 
 Context-level extensions are declared in `ContextParams` as an optional `extensions: Vec<String>` field. Contexts can require specific extensions for participation — a context that uses a new encryption scheme defined as an extension can declare it, and SDKs that don't support the extension refuse to join (same as `min_protocol_version`).
@@ -278,7 +264,7 @@ When a new major version is released:
 
 1. **Dual-serve period.** Relays SHOULD serve both the old and new major version paths simultaneously for a transition period. The transition period length is defined in the version's release notes (recommended minimum: 6 months).
 2. **Context migration.** Contexts do not automatically upgrade. A context created under SCP/1.x remains an SCP/1.x context. To use SCP/2.x features, create a new context and migrate members. Context migration tooling (member re-invitation, history reference) is an SDK concern, not a protocol concern.
-3. **Identity continuity.** An identity's service record MAY advertise relay endpoints for several major versions (`03-identity.md` §3.10.13), and the identifier does not change across protocol versions.
+3. **Identity continuity.** An identity's service record MAY carry `SCPNode` entries for several major versions (`03-identity.md` §3.10.13), and the identifier does not change across protocol versions.
 4. **No implicit upgrade.** The protocol never silently upgrades a context or connection to a new major version. All major version transitions are explicit — new URL path, new context, new wire format.
 
 ## 13.9 Implementation Conformance
