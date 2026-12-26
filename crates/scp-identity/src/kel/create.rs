@@ -447,7 +447,7 @@ impl Minted {
     fn all(&self) -> Vec<UndestroyedKey> {
         self.next_handles()
             .into_iter()
-            .map(|(_, handle)| UndestroyedKey::NextSetMember(handle))
+            .map(|(member, handle)| UndestroyedKey::NextSetMember { member, handle })
             .chain(self.keys.iter().copied().map(UndestroyedKey::Key))
             .collect()
     }

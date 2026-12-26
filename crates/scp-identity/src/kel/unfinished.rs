@@ -109,8 +109,12 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
     ///   record for the creation, so nothing was destroyed.
     /// - [`IdentityError::NoPendingSignature`] where the device record holds
     ///   no entry for the composition.
+    /// - [`IdentityError::NextSetConfigMismatch`] where a record names a
+    ///   next-set member the config has no slot for, or, for a composition,
+    ///   a slot that does not hold the key the device record names; no key
+    ///   is destroyed.
     /// - [`IdentityError::CustodySigningFailed`] where a custody fails to
-    ///   destroy a key; the record then stays, naming every key.
+    ///   destroy a key; the record then stays, naming every key left live.
     /// - [`IdentityError::PersistFailed`] where a record cannot be read,
     ///   written or removed, or the runtime cancelled the task.
     pub fn abandon_unfinished(
@@ -143,6 +147,9 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
 /// Destroys every key `creation`'s record names, then deletes the record,
 /// all under the record lock, so a `create` still running finds the record
 /// gone at its next rewrite and cleans up after itself (§17.3).
+/// Each next-set handle is destroyed through the config's slot at its
+/// member index, and a member index with no slot gives
+/// `IdentityError::NextSetConfigMismatch` before any destroy.
 async fn abandon_creation<S: EncryptedStorage + Clone>(
     config: &IdentityConfig<S>,
     creation: CreationId,
@@ -151,6 +158,21 @@ async fn abandon_creation<S: EncryptedStorage + Clone>(
     let Some(record) = read_creation_record(&config.persistence, creation).await? else {
         return Err(IdentityError::NoUnfinishedCreation);
     };
+    // The record carries no commitment, so the one check is that a slot
+    // exists at every member index; with none, no key is destroyed.
+    if let Some(entry) = record
+        .next
+        .iter()
+        .find(|entry| usize::from(entry.member) >= config.next_set.len())
+    {
+        tracing::error!(
+            member = entry.member,
+            "no slot holds a creation record's member index"
+        );
+        return Err(IdentityError::NextSetConfigMismatch {
+            member: entry.member,
+        });
+    }
     let next: Vec<_> = record
         .next
         .iter()

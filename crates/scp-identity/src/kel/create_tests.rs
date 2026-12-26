@@ -33,6 +33,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
+use super::super::creation_record::{CreationRecord, MemberHandles, write_creation_record};
 use super::super::device_record::{EventRef, read_device_record, write_device_record};
 use super::*;
 use crate::kel::{
@@ -1935,7 +1936,10 @@ async fn a_failed_cleanup_is_listed_and_abandoned() -> TestResult {
     assert_eq!(
         undestroyed,
         [
-            UndestroyedKey::NextSetMember(next),
+            UndestroyedKey::NextSetMember {
+                member: 0,
+                handle: next,
+            },
             UndestroyedKey::Key(root)
         ]
     );
@@ -2019,7 +2023,10 @@ async fn a_cancelled_create_reports_every_minted_key() -> TestResult {
     assert_eq!(
         minted,
         [
-            UndestroyedKey::NextSetMember(next),
+            UndestroyedKey::NextSetMember {
+                member: 0,
+                handle: next,
+            },
             UndestroyedKey::Key(root)
         ]
     );
@@ -2151,7 +2158,7 @@ async fn a_partial_destroy_failure_then_a_retry_destroys_every_key() -> TestResu
     Ok(())
 }
 
-// A key its custody no longer holds counts as destroyed.
+// A root key its custody no longer holds counts as destroyed.
 #[tokio::test]
 async fn a_key_destroyed_beforehand_counts_as_destroyed() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -2161,11 +2168,148 @@ async fn a_key_destroyed_beforehand_counts_as_destroyed() -> TestResult {
         .custody
         .destroy_key(&identity.scp_identity().identity_key)
         .await?;
-    let next = *lock(&rec.next).first().ok_or("no next-set member")?;
-    config.next_set[0].destroy(&next).await?;
     Identity::abandon_pending(&config, &pending).await?;
     assert_eq!(rec.live(), 0);
     assert!(records(&config.persistence).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 9: a next-set member its slot no longer holds gives
+// 1135 and destroys no key, because a custody's answer that it holds no key
+// under a handle is never proof that the key was destroyed (§3.10.10).
+#[tokio::test]
+async fn a_next_set_member_destroyed_beforehand_gives_1135() -> TestResult {
+    let rec = Arc::new(Rec::default());
+    let config = desktop(&rec);
+    let (identity, pending) = created(config.clone()).await?;
+    let next = *lock(&rec.next).first().ok_or("no next-set member")?;
+    config.next_set[0].destroy(&next).await?;
+    let before = read_device_record(&config.persistence, identity.identifier()).await?;
+    let error = Identity::abandon_pending(&config, &pending)
+        .await
+        .err()
+        .ok_or("abandon succeeded")?;
+    assert_eq!(error, IdentityError::NextSetConfigMismatch { member: 0 });
+    assert_eq!(error.code(), "SCP-IDENT-1135");
+    assert_eq!(rec.count("destroy_key"), 0);
+    assert_eq!(rec.live_keys(), 2);
+    let after = read_device_record(&config.persistence, identity.identifier()).await?;
+    assert_eq!(after, before);
+    Ok(())
+}
+
+/// A Headless config over two floor members, each in its own in-memory
+/// custody recording into its own recorder, at threshold 2.
+fn two_floor_members(
+    keys: &Arc<Rec>,
+    first: &Arc<Rec>,
+    second: &Arc<Rec>,
+) -> IdentityConfig<Store> {
+    let floor = PreRotationCustodyKind::IndependentPrincipalBackend;
+    let set = vec![member(first, floor), member(second, floor)];
+    set_config(keys, set, 2, CustodyProfile::Headless)
+}
+
+// SCP-391 criterion 9: two custodies issue handles from separate spaces, so
+// a config whose slots are swapped holds another key under each record
+// handle; abandonment checks every commitment before any destroy, destroys
+// nothing, and leaves the record as it was. In the original order each
+// custody destroys exactly its own member.
+#[tokio::test]
+async fn swapped_slots_destroy_nothing_and_give_1135() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let first = Arc::new(Rec::default());
+    let second = Arc::new(Rec::default());
+    let config = two_floor_members(&keys, &first, &second);
+    let (identity, pending) = created(config.clone()).await?;
+    let before = read_device_record(&config.persistence, identity.identifier()).await?;
+    let mut swapped = config.clone();
+    swapped.next_set.swap(0, 1);
+    let error = Identity::abandon_pending(&swapped, &pending)
+        .await
+        .err()
+        .ok_or("abandon over swapped slots succeeded")?;
+    assert_eq!(error, IdentityError::NextSetConfigMismatch { member: 0 });
+    assert_eq!(first.count("destroy") + second.count("destroy"), 0);
+    assert_eq!(keys.count("destroy_key"), 0);
+    let after = read_device_record(&config.persistence, identity.identifier()).await?;
+    assert_eq!(after, before);
+    Identity::abandon_pending(&config, &pending).await?;
+    assert_eq!(first.count("destroy"), 1);
+    assert_eq!(second.count("destroy"), 1);
+    assert_eq!(*lock(&first.next_destroyed), *lock(&first.next));
+    assert_eq!(*lock(&second.next_destroyed), *lock(&second.next));
+    assert_eq!(first.live() + second.live() + keys.live(), 0);
+    assert!(records(&config.persistence).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 9: each member's entry leaves the record once its key
+// is destroyed, before the next member's destroy; a member whose destroy
+// fails keeps its entry beside the composition, and a retry finishes.
+#[tokio::test]
+async fn a_failed_member_destroy_leaves_only_its_entry() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let first = Arc::new(Rec::default());
+    let second = Arc::new(Rec::default());
+    let config = two_floor_members(&keys, &first, &second);
+    let (identity, pending) = created(config.clone()).await?;
+    second.fail_next_destroy.store(true, Ordering::SeqCst);
+    let error = Identity::abandon_pending(&config, &pending)
+        .await
+        .err()
+        .ok_or("abandon succeeded")?;
+    assert_eq!(error, IdentityError::CustodySigningFailed);
+    let left = read_device_record(&config.persistence, identity.identifier())
+        .await?
+        .ok_or("the record is gone")?;
+    let members: Vec<u8> = left.next.iter().map(|entry| entry.member).collect();
+    assert_eq!(members, [1]);
+    assert_eq!(left.kept.len(), 1, "the composition stays for the retry");
+    assert_eq!(first.live_next(), 0);
+    second.fail_next_destroy.store(false, Ordering::SeqCst);
+    Identity::abandon_pending(&config, &pending).await?;
+    assert_eq!(first.live() + second.live() + keys.live(), 0);
+    assert!(records(&config.persistence).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 9: a creation record naming a member the config has no
+// slot for destroys no key.
+#[tokio::test]
+async fn abandoning_a_creation_without_its_member_slot_gives_1135() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let first = Arc::new(Rec::default());
+    let second = Arc::new(Rec::default());
+    let config = two_floor_members(&keys, &first, &second);
+    let store = config.persistence.clone();
+    // A creation that minted both members and stopped, as a crash leaves it.
+    let creation = CreationId::fresh()?;
+    let mut record = CreationRecord::default();
+    for (slot, member) in config.next_set.iter().zip(0u8..) {
+        record.next.push(MemberHandles {
+            member,
+            generated: slot.generate().await?,
+            probe: None,
+        });
+    }
+    write_creation_record(&store, creation, &record).await?;
+    let mut short = config.clone();
+    short.next_set.truncate(1);
+    assert_eq!(
+        Identity::unfinished(&short).await?,
+        [Unfinished::Creation(creation)]
+    );
+    let error = Identity::abandon_unfinished(&short, &Unfinished::Creation(creation))
+        .await
+        .err()
+        .ok_or("abandon succeeded")?;
+    assert_eq!(error, IdentityError::NextSetConfigMismatch { member: 1 });
+    assert_eq!(first.count("destroy") + second.count("destroy"), 0);
+    assert_eq!(records(&store).await?.len(), 1);
+    Identity::abandon_unfinished(&config, &Unfinished::Creation(creation)).await?;
+    assert_eq!(first.live_next() + second.live_next(), 0);
+    assert!(records(&store).await?.is_empty());
     Ok(())
 }
 

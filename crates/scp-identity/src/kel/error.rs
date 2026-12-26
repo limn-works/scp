@@ -1,11 +1,11 @@
 //! The identity error of the key-event-log identity model
 //! (`03-identity.md` §3.10.10).
 //!
-//! The type carries twenty-four variants and no others. Their codes take
+//! The type carries twenty-five variants and no others. Their codes take
 //! `SCP-IDENT-1100` through `SCP-IDENT-1122`, where `SCP-IDENT-1105` is
-//! reserved and names no variant, and `SCP-IDENT-1133` and `SCP-IDENT-1134`.
-//! `SCP-IDENT-1123` through `SCP-IDENT-1132` belong to variants other stories
-//! add. The superseded `did:dht` model's error is
+//! reserved and names no variant, and `SCP-IDENT-1133` through
+//! `SCP-IDENT-1135`. `SCP-IDENT-1123` through `SCP-IDENT-1132` belong to
+//! variants other stories add. The superseded `did:dht` model's error is
 //! [`crate::dht::IdentityError`], whose codes sit in `SCP-IDENT-1000` through
 //! `SCP-IDENT-1099` (`.docs/standards/sdk-common.md` §Error code format).
 
@@ -238,6 +238,21 @@ pub enum IdentityError {
         /// The member's index in `IdentityConfig.next_set`.
         member: u8,
     },
+
+    /// SCP-IDENT-1135. An abandonment found that the config's slot at
+    /// `member` reveals no key with the commitment the device record names,
+    /// so it destroyed no key and left the record as it was
+    /// (`17-persistence-and-storage.md` §17.3). A slot that holds no key
+    /// under the entry's handle gives this code too, so a custody that kept
+    /// no store and restarted after `create` gives it for every member.
+    #[error(
+        "the config's next-set slot at member {member} does not hold the key the record names; \
+         no key was destroyed"
+    )]
+    NextSetConfigMismatch {
+        /// The member's index in `IdentityConfig.next_set`.
+        member: u8,
+    },
 }
 
 /// Why [`Identity::create`](super::Identity::create) failed
@@ -300,8 +315,14 @@ pub enum CleanupFailure {
 /// One key a destroy pass failed to destroy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UndestroyedKey {
-    /// A next-set member, held by one of the config's `next_set` slots.
-    NextSetMember(NextSetKeyHandle),
+    /// A next-set handle, held by the config's `next_set` slot at `member`:
+    /// a member's generated handle, or a copyable member's probe handle.
+    NextSetMember {
+        /// The member's index in `IdentityConfig.next_set`.
+        member: u8,
+        /// The handle.
+        handle: NextSetKeyHandle,
+    },
     /// A root member or `#active`, held by the config's `custody`.
     Key(KeyHandle),
 }
@@ -359,6 +380,7 @@ impl IdentityError {
             Self::NoUnfinishedCreation => "SCP-IDENT-1122",
             Self::BackupCeremonyMismatch { .. } => "SCP-IDENT-1133",
             Self::BackupNotConfirmed { .. } => "SCP-IDENT-1134",
+            Self::NextSetConfigMismatch { .. } => "SCP-IDENT-1135",
         }
     }
 }
@@ -408,6 +430,7 @@ mod tests {
             IdentityError::NoUnfinishedCreation,
             IdentityError::BackupCeremonyMismatch { member: 1 },
             IdentityError::BackupNotConfirmed { member: 1 },
+            IdentityError::NextSetConfigMismatch { member: 1 },
         ]
     }
 
@@ -436,11 +459,12 @@ mod tests {
             | IdentityError::MethodNotOfferedOnProfile
             | IdentityError::NoUnfinishedCreation
             | IdentityError::BackupCeremonyMismatch { .. }
-            | IdentityError::BackupNotConfirmed { .. } => 24,
+            | IdentityError::BackupNotConfirmed { .. }
+            | IdentityError::NextSetConfigMismatch { .. } => 25,
         }
     }
 
-    /// The codes are 1100 to 1122 without the reserved 1105, 1133 and 1134; the
+    /// The codes are 1100 to 1122 without the reserved 1105, and 1133 to 1135; the
     /// codes between belong to variants other stories add.
     #[test]
     fn codes_are_the_registered_set() {
@@ -450,7 +474,7 @@ mod tests {
         codes.sort_unstable();
         let expected: Vec<String> = (1100..=1122)
             .filter(|n| *n != 1105)
-            .chain([1133, 1134])
+            .chain(1133..=1135)
             .map(|n| format!("SCP-IDENT-{n}"))
             .collect();
         assert_eq!(codes, expected);
