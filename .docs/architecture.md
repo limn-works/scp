@@ -943,7 +943,7 @@ import scp
 # One SCP instance; its storage argument is encrypted (ADR-052, acceptance criterion 9)
 instance = scp.SCP(storage=storage)
 
-# Create an identity: IdentityConfig carries custody, next_set_custody and profile
+# Create an identity: IdentityConfig carries custody, next_set, next_threshold and profile
 created = await instance.identity_create(config, signers)
 identity = created.identity
 

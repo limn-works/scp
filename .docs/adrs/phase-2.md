@@ -1889,6 +1889,9 @@ Key design choices:
 - **The Decision's `IdentitySource` bullet** is withdrawn with the type.
 - **The 2026-11-02 amendment's Decision 7 and receiver rule.** `scp.identity_create` calls the bridge instance's `IdentityRegistry` method `create`, not a Supervisor dispatch, because ADR-071 keeps the runtime crates out of phone and browser builds and phones hold identities (`03-identity.md` §3.10.10). `IdentityConfig` carries no witness choice, because no witness signs.
 
+**Amendment (2026-12-26 — a next set of more than one member, SCP-391).** `03-identity.md` §3.10.10 gives an identity a next set of 1 to `MAX_NEXT_SET_SIZE` members, each in its own custody slot, with a threshold over them. One part of this ADR changes, and no other part does.
+- **Decision 7, as the 2026-11-02 amendment states it.** `IdentityConfig` carries four required fields: `custody: KeyCustodySlot`, `next_set: Vec<NextSetCustodySlot>`, `next_threshold: u32` and `profile: CustodyProfile` (`03-identity.md` §3.10.10). The single `next_set_custody` field is gone, and the slot at each index of `next_set` is the custody of the next-set member at that index. Every other clause of that bullet stands.
+
 `.docs/standards/construction.md` carries the resulting shapes.
 
 ### Context

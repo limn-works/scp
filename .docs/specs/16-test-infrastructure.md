@@ -1291,6 +1291,9 @@ macro_rules! next_set_custody_conformance {
                 // `destroy`, then `sign_change` with the same handle fails,
                 // and later `generate` calls never return the destroyed id,
                 // which the custody issues once over the life of its store.
+                // `custody_id()` returns the same 16 bytes before the
+                // generate and after the destroy
+                // (`09-security-model.md` §9.7.4.1, "Handles and the custody id").
             }
 
             #[tokio::test]
@@ -1321,6 +1324,19 @@ macro_rules! next_set_custody_conformance {
                 // the expected commitment, and `restore` refuses it as it
                 // refuses a wrong passphrase. On a custody that is not
                 // headless, `restore` returns `NextSetCustodyError::MethodNotOffered`
+                // (`09-security-model.md` §9.7.4.1 item 4, restore).
+            }
+
+            #[tokio::test]
+            async fn restore_returns_a_fresh_handle() {
+                // On a headless custody, `restore` under each purpose, of an
+                // artifact `seal_backup` emitted for a key the custody still
+                // holds, returns a handle that differs from every handle the
+                // custody holds, the sealed key's included; `destroy` of a
+                // probe handle whose one `sign_probe` has returned succeeds,
+                // and the sealed key still reveals its point afterwards. On a
+                // custody that is not headless, `restore` returns
+                // `NextSetCustodyError::MethodNotOffered`
                 // (`09-security-model.md` §9.7.4.1 item 4, restore).
             }
         }

@@ -132,7 +132,8 @@ class SCP:
         return Created._from_raw(raw)  # Created.identity is an Identity wrapping the bridge's handle id
 
 # IdentityConfig(custody=KeyCustodyConfig.ENCRYPTED_FILE,       # required; no default (03-identity.md §3.2.2)
-#                next_set_custody=...,                      # required; the bridge's NextSetCustodyConfig
+#                next_set=[...],                            # required; one NextSetCustodyConfig per member
+#                next_threshold=...,                        # required; how many members a reveal needs, 1 to len(next_set)
 #                profile=...)                               # required; the CustodyProfile; no store field, no ephemeral identity
 ```
 
