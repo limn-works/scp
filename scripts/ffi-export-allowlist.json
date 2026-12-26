@@ -112,6 +112,12 @@
       "reason": "Getter for economic policy on a metadata result type."
     },
     {
+      "name": "epoch_retention",
+      "path": "crates/scp-ffi/src/context.rs",
+      "kind": "getter",
+      "reason": "Getter for epoch retention on a metadata result type (spec 05 \u00a75.16.2 item 11)."
+    },
+    {
       "name": "governance",
       "path": "crates/scp-ffi/src/context.rs",
       "kind": "getter",
@@ -152,6 +158,12 @@
       "path": "crates/scp-ffi/src/context.rs",
       "kind": "getter",
       "reason": "Getter for context mode on a metadata result type (spec \u00a75.7)."
+    },
+    {
+      "name": "outlet_registration_policy",
+      "path": "crates/scp-ffi/src/context.rs",
+      "kind": "getter",
+      "reason": "Getter for the outlet registration policy on a metadata result type (spec 05 \u00a75.12.3.5)."
     },
     {
       "name": "new",
