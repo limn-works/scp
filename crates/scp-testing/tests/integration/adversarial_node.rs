@@ -469,7 +469,6 @@ impl Chain {
 fn events_of(blob: &[u8]) -> Result<Events, Error> {
     Ok(decode_key_event_frame(blob)?
         .events()
-        .iter()
         .map(|event| (event.sequence(), event.unit().to_vec()))
         .collect())
 }

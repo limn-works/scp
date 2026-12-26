@@ -685,6 +685,33 @@ fn composite_tie_takes_the_earliest_fork() -> TestResult {
     Ok(())
 }
 
+/// `latest_root_recovery_at` names the later of two `RootRecovery` events on
+/// one chain, by sequence and digest, and not the first.
+#[test]
+fn latest_root_recovery_at_names_the_later_of_two_recoveries() -> TestResult {
+    let mut keys = Keys::new()?;
+    let branch = Branch::of(&mut keys, &[Kind::CoSigns, Kind::KeyState, Kind::Lost], 1)?;
+    assert_eq!(
+        branch.chain.latest_root_recovery_at(),
+        Some(crate::RootRecoveryAt {
+            sequence: 3,
+            digest: branch.head(),
+        })
+    );
+    let first = branch
+        .chain
+        .prefix(1)
+        .ok_or("a prefix through the first recovery")?;
+    assert_eq!(
+        first.latest_root_recovery_at(),
+        Some(crate::RootRecoveryAt {
+            sequence: 1,
+            digest: first.head_digest(),
+        })
+    );
+    Ok(())
+}
+
 /// R7: two `{Lost}` recoveries tie terminally at rank 2.
 #[test]
 fn two_lost_recoveries_tie_at_rank_2_terminally() -> TestResult {
@@ -1034,7 +1061,7 @@ fn chains_of_two_identifiers_are_refused() -> TestResult {
     );
     assert_eq!(holder.held().count(), 1);
     assert_eq!(holder.accepted(), Some(&v41));
-    assert_eq!(resolve_set(&[])?, SetResolution::Empty);
+    assert_eq!(resolve_set::<ValidatedChain>(&[])?, SetResolution::Empty);
     Ok(())
 }
 

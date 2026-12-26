@@ -1039,7 +1039,7 @@ Every member verifies the frame's events in sequence under §9.7.4.2's check ord
   - **Re-attach.** After an advance to `presented`, when every head's event, by `seq` and digest, lies on some `presented` tip's chain, `heads` becomes `presented` ranked under R6 as above. `presented` is then emptied, and the kept bytes are those chains.
   - **Status.** When one head remains, the position is Linear and carries no `contested_since`. When more than one remains and the position held at most one before the Commit, `contested_since` becomes the Commit's sending epoch. When it was already Contested, `contested_since` keeps its value.
 - **Staging refresh.** An advance on a position whose identity holds no leaf sets `pending_since` to the Commit's sending epoch and `staged_by` to the committer's identifier. The Inception and Re-presentation cases set both the same way.
-- **Pending cap.** A Commit after which more than `MAX_PENDING_POSITIONS` positions are pending with the same `staged_by` is invalid. Each identity that stages positions has its own cap, so no adder's staging takes room from another's.
+- **Pending cap.** A Commit that stages a position is invalid when, after it, more than `MAX_PENDING_POSITIONS` positions are pending with its committer as `staged_by`. A Commit that stages nothing is never refused by the cap. A Remove of a leaf holder can therefore carry a stager's count past the cap; each such position releases at the 64-epoch rule, and the stager stages nothing more until its count is under the cap. Each identity that stages positions has its own cap, so no adder's staging takes room from another's.
 
 **Where advances ride.** `KeyHistoryAdvance` proposals ride only in a key-position Commit (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6, "With key-history advances"). A Commit carries at most `MAX_KEY_ADVANCES_PER_COMMIT` of them, and their bodies total at most `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` bytes.
 - They apply in the Commit's proposal order, each against the position the advances before it left, and all of them apply before any leaf check of that Commit. That order is part of the Commit's bytes, so every member applies the same sequence.
@@ -1056,7 +1056,7 @@ Every member verifies the frame's events in sequence under §9.7.4.2's check ord
 **Seating.** Every Commit that places a leaf for X requires that leaf to be current (below) at X's position after the Commit's advances apply. This covers the creation Commit, an Add, a reset re-add, an own-device Commit, a leaf replacement by UpdatePath or Update proposal, and a re-seat.
 
 **A contest carries its proof.**
-- **What the state holds.** A Contested position carries, as group state, each branch's §9.10.12 frames from the event after the fork point to that branch's head. The head digests the position records bind those bytes by hash chaining.
+- **What the state holds.** A held Contested position carries, as group state, each branch's §9.10.12 frames from the event after the fork point to that branch's head. The head digests the position records bind those bytes by hash chaining.
 - **How a contest is recorded.** The advance that makes a position Contested carries the new branch's frames by value. Every member already holds the recorded branch, and keeps both.
 - **Who verifies.** Every receiver of that Commit, and every later installer, checks the following from those bytes alone:
   - each branch's events pass §9.7.4.2's check order, signed under the identity's keys from the fork point on;
@@ -1149,7 +1149,8 @@ The Remove of X's last leaf derives `MemberLeft` (`07-trust-validation-and-capab
 - a member whose leaves are stale by rotation and not cut off by a recorded recovery;
 - a member that already re-seated for its latest recorded recovery under an equal or higher `request_seq`, whose earlier re-seat's leaf has a submission in the chain, or that already holds `MAX_RESEATS_PER_RECOVERY` re-seats for that recovery;
 - a member whose recovery or post-recovery key is not recorded;
-- a key a recovery re-listed.
+- a key a recovery re-listed;
+- a request whose `request_seq` is above 2^53 − 1, which `reseat` could not record (`05-contexts.md` §5.13.3, "Key positions").
 
 No Welcome's GroupInfo carries `external_pub`, and no member and no running context publishes a GroupInfo in the clear.
 
@@ -3881,7 +3882,7 @@ Both seeds go through the `"SCP-PSEUDONYM-P256-V1"` seed-to-scalar step above. T
 | `LEAF_REPLACEMENT_GRACE` | 86400 s (24 h) | Set to the 24-hour PCS Update interval §9.7.3 recommends, the cadence at which an identity replaces a leaf in an active context | §9.12 step 1a; the invariant of `03-identity.md` §3.2.1 |
 | `MAX_KEY_ADVANCES_PER_COMMIT` | 13 | Each advanced identity derives one `KeyPositionRecorded` leaf of at most 1,117 bytes, whose payload is at most 841 bytes (`25-test-vectors.md` Vector 80 measures both), and a key-position Commit carries no other leaf. 13 is the largest n with 1 + n × (3 + 1,117) ≤ `MAX_GOVERNANCE_LEAF_BYTES` (15,616). 13 gives 14,561 bytes, and 14 would give 15,681 | §9.7.1, "Where advances ride" |
 | `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` | 131,072 | Derived from the fixed 262,144-byte padding bucket of §9.10.3: 262,144 − 32,908 (a member Commit's governance block and `ad`) − 131,072 = 98,164 bytes are left for the UpdatePath, the rule-11 GroupContextExtensions proposal, proposal headers, MLS framing and padding. The block's leaf budget is unchanged, because 14,561 ≤ 15,616 | §9.7.1, "Where advances ride" |
-| `MAX_PENDING_POSITIONS` | 13 per staging identity | One key-position Commit can stage at most 13 identities. The cap applies to each staging identity (`staged_by`), so it bounds the bytes that one adder's staging holds to one Commit's worth of chains, and no adder's staging takes room from another's | §9.7.1, "Pending cap" |
+| `MAX_PENDING_POSITIONS` | 13 per staging identity | One key-position Commit can stage at most 13 identities. The cap applies to each staging identity (`staged_by`), so it bounds the positions one adder holds pending, and no adder's staging takes room from another's. A Commit that stages a position is invalid when, after it, more than `MAX_PENDING_POSITIONS` positions are pending with its committer as `staged_by` | §9.7.1, "Pending cap" |
 | `MAX_STAGED_EPOCHS` | 64 | A staging advance refreshes `pending_since`, so the window needs to cover only the gap between consecutive staging Commits, and between the last of them and the Add. 64 epochs allows 63 other Commits in each gap | §9.7.1, "Key positions are group state" (pending) |
 | `KEY_ADVANCE_WINDOW` | 295 s | A sender schedule that no verdict reads. Every learner slot falls inside the 5-minute bound of `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS` (300 s) with room for one in-flight delivery, §9.18.11's "Reconnect overlap" (5 s): 300 − 5 = 295 | §9.7.1, "A member that holds a newer key event commits it"; §9.12 |
 | `MAX_LEAVES_PER_IDENTITY` | 10 | `10-infrastructure-and-self-hosting.md` §10.8.1 item 7's device limit, made a verdict. It counts every leaf of the identity, whatever its standing, because a leaf that is not current carries the same tree, GroupInfo and UpdatePath overhead. A re-seat removes one leaf for each leaf it adds, so it never raises the identity's count | §9.7.1, "The leaf count" |

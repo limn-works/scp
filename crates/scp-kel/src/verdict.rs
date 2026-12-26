@@ -360,10 +360,8 @@ impl ResolvedState {
     #[must_use]
     pub fn latest_root_recovery(&self) -> Option<u64> {
         self.chain
-            .events()
-            .filter(|event| event.kind == crate::EventKind::RootRecovery)
-            .map(|event| event.sequence)
-            .last()
+            .latest_root_recovery_at()
+            .map(|recovery| recovery.sequence)
     }
 
     /// The smallest sequence above `after` of an event of the resolved

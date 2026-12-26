@@ -225,6 +225,16 @@ struct State {
     dropped: BTreeMap<[u8; 33], u64>,
 }
 
+/// A `RootRecovery` on a chain: its sequence and its preimage digest
+/// (`09-security-model.md` §9.7.4.2 R9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RootRecoveryAt {
+    /// The event's sequence.
+    pub sequence: u64,
+    /// The event's preimage digest.
+    pub digest: [u8; 32],
+}
+
 impl ValidatedChain {
     /// The chain holding one accepted inception.
     pub(super) fn from_inception(identifier: Identifier, accepted: &Accepted) -> Self {
@@ -327,10 +337,28 @@ impl ValidatedChain {
             .map(|event| event.digest)
     }
 
+    /// The sequence and preimage digest of the latest `RootRecovery` on the
+    /// chain, or `None` when the chain holds none: what a key position's
+    /// `recovered_at` names on its sole head chain (`09-security-model.md`
+    /// §9.7.1, "`recovered_at`"), and the one scan a
+    /// [`ResolvedState`](crate::ResolvedState) reads for its latest recovery.
+    #[must_use]
+    pub fn latest_root_recovery_at(&self) -> Option<RootRecoveryAt> {
+        std::iter::once(&self.state.inception)
+            .chain(&self.state.later)
+            .rev()
+            .find(|event| event.kind == EventKind::RootRecovery)
+            .map(|event| RootRecoveryAt {
+                sequence: event.sequence,
+                digest: event.digest,
+            })
+    }
+
     /// The preimage digest of the chain's event at `position`, or `None`
     /// past the head. Positions run from zero without a gap, so it reads one
     /// event and walks none.
-    pub(crate) fn digest_at(&self, position: u64) -> Option<[u8; 32]> {
+    #[must_use]
+    pub fn digest_at(&self, position: u64) -> Option<[u8; 32]> {
         position
             .checked_sub(1)
             .map_or(Some(self.state.inception.digest), |later| {
@@ -568,7 +596,7 @@ fn filter_positions<K: Ord + Copy, V: Copy>(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::ValidatedChain;
+    use super::{RootRecoveryAt, ValidatedChain};
     use crate::{EntryVerdict, EventKind, validate_entry};
 
     /// Spec 25 Vector 41's preimage.
@@ -700,6 +728,22 @@ mod tests {
         assert_eq!(events[1].kind, EventKind::RootRecovery);
         assert!(!events[1].reveal_root_cosigned);
         assert_eq!(events[1].unit, v55.as_slice());
+    }
+
+    #[test]
+    fn latest_root_recovery_at_names_the_recovery_event() {
+        let v54 = unit(V54_PREIMAGE, V54_SIGNATURE_FIELD);
+        let (chain, _) = on_v41(&v54);
+        let digest = chain.head_digest();
+        assert_eq!(
+            chain.latest_root_recovery_at(),
+            Some(RootRecoveryAt {
+                sequence: 1,
+                digest
+            })
+        );
+        let v41 = chain.prefix(0).unwrap();
+        assert_eq!(v41.latest_root_recovery_at(), None);
     }
 
     #[test]

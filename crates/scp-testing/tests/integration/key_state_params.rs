@@ -146,7 +146,7 @@ const ALLOWLIST: &[Allowed] = &[
     allow(
         "crates/scp-kel/src/lib.rs",
         "use",
-        "68aa79f0477f3b7088a1156549ba45463595c641a277b89f2ec79cb922a0f0cd",
+        "d0379e4821d7888ea61552718517d6526775b95d95cbc701c35326cb7ae107d2",
         "re-exports `ReplayedState` from its defining crate; takes no input",
     ),
     allow(
