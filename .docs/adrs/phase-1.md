@@ -779,8 +779,15 @@ pub enum RelayMessage {
     Ok { ref_id: Option<String>, blob_id: Option<[u8; 32]> },
     Err { ref_id: Option<String>, code: u16, msg: String },
     Blob { routing_id: [u8; 32], blob_id: [u8; 32], recipient_hint: Option<[u8; 32]>, blob_ttl: Option<u32>, stored_at: u64, blob: Vec<u8> },
-    Event { ref_id: Option<String>, event_type: String },
+    Event { ref_id: Option<String>, event: NodeEvent },
     Pong { ts: u64 },
+}
+
+/// The `event` types a node sends; the decoder refuses another type or a
+/// missing field.
+pub enum NodeEvent {
+    QueryComplete { count: u32 },
+    BackfillComplete { routing_id: [u8; 32] },
 }
 
 /// The one proof a `DELETE` carries (operation 5). The decoder builds it from

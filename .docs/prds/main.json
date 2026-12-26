@@ -14202,7 +14202,7 @@
       "gate": "gate-kel",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "in-progress",
       "files": [
         "crates/scp-identity/src/network/mod.rs",
         "crates/scp-identity/src/network/list.rs",

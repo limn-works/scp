@@ -1768,7 +1768,8 @@
         "`context_connect` is exported on every bridge, wrapped in every SDK and listed in the capability matrix.",
         "The member client queries a context's address records from the nodes RCTX-009's address-record node set names, one test with operators that list no node.",
         "The member client decodes each frame 0x02 or 0x03 body only through `ReceivedReceipt::decode_body` or `ReceivedRefusal::decode_body`, accepts it only when `accept_live` passes under the assignments in force at its position or `head_position`, and treats an answer that fails either as no answer, so the submission stays unanswered: one test per kind and one with a signature set below the threshold (`receipt_accepted_through_live_acceptance`, `refusal_accepted_through_live_acceptance`, `answer_below_threshold_is_no_answer`) (`05-contexts.md` §5.16.5 \"Receipt and refusal\").",
-        "The member client accepts each address record it queries only through `accept_address_record` and connects to the route `select_address_record` returns, under the operator set at its verified head: one test (`member_client_connects_to_selected_address_record_route`) (`05-contexts.md` §5.16.5 \"Address record\")."
+        "The member client accepts each address record it queries only through `accept_address_record` and connects to the route `select_address_record` returns, under the operator set at its verified head: one test (`member_client_connects_to_selected_address_record_route`) (`05-contexts.md` §5.16.5 \"Address record\").",
+        "The member client dials every address-record `url` and `bridge` through `NodeClient::link`, the one dial site of `09-security-model.md` §9.13, with a test that a record naming `ws://10.0.0.5/scp/v1` is refused before any connect."
       ],
       "actionItems": [
         "Add the member side of the link handshake and the submission encoders.",
