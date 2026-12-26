@@ -127,11 +127,11 @@ pub use store_value::{
     identity_document_key, sanitize_key_component, to_stored_value_bytes,
 };
 pub use traits::{
-    BackupArtifact, BackupCeremony, BackupCeremonyError, BackupRequest, CustodyType,
-    DeviceAttestation, DeviceAttestationToken, ENCRYPTED_BACKUP_BYTES, KeyCustody, KeyHandle,
-    KeyRole, KeyType, NextSetCustody, NextSetCustodyError, NextSetKeyHandle, PassphraseSource,
-    PreRotationCustody, PreRotationCustodyError, PreRotationCustodyKind, PreRotationKeyHandle,
-    Pseudonym, PublicKey, Push, PushToken, RestoreMaterial, RestorePurpose, SHAMIR_SHARE_BYTES,
-    SHAMIR_SHARE_COUNT, SHAMIR_THRESHOLD, SharedSecret, Signature, Storage, WakeSignal,
-    refuse_key_event_mint, require_derive_source,
+    ArtifactRefusal, BackupArtifact, BackupCeremony, BackupCeremonyError, BackupRequest,
+    CustodyType, DeviceAttestation, DeviceAttestationToken, ENCRYPTED_BACKUP_BYTES, KeyCustody,
+    KeyHandle, KeyRole, KeyType, NextSetCustody, NextSetCustodyError, NextSetKeyHandle,
+    PassphraseSource, PreRotationCustody, PreRotationCustodyError, PreRotationCustodyKind,
+    PreRotationKeyHandle, Pseudonym, PublicKey, Push, PushToken, RestoreMaterial, RestorePurpose,
+    SHAMIR_SHARE_BYTES, SHAMIR_SHARE_COUNT, SHAMIR_THRESHOLD, SharedSecret, Signature, Storage,
+    WakeSignal, refuse_key_event_mint, require_derive_source,
 };

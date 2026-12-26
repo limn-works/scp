@@ -259,6 +259,13 @@ pub enum KeyEventSignError {
     /// The custody holds no member by that name.
     #[error("the custody holds no such member")]
     MemberNotFound,
+    /// The member exists but holds no scalar it may sign with: a headless
+    /// next-set key before its seal, a sealed key's own handle, a handle a
+    /// `Probe` restore returned asked for a change, or that handle after its
+    /// one probe signature (`09-security-model.md` §9.7.4.1 item 4, the
+    /// sealing window and restore).
+    #[error("the member's key is not restored for signing")]
+    NotRestored,
     /// The custody does not offer key-event signing.
     #[error("unsupported: {0}")]
     Unsupported(&'static str),
