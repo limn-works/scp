@@ -154,12 +154,15 @@ mod with_doubles {
     use scp_protocol::context::evidence::{
         EvidenceError, FoundingCondition, FoundingEvidence, FoundingEvidenceFields,
     };
+    use scp_protocol::context::head_route::{HeadRouteError, HeadRouteRecord, HeadRouteSeal};
     use scp_protocol::context::join_key::JoinKey;
-    use scp_protocol::context::record_carrier::testing::{PassingCheck, PlainSeal};
+    use scp_protocol::context::record_carrier::testing::{
+        PassingCheck, PlainSeal, plain_opened_post,
+    };
     use scp_protocol::context::record_carrier::{
-        AuthorizedHead, CarrierError, CarrierRead, CarrierRecord, ConsentCheck, EvidenceSeal,
-        FoundingEvidenceKind, HeadRefusal, MAX_RECORD_CHUNK_BYTES, PostedChunk, PostedRecord,
-        ReadPost, RecordSeal,
+        AuthorizedHead, CarrierError, CarrierKind, CarrierRead, CarrierRecord, ConsentCheck,
+        HeadRefusal, InvitationBundleRead, MAX_RECORD_CHUNK_BYTES, PostedChunk, PostedRecord,
+        ReadPost,
     };
 
     use super::TestResult;
@@ -168,7 +171,8 @@ mod with_doubles {
     /// and two chunks.
     fn chunked_evidence() -> Result<FoundingEvidence, EvidenceError> {
         // 53 bytes of framing around an `operator_set` of `MAX - 52` bytes:
-        // `MAX_RECORD_CHUNK_BYTES` + 1 in all, with an empty `A`.
+        // `MAX_RECORD_CHUNK_BYTES` + 1 in all, with an `A` of the tag and
+        // five empty fields.
         FoundingEvidence::new(FoundingEvidenceFields {
             g: vec![],
             c: vec![],
@@ -189,7 +193,7 @@ mod with_doubles {
     fn evidence_reads_only_under_its_own_key_and_only_at_its_own_part() -> TestResult {
         let key = JoinKey::generate()?;
         let genesis_hash = [0x11; 32];
-        let seal = EvidenceSeal::new(&key, genesis_hash);
+        let seal = HeadRouteSeal::new(&key, genesis_hash);
         let evidence = chunked_evidence()?;
         let PostedRecord::Chunked { first_blob, chunks } = (CarrierRecord::FoundingEvidence {
             evidence: &evidence,
@@ -201,31 +205,27 @@ mod with_doubles {
         };
         let other_key = JoinKey::generate()?;
         for (reader_key, reader_genesis) in [(&other_key, genesis_hash), (&key, [0x22; 32])] {
-            let other = EvidenceSeal::new(reader_key, reader_genesis);
+            let other = HeadRouteSeal::new(reader_key, reader_genesis);
             assert_eq!(
-                evidence_read_under(&other, &first_blob).err(),
-                Some(CarrierError::Open)
+                other.open_head_route_blob(&first_blob).err(),
+                Some(HeadRouteError::NoLabelOpens)
             );
         }
         for chunk in &chunks {
             assert_eq!(
-                evidence_read_under(&seal, &chunk.blob).err(),
-                Some(CarrierError::Open)
+                seal.open_head_route_blob(&chunk.blob).err(),
+                Some(HeadRouteError::NoLabelOpens)
             );
         }
-        Ok(())
-    }
-
-    fn evidence_read_under(
-        seal: &dyn RecordSeal<FoundingEvidenceKind>,
-        blob: &[u8],
-    ) -> Result<(), CarrierError> {
-        CarrierRead::FoundingEvidence {
+        let HeadRouteRecord::Evidence(post) = seal.open_head_route_blob(&first_blob)? else {
+            return Err("founding evidence read as another kind".into());
+        };
+        let read = CarrierRead::FoundingEvidence {
             check: &PassingCheck,
-            seal,
-        }
-        .read(blob)
-        .map(|_| ())
+            seal: &seal,
+        };
+        assert!(matches!(read.read_opened_post(post)?, ReadPost::First(_)));
+        Ok(())
     }
 
     fn authorized()
@@ -243,7 +243,10 @@ mod with_doubles {
             check: &PassingCheck,
             seal: &PlainSeal,
         })
-        .read(&first_blob)?
+        .read_opened_post(plain_opened_post(
+            CarrierKind::FoundingEvidence,
+            &first_blob,
+        ))?
         else {
             return Err("first blob read as a single blob".into());
         };
@@ -294,7 +297,7 @@ mod with_doubles {
         first.extend_from_slice(&261_121u64.to_be_bytes());
         first.extend_from_slice(&2u32.to_be_bytes());
         first.extend_from_slice(&[0x68; 64]);
-        let ReadPost::First(blob) = (CarrierRead::InvitationBundle {
+        let ReadPost::First(blob) = (InvitationBundleRead {
             check: &PassingCheck,
             consent: &Consents,
             seal: &PlainSeal,

@@ -149,6 +149,11 @@ pub struct FoundingEvidenceFields {
     pub condition: FoundingCondition,
 }
 
+/// Founding evidence's tag, the first byte of its encoding and the first
+/// field of its `A` in the record carrier (`09-security-model.md` §9.9.3
+/// step 1; `05-contexts.md` §5.16.7, "Records larger than one blob").
+pub(crate) const FOUNDING_TAG: u8 = 0x04;
+
 /// Founding evidence, tag 0x04 (`09-security-model.md` §9.9.3 step 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundingEvidence {
@@ -236,10 +241,17 @@ impl FoundingEvidence {
     }
 
     /// `A` for the record carrier (`05-contexts.md` §5.16.7, "Records larger
-    /// than one blob"): `g`, `c`, `si`, `se`, `bh`, in that order.
+    /// than one blob"): `tag`, `g`, `c`, `si`, `se`, `bh`, in that order.
     #[must_use]
-    pub fn head_fields(&self) -> [&[u8]; 5] {
-        [&self.g, &self.c, &self.si, &self.se, &self.bh]
+    pub fn head_fields(&self) -> [&[u8]; 6] {
+        [
+            &[FOUNDING_TAG],
+            &self.g,
+            &self.c,
+            &self.si,
+            &self.se,
+            &self.bh,
+        ]
     }
 
     /// `len(v)`, `BE32(r) ‖ r × (BE32(i) ‖ BE32(len(f)) ‖ f)`, when it fits a
@@ -594,14 +606,18 @@ fn read_founding<'a>(reader: &mut Reader<'a>) -> Result<FoundingView<'a>, Eviden
     Ok(FoundingView { head, v })
 }
 
-/// `A`'s fields of founding evidence, borrowed from `evidence` after every
-/// rule [`Evidence::decode`] applies to tag 0x04, or `None` for evidence of
-/// tag 0x01, 0x02 or 0x03, whose fields it does not read. The record
-/// carrier compares `A` through this, so it holds no second copy of `R`.
-pub(crate) fn founding_head_fields(evidence: &[u8]) -> Result<Option<[&[u8]; 5]>, EvidenceError> {
+/// `A`'s fields of founding evidence, `tag` first, borrowed from `evidence`
+/// after every rule [`Evidence::decode`] applies to tag 0x04, or `None` for
+/// evidence of tag 0x01, 0x02 or 0x03, whose fields it does not read. The
+/// record carrier compares `A` through this, so it holds no second copy of
+/// `R`.
+pub(crate) fn founding_head_fields(evidence: &[u8]) -> Result<Option<[&[u8]; 6]>, EvidenceError> {
     match evidence.split_first() {
         None => Err(EvidenceError::Empty),
-        Some((0x04, rest)) => Ok(Some(read_founding(&mut Reader::new(rest))?.head)),
+        Some((&FOUNDING_TAG, rest)) => {
+            let [g, c, si, se, bh] = read_founding(&mut Reader::new(rest))?.head;
+            Ok(Some([&evidence[..1], g, c, si, se, bh]))
+        }
         Some((0x01..=0x03, _)) => Ok(None),
         Some((&other, _)) => Err(EvidenceError::UnknownTag(other)),
     }
@@ -1038,7 +1054,10 @@ mod tests {
         let Evidence::Founding(founding) = Evidence::decode(&first)? else {
             return Err("tag 0x04 decoded as another tag".into());
         };
-        assert_eq!(founding.head_fields(), [&b"g"[..], b"c", b"si", &se, b"bh"]);
+        assert_eq!(
+            founding.head_fields(),
+            [&[FOUNDING_TAG][..], b"g", b"c", b"si", &se, b"bh"]
+        );
         assert_eq!(founding.condition(), &FoundingCondition::FoundingRegion);
         assert_eq!(Evidence::Founding(founding).encode()?, first);
 
@@ -1158,7 +1177,7 @@ mod tests {
         let se = chain_entry("equivocation item a", 2)?;
         assert_eq!(
             founding_head_fields(&founding)?,
-            Some([&b"g"[..], b"c", b"si", &se[..], b"bh"])
+            Some([&[FOUNDING_TAG][..], b"g", b"c", b"si", &se[..], b"bh"])
         );
         for other in [equivocation, drop, observation] {
             assert_eq!(founding_head_fields(&other)?, None);

@@ -3,18 +3,24 @@
 
 //! B2, post-MLS plaintext: an opened blob a member reads from a context's
 //! head route, as a single blob or a first blob of a record larger than one
-//! blob, for both record kinds (`05-contexts.md` §5.16.7 "Records larger than
+//! blob, for each record kind (`05-contexts.md` §5.16.7 "Records larger than
 //! one blob"; `09-security-model.md` §9.18.11).
+//!
+//! The input stands for the opened blob: the head-route kinds read it as
+//! the `OpenedPost` a `PlainSeal` blob stands for, and an invitation bundle
+//! through its own read.
 //!
 //! I1: no input panics the reader. A single blob that reads carries a record
 //! of at most `MAX_RECORD_CHUNK_BYTES`, and `0x00` followed by its record is
-//! its input. A first blob that reads holds exactly its kind's fields, an `A`
+//! its input. A first blob that reads holds exactly its kind's fields, the
+//! first of founding evidence's its tag 0x04, an `A`
 //! of at most `MAX_RECORD_HEAD_BYTES`, a `len(R)` within its kind's bound and
 //! longer than `MAX_RECORD_CHUNK_BYTES`, and
 //! `k = ⌈len(R) / MAX_RECORD_CHUNK_BYTES⌉`; its fields, `len(R)` and `k`
 //! re-encode to every input byte before the `k` chunk hashes, which follow
-//! them to the input's end. Authorizing founding evidence names exactly `k`
-//! chunk routes, and authorizing an invitation bundle is refused before any.
+//! them to the input's end. Authorizing founding evidence or a close notice
+//! names exactly `k` chunk routes, and authorizing an invitation bundle is
+//! refused before any.
 //!
 //! I2: an input whose first byte is 0xff picks a record length from its next
 //! four bytes, up to 2 × `MAX_RECORD_CHUNK_BYTES` + 1. Founding evidence of
@@ -25,10 +31,10 @@ use libfuzzer_sys::fuzz_target;
 use scp_protocol::context::evidence::{
     Evidence, FoundingCondition, FoundingEvidence, FoundingEvidenceFields,
 };
-use scp_protocol::context::record_carrier::testing::{PassingCheck, PlainSeal};
+use scp_protocol::context::record_carrier::testing::{PassingCheck, PlainSeal, plain_opened_post};
 use scp_protocol::context::record_carrier::{
-    CarrierError, CarrierKind, CarrierRead, CarrierRecord, ConsentCheck, HeadRefusal, MAX_RECORD_CHUNK_BYTES,
-    MAX_RECORD_HEAD_BYTES, PostedRecord, ReadPost,
+    CarrierError, CarrierKind, CarrierRead, CarrierRecord, ConsentCheck, HeadRefusal,
+    InvitationBundleRead, MAX_RECORD_CHUNK_BYTES, MAX_RECORD_HEAD_BYTES, PostedRecord, ReadPost,
 };
 
 struct Consenting;
@@ -39,32 +45,48 @@ impl ConsentCheck for Consenting {
     }
 }
 
-fn read(kind: CarrierKind) -> CarrierRead<'static> {
-    match kind {
+/// Reads `blob`, posted under `PlainSeal`, as `kind`.
+fn read(kind: CarrierKind, blob: &[u8]) -> Result<ReadPost<'static>, CarrierError> {
+    let head_route = match kind {
         CarrierKind::FoundingEvidence => CarrierRead::FoundingEvidence {
             check: &PassingCheck,
             seal: &PlainSeal,
         },
-        CarrierKind::InvitationBundle => CarrierRead::InvitationBundle {
+        CarrierKind::CloseNotice => CarrierRead::CloseNotice {
             check: &PassingCheck,
-            consent: &Consenting,
             seal: &PlainSeal,
         },
-    }
+        CarrierKind::InvitationBundle => {
+            return InvitationBundleRead {
+                check: &PassingCheck,
+                consent: &Consenting,
+                seal: &PlainSeal,
+            }
+            .read(blob);
+        }
+    };
+    head_route.read_opened_post(plain_opened_post(kind, blob))
 }
 
 fn read_any(data: &[u8]) {
-    for kind in [CarrierKind::FoundingEvidence, CarrierKind::InvitationBundle] {
-        match read(kind).read(data) {
+    for kind in [
+        CarrierKind::FoundingEvidence,
+        CarrierKind::InvitationBundle,
+        CarrierKind::CloseNotice,
+    ] {
+        match read(kind, data) {
             Ok(ReadPost::Single(record)) => {
                 assert!(record.len() <= MAX_RECORD_CHUNK_BYTES);
                 assert_eq!(data[0], 0x00);
-                assert_eq!(record, &data[1..]);
+                assert!(*record == data[1..], "a single record is not its input");
             }
             Ok(ReadPost::First(first)) => {
                 assert_eq!(first.kind(), kind);
                 let fields = first.head_fields();
                 assert_eq!(fields.len(), kind.head_field_count());
+                if kind == CarrierKind::FoundingEvidence {
+                    assert_eq!(fields[0], [0x04]);
+                }
                 let mut a = Vec::new();
                 for field in fields {
                     a.extend_from_slice(&u32::try_from(field.len()).unwrap().to_be_bytes());
@@ -86,7 +108,7 @@ fn read_any(data: &[u8]) {
                 assert_eq!(&data[..prefix.len()], prefix.as_slice());
                 assert_eq!(data.len(), prefix.len() + 32 * k);
                 match kind {
-                    CarrierKind::FoundingEvidence => {
+                    CarrierKind::FoundingEvidence | CarrierKind::CloseNotice => {
                         assert_eq!(first.authorize().unwrap().chunk_routes().len(), k);
                     }
                     CarrierKind::InvitationBundle => assert_eq!(
@@ -102,7 +124,8 @@ fn read_any(data: &[u8]) {
 
 /// Founding evidence of the second condition with every field empty: 53
 /// bytes of framing. The length the input picks goes into `operator_set`,
-/// so `A` stays empty and within `MAX_RECORD_HEAD_BYTES`.
+/// so `A` holds the tag and five empty fields, within
+/// `MAX_RECORD_HEAD_BYTES`.
 const EMPTY_EVIDENCE_LEN: usize = 53;
 
 fn round_trip(pick: [u8; 4]) {
@@ -127,18 +150,18 @@ fn round_trip(pick: [u8; 4]) {
     }
     .post()
     .unwrap();
-    let reader = read(CarrierKind::FoundingEvidence);
     let record = match posted {
         PostedRecord::Single { blob } => {
             assert!(len <= MAX_RECORD_CHUNK_BYTES);
-            match reader.read(&blob).unwrap() {
+            match read(CarrierKind::FoundingEvidence, &blob).unwrap() {
                 ReadPost::Single(record) => record,
                 ReadPost::First(_) => panic!("a single blob read as a first blob"),
             }
         }
         PostedRecord::Chunked { first_blob, chunks } => {
             assert!(len > MAX_RECORD_CHUNK_BYTES);
-            let ReadPost::First(first) = reader.read(&first_blob).unwrap() else {
+            let ReadPost::First(first) = read(CarrierKind::FoundingEvidence, &first_blob).unwrap()
+            else {
                 panic!("a first blob read as a single blob");
             };
             let mut head = first.authorize().unwrap();
@@ -149,7 +172,7 @@ fn round_trip(pick: [u8; 4]) {
         }
     };
     assert_eq!(record.len(), len);
-    assert_eq!(record, Evidence::Founding(evidence).encode().unwrap());
+    assert_eq!(*record, Evidence::Founding(evidence).encode().unwrap());
 }
 
 fuzz_target!(|data: &[u8]| {

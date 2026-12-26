@@ -4792,12 +4792,14 @@ def emit_node_list() -> None:
     emit_hex("vector_49.routing_id", sha256(b"scp:nls:", genesis_hash))
 
 
-def emit_founding_region_and_close() -> None:
+def emit_founding_region_and_close() -> dict:
     """Vector 111, the founding region of Vector 101's context; Vector 112,
     a close notice for that context's TTL close at position 3; and Vector 113,
     founding evidence over an off-shape position-2 baseline
     (`05-contexts.md` §5.16.5 to §5.16.7; `07-trust-validation-and-
-    capabilities.md` §7.3.1.1)."""
+    capabilities.md` §7.3.1.1). Returns Vector 112's `genesis_hash`, its
+    position-3 chain entry and that entry's `entry_digest_3`, which Vector
+    121's head record carries."""
     section("§25.37 Vectors 111-113 founding region, close notice and founding evidence")
     admin_key = REF_KEY_1
     admin, member = identifier_bytes(CTX_ADMIN), identifier_bytes(CTX_MEMBER)
@@ -5103,13 +5105,22 @@ def emit_founding_region_and_close() -> None:
     )
     salt = fixture_digest("close notice seal salt")
     seal_key = hkdf(join_key, salt, b"SCP-CONTEXT-CLOSE-SEAL-V1", 32)
-    sealed = salt + aes_gcm_encrypt(seal_key, bytes(12), notice, genesis_hash)
+    # A notice past one blob seals each chunk under CLOSE-CHUNK; this pins
+    # that label's bytes with the fixed salt "close notice chunk seal salt".
+    chunk_seal_key = hkdf(
+        join_key, fixture_digest("close notice chunk seal salt"), b"SCP-CONTEXT-CLOSE-CHUNK-SEAL-V1", 32
+    )
+    # The notice travels in one blob as `0x00 ‖ notice` (§5.16.7, "Records
+    # larger than one blob").
+    sealed = salt + aes_gcm_encrypt(seal_key, bytes(12), b"\x00" + notice, genesis_hash)
 
     # Check 11's replay: open the seal, parse the item, rebuild the block's
     # additional data from the clear fields, open the block under the notice's
     # key, check the zero padding and the canonical body, and find exactly one
     # ContextExpired leaf. Any other 16-byte key fails the AEAD check.
     opened = aes_gcm_decrypt(seal_key, bytes(12), sealed[32:], genesis_hash)
+    assert opened[:1] == b"\x00"
+    opened = opened[1:]
     assert opened == notice
     entry_len = int.from_bytes(opened[:4], "big")
     assert opened[4 : 4 + entry_len] == entry
@@ -5142,6 +5153,7 @@ def emit_founding_region_and_close() -> None:
     emit("vector_112.context_expired_len", len(expired))
     emit_hex("vector_112.context_expired", expired)
     emit("vector_112.block_body_len", len(block_body))
+    emit_hex("vector_112.block_body", block_body)
     emit_hex("vector_112.block_aad", block_aad)
     emit_hex("vector_112.block_sha256", sha256(block))
     emit("vector_112.mls_len", len(mls))
@@ -5149,11 +5161,14 @@ def emit_founding_region_and_close() -> None:
     emit_hex("vector_112.item_hash", item_hash_3)
     emit_hex("vector_112.entry_digest_3", entry_digest_3)
     emit_hex("vector_112.entry_sha256", sha256(entry))
+    emit_hex("vector_112.entry", entry)
     emit("vector_112.notice_len", len(notice))
     emit_hex("vector_112.notice_sha256", sha256(notice))
     emit_hex("vector_112.seal_key", seal_key)
+    emit_hex("vector_112.chunk_seal_key", chunk_seal_key)
     emit("vector_112.sealed_len", len(sealed))
     emit_hex("vector_112.sealed_sha256", sha256(sealed))
+    return {"genesis_hash": genesis_hash, "entry": entry, "entry_digest_3": entry_digest_3}
 
 
 # ---------------------------------------------------------------------------
@@ -5200,7 +5215,16 @@ def emit_context_leaf_leaf() -> None:
 # record carrier (`05-contexts.md` §5.16.7 "Join-time key" and "Records
 # larger than one blob"; `09-security-model.md` §9.5, §9.18.11).
 
-JOIN_KEY_SEAL_LABELS = ("HEAD", "DIVERGENCE", "RESUBMIT", "EVIDENCE", "FOUNDING", "CLOSE")
+JOIN_KEY_SEAL_LABELS = (
+    "HEAD",
+    "DIVERGENCE",
+    "RESUBMIT",
+    "EVIDENCE",
+    "FOUNDING",
+    "CLOSE",
+    "REATTEST",
+    "MISCONDUCT",
+)
 SEALED_RECORD_FIXTURE = b"SCP test vector sealed record"
 MAX_RECORD_CHUNK_BYTES = 261_120
 
@@ -5309,6 +5333,10 @@ def emit_join_key_and_carrier() -> None:
     se = b""
     bh = fixture_digest("carrier baseline hash form")
     head = length_prefixed(genesis_record, c, si, se, bh)
+    # The first blob's `A` is `tag`, `g`, `c`, `si`, `se`, `bh` (05-contexts.md
+    # §5.16.7, "Records larger than one blob"); `R` carries `tag` as its first
+    # byte, unprefixed.
+    a = length_prefixed(b"\x04", genesis_record, c, si, se, bh)
     record_len = MAX_RECORD_CHUNK_BYTES + 1
     v_fixed = 4 + (8 + 32) + (8 + 32) + 8
     filler = record_len - 1 - len(head) - 4 - v_fixed
@@ -5333,7 +5361,7 @@ def emit_join_key_and_carrier() -> None:
     ]
     manifest = u64(record_len) + u32(len(chunks)) + b"".join(sha256(s) for s in sealed_chunks)
     manifest_hash = sha256(b"SCP-RECORD-MANIFEST-V1:", manifest)
-    first = b"\x01" + u32(len(head)) + head + manifest
+    first = b"\x01" + u32(len(a)) + a + manifest
     sealed_first = join_key_seal(
         join_key, "EVIDENCE", genesis_hash, fixture_digest("carrier first blob salt"), first
     )
@@ -5343,7 +5371,7 @@ def emit_join_key_and_carrier() -> None:
     emit("vector_120.v_field_8_len", filler)
     emit("vector_120.record_len", record_len)
     emit_hex("vector_120.evidence_hash", sha256(b"SCP-CONTEXT-EVIDENCE-V1:", record))
-    emit("vector_120.len_a", len(head))
+    emit("vector_120.len_a", len(a))
     emit("vector_120.first_blob_len", len(first))
     emit_hex("vector_120.first_blob_sha256", sha256(first))
     emit_hex("vector_120.manifest", manifest)
@@ -5876,6 +5904,67 @@ def emit_headless_backups() -> None:
     emit_hex("vector_143.word_list_sha256", bytes.fromhex(BIP39_ENGLISH_SHA256))
 
 
+def emit_head_route_records(close: dict) -> None:
+    """Vector 121: a head record carrying Vector 112's position-3 chain entry,
+    and a divergence post of that entry, each sealed as `0x00 ‖ R` under its
+    head-route label (`05-contexts.md` §5.16.7, "Heads", "Divergence post",
+    "Join-time key")."""
+    section("§25.39 Vector 121 A head record and a divergence post")
+    genesis_hash = vector_101_genesis()["genesis_hash"]
+    assert close["genesis_hash"] == genesis_hash
+    join_key = fixture_digest("join key")
+    entry, entry_digest_3 = close["entry"], close["entry_digest_3"]
+    assert len(entry) == 430
+    # The entry names position 3 and hashes to the digest the head names.
+    assert entry[32:40] == u64(3)
+    assert sha256(b"SCP-CONTEXT-CHAIN-V2:", entry[:104]) == entry_digest_3
+    member = identifier_bytes(CTX_MEMBER)
+    role, member_key, key_state_head, _ = vector_101_operators()[member]
+    assert role == "member" and key_state_head == fixture_digest("member genesis head")
+    position, last_sent_sequence, leaf_index = 3, 7, 1
+    head_digest = sha256(
+        b"SCP-CONTEXT-HEAD-V1:",
+        genesis_hash,
+        u64(position),
+        entry_digest_3,
+        u64(last_sent_sequence),
+        member,
+        u32(leaf_index),
+        key_state_head,
+    )
+    signature = ecdsa_sign(member_key.d, head_digest)
+    assert ecdsa_verify(member_key.point, head_digest, signature)
+    record = (
+        u64(position)
+        + entry_digest_3
+        + u64(last_sent_sequence)
+        + member
+        + u32(leaf_index)
+        + key_state_head
+        + signature
+        + u32(len(entry))
+        + entry
+    )
+    assert len(record) == 180 + 4 + 430
+    head_salt = fixture_digest("head record seal salt")
+    head_sealed = join_key_seal(join_key, "HEAD", genesis_hash, head_salt, b"\x00" + record)
+    assert len(head_sealed) == 32 + 1 + len(record) + 16
+    divergence = u32(len(entry)) + entry
+    assert len(divergence) == 434
+    divergence_salt = fixture_digest("divergence post seal salt")
+    divergence_sealed = join_key_seal(
+        join_key, "DIVERGENCE", genesis_hash, divergence_salt, b"\x00" + divergence
+    )
+    emit_hex("vector_121.head_digest", head_digest)
+    emit_hex("vector_121.signature", signature)
+    emit("vector_121.head_record_len", len(record))
+    emit_hex("vector_121.head_record", record)
+    emit("vector_121.head_sealed_len", len(head_sealed))
+    emit_hex("vector_121.head_sealed", head_sealed)
+    emit("vector_121.divergence_sealed_len", len(divergence_sealed))
+    emit_hex("vector_121.divergence_sealed", divergence_sealed)
+
+
 def main() -> int:
     self_test()
     _LINES.append("SCP §25 test vectors — ECDSA on NIST P-256, RFC 6979, SHA-256")
@@ -5912,10 +6001,11 @@ def main() -> int:
     emit_custody_probe()
     emit_device_attestation()
     emit_context_leaf_commits()
-    emit_founding_region_and_close()
+    close = emit_founding_region_and_close()
     emit_node_list()
     emit_context_leaf_leaf()
     emit_join_key_and_carrier()
+    emit_head_route_records(close)
     emit_submissions()
     emit_answers_and_address_records()
     emit_headless_backups()
