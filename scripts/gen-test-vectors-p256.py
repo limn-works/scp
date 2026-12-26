@@ -4564,24 +4564,16 @@ def mls_opaque(data: bytes) -> bytes:
     return mls_varint(len(data)) + data
 
 
-def emit_founding_region_and_close() -> None:
-    """Vector 111, the founding region of Vector 101's context; Vector 112,
-    a close notice for that context's TTL close at position 3; and Vector 113,
-    founding evidence over an off-shape position-2 baseline
-    (`05-contexts.md` §5.16.5 to §5.16.7; `07-trust-validation-and-
-    capabilities.md` §7.3.1.1)."""
-    section("§25.37 Vectors 111-113 founding region, close notice and founding evidence")
-    admin_key = REF_KEY_1
-    admin, member = identifier_bytes(CTX_ADMIN), identifier_bytes(CTX_MEMBER)
+def vector_111_assignments() -> tuple[dict, dict, dict]:
+    """Vector 111's host keys, host wrapping keys and host assignments, one
+    per Vector 101 operator, keyed by operator (`05-contexts.md` §5.16.5
+    "Host assignment"). Returns (`hosts`, `wraps`, `assignments`), where each
+    `assignments[op]` is (`assignment_digest`, `assignment`). Vector 111's
+    start record and Vector 49's node-list record both read them here, so
+    the two cannot drift apart."""
     ops = vector_101_operators()
     order = sorted(ops)
-    created_at = CONTEXT_CREATED_AT
-    c = context_params_c()
-    genesis = vector_101_genesis()
-    genesis_hash, context_id = genesis["genesis_hash"], genesis["context_id"]
-    genesis_record = genesis["record"]
-    admin_text, member_text = scp_text_form(admin), scp_text_form(member)
-
+    genesis_hash = vector_101_genesis()["genesis_hash"]
     # Host keys as Vector 109 derives them; host wrapping keys by the same rule.
     hosts = {
         op: keypair_from_seed(
@@ -4595,8 +4587,6 @@ def emit_founding_region_and_close() -> None:
         )
         for op in order
     }
-
-    # Start record at position 1: one host assignment per operator.
     assignments = {}
     for op in order:
         digest = sha256(
@@ -4620,6 +4610,178 @@ def emit_founding_region_and_close() -> None:
         )
         assert len(assignment) == 202
         assignments[op] = (digest, assignment)
+    return hosts, wraps, assignments
+
+
+NODE_LIST_URLS = ["wss://node.example.com/scp/v1", "wss://node2.example.com/scp/v1"]
+
+
+def parse_node_list_frame(frame: bytes) -> dict:
+    """Read a `0x06` frame field by field, as `09-security-model.md` §9.6.3
+    and §9.10.12 lay it out, failing on any byte the layout does not take:
+    `operator_set` with `n` bounded before any read by `n`, then
+    `rest_digest`, `sequence`, `m` assignments, `e` URLs and `k` record
+    signatures, and no byte after the last."""
+    assert frame[0] == 0x06, "node-list frame: version is not 0x06"
+    pos = 1
+
+    def take(count: int, what: str) -> bytes:
+        nonlocal pos
+        assert len(frame) >= pos + count, (
+            f"node-list frame: {what} truncated at byte {pos}"
+        )
+        value = frame[pos : pos + count]
+        pos += count
+        return value
+
+    genesis_hash = take(32, "genesis_hash")
+    threshold = take(4, "operator_threshold")
+    n_bytes = take(4, "n")
+    n = int.from_bytes(n_bytes, "big")
+    assert 1 <= n <= 16, f"node-list frame: n = {n} lies outside 1 to 16"
+    operators = [take(32, f"operator {i}") for i in range(n)]
+    leaf = take(32, "leaf_operator")
+    operator_set = threshold + n_bytes + b"".join(operators) + leaf
+    rest_digest = take(32, "rest_digest")
+    sequence = int.from_bytes(take(8, "sequence"), "big")
+    m = int.from_bytes(take(4, "m"), "big")
+    assert m <= n, f"node-list frame: m = {m} exceeds n = {n}"
+    assignments = [take(202, f"assignment {i}") for i in range(m)]
+    e = int.from_bytes(take(4, "e"), "big")
+    urls = []
+    for i in range(e):
+        length = int.from_bytes(take(4, f"url {i} length"), "big")
+        urls.append(take(length, f"url {i}").decode("utf-8"))
+    k = int.from_bytes(take(4, "k"), "big")
+    assert k <= 16, f"node-list frame: k = {k} exceeds MAX_OPERATORS"
+    record_sigs = [take(161, f"record_sig {i}") for i in range(k)]
+    assert pos == len(frame), (
+        f"node-list frame: {len(frame) - pos} bytes after the last record_sig"
+    )
+    return {
+        "genesis_hash": genesis_hash,
+        "operator_set": operator_set,
+        "rest_digest": rest_digest,
+        "sequence": sequence,
+        "assignments": assignments,
+        "urls": urls,
+        "record_sigs": record_sigs,
+    }
+
+
+def emit_node_list() -> None:
+    """Vector 49, a node-list record (`09-security-model.md` §9.6.3) and its
+    `0x06` frame (§9.10.12). Vector 101's context is the node-list context:
+    its `operator_set`, `rest_digest` and `genesis_hash`; Vector 111's two
+    host assignments; sequence 1; two URLs in ascending byte order; and a
+    `record_sig` of each operator under its Vector 111 host key at the
+    `key_state_head` its assignment names, in ascending operator order."""
+    section("§25.27 Vector 49 node-list record")
+    ops = vector_101_operators()
+    order = sorted(ops)
+    genesis = vector_101_genesis()
+    operator_set, rest_digest = genesis["operator_set"], genesis["rest_digest"]
+    genesis_hash = genesis["genesis_hash"]
+    hosts, _wraps, assignments = vector_111_assignments()
+    sequence = 1
+    urls = [url.encode() for url in NODE_LIST_URLS]
+    assert urls == sorted(urls) and len(set(urls)) == len(urls), (
+        "URLs strictly ascending"
+    )
+
+    entries_preimage = u32(len(urls)) + b"".join(u32(len(url)) + url for url in urls)
+    assert len(entries_preimage) == 4 + 33 + 34
+    entries_hash = sha256(entries_preimage)
+    preimage = (
+        b"SCP-NODE-LIST-V1:"
+        + genesis_hash
+        + u64(sequence)
+        + u32(len(order))
+        + b"".join(assignments[op][0] for op in order)
+        + entries_hash
+    )
+    assert len(preimage) == 17 + 32 + 8 + 4 + 64 + 32
+    node_list_digest = sha256(preimage)
+    sigs = {op: record_sig(node_list_digest, op, hosts[op], ops[op][2]) for op in order}
+    record = (
+        genesis_hash
+        + operator_set
+        + rest_digest
+        + u64(sequence)
+        + u32(len(order))
+        + b"".join(assignments[op][1] for op in order)
+        + entries_preimage
+        + u32(len(order))
+        + b"".join(sigs[op] for op in order)
+    )
+    assert len(record) == 32 + 104 + 32 + 8 + 4 + 404 + 4 + 33 + 34 + 4 + 322
+    frame = b"\x06" + record
+    assert len(frame) == 982
+
+    # Re-read the frame as a strict reader does and recompute every derived
+    # value from what the parse returned.
+    parsed = parse_node_list_frame(frame)
+    assert parsed["genesis_hash"] == genesis_hash
+    assert parsed["operator_set"] == operator_set
+    assert parsed["rest_digest"] == rest_digest
+    assert parsed["sequence"] == sequence
+    assert parsed["assignments"] == [assignments[op][1] for op in order]
+    assert parsed["urls"] == NODE_LIST_URLS
+    assert parsed["record_sigs"] == [sigs[op] for op in order]
+    assert parsed["genesis_hash"] == sha256(
+        b"SCP-CONTEXT-GENESIS-V2:",
+        sha256(b"SCP-CONTEXT-OPERATOR-SET-V1:", parsed["operator_set"]),
+        parsed["rest_digest"],
+    ), "operator_set and rest_digest recompute the frame's genesis_hash"
+    for raw in parsed["record_sigs"]:
+        operator, host_key, head, signature = raw[:32], raw[32:65], raw[65:97], raw[97:]
+        signer_digest = sha256(
+            b"SCP-CONTEXT-RECORD-SIG-V1:", node_list_digest, operator, host_key, head
+        )
+        assert ecdsa_verify(decode_point(host_key), signer_digest, signature)
+
+    emit_hex("vector_49.operator_set", operator_set)
+    emit_hex("vector_49.rest_digest", rest_digest)
+    emit_hex("vector_49.genesis_hash", genesis_hash)
+    emit("vector_49.sequence", sequence)
+    emit("vector_49.assignment_count", len(order))
+    for op in order:
+        emit_hex(f"vector_49.assignment_digest_{ops[op][0]}", assignments[op][0])
+    for i, url in enumerate(NODE_LIST_URLS):
+        emit(f"vector_49.url_{i}", url)
+    emit_hex("vector_49.entries_preimage", entries_preimage)
+    emit_hex("vector_49.entries_hash", entries_hash)
+    emit("vector_49.preimage_len", len(preimage))
+    emit_hex("vector_49.preimage", preimage)
+    emit_hex("vector_49.node_list_digest", node_list_digest)
+    for op in order:
+        emit_hex(f"vector_49.record_sig_{ops[op][0]}", sigs[op])
+    emit("vector_49.record_len", len(record))
+    emit_hex("vector_49.frame", frame)
+    emit("vector_49.frame_len", len(frame))
+    emit_hex("vector_49.routing_id", sha256(b"scp:nls:", genesis_hash))
+
+
+def emit_founding_region_and_close() -> None:
+    """Vector 111, the founding region of Vector 101's context; Vector 112,
+    a close notice for that context's TTL close at position 3; and Vector 113,
+    founding evidence over an off-shape position-2 baseline
+    (`05-contexts.md` §5.16.5 to §5.16.7; `07-trust-validation-and-
+    capabilities.md` §7.3.1.1)."""
+    section("§25.37 Vectors 111-113 founding region, close notice and founding evidence")
+    admin_key = REF_KEY_1
+    admin, member = identifier_bytes(CTX_ADMIN), identifier_bytes(CTX_MEMBER)
+    ops = vector_101_operators()
+    order = sorted(ops)
+    created_at = CONTEXT_CREATED_AT
+    c = context_params_c()
+    genesis = vector_101_genesis()
+    genesis_hash, context_id = genesis["genesis_hash"], genesis["context_id"]
+    genesis_record = genesis["record"]
+    admin_text, member_text = scp_text_form(admin), scp_text_form(member)
+
+    # Start record at position 1: one host assignment per operator.
+    hosts, wraps, assignments = vector_111_assignments()
     all_assignments = b"".join(assignments[op][1] for op in order)
 
     def signatures(digest: bytes) -> bytes:
@@ -5300,6 +5462,7 @@ def main() -> int:
     emit_device_attestation()
     emit_context_leaf_commits()
     emit_founding_region_and_close()
+    emit_node_list()
     emit_context_leaf_leaf()
     emit_join_key_and_carrier()
     emit_submissions()
