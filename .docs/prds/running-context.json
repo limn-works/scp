@@ -460,7 +460,7 @@
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-protocol/src/context/host_assignment.rs",
         "crates/scp-protocol/src/context/host_assignment/tests.rs",
@@ -592,7 +592,7 @@
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-protocol/src/context/chain.rs",
         "crates/scp-protocol/src/context/chain/tests.rs",
@@ -2996,7 +2996,7 @@
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-event-log/src/leaf.rs",
         "crates/scp-event-log/src/lib.rs",

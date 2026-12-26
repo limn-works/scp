@@ -15572,7 +15572,7 @@
       "gate": "gate-kel",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-identity/src/kel/config.rs",
         "crates/scp-identity/src/kel/slot.rs",
