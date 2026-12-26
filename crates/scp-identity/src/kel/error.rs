@@ -1,10 +1,11 @@
 //! The identity error of the key-event-log identity model
 //! (`03-identity.md` §3.10.10).
 //!
-//! The type carries twenty-three variants and no others. Their codes take
+//! The type carries twenty-four variants and no others. Their codes take
 //! `SCP-IDENT-1100` through `SCP-IDENT-1122`, where `SCP-IDENT-1105` is
-//! reserved and names no variant, and `SCP-IDENT-1133`. `SCP-IDENT-1123`
-//! through `SCP-IDENT-1132` belong to variants other stories add. The superseded `did:dht` model's error is
+//! reserved and names no variant, and `SCP-IDENT-1133` and `SCP-IDENT-1134`.
+//! `SCP-IDENT-1123` through `SCP-IDENT-1132` belong to variants other stories
+//! add. The superseded `did:dht` model's error is
 //! [`crate::dht::IdentityError`], whose codes sit in `SCP-IDENT-1000` through
 //! `SCP-IDENT-1099` (`.docs/standards/sdk-common.md` §Error code format).
 
@@ -225,6 +226,18 @@ pub enum IdentityError {
         /// The member's index in `IdentityConfig.next_set`.
         member: u8,
     },
+
+    /// SCP-IDENT-1134. A copyable member's ceremony returned no material, or
+    /// `restore` refused what it returned, so `create` destroyed every key it
+    /// minted (`09-security-model.md` §9.7.4.1 item 5, step (d)).
+    #[error(
+        "next-set member {member}'s backup was not confirmed: the seal, the host ceremony or \
+         the probe restore failed"
+    )]
+    BackupNotConfirmed {
+        /// The member's index in `IdentityConfig.next_set`.
+        member: u8,
+    },
 }
 
 /// Why [`Identity::create`](super::Identity::create) failed
@@ -345,6 +358,7 @@ impl IdentityError {
             Self::MethodNotOfferedOnProfile => "SCP-IDENT-1121",
             Self::NoUnfinishedCreation => "SCP-IDENT-1122",
             Self::BackupCeremonyMismatch { .. } => "SCP-IDENT-1133",
+            Self::BackupNotConfirmed { .. } => "SCP-IDENT-1134",
         }
     }
 }
@@ -393,6 +407,7 @@ mod tests {
             IdentityError::MethodNotOfferedOnProfile,
             IdentityError::NoUnfinishedCreation,
             IdentityError::BackupCeremonyMismatch { member: 1 },
+            IdentityError::BackupNotConfirmed { member: 1 },
         ]
     }
 
@@ -420,11 +435,12 @@ mod tests {
             | IdentityError::NoPendingSignature { .. }
             | IdentityError::MethodNotOfferedOnProfile
             | IdentityError::NoUnfinishedCreation
-            | IdentityError::BackupCeremonyMismatch { .. } => 23,
+            | IdentityError::BackupCeremonyMismatch { .. }
+            | IdentityError::BackupNotConfirmed { .. } => 24,
         }
     }
 
-    /// The codes are 1100 to 1122 without the reserved 1105, and 1133; the
+    /// The codes are 1100 to 1122 without the reserved 1105, 1133 and 1134; the
     /// codes between belong to variants other stories add.
     #[test]
     fn codes_are_the_registered_set() {
@@ -434,7 +450,7 @@ mod tests {
         codes.sort_unstable();
         let expected: Vec<String> = (1100..=1122)
             .filter(|n| *n != 1105)
-            .chain([1133])
+            .chain([1133, 1134])
             .map(|n| format!("SCP-IDENT-{n}"))
             .collect();
         assert_eq!(codes, expected);

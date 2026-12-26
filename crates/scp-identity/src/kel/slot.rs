@@ -18,7 +18,7 @@ use scp_platform::{
     BackupArtifact, BackupCeremony, BackupCeremonyError, BackupRequest, CustodyProbe, CustodyType,
     KeyCustody, KeyEventSignError, KeyEventSigner, KeyHandle, KeyType, NextSetCustody,
     NextSetCustodyError, NextSetKeyHandle, PlatformError, PreRotationCustodyKind, ProbeSignature,
-    PublicKey, RestoreMaterial,
+    PublicKey, RestoreMaterial, RestorePurpose,
 };
 
 /// The key-custody operations identity creation and abandonment run.
@@ -68,6 +68,17 @@ trait ErasableNextSetCustody: Send + Sync {
         probe: &CustodyProbe,
     ) -> Result<ProbeSignature, KeyEventSignError>;
     async fn destroy(&self, handle: &NextSetKeyHandle) -> Result<(), NextSetCustodyError>;
+    async fn seal_backup(
+        &self,
+        handle: &NextSetKeyHandle,
+        request: BackupRequest,
+    ) -> Result<BackupArtifact, NextSetCustodyError>;
+    async fn restore(
+        &self,
+        material: RestoreMaterial,
+        expected_commitment: [u8; 32],
+        purpose: RestorePurpose,
+    ) -> Result<NextSetKeyHandle, NextSetCustodyError>;
     fn custody_kind(&self) -> PreRotationCustodyKind;
 }
 
@@ -94,6 +105,23 @@ impl<N: NextSetCustody + 'static> ErasableNextSetCustody for N {
 
     async fn destroy(&self, handle: &NextSetKeyHandle) -> Result<(), NextSetCustodyError> {
         NextSetCustody::destroy(self, handle).await
+    }
+
+    async fn seal_backup(
+        &self,
+        handle: &NextSetKeyHandle,
+        request: BackupRequest,
+    ) -> Result<BackupArtifact, NextSetCustodyError> {
+        NextSetCustody::seal_backup(self, handle, request).await
+    }
+
+    async fn restore(
+        &self,
+        material: RestoreMaterial,
+        expected_commitment: [u8; 32],
+        purpose: RestorePurpose,
+    ) -> Result<NextSetKeyHandle, NextSetCustodyError> {
+        NextSetCustody::restore(self, material, expected_commitment, purpose).await
     }
 
     fn custody_kind(&self) -> PreRotationCustodyKind {
@@ -168,17 +196,12 @@ impl ErasedBackupCeremony {
     }
 
     /// The request `create` passes to `seal_backup`.
-    #[must_use]
-    pub fn request(&self) -> BackupRequest {
+    pub(super) fn request(&self) -> BackupRequest {
         self.0.request()
     }
 
     /// Hands the sealed artifact to the host and returns what it re-read.
-    ///
-    /// # Errors
-    ///
-    /// The ceremony's [`BackupCeremonyError`].
-    pub async fn hand_over(
+    pub(super) async fn hand_over(
         &self,
         artifact: BackupArtifact,
     ) -> Result<RestoreMaterial, BackupCeremonyError> {
@@ -321,6 +344,25 @@ impl NextSetCustodySlot {
         handle: &NextSetKeyHandle,
     ) -> Result<(), NextSetCustodyError> {
         self.custody().destroy(handle).await
+    }
+
+    pub(super) async fn seal_backup(
+        &self,
+        handle: &NextSetKeyHandle,
+        request: BackupRequest,
+    ) -> Result<BackupArtifact, NextSetCustodyError> {
+        self.custody().seal_backup(handle, request).await
+    }
+
+    pub(super) async fn restore(
+        &self,
+        material: RestoreMaterial,
+        expected_commitment: [u8; 32],
+        purpose: RestorePurpose,
+    ) -> Result<NextSetKeyHandle, NextSetCustodyError> {
+        self.custody()
+            .restore(material, expected_commitment, purpose)
+            .await
     }
 
     pub(super) fn custody_kind(&self) -> PreRotationCustodyKind {

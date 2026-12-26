@@ -4,11 +4,14 @@
 
 #![cfg(test)]
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use rand::RngCore;
+use scp_crypto::p256::P256SecretKey;
 use scp_did::{
     CustodyProfile, CustodyType, EntryRole, FixedCommitment, Identifier, KeyCondition, KeyRole,
 };
@@ -71,6 +74,12 @@ struct Rec {
     /// `active_held` before it mints anything.
     hold_active_generate: AtomicBool,
     active_held: Notify,
+    /// A copyable custody's `sign_probe` never returns while set, and
+    /// notifies `probe_held` first.
+    hold_probe: AtomicBool,
+    probe_held: Notify,
+    /// The purpose and expected commitment of each `restore` call.
+    restores: Mutex<Vec<(RestorePurpose, [u8; 32])>>,
 }
 
 impl Rec {
@@ -375,7 +384,7 @@ fn custom_slot(rec: &Arc<Rec>, kind: PreRotationCustodyKind) -> NextSetCustodySl
     })
 }
 
-/// A `Copyable` slot over a recording custody that reports `kind`, with a
+/// A `Copyable` slot over a [`CopyableCustody`] that reports `kind`, with a
 /// ceremony that answers by `mode`.
 fn copyable_slot(
     rec: &Arc<Rec>,
@@ -383,13 +392,205 @@ fn copyable_slot(
     mode: CeremonyMode,
 ) -> NextSetCustodySlot {
     NextSetCustodySlot::copyable(
-        RecordingNextSetCustody {
-            inner: InMemoryNextSetCustody::new(),
+        CopyableCustody::new(rec, kind),
+        TestCeremony {
+            mode,
+            rec: Arc::clone(rec),
+        },
+    )
+}
+
+/// One key a [`CopyableCustody`] holds.
+enum CopyEntry {
+    /// Generated and not sealed: it neither reveals nor signs.
+    Generated(P256SecretKey),
+    /// Sealed: the scalar is wiped and the public key kept.
+    Sealed([u8; 33]),
+    /// Restored under `RestorePurpose::Probe`, and whether its one probe
+    /// signature is spent.
+    Probe(P256SecretKey, bool),
+}
+
+/// A copyable next-set custody under the sealing window of
+/// `09-security-model.md` §9.7.4.1: `seal_backup` emits the scalar as paper
+/// words in hexadecimal and wipes it, `reveal_public_key` before the seal is
+/// refused, and `restore` refuses material whose key's commitment is not
+/// the expected one, unless `ignore_commitment` is set.
+struct CopyableCustody {
+    keys: Mutex<HashMap<u64, CopyEntry>>,
+    next_id: AtomicU64,
+    rec: Arc<Rec>,
+    kind: PreRotationCustodyKind,
+    ignore_commitment: bool,
+}
+
+impl CopyableCustody {
+    fn new(rec: &Arc<Rec>, kind: PreRotationCustodyKind) -> Self {
+        Self {
+            keys: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(0),
             rec: Arc::clone(rec),
             kind,
-        },
-        TestCeremony { mode },
-    )
+            ignore_commitment: false,
+        }
+    }
+
+    fn insert(&self, entry: CopyEntry) -> NextSetKeyHandle {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        lock(&self.keys).insert(id, entry);
+        let handle = NextSetKeyHandle::new(id);
+        lock(&self.rec.next).push(handle);
+        handle
+    }
+}
+
+/// A fresh P-256 key.
+fn fresh_key() -> Result<P256SecretKey, NextSetCustodyError> {
+    let mut scalar = Zeroizing::new([0u8; 32]);
+    for _ in 0..16 {
+        rand::rngs::OsRng
+            .try_fill_bytes(scalar.as_mut())
+            .map_err(|error| NextSetCustodyError::Unavailable(error.to_string()))?;
+        if let Ok(key) = P256SecretKey::from_scalar_bytes(&scalar) {
+            return Ok(key);
+        }
+    }
+    Err(NextSetCustodyError::Unavailable(
+        "no valid scalar".to_owned(),
+    ))
+}
+
+/// Paper words carrying `key`'s scalar in hexadecimal.
+fn words_of(key: &P256SecretKey) -> Zeroizing<String> {
+    Zeroizing::new(hex::encode(*key.to_scalar_bytes()))
+}
+
+impl KeyEventSigner for CopyableCustody {
+    type Member = NextSetKeyHandle;
+
+    async fn sign_change(
+        &self,
+        _member: &NextSetKeyHandle,
+        _change: &SigningChange,
+    ) -> Result<IndexedSignature, KeyEventSignError> {
+        Err(KeyEventSignError::Unsupported(
+            "the test copyable custody signs probes only",
+        ))
+    }
+
+    async fn sign_probe(
+        &self,
+        member: &NextSetKeyHandle,
+        probe: &CustodyProbe,
+    ) -> Result<ProbeSignature, KeyEventSignError> {
+        self.rec.call("sign_probe");
+        if self.rec.hold_probe.load(Ordering::SeqCst) {
+            self.rec.probe_held.notify_one();
+            std::future::pending::<()>().await;
+        }
+        let signed = match lock(&self.keys).get_mut(&member.id()) {
+            Some(CopyEntry::Probe(key, spent)) if !*spent => {
+                *spent = true;
+                scp_crypto::p256::sign_prehash_rfc6979(key, &probe.raw_digest())
+            }
+            _ => return Err(KeyEventSignError::MemberNotFound),
+        };
+        let signature = signed.map_err(|_| KeyEventSignError::Unsupported("signing failed"))?;
+        Ok(ProbeSignature::raw(signature))
+    }
+}
+
+impl NextSetCustody for CopyableCustody {
+    async fn generate(&self) -> Result<NextSetKeyHandle, NextSetCustodyError> {
+        self.rec.call("generate");
+        let handle = self.insert(CopyEntry::Generated(fresh_key()?));
+        self.rec.generated.notify_one();
+        if self.rec.hold_generate.load(Ordering::SeqCst) {
+            self.rec.release.notified().await;
+        }
+        Ok(handle)
+    }
+
+    async fn reveal_public_key(
+        &self,
+        handle: &NextSetKeyHandle,
+    ) -> Result<[u8; 33], NextSetCustodyError> {
+        self.rec.call("reveal_public_key");
+        match lock(&self.keys).get(&handle.id()) {
+            Some(CopyEntry::Sealed(point)) => {
+                *lock(&self.rec.revealed) = Some(*point);
+                Ok(*point)
+            }
+            Some(CopyEntry::Probe(key, _)) => Ok(key.public_key().to_compressed()),
+            Some(CopyEntry::Generated(_)) => {
+                Err(NextSetCustodyError::Unavailable("not sealed".to_owned()))
+            }
+            None => Err(NextSetCustodyError::HandleNotFound),
+        }
+    }
+
+    async fn destroy(&self, handle: &NextSetKeyHandle) -> Result<(), NextSetCustodyError> {
+        self.rec.call("destroy");
+        if self.rec.fail_next_destroy.load(Ordering::SeqCst) {
+            return Err(NextSetCustodyError::Unavailable("injected".to_owned()));
+        }
+        lock(&self.keys)
+            .remove(&handle.id())
+            .ok_or(NextSetCustodyError::HandleNotFound)?;
+        lock(&self.rec.next_destroyed).push(*handle);
+        Ok(())
+    }
+
+    async fn seal_backup(
+        &self,
+        handle: &NextSetKeyHandle,
+        request: BackupRequest,
+    ) -> Result<BackupArtifact, NextSetCustodyError> {
+        self.rec.call("seal_backup");
+        if !matches!(request, BackupRequest::Paper) {
+            return Err(NextSetCustodyError::MethodNotOffered);
+        }
+        let (point, words) = match lock(&self.keys).get(&handle.id()) {
+            Some(CopyEntry::Generated(key)) => (key.public_key().to_compressed(), words_of(key)),
+            Some(_) => {
+                return Err(NextSetCustodyError::Unavailable(
+                    "sealed already".to_owned(),
+                ));
+            }
+            None => return Err(NextSetCustodyError::HandleNotFound),
+        };
+        // The seal wipes the scalar and keeps the public key.
+        lock(&self.keys).insert(handle.id(), CopyEntry::Sealed(point));
+        Ok(BackupArtifact::Paper { words })
+    }
+
+    async fn restore(
+        &self,
+        material: RestoreMaterial,
+        expected_commitment: [u8; 32],
+        purpose: RestorePurpose,
+    ) -> Result<NextSetKeyHandle, NextSetCustodyError> {
+        self.rec.call("restore");
+        lock(&self.rec.restores).push((purpose, expected_commitment));
+        let RestoreMaterial::Paper { words } = material else {
+            return Err(NextSetCustodyError::MethodNotOffered);
+        };
+        let mut scalar = Zeroizing::new([0u8; 32]);
+        hex::decode_to_slice(words.as_bytes(), scalar.as_mut())
+            .map_err(|_| NextSetCustodyError::Unavailable("words".to_owned()))?;
+        let key = P256SecretKey::from_scalar_bytes(&scalar)
+            .map_err(|_| NextSetCustodyError::Unavailable("scalar".to_owned()))?;
+        if !self.ignore_commitment
+            && prerotation_commitment(&key.public_key().to_compressed()) != expected_commitment
+        {
+            return Err(NextSetCustodyError::Unavailable("commitment".to_owned()));
+        }
+        Ok(self.insert(CopyEntry::Probe(key, false)))
+    }
+
+    fn custody_kind(&self) -> PreRotationCustodyKind {
+        self.kind
+    }
 }
 
 /// How a [`TestCeremony`] answers `hand_over`.
@@ -397,11 +598,17 @@ fn copyable_slot(
 enum CeremonyMode {
     /// Returns the material the artifact carries.
     Returns,
+    /// The host's user declines.
+    Declines,
+    /// Returns the paper words of another key.
+    OtherKey,
 }
 
-/// A host ceremony that keeps the paper words the custody sealed.
+/// A host ceremony that keeps the paper words the custody sealed, and
+/// records its `hand_over` call.
 struct TestCeremony {
     mode: CeremonyMode,
+    rec: Arc<Rec>,
 }
 
 impl BackupCeremony for TestCeremony {
@@ -413,7 +620,16 @@ impl BackupCeremony for TestCeremony {
         &self,
         artifact: BackupArtifact,
     ) -> Result<RestoreMaterial, BackupCeremonyError> {
+        self.rec.call("hand_over");
         match (&self.mode, artifact) {
+            (CeremonyMode::Declines, _) => Err(BackupCeremonyError::Declined),
+            (CeremonyMode::OtherKey, _) => {
+                let other =
+                    fresh_key().map_err(|error| BackupCeremonyError::Failed(error.to_string()))?;
+                Ok(RestoreMaterial::Paper {
+                    words: words_of(&other),
+                })
+            }
             (CeremonyMode::Returns, BackupArtifact::Paper { words }) => {
                 Ok(RestoreMaterial::Paper { words })
             }
@@ -2508,5 +2724,146 @@ async fn a_threshold_of_two_over_three_reaches_the_preimage() -> TestResult {
     let fixed = commitment_list(&pending)?;
     assert_eq!(fixed.commitments.len(), 3);
     assert_eq!(fixed.next_threshold, 2);
+    Ok(())
+}
+
+/// A Headless config over a floor member recording into `floor` and a
+/// copyable member, kind `EncryptedOfflineBackup`, in slot `copyable`, at
+/// threshold 2.
+fn floor_and_copyable(
+    keys: &Arc<Rec>,
+    floor: &Arc<Rec>,
+    copyable: NextSetCustodySlot,
+) -> IdentityConfig<Store> {
+    let set = vec![
+        member(floor, PreRotationCustodyKind::IndependentPrincipalBackend),
+        copyable,
+    ];
+    set_config(keys, set, 2, CustodyProfile::Headless)
+}
+
+// SCP-391 criterion 5: the copyable member seals, reveals its sealed key,
+// hands the artifact to the host, restores it under `Probe` against the
+// sealed key's commitment, probes the restored handle and destroys it.
+#[tokio::test]
+async fn a_copyable_member_runs_the_ceremony_in_order() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let floor = Arc::new(Rec::default());
+    let copy = Arc::new(Rec::default());
+    let slot = copyable_slot(
+        &copy,
+        PreRotationCustodyKind::EncryptedOfflineBackup,
+        CeremonyMode::Returns,
+    );
+    let config = floor_and_copyable(&keys, &floor, slot);
+    let store = config.persistence.clone();
+    let (identity, pending) = created(config).await?;
+    assert_eq!(
+        copy.calls(),
+        [
+            "generate",
+            "seal_backup",
+            "reveal_public_key",
+            "hand_over",
+            "restore",
+            "sign_probe",
+            "destroy",
+        ]
+    );
+    let fixed = commitment_list(&pending)?;
+    assert_eq!(
+        *lock(&copy.restores),
+        [(RestorePurpose::Probe, fixed.commitments[1].commitment)]
+    );
+    let minted = lock(&copy.next).clone();
+    assert_eq!(minted.len(), 2, "the generated and the probe handle");
+    assert_eq!(*lock(&copy.next_destroyed), [minted[1]]);
+    assert_eq!(copy.live_next(), 1, "the generated key alone stays live");
+    let record = read_device_record(&store, identity.identifier())
+        .await?
+        .ok_or("no device record")?;
+    assert_eq!(record.next[1].member, 1);
+    assert_eq!(record.next[1].handle, minted[0]);
+    assert_eq!(record.next[1].commitment, fixed.commitments[1].commitment);
+    Ok(())
+}
+
+/// Runs `create` over a floor member and the copyable `slot`, expecting
+/// `expected` with no key left live and no record left behind.
+async fn copyable_refusal(
+    copy: &Arc<Rec>,
+    slot: NextSetCustodySlot,
+    expected: IdentityError,
+) -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let floor = Arc::new(Rec::default());
+    let config = floor_and_copyable(&keys, &floor, slot);
+    let store = config.persistence.clone();
+    let error = Identity::create(config, one_root())
+        .await
+        .err()
+        .ok_or("create succeeded")?;
+    assert_eq!(error.error, expected);
+    assert!(error.cleanup.is_none(), "{:?}", error.cleanup);
+    assert_eq!(floor.live_next() + copy.live_next() + keys.live(), 0);
+    assert_eq!(floor.count("generate"), 1);
+    assert_eq!(keys.generate_calls(), 0);
+    assert!(records(&store).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 5: a declined ceremony gives 1134 and destroys both
+// members.
+#[tokio::test]
+async fn a_declined_ceremony_gives_1134_and_no_live_key() -> TestResult {
+    let copy = Arc::new(Rec::default());
+    let slot = copyable_slot(
+        &copy,
+        PreRotationCustodyKind::PaperBackupBip39,
+        CeremonyMode::Declines,
+    );
+    copyable_refusal(&copy, slot, IdentityError::BackupNotConfirmed { member: 1 }).await?;
+    assert_eq!(copy.count("restore"), 0);
+    assert_eq!(
+        IdentityError::BackupNotConfirmed { member: 1 }.code(),
+        "SCP-IDENT-1134"
+    );
+    Ok(())
+}
+
+// SCP-391 criterion 5: material of another key fails the commitment check
+// in `restore`, which gives 1134.
+#[tokio::test]
+async fn material_of_another_key_gives_1134_and_no_live_key() -> TestResult {
+    let copy = Arc::new(Rec::default());
+    let slot = copyable_slot(
+        &copy,
+        PreRotationCustodyKind::ShamirSecretSharing,
+        CeremonyMode::OtherKey,
+    );
+    copyable_refusal(&copy, slot, IdentityError::BackupNotConfirmed { member: 1 }).await?;
+    assert_eq!(copy.count("restore"), 1);
+    assert_eq!(copy.count("sign_probe"), 0);
+    Ok(())
+}
+
+// SCP-391 criterion 5: a custody whose `restore` skips the commitment check
+// returns another key, and the probe, verified against the member's own
+// public key, catches it.
+#[tokio::test]
+async fn a_restore_that_ignores_the_commitment_is_caught_by_the_probe() -> TestResult {
+    let copy = Arc::new(Rec::default());
+    let mut custody = CopyableCustody::new(&copy, PreRotationCustodyKind::EncryptedOfflineBackup);
+    custody.ignore_commitment = true;
+    let slot = NextSetCustodySlot::copyable(
+        custody,
+        TestCeremony {
+            mode: CeremonyMode::OtherKey,
+            rec: Arc::clone(&copy),
+        },
+    );
+    copyable_refusal(&copy, slot, IdentityError::CustodySigningFailed).await?;
+    assert_eq!(copy.count("sign_probe"), 1);
+    assert_eq!(lock(&copy.next).len(), 2, "the probe handle was minted");
     Ok(())
 }

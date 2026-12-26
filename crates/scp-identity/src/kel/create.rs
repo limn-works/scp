@@ -29,6 +29,7 @@ use scp_kel::{
 };
 use scp_platform::{
     EncryptedStorage, KeyHandle, KeyType, NextSetKeyHandle, PreRotationCustodyKind, PublicKey,
+    RestorePurpose,
 };
 
 use super::abandon::{abandon_composition, destroy_keys};
@@ -40,7 +41,7 @@ use super::device_record::{
     DeviceRecord, EventRef, NextSetEntry, read_device_record, write_device_record,
 };
 use super::error::{CleanupFailure, CreateError, UndestroyedKey};
-use super::slot::{KeyCustodySlot, NextSetCustodySlot};
+use super::slot::{ErasedBackupCeremony, KeyCustodySlot, NextSetCustodySlot};
 use super::unfinished::KeptComposition;
 use super::{Identity, IdentityConfig, IdentityError, ScpIdentity};
 
@@ -177,7 +178,11 @@ impl<S: EncryptedStorage + Clone + 'static> Identity<S> {
     ///   fails R2 or R3's check order.
     /// - [`IdentityError::CustodySigningFailed`] where a custody fails to
     ///   generate, reveal or probe a key, or a member's probe signature does
-    ///   not verify against that member's public key.
+    ///   not verify against that member's public key, or a copyable member's
+    ///   probe handle is not destroyed.
+    /// - [`IdentityError::BackupNotConfirmed`] where a copyable member's
+    ///   `seal_backup` fails, its ceremony returns no material, or `restore`
+    ///   refuses the material.
     /// - [`IdentityError::PersistFailed`] where a record cannot be written,
     ///   the creation record is gone because `abandon_unfinished` abandoned
     ///   the creation, a device record already exists for the identifier,
@@ -445,6 +450,20 @@ impl Minted {
             .map(|(_, handle)| UndestroyedKey::NextSetMember(handle))
             .chain(self.keys.iter().copied().map(UndestroyedKey::Key))
             .collect()
+    }
+
+    /// Names `probe` as `member`'s probe handle. The member's generated
+    /// handle is always named first; were it absent, the probe handle is
+    /// named as the member's only handle, so no minted handle goes unnamed.
+    fn note_probe(&mut self, member: u8, probe: NextSetKeyHandle) {
+        match self.next.iter_mut().find(|entry| entry.member == member) {
+            Some(entry) => entry.probe = Some(probe),
+            None => self.next.push(MemberHandles {
+                member,
+                generated: probe,
+                probe: None,
+            }),
+        }
     }
 
     /// Every next-set handle minted so far, with its member index.
@@ -753,18 +772,91 @@ async fn mint_member<S: EncryptedStorage + Clone>(
         });
     })
     .await?;
-    let point = slot
-        .reveal_public_key(&handle)
+    let point = match slot.ceremony() {
+        None => {
+            let point = reveal_member(slot, &handle).await?;
+            probe_member(slot, &handle, &point).await?;
+            point
+        }
+        Some(ceremony) => {
+            confirm_copyable(config, creation, shared, slot, ceremony, member, handle).await?
+        }
+    };
+    Ok((handle, point))
+}
+
+/// The public key of a next-set member.
+async fn reveal_member(
+    slot: &NextSetCustodySlot,
+    handle: &NextSetKeyHandle,
+) -> Result<[u8; 33], IdentityError> {
+    slot.reveal_public_key(handle)
         .await
-        .map_err(|error| custody_failed("revealing a next-set member", &error))?;
+        .map_err(|error| custody_failed("revealing a next-set member", &error))
+}
+
+/// Has `handle` sign a fresh `CustodyProbe` and verifies the signature
+/// against `point`, the member's public key (§9.7.4.1 item 5, step (d)).
+async fn probe_member(
+    slot: &NextSetCustodySlot,
+    handle: &NextSetKeyHandle,
+    point: &[u8; 33],
+) -> Result<(), IdentityError> {
     let probe =
         CustodyProbe::fresh().map_err(|error| custody_failed("drawing the probe nonce", &error))?;
-    slot.sign_probe(&handle, &probe)
+    slot.sign_probe(handle, &probe)
         .await
         .map_err(|error| custody_failed("signing the reachability probe", &error))?
-        .verify(&probe, &point)
-        .map_err(|error| custody_failed("verifying the reachability probe", &error))?;
-    Ok((handle, point))
+        .verify(&probe, point)
+        .map_err(|error| custody_failed("verifying the reachability probe", &error))
+}
+
+/// Steps (c) and (d) of §9.7.4.1 item 5 for a copyable member: seals the
+/// key, hands the artifact to the host, restores what the host kept under
+/// `RestorePurpose::Probe` against the sealed key's commitment, names the
+/// probe handle in the creation record, has it sign a probe that verifies
+/// against the member's public key, and destroys it. Returns the member's
+/// public key.
+async fn confirm_copyable<S: EncryptedStorage + Clone>(
+    config: &IdentityConfig<S>,
+    creation: CreationId,
+    shared: &SharedMinted,
+    slot: &NextSetCustodySlot,
+    ceremony: &ErasedBackupCeremony,
+    member: u8,
+    handle: NextSetKeyHandle,
+) -> Result<[u8; 33], IdentityError> {
+    let not_confirmed = |what: &str, error: &dyn std::fmt::Display| {
+        tracing::error!(member, what, %error, "a copyable member's backup was not confirmed");
+        IdentityError::BackupNotConfirmed { member }
+    };
+    let artifact = slot
+        .seal_backup(&handle, ceremony.request())
+        .await
+        .map_err(|error| not_confirmed("sealing", &error))?;
+    // A sealed key keeps its public key (§9.7.4.1, "The sealing window").
+    let point = reveal_member(slot, &handle).await?;
+    let material = ceremony
+        .hand_over(artifact)
+        .await
+        .map_err(|error| not_confirmed("the host ceremony", &error))?;
+    let probe = slot
+        .restore(
+            material,
+            prerotation_commitment(&point),
+            RestorePurpose::Probe,
+        )
+        .await
+        .map_err(|error| not_confirmed("restoring the probe handle", &error))?;
+    note_minted(config, creation, shared, |minted| {
+        minted.note_probe(member, probe);
+    })
+    .await?;
+    probe_member(slot, &probe, &point).await?;
+    slot.destroy(&probe)
+        .await
+        .map_err(|error| custody_failed("destroying the probe handle", &error))?;
+    Ok(point)
 }
 
 /// The inputs of an inception preimage.
