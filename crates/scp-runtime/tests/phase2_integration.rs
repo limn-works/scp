@@ -286,7 +286,10 @@ async fn phase2_end_to_end_integration() {
     };
 
     // Create the context handle (starts in Creating state).
-    let context = ContextHandle::new(context_id.to_owned(), params.clone());
+    let context = ContextHandle::new(
+        context_id.to_owned(),
+        scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+    );
     assert_eq!(context.state(), ContextState::Creating);
 
     // Transition to Active (MLS group formation is complete).

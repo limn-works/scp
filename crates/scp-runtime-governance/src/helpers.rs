@@ -7766,11 +7766,12 @@ mod commit_broadcast_retry_tests {
         let mut state = fresh_state();
         state.handle = scp_runtime_core::context::ContextHandle::new(
             ctx_hex(),
-            ContextParams {
+            scp_protocol::context::GenesisParams::encode(&ContextParams {
                 promotion_policy: PromotionPolicy::Promotable,
                 ttl: Some(std::time::Duration::from_secs(500)),
                 ..ContextParams::for_test()
-            },
+            })
+            .expect("genesis c"),
         );
         state
             .handle
@@ -7888,11 +7889,12 @@ mod commit_broadcast_retry_tests {
             let mut state = fresh_state();
             state.handle = ContextHandle::new(
                 ctx_hex(),
-                ContextParams {
+                scp_protocol::context::GenesisParams::encode(&ContextParams {
                     ceiling: full_ceiling(),
                     governance,
                     ..ContextParams::for_test()
-                },
+                })
+                .expect("genesis c"),
             );
             state
                 .handle
@@ -8526,7 +8528,10 @@ mod commit_broadcast_retry_tests {
             if let GovernanceModelConfig::Threshold { threshold, .. } = &params.governance {
                 state.governance_mut().class_s.threshold_value = *threshold;
             }
-            state.handle = ContextHandle::new(ctx_hex(), params);
+            state.handle = ContextHandle::new(
+                ctx_hex(),
+                scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+            );
             state
                 .handle
                 .transition_to(&ContextState::Active)

@@ -241,7 +241,7 @@ async fn supervisor_send_emits_stripped_message_sent_to_subscriber() {
     // Drive a real send. This is the producer: the actor emits a MessageSent
     // ContextEvent (payload stripped) onto the broadcast channel.
     let plaintext = b"super secret plaintext that must never cross the channel";
-    let send_handle = ContextHandle::new(ctx_id.to_owned(), handle.params().clone());
+    let send_handle = ContextHandle::new(ctx_id.to_owned(), handle.genesis().clone());
     supervisor
         .send_message(
             send_handle.context_id(),
@@ -331,7 +331,7 @@ async fn supervisor_leave_emits_member_left_audit_event_to_subscriber() {
     // Drive a real leave: alice (the creator, and sole member) leaves her own
     // context. This is the producer — the actor emits a MemberLeft audit event
     // onto the broadcast channel.
-    let leave_handle = ContextHandle::new(ctx_id.to_owned(), handle.params().clone());
+    let leave_handle = ContextHandle::new(ctx_id.to_owned(), handle.genesis().clone());
     supervisor
         .leave_context(leave_handle.context_id(), &alice(), &alice())
         .await

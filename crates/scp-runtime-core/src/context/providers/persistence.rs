@@ -169,7 +169,10 @@ mod tests {
             context_id: context_id.to_owned(),
             creation_timestamp_secs: 1_700_000_000,
             state: ContextState::Active,
-            context_params: ContextParams::for_test(),
+            context_params:
+                scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                    .expect("genesis c"),
+            governed_params: crate::context::GovernedParams::of(&ContextParams::for_test()),
             membership: MembershipState::default(),
             role_state,
             event_log_merkle_root: [0u8; 32],

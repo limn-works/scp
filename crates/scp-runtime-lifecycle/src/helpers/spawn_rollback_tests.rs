@@ -56,7 +56,9 @@ fn import_test_snapshot(
         context_id: context_id.to_owned(),
         creation_timestamp_secs: 1_700_000_000,
         state: ContextState::Active,
-        context_params,
+        governed_params: scp_runtime_core::context::GovernedParams::of(&context_params),
+        context_params: scp_protocol::context::GenesisParams::encode(&context_params)
+            .expect("genesis c"),
         membership: MembershipState::new(),
         role_state,
         event_log_merkle_root: [0u8; 32],

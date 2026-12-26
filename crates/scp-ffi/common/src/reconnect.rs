@@ -1527,6 +1527,7 @@ pub const fn delivery_reached_verdict(error: &ContextError) -> bool {
         | ContextError::CeilingImmutable
         | ContextError::CeilingRequired(_)
         | ContextError::GenesisOutletsUnsupported { .. }
+        | ContextError::GenesisParamsRefused(_)
         | ContextError::ContextNotActive
         | ContextError::ContextClosed
         | ContextError::ContextExpired

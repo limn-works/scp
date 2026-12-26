@@ -1221,7 +1221,8 @@ async fn application_layer_demo() {
     // runtime-unit invoke tests).
     let outlet_handle = ContextHandle::new(
         outlet_ctx.to_owned(),
-        ContextParams::for_test_by(&alice.did),
+        scp_protocol::context::GenesisParams::encode(&ContextParams::for_test_by(&alice.did))
+            .expect("genesis c"),
     );
     outlet_handle.transition_to(&ContextState::Active).unwrap();
 

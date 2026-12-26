@@ -795,10 +795,11 @@ mod tests {
             PerContextState::new_for_test_encrypted([0x31; 32], T0, scp_did::DID(LOCAL.to_owned()));
         state.handle = crate::context::ContextHandle::new(
             state.handle.context_id().to_owned(),
-            scp_protocol::context::ContextParams {
+            scp_protocol::context::GenesisParams::encode(&scp_protocol::context::ContextParams {
                 pseudonym_rotation: policy,
                 ..scp_protocol::context::ContextParams::for_test()
-            },
+            })
+            .expect("genesis c"),
         );
         state.creation_timestamp_secs = T0;
         state.routing.set_local_pseudonym([9; 32]);

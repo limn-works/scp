@@ -1145,6 +1145,13 @@ pub(crate) async fn create_context(
 
     // 1. Validate ContextParams (including template validation).
     validate_params(&params)?;
+    // The creator writes `c` here, once, before any effect (spec 05
+    // §5.12.3.5); every later holder carries these bytes and none re-encodes
+    // them.
+    let genesis =
+        scp_protocol::context::GenesisParams::encode(&params).map_err(ContextError::from)?;
+    // From here the creator reads the value `c` holds, as every joiner does.
+    let params = genesis.params().clone();
 
     // 2. Validate the creator's identity and signing key accessibility.
     crypto.validate_creator_identity()?;
@@ -1163,7 +1170,7 @@ pub(crate) async fn create_context(
 
     // Step 1: Create the handle in `Creating` state. `context_id` is cloned so
     // it remains available to build the `scp_context_params` extension below.
-    let handle = ContextHandle::new(context_id.clone(), params.clone());
+    let handle = ContextHandle::new(context_id.clone(), genesis);
 
     // Step 2: Birth the per-context crypto as OWNED material.
     //

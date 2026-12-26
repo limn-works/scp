@@ -3721,7 +3721,10 @@ mod tests {
         // exercise teardown transition the handle to a non-Active state.
         let context_handle = ContextHandle::new(
             "ctx-test".to_owned(),
-            scp_protocol::context::ContextParams::for_test(),
+            scp_protocol::context::GenesisParams::encode(
+                &scp_protocol::context::ContextParams::for_test(),
+            )
+            .expect("genesis c"),
         );
         Arc::new(RwLock::new(SharedSessionState {
             credit,
@@ -3988,7 +3991,10 @@ mod tests {
         let origin_admission = Arc::new(RwLock::new(OriginAdmissionTracker::new()));
         let context_handle = ContextHandle::new(
             "ctx-test".to_owned(),
-            scp_protocol::context::ContextParams::for_test(),
+            scp_protocol::context::GenesisParams::encode(
+                &scp_protocol::context::ContextParams::for_test(),
+            )
+            .expect("genesis c"),
         );
         let state = Arc::new(RwLock::new(SharedSessionState {
             credit,

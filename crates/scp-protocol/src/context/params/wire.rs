@@ -313,6 +313,75 @@ impl ContextParams {
     }
 }
 
+/// A context's genesis parameters together with the bytes `c` they were
+/// read from or written as (spec 05 §5.12.3.5).
+///
+/// Every holder of a context's genesis parameters after creation (the
+/// invitation bundle, the context handle and the persisted snapshot) holds
+/// this type, so `params_hash` is SHA-256 of the bytes a reader received and
+/// no path re-encodes a parsed value. Its serde form is `c` itself, and its
+/// deserializer runs [`ContextParams::from_wire`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenesisParams {
+    c: Vec<u8>,
+    params: ContextParams,
+}
+
+impl GenesisParams {
+    /// Reads `c` (spec 05 §5.12.3.5 "Acceptance").
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ContextParamsWireError`] of the first check `c` fails.
+    pub fn from_wire(c: Vec<u8>) -> WireResult<Self> {
+        let params = ContextParams::from_wire(&c)?;
+        Ok(Self { c, params })
+    }
+
+    /// Writes `params` as `c`: the creator's one encoding of a context's
+    /// genesis parameters. The held value is the one `c` parses to, so the
+    /// creator and every joiner hold equal values.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`ContextParamsWireError`] of [`ContextParams::to_wire`].
+    pub fn encode(params: &ContextParams) -> WireResult<Self> {
+        Self::from_wire(params.to_wire()?)
+    }
+
+    /// The bytes `c`.
+    #[must_use]
+    pub fn c(&self) -> &[u8] {
+        &self.c
+    }
+
+    /// The parameters `c` holds.
+    #[must_use]
+    pub const fn params(&self) -> &ContextParams {
+        &self.params
+    }
+
+    /// `params_hash`, SHA-256(`c`) (spec 05 §5.12.3.5, §5.16.6 check 1).
+    #[must_use]
+    pub fn params_hash(&self) -> [u8; 32] {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(&self.c).into()
+    }
+}
+
+impl Serialize for GenesisParams {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.c)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for GenesisParams {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let c = serde_bytes::ByteBuf::deserialize(deserializer)?.into_vec();
+        Self::from_wire(c).map_err(serde::de::Error::custom)
+    }
+}
+
 /// The identifier string of a template in `c` (spec 05 §5.12.1).
 const fn template_wire_name(template: TemplateId) -> &'static str {
     match template {

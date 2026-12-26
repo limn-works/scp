@@ -78,6 +78,14 @@ const STATE_SRC: &str =
 const SUPERVISOR_SRC: &str =
     include_str!("../../../../crates/scp-runtime-core/src/context/supervisor/supervisor.rs");
 
+// RCTX-003: the invitation bundle carries the context's genesis bytes `c` and
+// its `genesis_params_hash` is SHA-256(`c`), the `params_hash` a joiner checks
+// (`05-contexts.md` §5.12.3.5, §5.16.6 check 1).
+const INVITATION_BUNDLE_SRC: &str =
+    include_str!("../../../../crates/scp-protocol/src/context/invitation_bundle.rs");
+const CONTEXT_PARAMS_WIRE_SRC: &str =
+    include_str!("../../../../crates/scp-protocol/src/context/params/wire.rs");
+
 // SCP-006 `Identity::create` and `Identity::abandon_pending`
 // (`03-identity.md` §3.10.10; `09-security-model.md` §9.7.4.1 items 3 to 5,
 // §9.7.4.2 R10). `create` runs its refusals synchronously and hands the keyed
@@ -10293,5 +10301,48 @@ fn execute_reset_member_appends_a_member_reset_payload() {
     assert!(
         !body.contains(".append_context_event("),
         "execute_reset_member must never append MemberReset without its payload"
+    );
+}
+
+/// The invitation hash reads SHA-256 of the stored bytes `c`, never a hash of
+/// a re-encoded value, and `invite_member` puts the context's own `c` and its
+/// stored metadata key into the bundle (`05-contexts.md` §5.12.3.5, §5.16.6
+/// check 1; RCTX-003).
+#[test]
+fn invitation_bundle_hash_reads_sha256_of_stored_c() {
+    let signing = inherent_method_body(
+        INVITATION_BUNDLE_SRC,
+        "InvitationBundle",
+        "invitation_bundle_signing_hash",
+    );
+    assert!(
+        signing.contains("self.context_params.params_hash()"),
+        "the bundle's genesis_params_hash must be GenesisParams::params_hash"
+    );
+    assert!(
+        !signing.contains("jcs_sha256(&self.context_params"),
+        "the bundle must not hash a re-encoded ContextParams"
+    );
+    let params_hash = inherent_method_body(CONTEXT_PARAMS_WIRE_SRC, "GenesisParams", "params_hash");
+    assert!(
+        params_hash.contains("Sha256::digest(&self.c)"),
+        "params_hash must be SHA-256 of the stored bytes c"
+    );
+    let invite = inherent_method_body(SUPERVISOR_SRC, "Supervisor", "invite_member");
+    assert!(
+        invite.contains(".genesis_params(&context_id)"),
+        "invite_member must read the context's genesis c"
+    );
+    assert!(
+        invite.contains("context_params: genesis,"),
+        "invite_member must put the context's own c into the bundle"
+    );
+    assert!(
+        invite.contains("genesis.params().context_metadata_key"),
+        "invite_member must send the stored context_metadata_key"
+    );
+    assert!(
+        !invite.contains("OsRng"),
+        "invite_member must not draw a fresh metadata key per invitation"
     );
 }

@@ -2671,6 +2671,14 @@ pub enum QueriesCommand {
             Result<Option<scp_protocol::context::roles::RoleAssignment>, ContextError>,
         >,
     },
+    /// The context's genesis parameters with their bytes `c` (spec 05
+    /// §5.12.3.5), which an invitation bundle carries unchanged.
+    GenesisParams {
+        /// Context identifier string.
+        context_id: String,
+        /// Oneshot reply channel. `Ok(None)` iff the context is unknown.
+        reply: oneshot::Sender<Result<Option<scp_protocol::context::GenesisParams>, ContextError>>,
+    },
     /// Configured `ContextParams`.
     ContextParams {
         /// Context identifier string.

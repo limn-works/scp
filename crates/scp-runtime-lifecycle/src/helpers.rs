@@ -2085,14 +2085,15 @@ pub async fn import_context(
     // on imported snapshots and rejects with the canonical SCP-CTX-2092
     // envelope so SDK callers can detect structural rejection by `.code`
     // rather than message body.
+    let current_params = export.snapshot.current_params();
     crate::logic::validate_consequence_rules_for_import(
         &export.snapshot.consequence_rules,
-        &export.snapshot.context_params,
+        &current_params,
     )?;
     // The imported params pass every check that reads only `ContextParams`
     // (`params_validation::validate_params`, the template check excepted),
     // with the same SCP-CTX-2092 refusal.
-    crate::logic::validate_context_params_for_import(&export.snapshot.context_params)?;
+    crate::logic::validate_context_params_for_import(&current_params)?;
 
     // The role state is rebuilt from the record and the snapshot's genesis
     // params, which refuses a record naming another context, a ceiling that
@@ -2136,7 +2137,7 @@ pub async fn import_context(
     // rather than accepting it and degrading the routing axis. All three bridges
     // therefore fail import on a broadcast export identically (by `.code`).
     if matches!(
-        export.snapshot.context_params.mode,
+        export.snapshot.context_params.params().mode,
         scp_protocol::context::params::ContextMode::Broadcast
     ) {
         return Err(ContextError::ImportRejected {
@@ -2195,7 +2196,7 @@ pub async fn import_context(
             imported_crypto,
             &context_id,
             export.snapshot.role_state.creator_did.as_str(),
-            &export.snapshot.context_params,
+            export.snapshot.context_params.params(),
             deps.clock.now_secs(),
             export.snapshot.creation_timestamp_secs,
             "context import",
@@ -2277,7 +2278,13 @@ pub async fn import_context(
     .await?;
 
     // 4. Reconstruct the ContextHandle.
-    let handle = ContextHandle::new(context_id.clone(), export.snapshot.context_params.clone());
+    // The snapshot's genesis bytes `c`, which its decode read with
+    // `ContextParams::from_wire`, and the values governance changed since.
+    let handle = ContextHandle::restored(
+        context_id.clone(),
+        export.snapshot.context_params.clone(),
+        &export.snapshot.governed_params,
+    );
 
     // Transition to the state from the snapshot.
     match &export.snapshot.state {
@@ -2909,15 +2916,17 @@ pub async fn restore_context(
     // gate through `RestoredEventLogGuard` (spec section 17.3, "Event log
     // write failures").
 
-    validate_consequence_rules_for_import(
-        &ctx_snapshot.consequence_rules,
-        &ctx_snapshot.context_params,
-    )?;
-    validate_context_params_for_import(&ctx_snapshot.context_params)?;
+    let current_params = ctx_snapshot.current_params();
+    validate_consequence_rules_for_import(&ctx_snapshot.consequence_rules, &current_params)?;
+    validate_context_params_for_import(&current_params)?;
 
     // The actor's handle carries the snapshot's params, the one authoritative
     // copy; no caller supplies params to a restore.
-    let handle = ContextHandle::new(context_id.to_owned(), ctx_snapshot.context_params.clone());
+    let handle = ContextHandle::restored(
+        context_id.to_owned(),
+        ctx_snapshot.context_params.clone(),
+        &ctx_snapshot.governed_params,
+    );
     handle.transition_to(&scp_protocol::context::ContextState::Active)?;
 
     // The role state is rebuilt from the record and the snapshot's genesis
@@ -2981,7 +2990,7 @@ pub async fn restore_context(
             restored_crypto,
             context_id,
             ctx_snapshot.role_state.creator_did.as_str(),
-            &ctx_snapshot.context_params,
+            ctx_snapshot.context_params.params(),
             deps.clock.now_secs(),
             ctx_snapshot.creation_timestamp_secs,
             "context restore",
@@ -3881,7 +3890,10 @@ mod restore_reconcile_tests {
                 1_700_000_000,
                 owner.clone(),
             );
-        state.handle = ContextHandle::new(ctx_id.clone(), params.clone());
+        state.handle = ContextHandle::new(
+            ctx_id.clone(),
+            scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+        );
         state
             .handle
             .transition_to(&scp_protocol::context::ContextState::Active)
@@ -5562,7 +5574,7 @@ mod restore_reconcile_tests {
             .transition_to(&scp_protocol::context::ContextState::Active)
             .unwrap();
 
-        let handle = ContextHandle::new(context_id.clone(), state.handle.params().clone());
+        let handle = ContextHandle::new(context_id.clone(), state.handle.genesis().clone());
         handle
             .transition_to(&scp_protocol::context::ContextState::Active)
             .unwrap();
@@ -5638,7 +5650,7 @@ mod restore_reconcile_tests {
             .transition_to(&scp_protocol::context::ContextState::Active)
             .unwrap();
 
-        let handle = ContextHandle::new(context_id.clone(), state.handle.params().clone());
+        let handle = ContextHandle::new(context_id.clone(), state.handle.genesis().clone());
         handle
             .transition_to(&scp_protocol::context::ContextState::Active)
             .unwrap();
@@ -5711,7 +5723,7 @@ mod restore_reconcile_tests {
                 .unwrap()
                 .get(ctx_id)
                 .expect("the context is persisted")
-                .context_params
+                .governed_params
                 .pseudonym_rotation
         };
         let live = || async {
