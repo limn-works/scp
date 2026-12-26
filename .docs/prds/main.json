@@ -14179,7 +14179,8 @@
         "crates/scp-identity/src/relay_querier.rs",
         "crates/scp-transport/src/native/relay_querier.rs",
         "crates/scp-transport/src/native/relay_publisher.rs",
-        "crates/scp-transport/src/config.rs"
+        "crates/scp-transport/src/config.rs",
+        "crates/scp-node/src/public_records/admission.rs"
       ],
       "description": "`IdentityBackend` is sealed, and `NodeNetwork` is its one implementation (`03-identity.md` §3.10.10). The network starts from `NODE_LIST_POINTER {genesis_hash, bootstrap, min_list_sequence}` (`09-security-model.md` §9.6.4), fetches the node-list record, and accepts it in the three steps of §9.6.3: commitment, operators and signatures, order and adoption. `NodeClient` speaks the frames spec 10 §10.4.1 lists. The relay-era resolution types this replaces, which the withdrawn SCP-RELAYRES stories shipped, are deleted with their tests. Renaming the `scp-relay-client` crate and its wire types belongs to the relay crate deletion (context-operation plan D8); this story extends the wire types in place. Node backend execution plan code PR C6. Its former criteria on the `scp:nls:` per-operator branch bound and on bytes past the last `record_sig` are SCP-399's, which builds and tests them.",
       "acceptanceCriteria": [
@@ -14194,7 +14195,8 @@
         "The node-list acceptance logic this story builds compiles for `wasm32-unknown-unknown`, takes every node query through a port that the native transport and a browser transport each implement, and pulls in no `tokio` with the \"full\" feature set: a CI wasm job runs `cargo check --target wasm32-unknown-unknown` on the crate that holds the logic, and a `cargo tree` test on that crate for the wasm32 target shows no `tokio` \"full\" feature and no `mio`",
         "`git grep -e TransportRelayQuerier -e RealMultiRelayQuerier -e TransportRelayPublisher -e DefaultRelayResolver -e FALLBACK_RELAYS -e SCP-RELAYRES -- crates bindings` prints nothing, and the tests of those types are deleted with them",
         "No `unwrap()` or `expect()` in library code",
-        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+        "CI-feature `cargo clippy` over the touched crates and their tests passes",
+        "Node admission of a node-list record calls the same `09-security-model.md` §9.6.3 step-2 function a reader calls, with the chains the node retains as its state, and that function verifies first the assignments the frame's `record_sig`s name; `crates/scp-node/src/public_records/admission.rs` holds no threshold count and no assignment loop of its own: one test each that a copy whose signers include a host key no longer `Current` does not displace the record at the previous sequence, that a frame whose carried assignment is not its operator's current assignment is refused, and that a frame carrying `n − t` copied honest assignments and `t` forged ones is refused after one key-event log read"
       ],
       "actionItems": [
         "Seal `IdentityBackend` in `crates/scp-identity/src/backend.rs` and add `NodeNetwork` under `crates/scp-identity/src/network/`.",
