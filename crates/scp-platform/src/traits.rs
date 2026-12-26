@@ -1701,7 +1701,10 @@ pub enum RestorePurpose {
     /// `sign_change` with `KeyEventSignError::NotRestored` from the moment
     /// `restore` returns, and answers exactly one `sign_probe`; the custody
     /// wipes the restored scalar as soon as that probe's signature returns,
-    /// and the handle refuses both signatures after that.
+    /// and the handle refuses both signatures after that. The handle stays
+    /// named by the custody until the caller destroys it, and
+    /// [`NextSetCustody::destroy`] of a probe handle whose one `sign_probe`
+    /// has returned returns `Ok`.
     Probe,
 }
 
@@ -1900,6 +1903,10 @@ pub enum BackupCeremonyError {
 ///     fn custody_kind(&self) -> PreRotationCustodyKind {
 ///         PreRotationCustodyKind::Callback
 ///     }
+///
+///     fn custody_id(&self) -> [u8; 16] {
+///         [0x5a; 16]
+///     }
 /// }
 /// ```
 ///
@@ -1976,6 +1983,10 @@ pub enum BackupCeremonyError {
 ///     fn custody_kind(&self) -> PreRotationCustodyKind {
 ///         PreRotationCustodyKind::Callback
 ///     }
+///
+///     fn custody_id(&self) -> [u8; 16] {
+///         [0x5a; 16]
+///     }
 /// }
 /// ```
 pub trait NextSetCustody: Send + Sync + scp_kel::KeyEventSigner<Member = NextSetKeyHandle> {
@@ -2043,6 +2054,10 @@ pub trait NextSetCustody: Send + Sync + scp_kel::KeyEventSigner<Member = NextSet
     /// `expected_commitment`, and the error that reports a mismatch, arrive
     /// with the headless custody.
     ///
+    /// The returned handle differs from every handle the custody holds when
+    /// `restore` returns, the handle of the key `material` copies included,
+    /// so destroying it never destroys the key the commitment names.
+    ///
     /// # Errors
     ///
     /// [`NextSetCustodyError::MethodNotOffered`] from every custody that is
@@ -2066,6 +2081,16 @@ pub trait NextSetCustody: Send + Sync + scp_kel::KeyEventSigner<Member = NextSet
     /// passes the profile check falsely and signs a false method into the
     /// identity's log.
     fn custody_kind(&self) -> PreRotationCustodyKind;
+
+    /// This custody's id: 16 bytes it draws from the operating system's
+    /// CSPRNG once, when it creates its key store, and returns unchanged for
+    /// as long as any key it issued can exist; a custody that keeps no
+    /// durable store draws it at construction (`09-security-model.md`
+    /// §9.7.4.1, "Handles and the custody id"). A holder records it beside
+    /// every handle, and reads [`NextSetCustodyError::HandleNotFound`] as
+    /// proof of destruction only from a custody whose id equals the
+    /// recorded one, because another custody's handle space is separate.
+    fn custody_id(&self) -> [u8; 16];
 }
 
 /// Device attestation trait.

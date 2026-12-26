@@ -80,6 +80,7 @@ trait ErasableNextSetCustody: Send + Sync {
         purpose: RestorePurpose,
     ) -> Result<NextSetKeyHandle, NextSetCustodyError>;
     fn custody_kind(&self) -> PreRotationCustodyKind;
+    fn custody_id(&self) -> [u8; 16];
 }
 
 #[async_trait]
@@ -126,6 +127,10 @@ impl<N: NextSetCustody + 'static> ErasableNextSetCustody for N {
 
     fn custody_kind(&self) -> PreRotationCustodyKind {
         NextSetCustody::custody_kind(self)
+    }
+
+    fn custody_id(&self) -> [u8; 16] {
+        NextSetCustody::custody_id(self)
     }
 }
 
@@ -367,5 +372,11 @@ impl NextSetCustodySlot {
 
     pub(super) fn custody_kind(&self) -> PreRotationCustodyKind {
         self.custody().custody_kind()
+    }
+
+    /// The id of the slot's custody (`09-security-model.md` §9.7.4.1,
+    /// "Handles and the custody id").
+    pub(super) fn custody_id(&self) -> [u8; 16] {
+        self.custody().custody_id()
     }
 }

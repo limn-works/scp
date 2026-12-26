@@ -27,9 +27,9 @@ const ROOT_ENTRY_BYTES: usize = 2 + 8;
 /// The width of one `#active` handle.
 const HANDLE_BYTES: usize = 8;
 
-/// The width of one next-set entry: the member byte, a BE64 handle and the
-/// 32-byte commitment.
-const NEXT_ENTRY_BYTES: usize = 1 + 8 + 32;
+/// The width of one next-set entry: the member byte, the 16-byte custody id,
+/// a BE64 handle and the 32-byte commitment.
+const NEXT_ENTRY_BYTES: usize = 1 + 16 + 8 + 32;
 
 /// The width of one `OwnHostKeyRecord`: the 33-byte host key, a BE64
 /// sequence and the 32-byte preimage digest.
@@ -62,12 +62,15 @@ pub(super) struct EventRef {
 }
 
 /// One next-set member this device holds: its index in the inception's
-/// commitment list, its handle, and the commitment that list entry carries
-/// (§17.3).
+/// commitment list, the id of the custody that issued its handle, its
+/// handle, and the commitment that list entry carries (§17.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct NextSetEntry {
     /// The member's index in `IdentityConfig.next_set`.
     pub(super) member: u8,
+    /// `NextSetCustody::custody_id` of the custody that issued `handle`
+    /// (`09-security-model.md` §9.7.4.1, "Handles and the custody id").
+    pub(super) custody_id: [u8; 16],
     /// The member's handle.
     pub(super) handle: NextSetKeyHandle,
     /// `prerotation_commitment` of the member's public key.
@@ -131,6 +134,10 @@ pub(super) enum RecordDefect {
     /// A next-set member index appears more often than the record allows.
     #[error("a next-set member index repeats")]
     RepeatedMember,
+    /// A creation record's probe entry names a custody id other than its
+    /// member's generated entry, though both handles come from one custody.
+    #[error("a member's two next-set entries name different custodies")]
+    CustodyIdMismatch,
     /// An entry names an identifier other than the key's.
     #[error("an entry names another identifier")]
     IdentifierMismatch,
@@ -203,6 +210,7 @@ impl DeviceRecord {
         out.push(n_next);
         for entry in &self.next {
             out.push(entry.member);
+            out.extend_from_slice(&entry.custody_id);
             out.extend_from_slice(&entry.handle.id().to_be_bytes());
             out.extend_from_slice(&entry.commitment);
         }
@@ -261,6 +269,7 @@ impl DeviceRecord {
         for _ in 0..n_next {
             next.push(NextSetEntry {
                 member: reader.u8()?,
+                custody_id: reader.array()?,
                 handle: NextSetKeyHandle::new(u64::from_be_bytes(reader.array()?)),
                 commitment: reader.array()?,
             });
@@ -486,6 +495,7 @@ mod tests {
             active: Some(KeyHandle::new(8)),
             next: vec![NextSetEntry {
                 member: 0,
+                custody_id: [0x66; 16],
                 handle: NextSetKeyHandle::new(9),
                 commitment: [0x44; 32],
             }],
@@ -500,8 +510,9 @@ mod tests {
     }
 
     /// The golden bytes of a fresh inception's record: a little-endian
-    /// sequence, a 4-byte handle, a next-set entry without its member byte
-    /// or commitment, or an entry other than 72 bytes changes them.
+    /// sequence, a 4-byte handle, a next-set entry without its member byte,
+    /// custody id or commitment, or an entry other than 72 bytes changes
+    /// them.
     fn golden() -> Vec<u8> {
         let mut bytes = vec![0x01, 0x01, 0x00, 0x00];
         bytes.extend_from_slice(&7u64.to_be_bytes());
@@ -509,6 +520,7 @@ mod tests {
         bytes.extend_from_slice(&8u64.to_be_bytes());
         bytes.push(0x01);
         bytes.push(0x00);
+        bytes.extend_from_slice(&[0x66; 16]);
         bytes.extend_from_slice(&9u64.to_be_bytes());
         bytes.extend_from_slice(&[0x44; 32]);
         bytes.extend_from_slice(&[0x00, 0x01]);
@@ -524,7 +536,7 @@ mod tests {
     fn inception_record_encodes_to_the_golden_bytes() -> TestResult {
         let bytes = inception_record().encode(&ID)?;
         assert_eq!(bytes, golden());
-        assert_eq!(bytes.len(), 1 + 1 + 10 + 1 + 8 + 1 + 41 + 2 + 72 + 2 + 2);
+        assert_eq!(bytes.len(), 1 + 1 + 10 + 1 + 8 + 1 + 57 + 2 + 72 + 2 + 2);
         assert_eq!(bytes[N_NEXT], 1);
         assert_eq!(&bytes[N_KEPT..N_KEPT + 2], &[0x00, 0x01]);
         assert_eq!(DeviceRecord::decode(&ID, &bytes)?, inception_record());
@@ -629,6 +641,7 @@ mod tests {
             next: (0..16u8)
                 .map(|member| NextSetEntry {
                     member,
+                    custody_id: [member; 16],
                     handle: NextSetKeyHandle::new(u64::from(member)),
                     commitment: [member; 32],
                 })
@@ -652,6 +665,7 @@ mod tests {
         let record = DeviceRecord {
             next: vec![NextSetEntry {
                 member: 16,
+                custody_id: [0x66; 16],
                 handle: NextSetKeyHandle::new(9),
                 commitment: [0x44; 32],
             }],
@@ -672,6 +686,7 @@ mod tests {
         assert_eq!(refusal(&bytes), None);
         let first = NextSetEntry {
             member: 3,
+            custody_id: [0x66; 16],
             handle: NextSetKeyHandle::new(1),
             commitment: [0x01; 32],
         };

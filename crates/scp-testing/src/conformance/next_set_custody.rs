@@ -228,8 +228,12 @@ pub async fn sign_probe_signs_the_probe_preimage_only<C: NextSetCustody>(
 }
 
 /// After `destroy`, the key signs nothing, reveals nothing, seals nothing
-/// and cannot be destroyed again, a second key still signs, and later
-/// `generate` calls never return the destroyed id.
+/// and cannot be destroyed again.
+///
+/// A second key still signs, later `generate` calls never return the
+/// destroyed id, and `custody_id()` is the value it was before the first
+/// `generate` (`09-security-model.md` §9.7.4.1, "Handles and the custody
+/// id").
 ///
 /// # Errors
 ///
@@ -237,6 +241,7 @@ pub async fn sign_probe_signs_the_probe_preimage_only<C: NextSetCustody>(
 pub async fn destroy_prevents_sign<C: NextSetCustody>(
     custody: &C,
 ) -> Result<(), ConformanceFailure> {
+    let custody_id = custody.custody_id();
     let handle = generate_ready(custody).await?;
     let kept = generate_ready(custody).await?;
     let change = v41_change()?;
@@ -261,6 +266,10 @@ pub async fn destroy_prevents_sign<C: NextSetCustody>(
                 &fresh,
             ));
         }
+    }
+    let after = custody.custody_id();
+    if after != custody_id {
+        return Err(failure_saw("custody_id after a destroy".to_owned(), &after));
     }
     Ok(())
 }
@@ -461,6 +470,45 @@ pub async fn restore_refuses_commitment_mismatch<C: NextSetCustody>(
     Ok(())
 }
 
+/// `restore` never returns a handle the custody already holds.
+///
+/// A caller's destroy of a restored handle then never destroys the key the
+/// artifact copies (`09-security-model.md` §9.7.4.1, "Restore"). A custody
+/// that is not headless refuses every restore under both purposes with
+/// `MethodNotOffered`, and a returned handle equal to the one key it holds
+/// fails first.
+///
+/// # Errors
+///
+/// [`ConformanceFailure`] naming the first check that fails, and for a
+/// headless custody until its branch is written.
+pub async fn restore_returns_a_fresh_handle<C: NextSetCustody>(
+    custody: &C,
+) -> Result<(), ConformanceFailure> {
+    if is_headless(custody.custody_kind()) {
+        return Err(headless_branch_unwritten());
+    }
+    let held = generate_ready(custody).await?;
+    for purpose in [RestorePurpose::Rotation, RestorePurpose::Probe] {
+        for material in every_material() {
+            let result = custody.restore(material, [0x42; 32], purpose).await;
+            if result.as_ref().is_ok_and(|handle| *handle == held) {
+                return Err(failure_saw(
+                    format!("restore under {purpose:?} returned a handle the custody holds"),
+                    &result,
+                ));
+            }
+            if !matches!(result, Err(NextSetCustodyError::MethodNotOffered)) {
+                return Err(failure_saw(
+                    format!("restore off headless under {purpose:?}"),
+                    &result,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Every case's name and outcome against a fresh custody from `construct`,
 /// in the order of the one case list the conformance macro also expands.
 pub async fn run_every_case<C: NextSetCustody>(
@@ -486,6 +534,7 @@ macro_rules! __next_set_custody_cases {
             invalid_handle_errors
             seal_backup_refused_off_headless_or_outside_window
             restore_refuses_commitment_mismatch
+            restore_returns_a_fresh_handle
         }
     };
     (@tests ($constructor:path) $($case:ident)*) => {
@@ -574,6 +623,8 @@ mod tests {
         /// that is not headless does, and restores under
         /// `RestorePurpose::Probe`.
         RestoresUnderProbe,
+        /// Returns another custody id once a key has been destroyed.
+        ShiftsCustodyId,
     }
 
     struct Mutant {
@@ -695,7 +746,8 @@ mod tests {
                 Flaw::Unbroken
                 | Flaw::ProbeSignsD
                 | Flaw::ReissuesDestroyedId
-                | Flaw::RestoresUnderProbe => self.inner.seal_backup(handle, request).await,
+                | Flaw::RestoresUnderProbe
+                | Flaw::ShiftsCustodyId => self.inner.seal_backup(handle, request).await,
                 Flaw::SealsUnknownHandle => {
                     if self.inner.reveal_public_key(handle).await.is_err() {
                         return Ok(encrypted_artifact());
@@ -739,6 +791,19 @@ mod tests {
                 self.inner.custody_kind()
             }
         }
+
+        fn custody_id(&self) -> [u8; 16] {
+            let destroyed = self
+                .destroyed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some();
+            if self.flaw == Flaw::ShiftsCustodyId && destroyed {
+                [0xEE; 16]
+            } else {
+                self.inner.custody_id()
+            }
+        }
     }
 
     /// Every case's name and the check it failed, `None` for a pass.
@@ -750,7 +815,7 @@ mod tests {
             .collect()
     }
 
-    /// The seven cases in list order, each failing the check given for it.
+    /// The eight cases in list order, each failing the check given for it.
     fn expected(failing: &[(&str, &str)]) -> Vec<(&'static str, Option<String>)> {
         [
             "generate_then_reveal_gives_compressed_point",
@@ -760,6 +825,7 @@ mod tests {
             "invalid_handle_errors",
             "seal_backup_refused_off_headless_or_outside_window",
             "restore_refuses_commitment_mismatch",
+            "restore_returns_a_fresh_handle",
         ]
         .into_iter()
         .map(|case| {
@@ -825,6 +891,7 @@ mod tests {
                     "restore_refuses_commitment_mismatch",
                     HEADLESS_BRANCH_UNWRITTEN
                 ),
+                ("restore_returns_a_fresh_handle", HEADLESS_BRANCH_UNWRITTEN),
             ])
         );
     }
@@ -835,10 +902,24 @@ mod tests {
     async fn a_custody_that_restores_under_probe_fails_the_restore_case() {
         assert_eq!(
             checks(Flaw::RestoresUnderProbe).await,
-            expected(&[(
-                "restore_refuses_commitment_mismatch",
-                "restore by the EncryptedOfflineBackup method off headless under Probe"
-            )])
+            expected(&[
+                (
+                    "restore_refuses_commitment_mismatch",
+                    "restore by the EncryptedOfflineBackup method off headless under Probe"
+                ),
+                (
+                    "restore_returns_a_fresh_handle",
+                    "restore under Probe returned a handle the custody holds"
+                ),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_custody_whose_id_shifts_fails_the_destroy_case() {
+        assert_eq!(
+            checks(Flaw::ShiftsCustodyId).await,
+            expected(&[("destroy_prevents_sign", "custody_id after a destroy")])
         );
     }
 
@@ -857,6 +938,7 @@ mod tests {
                     "restore by the ShamirSecretSharing method on the \
                      EncryptedOfflineBackup custody under Rotation"
                 ),
+                ("restore_returns_a_fresh_handle", HEADLESS_BRANCH_UNWRITTEN),
             ])
         );
     }

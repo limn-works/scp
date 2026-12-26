@@ -6,6 +6,7 @@
 use std::fmt;
 
 use rand::RngCore;
+use scp_did::Identifier;
 use scp_kel::constants::MAX_NEXT_SET_SIZE;
 use scp_platform::{EncryptedStorage, KeyHandle, NextSetKeyHandle, PlatformError};
 
@@ -22,6 +23,10 @@ pub(super) const CREATION_PREFIX: &str = "identity/creation/";
 /// generated handle and a probe handle for each member of the largest next
 /// set (`MAX_NEXT_SET_SIZE`).
 const MAX_NEXT: usize = 2 * MAX_NEXT_SET_SIZE as usize;
+
+/// The width of one next-set entry: the member byte, the 16-byte custody id
+/// and a BE64 handle.
+const NEXT_ENTRY_BYTES: usize = 1 + 16 + 8;
 
 /// The most root and `#active` handles a creation record holds
 /// (`n_keys` 0..=2).
@@ -74,12 +79,17 @@ impl fmt::Display for CreationId {
 }
 
 /// The next-set handles one member has minted (§17.3): its generated
-/// handle, and for a copyable member the probe handle its restore minted. A
-/// member names at most these two, so a third handle has no representation.
+/// handle, and for a copyable member the probe handle its restore minted,
+/// both issued by the custody `custody_id` names. A member names at most
+/// these two, so a third handle has no representation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct MemberHandles {
     /// The member's index in `IdentityConfig.next_set`.
     pub(super) member: u8,
+    /// `NextSetCustody::custody_id` of the member's custody, which issued
+    /// both handles (`09-security-model.md` §9.7.4.1, "Handles and the
+    /// custody id").
+    pub(super) custody_id: [u8; 16],
     /// The handle the member's `generate` returned.
     pub(super) generated: NextSetKeyHandle,
     /// The handle the member's probe restore returned, once minted.
@@ -98,6 +108,11 @@ impl MemberHandles {
 /// The handles one creation has minted (§17.3).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct CreationRecord {
+    /// The identifier whose device record `create` is about to write, once
+    /// it is; a record naming one whose device record exists is a finished
+    /// creation whose delete was interrupted (§17.3, "One record owns a
+    /// key").
+    pub(super) identifier: Option<Identifier>,
     /// Each next-set member's handles, once generated, in mint order.
     pub(super) next: Vec<MemberHandles>,
     /// `#0`, then `#active`, each once generated.
@@ -125,8 +140,11 @@ impl CreationRecord {
             }
             *slot = true;
         }
-        let handles: Vec<(u8, NextSetKeyHandle)> =
-            self.next.iter().flat_map(MemberHandles::handles).collect();
+        let handles: Vec<(&MemberHandles, NextSetKeyHandle)> = self
+            .next
+            .iter()
+            .flat_map(|entry| entry.handles().map(move |(_, handle)| (entry, handle)))
+            .collect();
         let count = |len: usize, bound: usize| {
             u8::try_from(len)
                 .ok()
@@ -135,11 +153,21 @@ impl CreationRecord {
         };
         let n_next = count(handles.len(), MAX_NEXT)?;
         let n_keys = count(self.keys.len(), MAX_KEYS)?;
-        let mut out = Vec::with_capacity(1 + 1 + handles.len() * 9 + 1 + MAX_KEYS * 8);
+        let mut out = Vec::with_capacity(
+            1 + 1 + 32 + 1 + handles.len() * NEXT_ENTRY_BYTES + 1 + MAX_KEYS * 8,
+        );
         out.push(FORMAT_VERSION);
+        match &self.identifier {
+            Some(identifier) => {
+                out.push(1);
+                out.extend_from_slice(identifier.as_bytes());
+            }
+            None => out.push(0),
+        }
         out.push(n_next);
-        for (member, handle) in handles {
-            out.push(member);
+        for (entry, handle) in handles {
+            out.push(entry.member);
+            out.extend_from_slice(&entry.custody_id);
             out.extend_from_slice(&handle.id().to_be_bytes());
         }
         out.push(n_keys);
@@ -161,6 +189,11 @@ impl CreationRecord {
         if version != FORMAT_VERSION {
             return Err(RecordDefect::UnknownVersion(version));
         }
+        let identifier = match reader.u8()? {
+            0 => None,
+            1 => Some(Identifier::from_bytes(reader.array()?)),
+            _ => return Err(RecordDefect::CountOutOfRange),
+        };
         let n_next = usize::from(reader.u8()?);
         if n_next > MAX_NEXT {
             return Err(RecordDefect::CountOutOfRange);
@@ -171,15 +204,21 @@ impl CreationRecord {
             if u32::from(member) >= MAX_NEXT_SET_SIZE {
                 return Err(RecordDefect::MemberOutOfRange);
             }
+            let custody_id: [u8; 16] = reader.array()?;
             let handle = NextSetKeyHandle::new(u64::from_be_bytes(reader.array()?));
             // The first entry naming a member is its generated handle and the
-            // second its probe handle; a third has no representation.
+            // second its probe handle, from the same custody; a third has no
+            // representation.
             match next.iter_mut().find(|entry| entry.member == member) {
                 None => next.push(MemberHandles {
                     member,
+                    custody_id,
                     generated: handle,
                     probe: None,
                 }),
+                Some(entry) if entry.custody_id != custody_id => {
+                    return Err(RecordDefect::CustodyIdMismatch);
+                }
                 Some(entry) if entry.probe.is_none() => entry.probe = Some(handle),
                 Some(_) => return Err(RecordDefect::RepeatedMember),
             }
@@ -195,7 +234,11 @@ impl CreationRecord {
         if !reader.bytes.is_empty() {
             return Err(RecordDefect::TrailingBytes);
         }
-        Ok(Self { next, keys })
+        Ok(Self {
+            identifier,
+            next,
+            keys,
+        })
     }
 }
 
@@ -291,35 +334,49 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    const ID: Identifier = Identifier::from_bytes([0x11; 32]);
+
+    /// The custody id the tests give `member`'s custody.
+    const fn custody(member: u8) -> [u8; 16] {
+        [0xC0 | member; 16]
+    }
+
     fn member(member: u8, generated: u64, probe: Option<u64>) -> MemberHandles {
         MemberHandles {
             member,
+            custody_id: custody(member),
             generated: NextSetKeyHandle::new(generated),
             probe: probe.map(NextSetKeyHandle::new),
         }
     }
 
-    /// Member 0 with its generated handle, and member 1 with its generated
-    /// and probe handles, then `#0` and `#active`.
+    /// The identifier, member 0 with its generated handle, and member 1 with
+    /// its generated and probe handles, then `#0` and `#active`.
     fn full() -> CreationRecord {
         CreationRecord {
+            identifier: Some(ID),
             next: vec![member(0, 5, None), member(1, 6, Some(9))],
             keys: vec![KeyHandle::new(7), KeyHandle::new(8)],
         }
     }
 
-    /// The golden bytes of [`full`]: each entry is a member byte and a BE64
+    /// The golden bytes of [`full`]: the identifier after its presence
+    /// byte, then each entry as a member byte, the custody id and a BE64
     /// handle, the generated handle before the probe handle (§17.3).
     #[test]
     fn a_full_record_encodes_to_the_golden_bytes() -> TestResult {
-        let mut golden = vec![0x01, 3];
+        let mut golden = vec![0x01, 1];
+        golden.extend_from_slice(&[0x11; 32]);
+        golden.push(3);
         for (index, handle) in [(0u8, 5u64), (1, 6), (1, 9)] {
             golden.push(index);
+            golden.extend_from_slice(&[0xC0 | index; 16]);
             golden.extend_from_slice(&handle.to_be_bytes());
         }
         golden.push(2);
         golden.extend_from_slice(&7u64.to_be_bytes());
         golden.extend_from_slice(&8u64.to_be_bytes());
+        assert_eq!(golden.len(), 1 + 33 + 1 + 3 * 25 + 1 + 16);
         assert_eq!(full().encode()?, golden);
         assert_eq!(CreationRecord::decode(&golden)?, full());
         Ok(())
@@ -330,22 +387,29 @@ mod tests {
         for record in [
             CreationRecord::default(),
             CreationRecord {
+                identifier: None,
                 next: vec![member(0, 1, None)],
                 keys: vec![],
             },
             CreationRecord {
+                identifier: None,
                 next: vec![member(0, 1, Some(3))],
                 keys: vec![],
             },
             CreationRecord {
+                identifier: None,
                 next: vec![member(0, 1, None)],
                 keys: vec![KeyHandle::new(2)],
+            },
+            CreationRecord {
+                identifier: None,
+                ..full()
             },
             full(),
         ] {
             assert_eq!(CreationRecord::decode(&record.encode()?)?, record);
         }
-        assert_eq!(CreationRecord::default().encode()?, [0x01, 0, 0]);
+        assert_eq!(CreationRecord::default().encode()?, [0x01, 0, 0, 0]);
         Ok(())
     }
 
@@ -353,15 +417,20 @@ mod tests {
     fn the_decoder_refuses_every_malformed_value() -> TestResult {
         let good = full().encode()?;
         assert_eq!(
-            CreationRecord::decode(&[0x02, 0, 0]),
+            CreationRecord::decode(&[0x02, 0, 0, 0]),
             Err(RecordDefect::UnknownVersion(2))
         );
         assert_eq!(
-            CreationRecord::decode(&[0x01, 33, 0]),
+            CreationRecord::decode(&[0x01, 2, 0, 0]),
+            Err(RecordDefect::CountOutOfRange),
+            "n_identifier 2"
+        );
+        assert_eq!(
+            CreationRecord::decode(&[0x01, 0, 33, 0]),
             Err(RecordDefect::CountOutOfRange)
         );
         assert_eq!(
-            CreationRecord::decode(&[0x01, 0, 3]),
+            CreationRecord::decode(&[0x01, 0, 0, 3]),
             Err(RecordDefect::CountOutOfRange)
         );
         for len in 0..good.len() {
@@ -378,6 +447,7 @@ mod tests {
             Err(RecordDefect::TrailingBytes)
         );
         let three = CreationRecord {
+            identifier: None,
             next: vec![],
             keys: vec![KeyHandle::new(1), KeyHandle::new(2), KeyHandle::new(3)],
         };
@@ -390,27 +460,35 @@ mod tests {
     #[test]
     fn sixteen_members_with_probes_round_trip() -> TestResult {
         let record = CreationRecord {
+            identifier: None,
             next: (0..16u8)
                 .map(|index| member(index, u64::from(index), Some(100 + u64::from(index))))
                 .collect(),
             keys: vec![],
         };
         let bytes = record.encode()?;
-        assert_eq!(bytes[1], 32);
+        assert_eq!(bytes[2], 32);
         assert_eq!(CreationRecord::decode(&bytes)?, record);
         Ok(())
     }
 
-    /// One entry with `member`, as the decoder reads it.
+    /// One entry with `member` and its test custody id, as the decoder
+    /// reads it.
     fn entry(index: u8, handle: u64) -> Vec<u8> {
+        entry_from(index, custody(index), handle)
+    }
+
+    /// One entry with `member` and the custody id `custody_id`.
+    fn entry_from(index: u8, custody_id: [u8; 16], handle: u64) -> Vec<u8> {
         let mut bytes = vec![index];
+        bytes.extend_from_slice(&custody_id);
         bytes.extend_from_slice(&handle.to_be_bytes());
         bytes
     }
 
-    /// A value with `entries` and no root key.
+    /// A value with no identifier, `entries` and no root key.
     fn value(entries: &[Vec<u8>]) -> Vec<u8> {
-        let mut bytes = vec![0x01, u8::try_from(entries.len()).unwrap_or(u8::MAX)];
+        let mut bytes = vec![0x01, 0, u8::try_from(entries.len()).unwrap_or(u8::MAX)];
         for entry in entries {
             bytes.extend_from_slice(entry);
         }
@@ -430,6 +508,7 @@ mod tests {
             Ok(vec![member(15, 1, None)])
         );
         let record = CreationRecord {
+            identifier: None,
             next: vec![member(16, 1, None)],
             keys: vec![],
         };
@@ -449,10 +528,22 @@ mod tests {
             Err(RecordDefect::RepeatedMember)
         );
         let record = CreationRecord {
+            identifier: None,
             next: vec![member(2, 1, None), member(2, 4, None)],
             keys: vec![],
         };
         assert_eq!(record.encode(), Err(RecordDefect::RepeatedMember));
+    }
+
+    /// A member's probe handle comes from the custody that issued its
+    /// generated handle, so a second entry naming another custody id is
+    /// refused (§17.3).
+    #[test]
+    fn decoder_refuses_a_probe_entry_from_another_custody() {
+        assert_eq!(
+            CreationRecord::decode(&value(&[entry(2, 1), entry_from(2, custody(3), 4)])),
+            Err(RecordDefect::CustodyIdMismatch)
+        );
     }
 
     #[test]
