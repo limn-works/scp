@@ -22,6 +22,12 @@ use crate::economy::EconomicPolicy;
 use crate::provenance::CounterpartyPolicy;
 use crate::trust::{CapabilityRequirements, RequireParticipation};
 
+mod wire;
+pub use wire::{
+    CONTEXT_PARAMS_MEMBERS, ContextParamsWireError, MAX_CONTEXT_PARAMS_BYTES,
+    MAX_CONTEXT_PARAMS_DEPTH,
+};
+
 // ---------------------------------------------------------------------------
 // Capability (unified type from roles module)
 // ---------------------------------------------------------------------------
