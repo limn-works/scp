@@ -752,7 +752,9 @@ impl RecordSigRequest {
             (SigningAssignment::Current(current), SignerRule::Carried(carried)) => (
                 current.assignment(),
                 current.genesis_hash(),
-                if carried.contains(current.assignment()) {
+                if carried.iter().any(|assignment| {
+                    assignment.is_same_assignment(current.assignment(), current.genesis_hash())
+                }) {
                     Ok(())
                 } else {
                     Err(RecordSigRequestError::NotCarried)

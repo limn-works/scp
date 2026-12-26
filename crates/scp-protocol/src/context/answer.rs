@@ -353,6 +353,8 @@ impl Receipt {
     /// re-seat request's answer names the re-seat Commit's `item_hash`
     /// (§5.16.5 "Receipt and refusal").
     ///
+    /// RCTX-021 criterion 12 has the running context build every receipt here.
+    ///
     /// # Errors
     ///
     /// [`AnswerError::GenesisEntry`] for the entry at position 0.
@@ -438,6 +440,8 @@ pub struct Refusal {
 impl Refusal {
     /// A refusal with no record signature yet.
     ///
+    /// RCTX-021 criterion 12 has the running context build every refusal here.
+    ///
     /// # Errors
     ///
     /// [`AnswerError::DetailOutsideReason8`] for a
@@ -515,6 +519,8 @@ impl ReceivedReceipt {
     /// because the body carries none. The count of record signatures is
     /// checked against [`MAX_OPERATORS`] before any signature byte is read.
     ///
+    /// RCTX-031 criterion 6 has the member client read every receipt body here.
+    ///
     /// # Errors
     ///
     /// [`AnswerError::Truncated`] naming the field the body ends in;
@@ -585,6 +591,8 @@ impl ReceivedRefusal {
     /// `len(detail)` is checked against the reason before any `detail`
     /// byte is read, and the count of record signatures against
     /// [`MAX_OPERATORS`] before any signature byte.
+    ///
+    /// RCTX-031 criterion 6 has the member client read every refusal body here.
     ///
     /// # Errors
     ///

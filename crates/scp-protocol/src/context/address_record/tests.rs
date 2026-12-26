@@ -419,6 +419,7 @@ impl Ctx {
             accepted,
             AddressSelectionInput {
                 genesis: &self.genesis,
+                operator_set: &self.set,
                 held: &[],
                 operator_states: states,
             },
@@ -594,22 +595,195 @@ fn address_record_omitting_an_operator_rejected() -> TestResult {
     Ok(())
 }
 
-/// R5, criterion 9: a record naming one operator twice.
+/// R5, criterion 9: a record naming one operator twice is refused where
+/// it is built and where it is read, so no reader ever evaluates it.
 #[test]
 fn address_record_naming_one_operator_twice_rejected() -> TestResult {
     let c = ctx()?;
     let mut assignments = c.assignments()?;
     assignments.push(c.ops[0].assignment(&c.genesis_hash, 2)?);
+    assert_eq!(
+        AddressRecord::new(AddressRecordConfig {
+            genesis_hash: c.genesis_hash,
+            sequence: 1,
+            assignments,
+            route: direct("wss://node.example.com/scp/v1")?,
+        }),
+        Err(AddressRecordError::DuplicateAssignmentOperator)
+    );
+    let bytes = direct_bytes()?;
+    let first = &bytes[44..44 + HOST_ASSIGNMENT_LEN];
+    let twice = [
+        &bytes[..44],
+        first,
+        first,
+        &bytes[44 + 2 * HOST_ASSIGNMENT_LEN..],
+    ]
+    .concat();
+    assert_eq!(
+        ReceivedAddressRecord::decode(&twice),
+        Err(AddressRecordError::DuplicateAssignmentOperator)
+    );
+    Ok(())
+}
+
+/// D2: assignments out of ascending operator order are refused at decode;
+/// `AddressRecord::new` sorts a caller's reversed list into the one
+/// encoding, Vector 118's.
+///
+/// Mutant (run, then restored): the decoder's order check removed.
+#[test]
+fn address_record_with_assignments_out_of_order_rejected() -> TestResult {
+    let bytes = direct_bytes()?;
+    let (first, second) = (
+        &bytes[44..44 + HOST_ASSIGNMENT_LEN],
+        &bytes[44 + HOST_ASSIGNMENT_LEN..44 + 2 * HOST_ASSIGNMENT_LEN],
+    );
+    let swapped = [
+        &bytes[..44],
+        second,
+        first,
+        &bytes[44 + 2 * HOST_ASSIGNMENT_LEN..],
+    ]
+    .concat();
+    assert_eq!(
+        ReceivedAddressRecord::decode(&swapped),
+        Err(AddressRecordError::AssignmentOrder)
+    );
+    let reversed = AddressRecord::new(AddressRecordConfig {
+        genesis_hash: vector_101_genesis_hash()?,
+        sequence: 1,
+        assignments: vec![
+            HostAssignment::decode(&hex::decode(VECTOR_111_ADMIN_ASSIGNMENT)?)?,
+            HostAssignment::decode(&hex::decode(VECTOR_111_MEMBER_ASSIGNMENT)?)?,
+        ],
+        route: direct("wss://node.example.com/scp/v1")?,
+    })?;
+    assert_eq!(
+        hex::encode(reversed.address_digest()),
+        VECTOR_118_DIRECT_DIGEST
+    );
+    Ok(())
+}
+
+/// D3: an address record carrying an assignment the reader holds, under a
+/// second valid signature over the same fields, is accepted: the two are
+/// one assignment because their `assignment_digest` values are equal.
+///
+/// Mutant (run, then restored): `is_same_assignment` compares whole
+/// values, signatures included.
+#[test]
+fn address_record_carrying_a_held_assignment_signed_again_accepted() -> TestResult {
+    let c = ctx()?;
+    let states = c.states()?;
+    let held_copy = c.ops[0].assignment(&c.genesis_hash, 1)?;
+    let held = [held_copy.accept_current(&c.genesis, &c.ops[0].state()?)?];
+    let again = HostAssignment {
+        signature: scp_crypto::p256::testing::sign_prehash_hedged(
+            &key(c.ops[0].active),
+            &held_copy.assignment_digest(&c.genesis_hash),
+            [0x5a; 32],
+        )?,
+        ..held_copy
+    };
+    assert_ne!(again.signature, held_copy.signature);
     let record = c.record(
         1,
-        assignments,
+        vec![again, c.ops[1].assignment(&c.genesis_hash, 1)?],
         "wss://node.example.com/scp/v1",
-        &[&c.ops[1]],
+        &[&c.ops[0], &c.ops[1]],
     )?;
+    let accepted = [c.accept(record, &states, &held, &[])?];
     assert_eq!(
-        c.accept(record, &c.states()?, &[], &[]),
-        Err(AddressRecordError::OperatorSetMismatch)
+        select_address_record(
+            &accepted,
+            AddressSelectionInput {
+                genesis: &c.genesis,
+                operator_set: &c.set,
+                held: &held,
+                operator_states: &states,
+            },
+        ),
+        Some(&accepted[0])
     );
+    Ok(())
+}
+
+/// D1: a record accepted under operator set {A, B, C} is not selected once
+/// the reader's verified head holds {A, B}, though its sequence is higher
+/// and every assignment it carries stays current; the record accepted
+/// under {A, B} is.
+///
+/// Mutant (run, then restored): the operator-set check removed from
+/// selection.
+#[test]
+fn record_naming_a_removed_operator_not_selected() -> TestResult {
+    let mut ops = vec![
+        TestOperator::new(0x10)?,
+        TestOperator::new(0x20)?,
+        TestOperator::new(0x30)?,
+    ];
+    ops.sort_by(|a, b| a.operator().as_bytes().cmp(b.operator().as_bytes()));
+    let ids: Vec<Identifier> = ops.iter().map(TestOperator::operator).collect();
+    let genesis_hash = fixture("address genesis");
+    let genesis = HeldGenesis::for_testing(genesis_hash);
+    let three = OperatorSet::new(2, &ids, ids[0])?;
+    let two = OperatorSet::new(2, &ids[..2], ids[0])?;
+    let states = OperatorStates::new(
+        ops.iter()
+            .map(TestOperator::state)
+            .collect::<TestResult<_>>()?,
+    )?;
+    let build = |sequence: u64, members: &[TestOperator]| -> TestResult<ReceivedAddressRecord> {
+        let mut record = AddressRecord::new(AddressRecordConfig {
+            genesis_hash,
+            sequence,
+            assignments: members
+                .iter()
+                .map(|op| op.assignment(&genesis_hash, 1))
+                .collect::<TestResult<_>>()?,
+            route: direct(&format!("wss://seq{sequence}.example.com/scp/v1"))?,
+        })?;
+        for op in &members[..2] {
+            record.push_signature(RecordSig::sign_for_testing(
+                &record,
+                op.operator(),
+                &key(op.host.0),
+                op.id.head,
+            )?)?;
+        }
+        Ok(ReceivedAddressRecord::decode(&record.encode())?)
+    };
+    let accept = |record, set: &OperatorSet, accepted: &[AcceptedAddressRecord]| {
+        accept_address_record(
+            record,
+            AddressAcceptanceInput {
+                genesis: &genesis,
+                operator_set: set,
+                held: &[],
+                accepted,
+                operator_states: &states,
+                last_accepted_heads: &[],
+            },
+        )
+    };
+    let old = accept(build(10, &ops)?, &three, &[])?;
+    let new = accept(build(5, &ops[..2])?, &two, std::slice::from_ref(&old))?;
+    let accepted = [old, new];
+    let select = |set: &OperatorSet| {
+        select_address_record(
+            &accepted,
+            AddressSelectionInput {
+                genesis: &genesis,
+                operator_set: set,
+                held: &[],
+                operator_states: &states,
+            },
+        )
+        .map(|record| record.record().sequence())
+    };
+    assert_eq!(select(&three), Some(10));
+    assert_eq!(select(&two), Some(5));
     Ok(())
 }
 

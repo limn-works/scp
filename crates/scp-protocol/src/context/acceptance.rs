@@ -221,7 +221,9 @@ fn signers_of(
         (SignerAssignments::Current(list), SignerRule::Carried(carried)) => list
             .iter()
             .map(|current| {
-                if carried.contains(current.assignment()) {
+                if carried.iter().any(|assignment| {
+                    assignment.is_same_assignment(current.assignment(), genesis_hash)
+                }) {
                     Ok(Signer {
                         operator: *current.operator(),
                         host_key: *current.host_key(),
@@ -293,8 +295,7 @@ fn counts(
 ///
 /// The record's signature set passes when at least `operator_threshold`
 /// distinct operators of `input.operator_set` each have a signature that
-/// meets the three conditions. RCTX-011 and RCTX-032 call it for every
-/// live check.
+/// meets the three conditions.
 ///
 /// The inputs are checked first, in this order: the record and every
 /// signer assignment are of `input.genesis`'s context; the signer
@@ -303,6 +304,8 @@ fn counts(
 /// assignments or two last heads. A signature by an operator outside the
 /// set, with no signer assignment or no key state, or that fails a
 /// condition is not counted; a signature passed twice counts once.
+///
+/// RCTX-011 criterion 1 has every live check call it, and RCTX-031 criterion 6 every receipt and refusal a member client accepts.
 ///
 /// # Errors
 ///

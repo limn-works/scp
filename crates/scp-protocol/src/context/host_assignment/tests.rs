@@ -409,6 +409,59 @@ fn equal_order_different_host_key_is_equivocation() -> TestResult {
     Ok(())
 }
 
+/// Two assignments of one order are rivals when their `assignment_digest`
+/// values differ, whichever field differs: here only `host_wrap_key`. A
+/// log lists one wrap key per host key at one head, so no second such
+/// assignment passes `accept_current`; the pair is built as verified here
+/// to reach the rule in `current_assignment`.
+///
+/// Mutant (run, then restored): a rival only on a `host_key` difference.
+#[test]
+fn assignments_differing_only_in_host_wrap_key_are_rivals() -> TestResult {
+    let id = operator()?;
+    let a = accept(&at_head(&id, 1, HOST_A)?, &id)?;
+    let b = VerifiedAssignment {
+        assignment: HostAssignment {
+            host_wrap_key: point(HOST_B.1),
+            ..a.assignment
+        },
+        ..a
+    };
+    assert_eq!(
+        current(&[a, b], &id)?,
+        Err(NoCurrentAssignment::Equivocation(Box::new((a, b))))
+    );
+    Ok(())
+}
+
+/// The same fields signed again are the same assignment: no rival, and
+/// `is_same_assignment` holds across the two signatures.
+///
+/// Mutant (run, then restored): `is_same_assignment` compares whole
+/// values, signatures included.
+#[test]
+fn assignment_signed_again_is_the_same_assignment() -> TestResult {
+    let id = operator()?;
+    let first = at_head(&id, 1, HOST_A)?;
+    let again = HostAssignment {
+        signature: scp_crypto::p256::testing::sign_prehash_hedged(
+            &key(ACTIVE),
+            &first.assignment_digest(&GENESIS),
+            [0x5a; 32],
+        )?,
+        ..first
+    };
+    assert_ne!(first.signature, again.signature);
+    assert!(first.is_same_assignment(&again, &GENESIS));
+    let a = accept(&first, &id)?;
+    let b = accept(&again, &id)?;
+    for held in [[a, b], [b, a]] {
+        let chosen = current_assignment(&genesis(), &held, &id.resolved()?)?;
+        assert!(chosen.assignment().is_same_assignment(&first, &GENESIS));
+    }
+    Ok(())
+}
+
 /// RCTX-006 criterion 3: an equivocating pair at the top order leaves no
 /// current assignment even beside a lower-ordered valid one.
 ///

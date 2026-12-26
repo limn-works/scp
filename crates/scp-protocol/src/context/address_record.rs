@@ -83,6 +83,12 @@ pub enum AddressRecordError {
     /// More than [`MAX_OPERATORS`] assignments, refused before any is read.
     #[error("{0} assignments exceed MAX_OPERATORS")]
     TooManyAssignments(u32),
+    /// An assignment's operator sorts before the one ahead of it.
+    #[error("assignments out of ascending operator order")]
+    AssignmentOrder,
+    /// Two assignments name one operator.
+    #[error("two assignments name one operator")]
+    DuplicateAssignmentOperator,
     /// An assignment does not decode, or does not verify for the reader.
     #[error("assignment: {0}")]
     Assignment(HostAssignmentError),
@@ -224,18 +230,35 @@ pub struct AddressRecord {
 }
 
 impl AddressRecord {
-    /// An address record with no record signature yet.
+    /// An address record with no record signature yet, its assignments in
+    /// ascending byte order of `operator`.
+    ///
+    /// The order carries no meaning, so this sorts the caller's assignments
+    /// into the one order §5.16.5 allows; two assignments of one operator
+    /// are a caller error, which it refuses.
     ///
     /// # Errors
     ///
     /// [`AddressRecordError::TooManyAssignments`] for more than
-    /// [`MAX_OPERATORS`] assignments, and [`AddressRecordError::Route`] for
-    /// a route whose URL exceeds a `BE32` length.
-    pub fn new(config: AddressRecordConfig) -> Result<Self, AddressRecordError> {
+    /// [`MAX_OPERATORS`] assignments,
+    /// [`AddressRecordError::DuplicateAssignmentOperator`] for two
+    /// assignments of one operator, and [`AddressRecordError::Route`] for a
+    /// route whose URL exceeds a `BE32` length.
+    pub fn new(mut config: AddressRecordConfig) -> Result<Self, AddressRecordError> {
         if config.assignments.len() > MAX_OPERATORS {
             return Err(AddressRecordError::TooManyAssignments(
                 u32::try_from(config.assignments.len()).unwrap_or(u32::MAX),
             ));
+        }
+        config
+            .assignments
+            .sort_by(|a, b| a.operator.as_bytes().cmp(b.operator.as_bytes()));
+        if config
+            .assignments
+            .windows(2)
+            .any(|pair| pair[0].operator == pair[1].operator)
+        {
+            return Err(AddressRecordError::DuplicateAssignmentOperator);
         }
         let route_field = config.route.to_bytes().map_err(AddressRecordError::Route)?;
         Ok(Self {
@@ -354,7 +377,11 @@ impl ReceivedAddressRecord {
     ///
     /// [`AddressRecordError::Truncated`] naming the field the bytes end in;
     /// [`AddressRecordError::TooManyAssignments`];
-    /// [`AddressRecordError::Assignment`]; [`AddressRecordError::Route`];
+    /// [`AddressRecordError::Assignment`];
+    /// [`AddressRecordError::AssignmentOrder`] and
+    /// [`AddressRecordError::DuplicateAssignmentOperator`] for assignments
+    /// not in strictly ascending byte order of `operator`;
+    /// [`AddressRecordError::Route`];
     /// [`AddressRecordError::TooManySignatures`],
     /// [`AddressRecordError::RecordSig`],
     /// [`AddressRecordError::SignatureOrder`] and
@@ -374,12 +401,22 @@ impl ReceivedAddressRecord {
         if !usize::try_from(m).is_ok_and(|m| m <= MAX_OPERATORS) {
             return Err(AddressRecordError::TooManyAssignments(m));
         }
-        let mut assignments = Vec::new();
+        let mut assignments: Vec<HostAssignment> = Vec::new();
         for _ in 0..m {
             let raw = reader
                 .take(HOST_ASSIGNMENT_LEN)
                 .ok_or(AddressRecordError::Truncated(AddressField::Assignment))?;
-            assignments.push(HostAssignment::decode(raw).map_err(AddressRecordError::Assignment)?);
+            let assignment = HostAssignment::decode(raw).map_err(AddressRecordError::Assignment)?;
+            if let Some(last) = assignments.last() {
+                match last.operator.as_bytes().cmp(assignment.operator.as_bytes()) {
+                    std::cmp::Ordering::Less => {}
+                    std::cmp::Ordering::Equal => {
+                        return Err(AddressRecordError::DuplicateAssignmentOperator);
+                    }
+                    std::cmp::Ordering::Greater => return Err(AddressRecordError::AssignmentOrder),
+                }
+            }
+            assignments.push(assignment);
         }
         let len = reader
             .be32()
@@ -530,23 +567,25 @@ pub struct AddressAcceptanceInput<'a> {
 }
 
 /// The pool of verified assignments `operator`'s current assignment is
-/// computed over: `held`, every accepted record's, and `extra`.
+/// computed over: `extra`, `held`, and every accepted record's.
 fn pool_for(
     operator: &Identifier,
     held: &[VerifiedAssignment],
     accepted: &[AcceptedAddressRecord],
     extra: Option<&VerifiedAssignment>,
 ) -> Vec<VerifiedAssignment> {
-    held.iter()
+    extra
+        .into_iter()
+        .chain(held)
         .chain(accepted.iter().flat_map(AcceptedAddressRecord::assignments))
-        .chain(extra)
         .filter(|verified| verified.assignment().operator == *operator)
         .copied()
         .collect()
 }
 
 /// Whether `assignment` is its operator's current assignment over `pool`,
-/// and the current assignment when it is.
+/// and the current assignment when it is. The two are one assignment when
+/// their `assignment_digest` values are equal (§5.16.5 "Host assignment").
 fn current_over(
     genesis: &HeldGenesis,
     assignment: &HostAssignment,
@@ -555,7 +594,31 @@ fn current_over(
 ) -> Option<CurrentAssignment> {
     current_assignment(genesis, pool, state)
         .ok()
-        .filter(|current| current.assignment() == assignment)
+        .filter(|current| {
+            current
+                .assignment()
+                .is_same_assignment(assignment, genesis.genesis_hash())
+        })
+}
+
+/// Whether `assignments` name exactly the operators of `operator_set`, one
+/// each. Acceptance and selection both call it. A decoded or built record
+/// holds its assignments in ascending byte order of `operator`, the order
+/// [`OperatorSet::operators`] holds, so the lists compare in place.
+fn names_operator_set(assignments: &[HostAssignment], operator_set: &OperatorSet) -> bool {
+    assignments
+        .iter()
+        .map(|assignment| &assignment.operator)
+        .eq(operator_set.operators())
+}
+
+/// Whether two assignment lists are the same assignments, pairwise by
+/// `assignment_digest`.
+fn same_assignments(a: &[HostAssignment], b: &[HostAssignment], genesis_hash: &[u8; 32]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.is_same_assignment(y, genesis_hash))
 }
 
 /// A reader's acceptance of an address record (§5.16.5 "Address record").
@@ -574,6 +637,8 @@ fn current_over(
 /// record fails it whatever its sequence or signatures. Each check of an
 /// assignment reads only its own operator's key state.
 ///
+/// RCTX-031 criterion 7 has the member client accept every queried address record here.
+///
 /// # Errors
 ///
 /// In this order: [`AddressRecordError::ContextMismatch`];
@@ -590,13 +655,7 @@ pub fn accept_address_record(
     if record.genesis_hash() != input.genesis.genesis_hash() {
         return Err(AddressRecordError::ContextMismatch);
     }
-    let mut named: Vec<&Identifier> = record
-        .assignments()
-        .iter()
-        .map(|assignment| &assignment.operator)
-        .collect();
-    named.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-    if !named.iter().copied().eq(input.operator_set.operators()) {
+    if !names_operator_set(record.assignments(), input.operator_set) {
         return Err(AddressRecordError::OperatorSetMismatch);
     }
     let mut verified = Vec::new();
@@ -642,7 +701,13 @@ pub fn accept_address_record(
     let same: Vec<&AcceptedAddressRecord> = input
         .accepted
         .iter()
-        .filter(|held| held.record.assignments() == candidate.record.assignments())
+        .filter(|held| {
+            same_assignments(
+                held.record.assignments(),
+                candidate.record.assignments(),
+                input.genesis.genesis_hash(),
+            )
+        })
         .collect();
     if let Some(top) = same.iter().map(|held| held.record.sequence()).max() {
         let sequence = candidate.record.sequence();
@@ -664,13 +729,15 @@ pub fn accept_address_record(
 pub struct AddressSelectionInput<'a> {
     /// The reader's held genesis.
     pub genesis: &'a HeldGenesis,
+    /// The operator set in force at the reader's verified head.
+    pub operator_set: &'a OperatorSet,
     /// The assignments from the reader's verified chain.
     pub held: &'a [VerifiedAssignment],
     /// The reader's latest adopted key state of each operator.
     pub operator_states: &'a OperatorStates,
 }
 
-/// Whether every assignment of `candidate` is its operator's current
+/// Whether `candidate` names exactly `input.operator_set`, and every assignment of `candidate` is its operator's current
 /// assignment over `input.held` and every accepted record's assignments,
 /// and every host key it names stays `Current` at that operator's state.
 fn is_current(
@@ -678,24 +745,28 @@ fn is_current(
     accepted: &[AcceptedAddressRecord],
     input: &AddressSelectionInput<'_>,
 ) -> bool {
-    candidate.record.assignments().iter().all(|assignment| {
-        let Some(state) = input.operator_states.get(&assignment.operator) else {
-            return false;
-        };
-        let pool = pool_for(&assignment.operator, input.held, accepted, None);
-        current_over(input.genesis, assignment, &pool, state).is_some()
-            && current_host(state, &assignment.operator, &assignment.host_key).is_ok()
-    })
+    names_operator_set(candidate.record.assignments(), input.operator_set)
+        && candidate.record.assignments().iter().all(|assignment| {
+            let Some(state) = input.operator_states.get(&assignment.operator) else {
+                return false;
+            };
+            let pool = pool_for(&assignment.operator, input.held, accepted, None);
+            current_over(input.genesis, assignment, &pool, state).is_some()
+                && current_host(state, &assignment.operator, &assignment.host_key).is_ok()
+        })
 }
 
 /// A reader's selection among the address records it accepted.
 ///
 /// Per §5.16.5 "Address record": among `accepted`, in the order the reader
-/// accepted them, the record whose assignments are current and whose host
+/// accepted them, the record whose assignments name exactly the operator
+/// set at the reader's verified head, are current, and whose host
 /// keys stay `Current`, of the highest sequence. Of two at one sequence,
 /// the later takes the place of the earlier only under the tie rule of
 /// `09-security-model.md` §9.10.12, so a stripped copy of a record never
 /// displaces the record it was cut from. `None` when no record is current.
+///
+/// RCTX-031 criterion 7 has the member client connect to the route this returns.
 #[must_use]
 pub fn select_address_record<'r>(
     accepted: &'r [AcceptedAddressRecord],
@@ -742,6 +813,8 @@ pub enum AddressNodesError {
 /// `node_list` is the entries of the node list the caller accepted under
 /// `09-security-model.md` §9.6.3; the accepted-list type lives in
 /// `scp-identity`, which this crate does not depend on.
+///
+/// RCTX-015 criterion 6 (publish) and RCTX-031 criterion 5 (query) call it.
 ///
 /// # Errors
 ///
