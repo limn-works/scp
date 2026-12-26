@@ -11,13 +11,15 @@
 //! [`ConformanceFailure`] instead of panicking, so the suite needs neither
 //! `unwrap` nor `expect`.
 
+use std::future::Future;
+
 use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
-use scp_kel::verify_indexed;
+use scp_kel::{prerotation_commitment, verify_indexed};
 use scp_platform::{
-    BackupRequest, CustodyProbe, ENCRYPTED_BACKUP_BYTES, IndexedSignature, KeyEventSignError,
-    NextSetCustody, NextSetCustodyError, NextSetKeyHandle, PassphraseSource,
-    PreRotationCustodyKind, ProbeSignature, RestoreMaterial, RestorePurpose, SHAMIR_SHARE_BYTES,
-    SigningChange,
+    ArtifactRefusal, BackupArtifact, BackupRequest, CustodyProbe, ENCRYPTED_BACKUP_BYTES,
+    IndexedSignature, KeyEventSignError, NextSetCustody, NextSetCustodyError, NextSetKeyHandle,
+    PassphraseSource, PreRotationCustodyKind, ProbeSignature, RestoreMaterial, RestorePurpose,
+    SHAMIR_SHARE_BYTES, SigningChange,
 };
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -105,22 +107,99 @@ const fn request_for(kind: PreRotationCustodyKind) -> BackupRequest {
     }
 }
 
+/// A custody from `construct`, or the failure that names the constructor.
+/// Internal to the conformance macro and [`run_every_case`].
+///
+/// # Errors
+///
+/// [`ConformanceFailure`] naming "constructor" when the constructor fails.
+#[doc(hidden)]
+pub async fn construct<C, E, Fut>(
+    construct: &(impl Fn() -> Fut + Sync),
+) -> Result<C, ConformanceFailure>
+where
+    C: Send,
+    E: std::fmt::Debug + Send,
+    Fut: Future<Output = Result<C, E>> + Send,
+{
+    construct().await.map_err(context("constructor"))
+}
+
+/// The material a restore takes from `artifact`: the encrypted backup with
+/// its passphrase, the first three Shamir shares, or the words.
+fn material_of(artifact: &BackupArtifact) -> RestoreMaterial {
+    match artifact {
+        BackupArtifact::Encrypted { backup, passphrase } => RestoreMaterial::Encrypted {
+            backup: *backup,
+            passphrase: passphrase.clone(),
+        },
+        BackupArtifact::Shamir { shares } => {
+            let [one, two, three, _, _] = shares;
+            RestoreMaterial::Shamir {
+                shares: [one.clone(), two.clone(), three.clone()],
+            }
+        }
+        BackupArtifact::Paper { words } => RestoreMaterial::Paper {
+            words: words.clone(),
+        },
+    }
+}
+
+/// Generates a key on a headless custody and seals it by the custody's own
+/// method: the sealed handle, the artifact and the revealed point.
+async fn seal_one<C: NextSetCustody>(
+    custody: &C,
+) -> Result<(NextSetKeyHandle, BackupArtifact, [u8; 33]), ConformanceFailure> {
+    let handle = custody.generate().await.map_err(context("generate"))?;
+    let artifact = custody
+        .seal_backup(&handle, request_for(custody.custody_kind()))
+        .await
+        .map_err(context("seal_backup by the custody's own method"))?;
+    let point = custody
+        .reveal_public_key(&handle)
+        .await
+        .map_err(context("reveal_public_key after the seal"))?;
+    Ok((handle, artifact, point))
+}
+
 /// Generates a key the custody will reveal and sign with. A headless custody
-/// refuses both until the key is sealed (§9.7.4.1 item 4, the sealing
-/// window), so on one this seals the key by its own method first and drops
-/// the artifact.
+/// signs with no key until it is sealed and restored (§9.7.4.1 item 4, the
+/// sealing window and restore), so on one this seals the key by its own
+/// method and returns the handle a `Rotation` restore of the artifact
+/// returns.
 async fn generate_ready<C: NextSetCustody>(
     custody: &C,
 ) -> Result<NextSetKeyHandle, ConformanceFailure> {
-    let handle = custody.generate().await.map_err(context("generate"))?;
-    let kind = custody.custody_kind();
-    if is_headless(kind) {
-        custody
-            .seal_backup(&handle, request_for(kind))
-            .await
-            .map_err(context("seal_backup before the key's first use"))?;
+    if !is_headless(custody.custody_kind()) {
+        return custody.generate().await.map_err(context("generate"));
     }
-    Ok(handle)
+    let (_, artifact, point) = seal_one(custody).await?;
+    custody
+        .restore(
+            material_of(&artifact),
+            prerotation_commitment(&point),
+            RestorePurpose::Rotation,
+        )
+        .await
+        .map_err(context("restore under Rotation before the key's first use"))
+}
+
+/// Both signers refuse `handle` with `NotRestored`.
+async fn check_unrestored<C: NextSetCustody>(
+    custody: &C,
+    handle: &NextSetKeyHandle,
+    what: &str,
+) -> Result<(), ConformanceFailure> {
+    let change = custody.sign_change(handle, &v41_change()?).await;
+    if !matches!(change, Err(KeyEventSignError::NotRestored)) {
+        return Err(failure_saw(format!("sign_change {what}"), &change));
+    }
+    let probe = CustodyProbe::fresh().map_err(context("CustodyProbe::fresh"))?;
+    let signed = custody.sign_probe(handle, &probe).await;
+    if !matches!(signed, Err(KeyEventSignError::NotRestored)) {
+        return Err(failure_saw(format!("sign_probe {what}"), &signed));
+    }
+    Ok(())
 }
 
 /// The handles are distinct, and each reveals a distinct 33-byte compressed
@@ -332,17 +411,6 @@ async fn check_gone<C: NextSetCustody>(
     Ok(())
 }
 
-/// The headless branch of the seal and restore cases needs the errors and
-/// the custody the headless-backup change adds, so a headless custody fails
-/// the case until then instead of passing unchecked.
-// Stub — see SCP-390: the headless branch asserts `BackupWindowClosed` and
-// `CommitmentMismatch` once the headless custody lands.
-fn headless_branch_unwritten() -> ConformanceFailure {
-    failure(HEADLESS_BRANCH_UNWRITTEN)
-}
-
-const HEADLESS_BRANCH_UNWRITTEN: &str = "the headless seal and restore branch is not written yet";
-
 fn every_request() -> [BackupRequest; 4] {
     [
         BackupRequest::Encrypted {
@@ -383,13 +451,17 @@ fn every_material() -> [RestoreMaterial; 3] {
 /// `MethodNotOffered` for every request, and the refusal leaves the key
 /// signing.
 ///
-/// A headless custody refuses, with `MethodNotOffered`, every
-/// request whose method differs from its own kind.
+/// A headless custody refuses, with `MethodNotOffered`, every request whose
+/// method differs from its own kind, and holds the sealing window
+/// (`09-security-model.md` §9.7.4.1 item 4): before the seal the key
+/// reveals nothing (`BackupNotSealed`) and signs nothing (`NotRestored`);
+/// the seal emits one artifact, and a second seal or a seal of a restored
+/// handle gives `BackupWindowClosed`; the sealed key reveals its point and
+/// its own handle signs nothing.
 ///
 /// # Errors
 ///
-/// [`ConformanceFailure`] naming the first check that fails, and for a
-/// headless custody until its branch is written.
+/// [`ConformanceFailure`] naming the first check that fails.
 pub async fn seal_backup_refused_off_headless_or_outside_window<C: NextSetCustody>(
     custody: &C,
 ) -> Result<(), ConformanceFailure> {
@@ -409,7 +481,40 @@ pub async fn seal_backup_refused_off_headless_or_outside_window<C: NextSetCustod
                 ));
             }
         }
-        return Err(headless_branch_unwritten());
+        let reveal = custody.reveal_public_key(&handle).await;
+        if !matches!(reveal, Err(NextSetCustodyError::BackupNotSealed)) {
+            return Err(failure_saw("reveal_public_key before the seal", &reveal));
+        }
+        check_unrestored(custody, &handle, "before the seal").await?;
+        let artifact = custody
+            .seal_backup(&handle, request_for(kind))
+            .await
+            .map_err(context("seal_backup by the custody's own method"))?;
+        let again = custody.seal_backup(&handle, request_for(kind)).await;
+        if !matches!(again, Err(NextSetCustodyError::BackupWindowClosed)) {
+            return Err(failure_saw("a second seal_backup", &again));
+        }
+        let point = custody
+            .reveal_public_key(&handle)
+            .await
+            .map_err(context("reveal_public_key after the seal"))?;
+        check_unrestored(custody, &handle, "on the sealed key's own handle").await?;
+        let restored = custody
+            .restore(
+                material_of(&artifact),
+                prerotation_commitment(&point),
+                RestorePurpose::Rotation,
+            )
+            .await
+            .map_err(context("restore under Rotation"))?;
+        let sealed_again = custody.seal_backup(&restored, request_for(kind)).await;
+        if !matches!(sealed_again, Err(NextSetCustodyError::BackupWindowClosed)) {
+            return Err(failure_saw(
+                "seal_backup of a restored handle",
+                &sealed_again,
+            ));
+        }
+        return Ok(());
     }
     for request in every_request() {
         let label = format!("{request:?}");
@@ -432,14 +537,17 @@ pub async fn seal_backup_refused_off_headless_or_outside_window<C: NextSetCustod
 /// `MethodNotOffered` for every kind of material under each
 /// [`RestorePurpose`].
 ///
-/// A headless custody
-/// refuses, with `MethodNotOffered`, material whose method differs from its
-/// own kind, under each purpose.
+/// A headless custody refuses, with `MethodNotOffered`, material whose
+/// method differs from its own kind, under each purpose. Under each purpose
+/// it refuses its own artifact against another commitment, with
+/// `CommitmentMismatch`, or for the encrypted backup, whose associated data
+/// binds the commitment, with `ArtifactRefused(TagMismatch)`; against the
+/// true commitment it restores a handle that reveals the sealed point
+/// (`09-security-model.md` §9.7.4.1 item 4, restore).
 ///
 /// # Errors
 ///
-/// [`ConformanceFailure`] naming the first check that fails, and for a
-/// headless custody until its branch is written.
+/// [`ConformanceFailure`] naming the first check that fails.
 pub async fn restore_refuses_commitment_mismatch<C: NextSetCustody>(
     custody: &C,
 ) -> Result<(), ConformanceFailure> {
@@ -464,8 +572,43 @@ pub async fn restore_refuses_commitment_mismatch<C: NextSetCustody>(
             }
         }
     }
-    if headless {
-        return Err(headless_branch_unwritten());
+    if !headless {
+        return Ok(());
+    }
+    let (_, artifact, point) = seal_one(custody).await?;
+    for purpose in [RestorePurpose::Rotation, RestorePurpose::Probe] {
+        let result = custody
+            .restore(material_of(&artifact), [0x42; 32], purpose)
+            .await;
+        let refused = if kind == PreRotationCustodyKind::EncryptedOfflineBackup {
+            matches!(
+                result,
+                Err(NextSetCustodyError::ArtifactRefused(
+                    ArtifactRefusal::TagMismatch
+                ))
+            )
+        } else {
+            matches!(result, Err(NextSetCustodyError::CommitmentMismatch))
+        };
+        if !refused {
+            return Err(failure_saw(
+                format!("restore under another commitment under {purpose:?}"),
+                &result,
+            ));
+        }
+        let restored = custody
+            .restore(
+                material_of(&artifact),
+                prerotation_commitment(&point),
+                purpose,
+            )
+            .await
+            .map_err(context("restore under the true commitment"))?;
+        let revealed = custody
+            .reveal_public_key(&restored)
+            .await
+            .map_err(context("reveal_public_key of a restored handle"))?;
+        ensure(revealed == point, "a restored handle reveals another point")?;
     }
     Ok(())
 }
@@ -476,17 +619,19 @@ pub async fn restore_refuses_commitment_mismatch<C: NextSetCustody>(
 /// artifact copies (`09-security-model.md` §9.7.4.1, "Restore"). A custody
 /// that is not headless refuses every restore under both purposes with
 /// `MethodNotOffered`, and a returned handle equal to the one key it holds
-/// fails first.
+/// fails first. On a headless custody each restore's handle differs from
+/// the sealed handle and from the earlier restore's; the `Probe` handle
+/// signs its one probe, after which `destroy` of it returns `Ok`; and the
+/// sealed key still reveals its point.
 ///
 /// # Errors
 ///
-/// [`ConformanceFailure`] naming the first check that fails, and for a
-/// headless custody until its branch is written.
+/// [`ConformanceFailure`] naming the first check that fails.
 pub async fn restore_returns_a_fresh_handle<C: NextSetCustody>(
     custody: &C,
 ) -> Result<(), ConformanceFailure> {
     if is_headless(custody.custody_kind()) {
-        return Err(headless_branch_unwritten());
+        return headless_restore_returns_a_fresh_handle(custody).await;
     }
     let held = generate_ready(custody).await?;
     for purpose in [RestorePurpose::Rotation, RestorePurpose::Probe] {
@@ -509,11 +654,121 @@ pub async fn restore_returns_a_fresh_handle<C: NextSetCustody>(
     Ok(())
 }
 
+async fn headless_restore_returns_a_fresh_handle<C: NextSetCustody>(
+    custody: &C,
+) -> Result<(), ConformanceFailure> {
+    let (sealed, artifact, point) = seal_one(custody).await?;
+    let commitment = prerotation_commitment(&point);
+    let mut held = vec![sealed];
+    for purpose in [RestorePurpose::Rotation, RestorePurpose::Probe] {
+        let restored = custody
+            .restore(material_of(&artifact), commitment, purpose)
+            .await
+            .map_err(context("restore under the true commitment"))?;
+        if held.contains(&restored) {
+            return Err(failure_saw(
+                format!("restore under {purpose:?} returned a handle the custody holds"),
+                &restored,
+            ));
+        }
+        held.push(restored);
+    }
+    let Some(probe_handle) = held.last().copied() else {
+        return Err(failure("no Probe restore handle"));
+    };
+    let probe = CustodyProbe::fresh().map_err(context("CustodyProbe::fresh"))?;
+    custody
+        .sign_probe(&probe_handle, &probe)
+        .await
+        .map_err(context("sign_probe by a Probe restore"))?
+        .verify(&probe, &point)
+        .map_err(context("the probe signature of a Probe restore"))?;
+    custody
+        .destroy(&probe_handle)
+        .await
+        .map_err(context("destroy of a spent probe handle"))?;
+    let revealed = custody.reveal_public_key(&sealed).await.map_err(context(
+        "reveal_public_key of the sealed key after the restores",
+    ))?;
+    ensure(revealed == point, "the sealed key reveals another point")
+}
+
+/// A handle a `Probe` restore returns signs one probe and no change
+/// (`09-security-model.md` §9.7.4.1 item 4, restore).
+///
+/// `sign_change` gives `NotRestored` at once, one `sign_probe` verifies against the sealed
+/// point, and a second `sign_probe` and a later `sign_change` give
+/// `NotRestored`. A custody that is not headless refuses every `Probe`
+/// restore with `MethodNotOffered`.
+///
+/// # Errors
+///
+/// [`ConformanceFailure`] naming the first check that fails.
+pub async fn probe_restore_refuses_sign_change<C: NextSetCustody>(
+    custody: &C,
+) -> Result<(), ConformanceFailure> {
+    if !is_headless(custody.custody_kind()) {
+        for material in every_material() {
+            let method = material.custody_kind();
+            let result = custody
+                .restore(material, [0x42; 32], RestorePurpose::Probe)
+                .await;
+            if !matches!(result, Err(NextSetCustodyError::MethodNotOffered)) {
+                return Err(failure_saw(
+                    format!("restore by the {method:?} method off headless under Probe"),
+                    &result,
+                ));
+            }
+        }
+        return Ok(());
+    }
+    let (_, artifact, point) = seal_one(custody).await?;
+    let handle = custody
+        .restore(
+            material_of(&artifact),
+            prerotation_commitment(&point),
+            RestorePurpose::Probe,
+        )
+        .await
+        .map_err(context("restore under Probe"))?;
+    let change = v41_change()?;
+    let first = custody.sign_change(&handle, &change).await;
+    if !matches!(first, Err(KeyEventSignError::NotRestored)) {
+        return Err(failure_saw("sign_change by a Probe restore", &first));
+    }
+    let probe = CustodyProbe::fresh().map_err(context("CustodyProbe::fresh"))?;
+    custody
+        .sign_probe(&handle, &probe)
+        .await
+        .map_err(context("the one sign_probe of a Probe restore"))?
+        .verify(&probe, &point)
+        .map_err(context("the probe signature of a Probe restore"))?;
+    let second = custody.sign_probe(&handle, &probe).await;
+    if !matches!(second, Err(KeyEventSignError::NotRestored)) {
+        return Err(failure_saw(
+            "a second sign_probe by a Probe restore",
+            &second,
+        ));
+    }
+    let later = custody.sign_change(&handle, &change).await;
+    if !matches!(later, Err(KeyEventSignError::NotRestored)) {
+        return Err(failure_saw("sign_change after the probe signature", &later));
+    }
+    Ok(())
+}
+
 /// Every case's name and outcome against a fresh custody from `construct`,
 /// in the order of the one case list the conformance macro also expands.
-pub async fn run_every_case<C: NextSetCustody>(
-    construct: impl Fn() -> C,
-) -> Vec<(&'static str, Result<(), ConformanceFailure>)> {
+///
+/// A constructor that fails fails each case with the check "constructor".
+pub async fn run_every_case<C, E, Fut>(
+    construct: impl Fn() -> Fut + Send + Sync,
+) -> Vec<(&'static str, Result<(), ConformanceFailure>)>
+where
+    C: NextSetCustody + Sync,
+    E: std::fmt::Debug + Send,
+    Fut: Future<Output = Result<C, E>> + Send,
+{
     crate::__next_set_custody_cases!(@each run (construct))
 }
 
@@ -527,11 +782,16 @@ pub async fn run_every_case<C: NextSetCustody>(
 /// # Errors
 ///
 /// [`ConformanceFailure`] naming the first check that fails.
-pub fn distinct_custodies_draw_distinct_ids<C: NextSetCustody>(
-    construct: &impl Fn() -> C,
-) -> Result<(), ConformanceFailure> {
-    let first = construct();
-    let second = construct();
+pub async fn distinct_custodies_draw_distinct_ids<C, E, Fut>(
+    construct: &(impl Fn() -> Fut + Sync),
+) -> Result<(), ConformanceFailure>
+where
+    C: NextSetCustody + Sync,
+    E: std::fmt::Debug + Send,
+    Fut: Future<Output = Result<C, E>> + Send,
+{
+    let first = self::construct(construct).await?;
+    let second = self::construct(construct).await?;
     ensure(
         first.custody_id() == first.custody_id(),
         "custody_id on a second call",
@@ -562,6 +822,7 @@ macro_rules! __next_set_custody_cases {
             seal_backup_refused_off_headless_or_outside_window
             restore_refuses_commitment_mismatch
             restore_returns_a_fresh_handle
+            probe_restore_refuses_sign_change
         } {
             distinct_custodies_draw_distinct_ids
         } }
@@ -573,7 +834,9 @@ macro_rules! __next_set_custody_cases {
                 (),
                 $crate::conformance::next_set_custody::ConformanceFailure,
             > {
-                $crate::conformance::next_set_custody::$case(&$constructor()).await
+                let custody =
+                    $crate::conformance::next_set_custody::construct(&$constructor).await?;
+                $crate::conformance::next_set_custody::$case(&custody).await
             }
         )*
         $(
@@ -582,7 +845,7 @@ macro_rules! __next_set_custody_cases {
                 (),
                 $crate::conformance::next_set_custody::ConformanceFailure,
             > {
-                $crate::conformance::next_set_custody::$pair(&$constructor)
+                $crate::conformance::next_set_custody::$pair(&$constructor).await
             }
         )*
     };
@@ -591,13 +854,20 @@ macro_rules! __next_set_custody_cases {
             $(
                 (
                     ::core::stringify!($case),
-                    $crate::conformance::next_set_custody::$case(&$construct()).await,
+                    match $crate::conformance::next_set_custody::construct(&$construct).await {
+                        ::core::result::Result::Ok(custody) => {
+                            $crate::conformance::next_set_custody::$case(&custody).await
+                        }
+                        ::core::result::Result::Err(failure) => {
+                            ::core::result::Result::Err(failure)
+                        }
+                    },
                 ),
             )*
             $(
                 (
                     ::core::stringify!($pair),
-                    $crate::conformance::next_set_custody::$pair(&$construct),
+                    $crate::conformance::next_set_custody::$pair(&$construct).await,
                 ),
             )*
         ]
@@ -609,13 +879,20 @@ macro_rules! __next_set_custody_cases {
 ///
 /// `$constructor` is an expression that builds a fresh custody over a fresh
 /// key store; each test evaluates it once, except
-/// `distinct_custodies_draw_distinct_ids`, which evaluates it twice. The caller's crate must depend on `scp-platform` and
-/// on `tokio` with the `macros` and `rt` features.
+/// `distinct_custodies_draw_distinct_ids`, which evaluates it twice. In the
+/// `async` form the expression is a future that yields
+/// `Result<custody, error>` for an `error` that implements `Debug`, and a
+/// test whose constructor yields `Err` fails with the check "constructor".
+/// The caller's crate must depend on `scp-platform` and on `tokio` with the
+/// `macros` and `rt` features.
 #[macro_export]
 macro_rules! next_set_custody_conformance {
-    ($constructor:expr) => {
-        fn next_set_custody_conformance_constructor() -> impl ::scp_platform::NextSetCustody {
-            $constructor
+    (async $constructor:expr) => {
+        async fn next_set_custody_conformance_constructor() -> ::core::result::Result<
+            impl ::scp_platform::NextSetCustody,
+            impl ::core::fmt::Debug,
+        > {
+            $constructor.await
         }
 
         mod next_set_custody_conformance {
@@ -624,24 +901,37 @@ macro_rules! next_set_custody_conformance {
             );
         }
     };
+    ($constructor:expr) => {
+        $crate::next_set_custody_conformance!(async async {
+            ::core::result::Result::<_, ::core::convert::Infallible>::Ok($constructor)
+        });
+    };
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::convert::Infallible;
     use std::future::Future;
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::{Arc, Mutex, PoisonError};
 
+    use scp_kel::prerotation_commitment;
+    use scp_platform::encrypting_adapter::EncryptingAdapter;
+    use scp_platform::headless_backup::{
+        HeadlessBackupConfig, HeadlessBackupCustody, HeadlessBackupError, HeadlessBackupMethod,
+        HeadlessRecord, ShareDomain,
+    };
+    use scp_platform::in_memory::InMemoryStorage;
     use scp_platform::testing::InMemoryNextSetCustody;
     use scp_platform::{
         BackupArtifact, BackupRequest, CustodyProbe, ENCRYPTED_BACKUP_BYTES, IndexedSignature,
         KeyEventSignError, KeyEventSigner, MaybeSend, NextSetCustody, NextSetCustodyError,
         NextSetKeyHandle, PreRotationCustodyKind, ProbeSignature, RestoreMaterial, RestorePurpose,
-        SigningChange,
+        SHAMIR_SHARE_BYTES, SigningChange,
     };
     use zeroize::Zeroizing;
 
-    use super::{HEADLESS_BRANCH_UNWRITTEN, run_every_case, v41_change};
+    use super::{run_every_case, v41_change};
 
     crate::next_set_custody_conformance!(InMemoryNextSetCustody::new());
 
@@ -858,16 +1148,255 @@ mod tests {
         }
     }
 
+    /// The one way each headless meta-test implementor departs from a
+    /// `HeadlessBackupCustody` with the Shamir method.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HeadlessFlaw {
+        /// None: the headless positive control.
+        Unbroken,
+        /// A second seal of a sealed key emits an artifact.
+        SealsTwice,
+        /// `restore` checks the commitment of the last sealed key in place of
+        /// the caller's.
+        SkipsCommitmentCheck,
+        /// A `Probe` restore signs probes without limit and no change.
+        ProbeSignsTwice,
+        /// A `Probe` restore signs one probe and signs changes.
+        ProbeSignsChange,
+        /// After a `Rotation` restore, a `Probe` restore returns the sealed
+        /// key's own handle.
+        RestoreReturnsSealedHandle,
+        /// `destroy` of a probe handle whose one signature returned answers
+        /// `HandleNotFound`.
+        SpentProbeDestroyNotFound,
+        /// An unsealed key reveals a point.
+        RevealsBeforeSeal,
+    }
+
+    type Store = Arc<EncryptingAdapter<InMemoryStorage>>;
+
+    struct HeadlessMutant {
+        inner: HeadlessBackupCustody<Store>,
+        flaw: HeadlessFlaw,
+        /// The commitment and handle of the last sealed key.
+        last_sealed: Mutex<Option<([u8; 32], NextSetKeyHandle)>>,
+        /// Whether a `Rotation` restore has returned.
+        rotation_restored: Mutex<bool>,
+        /// Each probe handle, and whether its one signature returned.
+        probes: Mutex<HashMap<u64, bool>>,
+    }
+
+    impl HeadlessMutant {
+        async fn open(flaw: HeadlessFlaw) -> Result<Self, HeadlessBackupError> {
+            let store: Store = Arc::new(EncryptingAdapter::new(
+                InMemoryStorage::new(),
+                Zeroizing::new([3; 32]),
+            ));
+            let runtime = tokio::runtime::Handle::try_current()
+                .map_err(|e| HeadlessBackupError::Unavailable(e.to_string()))?;
+            let inner = HeadlessBackupCustody::open(HeadlessBackupConfig {
+                profile: scp_did::CustodyProfile::Headless,
+                method: HeadlessBackupMethod::Shamir {
+                    shares: [ShareDomain::Independent; 5],
+                },
+                store,
+                record: HeadlessRecord::Create,
+                runtime,
+            })
+            .await?;
+            Ok(Self {
+                inner,
+                flaw,
+                last_sealed: Mutex::new(None),
+                rotation_restored: Mutex::new(false),
+                probes: Mutex::new(HashMap::new()),
+            })
+        }
+
+        /// Whether `member` is a probe handle, and whether it signed.
+        fn probe(&self, member: NextSetKeyHandle) -> Option<bool> {
+            self.probes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&member.id())
+                .copied()
+        }
+
+        fn spend(&self, member: NextSetKeyHandle) {
+            self.probes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(member.id(), true);
+        }
+
+        /// Whether the flaw serves a `Probe` restore as a `Rotation` one.
+        fn probe_as_rotation(&self) -> bool {
+            matches!(
+                self.flaw,
+                HeadlessFlaw::ProbeSignsTwice | HeadlessFlaw::ProbeSignsChange
+            )
+        }
+    }
+
+    impl KeyEventSigner for HeadlessMutant {
+        type Member = NextSetKeyHandle;
+
+        async fn sign_change(
+            &self,
+            member: &NextSetKeyHandle,
+            change: &SigningChange,
+        ) -> Result<IndexedSignature, KeyEventSignError> {
+            if self.flaw == HeadlessFlaw::ProbeSignsTwice && self.probe(*member).is_some() {
+                return Err(KeyEventSignError::NotRestored);
+            }
+            self.inner.sign_change(member, change).await
+        }
+
+        async fn sign_probe(
+            &self,
+            member: &NextSetKeyHandle,
+            probe: &CustodyProbe,
+        ) -> Result<ProbeSignature, KeyEventSignError> {
+            if self.flaw == HeadlessFlaw::ProbeSignsChange && self.probe(*member) == Some(true) {
+                return Err(KeyEventSignError::NotRestored);
+            }
+            let signature = self.inner.sign_probe(member, probe).await?;
+            if self.probe(*member).is_some() {
+                self.spend(*member);
+            }
+            Ok(signature)
+        }
+    }
+
+    impl NextSetCustody for HeadlessMutant {
+        async fn generate(&self) -> Result<NextSetKeyHandle, NextSetCustodyError> {
+            self.inner.generate().await
+        }
+
+        async fn reveal_public_key(
+            &self,
+            handle: &NextSetKeyHandle,
+        ) -> Result<[u8; 33], NextSetCustodyError> {
+            let point = self.inner.reveal_public_key(handle).await;
+            if self.flaw == HeadlessFlaw::RevealsBeforeSeal
+                && matches!(point, Err(NextSetCustodyError::BackupNotSealed))
+            {
+                return Ok([0x02; 33]);
+            }
+            point
+        }
+
+        async fn destroy(&self, handle: &NextSetKeyHandle) -> Result<(), NextSetCustodyError> {
+            self.inner.destroy(handle).await?;
+            if self.flaw == HeadlessFlaw::SpentProbeDestroyNotFound
+                && self.probe(*handle) == Some(true)
+            {
+                return Err(NextSetCustodyError::HandleNotFound);
+            }
+            Ok(())
+        }
+
+        async fn seal_backup(
+            &self,
+            handle: &NextSetKeyHandle,
+            request: BackupRequest,
+        ) -> Result<BackupArtifact, NextSetCustodyError> {
+            match self.inner.seal_backup(handle, request).await {
+                Err(NextSetCustodyError::BackupWindowClosed)
+                    if self.flaw == HeadlessFlaw::SealsTwice =>
+                {
+                    Ok(BackupArtifact::Shamir {
+                        shares: std::array::from_fn(|_| Zeroizing::new([0; SHAMIR_SHARE_BYTES])),
+                    })
+                }
+                Err(error) => Err(error),
+                Ok(artifact) => {
+                    let point = self.inner.reveal_public_key(handle).await?;
+                    *self
+                        .last_sealed
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) =
+                        Some((prerotation_commitment(&point), *handle));
+                    Ok(artifact)
+                }
+            }
+        }
+
+        async fn restore(
+            &self,
+            material: RestoreMaterial,
+            expected_commitment: [u8; 32],
+            purpose: RestorePurpose,
+        ) -> Result<NextSetKeyHandle, NextSetCustodyError> {
+            let last = *self
+                .last_sealed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let commitment = match (self.flaw, last) {
+                (HeadlessFlaw::SkipsCommitmentCheck, Some((commitment, _))) => commitment,
+                _ => expected_commitment,
+            };
+            let probe = purpose == RestorePurpose::Probe;
+            let inner_purpose = if probe && self.probe_as_rotation() {
+                RestorePurpose::Rotation
+            } else {
+                purpose
+            };
+            let handle = self
+                .inner
+                .restore(material, commitment, inner_purpose)
+                .await?;
+            let mut rotated = self
+                .rotation_restored
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !probe {
+                *rotated = true;
+                return Ok(handle);
+            }
+            if self.flaw == HeadlessFlaw::RestoreReturnsSealedHandle
+                && *rotated
+                && let Some((_, sealed)) = last
+            {
+                return Ok(sealed);
+            }
+            drop(rotated);
+            self.probes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(handle.id(), false);
+            Ok(handle)
+        }
+
+        fn custody_kind(&self) -> PreRotationCustodyKind {
+            self.inner.custody_kind()
+        }
+
+        fn custody_id(&self) -> [u8; 16] {
+            self.inner.custody_id()
+        }
+    }
+
     /// Every case's name and the check it failed, `None` for a pass.
     async fn checks(flaw: Flaw) -> Vec<(&'static str, Option<String>)> {
-        run_every_case(|| Mutant::new(flaw))
-            .await
+        summarize(run_every_case(|| async move { Ok::<_, Infallible>(Mutant::new(flaw)) }).await)
+    }
+
+    /// Every case's name and the check it failed over a headless mutant.
+    async fn headless_checks(flaw: HeadlessFlaw) -> Vec<(&'static str, Option<String>)> {
+        summarize(run_every_case(|| HeadlessMutant::open(flaw)).await)
+    }
+
+    fn summarize(
+        outcomes: Vec<(&'static str, Result<(), super::ConformanceFailure>)>,
+    ) -> Vec<(&'static str, Option<String>)> {
+        outcomes
             .into_iter()
             .map(|(case, outcome)| (case, outcome.err().map(|f| f.check().to_owned())))
             .collect()
     }
 
-    /// The nine cases in list order, each failing the check given for it.
+    /// The ten cases in list order, each failing the check given for it.
     fn expected(failing: &[(&str, &str)]) -> Vec<(&'static str, Option<String>)> {
         [
             "generate_then_reveal_gives_compressed_point",
@@ -878,6 +1407,7 @@ mod tests {
             "seal_backup_refused_off_headless_or_outside_window",
             "restore_refuses_commitment_mismatch",
             "restore_returns_a_fresh_handle",
+            "probe_restore_refuses_sign_change",
             "distinct_custodies_draw_distinct_ids",
         ]
         .into_iter()
@@ -929,22 +1459,34 @@ mod tests {
         );
     }
 
-    /// A custody of a headless kind reaches the stub branch of the seal and
-    /// restore cases, which fail it, after passing the method checks.
+    /// A custody that declares a headless kind over the in-memory custody,
+    /// whose artifact restores nothing and whose keys reveal before a seal,
+    /// fails every case that seals and restores, each at its first window
+    /// check.
     #[tokio::test]
-    async fn a_headless_custody_fails_the_unwritten_branch() {
+    async fn a_headless_kind_over_the_in_memory_custody_fails_every_window_check() {
+        const FIRST_USE: &str = "restore under Rotation before the key's first use";
         assert_eq!(
             checks(Flaw::HeadlessKind).await,
             expected(&[
+                ("generate_then_reveal_gives_compressed_point", FIRST_USE),
+                ("sign_change_verifies", FIRST_USE),
+                ("sign_probe_signs_the_probe_preimage_only", FIRST_USE),
+                ("destroy_prevents_sign", FIRST_USE),
+                ("invalid_handle_errors", FIRST_USE),
                 (
                     "seal_backup_refused_off_headless_or_outside_window",
-                    HEADLESS_BRANCH_UNWRITTEN
+                    "reveal_public_key before the seal"
                 ),
                 (
                     "restore_refuses_commitment_mismatch",
-                    HEADLESS_BRANCH_UNWRITTEN
+                    "restore under another commitment under Rotation"
                 ),
-                ("restore_returns_a_fresh_handle", HEADLESS_BRANCH_UNWRITTEN),
+                (
+                    "restore_returns_a_fresh_handle",
+                    "restore under the true commitment"
+                ),
+                ("probe_restore_refuses_sign_change", "restore under Probe"),
             ])
         );
     }
@@ -963,6 +1505,10 @@ mod tests {
                 (
                     "restore_returns_a_fresh_handle",
                     "restore under Probe returned a handle the custody holds"
+                ),
+                (
+                    "probe_restore_refuses_sign_change",
+                    "restore by the EncryptedOfflineBackup method off headless under Probe"
                 ),
             ])
         );
@@ -993,6 +1539,14 @@ mod tests {
             checks(Flaw::HeadlessAnyMethod).await,
             expected(&[
                 (
+                    "generate_then_reveal_gives_compressed_point",
+                    "two generates returned one handle"
+                ),
+                (
+                    "destroy_prevents_sign",
+                    "sign_change by the key destroy left"
+                ),
+                (
                     "seal_backup_refused_off_headless_or_outside_window",
                     "seal_backup by the ShamirSecretSharing method on the \
                      EncryptedOfflineBackup custody"
@@ -1002,8 +1556,99 @@ mod tests {
                     "restore by the ShamirSecretSharing method on the \
                      EncryptedOfflineBackup custody under Rotation"
                 ),
-                ("restore_returns_a_fresh_handle", HEADLESS_BRANCH_UNWRITTEN),
+                (
+                    "restore_returns_a_fresh_handle",
+                    "restore under Rotation returned a handle the custody holds"
+                ),
+                (
+                    "probe_restore_refuses_sign_change",
+                    "sign_change by a Probe restore"
+                ),
             ])
+        );
+    }
+
+    /// A real headless custody (Shamir) passes every case, the
+    /// `HeadlessBackupCustody` positive control for the flaws below.
+    #[tokio::test]
+    async fn the_unbroken_headless_custody_passes_every_case() {
+        assert_eq!(headless_checks(HeadlessFlaw::Unbroken).await, expected(&[]));
+    }
+
+    #[tokio::test]
+    async fn a_custody_that_seals_twice_fails_the_window_case() {
+        assert_eq!(
+            headless_checks(HeadlessFlaw::SealsTwice).await,
+            expected(&[(
+                "seal_backup_refused_off_headless_or_outside_window",
+                "a second seal_backup"
+            )])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_custody_that_reveals_before_its_seal_fails_the_window_case() {
+        assert_eq!(
+            headless_checks(HeadlessFlaw::RevealsBeforeSeal).await,
+            expected(&[(
+                "seal_backup_refused_off_headless_or_outside_window",
+                "reveal_public_key before the seal"
+            )])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_custody_that_skips_the_commitment_check_fails_the_commitment_case() {
+        assert_eq!(
+            headless_checks(HeadlessFlaw::SkipsCommitmentCheck).await,
+            expected(&[(
+                "restore_refuses_commitment_mismatch",
+                "restore under another commitment under Rotation"
+            )])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_custody_that_returns_the_sealed_handle_fails_the_fresh_handle_case() {
+        assert_eq!(
+            headless_checks(HeadlessFlaw::RestoreReturnsSealedHandle).await,
+            expected(&[(
+                "restore_returns_a_fresh_handle",
+                "restore under Probe returned a handle the custody holds"
+            )])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_custody_whose_spent_probe_is_not_found_fails_the_fresh_handle_case() {
+        assert_eq!(
+            headless_checks(HeadlessFlaw::SpentProbeDestroyNotFound).await,
+            expected(&[(
+                "restore_returns_a_fresh_handle",
+                "destroy of a spent probe handle"
+            )])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_probe_restore_that_signs_twice_fails_the_probe_restore_case() {
+        assert_eq!(
+            headless_checks(HeadlessFlaw::ProbeSignsTwice).await,
+            expected(&[(
+                "probe_restore_refuses_sign_change",
+                "a second sign_probe by a Probe restore"
+            )])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_probe_restore_that_signs_a_change_fails_the_probe_restore_case() {
+        assert_eq!(
+            headless_checks(HeadlessFlaw::ProbeSignsChange).await,
+            expected(&[(
+                "probe_restore_refuses_sign_change",
+                "sign_change by a Probe restore"
+            )])
         );
     }
 }
