@@ -658,6 +658,7 @@ impl<D: RunningContextDomain> ContextHostSupervisor<D> {
         }));
         let watchdog = Watchdog {
             host: Arc::downgrade(self),
+            events: self.events.clone(),
             genesis_hash,
             instance,
             prior,
@@ -1025,9 +1026,14 @@ pub(super) async fn await_exit(
 /// The watchdog of one registered context, across its respawns: it awaits
 /// each actor's exit, holding a `Weak<ContextHostSupervisor>` until then
 /// (ADR-049 Decisions 10 and 16), respawns a crash below the threshold, and
-/// otherwise hands the exit to [`ContextHostSupervisor::on_exit`].
+/// otherwise hands the exit to [`ContextHostSupervisor::on_exit`]. When the
+/// host has dropped, it reports the exit itself, once the actor has ended
+/// its store.
 struct Watchdog<D: RunningContextDomain> {
     host: Weak<ContextHostSupervisor<D>>,
+    /// The host's event channel, so an exit after the host dropped is still
+    /// reported to the host's subscribers.
+    events: broadcast::Sender<HostEvent>,
     genesis_hash: [u8; 32],
     instance: u64,
     /// The crash record a user start took, restored when that start does
@@ -1036,6 +1042,21 @@ struct Watchdog<D: RunningContextDomain> {
 }
 
 impl<D: RunningContextDomain> Watchdog<D> {
+    /// Reports an exit after the host dropped. The actor's task has
+    /// returned, so its store has ended: the event tells a subscriber that
+    /// the store's file lock is settled. No entry is left to remove, and no
+    /// respawn follows.
+    fn exited_after_host_dropped(&self, outcome: Result<ActorExit, tokio::task::JoinError>) {
+        let report = exit_report(outcome);
+        tracing::error!(
+            actor_kind = "running_context",
+            genesis_hash = hex::encode(self.genesis_hash),
+            exit = ?report,
+            "running context actor exited after its context host dropped; payload intentionally not logged"
+        );
+        let _no_subscriber = self.events.send(report.event(self.genesis_hash));
+    }
+
     async fn run(
         mut self,
         mut join: tokio::task::JoinHandle<ActorExit>,
@@ -1044,13 +1065,7 @@ impl<D: RunningContextDomain> Watchdog<D> {
         loop {
             let outcome = join.await;
             let Some(host) = self.host.upgrade() else {
-                let report = exit_report(outcome);
-                tracing::error!(
-                    actor_kind = "running_context",
-                    genesis_hash = hex::encode(self.genesis_hash),
-                    exit = ?report,
-                    "running context actor exited after its context host dropped; payload intentionally not logged"
-                );
+                self.exited_after_host_dropped(outcome);
                 return;
             };
             let completed = started.load(Ordering::Acquire);
@@ -1083,8 +1098,7 @@ impl<D: RunningContextDomain> Watchdog<D> {
                 genesis_hash: self.genesis_hash,
                 poisoned: false,
             });
-            let reopen = Arc::clone(&host.reopen);
-            let tracker = host.tracker.clone();
+            let (reopen, tracker) = (Arc::clone(&host.reopen), host.tracker.clone());
             // The respawn awaits with no strong reference to the host
             // (ADR-049 Decision 16, item 4).
             drop(host);
@@ -1097,6 +1111,17 @@ impl<D: RunningContextDomain> Watchdog<D> {
             )
             .await;
             let Some(host) = self.host.upgrade() else {
+                // A respawned actor ends on its dropped stop signal; await it
+                // and report its exit at the top of the loop.
+                if let Respawn::Running {
+                    join: respawned,
+                    started: respawned_started,
+                } = respawned
+                {
+                    join = respawned;
+                    started = respawned_started;
+                    continue;
+                }
                 tracing::error!(
                     actor_kind = "running_context",
                     genesis_hash = hex::encode(self.genesis_hash),

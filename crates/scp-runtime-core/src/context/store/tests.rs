@@ -201,7 +201,9 @@ async fn custody_timeout_is_one_typed_error() -> TestResult {
         "{rotated:?}"
     );
     assert_eq!(store.state_key_seq(), 0);
-    drop(store);
+    // `end` returns once the connection closed; a dropped handle drops
+    // its body later, on a blocking thread.
+    assert!(matches!(store.end().await, StoreEnd::Closed));
 
     let opened = open_context_store(&host, config_in(&dir)?).await;
     assert!(opened.as_ref().is_err_and(is_custody_timeout), "{opened:?}");
@@ -243,7 +245,9 @@ async fn store_created_rotated_and_reopened_through_custody() -> TestResult {
     store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
     let fresh = rotate_context_store(&mut store, &host_b).await?;
     assert_eq!(fresh.state_key_seq(), 1);
-    drop(store);
+    // `end` returns once the connection closed; a dropped handle drops
+    // its body later, on a blocking thread.
+    assert!(matches!(store.end().await, StoreEnd::Closed));
 
     assert!(matches!(
         open_context_store(&host_a, config_in(&dir)?).await,
@@ -320,7 +324,9 @@ async fn async_operations_reach_the_file() -> TestResult {
     assert!(store.list_names(ObjectKind::MlsState, "").await?.is_empty());
     rotate_context_store(&mut store, &host).await?;
     assert_eq!((store.state_key_seq(), store.write_count()), (1, 1));
-    drop(store);
+    // `end` returns once the connection closed; a dropped handle drops
+    // its body later, on a blocking thread.
+    assert!(matches!(store.end().await, StoreEnd::Closed));
 
     let mut store = open_context_store(&host, config_in(&dir)?).await?;
     assert!(store.get(ObjectKind::MlsState, "group/a").await?.is_none());
@@ -416,7 +422,9 @@ async fn rotation_first_after_dropped_operation() -> TestResult {
             .map(|v| v.to_vec()),
         Some(b"zero".to_vec())
     );
-    drop(store);
+    // `end` returns once the connection closed; a dropped handle drops
+    // its body later, on a blocking thread.
+    assert!(matches!(store.end().await, StoreEnd::Closed));
     let mut store = open_context_store(&host, config_in(&dir)?).await?;
     assert_eq!(store.state_key_seq(), 1);
     assert_eq!(

@@ -63,9 +63,10 @@ pub enum HostEvent {
         poisoned: bool,
     },
     /// A running context's actor exited without completing a stop, and no
-    /// respawn followed: it panicked before its start completed, after a
-    /// stop was sent, or after the drain began, or every handle to it
-    /// dropped and it ended its store.
+    /// respawn followed: it panicked before its start completed, after its
+    /// stop signal fired, or after the drain began, or the host dropped and
+    /// the actor ended its store. Every exit event is sent after the actor's
+    /// task returned, so the store has ended when a subscriber reads it.
     ActorExited {
         /// The running context's genesis hash.
         genesis_hash: [u8; 32],

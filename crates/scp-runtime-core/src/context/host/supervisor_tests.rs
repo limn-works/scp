@@ -627,8 +627,9 @@ async fn refused_start_closes_the_store_and_reports_start_refused() -> TestResul
     Ok(())
 }
 
-/// Dropping the host while a context runs closes the actor's inbox, and the
-/// actor ends its store.
+/// Dropping the host while a context runs drops the actor's stop signal:
+/// the actor ends its store, and the watchdog reports `ActorExited` after
+/// that, so the store's file opens again once the event arrives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dropping_the_host_ends_a_running_store() -> TestResult {
     let fx = Fixture::new(RecordingDomain::default()).await?;
@@ -640,10 +641,24 @@ async fn dropping_the_host_ends_a_running_store() -> TestResult {
         domain,
         _dir,
         dir,
+        mut events,
         ..
     } = fx;
+    assert!(matches!(
+        tokio::time::timeout(BOUND, events.recv()).await??,
+        HostEvent::Started { .. }
+    ));
     drop(host);
-    assert!(close_ran(&mut probe).await?, "the actor ended its store");
+    // The exit event is sent once the actor's task returned, after its
+    // store ended.
+    assert_eq!(
+        tokio::time::timeout(BOUND, events.recv()).await??,
+        HostEvent::ActorExited {
+            genesis_hash: GENESIS_A,
+            panicked: false
+        }
+    );
+    assert!(closed_already(&mut probe), "the actor ended its store");
     assert_eq!(domain.flushes.load(Ordering::SeqCst), 1);
     // The close released the file.
     custody.open(&dir.join("a.db"), GENESIS_A).await?;
