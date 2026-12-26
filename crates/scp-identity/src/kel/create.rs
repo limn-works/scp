@@ -748,31 +748,9 @@ async fn compose_keys_and_record<S: EncryptedStorage + Clone>(
     // creation that reached a generation (§17.3).
     write_creation_record(&config.persistence, creation, &CreationRecord::default()).await?;
 
-    // Each member confirms it signs before the next is generated
-    // (§9.7.4.1 item 5, steps (c) and (d)).
     let mut plan = plan;
     let requests = std::mem::take(&mut plan.requests);
-    let mut next = Vec::with_capacity(config.next_set.len());
-    let mut next_points = Vec::with_capacity(config.next_set.len());
-    for ((slot, request), member) in config.next_set.iter().zip(requests).zip(0u8..) {
-        let custody_id = slot.custody_id();
-        let (handle, point) = mint_member(
-            &config,
-            creation,
-            &shared,
-            slot,
-            request,
-            (member, custody_id),
-        )
-        .await?;
-        next.push(NextSetEntry {
-            member,
-            custody_id,
-            handle,
-            commitment: prerotation_commitment(&point),
-        });
-        next_points.push(point);
-    }
+    let (next, next_points) = mint_next_set(&config, creation, &shared, requests).await?;
 
     let custody = &config.custody;
     let root = custody
@@ -860,6 +838,42 @@ async fn compose_keys_and_record<S: EncryptedStorage + Clone>(
     ))
 }
 
+/// Generates and confirms every next-set member in list order, each before
+/// the next (§9.7.4.1 item 5, steps (c) and (d)), then reveals every
+/// member once. Returns each member's device-record entry and public key.
+async fn mint_next_set<S: EncryptedStorage + Clone>(
+    config: &IdentityConfig<S>,
+    creation: CreationId,
+    shared: &SharedMinted,
+    requests: Vec<Option<CeremonyPlan>>,
+) -> Result<(Vec<NextSetEntry>, Vec<[u8; 33]>), IdentityError> {
+    let mut next = Vec::with_capacity(config.next_set.len());
+    let mut next_points = Vec::with_capacity(config.next_set.len());
+    for ((slot, request), member) in config.next_set.iter().zip(requests).zip(0u8..) {
+        let custody_id = slot.custody_id();
+        let (handle, point) = mint_member(
+            config,
+            creation,
+            shared,
+            slot,
+            request,
+            (member, custody_id),
+        )
+        .await?;
+        next.push(NextSetEntry {
+            member,
+            custody_id,
+            handle,
+            commitment: prerotation_commitment(&point),
+        });
+        next_points.push(point);
+    }
+    // Every member's committed key is still there before the root keys
+    // exist or the preimage is composed (§3.10.10).
+    confirm_every_member(config, &next, &next_points).await?;
+    Ok((next, next_points))
+}
+
 /// Generates member `member` through `slot`, whose custody id is
 /// `custody_id`, names it in the creation record, and confirms it signs a
 /// fresh `CustodyProbe` (§9.7.4.1 item 5, step (d)). `ceremony` is the
@@ -944,9 +958,9 @@ async fn probe_member(
 /// host, restores what the host kept under `RestorePurpose::Probe` against
 /// the sealed key's commitment, refuses a restored handle equal to the
 /// generated one, names the probe handle in the creation record, has it sign
-/// a probe that verifies against the member's public key, destroys it, and
-/// requires the generated handle to reveal the same public key afterwards
-/// (§3.10.10). Returns the member's public key.
+/// a probe that verifies against the member's public key, and destroys it.
+/// [`confirm_every_member`] later requires the generated handle to reveal
+/// that key (§3.10.10). Returns the member's public key.
 async fn confirm_copyable<S: EncryptedStorage + Clone>(
     config: &IdentityConfig<S>,
     creation: CreationId,
@@ -1000,21 +1014,50 @@ async fn confirm_copyable<S: EncryptedStorage + Clone>(
     slot.destroy(&probe)
         .await
         .map_err(|error| custody_failed("destroying the probe handle", &error))?;
-    match slot.reveal_public_key(&handle).await {
-        Ok(after) if after == point => Ok(point),
-        Ok(_) => Err(not_confirmed(
-            "revealing the generated key after the probe",
-            &"another point",
-        )),
-        Err(NextSetCustodyError::HandleNotFound) => Err(not_confirmed(
-            "revealing the generated key after the probe",
-            &NextSetCustodyError::HandleNotFound,
-        )),
-        Err(error) => Err(custody_failed(
-            "revealing the generated key after the probe",
-            &error,
-        )),
+    Ok(point)
+}
+
+/// Reveals every member's generated handle once, before the preimage is
+/// composed, and requires the point that member committed to (§3.10.10).
+///
+/// One custody may serve more than one member, and a restore that hands a
+/// later member's probe an earlier member's handle lets that probe's
+/// destroy take a committed key no check of the later member reveals. A
+/// `Copyable` member found holding another point or no key gives
+/// `BackupNotConfirmed`, because its ceremony's restore and probe destroy
+/// are the steps that touch a committed key; a `Custom` member gives
+/// `CustodySigningFailed`, because no ceremony ran against its custody, so
+/// the loss is the custody's own.
+async fn confirm_every_member<S: EncryptedStorage + Clone>(
+    config: &IdentityConfig<S>,
+    next: &[NextSetEntry],
+    points: &[[u8; 33]],
+) -> Result<(), IdentityError> {
+    for ((slot, entry), point) in config.next_set.iter().zip(next).zip(points) {
+        let member = entry.member;
+        let lost = |what: &dyn std::fmt::Display| {
+            tracing::error!(member, %what, "a next-set member's committed key is gone or changed");
+            if slot.ceremony().is_some() {
+                IdentityError::BackupNotConfirmed { member }
+            } else {
+                IdentityError::CustodySigningFailed
+            }
+        };
+        match slot.reveal_public_key(&entry.handle).await {
+            Ok(after) if after == *point => {}
+            Ok(_) => return Err(lost(&"another point")),
+            Err(NextSetCustodyError::HandleNotFound) => {
+                return Err(lost(&NextSetCustodyError::HandleNotFound));
+            }
+            Err(error) => {
+                return Err(custody_failed(
+                    "revealing a next-set member before the preimage",
+                    &error,
+                ));
+            }
+        }
     }
+    Ok(())
 }
 
 /// The inputs of an inception preimage.

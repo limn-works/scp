@@ -1905,6 +1905,8 @@ pub enum BackupCeremonyError {
 ///     }
 ///
 ///     fn custody_id(&self) -> [u8; 16] {
+///         // A fixed id keeps the example short; a real custody draws its
+///         // id from the OS CSPRNG once per key store.
 ///         [0x5a; 16]
 ///     }
 /// }
@@ -1985,6 +1987,8 @@ pub enum BackupCeremonyError {
 ///     }
 ///
 ///     fn custody_id(&self) -> [u8; 16] {
+///         // A fixed id keeps the example short; a real custody draws its
+///         // id from the OS CSPRNG once per key store.
 ///         [0x5a; 16]
 ///     }
 /// }

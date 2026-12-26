@@ -94,6 +94,12 @@ struct Rec {
     /// A copyable custody's `restore` returns the sealed key's own handle
     /// while set.
     restore_returns_sealed: AtomicBool,
+    /// A copyable custody holding two sealed keys stores a probe restore
+    /// under the earlier key's handle, replacing that key, while set.
+    restore_takes_earlier_handle: AtomicBool,
+    /// A custom member's custody destroys the member's key once its probe
+    /// is signed, while set.
+    probe_forgets_key: AtomicBool,
     /// A copyable custody's destroy of a probe handle also destroys the
     /// sealed key while set.
     probe_destroy_takes_sealed: AtomicBool,
@@ -297,7 +303,15 @@ impl KeyEventSigner for RecordingNextSetCustody {
             let _destroyed = self.inner.destroy(&other).await;
             return signature;
         }
-        self.inner.sign_probe(member, probe).await
+        let signature = self.inner.sign_probe(member, probe).await;
+        if self.rec.probe_forgets_key.load(Ordering::SeqCst) {
+            self.inner
+                .destroy(member)
+                .await
+                .map_err(|_| KeyEventSignError::MemberNotFound)?;
+            lock(&self.rec.next_destroyed).push(*member);
+        }
+        signature
     }
 }
 
@@ -644,6 +658,18 @@ impl NextSetCustody for CopyableCustody {
             && let Some(sealed) = self.sealed()
         {
             return Ok(sealed);
+        }
+        if self.rec.restore_takes_earlier_handle.load(Ordering::SeqCst) {
+            let mut sealed: Vec<u64> = lock(&self.keys)
+                .iter()
+                .filter(|(_, entry)| matches!(entry, CopyEntry::Sealed(_)))
+                .map(|(id, _)| *id)
+                .collect();
+            sealed.sort_unstable();
+            if let [earlier, _, ..] = sealed[..] {
+                lock(&self.keys).insert(earlier, CopyEntry::Probe(key, false));
+                return Ok(NextSetKeyHandle::new(earlier));
+            }
         }
         Ok(self.insert(CopyEntry::Probe(key, false)))
     }
@@ -3448,8 +3474,77 @@ async fn a_probe_destroy_that_takes_the_generated_key_gives_1134() -> TestResult
     Ok(())
 }
 
+// SCP-391 criterion 5: two copyable members share one custody, and that
+// custody's `restore` for the second member returns the first member's
+// handle. The second member's probe verifies and its destroy takes the
+// first member's committed key, which only the reveal of every member
+// before the preimage finds: 1134 for the first member, and every minted
+// key destroyed.
+#[tokio::test]
+async fn a_shared_custody_restoring_an_earlier_members_handle_gives_1134() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let floor = Arc::new(Rec::default());
+    let copy = Arc::new(Rec::default());
+    copy.restore_takes_earlier_handle
+        .store(true, Ordering::SeqCst);
+    let kind = PreRotationCustodyKind::PaperBackupBip39;
+    let first = copyable_slot(&copy, kind, CeremonyMode::Returns);
+    let NextSetCustodySlot::Copyable { custody, .. } = &first else {
+        return Err("copyable_slot built another arm".into());
+    };
+    let second = NextSetCustodySlot::Copyable {
+        custody: custody.clone(),
+        ceremony: ErasedBackupCeremony::new(TestCeremony {
+            mode: CeremonyMode::Returns,
+            kind,
+            rec: Arc::clone(&copy),
+        }),
+    };
+    let set = vec![
+        member(&floor, PreRotationCustodyKind::IndependentPrincipalBackend),
+        first,
+        second,
+    ];
+    let config = set_config(&keys, set, 3, CustodyProfile::Headless);
+    let store = config.persistence.clone();
+    let error = Identity::create(config, one_root())
+        .await
+        .err()
+        .ok_or("create succeeded")?;
+    assert_eq!(error.error, IdentityError::BackupNotConfirmed { member: 1 });
+    assert!(error.cleanup.is_none(), "{:?}", error.cleanup);
+    assert_eq!(copy.count("sign_probe"), 2, "both probes verified");
+    assert_eq!(floor.live_next() + copy.live_next() + keys.live(), 0);
+    assert!(records(&store).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 5: a `Custom` member whose key its custody loses after
+// the probe is found by the reveal before the preimage and gets 1111,
+// because no ceremony ran against that custody; every minted key is
+// destroyed.
+#[tokio::test]
+async fn a_custom_member_lost_before_the_preimage_gives_1111() -> TestResult {
+    let keys = Arc::new(Rec::default());
+    let first = Arc::new(Rec::default());
+    let second = Arc::new(Rec::default());
+    second.probe_forgets_key.store(true, Ordering::SeqCst);
+    let config = two_floor_members(&keys, &first, &second);
+    let store = config.persistence.clone();
+    let error = Identity::create(config, one_root())
+        .await
+        .err()
+        .ok_or("create succeeded")?;
+    assert_eq!(error.error, IdentityError::CustodySigningFailed);
+    assert!(error.cleanup.is_none(), "{:?}", error.cleanup);
+    assert_eq!(first.live_next() + second.live_next() + keys.live(), 0);
+    assert!(records(&store).await?.is_empty());
+    Ok(())
+}
+
 // SCP-391 criterion 5: a generated handle that reveals another point after
-// the probe handle's destroy fails `create` with 1134.
+// the probe handle's destroy fails `create` with 1134 at the reveal before
+// the preimage.
 #[tokio::test]
 async fn a_generated_key_that_changes_after_the_probe_gives_1134() -> TestResult {
     let copy = Arc::new(Rec::default());

@@ -517,16 +517,43 @@ pub async fn run_every_case<C: NextSetCustody>(
     crate::__next_set_custody_cases!(@each run (construct))
 }
 
+/// Two custodies `construct` builds, each over its own fresh store, return
+/// different custody ids, and each returns one id on every call.
+///
+/// A constant id lets two custodies in reordered slots pass the
+/// abandonment's custody-id check (`09-security-model.md` §9.7.4.1,
+/// "Handles and the custody id").
+///
+/// # Errors
+///
+/// [`ConformanceFailure`] naming the first check that fails.
+pub fn distinct_custodies_draw_distinct_ids<C: NextSetCustody>(
+    construct: &impl Fn() -> C,
+) -> Result<(), ConformanceFailure> {
+    let first = construct();
+    let second = construct();
+    ensure(
+        first.custody_id() == first.custody_id(),
+        "custody_id on a second call",
+    )?;
+    ensure(
+        first.custody_id() != second.custody_id(),
+        "two custodies over fresh stores returned one custody_id",
+    )
+}
+
 /// The one list of §16.12.3a cases. `@each tests (path)` expands one
 /// `#[tokio::test]` per case calling the constructor at `path`;
-/// `@each run (ident)` expands a `Vec` of every case's outcome. Internal to
+/// `@each run (ident)` expands a `Vec` of every case's outcome. The cases
+/// in the second list take the constructor itself, because they build more
+/// than one custody. Internal to
 /// [`next_set_custody_conformance!`](crate::next_set_custody_conformance)
 /// and [`run_every_case`](crate::conformance::next_set_custody::run_every_case).
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __next_set_custody_cases {
     (@each $mode:ident ($($args:tt)*)) => {
-        $crate::__next_set_custody_cases! { @$mode ($($args)*)
+        $crate::__next_set_custody_cases! { @$mode ($($args)*) {
             generate_then_reveal_gives_compressed_point
             sign_change_verifies
             sign_probe_signs_the_probe_preimage_only
@@ -535,9 +562,11 @@ macro_rules! __next_set_custody_cases {
             seal_backup_refused_off_headless_or_outside_window
             restore_refuses_commitment_mismatch
             restore_returns_a_fresh_handle
-        }
+        } {
+            distinct_custodies_draw_distinct_ids
+        } }
     };
-    (@tests ($constructor:path) $($case:ident)*) => {
+    (@tests ($constructor:path) {$($case:ident)*} {$($pair:ident)*}) => {
         $(
             #[tokio::test]
             async fn $case() -> ::core::result::Result<
@@ -547,22 +576,40 @@ macro_rules! __next_set_custody_cases {
                 $crate::conformance::next_set_custody::$case(&$constructor()).await
             }
         )*
+        $(
+            #[tokio::test]
+            async fn $pair() -> ::core::result::Result<
+                (),
+                $crate::conformance::next_set_custody::ConformanceFailure,
+            > {
+                $crate::conformance::next_set_custody::$pair(&$constructor)
+            }
+        )*
     };
-    (@run ($construct:ident) $($case:ident)*) => {
-        ::std::vec![$(
-            (
-                ::core::stringify!($case),
-                $crate::conformance::next_set_custody::$case(&$construct()).await,
-            )
-        ),*]
+    (@run ($construct:ident) {$($case:ident)*} {$($pair:ident)*}) => {
+        ::std::vec![
+            $(
+                (
+                    ::core::stringify!($case),
+                    $crate::conformance::next_set_custody::$case(&$construct()).await,
+                ),
+            )*
+            $(
+                (
+                    ::core::stringify!($pair),
+                    $crate::conformance::next_set_custody::$pair(&$construct),
+                ),
+            )*
+        ]
     };
 }
 
 /// Generates the `16-test-infrastructure.md` §16.12.3a suite for a
 /// `scp_platform::NextSetCustody` implementor.
 ///
-/// `$constructor` is an expression that builds a fresh custody; each test
-/// evaluates it once. The caller's crate must depend on `scp-platform` and
+/// `$constructor` is an expression that builds a fresh custody over a fresh
+/// key store; each test evaluates it once, except
+/// `distinct_custodies_draw_distinct_ids`, which evaluates it twice. The caller's crate must depend on `scp-platform` and
 /// on `tokio` with the `macros` and `rt` features.
 #[macro_export]
 macro_rules! next_set_custody_conformance {
@@ -625,6 +672,8 @@ mod tests {
         RestoresUnderProbe,
         /// Returns another custody id once a key has been destroyed.
         ShiftsCustodyId,
+        /// Returns one fixed custody id from every instance.
+        ConstantCustodyId,
     }
 
     struct Mutant {
@@ -747,7 +796,8 @@ mod tests {
                 | Flaw::ProbeSignsD
                 | Flaw::ReissuesDestroyedId
                 | Flaw::RestoresUnderProbe
-                | Flaw::ShiftsCustodyId => self.inner.seal_backup(handle, request).await,
+                | Flaw::ShiftsCustodyId
+                | Flaw::ConstantCustodyId => self.inner.seal_backup(handle, request).await,
                 Flaw::SealsUnknownHandle => {
                     if self.inner.reveal_public_key(handle).await.is_err() {
                         return Ok(encrypted_artifact());
@@ -798,7 +848,9 @@ mod tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_some();
-            if self.flaw == Flaw::ShiftsCustodyId && destroyed {
+            if self.flaw == Flaw::ConstantCustodyId {
+                [0x5a; 16]
+            } else if self.flaw == Flaw::ShiftsCustodyId && destroyed {
                 [0xEE; 16]
             } else {
                 self.inner.custody_id()
@@ -815,7 +867,7 @@ mod tests {
             .collect()
     }
 
-    /// The eight cases in list order, each failing the check given for it.
+    /// The nine cases in list order, each failing the check given for it.
     fn expected(failing: &[(&str, &str)]) -> Vec<(&'static str, Option<String>)> {
         [
             "generate_then_reveal_gives_compressed_point",
@@ -826,6 +878,7 @@ mod tests {
             "seal_backup_refused_off_headless_or_outside_window",
             "restore_refuses_commitment_mismatch",
             "restore_returns_a_fresh_handle",
+            "distinct_custodies_draw_distinct_ids",
         ]
         .into_iter()
         .map(|case| {
@@ -920,6 +973,17 @@ mod tests {
         assert_eq!(
             checks(Flaw::ShiftsCustodyId).await,
             expected(&[("destroy_prevents_sign", "custody_id after a destroy")])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_custody_whose_id_is_a_constant_fails_the_distinct_id_case() {
+        assert_eq!(
+            checks(Flaw::ConstantCustodyId).await,
+            expected(&[(
+                "distinct_custodies_draw_distinct_ids",
+                "two custodies over fresh stores returned one custody_id"
+            )])
         );
     }
 
