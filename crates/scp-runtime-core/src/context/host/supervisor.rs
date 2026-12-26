@@ -1057,6 +1057,30 @@ impl<D: RunningContextDomain> Watchdog<D> {
         let _no_subscriber = self.events.send(report.event(self.genesis_hash));
     }
 
+    /// Handles a respawn that ended after the host dropped. A respawned
+    /// actor ends on its dropped stop signal, so its join and start flag are
+    /// returned for the loop to await and report. Otherwise no actor runs,
+    /// and the watchdog reports `RespawnFailed`. The respawn ended every
+    /// store it opened before it returned, except a store whose reopen
+    /// answered after the respawn bound, which a tracked task ends when it
+    /// arrives.
+    fn respawned_after_host_dropped(
+        &self,
+        respawned: Respawn,
+    ) -> Option<(tokio::task::JoinHandle<ActorExit>, Arc<AtomicBool>)> {
+        if let Respawn::Running { join, started } = respawned {
+            return Some((join, started));
+        }
+        tracing::error!(
+            actor_kind = "running_context",
+            genesis_hash = hex::encode(self.genesis_hash),
+            "running context respawn ended after its context host dropped"
+        );
+        let failed = ExitReport::RespawnFailed { poisoned: false };
+        let _no_subscriber = self.events.send(failed.event(self.genesis_hash));
+        None
+    }
+
     async fn run(
         mut self,
         mut join: tokio::task::JoinHandle<ActorExit>,
@@ -1111,22 +1135,13 @@ impl<D: RunningContextDomain> Watchdog<D> {
             )
             .await;
             let Some(host) = self.host.upgrade() else {
-                // A respawned actor ends on its dropped stop signal; await it
-                // and report its exit at the top of the loop.
-                if let Respawn::Running {
-                    join: respawned,
-                    started: respawned_started,
-                } = respawned
+                if let Some((respawned, respawned_started)) =
+                    self.respawned_after_host_dropped(respawned)
                 {
                     join = respawned;
                     started = respawned_started;
                     continue;
                 }
-                tracing::error!(
-                    actor_kind = "running_context",
-                    genesis_hash = hex::encode(self.genesis_hash),
-                    "running context respawn ended after its context host dropped"
-                );
                 return;
             };
             match respawned {

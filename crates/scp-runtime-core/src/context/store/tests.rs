@@ -162,7 +162,11 @@ async fn open_refuses_handle_custody_does_not_hold() -> TestResult {
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
     let host = HostWrapping::new(&erased, &handle).await?;
-    drop(create_context_store(&host, config_in(&dir)?).await?);
+    let store = create_context_store(&host, config_in(&dir)?).await?;
+    // `end` returns once the connection closed; a dropped handle drops
+    // its body later, on a blocking thread, and the open could then find
+    // the file still locked.
+    assert!(matches!(store.end().await, StoreEnd::Closed));
     custody.destroy_key(&handle).await?;
     assert!(matches!(
         open_context_store(&host, config_in(&dir)?).await,
@@ -484,7 +488,8 @@ fn is_closed<T>(result: &Result<T, ContextStoreError>) -> bool {
 /// Once the store's fence begins the process's exit (through
 /// `scp_sqlite_pools::fence_for_testing`, the entry point that crate gives
 /// tests), every store operation, an open and a create under that fence
-/// return `StoreClosed` and leave every file as it was
+/// return `StoreClosed`, the store's own close reports the leaked
+/// connection, and every file is left as it was
 /// (`17-persistence-and-storage.md` §17.6).
 #[tokio::test]
 async fn fenced_store_refuses_every_operation() -> TestResult {
@@ -533,8 +538,18 @@ async fn fenced_store_refuses_every_operation() -> TestResult {
         [None, None, None],
         "create made no file"
     );
-    // The store's own close after the fence runs no `SQLCipher` code.
-    store.close().await?;
+    // The store's own close after the fence runs no `SQLCipher` code: it
+    // leaks the connection with its file lock and reports the leak.
+    let closed = store.close().await;
+    assert!(
+        matches!(
+            closed,
+            Err(ContextStoreError::Connection(
+                scp_sqlite_pools::PoolsError::ProcessExiting
+            ))
+        ),
+        "{closed:?}"
+    );
     assert_eq!(store_files(&config.path), before, "no file changed");
     Ok(())
 }
@@ -659,32 +674,25 @@ async fn open_store_dropped_outside_a_runtime_drops_its_body_in_place() -> TestR
     Ok(())
 }
 
-/// A store dropped inside a runtime while the task of an operation whose
-/// future was dropped holds its body, after that task finished, drops the
-/// body on a blocking thread, not on the thread of the task that dropped it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// A store dropped inside a runtime while the finished task of an operation
+/// whose future was dropped holds its body drops the body on a blocking
+/// thread, not on the thread that dropped the handle: dropping a finished
+/// task's `JoinHandle` would drop its output in place.
+#[tokio::test]
 async fn store_dropped_with_a_finished_operation_drops_its_body_off_the_task_thread() -> TestResult
 {
     let dir = tempfile::tempdir()?;
     let (_config, mut store) = probed_store(&dir).await?;
     let mut probe = store.probe_for_test(ProbeClose::Real);
-    {
-        let mut put = Box::pin(store.put(ObjectKind::Chain, "entry/1", b"one"));
-        assert!(
-            futures::poll!(&mut put).is_pending(),
-            "the put waits for its task"
-        );
-    }
-    let task = store
-        .in_flight
-        .as_ref()
-        .ok_or("the put's task is in flight")?;
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !task.is_finished() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
+    // The task an operation leaves when its future is dropped, holding the
+    // body it will hand back.
+    let body = std::mem::replace(&mut store.body, Body::Lost);
+    let task = tokio::spawn(async move { body });
+    // On the current-thread runtime, one yield runs the spawned task to its
+    // end before this task resumes.
+    tokio::task::yield_now().await;
+    assert!(task.is_finished(), "the operation's task has finished");
+    store.in_flight = Some(task);
     let task_thread = std::thread::current().id();
     drop(store);
     let dropped_on = tokio::time::timeout(std::time::Duration::from_secs(10), probe.dropped_on())

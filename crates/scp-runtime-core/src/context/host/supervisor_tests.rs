@@ -322,6 +322,22 @@ impl Fixture {
     }
 }
 
+/// Polls `future` once, then spawns it. A dispatch claims its context
+/// before its first await, so once this returns the claim is made: the
+/// caller can release a gate knowing the claim precedes the actor's exit.
+async fn spawn_after_first_poll<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let mut future = Box::pin(future);
+    assert!(
+        futures::poll!(&mut future).is_pending(),
+        "the dispatch waits for the actor"
+    );
+    tokio::spawn(future)
+}
+
 /// Whether the probe already reports a close, without waiting.
 fn closed_already(probe: &mut StoreProbe) -> bool {
     probe.close_ran().now_or_never() == Some(true)
@@ -854,11 +870,11 @@ async fn concurrent_stops_and_drain_share_one_outcome() -> TestResult {
         async move { host.dispatch_stop_context(GENESIS_A).await }
     });
     tokio::time::timeout(BOUND, gate.entered.notified()).await?;
-    let second = tokio::spawn({
+    let second = spawn_after_first_poll({
         let host = Arc::clone(&fx.host);
         async move { host.dispatch_stop_context(GENESIS_A).await }
-    });
-    tokio::task::yield_now().await;
+    })
+    .await;
     gate.release.notify_one();
     tokio::time::timeout(BOUND, first).await???;
     tokio::time::timeout(BOUND, second).await???;
@@ -870,14 +886,14 @@ async fn concurrent_stops_and_drain_share_one_outcome() -> TestResult {
         async move { host.dispatch_stop_context(GENESIS_B).await }
     });
     tokio::time::timeout(BOUND, gate.entered.notified()).await?;
-    let drain = tokio::spawn({
+    let drain = spawn_after_first_poll({
         let host = Arc::clone(&fx.host);
         async move {
             host.drain_with_deadline(tokio::time::Instant::now() + BOUND, |_| {})
                 .await
         }
-    });
-    tokio::task::yield_now().await;
+    })
+    .await;
     gate.release.notify_one();
     tokio::time::timeout(BOUND, stop).await???;
     assert!(matches!(
@@ -908,11 +924,11 @@ async fn panicking_flush_gives_every_stopper_actor_gone() -> TestResult {
         async move { host.dispatch_stop_context(GENESIS_A).await }
     });
     tokio::time::timeout(BOUND, gate.entered.notified()).await?;
-    let second = tokio::spawn({
+    let second = spawn_after_first_poll({
         let host = Arc::clone(&fx.host);
         async move { host.dispatch_stop_context(GENESIS_A).await }
-    });
-    tokio::task::yield_now().await;
+    })
+    .await;
     gate.release.notify_one();
     assert!(matches!(
         tokio::time::timeout(BOUND, first).await??,
@@ -987,11 +1003,11 @@ async fn start_and_stop_queued_together_report_in_order() -> TestResult {
         }
     });
     tokio::time::timeout(BOUND, gate.entered.notified()).await?;
-    let stop = tokio::spawn({
+    let stop = spawn_after_first_poll({
         let host = Arc::clone(&fx.host);
         async move { host.dispatch_stop_context(GENESIS_A).await }
-    });
-    tokio::task::yield_now().await;
+    })
+    .await;
     gate.release.notify_one();
     tokio::time::timeout(BOUND, start).await???;
     tokio::time::timeout(BOUND, stop).await???;
@@ -1116,10 +1132,11 @@ async fn a_stop_reaches_an_actor_whose_mailbox_is_full() -> TestResult {
     let start = start_gated(&fx, &gate, store).await?;
     let ran = Arc::new(AtomicUsize::new(0));
     fill_mailbox(&fx, GENESIS_A, &ran)?;
-    let stop = tokio::spawn({
+    let stop = spawn_after_first_poll({
         let host = Arc::clone(&fx.host);
         async move { host.dispatch_stop_context(GENESIS_A).await }
-    });
+    })
+    .await;
     gate.release.notify_one();
     tokio::time::timeout(BOUND, start).await???;
     tokio::time::timeout(BOUND, stop).await???;
@@ -1663,17 +1680,11 @@ async fn event_past_the_respawn_bound(fx: &mut Fixture) -> Result<HostEvent, Box
     Ok(tokio::time::timeout(RESPAWN_BOUND * 2, fx.events.recv()).await??)
 }
 
-/// The next probe a reopen took, waiting for the reopen to open its store.
-async fn next_reopened(reopen: &TestReopen<RecordingDomain>) -> Result<StoreProbe, BoxError> {
-    Ok(tokio::time::timeout(BOUND, async {
-        loop {
-            if let Some(probe) = reopen.take_probes().pop() {
-                return probe;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?)
+/// The probe of the one store the reopen opened.
+fn the_reopened(reopen: &TestReopen<RecordingDomain>) -> Result<StoreProbe, BoxError> {
+    let mut probes = reopen.take_probes();
+    assert_eq!(probes.len(), 1, "one reopened store");
+    Ok(probes.pop().ok_or("one reopened store")?)
 }
 
 /// A reopen that does not answer within the respawn bound is a failed
@@ -1701,8 +1712,14 @@ async fn a_hung_reopen_counts_as_a_failed_respawn() -> TestResult {
     assert_eq!(fx.host.running_count(), 0);
 
     hold.release.notify_one();
-    let mut late = next_reopened(&fx.reopen).await?;
-    assert!(close_ran(&mut late).await?, "the late store was ended");
+    // The task that ends the late store is tracked, so the drain awaits it.
+    let report = fx.drain().await;
+    assert!(
+        matches!(&report, HostDrain::Finished(DrainReport { failures }) if failures.is_empty()),
+        "{report:?}"
+    );
+    let mut late = the_reopened(&fx.reopen)?;
+    assert!(closed_already(&mut late), "the late store was ended");
     assert_eq!(
         fx.domain.starts.load(Ordering::SeqCst),
         1,
@@ -1741,18 +1758,22 @@ async fn a_hung_resume_start_counts_as_a_failed_respawn() -> TestResult {
     assert_eq!(fx.host.crash_record_for_test(&GENESIS_A), Some((2, false)));
     assert_eq!(fx.host.running_count(), 0);
 
-    let mut late = next_reopened(&fx.reopen).await?;
+    // The reopen finished before the `Resume` start waited at its gate.
+    let mut late = the_reopened(&fx.reopen)?;
     gate.release.notify_one();
+    // The late actor is tracked, so the drain awaits its end.
+    let report = fx.drain().await;
     assert!(
-        close_ran(&mut late).await?,
-        "the late actor ended its store"
+        matches!(&report, HostDrain::Finished(DrainReport { failures }) if failures.is_empty()),
+        "{report:?}"
     );
+    assert!(closed_already(&mut late), "the late actor ended its store");
     Ok(())
 }
 
 /// Dropping every outside handle to the host while a respawn's reopen
 /// waits drops the host: no respawn holds it. The store the reopen opens
-/// afterwards is ended.
+/// afterwards is ended, and the watchdog then reports `RespawnFailed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dropping_the_host_during_a_respawn_frees_it() -> TestResult {
     let mut fx = Fixture::new(RecordingDomain::default()).await?;
@@ -1763,13 +1784,27 @@ async fn dropping_the_host_during_a_respawn_frees_it() -> TestResult {
     assert!(matches!(fx.next_event().await?, HostEvent::Crashed { .. }));
     tokio::time::timeout(BOUND, hold.entered.notified()).await?;
 
-    let Fixture { host, reopen, .. } = fx;
+    let Fixture {
+        host,
+        reopen,
+        mut events,
+        ..
+    } = fx;
     let weak = Arc::downgrade(&host);
     drop(host);
     assert!(weak.upgrade().is_none(), "the respawn holds no host");
 
     hold.release.notify_one();
-    let mut late = next_reopened(&reopen).await?;
-    assert!(close_ran(&mut late).await?, "the reopened store was ended");
+    // The watchdog reports the failed respawn after the respawn ended the
+    // store it reopened.
+    assert_eq!(
+        tokio::time::timeout(BOUND, events.recv()).await??,
+        HostEvent::RespawnFailed {
+            genesis_hash: GENESIS_A,
+            poisoned: false
+        }
+    );
+    let mut late = the_reopened(&reopen)?;
+    assert!(closed_already(&mut late), "the reopened store was ended");
     Ok(())
 }
