@@ -6,11 +6,14 @@ use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979};
 use scp_did::KeyCondition;
 
 use super::*;
-use crate::context::host_assignment::{AssignmentInForce, HostAssignment, VoidCause};
+use crate::context::host_assignment::{
+    AssignmentInForce, CurrentAssignment, HostAssignment, VoidCause, current_assignment,
+};
 use crate::context::submission::{CheckInput, HeldGenesis, SenderRole, Submission, SubmissionKind};
 use crate::context::test_fixtures::{
-    VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_MEMBER_ASSIGNMENT, VECTOR_115_MESSAGE_SUBMISSION_HASH,
-    VECTOR_115_RESUBMISSION, fixture, high_s, vector_101_genesis_hash,
+    CarryingRecord, VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_MEMBER_ASSIGNMENT,
+    VECTOR_115_MESSAGE_SUBMISSION_HASH, VECTOR_115_RESUBMISSION, fixture, high_s,
+    vector_101_genesis_hash,
 };
 use crate::test_kel::{Identity, TestResult, incept, key, point};
 
@@ -679,7 +682,7 @@ fn request(
 ) -> TestResult<Result<RecordSigRequest, RecordSigRequestError>> {
     Ok(RecordSigRequest::new(RecordSigRequestConfig {
         record,
-        assignment,
+        assignment: SigningAssignment::InForce(assignment),
         operator_state: &at.resolved()?,
     }))
 }
@@ -844,6 +847,156 @@ fn record_sig_request_stale_after_active_rotation() -> TestResult {
         Err(RecordSigRequestError::Stale(StaleCause::Void(
             VoidCause::ActiveKeyDropped { at: 2 }
         )))
+    );
+    Ok(())
+}
+
+/// `id`'s current assignment of `HOST` in `CONTEXT` at `assign_seq`: signed
+/// by its `#active` key at its head, accepted by `accept_current`, and
+/// chosen by `current_assignment`.
+fn current(id: &Identity, assign_seq: u64) -> TestResult<CurrentAssignment> {
+    let mut assignment = HostAssignment {
+        operator: id.identifier,
+        assign_seq,
+        host_key: point(HOST.0),
+        host_wrap_key: point(HOST.1),
+        key_state_head: id.head,
+        signature: [0; 64],
+    };
+    assignment.signature =
+        sign_prehash_rfc6979(&key(ACTIVE), &assignment.assignment_digest(&CONTEXT))?;
+    let genesis = HeldGenesis::for_testing(CONTEXT);
+    let state = id.resolved()?;
+    let verified = assignment.accept_current(&genesis, &state)?;
+    Ok(current_assignment(&genesis, &[verified], &state)?)
+}
+
+/// A record of `CONTEXT` that carries `assignments`.
+fn carrying(assignments: Vec<HostAssignment>) -> CarryingRecord {
+    CarryingRecord {
+        genesis_hash: CONTEXT,
+        assignments,
+        digest: [0x5a; 32],
+    }
+}
+
+/// A request over `record` under the current assignment `current`, at
+/// `at`'s head.
+fn request_current(
+    current: &CurrentAssignment,
+    record: &dyn SignedRecord,
+    at: &Identity,
+) -> TestResult<Result<RecordSigRequest, RecordSigRequestError>> {
+    Ok(RecordSigRequest::new(RecordSigRequestConfig {
+        record,
+        assignment: SigningAssignment::Current(current),
+        operator_state: &at.resolved()?,
+    }))
+}
+
+/// `05-contexts.md` §5.16.5 "Record signature": a record that carries its
+/// signers' assignments is signed under the current assignment it carries,
+/// and the signature names the record and verifies under its own host key.
+#[test]
+fn record_sig_request_signs_under_a_carried_current_assignment() -> TestResult {
+    let id = operator()?;
+    let current = current(&id, 0)?;
+    let record = carrying(vec![*current.assignment()]);
+    let request = request_current(&current, &record, &id)??;
+    assert_eq!(request.host_key(), &point(HOST.0));
+    assert_eq!(request.key_state_head(), &id.head);
+    let signature = sign_prehash_rfc6979(&key(HOST.0), &request.digest())?;
+    let sig = request.signed(signature)?;
+    assert_eq!(sig.record_digest(), &record.record_digest());
+    ReceivedRecordSig::decode(&sig.encode())?.verify_own_key(&record)?;
+    Ok(())
+}
+
+/// A current assignment the record does not carry, here one of another
+/// `assign_seq`, signs nothing.
+///
+/// Mutant (run, then restored): the carried check in `RecordSigRequest::new`
+/// deleted.
+#[test]
+fn record_sig_request_refuses_a_current_assignment_the_record_does_not_carry() -> TestResult {
+    let id = operator()?;
+    let record = carrying(vec![*current(&id, 1)?.assignment()]);
+    assert_eq!(
+        request_current(&current(&id, 0)?, &record, &id)?,
+        Err(RecordSigRequestError::NotCarried)
+    );
+    Ok(())
+}
+
+/// An assignment in force signs no record that carries its signers'
+/// assignments, even when the record carries that assignment.
+#[test]
+fn record_sig_request_refuses_an_assignment_in_force_for_a_carrying_record() -> TestResult {
+    let id = operator()?;
+    let in_force = assigned(&id, CONTEXT, POSITION)?;
+    let record = carrying(vec![*in_force.assignment()]);
+    assert_eq!(
+        RecordSigRequest::new(RecordSigRequestConfig {
+            record: &record,
+            assignment: SigningAssignment::InForce(&in_force),
+            operator_state: &id.resolved()?,
+        }),
+        Err(RecordSigRequestError::RuleMismatch)
+    );
+    Ok(())
+}
+
+/// A current assignment signs no chain entry.
+///
+/// Mutant (run, then restored): `Current` accepted for an `InForceAt`
+/// record.
+#[test]
+fn record_sig_request_refuses_a_current_assignment_for_a_chain_entry() -> TestResult {
+    let id = operator()?;
+    assert_eq!(
+        request_current(&current(&id, 0)?, &record()?, &id)?,
+        Err(RecordSigRequestError::RuleMismatch)
+    );
+    Ok(())
+}
+
+/// `verify_own_key` reads no key-event log: a signature verifies under the
+/// host key it names, and one naming a `key_state_head` that is no event of
+/// any chain verifies as well.
+#[test]
+fn verify_own_key_accepts_a_signature_under_its_own_host_key() -> TestResult {
+    let id = operator()?;
+    let sig = received(&id, HOST.0, id.head)?;
+    sig.verify_own_key(&record()?)?;
+    let retired = received(&id, HOST.0, [0x77; 32])?;
+    retired.verify_own_key(&record()?)?;
+    Ok(())
+}
+
+/// A signature over another record, under another key than the one it
+/// names, or in high-S form does not verify.
+///
+/// Mutant (run, then restored): `verify_own_key` verifies over the bare
+/// `record_digest` in place of `signer_digest`.
+#[test]
+fn verify_own_key_refuses_another_record_key_or_high_s() -> TestResult {
+    let id = operator()?;
+    let sig = received(&id, HOST.0, id.head)?;
+    assert_eq!(
+        sig.verify_own_key(&entry_at(POSITION + 1)?),
+        Err(RecordSigError::Signature(P256Error::VerificationFailed))
+    );
+    let mut other_key = sig;
+    other_key.host_key = point(HOST_2.0);
+    assert_eq!(
+        other_key.verify_own_key(&record()?),
+        Err(RecordSigError::Signature(P256Error::VerificationFailed))
+    );
+    let mut high = sig;
+    high.signature = high_s(&sig.signature);
+    assert_eq!(
+        high.verify_own_key(&record()?),
+        Err(RecordSigError::Signature(P256Error::HighS))
     );
     Ok(())
 }

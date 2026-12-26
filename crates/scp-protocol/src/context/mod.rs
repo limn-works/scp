@@ -60,7 +60,7 @@ pub use chain::{
     ChainEntry, ChainEntryFields, ChainError, ChainField, ChainItem, CountedRecordSig,
     ENTRY0_PREVIOUS, HostKeyStanding, RECORD_SIG_LEN, ReceivedChainEntry, ReceivedRecordSig,
     RecordSig, RecordSigError, RecordSigRequest, RecordSigRequestConfig, RecordSigRequestError,
-    SignedRecord, StaleCause, item_hash,
+    SignedRecord, SignerRule, SigningAssignment, StaleCause, item_hash,
 };
 pub use export::{EXPORT_SCOPE_TAG_FULL, EXPORT_SCOPE_TAG_PUBLIC};
 pub use governance::{

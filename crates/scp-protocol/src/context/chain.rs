@@ -25,7 +25,9 @@ use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
 use super::genesis::MAX_OPERATORS;
-use super::host_assignment::{AssignmentInForce, VoidCause, void_cause};
+use super::host_assignment::{
+    AssignmentInForce, CurrentAssignment, HostAssignment, VoidCause, void_cause,
+};
 use super::submission::{CheckedSubmission, ItemBytes, ItemKind, ReceiptSubject};
 use crate::bytes::Reader;
 use crate::crypto::anchored_key::{AnchoredHost, AnchoredKeyError, current_host, host_entry_at};
@@ -219,25 +221,39 @@ impl ChainEntryFields {
     }
 }
 
-mod sealed {
+pub(crate) mod sealed {
     /// Seals [`super::SignedRecord`]: only this crate's record types
     /// implement it.
     pub trait Sealed {}
 }
 
+/// Which assignment each signer of a record signs under (`05-contexts.md`
+/// §5.16.5 "Record signature").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignerRule<'a> {
+    /// A record at a chain position: each signer's assignment is the one in
+    /// force there.
+    InForceAt(u64),
+    /// A record that carries its signers' assignments, a node-list record
+    /// (`09-security-model.md` §9.6.3): each signer's assignment is its
+    /// current assignment, and the record must carry it.
+    Carried(&'a [HostAssignment]),
+}
+
 /// A record a running context signs with record signatures
-/// (`05-contexts.md` §5.16.5 "Record signature"): its context, its chain
-/// position, and the `record_digest` a record signature covers.
+/// (`05-contexts.md` §5.16.5 "Record signature").
 ///
-/// A record-signature request and a verification read all three from the
+/// It names its context, the rule that names each signer's assignment, and
+/// the `record_digest` a record signature covers. A record-signature request and a verification read all three from the
 /// record, so no caller hands in a digest that names another record or
-/// context. Chain entries implement it; each later record type implements
-/// it when its story lands.
+/// context, or an assignment of the kind the record does not take. Chain
+/// entries and node-list records implement it; each later record type
+/// implements it when its story lands.
 pub trait SignedRecord: sealed::Sealed {
     /// The `genesis_hash` of the record's context.
     fn genesis_hash(&self) -> &[u8; 32];
-    /// The record's chain position.
-    fn position(&self) -> u64;
+    /// The rule that names each signer's assignment.
+    fn signer_rule(&self) -> SignerRule<'_>;
     /// The `record_digest` a record signature covers.
     fn record_digest(&self) -> [u8; 32];
 }
@@ -257,8 +273,8 @@ impl SignedRecord for ChainEntry {
         &self.fields.genesis_hash
     }
 
-    fn position(&self) -> u64 {
-        self.fields.position
+    fn signer_rule(&self) -> SignerRule<'_> {
+        SignerRule::InForceAt(self.fields.position)
     }
 
     fn record_digest(&self) -> [u8; 32] {
@@ -473,8 +489,8 @@ impl SignedRecord for ReceivedChainEntry {
         &self.fields.genesis_hash
     }
 
-    fn position(&self) -> u64 {
-        self.fields.position
+    fn signer_rule(&self) -> SignerRule<'_> {
+        SignerRule::InForceAt(self.fields.position)
     }
 
     fn record_digest(&self) -> [u8; 32] {
@@ -597,14 +613,27 @@ impl RecordSig {
     }
 }
 
+/// The assignment a record signature is requested under, of the kind the
+/// record's [`SignerRule`] takes.
+#[derive(Debug, Clone, Copy)]
+pub enum SigningAssignment<'a> {
+    /// The signing operator's assignment in force at the record's position,
+    /// for a [`SignerRule::InForceAt`] record.
+    InForce(&'a AssignmentInForce),
+    /// The signing operator's current assignment, which the record carries,
+    /// for a [`SignerRule::Carried`] record.
+    Current(&'a CurrentAssignment),
+}
+
 /// The inputs of [`RecordSigRequest::new`].
 #[derive(Clone, Copy)]
 pub struct RecordSigRequestConfig<'a> {
-    /// The record the signature covers; its context, position and
+    /// The record the signature covers; its context, signer rule and
     /// `record_digest` are read from it.
     pub record: &'a dyn SignedRecord,
-    /// The signing operator's assignment in force at the record's position.
-    pub assignment: &'a AssignmentInForce,
+    /// The signing operator's assignment, of the kind the record's signer
+    /// rule takes.
+    pub assignment: SigningAssignment<'a>,
     /// The adopted key-event log of the assigning operator; the request is
     /// made at its head.
     pub operator_state: &'a ResolvedState,
@@ -637,17 +666,26 @@ pub enum RecordSigRequestError {
     /// The assignment is in force at another position than the record's.
     #[error("the assignment is in force at another position than the record's")]
     PositionMismatch,
+    /// The current assignment is not one the record carries.
+    #[error("the record does not carry the current assignment")]
+    NotCarried,
+    /// An assignment in force for a record that carries its signers'
+    /// assignments, or a current assignment for a record at a chain position.
+    #[error("the assignment is not of the kind the record's signer rule takes")]
+    RuleMismatch,
     /// The operator's key state at its head no longer supports the
     /// assignment.
     #[error("the assignment is stale: {0}")]
     Stale(StaleCause),
 }
 
-/// A request for one operator's record signature over one record, under the
-/// host key that operator's assignment in force at the record's position
-/// names (`05-contexts.md` §5.16.5 "Record signature").
+/// A request for one operator's record signature over one record
+/// (`05-contexts.md` §5.16.5 "Record signature").
 ///
-/// The host runtime that holds the host key signs [`Self::digest`] and
+/// The signing host key is the one that operator's assignment names: the
+/// assignment in force at the record's position, or for a record that
+/// carries its signers' assignments the operator's current assignment the
+/// record carries. The host runtime that holds the host key signs [`Self::digest`] and
 /// hands the signature to [`Self::signed`]. The request is neither `Clone`
 /// nor `Copy`, so each signature comes from one request.
 #[derive(Debug, PartialEq, Eq)]
@@ -663,16 +701,20 @@ pub struct RecordSigRequest {
 impl RecordSigRequest {
     /// A request at `operator_state`'s head.
     ///
-    /// The checks run in this order: `operator_state` is the assignment's
-    /// operator's; the record's context and position are the assignment's;
-    /// the assignment is not void at the head; and the host key is `Current`
-    /// in a host role there.
+    /// The checks run in this order: the assignment is of the kind the
+    /// record's signer rule takes; `operator_state` is the assignment's
+    /// operator's; the record's context is the assignment's; the assignment
+    /// is in force at the record's position, or the record carries it; the
+    /// assignment is not void at the head; and the host key is `Current` in
+    /// a host role there.
     ///
     /// # Errors
     ///
+    /// [`RecordSigRequestError::RuleMismatch`],
     /// [`RecordSigRequestError::OperatorMismatch`],
     /// [`RecordSigRequestError::ContextMismatch`],
-    /// [`RecordSigRequestError::PositionMismatch`], and
+    /// [`RecordSigRequestError::PositionMismatch`],
+    /// [`RecordSigRequestError::NotCarried`], and
     /// [`RecordSigRequestError::Stale`] with [`StaleCause::Void`] or
     /// [`StaleCause::HostKeyNotCurrent`].
     pub fn new(config: RecordSigRequestConfig<'_>) -> Result<Self, RecordSigRequestError> {
@@ -681,27 +723,52 @@ impl RecordSigRequest {
             assignment,
             operator_state,
         } = config;
+        // The pairing is checked before anything is read, so no caller signs
+        // a node-list record under an assignment in force or a chain entry
+        // under a current assignment.
+        let (held, genesis_hash, placed) = match (assignment, record.signer_rule()) {
+            (SigningAssignment::InForce(in_force), SignerRule::InForceAt(position)) => (
+                in_force.assignment(),
+                in_force.genesis_hash(),
+                if position == in_force.position() {
+                    Ok(())
+                } else {
+                    Err(RecordSigRequestError::PositionMismatch)
+                },
+            ),
+            (SigningAssignment::Current(current), SignerRule::Carried(carried)) => (
+                current.assignment(),
+                current.genesis_hash(),
+                if carried.contains(current.assignment()) {
+                    Ok(())
+                } else {
+                    Err(RecordSigRequestError::NotCarried)
+                },
+            ),
+            (SigningAssignment::InForce(_), SignerRule::Carried(_))
+            | (SigningAssignment::Current(_), SignerRule::InForceAt(_)) => {
+                return Err(RecordSigRequestError::RuleMismatch);
+            }
+        };
         // `void_cause` compares identities before any read, and that is its
-        // only error: check 1.
-        let void = void_cause(assignment.assignment(), operator_state)
+        // only error.
+        let void = void_cause(held, operator_state)
             .map_err(|_| RecordSigRequestError::OperatorMismatch)?;
-        if record.genesis_hash() != assignment.genesis_hash() {
+        if record.genesis_hash() != genesis_hash {
             return Err(RecordSigRequestError::ContextMismatch);
         }
-        if record.position() != assignment.position() {
-            return Err(RecordSigRequestError::PositionMismatch);
-        }
+        placed?;
         if let Some(cause) = void {
             return Err(RecordSigRequestError::Stale(StaleCause::Void(cause)));
         }
-        // `current_host` fails on another identity, which check 1 excluded,
-        // and on a host key not `Current` in a host role.
-        let entry = current_host(operator_state, assignment.operator(), assignment.host_key())
+        // `current_host` fails on another identity, which `void_cause`
+        // excluded, and on a host key not `Current` in a host role.
+        let entry = current_host(operator_state, &held.operator, &held.host_key)
             .map_err(|_| RecordSigRequestError::Stale(StaleCause::HostKeyNotCurrent))?;
         Ok(Self {
-            operator: *assignment.operator(),
+            operator: held.operator,
             host_key: entry.host_key,
-            host_wrap_key: *assignment.host_wrap_key(),
+            host_wrap_key: held.host_wrap_key,
             key_state_head: operator_state.head_digest(),
             record_digest: record.record_digest(),
             key: entry.key,
@@ -884,6 +951,35 @@ impl ReceivedRecordSig {
             &self.key_state_head,
             &self.signature,
         )
+    }
+
+    /// Verifies the signature over `signer_digest` of `record`'s
+    /// `record_digest` under the host key the signature names, in low-S
+    /// form.
+    ///
+    /// The check is for availability only (`09-security-model.md` §9.6.3
+    /// "What a node keeps"): a node runs it before it keeps a record, and no
+    /// reader's acceptance reads it, because it reads no key-event log and
+    /// so says nothing about whether the host key is its operator's.
+    ///
+    /// # Errors
+    ///
+    /// [`RecordSigError::NotAPoint`] when `host_key` is no P-256 point, and
+    /// [`RecordSigError::Signature`] when the signature does not verify.
+    pub fn verify_own_key(&self, record: &dyn SignedRecord) -> Result<(), RecordSigError> {
+        let key =
+            P256PublicKey::from_sec1(&self.host_key).map_err(|_| RecordSigError::NotAPoint)?;
+        verify_prehash_strict(
+            &key,
+            &signer_digest(
+                &record.record_digest(),
+                &self.operator,
+                &self.host_key,
+                &self.key_state_head,
+            ),
+            &self.signature,
+        )
+        .map_err(RecordSigError::Signature)
     }
 
     /// Verifies the signature over `record`'s `record_digest` as log-anchored

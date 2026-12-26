@@ -11,14 +11,15 @@
 
 use scp_crypto::p256::{P256Error, P256PublicKey, SIGNATURE_LEN, verify_prehash_strict};
 use scp_did::{EntryRole, Identifier, KeyCondition};
-use scp_kel::ResolvedState;
+use scp_kel::{ResolvedState, RetainedChain};
 use sha2::{Digest, Sha256};
 
+use super::chain::{SignedRecord, SignerRule};
 use super::submission::HeldGenesis;
 use crate::bytes::Reader;
 use crate::crypto::anchored_key::{
     AnchoredHost, AnchoredKey, AnchoredKeyError, HostEntry, active_at, current_active,
-    host_entry_at,
+    host_entry_at, retained_active_at,
 };
 
 /// The domain separator of `assignment_digest`.
@@ -105,6 +106,10 @@ pub enum HostAssignmentError {
     /// The assignment is void for this reader.
     #[error("the assignment is void: {0:?}")]
     Void(VoidCause),
+    /// The record does not carry its signers' assignments, or does not
+    /// carry this one.
+    #[error("the record does not carry the assignment")]
+    NotCarried,
 }
 
 impl HostAssignment {
@@ -202,11 +207,7 @@ impl HostAssignment {
         if let Some(cause) = void_cause(self, operator_state)? {
             return Err(HostAssignmentError::Void(cause));
         }
-        verify_prehash_strict(
-            &key,
-            &self.assignment_digest(genesis.genesis_hash()),
-            &self.signature,
-        )?;
+        self.check_signature(&key, genesis.genesis_hash())?;
         self.listed_pair(operator_state)?;
         Ok(VerifiedAssignment {
             assignment: *self,
@@ -237,16 +238,60 @@ impl HostAssignment {
         let key = match active_at(operator_state, &self.operator, &self.key_state_head)? {
             AnchoredKey::Uncompromised(key) | AnchoredKey::Compromised { key, .. } => key,
         };
-        verify_prehash_strict(
-            &key,
-            &self.assignment_digest(genesis.genesis_hash()),
-            &self.signature,
-        )?;
+        self.check_signature(&key, genesis.genesis_hash())?;
         self.listed_pair(operator_state)?;
         Ok(AnchoredAssignment {
             assignment: *self,
             genesis_hash: *genesis.genesis_hash(),
         })
+    }
+
+    /// Verifies, for availability only, an assignment that `record` carries
+    /// (`09-security-model.md` §9.6.3 "What a node keeps"): its signature
+    /// verifies in low-S form over `assignment_digest` of the record's
+    /// `genesis_hash` under the one `#active` key that `chain` lists
+    /// `Current` at `key_state_head`.
+    ///
+    /// A node runs it over a chain it retains for the assignment's operator,
+    /// and no reader's acceptance reads it. A later rotation or
+    /// `Compromised` mark of that `#active` key leaves the answer unchanged,
+    /// because whether the assignment is void is a reader's test, and the
+    /// host pair is not read, because the node checks each record signature
+    /// under its own host key.
+    ///
+    /// # Errors
+    ///
+    /// [`HostAssignmentError::NotCarried`] when `record` does not carry its
+    /// signers' assignments or does not carry this one, before any key is
+    /// read; [`HostAssignmentError::Key`] with
+    /// [`AnchoredKeyError::IdentityMismatch`] for another identity's chain,
+    /// [`AnchoredKeyError::HeadNotOnChain`] for a chain that does not hold
+    /// `key_state_head`, or [`AnchoredKeyError::ActiveKey`]; and
+    /// [`HostAssignmentError::Signature`].
+    pub fn verify_retained(
+        &self,
+        record: &dyn SignedRecord,
+        chain: &RetainedChain,
+    ) -> Result<(), HostAssignmentError> {
+        let SignerRule::Carried(carried) = record.signer_rule() else {
+            return Err(HostAssignmentError::NotCarried);
+        };
+        if !carried.contains(self) {
+            return Err(HostAssignmentError::NotCarried);
+        }
+        let key = retained_active_at(chain, &self.operator, &self.key_state_head)?;
+        self.check_signature(&key, record.genesis_hash())
+    }
+
+    /// The one signature check of every verifier: the signature verifies in
+    /// low-S form over `assignment_digest` of `genesis_hash` under `key`.
+    fn check_signature(
+        &self,
+        key: &P256PublicKey,
+        genesis_hash: &[u8; 32],
+    ) -> Result<(), HostAssignmentError> {
+        verify_prehash_strict(key, &self.assignment_digest(genesis_hash), &self.signature)?;
+        Ok(())
     }
 
     /// The host-role entry of `host_key` at `key_state_head`, when it lists

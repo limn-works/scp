@@ -4,9 +4,10 @@ use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::KeyCondition;
 
 use super::*;
+use crate::context::chain::{ChainEntry, ChainEntryFields};
 use crate::context::test_fixtures::{
-    VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_ADMIN_DIGEST, VECTOR_111_MEMBER_ASSIGNMENT,
-    VECTOR_111_MEMBER_DIGEST, high_s, vector_101_genesis_hash,
+    CarryingRecord, VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_ADMIN_DIGEST,
+    VECTOR_111_MEMBER_ASSIGNMENT, VECTOR_111_MEMBER_DIGEST, high_s, vector_101_genesis_hash,
 };
 use crate::test_kel::{Identity, TestResult, incept, key, point};
 use scp_kel::ResolvedState;
@@ -703,6 +704,107 @@ fn anchored_assignment_after_active_key_compromised() -> TestResult {
     assert_eq!(
         void_cause(&assignment, &state)?,
         Some(VoidCause::ActiveKeyDropped { at: 2 })
+    );
+    Ok(())
+}
+
+/// A record of `GENESIS` that carries `assignments`.
+fn carrying(assignments: Vec<HostAssignment>) -> CarryingRecord {
+    CarryingRecord {
+        genesis_hash: GENESIS,
+        assignments,
+        digest: [0x5b; 32],
+    }
+}
+
+/// `09-security-model.md` §9.6.3 "What a node keeps": a carried assignment
+/// verifies under the `#active` key a retained chain of its operator lists
+/// at its `key_state_head`.
+#[test]
+fn verify_retained_accepts_the_active_key_at_the_assignments_head() -> TestResult {
+    let id = operator()?;
+    let assignment = at_head(&id, 0, HOST_A)?;
+    assignment.verify_retained(&carrying(vec![assignment]), &id.retained()?)?;
+    Ok(())
+}
+
+/// A later rotation of the signing `#active` key, and a later event that
+/// marks it `Compromised`, leave the check passing: it is for availability
+/// only, and whether the assignment is void is a reader's test.
+///
+/// Mutant (run, then restored): the key read at the chain's head in place
+/// of `key_state_head`.
+#[test]
+fn verify_retained_ignores_a_later_rotation_or_compromise() -> TestResult {
+    let assignment = at_head(&operator()?, 0, HOST_A)?;
+    let record = carrying(vec![assignment]);
+    let rotated = operator()?.rotate(ROTATED)?;
+    assignment.verify_retained(&record, &rotated.retained()?)?;
+    let compromised = operator()?.rotate_dropping(ROTATED, KeyCondition::Compromised)?;
+    assignment.verify_retained(&record, &compromised.retained()?)?;
+    Ok(())
+}
+
+/// Another identity's chain, which lists the same keys under another
+/// identifier, decides nothing.
+#[test]
+fn verify_retained_refuses_another_identitys_chain() -> TestResult {
+    let id = operator()?;
+    let assignment = at_head(&id, 0, HOST_A)?;
+    let other = incept(0x41, ACTIVE, NEXT)?.install_hosts(&[HOST_A, HOST_B])?;
+    assert_eq!(
+        assignment.verify_retained(&carrying(vec![assignment]), &other.retained()?),
+        Err(HostAssignmentError::Key(AnchoredKeyError::IdentityMismatch))
+    );
+    Ok(())
+}
+
+/// A chain that does not hold the assignment's `key_state_head` refuses it.
+#[test]
+fn verify_retained_refuses_a_head_off_the_chain() -> TestResult {
+    let id = operator()?;
+    let assignment = signed(&id, ACTIVE, [0x44; 32], 0, HOST_A)?;
+    assert_eq!(
+        assignment.verify_retained(&carrying(vec![assignment]), &id.retained()?),
+        Err(HostAssignmentError::Key(AnchoredKeyError::HeadNotOnChain))
+    );
+    Ok(())
+}
+
+/// An assignment signed by a key that is not `#active` at its head fails.
+#[test]
+fn verify_retained_refuses_a_signature_by_another_key() -> TestResult {
+    let id = operator()?;
+    let assignment = signed(&id, ROOT, id.head, 0, HOST_A)?;
+    assert_eq!(
+        assignment.verify_retained(&carrying(vec![assignment]), &id.retained()?),
+        Err(HostAssignmentError::Signature(
+            P256Error::VerificationFailed
+        ))
+    );
+    Ok(())
+}
+
+/// A record that does not carry the assignment, and a chain entry, which
+/// carries no assignment, give `NotCarried` before any key is read.
+#[test]
+fn verify_retained_refuses_an_assignment_the_record_does_not_carry() -> TestResult {
+    let id = operator()?;
+    let assignment = at_head(&id, 0, HOST_A)?;
+    let other = at_head(&id, 1, HOST_A)?;
+    assert_eq!(
+        assignment.verify_retained(&carrying(vec![other]), &id.retained()?),
+        Err(HostAssignmentError::NotCarried)
+    );
+    let entry = ChainEntry::new(ChainEntryFields {
+        genesis_hash: GENESIS,
+        position: 1,
+        item_hash: [0x1e; 32],
+        previous_hash: [0x1f; 32],
+    })?;
+    assert_eq!(
+        assignment.verify_retained(&entry, &id.retained()?),
+        Err(HostAssignmentError::NotCarried)
     );
     Ok(())
 }

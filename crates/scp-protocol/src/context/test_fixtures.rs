@@ -4,8 +4,36 @@
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use super::chain::{SignedRecord, SignerRule, sealed};
+use super::host_assignment::HostAssignment;
 use super::join_key::JoinKey;
 use crate::test_kel::TestResult;
+
+/// A record that carries its signers' assignments, as a node-list record
+/// does (`09-security-model.md` §9.6.3), for the signer and verifier tests
+/// that run before any such record type is built. `digest` stands in for
+/// its `record_digest`.
+pub(crate) struct CarryingRecord {
+    pub(crate) genesis_hash: [u8; 32],
+    pub(crate) assignments: Vec<HostAssignment>,
+    pub(crate) digest: [u8; 32],
+}
+
+impl sealed::Sealed for CarryingRecord {}
+
+impl SignedRecord for CarryingRecord {
+    fn genesis_hash(&self) -> &[u8; 32] {
+        &self.genesis_hash
+    }
+
+    fn signer_rule(&self) -> SignerRule<'_> {
+        SignerRule::Carried(&self.assignments)
+    }
+
+    fn record_digest(&self) -> [u8; 32] {
+        self.digest
+    }
+}
 
 /// Spec 25 §25.2's fixture `label`: `SHA-256("SCP test vector " ‖ label)`.
 pub(crate) fn fixture(label: &str) -> [u8; 32] {
