@@ -33,7 +33,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
-use super::super::creation_record::{CreationRecord, MemberHandles, write_creation_record};
+use super::super::creation_record::{
+    CreationRecord, MemberHandles, read_creation_record, write_creation_record,
+};
 use super::super::device_record::{EventRef, read_device_record, write_device_record};
 use super::*;
 use crate::kel::{
@@ -1378,7 +1380,7 @@ fn off_headless_a_table_that_admits_nothing_gives_1100() {
     }
 }
 
-// AC9.
+// AC7.
 #[tokio::test]
 async fn scp_identity_holds_handles_and_the_commitment_list() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -1396,7 +1398,7 @@ async fn scp_identity_holds_handles_and_the_commitment_list() -> TestResult {
     Ok(())
 }
 
-// AC17.
+// AC15.
 #[tokio::test]
 async fn a_probe_signed_by_another_key_gives_1111() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -1416,7 +1418,7 @@ async fn a_probe_signed_by_another_key_gives_1111() -> TestResult {
     Ok(())
 }
 
-// AC18.
+// AC16.
 #[tokio::test]
 async fn create_persists_kept_composition_before_returning() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -1480,7 +1482,7 @@ fn sqlite(dir: &TempDir) -> Result<Arc<EncryptingAdapter<SqliteStorage>>, Platfo
     )))
 }
 
-// AC18.
+// AC16.
 #[tokio::test]
 async fn device_record_written_by_create_is_read_by_a_second_writer() -> TestResult {
     let dir = TempDir::new("two-writer");
@@ -1518,7 +1520,7 @@ async fn device_record_written_by_create_is_read_by_a_second_writer() -> TestRes
     Ok(())
 }
 
-// AC19.
+// AC17.
 #[tokio::test]
 async fn abandon_pending_destroys_every_key_then_refuses() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -1544,7 +1546,7 @@ async fn abandon_pending_destroys_every_key_then_refuses() -> TestResult {
     Ok(())
 }
 
-// AC19.
+// AC17.
 #[tokio::test]
 async fn a_failed_destroy_keeps_the_record() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -1566,7 +1568,7 @@ async fn a_failed_destroy_keeps_the_record() -> TestResult {
     Ok(())
 }
 
-// AC19.
+// AC17.
 #[tokio::test]
 async fn an_unknown_digest_gives_1120() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -1595,7 +1597,7 @@ async fn an_unknown_digest_gives_1120() -> TestResult {
     Ok(())
 }
 
-// AC20: a caller that drops `create` while the next-set member is being
+// AC18: a caller that drops `create` while the next-set member is being
 // generated leaves no key and no record.
 #[tokio::test]
 async fn dropping_create_during_generate_destroys_every_key() -> TestResult {
@@ -1620,7 +1622,7 @@ async fn dropping_create_during_generate_destroys_every_key() -> TestResult {
     Ok(())
 }
 
-// AC20 (call A): a result the task sent but nobody took is abandoned too.
+// AC18 (call A): a result the task sent but nobody took is abandoned too.
 #[tokio::test]
 async fn dropping_create_after_the_send_destroys_every_key() -> TestResult {
     let rec = Arc::new(Rec::default());
@@ -1647,7 +1649,7 @@ async fn dropping_create_after_the_send_destroys_every_key() -> TestResult {
     Ok(())
 }
 
-// AC19: a `PendingSignatureRecord`, or a `KeptComposition` past the
+// AC17: a `PendingSignatureRecord`, or a `KeptComposition` past the
 // inception, is removed from the record and destroys no key.
 #[tokio::test]
 async fn abandoning_a_signed_or_later_event_rewrites_the_record() -> TestResult {
@@ -1692,7 +1694,7 @@ async fn abandoning_a_signed_or_later_event_rewrites_the_record() -> TestResult 
     Ok(())
 }
 
-// AC19: a device that signed its own inception holds a
+// AC17: a device that signed its own inception holds a
 // `PendingSignatureRecord` for it; abandoning the inception then removes
 // both entries and destroys no key, because the released signature can
 // complete the event (`17-persistence-and-storage.md` §17.3).
@@ -1821,7 +1823,7 @@ fn desktop_over<S: scp_platform::EncryptedStorage + Clone>(
     )
 }
 
-// AC21: the creation record exists before the first key, and `unfinished`
+// AC19: the creation record exists before the first key, and `unfinished`
 // lists it while the composition runs.
 #[tokio::test]
 async fn the_creation_record_precedes_the_first_key() -> TestResult {
@@ -1854,7 +1856,7 @@ async fn the_creation_record_precedes_the_first_key() -> TestResult {
     Ok(())
 }
 
-// AC21: a put that fails at any step leaves no key and no record.
+// AC19: a put that fails at any step leaves no key and no record.
 #[tokio::test]
 async fn a_failed_put_at_each_step_leaves_no_key_and_no_record() -> TestResult {
     // A clean create puts the empty creation record, one rewrite per key,
@@ -1880,7 +1882,7 @@ async fn a_failed_put_at_each_step_leaves_no_key_and_no_record() -> TestResult {
     Ok(())
 }
 
-// AC21: `abandon_unfinished` on a creation still running makes it clean up
+// AC19: `abandon_unfinished` on a creation still running makes it clean up
 // after itself.
 #[tokio::test]
 async fn abandoning_a_running_creation_stops_it() -> TestResult {
@@ -1910,7 +1912,7 @@ async fn abandoning_a_running_creation_stops_it() -> TestResult {
     Ok(())
 }
 
-// AC21: a cleanup that fails to destroy keys reports every one, the creation
+// AC19: a cleanup that fails to destroy keys reports every one, the creation
 // record names them, and `abandon_unfinished` destroys them.
 #[tokio::test]
 async fn a_failed_cleanup_is_listed_and_abandoned() -> TestResult {
@@ -1982,7 +1984,7 @@ impl<F: Future> Future for SpawnOn<F> {
     }
 }
 
-// AC21: a runtime that shuts down mid-create cancels the task before any
+// AC19: a runtime that shuts down mid-create cancels the task before any
 // cleanup runs. `create` then reports every minted key as possibly live,
 // never an empty list, and `unfinished` lists the creation that names them.
 #[tokio::test]
@@ -2039,7 +2041,7 @@ async fn a_cancelled_create_reports_every_minted_key() -> TestResult {
     Ok(())
 }
 
-// AC21: a composition whose abandon failed is listed, and
+// AC19: a composition whose abandon failed is listed, and
 // `abandon_unfinished` finishes it.
 #[tokio::test]
 async fn a_kept_composition_is_listed_and_abandoned() -> TestResult {
@@ -2131,7 +2133,7 @@ async fn each_key_entry_declares_its_own_custody_type() -> TestResult {
     Ok(())
 }
 
-// AC19: a next-set destroy that fails still lets every other key go, and a
+// AC17: a next-set destroy that fails still lets every other key go, and a
 // retry counts the keys already destroyed as destroyed.
 #[tokio::test]
 async fn a_partial_destroy_failure_then_a_retry_destroys_every_key() -> TestResult {
@@ -3009,5 +3011,340 @@ async fn a_restore_that_ignores_the_commitment_is_caught_by_the_probe() -> TestR
     copyable_refusal(&copy, slot, IdentityError::CustodySigningFailed).await?;
     assert_eq!(copy.count("sign_probe"), 1);
     assert_eq!(lock(&copy.next).len(), 2, "the probe handle was minted");
+    Ok(())
+}
+
+/// The recorders of a two-member set: the key custody's, the floor
+/// member's and the copyable member's.
+struct TwoMembers {
+    keys: Arc<Rec>,
+    floor: Arc<Rec>,
+    copy: Arc<Rec>,
+}
+
+impl TwoMembers {
+    fn new() -> Self {
+        Self {
+            keys: Arc::new(Rec::default()),
+            floor: Arc::new(Rec::default()),
+            copy: Arc::new(Rec::default()),
+        }
+    }
+
+    /// A Headless config over a floor member and a copyable member at
+    /// threshold 2, persisting into `persistence`.
+    fn config_over<S: scp_platform::EncryptedStorage + Clone>(
+        &self,
+        persistence: S,
+    ) -> IdentityConfig<S> {
+        IdentityConfig {
+            custody: KeyCustodySlot::custom(RecordingKeyCustody {
+                inner: InMemoryKeyCustody::new(),
+                rec: Arc::clone(&self.keys),
+            }),
+            next_set: vec![
+                member(
+                    &self.floor,
+                    PreRotationCustodyKind::IndependentPrincipalBackend,
+                ),
+                member(&self.copy, PreRotationCustodyKind::EncryptedOfflineBackup),
+            ],
+            next_threshold: 2,
+            persistence,
+            profile: CustodyProfile::Headless,
+            record_lock: RecordLock::new(),
+        }
+    }
+
+    fn config(&self) -> IdentityConfig<Store> {
+        self.config_over(store())
+    }
+
+    /// Every key left live across the three custodies.
+    fn live(&self) -> usize {
+        self.keys.live() + self.floor.live() + self.copy.live()
+    }
+
+    /// The floor member's handle, and the copyable member's generated and
+    /// probe handles, as far as each was minted.
+    fn next_minted(&self) -> Vec<UndestroyedKey> {
+        let floor = lock(&self.floor.next).clone();
+        let copy = lock(&self.copy.next).clone();
+        floor
+            .into_iter()
+            .map(|handle| UndestroyedKey::NextSetMember { member: 0, handle })
+            .chain(
+                copy.into_iter()
+                    .map(|handle| UndestroyedKey::NextSetMember { member: 1, handle }),
+            )
+            .collect()
+    }
+}
+
+// SCP-391 criterion 10, with SCP-006 AC18: dropping `create` while the
+// copyable member is being generated leaves no key and no record.
+#[tokio::test]
+async fn dropping_create_during_generate_destroys_every_key_two_members() -> TestResult {
+    let set = TwoMembers::new();
+    set.copy.hold_generate.store(true, Ordering::SeqCst);
+    let config = set.config();
+    let store = config.persistence.clone();
+    let mut create = Box::pin(Identity::create(config, one_root()));
+    tokio::select! {
+        biased;
+        () = set.copy.generated.notified() => {}
+        _ = &mut create => return Err("create finished before generate returned".into()),
+    }
+    drop(create);
+    set.copy.release.notify_one();
+    eventually("the composition to be abandoned", || {
+        set.keys.count("destroy_key") == 2 && set.live() == 0
+    })
+    .await?;
+    records_reach(&store, 0).await?;
+    assert_eq!(set.floor.count("destroy"), 1);
+    assert_eq!(
+        set.copy.count("destroy"),
+        2,
+        "the probe and the generated key"
+    );
+    Ok(())
+}
+
+// SCP-391 criterion 10, with SCP-006 AC18: a result the task sent but nobody
+// took is abandoned too.
+#[tokio::test]
+async fn dropping_create_after_the_send_destroys_every_key_two_members() -> TestResult {
+    let set = TwoMembers::new();
+    set.copy.hold_generate.store(true, Ordering::SeqCst);
+    let config = set.config();
+    let store = config.persistence.clone();
+    let mut create = Box::pin(Identity::create(config, one_root()));
+    tokio::select! {
+        biased;
+        () = set.copy.generated.notified() => {}
+        _ = &mut create => return Err("create finished before generate returned".into()),
+    }
+    set.copy.release.notify_one();
+    device_record_alone(&store).await?;
+    assert_eq!(set.live(), 4, "two members and two root keys");
+    drop(create);
+    eventually("the composition to be abandoned", || set.live() == 0).await?;
+    records_reach(&store, 0).await?;
+    assert_eq!(set.keys.count("destroy_key"), 2);
+    Ok(())
+}
+
+// SCP-391 criterion 10, with SCP-006 AC19: the creation record exists before
+// the first member, and `unfinished` lists it while the composition runs.
+#[tokio::test]
+async fn the_creation_record_precedes_the_first_key_two_members() -> TestResult {
+    let set = TwoMembers::new();
+    set.floor.hold_generate.store(true, Ordering::SeqCst);
+    let config = set.config();
+    let store = config.persistence.clone();
+    let task = tokio::spawn(Identity::create(config.clone(), one_root()));
+    set.floor.generated.notified().await;
+    let listed = Identity::unfinished(&config).await?;
+    assert!(
+        matches!(listed.as_slice(), [Unfinished::Creation(_)]),
+        "{listed:?}"
+    );
+    assert_eq!(set.copy.generate_calls(), 0);
+    set.floor.release.notify_one();
+    let Created { identity, .. } = task.await??;
+    assert_eq!(records(&store).await?.len(), 1);
+    let record = read_device_record(&store, identity.identifier())
+        .await?
+        .ok_or("no device record")?;
+    assert_eq!(
+        Identity::unfinished(&config).await?,
+        [Unfinished::Composition(KeptComposition {
+            identifier: *identity.identifier(),
+            sequence: 0,
+            event_digest: record.kept[0].event_digest,
+        })]
+    );
+    Ok(())
+}
+
+// SCP-391 criterion 10, with SCP-006 AC19: a put that fails at any step,
+// the copyable member's probe-handle rewrite included, leaves no key and no
+// record.
+#[tokio::test]
+async fn a_failed_put_at_each_step_leaves_no_key_and_no_record_two_members() -> TestResult {
+    // A clean create puts the empty creation record, one rewrite per key
+    // (each member, the probe handle, `#0` and `#active`), and the device
+    // record.
+    let set = TwoMembers::new();
+    let (faults, store) = fault_store();
+    created(set.config_over(store)).await?;
+    assert_eq!(faults.puts.load(Ordering::SeqCst), 7);
+
+    for put in 1..=7 {
+        let set = TwoMembers::new();
+        let (faults, store) = fault_store();
+        faults.fail_put.store(put, Ordering::SeqCst);
+        let error = Identity::create(set.config_over(store.clone()), one_root())
+            .await
+            .err()
+            .ok_or("create succeeded")?;
+        assert_eq!(error.error, IdentityError::PersistFailed, "put {put}");
+        assert_eq!(error.cleanup, None, "put {put}");
+        assert_eq!(set.live(), 0, "put {put}");
+        assert!(records(&store).await?.is_empty(), "put {put}");
+    }
+    Ok(())
+}
+
+// SCP-391 criterion 10, with SCP-006 AC19: `abandon_unfinished` on a
+// creation still running destroys each member through its own slot, and the
+// creation cleans up after itself.
+#[tokio::test]
+async fn abandoning_a_running_creation_stops_it_two_members() -> TestResult {
+    let set = TwoMembers::new();
+    set.copy.hold_generate.store(true, Ordering::SeqCst);
+    let config = set.config();
+    let store = config.persistence.clone();
+    let task = tokio::spawn(Identity::create(config.clone(), one_root()));
+    set.copy.generated.notified().await;
+    let listed = Identity::unfinished(&config).await?;
+    let [creation] = listed.as_slice() else {
+        return Err(format!("{listed:?}").into());
+    };
+    Identity::abandon_unfinished(&config, creation).await?;
+    // Member 0 was named, so the abandon destroyed it through slot 0;
+    // member 1's `generate` has not returned, so no record names it yet and
+    // the creation's own cleanup destroys it (§17.3).
+    assert_eq!(set.floor.live_next(), 0);
+    assert_eq!(set.copy.count("destroy"), 0);
+    set.copy.release.notify_one();
+    let error = task.await?.err().ok_or("create succeeded")?;
+    assert_eq!(error.error, IdentityError::PersistFailed);
+    assert_eq!(error.cleanup, None);
+    assert_eq!(set.live(), 0);
+    assert!(records(&store).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 10, with SCP-006 AC19: a cleanup that fails to destroy
+// keys reports every one, the creation record names each member's handles,
+// the copyable member's probe handle included, and `abandon_unfinished`
+// destroys them.
+#[tokio::test]
+async fn a_failed_cleanup_is_listed_and_abandoned_two_members() -> TestResult {
+    let set = TwoMembers::new();
+    set.keys.fail_active_generate.store(true, Ordering::SeqCst);
+    set.floor.fail_next_destroy.store(true, Ordering::SeqCst);
+    set.keys.fail_key_destroy.store(true, Ordering::SeqCst);
+    let config = set.config();
+    let error = Identity::create(config.clone(), one_root())
+        .await
+        .err()
+        .ok_or("create succeeded")?;
+    assert_eq!(error.error, IdentityError::CustodySigningFailed);
+    let Some(CleanupFailure::Incomplete {
+        creation,
+        undestroyed,
+    }) = error.cleanup.map(|cleanup| *cleanup)
+    else {
+        return Err("the cleanup reported no incomplete cleanup".into());
+    };
+    let floor = *lock(&set.floor.next).first().ok_or("no member 0")?;
+    let root = *lock(&set.keys.keys).first().ok_or("no #0")?;
+    assert_eq!(
+        undestroyed,
+        [
+            UndestroyedKey::NextSetMember {
+                member: 0,
+                handle: floor,
+            },
+            UndestroyedKey::Key(root)
+        ]
+    );
+    let copy = lock(&set.copy.next).clone();
+    let record = read_creation_record(&config.persistence, creation)
+        .await?
+        .ok_or("no creation record")?;
+    assert_eq!(
+        record.next,
+        [
+            MemberHandles {
+                member: 0,
+                generated: floor,
+                probe: None,
+            },
+            MemberHandles {
+                member: 1,
+                generated: copy[0],
+                probe: Some(copy[1]),
+            }
+        ]
+    );
+    let listed = Unfinished::Creation(creation);
+    assert_eq!(Identity::unfinished(&config).await?, [listed]);
+
+    set.floor.fail_next_destroy.store(false, Ordering::SeqCst);
+    set.keys.fail_key_destroy.store(false, Ordering::SeqCst);
+    Identity::abandon_unfinished(&config, &listed).await?;
+    assert_eq!(set.live(), 0);
+    assert!(records(&config.persistence).await?.is_empty());
+    Ok(())
+}
+
+// SCP-391 criterion 10, with SCP-006 AC19: a runtime that shuts down
+// mid-create cancels the task before any cleanup runs, held at `#active`
+// and held inside the copyable member's `sign_probe`. `create` reports every
+// minted key, the copyable member's generated and probe handles included,
+// and `unfinished` lists the creation that names them.
+#[tokio::test]
+async fn a_cancelled_create_reports_every_minted_key_two_members() -> TestResult {
+    for inside_the_probe in [false, true] {
+        let set = TwoMembers::new();
+        let held = if inside_the_probe {
+            set.copy.hold_probe.store(true, Ordering::SeqCst);
+            &set.copy.probe_held
+        } else {
+            set.keys.hold_active_generate.store(true, Ordering::SeqCst);
+            &set.keys.active_held
+        };
+        let config = set.config();
+        let doomed = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let mut create = SpawnOn {
+            handle: doomed.handle().clone(),
+            future: Box::pin(Identity::create(config.clone(), one_root())),
+        };
+        tokio::select! {
+            biased;
+            () = held.notified() => {}
+            _ = &mut create => return Err("create finished before the hold".into()),
+        }
+        doomed.shutdown_background();
+
+        let error = create.await.err().ok_or("create succeeded")?;
+        assert_eq!(error.error, IdentityError::PersistFailed);
+        let Some(CleanupFailure::NotAttempted {
+            creation,
+            composition,
+            minted,
+        }) = error.cleanup.map(|cleanup| *cleanup)
+        else {
+            return Err("the cancelled create did not report NotAttempted".into());
+        };
+        assert_eq!(composition, None);
+        let mut expected = set.next_minted();
+        assert_eq!(expected.len(), 3, "member 0, and member 1's two handles");
+        let roots: Vec<KeyHandle> = lock(&set.keys.keys).clone();
+        expected.extend(roots.into_iter().map(UndestroyedKey::Key));
+        assert_eq!(minted, expected, "inside the probe: {inside_the_probe}");
+        let listed = Unfinished::Creation(creation);
+        assert_eq!(Identity::unfinished(&config).await?, [listed]);
+        Identity::abandon_unfinished(&config, &listed).await?;
+        assert_eq!(set.live(), 0, "inside the probe: {inside_the_probe}");
+        assert!(records(&config.persistence).await?.is_empty());
+    }
     Ok(())
 }
