@@ -27,6 +27,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from scp_sdk.context import Context, Membership
+from scp_sdk.outlets import OutletRegistrationPolicy
 from scp_sdk.types import Message
 from tests._native_doubles import native_context_handle
 
@@ -161,7 +162,12 @@ class TestScpContextCreate:
         ctx = await SCP.context_create(
             scp,
             "did:dht:z6MkAlice",
-            {"governance": {"model": "single_admin"}, "ceiling": ["messages:read"]},
+            {
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
+                "governance": {"model": "single_admin"},
+                "ceiling": ["messages:read"],
+            },
         )
 
         assert isinstance(ctx, Context)
@@ -182,6 +188,8 @@ class TestScpContextCreate:
             "ttl": 300.0,
             "memory_scope": "full",
             "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
             "mode": "encrypted",
             "ceiling_policy": "immutable",
             "promotion_policy": "no_promotion",
@@ -194,7 +202,8 @@ class TestScpContextCreate:
 
         call = native.context_create.call_args
         assert call[0][0] == "did:dht:z6MkAlice"
-        assert call[0][1] == params
+        # The typed policy crosses the bridge in its wire form.
+        assert call[0][1] == {**params, "outlet_registration_policy": {"rules": []}}
 
     async def test_passes_template_id(self) -> None:
         from scp_sdk.scp import SCP
@@ -208,6 +217,8 @@ class TestScpContextCreate:
             "did:dht:z6MkAlice",
             {
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
                 "ceiling": [],
                 "template_id": "PublicBroadcast",
             },
@@ -226,7 +237,13 @@ class TestScpContextCreate:
         await SCP.context_create(
             scp,
             "did:dht:z6MkAlice",
-            {"governance": {"model": "single_admin"}, "ceiling": [], "mode": "broadcast"},
+            {
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
+                "governance": {"model": "single_admin"},
+                "ceiling": [],
+                "mode": "broadcast",
+            },
         )
         assert native.context_create.call_args[0][1]["mode"] == "broadcast"
 
@@ -240,7 +257,13 @@ class TestScpContextCreate:
         await SCP.context_create(
             scp,
             "did:dht:z6MkAlice",
-            {"governance": {"model": "single_admin"}, "ceiling": [], "ceiling_policy": "governed"},
+            {
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
+                "governance": {"model": "single_admin"},
+                "ceiling": [],
+                "ceiling_policy": "governed",
+            },
         )
         assert native.context_create.call_args[0][1]["ceiling_policy"] == "governed"
 
@@ -256,6 +279,8 @@ class TestScpContextCreate:
             "did:dht:z6MkAlice",
             {
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
                 "ceiling": [],
                 "promotion_policy": "promotable",
             },
@@ -273,7 +298,13 @@ class TestScpContextCreate:
         await SCP.context_create(
             scp,
             "did:dht:z6MkAlice",
-            {"governance": {"model": "single_admin"}, "ceiling": [], "economic_policy": ep_json},
+            {
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
+                "governance": {"model": "single_admin"},
+                "ceiling": [],
+                "economic_policy": ep_json,
+            },
         )
         assert native.context_create.call_args[0][1]["economic_policy"] == ep_json
 
@@ -290,6 +321,8 @@ class TestScpContextCreate:
             "did:dht:z6MkAlice",
             {
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
                 "ceiling": [],
                 "allow_automatic_access_revocation": True,
             },
@@ -310,6 +343,8 @@ class TestScpContextCreate:
             "did:dht:z6MkAlice",
             {
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
                 "ceiling": [],
                 "consequence_rules": json.dumps([]),
             },
@@ -327,7 +362,13 @@ class TestScpContextCreate:
         await SCP.context_create(
             scp,
             "did:dht:z6MkAlice",
-            {"governance": {"model": "single_admin"}, "ceiling": [], "consequence_rules": None},
+            {
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
+                "governance": {"model": "single_admin"},
+                "ceiling": [],
+                "consequence_rules": None,
+            },
         )
         assert native.context_create.call_args[0][1]["consequence_rules"] is None
 
@@ -343,7 +384,13 @@ class TestScpContextCreate:
         await SCP.context_create(
             scp,
             "did:dht:z6MkAlice",
-            {"governance": {"model": "single_admin"}, "ceiling": [], "pseudonym_rotation": policy},
+            {
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
+                "governance": {"model": "single_admin"},
+                "ceiling": [],
+                "pseudonym_rotation": policy,
+            },
         )
         assert native.context_create.call_args[0][1]["pseudonym_rotation"] == policy
 
@@ -355,8 +402,34 @@ class TestScpContextCreate:
         native.context_create.return_value = native_context_handle()
         scp = _make_scp(native)
 
-        await SCP.context_create(scp, "did:dht:z6MkAlice", {"ceiling": [], "roles": {}})
+        await SCP.context_create(
+            scp,
+            "did:dht:z6MkAlice",
+            {
+                "ceiling": [],
+                "roles": {},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
+            },
+        )
         assert native.context_create.call_args[0][1]["roles"] == {}
+
+    async def test_create_context_requires_outlet_registration_policy(self) -> None:
+        """RCTX-003 criterion 7: the policy is a required member with no default
+        (spec 05 §5.4). An absent policy and a policy given as a bare dict raise
+        ``SCP-VALID-7000`` before any bridge call."""
+        from scp_sdk.errors import ValidationError
+        from scp_sdk.scp import SCP
+
+        native = MagicMock()
+        scp = _make_scp(native)
+        base = {"governance": {"model": "single_admin"}, "ceiling": [], "epoch_retention": 8}
+        for params in (base, {**base, "outlet_registration_policy": {"rules": []}}):
+            with pytest.raises(ValidationError) as caught:
+                await SCP.context_create(scp, "did:dht:z6MkAlice", params)
+            assert caught.value.code == "SCP-VALID-7000"
+            assert "outlet_registration_policy" in str(caught.value)
+        native.context_create.assert_not_called()
 
     async def test_accepts_empty_outlets(self) -> None:
         """H14: an explicit empty outlets list must round-trip as an empty list."""
@@ -369,7 +442,13 @@ class TestScpContextCreate:
         await SCP.context_create(
             scp,
             "did:dht:z6MkAlice",
-            {"governance": {"model": "single_admin"}, "ceiling": [], "outlets": []},
+            {
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
+                "governance": {"model": "single_admin"},
+                "ceiling": [],
+                "outlets": [],
+            },
         )
         assert native.context_create.call_args[0][1]["outlets"] == []
 

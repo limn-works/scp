@@ -215,7 +215,7 @@ A context is a bounded, encrypted interaction space. All SCP communication happe
 ### Python
 
 ```python
-from scp_sdk import Capability, MemoryScope
+from scp_sdk import Capability, MemoryScope, OutletRegistrationPolicy
 
 ctx = await scp.context_create(
     identity.did,
@@ -227,6 +227,8 @@ ctx = await scp.context_create(
         ],
         "memory_scope": MemoryScope.FULL.value,
         "governance": {"model": "single_admin"},
+        "epoch_retention": 8,
+        "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
     },
 )
 print(f"Context ID: {ctx.context_id}")
@@ -241,6 +243,8 @@ const params: ContextParams = {
   ceiling: ["messages:read", "messages:write", "member:invite"],
   mode: "Encrypted",
   governance: { model: "single_admin" },
+  epochRetention: 8,
+  outletRegistrationPolicy: { rules: [] },
 };
 const ctx = await scp.contextCreate(identity, JSON.stringify(params));
 console.log(`Context ID: ${ctx.contextId}`);
@@ -254,6 +258,8 @@ let params = ContextParams(
     ceiling: ["messages:read", "messages:write", "member:invite"],
     ceilingPolicy: .immutable,
     governance: .singleAdmin,
+    epochRetention: 8,
+    outletRegistrationPolicy: OutletRegistrationPolicy(rules: []),
     memoryScope: .full,
     ttlSeconds: 3600,
     promotable: false,
@@ -279,12 +285,15 @@ import uniffi.scp.ContextMode
 import uniffi.scp.ContextParams
 import uniffi.scp.GovernancePolicy
 import uniffi.scp.MemoryScope
+import uniffi.scp.OutletRegistrationPolicy
 
 val params = ContextParams(
     mode = ContextMode.ENCRYPTED,
     ceiling = listOf("messages:read", "messages:write", "member:invite"),
     ceilingPolicy = CeilingPolicy.IMMUTABLE,
     governance = GovernancePolicy.SingleAdmin,
+    epochRetention = 8u,
+    outletRegistrationPolicy = OutletRegistrationPolicy(rules = emptyList()),
     memoryScope = MemoryScope.FULL,
     ttlSeconds = 3600uL,
     promotable = false,

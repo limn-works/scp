@@ -337,6 +337,8 @@ def _py_context_create(ctx: OpContext) -> dict[str, Any]:
     scp, identity = ctx.attached_scp()
     params = {
         "governance": {"model": "single_admin"},
+        "epoch_retention": 8,
+        "outlet_registration_policy": {"rules": []},
         "name": "parity-test",
         "mode": "encrypted",
         "ceiling": _PARITY_CEILING,
@@ -357,6 +359,8 @@ OP_CONTEXT_CREATE = OpSpec(
         "args": {
             "params": {
                 "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
                 "name": "parity-test",
                 "mode": "encrypted",
                 "ceiling": _PARITY_CEILING,
@@ -452,6 +456,8 @@ def _py_event_log_append(ctx: OpContext) -> dict[str, Any]:
         identity.did,
         {
             "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": {"rules": []},
             "name": "parity-elog",
             "mode": "encrypted",
             "ceiling": _PARITY_CEILING,
@@ -633,6 +639,8 @@ def _py_outlet_register(ctx: OpContext) -> dict[str, Any]:
         identity.did,
         {
             "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": {"rules": []},
             "name": "parity-outlets",
             "mode": "encrypted",
             "ceiling": _OUTLET_CEILING,
@@ -713,6 +721,8 @@ def _py_ucan_mint(ctx: OpContext) -> dict[str, Any]:
         identity.did,
         {
             "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": {"rules": []},
             "name": "parity-ucan",
             "mode": "encrypted",
             "ceiling": _UCAN_CEILING,
@@ -780,6 +790,8 @@ def _py_ucan_validate_malformed(ctx: OpContext) -> dict[str, Any]:
         identity.did,
         {
             "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": {"rules": []},
             "name": "parity-ucan-v",
             "mode": "encrypted",
             "ceiling": _UCAN_CEILING,
@@ -851,6 +863,8 @@ def _py_ucan_evaluate_malformed(ctx: OpContext) -> dict[str, Any]:
         identity.did,
         {
             "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": {"rules": []},
             "name": "parity-ucan-e",
             "mode": "encrypted",
             "ceiling": _UCAN_CEILING,
@@ -930,6 +944,8 @@ def _py_ucan_evaluate_structured(ctx: OpContext) -> dict[str, Any]:
         identity.did,
         {
             "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": {"rules": []},
             "name": "parity-ucan-es",
             "mode": "encrypted",
             "ceiling": _UCAN_CEILING,
@@ -1064,6 +1080,8 @@ def _py_event_log_query_filtered(ctx: OpContext) -> dict[str, Any]:
         identity.did,
         {
             "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": {"rules": []},
             "name": "parity-elog-f",
             "mode": "encrypted",
             "ceiling": _PARITY_CEILING,

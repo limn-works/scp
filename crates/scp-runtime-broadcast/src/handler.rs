@@ -3169,16 +3169,16 @@ mod tests {
         |e| names("pseudonym_rotation")(e)
     );
     proposal_refuses!(
-        migration_refuses_a_property_free_genesis_outlet,
+        migration_refuses_a_genesis_outlet,
         ProposedArm::Migration,
-        scp_runtime_core::context::params_validation::failing::property_free_outlet,
-        |e| names("outlets invalid")(e)
+        scp_runtime_core::context::params_validation::failing::genesis_outlet,
+        |e| matches!(e, ContextError::GenesisOutletsUnsupported { count: 1 })
     );
     proposal_refuses!(
-        child_refuses_a_property_free_genesis_outlet,
+        child_refuses_a_genesis_outlet,
         ProposedArm::Child,
-        scp_runtime_core::context::params_validation::failing::property_free_outlet,
-        |e| names("outlets invalid")(e)
+        scp_runtime_core::context::params_validation::failing::genesis_outlet,
+        |e| matches!(e, ContextError::GenesisOutletsUnsupported { count: 1 })
     );
     proposal_refuses!(
         migration_refuses_an_ephemeral_broadcast,

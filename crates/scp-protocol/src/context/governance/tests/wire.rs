@@ -2053,7 +2053,15 @@ fn params_with(site: &str, did: &str) -> ContextParams {
                 rule: crate::context::params::ProjectionRule::Gated,
             }],
         }),
-        outlets: vec![registration(at("outlet_operator"), at("outlet_payee"))],
+        // A genesis header decodes only from valid terms, and a Query outlet
+        // carries no positive cost (§5.4.2), so the priced outlet is an Action.
+        outlets: vec![
+            crate::context::outlets::OutletRegistrationTerms {
+                kind: crate::context::outlets::OutletKind::Action,
+                ..registration(at("outlet_operator"), at("outlet_payee"))
+            }
+            .header_for_test(),
+        ],
         economic_policy: Some(economic_policy(at("economic_payee"))),
         consequence_rules: vec![
             consequence_rule(at("revoke"), true),

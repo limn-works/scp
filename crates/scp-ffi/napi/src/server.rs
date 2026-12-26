@@ -1566,6 +1566,8 @@ mod tests {
         let did = identity.did();
         let params_json = serde_json::json!({
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read"],
             "memoryScope": "ephemeral",
         })

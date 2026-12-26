@@ -14782,6 +14782,41 @@ fn standing_revive_log_lines(ctx_key: &str) -> Vec<String> {
         .collect()
 }
 
+/// A standing pair's `c` carries `epoch_retention`
+/// `STANDING_PAIR_EPOCH_RETENTION` (8), which the protocol fixes so neither
+/// peer sets how many epoch secrets the other keeps (spec 05 §5.15.8), and a
+/// metadata key the creator drew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standing_context_carries_the_standing_pair_epoch_retention() {
+    let clock_dyn: Arc<dyn Clock> = Arc::new(TestClock::new(1_700_000_000));
+    let sup = supervisor_with_clock_and_persistence(clock_dyn, Box::new(MapPersistence::default()));
+    let local = DID::from(
+        sup.crypto_ref_for_test()
+            .expect("test supervisor has crypto")
+            .local_did()
+            .to_owned(),
+    );
+    let peer = DID("did:example:peer-standing-retention".to_owned());
+    let ctx = sup
+        .standing_context_for_test(&local, &peer, Vec::new())
+        .await
+        .expect("standing context created");
+    let params = sup
+        .context_params(&ctx)
+        .await
+        .expect("the standing context has params");
+    assert_eq!(
+        params.epoch_retention,
+        scp_protocol::context::params::STANDING_PAIR_EPOCH_RETENTION
+    );
+    assert_eq!(params.epoch_retention.get(), 8);
+    assert_ne!(
+        params.context_metadata_key,
+        scp_protocol::context::ContextParams::TEST_METADATA_KEY,
+        "the creator draws the key; it is not the test constant"
+    );
+}
+
 /// A standing context with no actor whose last respawn failed below the
 /// poison threshold is dormant: nothing retries the respawn, so
 /// `standing_context` recreates over it exactly as it does over a poisoned

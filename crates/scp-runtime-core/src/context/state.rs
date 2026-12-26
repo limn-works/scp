@@ -2082,66 +2082,25 @@ impl<T> Replicated<T> {
     }
 }
 
-/// Says whether the caller of [`fresh_governance_state`] may seed the live
-/// outlet registry from the immutable genesis declaration `ContextParams.outlets`.
+/// Says whether the caller of [`fresh_governance_state`] stands at genesis.
 ///
-/// `ContextParams` is frozen at genesis: `governance_helpers::execute_remove_outlet`
-/// deletes an outlet from the live `GovernanceState::registered_outlets` and
-/// writes nothing back to `params`, so `params.outlets` records what the creator
-/// declared and never records what governance later revoked. Registry membership
-/// is an authorization grant — `actor::handlers::saga` rejects a cross-context
-/// `PrepareB` whose outlet id is absent from `registered_outlets` — so installing
-/// the genesis declaration at a moment when governance may already have revoked
-/// an entry grants authority the context withdrew.
+/// At genesis the governance-held state equals the genesis `ContextParams`
+/// by construction; a caller that joins later may find that governance has
+/// already changed it.
 ///
-/// The two genesis callers stand at different points in the context's life, so
-/// they get different variants (GitHub #2250).
+/// `ContextParams` is frozen at genesis, so a governance action after genesis
+/// changes the live state and writes nothing back to `params`. Installing a
+/// genesis value at a later moment would answer from a declaration governance
+/// may have replaced. The outlet registry starts empty on both paths, because
+/// creation refuses genesis outlets.
 #[derive(Clone, Copy, Debug)]
 pub enum OutletRegistrySeed {
-    /// The creator, inside `builder::create_context`, at genesis. No governance
-    /// action has run yet, so the live registry equals `params.outlets` by
-    /// construction. `validate_params` has already run
-    /// `validate_genesis_outlets` over the declaration.
-    ///
-    /// **The creator holds grants that a Welcome-joiner does not.** A registry
-    /// entry authorizes invocation: `actor::handlers::saga::validate_input_specificity`
-    /// rejects a cross-context `PrepareB` whose outlet id is absent from
-    /// `registered_outlets` with SCP-SAGA-13016 `PermissionDenied`. The creator
-    /// seeds the genesis outlets and every joiner seeds none
-    /// ([`OutletRegistrySeed::AwaitingLeafReplication`]), so the same `PrepareB`
-    /// naming a genesis outlet proceeds on the creator's actor and is refused on
-    /// each joiner's actor, and the caller's result depends on which member of
-    /// the target context handled the request. §5.4 of the contexts spec states
-    /// that any outlet change is visible to all context members, which the
-    /// missing replication reader named on the other variant does not yet
-    /// deliver. Seeding the joiner from `params.outlets` would replace this
-    /// divergence with a joiner that grants an outlet governance already
-    /// revoked, so neither seed converges the two members: only a reader of the
-    /// creator's `OutletRegistered`/`OutletRemoved` leaves does (GitHub #2250).
+    /// The creator, inside `builder::create_context`, at genesis. No
+    /// governance action has run yet.
     GenesisDeclaration,
-    /// A Welcome-joiner, inside `Supervisor::build_welcome_joiner_state`, at an
-    /// arbitrary later epoch. This joiner has read no live registry, so it starts
-    /// empty.
-    ///
-    /// **The joiner's registry stays empty, and no code closes the gap today.**
-    /// The record that could close it exists: the creator's
-    /// `OutletRegistered` leaves each carry an
-    /// `scp_protocol::context::outlets::OutletRegisteredEvent`, and each
-    /// `OutletRemoved` leaf carries an `OutletRemovedEvent`, so the two together
-    /// name every grant and every withdrawal (§5.4: "silent outlet modification
-    /// is not possible — any change is visible to all context members"). What
-    /// does not exist is a reader: no runtime path replays another member's
-    /// event log into `registered_outlets`, so a joiner's registry reads find
-    /// nothing for the life of the context, and the outlet-invocation paths fail
-    /// closed with `PermissionDenied` — a state the caller can detect, unlike a
-    /// registry that answers from a stale snapshot.
-    ///
-    /// Seeding from `params.outlets` instead would answer those reads from the
-    /// frozen genesis declaration, which records no removal governance made
-    /// after genesis, so a joiner would grant invocation authority the context
-    /// had already withdrawn. Failing closed on a grant the joiner cannot verify
-    /// beats granting one the context revoked, which is why this variant seeds
-    /// nothing rather than seeding the declaration (GitHub #2250).
+    /// A Welcome-joiner, inside `Supervisor::build_welcome_joiner_state`, at
+    /// an arbitrary later epoch. It has read no live governance state, so the
+    /// state it cannot verify fails closed until a replicated leaf reaches it.
     AwaitingLeafReplication,
 }
 
@@ -2152,10 +2111,6 @@ pub enum OutletRegistrySeed {
 /// context's live `GovernanceState::registered_outlets` calls this function.
 /// The rejection message opens with `origin`, so a reader of the error learns
 /// which set the caller refused:
-/// - `builder::validate_params` passes `"genesis"`, for the creator's own
-///   parameters.
-/// - `Supervisor::spawn_actor_from_welcome`'s Precheck C passes `"genesis"`, for
-///   the creator-signed parameters a joiner receives from a peer.
 /// - `lifecycle_helpers::import_context` passes `"imported"`, for the
 ///   registrations a creator-signed `ContextExport` carries. The export
 ///   signature authenticates the origin of those bytes and does not establish
@@ -2169,7 +2124,8 @@ pub enum OutletRegistrySeed {
 /// `governance_helpers::execute_register_outlet` installs ONE registration
 /// rather than a set, and runs the same three checks against the live registry:
 /// the [`MAX_REGISTERED_OUTLETS`] bound, `OutletRegistrationTerms::validate_registrable`,
-/// and a duplicate-`outlet_id` rejection. Those five paths are every writer of
+/// and a duplicate-`outlet_id` rejection. Genesis seeds an empty registry
+/// (creation refuses genesis outlets), so those three paths are every writer of
 /// `GovernanceState::registered_outlets` the runtime has, so no path puts an
 /// `OutletRegistrationTerms` into a context's live registry without running the
 /// checks (GitHub #2250).
@@ -2221,26 +2177,6 @@ pub fn validate_outlet_registry_set(
     Ok(())
 }
 
-/// Rejects a genesis outlet declaration that
-/// `scp_protocol::context::outlets::registry::register_outlet` would refuse.
-///
-/// Calls [`validate_outlet_registry_set`] with the `"genesis"` origin, which is
-/// where the three checks and the reason each one exists are written down. Both
-/// entrypoints that accept a `ContextParams` and reach [`fresh_governance_state`]
-/// call this: `builder::validate_params` for the creator's own parameters, and
-/// `Supervisor::spawn_actor_from_welcome`'s Precheck C for the creator-signed
-/// parameters a joiner receives from a peer (GitHub #2250).
-///
-/// # Errors
-///
-/// Returns [`ContextCreationError::CreationFailed`] naming the failed check and
-/// the outlet id it failed on.
-pub(crate) fn validate_genesis_outlets(
-    outlets: &[OutletRegistrationTerms],
-) -> Result<(), ContextCreationError> {
-    validate_outlet_registry_set(outlets, "genesis").map_err(ContextCreationError::CreationFailed)
-}
-
 /// Builds the fresh-context [`GovernanceState`] for both the create path and
 /// the join path.
 ///
@@ -2283,15 +2219,11 @@ pub fn fresh_governance_state(
         deadlock: DeadlockDetectionState::default(),
         pending_ceiling_modification: None,
         pending_economic_policy_change: None,
-        // §5.1/§5.12: outlets are declared at creation, so the creator seeds the
-        // live registry from `params.outlets` (GitHub #2020). The caller states
-        // which genesis path it is on, because only the creator may read the
-        // immutable genesis declaration as the live registry — see
-        // [`OutletRegistrySeed`] for why a Welcome-joiner may not.
-        registered_outlets: match outlet_seed {
-            OutletRegistrySeed::GenesisDeclaration => params.outlets.clone(),
-            OutletRegistrySeed::AwaitingLeafReplication => Vec::new(),
-        },
+        // Every genesis starts with an empty registry: creation refuses
+        // genesis outlets, and a header carries no body to seed one from.
+        // Stub — see SCP-342: the creator and each member seed a genesis
+        // outlet from a body that verifies against its header.
+        registered_outlets: Vec::new(),
         outlet_interfaces: Vec::new(),
         pruning_policy: None,
         message_pricing: derive_message_pricing(params.economic_policy.as_ref()),

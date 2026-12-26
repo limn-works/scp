@@ -23,12 +23,14 @@
 //!   the irreducible required field and fills the rest with fail-safe defaults,
 //!   enabling the spread idiom `ContextConfig { ttl, ..ContextConfig::defaults(creation) }`.
 
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use scp_did::DID;
 use scp_protocol::context::governance::GovernanceModelConfig;
+use scp_protocol::context::outlets::{OutletRegistrationHeader, OutletRegistrationPolicy};
 use scp_protocol::context::params::{
-    Capability, ContextParams, MemoryScope, OutletRegistrationTerms, RoleDefinition, TemplateId,
+    Capability, ContextMetadataKey, ContextParams, MemoryScope, RoleDefinition, TemplateId,
 };
 
 // ---------------------------------------------------------------------------
@@ -89,6 +91,10 @@ pub enum ContextCreation {
         governance: GovernanceModelConfig,
         /// Memory scope controlling data retention after close.
         memory_scope: MemoryScope,
+        /// Which outlet changes need a vote (spec 05 §5.4). Required, with
+        /// no default: a template fixes its own, an explicit creation names
+        /// one.
+        outlet_registration_policy: OutletRegistrationPolicy,
     },
 }
 
@@ -128,27 +134,34 @@ pub enum ContextCreation {
 pub struct ContextConfig {
     /// The required template-vs-explicit creation choice (M2).
     pub creation: ContextCreation,
+    /// How many epochs the context and its members keep (spec 05 §5.16.2
+    /// item 11). Required, with no default; a template does not fix it.
+    pub epoch_retention: NonZeroU32,
     /// Optional time-to-live. When set, the context auto-expires after this
     /// duration. Templates that require a TTL reject `None`; templates that
     /// forbid a TTL reject `Some(_)` at creation (fail-loud).
     pub ttl: Option<Duration>,
-    /// Outlet registrations available within the context. For the template path,
-    /// supplied outlets override the template's own outlets only when non-empty
-    /// (see [`ContextConfig::into_params`]).
-    pub outlets: Vec<OutletRegistrationTerms>,
+    /// The genesis outlets' registration headers (spec 05 §5.12.3.5). For
+    /// the template path, supplied outlets override the template's own only
+    /// when non-empty (see [`ContextConfig::into_params`]). Creation refuses
+    /// a non-empty list until SCP-342 seeds the registry from verified
+    /// bodies.
+    pub outlets: Vec<OutletRegistrationHeader>,
 }
 
 impl ContextConfig {
     /// Returns a [`ContextConfig`] with the required `creation` choice and
-    /// fail-safe defaults for the remaining fields (`ttl: None`, no outlets).
+    /// `epoch_retention`, and fail-safe defaults for the remaining fields
+    /// (`ttl: None`, no outlets).
     ///
     /// This is the M4 `defaults(required…)` factory: it takes the irreducible
     /// required field so the spread idiom
     /// `ContextConfig { ttl, ..ContextConfig::defaults(creation) }` compiles.
     #[must_use]
-    pub const fn defaults(creation: ContextCreation) -> Self {
+    pub const fn defaults(creation: ContextCreation, epoch_retention: NonZeroU32) -> Self {
         Self {
             creation,
+            epoch_retention,
             ttl: None,
             outlets: Vec::new(),
         }
@@ -177,12 +190,21 @@ impl ContextConfig {
     pub fn into_params(self, creator: &DID) -> (ContextParams, Option<DID>) {
         let Self {
             creation,
+            epoch_retention,
             ttl,
             outlets,
         } = self;
+        // The creator draws the key (spec 05 §5.12.3); it never comes from a
+        // caller.
+        let context_metadata_key = ContextMetadataKey::random();
         match creation {
             ContextCreation::Template { template, peer } => {
-                let mut params = ContextParams::from_template(template, creator);
+                let mut params = ContextParams::from_template(
+                    template,
+                    creator,
+                    epoch_retention,
+                    context_metadata_key,
+                );
                 params.ttl = ttl;
                 if !outlets.is_empty() {
                     params.outlets = outlets;
@@ -194,6 +216,7 @@ impl ContextConfig {
                 roles,
                 governance,
                 memory_scope,
+                outlet_registration_policy,
             } => {
                 let params = ContextParams {
                     ceiling,
@@ -226,6 +249,14 @@ impl ContextConfig {
                     max_concurrent_inbound_streams_per_origin_invoker: scp_protocol::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
                     max_concurrent_inbound_streams_per_outlet: scp_protocol::context::params::default_max_concurrent_inbound_streams_per_outlet(),
                     pseudonym_rotation: None,
+                    outlet_registration_policy,
+                    extensions: Vec::new(),
+                    stream_seal_idle_secs: scp_protocol::context::params::default_stream_seal_idle_secs(),
+                    stream_max_duration_secs: scp_protocol::context::params::default_stream_max_duration_secs(),
+                    epoch_retention,
+                    context_metadata_key,
+                    predecessor_root: None,
+                    parents: Vec::new(),
                 };
                 (params, None)
             }
@@ -237,6 +268,28 @@ impl ContextConfig {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// The `epoch_retention` every config names.
+    const RETENTION: NonZeroU32 = NonZeroU32::MIN;
+
+    /// Two lowerings draw two metadata keys: the key comes from the
+    /// operating system's random source, never from a caller.
+    #[test]
+    fn each_lowering_draws_a_fresh_metadata_key() {
+        let config = || {
+            ContextConfig::defaults(
+                ContextCreation::Template {
+                    template: TemplateId::BilateralPersistent,
+                    peer: None,
+                },
+                RETENTION,
+            )
+        };
+        let (first, _) = config().into_params(&creator());
+        let (second, _) = config().into_params(&creator());
+        assert_ne!(first.context_metadata_key, second.context_metadata_key);
+        assert_eq!(first.epoch_retention, RETENTION);
+    }
 
     /// The creator every lowering names.
     fn creator() -> DID {
@@ -253,15 +306,21 @@ mod tests {
         // The lowered params must equal the equivalent
         // `ContextParams::from_template` path — proving the front-end produces
         // the same context the raw `ContextParams` path would.
-        let config = ContextConfig::defaults(ContextCreation::Template {
-            template: TemplateId::BilateralPersistent,
-            peer: None,
-        });
-        let (params, peer) = config.into_params(&creator());
-        assert_eq!(
-            params,
-            ContextParams::from_template(TemplateId::BilateralPersistent, &creator())
+        let config = ContextConfig::defaults(
+            ContextCreation::Template {
+                template: TemplateId::BilateralPersistent,
+                peer: None,
+            },
+            RETENTION,
         );
+        let (params, peer) = config.into_params(&creator());
+        let expected = ContextParams::from_template(
+            TemplateId::BilateralPersistent,
+            &creator(),
+            RETENTION,
+            params.context_metadata_key.clone(),
+        );
+        assert_eq!(params, expected);
         assert_eq!(peer, None);
     }
 
@@ -272,14 +331,22 @@ mod tests {
         let ttl = Duration::from_mins(5);
         let config = ContextConfig {
             ttl: Some(ttl),
-            ..ContextConfig::defaults(ContextCreation::Template {
-                template: TemplateId::BilateralEphemeral,
-                peer: None,
-            })
+            ..ContextConfig::defaults(
+                ContextCreation::Template {
+                    template: TemplateId::BilateralEphemeral,
+                    peer: None,
+                },
+                RETENTION,
+            )
         };
         let (params, _peer) = config.into_params(&creator());
 
-        let mut expected = ContextParams::from_template(TemplateId::BilateralEphemeral, &creator());
+        let mut expected = ContextParams::from_template(
+            TemplateId::BilateralEphemeral,
+            &creator(),
+            RETENTION,
+            params.context_metadata_key.clone(),
+        );
         assert_eq!(expected.ttl, None, "template returns ttl: None");
         expected.ttl = Some(ttl);
 
@@ -293,14 +360,18 @@ mod tests {
 
     #[test]
     fn explicit_lowers_with_ceiling_and_no_template_id() {
-        let config = ContextConfig::defaults(ContextCreation::Explicit {
-            ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
-            roles: vec![],
-            governance: GovernanceModelConfig::SingleAdmin {
-                admin_did: creator(),
+        let config = ContextConfig::defaults(
+            ContextCreation::Explicit {
+                ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
+                roles: vec![],
+                governance: GovernanceModelConfig::SingleAdmin {
+                    admin_did: creator(),
+                },
+                memory_scope: MemoryScope::Summary,
+                outlet_registration_policy: OutletRegistrationPolicy::empty(),
             },
-            memory_scope: MemoryScope::Summary,
-        });
+            RETENTION,
+        );
         let (params, peer) = config.into_params(&creator());
 
         assert_eq!(
@@ -324,6 +395,7 @@ mod tests {
         let config = ContextConfig {
             ttl: Some(ttl),
             outlets: Vec::new(),
+            epoch_retention: RETENTION,
             creation: ContextCreation::Explicit {
                 ceiling: vec![Capability::MessagesRead],
                 roles: vec![],
@@ -331,6 +403,7 @@ mod tests {
                     admin_did: creator(),
                 },
                 memory_scope: MemoryScope::Full,
+                outlet_registration_policy: OutletRegistrationPolicy::empty(),
             },
         };
         let (params, _peer) = config.into_params(&creator());
@@ -345,24 +418,31 @@ mod tests {
     #[test]
     fn template_peer_is_preserved_through_lowering() {
         let bob = DID::from("did:example:bob");
-        let config = ContextConfig::defaults(ContextCreation::Template {
-            template: TemplateId::BilateralPersistent,
-            peer: Some(bob.clone()),
-        });
+        let config = ContextConfig::defaults(
+            ContextCreation::Template {
+                template: TemplateId::BilateralPersistent,
+                peer: Some(bob.clone()),
+            },
+            RETENTION,
+        );
         let (_params, peer) = config.into_params(&creator());
         assert_eq!(peer, Some(bob));
     }
 
     #[test]
     fn explicit_carries_no_peer() {
-        let config = ContextConfig::defaults(ContextCreation::Explicit {
-            ceiling: vec![Capability::MessagesRead],
-            roles: vec![],
-            governance: GovernanceModelConfig::SingleAdmin {
-                admin_did: creator(),
+        let config = ContextConfig::defaults(
+            ContextCreation::Explicit {
+                ceiling: vec![Capability::MessagesRead],
+                roles: vec![],
+                governance: GovernanceModelConfig::SingleAdmin {
+                    admin_did: creator(),
+                },
+                memory_scope: MemoryScope::Summary,
+                outlet_registration_policy: OutletRegistrationPolicy::empty(),
             },
-            memory_scope: MemoryScope::Summary,
-        });
+            RETENTION,
+        );
         let (_params, peer) = config.into_params(&creator());
         assert_eq!(peer, None);
     }
@@ -377,10 +457,13 @@ mod tests {
         // field (M4) and fills the rest with fail-safe defaults. There is no
         // whole-struct `Default` for `ContextConfig` — `creation` has no safe
         // default — so this factory is the only base for the spread idiom.
-        let config = ContextConfig::defaults(ContextCreation::Template {
-            template: TemplateId::Coordination,
-            peer: None,
-        });
+        let config = ContextConfig::defaults(
+            ContextCreation::Template {
+                template: TemplateId::Coordination,
+                peer: None,
+            },
+            RETENTION,
+        );
         assert_eq!(config.ttl, None);
         assert!(config.outlets.is_empty());
         match config.creation {

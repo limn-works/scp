@@ -76,6 +76,8 @@ final class ContextJoinFromWelcomeTests: XCTestCase {
             ceiling: ["messages:read", "messages:write", "member:invite", "governance:propose"],
             ceilingPolicy: .immutable,
             governance: .singleAdmin,
+            epochRetention: 8,
+            outletRegistrationPolicy: OutletRegistrationPolicy(rules: []),
             memoryScope: .ephemeral,
             ttlSeconds: 3600,
             promotable: false,

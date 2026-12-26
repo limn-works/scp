@@ -1566,6 +1566,8 @@ mod tests {
         ) -> napi::Result<String> {
             let params = serde_json::json!({
                 "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
                 "ceiling": ["messages:read", "messages:write"],
                 "memoryScope": "ephemeral",
                 "capabilityRequirements": requirements.to_string(),
@@ -1597,6 +1599,8 @@ mod tests {
             // SDK encodes; a raw array is refused, not normalized.
             let params = serde_json::json!({
                 "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
                 "ceiling": ["messages:read", "messages:write"],
                 "memoryScope": "ephemeral",
                 "capabilityRequirements": self_attested(),
@@ -1653,6 +1657,8 @@ mod tests {
 
             let params = serde_json::json!({
                 "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
                 "ceiling": ["messages:read", "messages:write", "governance:propose"],
                 "memoryScope": "ephemeral",
             })

@@ -10,12 +10,14 @@
 //! [`ContextParams::public_metadata()`] for pre-join observers (spec §5.7).
 //! See ADR-008 in `.docs/adrs/phase-2.md`.
 
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use scp_did::DID;
 use serde::{Deserialize, Serialize};
 
 use super::governance::GovernanceModelConfig;
+use super::outlets::{OutletRegistrationHeader, OutletRegistrationPolicy};
 use crate::economy::EconomicPolicy;
 use crate::provenance::CounterpartyPolicy;
 use crate::trust::{CapabilityRequirements, RequireParticipation};
@@ -612,10 +614,13 @@ pub struct ContextParams {
     /// the capability ceiling.
     pub roles: Vec<RoleDefinition>,
 
-    /// Initial outlet registrations available within this context.
-    // Stub — see RCTX-003: RCTX-003 replaces these terms with the headers
-    // spec 05 §5.12.3.5 lists; SCP-342 verifies each body.
-    pub outlets: Vec<OutletRegistrationTerms>,
+    /// The genesis outlets' registration headers (spec 05 §5.12.3.5
+    /// `outlets`, §5.4.1 "Header and V3"), in ascending `outlet_id` order.
+    /// A joiner parses any valid list; creation refuses a non-empty one
+    /// until a member can seed its registry from a verified body.
+    // Stub — see SCP-342: creation accepts genesis headers once a body that
+    // verifies against each header seeds the registry.
+    pub outlets: Vec<OutletRegistrationHeader>,
 
     /// Optional time-to-live. When set, the context automatically expires
     /// after this duration. Extension requires unanimous member consent.
@@ -812,6 +817,140 @@ pub struct ContextParams {
     /// field only through `ModifyPseudonymRotationPolicy` (ADR-031).
     #[serde(default)]
     pub pseudonym_rotation: Option<PseudonymRotationPolicy>,
+
+    /// Which outlet changes an `outlet:register` holder commits directly
+    /// and which execute only as a governance action (spec 05 §5.4,
+    /// "Registration and its policy"; §5.12.3.5). Required, with no
+    /// default: a default would choose for the creator which outlets
+    /// bypass a vote.
+    pub outlet_registration_policy: OutletRegistrationPolicy,
+
+    /// The protocol extension URIs the context uses (spec 05 §5.12.3.5,
+    /// spec 13 §13.7.1), fixed at genesis.
+    pub extensions: Vec<String>,
+
+    /// Seconds the streaming seal-phase pump may make no forward progress
+    /// before it force-settles (spec 05 §5.4.5, §9.18.B). Default `45`.
+    pub stream_seal_idle_secs: u32,
+
+    /// Absolute wall-clock ceiling, in seconds, on a stream's seal phase
+    /// (spec 05 §5.4.5, §9.18.B). Default `900`.
+    pub stream_max_duration_secs: u32,
+
+    /// How many epochs that Commits other than context-leaf Updates create
+    /// a running context and its members keep (spec 05 §5.16.2 item 11).
+    /// Required, at least 1, with no default.
+    pub epoch_retention: NonZeroU32,
+
+    /// The 32 random bytes the creator draws for the metadata routing ID
+    /// (spec 05 §5.12.3, spec 09 §9.10.4.B), committed by `params_hash`.
+    pub context_metadata_key: ContextMetadataKey,
+
+    /// A successor context's root over its predecessor's members (spec 05
+    /// §5.12.3, spec 09 §9.9.3 step 4); `None` for every other context.
+    pub predecessor_root: Option<PredecessorRoot>,
+
+    /// For a child context, each parent and its governance relationship
+    /// (spec 05 §5.12.3.5, §5.13.4); empty for a root context.
+    pub parents: Vec<GenesisParent>,
+}
+
+/// The 32-byte `context_metadata_key` of a context's genesis parameters
+/// (spec 05 §5.12.3, spec 09 §9.10.4.B).
+///
+/// It is secret material: its `Debug` form prints no byte, and its bytes
+/// are zeroed on drop. Its JSON form is the lowercase hexadecimal of its
+/// bytes (spec 05 §5.12.3.5 general rule 2).
+#[derive(Clone, PartialEq, Eq, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub struct ContextMetadataKey([u8; 32]);
+
+impl ContextMetadataKey {
+    /// A key drawn from the operating system's random source, as a creator
+    /// draws one (spec 05 §5.12.3).
+    #[must_use]
+    pub fn random() -> Self {
+        use rand::RngCore as _;
+        let mut bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        Self(bytes)
+    }
+
+    /// The key holding `bytes`, for a reader that decodes a stored key.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// The key's bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ContextMetadataKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ContextMetadataKey(<redacted>)")
+    }
+}
+
+impl Serialize for ContextMetadataKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&hex::encode(self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for ContextMetadataKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = zeroize::Zeroizing::new(String::deserialize(deserializer)?);
+        decode_hex_32(&text)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// One parent of a child context, in the form the `parents` member of
+/// `c` gives it (spec 05 §5.12.3.5, §5.13.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenesisParent {
+    /// The parent's governance relationship with the child.
+    pub config: crate::context::nesting::ParentGovernanceConfig,
+    /// The parent's context identifier.
+    pub context_id: crate::context::nesting::ContextId,
+}
+
+/// Decodes 64 lowercase hexadecimal characters into 32 bytes (spec 05
+/// §5.12.3.5 general rule 2); uppercase is refused, because `c` has one
+/// form.
+fn decode_hex_32(text: &str) -> Result<[u8; 32], String> {
+    if text.len() != 64 || text.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err("expected 64 lowercase hexadecimal characters".to_owned());
+    }
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(text, &mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+/// A successor context's 32-byte root over its predecessor's members
+/// (spec 05 §5.12.3, spec 09 §9.9.3 step 4), whose JSON form is lowercase
+/// hexadecimal (spec 05 §5.12.3.5 general rule 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PredecessorRoot(pub [u8; 32]);
+
+impl Serialize for PredecessorRoot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&hex::encode(self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for PredecessorRoot {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        decode_hex_32(&text)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// §9.18.B default for [`ContextParams::stream_window_default`] (chunks).
@@ -859,12 +998,39 @@ pub const fn default_max_concurrent_inbound_streams_per_outlet() -> u32 {
     128
 }
 
+/// §9.18.B default for [`ContextParams::stream_seal_idle_secs`] (seconds).
+#[must_use]
+pub const fn default_stream_seal_idle_secs() -> u32 {
+    45
+}
+
+/// §9.18.B default for [`ContextParams::stream_max_duration_secs`]
+/// (seconds).
+#[must_use]
+pub const fn default_stream_max_duration_secs() -> u32 {
+    900
+}
+
+/// The `epoch_retention` every standing pair's genesis `c` carries.
+///
+/// Spec 09 §9.18.6 and spec 05 §5.15.8: only the instantiating party builds
+/// a pair's genesis, so the protocol fixes the value rather than letting one
+/// peer set how many epoch secrets the other keeps.
+pub const STANDING_PAIR_EPOCH_RETENTION: NonZeroU32 = NonZeroU32::MIN.saturating_add(7);
+
 #[cfg(any(test, feature = "testing"))]
 impl ContextParams {
     /// The admin [`Self::for_test`] names: a canonical `scp:` identifier
     /// (spec 25 Vector 111's admin), so the params pass the §5.9.1
     /// identifier check a proposal's child params undergo.
     pub const TEST_ADMIN: &'static str = "scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq";
+
+    /// The `epoch_retention` [`Self::for_test`] names, spec 25 Vector 111's.
+    pub const TEST_EPOCH_RETENTION: NonZeroU32 = STANDING_PAIR_EPOCH_RETENTION;
+
+    /// The `context_metadata_key` [`Self::for_test`] names: fixed bytes, so
+    /// two fixtures compare equal. Production draws the key at creation.
+    pub const TEST_METADATA_KEY: ContextMetadataKey = ContextMetadataKey::from_bytes([0x5c; 32]);
 
     /// [`Self::for_test_by`] for the creator [`Self::TEST_ADMIN`], for a
     /// fixture whose creator does not matter. Creation refuses these params
@@ -920,6 +1086,14 @@ impl ContextParams {
             max_concurrent_inbound_streams_per_outlet:
                 default_max_concurrent_inbound_streams_per_outlet(),
             pseudonym_rotation: None,
+            outlet_registration_policy: OutletRegistrationPolicy::empty(),
+            extensions: Vec::new(),
+            stream_seal_idle_secs: default_stream_seal_idle_secs(),
+            stream_max_duration_secs: default_stream_max_duration_secs(),
+            epoch_retention: Self::TEST_EPOCH_RETENTION,
+            context_metadata_key: Self::TEST_METADATA_KEY,
+            predecessor_root: None,
+            parents: Vec::new(),
         }
     }
 }
@@ -1123,25 +1297,28 @@ mod tests {
                     capabilities: HashSet::from([Capability::MessagesRead]),
                 },
             ],
-            outlets: vec![OutletRegistrationTerms {
-                outlet_id: "recipe-search".to_owned(),
-                kind: crate::context::outlets::OutletKind::Action,
-                reads_context: crate::context::outlets::ContextReadAreas::ALL,
-                declared_capabilities: Vec::new(),
-                name: "recipe-search".to_owned(),
-                description: "Search for recipes".to_owned(),
-                schema: OutletSchema {
-                    input_schema: serde_json::json!({"type": "object"}),
-                    output_schema: serde_json::json!({"type": "object"}),
-                    aggregate_schema: None,
-                },
-                implementation_hash: [0u8; 32],
-                test_vectors: vec![],
-                message_catalog: Vec::new(),
-                operator_did: "did:dht:z6MkTestOperator".into(),
-                cost: None,
-                registered_at: 0,
-            }],
+            outlets: vec![
+                OutletRegistrationTerms {
+                    outlet_id: "recipe-search".to_owned(),
+                    kind: crate::context::outlets::OutletKind::Action,
+                    reads_context: crate::context::outlets::ContextReadAreas::ALL,
+                    declared_capabilities: Vec::new(),
+                    name: "recipe-search".to_owned(),
+                    description: "Search for recipes".to_owned(),
+                    schema: OutletSchema {
+                        input_schema: serde_json::json!({"type": "object"}),
+                        output_schema: serde_json::json!({"type": "object"}),
+                        aggregate_schema: None,
+                    },
+                    implementation_hash: [0u8; 32],
+                    test_vectors: vec![],
+                    message_catalog: Vec::new(),
+                    operator_did: "did:dht:z6MkTestOperator".into(),
+                    cost: None,
+                    registered_at: 0,
+                }
+                .header_for_test(),
+            ],
             ttl: Some(Duration::from_hours(1)),
             memory_scope: MemoryScope::Full,
             governance: GovernanceModelConfig::SingleAdmin {
@@ -1171,6 +1348,14 @@ mod tests {
                 interval_secs: Some(86_400),
                 on_membership_change: true,
             }),
+            outlet_registration_policy: OutletRegistrationPolicy::empty(),
+            extensions: vec!["scp:extension/test".to_owned()],
+            stream_seal_idle_secs: 45,
+            stream_max_duration_secs: 900,
+            epoch_retention: NonZeroU32::MIN,
+            context_metadata_key: ContextMetadataKey::from_bytes([7; 32]),
+            predecessor_root: Some(PredecessorRoot([9; 32])),
+            parents: Vec::new(),
         };
 
         assert_eq!(params.mode, ContextMode::Broadcast);
@@ -1184,6 +1369,8 @@ mod tests {
         assert_eq!(params.memory_scope, MemoryScope::Full);
         assert_eq!(params.template_id, Some(TemplateId::PublicBroadcast));
         assert!(params.economic_policy.is_none());
+        assert_eq!(params.epoch_retention.get(), 1);
+        assert_eq!(params.predecessor_root, Some(PredecessorRoot([9; 32])));
     }
 
     #[test]
@@ -1480,6 +1667,14 @@ mod tests {
             "ttl": null,
             "memory_scope": "Ephemeral",
             "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkParamsJsonAdmin"}},
+            "outlet_registration_policy": {"rules": []},
+            "extensions": [],
+            "stream_seal_idle_secs": 45,
+            "stream_max_duration_secs": 900,
+            "epoch_retention": 8,
+            "context_metadata_key": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "predecessor_root": null,
+            "parents": [],
             "template_id": null
         }"#;
         let params: ContextParams = serde_json::from_str(json).unwrap();
@@ -1492,6 +1687,28 @@ mod tests {
         assert!(params.projection_policy.is_none());
         assert!(params.participation_requirements.is_empty());
         assert!(params.capability_requirements.is_empty());
+    }
+
+    /// Params JSON that omits a member no default fills is refused, naming
+    /// it: the creator chooses `outlet_registration_policy` and
+    /// `epoch_retention` and draws `context_metadata_key` (spec 05 §5.4,
+    /// §5.12.3).
+    #[test]
+    fn context_params_json_without_a_creator_member_is_refused() {
+        let full = serde_json::to_value(ContextParams::for_test()).unwrap();
+        for member in [
+            "outlet_registration_policy",
+            "epoch_retention",
+            "context_metadata_key",
+        ] {
+            let mut json = full.clone();
+            json.as_object_mut().unwrap().remove(member);
+            let refused = serde_json::from_value::<ContextParams>(json).unwrap_err();
+            assert!(refused.to_string().contains(member), "{member}: {refused}");
+        }
+        let mut zero = full;
+        zero["epoch_retention"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<ContextParams>(zero).is_err());
     }
 
     // -----------------------------------------------------------------------
@@ -1850,7 +2067,12 @@ mod tests {
     #[test]
     fn public_metadata_gated_broadcast_template_hides_member_count() {
         use crate::context::templates::template_params;
-        let params = template_params(&TemplateId::GatedBroadcast, &creator());
+        let params = template_params(
+            &TemplateId::GatedBroadcast,
+            &creator(),
+            ContextParams::TEST_EPOCH_RETENTION,
+            ContextParams::TEST_METADATA_KEY,
+        );
         let runtime = full_runtime();
         let meta = params.public_metadata(&runtime);
 
@@ -1866,7 +2088,12 @@ mod tests {
     #[test]
     fn public_metadata_bilateral_ephemeral_template_hides_private_fields() {
         use crate::context::templates::template_params;
-        let params = template_params(&TemplateId::BilateralEphemeral, &creator());
+        let params = template_params(
+            &TemplateId::BilateralEphemeral,
+            &creator(),
+            ContextParams::TEST_EPOCH_RETENTION,
+            ContextParams::TEST_METADATA_KEY,
+        );
         let runtime = full_runtime();
         let meta = params.public_metadata(&runtime);
 
@@ -1948,6 +2175,14 @@ mod tests {
             "ttl": null,
             "memory_scope": "Ephemeral",
             "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkParamsJsonAdmin"}},
+            "outlet_registration_policy": {"rules": []},
+            "extensions": [],
+            "stream_seal_idle_secs": 45,
+            "stream_max_duration_secs": 900,
+            "epoch_retention": 8,
+            "context_metadata_key": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "predecessor_root": null,
+            "parents": [],
             "template_id": null
         }"#;
         let params: ContextParams = serde_json::from_str(json).unwrap();
@@ -2010,6 +2245,14 @@ mod tests {
             "ttl": null,
             "memory_scope": "Ephemeral",
             "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkParamsJsonAdmin"}},
+            "outlet_registration_policy": {"rules": []},
+            "extensions": [],
+            "stream_seal_idle_secs": 45,
+            "stream_max_duration_secs": 900,
+            "epoch_retention": 8,
+            "context_metadata_key": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "predecessor_root": null,
+            "parents": [],
             "template_id": null
         }"#;
         let params: ContextParams = serde_json::from_str(json).unwrap();
@@ -2148,6 +2391,14 @@ mod tests {
             "ttl": null,
             "memory_scope": "Ephemeral",
             "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkParamsJsonAdmin"}},
+            "outlet_registration_policy": {"rules": []},
+            "extensions": [],
+            "stream_seal_idle_secs": 45,
+            "stream_max_duration_secs": 900,
+            "epoch_retention": 8,
+            "context_metadata_key": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "predecessor_root": null,
+            "parents": [],
             "template_id": null
         }"#;
         let params: ContextParams = serde_json::from_str(json).unwrap();

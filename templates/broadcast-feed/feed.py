@@ -43,6 +43,7 @@ from scp_sdk import (
     MemoryScope,
     StorageConfig,
 )
+from scp_sdk.outlets import OutletRegistrationPolicy
 
 
 def node_storage(name: str) -> StorageConfig:
@@ -82,7 +83,9 @@ async def create_broadcast_feed(node: SCP, publisher: Identity) -> Context:
                 Capability.MEMBER_REMOVE.value,
                 Capability.CONTEXT_CLOSE.value,
             ],
-            "governance": "single_admin",
+            "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
             "mode": "broadcast",
             "memory_scope": MemoryScope.FULL.value,
             "template_id": "PublicBroadcast",

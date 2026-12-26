@@ -76,6 +76,8 @@ fn full_capability_params() -> ContextParams {
         allow_automatic_access_revocation: false,
         capability_requirements_json: None,
         pseudonym_rotation: None,
+        epoch_retention: 1,
+        outlet_registration_policy: scp_ffi_uniffi::OutletRegistrationPolicy { rules: Vec::new() },
     }
 }
 
@@ -101,6 +103,8 @@ fn default_encrypted_params() -> ContextParams {
         allow_automatic_access_revocation: false,
         capability_requirements_json: None,
         pseudonym_rotation: None,
+        epoch_retention: 1,
+        outlet_registration_policy: scp_ffi_uniffi::OutletRegistrationPolicy { rules: Vec::new() },
     }
 }
 
@@ -1265,6 +1269,8 @@ async fn context_create_with_all_governance_models() {
         allow_automatic_access_revocation: false,
         capability_requirements_json: None,
         pseudonym_rotation: None,
+        epoch_retention: 1,
+        outlet_registration_policy: scp_ffi_uniffi::OutletRegistrationPolicy { rules: Vec::new() },
     };
 
     for policy in [
@@ -1337,6 +1343,10 @@ async fn context_create_with_all_memory_scopes() {
             allow_automatic_access_revocation: false,
             capability_requirements_json: None,
             pseudonym_rotation: None,
+            epoch_retention: 1,
+            outlet_registration_policy: scp_ffi_uniffi::OutletRegistrationPolicy {
+                rules: Vec::new(),
+            },
         };
         let handle = scp.context_create(identity.clone(), params).await.unwrap();
         assert_eq!(handle.state().unwrap(), "active");

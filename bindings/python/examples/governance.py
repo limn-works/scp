@@ -14,6 +14,7 @@ import asyncio
 import json
 
 from scp_sdk import SCP
+from scp_sdk.outlets import OutletRegistrationPolicy
 from scp_sdk.types import Capability, CustodyType, MemoryScope
 
 
@@ -43,6 +44,8 @@ async def main() -> None:
                 ],
                 "memory_scope": MemoryScope.EPHEMERAL.value,
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
                 "ttl": 600.0,
             },
         )

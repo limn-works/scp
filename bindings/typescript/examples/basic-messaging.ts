@@ -29,6 +29,8 @@ async function main(): Promise<void> {
         ceiling: ["messages:read", "messages:write", "member:invite"],
         memoryScope: "ephemeral",
         governance: { model: "single_admin" },
+        epochRetention: 8,
+        outletRegistrationPolicy: { rules: [] },
         ttl: 3600,
       }),
     );

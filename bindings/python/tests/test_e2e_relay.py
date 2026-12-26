@@ -166,6 +166,8 @@ class TestTwoPartyEncryptedMessaging:
                 "ceiling": ["messages:read", "messages:write", "member:invite", "role:assign"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
         assert handle.context_id
@@ -198,6 +200,8 @@ class TestTwoPartyEncryptedMessaging:
                 "ceiling": ["messages:read", "messages:write", "member:invite", "role:assign"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
 
@@ -232,6 +236,8 @@ class TestThreePartyEncryptedMessaging:
                 "ceiling": ["messages:read", "messages:write", "member:invite", "role:assign"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
 
@@ -267,6 +273,8 @@ class TestMultipleMessages:
                 "ceiling": ["messages:read", "messages:write", "member:invite", "role:assign"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
 
@@ -286,6 +294,8 @@ class TestMultipleMessages:
                 "ceiling": ["messages:read", "messages:write"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
 
@@ -327,6 +337,8 @@ class TestGovernanceWithRelay:
                 ],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
 
@@ -367,6 +379,8 @@ class TestGovernanceWithRelay:
                 ],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
 
@@ -404,6 +418,8 @@ class TestGovernanceWithRelay:
                 ],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
 
@@ -443,6 +459,8 @@ class TestContextLifecycleWithRelay:
                 ],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
 
@@ -471,6 +489,8 @@ class TestContextLifecycleWithRelay:
                 "ceiling": ["messages:read", "messages:write", "context:close"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
 
@@ -498,6 +518,8 @@ class TestEventLogWithRelay:
                 "ceiling": ["messages:read"],
                 "memory_scope": "ephemeral",
                 "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": {"rules": []},
             },
         )
 

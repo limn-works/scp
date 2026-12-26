@@ -383,15 +383,9 @@ fn genesis_holds_its_values_and_no_member() -> TestResult {
         .collect();
     assert_eq!(
         names,
-        BTreeSet::from([
-            "admin",
-            "author",
-            "member",
-            "moderator",
-            "observer",
-            "subscriber",
-            "voter"
-        ])
+        // An Encrypted context's built-in roles (§5.5.1) and the fixture's
+        // custom `voter`; `author` is a built-in of a Broadcast context only.
+        BTreeSet::from(["admin", "member", "moderator", "observer", "voter"])
     );
     Ok(())
 }

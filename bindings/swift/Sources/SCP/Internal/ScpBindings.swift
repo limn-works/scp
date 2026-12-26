@@ -10089,6 +10089,18 @@ public struct ContextParams {
      */
     public var governance: GovernancePolicy
     /**
+     * How many epochs the context and its members keep (spec 05 §5.16.2
+     * item 11). Required, with no default; zero fails the create with
+     * `SCP-VALID-7000`.
+     */
+    public var epochRetention: UInt32
+    /**
+     * Which outlet changes need a vote (spec 05 §5.4). Required, with no
+     * default; an empty `rules` list lets every `outlet:register` holder
+     * commit every change.
+     */
+    public var outletRegistrationPolicy: OutletRegistrationPolicy
+    /**
      * Memory scope governing key destruction on close.
      */
     public var memoryScope: MemoryScope
@@ -10176,6 +10188,16 @@ public struct ContextParams {
          * Governance policy for this context (spec 05 §5.13.3). Required.
          */governance: GovernancePolicy, 
         /**
+         * How many epochs the context and its members keep (spec 05 §5.16.2
+         * item 11). Required, with no default; zero fails the create with
+         * `SCP-VALID-7000`.
+         */epochRetention: UInt32, 
+        /**
+         * Which outlet changes need a vote (spec 05 §5.4). Required, with no
+         * default; an empty `rules` list lets every `outlet:register` holder
+         * commit every change.
+         */outletRegistrationPolicy: OutletRegistrationPolicy, 
+        /**
          * Memory scope governing key destruction on close.
          */memoryScope: MemoryScope, 
         /**
@@ -10234,6 +10256,8 @@ public struct ContextParams {
         self.ceiling = ceiling
         self.ceilingPolicy = ceilingPolicy
         self.governance = governance
+        self.epochRetention = epochRetention
+        self.outletRegistrationPolicy = outletRegistrationPolicy
         self.memoryScope = memoryScope
         self.ttlSeconds = ttlSeconds
         self.promotable = promotable
@@ -10266,6 +10290,12 @@ extension ContextParams: Equatable, Hashable {
             return false
         }
         if lhs.governance != rhs.governance {
+            return false
+        }
+        if lhs.epochRetention != rhs.epochRetention {
+            return false
+        }
+        if lhs.outletRegistrationPolicy != rhs.outletRegistrationPolicy {
             return false
         }
         if lhs.memoryScope != rhs.memoryScope {
@@ -10312,6 +10342,8 @@ extension ContextParams: Equatable, Hashable {
         hasher.combine(ceiling)
         hasher.combine(ceilingPolicy)
         hasher.combine(governance)
+        hasher.combine(epochRetention)
+        hasher.combine(outletRegistrationPolicy)
         hasher.combine(memoryScope)
         hasher.combine(ttlSeconds)
         hasher.combine(promotable)
@@ -10340,6 +10372,8 @@ public struct FfiConverterTypeContextParams: FfiConverterRustBuffer {
                 ceiling: FfiConverterSequenceString.read(from: &buf), 
                 ceilingPolicy: FfiConverterTypeCeilingPolicy.read(from: &buf), 
                 governance: FfiConverterTypeGovernancePolicy.read(from: &buf), 
+                epochRetention: FfiConverterUInt32.read(from: &buf), 
+                outletRegistrationPolicy: FfiConverterTypeOutletRegistrationPolicy.read(from: &buf), 
                 memoryScope: FfiConverterTypeMemoryScope.read(from: &buf), 
                 ttlSeconds: FfiConverterUInt64.read(from: &buf), 
                 promotable: FfiConverterBool.read(from: &buf), 
@@ -10360,6 +10394,8 @@ public struct FfiConverterTypeContextParams: FfiConverterRustBuffer {
         FfiConverterSequenceString.write(value.ceiling, into: &buf)
         FfiConverterTypeCeilingPolicy.write(value.ceilingPolicy, into: &buf)
         FfiConverterTypeGovernancePolicy.write(value.governance, into: &buf)
+        FfiConverterUInt32.write(value.epochRetention, into: &buf)
+        FfiConverterTypeOutletRegistrationPolicy.write(value.outletRegistrationPolicy, into: &buf)
         FfiConverterTypeMemoryScope.write(value.memoryScope, into: &buf)
         FfiConverterUInt64.write(value.ttlSeconds, into: &buf)
         FfiConverterBool.write(value.promotable, into: &buf)
@@ -12487,6 +12523,365 @@ public func FfiConverterTypeOutletMessageTemplate_lift(_ buf: RustBuffer) throws
 #endif
 public func FfiConverterTypeOutletMessageTemplate_lower(_ value: OutletMessageTemplate) -> RustBuffer {
     return FfiConverterTypeOutletMessageTemplate.lower(value)
+}
+
+
+/**
+ * The price a rule's `price_above` compares a cost against (spec 05 §5.4).
+ */
+public struct OutletPriceFloor {
+    /**
+     * The ISO 4217 or §19.15.1 currency code, such as `"USD"`.
+     */
+    public var currency: String
+    /**
+     * The amount, in the currency's smallest unit.
+     */
+    public var amount: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The ISO 4217 or §19.15.1 currency code, such as `"USD"`.
+         */currency: String, 
+        /**
+         * The amount, in the currency's smallest unit.
+         */amount: UInt64) {
+        self.currency = currency
+        self.amount = amount
+    }
+}
+
+#if compiler(>=6)
+extension OutletPriceFloor: Sendable {}
+#endif
+
+
+extension OutletPriceFloor: Equatable, Hashable {
+    public static func ==(lhs: OutletPriceFloor, rhs: OutletPriceFloor) -> Bool {
+        if lhs.currency != rhs.currency {
+            return false
+        }
+        if lhs.amount != rhs.amount {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(currency)
+        hasher.combine(amount)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOutletPriceFloor: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OutletPriceFloor {
+        return
+            try OutletPriceFloor(
+                currency: FfiConverterString.read(from: &buf), 
+                amount: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OutletPriceFloor, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.currency, into: &buf)
+        FfiConverterUInt64.write(value.amount, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOutletPriceFloor_lift(_ buf: RustBuffer) throws -> OutletPriceFloor {
+    return try FfiConverterTypeOutletPriceFloor.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOutletPriceFloor_lower(_ value: OutletPriceFloor) -> RustBuffer {
+    return FfiConverterTypeOutletPriceFloor.lower(value)
+}
+
+
+/**
+ * A context's outlet registration policy (spec 05 §5.4).
+ */
+public struct OutletRegistrationPolicy {
+    /**
+     * The rules; every matching rule applies and none loosens another.
+     */
+    public var rules: [OutletRegistrationRule]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The rules; every matching rule applies and none loosens another.
+         */rules: [OutletRegistrationRule]) {
+        self.rules = rules
+    }
+}
+
+#if compiler(>=6)
+extension OutletRegistrationPolicy: Sendable {}
+#endif
+
+
+extension OutletRegistrationPolicy: Equatable, Hashable {
+    public static func ==(lhs: OutletRegistrationPolicy, rhs: OutletRegistrationPolicy) -> Bool {
+        if lhs.rules != rhs.rules {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(rules)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOutletRegistrationPolicy: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OutletRegistrationPolicy {
+        return
+            try OutletRegistrationPolicy(
+                rules: FfiConverterSequenceTypeOutletRegistrationRule.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OutletRegistrationPolicy, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeOutletRegistrationRule.write(value.rules, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOutletRegistrationPolicy_lift(_ buf: RustBuffer) throws -> OutletRegistrationPolicy {
+    return try FfiConverterTypeOutletRegistrationPolicy.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOutletRegistrationPolicy_lower(_ value: OutletRegistrationPolicy) -> RustBuffer {
+    return FfiConverterTypeOutletRegistrationPolicy.lower(value)
+}
+
+
+/**
+ * One rule of an [`OutletRegistrationPolicy`] (spec 05 §5.4). A condition
+ * left empty, false, or absent holds for every change. Lists may come in
+ * any order; creation sorts them and refuses a repeat.
+ */
+public struct OutletRegistrationRule {
+    /**
+     * The changes the rule reads; empty reads every change.
+     */
+    public var changes: [OutletChange]
+    /**
+     * An Update matches only when it changes one of these terms.
+     */
+    public var updatedFields: [OutletField]
+    /**
+     * Holds for a header of one of these kinds; empty holds for either.
+     */
+    public var kinds: [OutletKind]
+    /**
+     * Holds for a header that reads one of these areas; empty holds for any.
+     */
+    public var readsAny: [OutletReadArea]
+    /**
+     * Holds for a header declaring a capability one of these covers or is
+     * covered by; each is a canonical §5.3.1 name.
+     */
+    public var capabilitiesAny: [String]
+    /**
+     * Holds for a positive cost above the floor or in another currency.
+     */
+    public var priceAbove: OutletPriceFloor?
+    /**
+     * Holds for a cost whose payee is not the header's operator.
+     */
+    public var payeeDiffers: Bool
+    /**
+     * Holds for a cost that carries a cost formula.
+     */
+    public var dynamicPrice: Bool
+    /**
+     * Holds for a header whose operator is not listed; each entry is an
+     * identifier in its `scp:` text form (spec 03 §3.1).
+     */
+    public var operatorNotIn: [String]?
+    /**
+     * What a change the rule matches needs.
+     */
+    public var requires: OutletApproval
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The changes the rule reads; empty reads every change.
+         */changes: [OutletChange], 
+        /**
+         * An Update matches only when it changes one of these terms.
+         */updatedFields: [OutletField], 
+        /**
+         * Holds for a header of one of these kinds; empty holds for either.
+         */kinds: [OutletKind], 
+        /**
+         * Holds for a header that reads one of these areas; empty holds for any.
+         */readsAny: [OutletReadArea], 
+        /**
+         * Holds for a header declaring a capability one of these covers or is
+         * covered by; each is a canonical §5.3.1 name.
+         */capabilitiesAny: [String], 
+        /**
+         * Holds for a positive cost above the floor or in another currency.
+         */priceAbove: OutletPriceFloor?, 
+        /**
+         * Holds for a cost whose payee is not the header's operator.
+         */payeeDiffers: Bool, 
+        /**
+         * Holds for a cost that carries a cost formula.
+         */dynamicPrice: Bool, 
+        /**
+         * Holds for a header whose operator is not listed; each entry is an
+         * identifier in its `scp:` text form (spec 03 §3.1).
+         */operatorNotIn: [String]?, 
+        /**
+         * What a change the rule matches needs.
+         */requires: OutletApproval) {
+        self.changes = changes
+        self.updatedFields = updatedFields
+        self.kinds = kinds
+        self.readsAny = readsAny
+        self.capabilitiesAny = capabilitiesAny
+        self.priceAbove = priceAbove
+        self.payeeDiffers = payeeDiffers
+        self.dynamicPrice = dynamicPrice
+        self.operatorNotIn = operatorNotIn
+        self.requires = requires
+    }
+}
+
+#if compiler(>=6)
+extension OutletRegistrationRule: Sendable {}
+#endif
+
+
+extension OutletRegistrationRule: Equatable, Hashable {
+    public static func ==(lhs: OutletRegistrationRule, rhs: OutletRegistrationRule) -> Bool {
+        if lhs.changes != rhs.changes {
+            return false
+        }
+        if lhs.updatedFields != rhs.updatedFields {
+            return false
+        }
+        if lhs.kinds != rhs.kinds {
+            return false
+        }
+        if lhs.readsAny != rhs.readsAny {
+            return false
+        }
+        if lhs.capabilitiesAny != rhs.capabilitiesAny {
+            return false
+        }
+        if lhs.priceAbove != rhs.priceAbove {
+            return false
+        }
+        if lhs.payeeDiffers != rhs.payeeDiffers {
+            return false
+        }
+        if lhs.dynamicPrice != rhs.dynamicPrice {
+            return false
+        }
+        if lhs.operatorNotIn != rhs.operatorNotIn {
+            return false
+        }
+        if lhs.requires != rhs.requires {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(changes)
+        hasher.combine(updatedFields)
+        hasher.combine(kinds)
+        hasher.combine(readsAny)
+        hasher.combine(capabilitiesAny)
+        hasher.combine(priceAbove)
+        hasher.combine(payeeDiffers)
+        hasher.combine(dynamicPrice)
+        hasher.combine(operatorNotIn)
+        hasher.combine(requires)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOutletRegistrationRule: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OutletRegistrationRule {
+        return
+            try OutletRegistrationRule(
+                changes: FfiConverterSequenceTypeOutletChange.read(from: &buf), 
+                updatedFields: FfiConverterSequenceTypeOutletField.read(from: &buf), 
+                kinds: FfiConverterSequenceTypeOutletKind.read(from: &buf), 
+                readsAny: FfiConverterSequenceTypeOutletReadArea.read(from: &buf), 
+                capabilitiesAny: FfiConverterSequenceString.read(from: &buf), 
+                priceAbove: FfiConverterOptionTypeOutletPriceFloor.read(from: &buf), 
+                payeeDiffers: FfiConverterBool.read(from: &buf), 
+                dynamicPrice: FfiConverterBool.read(from: &buf), 
+                operatorNotIn: FfiConverterOptionSequenceString.read(from: &buf), 
+                requires: FfiConverterTypeOutletApproval.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OutletRegistrationRule, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeOutletChange.write(value.changes, into: &buf)
+        FfiConverterSequenceTypeOutletField.write(value.updatedFields, into: &buf)
+        FfiConverterSequenceTypeOutletKind.write(value.kinds, into: &buf)
+        FfiConverterSequenceTypeOutletReadArea.write(value.readsAny, into: &buf)
+        FfiConverterSequenceString.write(value.capabilitiesAny, into: &buf)
+        FfiConverterOptionTypeOutletPriceFloor.write(value.priceAbove, into: &buf)
+        FfiConverterBool.write(value.payeeDiffers, into: &buf)
+        FfiConverterBool.write(value.dynamicPrice, into: &buf)
+        FfiConverterOptionSequenceString.write(value.operatorNotIn, into: &buf)
+        FfiConverterTypeOutletApproval.write(value.requires, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOutletRegistrationRule_lift(_ buf: RustBuffer) throws -> OutletRegistrationRule {
+    return try FfiConverterTypeOutletRegistrationRule.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOutletRegistrationRule_lower(_ value: OutletRegistrationRule) -> RustBuffer {
+    return FfiConverterTypeOutletRegistrationRule.lower(value)
 }
 
 
@@ -17039,6 +17434,350 @@ extension MemoryScope: Equatable, Hashable {}
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 /**
+ * What a change a rule matches needs (spec 05 §5.4).
+ */
+
+public enum OutletApproval {
+    
+    /**
+     * The change executes only as a governance action.
+     */
+    case vote
+    /**
+     * The committer holds one of `roles`, or the change executes only as a
+     * governance action.
+     */
+    case role(
+        /**
+         * The roles that may commit the change.
+         */roles: [String]
+    )
+}
+
+
+#if compiler(>=6)
+extension OutletApproval: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOutletApproval: FfiConverterRustBuffer {
+    typealias SwiftType = OutletApproval
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OutletApproval {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .vote
+        
+        case 2: return .role(roles: try FfiConverterSequenceString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OutletApproval, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .vote:
+            writeInt(&buf, Int32(1))
+        
+        
+        case let .role(roles):
+            writeInt(&buf, Int32(2))
+            FfiConverterSequenceString.write(roles, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOutletApproval_lift(_ buf: RustBuffer) throws -> OutletApproval {
+    return try FfiConverterTypeOutletApproval.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOutletApproval_lower(_ value: OutletApproval) -> RustBuffer {
+    return FfiConverterTypeOutletApproval.lower(value)
+}
+
+
+extension OutletApproval: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * A kind of outlet change (spec 05 §5.4).
+ */
+
+public enum OutletChange {
+    
+    /**
+     * A new outlet is registered.
+     */
+    case add
+    /**
+     * A registered outlet's header is replaced.
+     */
+    case update
+    /**
+     * A registered outlet is removed.
+     */
+    case remove
+}
+
+
+#if compiler(>=6)
+extension OutletChange: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOutletChange: FfiConverterRustBuffer {
+    typealias SwiftType = OutletChange
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OutletChange {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .add
+        
+        case 2: return .update
+        
+        case 3: return .remove
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OutletChange, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .add:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .update:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .remove:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOutletChange_lift(_ buf: RustBuffer) throws -> OutletChange {
+    return try FfiConverterTypeOutletChange.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOutletChange_lower(_ value: OutletChange) -> RustBuffer {
+    return FfiConverterTypeOutletChange.lower(value)
+}
+
+
+extension OutletChange: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * A term of a registration header an Update can change (spec 05 §5.4).
+ */
+
+public enum OutletField {
+    
+    /**
+     * The outlet kind.
+     */
+    case kind
+    /**
+     * The areas the executor reads.
+     */
+    case readsContext
+    /**
+     * The declared capabilities.
+     */
+    case declaredCapabilities
+    /**
+     * The name.
+     */
+    case name
+    /**
+     * The description.
+     */
+    case description
+    /**
+     * The operator DID.
+     */
+    case `operator`
+    /**
+     * The schemas.
+     */
+    case schema
+    /**
+     * The implementation hash.
+     */
+    case implementation
+    /**
+     * The test vectors.
+     */
+    case testVectors
+    /**
+     * The cost.
+     */
+    case cost
+    /**
+     * The message catalog.
+     */
+    case catalog
+}
+
+
+#if compiler(>=6)
+extension OutletField: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOutletField: FfiConverterRustBuffer {
+    typealias SwiftType = OutletField
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OutletField {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .kind
+        
+        case 2: return .readsContext
+        
+        case 3: return .declaredCapabilities
+        
+        case 4: return .name
+        
+        case 5: return .description
+        
+        case 6: return .`operator`
+        
+        case 7: return .schema
+        
+        case 8: return .implementation
+        
+        case 9: return .testVectors
+        
+        case 10: return .cost
+        
+        case 11: return .catalog
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OutletField, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .kind:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .readsContext:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .declaredCapabilities:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .name:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .description:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .`operator`:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .schema:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .implementation:
+            writeInt(&buf, Int32(8))
+        
+        
+        case .testVectors:
+            writeInt(&buf, Int32(9))
+        
+        
+        case .cost:
+            writeInt(&buf, Int32(10))
+        
+        
+        case .catalog:
+            writeInt(&buf, Int32(11))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOutletField_lift(_ buf: RustBuffer) throws -> OutletField {
+    return try FfiConverterTypeOutletField.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOutletField_lower(_ value: OutletField) -> RustBuffer {
+    return FfiConverterTypeOutletField.lower(value)
+}
+
+
+extension OutletField: Equatable, Hashable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
  * Outlet semantic class (§5.4.2).
  *
  * `Query` is read-only and idempotent (UCAN stem `outlet_query:{id}`);
@@ -20388,6 +21127,30 @@ fileprivate struct FfiConverterOptionTypeOutletCostDefinition: FfiConverterRustB
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeOutletPriceFloor: FfiConverterRustBuffer {
+    typealias SwiftType = OutletPriceFloor?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeOutletPriceFloor.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeOutletPriceFloor.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypePseudonymRotationPolicy: FfiConverterRustBuffer {
     typealias SwiftType = PseudonymRotationPolicy?
 
@@ -20707,6 +21470,31 @@ fileprivate struct FfiConverterSequenceTypeOutletMessageTemplate: FfiConverterRu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeOutletRegistrationRule: FfiConverterRustBuffer {
+    typealias SwiftType = [OutletRegistrationRule]
+
+    public static func write(_ value: [OutletRegistrationRule], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOutletRegistrationRule.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OutletRegistrationRule] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OutletRegistrationRule]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOutletRegistrationRule.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypePublishResult: FfiConverterRustBuffer {
     typealias SwiftType = [PublishResult]
 
@@ -20774,6 +21562,81 @@ fileprivate struct FfiConverterSequenceTypeWakeContextFailure: FfiConverterRustB
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeWakeContextFailure.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeOutletChange: FfiConverterRustBuffer {
+    typealias SwiftType = [OutletChange]
+
+    public static func write(_ value: [OutletChange], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOutletChange.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OutletChange] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OutletChange]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOutletChange.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeOutletField: FfiConverterRustBuffer {
+    typealias SwiftType = [OutletField]
+
+    public static func write(_ value: [OutletField], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOutletField.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OutletField] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OutletField]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOutletField.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeOutletKind: FfiConverterRustBuffer {
+    typealias SwiftType = [OutletKind]
+
+    public static func write(_ value: [OutletKind], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOutletKind.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OutletKind] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OutletKind]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOutletKind.read(from: &buf))
         }
         return seq
     }
@@ -21601,12 +22464,16 @@ public func syncGetPolicy() -> SyncPolicyResult  {
  *
  * Every template governs under
  * `SingleAdmin`, whose admin at creation is the creator (spec 05 §5.13.3).
+ * `epoch_retention` is the one member a template leaves to the caller (spec
+ * 05 §5.12.1); a zero is `SCP-VALID-7000`. The returned record holds no
+ * `context_metadata_key`: the creator draws it at creation.
  */
-public func templateGetParams(templateId: String, creatorDid: String)throws  -> String  {
+public func templateGetParams(templateId: String, creatorDid: String, epochRetention: UInt32)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeScpError_lift) {
     uniffi_scp_ffi_uniffi_fn_func_template_get_params(
         FfiConverterString.lower(templateId),
-        FfiConverterString.lower(creatorDid),$0
+        FfiConverterString.lower(creatorDid),
+        FfiConverterUInt32.lower(epochRetention),$0
     )
 })
 }
@@ -21881,7 +22748,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_func_sync_get_policy() != 57484) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_func_template_get_params() != 46808) {
+    if (uniffi_scp_ffi_uniffi_checksum_func_template_get_params() != 33281) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_func_testing_p256_ecdh() != 58120) {

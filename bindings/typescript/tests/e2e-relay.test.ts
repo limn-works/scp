@@ -179,6 +179,8 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "member:invite", "role:assign"],
           governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           memoryScope: "ephemeral",
         }),
       );
@@ -221,6 +223,8 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "member:invite", "role:assign"],
           governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           memoryScope: "ephemeral",
         }),
       );
@@ -254,6 +258,8 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "member:invite", "role:assign"],
           governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           memoryScope: "ephemeral",
         }),
       );
@@ -292,6 +298,8 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "member:invite", "role:assign"],
           governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           memoryScope: "ephemeral",
         }),
       );
@@ -317,6 +325,8 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         JSON.stringify({
           ceiling: ["messages:read", "messages:write"],
           governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           memoryScope: "ephemeral",
         }),
       );
@@ -340,6 +350,8 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "context:close"],
           governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           memoryScope: "ephemeral",
         }),
       );
@@ -372,6 +384,8 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "context:close"],
           governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           memoryScope: "ephemeral",
         }),
       );
@@ -404,6 +418,8 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "context:close"],
           governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           memoryScope: "ephemeral",
         }),
       );
@@ -455,6 +471,8 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
             "member:remove",
           ],
           governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           memoryScope: "ephemeral",
         }),
       );
@@ -489,6 +507,8 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
             "role:assign",
           ],
           governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           memoryScope: "ephemeral",
         }),
       );
@@ -527,6 +547,8 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
             "context:close",
           ],
           governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           memoryScope: "ephemeral",
         }),
       );
@@ -559,6 +581,8 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "context:close"],
           governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           memoryScope: "ephemeral",
         }),
       );
@@ -585,6 +609,8 @@ suite.describe("E2E relay", ({ bridge, scp }) => {
         JSON.stringify({
           ceiling: ["messages:read"],
           governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           memoryScope: "ephemeral",
         }),
       );

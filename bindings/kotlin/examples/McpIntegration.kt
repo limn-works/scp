@@ -23,6 +23,7 @@ import uniffi.scp.GovernancePolicy
 import uniffi.scp.MemoryScope
 import uniffi.scp.OutletDefinition
 import uniffi.scp.OutletKind
+import uniffi.scp.OutletRegistrationPolicy
 import uniffi.scp.StorageConfig
 import works.limn.scp.CustodyType
 import works.limn.scp.SCP
@@ -52,6 +53,8 @@ fun mcpIntegrationExample(
                     ceiling = listOf("messages:read", "messages:write", "outlet:call:*", "outlet:register"),
                     ceilingPolicy = CeilingPolicy.IMMUTABLE,
                     governance = GovernancePolicy.SingleAdmin,
+                    epochRetention = 8u,
+                    outletRegistrationPolicy = OutletRegistrationPolicy(rules = emptyList()),
                     memoryScope = MemoryScope.EPHEMERAL,
                     ttlSeconds = 3600uL,
                     promotable = false,

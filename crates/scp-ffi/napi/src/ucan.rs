@@ -1212,6 +1212,8 @@ mod tests {
         ) -> NapiContextHandle {
             let params = serde_json::json!({
                 "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
                 "ceiling": ["messages:read", "messages:write"],
                 "memoryScope": "ephemeral",
             })
@@ -1332,6 +1334,8 @@ mod tests {
             let owner_did = owner.did();
             let params = serde_json::json!({
                 "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
                 "ceiling": ["messages:read", "messages:write", "context:close"],
                 "memoryScope": "ephemeral",
             })
@@ -1521,6 +1525,8 @@ mod tests {
 
             let params = serde_json::json!({
                 "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
                 "ceiling": ["messages:read", "messages:write"],
                 "memoryScope": "ephemeral",
             })
@@ -1895,6 +1901,8 @@ mod tests {
         let params = serde_json::json!({
             "mode": "broadcast",
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:write"],
             "memoryScope": "full",
         })

@@ -36,6 +36,7 @@ from scp_sdk import (
     OutletKind,
     TestVector,
 )
+from scp_sdk.outlets import OutletRegistrationPolicy
 
 logging.basicConfig(
     level=logging.INFO,
@@ -301,7 +302,9 @@ async def run_agent(*, enable_mcp: bool = False) -> None:
                     Capability.MESSAGES_WRITE.value,
                 ],
                 "memory_scope": MemoryScope.EPHEMERAL.value,
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
             },
         )
         logger.info("Created context: %s (state=%s)", ctx.context_id, ctx.state)

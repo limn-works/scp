@@ -175,6 +175,8 @@ suite.describe("Trust FFI call-through", (scp) => {
           ceiling: ["messages:read", "messages:write", "governance:propose"],
           memoryScope: "ephemeral",
           governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           capabilityRequirements: requirements,
         }),
       );
@@ -341,6 +343,8 @@ suite.describe("Trust FFI call-through", (scp) => {
           creator,
           JSON.stringify({
             governance: { model: "single_admin" },
+            epochRetention: 8,
+            outletRegistrationPolicy: { rules: [] },
             ceiling: ["messages:read"],
             capabilityRequirements: wire,
           }),

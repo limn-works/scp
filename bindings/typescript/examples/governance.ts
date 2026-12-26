@@ -42,6 +42,8 @@ async function main(): Promise<void> {
         ],
         memoryScope: "ephemeral",
         governance: { model: "single_admin" },
+        epochRetention: 8,
+        outletRegistrationPolicy: { rules: [] },
         ttl: 600,
       }),
     );

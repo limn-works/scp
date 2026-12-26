@@ -67,6 +67,8 @@ const params = JSON.stringify({
   ceiling: ["messages:read", "messages:write"],
   memoryScope: "full",
   governance: { model: "single_admin" },
+  epochRetention: 8,
+  outletRegistrationPolicy: { rules: [] },
 });
 await scp.contextCreate(creator, params);
 for (let i = 0; i < 8; i++) {

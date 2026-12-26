@@ -112,7 +112,9 @@ export async function runWorkspace(
     const contextParams: ContextParams = {
       ceiling: [...WORKSPACE_CEILING],
       memoryScope: "full",
-      governance: "single_admin",
+      governance: { model: "single_admin" },
+      epochRetention: 8,
+      outletRegistrationPolicy: { rules: [] },
       mode: "Encrypted",
       ceilingPolicy: "governed",
       ttl: WORKSPACE_TTL_SECS,

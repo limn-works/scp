@@ -112,9 +112,9 @@ pub use node_address::{NODE_BRIDGE_LEN, NodeAddress, NodeAddressError, NodeBridg
 pub use params::{
     Capability, CeilingPolicy, ContextMode, ContextParams, FieldVisibility, MemoryScope,
     MetadataVisibilityPolicy, OutletRegistrationTerms, PSEUDONYM_MIN_ROTATION_INTERVAL_SECS,
-    ProjectionOverride, ProjectionPolicy, ProjectionRule, PromotionPolicy, PseudonymRotationPolicy,
-    PseudonymRotationPolicyError, PublicGovernanceModel, PublicMetadata, RoleDefinition,
-    RuntimeMetadata, TemplateId, decode_protocol_version, encode_protocol_version,
+    PredecessorRoot, ProjectionOverride, ProjectionPolicy, ProjectionRule, PromotionPolicy,
+    PseudonymRotationPolicy, PseudonymRotationPolicyError, PublicGovernanceModel, PublicMetadata,
+    RoleDefinition, RuntimeMetadata, TemplateId, decode_protocol_version, encode_protocol_version,
 };
 pub use refusal_reason::{RefusalReason, UnknownRefusalReason};
 pub use roles::{
@@ -397,6 +397,23 @@ pub enum ContextError {
     /// value).
     #[error("context creation requires a non-empty capability ceiling: {0}")]
     CeilingRequired(CeilingDeclaration),
+
+    /// Context creation was given genesis outlets. A genesis outlet's
+    /// header carries hashes and no body, so no member could seed its
+    /// registry from it, and the founding region would record outlets no
+    /// member can invoke. Creation refuses a non-empty
+    /// `ContextParams.outlets` until a body that verifies against each
+    /// header seeds the registry; a joiner still parses any valid list.
+    // Stub — see SCP-342: creation accepts genesis headers once each seeds
+    // the registry from a verified body.
+    #[error(
+        "context creation takes no genesis outlets ({count} given): create the context with \
+         none and register each outlet after creation"
+    )]
+    GenesisOutletsUnsupported {
+        /// How many genesis outlets the params listed.
+        count: usize,
+    },
 
     /// An operation was attempted that requires the context to be in the
     /// `Active` state, but the context is in a different state.

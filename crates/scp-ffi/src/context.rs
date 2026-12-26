@@ -534,6 +534,12 @@ pub struct PyContextParams {
     /// Pseudonym rotation policy (spec 09 §9.10.4.1). `None` disables
     /// rotation.
     pseudonym_rotation: Option<scp_core::context::PseudonymRotationPolicy>,
+    /// How many epochs the context and its members keep (spec 05 §5.16.2
+    /// item 11). Required; no default.
+    epoch_retention: std::num::NonZeroU32,
+    /// Which outlet changes need a vote (spec 05 §5.4). Required; no
+    /// default.
+    outlet_registration_policy: scp_core::context::outlets::OutletRegistrationPolicy,
 }
 
 #[pymethods]
@@ -674,6 +680,28 @@ impl PyContextParams {
     #[getter]
     fn capability_requirements(&self) -> Option<&str> {
         self.capability_requirements.as_deref()
+    }
+
+    /// Returns `epoch_retention` (spec 05 §5.16.2 item 11).
+    #[getter]
+    const fn epoch_retention(&self) -> u32 {
+        self.epoch_retention.get()
+    }
+
+    /// Returns `outlet_registration_policy` as its wire-form JSON
+    /// `{"rules":[…]}` (spec 05 §5.4).
+    ///
+    /// # Errors
+    ///
+    /// `ValidationError` when the policy does not serialize.
+    #[getter]
+    fn outlet_registration_policy(&self) -> PyResult<String> {
+        serde_json::to_string(&self.outlet_registration_policy).map_err(|e| {
+            crate::error::ScpPyError::validation(format!(
+                "failed to serialize outlet_registration_policy: {e}"
+            ))
+            .into()
+        })
     }
 
     /// Returns the pseudonym rotation policy as a dict
@@ -1069,6 +1097,7 @@ impl PyContextParams {
             Some(val) => Some(pseudonym_rotation_from_py(&val)?),
             None => None,
         };
+        let (epoch_retention, outlet_registration_policy) = required_creation_members(dict)?;
 
         Ok(Self {
             ceiling,
@@ -1090,6 +1119,8 @@ impl PyContextParams {
             allow_automatic_access_revocation,
             capability_requirements,
             pseudonym_rotation,
+            epoch_retention,
+            outlet_registration_policy,
         })
     }
 
@@ -1155,7 +1186,11 @@ impl PyContextParams {
                 (rd.name.clone(), caps)
             })
             .collect();
-        let outlets: Vec<String> = params.outlets.iter().map(|t| t.name.clone()).collect();
+        let outlets: Vec<String> = params
+            .outlets
+            .iter()
+            .map(|header| header.name().to_owned())
+            .collect();
 
         // JSON-backed projections. `None` when absent/empty/default so the
         // getters honor their "None means default/free" contract.
@@ -1199,8 +1234,65 @@ impl PyContextParams {
             allow_automatic_access_revocation: params.allow_automatic_access_revocation,
             capability_requirements,
             pseudonym_rotation: params.pseudonym_rotation,
+            epoch_retention: params.epoch_retention,
+            outlet_registration_policy: params.outlet_registration_policy.clone(),
         }
     }
+}
+
+/// Reads the two members a create call must name and no default fills:
+/// `epoch_retention`, an `int` from 1 to 2^32−1 (spec 05 §5.16.2 item 11),
+/// and `outlet_registration_policy`, a dict in the policy's wire form
+/// `{"rules": [...]}` (spec 05 §5.4). An absent, `None`, or malformed value
+/// raises `ValidationError` with `SCP-VALID-7000`.
+fn required_creation_members(
+    dict: &Bound<'_, PyDict>,
+) -> PyResult<(
+    std::num::NonZeroU32,
+    scp_core::context::outlets::OutletRegistrationPolicy,
+)> {
+    let refused = |e: scp_ffi_common::context_params::ContextParamsError| -> PyErr {
+        crate::error::ScpPyError::ValidationError {
+            message: e.to_string(),
+            code: e.code().to_owned(),
+        }
+        .into()
+    };
+    let not_an = |what: &str| -> PyErr {
+        crate::error::ScpPyError::ValidationError {
+            message: what.to_owned(),
+            code: codes::VALID_7000.to_owned(),
+        }
+        .into()
+    };
+    let retention = match dict.get_item("epoch_retention")? {
+        Some(val) if val.is_none() => None,
+        // A Python `bool` is an `int`; it is no retention count.
+        Some(val) if val.is_instance_of::<pyo3::types::PyBool>() => {
+            return Err(not_an("epoch_retention must be an int, not a bool"));
+        }
+        Some(val) => Some(
+            val.extract::<i64>()
+                .map_err(|_| not_an("epoch_retention must be an int"))?,
+        ),
+        None => None,
+    };
+    let epoch_retention =
+        scp_ffi_common::context_params::parse_epoch_retention(retention).map_err(refused)?;
+    let policy_json = match dict.get_item("outlet_registration_policy")? {
+        Some(val) if val.is_none() => None,
+        Some(val) => {
+            let policy = val
+                .downcast::<PyDict>()
+                .map_err(|_| not_an("outlet_registration_policy must be a dict"))?;
+            Some(crate::types::py_dict_to_json(policy).map_err(PyErr::from)?)
+        }
+        None => None,
+    };
+    let outlet_registration_policy =
+        scp_ffi_common::context_params::parse_outlet_registration_policy(policy_json.as_ref())
+            .map_err(refused)?;
+    Ok((epoch_retention, outlet_registration_policy))
 }
 
 // ---------------------------------------------------------------------------
@@ -1752,6 +1844,8 @@ fn build_core_context_params(
             .collect(),
         outlets: py_params.outlets.clone(),
         template_id: py_params.template_id.clone(),
+        epoch_retention: py_params.epoch_retention,
+        outlet_registration_policy: py_params.outlet_registration_policy.clone(),
     };
 
     // `PyContextParams::from_py_dict` already rejected an absent, `None`, or
@@ -2487,16 +2581,25 @@ pub fn py_metadata_record_from_json(json_str: String) -> PyResult<String> {
 /// `creator_did` is not a valid DID.
 #[pyfunction]
 #[pyo3(name = "template_get_params")]
-pub fn py_template_get_params(template_id: String, creator_did: String) -> PyResult<String> {
-    use scp_core::context::templates::template_params;
-
+pub fn py_template_get_params(
+    template_id: String,
+    creator_did: String,
+    epoch_retention: u32,
+) -> PyResult<String> {
     let tid = parse_template_id(&template_id)?;
     validate::validate_did(&creator_did)?;
-    let params = template_params(&tid, &scp_did::DID(creator_did));
-    serde_json::to_string(&params).map_err(|e| {
-        crate::error::ScpPyError::validation(format!("failed to serialize template params: {e}"))
-            .into()
-    })
+    let retention =
+        scp_ffi_common::context_params::parse_epoch_retention(Some(i64::from(epoch_retention)))
+            .map_err(|e| crate::error::ScpPyError::ValidationError {
+                message: e.to_string(),
+                code: e.code().to_owned(),
+            })?;
+    scp_ffi_common::context_params::template_record_json(
+        &tid,
+        &scp_did::DID(creator_did),
+        retention,
+    )
+    .map_err(|e| crate::error::ScpPyError::validation(e).into())
 }
 
 /// Validates that a `ContextParams` JSON matches its template definition.
@@ -2513,10 +2616,8 @@ pub fn py_template_get_params(template_id: String, creator_did: String) -> PyRes
 pub fn py_validate_against_template(params_json: String) -> PyResult<Option<String>> {
     use scp_core::context::templates::validate_against_template;
 
-    let params: scp_core::context::ContextParams =
-        serde_json::from_str(&params_json).map_err(|e| {
-            crate::error::ScpPyError::validation(format!("invalid ContextParams JSON: {e}"))
-        })?;
+    let params = scp_ffi_common::context_params::params_from_record_json(&params_json)
+        .map_err(crate::error::ScpPyError::validation)?;
 
     match validate_against_template(&params) {
         Ok(()) => Ok(None),
@@ -2537,10 +2638,8 @@ pub fn py_validate_against_template(params_json: String) -> PyResult<Option<Stri
 pub fn py_validate_context_params(params_json: String) -> PyResult<Option<String>> {
     use scp_core::context::templates::validate_context_params;
 
-    let params: scp_core::context::ContextParams =
-        serde_json::from_str(&params_json).map_err(|e| {
-            crate::error::ScpPyError::validation(format!("invalid ContextParams JSON: {e}"))
-        })?;
+    let params = scp_ffi_common::context_params::params_from_record_json(&params_json)
+        .map_err(crate::error::ScpPyError::validation)?;
 
     match validate_context_params(&params) {
         Ok(()) => Ok(None),
@@ -6361,6 +6460,7 @@ mod tests {
                 crate::runtime::single_admin_governance_for_test(py),
             )
             .unwrap();
+            crate::runtime::set_creation_members_for_test(&dict).unwrap();
             scp.context_create(py, did, &dict)
                 .expect_err("derivation under a destroyed key must fail")
                 .to_string()
@@ -6449,6 +6549,7 @@ mod tests {
                 crate::runtime::single_admin_governance_for_test(py),
             )
             .unwrap();
+            crate::runtime::set_creation_members_for_test(&dict).unwrap();
             // Broadcast contexts require MemoryScope::Full (spec §5.14).
             dict.set_item("memory_scope", "full").unwrap();
             let handle = scp
@@ -6500,6 +6601,7 @@ mod tests {
             crate::runtime::single_admin_governance_for_test(py),
         )
         .unwrap();
+        crate::runtime::set_creation_members_for_test(&dict).unwrap();
         let handle = scp
             .context_create(py, &creator, &dict)
             .expect("broadcast context_create should succeed");
@@ -6590,6 +6692,7 @@ mod tests {
                 crate::runtime::single_admin_governance_for_test(py),
             )
             .unwrap();
+            crate::runtime::set_creation_members_for_test(&dict).unwrap();
             // A broadcast context supports only the `full` memory scope, so the
             // supervisor refuses to create one with the `ephemeral` default.
             if mode == "broadcast" {
@@ -6737,6 +6840,7 @@ mod tests {
                 crate::runtime::single_admin_governance_for_test(py),
             )
             .unwrap();
+            crate::runtime::set_creation_members_for_test(&dict).unwrap();
             scp.context_create(py, "did:dht:z6MkNoSuchCreateCreatorEnc", &dict)
                 .expect_err("encrypted create without creator key material must hard-fail")
                 .to_string()
@@ -6764,6 +6868,7 @@ mod tests {
                 crate::runtime::single_admin_governance_for_test(py),
             )
             .unwrap();
+            crate::runtime::set_creation_members_for_test(&dict).unwrap();
             scp.context_create(py, bcast_creator, &dict)
                 .expect("broadcast create must succeed without pseudonym derivation")
         });
@@ -7126,6 +7231,7 @@ mod tests {
                     crate::runtime::single_admin_governance_for_test(py),
                 )
                 .unwrap();
+            crate::runtime::set_creation_members_for_test(&params).unwrap();
             let ctx_id = bob
                 .context_create(py, &bob_did, &params)
                 .expect("bob creates the context")
@@ -7283,6 +7389,7 @@ mod tests {
                     crate::runtime::single_admin_governance_for_test(py),
                 )
                 .unwrap();
+            crate::runtime::set_creation_members_for_test(&params).unwrap();
             let handle = scp
                 .context_create(py, &creator_did, &params)
                 .expect("encrypted single-admin context_create succeeds");
@@ -7362,6 +7469,7 @@ mod tests {
                     crate::runtime::single_admin_governance_for_test(py),
                 )
                 .unwrap();
+            crate::runtime::set_creation_members_for_test(&params).unwrap();
             let _handle = scp
                 .context_create(py, &creator_did, &params)
                 .expect("encrypted single-admin context_create succeeds");
@@ -7459,6 +7567,7 @@ mod tests {
                     crate::runtime::single_admin_governance_for_test(py),
                 )
                 .unwrap();
+            crate::runtime::set_creation_members_for_test(&params).unwrap();
             let handle = scp
                 .context_create(py, &creator_did, &params)
                 .expect("encrypted context_create with a custodied creator succeeds");
@@ -8075,6 +8184,9 @@ mod tests {
             allow_automatic_access_revocation: false,
             capability_requirements: None,
             pseudonym_rotation: None,
+            epoch_retention: std::num::NonZeroU32::MIN,
+            outlet_registration_policy: scp_core::context::outlets::OutletRegistrationPolicy::empty(
+            ),
         }
     }
 
@@ -8094,6 +8206,7 @@ mod tests {
                     crate::runtime::single_admin_governance_for_test(py),
                 )
                 .unwrap();
+                crate::runtime::set_creation_members_for_test(&dict).unwrap();
                 if let Some(r) = rotation {
                     dict.set_item("pseudonym_rotation", r).unwrap();
                 }
@@ -8869,6 +8982,7 @@ mod tests {
                 crate::runtime::single_admin_governance_for_test(py),
             )
             .unwrap();
+            crate::runtime::set_creation_members_for_test(&dict).unwrap();
             PyContextParams::from_py_dict(&dict).unwrap()
         });
         let handle =
@@ -9721,6 +9835,7 @@ class SlowAgreeCustody(P256Custody):
                     crate::runtime::single_admin_governance_for_test(py),
                 )
                 .unwrap();
+            crate::runtime::set_creation_members_for_test(&params).unwrap();
             let bob_handle = bob
                 .context_create(py, &bob_did, &params)
                 .expect("bob creates X");
@@ -10553,6 +10668,7 @@ class SlowAgreeCustody(P256Custody):
             let governance = PyDict::new(py);
             governance.set_item("model", "single_admin")?;
             dict.set_item("governance", governance)?;
+            crate::runtime::set_creation_members_for_test(&dict)?;
             for (key, value) in entries {
                 dict.set_item(key, value)?;
             }
@@ -10680,6 +10796,7 @@ class SlowAgreeCustody(P256Custody):
                 crate::runtime::single_admin_governance_for_test(py),
             )
             .unwrap();
+            crate::runtime::set_creation_members_for_test(&dict).unwrap();
             let create = scp
                 .context_create(py, "did:dht:z6MkShutDownCreator", &dict)
                 .expect_err("a create after shutdown must be refused");
@@ -10829,6 +10946,7 @@ class SlowAgreeCustody(P256Custody):
                         crate::runtime::single_admin_governance_for_test(py),
                     )
                     .unwrap();
+                crate::runtime::set_creation_members_for_test(&params).unwrap();
                 if let Some(ceiling) = ceiling {
                     params.set_item("ceiling", ceiling).unwrap();
                 }

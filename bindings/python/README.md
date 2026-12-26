@@ -17,7 +17,7 @@ This quick start runs only in a build compiled with the `testing` feature (`matu
 ```python
 import asyncio
 
-from scp_sdk import SCP, CustodyType
+from scp_sdk import SCP, CustodyType, OutletRegistrationPolicy
 
 
 async def main():
@@ -35,6 +35,8 @@ async def main():
             "ceiling": ["messages:read", "messages:write", "context:close"],
             "memory_scope": "ephemeral",
             "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
         },
     )
     print(f"Context: {ctx.context_id} ({ctx.state})")

@@ -78,6 +78,8 @@ enum MessagingExample {
             ceiling: ["messages:read", "messages:write", "member:invite", "governance:propose"],
             ceilingPolicy: .immutable,
             governance: .singleAdmin,
+            epochRetention: 8,
+            outletRegistrationPolicy: OutletRegistrationPolicy(rules: []),
             memoryScope: .ephemeral,
             ttlSeconds: 0,
             promotable: false,

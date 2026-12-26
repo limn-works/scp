@@ -353,6 +353,8 @@ suite.describe("reserve → invite → join handshake", () => {
             memoryScope: "ephemeral",
             mode: "Encrypted",
             governance: { model: "single_admin" },
+            epochRetention: 8,
+            outletRegistrationPolicy: { rules: [] },
           }),
         );
 
@@ -400,6 +402,8 @@ suite.describe("reserve → invite → join handshake", () => {
             memoryScope: "ephemeral",
             mode: "Encrypted",
             governance: { model: "single_admin" },
+            epochRetention: 8,
+            outletRegistrationPolicy: { rules: [] },
           }),
         );
         const reservation = await scp.reserveKeyPackage(invitee.did);
@@ -536,6 +540,8 @@ suite.describe("reserve → invite → join handshake", () => {
             memoryScope: "ephemeral",
             mode: "Encrypted",
             governance: { model: "single_admin" },
+            epochRetention: 8,
+            outletRegistrationPolicy: { rules: [] },
           }),
         );
 

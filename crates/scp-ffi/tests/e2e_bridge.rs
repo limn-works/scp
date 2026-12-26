@@ -37,6 +37,19 @@ fn single_admin_governance(py: pyo3::Python<'_>) -> pyo3::Bound<'_, pyo3::types:
     governance
 }
 
+/// Sets the two members every create dict requires and no default fills:
+/// `epoch_retention` (spec 05 §5.16.2 item 11) and an empty
+/// `outlet_registration_policy` (§5.4).
+fn set_creation_members(params: &pyo3::Bound<'_, pyo3::types::PyDict>) {
+    let policy = pyo3::types::PyDict::new(params.py());
+    pyo3::types::PyDictMethods::set_item(&policy, "rules", pyo3::types::PyList::empty(params.py()))
+        .expect("a str key and a list convert");
+    pyo3::types::PyDictMethods::set_item(params, "epoch_retention", 8)
+        .expect("a str key and an int convert");
+    pyo3::types::PyDictMethods::set_item(params, "outlet_registration_policy", policy)
+        .expect("a str key and a dict convert");
+}
+
 static INIT: Once = Once::new();
 
 /// Ensures the Python interpreter and the crate-internal tokio runtime are
@@ -367,6 +380,7 @@ fn single_admin_owner_and_context(
     params
         .set_item("governance", single_admin_governance(py))
         .unwrap();
+    set_creation_members(&params);
     let handle = scp
         .context_create(py, &owner, &params.as_borrowed())
         .unwrap();
@@ -2594,6 +2608,7 @@ fn establish_xctx_saga_commit_preconditions(
     params_a
         .set_item("governance", single_admin_governance(py))
         .unwrap();
+    set_creation_members(&params_a);
     let handle_a = scp
         .context_create(py, &owner, &params_a.as_borrowed())
         .unwrap();
@@ -2609,6 +2624,7 @@ fn establish_xctx_saga_commit_preconditions(
     params_b
         .set_item("governance", single_admin_governance(py))
         .unwrap();
+    set_creation_members(&params_b);
     let handle_b = scp
         .context_create(py, &owner, &params_b.as_borrowed())
         .unwrap();
@@ -2871,6 +2887,7 @@ fn establish_xctx_streaming_saga_preconditions(
     params_a
         .set_item("governance", single_admin_governance(py))
         .unwrap();
+    set_creation_members(&params_a);
     let handle_a = scp
         .context_create(py, &owner, &params_a.as_borrowed())
         .unwrap();
@@ -2890,6 +2907,7 @@ fn establish_xctx_streaming_saga_preconditions(
     params_b
         .set_item("governance", single_admin_governance(py))
         .unwrap();
+    set_creation_members(&params_b);
     let handle_b = scp
         .context_create(py, &owner, &params_b.as_borrowed())
         .unwrap();
@@ -3158,6 +3176,7 @@ fn outlet_stream_open_path_wired_and_control_plane_not_found() {
             params
                 .set_item("governance", single_admin_governance(py))
                 .unwrap();
+            set_creation_members(&params);
             let handle = scp
                 .context_create(py, &creator, &params.as_borrowed())
                 .unwrap();
@@ -3349,6 +3368,7 @@ fn outlet_stream_live_poll_next_drains_to_terminal_without_gil_deadlock() {
             params
                 .set_item("governance", single_admin_governance(py))
                 .unwrap();
+            set_creation_members(&params);
             let handle = scp
                 .context_create(py, &creator, &params.as_borrowed())
                 .unwrap();
@@ -3836,6 +3856,7 @@ fn nb_fixture(py: Python<'_>) -> NbFixture {
         params
             .set_item("governance", single_admin_governance(py))
             .unwrap();
+        set_creation_members(&params);
         let handle = scp
             .context_create(py, &creator, &params.as_borrowed())
             .unwrap();
@@ -4155,6 +4176,7 @@ fn supervisor_only_member_context(
     params
         .set_item("governance", single_admin_governance(py))
         .unwrap();
+    set_creation_members(&params);
     let handle = scp
         .context_create(py, owner, &params.as_borrowed())
         .unwrap();

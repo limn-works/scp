@@ -13,6 +13,7 @@ import uniffi.scp.ContextMode
 import uniffi.scp.ContextParams
 import uniffi.scp.GovernancePolicy
 import uniffi.scp.MemoryScope
+import uniffi.scp.OutletRegistrationPolicy
 import uniffi.scp.PseudonymRotationPolicy
 
 /**
@@ -24,6 +25,10 @@ import uniffi.scp.PseudonymRotationPolicy
  * fail with `SCP-VALID-7005` (construction.md M2), and no default ceiling
  * replaces it.
  *
+ * @property epochRetention How many epochs the context keeps (spec 05
+ *   §5.16.2 item 11); `0u` makes the create fail with `SCP-VALID-7000`.
+ * @property outletRegistrationPolicy Which outlet changes need a vote (spec 05
+ *   §5.4); required, with no default.
  * @property consequenceRules The context's consequence rules; `null` sets
  *   none.
  * @property allowAutomaticAccessRevocation Whether a consequence rule may
@@ -38,6 +43,8 @@ data class TypedContextParams(
     val ceiling: List<String>,
     val ceilingPolicy: CeilingPolicy,
     val governance: GovernancePolicy,
+    val epochRetention: UInt,
+    val outletRegistrationPolicy: OutletRegistrationPolicy,
     val memoryScope: MemoryScope,
     val ttlSeconds: ULong,
     val promotable: Boolean,
@@ -58,6 +65,8 @@ data class TypedContextParams(
             ceiling = ceiling,
             ceilingPolicy = ceilingPolicy,
             governance = governance,
+            epochRetention = epochRetention,
+            outletRegistrationPolicy = outletRegistrationPolicy,
             memoryScope = memoryScope,
             ttlSeconds = ttlSeconds,
             promotable = promotable,

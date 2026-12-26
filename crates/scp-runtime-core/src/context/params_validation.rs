@@ -87,10 +87,15 @@ pub enum ParamsRejection {
     /// `pseudonym_rotation` fails the §9.10.4.1 validity criterion.
     #[error("pseudonym_rotation invalid: {0}")]
     PseudonymRotation(#[source] PseudonymRotationPolicyError),
-    /// A genesis `outlets` declaration fails a check `register_outlet`
-    /// applies.
-    #[error("outlets invalid: {0}")]
-    GenesisOutlets(String),
+    /// Params about to be created list genesis outlets. A header carries no
+    /// body to seed a registry from, so creation refuses any.
+    // Stub — see SCP-342: creation accepts genesis headers once a verified
+    // body seeds the registry.
+    #[error("outlets invalid: {count} genesis outlets given; creation takes none")]
+    GenesisOutlets {
+        /// How many genesis outlets the params listed.
+        count: usize,
+    },
     /// `memory_scope` is not `Full` on a Broadcast context (§5.11).
     #[error("memory_scope invalid: {0}")]
     MemoryScope(#[source] ContextError),
@@ -143,8 +148,13 @@ pub fn validate_params(
             .validate()
             .map_err(ParamsRejection::PseudonymRotation)?;
     }
-    crate::context::state::validate_genesis_outlets(&params.outlets)
-        .map_err(|e| ParamsRejection::GenesisOutlets(creation_reason(e)))?;
+    // A context that exists keeps whatever valid list its `c` carries
+    // (spec 05 §5.12.3.5); only creation refuses one.
+    if origin == ParamsOrigin::Creation && !params.outlets.is_empty() {
+        return Err(ParamsRejection::GenesisOutlets {
+            count: params.outlets.len(),
+        });
+    }
     scp_protocol::context::memory_scope::validate_memory_scope_for_broadcast(
         params.mode,
         params.memory_scope,
@@ -178,6 +188,7 @@ impl ParamsRejection {
             Self::CeilingEmpty => ContextError::CeilingRequired(CeilingDeclaration::Empty),
             Self::Version(e) | Self::MemoryScope(e) => e,
             Self::SignerCeiling => ContextError::CeilingExcludesSignerCapability,
+            Self::GenesisOutlets { count } => ContextError::GenesisOutletsUnsupported { count },
             Self::Params(e) | Self::Template(e) => ContextError::TemplateMismatch(e),
             other => ContextError::CreationFailed(other.to_string()),
         }
@@ -203,8 +214,9 @@ impl From<ParamsRejection> for ContextCreationError {
             ParamsRejection::Params(e) | ParamsRejection::Template(e) => {
                 Self::TemplateValidationFailed(e.to_string())
             }
-            ParamsRejection::GovernanceModel(reason) | ParamsRejection::GenesisOutlets(reason) => {
-                Self::CreationFailed(reason)
+            ParamsRejection::GovernanceModel(reason) => Self::CreationFailed(reason),
+            ParamsRejection::GenesisOutlets { count } => {
+                Self::StateTransition(ContextError::GenesisOutletsUnsupported { count })
             }
             ParamsRejection::ConsequenceRule { source, .. } => {
                 Self::CreationFailed(source.to_string())
@@ -408,32 +420,34 @@ pub mod failing {
     }
 
     scp_runtime_types::pub_under_testing! {
-        /// Fails `GenesisOutlets`: an outlet whose schemas declare no property,
-        /// under the §6.2/§9.2.1 specificity floor.
+        /// Fails `GenesisOutlets` at creation: one genesis outlet header.
         ///
         /// Core-internal; `pub` under `testing` for the runtime crates' tests (ADR-070 §5).
         #[must_use]
-        pub(crate) fn property_free_outlet(base: ContextParams) -> ContextParams {
+        pub(crate) fn genesis_outlet(base: ContextParams) -> ContextParams {
             ContextParams {
-                outlets: vec![OutletRegistrationTerms {
-                    outlet_id: "weather".to_owned(),
-                    kind: OutletKind::Action,
-                    reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
-                    declared_capabilities: Vec::new(),
-                    name: "weather".to_owned(),
-                    description: "genesis outlet fixture".to_owned(),
-                    schema: OutletSchema {
-                        input_schema: serde_json::Value::Object(serde_json::Map::default()),
-                        output_schema: serde_json::Value::Object(serde_json::Map::default()),
-                        aggregate_schema: None,
-                    },
-                    implementation_hash: [7u8; 32],
-                    test_vectors: Vec::new(),
-                    message_catalog: Vec::new(),
-                    operator_did: "did:dht:z6MkOperator".into(),
-                    cost: None,
-                    registered_at: 0,
-                }],
+                outlets: vec![
+                    OutletRegistrationTerms {
+                        outlet_id: "weather".to_owned(),
+                        kind: OutletKind::Action,
+                        reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+                        declared_capabilities: Vec::new(),
+                        name: "weather".to_owned(),
+                        description: "genesis outlet fixture".to_owned(),
+                        schema: OutletSchema {
+                            input_schema: serde_json::Value::Object(serde_json::Map::default()),
+                            output_schema: serde_json::Value::Object(serde_json::Map::default()),
+                            aggregate_schema: None,
+                        },
+                        implementation_hash: [7u8; 32],
+                        test_vectors: Vec::new(),
+                        message_catalog: Vec::new(),
+                        operator_did: "did:dht:z6MkOperator".into(),
+                        cost: None,
+                        registered_at: 0,
+                    }
+                    .header_for_test(),
+                ],
                 ..base
             }
         }
@@ -492,7 +506,7 @@ mod tests {
     /// passes at both.
     #[test]
     fn each_fixture_fails_its_check_alone() {
-        let cases: [(&str, Fixture, Expect); 11] = [
+        let cases: [(&str, Fixture, Expect); 10] = [
             ("empty ceiling", failing::empty_ceiling, |r| {
                 matches!(r, ParamsRejection::CeilingEmpty)
             }),
@@ -524,9 +538,6 @@ mod tests {
             ),
             ("rotation", failing::triggerless_rotation, |r| {
                 matches!(r, ParamsRejection::PseudonymRotation(_))
-            }),
-            ("outlets", failing::property_free_outlet, |r| {
-                matches!(r, ParamsRejection::GenesisOutlets(_))
             }),
             ("memory scope", failing::ephemeral_broadcast, |r| {
                 matches!(r, ParamsRejection::MemoryScope(_))
@@ -567,6 +578,31 @@ mod tests {
         let mut with_vote = failing::voteless_threshold(base());
         with_vote.ceiling.push(Capability::GovernanceVote);
         assert!(validate_params(&with_vote, ParamsOrigin::Creation).is_ok());
+    }
+
+    /// Creation refuses genesis outlets with `GenesisOutletsUnsupported` on
+    /// the create and proposal surfaces; params of an existing context keep
+    /// any valid list their `c` carries (spec 05 §5.12.3.5).
+    #[test]
+    fn genesis_outlets_are_refused_only_at_creation() {
+        let params = failing::genesis_outlet(base());
+        let refused = || validate_params(&params, ParamsOrigin::Creation);
+        assert!(
+            matches!(refused(), Err(ParamsRejection::GenesisOutlets { count: 1 })),
+            "got {:?}",
+            refused()
+        );
+        assert!(matches!(
+            refused().map_err(ParamsRejection::into_proposal_error),
+            Err(ContextError::GenesisOutletsUnsupported { count: 1 })
+        ));
+        assert!(matches!(
+            refused().map_err(ContextCreationError::from),
+            Err(ContextCreationError::StateTransition(
+                ContextError::GenesisOutletsUnsupported { count: 1 }
+            ))
+        ));
+        assert!(validate_params(&params, ParamsOrigin::Existing).is_ok());
     }
 
     /// The template check runs for params about to be created and not for

@@ -760,9 +760,11 @@ async fn spawn_from_welcome_yields_a_live_send_capable_actor() {
 // (GitHub #2250, on top of the genesis-seeding fix for GitHub #2020).
 // ---------------------------------------------------------------------------
 
-/// Builds a minimal valid genesis [`OutletRegistrationTerms`] fixture (GitHub #2020),
-/// operated by the creator (`ALICE_DID`) — the genesis declarant.
-fn genesis_outlet(outlet_id: &str) -> scp_protocol::context::outlets::OutletRegistrationTerms {
+/// The registration header of a genesis outlet operated by the creator
+/// (`ALICE_DID`). Creation refuses genesis outlets, but a joiner parses any
+/// valid list a `c` carries (spec 05 §5.12.3.5), so a peer's bundle may
+/// still name one.
+fn genesis_outlet(outlet_id: &str) -> scp_protocol::context::outlets::OutletRegistrationHeader {
     use scp_protocol::context::outlets::{OutletKind, OutletRegistrationTerms, OutletSchema};
     OutletRegistrationTerms {
         outlet_id: outlet_id.to_owned(),
@@ -771,11 +773,6 @@ fn genesis_outlet(outlet_id: &str) -> scp_protocol::context::outlets::OutletRegi
         declared_capabilities: Vec::new(),
         name: outlet_id.to_owned(),
         description: "genesis outlet fixture".to_owned(),
-        // Two properties per schema: Precheck C runs
-        // `state::validate_genesis_outlets`, which applies the §6.2/§9.2.1
-        // specificity floor (`MIN_SCHEMA_FIELDS == 2`) to every declaration a
-        // peer sends, so a property-free fixture would be refused before the
-        // count bound this file exercises.
         schema: OutletSchema {
             input_schema: serde_json::json!({
                 "type": "object",
@@ -794,6 +791,7 @@ fn genesis_outlet(outlet_id: &str) -> scp_protocol::context::outlets::OutletRegi
         cost: None,
         registered_at: 0,
     }
+    .header_for_test()
 }
 
 /// A Welcome-joiner's live outlet registry starts EMPTY, even when the
@@ -855,7 +853,7 @@ async fn welcome_joiner_does_not_install_the_genesis_outlet_declaration() {
             .context_params
             .outlets
             .iter()
-            .map(|o| o.outlet_id.as_str())
+            .map(scp_protocol::context::outlets::OutletRegistrationHeader::outlet_id)
             .collect::<Vec<_>>(),
         vec!["alpha", "beta"],
         "the creator-signed genesis declaration reached the joiner's params"
@@ -986,99 +984,6 @@ async fn welcome_joiner_stores_a_relay_url_without_canonical_form_as_written() {
         stored.last().map(String::as_str),
         Some("https://Relay-C.Example/scp/"),
         "the joiner stores the https URL as written: {stored:?}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Test A1c — an over-cap genesis outlet declaration is rejected BEFORE the KP
-// consume (GitHub #2250).
-// ---------------------------------------------------------------------------
-
-/// `builder::validate_params` bounds the genesis outlet count by
-/// `MAX_REGISTERED_OUTLETS`, and `create_context` is its only caller, so the bound
-/// held on the creator's own parameters and on nothing a peer sent. Precheck C now
-/// calls the same validator, so a creator-signed bundle declaring more outlets than
-/// the cap is refused on the joiner too.
-///
-/// The refusal is a REVERSIBLE precheck: it fires before the irreversible
-/// `ConfirmConsume`, so the single-use `KeyPackage` is NOT burned. Non-vacuity: the
-/// SAME reservation + Welcome, retried with an at-cap declaration, then succeeds.
-#[tokio::test]
-async fn over_cap_genesis_outlets_are_rejected_before_the_kp_consume() {
-    let bob = DID::from(BOB_DID);
-    let ctx_id = ctx_hex(0x2d);
-
-    let (sup, _bob_crypto) = bob_supervisor(None);
-    let (reservation_id, kp_public_bytes) = reserve_bob_kp(&sup, &bob).await;
-    let (_alice, welcome) = alice_welcome_for(&ctx_id, &kp_public_bytes);
-
-    let bob_recipient = wrapping_point(&sup, &bob).await;
-    let params_with = |count: usize| ContextParams {
-        outlets: (0..count)
-            .map(|i| genesis_outlet(&format!("outlet-{i}")))
-            .collect(),
-        ..joiner_params()
-    };
-    let make_req = |count: usize| {
-        let bundle = signed_bundle(
-            &alice_signing_key(),
-            &DID::from(ALICE_DID),
-            &ctx_id,
-            &params_with(count),
-            welcome.clone(),
-        );
-        seal_bundle(
-            &bundle,
-            &bob_recipient,
-            &ctx_id,
-            &DID::from(ALICE_DID),
-            reservation_id.clone(),
-            some_pseudonym(),
-        )
-    };
-
-    let over_cap = scp_runtime_core::context::state::MAX_REGISTERED_OUTLETS + 1;
-    let err = sup
-        .spawn_actor_from_welcome(bob.clone(), make_req(over_cap))
-        .await
-        .expect_err("an over-cap genesis outlet declaration must be refused on the joiner");
-    // `assert!(matches!(..))` + `let-else { return }` rather than a
-    // `match … => panic!()` catch-all, for the reason this file records at the
-    // `SenderKeyDistributionMessage` decode below: `check-handler-no-panic.sh`
-    // reads file contents, not the module graph, so it cannot see that
-    // `mod.rs` gates this file behind `#[cfg(test)]` and would read a `panic!`
-    // here as a production actor panic. The assert carries the diagnostic; the
-    // `else { return }` arm is the asserted-unreachable branch.
-    assert!(
-        matches!(err, scp_protocol::context::ContextError::CreationFailed(_)),
-        "expected CreationFailed for an over-cap outlet declaration, got {err:?}"
-    );
-    let scp_protocol::context::ContextError::CreationFailed(message) = &err else {
-        return;
-    };
-    assert!(
-        message.contains("genesis outlet count"),
-        "the refusal must name the outlet-count bound (not some other precheck), got {message}"
-    );
-    assert!(
-        sup.lookup_for_test(&ctx_id).is_none(),
-        "no actor may be registered after an over-cap outlet rejection"
-    );
-
-    // KP NOT burned: the same reservation + Welcome succeed with a within-cap
-    // declaration, so the rejection happened before `ConfirmConsume`. The
-    // within-cap count is 0 here because `alice_welcome_for` commits
-    // `joiner_params()` into the group's `0xFF02` extension, and the §5.13.3
-    // cross-check runs against that committed set; the 2-outlet join in Test A1b
-    // shows the joiner accepts a non-empty declaration, so the refusal above is a
-    // bound on the count, not a refusal of outlets.
-    sup.spawn_actor_from_welcome(bob, make_req(0))
-        .await
-        .expect("the within-cap retry succeeds — the KeyPackage was never burned");
-    assert_eq!(
-        sup.member_count(&ctx_id).await,
-        Some(2),
-        "the within-cap retry stands up the live joiner actor"
     );
 }
 

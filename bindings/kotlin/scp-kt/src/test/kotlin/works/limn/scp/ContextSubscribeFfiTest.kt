@@ -17,6 +17,7 @@ import uniffi.scp.GovernancePolicy
 import uniffi.scp.MemoryScope
 import uniffi.scp.Message
 import uniffi.scp.MessageListener
+import uniffi.scp.OutletRegistrationPolicy
 import uniffi.scp.ScpException
 import uniffi.scp.StorageConfig
 import works.limn.scp.bridge.CoroutineBridge
@@ -76,6 +77,8 @@ class ContextSubscribeFfiTest {
                         ceiling = listOf("messages:read"),
                         ceilingPolicy = CeilingPolicy.IMMUTABLE,
                         governance = GovernancePolicy.SingleAdmin,
+                        epochRetention = 8u,
+                        outletRegistrationPolicy = OutletRegistrationPolicy(rules = emptyList()),
                         memoryScope = MemoryScope.EPHEMERAL,
                         ttlSeconds = 3600uL,
                         promotable = false,

@@ -1509,6 +1509,13 @@ class SCP:
         trigger, or an ``interval_secs`` under 600 raises ``ValidationError``
         with ``SCP-VALID-7000``.
 
+        ``params["epoch_retention"]`` (spec 05 §5.16.2 item 11) is required:
+        an ``int`` from 1 to 4294967295, how many epochs the context and its
+        members keep. ``params["outlet_registration_policy"]`` (spec 05 §5.4)
+        is required: an :class:`~scp_sdk.outlets.OutletRegistrationPolicy`,
+        ``OutletRegistrationPolicy(rules=[])`` for none. An absent or
+        malformed value raises ``ValidationError`` with ``SCP-VALID-7000``.
+
         ``params["capability_requirements"]`` is optional and defaults to no
         requirement. When present, it is a list of
         :class:`~scp_sdk.trust.SelfAttested` and
@@ -1519,10 +1526,23 @@ class SCP:
         Raises:
             ValidationError: :data:`scp_sdk.trust.INVALID_REQUIREMENT_CODE`
                 before any bridge call when ``capability_requirements`` is
-                not such a list (a JSON string or a list of dicts is refused).
+                not such a list (a JSON string or a list of dicts is refused);
+                ``SCP-VALID-7000`` before any bridge call when
+                ``outlet_registration_policy`` is absent or not an
+                :class:`~scp_sdk.outlets.OutletRegistrationPolicy`.
         """
+        from scp_sdk.outlets import INVALID_POLICY_CODE, OutletRegistrationPolicy
         from scp_sdk.trust import _encode_capability_requirements
 
+        policy = params.get("outlet_registration_policy")
+        if not isinstance(policy, OutletRegistrationPolicy):
+            msg = (
+                'context_create params["outlet_registration_policy"] is required: an '
+                "OutletRegistrationPolicy, OutletRegistrationPolicy(rules=[]) for none; "
+                f"got {policy!r}"
+            )
+            raise ValidationError(msg, INVALID_POLICY_CODE)
+        params = {**params, "outlet_registration_policy": policy.to_wire()}
         requirements = params.get("capability_requirements")
         if requirements is not None:
             params = {

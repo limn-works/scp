@@ -737,6 +737,8 @@ final class ChallengeTrustInputCallThroughTests: XCTestCase {
                 ceiling: ["messages:read", "messages:write", "governance:propose"],
                 ceilingPolicy: .immutable,
                 governance: .singleAdmin,
+                epochRetention: 8,
+                outletRegistrationPolicy: OutletRegistrationPolicy(rules: []),
                 memoryScope: .ephemeral,
                 ttlSeconds: 3600,
                 promotable: false,

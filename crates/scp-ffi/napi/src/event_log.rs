@@ -711,6 +711,8 @@ mod tests {
             let params = serde_json::json!({
                 "mode": "broadcast",
                 "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
                 "ceiling": ["messages:read"],
                 "memoryScope": "full",
             })
@@ -763,6 +765,8 @@ mod tests {
             let params = serde_json::json!({
                 "mode": "broadcast",
                 "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
                 "ceiling": ["messages:read"],
                 "memoryScope": "full",
             })

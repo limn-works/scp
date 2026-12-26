@@ -33,6 +33,8 @@ const ctx = await scp.contextCreate(
     ceiling: ["messages:read", "messages:write", "context:close"],
     memoryScope: "ephemeral",
     governance: { model: "single_admin" },
+    epochRetention: 8,
+    outletRegistrationPolicy: { rules: [] },
   }),
 );
 console.log(`Context: ${ctx.contextId}`);
@@ -110,6 +112,8 @@ try {
       ceiling: ["messages:read"],
       memoryScope: "ephemeral",
       governance: { model: "dictator" },
+      epochRetention: 8,
+      outletRegistrationPolicy: { rules: [] },
     }),
   );
 } catch (e) {

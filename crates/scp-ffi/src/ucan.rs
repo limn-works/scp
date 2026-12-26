@@ -2076,6 +2076,7 @@ mod tests {
                 .unwrap();
             let governance = crate::runtime::single_admin_governance_for_test(py);
             params.set_item("governance", governance).unwrap();
+            crate::runtime::set_creation_members_for_test(&params).unwrap();
             params.set_item("memory_scope", "full").unwrap();
             let context_id = scp
                 .context_create(py, &creator, &params)

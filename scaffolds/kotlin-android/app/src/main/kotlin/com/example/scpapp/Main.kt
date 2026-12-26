@@ -17,6 +17,7 @@ import uniffi.scp.ContextParams
 import uniffi.scp.GovernancePolicy
 import uniffi.scp.KeyCustodyProvider
 import uniffi.scp.MemoryScope
+import uniffi.scp.OutletRegistrationPolicy
 import works.limn.scp.SCP
 import java.io.File
 
@@ -46,6 +47,8 @@ fun main() =
                 ceiling = listOf("messages:read", "messages:write"),
                 ceilingPolicy = CeilingPolicy.IMMUTABLE,
                 governance = GovernancePolicy.SingleAdmin,
+                epochRetention = 8u,
+                outletRegistrationPolicy = OutletRegistrationPolicy(rules = emptyList()),
                 memoryScope = MemoryScope.EPHEMERAL,
                 ttlSeconds = 0uL,
                 promotable = false,

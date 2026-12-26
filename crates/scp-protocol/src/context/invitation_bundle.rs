@@ -761,9 +761,14 @@ mod tests {
         // `consequence_config` and `sybil_policy` and carried
         // `allow_automatic_access_revocation` as its own member (spec 05
         // §5.12.3.5).
+        // Regenerated again when `ContextParams` gained
+        // `outlet_registration_policy`, `extensions`, `stream_seal_idle_secs`,
+        // `stream_max_duration_secs`, `epoch_retention`,
+        // `context_metadata_key`, `predecessor_root` and `parents` (spec 05
+        // §5.12.3.5).
         assert_eq!(
             hex::encode(hash),
-            "9a9286bc0c42aab85e1e483a3af8f2d5fff66f5c7363bdea89ffab59975313a6",
+            "e861f2f7ace46106e4ec7563083ab967795691dca5bbdbe7fe35be5a200b36cc",
             "invitation bundle signing-hash KAT"
         );
     }

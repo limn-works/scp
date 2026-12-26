@@ -990,6 +990,16 @@ fn params_identifiers<'a>(params: &'a ContextParams, out: &mut Found<'a>) {
         max_concurrent_inbound_streams_per_origin_invoker: _,
         max_concurrent_inbound_streams_per_outlet: _,
         pseudonym_rotation: _,
+        // `operator_not_in` holds `scp_did::Identifier` values, which
+        // parse in the §3.1 form already.
+        outlet_registration_policy: _,
+        extensions: _,
+        stream_seal_idle_secs: _,
+        stream_max_duration_secs: _,
+        epoch_retention: _,
+        context_metadata_key: _,
+        predecessor_root: _,
+        parents: _,
     } = params;
     match governance {
         GovernanceModelConfig::SingleAdmin { admin_did } => out.push(("admin_did", admin_did)),
@@ -1009,8 +1019,11 @@ fn params_identifiers<'a>(params: &'a ContextParams, out: &mut Found<'a>) {
             out.push(("did", did));
         }
     }
-    for registration in outlets {
-        registration_identifiers(registration, out);
+    for header in outlets {
+        out.push(("operator_did", header.operator_did()));
+        if let Some(cost) = header.cost() {
+            out.push(("payee", &cost.payee));
+        }
     }
     if let Some(policy) = economic_policy {
         economic_policy_identifiers(policy, out);

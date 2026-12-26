@@ -13426,10 +13426,7 @@ impl Supervisor {
         // intervention on a persistently-flapping pair) is a future hardening;
         // today the recreate is unconditional but now observable.
         let crash_window = self.begin_bootstrap_window(&context_id);
-        let params = scp_protocol::context::templates::template_params(
-            &scp_protocol::context::TemplateId::BilateralPersistent,
-            local_did,
-        );
+        let params = scp_protocol::context::templates::standing_pair_params(local_did);
         let (create_result, first_state) = match self.build_actor_deps(local_did).await {
             Ok(deps) => {
                 // A recreate that fails puts back what it wrote (ADR-029

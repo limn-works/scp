@@ -798,6 +798,8 @@ describe("typed capability requirements at the SCP boundary", () => {
         creator,
         JSON.stringify({
           governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read"],
           capabilityRequirements: typed,
         }),
@@ -810,6 +812,8 @@ describe("typed capability requirements at the SCP boundary", () => {
     // Params without requirements reach the bridge unchanged.
     const plain = JSON.stringify({
       governance: { model: "single_admin" },
+      epochRetention: 8,
+      outletRegistrationPolicy: { rules: [] },
       ceiling: ["messages:read"],
     });
     await scp.contextCreate(creator, plain).catch(() => undefined);
@@ -859,6 +863,8 @@ describe("typed capability requirements at the SCP boundary", () => {
           creator,
           JSON.stringify({
             governance: { model: "single_admin" },
+            epochRetention: 8,
+            outletRegistrationPolicy: { rules: [] },
             ceiling: ["messages:read"],
             capabilityRequirements,
           }),

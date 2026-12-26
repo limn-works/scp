@@ -1761,9 +1761,9 @@ pub async fn execute_register_outlet(
     // registration `register_outlet` would have refused: a Query outlet
     // declaring a cost (§5.4.2), a malformed JSON Schema, a pair of schemas
     // under the §6.2/§9.2.1 specificity floor, or an operator DID that is not a
-    // DID. `state::validate_genesis_outlets` calls the same protocol function on
-    // the genesis declaration, so the two install paths admit exactly the same
-    // registrations (GitHub #2250).
+    // DID. `state::validate_outlet_registry_set` calls the same protocol
+    // function on imported and restored sets, so every install path admits
+    // exactly the same registrations (GitHub #2250).
     registration.validate_registrable().map_err(|e| {
         ContextError::InvalidState(format!(
             "outlet {:?} is not a registrable OutletRegistrationTerms: {e}",

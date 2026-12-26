@@ -2299,6 +2299,8 @@ mod tests {
             // execute_establish_outlet_interface's ceiling check).
             let params_a = serde_json::json!({
                 "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
                 "ceiling": [
                     "governance:propose",
                     "outlet:interface",
@@ -2319,6 +2321,8 @@ mod tests {
             // governance state (the saga's Prepare-B reads it from there).
             let params_b = serde_json::json!({
                 "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
                 "ceiling": ["governance:propose", "outlet:register"],
                 "memoryScope": "ephemeral",
             })
@@ -2468,6 +2472,8 @@ mod tests {
         ) -> crate::context::NapiContextHandle {
             let params = serde_json::json!({
                 "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
                 "ceiling": [
                     "governance:propose",
                     "outlet:interface",

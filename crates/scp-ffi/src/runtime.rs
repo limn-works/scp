@@ -2561,6 +2561,20 @@ pub(crate) fn single_admin_governance_for_test(
     governance
 }
 
+/// Sets the two members every creation dict requires and no default fills:
+/// `epoch_retention` (spec 05 §5.16.2 item 11) and an empty
+/// `outlet_registration_policy` (§5.4).
+#[cfg(test)]
+pub(crate) fn set_creation_members_for_test(
+    params: &pyo3::Bound<'_, pyo3::types::PyDict>,
+) -> pyo3::PyResult<()> {
+    use pyo3::types::PyDictMethods as _;
+    let policy = pyo3::types::PyDict::new(params.py());
+    policy.set_item("rules", pyo3::types::PyList::empty(params.py()))?;
+    params.set_item("epoch_retention", 8)?;
+    params.set_item("outlet_registration_policy", policy)
+}
+
 #[cfg(test)]
 #[allow(clippy::panic)] // A broken test fixture panics; production paths keep the deny.
 pub(crate) fn create_supervisor_context_for_test(

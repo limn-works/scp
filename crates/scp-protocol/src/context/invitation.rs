@@ -346,13 +346,23 @@ mod tests {
     }
 
     fn bilateral_ephemeral_params(ttl: Duration) -> ContextParams {
-        let mut params = ContextParams::from_template(TemplateId::BilateralEphemeral, &creator());
+        let mut params = ContextParams::from_template(
+            TemplateId::BilateralEphemeral,
+            &creator(),
+            ContextParams::TEST_EPOCH_RETENTION,
+            ContextParams::TEST_METADATA_KEY,
+        );
         params.ttl = Some(ttl);
         params
     }
 
     fn bilateral_persistent_params() -> ContextParams {
-        ContextParams::from_template(TemplateId::BilateralPersistent, &creator())
+        ContextParams::from_template(
+            TemplateId::BilateralPersistent,
+            &creator(),
+            ContextParams::TEST_EPOCH_RETENTION,
+            ContextParams::TEST_METADATA_KEY,
+        )
     }
 
     fn alice() -> DID {
@@ -967,7 +977,12 @@ mod tests {
     fn outlet_capabilities_block_auto_accept() {
         // Coordination template includes OutletCallAll -- auto-accept should
         // not apply even if policy matches.
-        let mut params = ContextParams::from_template(TemplateId::Coordination, &creator());
+        let mut params = ContextParams::from_template(
+            TemplateId::Coordination,
+            &creator(),
+            ContextParams::TEST_EPOCH_RETENTION,
+            ContextParams::TEST_METADATA_KEY,
+        );
         params.ttl = Some(Duration::from_mins(5));
         let policy = AutoAcceptPolicy {
             template: TemplateId::Coordination,

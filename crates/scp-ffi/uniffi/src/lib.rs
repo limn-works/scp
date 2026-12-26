@@ -126,8 +126,15 @@ pub use bridge::{
     McpServerConfig,
     MemoryScope,
     Message,
+    OutletApproval,
+    OutletChange,
     OutletDefinition,
+    OutletField,
     OutletKind,
+    OutletPriceFloor,
+    OutletReadArea,
+    OutletRegistrationPolicy,
+    OutletRegistrationRule,
     OutletVerificationResult,
     Proof,
     ScpError,
@@ -1325,6 +1332,10 @@ mod tests {
             allow_automatic_access_revocation: false,
             capability_requirements_json: None,
             pseudonym_rotation: None,
+            epoch_retention: 1,
+            outlet_registration_policy: crate::bridge::OutletRegistrationPolicy {
+                rules: Vec::new(),
+            },
         };
 
         let handle = rt
@@ -1388,6 +1399,10 @@ mod tests {
             allow_automatic_access_revocation: false,
             capability_requirements_json: None,
             pseudonym_rotation: None,
+            epoch_retention: 1,
+            outlet_registration_policy: crate::bridge::OutletRegistrationPolicy {
+                rules: Vec::new(),
+            },
         };
 
         let handle = rt

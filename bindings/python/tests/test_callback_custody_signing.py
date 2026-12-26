@@ -30,6 +30,7 @@ try:
 except Exception as _exc:
     pytest.skip(skip_reason_if_extension_absent(_exc), allow_module_level=True)
 
+from scp_sdk.outlets import OutletRegistrationPolicy
 from tests.test_identity_create_with_custody import _FakeKeychain
 
 
@@ -44,6 +45,8 @@ _GOVERNANCE_PARAMS = {
     "ceiling": ["governance:propose", "member:ban", "messages:read", "messages:write"],
     "memory_scope": "ephemeral",
     "governance": {"model": "single_admin"},
+    "epoch_retention": 8,
+    "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
 }
 
 # Every bridge call must finish well inside the 30-second signing budget.
@@ -110,6 +113,8 @@ async def test_governance_propose_signs_through_a_python_provider(scp) -> None:
 # envelope without a relay.
 _BROADCAST_PARAMS = {
     "governance": {"model": "single_admin"},
+    "epoch_retention": 8,
+    "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
     "ceiling": ["messages:read", "messages:write"],
     "memory_scope": "full",
     "mode": "broadcast",

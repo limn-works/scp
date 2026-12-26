@@ -895,16 +895,16 @@ fn validate_economic_policy_strings(
 /// Validates user-controlled string fields inside a [`ContextParams`](scp_protocol::context::ContextParams).
 ///
 /// Checks role names in role definitions and payment adapter refs in
-/// economic policy. Outlet registration names/descriptions are also validated.
+/// economic policy. Each genesis outlet header's name is also validated; a
+/// header carries its description as a hash only.
 fn validate_context_params_strings(
     params: &scp_protocol::context::params::ContextParams,
 ) -> Result<(), ValidationError> {
     for role_def in &params.roles {
         validate_role_name(&role_def.name)?;
     }
-    for outlet_reg in &params.outlets {
-        validate_outlet_name(&outlet_reg.name)?;
-        validate_governance_reason(&outlet_reg.description)?;
+    for header in &params.outlets {
+        validate_outlet_name(header.name())?;
     }
     if let Some(policy) = &params.economic_policy {
         validate_economic_policy_strings(policy)?;

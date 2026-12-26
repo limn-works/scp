@@ -1605,6 +1605,7 @@ mod tests {
                     crate::runtime::single_admin_governance_for_test(py),
                 )
                 .unwrap();
+            crate::runtime::set_creation_members_for_test(&params).unwrap();
             scp.context_create(py, &did, &params)
                 .expect("context_create must succeed");
             let core = &scp.inner.core;

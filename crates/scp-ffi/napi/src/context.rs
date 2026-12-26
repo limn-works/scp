@@ -715,6 +715,41 @@ fn parse_context_params(params_json: &str, creator: &DID) -> napi::Result<Parsed
 
     let pseudonym_rotation = parse_pseudonym_rotation(&params["pseudonymRotation"])?;
 
+    // The two members a create call must name and no default fills (spec 05
+    // §5.16.2 item 11, §5.4): `epochRetention`, an integer from 1 to
+    // 2^32−1, and `outletRegistrationPolicy`, an object in the policy's wire
+    // form `{ rules: [...] }`. Absent, null, or malformed is SCP-VALID-7000.
+    let refused = |e: scp_ffi_common::context_params::ContextParamsError| {
+        NapiError::from(ScpNapiError::Validation {
+            message: e.to_string(),
+            code: e.code().to_owned(),
+        })
+    };
+    let retention = match &params["epochRetention"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::Number(n) => Some(n.as_i64().ok_or_else(|| {
+            NapiError::from(ScpNapiError::Validation {
+                message: format!("epochRetention must be an integer, got {n}"),
+                code: codes::VALID_7000.to_owned(),
+            })
+        })?),
+        other => {
+            return Err(NapiError::from(ScpNapiError::Validation {
+                message: format!("epochRetention must be an integer, got {other}"),
+                code: codes::VALID_7000.to_owned(),
+            }));
+        }
+    };
+    let epoch_retention =
+        scp_ffi_common::context_params::parse_epoch_retention(retention).map_err(refused)?;
+    let policy = match &params["outletRegistrationPolicy"] {
+        serde_json::Value::Null => None,
+        other => Some(other),
+    };
+    let outlet_registration_policy =
+        scp_ffi_common::context_params::parse_outlet_registration_policy(policy)
+            .map_err(refused)?;
+
     // Delegate to the shared context-params builder (#1447). All parsing,
     // validation, and ContextParams construction happens in scp-ffi-common.
     let common = scp_ffi_common::context_params::CommonContextParams {
@@ -734,6 +769,8 @@ fn parse_context_params(params_json: &str, creator: &DID) -> napi::Result<Parsed
         consequence_rules_json,
         allow_automatic_access_revocation,
         pseudonym_rotation,
+        epoch_retention,
+        outlet_registration_policy,
         // Named so a new common field does not compile until this bridge
         // reads it.
         roles: Vec::new(),
@@ -5351,20 +5388,32 @@ pub fn metadata_record_from_json(json_str: String) -> napi::Result<String> {
 ///
 /// `creator_did` is the creator the params are for: every template governs
 /// under `SingleAdmin`, whose admin at creation is the creator (spec 05
-/// §5.13.3).
+/// §5.13.3). `epoch_retention` is the one member a template leaves to the
+/// caller (spec 05 §5.12.1); a zero is `SCP-VALID-7000`. The returned record
+/// holds no `context_metadata_key`: the creator draws it at creation.
 #[napi(js_name = "templateGetParams")]
-pub fn template_get_params(template_id: String, creator_did: String) -> napi::Result<String> {
-    use scp_core::context::templates::template_params;
-
+pub fn template_get_params(
+    template_id: String,
+    creator_did: String,
+    epoch_retention: u32,
+) -> napi::Result<String> {
     let tid = parse_template_id_napi(&template_id)?;
     validate_did(&creator_did).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
-    let params = template_params(&tid, &DID(creator_did));
-    serde_json::to_string(&params).map_err(|e| {
-        NapiError::from(ScpNapiError::Validation {
-            message: format!("failed to serialize template params: {e}"),
-            code: codes::VALID_7001.to_owned(),
+    let retention =
+        scp_ffi_common::context_params::parse_epoch_retention(Some(i64::from(epoch_retention)))
+            .map_err(|e| {
+                NapiError::from(ScpNapiError::Validation {
+                    message: e.to_string(),
+                    code: e.code().to_owned(),
+                })
+            })?;
+    scp_ffi_common::context_params::template_record_json(&tid, &DID(creator_did), retention)
+        .map_err(|message| {
+            NapiError::from(ScpNapiError::Validation {
+                message,
+                code: codes::VALID_7001.to_owned(),
+            })
         })
-    })
 }
 
 /// Pure protocol helper — validates `ContextParams` JSON against template constraints.
@@ -5375,13 +5424,14 @@ pub fn template_get_params(template_id: String, creator_did: String) -> napi::Re
 pub fn validate_against_template(params_json: String) -> napi::Result<Option<String>> {
     use scp_core::context::templates::validate_against_template;
 
-    let params: scp_core::context::ContextParams =
-        serde_json::from_str(&params_json).map_err(|e| {
+    let params = scp_ffi_common::context_params::params_from_record_json(&params_json).map_err(
+        |message| {
             NapiError::from(ScpNapiError::Validation {
-                message: format!("invalid ContextParams JSON: {e}"),
+                message,
                 code: codes::VALID_7001.to_owned(),
             })
-        })?;
+        },
+    )?;
 
     match validate_against_template(&params) {
         Ok(()) => Ok(None),
@@ -5397,13 +5447,14 @@ pub fn validate_against_template(params_json: String) -> napi::Result<Option<Str
 pub fn validate_context_params(params_json: String) -> napi::Result<Option<String>> {
     use scp_core::context::templates::validate_context_params;
 
-    let params: scp_core::context::ContextParams =
-        serde_json::from_str(&params_json).map_err(|e| {
+    let params = scp_ffi_common::context_params::params_from_record_json(&params_json).map_err(
+        |message| {
             NapiError::from(ScpNapiError::Validation {
-                message: format!("invalid ContextParams JSON: {e}"),
+                message,
                 code: codes::VALID_7001.to_owned(),
             })
-        })?;
+        },
+    )?;
 
     match validate_context_params(&params) {
         Ok(()) => Ok(None),
@@ -6550,6 +6601,8 @@ mod tests {
         let params_json = serde_json::json!({
             "mode": "encrypted",
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "member:invite"],
             "memoryScope": "ephemeral",
         })
@@ -8041,7 +8094,7 @@ mod tests {
         let handle = super::context_create_on(
             &bi,
             &owner,
-            r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"ceiling":["messages:read"]}"#.to_owned(),
+            r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:read"]}"#.to_owned(),
         )
         .await
         .expect("context_create should succeed");
@@ -8082,7 +8135,7 @@ mod tests {
         let create = super::context_create_on(
             &bi,
             &owner,
-            r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"ceiling":["messages:read"]}"#.to_owned(),
+            r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:read"]}"#.to_owned(),
         )
         .await
         .err()
@@ -8117,11 +8170,11 @@ mod tests {
         for (params_json, code) in [
             (r#"{"memoryScope":"ephemeral"}"#, codes::VALID_7004),
             (
-                r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"ceiling":null}"#,
+                r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":null}"#,
                 codes::VALID_7004,
             ),
             (
-                r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"ceiling":[]}"#,
+                r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":[]}"#,
                 codes::VALID_7005,
             ),
         ] {
@@ -8139,7 +8192,7 @@ mod tests {
         let handle = super::context_create_on(
             &bi,
             &owner,
-            r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"ceiling":["messages:write"]}"#.to_owned(),
+            r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"]}"#.to_owned(),
         )
         .await
         .expect("a non-empty ceiling creates the context");
@@ -8212,7 +8265,7 @@ mod tests {
     #[test]
     fn parse_context_params_rejects_a_null_ceiling() {
         assert_ceiling_required(
-            r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"ceiling":null}"#,
+            r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":null}"#,
             codes::VALID_7004,
             "`ceiling` is null",
         );
@@ -8223,7 +8276,7 @@ mod tests {
     #[test]
     fn parse_context_params_rejects_an_empty_ceiling() {
         assert_ceiling_required(
-            r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"ceiling":[]}"#,
+            r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":[]}"#,
             codes::VALID_7005,
             "`ceiling` is an empty list",
         );
@@ -8233,7 +8286,7 @@ mod tests {
     #[test]
     fn parse_context_params_keeps_a_supplied_ceiling_as_written() {
         let actual = parsed_ceiling_names(
-            r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"ceiling":["messages:write"]}"#,
+            r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"]}"#,
         );
         assert_eq!(
             actual,
@@ -8246,7 +8299,7 @@ mod tests {
     /// reading it as absent.
     #[test]
     fn parse_context_params_rejects_a_non_array_ceiling() {
-        let err = super::parse_context_params(r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"ceiling":"messages:write"}"#, &scp_did::DID::from("did:dht:creator"))
+        let err = super::parse_context_params(r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":"messages:write"}"#, &scp_did::DID::from("did:dht:creator"))
             .err()
             .expect("a string ceiling must not parse");
         assert!(
@@ -8266,7 +8319,7 @@ mod tests {
     #[test]
     fn parse_context_params_rejects_a_non_string_ceiling_entry() {
         let err =
-            super::parse_context_params(r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"ceiling":["messages:write",7]}"#, &scp_did::DID::from("did:dht:creator"))
+            super::parse_context_params(r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write",7]}"#, &scp_did::DID::from("did:dht:creator"))
                 .err()
                 .expect("a numeric ceiling entry must not parse");
         assert!(
@@ -8310,7 +8363,7 @@ mod tests {
         }
         assert_eq!(
             parsed_ceiling_names(
-                r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"]}"#
+                r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"]}"#
             ),
             std::iter::once("messages:write".to_owned()).collect::<std::collections::HashSet<_>>()
         );
@@ -8328,18 +8381,20 @@ mod tests {
                 .map_err(|e| e.reason.clone())
         };
         assert_eq!(
-            rotation(r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"]}"#),
-            Ok(None)
-        );
-        assert_eq!(
             rotation(
-                r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"],"pseudonymRotation":null}"#
+                r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"]}"#
             ),
             Ok(None)
         );
         assert_eq!(
             rotation(
-                r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":3600,"onMembershipChange":false}}"#
+                r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"],"pseudonymRotation":null}"#
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            rotation(
+                r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":3600,"onMembershipChange":false}}"#
             ),
             Ok(Some(scp_core::context::PseudonymRotationPolicy {
                 interval_secs: Some(3600),
@@ -8348,7 +8403,7 @@ mod tests {
         );
         assert_eq!(
             rotation(
-                r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"],"pseudonymRotation":{"onMembershipChange":true}}"#
+                r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"],"pseudonymRotation":{"onMembershipChange":true}}"#
             ),
             Ok(Some(scp_core::context::PseudonymRotationPolicy {
                 interval_secs: None,
@@ -8356,12 +8411,12 @@ mod tests {
             }))
         );
         for bad in [
-            r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"],"pseudonymRotation":true}"#,
-            r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":3600}}"#,
-            r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSec":3600,"onMembershipChange":false}}"#,
-            r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":-1,"onMembershipChange":true}}"#,
-            r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"],"pseudonymRotation":{"onMembershipChange":false}}"#,
-            r#"{"governance":{"model":"single_admin"},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":599,"onMembershipChange":true}}"#,
+            r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"],"pseudonymRotation":true}"#,
+            r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":3600}}"#,
+            r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSec":3600,"onMembershipChange":false}}"#,
+            r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":-1,"onMembershipChange":true}}"#,
+            r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"],"pseudonymRotation":{"onMembershipChange":false}}"#,
+            r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":599,"onMembershipChange":true}}"#,
         ] {
             let reason = rotation(bad).expect_err(bad);
             assert!(
@@ -8422,6 +8477,8 @@ mod tests {
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "messages:write", "context:close"],
             "memoryScope": "ephemeral",
         })
@@ -8753,6 +8810,8 @@ mod tests {
 
         let params_json = serde_json::json!({
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "messages:write"],
             "ceilingPolicy": "immutable",
             "memoryScope": "ephemeral",
@@ -8805,6 +8864,8 @@ mod tests {
 
         let params_json = serde_json::json!({
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read"],
             "memoryScope": "ephemeral",
             // allowAutomaticAccessRevocation omitted -> false -> RevokeAccess illegal.
@@ -8844,6 +8905,8 @@ mod tests {
 
         let params_json = serde_json::json!({
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read"],
             "memoryScope": "ephemeral",
         })
@@ -8886,6 +8949,8 @@ mod tests {
 
         let params_json = serde_json::json!({
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read"],
             "memoryScope": "ephemeral",
         })
@@ -8938,6 +9003,8 @@ mod tests {
         let params_json = serde_json::json!({
             "mode": "encrypted",
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read"],
             "memoryScope": "ephemeral",
         })
@@ -8990,6 +9057,8 @@ mod tests {
         let enc_params = serde_json::json!({
             "mode": "encrypted",
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read"],
             "memoryScope": "ephemeral",
         })
@@ -9004,6 +9073,8 @@ mod tests {
         let bcast_params = serde_json::json!({
             "mode": "broadcast",
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read"],
             "memoryScope": "full",
         })
@@ -9238,6 +9309,8 @@ mod tests {
             // `context:close` is required so the creator can close the context
             // before reimport (import_context needs a terminal state).
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "messages:write", "context:close"],
             "memoryScope": "ephemeral",
         })
@@ -9287,6 +9360,8 @@ mod tests {
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "context:close"],
             "memoryScope": "ephemeral",
         })
@@ -9329,6 +9404,8 @@ mod tests {
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "messages:write", "governance:propose", "member:ban"],
             "memoryScope": "ephemeral",
         })
@@ -9379,6 +9456,8 @@ mod tests {
 
         let params_json = serde_json::json!({
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "context:close"],
             "memoryScope": "ephemeral",
         })
@@ -9746,6 +9825,8 @@ mod tests {
         let params = serde_json::json!({
             "mode": "broadcast",
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read"],
             "memoryScope": "full",
         })
@@ -10507,6 +10588,8 @@ mod tests {
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "messages:write"],
             "memoryScope": "full",
         })
@@ -10578,6 +10661,8 @@ mod tests {
         let did = identity.inner.did.clone();
         let params_json = serde_json::json!({
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "messages:write"],
             "memoryScope": "full",
         })
@@ -10653,6 +10738,8 @@ mod tests {
         let did = identity.inner.did.clone();
         let params_json = serde_json::json!({
             "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "messages:write"],
             "memoryScope": "full",
         })
@@ -10825,6 +10912,8 @@ mod tests {
                 .expect("identity_create should succeed");
             let params_json = serde_json::json!({
                 "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
                 "ceiling": ["messages:read", "messages:write"],
                 "memoryScope": "full",
             })

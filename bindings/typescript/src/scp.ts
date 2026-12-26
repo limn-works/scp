@@ -3216,13 +3216,17 @@ export class SCP {
    * The JSON params a context created from `templateId` by `creatorDid`
    * would carry. A template's governance is `SingleAdmin` with the creator
    * as admin (spec 05 §5.13.3), so the params name `creatorDid`.
+   * `epochRetention` is the one member a template leaves to the creator
+   * (spec 05 §5.12.1), an integer from 1 to 2^32−1. The returned record
+   * holds no `context_metadata_key`: the creator draws it at creation.
    *
-   * @throws {ValidationError} for an unknown template or a malformed DID.
+   * @throws {ValidationError} for an unknown template, a malformed DID, or
+   *   an `epochRetention` of 0 (`SCP-VALID-7000`).
    */
-  templateGetParams(templateId: string, creatorDid: string): string {
-    const fn = nativeFreeFn<(t: string, c: string) => string>("templateGetParams");
+  templateGetParams(templateId: string, creatorDid: string, epochRetention: number): string {
+    const fn = nativeFreeFn<(t: string, c: string, e: number) => string>("templateGetParams");
     try {
-      return fn(templateId, creatorDid);
+      return fn(templateId, creatorDid, epochRetention);
     } catch (err) {
       throw mapBridgeError(err);
     }

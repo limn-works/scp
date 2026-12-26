@@ -50,6 +50,12 @@ use scp_sqlite_pools::ConnectionFence;
 use crate::config::{DhtMode, IdentitySource, NatSlot, Node, NodeConfig, Reach, TlsMode};
 use crate::{ApplicationNode, NodeError, PublicSurface, projection};
 
+/// The site context's `epoch_retention` (spec 05 §5.16.2 item 11). The node
+/// creates the site alone, so it fixes the value: 8, the value spec 05's own
+/// `ContextParams` example uses, above the 2 past epochs the shipped MLS
+/// configuration keeps.
+const SITE_EPOCH_RETENTION: std::num::NonZeroU32 = std::num::NonZeroU32::MIN.saturating_add(7);
+
 /// A single static asset to publish: HTTP path, content type, and body bytes.
 ///
 /// `path` is a site-absolute path such as `/index.html`; `content_type` is the
@@ -593,6 +599,15 @@ impl SelfHostDeployer {
                 max_concurrent_inbound_streams_per_origin_invoker: scp_protocol::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
                 max_concurrent_inbound_streams_per_outlet: scp_protocol::context::params::default_max_concurrent_inbound_streams_per_outlet(),
                 pseudonym_rotation: None,
+                outlet_registration_policy: scp_protocol::context::outlets::OutletRegistrationPolicy::empty(),
+                extensions: Vec::new(),
+                stream_seal_idle_secs: scp_protocol::context::params::default_stream_seal_idle_secs(),
+                stream_max_duration_secs: scp_protocol::context::params::default_stream_max_duration_secs(),
+                epoch_retention: SITE_EPOCH_RETENTION,
+                // The creator draws the key (spec 05 §5.12.3).
+                context_metadata_key: scp_protocol::context::params::ContextMetadataKey::random(),
+                predecessor_root: None,
+                parents: Vec::new(),
             };
             // The node's own relay hosts the site's context (§5.12.3.1): the
             // public URL it publishes in its DID document, not the loopback

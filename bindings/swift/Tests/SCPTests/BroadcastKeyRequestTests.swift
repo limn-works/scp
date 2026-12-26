@@ -49,6 +49,8 @@ final class BroadcastKeyRequestTests: XCTestCase {
             ceiling: ["messages:read"],
             ceilingPolicy: .immutable,
             governance: .singleAdmin,
+            epochRetention: 8,
+            outletRegistrationPolicy: OutletRegistrationPolicy(rules: []),
             memoryScope: .full,
             ttlSeconds: 3600,
             promotable: false,
