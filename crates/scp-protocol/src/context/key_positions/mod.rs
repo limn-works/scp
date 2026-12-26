@@ -39,6 +39,7 @@
 mod advance;
 mod apply;
 mod classes;
+mod entry;
 mod error;
 mod merge;
 mod position;
@@ -55,9 +56,12 @@ use sha2::{Digest, Sha256};
 
 pub use advance::KeyHistoryAdvance;
 pub use classes::{CommitClassError, CommitContents, Forbidden};
+pub use entry::{
+    Adder, LeafEntry, LeafEntryVerdict, LeafRole, LeafSite, ReplacedLeaf, check_leaf_entry,
+};
 pub use error::{
     AdvanceDecodeError, AdvanceTooLarge, EpochTreeError, IntegerField, KeyAdvanceError,
-    KeyMergeError, SeatError,
+    KeyMergeError, LeafEntryError, SeatError,
 };
 pub use position::{KeyPosition, PositionShape, RecoveredAt, Reseat};
 pub use standing::{AttestedKey, LeafStanding, StaleCause, installing_sequence};
@@ -85,6 +89,11 @@ pub const MAX_PENDING_POSITIONS: usize = 13;
 /// The epochs a staged position stays pending after `pending_since`
 /// (§9.18.17).
 pub const MAX_STAGED_EPOCHS: u64 = 64;
+
+/// The most leaves one identity holds after an Add, a reset re-add, a
+/// re-seat or an own-device Commit, whatever their standing (§9.7.1, "The
+/// leaf count"; §9.18.17).
+pub const MAX_LEAVES_PER_IDENTITY: usize = 10;
 
 /// One position and the chain bytes this member keeps for it.
 #[derive(Debug, Clone, PartialEq, Eq)]

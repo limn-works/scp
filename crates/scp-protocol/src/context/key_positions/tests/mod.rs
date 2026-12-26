@@ -16,6 +16,7 @@
 
 mod advance;
 mod classes;
+mod entry;
 mod merge;
 mod pending;
 mod signatures;
@@ -33,9 +34,9 @@ use scp_event_log::payload::{
 use scp_event_log::{EventPayload, EventType};
 
 use super::{
-    AttestedKey, CommitContents, Entry, EpochTree, KeyAdvanceError, KeyHistoryAdvance,
-    KeyMergeError, KeyPosition, KeyPositionCommit, KeyPositionMerge, KeyPositions, LeafStanding,
-    SeatError,
+    Adder, AttestedKey, CommitContents, Entry, EpochTree, KeyAdvanceError, KeyHistoryAdvance,
+    KeyMergeError, KeyPosition, KeyPositionCommit, KeyPositionMerge, KeyPositions, LeafEntry,
+    LeafEntryError, LeafEntryVerdict, LeafStanding, SeatError, check_leaf_entry,
 };
 use crate::context::governance::state::{GenesisGovernance, GovernanceState};
 use crate::context::governance::wire::{GovernanceBody, encode_action};
@@ -683,6 +684,95 @@ impl Receivers {
             first,
             self.second.leaf_standing(key, tree, epoch),
             "the two receivers judge the leaf differently"
+        );
+        first
+    }
+}
+
+/// The sending-epoch tree and governance state of a Commit, from which an
+/// Add's [`Adder`] borrows.
+struct AdderFixture {
+    tree: EpochTree,
+    governance: GovernanceState,
+}
+
+impl AdderFixture {
+    /// The fixture of `commit`, whose committer sits at leaf index 1.
+    fn of(commit: &Commit) -> TestResult<Self> {
+        Ok(Self {
+            tree: tree_of(commit.committer, &commit.holders),
+            governance: governance(commit.committer, commit.grant)?,
+        })
+    }
+
+    /// The Add's adder: the committer at leaf index 1.
+    const fn adder(&self) -> Adder<'_> {
+        Adder {
+            sending_tree: &self.tree,
+            sender_leaf_index: 1,
+            governance: &self.governance,
+        }
+    }
+}
+
+impl Receivers {
+    /// Seats `identifier` by an Add committed by [`committer`] with
+    /// `grant`, and returns that Commit.
+    fn seat_as(&mut self, identifier: &Identifier, grant: Grant) -> TestResult<Commit> {
+        let commit = Commit {
+            grant,
+            ..self.seat_commit(identifier)
+        };
+        let subject = *identifier;
+        let leaves = move |_: &[KeyPositionRecordedPayload], _: Identifier| {
+            Ok(vec![membership_leaf(
+                EventType::MemberJoined,
+                1,
+                &subject,
+                "plain",
+            )?])
+        };
+        match self.run(&commit, &leaves)? {
+            Ok(_) => Ok(commit),
+            Err(refusal) => Err(format!("the seat is refused: {refusal:?}").into()),
+        }
+    }
+
+    /// The index of `identifier`'s last leaf in the tree the last merged
+    /// Commit created.
+    fn last_leaf_of(&self, identifier: &Identifier) -> TestResult<u32> {
+        let members = self
+            .created_holders
+            .iter()
+            .filter(|holder| **holder != committer());
+        let position = members
+            .enumerate()
+            .filter(|(_, holder)| *holder == identifier)
+            .map(|(index, _)| index)
+            .last()
+            .ok_or("the identity holds no leaf")?;
+        Ok(u32::try_from(position)?.saturating_add(2))
+    }
+
+    /// The verdict both receivers give `entry` in the epoch and tree the
+    /// last merged Commit created. Asserts that the two agree.
+    fn entry(&self, entry: LeafEntry<'_>) -> Result<LeafEntryVerdict, LeafEntryError> {
+        self.entry_in(entry, &self.created_tree(), self.created_epoch)
+    }
+
+    /// The verdict both receivers give `entry` in `epoch`, whose tree is
+    /// `tree`. Asserts that the two agree.
+    fn entry_in(
+        &self,
+        entry: LeafEntry<'_>,
+        tree: &EpochTree,
+        epoch: u64,
+    ) -> Result<LeafEntryVerdict, LeafEntryError> {
+        let first = check_leaf_entry(&self.first, tree, entry, epoch);
+        assert_eq!(
+            first,
+            check_leaf_entry(&self.second, tree, entry, epoch),
+            "the two receivers check the leaf differently"
         );
         first
     }

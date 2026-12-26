@@ -18,7 +18,7 @@ use super::TestResult;
 const DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/context/key_positions");
 
 /// The files that define a leaf check or one of its inputs.
-const FILES: [&str; 1] = ["standing.rs"];
+const FILES: [&str; 2] = ["entry.rs", "standing.rs"];
 
 /// Name fragments of the capabilities a leaf check must not take: a
 /// resolver, an identity backend, a clock, a relay, a transport or a node
@@ -114,16 +114,11 @@ fn refusals(source: &str) -> TestResult<Vec<String>> {
 
 #[test]
 fn no_leaf_check_takes_a_resolver_clock_relay_or_node_client() -> TestResult {
-    let mut checked_functions = 0;
     for name in FILES {
         let source = std::fs::read_to_string(format!("{DIRECTORY}/{name}"))?;
+        assert!(source.contains("pub fn "), "{name} defines no leaf check");
         assert_eq!(refusals(&source)?, Vec::<String>::new(), "{name}");
-        checked_functions += source.matches("pub fn ").count();
     }
-    assert!(
-        checked_functions >= FILES.len() * 2,
-        "only {checked_functions} public functions were read"
-    );
     Ok(())
 }
 

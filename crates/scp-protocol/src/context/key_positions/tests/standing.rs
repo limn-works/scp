@@ -22,7 +22,7 @@ use super::{
 /// events at 5 to 8, K′ (`point(41)`) installed at 9, which drops K, a host
 /// event at 10, a `RootRecovery` at 11 that keeps K′ `Current`, and K″
 /// (`point(42)`) installed at 12.
-fn recovered_x() -> TestResult<Identity> {
+pub(super) fn recovered_x() -> TestResult<Identity> {
     identity_x(3)?
         .rotate(40)?
         .install_hosts(&[(60, 61)])?
@@ -37,7 +37,7 @@ fn recovered_x() -> TestResult<Identity> {
 
 /// Receivers holding X's events 0 to 10, X holding a leaf; then a member
 /// other than X commits the `RootRecovery` at 11 in epoch 2.
-fn recovery_recorded(x: &Identity) -> TestResult<Receivers> {
+pub(super) fn recovery_recorded(x: &Identity) -> TestResult<Receivers> {
     let mut receivers = Receivers::new()?;
     receivers.commit(&Commit::at(1, &[x.identifier], vec![body(x, 0, 11)?]))?;
     receivers.commit(&Commit::at(2, &[x.identifier], vec![body(x, 11, 12)?]))?;

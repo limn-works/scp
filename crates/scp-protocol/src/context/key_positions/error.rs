@@ -379,3 +379,57 @@ pub enum EpochTreeError {
         context_leaf_index: u32,
     },
 }
+
+/// Why [`super::check_leaf_entry`] rejects a placed leaf (§9.7.1,
+/// "Seating").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum LeafEntryError {
+    /// The created tree holds no leaf of the attested identity at the
+    /// leaf's index.
+    #[error("the created tree holds no leaf of the attested identity at index {leaf_index}")]
+    LeafNotInTree {
+        /// The leaf's index.
+        leaf_index: u32,
+    },
+    /// An Add's sender leaf index names no leaf of the sending-epoch tree.
+    #[error("the Add's sender leaf index {leaf_index} names no leaf")]
+    AdderNotInTree {
+        /// The sender leaf index.
+        leaf_index: u32,
+    },
+    /// A leaf naming `#host` sits at a member's index (§9.7.1, "The context
+    /// leaf").
+    #[error("a host-role leaf sits outside the context leaf index")]
+    HostOutsideContextLeaf,
+    /// A leaf naming `#active` sits at the context leaf index.
+    #[error("an active-role leaf sits at the context leaf index")]
+    ActiveAtContextLeaf,
+    /// The adder of an Add does not hold `member:invite` at the sending
+    /// epoch, suspension included (§9.7.1, "Checks before the leaf check":
+    /// "Its adder holds `member:invite`").
+    #[error("the adder does not hold member:invite")]
+    AdderWithoutMemberInvite,
+    /// The identity holds more than [`super::MAX_LEAVES_PER_IDENTITY`] leaves after
+    /// the Commit, whatever their standing (§9.7.1, "The leaf count").
+    #[error("the identity holds {after} leaves after the Commit")]
+    TooManyLeaves {
+        /// The identity's leaves in the created tree.
+        after: usize,
+    },
+    /// No position is recorded for the identity.
+    #[error("no key position is recorded for the identity")]
+    NoPosition,
+    /// The position still has `presented` tips at a site other than an Add,
+    /// the one site that seats them.
+    #[error("the position has presented tips and the leaf is not placed by an Add")]
+    PresentedOnNonAdd,
+    /// The position is Contested and the site adds a leaf.
+    #[error("the identity's position is Contested, so no leaf of it is added")]
+    ContestedAdd,
+    /// The position is Contested and the replacement names another key.
+    #[error("the identity's position is Contested, so a replacement keeps the replaced key")]
+    ContestedKeyChange,
+    /// The leaf is not current at the position after the Commit.
+    #[error("the leaf is not current at its identity's position: {0:?}")]
+    NotCurrent(super::StaleCause),
+}
