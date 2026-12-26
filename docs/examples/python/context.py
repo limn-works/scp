@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 
 from scp_sdk import SCP, Capability, CustodyType, MemoryScope, StorageConfig
+from scp_sdk.outlets import OutletRegistrationPolicy
 
 
 def node_storage(name: str) -> StorageConfig:
@@ -64,7 +65,9 @@ async def main() -> None:
                     Capability.GOVERNANCE_PROPOSE.value,
                 ],
                 "memory_scope": MemoryScope.EPHEMERAL.value,
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
             },
         )
         print()

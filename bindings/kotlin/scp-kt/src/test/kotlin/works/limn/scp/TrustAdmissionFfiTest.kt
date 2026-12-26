@@ -24,8 +24,9 @@ import org.junit.jupiter.api.assertDoesNotThrow
 import org.junit.jupiter.api.assertThrows
 import uniffi.scp.CeilingPolicy
 import uniffi.scp.ContextMode
-import uniffi.scp.GovernanceModel
+import uniffi.scp.GovernancePolicy
 import uniffi.scp.MemoryScope
+import uniffi.scp.OutletRegistrationPolicy
 import uniffi.scp.ScpException
 import uniffi.scp.StorageConfig
 import works.limn.scp.bridge.CoroutineBridge
@@ -64,12 +65,14 @@ class TrustAdmissionFfiTest {
                     mode = ContextMode.ENCRYPTED,
                     ceiling = listOf("messages:read", "messages:write"),
                     ceilingPolicy = CeilingPolicy.IMMUTABLE,
-                    governance = GovernanceModel.SINGLE_ADMIN,
+                    governance = GovernancePolicy.SingleAdmin,
+                    epochRetention = 8u,
+                    outletRegistrationPolicy = OutletRegistrationPolicy(rules = emptyList()),
                     memoryScope = MemoryScope.EPHEMERAL,
                     ttlSeconds = 3600uL,
                     promotable = false,
                     consequenceRules = null,
-                    consequenceConfig = null,
+                    allowAutomaticAccessRevocation = false,
                     capabilityRequirements = requirements,
                 ),
             ).contextId()

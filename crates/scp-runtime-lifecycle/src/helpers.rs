@@ -740,7 +740,7 @@ pub async fn close_context_with_key(
     // Gate: multi-admin models must use governance path (SCP-270, ADR-031).
     if !matches!(
         cell.handle.params().governance,
-        scp_protocol::context::params::GovernanceModel::SingleAdmin
+        scp_protocol::context::governance::GovernanceModelConfig::SingleAdmin { .. }
     ) {
         return Err(ContextError::PermissionDenied(
             "multi-admin contexts must close through governance \
@@ -927,7 +927,7 @@ pub async fn close_context_with_key(
 pub async fn join_context(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
-    handle: &ContextHandle,
+    context_id: &str,
     key_package: KeyPackage,
     spending_ucan: Option<&scp_protocol::crypto::ucan::UcanToken>,
     local_pseudonym: Option<[u8; 32]>,
@@ -941,15 +941,13 @@ pub async fn join_context(
     // before the next `.await` (NLL). The spending-nonce consume still routes
     // through `begin_class_s_conditional` / the deferred `ClassSCommitToken`
     // exactly as before — the keep-direction is unchanged.
-    let context_id = handle.context_id().to_owned();
+    let context_id = context_id.to_owned();
     let context_id_bytes = state::context_id_to_bytes(&context_id);
     let member_did = key_package.owner_did.clone();
 
     // Fast-fail: reject obviously incompatible versions before expensive
-    // crypto ops (MLS group join, sender key derivation). Looks up the
-    // stored context's params (not the caller-supplied handle params)
-    // so this check is authoritative even when the caller passes an
-    // ephemeral handle with default params (e.g. UniFFI bridge).
+    // crypto ops (MLS group join, sender key derivation), against the
+    // context's own params.
     cell.handle
         .params()
         .check_version_compatibility(scp_protocol::envelope::SCP_PROTOCOL_VERSION)?;
@@ -992,7 +990,7 @@ pub async fn join_context(
         }
     }
 
-    // Phase 1: state + sybil + economy enforcement against actor-owned
+    // Phase 1: state + economy enforcement against actor-owned
     // state. This happens BEFORE any crypto mutations so that a rejected
     // payment never grants MLS group access or sender keys.
     state::require_active(&cell.handle)?;
@@ -1003,17 +1001,6 @@ pub async fn join_context(
     cell.handle
         .params()
         .check_version_compatibility(scp_protocol::envelope::SCP_PROTOCOL_VERSION)?;
-
-    // M13: Sybil resistance check BEFORE economy enforcement so that
-    // a rejected sybil attacker doesn't consume budget. Fail-closed.
-    // Read-only: routed through `&*cell` (the shared sybil-policy + governance
-    // reads), dropped before the Class-C mutations below.
-    crate::logic::evaluate_sybil_resistance(
-        cell.handle.params().sybil_policy.as_ref(),
-        cell.governance(),
-        &member_did,
-        deps.clock.now_secs(),
-    )?;
 
     // Defense-in-depth hard rate limit on joins (Matrix-style token
     // bucket). On any subsequent failure we refund the token. Class-C:
@@ -1664,8 +1651,6 @@ fn rollback_join_economy_ticket(
 ///   breaks the ceiling-entry grammar (spec §5.3.1.1).
 /// - [`ContextCreationError::InvalidPseudonymRotationPolicy`] when
 ///   `params.pseudonym_rotation` fails the §9.10.4.1 validity criterion.
-/// - [`ContextCreationError::InvalidSybilPolicy`] when `params.sybil_policy`
-///   fails the §9.3.1 validity rules.
 /// - [`ContextCreationError::TemplateValidationFailed`] when
 ///   `params.projection_policy` is set on an encrypted context (§18.11.2.1)
 ///   or the params differ from their template.
@@ -1686,12 +1671,17 @@ fn rollback_join_economy_ticket(
 pub async fn create_context(
     deps: &ActorDeps,
     context_id: String,
-    params: ContextParams,
+    mut params: ContextParams,
     creator_did: DID,
     local_pseudonym: Option<[u8; 32]>,
     relay_urls: Vec<String>,
     first_state: &FirstStateRollback,
 ) -> Result<SpawnedContext, ContextCreationError> {
+    // Spec 05 §5.13.3: a policy's signers are in ascending order of their
+    // text forms' UTF-8 bytes. Creation writes them in that order, so the
+    // genesis params, the `governance_policy_hash` and every member's decode
+    // agree; a repeated signer stays repeated, for validation to refuse.
+    params.governance.sort_signers();
     // Every check that reads only `params` (construction.md M2's non-empty
     // ceiling, the §5.3.1.1 ceiling grammar, `min_protocol_version`, the
     // governance model, consequence rules, economic-policy metrics,
@@ -1723,7 +1713,7 @@ pub async fn create_context(
     let (handle, created_owned_crypto) = deps
         .create_context(
             context_id.clone(),
-            params.clone(),
+            params,
             scp_runtime_core::context::builder::ContextCreator {
                 did: creator_did.as_ref(),
                 wrapping_public_key: &wrapping_public_key,
@@ -1731,6 +1721,12 @@ pub async fn create_context(
             creation_timestamp_secs,
         )
         .await?;
+    // The builder encoded the caller's value once as `c` and the handle holds
+    // the parameters `c` parses to, the value every joiner and every restore
+    // reads (spec 05 §5.12.3.5). From here on the creator reads that value,
+    // never the caller's: the caller's lists in their written order, for one,
+    // are not the canonical order `c` holds.
+    let params = handle.params().clone();
     // The genesis role state of `params`: its ceiling, custom roles and
     // `Threshold` signer set (spec 05 §5.3.2 step 8, ADR-031 §6), the same
     // state a Welcome joiner builds and a restore derives its role definitions
@@ -1805,9 +1801,6 @@ pub async fn create_context(
             initial_members,
             &context_id,
             Arc::clone(&deps.clock),
-            // The creator at genesis: no governance action has run, so the live
-            // registry equals the genesis declaration (GitHub #2020).
-            scp_runtime_core::context::state::OutletRegistrySeed::GenesisDeclaration,
         ),
         role_state,
         broadcast_context,
@@ -2095,14 +2088,15 @@ pub async fn import_context(
     // on imported snapshots and rejects with the canonical SCP-CTX-2092
     // envelope so SDK callers can detect structural rejection by `.code`
     // rather than message body.
+    let current_params = export.snapshot.current_params();
     crate::logic::validate_consequence_rules_for_import(
         &export.snapshot.consequence_rules,
-        &export.snapshot.context_params.consequence_config,
+        &current_params,
     )?;
     // The imported params pass every check that reads only `ContextParams`
     // (`params_validation::validate_params`, the template check excepted),
     // with the same SCP-CTX-2092 refusal.
-    crate::logic::validate_context_params_for_import(&export.snapshot.context_params)?;
+    crate::logic::validate_context_params_for_import(&current_params)?;
 
     // The role state is rebuilt from the record and the snapshot's genesis
     // params, which refuses a record naming another context, a ceiling that
@@ -2146,7 +2140,7 @@ pub async fn import_context(
     // rather than accepting it and degrading the routing axis. All three bridges
     // therefore fail import on a broadcast export identically (by `.code`).
     if matches!(
-        export.snapshot.context_params.mode,
+        export.snapshot.context_params.params().mode,
         scp_protocol::context::params::ContextMode::Broadcast
     ) {
         return Err(ContextError::ImportRejected {
@@ -2205,7 +2199,7 @@ pub async fn import_context(
             imported_crypto,
             &context_id,
             export.snapshot.role_state.creator_did.as_str(),
-            &export.snapshot.context_params,
+            export.snapshot.context_params.params(),
             deps.clock.now_secs(),
             export.snapshot.creation_timestamp_secs,
             "context import",
@@ -2287,7 +2281,13 @@ pub async fn import_context(
     .await?;
 
     // 4. Reconstruct the ContextHandle.
-    let handle = ContextHandle::new(context_id.clone(), export.snapshot.context_params.clone());
+    // The snapshot's genesis bytes `c`, which its decode read with
+    // `GenesisParams::from_wire`, and the values governance changed since.
+    let handle = ContextHandle::restored(
+        context_id.clone(),
+        export.snapshot.context_params.clone(),
+        &export.snapshot.governed_params,
+    );
 
     // Transition to the state from the snapshot.
     match &export.snapshot.state {
@@ -2536,7 +2536,6 @@ pub async fn import_context(
                         .collect()
                 },
                 threshold_value: export.snapshot.threshold_value,
-                capability_requirements: export.snapshot.capability_requirements,
                 // IMPORT path (not restore): start with a FRESH spending-
                 // nonce tracker.
                 spending_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker::new(
@@ -2891,7 +2890,6 @@ impl Drop for RestoredEventLogGuard {
 pub async fn restore_context(
     deps: &ActorDeps,
     context_id: &str,
-    handle: &ContextHandle,
     preloaded_snapshot: Option<scp_runtime_core::context::state::ContextSnapshot>,
 ) -> Result<(), ContextError> {
     use crate::logic::{
@@ -2920,11 +2918,18 @@ pub async fn restore_context(
     // gate through `RestoredEventLogGuard` (spec section 17.3, "Event log
     // write failures").
 
-    validate_consequence_rules_for_import(
-        &ctx_snapshot.consequence_rules,
-        &ctx_snapshot.context_params.consequence_config,
-    )?;
-    validate_context_params_for_import(&ctx_snapshot.context_params)?;
+    let current_params = ctx_snapshot.current_params();
+    validate_consequence_rules_for_import(&ctx_snapshot.consequence_rules, &current_params)?;
+    validate_context_params_for_import(&current_params)?;
+
+    // The actor's handle carries the snapshot's params, the one authoritative
+    // copy; no caller supplies params to a restore.
+    let handle = ContextHandle::restored(
+        context_id.to_owned(),
+        ctx_snapshot.context_params.clone(),
+        &ctx_snapshot.governed_params,
+    );
+    handle.transition_to(&scp_protocol::context::ContextState::Active)?;
 
     // The role state is rebuilt from the record and the snapshot's genesis
     // params, refusing a record that names another context, a ceiling that
@@ -2987,7 +2992,7 @@ pub async fn restore_context(
             restored_crypto,
             context_id,
             ctx_snapshot.role_state.creator_did.as_str(),
-            &ctx_snapshot.context_params,
+            ctx_snapshot.context_params.params(),
             deps.clock.now_secs(),
             ctx_snapshot.creation_timestamp_secs,
             "context restore",
@@ -3245,7 +3250,6 @@ pub async fn restore_context(
                             .collect()
                     },
                     threshold_value: ctx_snapshot.threshold_value,
-                    capability_requirements: ctx_snapshot.capability_requirements,
                     spending_nonce_tracker:
                         scp_protocol::crypto::ucan::nonce::NonceTracker::from_snapshot(
                             context_id.to_owned(),
@@ -3730,13 +3734,13 @@ mod restore_reconcile_tests {
                 // Broadcast contexts only support `MemoryScope::Full`.
                 memory_scope: scp_protocol::context::params::MemoryScope::Full,
                 ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                ..ContextParams::default()
+                ..ContextParams::for_test_by(&scp_did::DID::from("did:dht:z6MkHarvestCreator"))
             }
         } else {
             ContextParams {
                 mode: ContextMode::Encrypted,
                 ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                ..ContextParams::default()
+                ..ContextParams::for_test_by(&scp_did::DID::from("did:dht:z6MkHarvestCreator"))
             }
         };
         let pseudonym = if is_broadcast { None } else { Some([7u8; 32]) };
@@ -3778,7 +3782,9 @@ mod restore_reconcile_tests {
                 ContextParams {
                     mode: ContextMode::Encrypted,
                     ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                    ..ContextParams::default()
+                    ..ContextParams::for_test_by(&scp_did::DID::from(
+                        "did:dht:z6MkPersistFailureCreator",
+                    ))
                 },
                 DID("did:dht:z6MkPersistFailureCreator".to_owned()),
                 Some([7u8; 32]),
@@ -3836,8 +3842,7 @@ mod restore_reconcile_tests {
             .build_actor_deps_loaded(&DID("did:dht:z6MkRestoreReconcile".to_owned()))
             .await
             .expect("build_actor_deps");
-        let handle = ContextHandle::new(restore_ctx_id.to_owned(), ContextParams::default());
-        helpers::restore_context(&deps, restore_ctx_id, &handle, None).await
+        helpers::restore_context(&deps, restore_ctx_id, None).await
     }
 
     /// ADR-031 §6: a self-service join writes nothing for a signer and cannot
@@ -3848,7 +3853,8 @@ mod restore_reconcile_tests {
     /// `GovernanceVote`.)
     #[tokio::test]
     async fn self_service_join_admits_named_signer_under_proposeless_ceiling() {
-        use scp_protocol::context::params::{CeilingPolicy, GovernanceModel};
+        use scp_protocol::context::governance::GovernanceModelConfig;
+        use scp_protocol::context::params::CeilingPolicy;
         use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
 
         let supervisor = build_supervisor(Box::new(SharedCapture(Arc::new(
@@ -3867,22 +3873,28 @@ mod restore_reconcile_tests {
             Capability::GovernancePropose,
             Capability::GovernanceVote,
         ];
-        let params = ContextParams {
+        let mut params = ContextParams {
             ceiling: full.clone(),
             ceiling_policy: CeilingPolicy::Governed,
-            governance: GovernanceModel::Threshold {
+            governance: GovernanceModelConfig::Threshold {
                 threshold: 1,
                 signers: vec![owner.clone(), joiner.clone()],
+                voting_window_secs: 86_400,
             },
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
+        // Creation writes the signers in ascending order (spec 05 §5.13.3).
+        params.governance.sort_signers();
         let mut state =
             scp_runtime_core::context::actor::state::PerContextState::new_for_test_encrypted(
                 [0x4Eu8; 32],
                 1_700_000_000,
                 owner.clone(),
             );
-        state.handle = ContextHandle::new(ctx_id.clone(), params.clone());
+        state.handle = ContextHandle::new(
+            ctx_id.clone(),
+            scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+        );
         state
             .handle
             .transition_to(&scp_protocol::context::ContextState::Active)
@@ -4035,7 +4047,7 @@ mod restore_reconcile_tests {
         let params = || ContextParams {
             mode: ContextMode::Encrypted,
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ..ContextParams::default()
+            ..ContextParams::for_test_by(&scp_did::DID::from("did:dht:z6MkShutdownCreate"))
         };
         let creator = || DID("did:dht:z6MkShutdownCreate".to_owned());
 
@@ -4098,9 +4110,8 @@ mod restore_reconcile_tests {
             .build_actor_deps_loaded(&DID("did:dht:z6MkRestoreShutdown".to_owned()))
             .await
             .expect("build_actor_deps");
-        let handle = ContextHandle::new(ctx_id.to_owned(), ContextParams::default());
         serving.shutdown_all_contexts().await;
-        let restored = helpers::restore_context(&deps, ctx_id, &handle, None).await;
+        let restored = helpers::restore_context(&deps, ctx_id, None).await;
         assert!(
             matches!(restored, Err(ContextError::SupervisorShutDown(_))),
             "restore after shutdown must keep SupervisorShutDown; got {restored:?}"
@@ -4187,7 +4198,7 @@ mod restore_reconcile_tests {
         let params = || ContextParams {
             mode: ContextMode::Encrypted,
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ..ContextParams::default()
+            ..ContextParams::for_test_by(&scp_did::DID::from("did:dht:z6MkDuplicateCreate"))
         };
         let creator = || DID("did:dht:z6MkDuplicateCreate".to_owned());
         let deps = supervisor
@@ -4321,34 +4332,6 @@ mod restore_reconcile_tests {
             .expect("routing agreeing with mode must restore Ok");
     }
 
-    /// Restore refuses a persisted `sybil_policy` that breaks a §9.3.1
-    /// validity rule (a device-attestation max age one second above the
-    /// one-year maximum) with `ImportRejected`, the import path's refusal.
-    /// The reason names the sybil policy, so the refusal comes from this check
-    /// and not from the §5.13.3 binding check that runs after it.
-    /// `restore_succeeds_when_routing_agrees_with_mode` is the control: the
-    /// same harvested snapshot, unmodified, restores.
-    #[tokio::test]
-    async fn restore_rejects_invalid_policy() {
-        let ctx_id = "restore-case-invalid-sybil-policy";
-        let (mut enc_snapshot, _) = harvest_snapshot(ctx_id, false).await;
-        let routing = enc_snapshot.routing.clone();
-        enc_snapshot.context_params.sybil_policy =
-            Some(scp_protocol::trust::sybil::ContextSybilPolicy {
-                device_attestation_max_age_secs:
-                    scp_protocol::trust::sybil::MAX_DEVICE_ATTESTATION_MAX_AGE_SECS + 1,
-                ..scp_protocol::trust::sybil::ContextSybilPolicy::casual()
-            });
-        let result = restore_with(enc_snapshot, routing, None, ctx_id).await;
-        assert!(
-            matches!(
-                result,
-                Err(ContextError::ImportRejected { ref reason }) if reason.contains("sybil_policy")
-            ),
-            "an invalid restored sybil policy must fail closed with ImportRejected; got {result:?}"
-        );
-    }
-
     /// An event log over `storage`, as production builds it.
     fn stored_event_log(
         storage: &Arc<InMemoryStorage>,
@@ -4423,8 +4406,7 @@ mod restore_reconcile_tests {
             .expect("the stored log holds one entry");
 
         let (_supervisor, deps) = deps_with_stored_event_log(snapshot, &storage).await;
-        let handle = ContextHandle::new(ctx_id.to_owned(), ContextParams::default());
-        let err = helpers::restore_context(&deps, ctx_id, &handle, None)
+        let err = helpers::restore_context(&deps, ctx_id, None)
             .await
             .expect_err("routing/mode disagreement must fail closed");
         assert!(
@@ -4493,8 +4475,7 @@ mod restore_reconcile_tests {
             scp_runtime_core::context::actor::ContextActorHandle::from_sender_for_test(tx),
         );
 
-        let handle = ContextHandle::new(ctx_id.to_owned(), ContextParams::default());
-        let err = helpers::restore_context(&deps, ctx_id, &handle, None)
+        let err = helpers::restore_context(&deps, ctx_id, None)
             .await
             .expect_err("a running context is not restored");
         assert!(
@@ -4545,7 +4526,9 @@ mod restore_reconcile_tests {
                 ContextParams {
                     mode: ContextMode::Encrypted,
                     ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                    ..ContextParams::default()
+                    ..ContextParams::for_test_by(&scp_did::DID::from(
+                        "did:dht:z6MkShutdownKeepsLog",
+                    ))
                 },
                 DID("did:dht:z6MkShutdownKeepsLog".to_owned()),
                 Some([7u8; 32]),
@@ -4619,7 +4602,7 @@ mod restore_reconcile_tests {
                 ContextParams {
                     mode: ContextMode::Encrypted,
                     ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                    ..ContextParams::default()
+                    ..ContextParams::for_test_by(&owner)
                 },
                 owner.clone(),
                 Some([7u8; 32]),
@@ -5022,11 +5005,6 @@ mod restore_reconcile_tests {
         let key_package =
             scp_protocol::context::membership::KeyPackage::new(joiner.clone(), kp_bytes);
 
-        let handle = ContextHandle::new(context_id.clone(), state.handle.params().clone());
-        handle
-            .transition_to(&scp_protocol::context::ContextState::Active)
-            .unwrap();
-
         let spending_ucan = signed_join_ucan(&joiner, &joiner_key);
 
         // Even with a failing persistence backend, the paid (`per_join`) policy
@@ -5039,7 +5017,7 @@ mod restore_reconcile_tests {
         let result = helpers::join_context(
             &mut cell,
             &deps,
-            &handle,
+            &context_id,
             key_package,
             Some(&spending_ucan),
             None,
@@ -5597,7 +5575,7 @@ mod restore_reconcile_tests {
             .transition_to(&scp_protocol::context::ContextState::Active)
             .unwrap();
 
-        let handle = ContextHandle::new(context_id.clone(), state.handle.params().clone());
+        let handle = ContextHandle::new(context_id.clone(), state.handle.genesis().clone());
         handle
             .transition_to(&scp_protocol::context::ContextState::Active)
             .unwrap();
@@ -5673,7 +5651,7 @@ mod restore_reconcile_tests {
             .transition_to(&scp_protocol::context::ContextState::Active)
             .unwrap();
 
-        let handle = ContextHandle::new(context_id.clone(), state.handle.params().clone());
+        let handle = ContextHandle::new(context_id.clone(), state.handle.genesis().clone());
         handle
             .transition_to(&scp_protocol::context::ContextState::Active)
             .unwrap();
@@ -5731,7 +5709,7 @@ mod restore_reconcile_tests {
                 ContextParams {
                     mode: ContextMode::Encrypted,
                     ceiling: vec![Capability::MessagesRead, Capability::GovernancePropose],
-                    ..ContextParams::default()
+                    ..ContextParams::for_test_by(&admin)
                 },
                 admin.clone(),
                 Some([7u8; 32]),
@@ -5746,7 +5724,7 @@ mod restore_reconcile_tests {
                 .unwrap()
                 .get(ctx_id)
                 .expect("the context is persisted")
-                .context_params
+                .governed_params
                 .pseudonym_rotation
         };
         let live = || async {
@@ -5921,7 +5899,7 @@ mod restore_reconcile_tests {
                             Capability::GovernancePropose,
                             Capability::MemberRemove,
                         ],
-                        ..ContextParams::default()
+                        ..ContextParams::for_test_by(&admin)
                     },
                     admin.clone(),
                     Some([7u8; 32]),
@@ -5976,7 +5954,7 @@ mod restore_reconcile_tests {
 
             if departs {
                 supervisor
-                    .leave_context(&handle, &bob, &bob)
+                    .leave_context(handle.context_id(), &bob, &bob)
                     .await
                     .expect("bob departs");
             } else {

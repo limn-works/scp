@@ -18,11 +18,13 @@ final class ContextParamsTypedInitTests: XCTestCase {
             ceiling: ceiling,
             ceilingPolicy: .immutable,
             governance: .singleAdmin,
+            epochRetention: 8,
+            outletRegistrationPolicy: OutletRegistrationPolicy(rules: []),
             memoryScope: .ephemeral,
             ttlSeconds: 3600,
             promotable: false,
             consequenceRules: nil,
-            consequenceConfig: nil,
+            allowAutomaticAccessRevocation: false,
             capabilityRequirements: capabilityRequirements
         )
     }

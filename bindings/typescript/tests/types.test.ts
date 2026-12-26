@@ -7,7 +7,7 @@
  */
 
 import { describe, expect, it } from "bun:test";
-import { GovernanceError, UnknownGovernanceOutcomeError } from "../src/errors";
+import { GovernanceError, UnknownGovernanceOutcomeError, ValidationError } from "../src/errors";
 import { __constructScpWithNativeForTests, type SCP } from "../src/scp";
 import type {
   AddressResolution,
@@ -16,9 +16,11 @@ import type {
   DIDDocument,
   Event,
   GovernanceActionResult,
+  GovernancePolicy,
   MemberRole,
   Message,
   OutletDefinition,
+  OutletRegistrationRule,
   ParticipationFact,
   ParticipationProfile,
   ParticipationThreshold,
@@ -36,6 +38,7 @@ import {
   BUILT_IN_ROLES,
   Capabilities,
   checkProposalResponse,
+  encodeOutletRegistrationPolicy,
   governanceActionResultFromBridge,
   memberRoleFromBridge,
   outletCall,
@@ -71,6 +74,9 @@ describe("type definitions", () => {
   it("ContextParams has required ceiling field", () => {
     const params: ContextParams = {
       ceiling: ["messages:read", "messages:write"],
+      governance: { model: "single_admin" },
+      epochRetention: 8,
+      outletRegistrationPolicy: { rules: [] },
     };
     expect(params.ceiling).toHaveLength(2);
   });
@@ -80,20 +86,48 @@ describe("type definitions", () => {
     // because the directive below would then be unused. The real-addon test
     // in real-napi.test.ts checks the runtime rejection.
     // @ts-expect-error `ceiling` is required (construction.md M2).
-    const params: ContextParams = { mode: "Encrypted" };
+    const params: ContextParams = {
+      mode: "Encrypted",
+      governance: { model: "single_admin" },
+      epochRetention: 8,
+      outletRegistrationPolicy: { rules: [] },
+    };
     expect(params.ceiling).toBeUndefined();
+  });
+
+  it("ContextParams rejects an omitted governance policy at compile time", () => {
+    // Type-level, as above: governance is a required choice with no default
+    // (construction.md, spec 05 §5.13.3).
+    // @ts-expect-error `governance` is required.
+    const params: ContextParams = { ceiling: ["messages:read"] };
+    expect(params.governance).toBeUndefined();
+  });
+
+  it("GovernancePolicy threshold requires every field at compile time", () => {
+    const policy: GovernancePolicy = {
+      model: "threshold",
+      signers: ["did:dht:a"],
+      threshold: 1,
+      votingWindowSecs: 86_400,
+    };
+    expect(policy.model).toBe("threshold");
+    // @ts-expect-error a threshold policy without its voting window is refused.
+    const missing: GovernancePolicy = { model: "threshold", signers: ["did:dht:a"], threshold: 1 };
+    expect(missing.model).toBe("threshold");
   });
 
   it("ContextParams accepts all optional fields", () => {
     const params: ContextParams = {
       ceiling: ["messages:read"],
-      ttl: 300,
+      ttlSeconds: 300,
       memoryScope: "ephemeral",
-      governance: "single_admin",
+      governance: { model: "single_admin" },
+      epochRetention: 8,
+      outletRegistrationPolicy: { rules: [] },
       mode: "Encrypted",
       ceilingPolicy: "immutable",
     };
-    expect(params.ttl).toBe(300);
+    expect(params.ttlSeconds).toBe(300);
     expect(params.memoryScope).toBe("ephemeral");
   });
 
@@ -849,16 +883,6 @@ describe("SCP governance wrappers", () => {
         (scp) => scp.contextGovernanceWithdraw(mockContext(scp), "ab", "did:dht:zA"),
         JSON.stringify({ status: "SomethingNew" }),
       ],
-      [
-        "contextGovernanceModifyCapabilityRequirements",
-        (scp) =>
-          scp.contextGovernanceModifyCapabilityRequirements(
-            mockContext(scp),
-            [{ kind: "SelfAttested", capability: "scp:capability:schema-validation/v1" }],
-            "did:dht:zA",
-          ),
-        JSON.stringify({ status: "SomethingNew" }),
-      ],
     ];
     for (const [method, call, bad] of cases) {
       const err = await call(scpReturning(method, bad)).catch((e: unknown) => e);
@@ -935,5 +959,57 @@ describe("SCP.contextMemberRole", () => {
     const err = await roleFor("Admin").catch((e: unknown) => e);
     expect(err).toBeInstanceOf(UnknownGovernanceOutcomeError);
     expect((err as UnknownGovernanceOutcomeError).code).toBe("SCP-GOV-11040");
+  });
+});
+
+describe("encodeOutletRegistrationPolicy", () => {
+  const rule: OutletRegistrationRule = {
+    requires: "Vote",
+    changes: ["Add"],
+    updatedFields: [],
+    kinds: [],
+    readsAny: ["event_log", "outlet_registry"],
+    capabilitiesAny: [],
+    priceAbove: { currency: "USD", amount: 18_446_744_073_709_551_615n },
+    payeeDiffers: false,
+    dynamicPrice: false,
+    operatorNotIn: null,
+  };
+
+  it("writes the wire names, the reads_context bits and the amount's decimal string", () => {
+    const [wire] = encodeOutletRegistrationPolicy({ rules: [rule] }).rules;
+    expect(wire?.reads_any).toBe(0x02 | 0x08);
+    expect(wire?.price_above).toEqual({ amount: "18446744073709551615", currency: "USD" });
+    expect(Object.keys(wire ?? {})).toEqual([
+      "capabilities_any",
+      "changes",
+      "dynamic_price",
+      "kinds",
+      "operator_not_in",
+      "payee_differs",
+      "price_above",
+      "reads_any",
+      "requires",
+      "updated_fields",
+    ]);
+  });
+
+  it("refuses an amount outside u64 and an unknown read area with SCP-VALID-7000", () => {
+    const refused: OutletRegistrationRule[] = [
+      { ...rule, priceAbove: { currency: "USD", amount: 18_446_744_073_709_551_616n } },
+      { ...rule, priceAbove: { currency: "USD", amount: -1n } },
+      { ...rule, priceAbove: { currency: "USD", amount: 1000 as unknown as bigint } },
+      { ...rule, readsAny: ["messages", "inbox" as unknown as "messages"] },
+    ];
+    for (const r of refused) {
+      let caught: unknown;
+      try {
+        encodeOutletRegistrationPolicy({ rules: [r] });
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(ValidationError);
+      expect((caught as ValidationError).code).toBe("SCP-VALID-7000");
+    }
   });
 });

@@ -947,6 +947,8 @@
                 ceiling: ["messages:read", "governance:propose", "member:ban"],
                 ceilingPolicy: .immutable,
                 governance: .singleAdmin,
+                epochRetention: 8,
+                outletRegistrationPolicy: OutletRegistrationPolicy(rules: []),
                 memoryScope: .ephemeral,
                 ttlSeconds: 0,
                 promotable: false,
@@ -956,7 +958,7 @@
                 sessionCap: nil,
                 economicPolicy: nil,
                 consequenceRulesJson: nil,
-                consequenceConfigJson: nil,
+                allowAutomaticAccessRevocation: false,
                 capabilityRequirementsJson: nil,
                 pseudonymRotation: nil
             ))

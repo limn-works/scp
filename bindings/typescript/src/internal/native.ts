@@ -1832,8 +1832,12 @@ export function createNativeBridge(scp: SCP): Bridge {
     },
 
     // Context template inspection (§5.14, #615) — pure helpers per ADR-048 §1.
-    templateGetParams(templateId: string): string {
-      return (addon.templateGetParams as (t: string) => string)(templateId);
+    templateGetParams(templateId: string, creatorDid: string, epochRetention: number): string {
+      return (addon.templateGetParams as (t: string, c: string, e: number) => string)(
+        templateId,
+        creatorDid,
+        epochRetention,
+      );
     },
 
     validateAgainstTemplate(paramsJson: string): string | null {

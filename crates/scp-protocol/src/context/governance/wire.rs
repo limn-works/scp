@@ -26,13 +26,14 @@ use std::str::FromStr;
 use scp_did::{DID, Identifier, IdentifierError};
 use sha2::{Digest, Sha256};
 
-use super::{DeadlockJustification, GovernanceAction, GovernanceReconfigAction, ProposalId};
+use super::{
+    DeadlockJustification, GovernanceAction, GovernanceModelConfig, GovernanceReconfigAction,
+    ProposalId,
+};
 use crate::context::outlets::OutletRegistrationTerms;
 use crate::context::outlets::interface::{OutboundPolicy, OutletInterface, PerCallerRateLimit};
 use crate::context::outlets::registry::OutletCost;
-use crate::context::params::{
-    ContextParams, GovernanceModel, ProjectionOverride, ProjectionPolicy,
-};
+use crate::context::params::{ContextParams, ProjectionOverride, ProjectionPolicy};
 use crate::crypto::canonical::{CanonicalError, CanonicalField, canonical_hash};
 use crate::economy::types::EconomicPolicy;
 use crate::jcs::{self, IJsonViolation, IntegerBound};
@@ -762,15 +763,13 @@ fn canonical_action_bytes(action: &GovernanceAction) -> Result<Vec<u8>, Governan
 /// outlets, its economic policy and its consequence rules. Each struct the
 /// walk enters is destructured with every field named and no `..` rest, so a
 /// field added to one of them does not compile until it is given a row or a
-/// `_`. A sybil policy's `AcceptedAndroidPackage.verifier_identifier` is an
-/// `Identifier`, whose own parser refuses any other form.
+/// `_`.
 ///
 /// Not covered: the `trusted_verifiers` of a `CapabilityRequirement`, which
-/// `ModifyCapabilityRequirements` and a `ContextParams`'s
-/// `capability_requirements` hold. They are `CanonicalIdentifier`s, whose
-/// parser (`trust/identifier.rs`) accepts only `did:dht:`, so an action that
-/// names a verifier carries an identifier outside the 56-byte form check 3
-/// requires. Story SCP-315 moves that type to the `03-identity.md` §3.1 form;
+/// a `ContextParams`'s `capability_requirements` holds. They are
+/// `CanonicalIdentifier`s, whose parser (`trust/identifier.rs`) accepts only
+/// `did:dht:`, so a requirement that names a verifier carries an identifier
+/// outside the 56-byte form check 3 requires. Story SCP-315 moves that type to the `03-identity.md` §3.1 form;
 /// until then the walk does not read them.
 ///
 /// # Errors
@@ -868,11 +867,7 @@ fn action_identifiers<'a>(action: &'a GovernanceAction, out: &mut Found<'a>) {
         | A::LockEconomicPolicy
         | A::CancelContextMigration
         | A::ModifyHardRateLimit { new_config: _ }
-        | A::ModifyPseudonymRotationPolicy { new_policy: _ }
-        // Stub — see SCP-315
-        // The walk does not read a requirement's `trusted_verifiers` until
-        // `CanonicalIdentifier` takes the `03-identity.md` §3.1 form.
-        | A::ModifyCapabilityRequirements { requirements: _ } => {}
+        | A::ModifyPseudonymRotationPolicy { new_policy: _ } => {}
     }
 }
 
@@ -970,7 +965,6 @@ fn params_identifiers<'a>(params: &'a ContextParams, out: &mut Found<'a>) {
         economic_policy,
         metadata_visibility: _,
         projection_policy,
-        discoverable: _,
         max_chain_depth: _,
         max_nesting_depth: _,
         session_cap: _,
@@ -980,12 +974,9 @@ fn params_identifiers<'a>(params: &'a ContextParams, out: &mut Found<'a>) {
         // The walk does not read a requirement's `trusted_verifiers` until
         // `CanonicalIdentifier` takes the `03-identity.md` §3.1 form.
         capability_requirements: _,
-        incomplete_verification_policy: _,
         min_protocol_version: _,
-        migration_source: _,
         consequence_rules,
-        consequence_config: _,
-        sybil_policy: _,
+        allow_automatic_access_revocation: _,
         stream_window_default: _,
         stream_credit_stall_secs: _,
         stream_cancel_ack_secs: _,
@@ -994,17 +985,25 @@ fn params_identifiers<'a>(params: &'a ContextParams, out: &mut Found<'a>) {
         max_concurrent_inbound_streams_per_origin_invoker: _,
         max_concurrent_inbound_streams_per_outlet: _,
         pseudonym_rotation: _,
+        // `operator_not_in` holds `scp_did::Identifier` values, which
+        // parse in the §3.1 form already.
+        outlet_registration_policy: _,
+        extensions: _,
+        stream_seal_idle_secs: _,
+        stream_max_duration_secs: _,
+        epoch_retention: _,
+        context_metadata_key: _,
+        predecessor_root: _,
+        parents: _,
     } = params;
     match governance {
-        GovernanceModel::SingleAdmin => {}
-        GovernanceModel::Threshold {
-            threshold: _,
+        GovernanceModelConfig::SingleAdmin { admin_did } => out.push(("admin_did", admin_did)),
+        GovernanceModelConfig::Threshold {
             signers,
+            threshold: _,
+            voting_window_secs: _,
         } => out.extend(signers.iter().map(|did| ("signers", did))),
-        GovernanceModel::Majority { eligible_voters }
-        | GovernanceModel::Unanimity { eligible_voters } => {
-            out.extend(eligible_voters.iter().map(|did| ("eligible_voters", did)));
-        }
+        GovernanceModelConfig::Majority { .. } | GovernanceModelConfig::Unanimity { .. } => {}
     }
     if let Some(ProjectionPolicy {
         default_rule: _,
@@ -1015,8 +1014,11 @@ fn params_identifiers<'a>(params: &'a ContextParams, out: &mut Found<'a>) {
             out.push(("did", did));
         }
     }
-    for registration in outlets {
-        registration_identifiers(registration, out);
+    for header in outlets {
+        out.push(("operator_did", header.operator_did()));
+        if let Some(cost) = header.cost() {
+            out.push(("payee", &cost.payee));
+        }
     }
     if let Some(policy) = economic_policy {
         economic_policy_identifiers(policy, out);

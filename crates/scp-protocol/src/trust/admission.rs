@@ -57,13 +57,6 @@ pub struct RetryCap {
 }
 
 impl RetryCap {
-    /// Whether `self` is at least as strict as `other`.
-    const fn at_least_as_strict_as(self, other: Self) -> bool {
-        let fewer_retries = self.max_retries <= other.max_retries;
-        let longer_cooldown = self.min_cooldown_secs >= other.min_cooldown_secs;
-        fewer_retries && longer_cooldown
-    }
-
     /// Whether a record's signed policy respects this cap: its retries at
     /// most `max_retries`, and both its cooldown and its challenge window at
     /// least `min_cooldown_secs` (spec 07 §7.3.4.4 step 4(e)).
@@ -195,24 +188,6 @@ impl CapabilityRequirement {
     fn trusts(&self, verifier: &CanonicalIdentifier) -> bool {
         self.trusted.contains(verifier)
     }
-
-    /// Whether `self` is at least as strict as `old` for the same capability.
-    fn tightens(&self, old: &Self) -> bool {
-        if self.raw.capability != old.raw.capability
-            || self.verification_level() < old.verification_level()
-        {
-            return false;
-        }
-        // A level raised from SelfAttested had no verifier set to narrow.
-        let verifiers_narrowed = old.verification_level() == VerificationLevel::SelfAttested
-            || self.trusted.iter().all(|id| old.trusted.contains(id));
-        let cap_tightened = match (old.raw.retry_cap, self.raw.retry_cap) {
-            (None, _) => true,
-            (Some(_), None) => false,
-            (Some(old_cap), Some(new_cap)) => new_cap.at_least_as_strict_as(old_cap),
-        };
-        verifiers_narrowed && cap_tightened
-    }
 }
 
 /// A context's admission requirements: at most
@@ -261,17 +236,6 @@ impl CapabilityRequirements {
     #[must_use]
     pub const fn len(&self) -> usize {
         self.0.len()
-    }
-
-    /// Whether replacing `old` with `self` only restricts admission: every
-    /// old requirement has a new one for the same capability with a level
-    /// not lower, a trusted-verifier set inside the old one (unless the
-    /// level rose from `SelfAttested`), and a retry cap at least as strict
-    /// (an absent old cap accepts any). Added requirements only restrict,
-    /// because admission requires every requirement.
-    #[must_use]
-    pub fn is_tightening_of(&self, old: &Self) -> bool {
-        old.0.iter().all(|o| self.0.iter().any(|n| n.tightens(o)))
     }
 }
 
@@ -1242,61 +1206,5 @@ mod tests {
             fx.verifier.padding_alias()
         );
         assert!(serde_json::from_str::<CapabilityRequirements>(&alias).is_err());
-    }
-
-    #[test]
-    fn tightening_is_decided_by_delta() {
-        let fx = fixture();
-        let uri = fixture_cap();
-        let retry = |max_retries, min_cooldown_secs| {
-            Some(RetryCap {
-                max_retries,
-                min_cooldown_secs,
-            })
-        };
-        let base = list(vec![verified_by(
-            &uri,
-            &[&fx.verifier.did, &fx.other.did],
-            retry(2, 300),
-        )]);
-        let tighter = [
-            list(vec![verified_by(&uri, &[&fx.verifier.did], retry(2, 300))]),
-            list(vec![verified_by(
-                &uri,
-                &[&fx.verifier.did, &fx.other.did],
-                retry(1, 600),
-            )]),
-            list(vec![
-                verified_by(&uri, &[&fx.verifier.did, &fx.other.did], retry(2, 300)),
-                self_attested(&cap("scp:capability:content-safety/v1")),
-            ]),
-        ];
-        for new in &tighter {
-            assert!(new.is_tightening_of(&base), "{new:?}");
-        }
-        let looser = [
-            CapabilityRequirements::default(),
-            list(vec![self_attested(&uri)]),
-            list(vec![verified_by(
-                &uri,
-                &[&fx.verifier.did, &fx.subject.did],
-                retry(2, 300),
-            )]),
-            list(vec![verified_by(&uri, &[&fx.verifier.did], retry(3, 300))]),
-            list(vec![verified_by(&uri, &[&fx.verifier.did], retry(2, 299))]),
-            list(vec![verified_by(&uri, &[&fx.verifier.did], None)]),
-        ];
-        for new in &looser {
-            assert!(!new.is_tightening_of(&base), "{new:?}");
-        }
-        // Raising SelfAttested to ChallengeVerified tightens with any set.
-        let claimed = list(vec![self_attested(&uri)]);
-        assert!(list(vec![verified_by(&uri, &[&fx.subject.did], None)]).is_tightening_of(&claimed));
-        // An absent cap accepts any new cap.
-        let uncapped = list(vec![verified_by(&uri, &[&fx.verifier.did], None)]);
-        assert!(
-            list(vec![verified_by(&uri, &[&fx.verifier.did], retry(9, 0))])
-                .is_tightening_of(&uncapped)
-        );
     }
 }

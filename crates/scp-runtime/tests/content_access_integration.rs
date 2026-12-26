@@ -27,15 +27,15 @@ use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{KeyCustody, KeyType};
 use scp_protocol::context::ContextError;
 use scp_protocol::context::builder::ContextCreationError;
+use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::context::governance::{
     AccessScope, GovernanceAction, KeyResolver, ProposalStatus,
 };
-use scp_protocol::context::params::{Capability, ContextParams, GovernanceModel};
+use scp_protocol::context::params::{Capability, ContextParams};
 use scp_protocol::crypto::access_keys::wrapping::{Recipient, unwrap_content, wrap_content};
 use scp_protocol::crypto::access_keys::{AccessKeyStore, ContentAccessState, generate_access_key};
 use scp_protocol::crypto::sender_keys::{BlockNotification, SenderKeyStore, generate_sender_key};
 use scp_protocol::identity::block_list::{BlockListEvent, BlockListState};
-use scp_runtime_core::context::ContextHandle;
 use scp_runtime_core::context::builder::{ContextEventLogProvider, ContextTransportProvider};
 use scp_runtime_core::context::state::ProposalOutcome;
 use scp_runtime_core::context::supervisor::{MessageSigner, Supervisor};
@@ -738,27 +738,30 @@ async fn tier2_global_block_propagation() {
 }
 
 // =========================================================================
-// Test 3: Tier 3 governance write revocation in broadcast
+// Test 3: Tier 3 governance write revocation
 // =========================================================================
 
-/// Tier 3 governance-gated content access control in broadcast context.
+/// Tier 3 governance-gated write access control in an encrypted context.
 ///
-/// Creates a context with Author as a member.
+/// Creates a context with Author as a member holding the built-in `member`
+/// role, which gives `messages:write`. An encrypted context has no `author`
+/// role (spec 05 §5.5.1).
 /// - Governance `Revoke { access: AccessScope::Both }` on Author.
 /// - Verify Author cannot publish new messages.
 /// - `RestoreAccess { access: AccessScope::Write }` -> Author can publish again (forward-only).
 #[tokio::test]
-async fn tier3_governance_revoke_write_access_broadcast() {
+async fn tier3_governance_revoke_write_access() {
     let manager = new_manager();
-    let ctx_id = "ctx-tier3-broadcast";
+    let ctx_id = "ctx-tier3-write";
 
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob(), author_did()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params.clone(), alice(), None, Vec::new())
@@ -782,7 +785,7 @@ async fn tier3_governance_revoke_write_access_broadcast() {
             &alice(),
             GovernanceAction::AddMember {
                 did: author_did(),
-                role: "author".into(),
+                role: "member".into(),
             },
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
@@ -819,10 +822,9 @@ async fn tier3_governance_revoke_write_access_broadcast() {
     assert_eq!(outcome.status, ProposalStatus::Approved);
 
     // Verify Author cannot publish (write access revoked).
-    let handle = ContextHandle::new(ctx_id.to_owned(), params.clone());
     let send_result = manager
         .send_message(
-            &handle,
+            ctx_id,
             &author_did(),
             b"blocked message",
             MessageSigner::Active(
@@ -881,7 +883,7 @@ async fn tier3_governance_revoke_write_access_broadcast() {
     // Author can send again.
     let send_result = manager
         .send_message(
-            &handle,
+            ctx_id,
             &author_did(),
             b"restored message",
             MessageSigner::Active(
@@ -1491,11 +1493,12 @@ async fn governance_tier_stacking_via_context_manager() {
 
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params.clone(), alice(), None, Vec::new())
@@ -1560,10 +1563,9 @@ async fn governance_tier_stacking_via_context_manager() {
     assert_eq!(outcome.status, ProposalStatus::Approved);
 
     // Dave cannot write.
-    let handle = ContextHandle::new(ctx_id.to_owned(), params.clone());
     let send = manager
         .send_message(
-            &handle,
+            ctx_id,
             &dave(),
             b"should fail",
             MessageSigner::Active(
@@ -1595,7 +1597,7 @@ async fn governance_tier_stacking_via_context_manager() {
     // Dave STILL cannot write (governance Tier 3 still active).
     let send2 = manager
         .send_message(
-            &handle,
+            ctx_id,
             &dave(),
             b"still blocked",
             MessageSigner::Active(
@@ -1625,7 +1627,7 @@ async fn governance_tier_stacking_via_context_manager() {
     // Dave CAN write now (both tiers reversed).
     let send3 = manager
         .send_message(
-            &handle,
+            ctx_id,
             &dave(),
             b"success",
             MessageSigner::Active(

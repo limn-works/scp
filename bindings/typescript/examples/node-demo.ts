@@ -47,7 +47,7 @@ async function main(): Promise<void> {
 
     const ctx = await scp.contextCreate(
       alice,
-      JSON.stringify({
+      {
         ceiling: [
           "messages:read",
           "messages:write",
@@ -57,9 +57,11 @@ async function main(): Promise<void> {
           "context:close",
         ],
         memoryScope: "ephemeral",
-        governance: "single_admin",
-        ttl: 3600,
-      }),
+        governance: { model: "single_admin" },
+        epochRetention: 8,
+        outletRegistrationPolicy: { rules: [] },
+        ttlSeconds: 3600,
+      },
     );
     console.log(`Context ID: ${ctx.contextId}`);
 

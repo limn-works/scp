@@ -2027,14 +2027,18 @@ impl PerContextState {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         // The fixture models a context that creation admitted, so its params
         // carry a non-empty ceiling: restore and import run the same params
-        // validator as creation and refuse an empty one.
-        let handle = ContextHandle::new(
-            context_id_str.to_owned(),
-            scp_protocol::context::ContextParams {
-                ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                ..scp_protocol::context::ContextParams::default()
-            },
-        );
+        // validator as creation and refuse an empty one. Its `SingleAdmin`
+        // policy names the fixture's admin, as creation's does (§5.13.3).
+        let params = scp_protocol::context::ContextParams {
+            ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
+            ..scp_protocol::context::ContextParams::for_test_by(&admin_did)
+        };
+        // These params carry no consequence rule, a whole-second TTL and one
+        // ceiling entry, so they always have a `c` form.
+        let Ok(genesis) = scp_protocol::context::GenesisParams::encode(&params) else {
+            unreachable!("the fixture's params have an RFC 8785 form c")
+        };
+        let handle = ContextHandle::new(context_id_str.to_owned(), genesis);
         // The role state names its context, as a created one does: restore
         // refuses a record whose context id is not the snapshot's.
         let mut role_state = genesis_role_state_for_test(handle.params());

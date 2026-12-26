@@ -624,7 +624,7 @@ internal class TestNativeBindings : NativeBindings {
         identityHandle: Long,
         paramsJson: String,
         consequenceRulesJson: String?,
-        consequenceConfigJson: String?,
+        allowAutomaticAccessRevocation: Boolean,
     ): Long = 0L
     override fun contextJoin(
         contextHandle: Long,

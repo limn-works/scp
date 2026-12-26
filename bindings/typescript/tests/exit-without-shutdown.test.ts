@@ -55,19 +55,23 @@ interface ChildResult {
 /** The child: `argv[2]` is its storage directory, `argv[3]` its delay. */
 function childScript(): string {
   const src = JSON.stringify(join(HERE, "..", "src", "scp.ts"));
+  const types = JSON.stringify(join(HERE, "..", "src", "types.ts"));
   const harness = JSON.stringify(join(HERE, "harness-custody.ts"));
   return `
 import { SCP } from ${src};
+import type { ContextParams } from ${types};
 import { createInMemoryIdentity } from ${harness};
 
 const [path, delay] = [process.argv[2], Number(process.argv[3])];
 const scp = new SCP({ storage: { type: "sqlite", path, key: new Uint8Array(32).fill(0x44) } });
 const creator = await createInMemoryIdentity(scp);
-const params = JSON.stringify({
+const params: ContextParams = {
   ceiling: ["messages:read", "messages:write"],
   memoryScope: "full",
-  governance: "single_admin",
-});
+  governance: { model: "single_admin" },
+  epochRetention: 8,
+  outletRegistrationPolicy: { rules: [] },
+};
 await scp.contextCreate(creator, params);
 for (let i = 0; i < 8; i++) {
   scp.contextCreate(creator, params).catch(() => {});

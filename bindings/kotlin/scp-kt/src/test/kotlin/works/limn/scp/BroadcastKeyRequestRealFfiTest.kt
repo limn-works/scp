@@ -20,8 +20,9 @@ import org.junit.jupiter.api.Test
 import uniffi.scp.CeilingPolicy
 import uniffi.scp.ContextMode
 import uniffi.scp.ContextParams
-import uniffi.scp.GovernanceModel
+import uniffi.scp.GovernancePolicy
 import uniffi.scp.MemoryScope
+import uniffi.scp.OutletRegistrationPolicy
 import uniffi.scp.ScpException
 import uniffi.scp.StorageConfig
 import works.limn.scp.bridge.CoroutineBridge
@@ -71,7 +72,9 @@ class BroadcastKeyRequestRealFfiTest {
             mode = ContextMode.BROADCAST,
             ceiling = listOf("messages:read"),
             ceilingPolicy = CeilingPolicy.IMMUTABLE,
-            governance = GovernanceModel.SINGLE_ADMIN,
+            governance = GovernancePolicy.SingleAdmin,
+            epochRetention = 8u,
+            outletRegistrationPolicy = OutletRegistrationPolicy(rules = emptyList()),
             memoryScope = MemoryScope.FULL,
             ttlSeconds = 3600uL,
             promotable = false,
@@ -81,7 +84,7 @@ class BroadcastKeyRequestRealFfiTest {
             sessionCap = null,
             economicPolicy = null,
             consequenceRulesJson = null,
-            consequenceConfigJson = null,
+            allowAutomaticAccessRevocation = false,
             capabilityRequirementsJson = null,
             pseudonymRotation = null,
         )

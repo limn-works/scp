@@ -164,12 +164,20 @@ pub async fn dispatch(cell: &mut ClassSCell, deps: &ActorDeps, cmd: QueriesComma
             Outcome::ok(())
         }
 
+        QueriesCommand::GenesisParams {
+            context_id: _,
+            reply,
+        } => {
+            let _ = reply.send(Ok(Some(state.handle.genesis().clone())));
+            Outcome::ok(())
+        }
+
         QueriesCommand::GetCapabilityRequirements {
             context_id: _,
             reply,
         } => {
             let answer = helpers::capability_requirements(state);
-            let _ = reply.send(answer);
+            let _ = reply.send(Ok(answer));
             Outcome::ok(())
         }
 

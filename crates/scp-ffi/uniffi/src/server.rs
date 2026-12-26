@@ -1709,7 +1709,7 @@ mod tests {
     #[cfg(feature = "testing")]
     fn node_start_in_memory_binds_after_context_create_and_fails_closed_while_bound() {
         use crate::bridge::{
-            CeilingPolicy, ContextMode, ContextParams, GovernanceModel, MemoryScope,
+            CeilingPolicy, ContextMode, ContextParams, GovernancePolicy, MemoryScope,
         };
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let identity = rt()
@@ -1719,7 +1719,7 @@ mod tests {
             mode: ContextMode::Encrypted,
             ceiling: vec!["messages:read".to_owned()],
             ceiling_policy: CeilingPolicy::Immutable,
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernancePolicy::SingleAdmin,
             memory_scope: MemoryScope::Ephemeral,
             ttl_seconds: 0,
             promotable: false,
@@ -1729,9 +1729,13 @@ mod tests {
             session_cap: None,
             economic_policy: None,
             consequence_rules_json: None,
-            consequence_config_json: None,
+            allow_automatic_access_revocation: false,
             capability_requirements_json: None,
             pseudonym_rotation: None,
+            epoch_retention: 1,
+            outlet_registration_policy: crate::bridge::OutletRegistrationPolicy {
+                rules: Vec::new(),
+            },
         };
         rt().block_on(scp.context_create(Arc::clone(&identity), params))
             .expect("context_create must succeed");

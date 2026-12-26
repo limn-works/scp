@@ -463,7 +463,6 @@ async fn announce_pseudonym_best_effort(
     sup: &scp_core::context::supervisor::Supervisor,
     did: &str,
     context_id: &str,
-    params: scp_core::context::ContextParams,
 ) {
     // Best effort by design (see the UniFFI bridge's
     // `announce_pseudonym_best_effort`): peers recover on the next explicit
@@ -485,7 +484,6 @@ async fn announce_pseudonym_best_effort(
     let cmd = MessagingCommand::SendPseudonymAnnouncement {
         payload: Box::new(SendPseudonymAnnouncementPayload {
             context_id: context_id.to_owned(),
-            params,
             sender_did: DID(did.to_owned()),
             signer,
         }),
@@ -550,7 +548,7 @@ struct ParsedContextParams {
 /// - `SCP-VALID-7000` if the JSON is malformed or is not an object, if
 ///   `ceiling` is neither `null` nor an array, if a `ceiling` entry is not a
 ///   string, or if the parameters fail the common builder's validation.
-fn parse_context_params(params_json: &str) -> napi::Result<ParsedContextParams> {
+fn parse_context_params(params_json: &str, creator: &DID) -> napi::Result<ParsedContextParams> {
     let params: serde_json::Value = serde_json::from_str(params_json).map_err(|e| {
         NapiError::from(ScpNapiError::Validation {
             message: format!(
@@ -563,14 +561,30 @@ fn parse_context_params(params_json: &str) -> napi::Result<ParsedContextParams> 
     // `Null` for any key of a non-object value, so an array, string, number,
     // bool, or `null` would otherwise build a context from the defaults of
     // every field that the caller never declared.
-    if !params.is_object() {
+    let Some(members) = params.as_object() else {
         return Err(NapiError::from(ScpNapiError::Validation {
             message: format!(
                 "params_json must be a JSON object of context parameters, got {params}"
             ),
             code: codes::VALID_7000.to_owned(),
         }));
+    };
+    // A member this bridge does not read, such as a misspelled one, would
+    // otherwise leave the member the caller meant at its absent value with
+    // no error.
+    if let Some(unknown) = members
+        .keys()
+        .find(|key| !CONTEXT_PARAMS_MEMBERS.contains(&key.as_str()))
+    {
+        return Err(NapiError::from(ScpNapiError::Validation {
+            message: format!(
+                "unknown context params member {unknown:?}; the members are {CONTEXT_PARAMS_MEMBERS:?}"
+            ),
+            code: codes::VALID_7000.to_owned(),
+        }));
     }
+    let roles = parse_roles(&params["roles"])?;
+    let outlets = parse_outlet_names(&params["outlets"])?;
 
     let mode_str = params["mode"].as_str().unwrap_or("Encrypted").to_owned();
     // ceiling: string[], required and non-empty (construction.md M2).
@@ -628,10 +642,26 @@ fn parse_context_params(params_json: &str) -> napi::Result<ParsedContextParams> 
         .to_owned();
     let ttl_seconds = params["ttlSeconds"].as_u64();
     let promotion_policy = params["promotionPolicy"].as_str().map(str::to_owned);
-    let governance = params["governance"]
-        .as_str()
-        .unwrap_or("single_admin")
-        .to_owned();
+    // The governance policy (spec 05 §5.13.3) is a required choice: no
+    // default model is substituted (construction.md).
+    if params["governance"].is_null() {
+        return Err(NapiError::from(ScpNapiError::Validation {
+            message: "governance is required: { model: \"single_admin\" | \"threshold\" | \
+                      \"majority\" | \"unanimity\", ... }"
+                .to_owned(),
+            code: codes::VALID_7000.to_owned(),
+        }));
+    }
+    let governance_input = scp_ffi_common::context_params::GovernanceInput::from_json(
+        &params["governance"],
+        scp_ffi_common::context_params::KeyCase::Camel,
+    )
+    .map_err(|e| {
+        NapiError::from(ScpNapiError::Validation {
+            message: e.to_string(),
+            code: e.code().to_owned(),
+        })
+    })?;
     let economic_policy = params["economicPolicy"].as_str().map(str::to_owned);
 
     // Parse consequence_rules from params (ADR-017, #1531). Accepts either a
@@ -648,18 +678,17 @@ fn parse_context_params(params_json: &str) -> napi::Result<ParsedContextParams> 
         })?),
     };
 
-    // Parse consequence_config from params (ADR-017, #1531). Accepts a JSON
-    // object (preferred) or a JSON-encoded string for legacy callers.
-    // Normalize to a JSON string for the common builder.
-    let consequence_config_json: Option<String> = match &params["consequenceConfig"] {
-        serde_json::Value::Null => None,
-        serde_json::Value::String(s) => Some(s.clone()),
-        other => Some(serde_json::to_string(other).map_err(|e| {
-            NapiError::from(ScpNapiError::Validation {
-                message: format!("invalid consequenceConfig: {e}"),
+    // Whether a consequence rule may name RevokeAccess (spec 05 §5.12.3.5).
+    // Absent means false; any value other than a boolean is refused.
+    let allow_automatic_access_revocation = match &params["allowAutomaticAccessRevocation"] {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        _ => {
+            return Err(NapiError::from(ScpNapiError::Validation {
+                message: "allowAutomaticAccessRevocation must be a boolean".to_owned(),
                 code: codes::VALID_7000.to_owned(),
-            })
-        })?),
+            }));
+        }
     };
 
     // The admission capability requirements (spec §7.3.4.4): the JSON string
@@ -702,6 +731,41 @@ fn parse_context_params(params_json: &str) -> napi::Result<ParsedContextParams> 
 
     let pseudonym_rotation = parse_pseudonym_rotation(&params["pseudonymRotation"])?;
 
+    // The two members a create call must name and no default fills (spec 05
+    // §5.16.2 item 11, §5.4): `epochRetention`, an integer from 1 to
+    // 2^32−1, and `outletRegistrationPolicy`, an object in the policy's wire
+    // form `{ rules: [...] }`. Absent, null, or malformed is SCP-VALID-7000.
+    let refused = |e: scp_ffi_common::context_params::ContextParamsError| {
+        NapiError::from(ScpNapiError::Validation {
+            message: e.to_string(),
+            code: e.code().to_owned(),
+        })
+    };
+    let retention = match &params["epochRetention"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::Number(n) => Some(n.as_i64().ok_or_else(|| {
+            NapiError::from(ScpNapiError::Validation {
+                message: format!("epochRetention must be an integer, got {n}"),
+                code: codes::VALID_7000.to_owned(),
+            })
+        })?),
+        other => {
+            return Err(NapiError::from(ScpNapiError::Validation {
+                message: format!("epochRetention must be an integer, got {other}"),
+                code: codes::VALID_7000.to_owned(),
+            }));
+        }
+    };
+    let epoch_retention =
+        scp_ffi_common::context_params::parse_epoch_retention(retention).map_err(refused)?;
+    let policy = match &params["outletRegistrationPolicy"] {
+        serde_json::Value::Null => None,
+        other => Some(other),
+    };
+    let outlet_registration_policy =
+        scp_ffi_common::context_params::parse_outlet_registration_policy(policy)
+            .map_err(refused)?;
+
     // Delegate to the shared context-params builder (#1447). All parsing,
     // validation, and ContextParams construction happens in scp-ffi-common.
     let common = scp_ffi_common::context_params::CommonContextParams {
@@ -710,7 +774,7 @@ fn parse_context_params(params_json: &str) -> napi::Result<ParsedContextParams> 
         ceiling_policy: ceiling_policy.clone(),
         promotion_policy: promotion_policy.clone().unwrap_or_default(),
         memory_scope: memory_scope_str,
-        governance: governance.clone(),
+        governance: governance_input,
         ttl: ttl_seconds.map(std::time::Duration::from_secs),
         min_protocol_version,
         max_chain_depth,
@@ -719,25 +783,27 @@ fn parse_context_params(params_json: &str) -> napi::Result<ParsedContextParams> 
         economic_policy_json: economic_policy.clone(),
         capability_requirements_json,
         consequence_rules_json,
-        consequence_config_json,
+        allow_automatic_access_revocation,
         pseudonym_rotation,
+        epoch_retention,
+        outlet_registration_policy,
         // Named so a new common field does not compile until this bridge
         // reads it.
-        governance_threshold: None,
-        governance_signers: None,
-        governance_voters: None,
-        roles: Vec::new(),
-        outlets: Vec::new(),
+        roles,
+        outlets,
         template_id: None,
     };
 
-    let core = scp_ffi_common::context_params::build_context_params(&common).map_err(|e| {
-        NapiError::from(ScpNapiError::Validation {
-            message: e.to_string(),
-            code: e.code().to_owned(),
-        })
-    })?;
+    let core =
+        scp_ffi_common::context_params::build_context_params(&common, creator).map_err(|e| {
+            NapiError::from(ScpNapiError::Validation {
+                message: e.to_string(),
+                code: e.code().to_owned(),
+            })
+        })?;
 
+    let governance =
+        scp_ffi_common::context_params::governance_model_name(&core.governance).to_owned();
     Ok(ParsedContextParams {
         core,
         mode: mode_str,
@@ -748,6 +814,91 @@ fn parse_context_params(params_json: &str) -> napi::Result<ParsedContextParams> 
         governance,
         economic_policy,
     })
+}
+
+/// Every top-level member `parse_context_params` reads, under the names the
+/// TypeScript `ContextParams` declares; any other member is refused.
+const CONTEXT_PARAMS_MEMBERS: &[&str] = &[
+    "allowAutomaticAccessRevocation",
+    "capabilityRequirements",
+    "ceiling",
+    "ceilingPolicy",
+    "consequenceRules",
+    "economicPolicy",
+    "epochRetention",
+    "governance",
+    "maxChainDepth",
+    "maxNestingDepth",
+    "memoryScope",
+    "minProtocolVersion",
+    "mode",
+    "outletRegistrationPolicy",
+    "outlets",
+    "promotionPolicy",
+    "pseudonymRotation",
+    "roles",
+    "sessionCap",
+    "ttlSeconds",
+];
+
+/// Parses the `roles` member, `{ [role]: string[] }` (spec 05 §5.5.1):
+/// absent or `null` declares no custom role; any other shape, and any
+/// capability that is not a string, is `SCP-VALID-7000`. The common builder
+/// parses each capability.
+fn parse_roles(value: &serde_json::Value) -> napi::Result<Vec<(String, Vec<String>)>> {
+    let invalid = |detail: String| {
+        NapiError::from(ScpNapiError::Validation {
+            message: format!(
+                "roles must map each role name to a list of capability strings: {detail}"
+            ),
+            code: codes::VALID_7000.to_owned(),
+        })
+    };
+    match value {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .map(|(name, caps)| {
+                let caps = caps
+                    .as_array()
+                    .ok_or_else(|| invalid(format!("role {name:?} maps to {caps}")))?
+                    .iter()
+                    .map(|cap| {
+                        cap.as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| invalid(format!("role {name:?} lists {cap}")))
+                    })
+                    .collect::<napi::Result<Vec<String>>>()?;
+                Ok((name.clone(), caps))
+            })
+            .collect(),
+        other => Err(invalid(format!("got {other}"))),
+    }
+}
+
+/// Parses the `outlets` member, a list of outlet names: absent or `null` is
+/// none. The common builder refuses a non-empty list (genesis outlets are
+/// unsupported); a list entry that is not a string, or another shape, is
+/// `SCP-VALID-7000` here.
+fn parse_outlet_names(value: &serde_json::Value) -> napi::Result<Vec<String>> {
+    let invalid = |detail: String| {
+        NapiError::from(ScpNapiError::Validation {
+            message: format!("outlets must be a list of outlet names: {detail}"),
+            code: codes::VALID_7000.to_owned(),
+        })
+    };
+    match value {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Array(names) => names
+            .iter()
+            .map(|name| {
+                name.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid(format!("got {name}")))
+            })
+            .collect(),
+        other => Err(invalid(format!("got {other}"))),
+    }
 }
 
 /// Parses the `pseudonymRotation` value of a context-params JSON (spec 09
@@ -816,7 +967,7 @@ pub(crate) async fn context_create_on(
 
     // Parse the legible params once via the shared helper (also used by the
     // Welcome-join path) so the two entry points cannot drift.
-    let parsed = parse_context_params(&params_json)?;
+    let parsed = parse_context_params(&params_json, &DID(identity.inner.did.clone()))?;
     let context_params = parsed.core;
 
     // Extract key custody and signing key from the identity handle.
@@ -1042,13 +1193,11 @@ pub(crate) async fn context_join_on(
     use scp_core::context::actor::commands::{JoinContextPayload, LifecycleCommand};
     let sup = crate::runtime::supervisor(bi)?;
     let join_ctx_id = context_id.clone();
-    let join_params = core_handle.params().clone();
     {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let cmd = LifecycleCommand::JoinContext {
             payload: Box::new(JoinContextPayload {
                 context_id: join_ctx_id,
-                params: join_params,
                 key_package,
                 spending_ucan,
                 local_pseudonym,
@@ -1071,14 +1220,7 @@ pub(crate) async fn context_join_on(
     // §9.10.4: Send pseudonym announcement to inform existing members.
     // Best-effort: if the signing key is not available, skip silently.
     if local_pseudonym.is_some() {
-        announce_pseudonym_best_effort(
-            bi,
-            sup,
-            &identity_did,
-            &context_id,
-            core_handle.params().clone(),
-        )
-        .await;
+        announce_pseudonym_best_effort(bi, sup, &identity_did, &context_id).await;
     }
 
     // Register the joined context in the known-contexts discovery registry so the
@@ -1227,7 +1369,7 @@ struct CoreParamHandleFields {
 fn handle_fields_from_core_params(
     params: &scp_core::context::ContextParams,
 ) -> CoreParamHandleFields {
-    use scp_core::context::params::{CeilingPolicy, ContextMode, GovernanceModel, PromotionPolicy};
+    use scp_core::context::params::{CeilingPolicy, ContextMode, PromotionPolicy};
 
     let mode = match params.mode {
         ContextMode::Encrypted => "Encrypted",
@@ -1246,13 +1388,8 @@ fn handle_fields_from_core_params(
         }
         .to_owned(),
     );
-    let governance = match params.governance {
-        GovernanceModel::SingleAdmin => "single_admin",
-        GovernanceModel::Threshold { .. } => "threshold",
-        GovernanceModel::Majority { .. } => "majority",
-        GovernanceModel::Unanimity { .. } => "unanimity",
-    }
-    .to_owned();
+    let governance =
+        scp_ffi_common::context_params::governance_model_name(&params.governance).to_owned();
     let ceiling: Vec<String> = params
         .ceiling
         .iter()
@@ -1663,12 +1800,10 @@ pub(crate) async fn context_leave_on(
     use scp_core::context::actor::commands::{LeaveContextPayload, LifecycleCommand};
     let sup = crate::runtime::supervisor(bi)?;
     let leave_ctx_id = core_handle.context_id().to_owned();
-    let leave_params = core_handle.params().clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let cmd = LifecycleCommand::LeaveContext {
         payload: Box::new(LeaveContextPayload {
             context_id: leave_ctx_id,
-            params: leave_params,
             caller_did: did.clone(),
             member_did: did,
         }),
@@ -1794,7 +1929,6 @@ pub(crate) async fn context_close_on(
         let cmd = LifecycleCommand::CloseContext {
             payload: Box::new(CloseContextPayload {
                 context_id: core_handle.context_id().to_owned(),
-                params: core_handle.params().clone(),
                 initiator_did: did,
             }),
             reply: tx,
@@ -1931,7 +2065,6 @@ pub(crate) async fn context_send_on(
     use scp_core::context::actor::commands::{MessagingCommand, SendMessagePayload};
     let sup = crate::runtime::supervisor(bi)?;
     let context_id = core_handle.context_id().to_owned();
-    let params = core_handle.params().clone();
     // ADR-039 Enforcement-Stack Layer 2: consult the per-instance persona-source
     // seam to choose the send persona (default `#active`; a future determiner —
     // RFC #2242 — overrides it), then resolve BOTH the key handle and the
@@ -1949,7 +2082,6 @@ pub(crate) async fn context_send_on(
     let cmd = MessagingCommand::SendMessage {
         payload: Box::new(SendMessagePayload {
             context_id: context_id.clone(),
-            params,
             sender_did: did,
             payload: payload.clone(),
             signer: command_signer,
@@ -3959,42 +4091,6 @@ pub(crate) async fn context_governance_propose_on(
     )
 }
 
-/// Per-bridge-instance implementation of
-/// [`Scp::context_governance_modify_capability_requirements`](crate::scp::Scp::context_governance_modify_capability_requirements):
-/// proposes `ModifyCapabilityRequirements` (spec 07 §7.3.4.4) with the
-/// complete new list in `requirements_json`.
-///
-/// # Errors
-///
-/// A malformed list is a validation error with the code
-/// [`ContextParamsError::code`](scp_ffi_common::context_params::ContextParamsError::code)
-/// gives it (7000, 7147, 7148 or 7150); the proposal fails as
-/// [`context_governance_propose_on`] does.
-pub(crate) async fn context_governance_modify_capability_requirements_on(
-    bi: &NapiBridgeInstance,
-    handle: &NapiContextHandle,
-    requirements_json: String,
-    proposer_did: String,
-) -> napi::Result<String> {
-    crate::napi_check_handle!(&bi.core, handle);
-    let action =
-        scp_ffi_common::context_params::modify_capability_requirements_action(&requirements_json)
-            .map_err(|e| {
-            NapiError::from(ScpNapiError::Validation {
-                message: e.to_string(),
-                code: e.code().to_owned(),
-            })
-        })?;
-    let outcome = propose_governance_action_on(bi, handle, action, proposer_did).await?;
-    Ok(
-        scp_ffi_common::governance_result::governance_propose_response(
-            &outcome.proposal.proposal_id,
-            &outcome.status,
-            outcome.execution_result.as_ref(),
-        ),
-    )
-}
-
 /// Validates and proposes a decoded governance action through the
 /// supervisor's governance shim; each caller builds its wire string from
 /// the outcome.
@@ -4402,7 +4498,6 @@ pub(crate) async fn context_finalize_close_on(
     let cmd = TtlCloseCommand::FinalizeClose {
         payload: Box::new(TtlContextPayload {
             context_id: core_handle.context_id().to_owned(),
-            params: core_handle.params().clone(),
         }),
         reply: tx,
     };
@@ -4592,11 +4687,8 @@ pub(crate) async fn context_add_checkpoint_cosignature_on(
 
 /// Per-bridge-instance implementation of [`Scp::context_restore`](crate::scp::Scp::context_restore).
 ///
-/// Routed through the ADR-049 lifecycle dispatch surface. The handler
-/// loads the persisted snapshot itself and reconstructs an ephemeral
-/// `ContextHandle` from it — the `ContextParams` supplied here are only
-/// used to initialise the ephemeral wrapper; the handler overwrites all
-/// memory-scope-sensitive state from the loaded snapshot.
+/// Routed through the ADR-049 lifecycle dispatch surface. The restore
+/// loads the persisted snapshot and runs under its params.
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) async fn context_restore_on(
     bi: &NapiBridgeInstance,
@@ -4608,7 +4700,6 @@ pub(crate) async fn context_restore_on(
     let cmd = LifecycleCommand::RestoreContext {
         payload: Box::new(RestoreContextPayload {
             context_id: context_id.clone(),
-            params: scp_core::context::ContextParams::default(),
         }),
         reply: tx,
     };
@@ -4804,7 +4895,6 @@ pub(crate) async fn context_handle_ttl_expiry_on(
     let cmd = TtlCloseCommand::ExecuteTtlClose {
         payload: Box::new(TtlContextPayload {
             context_id: core_handle.context_id().to_owned(),
-            params: core_handle.params().clone(),
         }),
         reply: tx,
     };
@@ -4881,7 +4971,7 @@ pub(crate) async fn context_import_on(
         })
     })?;
     let context_id = export.snapshot.context_id.clone();
-    let imported_core_params = export.snapshot.context_params.clone();
+    let imported_core_params = export.snapshot.current_params();
     let imported_is_broadcast = matches!(
         imported_core_params.mode,
         scp_core::context::params::ContextMode::Broadcast
@@ -4971,8 +5061,7 @@ pub(crate) async fn context_import_on(
         // reference. Without it, a production node that imports a context derives
         // its routing pseudonym but never announces it, so peers' registries
         // stay stale and app-data fan-out silently misses it.
-        announce_pseudonym_best_effort(bi, sup, &importer_did, &context_id, imported_core_params)
-            .await;
+        announce_pseudonym_best_effort(bi, sup, &importer_did, &context_id).await;
     }
 
     Ok(context_id)
@@ -5020,9 +5109,8 @@ pub(crate) fn validate_capability_declaration_on(
     ceiling_capabilities: Vec<String>,
     role_capabilities: Vec<String>,
 ) -> napi::Result<String> {
-    use scp_core::context::app_sandbox::{CapabilityDeclaration, validate_declaration};
+    use scp_core::context::app_sandbox::{CapabilityDeclaration, check_declaration};
     use scp_core::context::roles::Capability;
-    use scp_core::context::{ContextHandle, ContextParams};
 
     let decl: CapabilityDeclaration = serde_json::from_str(&declaration_json)
         .map_err(|e| NapiError::from_reason(format!("invalid declaration JSON: {e}")))?;
@@ -5048,12 +5136,9 @@ pub(crate) fn validate_capability_declaration_on(
         })
         .collect::<napi::Result<Vec<_>>>()?;
 
-    let handle = ContextHandle::new("validation-context".to_owned(), ContextParams::default());
-
-    let result_json = match validate_declaration(&decl, &ceiling, &role_caps, handle) {
-        Ok(scoped) => {
-            let granted: Vec<String> = scoped
-                .allowed_capabilities()
+    let result_json = match check_declaration(&decl, &ceiling, &role_caps) {
+        Ok(granted_set) => {
+            let granted: Vec<String> = granted_set
                 .iter()
                 .map(std::string::ToString::to_string)
                 .collect();
@@ -5365,18 +5450,35 @@ pub fn metadata_record_from_json(json_str: String) -> napi::Result<String> {
 ///
 /// Touches no per-instance state, so it is a top-level free function per ADR-048 §1
 /// ("Pure protocol helpers stay free functions at the FFI Rust layer").
+///
+/// `creator_did` is the creator the params are for: every template governs
+/// under `SingleAdmin`, whose admin at creation is the creator (spec 05
+/// §5.13.3). `epoch_retention` is the one member a template leaves to the
+/// caller (spec 05 §5.12.1); a zero is `SCP-VALID-7000`. The returned record
+/// holds no `context_metadata_key`: the creator draws it at creation.
 #[napi(js_name = "templateGetParams")]
-pub fn template_get_params(template_id: String) -> napi::Result<String> {
-    use scp_core::context::templates::template_params;
-
+pub fn template_get_params(
+    template_id: String,
+    creator_did: String,
+    epoch_retention: u32,
+) -> napi::Result<String> {
     let tid = parse_template_id_napi(&template_id)?;
-    let params = template_params(&tid);
-    serde_json::to_string(&params).map_err(|e| {
-        NapiError::from(ScpNapiError::Validation {
-            message: format!("failed to serialize template params: {e}"),
-            code: codes::VALID_7001.to_owned(),
+    validate_did(&creator_did).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
+    let retention =
+        scp_ffi_common::context_params::parse_epoch_retention(Some(i64::from(epoch_retention)))
+            .map_err(|e| {
+                NapiError::from(ScpNapiError::Validation {
+                    message: e.to_string(),
+                    code: e.code().to_owned(),
+                })
+            })?;
+    scp_ffi_common::context_params::template_record_json(&tid, &DID(creator_did), retention)
+        .map_err(|message| {
+            NapiError::from(ScpNapiError::Validation {
+                message,
+                code: codes::VALID_7001.to_owned(),
+            })
         })
-    })
 }
 
 /// Pure protocol helper — validates `ContextParams` JSON against template constraints.
@@ -5387,13 +5489,14 @@ pub fn template_get_params(template_id: String) -> napi::Result<String> {
 pub fn validate_against_template(params_json: String) -> napi::Result<Option<String>> {
     use scp_core::context::templates::validate_against_template;
 
-    let params: scp_core::context::ContextParams =
-        serde_json::from_str(&params_json).map_err(|e| {
+    let params = scp_ffi_common::context_params::params_from_record_json(&params_json).map_err(
+        |message| {
             NapiError::from(ScpNapiError::Validation {
-                message: format!("invalid ContextParams JSON: {e}"),
+                message,
                 code: codes::VALID_7001.to_owned(),
             })
-        })?;
+        },
+    )?;
 
     match validate_against_template(&params) {
         Ok(()) => Ok(None),
@@ -5409,13 +5512,14 @@ pub fn validate_against_template(params_json: String) -> napi::Result<Option<Str
 pub fn validate_context_params(params_json: String) -> napi::Result<Option<String>> {
     use scp_core::context::templates::validate_context_params;
 
-    let params: scp_core::context::ContextParams =
-        serde_json::from_str(&params_json).map_err(|e| {
+    let params = scp_ffi_common::context_params::params_from_record_json(&params_json).map_err(
+        |message| {
             NapiError::from(ScpNapiError::Validation {
-                message: format!("invalid ContextParams JSON: {e}"),
+                message,
                 code: codes::VALID_7001.to_owned(),
             })
-        })?;
+        },
+    )?;
 
     match validate_context_params(&params) {
         Ok(()) => Ok(None),
@@ -5592,7 +5696,6 @@ mod tests {
         let cmd = LifecycleCommand::JoinContext {
             payload: Box::new(JoinContextPayload {
                 context_id: handle.context_id().to_owned(),
-                params: handle.params().clone(),
                 key_package,
                 spending_ucan: None,
                 local_pseudonym: None,
@@ -6562,9 +6665,11 @@ mod tests {
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
             "mode": "encrypted",
+            "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "member:invite"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &creator, params_json)
@@ -6761,7 +6866,7 @@ mod tests {
 
         let params = ContextParams {
             ceiling: vec![Capability::new("role:assign").expect("known capability")],
-            ..ContextParams::default()
+            ..ContextParams::for_test_by(&creator)
         };
 
         let handle = test_dispatch_create_context(&bi, &ctx_id, params, creator).await;
@@ -6795,7 +6900,7 @@ mod tests {
         let creator = "did:key:z6MkNapiProjection";
         let params = ContextParams {
             ceiling: vec![Capability::new("role:assign").expect("known capability")],
-            ..ContextParams::default()
+            ..ContextParams::for_test_by(&scp_did::DID::from(creator))
         };
         test_dispatch_create_context(&bi, &ctx_id, params, DID(creator.to_owned())).await;
         crate::runtime::register_test_context(&bi, &ctx_id);
@@ -6844,7 +6949,7 @@ mod tests {
         let subject_did = "did:key:z6MkNapiSubjectMember";
         let params = ContextParams {
             ceiling: vec![Capability::new("role:assign").expect("known capability")],
-            ..ContextParams::default()
+            ..ContextParams::for_test_by(&scp_did::DID::from(creator))
         };
         test_dispatch_create_context(&bi, &ctx_id, params, DID(creator.to_owned())).await;
         crate::runtime::register_test_context(&bi, &ctx_id);
@@ -6982,7 +7087,7 @@ mod tests {
         let creator = "did:key:z6MkNapiForgery1";
         let params = ContextParams {
             ceiling: vec![Capability::new("role:assign").expect("known capability")],
-            ..ContextParams::default()
+            ..ContextParams::for_test_by(&scp_did::DID::from(creator))
         };
         test_dispatch_create_context(&bi, &ctx_id, params, DID(creator.to_owned())).await;
         crate::runtime::register_test_context(&bi, &ctx_id);
@@ -7232,7 +7337,6 @@ mod tests {
         sup.dispatch_lifecycle_command(LifecycleCommand::CloseContext {
             payload: Box::new(CloseContextPayload {
                 context_id: ctx_id.clone(),
-                params: ContextParams::default(),
                 initiator_did: DID(owner_did.clone()),
             }),
             reply: tx,
@@ -7831,7 +7935,7 @@ mod tests {
         let ctx_id = format!("napi-closing-{}", uuid::Uuid::new_v4());
         let creator = "did:key:z6MkNapiClosingCreator";
         // The creator needs `context:close` for the supervisor's close to run.
-        let mut params = ContextParams::default();
+        let mut params = ContextParams::for_test_by(&scp_did::DID::from(creator));
         params.ceiling.push(
             scp_core::context::roles::Capability::new("context:close")
                 .expect("context:close parses"),
@@ -7850,7 +7954,6 @@ mod tests {
         sup.dispatch_lifecycle_command(LifecycleCommand::CloseContext {
             payload: Box::new(CloseContextPayload {
                 context_id: ctx_id.clone(),
-                params: ContextParams::default(),
                 initiator_did: DID(creator.to_owned()),
             }),
             reply: tx,
@@ -8056,7 +8159,7 @@ mod tests {
         let handle = super::context_create_on(
             &bi,
             &owner,
-            r#"{"memoryScope":"ephemeral","ceiling":["messages:read"]}"#.to_owned(),
+            r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:read"]}"#.to_owned(),
         )
         .await
         .expect("context_create should succeed");
@@ -8097,7 +8200,7 @@ mod tests {
         let create = super::context_create_on(
             &bi,
             &owner,
-            r#"{"memoryScope":"ephemeral","ceiling":["messages:read"]}"#.to_owned(),
+            r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:read"]}"#.to_owned(),
         )
         .await
         .err()
@@ -8132,11 +8235,11 @@ mod tests {
         for (params_json, code) in [
             (r#"{"memoryScope":"ephemeral"}"#, codes::VALID_7004),
             (
-                r#"{"memoryScope":"ephemeral","ceiling":null}"#,
+                r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":null}"#,
                 codes::VALID_7004,
             ),
             (
-                r#"{"memoryScope":"ephemeral","ceiling":[]}"#,
+                r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":[]}"#,
                 codes::VALID_7005,
             ),
         ] {
@@ -8154,7 +8257,7 @@ mod tests {
         let handle = super::context_create_on(
             &bi,
             &owner,
-            r#"{"memoryScope":"ephemeral","ceiling":["messages:write"]}"#.to_owned(),
+            r#"{"memoryScope":"ephemeral","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"]}"#.to_owned(),
         )
         .await
         .expect("a non-empty ceiling creates the context");
@@ -8183,7 +8286,7 @@ mod tests {
 
     /// The capability names a parsed ceiling carries.
     fn parsed_ceiling_names(params_json: &str) -> std::collections::HashSet<String> {
-        super::parse_context_params(params_json)
+        super::parse_context_params(params_json, &scp_did::DID::from("did:dht:creator"))
             .expect("params must parse")
             .core
             .ceiling
@@ -8195,7 +8298,7 @@ mod tests {
     /// Asserts `params_json` fails to parse with `code` and a message naming
     /// `detail`.
     fn assert_ceiling_required(params_json: &str, code: &str, detail: &str) {
-        let err = super::parse_context_params(params_json)
+        let err = super::parse_context_params(params_json, &scp_did::DID::from("did:dht:creator"))
             .err()
             .unwrap_or_else(|| panic!("{params_json} must not parse"));
         assert!(
@@ -8227,7 +8330,7 @@ mod tests {
     #[test]
     fn parse_context_params_rejects_a_null_ceiling() {
         assert_ceiling_required(
-            r#"{"mode":"Encrypted","ceiling":null}"#,
+            r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":null}"#,
             codes::VALID_7004,
             "`ceiling` is null",
         );
@@ -8238,7 +8341,7 @@ mod tests {
     #[test]
     fn parse_context_params_rejects_an_empty_ceiling() {
         assert_ceiling_required(
-            r#"{"mode":"Encrypted","ceiling":[]}"#,
+            r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":[]}"#,
             codes::VALID_7005,
             "`ceiling` is an empty list",
         );
@@ -8247,7 +8350,9 @@ mod tests {
     /// A supplied `ceiling` array stands as written, with no default merged in.
     #[test]
     fn parse_context_params_keeps_a_supplied_ceiling_as_written() {
-        let actual = parsed_ceiling_names(r#"{"mode":"Encrypted","ceiling":["messages:write"]}"#);
+        let actual = parsed_ceiling_names(
+            r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"]}"#,
+        );
         assert_eq!(
             actual,
             std::iter::once("messages:write".to_owned()).collect::<std::collections::HashSet<_>>()
@@ -8259,7 +8364,7 @@ mod tests {
     /// reading it as absent.
     #[test]
     fn parse_context_params_rejects_a_non_array_ceiling() {
-        let err = super::parse_context_params(r#"{"mode":"Encrypted","ceiling":"messages:write"}"#)
+        let err = super::parse_context_params(r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":"messages:write"}"#, &scp_did::DID::from("did:dht:creator"))
             .err()
             .expect("a string ceiling must not parse");
         assert!(
@@ -8279,7 +8384,7 @@ mod tests {
     #[test]
     fn parse_context_params_rejects_a_non_string_ceiling_entry() {
         let err =
-            super::parse_context_params(r#"{"mode":"Encrypted","ceiling":["messages:write",7]}"#)
+            super::parse_context_params(r#"{"mode":"Encrypted","governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write",7]}"#, &scp_did::DID::from("did:dht:creator"))
                 .err()
                 .expect("a numeric ceiling entry must not parse");
         assert!(
@@ -8305,9 +8410,10 @@ mod tests {
             r#"["messages:write"]"#,
             r#""{\"ceiling\":[]}""#,
         ] {
-            let err = super::parse_context_params(params_json)
-                .err()
-                .unwrap_or_else(|| panic!("{params_json} must not parse"));
+            let err =
+                super::parse_context_params(params_json, &scp_did::DID::from("did:dht:creator"))
+                    .err()
+                    .unwrap_or_else(|| panic!("{params_json} must not parse"));
             assert!(
                 err.reason.starts_with(&format!("[{}] ", codes::VALID_7000)),
                 "{params_json} must reject with {}, got: {}",
@@ -8321,7 +8427,9 @@ mod tests {
             );
         }
         assert_eq!(
-            parsed_ceiling_names(r#"{"ceiling":["messages:write"]}"#),
+            parsed_ceiling_names(
+                r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"]}"#
+            ),
             std::iter::once("messages:write".to_owned()).collect::<std::collections::HashSet<_>>()
         );
     }
@@ -8333,18 +8441,25 @@ mod tests {
     #[test]
     fn parse_context_params_carries_and_validates_pseudonym_rotation() {
         let rotation = |json: &str| {
-            super::parse_context_params(json)
+            super::parse_context_params(json, &scp_did::DID::from("did:dht:creator"))
                 .map(|p| p.core.pseudonym_rotation)
                 .map_err(|e| e.reason.clone())
         };
-        assert_eq!(rotation(r#"{"ceiling":["messages:write"]}"#), Ok(None));
         assert_eq!(
-            rotation(r#"{"ceiling":["messages:write"],"pseudonymRotation":null}"#),
+            rotation(
+                r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"]}"#
+            ),
             Ok(None)
         );
         assert_eq!(
             rotation(
-                r#"{"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":3600,"onMembershipChange":false}}"#
+                r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"],"pseudonymRotation":null}"#
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            rotation(
+                r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":3600,"onMembershipChange":false}}"#
             ),
             Ok(Some(scp_core::context::PseudonymRotationPolicy {
                 interval_secs: Some(3600),
@@ -8353,7 +8468,7 @@ mod tests {
         );
         assert_eq!(
             rotation(
-                r#"{"ceiling":["messages:write"],"pseudonymRotation":{"onMembershipChange":true}}"#
+                r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"],"pseudonymRotation":{"onMembershipChange":true}}"#
             ),
             Ok(Some(scp_core::context::PseudonymRotationPolicy {
                 interval_secs: None,
@@ -8361,12 +8476,12 @@ mod tests {
             }))
         );
         for bad in [
-            r#"{"ceiling":["messages:write"],"pseudonymRotation":true}"#,
-            r#"{"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":3600}}"#,
-            r#"{"ceiling":["messages:write"],"pseudonymRotation":{"intervalSec":3600,"onMembershipChange":false}}"#,
-            r#"{"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":-1,"onMembershipChange":true}}"#,
-            r#"{"ceiling":["messages:write"],"pseudonymRotation":{"onMembershipChange":false}}"#,
-            r#"{"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":599,"onMembershipChange":true}}"#,
+            r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"],"pseudonymRotation":true}"#,
+            r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":3600}}"#,
+            r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSec":3600,"onMembershipChange":false}}"#,
+            r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":-1,"onMembershipChange":true}}"#,
+            r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"],"pseudonymRotation":{"onMembershipChange":false}}"#,
+            r#"{"governance":{"model":"single_admin"},"epochRetention":8,"outletRegistrationPolicy":{"rules":[]},"ceiling":["messages:write"],"pseudonymRotation":{"intervalSecs":599,"onMembershipChange":true}}"#,
         ] {
             let reason = rotation(bad).expect_err(bad);
             assert!(
@@ -8426,9 +8541,11 @@ mod tests {
             .await
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "messages:write", "context:close"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &identity, params_json)
@@ -8619,7 +8736,7 @@ mod tests {
         let victim = "did:key:z6MkNapiVictimNeverAdded";
         let params = ContextParams {
             ceiling: vec![Capability::new("role:assign").expect("known capability")],
-            ..ContextParams::default()
+            ..ContextParams::for_test_by(&scp_did::DID::from(creator))
         };
         test_dispatch_create_context(&bi, &ctx_id, params, DID(creator.to_owned())).await;
         crate::runtime::register_test_context(&bi, &ctx_id);
@@ -8663,7 +8780,7 @@ mod tests {
 
         let params = ContextParams {
             consequence_rules: rules,
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
 
         assert_eq!(
@@ -8680,7 +8797,7 @@ mod tests {
     #[test]
     fn evaluate_invitation_accepts_spending_json() {
         let bi = std::sync::Arc::new(crate::runtime::NapiBridgeInstance::new_napi());
-        let params = scp_core::context::ContextParams::default();
+        let params = scp_core::context::ContextParams::for_test();
         let params_json = serde_json::to_string(&params).unwrap();
         let spending_json =
             r#"{"has_spending_ucan":true,"configured_adapters":["x402"],"available_balance":10000}"#
@@ -8703,7 +8820,7 @@ mod tests {
     #[test]
     fn evaluate_invitation_rejects_invalid_spending_json() {
         let bi = std::sync::Arc::new(crate::runtime::NapiBridgeInstance::new_napi());
-        let params = scp_core::context::ContextParams::default();
+        let params = scp_core::context::ContextParams::for_test();
         let params_json = serde_json::to_string(&params).unwrap();
 
         let result = super::evaluate_invitation_on(
@@ -8721,7 +8838,7 @@ mod tests {
     #[test]
     fn evaluate_invitation_none_spending_accepted() {
         let bi = std::sync::Arc::new(crate::runtime::NapiBridgeInstance::new_napi());
-        let params = scp_core::context::ContextParams::default();
+        let params = scp_core::context::ContextParams::for_test();
         let params_json = serde_json::to_string(&params).unwrap();
 
         let result = super::evaluate_invitation_on(
@@ -8738,16 +8855,17 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // C5: context_create consequence_rules / consequence_config + parity
+    // C5: context_create consequence_rules / allowAutomaticAccessRevocation + parity
     // tests for context_join spending_ucan_jwt threading.
     // -------------------------------------------------------------------
 
-    /// Verifies that `context_create` parses both `consequenceRules` and
-    /// `consequenceConfig` from `params_json` and surfaces a created context
-    /// whose stored `ContextParams` reflect both fields.
+    /// `context_create` refuses params that list a consequence rule, because a
+    /// context's genesis `c` holds `[]` for `consequence_rules` (spec 05
+    /// §5.12.3.5): one rule is refused with the creation error naming the
+    /// count, and the same params with no rule create a context.
     #[cfg(feature = "testing")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn context_create_threads_consequence_rules_and_config() {
+    async fn context_create_refuses_a_consequence_rule_and_accepts_none() {
         let scp = crate::scp::Scp::new_in_memory_for_test();
         let bi = std::sync::Arc::clone(&scp.inner);
 
@@ -8756,82 +8874,46 @@ mod tests {
             .await
             .expect("identity_create should succeed");
 
-        let params_json = serde_json::json!({
-            "ceiling": ["messages:read", "messages:write"],
-            "ceilingPolicy": "immutable",
-            "memoryScope": "ephemeral",
-            "governance": "single_admin",
-            "consequenceConfig": { "allow_automatic_access_revocation": true },
-            "consequenceRules": [
-                {
-                    "trigger": "MessageVelocity",
-                    "action": { "Enforcement": { "RevokeAccess": {
-                        "did": "did:dht:z6MkSubject",
-                        "access": "Both"
-                    } } },
-                    "threshold": 5,
-                    "window": { "secs": 3600, "nanos": 0 }
-                }
-            ]
-        })
-        .to_string();
+        let params = |rules: serde_json::Value| {
+            serde_json::json!({
+                "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
+                "ceiling": ["messages:read", "messages:write"],
+                "ceilingPolicy": "immutable",
+                "memoryScope": "ephemeral",
+                "allowAutomaticAccessRevocation": true,
+                "consequenceRules": rules,
+            })
+            .to_string()
+        };
+        let one_rule = serde_json::json!([{
+            "trigger": "MessageVelocity",
+            "action": { "Enforcement": { "RevokeAccess": {
+                "did": "did:dht:z6MkSubject",
+                "access": "Both"
+            } } },
+            "threshold": 5,
+            "window": { "secs": 3600, "nanos": 0 }
+        }]);
 
-        let handle = super::context_create_on(&bi, &identity, params_json)
+        let Err(refused) = super::context_create_on(&bi, &identity, params(one_rule)).await else {
+            panic!("a create that lists a consequence rule must be refused");
+        };
+        let reason = refused.reason.clone();
+        assert!(
+            reason.starts_with("[SCP-CTX-2000]")
+                && reason
+                    .contains("consequence_rules invalid: 1 given; a context is created with none"),
+            "refusal names the code and the rule: {reason}"
+        );
+
+        let handle = super::context_create_on(&bi, &identity, params(serde_json::json!([])))
             .await
-            .expect("context_create should succeed");
-
+            .expect("the same params with no consequence rule create a context");
         let stored = test_dispatch_context_params(&bi, &handle.context_id).await;
-
-        assert_eq!(
-            stored.consequence_rules.len(),
-            1,
-            "consequence_rules should be threaded into stored ContextParams"
-        );
-        assert!(
-            stored.consequence_config.allow_automatic_access_revocation,
-            "consequence_config.allow_automatic_access_revocation should round-trip true"
-        );
-    }
-
-    /// Verifies that `context_create` rejects a `RevokeAccess` consequence
-    /// rule when `consequenceConfig.allow_automatic_access_revocation` is
-    /// `false` (the default), proving the bridge fails closed at create
-    /// time rather than deferring to runtime evaluation.
-    #[cfg(feature = "testing")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn context_create_rejects_revoke_access_when_config_disallows() {
-        let scp = crate::scp::Scp::new_in_memory_for_test();
-        let bi = std::sync::Arc::clone(&scp.inner);
-
-        let identity = scp
-            .run_identity_create("in_memory".to_owned(), None)
-            .await
-            .expect("identity_create should succeed");
-
-        let params_json = serde_json::json!({
-            "ceiling": ["messages:read"],
-            "memoryScope": "ephemeral",
-            "governance": "single_admin",
-            // consequenceConfig omitted -> default (false) -> RevokeAccess illegal.
-            "consequenceRules": [
-                {
-                    "trigger": "MessageVelocity",
-                    "action": { "Enforcement": { "RevokeAccess": {
-                        "did": "did:dht:z6MkSubject",
-                        "access": "Both"
-                    } } },
-                    "threshold": 5,
-                    "window": { "secs": 60, "nanos": 0 }
-                }
-            ]
-        })
-        .to_string();
-
-        let result = super::context_create_on(&bi, &identity, params_json).await;
-        assert!(
-            result.is_err(),
-            "RevokeAccess rule must be rejected when config.allow_automatic_access_revocation is false"
-        );
+        assert!(stored.consequence_rules.is_empty());
+        assert!(stored.allow_automatic_access_revocation);
     }
 
     /// Verifies that `context_join` parses `spending_ucan_jwt` and rejects
@@ -8848,9 +8930,11 @@ mod tests {
             .expect("identity_create should succeed");
 
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &identity, params_json)
@@ -8890,9 +8974,11 @@ mod tests {
             .expect("identity_create should succeed");
 
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &identity, params_json)
@@ -8942,9 +9028,11 @@ mod tests {
 
         let params_json = serde_json::json!({
             "mode": "encrypted",
+            "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &creator, params_json)
@@ -8994,9 +9082,11 @@ mod tests {
         // Encrypted: routing_id is the creator's derived §9.10.4 pseudonym.
         let enc_params = serde_json::json!({
             "mode": "encrypted",
+            "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         let enc_handle = super::context_create_on(&bi, &creator, enc_params)
@@ -9008,9 +9098,11 @@ mod tests {
         // Broadcast contexts require MemoryScope::Full (spec §5.14).
         let bcast_params = serde_json::json!({
             "mode": "broadcast",
+            "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read"],
             "memoryScope": "full",
-            "governance": "single_admin",
         })
         .to_string();
         let bcast_handle = super::context_create_on(&bi, &creator, bcast_params)
@@ -9242,9 +9334,11 @@ mod tests {
         let params_json = serde_json::json!({
             // `context:close` is required so the creator can close the context
             // before reimport (import_context needs a terminal state).
+            "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "messages:write", "context:close"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
 
@@ -9291,9 +9385,11 @@ mod tests {
             .await
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "context:close"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &identity, params_json)
@@ -9333,9 +9429,11 @@ mod tests {
             .await
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "messages:write", "governance:propose", "member:ban"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &identity, params_json)
@@ -9383,9 +9481,11 @@ mod tests {
             .expect("identity_create should succeed");
 
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "context:close"],
             "memoryScope": "ephemeral",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &identity, params_json)
@@ -9500,7 +9600,7 @@ mod tests {
         // before reimport (import needs a terminal state).
         let params = ContextParams {
             ceiling: vec![Capability::new("context:close").expect("known capability")],
-            ..ContextParams::default()
+            ..ContextParams::for_test_by(&creator)
         };
         let handle = test_dispatch_create_context(&bi, &ctx_id, params, creator.clone()).await;
 
@@ -9582,7 +9682,7 @@ mod tests {
         let ctx_id = format!("no-custody-export-{}", uuid::Uuid::new_v4());
         let params = ContextParams {
             ceiling: vec![Capability::new("context:close").expect("known capability")],
-            ..ContextParams::default()
+            ..ContextParams::for_test_by(&creator)
         };
         let core_handle = test_dispatch_create_context(&bi, &ctx_id, params, creator.clone()).await;
 
@@ -9750,9 +9850,11 @@ mod tests {
             .expect("identity_create should succeed");
         let params = serde_json::json!({
             "mode": "broadcast",
+            "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read"],
             "memoryScope": "full",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &creator, params)
@@ -10245,7 +10347,6 @@ mod tests {
         sup.dispatch_lifecycle_command(LifecycleCommand::CloseContext {
             payload: Box::new(CloseContextPayload {
                 context_id: closing_id.clone(),
-                params: ContextParams::default(),
                 initiator_did: DID(owner_did.clone()),
             }),
             reply: tx,
@@ -10512,9 +10613,11 @@ mod tests {
             .block_on(scp.run_identity_create("in_memory".to_owned(), None))
             .expect("identity_create should succeed");
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "messages:write"],
             "memoryScope": "full",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = rt
@@ -10583,9 +10686,11 @@ mod tests {
             .expect("identity_create should succeed");
         let did = identity.inner.did.clone();
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "messages:write"],
             "memoryScope": "full",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &identity, params_json)
@@ -10658,9 +10763,11 @@ mod tests {
             .expect("identity_create should succeed");
         let did = identity.inner.did.clone();
         let params_json = serde_json::json!({
+            "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
             "ceiling": ["messages:read", "messages:write"],
             "memoryScope": "full",
-            "governance": "single_admin",
         })
         .to_string();
         let handle = super::context_create_on(&bi, &identity, params_json)
@@ -10830,9 +10937,11 @@ mod tests {
                 .block_on(scp.run_identity_create("in_memory".to_owned(), None))
                 .expect("identity_create should succeed");
             let params_json = serde_json::json!({
+                "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
                 "ceiling": ["messages:read", "messages:write"],
                 "memoryScope": "full",
-                "governance": "single_admin",
             })
             .to_string();
             for _ in 0..2 {

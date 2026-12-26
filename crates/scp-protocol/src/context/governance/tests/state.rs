@@ -29,7 +29,6 @@ use crate::context::outlets::{
 use crate::context::params::ContextParams;
 use crate::economy::antispam::HardRateLimitConfig;
 use crate::economy::types::{Amount, CostSchedule, CurrencyCode};
-use crate::trust::CapabilityRequirements;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -103,6 +102,7 @@ fn majority() -> GovernanceModelConfig {
 
 fn genesis(model: GovernanceModelConfig) -> GenesisGovernance {
     GenesisGovernance {
+        mode: ContextMode::Encrypted,
         custom_roles: vec![voter_role()],
         ceiling: ceiling(),
         model,
@@ -382,15 +382,9 @@ fn genesis_holds_its_values_and_no_member() -> TestResult {
         .collect();
     assert_eq!(
         names,
-        BTreeSet::from([
-            "admin",
-            "author",
-            "member",
-            "moderator",
-            "observer",
-            "subscriber",
-            "voter"
-        ])
+        // An Encrypted context's built-in roles (§5.5.1) and the fixture's
+        // custom `voter`; `author` is a built-in of a Broadcast context only.
+        BTreeSet::from(["admin", "member", "moderator", "observer", "voter"])
     );
     Ok(())
 }
@@ -957,7 +951,7 @@ fn unkeyed_actions() -> Vec<GovernanceAction> {
             additional_secs: 60,
         },
         GovernanceAction::CreateChildContext {
-            params: Box::new(ContextParams::default()),
+            params: Box::new(ContextParams::for_test()),
         },
         GovernanceAction::ModifyPruningPolicy {
             new_policy: PruningPolicy::default(),
@@ -981,7 +975,7 @@ fn unkeyed_actions() -> Vec<GovernanceAction> {
             purpose: "hosting".to_owned(),
         },
         GovernanceAction::ProposeContextMigration {
-            new_context_params: Box::new(ContextParams::default()),
+            new_context_params: Box::new(ContextParams::for_test()),
             reason: "move".to_owned(),
             grace_period_secs: 60,
             auto_invite: false,
@@ -989,9 +983,6 @@ fn unkeyed_actions() -> Vec<GovernanceAction> {
         GovernanceAction::CancelContextMigration,
         GovernanceAction::ModifyHardRateLimit {
             new_config: HardRateLimitConfig::default(),
-        },
-        GovernanceAction::ModifyCapabilityRequirements {
-            requirements: CapabilityRequirements::default(),
         },
     ]
 }
@@ -1101,8 +1092,8 @@ fn changing_actions() -> Vec<(GovernanceAction, Fixture)> {
     ]
 }
 
-/// The 32 variant names of `GovernanceAction` (`governance/mod.rs`).
-const EVERY_VARIANT: [&str; 32] = [
+/// The 31 variant names of `GovernanceAction` (`governance/mod.rs`).
+const EVERY_VARIANT: [&str; 31] = [
     "AddMember",
     "RemoveMember",
     "ChangeRole",
@@ -1133,7 +1124,6 @@ const EVERY_VARIANT: [&str; 32] = [
     "ProposeContextMigration",
     "CancelContextMigration",
     "ModifyHardRateLimit",
-    "ModifyCapabilityRequirements",
     "ModifyPseudonymRotationPolicy",
 ];
 
@@ -2874,6 +2864,7 @@ fn two_role_changes_keep_a_suspension_in_the_context_role_state() -> TestResult 
     let mut roles = ContextRoleState::new(
         "ctx-red-002",
         A,
+        ContextMode::Encrypted,
         ceiling(),
         Vec::new(),
         &scp_clock::SystemClock,
@@ -2912,6 +2903,7 @@ fn context_role_state_rejects_a_repeated_custom_role_name() {
         ContextRoleState::new(
             "ctx-roles",
             A,
+            ContextMode::Encrypted,
             ceiling(),
             vec![reviewer(), reviewer()],
             &scp_clock::SystemClock,
@@ -3525,6 +3517,7 @@ fn v111_ceiling() -> BoxResult<CapabilityCeiling> {
 /// leaves, at sequences 0 to 3.
 fn v111_state() -> BoxResult<GovernanceState> {
     let genesis = GenesisGovernance {
+        mode: ContextMode::Encrypted,
         custom_roles: Vec::new(),
         ceiling: v111_ceiling()?,
         model: single_admin(V111_ADMIN),

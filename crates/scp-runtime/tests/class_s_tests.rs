@@ -1966,7 +1966,7 @@ async fn role_state_class_c_mut_mutates_structural_and_reads_downward_auth() {
     state
         .role_state
         .define_role_for_test(scp_protocol::context::roles::RoleDefinition {
-            name: "member".to_owned(),
+            name: "reader".to_owned(),
             capabilities: [scp_protocol::context::roles::Capability::MessagesRead].into(),
         })
         .expect("the role's capability is in the ceiling");
@@ -1978,7 +1978,7 @@ async fn role_state_class_c_mut_mutates_structural_and_reads_downward_auth() {
     cell.commit_class_c_best_effort(&deps, &ctx, move |mut view| {
         let mut rs = view.role_state_class_c_mut();
         // Structural &mut: assign a role through the checked seam.
-        rs.system_assign_role(&member_for_f, "member", &*clock)
+        rs.system_assign_role(&member_for_f, "reader", &*clock)
             .expect("a member takes a defined role");
         // Read-only downward-auth accessors are reachable and return refs.
         let _ceiling: &CapabilityCeiling = rs.ceiling_for_test();
@@ -1997,7 +1997,7 @@ async fn role_state_class_c_mut_mutates_structural_and_reads_downward_auth() {
         cell.role_state
             .assignment(&member)
             .map(|a| a.role_name.as_str()),
-        Some("member"),
+        Some("reader"),
         "structural role assignment landed through role_state_class_c_mut"
     );
 }

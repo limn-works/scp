@@ -21,6 +21,7 @@ import type { BridgeContextHandle } from "../src/internal/bridge";
 import { McpClient, McpServer } from "../src/mcp";
 import type { SCP } from "../src/scp";
 import { TransportManager } from "../src/transport";
+import type { ContextParams } from "../src/types";
 import { mountMockScp } from "./mock-bridge";
 
 /** Runs `call` and returns what it threw or rejected with. */
@@ -114,7 +115,7 @@ describe("public SCP handle parameters reject what the SDK did not return", () =
     const asIdentity = (v: unknown) => v as Identity;
     for (const [, value] of [...wrongValues(scp), ["a Context", f.context] as const]) {
       await expectValid7005(
-        () => scp.contextCreate(asIdentity(value), "{}"),
+        () => scp.contextCreate(asIdentity(value), {} as ContextParams),
         "contextCreate",
         "identity",
       );

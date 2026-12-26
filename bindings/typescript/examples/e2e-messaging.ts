@@ -35,12 +35,14 @@ async function main(): Promise<void> {
     // 4. Alice creates an encrypted context on this relay.
     const ctx = await scp.contextCreate(
       alice,
-      JSON.stringify({
+      {
         ceiling: ["messages:read", "messages:write", "member:invite"],
         memoryScope: "ephemeral",
-        governance: "single_admin",
-        ttl: 300,
-      }),
+        governance: { model: "single_admin" },
+        epochRetention: 8,
+        outletRegistrationPolicy: { rules: [] },
+        ttlSeconds: 300,
+      },
     );
     console.log(`Context created: ${ctx.contextId}`);
 

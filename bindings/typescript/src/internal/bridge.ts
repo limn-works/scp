@@ -589,7 +589,7 @@ export interface Bridge {
   metadataRecordFromJson(jsonStr: string): string;
 
   // Context template inspection (§5.14, #615)
-  templateGetParams(templateId: string): string;
+  templateGetParams(templateId: string, creatorDid: string, epochRetention: number): string;
   validateAgainstTemplate(paramsJson: string): string | null;
   validateContextParams(paramsJson: string): string | null;
 

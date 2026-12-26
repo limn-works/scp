@@ -25,9 +25,10 @@ use std::time::Duration;
 use scp_did::DID;
 use scp_protocol::context::ContextError;
 use scp_protocol::context::builder::ContextCreationError;
+use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::context::governance::KeyResolver;
 use scp_protocol::context::membership::ContextEvent;
-use scp_protocol::context::params::{Capability, ContextParams, GovernanceModel};
+use scp_protocol::context::params::{Capability, ContextParams};
 use scp_runtime_core::context::ContextHandle;
 use scp_runtime_core::context::builder::{ContextEventLogProvider, ContextTransportProvider};
 use scp_runtime_core::context::supervisor::{MessageSigner, Supervisor};
@@ -197,13 +198,14 @@ async fn supervisor_send_emits_stripped_message_sent_to_subscriber() {
     // a send that has a REAL recipient (§9.10.4).
     let params = ContextParams {
         ceiling: messaging_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             // Alice alone signs, so her AddMember proposal executes at once:
             // a signer votes only once it is a member (ADR-031 §6).
             threshold: 1,
             signers: vec![alice()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let handle = supervisor
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -239,10 +241,10 @@ async fn supervisor_send_emits_stripped_message_sent_to_subscriber() {
     // Drive a real send. This is the producer: the actor emits a MessageSent
     // ContextEvent (payload stripped) onto the broadcast channel.
     let plaintext = b"super secret plaintext that must never cross the channel";
-    let send_handle = ContextHandle::new(ctx_id.to_owned(), handle.params().clone());
+    let send_handle = ContextHandle::new(ctx_id.to_owned(), handle.genesis().clone());
     supervisor
         .send_message(
-            &send_handle,
+            send_handle.context_id(),
             &alice(),
             plaintext,
             MessageSigner::Active(
@@ -317,8 +319,8 @@ async fn supervisor_leave_emits_member_left_audit_event_to_subscriber() {
     let ctx_id = "ctx-audit-wire";
     let params = ContextParams {
         ceiling: messaging_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::default()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test()
     };
     let handle = supervisor
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -329,9 +331,9 @@ async fn supervisor_leave_emits_member_left_audit_event_to_subscriber() {
     // Drive a real leave: alice (the creator, and sole member) leaves her own
     // context. This is the producer — the actor emits a MemberLeft audit event
     // onto the broadcast channel.
-    let leave_handle = ContextHandle::new(ctx_id.to_owned(), handle.params().clone());
+    let leave_handle = ContextHandle::new(ctx_id.to_owned(), handle.genesis().clone());
     supervisor
-        .leave_context(&leave_handle, &alice(), &alice())
+        .leave_context(leave_handle.context_id(), &alice(), &alice())
         .await
         .expect("alice (creator) can leave her own context");
 

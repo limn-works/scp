@@ -527,7 +527,8 @@ fn vector_80_key_positions_hash() -> TestResult {
 /// (`05-contexts.md` §5.13.3 "Key positions" and "Serialization").
 #[test]
 fn extension_carries_vector_80_key_positions_hash() -> TestResult {
-    use crate::context::params::{CeilingPolicy, ContextMode, GovernanceModel};
+    use crate::context::governance::GovernanceModelConfig;
+    use crate::context::params::{CeilingPolicy, ContextMode};
     use crate::context::roles::CapabilityCeiling;
     use crate::context::{ScpContextExtension, ScpContextGenesis};
 
@@ -543,7 +544,9 @@ fn extension_carries_vector_80_key_positions_hash() -> TestResult {
         creator_did: scp_did::DID::from("did:dht:z6MkVector80".to_owned()),
         creation_timestamp_secs: 1_700_000_000,
         mode: ContextMode::Encrypted,
-        governance: &GovernanceModel::SingleAdmin,
+        governance: &GovernanceModelConfig::SingleAdmin {
+            admin_did: scp_did::DID::from("did:dht:z6MkVector80".to_owned()),
+        },
         ceiling_policy: CeilingPolicy::Immutable,
         ceiling: &CapabilityCeiling::new(std::iter::empty()),
         key_positions: &positions,

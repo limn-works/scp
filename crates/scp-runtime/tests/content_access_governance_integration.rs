@@ -32,10 +32,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use scp_did::DID;
 use scp_protocol::context::ContextError;
 use scp_protocol::context::builder::ContextCreationError;
+use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::context::governance::{
     AccessScope, GovernanceAction, GovernanceEvent, KeyResolver, ProposalStatus,
 };
-use scp_protocol::context::params::{Capability, ContextParams, GovernanceModel};
+use scp_protocol::context::params::{Capability, ContextParams};
 use scp_runtime_core::context::builder::{ContextEventLogProvider, ContextTransportProvider};
 use scp_runtime_core::context::state::{GovernanceActionResult, ProposalOutcome};
 use scp_runtime_core::context::supervisor::{MessageSigner, Supervisor};
@@ -186,6 +187,31 @@ fn governance_ceiling() -> Vec<Capability> {
     ]
 }
 
+/// A custom role holding `governance:vote`: the voters of a `Unanimity`
+/// context are the members holding that capability (spec 05 §5.13.3), so a
+/// test names its voters by giving them this role.
+fn voter_role() -> scp_protocol::context::roles::RoleDefinition {
+    let ceiling = scp_protocol::context::roles::CapabilityCeiling::new(governance_ceiling());
+    scp_protocol::context::roles::RoleDefinition::new(
+        "voter",
+        std::collections::HashSet::from([
+            Capability::new("messages:read").expect("known capability"),
+            Capability::new("governance:vote").expect("known capability"),
+        ]),
+        &ceiling,
+    )
+    .expect("the voter role fits the governance ceiling")
+}
+
+/// Makes each of `voters` a member holding the [`voter_role`], so it votes.
+async fn insert_voters(sup: &Supervisor, ctx_id: &str, voters: &[DID]) {
+    for voter in voters {
+        sup.test_insert_member(ctx_id, voter.clone(), "voter")
+            .await
+            .expect("insert a voter");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Helper: create a Threshold(2-of-3) context with Alice, Bob, Carol, Dave
 // ---------------------------------------------------------------------------
@@ -196,11 +222,12 @@ async fn setup_threshold_context_with_dave(ctx_id: &str) -> std::sync::Arc<Super
     let manager = new_manager();
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob(), carol()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -480,18 +507,20 @@ async fn revoke_write_access_full_blocks_publishing() {
     // Verify Dave cannot publish messages.
     let handle = scp_runtime_core::context::ContextHandle::new(
         ctx_id.to_owned(),
-        ContextParams {
+        scp_protocol::context::GenesisParams::encode(&ContextParams {
             ceiling: governance_ceiling(),
-            governance: GovernanceModel::Threshold {
+            governance: GovernanceModelConfig::Threshold {
                 threshold: 2,
                 signers: vec![alice(), bob(), carol()],
+                voting_window_secs: 86_400,
             },
-            ..ContextParams::default()
-        },
+            ..ContextParams::for_test()
+        })
+        .expect("genesis c"),
     );
     let send_result = manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &dave(),
             b"should fail",
             MessageSigner::Active(
@@ -538,18 +567,20 @@ async fn revoke_write_access_future_only() {
     // Verify Dave cannot publish future messages.
     let handle = scp_runtime_core::context::ContextHandle::new(
         ctx_id.to_owned(),
-        ContextParams {
+        scp_protocol::context::GenesisParams::encode(&ContextParams {
             ceiling: governance_ceiling(),
-            governance: GovernanceModel::Threshold {
+            governance: GovernanceModelConfig::Threshold {
                 threshold: 2,
                 signers: vec![alice(), bob(), carol()],
+                voting_window_secs: 86_400,
             },
-            ..ContextParams::default()
-        },
+            ..ContextParams::for_test()
+        })
+        .expect("genesis c"),
     );
     let send_result = manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &dave(),
             b"future message",
             MessageSigner::Active(
@@ -620,18 +651,20 @@ async fn restore_write_access_forward_only() {
     // but new messages are allowed.)
     let handle = scp_runtime_core::context::ContextHandle::new(
         ctx_id.to_owned(),
-        ContextParams {
+        scp_protocol::context::GenesisParams::encode(&ContextParams {
             ceiling: governance_ceiling(),
-            governance: GovernanceModel::Threshold {
+            governance: GovernanceModelConfig::Threshold {
                 threshold: 2,
                 signers: vec![alice(), bob(), carol()],
+                voting_window_secs: 86_400,
             },
-            ..ContextParams::default()
-        },
+            ..ContextParams::for_test()
+        })
+        .expect("genesis c"),
     );
     let send_result = manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &dave(),
             b"after restore",
             MessageSigner::Active(
@@ -695,11 +728,12 @@ async fn revoked_member_can_still_participate_in_governance() {
     // all as signers so Dave can vote.
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice(), bob(), carol(), dave()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -899,8 +933,8 @@ async fn single_admin_auto_executes_revoke_read_access() {
     let ctx_id = "ctx-cac-sa-revoke-read";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::default()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -968,8 +1002,8 @@ async fn single_admin_auto_executes_revoke_write_access() {
     let ctx_id = "ctx-cac-sa-revoke-write";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::default()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1026,8 +1060,8 @@ async fn single_admin_auto_executes_restore_read_access() {
     let ctx_id = "ctx-cac-sa-restore-read";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::default()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1096,8 +1130,8 @@ async fn single_admin_auto_executes_rotate_content_keys() {
     let ctx_id = "ctx-cac-sa-rotate";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::default()
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
@@ -1137,15 +1171,17 @@ async fn unanimity_rotate_content_keys_requires_all_votes() {
     let ctx_id = "ctx-cac-unanimity-rotate";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Unanimity {
-            eligible_voters: vec![alice(), bob(), carol()],
+        roles: vec![voter_role()],
+        governance: GovernanceModelConfig::Unanimity {
+            voting_window_secs: 172_800,
         },
-        ..ContextParams::default()
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
         .await
         .unwrap();
+    insert_voters(&manager, ctx_id, &[bob(), carol()]).await;
 
     let sk_alice = signing_key_for_did(&alice());
     let (proposal, _, _) = manager
@@ -1219,15 +1255,17 @@ async fn unanimity_rotate_content_keys_rejected_by_single_vote() {
     let ctx_id = "ctx-cac-unanimity-reject";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Unanimity {
-            eligible_voters: vec![alice(), bob(), carol()],
+        roles: vec![voter_role()],
+        governance: GovernanceModelConfig::Unanimity {
+            voting_window_secs: 172_800,
         },
-        ..ContextParams::default()
+        ..ContextParams::for_test_by(&alice())
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())
         .await
         .unwrap();
+    insert_voters(&manager, ctx_id, &[bob(), carol()]).await;
 
     let sk_alice = signing_key_for_did(&alice());
     let (proposal, _, _) = manager
@@ -1308,18 +1346,20 @@ async fn full_content_access_lifecycle() {
     // Verify Dave cannot write.
     let handle = scp_runtime_core::context::ContextHandle::new(
         ctx_id.to_owned(),
-        ContextParams {
+        scp_protocol::context::GenesisParams::encode(&ContextParams {
             ceiling: governance_ceiling(),
-            governance: GovernanceModel::Threshold {
+            governance: GovernanceModelConfig::Threshold {
                 threshold: 2,
                 signers: vec![alice(), bob(), carol()],
+                voting_window_secs: 86_400,
             },
-            ..ContextParams::default()
-        },
+            ..ContextParams::for_test()
+        })
+        .expect("genesis c"),
     );
     let send_result = manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &dave(),
             b"blocked",
             MessageSigner::Active(
@@ -1354,7 +1394,7 @@ async fn full_content_access_lifecycle() {
     // Dave should now be able to write again.
     let send_result = manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &dave(),
             b"restored",
             MessageSigner::Active(
@@ -1395,10 +1435,11 @@ async fn majority_revoke_write_access() {
     let ctx_id = "ctx-cac-majority-revoke";
     let params = ContextParams {
         ceiling: governance_ceiling(),
-        governance: GovernanceModel::Majority {
-            eligible_voters: vec![alice(), bob(), carol()],
+        governance: GovernanceModelConfig::Majority {
+            voting_window_secs: 86_400,
+            min_participation_bps: 5_000,
         },
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
     let _handle = manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())

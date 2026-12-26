@@ -15,7 +15,8 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::context::governance::DeadlockJustification;
-use crate::context::params::{ContextParams, GovernanceModel};
+use crate::context::governance::GovernanceModelConfig;
+use crate::context::params::ContextParams;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -194,7 +195,7 @@ fn close_action_of_len(len: usize) -> BoxResult<ActionBytes> {
 
 fn child_action() -> BoxResult<ActionBytes> {
     Ok(encode_action(&GovernanceAction::CreateChildContext {
-        params: Box::default(),
+        params: Box::new(ContextParams::for_test()),
     })?)
 }
 
@@ -1585,32 +1586,28 @@ fn assert_action_in_range(action: &GovernanceAction) -> TestResult {
 /// An outlet registration whose input schema holds `n` and whose every
 /// identifier is valid.
 fn outlet_with_schema_number(n: i64) -> GovernanceAction {
+    outlet_with_input_schema(serde_json::json!({ "maximum": n }))
+}
+
+/// An outlet registration whose input schema is `schema` and whose every
+/// identifier is valid.
+fn outlet_with_input_schema(schema: serde_json::Value) -> GovernanceAction {
     let mut registration = registration(PROPOSER, VOTER);
-    registration.schema.input_schema = serde_json::json!({ "maximum": n });
+    registration.schema.input_schema = schema;
     GovernanceAction::RegisterOutlet {
         registration: Box::new(registration),
     }
 }
 
-/// A `CreateChildContext` whose sybil policy's `min_weighted_strength` is
-/// `strength`.
-fn child_with_min_strength(strength: f64) -> GovernanceAction {
-    let params = ContextParams {
-        sybil_policy: Some(crate::trust::sybil::ContextSybilPolicy {
-            min_weighted_strength: Some(strength),
-            ..crate::trust::sybil::ContextSybilPolicy::casual()
-        }),
-        ..ContextParams::default()
-    };
-    GovernanceAction::CreateChildContext {
-        params: Box::new(params),
-    }
+/// An outlet registration whose input schema holds the float `x`.
+fn outlet_with_schema_float(x: f64) -> GovernanceAction {
+    outlet_with_input_schema(serde_json::json!({ "maximum": x }))
 }
 
 /// `05-contexts.md` §5.9.1 bounds every integer of an action at
 /// ±(2^53 − 1). 2^53 and −2^53 are refused by `encode_action` and by
-/// `decode_action`, through an unsigned field, a signed JSON value (an outlet
-/// schema) and a float (a child context's sybil policy).
+/// `decode_action`, through an unsigned field, a signed JSON value and a
+/// float JSON value (both in an outlet schema).
 #[test]
 fn canonicalize_action_rejects_2pow53() -> TestResult {
     assert_action_out_of_range(
@@ -1624,8 +1621,8 @@ fn canonicalize_action_rejects_2pow53() -> TestResult {
         "/RegisterOutlet/registration/schema/input_schema/maximum",
     )?;
     assert_action_out_of_range(
-        &child_with_min_strength(-9_007_199_254_740_992.0),
-        "/CreateChildContext/params/sybil_policy/min_weighted_strength",
+        &outlet_with_schema_float(-9_007_199_254_740_992.0),
+        "/RegisterOutlet/registration/schema/input_schema/maximum",
     )
 }
 
@@ -1639,8 +1636,7 @@ fn canonicalize_action_accepts_2pow53_minus_1() -> TestResult {
         br#"{"ExtendTtl":{"additional_secs":9007199254740991}}"#
     );
     assert_eq!(decode_action(encoded.as_bytes())?, encoded);
-    assert_action_in_range(&outlet_with_schema_number(-9_007_199_254_740_991))?;
-    assert_action_in_range(&child_with_min_strength(-9_007_199_254_740_991.0))
+    assert_action_in_range(&outlet_with_schema_number(-9_007_199_254_740_991))
 }
 
 /// `ActionBytes` compare by their bytes: two different actions are unequal,
@@ -1656,89 +1652,13 @@ fn action_bytes_equal_exactly_when_their_bytes_are() -> TestResult {
     Ok(())
 }
 
-/// A child context whose first capacity tier's `min_weighted_strength`, a
-/// plain `f64`, is `strength`.
-fn child_with_tier_strength(strength: f64) -> BoxResult<GovernanceAction> {
-    let mut policy = crate::trust::sybil::ContextSybilPolicy::casual();
-    policy
-        .capacity_policy
-        .tiers
-        .first_mut()
-        .ok_or("the default capacity policy has no tier")?
-        .min_weighted_strength = strength;
-    Ok(GovernanceAction::CreateChildContext {
-        params: Box::new(ContextParams {
-            sybil_policy: Some(policy),
-            ..ContextParams::default()
-        }),
-    })
-}
-
-/// JSON writes a non-finite float as `null`. A `Some(NaN)` in an
-/// `Option<f64>` would decode to `None`, so the proposer would hold another
-/// action than every receiver under one proposal ID; `encode_action`
-/// refuses it.
-#[test]
-fn encode_action_refuses_some_nan() {
-    assert_eq!(
-        encode_action(&child_with_min_strength(f64::NAN)),
-        Err(GovernanceWireError::ActionChangedByEncoding)
-    );
-}
-
-/// A NaN or an infinity in a plain `f64` writes `null`, which no receiver
-/// decodes; `encode_action` refuses both instead of signing bytes every
-/// receiver rejects.
-#[test]
-fn encode_action_refuses_non_finite_plain_float() -> TestResult {
-    for strength in [f64::NAN, f64::INFINITY] {
-        assert_eq!(
-            encode_action(&child_with_tier_strength(strength)?),
-            Err(GovernanceWireError::ActionChangedByEncoding),
-            "{strength}"
-        );
-    }
-    Ok(())
-}
-
-/// `-0.0` encodes as `0` and compares equal, so `encode_action` accepts it
-/// and returns the action every receiver decodes: one holding `+0.0`.
-#[test]
-fn encode_action_returns_the_decoded_action_for_negative_zero() -> TestResult {
-    let encoded = encode_action(&child_with_min_strength(-0.0))?;
-    let GovernanceAction::CreateChildContext { params } = encoded.action() else {
-        return Err("not a CreateChildContext".into());
-    };
-    let strength = params
-        .sybil_policy
-        .as_ref()
-        .and_then(|p| p.min_weighted_strength)
-        .ok_or("no strength")?;
-    assert!(strength == 0.0 && strength.is_sign_positive(), "{strength}");
-    assert_eq!(decode_action(encoded.as_bytes())?, encoded);
-    Ok(())
-}
-
-/// The bound reaches an integer inside an array: a capacity tier's
-/// `min_identity_age_secs` in a child context's sybil policy.
+/// The bound reaches an integer inside an array: an `enum` entry of an
+/// outlet's input schema.
 #[test]
 fn canonicalize_action_checks_integers_inside_arrays() -> TestResult {
-    let mut policy = crate::trust::sybil::ContextSybilPolicy::casual();
-    let tier = policy
-        .capacity_policy
-        .tiers
-        .first_mut()
-        .ok_or("the default capacity policy has no tier")?;
-    tier.min_identity_age_secs = 1 << 53;
-    let params = ContextParams {
-        sybil_policy: Some(policy),
-        ..ContextParams::default()
-    };
     assert_action_out_of_range(
-        &GovernanceAction::CreateChildContext {
-            params: Box::new(params),
-        },
-        "/CreateChildContext/params/sybil_policy/capacity_policy/tiers/0/min_identity_age_secs",
+        &outlet_with_input_schema(serde_json::json!({ "enum": [1_u64 << 53] })),
+        "/RegisterOutlet/registration/schema/input_schema/enum/0",
     )
 }
 
@@ -2117,15 +2037,13 @@ fn params_with(site: &str, did: &str) -> ContextParams {
     let at = |name: &str| if name == site { did } else { PROPOSER };
     ContextParams {
         governance: match site {
-            "eligible_voters" => GovernanceModel::Majority {
-                eligible_voters: vec![DID::from(at("eligible_voters"))],
+            "admin_did" => GovernanceModelConfig::SingleAdmin {
+                admin_did: DID::from(at("admin_did")),
             },
-            "unanimity" => GovernanceModel::Unanimity {
-                eligible_voters: vec![DID::from(at("unanimity"))],
-            },
-            _ => GovernanceModel::Threshold {
-                threshold: 1,
+            _ => GovernanceModelConfig::Threshold {
                 signers: vec![DID::from(at("signers"))],
+                threshold: 1,
+                voting_window_secs: 86_400,
             },
         },
         projection_policy: Some(crate::context::params::ProjectionPolicy {
@@ -2135,13 +2053,21 @@ fn params_with(site: &str, did: &str) -> ContextParams {
                 rule: crate::context::params::ProjectionRule::Gated,
             }],
         }),
-        outlets: vec![registration(at("outlet_operator"), at("outlet_payee"))],
+        // A genesis header decodes only from valid terms, and a Query outlet
+        // carries no positive cost (§5.4.2), so the priced outlet is an Action.
+        outlets: vec![
+            crate::context::outlets::OutletRegistrationTerms {
+                kind: crate::context::outlets::OutletKind::Action,
+                ..registration(at("outlet_operator"), at("outlet_payee"))
+            }
+            .header_for_test(),
+        ],
         economic_policy: Some(economic_policy(at("economic_payee"))),
         consequence_rules: vec![
             consequence_rule(at("revoke"), true),
             consequence_rule(at("remove"), false),
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     }
 }
 
@@ -2232,7 +2158,7 @@ fn action_identifier_sites() -> [SiteRow; 11] {
 
 /// The sites inside `ContextParams`, reached through `CreateChildContext`
 /// and `ProposeContextMigration`.
-fn params_identifier_sites() -> [SiteRow; 10] {
+fn params_identifier_sites() -> [SiteRow; 9] {
     [
         (
             "child signers",
@@ -2240,14 +2166,9 @@ fn params_identifier_sites() -> [SiteRow; 10] {
             "signers",
         ),
         (
-            "child majority voters",
-            |d| child(&params_with("eligible_voters", d)),
-            "eligible_voters",
-        ),
-        (
-            "child unanimity voters",
-            |d| child(&params_with("unanimity", d)),
-            "eligible_voters",
+            "child single admin",
+            |d| child(&params_with("admin_did", d)),
+            "admin_did",
         ),
         (
             "child projection override",
@@ -2309,7 +2230,7 @@ fn every_action_identifier_site_is_checked() -> TestResult {
     let sites = action_identifier_sites()
         .into_iter()
         .chain(params_identifier_sites());
-    assert_eq!(sites.clone().count(), 21);
+    assert_eq!(sites.clone().count(), 20);
     for (site, build, member) in sites {
         encode_action(&build(NEW_MEMBER)).map_err(|e| format!("{site}: valid: {e}"))?;
         let invalid = build(INVALID_56);

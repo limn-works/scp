@@ -335,7 +335,13 @@ _PARITY_CEILING = ["messages:read", "messages:write"]
 
 def _py_context_create(ctx: OpContext) -> dict[str, Any]:
     scp, identity = ctx.attached_scp()
-    params = {"name": "parity-test", "mode": "encrypted", "ceiling": _PARITY_CEILING}
+    params = {
+        "governance": {"model": "single_admin"},
+        "epoch_retention": 8,
+        "outlet_registration_policy": {"rules": []},
+        "mode": "encrypted",
+        "ceiling": _PARITY_CEILING,
+    }
     handle = scp.context_create(identity.did, params)
     return {
         "context_id": handle.context_id,
@@ -350,7 +356,13 @@ OP_CONTEXT_CREATE = OpSpec(
     node_call={
         "op": "context_create",
         "args": {
-            "params": {"name": "parity-test", "mode": "encrypted", "ceiling": _PARITY_CEILING}
+            "params": {
+                "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
+                "mode": "encrypted",
+                "ceiling": _PARITY_CEILING,
+            }
         },
     },
     schema=OpSchema(
@@ -439,7 +451,14 @@ OP_INVALID_CAPABILITY = OpSpec(
 def _py_event_log_append(ctx: OpContext) -> dict[str, Any]:
     scp, identity = ctx.attached_scp()
     handle = scp.context_create(
-        identity.did, {"name": "parity-elog", "mode": "encrypted", "ceiling": _PARITY_CEILING}
+        identity.did,
+        {
+            "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": {"rules": []},
+            "mode": "encrypted",
+            "ceiling": _PARITY_CEILING,
+        },
     )
     events = scp.event_log_query(handle.context_id, None)
     first = events[0] if events else None
@@ -615,7 +634,13 @@ def _py_outlet_register(ctx: OpContext) -> dict[str, Any]:
     scp, identity = ctx.attached_scp()
     handle = scp.context_create(
         identity.did,
-        {"name": "parity-outlets", "mode": "encrypted", "ceiling": _OUTLET_CEILING},
+        {
+            "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": {"rules": []},
+            "mode": "encrypted",
+            "ceiling": _OUTLET_CEILING,
+        },
     )
     outlet_id = scp.outlet_register(
         handle.context_id,
@@ -640,6 +665,7 @@ OP_OUTLET_REGISTER = OpSpec(
     node_call={
         "op": "outlet_register",
         "args": {
+            "governance": {"model": "single_admin"},
             "name": _OUTLET_NAME,
             "description": "parity harness probe outlet",
             "kind": "Action",
@@ -689,7 +715,13 @@ def _py_ucan_mint(ctx: OpContext) -> dict[str, Any]:
     scp, identity = ctx.attached_scp()
     handle = scp.context_create(
         identity.did,
-        {"name": "parity-ucan", "mode": "encrypted", "ceiling": _UCAN_CEILING},
+        {
+            "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": {"rules": []},
+            "mode": "encrypted",
+            "ceiling": _UCAN_CEILING,
+        },
     )
     token = scp.ucan_mint(handle.context_id, _UCAN_MEMBER_DID, _UCAN_REQUESTED_CAPS)
     return {
@@ -705,6 +737,7 @@ OP_UCAN_MINT = OpSpec(
     node_call={
         "op": "ucan_mint",
         "args": {
+            "governance": {"model": "single_admin"},
             "member_did": _UCAN_MEMBER_DID,
             "capabilities": _UCAN_REQUESTED_CAPS,
             "ceiling": _UCAN_CEILING,
@@ -749,7 +782,14 @@ _EXPECTED_MALFORMED_UCAN_CODE = "SCP-PERM-3001"
 def _py_ucan_validate_malformed(ctx: OpContext) -> dict[str, Any]:
     scp, identity = ctx.attached_scp()
     handle = scp.context_create(
-        identity.did, {"name": "parity-ucan-v", "mode": "encrypted", "ceiling": _UCAN_CEILING}
+        identity.did,
+        {
+            "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": {"rules": []},
+            "mode": "encrypted",
+            "ceiling": _UCAN_CEILING,
+        },
     )
     try:
         scp.ucan_validate(
@@ -775,7 +815,7 @@ OP_UCAN_VALIDATE_MALFORMED = OpSpec(
     py_call=_py_ucan_validate_malformed,
     node_call={
         "op": "ucan_validate_malformed",
-        "args": {"ceiling": _UCAN_CEILING},
+        "args": {"governance": {"model": "single_admin"}, "ceiling": _UCAN_CEILING},
     },
     schema=OpSchema(
         fields=(
@@ -814,7 +854,14 @@ OP_UCAN_VALIDATE_MALFORMED = OpSpec(
 def _py_ucan_evaluate_malformed(ctx: OpContext) -> dict[str, Any]:
     scp, identity = ctx.attached_scp()
     handle = scp.context_create(
-        identity.did, {"name": "parity-ucan-e", "mode": "encrypted", "ceiling": _UCAN_CEILING}
+        identity.did,
+        {
+            "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": {"rules": []},
+            "mode": "encrypted",
+            "ceiling": _UCAN_CEILING,
+        },
     )
     try:
         scp.ucan_evaluate(
@@ -837,7 +884,7 @@ OP_UCAN_EVALUATE_MALFORMED = OpSpec(
     py_call=_py_ucan_evaluate_malformed,
     node_call={
         "op": "ucan_evaluate_malformed",
-        "args": {"ceiling": _UCAN_CEILING},
+        "args": {"governance": {"model": "single_admin"}, "ceiling": _UCAN_CEILING},
     },
     schema=OpSchema(
         fields=(
@@ -888,7 +935,13 @@ def _py_ucan_evaluate_structured(ctx: OpContext) -> dict[str, Any]:
     scp, identity = ctx.attached_scp()
     handle = scp.context_create(
         identity.did,
-        {"name": "parity-ucan-es", "mode": "encrypted", "ceiling": _UCAN_CEILING},
+        {
+            "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": {"rules": []},
+            "mode": "encrypted",
+            "ceiling": _UCAN_CEILING,
+        },
     )
     token = scp.ucan_mint(handle.context_id, _UCAN_MEMBER_DID, _UCAN_STRUCTURED_GRANTED_CAPS)
     # Evaluate against a capability the token does NOT grant. The required URI is
@@ -914,6 +967,7 @@ OP_UCAN_EVALUATE_STRUCTURED = OpSpec(
     node_call={
         "op": "ucan_evaluate_structured",
         "args": {
+            "governance": {"model": "single_admin"},
             "member_did": _UCAN_MEMBER_DID,
             "capabilities": _UCAN_STRUCTURED_GRANTED_CAPS,
             "required_capability": _UCAN_STRUCTURED_REQUIRED_CAP,
@@ -1015,7 +1069,14 @@ _EVENT_LOG_FILTER = {"event_type": "ContextCreated"}
 def _py_event_log_query_filtered(ctx: OpContext) -> dict[str, Any]:
     scp, identity = ctx.attached_scp()
     handle = scp.context_create(
-        identity.did, {"name": "parity-elog-f", "mode": "encrypted", "ceiling": _PARITY_CEILING}
+        identity.did,
+        {
+            "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": {"rules": []},
+            "mode": "encrypted",
+            "ceiling": _PARITY_CEILING,
+        },
     )
     events = scp.event_log_query(handle.context_id, _EVENT_LOG_FILTER)
     first = events[0] if events else None

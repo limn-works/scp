@@ -157,6 +157,7 @@ mod tests {
         let role_state = ContextRoleState::new(
             context_id,
             "did:dht:z6MkTestCreator",
+            scp_protocol::context::ContextMode::Encrypted,
             default_ceiling(),
             Vec::new(),
             &scp_clock::SystemClock,
@@ -168,7 +169,10 @@ mod tests {
             context_id: context_id.to_owned(),
             creation_timestamp_secs: 1_700_000_000,
             state: ContextState::Active,
-            context_params: ContextParams::default(),
+            context_params:
+                scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                    .expect("genesis c"),
+            governed_params: scp_protocol::context::GovernedParams::of(&ContextParams::for_test()),
             membership: MembershipState::default(),
             role_state,
             event_log_merkle_root: [0u8; 32],
@@ -178,9 +182,6 @@ mod tests {
             read_exclusion_list: HashSet::default(),
             outlet_interfaces: Vec::new(),
             threshold_value: 0,
-            capability_requirements: crate::context::state::Replicated::Live(
-                scp_protocol::trust::CapabilityRequirements::default(),
-            ),
             pruning_policy: None,
             governance_model_config: None,
             economic_policy: None,

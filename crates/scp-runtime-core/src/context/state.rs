@@ -37,10 +37,9 @@ use scp_protocol::context::membership::{
     ContextEvent, MembershipState, ReceiveBuffer, RedactedBytes,
 };
 use scp_protocol::context::outlets::interface::OutletInterface;
-use scp_protocol::context::params::GovernanceModel;
 use scp_protocol::context::params::OutletRegistrationTerms;
 use scp_protocol::context::roles::{Capability, ContextRoleState, RoleStateError};
-use scp_protocol::context::{ContextError, ContextParams, ContextState};
+use scp_protocol::context::{ContextError, ContextParams, ContextState, GenesisParams};
 use scp_protocol::economy::budget::MemberBudgetTracker;
 use scp_protocol::economy::types::EconomicPolicy;
 use scp_protocol::trust::consequence::ConsequenceRule;
@@ -57,6 +56,51 @@ pub const MAX_REGISTERED_OUTLETS: usize = 256;
 pub const MAX_OUTLET_INTERFACES: usize = 256;
 
 impl ContextSnapshot {
+    /// The context's parameters when the snapshot was taken: the genesis
+    /// parameters `c` holds with the values governance changed since
+    /// applied ([`GovernedParams`](scp_protocol::context::GovernedParams)).
+    #[must_use]
+    pub fn current_params(&self) -> ContextParams {
+        let mut params = self.context_params.params().clone();
+        self.governed_params.apply_to(&mut params);
+        params
+    }
+
+    /// Replaces the snapshot's parameters with `params`: their bytes `c` and
+    /// their governed values. A test builds a snapshot of other parameters
+    /// with it; no production path re-encodes a context's `c`.
+    ///
+    /// # Errors
+    ///
+    /// The [`ContextParamsWireError`](scp_protocol::context::ContextParamsWireError)
+    /// of parameters with no `c` form.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_params_for_test(
+        &mut self,
+        params: &ContextParams,
+    ) -> Result<(), scp_protocol::context::ContextParamsWireError> {
+        self.context_params = GenesisParams::encode(params)?;
+        self.governed_params = scp_protocol::context::GovernedParams::of(params);
+        Ok(())
+    }
+
+    /// Applies `edit` to the snapshot's current parameters and stores the
+    /// result as [`Self::set_params_for_test`] does.
+    ///
+    /// # Errors
+    ///
+    /// The [`ContextParamsWireError`](scp_protocol::context::ContextParamsWireError)
+    /// of edited parameters with no `c` form.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn edit_params_for_test(
+        &mut self,
+        edit: impl FnOnce(&mut ContextParams),
+    ) -> Result<(), scp_protocol::context::ContextParamsWireError> {
+        let mut params = self.current_params();
+        edit(&mut params);
+        self.set_params_for_test(&params)
+    }
+
     /// Rebuilds the role state this snapshot carries, for import and restore
     /// alike.
     ///
@@ -77,7 +121,7 @@ impl ContextSnapshot {
             self.role_state.clone(),
             &self.context_id,
             self.threshold_value,
-            &self.context_params,
+            self.context_params.params(),
         )
         .map_err(ContextError::RoleStateRejected)
     }
@@ -679,8 +723,14 @@ pub struct ContextSnapshot {
     pub creation_timestamp_secs: u64,
     /// The context's lifecycle state at the time of snapshot.
     pub state: ContextState,
-    /// The context's creation parameters (immutable after creation).
-    pub context_params: ContextParams,
+    /// The context's creation parameters as the bytes `c` the creator wrote
+    /// (spec 05 §5.12.3.5), immutable after creation. Restore and import read
+    /// them with `GenesisParams::from_wire` and never re-encode them.
+    pub context_params: GenesisParams,
+    /// The values governance changed since genesis (§5.10 promotion, the
+    /// pseudonym rotation policy), which `context_params` does not hold;
+    /// restore applies them to the parameters `c` holds.
+    pub governed_params: scp_protocol::context::GovernedParams,
     /// The membership state (members, roles, sequence numbers).
     pub membership: MembershipState,
     /// The stored role state: ceiling, assignments, members, signer set,
@@ -776,10 +826,6 @@ pub struct ContextSnapshot {
     /// snapshot without it fails to decode, so restore never reads an absent
     /// threshold as zero. The signer set it counts is `role_state.signers`.
     pub threshold_value: u32,
-    /// The live capability requirements (spec 07 §7.3.4.4), seeded from
-    /// `context_params` by the creator, held as awaiting by a Welcome
-    /// joiner, and replaced only by `ModifyCapabilityRequirements`.
-    pub capability_requirements: Replicated<scp_protocol::trust::CapabilityRequirements>,
     /// Pruning policy override (ADR-030 §6).
     #[serde(default)]
     pub pruning_policy: Option<PruningPolicy>,
@@ -1557,12 +1603,6 @@ pub struct GovernanceClassS {
     /// Validates that each spending UCAN nonce is used at most once, preventing
     /// replay attacks where a valid spending UCAN is resubmitted.
     pub spending_nonce_tracker: scp_protocol::crypto::ucan::nonce::NonceTracker<Arc<dyn Clock>>,
-    /// The live capability requirements (spec 07 §7.3.4.4). Admission reads
-    /// this list, never `ContextParams`; only `ModifyCapabilityRequirements`
-    /// replaces it, so the snapshot a Class-S combinator takes restores it.
-    /// A Welcome joiner holds [`Replicated::AwaitingReplication`] until that
-    /// action reaches it.
-    pub capability_requirements: Replicated<scp_protocol::trust::CapabilityRequirements>,
 }
 
 /// Lossless, `Clone`-able mirror of [`GovernanceClassS`] (ADR-049 §9).
@@ -1590,8 +1630,6 @@ pub(crate) struct GovernanceClassSSnapshot {
     /// `(nonce → (first_seen_secs, token_expiry_secs))` entries of the
     /// `spending_nonce_tracker`, projected via `snapshot_entries`.
     pub(crate) spending_nonce_tracker_entries: HashMap<String, (u64, u64)>,
-    /// Mirror of [`GovernanceClassS::capability_requirements`].
-    pub(crate) capability_requirements: Replicated<scp_protocol::trust::CapabilityRequirements>,
 }
 
 #[allow(
@@ -1608,7 +1646,6 @@ impl GovernanceClassS {
             threshold_value: self.threshold_value,
             spending_nonce_tracker_context_id: self.spending_nonce_tracker.context_id().to_owned(),
             spending_nonce_tracker_entries: self.spending_nonce_tracker.snapshot_entries(),
-            capability_requirements: self.capability_requirements.clone(),
         }
     }
 
@@ -1627,7 +1664,6 @@ impl GovernanceClassS {
             threshold_value,
             spending_nonce_tracker_context_id,
             spending_nonce_tracker_entries,
-            capability_requirements,
         } = snap;
         *self = Self {
             executed_proposals,
@@ -1637,7 +1673,6 @@ impl GovernanceClassS {
                 Arc::clone(clock),
                 spending_nonce_tracker_entries,
             ),
-            capability_requirements,
         };
     }
 }
@@ -1817,9 +1852,6 @@ impl GovernanceState {
                     context_id.to_owned(),
                     clock,
                 ),
-                capability_requirements: Replicated::Live(
-                    scp_protocol::trust::CapabilityRequirements::default(),
-                ),
             },
         }
     }
@@ -1988,18 +2020,20 @@ pub fn strip_event_payload(event: &ContextEvent) -> ContextEvent {
     }
 }
 
-/// Creates a governance engine from a [`GovernanceModel`] selector. The
-/// engine stores no admin and no signer set; it reads both from the role state.
+/// Creates a governance engine from a context's [`GovernanceModelConfig`]
+/// (spec 05 §5.13.3).
 ///
-/// This maps the creation-time `GovernanceModel` (which lives in
-/// `ContextParams`) to the runtime `GovernanceEngine` implementation.
+/// The engine stores no admin, no signer set and no voter
+/// list; it reads them from the role state's roster on every call, and takes
+/// its voting window and participation floor from the policy.
 ///
 /// # Errors
 ///
-/// Returns [`ContextCreationError`] if the governance model parameters are
-/// invalid (e.g., threshold > signers, empty voter sets).
+/// Returns [`ContextCreationError`] if the policy's parameters are out of
+/// range (a voting window outside `[300, 604_800]`, a participation floor
+/// outside `(0, 10_000]`).
 pub fn create_governance_engine(
-    model: &GovernanceModel,
+    model: &GovernanceModelConfig,
     key_resolver: KeyResolver,
 ) -> Result<GovernanceEngines, ContextCreationError> {
     let failed = |e: GovernanceError| ContextCreationError::CreationFailed(e.to_string());
@@ -2007,134 +2041,44 @@ pub fn create_governance_engine(
         // The admin lives in the role state, which every engine call reads
         // (ADR-031 §6). A `SingleAdmin` policy carries no voting window, so an
         // every-member proposal takes the protocol's (spec 05 §5.9.1).
-        GovernanceModel::SingleAdmin => (
+        GovernanceModelConfig::SingleAdmin { .. } => (
             Box::new(SingleAdminEngine::new(key_resolver.clone())),
             SINGLE_ADMIN_VOTING_WINDOW_SECS,
         ),
         // The signers and threshold live in the role state and the stored
         // threshold, which every engine call reads (ADR-031 §6).
-        GovernanceModel::Threshold { .. } => (
-            Box::new(ThresholdEngine::new(86_400, key_resolver.clone()).map_err(failed)?),
-            86_400,
+        GovernanceModelConfig::Threshold {
+            voting_window_secs, ..
+        } => (
+            Box::new(
+                ThresholdEngine::new(*voting_window_secs, key_resolver.clone()).map_err(failed)?,
+            ),
+            *voting_window_secs,
         ),
-        GovernanceModel::Majority { eligible_voters } => (
+        // The voters are the members holding `GovernanceVote`, which every
+        // engine call reads from the roster (spec 05 §5.13.3).
+        GovernanceModelConfig::Majority {
+            voting_window_secs,
+            min_participation_bps,
+        } => (
             Box::new(
                 MajorityVoteEngine::new(
-                    eligible_voters.clone(),
-                    86_400,
-                    5000,
+                    *voting_window_secs,
+                    *min_participation_bps,
                     key_resolver.clone(),
                 )
                 .map_err(failed)?,
             ),
-            86_400,
+            *voting_window_secs,
         ),
-        GovernanceModel::Unanimity { eligible_voters } => (
+        GovernanceModelConfig::Unanimity { voting_window_secs } => (
             Box::new(
-                UnanimityEngine::new(eligible_voters.clone(), 172_800, key_resolver.clone())
-                    .map_err(failed)?,
+                UnanimityEngine::new(*voting_window_secs, key_resolver.clone()).map_err(failed)?,
             ),
-            172_800,
+            *voting_window_secs,
         ),
     };
     Ok(GovernanceEngines::new(engine, window, key_resolver))
-}
-
-/// Governance state a member holds, or has not yet read.
-///
-/// A Welcome joiner starts from the genesis `ContextParams`, which record no
-/// governance change made after genesis. A field governance can change is
-/// therefore [`Replicated::AwaitingReplication`] on the joiner until a
-/// governance action sets it, and every reader goes through
-/// [`Replicated::live`], which fails closed, so no reader can mistake the
-/// absent value for the genesis one or for an empty one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Replicated<T> {
-    /// The member's live value.
-    Live(T),
-    /// The member has not applied a governance action that sets the value.
-    AwaitingReplication,
-}
-
-impl<T> Replicated<T> {
-    /// The live value.
-    ///
-    /// # Errors
-    ///
-    /// [`ContextError::InvalidState`] naming `what` and `context_id` while
-    /// the value awaits replication.
-    pub fn live(&self, context_id: &str, what: &str) -> Result<&T, ContextError> {
-        match self {
-            Self::Live(value) => Ok(value),
-            Self::AwaitingReplication => Err(ContextError::InvalidState(format!(
-                "context '{context_id}' has not yet received its live {what}: this member \
-                 joined through a Welcome and no governance action has set them since"
-            ))),
-        }
-    }
-}
-
-/// Says whether the caller of [`fresh_governance_state`] may seed the live
-/// outlet registry from the immutable genesis declaration `ContextParams.outlets`.
-///
-/// `ContextParams` is frozen at genesis: `governance_helpers::execute_remove_outlet`
-/// deletes an outlet from the live `GovernanceState::registered_outlets` and
-/// writes nothing back to `params`, so `params.outlets` records what the creator
-/// declared and never records what governance later revoked. Registry membership
-/// is an authorization grant — `actor::handlers::saga` rejects a cross-context
-/// `PrepareB` whose outlet id is absent from `registered_outlets` — so installing
-/// the genesis declaration at a moment when governance may already have revoked
-/// an entry grants authority the context withdrew.
-///
-/// The two genesis callers stand at different points in the context's life, so
-/// they get different variants (GitHub #2250).
-#[derive(Clone, Copy, Debug)]
-pub enum OutletRegistrySeed {
-    /// The creator, inside `builder::create_context`, at genesis. No governance
-    /// action has run yet, so the live registry equals `params.outlets` by
-    /// construction. `validate_params` has already run
-    /// `validate_genesis_outlets` over the declaration.
-    ///
-    /// **The creator holds grants that a Welcome-joiner does not.** A registry
-    /// entry authorizes invocation: `actor::handlers::saga::validate_input_specificity`
-    /// rejects a cross-context `PrepareB` whose outlet id is absent from
-    /// `registered_outlets` with SCP-SAGA-13016 `PermissionDenied`. The creator
-    /// seeds the genesis outlets and every joiner seeds none
-    /// ([`OutletRegistrySeed::AwaitingLeafReplication`]), so the same `PrepareB`
-    /// naming a genesis outlet proceeds on the creator's actor and is refused on
-    /// each joiner's actor, and the caller's result depends on which member of
-    /// the target context handled the request. §5.4 of the contexts spec states
-    /// that any outlet change is visible to all context members, which the
-    /// missing replication reader named on the other variant does not yet
-    /// deliver. Seeding the joiner from `params.outlets` would replace this
-    /// divergence with a joiner that grants an outlet governance already
-    /// revoked, so neither seed converges the two members: only a reader of the
-    /// creator's `OutletRegistered`/`OutletRemoved` leaves does (GitHub #2250).
-    GenesisDeclaration,
-    /// A Welcome-joiner, inside `Supervisor::build_welcome_joiner_state`, at an
-    /// arbitrary later epoch. This joiner has read no live registry, so it starts
-    /// empty.
-    ///
-    /// **The joiner's registry stays empty, and no code closes the gap today.**
-    /// The record that could close it exists: the creator's
-    /// `OutletRegistered` leaves each carry an
-    /// `scp_protocol::context::outlets::OutletRegisteredEvent`, and each
-    /// `OutletRemoved` leaf carries an `OutletRemovedEvent`, so the two together
-    /// name every grant and every withdrawal (§5.4: "silent outlet modification
-    /// is not possible — any change is visible to all context members"). What
-    /// does not exist is a reader: no runtime path replays another member's
-    /// event log into `registered_outlets`, so a joiner's registry reads find
-    /// nothing for the life of the context, and the outlet-invocation paths fail
-    /// closed with `PermissionDenied` — a state the caller can detect, unlike a
-    /// registry that answers from a stale snapshot.
-    ///
-    /// Seeding from `params.outlets` instead would answer those reads from the
-    /// frozen genesis declaration, which records no removal governance made
-    /// after genesis, so a joiner would grant invocation authority the context
-    /// had already withdrawn. Failing closed on a grant the joiner cannot verify
-    /// beats granting one the context revoked, which is why this variant seeds
-    /// nothing rather than seeding the declaration (GitHub #2250).
-    AwaitingLeafReplication,
 }
 
 /// Rejects an `OutletRegistrationTerms` set that
@@ -2144,10 +2088,6 @@ pub enum OutletRegistrySeed {
 /// context's live `GovernanceState::registered_outlets` calls this function.
 /// The rejection message opens with `origin`, so a reader of the error learns
 /// which set the caller refused:
-/// - `builder::validate_params` passes `"genesis"`, for the creator's own
-///   parameters.
-/// - `Supervisor::spawn_actor_from_welcome`'s Precheck C passes `"genesis"`, for
-///   the creator-signed parameters a joiner receives from a peer.
 /// - `lifecycle_helpers::import_context` passes `"imported"`, for the
 ///   registrations a creator-signed `ContextExport` carries. The export
 ///   signature authenticates the origin of those bytes and does not establish
@@ -2161,7 +2101,8 @@ pub enum OutletRegistrySeed {
 /// `governance_helpers::execute_register_outlet` installs ONE registration
 /// rather than a set, and runs the same three checks against the live registry:
 /// the [`MAX_REGISTERED_OUTLETS`] bound, `OutletRegistrationTerms::validate_registrable`,
-/// and a duplicate-`outlet_id` rejection. Those five paths are every writer of
+/// and a duplicate-`outlet_id` rejection. Genesis seeds an empty registry
+/// (creation refuses genesis outlets), so those three paths are every writer of
 /// `GovernanceState::registered_outlets` the runtime has, so no path puts an
 /// `OutletRegistrationTerms` into a context's live registry without running the
 /// checks (GitHub #2250).
@@ -2213,26 +2154,6 @@ pub fn validate_outlet_registry_set(
     Ok(())
 }
 
-/// Rejects a genesis outlet declaration that
-/// `scp_protocol::context::outlets::registry::register_outlet` would refuse.
-///
-/// Calls [`validate_outlet_registry_set`] with the `"genesis"` origin, which is
-/// where the three checks and the reason each one exists are written down. Both
-/// entrypoints that accept a `ContextParams` and reach [`fresh_governance_state`]
-/// call this: `builder::validate_params` for the creator's own parameters, and
-/// `Supervisor::spawn_actor_from_welcome`'s Precheck C for the creator-signed
-/// parameters a joiner receives from a peer (GitHub #2250).
-///
-/// # Errors
-///
-/// Returns [`ContextCreationError::CreationFailed`] naming the failed check and
-/// the outlet id it failed on.
-pub(crate) fn validate_genesis_outlets(
-    outlets: &[OutletRegistrationTerms],
-) -> Result<(), ContextCreationError> {
-    validate_outlet_registry_set(outlets, "genesis").map_err(ContextCreationError::CreationFailed)
-}
-
 /// Builds the fresh-context [`GovernanceState`] for both the create path and
 /// the join path.
 ///
@@ -2245,12 +2166,9 @@ pub(crate) fn validate_genesis_outlets(
 /// proposal/ceiling/economy maps, the matrix-default hard rate limiter, a
 /// 60-second velocity window, and a fresh spending-nonce tracker — differing
 /// only in the already-built `engine`, the initial `last_known_members` roster,
-/// the `context_id`/`clock` the nonce tracker binds, and the `outlet_seed` the
-/// caller states. Extracting the field set here means the two paths cannot
-/// silently DRIFT: a new `GovernanceState` field forces one edit, not two. The
-/// outlet registry is the one field the two paths deliberately differ on, and
-/// [`OutletRegistrySeed`] makes each caller declare which it is rather than
-/// leaving the difference to a literal at the call site. The import/restore
+/// and the `context_id`/`clock` the nonce tracker binds. Extracting the field
+/// set here means the two paths cannot silently DRIFT: a new `GovernanceState`
+/// field forces one edit, not two. The import/restore
 /// paths are deliberately NOT routed through this helper — they populate the
 /// bucket from a persisted snapshot, not from fresh defaults.
 ///
@@ -2263,12 +2181,8 @@ pub fn fresh_governance_state(
     last_known_members: impl IntoIterator<Item = DID>,
     context_id: &str,
     clock: Arc<dyn Clock>,
-    outlet_seed: OutletRegistrySeed,
 ) -> GovernanceState {
-    let threshold_value = match &params.governance {
-        GovernanceModel::Threshold { threshold, .. } => *threshold,
-        _ => 0,
-    };
+    let threshold_value = params.governance.threshold();
     GovernanceState {
         engine,
         approved_proposals: HashMap::new(),
@@ -2278,15 +2192,11 @@ pub fn fresh_governance_state(
         deadlock: DeadlockDetectionState::default(),
         pending_ceiling_modification: None,
         pending_economic_policy_change: None,
-        // §5.1/§5.12: outlets are declared at creation, so the creator seeds the
-        // live registry from `params.outlets` (GitHub #2020). The caller states
-        // which genesis path it is on, because only the creator may read the
-        // immutable genesis declaration as the live registry — see
-        // [`OutletRegistrySeed`] for why a Welcome-joiner may not.
-        registered_outlets: match outlet_seed {
-            OutletRegistrySeed::GenesisDeclaration => params.outlets.clone(),
-            OutletRegistrySeed::AwaitingLeafReplication => Vec::new(),
-        },
+        // Every genesis starts with an empty registry: creation refuses
+        // genesis outlets, and a header carries no body to seed one from.
+        // Stub — see SCP-342: the creator and each member seed a genesis
+        // outlet from a body that verifies against its header.
+        registered_outlets: Vec::new(),
         outlet_interfaces: Vec::new(),
         pruning_policy: None,
         message_pricing: derive_message_pricing(params.economic_policy.as_ref()),
@@ -2310,17 +2220,6 @@ pub fn fresh_governance_state(
                 context_id.to_owned(),
                 clock,
             ),
-            // Spec 07 §7.3.4.4: the creator seeds the governance-held list
-            // from the genesis declaration. A Welcome joiner cannot: the
-            // declaration records no `ModifyCapabilityRequirements` made
-            // since, so the joiner's admission check fails closed until one
-            // reaches it, for the reason `OutletRegistrySeed` gives.
-            capability_requirements: match outlet_seed {
-                OutletRegistrySeed::GenesisDeclaration => {
-                    Replicated::Live(params.capability_requirements.clone())
-                }
-                OutletRegistrySeed::AwaitingLeafReplication => Replicated::AwaitingReplication,
-            },
         },
     }
 }
@@ -2422,11 +2321,17 @@ pub fn restore_governance_engine_from_snapshot(
         |field| ContextError::RoleStateRejected(RoleStateError::GovernanceConfigDiffers { field });
     let built = |e: GovernanceError| ContextError::CreationFailed(e.to_string());
     let Some(config) = snapshot.governance_model_config.clone() else {
-        return create_governance_engine(&snapshot.context_params.governance, key_resolver)
-            .map_err(|e| ContextError::CreationFailed(e.to_string()));
+        return create_governance_engine(
+            &snapshot.context_params.params().governance,
+            key_resolver,
+        )
+        .map_err(|e| ContextError::CreationFailed(e.to_string()));
     };
-    match (&snapshot.context_params.governance, config) {
-        (GovernanceModel::SingleAdmin, GovernanceModelConfig::SingleAdmin { admin_did }) => {
+    match (&snapshot.context_params.params().governance, config) {
+        (
+            GovernanceModelConfig::SingleAdmin { .. },
+            GovernanceModelConfig::SingleAdmin { admin_did },
+        ) => {
             if admin_did.as_ref() != snapshot.role_state.admin {
                 return Err(differs("admin"));
             }
@@ -2437,7 +2342,7 @@ pub fn restore_governance_engine_from_snapshot(
             ))
         }
         (
-            GovernanceModel::Threshold { .. },
+            GovernanceModelConfig::Threshold { .. },
             GovernanceModelConfig::Threshold {
                 signers,
                 threshold,
@@ -2468,7 +2373,7 @@ pub fn restore_governance_engine_from_snapshot(
             ))
         }
         (
-            GovernanceModel::Majority { eligible_voters },
+            GovernanceModelConfig::Majority { .. },
             GovernanceModelConfig::Majority {
                 voting_window_secs,
                 min_participation_bps,
@@ -2476,7 +2381,6 @@ pub fn restore_governance_engine_from_snapshot(
         ) => Ok(GovernanceEngines::new(
             Box::new(
                 MajorityVoteEngine::new(
-                    eligible_voters.clone(),
                     voting_window_secs,
                     min_participation_bps,
                     key_resolver.clone(),
@@ -2487,69 +2391,48 @@ pub fn restore_governance_engine_from_snapshot(
             key_resolver,
         )),
         (
-            GovernanceModel::Unanimity { eligible_voters },
+            GovernanceModelConfig::Unanimity { .. },
             GovernanceModelConfig::Unanimity { voting_window_secs },
         ) => Ok(GovernanceEngines::new(
             Box::new(
-                UnanimityEngine::new(
-                    eligible_voters.clone(),
-                    voting_window_secs,
-                    key_resolver.clone(),
-                )
-                .map_err(built)?,
+                UnanimityEngine::new(voting_window_secs, key_resolver.clone()).map_err(built)?,
             ),
             voting_window_secs,
             key_resolver,
         )),
         (
-            GovernanceModel::SingleAdmin
-            | GovernanceModel::Threshold { .. }
-            | GovernanceModel::Majority { .. }
-            | GovernanceModel::Unanimity { .. },
+            GovernanceModelConfig::SingleAdmin { .. }
+            | GovernanceModelConfig::Threshold { .. }
+            | GovernanceModelConfig::Majority { .. }
+            | GovernanceModelConfig::Unanimity { .. },
             _,
         ) => Err(differs("model")),
     }
 }
 
-/// Validates governance model parameters at context creation time.
+/// Validates a governance policy at context creation time.
 ///
-/// Rejects configurations that would make governance impossible or that a
-/// later restore would refuse:
-/// - `Threshold` signers and threshold that break
-///   [`ContextRoleState::check_genesis_signers`], the rule set import and
-///   restore apply: a repeated signer, no signer or more than
-///   [`MAX_SIGNERS`](scp_protocol::context::roles::MAX_SIGNERS), or a
-///   threshold outside `1..=` the signer count.
-/// - `Majority` with empty `eligible_voters`.
-/// - `Unanimity` with empty `eligible_voters`.
+/// Rejects policies that would make governance impossible or that a later
+/// restore would refuse: `Threshold` signers and threshold that break
+/// [`ContextRoleState::check_genesis_signers`], the rule set import and
+/// restore apply (a repeated signer, no signer or more than
+/// [`MAX_SIGNERS`](scp_protocol::context::roles::MAX_SIGNERS), or a threshold
+/// outside `1..=` the signer count), and signers out of the ascending order
+/// spec 05 §5.13.3 fixes. A voting window or participation floor out of range
+/// fails when the engine is built. `Majority` and `Unanimity` name no voters:
+/// the voters are the members holding `GovernanceVote` (§5.13.3).
 ///
 /// # Errors
 ///
 /// Returns [`ContextCreationError::CreationFailed`] with a descriptive message.
 pub(crate) fn validate_governance_model(
-    model: &GovernanceModel,
+    model: &GovernanceModelConfig,
 ) -> Result<(), ContextCreationError> {
-    match model {
-        GovernanceModel::SingleAdmin => Ok(()),
-        GovernanceModel::Threshold { .. } => ContextRoleState::check_genesis_signers(model)
-            .map_err(|e| ContextCreationError::CreationFailed(e.to_string())),
-        GovernanceModel::Majority { eligible_voters } => {
-            if eligible_voters.is_empty() {
-                return Err(ContextCreationError::CreationFailed(
-                    "Majority governance requires non-empty eligible_voters".into(),
-                ));
-            }
-            Ok(())
-        }
-        GovernanceModel::Unanimity { eligible_voters } => {
-            if eligible_voters.is_empty() {
-                return Err(ContextCreationError::CreationFailed(
-                    "Unanimity governance requires non-empty eligible_voters".into(),
-                ));
-            }
-            Ok(())
-        }
-    }
+    ContextRoleState::check_genesis_signers(model)
+        .map_err(|e| ContextCreationError::CreationFailed(e.to_string()))?;
+    model
+        .check_signer_order()
+        .map_err(|e| ContextCreationError::CreationFailed(e.to_string()))
 }
 
 /// Returns [`ContextError::ContextNotActive`] unless the handle's cached

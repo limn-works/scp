@@ -215,7 +215,7 @@ async fn phase2_end_to_end_integration() {
     // -----------------------------------------------------------------------
     // Step 1: Alice creates an identity and a context.
     //
-    // Context config: ceiling [messaging, outlet_call], roles [admin, member],
+    // Context config: ceiling [messaging, outlet_call], roles [editor, reader],
     // one outlet "calculator", TTL 5 minutes, memory scope ephemeral.
     // -----------------------------------------------------------------------
 
@@ -250,40 +250,46 @@ async fn phase2_end_to_end_integration() {
         ],
         roles: vec![
             RoleDefinition {
-                name: "admin".to_owned(),
+                name: "editor".to_owned(),
                 capabilities: HashSet::from([Capability::MessagesRead, Capability::MessagesWrite]),
             },
             RoleDefinition {
-                name: "member".to_owned(),
+                name: "reader".to_owned(),
                 capabilities: HashSet::from([Capability::MessagesRead]),
             },
         ],
-        outlets: vec![OutletRegistrationTerms {
-            outlet_id: "calculator".to_owned(),
-            kind: scp_protocol::context::outlets::OutletKind::default(),
-            reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
-            declared_capabilities: Vec::new(),
-            name: "calculator".to_owned(),
-            description: "Calculator outlet".to_owned(),
-            schema: OutletSchema {
-                input_schema: serde_json::json!({"type": "object"}),
-                output_schema: serde_json::json!({"type": "object"}),
-                aggregate_schema: None,
-            },
-            implementation_hash: [0u8; 32],
-            test_vectors: vec![],
-            operator_did: "did:dht:z6MkTestOperator".into(),
-            cost: None,
-            message_catalog: Vec::new(),
-            registered_at: 0,
-        }],
+        outlets: vec![
+            OutletRegistrationTerms {
+                outlet_id: "calculator".to_owned(),
+                kind: scp_protocol::context::outlets::OutletKind::default(),
+                reads_context: scp_protocol::context::outlets::ContextReadAreas::ALL,
+                declared_capabilities: Vec::new(),
+                name: "calculator".to_owned(),
+                description: "Calculator outlet".to_owned(),
+                schema: OutletSchema {
+                    input_schema: serde_json::json!({"type": "object"}),
+                    output_schema: serde_json::json!({"type": "object"}),
+                    aggregate_schema: None,
+                },
+                implementation_hash: [0u8; 32],
+                test_vectors: vec![],
+                operator_did: "did:dht:z6MkTestOperator".into(),
+                cost: None,
+                message_catalog: Vec::new(),
+                registered_at: 0,
+            }
+            .header_for_test(),
+        ],
         ttl: Some(Duration::from_mins(5)), // 5 minutes
         memory_scope: MemoryScope::Ephemeral,
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
 
     // Create the context handle (starts in Creating state).
-    let context = ContextHandle::new(context_id.to_owned(), params.clone());
+    let context = ContextHandle::new(
+        context_id.to_owned(),
+        scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+    );
     assert_eq!(context.state(), ContextState::Creating);
 
     // Transition to Active (MLS group formation is complete).
@@ -296,8 +302,9 @@ async fn phase2_end_to_end_integration() {
     let mut role_state = ContextRoleState::new(
         context_id,
         alice_did.to_string(),
+        scp_protocol::context::ContextMode::Encrypted,
         ceiling.clone(),
-        vec![],
+        params.roles.clone(),
         &scp_clock::SystemClock,
     )
     .expect("role state creation");
@@ -367,7 +374,7 @@ async fn phase2_end_to_end_integration() {
     assert_eq!(context.params().ttl, Some(Duration::from_mins(5)));
     assert_eq!(context.params().memory_scope, MemoryScope::Ephemeral);
     assert_eq!(context.params().outlets.len(), 1);
-    assert_eq!(context.params().outlets[0].name, "calculator");
+    assert_eq!(context.params().outlets[0].name(), "calculator");
 
     // -----------------------------------------------------------------------
     // Step 2: Context is assigned to 3 relays via TransportManager.
@@ -425,7 +432,7 @@ async fn phase2_end_to_end_integration() {
     append_and_hash(&mut bob_log, &bob_joined_event);
 
     // -----------------------------------------------------------------------
-    // Step 4: Bob is assigned the "member" role with UCAN tokens for
+    // Step 4: Bob is assigned the built-in "member" role with UCAN tokens for
     //         messages:read, messages:write, outlet_call_all.
     // -----------------------------------------------------------------------
 
@@ -802,7 +809,7 @@ async fn phase2_end_to_end_integration() {
     //  1. Alice created identity + context (ceiling, roles, outlet, TTL, ephemeral).
     //  2. Context assigned to 3 relays.
     //  3. Bob created identity, discovered context, joined.
-    //  4. Bob assigned "member" role with UCAN tokens (read, write, invoke).
+    //  4. Bob assigned the built-in "member" role with UCAN tokens (read, write, invoke).
     //  5. Alice sent message. UCAN validated. Multi-relay published. Event logged.
     //  6. Bob received message via merged stream. SDK deduplicated across relays.
     //  7. Bob invoked calculator. UCAN validated. Result: 3. Invocation logged.

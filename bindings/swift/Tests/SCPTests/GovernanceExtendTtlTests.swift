@@ -34,6 +34,8 @@ final class GovernanceExtendTtlTests: XCTestCase {
             ceiling: ["messages:read", "governance:propose"],
             ceilingPolicy: .immutable,
             governance: .singleAdmin,
+            epochRetention: 8,
+            outletRegistrationPolicy: OutletRegistrationPolicy(rules: []),
             memoryScope: .ephemeral,
             ttlSeconds: 3600,
             promotable: false,
@@ -43,7 +45,7 @@ final class GovernanceExtendTtlTests: XCTestCase {
             sessionCap: nil,
             economicPolicy: nil,
             consequenceRulesJson: nil,
-            consequenceConfigJson: nil,
+            allowAutomaticAccessRevocation: false,
             capabilityRequirementsJson: nil,
             pseudonymRotation: nil
         ))

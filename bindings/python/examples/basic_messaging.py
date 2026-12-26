@@ -9,6 +9,7 @@ the ``with`` block drain in-flight work via ``scp.shutdown()`` on exit.
 import asyncio
 
 from scp_sdk import SCP
+from scp_sdk.outlets import OutletRegistrationPolicy
 from scp_sdk.types import Capability, CustodyType, MemoryScope
 
 
@@ -31,7 +32,9 @@ async def main() -> None:
                     Capability.MEMBER_INVITE.value,
                 ],
                 "memory_scope": MemoryScope.EPHEMERAL.value,
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
                 "ttl": 3600.0,
             },
         )

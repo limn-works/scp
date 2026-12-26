@@ -19,7 +19,6 @@
  */
 
 import { afterEach, describe, expect, it } from "bun:test";
-import type { Context } from "../src/context";
 import { IdentityError, UcanPermissionError, ValidationError } from "../src/errors";
 import { Identity } from "../src/identity";
 import type { SCP } from "../src/scp";
@@ -32,6 +31,7 @@ import type {
   ChallengeRequest,
   ChallengeResponse,
   ChallengeVerification,
+  ContextParams,
   EventLogEntry,
   ExpectedOutput,
   ParticipationProfile,
@@ -794,44 +794,27 @@ describe("typed capability requirements at the SCP boundary", () => {
     cleanup = () => scp.shutdown(0);
     const creator = mockIdentity(scp, "did:dht:zCreator");
     await scp
-      .contextCreate(
-        creator,
-        JSON.stringify({ ceiling: ["messages:read"], capabilityRequirements: typed }),
-      )
+      .contextCreate(creator, {
+        governance: { model: "single_admin" },
+        epochRetention: 8,
+        outletRegistrationPolicy: { rules: [] },
+        ceiling: ["messages:read"],
+        capabilityRequirements: typed,
+      })
       .catch(() => undefined);
     const sent = JSON.parse(native.__lastCall("contextCreate")?.args[1] as string);
     expect(sent.ceiling).toEqual(["messages:read"]);
     expect(sent.capabilityRequirements).toBe(encodeCapabilityRequirements(typed));
 
-    // Params without requirements reach the bridge unchanged.
-    const plain = JSON.stringify({ ceiling: ["messages:read"] });
+    // Params without requirements reach the bridge as their JSON.
+    const plain: ContextParams = {
+      governance: { model: "single_admin" },
+      epochRetention: 8,
+      outletRegistrationPolicy: { rules: [] },
+      ceiling: ["messages:read"],
+    };
     await scp.contextCreate(creator, plain).catch(() => undefined);
-    expect(native.__lastCall("contextCreate")?.args[1]).toBe(plain);
-  });
-
-  it("contextCreate replaces only the requirements and keeps every other params byte", async () => {
-    const { scp, native } = mountMockScp();
-    cleanup = () => scp.shutdown(0);
-    const creator = mockIdentity(scp, "did:dht:zCreator");
-    // 2^53 + 1 does not survive a JSON.parse round trip; a nested
-    // `capabilityRequirements` key is not the params field and stays as written.
-    const head =
-      '{ "ceiling": ["messages:read"], "limit": 9007199254740993,\n  "capabilityRequirements" : ';
-    const tail = ', "extra": { "capabilityRequirements": 1, "n": -12345678901234567890e0 } }';
-    await scp
-      .contextCreate(creator, `${head}${JSON.stringify(typed)}${tail}`)
-      .catch(() => undefined);
-    expect(native.__lastCall("contextCreate")?.args[1]).toBe(
-      `${head}${JSON.stringify(encodeCapabilityRequirements(typed))}${tail}`,
-    );
-
-    // A key spelled with an escape is the same field, as JSON.parse reads it.
-    const escaped =
-      '{"capabilityRequirement\\u0073":' + JSON.stringify(typed) + ',"big":18446744073709551615}';
-    await scp.contextCreate(creator, escaped).catch(() => undefined);
-    expect(native.__lastCall("contextCreate")?.args[1]).toBe(
-      `{"capabilityRequirement\\u0073":${JSON.stringify(encodeCapabilityRequirements(typed))},"big":18446744073709551615}`,
-    );
+    expect(JSON.parse(native.__lastCall("contextCreate")?.args[1] as string)).toEqual(plain);
   });
 
   it("contextCreate refuses requirements that are not a typed list with no bridge call", async () => {
@@ -848,38 +831,18 @@ describe("typed capability requirements at the SCP boundary", () => {
     ];
     for (const [capabilityRequirements, code] of cases) {
       const refused = await scp
-        .contextCreate(
-          creator,
-          JSON.stringify({ ceiling: ["messages:read"], capabilityRequirements }),
-        )
+        .contextCreate(creator, {
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+          capabilityRequirements: capabilityRequirements as readonly CapabilityRequirement[],
+        })
         .catch((e: unknown) => e);
       expect(refused).toBeInstanceOf(ValidationError);
       expect((refused as ValidationError).code).toBe(code);
     }
     expect(native.__calls("contextCreate")).toHaveLength(0);
-  });
-
-  it("contextGovernanceModifyCapabilityRequirements sends the wire form and the proposer", async () => {
-    const { scp, native } = mountMockScp();
-    cleanup = () => scp.shutdown(0);
-    const ok = JSON.stringify({ status: "Approved", execution_result: "Executed" });
-    native.__stub("contextGovernanceModifyCapabilityRequirements", async () => ok);
-    const context = mockContext(scp);
-    expect(
-      await scp.contextGovernanceModifyCapabilityRequirements(context, typed, "did:dht:zA"),
-    ).toBe(ok);
-    const args = native.__lastCall("contextGovernanceModifyCapabilityRequirements")?.args;
-    expect(args?.slice(1)).toEqual([encodeCapabilityRequirements(typed), "did:dht:zA"]);
-
-    const refused = await scp
-      .contextGovernanceModifyCapabilityRequirements(
-        context,
-        [{ kind: "ChallengeVerified", capability: SCHEMA, trustedVerifiers: [] } as never],
-        "did:dht:zA",
-      )
-      .catch((e: unknown) => e);
-    expect((refused as ValidationError).code).toBe(INVALID_REQUIREMENT_CODE);
-    expect(native.__calls("contextGovernanceModifyCapabilityRequirements")).toHaveLength(1);
   });
 });
 

@@ -87,12 +87,14 @@ const params: ContextParams = {
   ceiling: ["messages:read", "messages:write"],
   memoryScope: "ephemeral",
   mode: "Encrypted",
-  governance: "single_admin",
+  governance: { model: "single_admin" },
+  epochRetention: 8,
+  outletRegistrationPolicy: { rules: [] },
 };
 const scp = new SCP({ storage: { type: "in_memory" } });
 try {
   const identity = await scp.identityCreate("encrypted_file");
-  const ctx = await scp.contextCreate(identity, JSON.stringify(params));
+  const ctx = await scp.contextCreate(identity, params);
 } finally {
   await scp.shutdown(5);
 }

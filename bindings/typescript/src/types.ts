@@ -76,6 +76,57 @@ export function outletCall(outletId: string): string {
 // Context
 // ---------------------------------------------------------------------------
 
+/**
+ * A context's governance policy (spec 05 §5.13.3, "Governance policy"), as
+ * {@link ContextParams.governance} takes it. Every field is required.
+ *
+ * - `single_admin`: the creator governs alone; the bridge names the creating
+ *   identity as admin.
+ * - `threshold`: `threshold` of `signers` approve. Creation sorts the signers
+ *   and refuses a repeated one.
+ * - `majority`: a majority of the members holding `governance:vote` approve,
+ *   with at least `minParticipationBps` of them voting.
+ * - `unanimity`: every member holding `governance:vote` approves.
+ *
+ * `votingWindowSecs` lies in `300..=604800`.
+ */
+export type GovernancePolicy =
+  | { readonly model: "single_admin" }
+  | {
+      readonly model: "threshold";
+      readonly signers: readonly string[];
+      readonly threshold: number;
+      readonly votingWindowSecs: number;
+    }
+  | {
+      readonly model: "majority";
+      readonly votingWindowSecs: number;
+      readonly minParticipationBps: number;
+    }
+  | { readonly model: "unanimity"; readonly votingWindowSecs: number };
+
+/**
+ * The governance model as pre-join structural metadata shows it (spec 05
+ * §5.7): the policy without the `SingleAdmin` admin, in the Rust core's
+ * externally tagged form.
+ */
+export type PublicGovernanceModel =
+  | "SingleAdmin"
+  | {
+      readonly Threshold: {
+        readonly signers: readonly string[];
+        readonly threshold: number;
+        readonly voting_window_secs: number;
+      };
+    }
+  | {
+      readonly Majority: {
+        readonly voting_window_secs: number;
+        readonly min_participation_bps: number;
+      };
+    }
+  | { readonly Unanimity: { readonly voting_window_secs: number } };
+
 /** Parameters for creating a new SCP context. */
 export interface ContextParams {
   /**
@@ -87,16 +138,36 @@ export interface ContextParams {
    * substituted.
    */
   readonly ceiling: readonly string[];
-  /** Outlet definitions to register at context creation. */
-  readonly outlets?: readonly OutletDefinition[];
-  /** Role definitions: role name to capability list mapping. */
+  /**
+   * Names of outlets to register at context creation. The bridge refuses a
+   * non-empty list with `SCP-VALID-7000`: genesis outlets are not yet
+   * supported (SCP-342).
+   */
+  readonly outlets?: readonly string[];
+  /** Custom role definitions: role name to capability list mapping (spec 05 §5.5.1). */
   readonly roles?: Readonly<Record<string, readonly string[]>>;
   /** Time-to-live in seconds. Omit for persistent contexts. */
-  readonly ttl?: number;
+  readonly ttlSeconds?: number;
   /** Memory scope for context data retention. */
   readonly memoryScope?: "ephemeral" | "summary" | "full";
-  /** Governance model for the context. */
-  readonly governance?: "single_admin" | "threshold" | "majority" | "unanimity";
+  /**
+   * Governance policy for the context (spec 05 §5.13.3). Required: the
+   * bridge refuses params JSON without it with `SCP-VALID-7000`, and no
+   * policy is substituted.
+   */
+  readonly governance: GovernancePolicy;
+  /**
+   * How many epochs the context keeps (spec 05 §5.16.2 item 11), an integer
+   * from 1 to 2^32−1. Required: the bridge refuses params JSON without it, or
+   * with 0, with `SCP-VALID-7000`.
+   */
+  readonly epochRetention: number;
+  /**
+   * Which outlet changes need a vote (spec 05 §5.4). Required: the bridge
+   * refuses params JSON without it with `SCP-VALID-7000`, and no policy is
+   * substituted.
+   */
+  readonly outletRegistrationPolicy: OutletRegistrationPolicy;
   /** Context mode: encrypted MLS group or broadcast. */
   readonly mode?: "Encrypted" | "Broadcast";
   /** Ceiling policy: immutable or governed. */
@@ -127,22 +198,17 @@ export interface ContextParams {
    */
   readonly consequenceRules?: readonly ConsequenceRule[];
   /**
-   * Per-context consequence config governing which enforcement severities
-   * the rules may reference (ADR-017, #1531).
-   *
-   * When omitted, the protocol default applies
-   * (`allow_automatic_access_revocation = false`). Must opt in explicitly to
-   * permit `RevokeAccess` rules.
+   * Whether a consequence rule may reference `RevokeAccess` (spec 05
+   * §5.12.3.5). Omitted means `false`: revocation stays a governance action.
    */
-  readonly consequenceConfig?: ConsequenceConfig;
+  readonly allowAutomaticAccessRevocation?: boolean;
   /**
    * The context's admission capability requirements (spec 07 §7.3.4.4).
    * Omit for none. {@link SCP.contextCreate} reads this field from the params
    * JSON as typed {@link CapabilityRequirement}s and encodes them to the
    * bridge's wire form itself; it refuses a JSON string or a snake_case wire
    * list here with `SCP-VALID-7001`. {@link SCP.checkCapabilityRequirements}
-   * reads the requirements from the context's governance at each check, and
-   * {@link SCP.contextGovernanceModifyCapabilityRequirements} replaces them.
+   * reads the requirements from the context's governance at each check.
    */
   readonly capabilityRequirements?: readonly CapabilityRequirement[];
   /**
@@ -293,7 +359,7 @@ export type AccessScope = "Read" | "Write" | "Both";
  *
  * Consequence rules may only reference `SuspendCapability` and `SuspendAccess`
  * by default. `RevokeAccess` requires
- * `consequenceConfig.allowAutomaticAccessRevocation = true`. `RemoveMember` is
+ * `allowAutomaticAccessRevocation = true`. `RemoveMember` is
  * never allowed in a consequence rule.
  */
 export type EnforcementSeverity =
@@ -361,24 +427,6 @@ export interface ConsequenceRule {
 }
 
 /**
- * Per-context configuration governing which enforcement severities
- * consequence rules may reference (ADR-017, #1531).
- *
- * Mirrors `scp_protocol::context::params::ConsequenceConfig`. Defaults to
- * `allowAutomaticAccessRevocation = false`: contexts must explicitly opt in
- * to permit `RevokeAccess` rules. `RemoveMember` is never allowed in
- * consequence rules regardless of this flag.
- */
-export interface ConsequenceConfig {
-  /**
-   * If `true`, consequence rules may reference
-   * `EnforcementSeverity.RevokeAccess` — i.e., automatic cryptographic
-   * revocation of a member's access keys. Defaults to `false`.
-   */
-  readonly allowAutomaticAccessRevocation: boolean;
-}
-
-/**
  * Encodes a typed {@link ConsequenceRule} array to the JSON wire shape
  * expected by the Rust bridge.
  *
@@ -390,17 +438,6 @@ export interface ConsequenceConfig {
  */
 export function encodeConsequenceRules(rules: readonly ConsequenceRule[]): string {
   return JSON.stringify(rules.map(encodeConsequenceRule));
-}
-
-/**
- * Encodes a typed {@link ConsequenceConfig} to the JSON wire shape expected
- * by the Rust bridge. Field names are snake_cased to match
- * `serde_json::to_string(&ConsequenceConfig)`.
- */
-export function encodeConsequenceConfig(config: ConsequenceConfig): string {
-  return JSON.stringify({
-    allow_automatic_access_revocation: config.allowAutomaticAccessRevocation,
-  });
 }
 
 function encodeConsequenceRule(rule: ConsequenceRule): Record<string, unknown> {
@@ -948,6 +985,144 @@ export type OutletKind = "Query" | "Action";
  * bit set the registration signs.
  */
 export type OutletReadArea = "messages" | "event_log" | "membership" | "outlet_registry";
+
+/** A kind of outlet change an {@link OutletRegistrationRule} reads (spec 05 §5.4). */
+export type OutletChange = "Add" | "Update" | "Remove";
+
+/** A term of a registration header an `Update` can change (spec 05 §5.4). */
+export type OutletField =
+  | "Kind"
+  | "ReadsContext"
+  | "DeclaredCapabilities"
+  | "Name"
+  | "Description"
+  | "Operator"
+  | "Schema"
+  | "Implementation"
+  | "TestVectors"
+  | "Cost"
+  | "Catalog";
+
+/** The price a rule's `priceAbove` compares a cost against (spec 05 §5.4). */
+export interface OutletPriceFloor {
+  /** The ISO 4217 or §19.15.1 currency code, such as `"USD"`. */
+  readonly currency: string;
+  /**
+   * The amount in the currency's smallest unit. A `bigint`, as every other
+   * 64-bit amount in this SDK is, so the full `u64` range survives the trip
+   * to the bridge (ADR-060).
+   */
+  readonly amount: bigint;
+}
+
+/**
+ * What a change a rule matches needs (spec 05 §5.4): `"Vote"`, a governance
+ * action; or `{ Role: [...] }`, a committer holding one of the roles, and a
+ * governance action for anyone else.
+ */
+export type OutletApproval = "Vote" | { readonly Role: readonly string[] };
+
+/**
+ * One rule of an {@link OutletRegistrationPolicy} (spec 05 §5.4). Every
+ * condition is required, with no default: an empty list, `false` or `null`
+ * holds for every change. Lists may come in any order; the bridge sorts them
+ * and refuses a repeat with `SCP-VALID-7000`. The SDK writes the rule's wire
+ * form itself ({@link encodeOutletRegistrationPolicy}).
+ */
+export interface OutletRegistrationRule {
+  /** What a change the rule matches needs. */
+  readonly requires: OutletApproval;
+  /** The changes the rule reads; empty reads every change. */
+  readonly changes: readonly OutletChange[];
+  /** An `Update` matches only when it changes one of these terms. */
+  readonly updatedFields: readonly OutletField[];
+  /** Holds for a header of one of these kinds; empty holds for either. */
+  readonly kinds: readonly OutletKind[];
+  /** Holds for a header that reads one of these areas (spec 05 §5.4.1 `reads_context`); empty holds for any. */
+  readonly readsAny: readonly OutletReadArea[];
+  /** Holds for a header declaring a capability one of these covers or is covered by. */
+  readonly capabilitiesAny: readonly string[];
+  /** Holds for a positive cost above the floor or in another currency. */
+  readonly priceAbove: OutletPriceFloor | null;
+  /** Holds for a cost whose payee is not the header's operator. */
+  readonly payeeDiffers: boolean;
+  /** Holds for a cost that carries a cost formula. */
+  readonly dynamicPrice: boolean;
+  /** Holds for a header whose operator is not listed; each is an `scp:` identifier (spec 03 §3.1). */
+  readonly operatorNotIn: readonly string[] | null;
+}
+
+/**
+ * Which outlet changes need a vote (spec 05 §5.4). `{ rules: [] }` lets every
+ * `outlet:register` holder commit every change; every matching rule applies
+ * and none loosens another.
+ */
+export interface OutletRegistrationPolicy {
+  readonly rules: readonly OutletRegistrationRule[];
+}
+
+/** The `reads_context` bit of each area (spec 05 §5.4.1). */
+const OUTLET_READ_AREA_BITS: Readonly<Record<OutletReadArea, number>> = {
+  messages: 0x01,
+  event_log: 0x02,
+  membership: 0x04,
+  outlet_registry: 0x08,
+};
+
+/** The largest `u64`, the largest amount a price floor carries. */
+const U64_MAX = 18_446_744_073_709_551_615n;
+
+function invalidOutletPolicy(detail: string): ValidationError {
+  return new ValidationError(`invalid outlet registration policy: ${detail}`, "SCP-VALID-7000");
+}
+
+/**
+ * Returns the wire form of `policy` (spec 05 §5.4), the object the bridge
+ * decodes: each rule's members under their snake_case wire names in
+ * ascending order, `reads_any` as the `reads_context` bit set, and a price
+ * floor's amount as its decimal string.
+ *
+ * @throws ValidationError `SCP-VALID-7000` when the policy has no `rules`
+ *   list, a read area is unknown, or a price floor's amount is not a
+ *   `bigint` from 0 to 2^64 − 1.
+ */
+export function encodeOutletRegistrationPolicy(policy: OutletRegistrationPolicy): {
+  readonly rules: readonly Record<string, unknown>[];
+} {
+  if (policy === null || typeof policy !== "object" || !Array.isArray(policy.rules)) {
+    throw invalidOutletPolicy("expected { rules: OutletRegistrationRule[] }");
+  }
+  return {
+    rules: (policy.rules as readonly OutletRegistrationRule[]).map((rule) => {
+      let readsAny = 0;
+      for (const area of rule.readsAny) {
+        const bit = OUTLET_READ_AREA_BITS[area];
+        if (bit === undefined) throw invalidOutletPolicy(`unknown read area ${String(area)}`);
+        readsAny |= bit;
+      }
+      const floor = rule.priceAbove;
+      if (
+        floor !== null &&
+        (typeof floor.amount !== "bigint" || floor.amount < 0n || floor.amount > U64_MAX)
+      ) {
+        throw invalidOutletPolicy("a price floor's amount is a bigint from 0 to 2^64 - 1");
+      }
+      return {
+        capabilities_any: [...rule.capabilitiesAny],
+        changes: [...rule.changes],
+        dynamic_price: rule.dynamicPrice,
+        kinds: [...rule.kinds],
+        operator_not_in: rule.operatorNotIn === null ? null : [...rule.operatorNotIn],
+        payee_differs: rule.payeeDiffers,
+        price_above:
+          floor === null ? null : { amount: floor.amount.toString(), currency: floor.currency },
+        reads_any: readsAny,
+        requires: rule.requires,
+        updated_fields: [...rule.updatedFields],
+      };
+    }),
+  };
+}
 
 /** One entry of an outlet's message catalog (spec sections 5.4.1, 5.4.4). */
 export interface OutletMessageTemplate {
@@ -1857,8 +2032,7 @@ export interface ChallengeVerification {
  * `trusted_verifiers: []` and `retry_cap: null` for a `SelfAttested`
  * requirement.
  *
- * Internal to the SDK: {@link SCP.contextCreate} and
- * {@link SCP.contextGovernanceModifyCapabilityRequirements} call it. It
+ * Internal to the SDK: {@link SCP.contextCreate} calls it. It
  * checks every value at runtime, because a JavaScript caller bypasses the
  * types.
  *

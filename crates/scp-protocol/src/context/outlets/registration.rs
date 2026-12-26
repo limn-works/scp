@@ -658,6 +658,22 @@ pub struct UnsignedOutletRegistration {
     key_state_head: [u8; 32],
 }
 
+#[cfg(any(test, feature = "testing"))]
+impl OutletRegistrationTerms {
+    /// The header of these terms at a zero `key_state_head` with an all-zero
+    /// signature, for a fixture that needs header bytes and verifies no
+    /// signature. Compiled only under `test` or the `testing` feature.
+    #[must_use]
+    pub fn header_for_test(&self) -> super::header::OutletRegistrationHeader {
+        OutletRegistration {
+            terms: self.clone(),
+            key_state_head: [0; 32],
+            signature: [0; SIGNATURE_LEN],
+        }
+        .header()
+    }
+}
+
 impl UnsignedOutletRegistration {
     /// `terms` canonicalized and checked, to be signed for `context` at
     /// `key_state_head`, the operator's key-state position (§5.4.1, §9.7.1).
@@ -1023,6 +1039,7 @@ mod tests {
         let roles = ContextRoleState::new(
             "ctx-test",
             admin,
+            crate::context::params::ContextMode::Encrypted,
             CapabilityCeiling::new([Capability::OutletRegister, Capability::MessagesRead]),
             vec![],
             &scp_clock::SystemClock,
@@ -2311,6 +2328,7 @@ mod signed_tests {
         let roles = ContextRoleState::new(
             "ctx-test",
             admin,
+            crate::context::params::ContextMode::Encrypted,
             CapabilityCeiling::new([Capability::OutletRegister, Capability::MessagesRead]),
             vec![],
             &scp_clock::SystemClock,

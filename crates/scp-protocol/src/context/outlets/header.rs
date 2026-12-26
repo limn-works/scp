@@ -383,6 +383,30 @@ impl OutletRegistrationHeader {
     }
 }
 
+/// A header's JSON form is the lowercase hexadecimal of its §5.4.1 bytes,
+/// the form an `outlets` entry of `ContextParams` takes (spec 05
+/// §5.12.3.5).
+impl serde::Serialize for OutletRegistrationHeader {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&hex::encode(self.encode()))
+    }
+}
+
+/// Decodes the JSON form [`OutletRegistrationHeader`]'s `Serialize` writes,
+/// refusing uppercase hexadecimal and any bytes [`Self::decode`] refuses.
+impl<'de> serde::Deserialize<'de> for OutletRegistrationHeader {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Err(serde::de::Error::custom(
+                "an outlet header's hexadecimal is lowercase",
+            ));
+        }
+        let bytes = hex::decode(&text).map_err(serde::de::Error::custom)?;
+        Self::decode(&bytes).map_err(serde::de::Error::custom)
+    }
+}
+
 /// The `MessagePack` nil marker, the absent `cost`.
 const NIL_MARKER: u8 = 0xc0;
 

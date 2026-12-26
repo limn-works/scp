@@ -311,7 +311,7 @@ fn params(policy: Option<PseudonymRotationPolicy>) -> ContextParams {
             Capability::MemberRemove,
         ],
         pseudonym_rotation: policy,
-        ..ContextParams::default()
+        ..ContextParams::for_test_by(&local())
     }
 }
 
@@ -840,7 +840,7 @@ async fn no_policy_admits_no_rotation_and_a_broadcast_context_has_no_routing_ids
                 mode: ContextMode::Broadcast,
                 memory_scope: scp_protocol::context::params::MemoryScope::Full,
                 ceiling: vec![Capability::MessagesRead],
-                ..ContextParams::default()
+                ..ContextParams::for_test_by(&local())
             },
             local(),
             None,
@@ -945,7 +945,6 @@ async fn republish(supervisor: &Supervisor, handle: &ContextHandle) -> Result<()
     let cmd = MessagingCommand::SendPseudonymAnnouncement {
         payload: Box::new(SendPseudonymAnnouncementPayload {
             context_id: handle.context_id().to_owned(),
-            params: handle.params().clone(),
             sender_did: local(),
             signer: scp_runtime_core::context::actor::signer::CommandSigner::local_ed25519(
                 local_key(),
@@ -1171,7 +1170,7 @@ async fn leave_close_and_expiry_discard_the_rotation_state() {
         match how {
             "leave" => n
                 .supervisor
-                .leave_context(&handle, &local(), &local())
+                .leave_context(handle.context_id(), &local(), &local())
                 .await
                 .expect("the local member leaves"),
             "close" => {
@@ -1187,7 +1186,6 @@ async fn leave_close_and_expiry_discard_the_rotation_state() {
                     .dispatch_ttl_close_command(TtlCloseCommand::ExecuteTtlClose {
                         payload: Box::new(TtlContextPayload {
                             context_id: ctx.to_owned(),
-                            params: handle.params().clone(),
                         }),
                         reply: tx,
                     })

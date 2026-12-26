@@ -81,6 +81,7 @@ fn authorizing_role_state() -> ContextRoleState {
     let mut role_state = ContextRoleState::new(
         ctx_id(),
         &invoker_did().0,
+        scp_core::context::ContextMode::Encrypted,
         default_ceiling(),
         vec![],
         &scp_clock::TestClock::new(1_700_000_000),
@@ -135,7 +136,13 @@ async fn open_vector(
     )
     .expect("register conformance outlet");
 
-    let handle_ctx = ContextHandle::new(ctx_id(), scp_protocol::context::ContextParams::default());
+    let handle_ctx = ContextHandle::new(
+        ctx_id(),
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::ContextParams::for_test(),
+        )
+        .expect("genesis c"),
+    );
     handle_ctx
         .transition_to(&ContextState::Active)
         .expect("context active");

@@ -36,6 +36,8 @@ let params = ContextParams(
     ceiling: ["messages:read", "messages:write", "role:assign"],
     ceilingPolicy: .immutable,
     governance: .singleAdmin,
+    epochRetention: 8,
+    outletRegistrationPolicy: OutletRegistrationPolicy(rules: []),
     memoryScope: .full,
     ttlSeconds: 0,
     promotable: false,
@@ -45,7 +47,7 @@ let params = ContextParams(
     sessionCap: nil,
     economicPolicy: nil,
     consequenceRulesJson: nil,
-    consequenceConfigJson: nil,
+    allowAutomaticAccessRevocation: false,
     pseudonymRotation: nil
 )
 let handle = try await scp.contextCreate(identity: identity, params: params)

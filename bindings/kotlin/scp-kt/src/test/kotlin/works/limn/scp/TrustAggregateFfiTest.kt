@@ -28,9 +28,10 @@ import org.junit.jupiter.api.Test
 import uniffi.scp.CeilingPolicy
 import uniffi.scp.ChallengePolicy
 import uniffi.scp.ContextMode
-import uniffi.scp.GovernanceModel
+import uniffi.scp.GovernancePolicy
 import uniffi.scp.Identity
 import uniffi.scp.MemoryScope
+import uniffi.scp.OutletRegistrationPolicy
 import uniffi.scp.ScpException
 import uniffi.scp.StorageConfig
 import works.limn.scp.bridge.CoroutineBridge
@@ -218,12 +219,14 @@ class TrustAggregateFfiTest {
             mode = ContextMode.ENCRYPTED,
             ceiling = listOf("messages:read", "messages:write", "governance:propose"),
             ceilingPolicy = CeilingPolicy.IMMUTABLE,
-            governance = GovernanceModel.SINGLE_ADMIN,
+            governance = GovernancePolicy.SingleAdmin,
+            epochRetention = 8u,
+            outletRegistrationPolicy = OutletRegistrationPolicy(rules = emptyList()),
             memoryScope = MemoryScope.EPHEMERAL,
             ttlSeconds = 3600uL,
             promotable = false,
             consequenceRules = null,
-            consequenceConfig = null,
+            allowAutomaticAccessRevocation = false,
             capabilityRequirements = requirements,
         )
 
@@ -415,44 +418,6 @@ class TrustAggregateFfiTest {
                     ),
                 )
             assertEquals(0u, request.maxRetries)
-        }
-    }
-
-    /**
-     * After a `ModifyCapabilityRequirements` proposal executes, a subject the
-     * old list admitted is refused: the typed list reached the governance the
-     * admission check reads.
-     */
-    @Test
-    fun `governanceModifyCapabilityRequirements - tightening refuses a subject that passed`() {
-        runBlocking {
-            val creator = scp.identityCreateInMemory()
-            val verifier = scp.identityCreateInMemory()
-            val subject = scp.identityCreateInMemory()
-            val handle =
-                scp.contextCreate(
-                    creator,
-                    paramsRequiring(listOf(CapabilityRequirement.SelfAttested(capability = schemaUri))),
-                )
-            val contextId = handle.contextId()
-            scp.checkCapabilityRequirements(contextId, subject.did(), listOf(schemaUri), emptyList())
-
-            scp.governanceModifyCapabilityRequirements(
-                handle = handle,
-                proposerDid = creator.did(),
-                requirements =
-                    listOf(
-                        CapabilityRequirement.ChallengeVerified(
-                            capability = schemaUri,
-                            trustedVerifiers = listOf(verifier.did()),
-                        ),
-                    ),
-            )
-            val refused =
-                assertFailsWith<ScpException.Validation> {
-                    scp.checkCapabilityRequirements(contextId, subject.did(), listOf(schemaUri), emptyList())
-                }
-            assertEquals("SCP-VALID-7076", refused.code)
         }
     }
 }

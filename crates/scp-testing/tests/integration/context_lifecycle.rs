@@ -10,10 +10,9 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use scp_core::context::governance::GovernanceModelConfig;
 use scp_core::context::nesting::ParentRef;
-use scp_core::context::params::{
-    CeilingPolicy, ConsequenceConfig, GovernanceModel, MemoryScope, PromotionPolicy,
-};
+use scp_core::context::params::{CeilingPolicy, MemoryScope, PromotionPolicy};
 use scp_core::context::{
     Capability, CapabilityCeiling, ContextError, ContextHandle, ContextMode, ContextParams,
     ContextState, MembershipState, TemplateId, builtin_admin, builtin_author, builtin_member,
@@ -27,8 +26,11 @@ use scp_core::context::{
 
 #[tokio::test]
 async fn context_handle_creation() {
-    let params = ContextParams::default();
-    let handle = ContextHandle::new("ctx-b4-001".to_owned(), params);
+    let params = ContextParams::for_test();
+    let handle = ContextHandle::new(
+        "ctx-b4-001".to_owned(),
+        scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+    );
 
     assert_eq!(handle.context_id(), "ctx-b4-001");
     assert_eq!(handle.state(), ContextState::Creating);
@@ -41,7 +43,11 @@ async fn context_handle_creation() {
 
 #[tokio::test]
 async fn state_transitions_happy_path() {
-    let handle = ContextHandle::new("ctx-b4-002".to_owned(), ContextParams::default());
+    let handle = ContextHandle::new(
+        "ctx-b4-002".to_owned(),
+        scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+            .expect("genesis c"),
+    );
 
     // Creating -> Active
     let new = handle.transition_to(&ContextState::Active).unwrap();
@@ -65,7 +71,11 @@ async fn state_transitions_happy_path() {
 
 #[tokio::test]
 async fn state_transition_active_to_expired() {
-    let handle = ContextHandle::new("ctx-b4-003".to_owned(), ContextParams::default());
+    let handle = ContextHandle::new(
+        "ctx-b4-003".to_owned(),
+        scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+            .expect("genesis c"),
+    );
     handle.transition_to(&ContextState::Active).unwrap();
 
     let new = handle.transition_to(&ContextState::Expired).unwrap();
@@ -80,7 +90,11 @@ async fn state_transition_active_to_expired() {
 #[tokio::test]
 async fn invalid_state_transitions() {
     // Closed -> Active
-    let handle = ContextHandle::new("ctx-b4-004a".to_owned(), ContextParams::default());
+    let handle = ContextHandle::new(
+        "ctx-b4-004a".to_owned(),
+        scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+            .expect("genesis c"),
+    );
     handle.transition_to(&ContextState::Active).unwrap();
     handle.transition_to(&ContextState::Closing).unwrap();
     handle.transition_to(&ContextState::Closed).unwrap();
@@ -100,7 +114,11 @@ async fn invalid_state_transitions() {
     assert_eq!(handle.state(), ContextState::Closed);
 
     // Expired -> Active
-    let handle2 = ContextHandle::new("ctx-b4-004b".to_owned(), ContextParams::default());
+    let handle2 = ContextHandle::new(
+        "ctx-b4-004b".to_owned(),
+        scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+            .expect("genesis c"),
+    );
     handle2.transition_to(&ContextState::Active).unwrap();
     handle2.transition_to(&ContextState::Expired).unwrap();
 
@@ -125,7 +143,7 @@ async fn invalid_state_transitions() {
 
 #[tokio::test]
 async fn context_params_defaults() {
-    let params = ContextParams::default();
+    let params = ContextParams::for_test();
 
     assert_eq!(params.mode, ContextMode::Encrypted);
     assert!(params.ceiling.is_empty());
@@ -135,11 +153,16 @@ async fn context_params_defaults() {
     assert!(params.outlets.is_empty());
     assert!(params.ttl.is_none());
     assert_eq!(params.memory_scope, MemoryScope::Ephemeral);
-    assert_eq!(params.governance, GovernanceModel::SingleAdmin);
+    assert_eq!(
+        params.governance,
+        GovernanceModelConfig::SingleAdmin {
+            admin_did: scp_did::DID::from(ContextParams::TEST_ADMIN)
+        }
+    );
     assert!(params.template_id.is_none());
     assert!(params.economic_policy.is_none());
     assert!(params.projection_policy.is_none());
-    assert!(!params.discoverable);
+    assert!(!params.allow_automatic_access_revocation);
     assert!(params.max_chain_depth.is_none());
     assert!(params.participation_requirements.is_empty());
 }
@@ -164,26 +187,23 @@ async fn context_params_all_fields() {
         outlets: Vec::new(),
         ttl: Some(Duration::from_hours(1)),
         memory_scope: MemoryScope::Full,
-        governance: GovernanceModel::SingleAdmin,
+        governance: GovernanceModelConfig::SingleAdmin {
+            admin_did: scp_did::DID::from("did:dht:z6MkCreator"),
+        },
         template_id: Some(TemplateId::PublicBroadcast),
         economic_policy: None,
         metadata_visibility: scp_core::context::params::MetadataVisibilityPolicy::default(),
         projection_policy: None,
-        discoverable: true,
         max_chain_depth: Some(3),
         max_nesting_depth: None,
         session_cap: None,
         counterparty_policy: scp_core::provenance::CounterpartyPolicy::default(),
         participation_requirements: Vec::new(),
         capability_requirements: scp_core::trust::CapabilityRequirements::default(),
-        incomplete_verification_policy:
-            scp_core::context::params::IncompleteVerificationPolicy::default(),
         min_protocol_version: None,
-        migration_source: None,
         consequence_rules: Vec::new(),
-        consequence_config: ConsequenceConfig::default(),
-        sybil_policy: None,
-        ..ContextParams::default()
+        allow_automatic_access_revocation: true,
+        ..ContextParams::for_test()
     };
 
     assert_eq!(params.mode, ContextMode::Broadcast);
@@ -193,7 +213,7 @@ async fn context_params_all_fields() {
     assert_eq!(params.ttl, Some(Duration::from_hours(1)));
     assert_eq!(params.memory_scope, MemoryScope::Full);
     assert_eq!(params.template_id, Some(TemplateId::PublicBroadcast));
-    assert!(params.discoverable);
+    assert!(params.allow_automatic_access_revocation);
     assert_eq!(params.max_chain_depth, Some(3));
 }
 
@@ -213,7 +233,15 @@ async fn context_params_backward_compat() {
         "outlets": [],
         "ttl": null,
         "memory_scope": "Ephemeral",
-        "governance": "SingleAdmin",
+        "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkContextParamsCompat"}},
+        "outlet_registration_policy": {"rules": []},
+        "extensions": [],
+        "stream_seal_idle_secs": 45,
+        "stream_max_duration_secs": 900,
+        "epoch_retention": 8,
+        "context_metadata_key": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+        "predecessor_root": null,
+        "parents": [],
         "template_id": null
     }"#;
 
@@ -221,7 +249,7 @@ async fn context_params_backward_compat() {
     assert_eq!(params.mode, ContextMode::Encrypted);
     assert!(params.economic_policy.is_none());
     assert!(params.projection_policy.is_none());
-    assert!(!params.discoverable);
+    assert!(!params.allow_automatic_access_revocation);
     assert!(params.max_chain_depth.is_none());
     assert!(params.participation_requirements.is_empty());
 }
@@ -246,7 +274,12 @@ async fn all_template_ids() {
     ];
 
     for template in &templates {
-        let params = template_params(template);
+        let params = template_params(
+            template,
+            &scp_did::DID::from("did:dht:z6MkCreator"),
+            scp_protocol::context::ContextParams::TEST_EPOCH_RETENTION,
+            scp_protocol::context::ContextParams::TEST_METADATA_KEY,
+        );
         // template_id in the returned params should match the input
         assert_eq!(
             params.template_id.as_ref(),
@@ -577,7 +610,11 @@ async fn child_ttl_validation() {
 
 #[tokio::test]
 async fn context_close_lifecycle() {
-    let handle = ContextHandle::new("ctx-b4-019".to_owned(), ContextParams::default());
+    let handle = ContextHandle::new(
+        "ctx-b4-019".to_owned(),
+        scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+            .expect("genesis c"),
+    );
 
     // Creating -> Active
     handle.transition_to(&ContextState::Active).unwrap();

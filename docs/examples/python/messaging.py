@@ -36,6 +36,7 @@ from scp_sdk import (
     MemoryScope,
     StorageConfig,
 )
+from scp_sdk.outlets import OutletRegistrationPolicy
 
 # A send fails with this code until a peer's routing announcement has
 # arrived over the relay (spec §9.10.4). The send is rolled back, so a
@@ -108,7 +109,9 @@ async def main() -> None:
                     Capability.GOVERNANCE_PROPOSE.value,
                 ],
                 "memory_scope": MemoryScope.EPHEMERAL.value,
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
             },
         )
         print(f"\nContext: {ctx.context_id}")

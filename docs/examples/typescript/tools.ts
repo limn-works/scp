@@ -75,9 +75,11 @@ export async function toolsExample(
       ],
       memoryScope: "ephemeral",
       mode: "Encrypted",
-      governance: "single_admin",
+      governance: { model: "single_admin" },
+      epochRetention: 8,
+      outletRegistrationPolicy: { rules: [] },
     };
-    const ctx = await scp.contextCreate(operator, JSON.stringify(params));
+    const ctx = await scp.contextCreate(operator, params);
     console.log(`Context: ${ctx.contextId}`);
 
     // 3. Define a calculator. defineOutletDefinition validates the required

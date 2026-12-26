@@ -332,7 +332,10 @@ async fn alice_deps(
 /// Makes `state` an active context with Alice and Bob as writing members.
 fn activate(state: &mut PerContextState) {
     let params = state.handle.params().clone();
-    state.handle = ContextHandle::new(state.handle.context_id().to_owned(), params);
+    state.handle = ContextHandle::new(
+        state.handle.context_id().to_owned(),
+        scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+    );
     state
         .handle
         .transition_to(&ContextState::Active)
@@ -1078,7 +1081,7 @@ mod operations {
                 Capability::GovernanceVote,
                 Capability::ContextClose,
             ],
-            ..ContextParams::default()
+            ..ContextParams::for_test_by(&DID::from(ALICE))
         }
     }
 
@@ -1231,7 +1234,7 @@ mod operations {
         node.relay.down.store(true, Ordering::SeqCst);
         let kp = KeyPackage::new(DID::from(CAROL), key_package(CAROL).await);
         node.sup
-            .join_context(&node.handle, kp, None, None)
+            .join_context(node.handle.context_id(), kp, None, None)
             .await
             .expect("the join returns Ok");
         assert_pending_to(&mut node, CAROL);
@@ -1243,7 +1246,7 @@ mod operations {
     async fn leave_with_the_relay_down() {
         let mut node = trio(0x33).await;
         node.sup
-            .leave_context(&node.handle, &DID::from(ALICE), &DID::from(BOB))
+            .leave_context(node.handle.context_id(), &DID::from(ALICE), &DID::from(BOB))
             .await
             .expect("the leave returns Ok");
         assert_pending_to(&mut node, CAROL);
@@ -1384,7 +1387,7 @@ mod operations {
         let s = signer(ALICE);
         node.sup
             .send_message(
-                &node.handle,
+                node.handle.context_id(),
                 &DID::from(ALICE),
                 b"after the change",
                 scp_runtime_core::context::supervisor::MessageSigner::Active(&s),
@@ -1481,7 +1484,7 @@ mod operations {
         let mut node = trio(0x39).await;
         node.store.refuse_next_rotation();
         node.sup
-            .leave_context(&node.handle, &DID::from(ALICE), &DID::from(BOB))
+            .leave_context(node.handle.context_id(), &DID::from(ALICE), &DID::from(BOB))
             .await
             .expect("the leave returns Ok");
         assert!(
@@ -1499,7 +1502,7 @@ mod operations {
         );
         let again = node
             .sup
-            .leave_context(&node.handle, &DID::from(ALICE), &DID::from(BOB))
+            .leave_context(node.handle.context_id(), &DID::from(ALICE), &DID::from(BOB))
             .await;
         assert!(
             matches!(

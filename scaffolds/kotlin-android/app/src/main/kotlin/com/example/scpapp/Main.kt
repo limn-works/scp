@@ -14,9 +14,10 @@ import kotlinx.coroutines.runBlocking
 import uniffi.scp.CeilingPolicy
 import uniffi.scp.ContextMode
 import uniffi.scp.ContextParams
-import uniffi.scp.GovernanceModel
+import uniffi.scp.GovernancePolicy
 import uniffi.scp.KeyCustodyProvider
 import uniffi.scp.MemoryScope
+import uniffi.scp.OutletRegistrationPolicy
 import works.limn.scp.SCP
 import java.io.File
 
@@ -45,7 +46,9 @@ fun main() =
                 mode = ContextMode.ENCRYPTED,
                 ceiling = listOf("messages:read", "messages:write"),
                 ceilingPolicy = CeilingPolicy.IMMUTABLE,
-                governance = GovernanceModel.SINGLE_ADMIN,
+                governance = GovernancePolicy.SingleAdmin,
+                epochRetention = 8u,
+                outletRegistrationPolicy = OutletRegistrationPolicy(rules = emptyList()),
                 memoryScope = MemoryScope.EPHEMERAL,
                 ttlSeconds = 0uL,
                 promotable = false,
@@ -55,7 +58,7 @@ fun main() =
                 sessionCap = null,
                 economicPolicy = null,
                 consequenceRulesJson = null,
-                consequenceConfigJson = null,
+                allowAutomaticAccessRevocation = false,
                 pseudonymRotation = null,
             )
         val handle = scp.contextCreate(identity, params)

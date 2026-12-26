@@ -38,6 +38,8 @@ func runQuickStart() async throws {
             ceiling: ["messages:read", "messages:write", "context:close"],
             ceilingPolicy: .immutable,
             governance: .singleAdmin,
+            epochRetention: 8,
+            outletRegistrationPolicy: OutletRegistrationPolicy(rules: []),
             memoryScope: .ephemeral,
             ttlSeconds: 3600,
             promotable: false,
@@ -47,7 +49,7 @@ func runQuickStart() async throws {
             sessionCap: nil,
             economicPolicy: nil,
             consequenceRulesJson: nil,
-            consequenceConfigJson: nil,
+            allowAutomaticAccessRevocation: false,
             capabilityRequirementsJson: nil,
             pseudonymRotation: nil
         )

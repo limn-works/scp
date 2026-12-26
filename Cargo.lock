@@ -5653,6 +5653,7 @@ dependencies = [
  "async-trait",
  "ed25519-dalek",
  "hex",
+ "openmls",
  "scp-clock",
  "scp-crypto",
  "scp-did",

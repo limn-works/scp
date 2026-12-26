@@ -169,7 +169,9 @@ fn fullstack_create_context_impl(
     let params = ContextParams {
         mode: ContextMode::Encrypted,
         ceiling,
-        ..ContextParams::default()
+        // The node creates, so its policy names the node as admin (spec 05
+        // §5.13.3).
+        ..ContextParams::for_test_by(&node.inner.did)
     };
 
     let handle =
@@ -369,7 +371,7 @@ fn fullstack_remove_member_impl(
     crate::actor_wait::block_on_released(
         py,
         node.inner.manager.leave_context(
-            &handle,
+            handle.context_id(),
             &node.inner.did,
             &scp_did::DID::from(member_did.as_str()),
         ),

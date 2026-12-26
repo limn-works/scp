@@ -203,7 +203,9 @@ private fun buildContextParams(
         mode = uniffi.scp.ContextMode.ENCRYPTED,
         ceiling = ceiling,
         ceilingPolicy = uniffi.scp.CeilingPolicy.IMMUTABLE,
-        governance = uniffi.scp.GovernanceModel.SINGLE_ADMIN,
+        governance = uniffi.scp.GovernancePolicy.SingleAdmin,
+        epochRetention = 8u,
+        outletRegistrationPolicy = uniffi.scp.OutletRegistrationPolicy(rules = emptyList()),
         memoryScope = uniffi.scp.MemoryScope.EPHEMERAL,
         ttlSeconds = 0uL,
         promotable = false,
@@ -213,7 +215,7 @@ private fun buildContextParams(
         sessionCap = null,
         economicPolicy = null,
         consequenceRulesJson = null,
-        consequenceConfigJson = null,
+        allowAutomaticAccessRevocation = false,
         capabilityRequirementsJson = null,
         pseudonymRotation = null
     )

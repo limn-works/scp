@@ -118,7 +118,7 @@ pub use bridge::{
     DIDDocument,
     DataProvenance,
     Event,
-    GovernanceModel,
+    GovernancePolicy,
     Identity,
     McpAllowlistState,
     McpInvokeResult,
@@ -126,8 +126,15 @@ pub use bridge::{
     McpServerConfig,
     MemoryScope,
     Message,
+    OutletApproval,
+    OutletChange,
     OutletDefinition,
+    OutletField,
     OutletKind,
+    OutletPriceFloor,
+    OutletReadArea,
+    OutletRegistrationPolicy,
+    OutletRegistrationRule,
     OutletVerificationResult,
     Proof,
     ScpError,
@@ -1312,7 +1319,7 @@ mod tests {
             mode: bridge::ContextMode::Encrypted,
             ceiling: vec!["messages:read".to_owned()],
             ceiling_policy: bridge::CeilingPolicy::Immutable,
-            governance: bridge::GovernanceModel::SingleAdmin,
+            governance: bridge::GovernancePolicy::SingleAdmin,
             memory_scope: bridge::MemoryScope::Ephemeral,
             ttl_seconds: 0,
             promotable: false,
@@ -1322,9 +1329,13 @@ mod tests {
             session_cap: None,
             economic_policy: None,
             consequence_rules_json: None,
-            consequence_config_json: None,
+            allow_automatic_access_revocation: false,
             capability_requirements_json: None,
             pseudonym_rotation: None,
+            epoch_retention: 1,
+            outlet_registration_policy: crate::bridge::OutletRegistrationPolicy {
+                rules: Vec::new(),
+            },
         };
 
         let handle = rt
@@ -1375,7 +1386,7 @@ mod tests {
             mode: bridge::ContextMode::Encrypted,
             ceiling: vec!["messages:read".to_owned()],
             ceiling_policy: bridge::CeilingPolicy::Immutable,
-            governance: bridge::GovernanceModel::SingleAdmin,
+            governance: bridge::GovernancePolicy::SingleAdmin,
             memory_scope: bridge::MemoryScope::Ephemeral,
             ttl_seconds: 0,
             promotable: false,
@@ -1385,9 +1396,13 @@ mod tests {
             session_cap: None,
             economic_policy: None,
             consequence_rules_json: None,
-            consequence_config_json: None,
+            allow_automatic_access_revocation: false,
             capability_requirements_json: None,
             pseudonym_rotation: None,
+            epoch_retention: 1,
+            outlet_registration_policy: crate::bridge::OutletRegistrationPolicy {
+                rules: Vec::new(),
+            },
         };
 
         let handle = rt

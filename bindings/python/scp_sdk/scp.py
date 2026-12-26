@@ -88,7 +88,6 @@ if TYPE_CHECKING:
         BehavioralRecord,
         CachedAttestation,
         CachedAttestationEnvelope,
-        CapabilityRequirement,
         CapabilityValidation,
         ChallengeRequest,
         ChallengeResponse,
@@ -1494,12 +1493,27 @@ class SCP:
     async def context_create(self, identity_did: str, params: dict[str, Any]) -> Context:
         """Delegate to ``_scp_core.SCP.context_create`` (returns :class:`Context`).
 
+        ``params["governance"]`` (spec 05 §5.13.3) is required, one of
+        ``{"model": "single_admin"}``, ``{"model": "threshold", "signers":
+        [str, ...], "threshold": int, "voting_window_secs": int}``,
+        ``{"model": "majority", "voting_window_secs": int,
+        "min_participation_bps": int}`` or ``{"model": "unanimity",
+        "voting_window_secs": int}``. A ``single_admin`` context's admin is
+        ``identity_did``. An absent or malformed policy raises
+        ``ValidationError`` with ``SCP-VALID-7000``; no policy is substituted.
 
         ``params["pseudonym_rotation"]`` (spec 09 §9.10.4.1) is ``None`` (the
         default: rotation off) or ``{"interval_secs": int | None,
         "on_membership_change": bool}``. A malformed dict, an unknown key, no
         trigger, or an ``interval_secs`` under 600 raises ``ValidationError``
         with ``SCP-VALID-7000``.
+
+        ``params["epoch_retention"]`` (spec 05 §5.16.2 item 11) is required:
+        an ``int`` from 1 to 4294967295, how many epochs the context and its
+        members keep. ``params["outlet_registration_policy"]`` (spec 05 §5.4)
+        is required: an :class:`~scp_sdk.outlets.OutletRegistrationPolicy`,
+        ``OutletRegistrationPolicy(rules=[])`` for none. An absent or
+        malformed value raises ``ValidationError`` with ``SCP-VALID-7000``.
 
         ``params["capability_requirements"]`` is optional and defaults to no
         requirement. When present, it is a list of
@@ -1511,10 +1525,23 @@ class SCP:
         Raises:
             ValidationError: :data:`scp_sdk.trust.INVALID_REQUIREMENT_CODE`
                 before any bridge call when ``capability_requirements`` is
-                not such a list (a JSON string or a list of dicts is refused).
+                not such a list (a JSON string or a list of dicts is refused);
+                ``SCP-VALID-7000`` before any bridge call when
+                ``outlet_registration_policy`` is absent or not an
+                :class:`~scp_sdk.outlets.OutletRegistrationPolicy`.
         """
+        from scp_sdk.outlets import INVALID_POLICY_CODE, OutletRegistrationPolicy
         from scp_sdk.trust import _encode_capability_requirements
 
+        policy = params.get("outlet_registration_policy")
+        if not isinstance(policy, OutletRegistrationPolicy):
+            msg = (
+                'context_create params["outlet_registration_policy"] is required: an '
+                "OutletRegistrationPolicy, OutletRegistrationPolicy(rules=[]) for none; "
+                f"got {policy!r}"
+            )
+            raise ValidationError(msg, INVALID_POLICY_CODE)
+        params = {**params, "outlet_registration_policy": policy.to_wire()}
         requirements = params.get("capability_requirements")
         if requirements is not None:
             params = {
@@ -2360,57 +2387,6 @@ class SCP:
             raise _coded_bridge_error(exc) from exc
         # Checked outside the try block, so an unknown name is never re-coded
         # as a bridge error.
-        return check_proposal_response(raw)
-
-    async def governance_modify_capability_requirements(
-        self,
-        handle: Context,
-        identity_did: str,
-        requirements: list[CapabilityRequirement],
-    ) -> Any:
-        """Propose replacing the context's capability requirements with
-        ``requirements`` (spec 07 §7.3.4.4).
-
-        Delegates to ``_scp_core.SCP.governance_modify_capability_requirements``
-        after encoding ``requirements``; an empty list clears them. Returns
-        what :meth:`governance_propose` returns: a ``single_admin`` context
-        executes the proposal at once, and other governance models wait for
-        votes.
-
-        Args:
-            handle: The context whose requirements change.
-            identity_did: DID of the proposer.
-            requirements: The complete new list.
-
-        Raises:
-            ValidationError: :data:`scp_sdk.trust.INVALID_REQUIREMENT_CODE`
-                before any bridge call when ``requirements`` is not a list of
-                :class:`~scp_sdk.trust.SelfAttested` and
-                :class:`~scp_sdk.trust.ChallengeVerified`;
-                :data:`scp_sdk.trust.NON_CANONICAL_IDENTIFIER_CODE` or
-                :data:`scp_sdk.trust.TOO_MANY_CAPABILITY_REQUIREMENTS_CODE`
-                from the bridge.
-            UnknownGovernanceOutcomeError: The response names a status,
-                reason, or outcome this SDK version does not carry
-                (``SCP-GOV-11040``).
-        """
-        from scp_sdk.trust import _encode_capability_requirements
-
-        native_handle = _unwrap_handle(
-            handle, Context, "governance_modify_capability_requirements", "handle"
-        )
-        requirements_json = _encode_capability_requirements(
-            requirements, "governance_modify_capability_requirements requirements"
-        )
-        try:
-            raw = await asyncio.to_thread(
-                self._native.governance_modify_capability_requirements,
-                native_handle,
-                identity_did,
-                requirements_json,
-            )
-        except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
         return check_proposal_response(raw)
 
     async def governance_reject(

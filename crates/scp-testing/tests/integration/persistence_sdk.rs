@@ -95,7 +95,8 @@ fn permissive_key_resolver() -> KeyResolver {
 }
 
 /// Returns `ContextParams` for an encrypted context with the capability
-/// ceiling needed to create a context, send messages, and add members.
+/// ceiling needed to create a context, send messages, and add members, whose
+/// single admin is the creator Alice.
 #[cfg(feature = "sqlite")]
 fn encrypted_params() -> ContextParams {
     ContextParams {
@@ -108,7 +109,7 @@ fn encrypted_params() -> ContextParams {
             Capability::MemberRemove,
             Capability::ContextClose,
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test_by(&DID::from(ALICE_DID))
     }
 }
 

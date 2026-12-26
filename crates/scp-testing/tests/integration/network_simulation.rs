@@ -333,7 +333,7 @@ async fn end_to_end_network_demo() {
             Capability::GovernancePropose,
             Capability::GovernanceVote,
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test_by(&alice_node.did)
     };
     let handle = alice_node.create_context(ctx_id, params).await.unwrap();
     alice_node.add_member(&handle, bob_did_str).await.unwrap();
@@ -917,7 +917,7 @@ async fn application_layer_demo() {
             Capability::OutletRegister,
             Capability::OutletCallAll,
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test_by(&alice.did)
     };
 
     println!("  Creating context '{ctx_id}'...");
@@ -1116,6 +1116,7 @@ async fn application_layer_demo() {
     let mut role_state = ContextRoleState::new(
         outlet_ctx.to_owned(),
         ALICE_DID,
+        scp_core::context::ContextMode::Encrypted,
         default_ceiling(),
         vec![],
         &scp_clock::TestClock::new(1_700_000_000),
@@ -1218,7 +1219,11 @@ async fn application_layer_demo() {
 
     // A live handle for invocation (does NOT go through the actor — mirrors the
     // runtime-unit invoke tests).
-    let outlet_handle = ContextHandle::new(outlet_ctx.to_owned(), ContextParams::default());
+    let outlet_handle = ContextHandle::new(
+        outlet_ctx.to_owned(),
+        scp_protocol::context::GenesisParams::encode(&ContextParams::for_test_by(&alice.did))
+            .expect("genesis c"),
+    );
     outlet_handle.transition_to(&ContextState::Active).unwrap();
 
     // Invoke 'search-web' as Bob.

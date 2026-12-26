@@ -2546,6 +2546,35 @@ pub fn remove_ffi_state(bi: &PyBridgeInstance, context_id: &str) {
 /// Panics when a `ceiling` entry fails the §5.4.2.1 capability parser, when the
 /// tokio runtime is unavailable, or when `create_context` rejects the request —
 /// each one is a broken test fixture rather than a condition under test.
+/// The `single_admin` governance policy a create call's params dict names
+/// (spec 05 §5.13.3): the bridge writes the creator as its admin.
+#[cfg(test)]
+#[allow(clippy::panic)] // A broken test fixture panics; production paths keep the deny.
+pub(crate) fn single_admin_governance_for_test(
+    py: pyo3::Python<'_>,
+) -> pyo3::Bound<'_, pyo3::types::PyDict> {
+    use pyo3::types::PyDictMethods as _;
+    let governance = pyo3::types::PyDict::new(py);
+    governance
+        .set_item("model", "single_admin")
+        .unwrap_or_else(|err| panic!("a str key and value convert: {err}"));
+    governance
+}
+
+/// Sets the two members every creation dict requires and no default fills:
+/// `epoch_retention` (spec 05 §5.16.2 item 11) and an empty
+/// `outlet_registration_policy` (§5.4).
+#[cfg(test)]
+pub(crate) fn set_creation_members_for_test(
+    params: &pyo3::Bound<'_, pyo3::types::PyDict>,
+) -> pyo3::PyResult<()> {
+    use pyo3::types::PyDictMethods as _;
+    let policy = pyo3::types::PyDict::new(params.py());
+    policy.set_item("rules", pyo3::types::PyList::empty(params.py()))?;
+    params.set_item("epoch_retention", 8)?;
+    params.set_item("outlet_registration_policy", policy)
+}
+
 #[cfg(test)]
 #[allow(clippy::panic)] // A broken test fixture panics; production paths keep the deny.
 pub(crate) fn create_supervisor_context_for_test(
@@ -2563,7 +2592,7 @@ pub(crate) fn create_supervisor_context_for_test(
         .collect();
     let params = scp_core::context::ContextParams {
         ceiling: capabilities,
-        ..scp_core::context::ContextParams::default()
+        ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(creator_did))
     };
     create_supervisor_context_with_params_for_test(bi, context_id, creator_did, params);
 }

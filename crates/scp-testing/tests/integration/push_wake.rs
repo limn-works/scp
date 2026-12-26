@@ -80,7 +80,7 @@ const APNS_WAKE: &[u8] = br#"{"aps":{"content-available":1}}"#;
 
 type Contacts = Arc<StorageRelayContactStore<InMemoryStorage>>;
 
-fn encrypted_params() -> ContextParams {
+fn encrypted_params(creator: &DID) -> ContextParams {
     ContextParams {
         mode: ContextMode::Encrypted,
         ceiling: vec![
@@ -93,7 +93,7 @@ fn encrypted_params() -> ContextParams {
             Capability::GovernanceVote,
             Capability::ContextClose,
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test_by(creator)
     }
 }
 
@@ -164,7 +164,7 @@ async fn join(
 ) -> (scp_core::context::ContextHandle, [u8; 32]) {
     let ctx_bytes = scp_core::context::context_id_bytes(ctx_id);
     let handle = alice
-        .create_context_hosted(ctx_id, encrypted_params(), relay_urls)
+        .create_context_hosted(ctx_id, encrypted_params(&alice.did), relay_urls)
         .await
         .unwrap();
     assert_eq!(handle.state(), ContextState::Active);

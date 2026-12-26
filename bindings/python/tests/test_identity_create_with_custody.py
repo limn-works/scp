@@ -36,6 +36,7 @@ from scp_sdk import (
     p256_software_pseudonym_point,
 )
 from scp_sdk.errors import KeyNotFoundError
+from scp_sdk.outlets import OutletRegistrationPolicy
 from tests.conftest import open_sqlite_scp
 
 
@@ -350,7 +351,13 @@ async def test_identity_create_with_custody_rejects_incomplete_provider(scp) -> 
         await scp.identity_create_with_custody(Incomplete())
 
 
-_ENCRYPTED_PARAMS = {"ceiling": ["messages:read"], "memory_scope": "ephemeral"}
+_ENCRYPTED_PARAMS = {
+    "governance": {"model": "single_admin"},
+    "epoch_retention": 8,
+    "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
+    "ceiling": ["messages:read"],
+    "memory_scope": "ephemeral",
+}
 
 
 @pytest.mark.asyncio
@@ -538,7 +545,9 @@ async def test_a_new_instance_loads_the_identity_and_signs_with_its_earlier_key(
             {
                 "ceiling": ["governance:propose", "member:ban", "messages:read", "messages:write"],
                 "memory_scope": "ephemeral",
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
             },
         )
         signs_before = provider.sign_calls

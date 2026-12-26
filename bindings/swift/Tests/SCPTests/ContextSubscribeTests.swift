@@ -25,6 +25,8 @@ final class ContextSubscribeTests: XCTestCase {
             ceiling: ["messages:read", "messages:write"],
             ceilingPolicy: .immutable,
             governance: .singleAdmin,
+            epochRetention: 8,
+            outletRegistrationPolicy: OutletRegistrationPolicy(rules: []),
             memoryScope: .ephemeral,
             ttlSeconds: 3600,
             promotable: false,
@@ -34,7 +36,7 @@ final class ContextSubscribeTests: XCTestCase {
             sessionCap: nil,
             economicPolicy: nil,
             consequenceRulesJson: nil,
-            consequenceConfigJson: nil,
+            allowAutomaticAccessRevocation: false,
             capabilityRequirementsJson: nil,
             pseudonymRotation: nil
         )

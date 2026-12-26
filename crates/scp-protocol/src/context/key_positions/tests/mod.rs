@@ -47,7 +47,7 @@ use crate::context::governance::wire::{GovernanceBody, encode_action};
 use crate::context::governance::{GovernanceAction, GovernanceModelConfig};
 use crate::context::leaf_owner::{LeafOwner, classify_leaf};
 use crate::context::outlets::OutletRegistrationPolicy;
-use crate::context::params::MemoryScope;
+use crate::context::params::{ContextMode, MemoryScope};
 use crate::context::roles::{Capability, CapabilityCeiling, RoleDefinition};
 use crate::node::key_events::encode_key_event_frame;
 use crate::test_kel::{Identity, TestResult, incept, point};
@@ -339,6 +339,7 @@ fn genesis() -> TestResult<GenesisGovernance> {
         memory_scope: MemoryScope::Ephemeral,
         ttl_deadline: None,
         outlet_policy: OutletRegistrationPolicy::try_new(Vec::new())?,
+        mode: ContextMode::Encrypted,
     })
 }
 

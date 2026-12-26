@@ -713,7 +713,7 @@ fn strip_snapshot_for_public(snapshot: &ContextSnapshot) -> Result<ContextSnapsh
     let role_state = ContextRoleState::from_genesis(
         &snapshot.context_id,
         snapshot.role_state.creator_did.as_str(),
-        &snapshot.context_params,
+        snapshot.context_params.params(),
         &scp_clock::SystemClock,
     )
     .map(|state| state.to_record())
@@ -732,6 +732,7 @@ fn strip_snapshot_for_public(snapshot: &ContextSnapshot) -> Result<ContextSnapsh
         creation_timestamp_secs: snapshot.creation_timestamp_secs,
         state: snapshot.state.clone(),
         context_params: snapshot.context_params.clone(),
+        governed_params: snapshot.governed_params,
         membership: MembershipState::new(),
         role_state,
         event_log_merkle_root: [0u8; 32],
@@ -741,9 +742,6 @@ fn strip_snapshot_for_public(snapshot: &ContextSnapshot) -> Result<ContextSnapsh
         read_exclusion_list: HashSet::new(),
         outlet_interfaces: Vec::new(),
         threshold_value: 0,
-        // Admission requirements are public context parameters (legibility
-        // before opt-in), so the public scope carries the live list.
-        capability_requirements: snapshot.capability_requirements.clone(),
         pruning_policy: None,
         governance_model_config: None,
         economic_policy: snapshot.economic_policy.clone(),
@@ -1082,7 +1080,7 @@ mod tests {
         let role_state = ContextRoleState::from_genesis(
             context_id,
             TEST_CREATOR_DID,
-            &ContextParams::default(),
+            &ContextParams::for_test_by(&DID::from(TEST_CREATOR_DID)),
             &scp_clock::SystemClock,
         )
         .unwrap()
@@ -1092,7 +1090,13 @@ mod tests {
             context_id: context_id.to_owned(),
             creation_timestamp_secs: 1_700_000_000,
             state: ContextState::Active,
-            context_params: ContextParams::default(),
+            context_params: scp_protocol::context::GenesisParams::encode(
+                &ContextParams::for_test_by(&DID::from(TEST_CREATOR_DID)),
+            )
+            .expect("genesis c"),
+            governed_params: scp_protocol::context::GovernedParams::of(
+                &ContextParams::for_test_by(&DID::from(TEST_CREATOR_DID)),
+            ),
             membership: MembershipState::new(),
             role_state,
             event_log_merkle_root: [0u8; 32],
@@ -1101,9 +1105,6 @@ mod tests {
             registered_outlets: Vec::new(),
             outlet_interfaces: Vec::new(),
             threshold_value: 0,
-            capability_requirements: crate::context::state::Replicated::Live(
-                scp_protocol::trust::CapabilityRequirements::default(),
-            ),
             pruning_policy: None,
             governance_model_config: None,
             economic_policy: None,

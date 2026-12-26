@@ -105,7 +105,7 @@
       "acceptanceCriteria": [
         "ContextParams has a participation_requirements: Vec<RequireParticipation> field",
         "The field has #[serde(default)] so existing serialized ContextParams without this field still deserialize",
-        "ContextParams::default() returns participation_requirements as an empty Vec",
+        "participation_requirements is a required ContextParams field with no default (spec 05 §5.12.3.5), and ContextParams::for_test() gives it an empty Vec",
         "Serde roundtrip test with non-empty participation_requirements preserves all RequireParticipation entries",
         "Existing ContextParams tests continue to pass without modification",
         "JSON without participation_requirements field deserializes to empty vec (backwards compatibility test)"
@@ -113,7 +113,7 @@
       "actionItems": [
         "Add participation_requirements field to ContextParams struct with #[serde(default)]",
         "Import RequireParticipation in params.rs",
-        "Update ContextParams::default() to include participation_requirements: Vec::new()",
+        "Give ContextParams::for_test() participation_requirements: Vec::new()",
         "Add serde roundtrip test with non-empty participation_requirements",
         "Add backwards compatibility test: JSON without participation_requirements field deserializes correctly"
       ],

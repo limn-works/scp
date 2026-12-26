@@ -896,6 +896,7 @@ mod tests {
         state.role_state = ContextRoleState::new(
             ctx_hex.clone(),
             CREATOR_DID,
+            ContextMode::Broadcast,
             ceiling,
             vec![],
             &scp_clock::SystemClock,
@@ -3000,7 +3001,7 @@ mod tests {
         scp_protocol::context::params::ContextParams {
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
             min_protocol_version: Some((9, 0)),
-            ..scp_protocol::context::params::ContextParams::default()
+            ..scp_protocol::context::params::ContextParams::for_test()
         }
     }
 
@@ -3010,7 +3011,7 @@ mod tests {
     fn destination_params() -> scp_protocol::context::params::ContextParams {
         scp_protocol::context::params::ContextParams {
             ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ..scp_protocol::context::params::ContextParams::default()
+            ..scp_protocol::context::params::ContextParams::for_test()
         }
     }
 
@@ -3120,28 +3121,28 @@ mod tests {
         |e| matches!(e, ContextError::VersionIncompatible { .. })
     );
     proposal_refuses!(
-        migration_refuses_voterless_governance,
+        migration_refuses_repeated_signer_governance,
         ProposedArm::Migration,
-        scp_runtime_core::context::params_validation::failing::voterless_governance,
+        scp_runtime_core::context::params_validation::failing::repeated_signer_governance,
         |e| names("governance invalid")(e)
     );
     proposal_refuses!(
-        child_refuses_voterless_governance,
+        child_refuses_repeated_signer_governance,
         ProposedArm::Child,
-        scp_runtime_core::context::params_validation::failing::voterless_governance,
+        scp_runtime_core::context::params_validation::failing::repeated_signer_governance,
         |e| names("governance invalid")(e)
     );
     proposal_refuses!(
-        migration_refuses_an_invalid_consequence_rule,
+        migration_refuses_a_consequence_rule,
         ProposedArm::Migration,
-        scp_runtime_core::context::params_validation::failing::empty_suspension_rule,
-        |e| names("consequence_rules[0]")(e)
+        scp_runtime_core::context::params_validation::failing::consequence_rule,
+        |e| names("consequence_rules")(e)
     );
     proposal_refuses!(
-        child_refuses_an_invalid_consequence_rule,
+        child_refuses_a_consequence_rule,
         ProposedArm::Child,
-        scp_runtime_core::context::params_validation::failing::empty_suspension_rule,
-        |e| names("consequence_rules[0]")(e)
+        scp_runtime_core::context::params_validation::failing::consequence_rule,
+        |e| names("consequence_rules")(e)
     );
     proposal_refuses!(
         migration_refuses_an_unavailable_pricing_metric,
@@ -3168,16 +3169,16 @@ mod tests {
         |e| names("pseudonym_rotation")(e)
     );
     proposal_refuses!(
-        migration_refuses_a_property_free_genesis_outlet,
+        migration_refuses_a_genesis_outlet,
         ProposedArm::Migration,
-        scp_runtime_core::context::params_validation::failing::property_free_outlet,
-        |e| names("outlets invalid")(e)
+        scp_runtime_core::context::params_validation::failing::genesis_outlet,
+        |e| matches!(e, ContextError::GenesisOutletsUnsupported { count: 1 })
     );
     proposal_refuses!(
-        child_refuses_a_property_free_genesis_outlet,
+        child_refuses_a_genesis_outlet,
         ProposedArm::Child,
-        scp_runtime_core::context::params_validation::failing::property_free_outlet,
-        |e| names("outlets invalid")(e)
+        scp_runtime_core::context::params_validation::failing::genesis_outlet,
+        |e| matches!(e, ContextError::GenesisOutletsUnsupported { count: 1 })
     );
     proposal_refuses!(
         migration_refuses_an_ephemeral_broadcast,
@@ -3229,106 +3230,6 @@ mod tests {
                         | ContextError::TemplateMismatch(_))
                 ) && !matches!(&outcome, Err(ContextError::CreationFailed(m)) if m.contains("invalid")),
                 "{arm:?}: valid destination params must pass the proposal check; got {outcome:?}"
-            );
-        }
-    }
-
-    /// A `ProposeContextMigration` or `CreateChildContext` whose params carry a
-    /// sybil policy that breaks a §9.3.1 validity rule (a device-attestation
-    /// max age one second above the one-year maximum) would fail its create
-    /// after the vote, so the proposal step refuses each with the typed
-    /// `InvalidSybilPolicy` and records no proposal. The control, the same
-    /// proposal at the one-year maximum, passes that check. Each action runs
-    /// on its own fresh context, so a control that records a proposal cannot
-    /// mask the next action's refusal.
-    #[tokio::test]
-    async fn governance_change_rejects_invalid_policy() {
-        use scp_protocol::context::governance::GovernanceAction;
-        use scp_protocol::context::params::ContextParams;
-        use scp_protocol::trust::sybil::{
-            ContextSybilPolicy, MAX_DEVICE_ATTESTATION_MAX_AGE_SECS, SybilPolicyError,
-        };
-
-        let params = |max_age: u64| {
-            Box::new(ContextParams {
-                sybil_policy: Some(ContextSybilPolicy {
-                    device_attestation_max_age_secs: max_age,
-                    ..ContextSybilPolicy::casual()
-                }),
-                ..destination_params()
-            })
-        };
-        let migrate = |max_age: u64| GovernanceAction::ProposeContextMigration {
-            new_context_params: params(max_age),
-            reason: "fixture".to_owned(),
-            grace_period_secs: 60,
-            auto_invite: false,
-        };
-        let child = |max_age: u64| GovernanceAction::CreateChildContext {
-            params: params(max_age),
-        };
-        let actions: [(&str, &dyn Fn(u64) -> GovernanceAction); 2] =
-            [("migration", &migrate), ("child context", &child)];
-
-        let (deps, _appends) = build_deps().await;
-        let proposer = DID(CREATOR_DID.to_owned());
-        for (label, action) in actions {
-            let (state, ctx_hex) =
-                build_broadcast_state_with_authors(BroadcastAdmission::Open, &[CREATOR_DID]);
-            let mut cell = ClassSCell::new_for_test(state);
-
-            let refused = scp_runtime_governance::testing_access::propose_governance_action_inner(
-                &mut cell,
-                &deps,
-                &ctx_hex,
-                &proposer,
-                action(MAX_DEVICE_ATTESTATION_MAX_AGE_SECS + 1),
-                &scp_runtime_core::context::actor::CommandSigner::local_ed25519(
-                    creator_key().clone(),
-                ),
-                false,
-                None,
-            )
-            .await;
-            assert!(
-                matches!(
-                    refused,
-                    Err(ContextError::TemplateMismatch(
-                        scp_protocol::context::templates::TemplateError::InvalidSybilPolicy(
-                            SybilPolicyError::DeviceAttestationMaxAgeTooLarge { .. }
-                        )
-                    ))
-                ),
-                "an invalid {label} sybil policy must be refused at proposal time; \
-                 got {refused:?}"
-            );
-            assert!(
-                scp_runtime_governance::testing_access::list_proposals(&cell).is_empty(),
-                "a refused {label} proposal must record no proposal"
-            );
-
-            let admitted = scp_runtime_governance::testing_access::propose_governance_action_inner(
-                &mut cell,
-                &deps,
-                &ctx_hex,
-                &proposer,
-                action(MAX_DEVICE_ATTESTATION_MAX_AGE_SECS),
-                &scp_runtime_core::context::actor::CommandSigner::local_ed25519(
-                    creator_key().clone(),
-                ),
-                false,
-                None,
-            )
-            .await;
-            assert!(
-                !matches!(
-                    admitted,
-                    Err(ContextError::TemplateMismatch(
-                        scp_protocol::context::templates::TemplateError::InvalidSybilPolicy(_)
-                    ))
-                ),
-                "a valid {label} sybil policy must pass the proposal-time check; \
-                 got {admitted:?}"
             );
         }
     }
@@ -3929,10 +3830,11 @@ mod tests {
             build_broadcast_state_with_authors(BroadcastAdmission::Open, &[CREATOR_DID]);
         state.handle = scp_runtime_core::context::ContextHandle::new(
             ctx_hex.clone(),
-            scp_protocol::context::ContextParams {
+            scp_protocol::context::GenesisParams::encode(&scp_protocol::context::ContextParams {
                 ttl: Some(std::time::Duration::from_secs(FIXTURE_TTL_SECS)),
-                ..Default::default()
-            },
+                ..scp_protocol::context::ContextParams::for_test()
+            })
+            .expect("genesis c"),
         );
         state
             .handle
@@ -3967,7 +3869,7 @@ mod tests {
     fn two_member_governed_state() -> (PerContextState, String) {
         let (mut state, ctx_hex) = two_member_ttl_state();
         state.governance_mut().engine = scp_runtime_core::context::state::create_governance_engine(
-            &scp_protocol::context::params::GovernanceModel::SingleAdmin,
+            &state.handle.params().governance,
             two_member_resolver(),
         )
         .expect("single-admin engine");
@@ -4900,10 +4802,11 @@ mod tests {
         // deadline and appends the leaf.
         state.handle = scp_runtime_core::context::ContextHandle::new(
             ctx_hex.clone(),
-            scp_protocol::context::ContextParams {
+            scp_protocol::context::GenesisParams::encode(&scp_protocol::context::ContextParams {
                 ttl: Some(std::time::Duration::from_secs(3_600)),
-                ..Default::default()
-            },
+                ..scp_protocol::context::ContextParams::for_test()
+            })
+            .expect("genesis c"),
         );
         state
             .handle

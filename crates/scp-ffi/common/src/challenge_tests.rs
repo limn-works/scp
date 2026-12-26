@@ -160,7 +160,7 @@ fn evaluator_params() -> ContextParams {
             Capability::OutletRegister,
             Capability::OutletCallAll,
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test_by(&did(1))
     }
 }
 

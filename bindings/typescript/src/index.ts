@@ -16,10 +16,13 @@
  * try {
  *   const identity = await scp.identityCreate("encrypted_file");
  *
- *   const ctx = await scp.contextCreate(identity, JSON.stringify({
+ *   const ctx = await scp.contextCreate(identity, {
+ *     governance: { model: "single_admin" },
+ *     epochRetention: 8,
+ *     outletRegistrationPolicy: { rules: [] },
  *     ceiling: ["messages:read", "messages:write"],
  *     memoryScope: "ephemeral",
- *   }));
+ *   });
  *   try {
  *     await scp.contextSend(ctx, identity.did, new TextEncoder().encode("hello world"));
  *   } finally {
@@ -320,17 +323,24 @@ export type {
   EventLogEntryPayload,
   ExpectedOutput,
   GovernanceActionResult,
+  GovernancePolicy,
   GradedChallenge,
   InviteMemberOutcome,
   McpClientConfig,
   McpServerConfig,
   MemberRole,
   Message,
+  OutletApproval,
+  OutletChange,
   OutletCost,
   OutletDefinition,
+  OutletField,
   OutletKind,
   OutletMessageTemplate,
+  OutletPriceFloor,
   OutletReadArea,
+  OutletRegistrationPolicy,
+  OutletRegistrationRule,
   OutletSessionInvokeResult,
   OutletSessionResult,
   OutletVerificationResult,
@@ -341,6 +351,7 @@ export type {
   ProposalStatus,
   Provenance,
   PseudonymRotationPolicy,
+  PublicGovernanceModel,
   PublishResult,
   RejectionReason,
   RequireParticipation,

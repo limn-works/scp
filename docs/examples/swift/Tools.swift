@@ -40,6 +40,8 @@ enum ToolsExample {
             ],
             ceilingPolicy: .immutable,
             governance: .singleAdmin,
+            epochRetention: 8,
+            outletRegistrationPolicy: OutletRegistrationPolicy(rules: []),
             memoryScope: .ephemeral,
             ttlSeconds: 0,
             promotable: false,
@@ -49,7 +51,7 @@ enum ToolsExample {
             sessionCap: nil,
             economicPolicy: nil,
             consequenceRulesJson: nil,
-            consequenceConfigJson: nil,
+            allowAutomaticAccessRevocation: false,
             capabilityRequirementsJson: nil,
             pseudonymRotation: nil
         )

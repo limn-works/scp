@@ -2,6 +2,8 @@
 
 **Status:** Accepted (2026-07-03).
 
+**Amendment (2026-12-26, RCTX-003).** Story RCTX-003 deleted the typed `ConsequenceConfig` input that this ADR cited beside `ConsequenceRule`: the context parameters carry `allow_automatic_access_revocation` as a boolean member (spec 05 §5.12.3.5), so the proven typed inputs are `ConsequenceRule` and `CachedAttestation`.
+
 **Relates to:** ADR-059 (structured trust *outputs*) — this ADR is its input-side analog. ADR-026/028 (SDK delegation layers), ADR-048 §1/§7 (per-SDK idiom over the JSON FFI), ADR-017 (Trust Engine), spec §7.3.2.1 / §7.3.4.4.
 
 ## Context
@@ -14,7 +16,7 @@ Two failure modes appear when the SDK *also* stays JSON at its public surface:
 
 2. **Divergence across SDKs.** Each SDK, left to hand-roll JSON, reverse-engineers the serde shape independently. That is the same structural defect ADR-059 identified on the *output* side (both SDKs reverse-engineering prose into structure) — here on the input side.
 
-The Python SDK already resolved this for the participation path: `verify_participation_requirements` takes typed `RequireParticipation`/`ParticipationProfile` dataclasses whose `_to_bridge_dict()` methods serialize to the exact serde JSON internally (see `bindings/python/scp_sdk/trust.py`). The typed `ConsequenceRule`/`ConsequenceConfig` (context params) and `CachedAttestation` (participation record) inputs prove the same convention across all four SDKs — typed objects in, serde JSON emitted internally, over the unchanged JSON bridge. What remains is inconsistent: `check_capability_requirements` still takes raw dicts in Python, and TypeScript/Swift/Kotlin still take raw JSON strings for *both* trust-input operations.
+The Python SDK already resolved this for the participation path: `verify_participation_requirements` takes typed `RequireParticipation`/`ParticipationProfile` dataclasses whose `_to_bridge_dict()` methods serialize to the exact serde JSON internally (see `bindings/python/scp_sdk/trust.py`). The typed `ConsequenceRule` (context params) and `CachedAttestation` (participation record) inputs prove the same convention across all four SDKs — typed objects in, serde JSON emitted internally, over the unchanged JSON bridge. What remains is inconsistent: `check_capability_requirements` still takes raw dicts in Python, and TypeScript/Swift/Kotlin still take raw JSON strings for *both* trust-input operations.
 
 ## Decision
 
@@ -30,7 +32,7 @@ This is the input-side analog of ADR-059's output-side rule (bridge returns stru
 
 - **Agent-first authorability (builder tenet, ADR-052).** A typed signature (`requirements: CapabilityRequirement[]`, `verifications: ChallengeVerification[]`) plus one example lets an LLM author correct code with no compile-retry loop. A `string` parameter named `...Json` cannot — it hides the entire serde contract behind prose the model must already know.
 - **Identical shape across bindings.** The typed surface is the same conceptual shape in every SDK, so knowledge transfers. Python already proves the pattern for participation; this ADR makes the convention uniform (all four SDKs, both trust-input operations).
-- **The boundary is already proven.** `ConsequenceRule`, `ConsequenceConfig`, and `CachedAttestation` are typed SDK inputs serialized internally over the *unchanged* JSON bridge in all four SDKs. This ADR does not introduce a new mechanism — it extends an established, tested one to the two remaining trust-input operations.
+- **The boundary is already proven.** `ConsequenceRule` and `CachedAttestation` are typed SDK inputs serialized internally over the *unchanged* JSON bridge in all four SDKs. This ADR does not introduce a new mechanism — it extends an established, tested one to the two remaining trust-input operations.
 - **Misuse resistance.** Byte-array length checks, non-negative `u64`/`u32` range checks, and enum exhaustiveness move the failure from a runtime bridge error to a construction-time (or compile-time) error at the SDK boundary.
 - **No FFI churn, no DOA risk.** The FFI contract is untouched, so this is additive and reversible per SDK; it commits to nothing structural beyond the already-shipped Python precedent.
 

@@ -34,7 +34,9 @@ use crate::context::outlets::{
     OutletHeaderError, OutletRegistrationHeader, OutletRegistrationPolicy, OutletUpdate,
     OutletUpdateError,
 };
-use crate::context::params::{MemoryScope, PseudonymRotationPolicy, PseudonymRotationPolicyError};
+use crate::context::params::{
+    ContextMode, MemoryScope, PseudonymRotationPolicy, PseudonymRotationPolicyError,
+};
 use crate::context::roles::{
     Capability, CapabilityCeiling, ContextRoleState, CustomRoleName, HeldCapabilities,
     MemberRoster, RoleDefinition, RoleError, RoleStateError, block_member, canonical_capability,
@@ -125,7 +127,6 @@ pub fn conflict_keys(action: &GovernanceAction) -> Vec<GovernanceConflictKey> {
         | GovernanceAction::ProposeContextMigration { .. }
         | GovernanceAction::CancelContextMigration
         | GovernanceAction::ModifyHardRateLimit { .. }
-        | GovernanceAction::ModifyCapabilityRequirements { .. }
         | GovernanceAction::ModifyPseudonymRotationPolicy { .. } => Vec::new(),
     }
 }
@@ -715,6 +716,10 @@ fn canonical(value: &serde_json::Value) -> Result<Vec<u8>, EconomicPolicyFormErr
 /// `member_since`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenesisGovernance {
+    /// The context mode, which decides the built-in roles added to
+    /// `custom_roles` (`05-contexts.md` §5.5.1: a broadcast context also has
+    /// `author`).
+    pub mode: ContextMode,
     /// The custom role definitions; the built-in roles are added to them.
     pub custom_roles: Vec<RoleDefinition>,
     /// The genesis capability ceiling.
@@ -878,6 +883,7 @@ impl GovernanceState {
     /// state's §5.13.3 value has no RFC 8785 form.
     pub fn genesis(genesis: GenesisGovernance) -> Result<Self, GovernanceStateError> {
         let GenesisGovernance {
+            mode,
             custom_roles,
             ceiling,
             model,
@@ -888,7 +894,7 @@ impl GovernanceState {
             outlet_policy,
         } = genesis;
         let custom_names = custom_roles.iter().map(|role| role.name.clone()).collect();
-        let role_definitions = genesis_role_definitions(&ceiling, custom_roles)?;
+        let role_definitions = genesis_role_definitions(mode, &ceiling, custom_roles)?;
         check_genesis_model(&model, &ceiling)?;
         if let Some(policy) = &pseudonym_rotation {
             policy.validate()?;
@@ -1528,8 +1534,7 @@ impl GovernanceState {
             | GovernanceAction::ApproveSpend { .. }
             | GovernanceAction::ProposeContextMigration { .. }
             | GovernanceAction::CancelContextMigration
-            | GovernanceAction::ModifyHardRateLimit { .. }
-            | GovernanceAction::ModifyCapabilityRequirements { .. } => Ok(()),
+            | GovernanceAction::ModifyHardRateLimit { .. } => Ok(()),
         }
     }
 

@@ -264,6 +264,8 @@ func buildContextParams(
         ceiling: ceiling,
         ceilingPolicy: .immutable,
         governance: .singleAdmin,
+        epochRetention: 8,
+        outletRegistrationPolicy: OutletRegistrationPolicy(rules: []),
         memoryScope: .ephemeral,
         ttlSeconds: 0,
         promotable: false,
@@ -273,7 +275,7 @@ func buildContextParams(
         sessionCap: nil,
         economicPolicy: nil,
         consequenceRulesJson: nil,
-        consequenceConfigJson: nil,
+        allowAutomaticAccessRevocation: false,
         capabilityRequirementsJson: nil,
         pseudonymRotation: nil
     )

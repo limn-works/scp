@@ -333,11 +333,14 @@ async fn conf_006_create_context() {
     let params = ContextParams {
         mode: ContextMode::Encrypted,
         template_id: Some(TemplateId::GroupDiscussion),
-        ..Default::default()
+        ..ContextParams::for_test()
     };
 
     print_step(2, "Initialize context handle");
-    let handle = ContextHandle::new("conf-006-ctx".to_owned(), params);
+    let handle = ContextHandle::new(
+        "conf-006-ctx".to_owned(),
+        scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+    );
     assert_eq!(handle.state(), ContextState::Creating);
 
     print_step(3, "Transition to Active (MLS group established)");
@@ -508,8 +511,11 @@ async fn conf_011_context_parameter_update() {
     println!("=== CONF-011: Context Parameter Update ===");
 
     print_step(1, "Create context with default params");
-    let params = ContextParams::default();
-    let handle = ContextHandle::new("conf-011-ctx".to_owned(), params);
+    let params = ContextParams::for_test();
+    let handle = ContextHandle::new(
+        "conf-011-ctx".to_owned(),
+        scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+    );
     handle.transition_to(&ContextState::Active).unwrap();
 
     print_step(2, "Verify ChangeRole is a valid governance action");
@@ -586,7 +592,11 @@ fn conf_012_nested_context() {
 async fn conf_013_context_close_lifecycle() {
     println!("=== CONF-013: Context Close Lifecycle ===");
 
-    let handle = ContextHandle::new("conf-013-ctx".to_owned(), ContextParams::default());
+    let handle = ContextHandle::new(
+        "conf-013-ctx".to_owned(),
+        scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+            .expect("genesis c"),
+    );
     handle.transition_to(&ContextState::Active).unwrap();
 
     print_step(1, "Initiate context close");
@@ -1635,7 +1645,11 @@ async fn conf_040_cross_implementation_join() {
     println!("=== CONF-040: Cross-Implementation Context Join ===");
 
     print_step(1, "Implementation A creates context");
-    let handle = ContextHandle::new("conf-040-ctx".to_owned(), ContextParams::default());
+    let handle = ContextHandle::new(
+        "conf-040-ctx".to_owned(),
+        scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+            .expect("genesis c"),
+    );
     handle.transition_to(&ContextState::Active).unwrap();
 
     let mut membership = MembershipState::new();

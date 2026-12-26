@@ -2885,6 +2885,7 @@ mod tests {
         scp_core::context::roles::ContextRoleState::new(
             ctx_id,
             creator_did,
+            scp_core::context::ContextMode::Encrypted,
             scp_core::context::roles::default_ceiling(),
             vec![],
             &scp_clock::SystemClock,
@@ -6086,7 +6087,7 @@ mod tests {
                 .iter()
                 .map(|c| scp_core::context::params::Capability::new(c).expect("known capability"))
                 .collect(),
-            ..scp_core::context::ContextParams::default()
+            ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(creator))
         };
         crate::runtime()
             .unwrap()

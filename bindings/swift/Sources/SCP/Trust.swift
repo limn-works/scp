@@ -1201,8 +1201,7 @@ public let invalidRequirementCode = "SCP-VALID-7150"
 /// §7.3.4.4).
 ///
 /// Pass a list of them as `capabilityRequirements` to the typed
-/// ``ContextParams`` initializer, or to
-/// ``SCP/governanceModifyCapabilityRequirements(handle:proposerDid:requirements:)``.
+/// ``ContextParams`` initializer.
 /// Each case encodes to the Rust `RawCapabilityRequirement` wire object
 /// `{capability, verification_level, trusted_verifiers, retry_cap}`.
 /// `selfAttested` writes `trusted_verifiers: []` and `retry_cap: null`, so no
@@ -1486,8 +1485,7 @@ public func encodeParticipationProfileJson(_ profiles: [ParticipationProfile]) t
 
 /// Encodes a typed ``CapabilityRequirement`` array to the JSON array
 /// (`Vec<RawCapabilityRequirement>`) that `ContextParams.capabilityRequirementsJson`
-/// and the bridge's `governanceModifyCapabilityRequirements` take. The bridge
-/// validates the list.
+/// takes. The bridge validates the list.
 func encodeCapabilityRequirementsJson(_ requirements: [CapabilityRequirement]) throws -> String {
     try encodeTrustAdmissionJson(requirements)
 }
@@ -1881,9 +1879,7 @@ public extension SCP {
     ///
     /// The requirements are the ones the context's governance holds at the time
     /// of the call, set through the typed ``ContextParams`` initializer's
-    /// `capabilityRequirements` or
-    /// ``SCP/governanceModifyCapabilityRequirements(handle:proposerDid:requirements:)``;
-    /// the caller cannot supply them. A `ChallengeVerified` requirement is met only
+    /// `capabilityRequirements`; the caller cannot supply them. A `ChallengeVerified` requirement is met only
     /// by a passing record signed by one of its trusted verifiers, for
     /// `subjectDid` and `contextId`, within the requirement's retry cap. Each
     /// record's signature is checked against the verifier's `#active` key,
@@ -1913,39 +1909,6 @@ public extension SCP {
             subjectDid: subjectDid,
             agentCapabilitiesJson: encodeAgentCapabilitiesJson(agentCapabilities),
             challengeVerificationsJson: encodeChallengeVerificationsJson(challengeVerifications)
-        )
-    }
-
-    /// Propose replacing the capability requirements of `handle`'s context
-    /// with `requirements` (spec 07 §7.3.4.4, a `ModifyCapabilityRequirements`
-    /// governance action). The list is the complete new list; `[]` clears it.
-    ///
-    /// Encodes `requirements` to the wire JSON and calls
-    /// ``Scp/governanceModifyCapabilityRequirements(handle:proposerDid:requirementsJson:)``
-    /// on ``inner``. Admission reads the new list once the proposal executes.
-    ///
-    /// - Parameters:
-    ///   - handle: The context whose requirements change.
-    ///   - proposerDid: DID of the member that proposes the change, as in
-    ///     ``SCP/governancePropose(handle:proposerDid:actionJson:)``.
-    ///   - requirements: The new requirements.
-    /// - Returns: The bridge's proposal JSON after ``checkProposalResponse(_:)``
-    ///   checks every name in it.
-    /// - Throws: ``ScpError/Validation(msg:code:)`` with
-    ///   ``nonCanonicalIdentifierCode``, ``tooManyCapabilityRequirementsCode``
-    ///   or ``invalidRequirementCode`` for a requirement that breaks a
-    ///   §7.3.4.4 rule; otherwise fails as `governancePropose` does.
-    func governanceModifyCapabilityRequirements(
-        handle: ContextHandle,
-        proposerDid: String,
-        requirements: [CapabilityRequirement]
-    ) async throws -> String {
-        try await checkProposalResponse(
-            inner.governanceModifyCapabilityRequirements(
-                handle: handle,
-                proposerDid: proposerDid,
-                requirementsJson: encodeCapabilityRequirementsJson(requirements)
-            )
         )
     }
 }

@@ -5836,7 +5836,9 @@ pub(crate) mod tests {
             "known-from-runtime".to_owned(),
             scp_core::context::ContextParams {
                 ceiling: vec![scp_core::context::Capability::MessagesRead],
-                ..scp_core::context::ContextParams::default()
+                ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(
+                    "did:dht:zknownfromruntime",
+                ))
             },
             scp_did::DID::from("did:dht:zknownfromruntime"),
             None,
@@ -6456,7 +6458,9 @@ pub(crate) mod tests {
                 context_id.to_owned(),
                 scp_core::context::ContextParams {
                     ceiling: vec![scp_core::context::Capability::MessagesRead],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(
+                        "did:dht:zsuspendflushcreator",
+                    ))
                 },
                 scp_did::DID::from("did:dht:zsuspendflushcreator"),
                 None,
@@ -7500,7 +7504,9 @@ pub(crate) mod tests {
         let params = scp_core::context::ContextParams {
             ceiling: vec![scp_core::context::Capability::MessagesRead],
             ttl: Some(Duration::from_secs(3_600)),
-            ..scp_core::context::ContextParams::default()
+            ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(
+                "did:dht:zbridgedraincreator",
+            ))
         };
         let handle = supervisor
             .create_context(
@@ -7521,7 +7527,6 @@ pub(crate) mod tests {
                 let cmd = scp_core::context::actor::commands::TtlCloseCommand::ExecuteTtlClose {
                     payload: Box::new(scp_core::context::actor::commands::TtlContextPayload {
                         context_id,
-                        params,
                     }),
                     reply,
                 };

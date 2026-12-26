@@ -1324,6 +1324,7 @@ mod tests {
         let role_state = ContextRoleState::new(
             "ctx-snap-1",
             "did:dht:z6MkCreator",
+            scp_protocol::context::ContextMode::Encrypted,
             scp_protocol::context::roles::CapabilityCeiling::new(std::iter::empty()),
             vec![],
             &scp_clock::SystemClock,
@@ -1335,7 +1336,10 @@ mod tests {
             context_id: "ctx-snap-1".to_owned(),
             creation_timestamp_secs: 1_700_000_000,
             state: ContextState::Active,
-            context_params: ContextParams::default(),
+            context_params:
+                scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                    .expect("genesis c"),
+            governed_params: scp_protocol::context::GovernedParams::of(&ContextParams::for_test()),
             membership,
             role_state,
             event_log_merkle_root: [0u8; 32],
@@ -1345,9 +1349,6 @@ mod tests {
             read_exclusion_list: std::collections::HashSet::new(),
             outlet_interfaces: Vec::new(),
             threshold_value: 0,
-            capability_requirements: crate::context::state::Replicated::Live(
-                scp_protocol::trust::CapabilityRequirements::default(),
-            ),
             pruning_policy: None,
             governance_model_config: None,
             economic_policy: None,
@@ -1420,10 +1421,10 @@ mod tests {
         assert_eq!(loaded.relay_urls, snapshot.relay_urls);
     }
 
-    /// T22. A stored snapshot missing `capability_requirements`,
-    /// `threshold_value` or the role state's `signers` fails to load, so
-    /// restore fails closed instead of reading an empty list, quorum 0 or no
-    /// signers.
+    /// T22. A stored snapshot missing `threshold_value` or the role state's
+    /// `signers` fails to load, so restore fails closed instead of reading
+    /// quorum 0 or no signers. The capability requirements are no snapshot
+    /// field: the snapshot's `c` holds them.
     #[tokio::test]
     async fn full_snapshot_missing_a_governance_field_fails_to_load() {
         let store = make_store();
@@ -1442,7 +1443,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        for field in ["capability_requirements", "threshold_value", "signers"] {
+        for field in ["threshold_value", "signers"] {
             let mut partial = full.clone();
             let object = if field == "signers" {
                 partial["role_state"].as_object_mut().unwrap()

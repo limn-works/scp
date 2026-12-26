@@ -10,19 +10,21 @@
 //! Requires the `resolvers` feature (scp-core dependency).
 
 use std::collections::HashSet;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use scp_core::context::ContextParams;
-use scp_core::context::governance::GovernanceAction;
+use scp_core::context::governance::GovernanceModelConfig;
 use scp_core::context::params::{
-    CeilingPolicy, ConsequenceConfig, ContextMode, GovernanceModel, IncompleteVerificationPolicy,
-    MemoryScope, MetadataVisibilityPolicy, OutletRegistrationTerms, PromotionPolicy,
-    PseudonymRotationPolicy, RoleDefinition,
+    CeilingPolicy, ContextMetadataKey, ContextMode, MemoryScope, MetadataVisibilityPolicy,
+    PromotionPolicy, PseudonymRotationPolicy, RoleDefinition,
 };
 use scp_core::context::roles::Capability;
 use scp_core::provenance::CounterpartyPolicy;
 use scp_core::trust::ConsequenceRule;
 use scp_core::trust::admission::CapabilityRequirements;
+use scp_did::DID;
+use scp_protocol::context::outlets::{OutletRegistrationHeader, OutletRegistrationPolicy};
 use scp_protocol::trust::{AdmissionError, CapabilityRequirement, RawCapabilityRequirement};
 
 use crate::error_codes::{VALID_7000, admission_error_code};
@@ -39,17 +41,11 @@ pub enum ContextParamsError {
     /// reports the code [`admission_error_code`] gives it.
     #[error("invalid capability_requirements: {0}")]
     Requirement(#[from] AdmissionError),
-    /// A `threshold`, `majority` or `unanimity` governance request named no
-    /// signer or voter. Such a model would have no one to approve an action,
-    /// and the bridge never substitutes `single_admin` for it. The bridge
-    /// reports [`VALID_7000`].
-    #[error("governance model {model:?} needs at least one {roster}, and none was given")]
-    EmptyGovernanceRoster {
-        /// The requested governance model string.
-        model: String,
-        /// `"signer"` for `threshold`, `"voter"` for `majority` and `unanimity`.
-        roster: &'static str,
-    },
+    /// A `threshold` governance request named no signer. Such a policy would
+    /// have no one to approve an action, and the bridge never substitutes
+    /// `single_admin` for it. The bridge reports [`VALID_7000`].
+    #[error("the threshold governance policy needs at least one signer, and none was given")]
+    EmptySignerList,
 }
 
 impl From<String> for ContextParamsError {
@@ -64,9 +60,236 @@ impl ContextParamsError {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
-            Self::Invalid(_) | Self::EmptyGovernanceRoster { .. } => VALID_7000,
+            Self::Invalid(_) | Self::EmptySignerList => VALID_7000,
             Self::Requirement(e) => admission_error_code(e).0,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Governance input
+// ---------------------------------------------------------------------------
+
+/// The governance policy a create call names (spec 05 §5.13.3, "Governance
+/// policy").
+///
+/// It is one of the four [`GovernanceModelConfig`] variants, every field
+/// required, with no `SingleAdmin` admin, because at creation the admin is
+/// the creator (§5.13.3: "At creation, `admin_did` is the `creator_did`").
+/// [`build_context_params`] writes the create call's creator as `admin_did`.
+/// The policy names no voter list: the voters of `Majority` and `Unanimity`
+/// are the members that hold `GovernanceVote`.
+///
+/// Every bridge parses its input into this type, and no bridge supplies a
+/// default (construction.md: no silent security default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GovernanceInput {
+    /// The creator governs alone.
+    SingleAdmin,
+    /// `threshold` of `signers` approve.
+    Threshold {
+        /// The signer DIDs. Creation sorts them and refuses a repeat.
+        signers: Vec<String>,
+        /// Approvals required, `1..=signers.len()`.
+        threshold: u32,
+        /// Voting window in seconds, `300..=604_800`.
+        voting_window_secs: u64,
+    },
+    /// A majority of the members holding `GovernanceVote` approve.
+    Majority {
+        /// Voting window in seconds, `300..=604_800`.
+        voting_window_secs: u64,
+        /// Minimum participation in basis points, `1..=10_000`.
+        min_participation_bps: u32,
+    },
+    /// Every member holding `GovernanceVote` approves.
+    Unanimity {
+        /// Voting window in seconds, `300..=604_800`.
+        voting_window_secs: u64,
+    },
+}
+
+/// The key spelling of a bridge's governance object: the TypeScript SDK
+/// writes `votingWindowSecs`, the Python SDK `voting_window_secs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCase {
+    /// `votingWindowSecs`, `minParticipationBps`.
+    Camel,
+    /// `voting_window_secs`, `min_participation_bps`.
+    Snake,
+}
+
+impl GovernanceInput {
+    /// Parses the governance object a JSON-shaped bridge exchanges:
+    /// `{"model": "single_admin"}`, `{"model": "threshold", "signers": [..],
+    /// "threshold": n, "votingWindowSecs": s}`, `{"model": "majority",
+    /// "votingWindowSecs": s, "minParticipationBps": b}` or `{"model":
+    /// "unanimity", "votingWindowSecs": s}`, with the keys in `case`.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextParamsError::Invalid`] for a value that is not an object, an
+    /// unknown `model`, a missing or mistyped field, or a key the model does
+    /// not take; [`ContextParamsError::EmptySignerList`] for a `threshold`
+    /// policy with no signer.
+    pub fn from_json(value: &serde_json::Value, case: KeyCase) -> Result<Self, ContextParamsError> {
+        let (window_key, bps_key) = match case {
+            KeyCase::Camel => ("votingWindowSecs", "minParticipationBps"),
+            KeyCase::Snake => ("voting_window_secs", "min_participation_bps"),
+        };
+        let invalid = |detail: String| ContextParamsError::Invalid(format!("governance: {detail}"));
+        let object = value
+            .as_object()
+            .ok_or_else(|| invalid("expected an object with a \"model\" key".to_owned()))?;
+        let model = object
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| invalid("\"model\" must be a string".to_owned()))?;
+        let allowed: &[&str] = match model {
+            "single_admin" => &["model"],
+            "threshold" => &["model", "signers", "threshold", window_key],
+            "majority" => &["model", window_key, bps_key],
+            "unanimity" => &["model", window_key],
+            other => {
+                return Err(invalid(format!(
+                    "unsupported model {other:?}: expected \"single_admin\", \"threshold\", \
+                     \"majority\", or \"unanimity\""
+                )));
+            }
+        };
+        if let Some(extra) = object.keys().find(|k| !allowed.contains(&k.as_str())) {
+            return Err(invalid(format!("model {model:?} takes no key {extra:?}")));
+        }
+        let uint = |key: &str| {
+            object
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| invalid(format!("{key:?} must be a non-negative integer")))
+        };
+        let u32_of = |key: &str| {
+            uint(key)
+                .and_then(|v| u32::try_from(v).map_err(|_| invalid(format!("{key:?} exceeds u32"))))
+        };
+        match model {
+            "single_admin" => Ok(Self::SingleAdmin),
+            "threshold" => {
+                let signers = object
+                    .get("signers")
+                    .and_then(serde_json::Value::as_array)
+                    .ok_or_else(|| invalid("\"signers\" must be an array".to_owned()))?
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| invalid("every signer must be a string".to_owned()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(Self::Threshold {
+                    signers,
+                    threshold: u32_of("threshold")?,
+                    voting_window_secs: uint(window_key)?,
+                })
+            }
+            "majority" => Ok(Self::Majority {
+                voting_window_secs: uint(window_key)?,
+                min_participation_bps: u32_of(bps_key)?,
+            }),
+            _ => Ok(Self::Unanimity {
+                voting_window_secs: uint(window_key)?,
+            }),
+        }
+    }
+
+    /// The snake-case model name, as [`governance_model_name`] gives it for
+    /// the policy this input builds.
+    #[must_use]
+    pub const fn model_name(&self) -> &'static str {
+        match self {
+            Self::SingleAdmin => "single_admin",
+            Self::Threshold { .. } => "threshold",
+            Self::Majority { .. } => "majority",
+            Self::Unanimity { .. } => "unanimity",
+        }
+    }
+
+    /// The input that builds `config`, for a bridge that reports a joined
+    /// context's params in its own create-input form: a `SingleAdmin`
+    /// policy's admin is the context's, not an input.
+    #[must_use]
+    pub fn from_config(config: &GovernanceModelConfig) -> Self {
+        match config {
+            GovernanceModelConfig::SingleAdmin { admin_did: _ } => Self::SingleAdmin,
+            GovernanceModelConfig::Threshold {
+                signers,
+                threshold,
+                voting_window_secs,
+            } => Self::Threshold {
+                signers: signers.iter().map(|did| did.as_ref().to_owned()).collect(),
+                threshold: *threshold,
+                voting_window_secs: *voting_window_secs,
+            },
+            GovernanceModelConfig::Majority {
+                voting_window_secs,
+                min_participation_bps,
+            } => Self::Majority {
+                voting_window_secs: *voting_window_secs,
+                min_participation_bps: *min_participation_bps,
+            },
+            GovernanceModelConfig::Unanimity { voting_window_secs } => Self::Unanimity {
+                voting_window_secs: *voting_window_secs,
+            },
+        }
+    }
+
+    /// The policy a context `creator` creates under this input: a
+    /// `SingleAdmin` input names `creator` as `admin_did`.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextParamsError::EmptySignerList`] for a `Threshold` input with
+    /// no signer.
+    pub fn into_config(self, creator: &DID) -> Result<GovernanceModelConfig, ContextParamsError> {
+        Ok(match self {
+            Self::SingleAdmin => GovernanceModelConfig::SingleAdmin {
+                admin_did: creator.clone(),
+            },
+            Self::Threshold {
+                signers,
+                threshold,
+                voting_window_secs,
+            } => {
+                if signers.is_empty() {
+                    return Err(ContextParamsError::EmptySignerList);
+                }
+                GovernanceModelConfig::Threshold {
+                    signers: signers.into_iter().map(DID::from).collect(),
+                    threshold,
+                    voting_window_secs,
+                }
+            }
+            Self::Majority {
+                voting_window_secs,
+                min_participation_bps,
+            } => GovernanceModelConfig::Majority {
+                voting_window_secs,
+                min_participation_bps,
+            },
+            Self::Unanimity { voting_window_secs } => {
+                GovernanceModelConfig::Unanimity { voting_window_secs }
+            }
+        })
+    }
+}
+
+/// The snake-case model name every bridge's handle reports for a policy:
+/// `"single_admin"`, `"threshold"`, `"majority"` or `"unanimity"`.
+#[must_use]
+pub const fn governance_model_name(config: &GovernanceModelConfig) -> &'static str {
+    match config {
+        GovernanceModelConfig::SingleAdmin { .. } => "single_admin",
+        GovernanceModelConfig::Threshold { .. } => "threshold",
+        GovernanceModelConfig::Majority { .. } => "majority",
+        GovernanceModelConfig::Unanimity { .. } => "unanimity",
     }
 }
 
@@ -85,8 +308,10 @@ impl ContextParamsError {
 /// - `ceiling_policy`: `"immutable"` or `"governed"`
 /// - `promotion_policy`: `"no_promotion"` or `"promotable"`
 /// - `memory_scope`: `"ephemeral"`, `"summary"`, or `"full"`
-/// - `governance`: `"single_admin"`
-#[derive(Debug, Clone, Default)]
+///
+/// `governance` is a required [`GovernanceInput`], so the struct has no
+/// `Default`.
+#[derive(Debug, Clone)]
 pub struct CommonContextParams {
     /// Context processing mode: `"encrypted"` (default) or `"broadcast"`.
     pub mode: String,
@@ -104,17 +329,9 @@ pub struct CommonContextParams {
     /// Memory scope: `"ephemeral"` (default), `"summary"`, or `"full"`.
     pub memory_scope: String,
 
-    /// Governance model: `"single_admin"`, `"threshold"`, `"majority"`, `"unanimity"`.
-    pub governance: String,
-
-    /// Threshold for threshold governance (required when governance = "threshold").
-    pub governance_threshold: Option<u32>,
-
-    /// Signer DIDs for threshold governance.
-    pub governance_signers: Option<Vec<String>>,
-
-    /// Eligible voter DIDs for majority/unanimity governance.
-    pub governance_voters: Option<Vec<String>>,
+    /// The governance policy (spec 05 §5.13.3). Required: no bridge
+    /// supplies a default.
+    pub governance: GovernanceInput,
 
     /// Optional time-to-live. Each bridge converts its native TTL
     /// representation into a [`Duration`] before populating this field.
@@ -147,9 +364,9 @@ pub struct CommonContextParams {
     /// `None` or empty string means no rules.
     pub consequence_rules_json: Option<String>,
 
-    /// Consequence config as a JSON string (ADR-017, #1531).
-    /// `None` means default config.
-    pub consequence_config_json: Option<String>,
+    /// Whether a consequence rule may name `RevokeAccess` (spec 05
+    /// §5.12.3.5, §7.3.7). `false` keeps revocation a governance action.
+    pub allow_automatic_access_revocation: bool,
 
     /// Role definitions mapping role names to capability lists.
     /// Used by `PyO3` bridge; others leave empty.
@@ -171,6 +388,88 @@ pub struct CommonContextParams {
     /// [`build_context_params`] rejects a policy that fails
     /// [`PseudonymRotationPolicy::validate`].
     pub pseudonym_rotation: Option<PseudonymRotationPolicy>,
+
+    /// How many epochs the context and its members keep (spec 05 §5.16.2
+    /// item 11). Required: each bridge parses it with
+    /// [`parse_epoch_retention`], which refuses an absent or zero value.
+    pub epoch_retention: NonZeroU32,
+
+    /// Which outlet changes need a vote (spec 05 §5.4). Required: each
+    /// bridge parses it with [`parse_outlet_registration_policy`] or builds
+    /// it from typed records, and no bridge supplies a default.
+    pub outlet_registration_policy: OutletRegistrationPolicy,
+}
+
+/// Parses a bridge's `epoch_retention` (spec 05 §5.16.2 item 11): an integer
+/// from 1 to 2^32−1, with no default.
+///
+/// # Errors
+///
+/// [`ContextParamsError::Invalid`] (`SCP-VALID-7000`) when the value is
+/// absent, zero, negative, or above 2^32−1.
+pub fn parse_epoch_retention(value: Option<i64>) -> Result<NonZeroU32, ContextParamsError> {
+    let value = value.ok_or_else(|| {
+        ContextParamsError::Invalid(
+            "epoch_retention is required: an integer from 1 to 4294967295 (spec 05 §5.16.2 \
+             item 11)"
+                .to_owned(),
+        )
+    })?;
+    u32::try_from(value)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .ok_or_else(|| {
+            ContextParamsError::Invalid(format!(
+                "epoch_retention {value} is out of range: an integer from 1 to 4294967295"
+            ))
+        })
+}
+
+/// Parses a bridge's `outlet_registration_policy`, a JSON object
+/// `{"rules":[…]}` whose rules take their wire form (spec 05 §5.4).
+///
+/// Each rule goes through the rule's own decoder, which refuses an unknown
+/// member and an out-of-range value, and the rules through
+/// [`OutletRegistrationPolicy::try_new`], which sorts every list into
+/// general rule 7's order and refuses a repeat, so a caller lists rules and
+/// their entries in any order.
+///
+/// # Errors
+///
+/// [`ContextParamsError::Invalid`] (`SCP-VALID-7000`) when the value is
+/// absent, is not an object holding exactly `rules`, or a rule or the policy
+/// is refused.
+pub fn parse_outlet_registration_policy(
+    value: Option<&serde_json::Value>,
+) -> Result<OutletRegistrationPolicy, ContextParamsError> {
+    let invalid = |detail: String| {
+        ContextParamsError::Invalid(format!("invalid outlet_registration_policy: {detail}"))
+    };
+    let value = value.ok_or_else(|| {
+        ContextParamsError::Invalid(
+            "outlet_registration_policy is required: name the policy, {\"rules\":[]} for none \
+             (spec 05 §5.4)"
+                .to_owned(),
+        )
+    })?;
+    let members = value
+        .as_object()
+        .ok_or_else(|| invalid(format!("expected an object {{\"rules\":[…]}}, got {value}")))?;
+    if let Some(unknown) = members.keys().find(|key| *key != "rules") {
+        return Err(invalid(format!("unknown member {unknown:?}")));
+    }
+    let rules = members
+        .get("rules")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| invalid("rules must be an array".to_owned()))?
+        .iter()
+        .enumerate()
+        .map(|(index, rule)| {
+            serde_json::from_value(rule.clone())
+                .map_err(|e| invalid(format!("rules[{index}]: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    OutletRegistrationPolicy::try_new(rules).map_err(|e| invalid(e.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -182,16 +481,20 @@ pub struct CommonContextParams {
 ///
 /// # Errors
 ///
+/// `creator` is the create call's creator, whom a `SingleAdmin` policy names
+/// as `admin_did` (spec 05 §5.13.3).
+///
 /// Returns [`ContextParamsError::Requirement`] for a capability requirement
-/// the validating type refuses, [`ContextParamsError::EmptyGovernanceRoster`]
-/// for a `threshold`, `majority` or `unanimity` model with no signer or voter,
-/// and [`ContextParamsError::Invalid`] on:
-/// - An unsupported governance model string
+/// the validating type refuses, [`ContextParamsError::EmptySignerList`]
+/// for a `threshold` policy with no signer, and
+/// [`ContextParamsError::Invalid`] on:
 /// - Invalid JSON in `economic_policy_json`, `capability_requirements_json`,
-///   `consequence_rules_json`, or `consequence_config_json`
-/// - Consequence rule validation failure against the config
+///   or `consequence_rules_json`
+/// - Consequence rule validation failure against
+///   `allow_automatic_access_revocation`
 pub fn build_context_params(
     params: &CommonContextParams,
+    creator: &DID,
 ) -> Result<ContextParams, ContextParamsError> {
     let mode = match params.mode.as_str() {
         "broadcast" | "Broadcast" => ContextMode::Broadcast,
@@ -226,15 +529,12 @@ pub fn build_context_params(
         "full" => MemoryScope::Full,
         _ => MemoryScope::Ephemeral,
     };
-    let governance = parse_governance(&params.governance, params)?;
+    let governance = params.governance.clone().into_config(creator)?;
     let ttl = params.ttl;
     let economic_policy = parse_economic_policy(params.economic_policy_json.as_ref())?;
     let capability_requirements =
         parse_capability_requirements(params.capability_requirements_json.as_ref())?;
-    let (consequence_rules, consequence_config) = parse_and_validate_consequences(
-        params.consequence_rules_json.as_ref(),
-        params.consequence_config_json.as_ref(),
-    )?;
+    let consequence_rules = parse_consequence_rules(params.consequence_rules_json.as_ref())?;
     let template_id = params
         .template_id
         .as_deref()
@@ -245,7 +545,7 @@ pub fn build_context_params(
             .map_err(|e| format!("invalid pseudonym_rotation (spec §9.10.4.1): {e}"))?;
     }
 
-    Ok(ContextParams {
+    let built = ContextParams {
         mode,
         ceiling,
         ceiling_policy,
@@ -259,71 +559,54 @@ pub fn build_context_params(
         economic_policy,
         metadata_visibility: MetadataVisibilityPolicy::default(),
         projection_policy: None,
-        discoverable: false,
         max_chain_depth: params.max_chain_depth,
         max_nesting_depth: params.max_nesting_depth,
         session_cap: params.session_cap,
         counterparty_policy: CounterpartyPolicy::default(),
         participation_requirements: Vec::new(),
         capability_requirements,
-        incomplete_verification_policy: IncompleteVerificationPolicy::default(),
         min_protocol_version: params.min_protocol_version,
-        migration_source: None,
         consequence_rules,
-        consequence_config,
-        sybil_policy: None,
+        allow_automatic_access_revocation: params.allow_automatic_access_revocation,
         pseudonym_rotation: params.pseudonym_rotation,
-        // §9.18.B streaming ContextParams fields (SCP-OUT-034) are not yet
+        outlet_registration_policy: params.outlet_registration_policy.clone(),
+        // No bridge carries an extension; a bridge-created context has none.
+        extensions: Vec::new(),
+        epoch_retention: params.epoch_retention,
+        // The creator draws the key (spec 05 §5.12.3); it never crosses a
+        // bridge.
+        context_metadata_key: ContextMetadataKey::random(),
+        // A bridge creates a root context with no predecessor; migration and
+        // child creation build their own params.
+        predecessor_root: None,
+        parents: Vec::new(),
+        // §9.18.B streaming ContextParams members (SCP-OUT-034) are not
         // projected onto the FFI `CommonContextParams` surface; a context
-        // created through the bridges takes the protocol defaults until the
-        // outlet-streaming FFI surface wires them explicitly.
-        ..ContextParams::default()
-    })
+        // created through the bridges takes each member's protocol default.
+        stream_window_default: scp_protocol::context::params::default_stream_window_default(),
+        stream_credit_stall_secs: scp_protocol::context::params::default_stream_credit_stall_secs(),
+        stream_cancel_ack_secs: scp_protocol::context::params::default_stream_cancel_ack_secs(),
+        stream_ucan_recheck_secs: scp_protocol::context::params::default_stream_ucan_recheck_secs(),
+        max_concurrent_inbound_streams_per_invoker:
+            scp_protocol::context::params::default_max_concurrent_inbound_streams_per_invoker(),
+        max_concurrent_inbound_streams_per_origin_invoker:
+            scp_protocol::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(
+            ),
+        max_concurrent_inbound_streams_per_outlet:
+            scp_protocol::context::params::default_max_concurrent_inbound_streams_per_outlet(),
+        stream_seal_idle_secs: scp_protocol::context::params::default_stream_seal_idle_secs(),
+        stream_max_duration_secs: scp_protocol::context::params::default_stream_max_duration_secs(),
+    };
+    for rule in &built.consequence_rules {
+        rule.validate_against_params(&built)
+            .map_err(|e| format!("consequence rule validation failed: {e}"))?;
+    }
+    Ok(built)
 }
 
 // ---------------------------------------------------------------------------
 // Internal helpers (keep build_context_params under 100 lines)
 // ---------------------------------------------------------------------------
-
-/// Validates and parses the governance model string.
-///
-/// A model that needs signers or voters is refused with
-/// [`ContextParamsError::EmptyGovernanceRoster`] when none is given; it is
-/// never replaced by `single_admin`, which would hand every governance
-/// decision to the creator the caller asked to share it with.
-fn parse_governance(
-    governance: &str,
-    params: &CommonContextParams,
-) -> Result<GovernanceModel, ContextParamsError> {
-    let roster = |list: &Option<Vec<String>>, roster: &'static str| {
-        let dids = list.clone().unwrap_or_default();
-        if dids.is_empty() {
-            Err(ContextParamsError::EmptyGovernanceRoster {
-                model: governance.to_owned(),
-                roster,
-            })
-        } else {
-            Ok(dids.into_iter().map(scp_did::DID::from).collect::<Vec<_>>())
-        }
-    };
-    match governance {
-        "single_admin" | "" => Ok(GovernanceModel::SingleAdmin),
-        "threshold" | "multisig" => Ok(GovernanceModel::Threshold {
-            threshold: params.governance_threshold.unwrap_or(1),
-            signers: roster(&params.governance_signers, "signer")?,
-        }),
-        "majority" | "token_voting" => Ok(GovernanceModel::Majority {
-            eligible_voters: roster(&params.governance_voters, "voter")?,
-        }),
-        "unanimity" => Ok(GovernanceModel::Unanimity {
-            eligible_voters: roster(&params.governance_voters, "voter")?,
-        }),
-        other => Err(ContextParamsError::Invalid(format!(
-            "unsupported governance model: {other:?} — \
-             expected \"single_admin\", \"threshold\", \"majority\", or \"unanimity\""
-        ))),
-    }
-}
 
 /// Parses an optional economic policy JSON string.
 fn parse_economic_policy(
@@ -347,15 +630,6 @@ fn parse_capability_requirements(
     let Some(json) = json.map(String::as_str).filter(|s| !s.is_empty()) else {
         return Ok(CapabilityRequirements::default());
     };
-    decode_capability_requirements(json)
-}
-
-/// Decodes a JSON array of capability requirements through the validating
-/// types: the wire form first, then each requirement, then the list, so every
-/// refusal keeps the code [`ContextParamsError::code`] gives it.
-fn decode_capability_requirements(
-    json: &str,
-) -> Result<CapabilityRequirements, ContextParamsError> {
     let raw: Vec<RawCapabilityRequirement> = serde_json::from_str(json).map_err(|e| {
         ContextParamsError::Invalid(format!("invalid capability_requirements JSON: {e}"))
     })?;
@@ -366,50 +640,17 @@ fn decode_capability_requirements(
     Ok(CapabilityRequirements::try_from(validated)?)
 }
 
-/// Builds the `ModifyCapabilityRequirements` governance action (spec 07
-/// §7.3.4.4) from a JSON array holding the complete new list; `[]` clears it.
-///
-/// Every bridge's `modify capability requirements` export calls this, so a
-/// malformed requirement reaches the caller with its own code (7147, 7148,
-/// 7150) and malformed JSON with 7000, the same codes context creation gives.
-///
-/// # Errors
-///
-/// [`ContextParamsError`] when the JSON or a requirement is malformed.
-pub fn modify_capability_requirements_action(
-    requirements_json: &str,
-) -> Result<GovernanceAction, ContextParamsError> {
-    Ok(GovernanceAction::ModifyCapabilityRequirements {
-        requirements: decode_capability_requirements(requirements_json)?,
-    })
-}
-
-/// Parses and cross-validates consequence rules and config from JSON strings.
-fn parse_and_validate_consequences(
-    rules_json: Option<&String>,
-    config_json: Option<&String>,
-) -> Result<(Vec<ConsequenceRule>, ConsequenceConfig), String> {
-    let rules: Vec<ConsequenceRule> = rules_json
+/// Parses consequence rules from a JSON string; `build_context_params`
+/// validates them against the built params.
+fn parse_consequence_rules(rules_json: Option<&String>) -> Result<Vec<ConsequenceRule>, String> {
+    Ok(rules_json
         .map(String::as_str)
         .filter(|s| !s.is_empty())
         .map(|s| {
             serde_json::from_str(s).map_err(|e| format!("invalid consequence_rules JSON: {e}"))
         })
         .transpose()?
-        .unwrap_or_default();
-    let config: ConsequenceConfig = config_json
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            serde_json::from_str(s).map_err(|e| format!("invalid consequence_config JSON: {e}"))
-        })
-        .transpose()?
-        .unwrap_or_default();
-    for rule in &rules {
-        rule.validate_against_config(&config)
-            .map_err(|e| format!("consequence rule validation failed: {e}"))?;
-    }
-    Ok((rules, config))
+        .unwrap_or_default())
 }
 
 /// Converts role name/capabilities pairs into core `RoleDefinition` values.
@@ -435,40 +676,93 @@ fn build_roles(roles: &[(String, Vec<String>)]) -> Result<Vec<RoleDefinition>, S
         .collect()
 }
 
-/// Refuses a name-only genesis outlet declaration, and accepts an empty one.
+/// Refuses a genesis outlet declaration, and accepts an empty one.
 ///
-/// `CommonContextParams::outlets` carries one string per outlet. A §5.4.1
-/// `OutletRegistration` carries an operator DID, an input schema, an output
-/// schema, an implementation hash, and the operator's signature over the
-/// canonical digest — none of which a name can supply. This function used to
-/// fabricate them: `did:key:placeholder` for the operator, `{}` for both
-/// schemas, 32 zero bytes for the implementation hash, and an empty signature.
-///
-/// Those fabricated values reached no live state while
-/// `state::fresh_governance_state` hard-set `registered_outlets` to an empty
-/// vec. GitHub #2020 made the creator seed the live registry from
-/// `ContextParams.outlets`, at which point a bridge caller passing an outlet
-/// name would install a registration naming an unresolvable operator into the
-/// registry that authorizes outlet invocation, and would append an event-log
-/// leaf asserting that an operator registered it. A fabricated grant that reads
-/// as a real one is worse than no grant, because a reader cannot detect it, so
-/// this path fails closed instead (GitHub #2250).
+/// `CommonContextParams::outlets` carries one name per outlet, and a name
+/// cannot be an `OutletRegistrationHeader`, which carries the hashes of a
+/// signed registration. Creation refuses genesis outlets in any case
+/// (`ContextError::GenesisOutletsUnsupported`), so a bridge refuses the
+/// names here, before it builds params (GitHub #2250).
+// Stub — see SCP-342: creation accepts genesis headers once a verified body
+// seeds the registry.
 ///
 /// # Errors
 ///
-/// Returns an error naming the fields the bridge surface cannot carry when
-/// `outlets` is non-empty.
-fn build_outlets(outlets: &[String]) -> Result<Vec<OutletRegistrationTerms>, String> {
+/// Returns an error naming the first outlet when `outlets` is non-empty.
+fn build_outlets(outlets: &[String]) -> Result<Vec<OutletRegistrationHeader>, String> {
     if let Some(first) = outlets.first() {
         return Err(format!(
-            "cannot declare genesis outlet {first:?}: the bridge's outlet parameter carries \
-             names only, and a §5.4.1 OutletRegistration also requires an operator DID, an \
-             input schema, an output schema, an implementation hash, and the operator's \
-             signature. Create the context with no outlets and register each one through the \
+            "cannot declare genesis outlet {first:?}: context creation takes no genesis \
+             outlets. Create the context with no outlets and register each one through the \
              outlet-registration governance action, which carries the full registration."
         ));
     }
     Ok(Vec::new())
+}
+
+// ---------------------------------------------------------------------------
+// Template inspection records (shared across all FFI bridges)
+// ---------------------------------------------------------------------------
+
+/// The member of a params JSON that holds the context metadata key, which
+/// never crosses a bridge (spec 05 §5.12.3).
+const METADATA_KEY_MEMBER: &str = "context_metadata_key";
+
+/// The SDK params record of `template` for `creator` with `epoch_retention`:
+/// the template's `ContextParams` as JSON, without `context_metadata_key`.
+///
+/// The template takes a key, so this draws one and drops it; the record a
+/// bridge returns holds no key (spec 05 §5.12.1).
+///
+/// # Errors
+///
+/// A message when the params do not serialize.
+pub fn template_record_json(
+    template: &scp_core::context::params::TemplateId,
+    creator: &DID,
+    epoch_retention: NonZeroU32,
+) -> Result<String, String> {
+    let params = scp_core::context::templates::template_params(
+        template,
+        creator,
+        epoch_retention,
+        ContextMetadataKey::random(),
+    );
+    let mut record = serde_json::to_value(&params)
+        .map_err(|e| format!("failed to serialize template params: {e}"))?;
+    if let Some(members) = record.as_object_mut() {
+        members.remove(METADATA_KEY_MEMBER);
+    }
+    serde_json::to_string(&record).map_err(|e| format!("failed to serialize template params: {e}"))
+}
+
+/// Parses an SDK params record, the JSON [`template_record_json`] returns,
+/// into `ContextParams` for an inspection export to check.
+///
+/// The record holds no metadata key, so this draws one that the check never
+/// reads and the caller drops. A record that carries a key is refused: a key
+/// never crosses a bridge.
+///
+/// # Errors
+///
+/// A message when the JSON is not a params record or carries
+/// `context_metadata_key`.
+pub fn params_from_record_json(json: &str) -> Result<ContextParams, String> {
+    let mut record: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid ContextParams JSON: {e}"))?;
+    let members = record
+        .as_object_mut()
+        .ok_or_else(|| "invalid ContextParams JSON: not an object".to_owned())?;
+    if members.contains_key(METADATA_KEY_MEMBER) {
+        return Err(format!(
+            "invalid ContextParams JSON: a params record holds no {METADATA_KEY_MEMBER}; the \
+             creator draws the key"
+        ));
+    }
+    let key = serde_json::to_value(ContextMetadataKey::random())
+        .map_err(|e| format!("failed to draw a metadata key: {e}"))?;
+    members.insert(METADATA_KEY_MEMBER.to_owned(), key);
+    serde_json::from_value(record).map_err(|e| format!("invalid ContextParams JSON: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -517,25 +811,65 @@ mod tests {
     use super::*;
     use scp_core::trust::challenge::MAX_CAPABILITY_REQUIREMENTS_PER_CONTEXT;
 
+    /// The creator every test creates as.
+    fn creator() -> DID {
+        DID::from("did:dht:creator")
+    }
+
+    /// Params naming every field: a `SingleAdmin` policy and every other
+    /// field empty or absent.
+    fn base() -> CommonContextParams {
+        CommonContextParams {
+            mode: String::new(),
+            ceiling: Vec::new(),
+            ceiling_policy: String::new(),
+            promotion_policy: String::new(),
+            memory_scope: String::new(),
+            governance: GovernanceInput::SingleAdmin,
+            ttl: None,
+            min_protocol_version: None,
+            max_chain_depth: None,
+            max_nesting_depth: None,
+            session_cap: None,
+            economic_policy_json: None,
+            capability_requirements_json: None,
+            consequence_rules_json: None,
+            allow_automatic_access_revocation: false,
+            roles: Vec::new(),
+            outlets: Vec::new(),
+            template_id: None,
+            pseudonym_rotation: None,
+            epoch_retention: NonZeroU32::MIN,
+            outlet_registration_policy: OutletRegistrationPolicy::empty(),
+        }
+    }
+
     /// Helper: build and assert success.
     fn build_ok(params: &CommonContextParams) -> ContextParams {
-        build_context_params(params).unwrap()
+        build_context_params(params, &creator()).unwrap()
     }
 
     /// Helper: build and assert failure.
     fn build_err(params: &CommonContextParams) -> String {
-        build_context_params(params).unwrap_err().to_string()
+        build_context_params(params, &creator())
+            .unwrap_err()
+            .to_string()
     }
 
     #[test]
     fn default_params_produce_valid_context_params() {
-        let ctx = build_ok(&CommonContextParams::default());
+        let ctx = build_ok(&base());
         assert!(matches!(ctx.mode, ContextMode::Encrypted));
         assert!(ctx.ceiling.is_empty());
         assert!(matches!(ctx.ceiling_policy, CeilingPolicy::Immutable));
         assert!(matches!(ctx.promotion_policy, PromotionPolicy::NoPromotion));
         assert!(matches!(ctx.memory_scope, MemoryScope::Ephemeral));
-        assert!(matches!(ctx.governance, GovernanceModel::SingleAdmin));
+        assert_eq!(
+            ctx.governance,
+            GovernanceModelConfig::SingleAdmin {
+                admin_did: creator()
+            }
+        );
         assert!(ctx.ttl.is_none());
         assert!(ctx.economic_policy.is_none());
         assert!(ctx.consequence_rules.is_empty());
@@ -560,7 +894,7 @@ mod tests {
         let json = serde_json::json!([requirement_json(&[verifier(7)])]).to_string();
         let ctx = build_ok(&CommonContextParams {
             capability_requirements_json: Some(json),
-            ..Default::default()
+            ..base()
         });
         assert_eq!(ctx.capability_requirements.len(), 1);
         let requirement = &ctx.capability_requirements.as_slice()[0];
@@ -570,14 +904,10 @@ mod tests {
         );
         assert_eq!(requirement.trusted_verifiers().len(), 1);
         // Absent and empty both mean no requirements.
-        assert!(
-            build_ok(&CommonContextParams::default())
-                .capability_requirements
-                .is_empty()
-        );
+        assert!(build_ok(&base()).capability_requirements.is_empty());
         let empty = build_ok(&CommonContextParams {
             capability_requirements_json: Some(String::new()),
-            ..Default::default()
+            ..base()
         });
         assert!(empty.capability_requirements.is_empty());
     }
@@ -588,10 +918,13 @@ mod tests {
     #[test]
     fn invalid_capability_requirements_refuse_create_with_their_codes() {
         let refuse = |json: String| {
-            build_context_params(&CommonContextParams {
-                capability_requirements_json: Some(json),
-                ..Default::default()
-            })
+            build_context_params(
+                &CommonContextParams {
+                    capability_requirements_json: Some(json),
+                    ..base()
+                },
+                &creator(),
+            )
             .unwrap_err()
         };
         // A ChallengeVerified requirement must name a verifier.
@@ -637,43 +970,6 @@ mod tests {
     }
 
     #[test]
-    fn modify_capability_requirements_action_keeps_each_refusal_code() {
-        let list = serde_json::json!([requirement_json(&[verifier(7)])]).to_string();
-        let GovernanceAction::ModifyCapabilityRequirements { requirements } =
-            modify_capability_requirements_action(&list).unwrap()
-        else {
-            panic!("the builder makes a ModifyCapabilityRequirements action");
-        };
-        assert_eq!(requirements.len(), 1);
-        let GovernanceAction::ModifyCapabilityRequirements { requirements } =
-            modify_capability_requirements_action("[]").unwrap()
-        else {
-            panic!("the builder makes a ModifyCapabilityRequirements action");
-        };
-        assert!(requirements.is_empty());
-
-        let code = |json: &str| {
-            modify_capability_requirements_action(json)
-                .unwrap_err()
-                .code()
-        };
-        assert_eq!(
-            code(&serde_json::json!([requirement_json(&[])]).to_string()),
-            crate::error_codes::VALID_7150
-        );
-        let over: Vec<_> = (0..=MAX_CAPABILITY_REQUIREMENTS_PER_CONTEXT)
-            .map(|_| requirement_json(&[verifier(7)]))
-            .collect();
-        assert_eq!(
-            code(&serde_json::Value::from(over).to_string()),
-            crate::error_codes::VALID_7148
-        );
-        // An absent list is not a clear: the caller must send `[]`.
-        assert_eq!(code(""), crate::error_codes::VALID_7000);
-        assert_eq!(code("{"), crate::error_codes::VALID_7000);
-    }
-
-    #[test]
     fn pseudonym_rotation_policy_carried_through() {
         let policy = PseudonymRotationPolicy {
             interval_secs: Some(3_600),
@@ -681,13 +977,10 @@ mod tests {
         };
         let ctx = build_ok(&CommonContextParams {
             pseudonym_rotation: Some(policy),
-            ..Default::default()
+            ..base()
         });
         assert_eq!(ctx.pseudonym_rotation, Some(policy));
-        assert_eq!(
-            build_ok(&CommonContextParams::default()).pseudonym_rotation,
-            None
-        );
+        assert_eq!(build_ok(&base()).pseudonym_rotation, None);
     }
 
     #[test]
@@ -704,7 +997,7 @@ mod tests {
         ] {
             let err = build_err(&CommonContextParams {
                 pseudonym_rotation: Some(invalid),
-                ..Default::default()
+                ..base()
             });
             assert!(err.contains("pseudonym_rotation"), "{err}");
         }
@@ -714,7 +1007,7 @@ mod tests {
     fn broadcast_mode_parsed() {
         let ctx = build_ok(&CommonContextParams {
             mode: "broadcast".to_owned(),
-            ..Default::default()
+            ..base()
         });
         assert!(matches!(ctx.mode, ContextMode::Broadcast));
     }
@@ -723,7 +1016,7 @@ mod tests {
     fn broadcast_mode_titlecase_parsed() {
         let ctx = build_ok(&CommonContextParams {
             mode: "Broadcast".to_owned(),
-            ..Default::default()
+            ..base()
         });
         assert!(matches!(ctx.mode, ContextMode::Broadcast));
     }
@@ -732,7 +1025,7 @@ mod tests {
     fn ceiling_parsed() {
         let ctx = build_ok(&CommonContextParams {
             ceiling: vec!["messages:write".to_owned(), "outlet:call:*".to_owned()],
-            ..Default::default()
+            ..base()
         });
         assert_eq!(ctx.ceiling.len(), 2);
     }
@@ -741,7 +1034,7 @@ mod tests {
     fn governed_ceiling_policy() {
         let ctx = build_ok(&CommonContextParams {
             ceiling_policy: "governed".to_owned(),
-            ..Default::default()
+            ..base()
         });
         assert!(matches!(ctx.ceiling_policy, CeilingPolicy::Governed));
     }
@@ -750,7 +1043,7 @@ mod tests {
     fn promotable_policy() {
         let ctx = build_ok(&CommonContextParams {
             promotion_policy: "promotable".to_owned(),
-            ..Default::default()
+            ..base()
         });
         assert!(matches!(ctx.promotion_policy, PromotionPolicy::Promotable));
     }
@@ -759,7 +1052,7 @@ mod tests {
     fn memory_scope_full() {
         let ctx = build_ok(&CommonContextParams {
             memory_scope: "full".to_owned(),
-            ..Default::default()
+            ..base()
         });
         assert!(matches!(ctx.memory_scope, MemoryScope::Full));
     }
@@ -768,84 +1061,141 @@ mod tests {
     fn memory_scope_summary() {
         let ctx = build_ok(&CommonContextParams {
             memory_scope: "summary".to_owned(),
-            ..Default::default()
+            ..base()
         });
         assert!(matches!(ctx.memory_scope, MemoryScope::Summary));
     }
 
-    /// A model that needs signers or voters is refused when none is given,
-    /// with the typed error and the validation code, and never becomes
-    /// `SingleAdmin`; with a roster it builds the model it names.
+    /// Each JSON form builds the policy it names; a `SingleAdmin` input
+    /// names the creator as admin (spec 05 §5.13.3).
     #[test]
-    fn parse_governance_refuses_empty_signers_and_voters() {
-        for (model, roster) in [
-            ("threshold", "signer"),
-            ("multisig", "signer"),
-            ("majority", "voter"),
-            ("token_voting", "voter"),
-            ("unanimity", "voter"),
-        ] {
-            for empty in [None, Some(Vec::new())] {
-                let err = build_context_params(&CommonContextParams {
-                    governance: model.to_owned(),
-                    governance_signers: empty.clone(),
-                    governance_voters: empty,
-                    ..Default::default()
-                })
-                .unwrap_err();
-                assert!(
-                    matches!(
-                        &err,
-                        ContextParamsError::EmptyGovernanceRoster { model: m, roster: r }
-                            if m == model && *r == roster
-                    ),
-                    "{model}: {err:?}"
-                );
-                assert_eq!(err.code(), VALID_7000);
-            }
+    fn governance_input_builds_each_policy() {
+        let cases = [
+            (
+                serde_json::json!({"model": "single_admin"}),
+                GovernanceModelConfig::SingleAdmin {
+                    admin_did: creator(),
+                },
+            ),
+            (
+                serde_json::json!({
+                    "model": "threshold",
+                    "signers": ["did:dht:alice", "did:dht:bob"],
+                    "threshold": 2,
+                    "votingWindowSecs": 3_600,
+                }),
+                GovernanceModelConfig::Threshold {
+                    signers: vec![DID::from("did:dht:alice"), DID::from("did:dht:bob")],
+                    threshold: 2,
+                    voting_window_secs: 3_600,
+                },
+            ),
+            (
+                serde_json::json!({
+                    "model": "majority",
+                    "votingWindowSecs": 86_400,
+                    "minParticipationBps": 5_000,
+                }),
+                GovernanceModelConfig::Majority {
+                    voting_window_secs: 86_400,
+                    min_participation_bps: 5_000,
+                },
+            ),
+            (
+                serde_json::json!({"model": "unanimity", "votingWindowSecs": 172_800}),
+                GovernanceModelConfig::Unanimity {
+                    voting_window_secs: 172_800,
+                },
+            ),
+        ];
+        for (json, expected) in cases {
+            let governance = GovernanceInput::from_json(&json, KeyCase::Camel).unwrap();
+            let built = build_ok(&CommonContextParams {
+                governance,
+                ..base()
+            });
+            assert_eq!(built.governance, expected, "{json}");
         }
-        let alice = vec!["did:dht:alice".to_owned()];
-        let threshold = build_ok(&CommonContextParams {
-            governance: "threshold".to_owned(),
-            governance_signers: Some(alice.clone()),
-            ..Default::default()
-        });
-        assert!(matches!(
-            threshold.governance,
-            GovernanceModel::Threshold { .. }
-        ));
-        let unanimity = build_ok(&CommonContextParams {
-            governance: "unanimity".to_owned(),
-            governance_voters: Some(alice),
-            ..Default::default()
-        });
-        assert!(matches!(
-            unanimity.governance,
-            GovernanceModel::Unanimity { .. }
-        ));
+        let snake = GovernanceInput::from_json(
+            &serde_json::json!({
+                "model": "majority",
+                "voting_window_secs": 600,
+                "min_participation_bps": 1,
+            }),
+            KeyCase::Snake,
+        )
+        .unwrap();
+        assert_eq!(
+            snake,
+            GovernanceInput::Majority {
+                voting_window_secs: 600,
+                min_participation_bps: 1,
+            }
+        );
     }
 
+    /// A malformed governance object is refused with `SCP-VALID-7000`: no
+    /// model, an unknown model, a missing field, a key in the other case, a
+    /// key the model does not take, and the retired `eligible_voters` list.
     #[test]
-    fn unsupported_governance_rejected() {
-        let err = build_err(&CommonContextParams {
-            governance: "federation".to_owned(),
-            ..Default::default()
-        });
-        assert!(err.contains("unsupported governance model"));
+    fn governance_input_refuses_malformed_objects() {
+        for json in [
+            serde_json::json!("single_admin"),
+            serde_json::json!({}),
+            serde_json::json!({"model": "federation"}),
+            serde_json::json!({"model": "multisig", "signers": ["did:dht:a"], "threshold": 1}),
+            serde_json::json!({"model": "threshold", "signers": ["did:dht:a"], "threshold": 1}),
+            serde_json::json!({"model": "majority", "votingWindowSecs": 600}),
+            serde_json::json!({"model": "unanimity", "voting_window_secs": 600}),
+            serde_json::json!({"model": "single_admin", "admin_did": "did:dht:x"}),
+            serde_json::json!({
+                "model": "unanimity",
+                "votingWindowSecs": 600,
+                "eligibleVoters": ["did:dht:a"],
+            }),
+            serde_json::json!({"model": "threshold", "signers": [7], "threshold": 1, "votingWindowSecs": 600}),
+        ] {
+            let err = GovernanceInput::from_json(&json, KeyCase::Camel).unwrap_err();
+            assert!(
+                matches!(err, ContextParamsError::Invalid(_)),
+                "{json}: {err:?}"
+            );
+            assert_eq!(err.code(), VALID_7000);
+        }
+    }
+
+    /// A `threshold` policy with no signer is refused, never replaced by
+    /// `single_admin`.
+    #[test]
+    fn threshold_without_signers_is_refused() {
+        let err = build_context_params(
+            &CommonContextParams {
+                governance: GovernanceInput::Threshold {
+                    signers: Vec::new(),
+                    threshold: 1,
+                    voting_window_secs: 600,
+                },
+                ..base()
+            },
+            &creator(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContextParamsError::EmptySignerList));
+        assert_eq!(err.code(), VALID_7000);
     }
 
     #[test]
     fn ttl_set() {
         let ctx = build_ok(&CommonContextParams {
             ttl: Some(Duration::from_hours(1)),
-            ..Default::default()
+            ..base()
         });
         assert_eq!(ctx.ttl, Some(Duration::from_hours(1)));
     }
 
     #[test]
     fn ttl_none_when_not_provided() {
-        let ctx = build_ok(&CommonContextParams::default());
+        let ctx = build_ok(&base());
         assert!(ctx.ttl.is_none());
     }
 
@@ -853,7 +1203,7 @@ mod tests {
     fn min_protocol_version_set() {
         let ctx = build_ok(&CommonContextParams {
             min_protocol_version: Some((1, 2)),
-            ..Default::default()
+            ..base()
         });
         assert_eq!(ctx.min_protocol_version, Some((1, 2)));
     }
@@ -862,7 +1212,7 @@ mod tests {
     fn invalid_economic_policy_json_rejected() {
         let err = build_err(&CommonContextParams {
             economic_policy_json: Some("not json".to_owned()),
-            ..Default::default()
+            ..base()
         });
         assert!(err.contains("invalid economic_policy JSON"));
     }
@@ -871,25 +1221,16 @@ mod tests {
     fn invalid_consequence_rules_json_rejected() {
         let err = build_err(&CommonContextParams {
             consequence_rules_json: Some("not json".to_owned()),
-            ..Default::default()
+            ..base()
         });
         assert!(err.contains("invalid consequence_rules JSON"));
-    }
-
-    #[test]
-    fn invalid_consequence_config_json_rejected() {
-        let err = build_err(&CommonContextParams {
-            consequence_config_json: Some("not json".to_owned()),
-            ..Default::default()
-        });
-        assert!(err.contains("invalid consequence_config JSON"));
     }
 
     #[test]
     fn template_id_parsed_variant_name() {
         let ctx = build_ok(&CommonContextParams {
             template_id: Some("GroupDiscussion".to_owned()),
-            ..Default::default()
+            ..base()
         });
         assert!(ctx.template_id.is_some());
     }
@@ -898,7 +1239,7 @@ mod tests {
     fn template_id_parsed_serde_form() {
         let ctx = build_ok(&CommonContextParams {
             template_id: Some("scp:template/outlet-interface".to_owned()),
-            ..Default::default()
+            ..base()
         });
         assert!(ctx.template_id.is_some());
     }
@@ -908,7 +1249,7 @@ mod tests {
         // Invalid template IDs are silently ignored (None), matching existing behavior
         let ctx = build_ok(&CommonContextParams {
             template_id: Some("invalid:template".to_owned()),
-            ..Default::default()
+            ..base()
         });
         assert!(ctx.template_id.is_none());
     }
@@ -916,32 +1257,28 @@ mod tests {
     #[test]
     fn roles_converted() {
         let ctx = build_ok(&CommonContextParams {
-            roles: vec![("admin".to_owned(), vec!["messages:write".to_owned()])],
-            ..Default::default()
+            roles: vec![("editor".to_owned(), vec!["messages:write".to_owned()])],
+            ..base()
         });
         assert_eq!(ctx.roles.len(), 1);
-        assert_eq!(ctx.roles[0].name, "admin");
+        assert_eq!(ctx.roles[0].name, "editor");
     }
 
     /// A name-only genesis outlet declaration is refused rather than fabricated
-    /// (GitHub #2250). Before the refusal this call returned one
-    /// `OutletRegistration` whose operator DID was the literal
-    /// `did:key:placeholder`, whose schemas were both `{}`, and whose signature
-    /// was empty — values the creator now installs into the live authorization
-    /// registry.
+    /// into a header (GitHub #2250): creation takes no genesis outlets.
     #[test]
     fn name_only_genesis_outlet_declaration_is_refused() {
         let err = build_err(&CommonContextParams {
             outlets: vec!["calculator".to_owned()],
-            ..Default::default()
+            ..base()
         });
         assert!(
             err.contains("calculator"),
             "the refusal names the outlet it refused, got {err}"
         );
         assert!(
-            err.contains("operator DID"),
-            "the refusal names a field the bridge surface cannot carry, got {err}"
+            err.contains("takes no genesis outlets"),
+            "the refusal says creation takes none, got {err}"
         );
     }
 
@@ -951,9 +1288,117 @@ mod tests {
     fn empty_outlet_declaration_is_accepted() {
         let ctx = build_ok(&CommonContextParams {
             outlets: Vec::new(),
-            ..Default::default()
+            ..base()
         });
         assert!(ctx.outlets.is_empty());
+    }
+
+    /// An absent `outlet_registration_policy` is refused with SCP-VALID-7000,
+    /// as is one the policy's decoder refuses; the wire form of the empty
+    /// policy parses (spec 05 §5.4).
+    #[test]
+    fn build_context_params_rejects_missing_outlet_registration_policy() {
+        let missing = parse_outlet_registration_policy(None).unwrap_err();
+        assert_eq!(missing.code(), VALID_7000);
+        assert!(
+            missing
+                .to_string()
+                .contains("outlet_registration_policy is required")
+        );
+        let unknown = parse_outlet_registration_policy(Some(&serde_json::json!({
+            "rules": [],
+            "extra": 1
+        })))
+        .unwrap_err();
+        assert_eq!(unknown.code(), VALID_7000);
+        assert!(parse_outlet_registration_policy(Some(&serde_json::json!("none"))).is_err());
+        assert_eq!(
+            parse_outlet_registration_policy(Some(&serde_json::json!({"rules": []}))).unwrap(),
+            OutletRegistrationPolicy::empty()
+        );
+    }
+
+    /// The shared policy fixture every binding's round-trip test reads.
+    const POLICY_FIXTURE: &str = include_str!("../tests/fixtures/outlet_registration_policy.json");
+
+    /// The shared fixture, in wire form, decodes through the policy's own
+    /// decoder and through the bridges' parser to one policy, which writes
+    /// the fixture back.
+    #[test]
+    fn outlet_registration_policy_fixture_round_trips() {
+        let fixture: serde_json::Value = serde_json::from_str(POLICY_FIXTURE).unwrap();
+        let decoded: OutletRegistrationPolicy = serde_json::from_value(fixture.clone()).unwrap();
+        let parsed = parse_outlet_registration_policy(Some(&fixture)).unwrap();
+        assert_eq!(parsed, decoded);
+        assert_eq!(decoded.rules().len(), 2);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), fixture);
+        // The bridges' parser sorts what the wire decoder refuses unsorted.
+        let mut reversed = fixture;
+        reversed["rules"].as_array_mut().unwrap().reverse();
+        assert!(serde_json::from_value::<OutletRegistrationPolicy>(reversed.clone()).is_err());
+        assert_eq!(
+            parse_outlet_registration_policy(Some(&reversed)).unwrap(),
+            parsed
+        );
+    }
+
+    /// `epoch_retention` is required and lies in 1 to 2^32−1 (spec 05
+    /// §5.16.2 item 11); every refusal is SCP-VALID-7000.
+    #[test]
+    fn epoch_retention_is_required_and_in_range() {
+        for refused in [None, Some(0), Some(-1), Some(i64::from(u32::MAX) + 1)] {
+            let err = parse_epoch_retention(refused).unwrap_err();
+            assert_eq!(err.code(), VALID_7000, "{refused:?}");
+        }
+        assert_eq!(parse_epoch_retention(Some(1)).unwrap(), NonZeroU32::MIN);
+        assert_eq!(
+            parse_epoch_retention(Some(i64::from(u32::MAX)))
+                .unwrap()
+                .get(),
+            u32::MAX
+        );
+    }
+
+    /// The built params carry the caller's retention and policy, and each
+    /// build draws its own metadata key: the key never comes from a caller.
+    #[test]
+    fn build_carries_retention_and_policy_and_draws_the_key() {
+        let params = CommonContextParams {
+            epoch_retention: NonZeroU32::MIN.saturating_add(4),
+            ..base()
+        };
+        let first = build_ok(&params);
+        let second = build_ok(&params);
+        assert_eq!(first.epoch_retention.get(), 5);
+        assert_eq!(
+            first.outlet_registration_policy,
+            OutletRegistrationPolicy::empty()
+        );
+        assert_ne!(first.context_metadata_key, second.context_metadata_key);
+        assert!(first.extensions.is_empty() && first.parents.is_empty());
+        assert_eq!(first.predecessor_root, None);
+    }
+
+    /// A template record holds no metadata key, carries the caller's
+    /// retention, and parses back into params that pass the template check;
+    /// a record that carries a key is refused.
+    #[test]
+    fn template_record_holds_no_key_and_round_trips() {
+        use scp_core::context::params::TemplateId;
+        let retention = NonZeroU32::MIN.saturating_add(2);
+        let json =
+            template_record_json(&TemplateId::GroupDiscussion, &creator(), retention).unwrap();
+        let record: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(record.get(METADATA_KEY_MEMBER).is_none(), "{record}");
+        assert_eq!(record["epoch_retention"], serde_json::json!(3));
+        let params = params_from_record_json(&json).unwrap();
+        assert_eq!(params.epoch_retention, retention);
+        assert!(scp_core::context::templates::validate_against_template(&params).is_ok());
+
+        let mut keyed = record;
+        keyed[METADATA_KEY_MEMBER] = serde_json::json!("00".repeat(32));
+        let refused = params_from_record_json(&keyed.to_string()).unwrap_err();
+        assert!(refused.contains(METADATA_KEY_MEMBER), "{refused}");
     }
 
     #[test]
@@ -962,7 +1407,7 @@ mod tests {
             max_chain_depth: Some(4),
             max_nesting_depth: Some(10),
             session_cap: Some(500),
-            ..Default::default()
+            ..base()
         });
         assert_eq!(ctx.max_chain_depth, Some(4));
         assert_eq!(ctx.max_nesting_depth, Some(10));

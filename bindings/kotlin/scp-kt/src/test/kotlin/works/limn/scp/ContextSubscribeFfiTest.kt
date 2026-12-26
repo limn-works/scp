@@ -13,10 +13,11 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import uniffi.scp.CeilingPolicy
 import uniffi.scp.ContextMode
-import uniffi.scp.GovernanceModel
+import uniffi.scp.GovernancePolicy
 import uniffi.scp.MemoryScope
 import uniffi.scp.Message
 import uniffi.scp.MessageListener
+import uniffi.scp.OutletRegistrationPolicy
 import uniffi.scp.ScpException
 import uniffi.scp.StorageConfig
 import works.limn.scp.bridge.CoroutineBridge
@@ -75,12 +76,14 @@ class ContextSubscribeFfiTest {
                         mode = ContextMode.ENCRYPTED,
                         ceiling = listOf("messages:read"),
                         ceilingPolicy = CeilingPolicy.IMMUTABLE,
-                        governance = GovernanceModel.SINGLE_ADMIN,
+                        governance = GovernancePolicy.SingleAdmin,
+                        epochRetention = 8u,
+                        outletRegistrationPolicy = OutletRegistrationPolicy(rules = emptyList()),
                         memoryScope = MemoryScope.EPHEMERAL,
                         ttlSeconds = 3600uL,
                         promotable = false,
                         consequenceRules = null,
-                        consequenceConfig = null,
+                        allowAutomaticAccessRevocation = false,
                         capabilityRequirements = emptyList(),
                     ),
                 )

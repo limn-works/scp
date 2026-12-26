@@ -272,6 +272,10 @@ async fn build_supervisor(
     ))
 }
 
+/// How many epochs a context this binary creates keeps (spec 05 §5.16.2
+/// item 11): the value spec 05's own `ContextParams` example uses.
+const EPOCH_RETENTION: std::num::NonZeroU32 = std::num::NonZeroU32::MIN.saturating_add(7);
+
 /// Creates an encrypted context hosted on `transport_url` and sends
 /// [`GREETING`] into it, returning the context's identifier.
 ///
@@ -296,7 +300,49 @@ async fn converse(
             Capability::MemberInvite,
             Capability::MemberRemove,
         ],
-        ..ContextParams::default()
+        ceiling_policy: scp_core::context::params::CeilingPolicy::Immutable,
+        promotion_policy: scp_core::context::params::PromotionPolicy::NoPromotion,
+        roles: Vec::new(),
+        outlets: Vec::new(),
+        ttl: None,
+        memory_scope: scp_core::context::params::MemoryScope::Ephemeral,
+        // Spec 05 §5.13.3: at creation the admin is the creator.
+        governance: scp_core::context::governance::GovernanceModelConfig::SingleAdmin {
+            admin_did: did.clone(),
+        },
+        template_id: None,
+        economic_policy: None,
+        metadata_visibility: scp_core::context::params::MetadataVisibilityPolicy::default(),
+        projection_policy: None,
+        max_chain_depth: None,
+        max_nesting_depth: None,
+        session_cap: None,
+        counterparty_policy: scp_core::provenance::CounterpartyPolicy::default(),
+        participation_requirements: Vec::new(),
+        capability_requirements: scp_core::trust::CapabilityRequirements::default(),
+        min_protocol_version: None,
+        consequence_rules: Vec::new(),
+        allow_automatic_access_revocation: false,
+        stream_window_default: scp_core::context::params::default_stream_window_default(),
+        stream_credit_stall_secs: scp_core::context::params::default_stream_credit_stall_secs(),
+        stream_cancel_ack_secs: scp_core::context::params::default_stream_cancel_ack_secs(),
+        stream_ucan_recheck_secs: scp_core::context::params::default_stream_ucan_recheck_secs(),
+        max_concurrent_inbound_streams_per_invoker:
+            scp_core::context::params::default_max_concurrent_inbound_streams_per_invoker(),
+        max_concurrent_inbound_streams_per_origin_invoker:
+            scp_core::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
+        max_concurrent_inbound_streams_per_outlet:
+            scp_core::context::params::default_max_concurrent_inbound_streams_per_outlet(),
+        pseudonym_rotation: None,
+        outlet_registration_policy: scp_core::context::outlets::OutletRegistrationPolicy::empty(),
+        extensions: Vec::new(),
+        stream_seal_idle_secs: scp_core::context::params::default_stream_seal_idle_secs(),
+        stream_max_duration_secs: scp_core::context::params::default_stream_max_duration_secs(),
+        epoch_retention: EPOCH_RETENTION,
+        // The creator draws the key (spec 05 §5.12.3).
+        context_metadata_key: scp_core::context::params::ContextMetadataKey::random(),
+        predecessor_root: None,
+        parents: Vec::new(),
     };
     // The context identifier is 32 random bytes in lowercase hex, the form
     // every FFI bridge mints and the runtime decodes to its 32-byte digest
@@ -330,7 +376,7 @@ async fn converse(
     );
     supervisor
         .send_message(
-            &handle,
+            handle.context_id(),
             &did,
             GREETING,
             MessageSigner::Active(&signer),

@@ -710,9 +710,11 @@ mod tests {
                 .expect("identity_create should succeed");
             let params = serde_json::json!({
                 "mode": "broadcast",
+                "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
                 "ceiling": ["messages:read"],
                 "memoryScope": "full",
-                "governance": "single_admin",
             })
             .to_string();
             let handle = crate::context::context_create_on(&bi, &creator, params)
@@ -762,9 +764,11 @@ mod tests {
                 .expect("identity_create should succeed");
             let params = serde_json::json!({
                 "mode": "broadcast",
+                "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
                 "ceiling": ["messages:read"],
                 "memoryScope": "full",
-                "governance": "single_admin",
             })
             .to_string();
             let handle = crate::context::context_create_on(&bi, &creator, params)

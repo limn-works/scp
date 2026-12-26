@@ -15,10 +15,8 @@ use std::time::Duration;
 
 use scp_did::DID;
 use scp_protocol::context::builder::ContextCreationError;
-use scp_protocol::context::governance::KeyResolver;
-use scp_protocol::context::params::{
-    Capability, ContextParams, GovernanceModel, MemoryScope, TemplateId,
-};
+use scp_protocol::context::governance::{GovernanceModelConfig, KeyResolver};
+use scp_protocol::context::params::{Capability, ContextParams, MemoryScope, TemplateId};
 use scp_protocol::context::{CeilingDeclaration, ContextError, ContextState};
 use scp_runtime_core::context::builder::{ContextEventLogProvider, ContextTransportProvider};
 use scp_runtime_core::context::supervisor::Supervisor;
@@ -141,10 +139,13 @@ async fn create_with_template_config_returns_active_handle() {
 
     let config = ContextConfig {
         ttl: Some(Duration::from_mins(5)),
-        ..ContextConfig::defaults(ContextCreation::Template {
-            template: TemplateId::BilateralEphemeral,
-            peer: None,
-        })
+        ..ContextConfig::defaults(
+            ContextCreation::Template {
+                template: TemplateId::BilateralEphemeral,
+                peer: None,
+            },
+            ContextParams::TEST_EPOCH_RETENTION,
+        )
     };
 
     let handle = manager
@@ -162,9 +163,18 @@ async fn create_with_template_config_returns_active_handle() {
 
     // The handle's params must match the equivalent `from_template` path with
     // the TTL applied — proving `create` is a front-end over the same engine.
-    let mut expected = ContextParams::from_template(TemplateId::BilateralEphemeral);
+    let mut expected = ContextParams::from_template(
+        TemplateId::BilateralEphemeral,
+        &alice(),
+        ContextParams::TEST_EPOCH_RETENTION,
+        handle.params().context_metadata_key.clone(),
+    );
     expected.ttl = Some(Duration::from_mins(5));
-    assert_eq!(handle.params(), &expected);
+    // The handle holds the value its `c` parses to, whose lists are in `c`'s
+    // order, so the two are compared in that form.
+    let expected = scp_protocol::context::GenesisParams::encode(&expected).unwrap();
+    assert_eq!(handle.genesis().c(), expected.c());
+    assert_eq!(handle.params(), expected.params());
 }
 
 /// `Supervisor::create` (template config) and `Supervisor::create_context`
@@ -175,12 +185,15 @@ async fn create_matches_create_context_for_equivalent_inputs() {
 
     let config = ContextConfig {
         ttl: Some(Duration::from_mins(5)),
-        ..ContextConfig::defaults(ContextCreation::Template {
-            template: TemplateId::BilateralEphemeral,
-            peer: None,
-        })
+        ..ContextConfig::defaults(
+            ContextCreation::Template {
+                template: TemplateId::BilateralEphemeral,
+                peer: None,
+            },
+            ContextParams::TEST_EPOCH_RETENTION,
+        )
     };
-    let (lowered_params, _peer) = config.clone().into_params();
+    let (lowered_params, _peer) = config.clone().into_params(&alice());
 
     let via_create = manager
         .create("ctx-via-create".into(), config, alice(), None, Vec::new())
@@ -200,7 +213,11 @@ async fn create_matches_create_context_for_equivalent_inputs() {
 
     assert_eq!(via_create.state(), ContextState::Active);
     assert_eq!(via_engine.state(), ContextState::Active);
-    assert_eq!(via_create.params(), via_engine.params());
+    // Each lowering draws its own `context_metadata_key` (spec 05
+    // §5.12.3.5), so the two handles agree on every other member.
+    let mut via_create_params = via_create.params().clone();
+    via_create_params.context_metadata_key = via_engine.params().context_metadata_key.clone();
+    assert_eq!(&via_create_params, via_engine.params());
 }
 
 /// A bilateral `peer` cannot be invited at this engine layer (invitation /
@@ -213,10 +230,13 @@ async fn create_with_template_peer_fails_loud_not_silent() {
     let manager = new_manager();
 
     let bob = DID::from("did:dht:z6MkBob");
-    let config = ContextConfig::defaults(ContextCreation::Template {
-        template: TemplateId::BilateralEphemeral,
-        peer: Some(bob),
-    });
+    let config = ContextConfig::defaults(
+        ContextCreation::Template {
+            template: TemplateId::BilateralEphemeral,
+            peer: Some(bob),
+        },
+        ContextParams::TEST_EPOCH_RETENTION,
+    );
 
     let result = manager
         .create("ctx-with-peer".into(), config, alice(), None, Vec::new())
@@ -248,10 +268,13 @@ async fn create_without_peer_succeeds() {
 
     // BilateralPersistent forbids a TTL, so `peer: None` + no TTL is the valid
     // minimal form — isolating that the guard rejects only `Some(peer)`.
-    let config = ContextConfig::defaults(ContextCreation::Template {
-        template: TemplateId::BilateralPersistent,
-        peer: None,
-    });
+    let config = ContextConfig::defaults(
+        ContextCreation::Template {
+            template: TemplateId::BilateralPersistent,
+            peer: None,
+        },
+        ContextParams::TEST_EPOCH_RETENTION,
+    );
 
     let handle = manager
         .create("ctx-no-peer".into(), config, alice(), None, Vec::new())
@@ -260,13 +283,18 @@ async fn create_without_peer_succeeds() {
     assert_eq!(handle.state(), ContextState::Active);
 }
 
-const fn explicit_config(ceiling: Vec<Capability>) -> ContextConfig {
-    ContextConfig::defaults(ContextCreation::Explicit {
-        ceiling,
-        roles: Vec::new(),
-        governance: GovernanceModel::SingleAdmin,
-        memory_scope: MemoryScope::Ephemeral,
-    })
+fn explicit_config(ceiling: Vec<Capability>) -> ContextConfig {
+    ContextConfig::defaults(
+        ContextCreation::Explicit {
+            ceiling,
+            roles: Vec::new(),
+            governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+            memory_scope: MemoryScope::Ephemeral,
+            outlet_registration_policy:
+                scp_protocol::context::outlets::OutletRegistrationPolicy::empty(),
+        },
+        ContextParams::TEST_EPOCH_RETENTION,
+    )
 }
 
 /// An `Explicit` config with an empty ceiling describes a context no member
@@ -343,8 +371,7 @@ async fn create_with_non_empty_explicit_ceiling_succeeds() {
 fn params_with_ceiling(ceiling: Vec<Capability>) -> ContextParams {
     ContextParams {
         ceiling,
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::default()
+        ..ContextParams::for_test_by(&alice())
     }
 }
 
@@ -424,85 +451,6 @@ async fn create_context_with_non_empty_ceiling_succeeds() {
     );
 }
 
-/// `params` with a sybil policy whose device-attestation max age is
-/// `max_age_secs` and every other field valid.
-fn params_with_device_attestation_max_age(max_age_secs: u64) -> ContextParams {
-    ContextParams {
-        sybil_policy: Some(scp_protocol::trust::sybil::ContextSybilPolicy {
-            device_attestation_max_age_secs: max_age_secs,
-            ..scp_protocol::trust::sybil::ContextSybilPolicy::casual()
-        }),
-        ..params_with_ceiling(vec![Capability::MessagesRead])
-    }
-}
-
-/// Creation refuses a sybil policy that breaks a §9.3.1 validity rule, here a
-/// device-attestation max age one second above the one-year maximum, with the
-/// typed `InvalidSybilPolicy`, and creates no context.
-#[tokio::test]
-async fn create_context_rejects_invalid_policy() {
-    let manager = new_manager();
-
-    let result = manager
-        .create_context(
-            "ctx-params-invalid-sybil".into(),
-            params_with_device_attestation_max_age(
-                scp_protocol::trust::sybil::MAX_DEVICE_ATTESTATION_MAX_AGE_SECS + 1,
-            ),
-            alice(),
-            None,
-            Vec::new(),
-        )
-        .await;
-
-    assert!(
-        matches!(
-            result,
-            Err(ContextCreationError::InvalidSybilPolicy(
-                scp_protocol::trust::sybil::SybilPolicyError::DeviceAttestationMaxAgeTooLarge { .. }
-            ))
-        ),
-        "create_context must reject an invalid sybil policy; got {result:?}"
-    );
-    assert!(
-        matches!(
-            manager
-                .read_context_state_checked("ctx-params-invalid-sybil")
-                .await,
-            Ok(None)
-        ),
-        "a rejected create_context must not leave a context behind"
-    );
-}
-
-/// The control for `create_context_rejects_invalid_policy`: a sybil policy at
-/// the one-year maximum creates an `Active` context carrying that policy.
-#[tokio::test]
-async fn create_context_accepts_valid_policy() {
-    let manager = new_manager();
-    let params = params_with_device_attestation_max_age(
-        scp_protocol::trust::sybil::MAX_DEVICE_ATTESTATION_MAX_AGE_SECS,
-    );
-
-    let result = manager
-        .create_context(
-            "ctx-params-valid-sybil".into(),
-            params.clone(),
-            alice(),
-            None,
-            Vec::new(),
-        )
-        .await;
-
-    match result {
-        Ok(handle) => {
-            assert_eq!(handle.state(), ContextState::Active);
-            assert_eq!(handle.params().sybil_policy, params.sybil_policy);
-        }
-        Err(e) => panic!("a valid sybil policy must create a context; got {e:?}"),
-    }
-}
-
 /// A minimum protocol version no SDK of the current major satisfies.
 const UNSATISFIABLE_MIN_VERSION: Option<(u8, u8)> = Some((9, 0));
 
@@ -569,5 +517,60 @@ async fn create_context_rejects_unsatisfiable_version_with_non_empty_ceiling() {
             ))
         ),
         "an unsatisfiable min_protocol_version must fail the version check; got {result:?}"
+    );
+}
+
+/// Creation sorts a `Threshold` policy's signers and refuses a repeated one
+/// (spec 05 §5.13.3), creating no context; the same signers listed out of
+/// order and without the repeat create a context whose stored policy holds
+/// them sorted.
+#[tokio::test]
+async fn create_rejects_threshold_with_repeated_signer() {
+    let manager = new_manager();
+    let threshold = |signers: Vec<DID>| ContextParams {
+        governance: GovernanceModelConfig::Threshold {
+            signers,
+            threshold: 1,
+            voting_window_secs: 86_400,
+        },
+        ..params_with_ceiling(vec![
+            Capability::MessagesRead,
+            Capability::GovernancePropose,
+            Capability::GovernanceVote,
+        ])
+    };
+    let bob = DID::from("did:dht:z6MkBob");
+
+    let repeated = manager
+        .create_context(
+            "ctx-repeated-signer".into(),
+            threshold(vec![bob.clone(), alice(), bob.clone()]),
+            alice(),
+            None,
+            Vec::new(),
+        )
+        .await;
+    let err = repeated.expect_err("a repeated signer must be refused");
+    assert!(err.to_string().contains("more than once"), "{err}");
+    assert!(matches!(
+        manager
+            .read_context_state_checked("ctx-repeated-signer")
+            .await,
+        Ok(None)
+    ));
+
+    let handle = manager
+        .create_context(
+            "ctx-sorted-signers".into(),
+            threshold(vec![bob.clone(), alice()]),
+            alice(),
+            None,
+            Vec::new(),
+        )
+        .await
+        .expect("distinct signers create");
+    assert_eq!(
+        handle.params().governance.signers(),
+        [alice(), bob].as_slice()
     );
 }

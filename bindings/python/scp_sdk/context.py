@@ -10,7 +10,15 @@ Typical call-sites shape::
 
     with SCP(storage={"type": "in_memory"}) as scp:
         identity = await scp.identity_create(CustodyType.ENCRYPTED_FILE)
-        ctx = await scp.context_create(identity.did, {"ceiling": ["core:send_message"]})
+        ctx = await scp.context_create(
+            identity.did,
+            {
+                "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
+                "ceiling": ["core:send_message"],
+            },
+        )
         await scp.context_send(ctx, identity.did, b"hello")
 
 Data classes (:class:`AssetEntry`, :class:`BatchPublishResult`,
@@ -680,7 +688,7 @@ def metadata_record_from_json(json_str: str) -> dict[str, Any]:
     return json.loads(validated)
 
 
-def template_get_params(template_id: str) -> dict[str, Any]:
+def template_get_params(template_id: str, creator_did: str, epoch_retention: int) -> dict[str, Any]:
     """Get the canonical ContextParams for a well-known template (spec section 5.12.1).
 
     Args:
@@ -688,16 +696,24 @@ def template_get_params(template_id: str) -> dict[str, Any]:
             ``Coordination``, ``GroupDiscussion``, ``PublicBroadcast``,
             ``GatedBroadcast``, ``scp:template/outlet-interface``,
             ``PaidService``, ``PaidBroadcast``, ``HandleRegistry``.
+        creator_did: The DID creating the context. A template's governance is
+            ``SingleAdmin`` with the creator as admin (spec 05 §5.13.3).
+        epoch_retention: How many epochs the context keeps (spec 05 §5.16.2
+            item 11), the one member a template leaves to the creator; an
+            ``int`` from 1 to 4294967295.
 
     Returns:
-        ContextParams as a dict.
+        ContextParams as a dict. It holds no ``context_metadata_key``: the
+        creator draws the key when it creates the context.
 
     Raises:
-        ValidationError: If the template ID is not recognized.
+        ValidationError: If the template ID is not recognized,
+            ``creator_did`` is not a valid DID, or ``epoch_retention`` is
+            out of range (``SCP-VALID-7000``).
     """
     _scp_core = _bridge()
 
-    result = _scp_core.template_get_params(template_id)
+    result = _scp_core.template_get_params(template_id, creator_did, epoch_retention)
     return json.loads(result)
 
 

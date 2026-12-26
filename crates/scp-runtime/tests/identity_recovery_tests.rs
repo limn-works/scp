@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use scp_did::DID;
+use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::crypto::hpke::p256::P256Point;
 use scp_runtime_core::identity::recovery::*;
 use std::collections::HashSet;
@@ -129,19 +130,21 @@ async fn setup_context_with_members(
 ) {
     use scp_protocol::context::ContextParams;
     use scp_protocol::context::membership::KeyPackage;
-    use scp_protocol::context::params::{ContextMode, GovernanceModel};
+    use scp_protocol::context::params::ContextMode;
     use scp_protocol::context::roles::Capability;
 
     let params = ContextParams {
         mode: ContextMode::Encrypted,
-        governance: GovernanceModel::SingleAdmin,
+        governance: GovernanceModelConfig::SingleAdmin {
+            admin_did: creator_did.clone(),
+        },
         // Include role:assign capability so the admin can add members.
         ceiling: vec![
             Capability::new("messages:read").expect("known capability"),
             Capability::new("messages:write").expect("known capability"),
             Capability::new("role:assign").expect("known capability"),
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test()
     };
 
     // Create the context. This registers it in the manager.
@@ -160,7 +163,7 @@ async fn setup_context_with_members(
     for member_did in additional_members {
         let kp = KeyPackage::mock((*member_did).clone());
         manager
-            .join_context(&handle, kp, None, None)
+            .join_context(handle.context_id(), kp, None, None)
             .await
             .expect("failed to join test member");
     }

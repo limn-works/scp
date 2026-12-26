@@ -50,6 +50,12 @@ use scp_sqlite_pools::ConnectionFence;
 use crate::config::{DhtMode, IdentitySource, NatSlot, Node, NodeConfig, Reach, TlsMode};
 use crate::{ApplicationNode, NodeError, PublicSurface, projection};
 
+/// The site context's `epoch_retention` (spec 05 §5.16.2 item 11). The node
+/// creates the site alone, so it fixes the value: 8, the value spec 05's own
+/// `ContextParams` example uses, above the 2 past epochs the shipped MLS
+/// configuration keeps.
+const SITE_EPOCH_RETENTION: std::num::NonZeroU32 = std::num::NonZeroU32::MIN.saturating_add(7);
+
 /// A single static asset to publish: HTTP path, content type, and body bytes.
 ///
 /// `path` is a site-absolute path such as `/index.html`; `content_type` is the
@@ -553,9 +559,8 @@ impl SelfHostDeployer {
             .map_err(|e| SelfHostError::RegisterContext(e.to_string()))?;
             let context_params = scp_core::context::ContextParams {
                 mode: scp_core::context::params::ContextMode::Broadcast,
-                // Broadcast contexts only support `MemoryScope::Full`; the default
-                // scope is `Ephemeral`, which `create_context` rejects for
-                // broadcast mode.
+                // Broadcast contexts only support `MemoryScope::Full`;
+                // `create_context` rejects any other scope for broadcast mode.
                 memory_scope: scp_core::context::params::MemoryScope::Full,
                 // A create must declare a non-empty ceiling (construction.md M2);
                 // the site's author publishes content and its subscribers read
@@ -564,7 +569,45 @@ impl SelfHostDeployer {
                     scp_core::context::roles::Capability::MessagesRead,
                     scp_core::context::roles::Capability::MessagesWrite,
                 ],
-                ..Default::default()
+                ceiling_policy: scp_protocol::context::params::CeilingPolicy::Immutable,
+                promotion_policy: scp_protocol::context::params::PromotionPolicy::NoPromotion,
+                roles: Vec::new(),
+                outlets: Vec::new(),
+                ttl: None,
+                // Spec 05 §5.13.3: at creation the admin is the creator.
+                governance: scp_protocol::context::governance::GovernanceModelConfig::SingleAdmin {
+                    admin_did: author_did.clone(),
+                },
+                template_id: None,
+                economic_policy: None,
+                metadata_visibility: scp_protocol::context::params::MetadataVisibilityPolicy::default(),
+                projection_policy: None,
+                max_chain_depth: None,
+                max_nesting_depth: None,
+                session_cap: None,
+                counterparty_policy: scp_protocol::provenance::CounterpartyPolicy::default(),
+                participation_requirements: Vec::new(),
+                capability_requirements: scp_protocol::trust::CapabilityRequirements::default(),
+                min_protocol_version: None,
+                consequence_rules: Vec::new(),
+                allow_automatic_access_revocation: false,
+                stream_window_default: scp_protocol::context::params::default_stream_window_default(),
+                stream_credit_stall_secs: scp_protocol::context::params::default_stream_credit_stall_secs(),
+                stream_cancel_ack_secs: scp_protocol::context::params::default_stream_cancel_ack_secs(),
+                stream_ucan_recheck_secs: scp_protocol::context::params::default_stream_ucan_recheck_secs(),
+                max_concurrent_inbound_streams_per_invoker: scp_protocol::context::params::default_max_concurrent_inbound_streams_per_invoker(),
+                max_concurrent_inbound_streams_per_origin_invoker: scp_protocol::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
+                max_concurrent_inbound_streams_per_outlet: scp_protocol::context::params::default_max_concurrent_inbound_streams_per_outlet(),
+                pseudonym_rotation: None,
+                outlet_registration_policy: scp_protocol::context::outlets::OutletRegistrationPolicy::empty(),
+                extensions: Vec::new(),
+                stream_seal_idle_secs: scp_protocol::context::params::default_stream_seal_idle_secs(),
+                stream_max_duration_secs: scp_protocol::context::params::default_stream_max_duration_secs(),
+                epoch_retention: SITE_EPOCH_RETENTION,
+                // The creator draws the key (spec 05 §5.12.3).
+                context_metadata_key: scp_protocol::context::params::ContextMetadataKey::random(),
+                predecessor_root: None,
+                parents: Vec::new(),
             };
             // The node's own relay hosts the site's context (§5.12.3.1): the
             // public URL it publishes in its DID document, not the loopback

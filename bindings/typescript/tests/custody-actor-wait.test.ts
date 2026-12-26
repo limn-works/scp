@@ -187,7 +187,13 @@ suite.describe("callback custody under a concurrent actor wait", (addon) => {
         const sent = bob.testingCaptureContextSends(bobId.did);
 
         // Bob creates X and adds Alice; her join opens the Welcome through her host.
-        const params = { ceiling: CEILING, mode: "Encrypted", governance: "single_admin" };
+        const params = {
+          ceiling: CEILING,
+          mode: "Encrypted",
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+        };
         const bobCtx = await bob.contextCreate(bobId, JSON.stringify(params));
         // What Bob published before Alice's epoch never reaches her.
         sent.take();

@@ -2,7 +2,7 @@
 //!
 //! The invitation bundle is the single-delivery package that enables
 //! zero-roundtrip context joining: it carries the MLS Welcome, the invitee's
-//! context-specific key material, the **full genesis [`ContextParams`]** the
+//! context-specific key material, the **full genesis [`ContextParams`](super::params::ContextParams)** the
 //! joiner installs authority from, and a visibility-filtered
 //! [`MetadataSnapshot`] view — all under one creator signature.
 //!
@@ -55,7 +55,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use scp_did::DID;
 
 use super::metadata::{Ed25519Signature, MetadataSnapshot};
-use super::params::ContextParams;
+use super::params::{ContextParams, GenesisParams, GovernedParams, PublicGovernanceModel};
 use super::roles::CapabilityCeiling;
 use crate::crypto::canonical::{CanonicalField, canonical_hash};
 
@@ -202,7 +202,7 @@ impl fmt::Debug for InvitationKeyMaterial {
 /// `Debug` is derived: `key_material` self-redacts, `welcome_message` /
 /// `signature` are transport ciphertext / a public signature, so no raw secret
 /// is printed.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvitationBundle {
     /// The context being invited to.
     pub context_id: String,
@@ -215,9 +215,16 @@ pub struct InvitationBundle {
     pub welcome_message: Vec<u8>,
     /// Context-specific key material for the invitee.
     pub key_material: InvitationKeyMaterial,
-    /// The **full genesis** [`ContextParams`] the joiner installs authority
-    /// from — the authenticated authority source.
-    pub context_params: ContextParams,
+    /// The **full genesis** parameters the joiner installs authority from —
+    /// the authenticated authority source — as the bytes `c` the creator
+    /// wrote (spec 05 §5.12.3.5). A joiner reads them with
+    /// [`GenesisParams::from_wire`] and hashes the bytes it received.
+    pub context_params: GenesisParams,
+    /// The values governance changed since genesis, in effect when the
+    /// inviter built the bundle: `c` never changes, so these travel beside
+    /// it (spec 05 §5.12.3.1) and the joiner applies them to the parameters
+    /// `c` holds ([`Self::params`]).
+    pub governed: GovernedParams,
     /// Visibility-filtered VIEW for auto-accept policy evaluation and display.
     /// Its structural fields MUST agree with `context_params`.
     pub metadata_snapshot: MetadataSnapshot,
@@ -238,7 +245,8 @@ impl InvitationBundle {
     ///   || relay_urls_hash                          // SHA-256(JCS(relay_urls))
     ///   || welcome_message_hash                     // SHA-256(JCS(welcome_message))
     ///   || key_material_hash                        // SHA-256(JCS(key_material))
-    ///   || genesis_params_hash                      // SHA-256(JCS(context_params))
+    ///   || genesis_params_hash                      // SHA-256(c), params_hash
+    ///   || governed_hash                            // SHA-256(JCS(governed))
     ///   || metadata_snapshot_hash                   // SHA-256(JCS(metadata_snapshot))
     /// )
     /// ```
@@ -247,7 +255,10 @@ impl InvitationBundle {
     /// `creator_did` are length-prefixed per §9.5.1 (4-byte big-endian length +
     /// UTF-8 bytes); each `_hash` is a fixed 32-byte SHA-256 of the field's JCS
     /// encoding, inserted raw (a fixed-width value carries no length prefix,
-    /// §9.5.1). `genesis_params_hash` binds the complete genesis `ContextParams`.
+    /// §9.5.1). `genesis_params_hash` is `params_hash`, SHA-256 of the bundle's
+    /// bytes `c` (spec 05 §5.16.6 check 1), so it binds the complete genesis
+    /// parameters without re-encoding them. `governed_hash` binds the
+    /// governed values the joiner applies to them.
     ///
     /// Returns a [`Result`] because JCS serialization is fallible; the pure-hash
     /// signature the spec writes (`SHA-256(...)`) is recovered on the `Ok` path.
@@ -259,13 +270,12 @@ impl InvitationBundle {
     /// be canonically (JCS) serialized or the canonical hash construction
     /// rejects an over-length field.
     pub fn invitation_bundle_signing_hash(&self) -> Result<[u8; 32], InvitationBundleError> {
-        let relay_urls_hash = jcs_sha256(&self.relay_urls, crate::jcs::IntegerBound::Exact)?;
-        let welcome_message_hash =
-            jcs_sha256(&self.welcome_message, crate::jcs::IntegerBound::Exact)?;
+        let relay_urls_hash = jcs_sha256(&self.relay_urls)?;
+        let welcome_message_hash = jcs_sha256(&self.welcome_message)?;
         let key_material_hash = self.key_material.jcs_sha256();
-        let genesis_params_hash = jcs_sha256(&self.context_params, crate::jcs::IntegerBound::Safe)?;
-        let metadata_snapshot_hash =
-            jcs_sha256(&self.metadata_snapshot, crate::jcs::IntegerBound::Exact)?;
+        let genesis_params_hash = self.context_params.params_hash();
+        let governed_hash = jcs_sha256(&self.governed)?;
+        let metadata_snapshot_hash = jcs_sha256(&self.metadata_snapshot)?;
 
         let creator_did: &str = &self.creator_did;
         canonical_hash(
@@ -277,10 +287,22 @@ impl InvitationBundle {
                 CanonicalField::Fixed32(&welcome_message_hash),
                 CanonicalField::Fixed32(&key_material_hash),
                 CanonicalField::Fixed32(&genesis_params_hash),
+                CanonicalField::Fixed32(&governed_hash),
                 CanonicalField::Fixed32(&metadata_snapshot_hash),
             ],
         )
         .map_err(|e| InvitationBundleError::Canonicalization(e.to_string()))
+    }
+
+    /// The context's parameters in effect when the bundle was built: the
+    /// genesis parameters `c` holds with [`Self::governed`] applied. The
+    /// joiner enforces these, and [`Self::verify_structural_consistency`]
+    /// compares the snapshot's structural view with them.
+    #[must_use]
+    pub fn params(&self) -> ContextParams {
+        let mut params = self.context_params.params().clone();
+        self.governed.apply_to(&mut params);
+        params
     }
 
     /// Stores the creator's Ed25519 signature over
@@ -329,7 +351,8 @@ impl InvitationBundle {
 
     /// In-bundle **structural-consistency** check (spec §5.12.3.1 validation
     /// step 2): every field of `metadata_snapshot.structural` must agree with
-    /// the corresponding field of the signed `context_params`.
+    /// the corresponding field of [`Self::params`], the signed genesis
+    /// parameters with the signed governed values applied.
     ///
     /// Both are inside the same creator signature, so a divergence is a signed
     /// self-contradiction — it lets a creator display benign structural values
@@ -342,9 +365,12 @@ impl InvitationBundle {
     /// fields are compared for exact equality. The `0xFF02` cross-check against
     /// the joined MLS group (§5.13.3) is a separate, runtime-layer step.
     ///
+    /// The key material's `context_metadata_key` must equal the one `c`
+    /// holds.
+    ///
     /// Note: fields that exist only in `context_params` and have no
-    /// `structural` counterpart — notably `consequence_rules` /
-    /// `consequence_config`, `economic_policy` detail, `outlets` — cannot diverge
+    /// `structural` counterpart — notably `consequence_rules`,
+    /// `allow_automatic_access_revocation`, `economic_policy` detail, `outlets` — cannot diverge
     /// in this VIEW and are therefore not checked here; they are authenticated
     /// solely by the bundle signature over `genesis_params_hash`.
     ///
@@ -354,7 +380,8 @@ impl InvitationBundle {
     /// first field that diverges.
     pub fn verify_structural_consistency(&self) -> Result<(), InvitationBundleError> {
         let s = &self.metadata_snapshot.structural;
-        let p = &self.context_params;
+        let params = self.params();
+        let p = &params;
 
         let inconsistent = |field: &str| {
             Err(InvitationBundleError::StructuralInconsistency {
@@ -378,7 +405,7 @@ impl InvitationBundle {
         if roles_key(&s.roles) != roles_key(&p.roles) {
             return inconsistent("roles");
         }
-        if s.governance != p.governance {
+        if s.governance != PublicGovernanceModel::from(&p.governance) {
             return inconsistent("governance");
         }
         // `structural.ttl` is seconds; `params.ttl` is a `Duration`.
@@ -396,6 +423,18 @@ impl InvitationBundle {
         }
         if s.visibility_policy != p.metadata_visibility {
             return inconsistent("visibility_policy");
+        }
+        // The key material's metadata key is a second copy of the key `c`
+        // holds (spec 05 §5.12.3.5 `context_metadata_key`): a bundle whose two
+        // copies differ would route the joiner's metadata under a key no other
+        // member holds.
+        let same_key: bool = subtle::ConstantTimeEq::ct_eq(
+            self.key_material.context_metadata_key.as_slice(),
+            p.context_metadata_key.as_bytes().as_slice(),
+        )
+        .into();
+        if !same_key {
+            return inconsistent("context_metadata_key");
         }
         Ok(())
     }
@@ -496,8 +535,8 @@ impl JoinResponse {
     /// canonically (JCS) serialized or the hash construction rejects an
     /// over-length field.
     pub fn join_response_signing_hash(&self) -> Result<[u8; 32], InvitationBundleError> {
-        let mls_commit_hash = jcs_sha256(&self.mls_commit, crate::jcs::IntegerBound::Exact)?;
-        let sender_key_hash = jcs_sha256(&self.sender_key, crate::jcs::IntegerBound::Exact)?;
+        let mls_commit_hash = jcs_sha256(&self.mls_commit)?;
+        let sender_key_hash = jcs_sha256(&self.sender_key)?;
 
         let joiner_did: &str = &self.joiner_did;
         canonical_hash(
@@ -597,15 +636,12 @@ impl std::io::Write for ByteCounter {
 /// Computes `SHA-256(RFC-8785-JCS(value))` — the per-field hash used in the
 /// signature preimage. Mirrors the §5.13.3 `0xFF02` extension's `jcs_sha256`.
 ///
-/// `bound` is the integer range of the field's spec row: `Safe` for the
-/// genesis `ContextParams` (`05-contexts.md` §5.12.3.5 general rule 3), and
-/// `Exact` for the other fields, whose rows name no narrower bound.
-fn jcs_sha256<T: Serialize>(
-    value: &T,
-    bound: crate::jcs::IntegerBound,
-) -> Result<[u8; 32], InvitationBundleError> {
-    let bytes =
-        crate::jcs::to_vec(value, bound).map_err(InvitationBundleError::Canonicalization)?;
+/// Every field it hashes is held to the `Exact` integer range, because their
+/// rows name no narrower bound; the genesis parameters enter the preimage as
+/// SHA-256 of their bytes `c`, which `from_wire` holds to general rule 3.
+fn jcs_sha256<T: Serialize>(value: &T) -> Result<[u8; 32], InvitationBundleError> {
+    let bytes = crate::jcs::to_vec(value, crate::jcs::IntegerBound::Exact)
+        .map_err(InvitationBundleError::Canonicalization)?;
     Ok(Sha256::digest(&bytes).into())
 }
 
@@ -643,9 +679,10 @@ mod tests {
 
     use super::*;
     use crate::context::metadata::{OperationalMetadata, StructuralMetadata};
+    use crate::context::params::ContextParams;
     use crate::context::params::{
-        CeilingPolicy, ContextMode, GovernanceModel, MemoryScope, MetadataVisibilityPolicy,
-        PromotionPolicy, TemplateId,
+        CeilingPolicy, ContextMode, MemoryScope, MetadataVisibilityPolicy, PromotionPolicy,
+        TemplateId,
     };
     use crate::context::roles::Capability;
 
@@ -663,9 +700,12 @@ mod tests {
             roles: Vec::new(),
             ttl: Some(Duration::from_mins(5)),
             memory_scope: MemoryScope::Ephemeral,
-            governance: GovernanceModel::SingleAdmin,
+            governance: crate::context::governance::GovernanceModelConfig::SingleAdmin {
+                admin_did: DID::from("did:dht:z6MkAdmin"),
+            },
             template_id: Some(TemplateId::BilateralEphemeral),
-            ..ContextParams::default()
+            context_metadata_key: crate::context::params::ContextMetadataKey::from_bytes([7u8; 32]),
+            ..ContextParams::for_test()
         }
     }
 
@@ -676,7 +716,7 @@ mod tests {
             ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
             ceiling_policy: CeilingPolicy::Immutable,
             roles: Vec::new(),
-            governance: GovernanceModel::SingleAdmin,
+            governance: PublicGovernanceModel::SingleAdmin,
             ttl: Some(300),
             promotion_policy: PromotionPolicy::NoPromotion,
             memory_scope: MemoryScope::Ephemeral,
@@ -711,7 +751,8 @@ mod tests {
                 context_metadata_key: [7u8; 32],
                 sender_key_seed: Some(vec![9, 9, 9, 9]),
             },
-            context_params: fixture_params(),
+            context_params: GenesisParams::encode(&fixture_params()).unwrap(),
+            governed: GovernedParams::of(&fixture_params()),
             metadata_snapshot: fixture_snapshot(),
             signature: vec![0u8; 64],
         }
@@ -729,6 +770,70 @@ mod tests {
     }
 
     // -- KAT: pinned signing-hash digests (cross-implementation anchor) --------
+
+    /// The bundle's `genesis_params_hash` is `params_hash`, SHA-256 of the
+    /// bytes `c` it stores, and its wire form carries `c` byte for byte, so
+    /// a joiner hashes what the creator wrote (spec 05 §5.16.6 check 1).
+    #[test]
+    fn invitation_bundle_params_hash_is_sha256_of_stored_c() {
+        let bundle = fixture_bundle();
+        let c = fixture_params().to_wire().unwrap();
+        assert_eq!(bundle.context_params.c(), c.as_slice());
+        let expected: [u8; 32] = Sha256::digest(&c).into();
+        assert_eq!(bundle.context_params.params_hash(), expected);
+        let back = InvitationBundle::from_wire_bytes(&bundle.to_wire_bytes().unwrap()).unwrap();
+        assert_eq!(back.context_params.c(), c.as_slice());
+        assert_eq!(
+            back.invitation_bundle_signing_hash().unwrap(),
+            bundle.invitation_bundle_signing_hash().unwrap()
+        );
+        // A bundle whose `c` fails `from_wire` does not decode: one byte of
+        // `c` changed inside the wire form is refused, never re-encoded.
+        let mut corrupted = bundle.to_wire_bytes().unwrap().to_vec();
+        let at = corrupted
+            .windows(c.len())
+            .position(|w| w == c.as_slice())
+            .unwrap();
+        corrupted[at + 1] = b' ';
+        assert!(InvitationBundle::from_wire_bytes(&corrupted).is_err());
+    }
+
+    /// A joiner reads the bundle's `c` with `GenesisParams::from_wire`, so a
+    /// bundle whose `c` carries a `Threshold` policy that breaks the signer
+    /// rule (spec 05 §5.13.3) does not decode: no join builds authority from
+    /// it.
+    #[test]
+    fn bundle_whose_c_breaks_the_signer_rule_does_not_decode() {
+        let (low, high) = ("did:dht:z6MkSignerA", "did:dht:z6MkSignerB");
+        let params = ContextParams {
+            governance: crate::context::governance::GovernanceModelConfig::Threshold {
+                signers: vec![DID::from(low), DID::from(high)],
+                threshold: 1,
+                voting_window_secs: 86_400,
+            },
+            ..fixture_params()
+        };
+        let mut bundle = fixture_bundle();
+        bundle.context_params = GenesisParams::encode(&params).unwrap();
+        let c = String::from_utf8(bundle.context_params.c().to_vec()).unwrap();
+        let wire = bundle.to_wire_bytes().unwrap().to_vec();
+        let pair = format!(r#""{low}","{high}""#);
+        assert!(c.contains(&pair), "{c}");
+        for (bad, says) in [
+            (format!(r#""{high}","{low}""#), "ascending"),
+            (format!(r#""{low}","{low}""#), "more than once"),
+        ] {
+            let bad_c = c.replace(&pair, &bad);
+            let at = wire
+                .windows(c.len())
+                .position(|w| w == c.as_bytes())
+                .unwrap();
+            let mut spliced = wire.clone();
+            spliced[at..at + c.len()].copy_from_slice(bad_c.as_bytes());
+            let err = InvitationBundle::from_wire_bytes(&spliced).unwrap_err();
+            assert!(err.to_string().contains(says), "{says}: {err}");
+        }
+    }
 
     #[test]
     fn kat_invitation_bundle_signing_hash() {
@@ -754,10 +859,97 @@ mod tests {
         // Regenerated again when `ContextParams` gained `pseudonym_rotation`
         // (spec 09 §9.10.4.1): the absent policy serializes as `null` under
         // its JCS key and is folded into the genesis params hash.
+        // Regenerated again when `ContextParams` lost `discoverable`,
+        // `incomplete_verification_policy`, `migration_source`,
+        // `consequence_config` and `sybil_policy` and carried
+        // `allow_automatic_access_revocation` as its own member (spec 05
+        // §5.12.3.5).
+        // Regenerated again when `ContextParams` gained
+        // `outlet_registration_policy`, `extensions`, `stream_seal_idle_secs`,
+        // `stream_max_duration_secs`, `epoch_retention`,
+        // `context_metadata_key`, `predecessor_root` and `parents` (spec 05
+        // §5.12.3.5).
+        // Regenerated again when `genesis_params_hash` became `params_hash`,
+        // SHA-256 of the stored bytes `c` (spec 05 §5.16.6 check 1), in place
+        // of the hash of a re-encoded value, and the fixture's `c` took the
+        // key-material key so the two copies agree.
+        // Regenerated again when the bundle gained `governed`, the values
+        // governance changed since genesis, bound by `governed_hash` (spec 05
+        // §5.12.3.1).
         assert_eq!(
             hex::encode(hash),
-            "e5c15039ac377c209fd280754987efd5d1370a1c0f8fdc4ec223ce208f6a3f52",
+            "8ff7f2bd767734564acab5373877b5a770af9e64ff42ec1a5b60b4597ec3025c",
             "invitation bundle signing-hash KAT"
+        );
+    }
+
+    /// The signing hash binds `governed`: a bundle whose governed values
+    /// change after signing fails its signature check, so an inviter's relay
+    /// cannot hand a joiner a TTL or memory scope the inviter did not sign.
+    #[test]
+    fn bundle_verify_rejects_governed_values_changed_after_signing() {
+        let sk = signing_key(5);
+        let vk = sk.verifying_key();
+        let mut bundle = fixture_bundle();
+        bundle.sign(&sk).unwrap();
+        assert!(bundle.verify(&vk).is_ok());
+        let tampered = [
+            GovernedParams {
+                ttl: None,
+                ..bundle.governed
+            },
+            GovernedParams {
+                memory_scope: MemoryScope::Full,
+                ..bundle.governed
+            },
+            GovernedParams {
+                pseudonym_rotation: Some(crate::context::params::PseudonymRotationPolicy {
+                    interval_secs: Some(3600),
+                    on_membership_change: false,
+                }),
+                ..bundle.governed
+            },
+        ];
+        for governed in tampered {
+            assert_ne!(governed, bundle.governed);
+            let mut changed = bundle.clone();
+            changed.governed = governed;
+            assert_eq!(
+                changed.verify(&vk),
+                Err(InvitationBundleError::SignatureInvalid),
+                "{governed:?}"
+            );
+        }
+    }
+
+    /// `params` is the genesis parameters with the governed values applied,
+    /// and the structural check compares the snapshot with that value: a
+    /// promoted context's snapshot, with no TTL and full memory, is
+    /// consistent, and the genesis TTL in its place is not.
+    #[test]
+    fn bundle_params_apply_the_governed_values_the_snapshot_reads() {
+        let mut bundle = fixture_bundle();
+        let genesis = bundle.context_params.params().clone();
+        assert!(genesis.ttl.is_some(), "the fixture is created with a TTL");
+        bundle.governed = GovernedParams {
+            memory_scope: MemoryScope::Full,
+            ttl: None,
+            ..bundle.governed
+        };
+        bundle.metadata_snapshot.structural.ttl = None;
+        bundle.metadata_snapshot.structural.memory_scope = MemoryScope::Full;
+        let params = bundle.params();
+        assert_eq!(params.ttl, None);
+        assert_eq!(params.memory_scope, MemoryScope::Full);
+        assert_eq!(params.ceiling, genesis.ceiling);
+        assert!(bundle.verify_structural_consistency().is_ok());
+
+        bundle.metadata_snapshot.structural.ttl = genesis.ttl.map(|d| d.as_secs());
+        assert_eq!(
+            bundle.verify_structural_consistency(),
+            Err(InvitationBundleError::StructuralInconsistency {
+                field: "ttl".to_owned()
+            })
         );
     }
 
@@ -838,9 +1030,12 @@ mod tests {
         let vk = sk.verifying_key();
         let mut bundle = fixture_bundle();
         bundle.sign(&sk).unwrap();
-        bundle.context_params.governance = GovernanceModel::Majority {
-            eligible_voters: vec![DID::from("did:dht:z6MkX")],
+        let mut tampered = bundle.context_params.params().clone();
+        tampered.governance = crate::context::governance::GovernanceModelConfig::Majority {
+            voting_window_secs: 86_400,
+            min_participation_bps: 5_000,
         };
+        bundle.context_params = GenesisParams::encode(&tampered).unwrap();
         assert!(matches!(
             bundle.verify(&vk),
             Err(InvitationBundleError::SignatureInvalid)
@@ -875,8 +1070,8 @@ mod tests {
     #[test]
     fn structural_consistency_rejects_governance() {
         let mut bundle = fixture_bundle();
-        bundle.metadata_snapshot.structural.governance = GovernanceModel::Unanimity {
-            eligible_voters: vec![DID::from("did:dht:z6MkX")],
+        bundle.metadata_snapshot.structural.governance = PublicGovernanceModel::Unanimity {
+            voting_window_secs: 172_800,
         };
         assert!(matches!(
             bundle.verify_structural_consistency(),
@@ -901,6 +1096,17 @@ mod tests {
         assert!(matches!(
             bundle.verify_structural_consistency(),
             Err(InvitationBundleError::StructuralInconsistency { field }) if field == "ceiling_policy"
+        ));
+    }
+
+    #[test]
+    fn structural_consistency_rejects_a_key_material_key_other_than_cs() {
+        let mut bundle = fixture_bundle();
+        bundle.key_material.context_metadata_key = [8u8; 32];
+        assert!(matches!(
+            bundle.verify_structural_consistency(),
+            Err(InvitationBundleError::StructuralInconsistency { field })
+                if field == "context_metadata_key"
         ));
     }
 
@@ -1025,7 +1231,7 @@ mod tests {
                 };
                 assert_eq!(
                     km.jcs_sha256(),
-                    jcs_sha256(&km, crate::jcs::IntegerBound::Exact).unwrap(),
+                    jcs_sha256(&km).unwrap(),
                     "key byte {edge}, seed {:?}",
                     seed.as_ref().map(Vec::len)
                 );
@@ -1046,24 +1252,12 @@ mod tests {
                 &[
                     CanonicalField::VarBytes(bundle.context_id.as_bytes()),
                     CanonicalField::VarBytes(creator_did.as_bytes()),
-                    CanonicalField::Fixed32(
-                        &jcs_sha256(&bundle.relay_urls, crate::jcs::IntegerBound::Exact).unwrap(),
-                    ),
-                    CanonicalField::Fixed32(
-                        &jcs_sha256(&bundle.welcome_message, crate::jcs::IntegerBound::Exact)
-                            .unwrap(),
-                    ),
-                    CanonicalField::Fixed32(
-                        &jcs_sha256(&bundle.key_material, crate::jcs::IntegerBound::Exact).unwrap(),
-                    ),
-                    CanonicalField::Fixed32(
-                        &jcs_sha256(&bundle.context_params, crate::jcs::IntegerBound::Safe)
-                            .unwrap(),
-                    ),
-                    CanonicalField::Fixed32(
-                        &jcs_sha256(&bundle.metadata_snapshot, crate::jcs::IntegerBound::Exact)
-                            .unwrap(),
-                    ),
+                    CanonicalField::Fixed32(&jcs_sha256(&bundle.relay_urls).unwrap()),
+                    CanonicalField::Fixed32(&jcs_sha256(&bundle.welcome_message).unwrap()),
+                    CanonicalField::Fixed32(&jcs_sha256(&bundle.key_material).unwrap()),
+                    CanonicalField::Fixed32(&Sha256::digest(bundle.context_params.c()).into()),
+                    CanonicalField::Fixed32(&jcs_sha256(&bundle.governed).unwrap()),
+                    CanonicalField::Fixed32(&jcs_sha256(&bundle.metadata_snapshot).unwrap()),
                 ],
             )
             .unwrap();

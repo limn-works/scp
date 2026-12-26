@@ -9,6 +9,7 @@ Requires a built native extension (``maturin develop --release``).
 import asyncio
 
 from scp_sdk import SCP
+from scp_sdk.outlets import OutletRegistrationPolicy
 from scp_sdk.types import Capability, CustodyType, MemoryScope
 
 
@@ -37,7 +38,9 @@ async def main() -> None:
                     Capability.MEMBER_INVITE.value,
                 ],
                 "memory_scope": MemoryScope.EPHEMERAL.value,
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
                 "mode": "broadcast",
                 "ttl": 300.0,
             },

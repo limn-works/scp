@@ -340,14 +340,29 @@ mod tests {
 
     // --- Helper constructors ---
 
+    /// The creator the template and governance fixtures name.
+    fn creator() -> DID {
+        DID::from("did:dht:z6MkTemplateCreator")
+    }
+
     fn bilateral_ephemeral_params(ttl: Duration) -> ContextParams {
-        let mut params = ContextParams::from_template(TemplateId::BilateralEphemeral);
+        let mut params = ContextParams::from_template(
+            TemplateId::BilateralEphemeral,
+            &creator(),
+            ContextParams::TEST_EPOCH_RETENTION,
+            ContextParams::TEST_METADATA_KEY,
+        );
         params.ttl = Some(ttl);
         params
     }
 
     fn bilateral_persistent_params() -> ContextParams {
-        ContextParams::from_template(TemplateId::BilateralPersistent)
+        ContextParams::from_template(
+            TemplateId::BilateralPersistent,
+            &creator(),
+            ContextParams::TEST_EPOCH_RETENTION,
+            ContextParams::TEST_METADATA_KEY,
+        )
     }
 
     fn alice() -> DID {
@@ -440,7 +455,7 @@ mod tests {
         // Explicit params (no template ID) -- no template check.
         let params = ContextParams {
             ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let mut tracker = RateLimitTracker::new();
         let result = evaluate_invitation(
@@ -477,7 +492,7 @@ mod tests {
                 pricing_formula: None,
                 payee: DID::from("did:dht:z6MkPayee"),
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let mut tracker = RateLimitTracker::new();
         let result = evaluate_invitation(
@@ -510,7 +525,7 @@ mod tests {
                 pricing_formula: None,
                 payee: DID::from("did:dht:z6MkPayee"),
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let spending = SpendingContext {
             has_spending_ucan: false,
@@ -548,7 +563,7 @@ mod tests {
                 pricing_formula: None,
                 payee: DID::from("did:dht:z6MkPayee"),
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let spending = SpendingContext {
             has_spending_ucan: true,
@@ -589,7 +604,7 @@ mod tests {
                 pricing_formula: None,
                 payee: DID::from("did:dht:z6MkPayee"),
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let spending = SpendingContext {
             has_spending_ucan: true,
@@ -637,7 +652,7 @@ mod tests {
             }),
             // Note: other fields don't match template, but template check will
             // fail first. We skip template check by setting template_id to None.
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         // Remove template_id to avoid template check failure
         let mut params_no_template = params;
@@ -937,7 +952,7 @@ mod tests {
         // Explicit params with no template -- auto-accept requires template match.
         let params = ContextParams {
             ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let policy = default_policy(); // Expects BilateralEphemeral
         let mut tracker = RateLimitTracker::new();
@@ -962,7 +977,12 @@ mod tests {
     fn outlet_capabilities_block_auto_accept() {
         // Coordination template includes OutletCallAll -- auto-accept should
         // not apply even if policy matches.
-        let mut params = ContextParams::from_template(TemplateId::Coordination);
+        let mut params = ContextParams::from_template(
+            TemplateId::Coordination,
+            &creator(),
+            ContextParams::TEST_EPOCH_RETENTION,
+            ContextParams::TEST_METADATA_KEY,
+        );
         params.ttl = Some(Duration::from_mins(5));
         let policy = AutoAcceptPolicy {
             template: TemplateId::Coordination,
@@ -1044,7 +1064,7 @@ mod tests {
                 pricing_formula: None,
                 payee: DID::from("did:dht:z6MkPayee"),
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let spending = SpendingContext {
             has_spending_ucan: true,

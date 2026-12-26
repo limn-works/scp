@@ -1761,9 +1761,9 @@ pub async fn execute_register_outlet(
     // registration `register_outlet` would have refused: a Query outlet
     // declaring a cost (§5.4.2), a malformed JSON Schema, a pair of schemas
     // under the §6.2/§9.2.1 specificity floor, or an operator DID that is not a
-    // DID. `state::validate_genesis_outlets` calls the same protocol function on
-    // the genesis declaration, so the two install paths admit exactly the same
-    // registrations (GitHub #2250).
+    // DID. `state::validate_outlet_registry_set` calls the same protocol
+    // function on imported and restored sets, so every install path admits
+    // exactly the same registrations (GitHub #2250).
     registration.validate_registrable().map_err(|e| {
         ContextError::InvalidState(format!(
             "outlet {:?} is not a registrable OutletRegistrationTerms: {e}",
@@ -3632,64 +3632,6 @@ pub async fn execute_modify_hard_rate_limit(
 }
 
 // ---------------------------------------------------------------------------
-// execute_modify_capability_requirements (per-action leaf helper)
-// ---------------------------------------------------------------------------
-
-/// Replace the context's live capability requirements (spec 07 §7.3.4.4).
-///
-/// The list is a Class-S governance field (ADR-049 §9), and the direction a
-/// failed persist leaves it in depends on the change:
-///
-/// - A replacement that only restricts admission
-///   ([`CapabilityRequirements::is_tightening_of`](scp_protocol::trust::CapabilityRequirements::is_tightening_of))
-///   commits keep-direction: on a persist failure the stricter list stays in
-///   force, because restoring the looser one is the unsafe direction.
-/// - Any other replacement, a mixed one included, commits restore-direction:
-///   on a persist failure the old list comes back, so a loosening never takes
-///   effect without being durable.
-///
-/// The replay marker is persisted fail-closed by the proposal executor around
-/// this leaf; the `GovernanceActionExecuted` leaf it appends records the
-/// change, so this leaf appends no event of its own.
-///
-/// # Errors
-///
-/// [`ContextError::ContextNotActive`] for a context that is not `Active`, or
-/// [`ContextError::PersistenceFailed`] when the persist fails.
-pub async fn execute_modify_capability_requirements(
-    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
-    deps: &ActorDeps,
-    context_id: &str,
-    requirements: &scp_protocol::trust::CapabilityRequirements,
-    meta: CommitMeta<'_>,
-) -> Result<(), ContextError> {
-    let CommitMeta {
-        pid: _,
-        actor_did: _,
-        timestamp_secs: _,
-    } = meta;
-    require_active(&cell.handle)?;
-    let replace = |mut view: scp_runtime_core::context::actor::class_s::ClassSMut| {
-        view.governance_class_s_mut().capability_requirements =
-            scp_runtime_core::context::state::Replicated::Live(requirements.clone());
-        Ok::<(), ContextError>(())
-    };
-    // A joiner awaiting the live list has no old list to tighten, so its
-    // first replacement commits restore-direction.
-    let tightens = match &cell.governance().class_s.capability_requirements {
-        scp_runtime_core::context::state::Replicated::Live(old) => {
-            requirements.is_tightening_of(old)
-        }
-        scp_runtime_core::context::state::Replicated::AwaitingReplication => false,
-    };
-    if tightens {
-        cell.commit_class_s_keep(deps, context_id, replace).await
-    } else {
-        cell.commit_class_s_restore(deps, context_id, replace).await
-    }
-}
-
-// ---------------------------------------------------------------------------
 // execute_modify_pseudonym_rotation_policy (per-action leaf helper)
 // ---------------------------------------------------------------------------
 
@@ -3821,11 +3763,7 @@ pub fn execute_propose_context_migration<'a>(
         let now = deps.clock.now_secs();
         let grace_period_end = now.saturating_add(grace_period_secs);
 
-        let mut dest_params = new_context_params.clone();
-        dest_params.migration_source = Some(scp_protocol::context::params::MigrationSource {
-            source_context_id: context_id.to_owned(),
-            proposal_id,
-        });
+        let dest_params = new_context_params.clone();
 
         // Reads via the cell's `Deref`; `transition_to` takes `&self`.
         require_active(&cell.handle)?;
@@ -4408,7 +4346,7 @@ fn actor_check_proposer_eligibility(
     now: u64,
     event_log: &dyn scp_runtime_core::context::builder::ContextEventLogProvider,
 ) -> Result<(), ContextError> {
-    use scp_protocol::context::params::GovernanceModel;
+    use scp_protocol::context::governance::GovernanceModelConfig;
     use scp_protocol::trust::participation::{compute_participation_record, meets_threshold};
 
     // Pending-removal defense-in-depth (read via the cell's `Deref`).
@@ -4425,7 +4363,7 @@ fn actor_check_proposer_eligibility(
     // SingleAdmin bypass: the sole authority is always eligible.
     if matches!(
         cell.handle.params().governance,
-        GovernanceModel::SingleAdmin
+        GovernanceModelConfig::SingleAdmin { .. }
     ) {
         return Ok(());
     }
@@ -4494,39 +4432,6 @@ fn actor_check_proposer_eligibility(
             "member participation below threshold — cannot propose governance actions (SCP-GOV-11020)"
                 .into(),
         ));
-    }
-
-    // Earned capacity enforcement (§9.3).
-    if let Some(sybil_policy) = cell.handle.params().sybil_policy.as_ref() {
-        let assessment = scp_runtime_core::context::shared::lifecycle::build_identity_assessment(
-            proposer_did,
-            cell.governance(),
-            now,
-        );
-        let (_level, capacity) =
-            scp_protocol::trust::sybil::evaluate_earned_capacity(&assessment, sybil_policy, now);
-
-        let window_secs = capacity.governance_proposal_window_secs;
-        let max_proposals = capacity.max_governance_proposals_per_window;
-        let window_start = now.saturating_sub(window_secs);
-
-        let mut view = cell.class_c_view();
-        let timestamps = view
-            .governance_class_c_mut()
-            .proposal_timestamps_mut()
-            .entry(proposer_did.to_string())
-            .or_default();
-
-        timestamps.retain(|&ts| ts > window_start);
-
-        #[allow(clippy::cast_possible_truncation)]
-        let recent_count = timestamps.len() as u32;
-        if recent_count >= max_proposals {
-            return Err(ContextError::PermissionDenied(format!(
-                "earned capacity limit reached: {recent_count}/{max_proposals} governance proposals \
-                 in {window_secs}s window (SCP-GOV-11030)"
-            )));
-        }
     }
 
     Ok(())
@@ -5185,7 +5090,6 @@ pub async fn dispatch_content_governance_action(
         | GovernanceAction::ProposeContextMigration { .. }
         | GovernanceAction::CancelContextMigration
         | GovernanceAction::ModifyHardRateLimit { .. }
-        | GovernanceAction::ModifyCapabilityRequirements { .. }
         | GovernanceAction::ModifyPseudonymRotationPolicy { .. } => {
             // ADR-049 §10 (round-9): these variants are routed by
             // `dispatch_governance_action` / `dispatch_context_governance_action`
@@ -5473,7 +5377,6 @@ pub async fn dispatch_context_governance_action(
         | GovernanceAction::ApproveSpend { .. }
         | GovernanceAction::LockEconomicPolicy
         | GovernanceAction::ModifyHardRateLimit { .. }
-        | GovernanceAction::ModifyCapabilityRequirements { .. }
         | GovernanceAction::ModifyPseudonymRotationPolicy { .. } => {
             // ADR-049 §10 (round-9): these variants are handled by the top-level
             // `dispatch_governance_action` and never reach this context-level
@@ -5732,21 +5635,6 @@ async fn dispatch_governance_action(
                 deps,
                 context_id,
                 new_config,
-                CommitMeta {
-                    pid,
-                    actor_did: actor,
-                    timestamp_secs: ts,
-                },
-            )
-            .await?;
-            Ok(GovernanceActionResult::Executed)
-        }
-        GovernanceAction::ModifyCapabilityRequirements { requirements } => {
-            execute_modify_capability_requirements(
-                cell,
-                deps,
-                context_id,
-                requirements,
                 CommitMeta {
                     pid,
                     actor_did: actor,
@@ -7245,15 +7133,16 @@ mod commit_broadcast_retry_tests {
             ADMIN,
             &scp_protocol::context::ContextParams {
                 ceiling: vec![scp_protocol::context::roles::Capability::GovernanceVote],
-                governance: scp_protocol::context::params::GovernanceModel::Threshold {
+                governance: scp_protocol::context::governance::GovernanceModelConfig::Threshold {
                     threshold: 2,
                     signers: vec![
                         DID(ADMIN.to_owned()),
                         DID(TARGET.to_owned()),
                         DID("did:dht:z6MkThirdSigner".to_owned()),
                     ],
+                    voting_window_secs: 86_400,
                 },
-                ..scp_protocol::context::ContextParams::default()
+                ..scp_protocol::context::ContextParams::for_test()
             },
             &scp_clock::SystemClock,
         )
@@ -7802,11 +7691,12 @@ mod commit_broadcast_retry_tests {
         let mut state = fresh_state();
         state.handle = scp_runtime_core::context::ContextHandle::new(
             ctx_hex(),
-            ContextParams {
+            scp_protocol::context::GenesisParams::encode(&ContextParams {
                 promotion_policy: PromotionPolicy::Promotable,
                 ttl: Some(std::time::Duration::from_secs(500)),
-                ..Default::default()
-            },
+                ..ContextParams::for_test()
+            })
+            .expect("genesis c"),
         );
         state
             .handle
@@ -7851,7 +7741,7 @@ mod commit_broadcast_retry_tests {
         use std::sync::{Arc, Mutex};
 
         use scp_did::DID;
-        use scp_protocol::context::params::GovernanceModel;
+        use scp_protocol::context::governance::GovernanceModelConfig;
         use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
         use scp_protocol::context::{ContextError, ContextParams, ContextState};
 
@@ -7874,10 +7764,11 @@ mod commit_broadcast_retry_tests {
             ]
         }
 
-        fn threshold() -> GovernanceModel {
-            GovernanceModel::Threshold {
+        fn threshold() -> GovernanceModelConfig {
+            GovernanceModelConfig::Threshold {
                 threshold: 1,
                 signers: vec![DID(ADMIN.to_owned())],
+                voting_window_secs: 86_400,
             }
         }
 
@@ -7907,7 +7798,7 @@ mod commit_broadcast_retry_tests {
         /// `full_ceiling()` and whose ceiling in effect is `in_effect`; ADMIN is
         /// the sole signer and admin, TARGET a member holding `target_role`.
         fn cell(
-            governance: GovernanceModel,
+            governance: GovernanceModelConfig,
             in_effect: Vec<Capability>,
             target_role: &str,
         ) -> ClassSCell {
@@ -7915,7 +7806,7 @@ mod commit_broadcast_retry_tests {
         }
 
         fn state(
-            governance: GovernanceModel,
+            governance: GovernanceModelConfig,
             in_effect: Vec<Capability>,
             target_role: &str,
         ) -> scp_runtime_core::context::actor::state::PerContextState {
@@ -7923,11 +7814,12 @@ mod commit_broadcast_retry_tests {
             let mut state = fresh_state();
             state.handle = ContextHandle::new(
                 ctx_hex(),
-                ContextParams {
+                scp_protocol::context::GenesisParams::encode(&ContextParams {
                     ceiling: full_ceiling(),
                     governance,
-                    ..ContextParams::default()
-                },
+                    ..ContextParams::for_test()
+                })
+                .expect("genesis c"),
             );
             state
                 .handle
@@ -7953,7 +7845,9 @@ mod commit_broadcast_retry_tests {
             state
                 .membership
                 .add_member(DID(TARGET.to_owned()), target_role.to_owned(), tokens);
-            if let GovernanceModel::Threshold { threshold, .. } = state.handle.params().governance {
+            if let GovernanceModelConfig::Threshold { threshold, .. } =
+                state.handle.params().governance
+            {
                 state.governance_mut().class_s.threshold_value = threshold;
             }
             state
@@ -8008,9 +7902,10 @@ mod commit_broadcast_retry_tests {
         #[tokio::test]
         async fn add_member_admits_named_signer_under_proposeless_ceiling() {
             let deps = deps().await;
-            let governance = GovernanceModel::Threshold {
+            let governance = GovernanceModelConfig::Threshold {
                 threshold: 1,
                 signers: vec![DID(ADMIN.to_owned()), DID(NEWCOMER.to_owned())],
+                voting_window_secs: 86_400,
             };
             let proposeless: Vec<Capability> = full_ceiling()
                 .into_iter()
@@ -8388,13 +8283,13 @@ mod commit_broadcast_retry_tests {
 
         use scp_crypto::{ScpSigner, SigAlg, SignError};
         use scp_did::DID;
+        use scp_protocol::context::governance::GovernanceModelConfig;
         use scp_protocol::context::governance::majority::MajorityVoteEngine;
         use scp_protocol::context::governance::multisig::ThresholdEngine;
         use scp_protocol::context::governance::{
             GovernanceAction, GovernanceEngine, GovernanceEvent, KeyResolver, ProposalId,
             ProposalStatus,
         };
-        use scp_protocol::context::params::GovernanceModel;
         use scp_protocol::context::roles::ContextRoleState;
         use scp_protocol::context::{Capability, ContextParams, ContextState};
 
@@ -8518,10 +8413,10 @@ mod commit_broadcast_retry_tests {
         }
 
         /// An active context whose four members A-D are governed by `engine`,
-        /// with A the creator (as `admin`); under `Majority`, B and C also
-        /// hold `GovernanceVote`.
+        /// with A the creator (as `admin`); under `Majority`, B, C and D also
+        /// hold `GovernanceVote`, so all four vote.
         fn cell_with(
-            governance: GovernanceModel,
+            governance: GovernanceModelConfig,
             engine: Box<dyn GovernanceEngine>,
             clock: &scp_clock::TestClock,
         ) -> ClassSCell {
@@ -8529,7 +8424,7 @@ mod commit_broadcast_retry_tests {
             let params = ContextParams {
                 ceiling: ceiling(),
                 governance,
-                ..ContextParams::default()
+                ..ContextParams::for_test_by(&did(A))
             };
             // The role state names the signer set and the stored threshold,
             // which every engine call reads (ADR-031 §6); B, C and D are
@@ -8539,13 +8434,12 @@ mod commit_broadcast_retry_tests {
             for member in [B, C, D] {
                 state.role_state.insert_member_for_test(member);
             }
-            // Under `Majority`, B and C hold `GovernanceVote`, so the
-            // execute-time floor of spec 07 §7.3.1.1 counts A, B and C and
-            // needs two; D is an engine voter without it, so two approvals of
-            // the engine's four reach no early majority and the deadline
-            // decides.
-            if matches!(params.governance, GovernanceModel::Majority { .. }) {
-                for member in [B, C] {
+            // Under `Majority`, B, C and D hold `GovernanceVote`, so the
+            // voters are A-D (spec 05 §5.13.3): two approvals reach no
+            // majority, and a third carries it and the execute-time floor of
+            // spec 07 §7.3.1.1.
+            if matches!(params.governance, GovernanceModelConfig::Majority { .. }) {
+                for member in [B, C, D] {
                     state
                         .role_state
                         .assign_fixture_capabilities(
@@ -8556,10 +8450,13 @@ mod commit_broadcast_retry_tests {
                         .expect("grant governance:vote");
                 }
             }
-            if let GovernanceModel::Threshold { threshold, .. } = &params.governance {
+            if let GovernanceModelConfig::Threshold { threshold, .. } = &params.governance {
                 state.governance_mut().class_s.threshold_value = *threshold;
             }
-            state.handle = ContextHandle::new(ctx_hex(), params);
+            state.handle = ContextHandle::new(
+                ctx_hex(),
+                scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+            );
             state
                 .handle
                 .transition_to(&ContextState::Active)
@@ -8608,12 +8505,12 @@ mod commit_broadcast_retry_tests {
         }
 
         fn majority_cell(clock: &scp_clock::TestClock) -> ClassSCell {
-            let voters = vec![did(A), did(B), did(C), did(D)];
-            let engine = MajorityVoteEngine::new(voters.clone(), WINDOW, 2_500, resolver())
-                .expect("majority engine");
+            let engine =
+                MajorityVoteEngine::new(WINDOW, 2_500, resolver()).expect("majority engine");
             cell_with(
-                GovernanceModel::Majority {
-                    eligible_voters: voters,
+                GovernanceModelConfig::Majority {
+                    voting_window_secs: WINDOW,
+                    min_participation_bps: 2_500,
                 },
                 Box::new(engine),
                 clock,
@@ -8759,10 +8656,12 @@ mod commit_broadcast_retry_tests {
         }
 
         /// A Majority vote cast after the voting deadline resolves the
-        /// proposal without a signature, and the approved action executes
-        /// through `vote_on_proposal_inner`'s tail.
+        /// proposal without a signature through `vote_on_proposal_inner`'s
+        /// tail. The deadline arm approves two approvals of four voters, below
+        /// the floor of spec 07 §7.3.1.1 (three of four), so the tail holds
+        /// the action back and executes nothing.
         #[tokio::test]
-        async fn majority_vote_past_deadline_executes_through_vote_on_proposal_inner() {
+        async fn majority_vote_past_deadline_resolves_and_the_floor_holds_the_action() {
             let (deps, clock, persists) = deps_and_clock().await;
             let mut cell = majority_cell(&clock);
             let pid = propose(&mut cell, &deps, A, &local(A)).await;
@@ -8798,23 +8697,23 @@ mod commit_broadcast_retry_tests {
             assert_eq!(a_signs.load(Ordering::SeqCst), 0, "nothing is signed");
             assert_eq!(
                 cell.membership.get(&did(A)).map(|m| m.role_name.as_str()),
-                Some("observer"),
-                "the role change is applied"
+                Some("admin"),
+                "the floor holds the role change back"
             );
             let executed = cell.class_c_view().receive_buffer_mut().drain();
             assert!(
-                executed.iter().any(|e| matches!(
+                !executed.iter().any(|e| matches!(
                     e,
                     scp_protocol::context::membership::ContextEvent::GovernanceActionExecuted {
                         proposal_id,
                         ..
                     } if *proposal_id == pid
                 )),
-                "expected GovernanceActionExecuted for the proposal: {executed:?}"
+                "the held proposal executes nothing: {executed:?}"
             );
             assert!(
                 persists.load(Ordering::SeqCst) > persists_before,
-                "the vote path persists"
+                "the vote path persists the resolution"
             );
         }
 
@@ -8823,8 +8722,8 @@ mod commit_broadcast_retry_tests {
             let migrate = GovernanceAction::ProposeContextMigration {
                 new_context_params: Box::new(ContextParams {
                     ceiling: ceiling(),
-                    governance: GovernanceModel::SingleAdmin,
-                    ..ContextParams::default()
+                    governance: GovernanceModelConfig::SingleAdmin { admin_did: did(A) },
+                    ..ContextParams::for_test()
                 }),
                 reason: "fixture".to_owned(),
                 grace_period_secs: 60,
@@ -8930,13 +8829,15 @@ mod commit_broadcast_retry_tests {
         }
 
         /// A majority vote past the migration proposal's deadline resolves it
-        /// to `Approved` and executes it. Cast while another bootstrap holds
+        /// to `Approved`. Cast while another bootstrap holds
         /// `bootstrap_spawn_lock`, it fails with a retryable `ActorBusy`
         /// before the resolution is recorded, so the proposal stays `Pending`
-        /// and the same vote cast once the lock is free executes the
-        /// migration instead of failing as no longer pending.
+        /// and the same vote cast once the lock is free resolves it instead of
+        /// failing as no longer pending. Two approvals of four voters sit
+        /// below the floor of spec 07 §7.3.1.1, so the migration does not run.
         #[tokio::test]
-        async fn a_busy_vote_past_a_migrations_deadline_leaves_it_pending_and_its_retry_executes() {
+        async fn a_busy_vote_past_a_migrations_deadline_leaves_it_pending_and_its_retry_resolves_it()
+         {
             let (deps, clock, _) = deps_and_clock().await;
             let mut cell = majority_cell(&clock);
             let pid = propose_migration(&mut cell, &deps).await;
@@ -8972,7 +8873,15 @@ mod commit_broadcast_retry_tests {
             drop(held);
 
             let retried = vote(&mut cell, &deps, &pid, A, &local(A)).await;
-            assert_migrated(&cell, &retried);
+            assert!(
+                matches!(retried, Ok((ProposalStatus::Approved, _))),
+                "the retried vote resolves the proposal; got {retried:?}"
+            );
+            assert!(
+                cell.migration_state.is_none(),
+                "the floor holds the migration back"
+            );
+            assert_eq!(cell.handle.state(), ContextState::Active);
         }
 
         /// An approval of a migration proposal that leaves it short of
@@ -9019,9 +8928,10 @@ mod commit_broadcast_retry_tests {
             let signers = vec![did(A), did(B), did(C), did(D)];
             let engine = ThresholdEngine::new(WINDOW, resolver()).expect("threshold engine");
             let mut cell = cell_with(
-                GovernanceModel::Threshold {
+                GovernanceModelConfig::Threshold {
                     signers,
                     threshold: 3,
+                    voting_window_secs: 86_400,
                 },
                 Box::new(engine),
                 &clock,

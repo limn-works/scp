@@ -94,6 +94,7 @@ fn registering_role_state(ctx_id: &str, creator: &str) -> ContextRoleState {
     let mut role_state = ContextRoleState::new(
         ctx_id.to_owned(),
         creator,
+        scp_core::context::ContextMode::Encrypted,
         default_ceiling(),
         vec![],
         &scp_clock::TestClock::new(1_700_000_000),
@@ -157,7 +158,7 @@ async fn drive_vector(vec: &Vector) -> DrainOutcome {
         stream_credit_stall_secs: credit_stall_secs,
         stream_cancel_ack_secs: cancel_ack_secs,
         stream_ucan_recheck_secs: 3_600,
-        ..ContextParams::default()
+        ..ContextParams::for_test_by(&node.did)
     };
     node.create_context(&ctx_id, params_ctx)
         .await

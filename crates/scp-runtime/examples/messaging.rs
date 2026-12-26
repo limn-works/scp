@@ -17,7 +17,8 @@ use scp_did::DID;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_protocol::context::governance::KeyResolver;
 use scp_protocol::context::membership::KeyPackage;
-use scp_protocol::context::{Capability, ContextMode, ContextParams};
+use scp_protocol::context::params::ContextMetadataKey;
+use scp_protocol::context::{Capability, ContextMode, ContextParams, TemplateId, template_params};
 use scp_runtime_core::context::supervisor::{MessageSigner, Supervisor, single_custody_source};
 
 mod support;
@@ -55,7 +56,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     manager.register_local_did(alice.clone()).await;
     manager.register_local_did(bob.clone()).await;
 
-    // 3. Alice creates a context with messaging capabilities.
+    // 3. Alice creates a context with messaging capabilities: the
+    //    group-discussion template, which names her its single admin, with
+    //    this example's ceiling and a metadata key from the OS random source.
+    //    The ceiling departs from the template's, so the context names no
+    //    template.
     let params = ContextParams {
         mode: ContextMode::Encrypted,
         ceiling: vec![
@@ -65,7 +70,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Capability::MemberInvite,
             Capability::MemberRemove,
         ],
-        ..ContextParams::default()
+        template_id: None,
+        ..template_params(
+            &TemplateId::GroupDiscussion,
+            &alice,
+            std::num::NonZeroU32::MIN.saturating_add(7),
+            ContextMetadataKey::random(),
+        )
     };
 
     // The example runs in process with no relay, so no relay hosts the context.
@@ -89,7 +100,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mls_key_package_bytes: Some(manager.mint_attested_key_package(&bob, &bob_signer).await?),
     };
     manager
-        .join_context(&handle, bob_key_package, None, None)
+        .join_context(handle.context_id(), bob_key_package, None, None)
         .await?;
     println!("Bob joined the context.");
 
@@ -102,7 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let alice_signer = support::command_signer_for(&alice).await?;
     manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &alice,
             b"Hello Bob!",
             MessageSigner::Active(&alice_signer),
@@ -115,7 +126,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 6. Bob sends a reply.
     manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &bob,
             b"Hi Alice!",
             MessageSigner::Active(&bob_signer),
@@ -133,7 +144,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 8. Bob leaves the context.
-    manager.leave_context(&handle, &bob, &bob).await?;
+    manager
+        .leave_context(handle.context_id(), &bob, &bob)
+        .await?;
     println!("\nBob left the context.");
 
     let members = manager.member_dids("chat-demo").await;

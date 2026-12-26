@@ -119,7 +119,6 @@ pub const fn classify_action(action: &GovernanceAction) -> MlsImpact {
         | GovernanceAction::ProposeContextMigration { .. }
         | GovernanceAction::CancelContextMigration
         | GovernanceAction::ModifyHardRateLimit { .. }
-        | GovernanceAction::ModifyCapabilityRequirements { .. }
         | GovernanceAction::ModifyPseudonymRotationPolicy { .. } => MlsImpact::NoMlsChange,
     }
 }
@@ -673,7 +672,7 @@ mod tests {
     #[test]
     fn classify_create_child_context_is_no_mls_change() {
         let action = GovernanceAction::CreateChildContext {
-            params: Box::new(ContextParams::default()),
+            params: Box::new(ContextParams::for_test()),
         };
         assert_eq!(classify_action(&action), MlsImpact::NoMlsChange);
     }

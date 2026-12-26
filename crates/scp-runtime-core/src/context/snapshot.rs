@@ -288,14 +288,12 @@ pub fn build_snapshot_from_state(
         // Class-S governance subset (ADR-049 §9): exhaustively destructured so a
         // NEW Class-S governance field forces a conscious persist decision here
         // too. `executed_proposals` / `threshold_value` /
-        // `spending_nonce_tracker` / `capability_requirements` are all persisted
-        // into the snapshot below.
+        // `spending_nonce_tracker` are all persisted into the snapshot below.
         class_s:
             crate::context::state::GovernanceClassS {
                 executed_proposals: _executed_proposals,
                 threshold_value: _threshold_value,
                 spending_nonce_tracker: _spending_nonce_tracker,
-                capability_requirements: _capability_requirements,
             },
         // --- Transient: deliberately NOT persisted (rebuilt at restore). ---
         // `deadlock`: per-context deadlock-detection scratch state, recomputed
@@ -320,7 +318,8 @@ pub fn build_snapshot_from_state(
         context_id: state.handle.context_id().to_owned(),
         creation_timestamp_secs: state.creation_timestamp_secs,
         state: context_state_value,
-        context_params: state.handle.params().clone(),
+        context_params: state.handle.genesis().clone(),
+        governed_params: state.handle.governed(),
         membership: state.membership.clone(),
         role_state: state.role_state.to_record(),
         event_log_merkle_root: [0u8; 32],
@@ -336,7 +335,6 @@ pub fn build_snapshot_from_state(
         read_exclusion_list: state.access.read_exclusion_list.clone(),
         outlet_interfaces: state.governance.outlet_interfaces.clone(),
         threshold_value: state.governance.class_s.threshold_value,
-        capability_requirements: state.governance.class_s.capability_requirements.clone(),
         pruning_policy: state.governance.pruning_policy.clone(),
         governance_model_config: state.governance_model_config(),
         economic_policy: state.governance.economic_policy.clone(),

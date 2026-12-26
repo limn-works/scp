@@ -744,6 +744,27 @@ pub fn validate_declaration(
     role_capabilities: &[Capability],
     context_handle: ContextHandle,
 ) -> Result<ScopedHandle, SandboxError> {
+    let allowed = check_declaration(declaration, context_ceiling, role_capabilities)?;
+    Ok(ScopedHandle::new(
+        context_handle,
+        allowed,
+        declaration.app_id.clone(),
+        declaration.clone(),
+    ))
+}
+
+/// Steps 1 to 4 of [`validate_declaration`] without a context: the
+/// capabilities a declaration is granted under `context_ceiling` and
+/// `role_capabilities`, all or none (spec 8.4.1).
+///
+/// # Errors
+///
+/// The [`SandboxError`]s of [`validate_declaration`].
+pub fn check_declaration(
+    declaration: &CapabilityDeclaration,
+    context_ceiling: &[Capability],
+    role_capabilities: &[Capability],
+) -> Result<HashSet<Capability>, SandboxError> {
     // Step 1: Structural validation.
     declaration.validate_structure()?;
 
@@ -802,15 +823,8 @@ pub fn validate_declaration(
         });
     }
 
-    // Step 4: Create scoped handle with exactly the granted capabilities.
-    let allowed: HashSet<Capability> = requested.into_iter().collect();
-
-    Ok(ScopedHandle::new(
-        context_handle,
-        allowed,
-        declaration.app_id.clone(),
-        declaration.clone(),
-    ))
+    // Step 4: Grant exactly the requested capabilities.
+    Ok(requested.into_iter().collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -1301,7 +1315,11 @@ mod tests {
 
         let ceiling = vec![Capability::MessagesRead, Capability::MessagesWrite];
         let role_caps = vec![Capability::MessagesRead, Capability::MessagesWrite];
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
 
         let result = validate_declaration(&decl, &ceiling, &role_caps, handle);
         assert!(result.is_ok());
@@ -1315,7 +1333,11 @@ mod tests {
         // Only MessagesRead in ceiling — MessagesWrite is missing.
         let ceiling = vec![Capability::MessagesRead];
         let role_caps = vec![Capability::MessagesRead, Capability::MessagesWrite];
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
 
         let result = validate_declaration(&decl, &ceiling, &role_caps, handle);
         assert!(matches!(result, Err(SandboxError::CeilingExceeded { .. })));
@@ -1329,7 +1351,11 @@ mod tests {
         let ceiling = vec![Capability::MessagesRead, Capability::MessagesWrite];
         // Only MessagesRead in role — MessagesWrite is missing.
         let role_caps = vec![Capability::MessagesRead];
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
 
         let result = validate_declaration(&decl, &ceiling, &role_caps, handle);
         assert!(matches!(result, Err(SandboxError::CeilingExceeded { .. })));
@@ -1363,7 +1389,11 @@ mod tests {
         // Ceiling has MessagesRead but not GovernancePropose.
         let ceiling = vec![Capability::MessagesRead];
         let role_caps = vec![Capability::MessagesRead, Capability::GovernancePropose];
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
 
         let result = validate_declaration(&decl, &ceiling, &role_caps, handle);
         // Should fail even though MessagesRead is valid.
@@ -1406,7 +1436,11 @@ mod tests {
             Capability::GovernancePropose,
         ];
         let role_caps = ceiling.clone();
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
 
         let result = validate_declaration(&decl, &ceiling, &role_caps, handle);
         assert!(result.is_ok());
@@ -1432,7 +1466,11 @@ mod tests {
 
         let ceiling = vec![Capability::MessagesRead, Capability::MessagesWrite];
         let role_caps = vec![Capability::MessagesRead]; // observer
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
 
         let result = validate_declaration(&decl, &ceiling, &role_caps, handle);
         assert!(result.is_ok());
@@ -1448,7 +1486,11 @@ mod tests {
 
     fn make_scoped_handle(caps: Vec<Capability>) -> ScopedHandle {
         let (_, did) = test_keypair();
-        let handle = ContextHandle::new("ctx-test".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new(
+            "ctx-test".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
         ScopedHandle::new(
             handle,
             caps.into_iter().collect(),
@@ -1815,7 +1857,11 @@ mod tests {
 
         let ceiling = vec![Capability::MessagesRead, Capability::MessagesWrite];
         let role_caps = vec![Capability::MessagesRead, Capability::MessagesWrite];
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
 
         let scoped = validate_declaration(&decl, &ceiling, &role_caps, handle).unwrap();
 
@@ -1834,7 +1880,11 @@ mod tests {
 
         let ceiling = vec![Capability::MessagesRead];
         let role_caps = vec![Capability::MessagesRead];
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
 
         let result = validate_declaration(&decl, &ceiling, &role_caps, handle);
         assert!(matches!(result, Err(SandboxError::InvalidDeclaration(_))));
@@ -1848,7 +1898,11 @@ mod tests {
 
         let ceiling = vec![Capability::MessagesRead, Capability::MessagesWrite];
         let role_caps = vec![Capability::MessagesRead, Capability::MessagesWrite];
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
 
         let result = validate_declaration(&decl, &ceiling, &role_caps, handle);
         assert!(matches!(
@@ -1909,7 +1963,11 @@ mod tests {
         // Ceiling has OutletCallAll, not the specific outlet.
         let ceiling = vec![Capability::OutletCallAll];
         let role_caps = vec![Capability::OutletCallAll];
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
 
         let result = validate_declaration(&decl, &ceiling, &role_caps, handle);
         assert!(result.is_ok());
@@ -1928,7 +1986,11 @@ mod tests {
     #[test]
     fn scoped_handle_app_did() {
         let (_, did) = test_keypair();
-        let handle = ContextHandle::new("ctx-test".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new(
+            "ctx-test".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
         let scoped = ScopedHandle::new(handle, HashSet::new(), did.clone(), test_declaration(&did));
         assert_eq!(scoped.app_did(), &did);
     }
@@ -1954,7 +2016,11 @@ mod tests {
     fn scoped_handle_declaration() {
         let (_, did) = test_keypair();
         let decl = test_declaration(&did);
-        let handle = ContextHandle::new("ctx-test".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new(
+            "ctx-test".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
         let scoped = ScopedHandle::new(handle, HashSet::new(), did, decl.clone());
         assert_eq!(scoped.declaration().app_name, decl.app_name);
     }
@@ -2324,7 +2390,11 @@ mod tests {
     #[test]
     fn scoped_handle_check_capability_error_includes_app_did() {
         let (_, did) = test_keypair();
-        let handle = ContextHandle::new("ctx-test".to_owned(), ContextParams::default());
+        let handle = ContextHandle::new(
+            "ctx-test".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
         let scoped = ScopedHandle::new(handle, HashSet::new(), did.clone(), test_declaration(&did));
         let err = scoped.check_capability(&Capability::MessagesRead);
         assert!(err.is_err());

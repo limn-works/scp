@@ -2865,7 +2865,7 @@ async fn create_supervisor_context_with_capabilities(
     init_supervisor_for_test_on(bi);
     let params = scp_core::context::ContextParams {
         ceiling,
-        ..scp_core::context::ContextParams::default()
+        ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(creator_did))
     };
     let sup = Arc::clone(supervisor(bi)?);
     sup.create_context(
@@ -3622,9 +3622,15 @@ mod tests {
         );
 
         let creator = "did:key:z6MkNapiWithholdPassThrough";
-        let role_state =
-            ContextRoleState::new(ctx_id, creator, default_ceiling(), Vec::new(), &SystemClock)
-                .expect("default role state");
+        let role_state = ContextRoleState::new(
+            ctx_id,
+            creator,
+            scp_core::context::ContextMode::Encrypted,
+            default_ceiling(),
+            Vec::new(),
+            &SystemClock,
+        )
+        .expect("default role state");
         let passed = withhold_before_authz(
             ctx_id,
             active(),

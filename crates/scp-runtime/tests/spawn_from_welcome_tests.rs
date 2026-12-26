@@ -42,11 +42,12 @@ use scp_did::{DID, SigningKeyId};
 use scp_platform::in_memory::InMemoryStorage;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::{KeyCustody, KeyType};
+use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::context::governance::KeyResolver;
 use scp_protocol::context::roles::{Capability, CapabilityCeiling};
 use scp_protocol::context::{
-    CeilingPolicy, ContextMode, ContextParams, GovernanceModel, InvitationBundle,
-    InvitationKeyMaterial, ScpContextExtension,
+    CeilingPolicy, ContextMode, ContextParams, InvitationBundle, InvitationKeyMaterial,
+    ScpContextExtension,
 };
 use scp_protocol::crypto::envelope_seal::hpke_seal_invitation;
 use scp_protocol::crypto::hpke::p256::P256Point;
@@ -164,10 +165,11 @@ fn signed_bundle(
         relay_urls: BUNDLE_RELAY_URLS.map(str::to_owned).to_vec(),
         welcome_message: welcome_bytes,
         key_material: InvitationKeyMaterial {
-            context_metadata_key: [7u8; 32],
+            context_metadata_key: *params.context_metadata_key.as_bytes(),
             sender_key_seed: None,
         },
-        context_params: params.clone(),
+        context_params: scp_protocol::context::GenesisParams::encode(params).expect("genesis c"),
+        governed: scp_protocol::context::GovernedParams::of(params),
         metadata_snapshot: build_metadata_snapshot(params, facts),
         signature: vec![],
     };
@@ -269,7 +271,7 @@ fn joiner_params() -> ContextParams {
             Capability::GovernanceVote,
             Capability::ContextClose,
         ],
-        ..ContextParams::default()
+        ..ContextParams::for_test_by(&DID::from(ALICE_DID))
     }
 }
 
@@ -759,9 +761,11 @@ async fn spawn_from_welcome_yields_a_live_send_capable_actor() {
 // (GitHub #2250, on top of the genesis-seeding fix for GitHub #2020).
 // ---------------------------------------------------------------------------
 
-/// Builds a minimal valid genesis [`OutletRegistrationTerms`] fixture (GitHub #2020),
-/// operated by the creator (`ALICE_DID`) — the genesis declarant.
-fn genesis_outlet(outlet_id: &str) -> scp_protocol::context::outlets::OutletRegistrationTerms {
+/// The registration header of a genesis outlet operated by the creator
+/// (`ALICE_DID`). Creation refuses genesis outlets, but a joiner parses any
+/// valid list a `c` carries (spec 05 §5.12.3.5), so a peer's bundle may
+/// still name one.
+fn genesis_outlet(outlet_id: &str) -> scp_protocol::context::outlets::OutletRegistrationHeader {
     use scp_protocol::context::outlets::{OutletKind, OutletRegistrationTerms, OutletSchema};
     OutletRegistrationTerms {
         outlet_id: outlet_id.to_owned(),
@@ -770,11 +774,6 @@ fn genesis_outlet(outlet_id: &str) -> scp_protocol::context::outlets::OutletRegi
         declared_capabilities: Vec::new(),
         name: outlet_id.to_owned(),
         description: "genesis outlet fixture".to_owned(),
-        // Two properties per schema: Precheck C runs
-        // `state::validate_genesis_outlets`, which applies the §6.2/§9.2.1
-        // specificity floor (`MIN_SCHEMA_FIELDS == 2`) to every declaration a
-        // peer sends, so a property-free fixture would be refused before the
-        // count bound this file exercises.
         schema: OutletSchema {
             input_schema: serde_json::json!({
                 "type": "object",
@@ -793,6 +792,7 @@ fn genesis_outlet(outlet_id: &str) -> scp_protocol::context::outlets::OutletRegi
         cost: None,
         registered_at: 0,
     }
+    .header_for_test()
 }
 
 /// A Welcome-joiner's live outlet registry starts EMPTY, even when the
@@ -852,9 +852,10 @@ async fn welcome_joiner_does_not_install_the_genesis_outlet_declaration() {
     assert_eq!(
         snapshot
             .context_params
+            .params()
             .outlets
             .iter()
-            .map(|o| o.outlet_id.as_str())
+            .map(scp_protocol::context::outlets::OutletRegistrationHeader::outlet_id)
             .collect::<Vec<_>>(),
         vec!["alpha", "beta"],
         "the creator-signed genesis declaration reached the joiner's params"
@@ -873,13 +874,12 @@ async fn welcome_joiner_does_not_install_the_genesis_outlet_declaration() {
     );
 }
 
-/// T21. A Welcome joiner holds no live capability-requirements list: the
-/// genesis list in `ContextParams` records no `ModifyCapabilityRequirements`
-/// governance made since (the creator may already have tightened it), so the
-/// joiner's admission read fails closed instead of answering from the
-/// declaration (spec 07 §7.3.4.4).
+/// T21. A Welcome joiner holds the capability-requirements list its genesis
+/// `c` carries: no Commit changes the list (spec 07 §7.3.4.4), so the
+/// joiner's live list, persisted and read through admission, equals the
+/// creator's.
 #[tokio::test]
-async fn welcome_joiner_capability_requirements_await_replication() {
+async fn welcome_joiner_holds_the_genesis_capability_requirements() {
     let genesis: scp_protocol::trust::CapabilityRequirements = vec![
         scp_protocol::trust::RawCapabilityRequirement {
             capability: "scp:capability:schema-validation/v1"
@@ -914,24 +914,21 @@ async fn welcome_joiner_capability_requirements_await_replication() {
         .get(&j.ctx_id)
         .map(|e| e.value().clone())
         .expect("the joiner persisted a snapshot before spawning");
-    assert_eq!(
-        snapshot.capability_requirements,
-        scp_runtime_core::context::state::Replicated::AwaitingReplication,
-        "the joiner seeds no live list from the genesis declaration"
-    );
     assert!(
-        !snapshot.context_params.capability_requirements.is_empty(),
-        "non-vacuity: the genesis list reached the joiner's params"
+        !params.capability_requirements.is_empty(),
+        "non-vacuity: the genesis list is not the empty default"
     );
-    let err = j
+    assert_eq!(
+        snapshot.context_params.params().capability_requirements,
+        params.capability_requirements,
+        "the genesis list reached the joiner's c"
+    );
+    let live = j
         .sup
         .capability_requirements_checked(&j.ctx_id)
         .await
-        .expect_err("the joiner's admission read fails closed");
-    assert!(
-        matches!(err, scp_protocol::context::ContextError::InvalidState(_)),
-        "{err:?}"
-    );
+        .expect("the joiner's admission read answers");
+    assert_eq!(live, params.capability_requirements);
 }
 
 /// Runs a Welcome join of a bundle naming [`BUNDLE_RELAY_URLS`] and returns
@@ -985,183 +982,6 @@ async fn welcome_joiner_stores_a_relay_url_without_canonical_form_as_written() {
         stored.last().map(String::as_str),
         Some("https://Relay-C.Example/scp/"),
         "the joiner stores the https URL as written: {stored:?}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Test A1c — an over-cap genesis outlet declaration is rejected BEFORE the KP
-// consume (GitHub #2250).
-// ---------------------------------------------------------------------------
-
-/// `builder::validate_params` bounds the genesis outlet count by
-/// `MAX_REGISTERED_OUTLETS`, and `create_context` is its only caller, so the bound
-/// held on the creator's own parameters and on nothing a peer sent. Precheck C now
-/// calls the same validator, so a creator-signed bundle declaring more outlets than
-/// the cap is refused on the joiner too.
-///
-/// The refusal is a REVERSIBLE precheck: it fires before the irreversible
-/// `ConfirmConsume`, so the single-use `KeyPackage` is NOT burned. Non-vacuity: the
-/// SAME reservation + Welcome, retried with an at-cap declaration, then succeeds.
-#[tokio::test]
-async fn over_cap_genesis_outlets_are_rejected_before_the_kp_consume() {
-    let bob = DID::from(BOB_DID);
-    let ctx_id = ctx_hex(0x2d);
-
-    let (sup, _bob_crypto) = bob_supervisor(None);
-    let (reservation_id, kp_public_bytes) = reserve_bob_kp(&sup, &bob).await;
-    let (_alice, welcome) = alice_welcome_for(&ctx_id, &kp_public_bytes);
-
-    let bob_recipient = wrapping_point(&sup, &bob).await;
-    let params_with = |count: usize| ContextParams {
-        outlets: (0..count)
-            .map(|i| genesis_outlet(&format!("outlet-{i}")))
-            .collect(),
-        ..joiner_params()
-    };
-    let make_req = |count: usize| {
-        let bundle = signed_bundle(
-            &alice_signing_key(),
-            &DID::from(ALICE_DID),
-            &ctx_id,
-            &params_with(count),
-            welcome.clone(),
-        );
-        seal_bundle(
-            &bundle,
-            &bob_recipient,
-            &ctx_id,
-            &DID::from(ALICE_DID),
-            reservation_id.clone(),
-            some_pseudonym(),
-        )
-    };
-
-    let over_cap = scp_runtime_core::context::state::MAX_REGISTERED_OUTLETS + 1;
-    let err = sup
-        .spawn_actor_from_welcome(bob.clone(), make_req(over_cap))
-        .await
-        .expect_err("an over-cap genesis outlet declaration must be refused on the joiner");
-    // `assert!(matches!(..))` + `let-else { return }` rather than a
-    // `match … => panic!()` catch-all, for the reason this file records at the
-    // `SenderKeyDistributionMessage` decode below: `check-handler-no-panic.sh`
-    // reads file contents, not the module graph, so it cannot see that
-    // `mod.rs` gates this file behind `#[cfg(test)]` and would read a `panic!`
-    // here as a production actor panic. The assert carries the diagnostic; the
-    // `else { return }` arm is the asserted-unreachable branch.
-    assert!(
-        matches!(err, scp_protocol::context::ContextError::CreationFailed(_)),
-        "expected CreationFailed for an over-cap outlet declaration, got {err:?}"
-    );
-    let scp_protocol::context::ContextError::CreationFailed(message) = &err else {
-        return;
-    };
-    assert!(
-        message.contains("genesis outlet count"),
-        "the refusal must name the outlet-count bound (not some other precheck), got {message}"
-    );
-    assert!(
-        sup.lookup_for_test(&ctx_id).is_none(),
-        "no actor may be registered after an over-cap outlet rejection"
-    );
-
-    // KP NOT burned: the same reservation + Welcome succeed with a within-cap
-    // declaration, so the rejection happened before `ConfirmConsume`. The
-    // within-cap count is 0 here because `alice_welcome_for` commits
-    // `joiner_params()` into the group's `0xFF02` extension, and the §5.13.3
-    // cross-check runs against that committed set; the 2-outlet join in Test A1b
-    // shows the joiner accepts a non-empty declaration, so the refusal above is a
-    // bound on the count, not a refusal of outlets.
-    sup.spawn_actor_from_welcome(bob, make_req(0))
-        .await
-        .expect("the within-cap retry succeeds — the KeyPackage was never burned");
-    assert_eq!(
-        sup.member_count(&ctx_id).await,
-        Some(2),
-        "the within-cap retry stands up the live joiner actor"
-    );
-}
-
-/// Precheck C runs `validate_context_params`, the validator create, import,
-/// restore and governance run, on the inviter's params. A creator-signed
-/// bundle whose sybil policy carries a device-attestation max age one second
-/// above the §9.3.1 one-year maximum is refused before the consume, and the
-/// joiner persists no snapshot a later restore would refuse. Non-vacuity: the
-/// SAME reservation and Welcome, retried with the max age at the maximum,
-/// succeed and persist, so the KeyPackage was never burned and the max age
-/// alone decided the refusal.
-#[tokio::test]
-async fn welcome_rejects_invalid_policy_before_the_kp_consume() {
-    use scp_protocol::trust::sybil::{ContextSybilPolicy, MAX_DEVICE_ATTESTATION_MAX_AGE_SECS};
-
-    let bob = DID::from(BOB_DID);
-    let ctx_id = ctx_hex(0x2e);
-
-    let rec = RecordingPersistence::default();
-    let (sup, _bob_crypto) = bob_supervisor(Some(Box::new(rec.clone())));
-    let (reservation_id, kp_public_bytes) = reserve_bob_kp(&sup, &bob).await;
-    let (_alice, welcome) = alice_welcome_for(&ctx_id, &kp_public_bytes);
-
-    let bob_recipient = wrapping_point(&sup, &bob).await;
-    let make_req = |max_age: u64| {
-        let params = ContextParams {
-            sybil_policy: Some(ContextSybilPolicy {
-                device_attestation_max_age_secs: max_age,
-                ..ContextSybilPolicy::casual()
-            }),
-            ..joiner_params()
-        };
-        let bundle = signed_bundle(
-            &alice_signing_key(),
-            &DID::from(ALICE_DID),
-            &ctx_id,
-            &params,
-            welcome.clone(),
-        );
-        seal_bundle(
-            &bundle,
-            &bob_recipient,
-            &ctx_id,
-            &DID::from(ALICE_DID),
-            reservation_id.clone(),
-            some_pseudonym(),
-        )
-    };
-
-    let err = sup
-        .spawn_actor_from_welcome(
-            bob.clone(),
-            make_req(MAX_DEVICE_ATTESTATION_MAX_AGE_SECS + 1),
-        )
-        .await
-        .expect_err("an invalid inviter sybil policy must be refused on the joiner");
-    // `let-else { return }` after the assert, for the reason the over-cap
-    // outlet test above records.
-    assert!(
-        matches!(err, scp_protocol::context::ContextError::CreationFailed(_)),
-        "expected CreationFailed for an invalid sybil policy, got {err:?}"
-    );
-    let scp_protocol::context::ContextError::CreationFailed(message) = &err else {
-        return;
-    };
-    assert!(
-        message.contains("sybil_policy"),
-        "the refusal must name the sybil policy (not some other precheck), got {message}"
-    );
-    assert!(
-        sup.lookup_for_test(&ctx_id).is_none(),
-        "no actor may be registered after an invalid sybil policy"
-    );
-    assert!(
-        rec.store.get(&ctx_id).is_none(),
-        "the joiner must persist no snapshot for a refused sybil policy"
-    );
-
-    sup.spawn_actor_from_welcome(bob, make_req(MAX_DEVICE_ATTESTATION_MAX_AGE_SECS))
-        .await
-        .expect("the valid-policy retry succeeds — the KeyPackage was never burned");
-    assert!(
-        rec.store.get(&ctx_id).is_some(),
-        "the valid-policy retry persists the joiner's snapshot"
     );
 }
 
@@ -1237,20 +1057,6 @@ async fn welcome_rejects_an_empty_ceiling_before_the_kp_consume() {
         0x31,
         scp_runtime_core::context::params_validation::failing::empty_ceiling(joiner_params()),
         "ceiling is empty",
-    )
-    .await;
-}
-
-/// Precheck C refuses inviter params with an invalid consequence rule before
-/// the consume.
-#[tokio::test]
-async fn welcome_rejects_an_invalid_consequence_rule_before_the_kp_consume() {
-    assert_welcome_refuses_before_the_kp_consume(
-        0x32,
-        scp_runtime_core::context::params_validation::failing::empty_suspension_rule(
-            joiner_params(),
-        ),
-        "consequence_rules[0]",
     )
     .await;
 }
@@ -1697,7 +1503,7 @@ async fn colliding_broadcast_context_id_is_rejected_before_the_kp_consume() {
         // Broadcast contexts only support `MemoryScope::Full`.
         memory_scope: scp_protocol::context::params::MemoryScope::Full,
         ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
-        ..ContextParams::default()
+        ..ContextParams::for_test_by(&bob)
     };
     sup.create_context(
         collide_id.clone(),
@@ -2225,7 +2031,12 @@ async fn slow_confirm_consume_times_out_rolls_back_and_releases_the_lock() {
     let other_id = ctx_hex(0xa6);
     sup.create_context(
         other_id.clone(),
-        joiner_params(),
+        ContextParams {
+            governance: GovernanceModelConfig::SingleAdmin {
+                admin_did: bob.clone(),
+            },
+            ..joiner_params()
+        },
         bob.clone(),
         some_pseudonym(),
         Vec::new(),
@@ -2463,9 +2274,10 @@ async fn assert_binding_refused_no_side_effects(
 async fn tamper_governance_mismatch_is_refused_before_install() {
     let rec = RecordingPersistence::default();
     let mut tampered = joiner_params();
-    tampered.governance = GovernanceModel::Threshold {
+    tampered.governance = GovernanceModelConfig::Threshold {
         threshold: 1,
         signers: vec![DID::from("did:dht:z6MkThresholdSignerForTamperTest")],
+        voting_window_secs: 86_400,
     };
     let (result, j) = run_join_with(
         0xc1,
@@ -2476,6 +2288,93 @@ async fn tamper_governance_mismatch_is_refused_before_install() {
     )
     .await;
     assert_binding_refused_no_side_effects(result, &j, &rec).await;
+}
+
+/// Sends a creator-signed Welcome whose bundle `c` names `bad` in place of
+/// `good` as its `Threshold` signers, and asserts the join refuses it naming
+/// `says` before the KeyPackage consume, with no actor and no snapshot.
+///
+/// No `GenesisParams` holds such a policy (`GenesisParams::from_wire` refuses
+/// it under the signer rule of spec 05 §5.13.3), so the test writes the
+/// honest bundle's wire form and replaces the signer list inside its `c`
+/// bytes, as a hostile inviter would. Non-vacuity: the honest wire form
+/// decodes.
+async fn assert_join_refuses_signers(seed: u8, good: [&str; 2], bad: [&str; 2], says: &str) {
+    let bob = DID::from(BOB_DID);
+    let ctx_id = ctx_hex(seed);
+    let params = ContextParams {
+        governance: GovernanceModelConfig::Threshold {
+            signers: good.map(DID::from).to_vec(),
+            threshold: 1,
+            voting_window_secs: 86_400,
+        },
+        ..joiner_params()
+    };
+    let rec = RecordingPersistence::default();
+    let (sup, _bob_crypto) = bob_supervisor(Some(Box::new(rec.clone())));
+    let (reservation_id, kp_public_bytes) = reserve_bob_kp(&sup, &bob).await;
+    let (_alice, welcome) = alice_welcome_for(&ctx_id, &kp_public_bytes);
+    let bob_recipient = wrapping_point(&sup, &bob).await;
+    let bundle = signed_bundle(
+        &alice_signing_key(),
+        &DID::from(ALICE_DID),
+        &ctx_id,
+        &params,
+        welcome,
+    );
+    let c = bundle.context_params.c().to_vec();
+    let honest = bundle.to_wire_bytes().expect("bundle serializes").to_vec();
+    let quoted = |pair: [&str; 2]| format!(r#""{}","{}""#, pair[0], pair[1]);
+    let bad_c = String::from_utf8(c.clone())
+        .expect("c is UTF-8")
+        .replace(&quoted(good), &quoted(bad));
+    assert_eq!(bad_c.len(), c.len(), "the replacement keeps c's length");
+    let at = honest
+        .windows(c.len())
+        .position(|w| w == c.as_slice())
+        .expect("the wire form carries c");
+    let mut hostile = honest.clone();
+    hostile[at..at + c.len()].copy_from_slice(bad_c.as_bytes());
+    let seal = |wire: &[u8]| {
+        let (ct, enc) =
+            hpke_seal_invitation(wire, &bob_recipient, &ctx_id, ALICE_DID).expect("HPKE seal");
+        WelcomeJoinRequest {
+            context_id: ctx_id.clone(),
+            creator_did: DID::from(ALICE_DID),
+            sealed_bundle_enc: enc.as_bytes().to_vec(),
+            sealed_bundle_ct: ct,
+            reservation_id: reservation_id.clone(),
+            local_pseudonym: some_pseudonym(),
+        }
+    };
+
+    let err = sup
+        .spawn_actor_from_welcome(bob.clone(), seal(&hostile))
+        .await
+        .expect_err("the signer rule must refuse the join");
+    assert!(err.to_string().contains(says), "{err:?}");
+    assert!(sup.lookup_for_test(&ctx_id).is_none(), "no actor");
+    assert!(rec.store.get(&ctx_id).is_none(), "no snapshot");
+    assert!(
+        InvitationBundle::from_wire_bytes(&honest).is_ok(),
+        "non-vacuity: the honest wire form decodes, so the replaced list decided the refusal"
+    );
+}
+
+/// A Welcome join refuses a bundle whose `c` names a `Threshold` signer
+/// twice.
+#[tokio::test]
+async fn welcome_join_rejects_bundle_with_repeated_signer() {
+    let (low, high) = ("did:dht:z6MkSignerA", "did:dht:z6MkSignerB");
+    assert_join_refuses_signers(0xb7, [low, high], [low, low], "more than once").await;
+}
+
+/// A Welcome join refuses a bundle whose `c` lists its `Threshold` signers
+/// out of ascending order.
+#[tokio::test]
+async fn welcome_join_rejects_bundle_with_unsorted_signers() {
+    let (low, high) = ("did:dht:z6MkSignerA", "did:dht:z6MkSignerB");
+    assert_join_refuses_signers(0xb8, [low, high], [high, low], "ascending").await;
 }
 
 /// The caller's capability `ceiling` diverges from the committed one:
@@ -2896,9 +2795,10 @@ async fn structurally_inconsistent_bundle_is_rejected() {
         ..SnapshotRuntimeFacts::default()
     };
     let mut snapshot = build_metadata_snapshot(&params, facts);
-    snapshot.structural.governance = GovernanceModel::Threshold {
+    snapshot.structural.governance = scp_protocol::context::PublicGovernanceModel::Threshold {
         threshold: 1,
         signers: vec![DID::from("did:dht:z6MkStructuralInconsistencySigner")],
+        voting_window_secs: 86_400,
     };
     let mut bundle = InvitationBundle {
         context_id: ctx_id.clone(),
@@ -2906,10 +2806,11 @@ async fn structurally_inconsistent_bundle_is_rejected() {
         relay_urls: vec![],
         welcome_message: welcome,
         key_material: InvitationKeyMaterial {
-            context_metadata_key: [7u8; 32],
+            context_metadata_key: *params.context_metadata_key.as_bytes(),
             sender_key_seed: None,
         },
-        context_params: params,
+        context_params: scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+        governed: scp_protocol::context::GovernedParams::of(&params),
         metadata_snapshot: snapshot,
         signature: vec![],
     };
@@ -3079,6 +2980,210 @@ async fn invite_member_round_trip_stands_up_a_bidirectional_joiner() {
         Some(1),
         "bob's joined MLS group is installed at the joined absolute epoch (1)"
     );
+}
+
+/// Alice invites Bob into her live context `ctx_id` through the production
+/// `invite_member` path, and Bob joins from that invitation on his own
+/// supervisor, which this returns.
+async fn invite_bob_and_join(alice_sup: &Arc<Supervisor>, ctx_id: &str) -> Arc<Supervisor> {
+    let alice = DID::from(ALICE_DID);
+    let bob = DID::from(BOB_DID);
+    let (bob_sup, _bob_crypto) = bob_supervisor(None);
+    let (reservation_id, kp_public_bytes) = reserve_bob_kp(&bob_sup, &bob).await;
+    let InviteMemberOutcome::Sealed { bundle, .. } = alice_sup
+        .invite_member(
+            ctx_id.to_owned(),
+            alice.clone(),
+            bob.clone(),
+            kp_public_bytes,
+            &CommandSigner::local_ed25519(alice_signing_key().clone()),
+        )
+        .await
+        .expect("alice seals an invitation for bob");
+    let _ = wrapping_point(&bob_sup, &bob).await;
+    bob_sup
+        .spawn_actor_from_welcome(
+            bob,
+            WelcomeJoinRequest {
+                context_id: ctx_id.to_owned(),
+                creator_did: alice,
+                sealed_bundle_enc: bundle.enc,
+                sealed_bundle_ct: bundle.ciphertext,
+                reservation_id,
+                local_pseudonym: some_pseudonym(),
+            },
+        )
+        .await
+        .expect("bob joins from alice's invitation");
+    bob_sup
+}
+
+/// A context promoted before the invite (spec 05 §5.10) reaches the joiner
+/// promoted: the invitation carries the governed values beside `c`, which
+/// never changes, so the joiner holds no TTL and full memory, as the
+/// inviter does, and not the TTL and ephemeral memory `c` records.
+#[tokio::test]
+async fn welcome_joiner_holds_a_promotion_executed_before_the_invite() {
+    use scp_protocol::context::governance::GovernanceAction;
+    use scp_protocol::context::{MemoryScope, PromotionPolicy};
+
+    let ctx_id = ctx_hex(0xd8);
+    let alice = DID::from(ALICE_DID);
+    let (alice_sup, _alice_crypto) = alice_supervisor();
+    let params = ContextParams {
+        ttl: Some(std::time::Duration::from_secs(3600)),
+        memory_scope: MemoryScope::Ephemeral,
+        promotion_policy: PromotionPolicy::Promotable,
+        ..joiner_params()
+    };
+    alice_sup
+        .create_context(
+            ctx_id.clone(),
+            params,
+            alice.clone(),
+            some_pseudonym(),
+            Vec::new(),
+        )
+        .await
+        .expect("alice creates a context with a TTL");
+    alice_sup
+        .propose_governance_action(
+            &ctx_id,
+            &alice,
+            GovernanceAction::PromoteContext,
+            &CommandSigner::local_ed25519(alice_signing_key().clone()),
+        )
+        .await
+        .expect("alice, the only member, promotes the context");
+    let promoted = alice_sup
+        .context_params(&ctx_id)
+        .await
+        .expect("alice's params");
+    assert_eq!(promoted.ttl, None, "the promotion executed");
+    assert_eq!(promoted.memory_scope, MemoryScope::Full);
+    assert!(
+        alice_sup
+            .genesis_params(&ctx_id)
+            .await
+            .expect("alice's genesis")
+            .params()
+            .ttl
+            .is_some(),
+        "c keeps the genesis TTL"
+    );
+
+    let bob_sup = invite_bob_and_join(&alice_sup, &ctx_id).await;
+    let joined = bob_sup.context_params(&ctx_id).await.expect("bob's params");
+    assert_eq!(joined.ttl, None);
+    assert_eq!(joined.memory_scope, MemoryScope::Full);
+}
+
+/// A pseudonym rotation policy governance replaced before the invite reaches
+/// the joiner as replaced (spec 09 §9.10.4.1).
+#[tokio::test]
+async fn welcome_joiner_holds_a_rotation_policy_governance_replaced_before_the_invite() {
+    use scp_protocol::context::PseudonymRotationPolicy;
+    use scp_protocol::context::governance::GovernanceAction;
+
+    let ctx_id = ctx_hex(0xd9);
+    let alice = DID::from(ALICE_DID);
+    let (alice_sup, _alice_crypto) = alice_supervisor();
+    alice_sup
+        .create_context(
+            ctx_id.clone(),
+            joiner_params(),
+            alice.clone(),
+            some_pseudonym(),
+            Vec::new(),
+        )
+        .await
+        .expect("alice creates the context");
+    let policy = PseudonymRotationPolicy {
+        interval_secs: Some(3600),
+        on_membership_change: true,
+    };
+    assert_ne!(joiner_params().pseudonym_rotation, Some(policy));
+    alice_sup
+        .propose_governance_action(
+            &ctx_id,
+            &alice,
+            GovernanceAction::ModifyPseudonymRotationPolicy {
+                new_policy: Some(policy),
+            },
+            &CommandSigner::local_ed25519(alice_signing_key().clone()),
+        )
+        .await
+        .expect("alice replaces the rotation policy");
+
+    let bob_sup = invite_bob_and_join(&alice_sup, &ctx_id).await;
+    let joined = bob_sup.context_params(&ctx_id).await.expect("bob's params");
+    assert_eq!(joined.pseudonym_rotation, Some(policy));
+}
+
+/// A creator's requirement list given out of canonical order: the creator
+/// reads the list `c` holds, in the canonical order of spec 05 §5.12.3.5
+/// general rule 7, so the creator and a Welcome joiner answer the same list in
+/// the same order, and neither answers the caller's order.
+#[tokio::test]
+async fn creator_and_welcome_joiner_answer_one_requirement_order_from_unsorted_input() {
+    let requirement = |uri: &str| -> scp_protocol::trust::CapabilityRequirement {
+        scp_protocol::trust::RawCapabilityRequirement {
+            capability: uri.parse().expect("capability URI"),
+            verification_level: scp_protocol::trust::VerificationLevel::SelfAttested,
+            trusted_verifiers: Vec::new(),
+            retry_cap: None,
+        }
+        .try_into()
+        .expect("valid requirement")
+    };
+    let pair = vec![
+        requirement("scp:capability:code-review/v1"),
+        requirement("scp:capability:bias-resistance/v1"),
+    ];
+    let canonical = scp_protocol::context::GenesisParams::encode(&ContextParams {
+        capability_requirements: pair.try_into().expect("valid list"),
+        ..joiner_params()
+    })
+    .expect("genesis c")
+    .params()
+    .capability_requirements
+    .clone();
+    let mut unsorted: Vec<_> = canonical.as_slice().to_vec();
+    unsorted.reverse();
+    let unsorted: scp_protocol::trust::CapabilityRequirements =
+        unsorted.try_into().expect("valid list");
+    assert_ne!(
+        unsorted, canonical,
+        "non-vacuity: the input is out of canonical order"
+    );
+
+    let ctx_id = ctx_hex(0xda);
+    let alice = DID::from(ALICE_DID);
+    let (alice_sup, _alice_crypto) = alice_supervisor();
+    alice_sup
+        .create_context(
+            ctx_id.clone(),
+            ContextParams {
+                capability_requirements: unsorted,
+                ..joiner_params()
+            },
+            alice,
+            some_pseudonym(),
+            Vec::new(),
+        )
+        .await
+        .expect("alice creates the context");
+    let bob_sup = invite_bob_and_join(&alice_sup, &ctx_id).await;
+    let creator = alice_sup
+        .capability_requirements_checked(&ctx_id)
+        .await
+        .expect("the creator's admission read answers");
+    let joiner = bob_sup
+        .capability_requirements_checked(&ctx_id)
+        .await
+        .expect("the joiner's admission read answers");
+    assert_eq!(creator, canonical);
+    assert_eq!(joiner, canonical);
 }
 
 /// `invite_member` seals the context's stored relay set (§5.12.3.1
@@ -3303,9 +3408,10 @@ async fn invite_member_into_voting_context_is_rejected() {
     let bob = DID::from(BOB_DID);
 
     let voting_params = ContextParams {
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             threshold: 2,
             signers: vec![alice.clone(), bob.clone()],
+            voting_window_secs: 86_400,
         },
         ..joiner_params()
     };
@@ -3545,22 +3651,21 @@ async fn invite_member_rolls_back_the_add_on_delivery_failure() {
 /// genesis creator), BEFORE any `SingleAdminEngine(Mallory)` is built or any
 /// crypto is installed.
 ///
-/// Without the creator binding this attack succeeds: `GovernanceModel::SingleAdmin`
-/// is a DID-less unit variant, so `governance_policy_hash` is a CONSTANT that
-/// matches regardless of who the admin is — no other §5.13.3 rule catches the
-/// substitution, and `build_welcome_joiner_state` would install Mallory as the
-/// context admin.
+/// Mallory carries Alice's real params, so `governance_policy_hash` (which
+/// commits Alice as the `SingleAdmin` admin) matches; only the creator
+/// binding ties `bundle.creator_did` to the committed creator, and without it
+/// `build_welcome_joiner_state` would install Mallory as the context admin.
 #[tokio::test]
 async fn spawn_from_welcome_rejects_creator_substitution_before_admin_install() {
     let bob = DID::from(BOB_DID);
     let ctx_id = ctx_hex(0x9e);
     let ctx_bytes = context_id_to_bytes(&ctx_id);
-    // Default governance is SingleAdmin (a DID-less unit variant) — the vulnerable
-    // case whose `governance_policy_hash` commits no identity.
+    // The joiner params are SingleAdmin, the model whose admin the forged
+    // bundle's creator would become.
     let params = joiner_params();
     assert!(
-        matches!(params.governance, GovernanceModel::SingleAdmin),
-        "the regression targets the DID-less SingleAdmin governance model"
+        matches!(params.governance, GovernanceModelConfig::SingleAdmin { .. }),
+        "the regression targets the SingleAdmin governance model"
     );
 
     // Bob's joiner supervisor with a resolver that also resolves Mallory, so her
@@ -4432,7 +4537,7 @@ async fn spawn_from_welcome_joiner_is_active_and_send_capable() {
 
     let result = sup
         .send_message(
-            &handle,
+            handle.context_id(),
             &bob,
             b"joiner send after welcome (\xc2\xa79b)",
             MessageSigner::Active(

@@ -17,19 +17,36 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Context } from "../src/context";
 import { ContextError, ScpError } from "../src/errors";
 import type { BridgeContextHandle } from "../src/internal/bridge";
 import { __getNativeScp, SCP } from "../src/scp";
 import type { Relay } from "../src/server";
-import type { BehavioralRecord, CapabilityRequirement, ParticipationProfile } from "../src/types";
+import type {
+  BehavioralRecord,
+  CapabilityRequirement,
+  OutletRegistrationPolicy,
+  ParticipationProfile,
+} from "../src/types";
 import {
   allValid,
   encodeCapabilityRequirements,
+  encodeOutletRegistrationPolicy,
   NON_CANONICAL_IDENTIFIER_CODE,
 } from "../src/types";
 import { HARNESS_IN_MEMORY_CUSTODY } from "./harness-custody";
 import { napiSuite } from "./napi-guard";
+
+/** The repository root, three levels above this file. */
+const REPO = fileURLToPath(new URL("../../../", import.meta.url));
+
+/** The bridge fixtures directory, relative to the repository root. */
+const FIXTURES = "crates/scp-ffi/common/tests/fixtures";
+
+/** The shared outlet registration policy fixture, in {@link FIXTURES}. */
+const OUTLET_POLICY_FIXTURE = "outlet_registration_policy.json";
 
 /**
  * Generates a DHKEM(P-256) wrapping keypair (32-byte secret scalar + 65-byte
@@ -324,6 +341,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read", "messages:write"],
           memoryScope: "ephemeral",
         }),
@@ -337,7 +357,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const joiner = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         creator,
-        JSON.stringify({ ceiling: ["messages:read", "role:assign"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read", "role:assign"],
+        }),
       );
       // Should not throw.
       await napi.contextJoin(ctx, joiner.did);
@@ -347,7 +372,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["messages:read", "messages:write"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read", "messages:write"],
+        }),
       );
       const payload = new TextEncoder().encode("hello from NAPI");
       // Should not throw — RelayTransportProvider publishes through the relay.
@@ -358,7 +388,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["messages:read"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
       );
       await napi.contextLeave(ctx, identity.did);
     });
@@ -367,7 +402,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["messages:read", "context:close"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read", "context:close"],
+        }),
       );
       await napi.contextClose(ctx, identity.did);
     });
@@ -377,6 +417,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read"],
           mode: "Broadcast",
           memoryScope: "full",
@@ -387,18 +430,24 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
 
     test("rejects unsupported governance model", async () => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      await expect(
-        napi.contextCreate(
-          identity,
-          JSON.stringify({
-            ceiling: ["messages:read"],
-            governance: "invalid_model",
-            ttlSeconds: 3600,
-            memoryScope: "full",
-            ceilingPolicy: "governed",
-          }),
-        ),
-      ).rejects.toThrow(/unsupported governance model/);
+      const cases: [unknown, RegExp][] = [
+        [{ model: "invalid_model" }, /unsupported model "invalid_model"/],
+        ["single_admin", /expected an object with a "model" key/],
+      ];
+      for (const [governance, message] of cases) {
+        await expect(
+          napi.contextCreate(
+            identity,
+            JSON.stringify({
+              ceiling: ["messages:read"],
+              governance,
+              ttlSeconds: 3600,
+              memoryScope: "full",
+              ceilingPolicy: "governed",
+            }),
+          ),
+        ).rejects.toThrow(message);
+      }
     });
 
     test("creates a context with single_admin governance and TTL", async () => {
@@ -407,7 +456,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         identity,
         JSON.stringify({
           ceiling: ["messages:read"],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ttlSeconds: 3600,
           memoryScope: "full",
         }),
@@ -425,7 +476,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["messages:read"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
       );
       const count = await napi.contextMemberCount(ctx);
       expect(count).toBe(1);
@@ -435,7 +491,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["messages:read"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
       );
       const isMember = await napi.contextIsMember(ctx, identity.did);
       expect(isMember).toBe(true);
@@ -446,7 +507,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const other = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["messages:read"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
       );
       const isMember = await napi.contextIsMember(ctx, other.did);
       expect(isMember).toBe(false);
@@ -456,7 +522,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["messages:read"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
       );
       const dids = await napi.contextMemberDids(ctx);
       expect(dids).toContain(identity.did);
@@ -467,7 +538,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const joiner = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         creator,
-        JSON.stringify({ ceiling: ["messages:read", "role:assign"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read", "role:assign"],
+        }),
       );
       await napi.contextJoin(ctx, joiner.did);
       const count = await napi.contextMemberCount(ctx);
@@ -478,7 +554,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["messages:read"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
       );
       const role = await napi.contextMemberRole(ctx, identity.did);
       // Case normalization applied in native.ts — closes #1236
@@ -495,7 +576,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["outlet:register"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["outlet:register"],
+        }),
       );
       const outletId = await napi.outletRegister(ctx, {
         name: "echo",
@@ -525,7 +611,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["outlet:register", "messages:read"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["outlet:register", "messages:read"],
+        }),
       );
       // The bridge refuses a definition missing any signed term, and refuses an
       // unknown read-area name, so the registration succeeds only when the SDK
@@ -556,7 +647,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         admin,
-        JSON.stringify({ ceiling: ["outlet:register", "outlet:call:*"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["outlet:register", "outlet:call:*"],
+        }),
       );
       // Join member to context so they have role-based capabilities.
       await napi.contextJoin(ctx, member.did);
@@ -593,7 +689,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["outlet:register"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["outlet:register"],
+        }),
       );
       // 2^53 + 1 — the first integer a JS `number` cannot hold exactly — and
       // u64::MAX. Both cross the FFI boundary as a JS `bigint`; a `number`-typed
@@ -633,7 +734,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["outlet:register"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["outlet:register"],
+        }),
       );
       await expect(
         napi.outletRegister(ctx, {
@@ -664,7 +770,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["outlet:register"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["outlet:register"],
+        }),
       );
       const outletId = await napi.outletRegister(ctx, {
         name: "verify-me",
@@ -702,7 +813,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         admin,
-        JSON.stringify({ ceiling: ["messages:read", "messages:write"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read", "messages:write"],
+        }),
       );
 
       const token = await napi.ucanMint(ctx, member.did, ["messages:read"]);
@@ -719,7 +835,15 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     test("validates a minted token for a granted capability", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
+      );
 
       const token = await napi.ucanMint(ctx, member.did, ["messages:read"]);
       // NAPI bridge requires full capability URI with scp:ctx:{contextId}/ prefix.
@@ -751,15 +875,248 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ceilingOf = (handle: unknown): string[] => (handle as { ceiling: string[] }).ceiling;
       const declared = await napi.contextCreate(
         admin,
-        JSON.stringify({ ceiling: ["messages:write"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:write"],
+        }),
       );
       expect(ceilingOf(declared)).toEqual(["messages:write"]);
+    });
+
+    // The governance policy is a required choice with no default (spec 05
+    // §5.13.3, construction.md): `contextCreate` rejects params that omit it
+    // and a threshold policy without signers with SCP-VALID-7000, and
+    // creates under each well-formed policy.
+    test("an omitted governance policy rejects with SCP-VALID-7000", async () => {
+      const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      const refused: object[] = [
+        { ceiling: ["messages:read"] },
+        {
+          ceiling: ["messages:read", "governance:vote"],
+          governance: { model: "threshold", signers: [], threshold: 1, votingWindowSecs: 86_400 },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+        },
+      ];
+      for (const params of refused) {
+        await expect(napi.contextCreate(admin, JSON.stringify(params))).rejects.toThrow(
+          /SCP-VALID-7000/,
+        );
+      }
+      const accepted: object[] = [
+        { model: "single_admin" },
+        { model: "threshold", signers: [admin.did], threshold: 1, votingWindowSecs: 86_400 },
+        { model: "majority", votingWindowSecs: 86_400, minParticipationBps: 5_000 },
+        { model: "unanimity", votingWindowSecs: 172_800 },
+      ];
+      for (const governance of accepted) {
+        await napi.contextCreate(
+          admin,
+          JSON.stringify({
+            governance,
+            epochRetention: 8,
+            outletRegistrationPolicy: { rules: [] },
+            ceiling: ["messages:read", "governance:vote"],
+          }),
+        );
+      }
+    });
+
+    // RCTX-003 criterion 7: the outlet registration policy is a required
+    // member with no default (spec 05 §5.4), and so is `epochRetention`
+    // (§5.16.2 item 11). `contextCreate` refuses params without either, a
+    // policy that is not `{ rules: [...] }`, and a retention of 0, each with
+    // SCP-VALID-7000.
+    test("create context requires outletRegistrationPolicy", async () => {
+      const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      const base = { governance: { model: "single_admin" }, ceiling: ["messages:read"] };
+      const refused: object[] = [
+        { ...base, epochRetention: 8 },
+        { ...base, epochRetention: 8, outletRegistrationPolicy: null },
+        { ...base, epochRetention: 8, outletRegistrationPolicy: [] },
+        { ...base, epochRetention: 8, outletRegistrationPolicy: { rules: [], extra: 1 } },
+        { ...base, outletRegistrationPolicy: { rules: [] } },
+        { ...base, epochRetention: 0, outletRegistrationPolicy: { rules: [] } },
+      ];
+      for (const params of refused) {
+        await expect(napi.contextCreate(admin, JSON.stringify(params))).rejects.toThrow(
+          /SCP-VALID-7000/,
+        );
+      }
+      await napi.contextCreate(
+        admin,
+        JSON.stringify({ ...base, epochRetention: 8, outletRegistrationPolicy: { rules: [] } }),
+      );
+    });
+
+    // The bridge reads every member the TypeScript `ContextParams` declares,
+    // under the same name, and refuses any other: a misspelled member would
+    // otherwise leave the member the caller meant at its absent value.
+    test("create refuses a params member the bridge does not read, naming it", async () => {
+      const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      const base = {
+        governance: { model: "single_admin" },
+        epochRetention: 8,
+        outletRegistrationPolicy: { rules: [] },
+        ceiling: ["messages:read"],
+      };
+      for (const misspelled of ["ttl", "memoryscope", "capability_requirements"]) {
+        const err = await napi
+          .contextCreate(admin, JSON.stringify({ ...base, [misspelled]: 1 }))
+          .then(
+            () => undefined,
+            (e: unknown) => e,
+          );
+        expect(err).toBeInstanceOf(Error);
+        expect((err as Error).message).toMatch(/SCP-VALID-7000/);
+        expect((err as Error).message).toContain(`"${misspelled}"`);
+      }
+    });
+
+    // Genesis outlets are unsupported (SCP-342): the bridge reads `outlets`
+    // and refuses a non-empty list rather than dropping it.
+    test("create refuses a non-empty outlets list", async () => {
+      const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      await expect(
+        napi.contextCreate(
+          admin,
+          JSON.stringify({
+            governance: { model: "single_admin" },
+            epochRetention: 8,
+            outletRegistrationPolicy: { rules: [] },
+            ceiling: ["messages:read"],
+            outlets: ["weather"],
+          }),
+        ),
+      ).rejects.toThrow(/SCP-VALID-7000.*weather|weather.*SCP-VALID-7000/s);
+    });
+
+    // A custom role the creator declares reaches the context's role state: a
+    // member can be moved to it, and to no role the params do not define.
+    test("create carries the declared roles into the context", async () => {
+      const ceiling = ["messages:read", "messages:write", "role:assign", "governance:propose"];
+      const run = async (roles: Record<string, string[]> | undefined) => {
+        const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+        const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+        const ctx = await napi.contextCreate(
+          admin,
+          JSON.stringify({
+            governance: { model: "single_admin" },
+            epochRetention: 8,
+            outletRegistrationPolicy: { rules: [] },
+            ceiling,
+            ...(roles === undefined ? {} : { roles }),
+          }),
+        );
+        await napi.contextJoin(ctx, member.did);
+        const proposed = await napi
+          .contextGovernancePropose(
+            ctx,
+            JSON.stringify({ ChangeRole: { did: member.did, new_role: "curator" } }),
+            admin.did,
+          )
+          .then(
+            () => true,
+            () => false,
+          );
+        return { proposed, role: await napi.contextMemberRole(ctx, member.did) };
+      };
+      expect(await run({ curator: ["messages:read"] })).toEqual({
+        proposed: true,
+        role: { kind: "Custom", name: "curator" },
+      });
+      expect((await run(undefined)).role).not.toEqual({ kind: "Custom", name: "curator" });
+    });
+
+    // The typed policy encodes to the shared fixture's wire form byte for
+    // byte, the bytes the Python and UniFFI bindings write for the same rule
+    // (P1); that wire form creates a context through the bridge's decoder and
+    // comes back unchanged from the policy's own serde decoder inside a
+    // `ContextParams` record.
+    test("outlet registration policy round-trips the shared fixture", async () => {
+      const fixturePath = join(REPO, FIXTURES, OUTLET_POLICY_FIXTURE);
+      const wire = JSON.parse(await Bun.file(fixturePath).text());
+      const typed: OutletRegistrationPolicy = {
+        rules: [
+          {
+            requires: { Role: ["admin", "moderator"] },
+            changes: ["Remove", "Update"],
+            updatedFields: ["Cost", "Operator"],
+            kinds: [],
+            readsAny: [],
+            capabilitiesAny: ["messages:read"],
+            priceAbove: null,
+            payeeDiffers: false,
+            dynamicPrice: true,
+            operatorNotIn: [
+              "scp:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "scp:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba",
+            ],
+          },
+          {
+            requires: "Vote",
+            changes: ["Add"],
+            updatedFields: [],
+            kinds: ["Action", "Query"],
+            readsAny: ["messages", "membership"],
+            capabilitiesAny: [],
+            priceAbove: { currency: "USD", amount: 1000n },
+            payeeDiffers: true,
+            dynamicPrice: false,
+            operatorNotIn: null,
+          },
+        ],
+      };
+      const policy = encodeOutletRegistrationPolicy(typed);
+      expect(JSON.stringify(policy)).toBe(JSON.stringify(wire));
+      const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
+      await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: policy,
+          ceiling: ["messages:read"],
+        }),
+      );
+      const scp = new SCP({ storage: { type: "in_memory" } });
+      try {
+        const record = JSON.parse(scp.templateGetParams("GroupDiscussion", admin.did, 8));
+        expect(record.epoch_retention).toBe(8);
+        expect(record.context_metadata_key).toBeUndefined();
+        expect(
+          scp.validateContextParams(
+            JSON.stringify({ ...record, outlet_registration_policy: policy }),
+          ),
+        ).toBeNull();
+        // The decoder is strict: a list out of canonical order is refused.
+        const reversed = {
+          rules: [{ ...wire.rules[0], changes: ["Update", "Remove"] }, wire.rules[1]],
+        };
+        expect(() =>
+          scp.validateContextParams(
+            JSON.stringify({ ...record, outlet_registration_policy: reversed }),
+          ),
+        ).toThrow();
+      } finally {
+        await scp.shutdown();
+      }
     });
 
     test("rejects validation for an ungranted capability", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
+      );
 
       const token = await napi.ucanMint(ctx, member.did, ["messages:read"]);
       await expect(
@@ -770,7 +1127,15 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     test("ucanValidate fails closed when no presenting agent is supplied", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
+      );
 
       const token = await napi.ucanMint(ctx, member.did, ["messages:read"]);
       const fullUri = token.capabilities[0] as string;
@@ -790,7 +1155,15 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     test("revokes a token", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
+      );
 
       const token = await napi.ucanMint(ctx, member.did, ["messages:read"]);
       // Revocation by the context creator should not throw.
@@ -801,7 +1174,15 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     test("ucanEvaluate returns all-true for a valid token on a granted capability", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
+      );
 
       const token = await napi.ucanMint(ctx, member.did, ["messages:read"]);
       const fullUri = token.capabilities[0] as string;
@@ -819,7 +1200,15 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     test("ucanEvaluate reports signaturesValid:false for a forged-signature token (no throw)", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
+      );
 
       const token = await napi.ucanMint(ctx, member.did, ["messages:read"]);
       const fullUri = token.capabilities[0] as string;
@@ -847,7 +1236,15 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     test("ucanEvaluate is read-only: re-evaluating the same token keeps nonceValid:true", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
+      );
 
       const token = await napi.ucanMint(ctx, member.did, ["messages:read"]);
       const fullUri = token.capabilities[0] as string;
@@ -872,7 +1269,15 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     test("ucanEvaluate empty/whitespace capability coerces to no-challenge (NAPI parity)", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
+      );
 
       const token = await napi.ucanMint(ctx, member.did, ["messages:read"]);
 
@@ -900,7 +1305,15 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     test("evaluateTrust reports a single valid token as intrinsically valid (real SCP method)", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
+      );
 
       const good = await napi.ucanMint(ctx, member.did, ["messages:read"]);
 
@@ -930,7 +1343,15 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     test("evaluateTrust AND-combines per-token validations (real SCP method)", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
+      );
 
       const good = await napi.ucanMint(ctx, member.did, ["messages:read"]);
       // Forge a second token whose signature is invalid.
@@ -966,7 +1387,15 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     test("evaluateTrust does not consume the token nonce (real addon)", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
+      );
       const context = Context._fromHandle(scpInstance, ctx, admin.did);
       const good = await napi.ucanMint(ctx, member.did, ["messages:read"]);
 
@@ -985,7 +1414,15 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     test("evaluateTrust reports every field false for an empty token array (real addon)", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
+      );
       const context = Context._fromHandle(scpInstance, ctx, admin.did);
 
       const result = await scpInstance.evaluateTrust(context, member.did, []);
@@ -1006,7 +1443,15 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     test("evaluateTrust rejects an empty-string token instead of scoring it (real addon)", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
+      );
       const context = Context._fromHandle(scpInstance, ctx, admin.did);
 
       await expect(scpInstance.evaluateTrust(context, member.did, [""])).rejects.toThrow();
@@ -1036,7 +1481,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         admin,
-        JSON.stringify({ ceiling: ["messages:read"], governance: "single_admin" }),
+        JSON.stringify({
+          ceiling: ["messages:read"],
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+        }),
       );
       await napi.contextJoin(ctx, member.did);
 
@@ -1091,7 +1541,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
             "context:close",
             "context:child:create",
           ],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
         }),
       );
       const realContextId = (ctx as { readonly contextId: string }).contextId;
@@ -1127,7 +1579,16 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
               outlets: [],
               ttl: null,
               memory_scope: "Ephemeral",
-              governance: "SingleAdmin",
+              // A core `ContextParams`: the child's admin is the creating admin.
+              governance: { SingleAdmin: { admin_did: admin.did } },
+              outlet_registration_policy: { rules: [] },
+              extensions: [],
+              stream_seal_idle_secs: 45,
+              stream_max_duration_secs: 900,
+              epoch_retention: 8,
+              context_metadata_key: "5c".repeat(32),
+              predecessor_root: null,
+              parents: [],
               template_id: null,
             },
           },
@@ -1198,7 +1659,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
             "context:close",
             "context:child:create",
           ],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
         }),
       );
       const realContextId = (ctx as { readonly contextId: string }).contextId;
@@ -1227,7 +1690,16 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
               outlets: [],
               ttl: null,
               memory_scope: "Ephemeral",
-              governance: "SingleAdmin",
+              // A core `ContextParams`: the child's admin is the creating admin.
+              governance: { SingleAdmin: { admin_did: admin.did } },
+              outlet_registration_policy: { rules: [] },
+              extensions: [],
+              stream_seal_idle_secs: 45,
+              stream_max_duration_secs: 900,
+              epoch_retention: 8,
+              context_metadata_key: "5c".repeat(32),
+              predecessor_root: null,
+              parents: [],
               template_id: null,
             },
           },
@@ -1339,7 +1811,15 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const bob = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const carol = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
+      );
 
       // Token audience is Bob.
       const tokenForBob = await napi.ucanMint(ctx, bob.did, ["messages:read"]);
@@ -1374,7 +1854,15 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     test("ucanEvaluate empty capability on a forged token still reports signaturesValid:false", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
+      );
 
       const token = await napi.ucanMint(ctx, member.did, ["messages:read"]);
       // Forge the signature segment so signature verification fails.
@@ -1411,7 +1899,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         admin,
         JSON.stringify({
           ceiling: ["messages:read", "governance:propose"],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ttlSeconds: 3600,
         }),
       );
@@ -1443,7 +1933,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["messages:read"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
       );
       const events = await napi.eventLogQuery(ctx, undefined);
       expect(events.length).toBeGreaterThanOrEqual(1);
@@ -1458,6 +1953,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read", "messages:write", "member:invite", "role:assign"],
         }),
       );
@@ -1493,7 +1991,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["messages:read"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
       );
 
       const proof = await napi.eventLogVerify(ctx, { type: "inclusion", leafIndex: 0 });
@@ -1505,7 +2008,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
-        JSON.stringify({ ceiling: ["messages:read"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
       );
 
       const checkpoint = await napi.eventLogCheckpoint(ctx, identity.did, 0);
@@ -1811,7 +2319,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "role:assign", "context:close"],
           memoryScope: "ephemeral",
-          governance: "single_admin",
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
         }),
       );
 
@@ -1856,7 +2366,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         admin,
-        JSON.stringify({ ceiling: ["messages:read", "messages:write"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read", "messages:write"],
+        }),
       );
 
       // Mint separate tokens for each capability. UCAN nonce replay
@@ -1906,6 +2421,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         admin,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["outlet:register", "outlet:call:*"],
         }),
       );
@@ -1997,6 +2515,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read"],
           mode: "Broadcast",
           memoryScope: "full",
@@ -2013,6 +2534,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read"],
           mode: "Broadcast",
           memoryScope: "full",
@@ -2037,6 +2561,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read"],
           mode: "Broadcast",
           memoryScope: "full",
@@ -2052,6 +2579,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read"],
           mode: "Broadcast",
           memoryScope: "full",
@@ -2070,6 +2600,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read"],
           mode: "Broadcast",
           memoryScope: "full",
@@ -2085,6 +2618,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read", "messages:write"],
           mode: "Broadcast",
           memoryScope: "full",
@@ -2105,6 +2641,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read"],
           mode: "Broadcast",
           memoryScope: "full",
@@ -2128,6 +2667,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read"],
           mode: "Broadcast",
           memoryScope: "full",
@@ -2153,6 +2695,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read"],
           mode: "Broadcast",
           memoryScope: "full",
@@ -2172,6 +2717,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read"],
           mode: "Broadcast",
           memoryScope: "full",
@@ -2205,6 +2753,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read"],
           mode: "Broadcast",
           memoryScope: "full",
@@ -2228,6 +2779,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read"],
           mode: "Broadcast",
           memoryScope: "full",
@@ -2262,7 +2816,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         admin,
         JSON.stringify({
           ceiling: ["messages:read", "messages:write", "role:assign"],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
         }),
       );
 
@@ -2283,7 +2839,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         admin,
         JSON.stringify({
           ceiling: ["messages:read"],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
         }),
       );
 
@@ -2301,6 +2859,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read"],
           ttlSeconds: 3600,
         }),
@@ -2320,6 +2881,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read"],
           memoryScope: "ephemeral",
         }),
@@ -2338,6 +2902,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read", "context:close"],
           memoryScope: "ephemeral",
         }),
@@ -2373,6 +2940,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read", "context:close"],
           memoryScope: "ephemeral",
         }),
@@ -2400,6 +2970,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read", "context:close"],
           memoryScope: "ephemeral",
         }),
@@ -2456,6 +3029,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read"],
         }),
       );
@@ -2469,6 +3045,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read"],
         }),
       );
@@ -2486,7 +3065,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const joiner = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         creator,
-        JSON.stringify({ ceiling: ["messages:read", "role:assign"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read", "role:assign"],
+        }),
       );
 
       // Drain creation events.
@@ -2510,7 +3094,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const delegate = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         admin,
-        JSON.stringify({ ceiling: ["messages:read", "messages:write"] }),
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read", "messages:write"],
+        }),
       );
 
       // Mint a token for the member.
@@ -2532,7 +3121,15 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     test("delegation rejects invalid delegator DID", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
+      );
 
       const token = await napi.ucanMint(ctx, member.did, ["messages:read"]);
 
@@ -2546,7 +3143,15 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const other = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(admin, JSON.stringify({ ceiling: ["messages:read"] }));
+      const ctx = await napi.contextCreate(
+        admin,
+        JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
+          ceiling: ["messages:read"],
+        }),
+      );
 
       // Mint token for member (audience = member.did).
       const token = await napi.ucanMint(ctx, member.did, ["messages:read"]);
@@ -2570,6 +3175,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         author,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read", "messages:write"],
           mode: "Broadcast",
           memoryScope: "full",
@@ -2601,6 +3209,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read", "messages:write"],
           mode: "Broadcast",
           memoryScope: "full",
@@ -2628,6 +3239,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         identity,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read", "messages:write"],
           mode: "Broadcast",
           memoryScope: "full",
@@ -2754,7 +3368,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
             "messages:read",
             "messages:write",
           ],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           memoryScope: "ephemeral",
         }),
       );
@@ -2769,7 +3385,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         owner,
         JSON.stringify({
           ceiling: ["governance:propose", "outlet:register"],
-          governance: "single_admin",
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           memoryScope: "ephemeral",
         }),
       );
@@ -3010,6 +3628,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const ctx = await napi.contextCreate(
         creator,
         JSON.stringify({
+          governance: { model: "single_admin" },
+          epochRetention: 8,
+          outletRegistrationPolicy: { rules: [] },
           ceiling: ["messages:read", "messages:write"],
           capabilityRequirements: encodeCapabilityRequirements(requirements),
         }),
@@ -3078,6 +3699,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         napi.contextCreate(
           creator,
           JSON.stringify({
+            governance: { model: "single_admin" },
+            epochRetention: 8,
+            outletRegistrationPolicy: { rules: [] },
             ceiling: ["messages:read", "messages:write"],
             capabilityRequirements: JSON.stringify([
               {

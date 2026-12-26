@@ -18,10 +18,11 @@ import kotlinx.coroutines.runBlocking
 import uniffi.scp.CeilingPolicy
 import uniffi.scp.ContextMode
 import uniffi.scp.ContextParams
-import uniffi.scp.GovernanceModel
+import uniffi.scp.GovernancePolicy
 import uniffi.scp.MemoryScope
 import uniffi.scp.OutletDefinition
 import uniffi.scp.OutletKind
+import uniffi.scp.OutletRegistrationPolicy
 import uniffi.scp.StorageConfig
 import works.limn.scp.CustodyType
 import works.limn.scp.SCP
@@ -50,7 +51,9 @@ fun outletInvocationExample(
                     mode = ContextMode.ENCRYPTED,
                     ceiling = listOf("messages:read", "messages:write", "outlet:call:*", "outlet:register"),
                     ceilingPolicy = CeilingPolicy.IMMUTABLE,
-                    governance = GovernanceModel.SINGLE_ADMIN,
+                    governance = GovernancePolicy.SingleAdmin,
+                    epochRetention = 8u,
+                    outletRegistrationPolicy = OutletRegistrationPolicy(rules = emptyList()),
                     memoryScope = MemoryScope.EPHEMERAL,
                     ttlSeconds = 3600uL,
                     promotable = false,
@@ -60,7 +63,7 @@ fun outletInvocationExample(
                     sessionCap = null,
                     economicPolicy = null,
                     consequenceRulesJson = null,
-                    consequenceConfigJson = null,
+                    allowAutomaticAccessRevocation = false,
                     capabilityRequirementsJson = null,
                     pseudonymRotation = null,
                 ),

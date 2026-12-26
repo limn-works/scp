@@ -1,8 +1,8 @@
 //! Context parameter types for SCP context creation and governance.
 //!
 //! Defines [`ContextParams`] and its constituent types: [`ContextMode`],
-//! [`CeilingPolicy`], [`PromotionPolicy`], [`MemoryScope`], [`GovernanceModel`],
-//! [`TemplateId`], [`FieldVisibility`], [`MetadataVisibilityPolicy`],
+//! [`CeilingPolicy`], [`PromotionPolicy`], [`MemoryScope`],
+//! [`TemplateId`], [`PublicGovernanceModel`], [`FieldVisibility`], [`MetadataVisibilityPolicy`],
 //! [`ProjectionRule`], [`ProjectionOverride`], [`ProjectionPolicy`],
 //! [`PublicMetadata`], and [`RuntimeMetadata`].
 //! These types capture the full configuration surface of an SCP context at
@@ -10,16 +10,23 @@
 //! [`ContextParams::public_metadata()`] for pre-join observers (spec §5.7).
 //! See ADR-008 in `.docs/adrs/phase-2.md`.
 
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use scp_did::DID;
 use serde::{Deserialize, Serialize};
 
+use super::governance::GovernanceModelConfig;
+use super::outlets::{OutletRegistrationHeader, OutletRegistrationPolicy};
 use crate::economy::EconomicPolicy;
 use crate::provenance::CounterpartyPolicy;
 use crate::trust::{CapabilityRequirements, RequireParticipation};
 
-pub use super::close::IncompleteVerificationPolicy;
+mod wire;
+pub use wire::{
+    CONTEXT_PARAMS_MEMBERS, ContextParamsWireError, GenesisParams, MAX_CONTEXT_PARAMS_BYTES,
+    MAX_CONTEXT_PARAMS_DEPTH,
+};
 
 // ---------------------------------------------------------------------------
 // Capability (unified type from roles module)
@@ -174,64 +181,6 @@ impl std::fmt::Display for MemoryScope {
 }
 
 // ---------------------------------------------------------------------------
-// GovernanceModel
-// ---------------------------------------------------------------------------
-
-/// Governance model for a context, controlling how administrative decisions
-/// are made.
-///
-/// Four concrete models are supported (ADR-031, spec §5.9):
-/// - `SingleAdmin` — single admin authority, proposals auto-execute.
-/// - `Threshold` — M-of-N approval from designated signers.
-/// - `Majority` — >50% approval from eligible voters.
-/// - `Unanimity` — all eligible voters must approve.
-///
-/// The model is declared at creation and immutable thereafter. Changing the
-/// governance model requires creating a new context.
-///
-/// Note: this enum is a *selector* — it carries the creation-time parameters
-/// needed to instantiate a [`GovernanceEngine`](super::governance::GovernanceEngine).
-/// The richer [`GovernanceModelConfig`](super::governance::GovernanceModelConfig)
-/// carries runtime state (e.g., `admin_did`) and is not suitable for
-/// `ContextParams` (templates cannot know `admin_did` at definition time).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum GovernanceModel {
-    /// A single administrator controls all governance decisions. The context
-    /// creator is the admin by default.
-    SingleAdmin,
-
-    /// M-of-N threshold approval. A fixed set of designated signers;
-    /// a proposal passes when at least `threshold` of them approve.
-    ///
-    /// Validation: `threshold` must be in `[1, signers.len()]`.
-    /// `signers` must be non-empty.
-    Threshold {
-        /// Minimum number of approvals required.
-        threshold: u32,
-        /// The set of DIDs authorized to vote.
-        signers: Vec<DID>,
-    },
-
-    /// Majority vote among eligible voters. Proposal passes when
-    /// approvals > 50% of `eligible_voters`.
-    ///
-    /// `eligible_voters` must be non-empty.
-    Majority {
-        /// The set of DIDs eligible to vote.
-        eligible_voters: Vec<DID>,
-    },
-
-    /// Unanimity among eligible voters. Every voter must approve;
-    /// a single rejection defeats the proposal immediately.
-    ///
-    /// `eligible_voters` must be non-empty.
-    Unanimity {
-        /// The set of DIDs that must all approve.
-        eligible_voters: Vec<DID>,
-    },
-}
-
-// ---------------------------------------------------------------------------
 // TemplateId
 // ---------------------------------------------------------------------------
 
@@ -371,21 +320,70 @@ pub struct ProjectionPolicy {
 }
 
 // ---------------------------------------------------------------------------
-// MigrationSource (§5.11A.2)
+// PublicGovernanceModel
 // ---------------------------------------------------------------------------
 
-/// Records the provenance of a context created via migration (§5.11A.2).
+/// The governance model as pre-join metadata shows it (spec 05 §5.7,
+/// "Governance model", a structural field): the context's
+/// [`GovernanceModelConfig`] without the `SingleAdmin` admin.
 ///
-/// When a context is created as the destination of a migration, this struct
-/// records the source context ID and the governance proposal ID that
-/// authorized the migration. This provides provenance for why the destination
-/// exists.
+/// At creation the admin is the creator (§5.13.3), and §5.7 lists creator
+/// identity among the operational fields that `MetadataVisibilityPolicy`
+/// governs, so the always-visible model names no admin; the policy's
+/// `creator_identity` field decides whether an observer sees the creator.
+/// The other three models carry their policy unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MigrationSource {
-    /// The source context ID that this context was migrated from.
-    pub source_context_id: String,
-    /// The governance proposal ID (hex-encoded) that authorized the migration.
-    pub proposal_id: [u8; 32],
+pub enum PublicGovernanceModel {
+    /// One admin decides.
+    SingleAdmin,
+    /// `threshold` of the named signers decide.
+    Threshold {
+        /// The signers, in ascending order of their text forms' UTF-8 bytes.
+        signers: Vec<DID>,
+        /// Approvals required.
+        threshold: u32,
+        /// Voting window in seconds.
+        voting_window_secs: u64,
+    },
+    /// A majority of the members holding `GovernanceVote` decide.
+    Majority {
+        /// Voting window in seconds.
+        voting_window_secs: u64,
+        /// Minimum participation in basis points.
+        min_participation_bps: u32,
+    },
+    /// Every member holding `GovernanceVote` must approve.
+    Unanimity {
+        /// Voting window in seconds.
+        voting_window_secs: u64,
+    },
+}
+
+impl From<&GovernanceModelConfig> for PublicGovernanceModel {
+    fn from(config: &GovernanceModelConfig) -> Self {
+        match config {
+            GovernanceModelConfig::SingleAdmin { admin_did: _ } => Self::SingleAdmin,
+            GovernanceModelConfig::Threshold {
+                signers,
+                threshold,
+                voting_window_secs,
+            } => Self::Threshold {
+                signers: signers.clone(),
+                threshold: *threshold,
+                voting_window_secs: *voting_window_secs,
+            },
+            GovernanceModelConfig::Majority {
+                voting_window_secs,
+                min_participation_bps,
+            } => Self::Majority {
+                voting_window_secs: *voting_window_secs,
+                min_participation_bps: *min_participation_bps,
+            },
+            GovernanceModelConfig::Unanimity { voting_window_secs } => Self::Unanimity {
+                voting_window_secs: *voting_window_secs,
+            },
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -412,8 +410,8 @@ pub struct PublicMetadata {
     pub ceiling_policy: CeilingPolicy,
     /// Role definitions.
     pub roles: Vec<RoleDefinition>,
-    /// Governance model.
-    pub governance: GovernanceModel,
+    /// Governance model, without the `SingleAdmin` admin (spec 05 §5.7).
+    pub governance: PublicGovernanceModel,
     /// Context processing mode.
     pub mode: ContextMode,
     /// Time-to-live, if set.
@@ -488,37 +486,6 @@ fn filter_field<T>(visibility: FieldVisibility, value: Option<T>) -> Option<T> {
 // ---------------------------------------------------------------------------
 // ContextParams
 // ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// ConsequenceConfig (B3 per-context opt-in)
-// ---------------------------------------------------------------------------
-
-/// Per-context configuration for automatic consequence-rule dispatch.
-///
-/// Controls which [`EnforcementSeverity`](crate::trust::consequence::EnforcementSeverity)
-/// tiers a [`ConsequenceRule`](crate::trust::consequence::ConsequenceRule)
-/// may reference. See ADR-017 and the Group B plan for the rationale.
-///
-/// Default: all flags `false`. Consequence rules may reference only the
-/// least-severe tiers (`SuspendCapability`, `SuspendAccess`) by default;
-/// cryptographic revocation and MLS ejection are governance-only unless the
-/// context explicitly opts in at creation time.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConsequenceConfig {
-    /// If `true`, consequence rules may reference
-    /// [`EnforcementSeverity::RevokeAccess`](crate::trust::consequence::EnforcementSeverity::RevokeAccess)
-    /// — i.e., automatic cryptographic revocation of a member's access keys.
-    ///
-    /// When `false` (the default), `RevokeAccess` is rejected at rule
-    /// validation time. It remains callable as an explicit governance action
-    /// regardless of this flag.
-    ///
-    /// `EnforcementSeverity::RemoveMember` is **never** allowed in a
-    /// consequence rule regardless of this flag. MLS ejection is permanent
-    /// and must always originate from a deliberate governance proposal.
-    #[serde(default)]
-    pub allow_automatic_access_revocation: bool,
-}
 
 /// Shortest [`PseudonymRotationPolicy::interval_secs`], in seconds (spec
 /// §9.18.11, §9.10.4.1 "Rotation policy, and where it lives").
@@ -627,7 +594,7 @@ impl PseudonymRotationPolicy {
 /// exactly. For explicit creation, the caller specifies all parameters directly.
 ///
 /// See ADR-008 in `.docs/adrs/phase-2.md` for the full specification.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextParams {
     /// Context processing mode: [`Encrypted`](ContextMode::Encrypted) (default)
     /// or [`Broadcast`](ContextMode::Broadcast). Immutable after creation.
@@ -653,10 +620,13 @@ pub struct ContextParams {
     /// the capability ceiling.
     pub roles: Vec<RoleDefinition>,
 
-    /// Initial outlet registrations available within this context.
-    // Stub — see RCTX-003: RCTX-003 replaces these terms with the headers
-    // spec 05 §5.12.3.5 lists; SCP-342 verifies each body.
-    pub outlets: Vec<OutletRegistrationTerms>,
+    /// The genesis outlets' registration headers (spec 05 §5.12.3.5
+    /// `outlets`, §5.4.1 "Header and V3"), in ascending `outlet_id` order.
+    /// A joiner parses any valid list; creation refuses a non-empty one
+    /// until a member can seed its registry from a verified body.
+    // Stub — see SCP-342: creation accepts genesis headers once a body that
+    // verifies against each header seeds the registry.
+    pub outlets: Vec<OutletRegistrationHeader>,
 
     /// Optional time-to-live. When set, the context automatically expires
     /// after this duration. Extension requires unanimous member consent.
@@ -666,8 +636,9 @@ pub struct ContextParams {
     /// Memory scope controlling data retention after context closure.
     pub memory_scope: MemoryScope,
 
-    /// Governance model controlling administrative decisions.
-    pub governance: GovernanceModel,
+    /// The genesis governance policy (spec 05 §5.12.3.5, §5.13.3), in the
+    /// form "Governance policy" gives it.
+    pub governance: GovernanceModelConfig,
 
     /// Well-known template identifier, if this context was created from a
     /// template. When present, all other fields must match the template
@@ -694,15 +665,6 @@ pub struct ContextParams {
     #[serde(default)]
     pub projection_policy: Option<ProjectionPolicy>,
 
-    /// Whether this context should be published for discovery (§5.14.11).
-    ///
-    /// When `true` and the context is a broadcast context, the creator's DID
-    /// document will include an `SCPBroadcastContext` service entry advertising
-    /// this context. Encrypted context IDs MUST NOT be published (§9.10).
-    ///
-    /// Defaults to `false`.
-    #[serde(default)]
-    pub discoverable: bool,
     /// Maximum cross-context chain depth for provenance enforcement (spec §24.4).
     ///
     /// When `None`, the default of 8 hops applies (ADR-043). The u8 type
@@ -752,10 +714,7 @@ pub struct ContextParams {
     /// requirement gates on a raw count of authentic-but-self-issuable
     /// endorsements with NO issuer-independence / Sybil guarantee — an issuer is
     /// self-certifying, so a joining subject can mint endorsements from DIDs it
-    /// controls to clear the threshold. A context that needs Sybil-resistant
-    /// admission MUST instead configure `sybil_policy` (the independence-scored
-    /// threshold path), not rely on an `AttestationCount` participation
-    /// requirement.
+    /// controls to clear the threshold.
     #[serde(default)]
     pub participation_requirements: Vec<RequireParticipation>,
 
@@ -776,16 +735,6 @@ pub struct ContextParams {
     #[serde(default)]
     pub capability_requirements: CapabilityRequirements,
 
-    /// Policy for handling incomplete summary verification at window expiry.
-    ///
-    /// Only relevant for `MemoryScope::Summary` contexts. Determines whether
-    /// close proceeds or the window is extended when not all members have
-    /// verified. Defaults to [`IncompleteVerificationPolicy::Proceed`].
-    ///
-    /// See issue #365.
-    #[serde(default)]
-    pub incomplete_verification_policy: IncompleteVerificationPolicy,
-
     /// Minimum protocol version required to join this context (spec §13.4).
     ///
     /// Encoded as `(major, minor)`, e.g., `(1, 0)` for SCP/1.0. When set,
@@ -802,14 +751,6 @@ pub struct ContextParams {
     #[serde(default)]
     pub min_protocol_version: Option<(u8, u8)>,
 
-    /// Migration provenance (§5.11A.2).
-    ///
-    /// When this context was created as the destination of a migration, this
-    /// field records the source context ID and the governance proposal ID
-    /// that authorized the migration. `None` for non-migration contexts.
-    #[serde(default)]
-    pub migration_source: Option<MigrationSource>,
-
     /// Consequence rules declared at context creation (ADR-017, #1531).
     ///
     /// Visible before joining (part of the opt-in contract). Protocol-enforced,
@@ -817,26 +758,13 @@ pub struct ContextParams {
     #[serde(default)]
     pub consequence_rules: Vec<crate::trust::consequence::ConsequenceRule>,
 
-    /// Per-context configuration for consequence-rule enforcement severity
-    /// (Group B3 opt-in, ADR-017).
-    ///
-    /// Controls whether
-    /// [`EnforcementSeverity::RevokeAccess`](crate::trust::consequence::EnforcementSeverity::RevokeAccess)
-    /// may be referenced by automatic consequence rules. Defaults to
-    /// `allow_automatic_access_revocation = false`, meaning cryptographic
-    /// revocation is governance-only unless this context explicitly opts
-    /// in at creation time. `RemoveMember` is never allowed in a consequence
-    /// rule regardless of this configuration.
+    /// Whether a consequence rule may name
+    /// [`EnforcementSeverity::RevokeAccess`](crate::trust::consequence::EnforcementSeverity::RevokeAccess),
+    /// fixed at genesis (spec 05 §5.12.3.5, §7.3.7). `false` keeps
+    /// cryptographic revocation a governance action only. A consequence rule
+    /// never names `RemoveMember`, whatever this member says.
     #[serde(default)]
-    pub consequence_config: ConsequenceConfig,
-
-    /// Per-context Sybil resistance policy (spec §9.3, #1530).
-    ///
-    /// When `Some`, joining members are evaluated against the policy's trust
-    /// signal requirements. When `None` (the default), no Sybil resistance
-    /// check is performed — any valid DID can join.
-    #[serde(default)]
-    pub sybil_policy: Option<crate::trust::sybil::ContextSybilPolicy>,
+    pub allow_automatic_access_revocation: bool,
 
     /// Default per-stream credit window, in chunks, applied when an
     /// `OutletStreamOpen` does not declare an explicit `credit_window`
@@ -895,48 +823,280 @@ pub struct ContextParams {
     /// field only through `ModifyPseudonymRotationPolicy` (ADR-031).
     #[serde(default)]
     pub pseudonym_rotation: Option<PseudonymRotationPolicy>,
+
+    /// Which outlet changes an `outlet:register` holder commits directly
+    /// and which execute only as a governance action (spec 05 §5.4,
+    /// "Registration and its policy"; §5.12.3.5). Required, with no
+    /// default: a default would choose for the creator which outlets
+    /// bypass a vote.
+    pub outlet_registration_policy: OutletRegistrationPolicy,
+
+    /// The protocol extension URIs the context uses (spec 05 §5.12.3.5,
+    /// spec 13 §13.7.1), fixed at genesis.
+    pub extensions: Vec<String>,
+
+    /// Seconds the streaming seal-phase pump may make no forward progress
+    /// before it force-settles (spec 05 §5.4.5, §9.18.B). Default `45`.
+    pub stream_seal_idle_secs: u32,
+
+    /// Absolute wall-clock ceiling, in seconds, on a stream's seal phase
+    /// (spec 05 §5.4.5, §9.18.B). Default `900`.
+    pub stream_max_duration_secs: u32,
+
+    /// How many epochs that Commits other than context-leaf Updates create
+    /// a running context and its members keep (spec 05 §5.16.2 item 11).
+    /// Required, at least 1, with no default.
+    pub epoch_retention: NonZeroU32,
+
+    /// The 32 random bytes the creator draws for the metadata routing ID
+    /// (spec 05 §5.12.3, spec 09 §9.10.4.B), committed by `params_hash`.
+    pub context_metadata_key: ContextMetadataKey,
+
+    /// A successor context's root over its predecessor's members (spec 05
+    /// §5.12.3, spec 09 §9.9.3 step 4); `None` for every other context.
+    pub predecessor_root: Option<PredecessorRoot>,
+
+    /// For a child context, each parent and its governance relationship
+    /// (spec 05 §5.12.3.5, §5.13.4); empty for a root context.
+    pub parents: Vec<GenesisParent>,
+}
+
+/// The members of a context's parameters that governance changes after
+/// genesis.
+///
+/// §5.10 promotion sets `memory_scope` to `Full` and clears `ttl`, and an
+/// executed `ModifyPseudonymRotationPolicy` replaces `pseudonym_rotation`
+/// (ADR-031 amendment of 2026-10-12).
+///
+/// The genesis bytes `c` never change (spec 05 §5.12.3.5), so these values
+/// travel beside `c`: a snapshot stores them and restore applies them, and an
+/// invitation bundle carries them under its signature so a joiner holds the
+/// values in effect when it was invited (spec 05 §5.12.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovernedParams {
+    /// The memory scope in effect.
+    pub memory_scope: MemoryScope,
+    /// The TTL in effect; `None` for a context created without one or
+    /// promoted.
+    pub ttl: Option<Duration>,
+    /// The pseudonym rotation policy in effect.
+    pub pseudonym_rotation: Option<PseudonymRotationPolicy>,
+}
+
+impl GovernedParams {
+    /// The governed values of `params`.
+    #[must_use]
+    pub const fn of(params: &ContextParams) -> Self {
+        Self {
+            memory_scope: params.memory_scope,
+            ttl: params.ttl,
+            pseudonym_rotation: params.pseudonym_rotation,
+        }
+    }
+
+    /// Writes these values into `params`.
+    pub const fn apply_to(&self, params: &mut ContextParams) {
+        params.memory_scope = self.memory_scope;
+        params.ttl = self.ttl;
+        params.pseudonym_rotation = self.pseudonym_rotation;
+    }
+}
+
+/// The 32-byte `context_metadata_key` of a context's genesis parameters
+/// (spec 05 §5.12.3, spec 09 §9.10.4.B).
+///
+/// It is secret material: its `Debug` form prints no byte, and its bytes
+/// are zeroed on drop. Its JSON form is the lowercase hexadecimal of its
+/// bytes (spec 05 §5.12.3.5 general rule 2).
+#[derive(Clone, PartialEq, Eq, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub struct ContextMetadataKey([u8; 32]);
+
+impl ContextMetadataKey {
+    /// A key drawn from the operating system's random source, as a creator
+    /// draws one (spec 05 §5.12.3).
+    #[must_use]
+    pub fn random() -> Self {
+        use rand::RngCore as _;
+        let mut bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        Self(bytes)
+    }
+
+    /// The key holding `bytes`, for a reader that decodes a stored key.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// The key's bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ContextMetadataKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ContextMetadataKey(<redacted>)")
+    }
+}
+
+impl Serialize for ContextMetadataKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&hex::encode(self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for ContextMetadataKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = zeroize::Zeroizing::new(String::deserialize(deserializer)?);
+        decode_hex_32(&text)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// One parent of a child context, in the form the `parents` member of
+/// `c` gives it (spec 05 §5.12.3.5, §5.13.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenesisParent {
+    /// The parent's governance relationship with the child.
+    pub config: crate::context::nesting::ParentGovernanceConfig,
+    /// The parent's context identifier.
+    pub context_id: crate::context::nesting::ContextId,
+}
+
+/// Decodes 64 lowercase hexadecimal characters into 32 bytes (spec 05
+/// §5.12.3.5 general rule 2); uppercase is refused, because `c` has one
+/// form.
+fn decode_hex_32(text: &str) -> Result<[u8; 32], String> {
+    if text.len() != 64 || text.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err("expected 64 lowercase hexadecimal characters".to_owned());
+    }
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(text, &mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+/// A successor context's 32-byte root over its predecessor's members
+/// (spec 05 §5.12.3, spec 09 §9.9.3 step 4), whose JSON form is lowercase
+/// hexadecimal (spec 05 §5.12.3.5 general rule 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PredecessorRoot(pub [u8; 32]);
+
+impl Serialize for PredecessorRoot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&hex::encode(self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for PredecessorRoot {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        decode_hex_32(&text)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// §9.18.B default for [`ContextParams::stream_window_default`] (chunks).
-const fn default_stream_window_default() -> u32 {
+#[must_use]
+pub const fn default_stream_window_default() -> u32 {
     32
 }
 
 /// §9.18.B default for [`ContextParams::stream_credit_stall_secs`] (seconds).
-const fn default_stream_credit_stall_secs() -> u32 {
+#[must_use]
+pub const fn default_stream_credit_stall_secs() -> u32 {
     30
 }
 
 /// §9.18.B default for [`ContextParams::stream_cancel_ack_secs`] (seconds).
-const fn default_stream_cancel_ack_secs() -> u32 {
+#[must_use]
+pub const fn default_stream_cancel_ack_secs() -> u32 {
     5
 }
 
 /// §9.18.B default for [`ContextParams::stream_ucan_recheck_secs`] (seconds).
-const fn default_stream_ucan_recheck_secs() -> u32 {
+#[must_use]
+pub const fn default_stream_ucan_recheck_secs() -> u32 {
     10
 }
 
 /// §9.18.B default for
 /// [`ContextParams::max_concurrent_inbound_streams_per_invoker`].
-const fn default_max_concurrent_inbound_streams_per_invoker() -> u32 {
+#[must_use]
+pub const fn default_max_concurrent_inbound_streams_per_invoker() -> u32 {
     8
 }
 
 /// §9.18.B default for
 /// [`ContextParams::max_concurrent_inbound_streams_per_origin_invoker`].
-const fn default_max_concurrent_inbound_streams_per_origin_invoker() -> u32 {
+#[must_use]
+pub const fn default_max_concurrent_inbound_streams_per_origin_invoker() -> u32 {
     16
 }
 
 /// §9.18.B default for
 /// [`ContextParams::max_concurrent_inbound_streams_per_outlet`].
-const fn default_max_concurrent_inbound_streams_per_outlet() -> u32 {
+#[must_use]
+pub const fn default_max_concurrent_inbound_streams_per_outlet() -> u32 {
     128
 }
 
-impl Default for ContextParams {
-    fn default() -> Self {
+/// §9.18.B default for [`ContextParams::stream_seal_idle_secs`] (seconds).
+#[must_use]
+pub const fn default_stream_seal_idle_secs() -> u32 {
+    45
+}
+
+/// §9.18.B default for [`ContextParams::stream_max_duration_secs`]
+/// (seconds).
+#[must_use]
+pub const fn default_stream_max_duration_secs() -> u32 {
+    900
+}
+
+/// The `epoch_retention` every standing pair's genesis `c` carries.
+///
+/// Spec 09 §9.18.6 and spec 05 §5.15.8: only the instantiating party builds
+/// a pair's genesis, so the protocol fixes the value rather than letting one
+/// peer set how many epoch secrets the other keeps.
+pub const STANDING_PAIR_EPOCH_RETENTION: NonZeroU32 = NonZeroU32::MIN.saturating_add(7);
+
+#[cfg(any(test, feature = "testing"))]
+impl ContextParams {
+    /// The admin [`Self::for_test`] names: a canonical `scp:` identifier
+    /// (spec 25 Vector 111's admin), so the params pass the §5.9.1
+    /// identifier check a proposal's child params undergo.
+    pub const TEST_ADMIN: &'static str = "scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq";
+
+    /// The `epoch_retention` [`Self::for_test`] names, spec 25 Vector 111's.
+    pub const TEST_EPOCH_RETENTION: NonZeroU32 = STANDING_PAIR_EPOCH_RETENTION;
+
+    /// The `context_metadata_key` [`Self::for_test`] names: fixed bytes, so
+    /// two fixtures compare equal. Production draws the key at creation.
+    pub const TEST_METADATA_KEY: ContextMetadataKey = ContextMetadataKey::from_bytes([0x5c; 32]);
+
+    /// [`Self::for_test_by`] for the creator [`Self::TEST_ADMIN`], for a
+    /// fixture whose creator does not matter. Creation refuses these params
+    /// from any other creator (spec 05 §5.13.3: "At creation, `admin_did` is
+    /// the `creator_did`"). Compiled only under `test` or the `testing`
+    /// feature.
+    #[must_use]
+    pub fn for_test() -> Self {
+        Self::for_test_by(&DID::from(Self::TEST_ADMIN))
+    }
+
+    /// Params for a test fixture: an encrypted, ephemeral, single-admin
+    /// context with an empty ceiling and every optional member absent, whose
+    /// admin is `creator` (spec 05 §5.13.3: "At creation, `admin_did` is the
+    /// `creator_did`"). Compiled only under `test` or the `testing` feature;
+    /// production names every member, because `ContextParams` has no default
+    /// (spec 05 §5.12.3.5).
+    #[must_use]
+    pub fn for_test_by(creator: &DID) -> Self {
         Self {
             mode: ContextMode::default(),
             ceiling: Vec::new(),
@@ -946,24 +1106,22 @@ impl Default for ContextParams {
             outlets: Vec::new(),
             ttl: None,
             memory_scope: MemoryScope::Ephemeral,
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernanceModelConfig::SingleAdmin {
+                admin_did: creator.clone(),
+            },
             template_id: None,
             economic_policy: None,
             metadata_visibility: MetadataVisibilityPolicy::default(),
             projection_policy: None,
-            discoverable: false,
             max_chain_depth: None,
             max_nesting_depth: None,
             session_cap: None,
             counterparty_policy: CounterpartyPolicy::default(),
             participation_requirements: Vec::new(),
             capability_requirements: CapabilityRequirements::default(),
-            incomplete_verification_policy: IncompleteVerificationPolicy::default(),
             min_protocol_version: None,
-            migration_source: None,
             consequence_rules: Vec::new(),
-            consequence_config: ConsequenceConfig::default(),
-            sybil_policy: None,
+            allow_automatic_access_revocation: false,
             stream_window_default: default_stream_window_default(),
             stream_credit_stall_secs: default_stream_credit_stall_secs(),
             stream_cancel_ack_secs: default_stream_cancel_ack_secs(),
@@ -975,6 +1133,14 @@ impl Default for ContextParams {
             max_concurrent_inbound_streams_per_outlet:
                 default_max_concurrent_inbound_streams_per_outlet(),
             pseudonym_rotation: None,
+            outlet_registration_policy: OutletRegistrationPolicy::empty(),
+            extensions: Vec::new(),
+            stream_seal_idle_secs: default_stream_seal_idle_secs(),
+            stream_max_duration_secs: default_stream_max_duration_secs(),
+            epoch_retention: Self::TEST_EPOCH_RETENTION,
+            context_metadata_key: Self::TEST_METADATA_KEY,
+            predecessor_root: None,
+            parents: Vec::new(),
         }
     }
 }
@@ -1064,7 +1230,7 @@ impl ContextParams {
             ceiling: self.ceiling.clone(),
             ceiling_policy: self.ceiling_policy,
             roles: self.roles.clone(),
-            governance: self.governance.clone(),
+            governance: PublicGovernanceModel::from(&self.governance),
             mode: self.mode,
             ttl: self.ttl,
             promotion_policy: self.promotion_policy,
@@ -1102,6 +1268,11 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    /// The creator the template and governance fixtures name.
+    fn creator() -> DID {
+        DID::from("did:dht:z6MkTemplateCreator")
+    }
     use crate::context::outlets::OutletSchema;
 
     #[test]
@@ -1116,7 +1287,7 @@ mod tests {
 
     #[test]
     fn context_params_default_has_expected_values() {
-        let params = ContextParams::default();
+        let params = ContextParams::for_test();
         assert_eq!(params.mode, ContextMode::Encrypted);
         assert!(params.ceiling.is_empty());
         assert_eq!(params.ceiling_policy, CeilingPolicy::Immutable);
@@ -1125,7 +1296,12 @@ mod tests {
         assert!(params.outlets.is_empty());
         assert!(params.ttl.is_none());
         assert_eq!(params.memory_scope, MemoryScope::Ephemeral);
-        assert_eq!(params.governance, GovernanceModel::SingleAdmin);
+        assert_eq!(
+            params.governance,
+            GovernanceModelConfig::SingleAdmin {
+                admin_did: DID::from(ContextParams::TEST_ADMIN)
+            }
+        );
         assert!(params.template_id.is_none());
         assert!(params.economic_policy.is_none());
         assert_eq!(
@@ -1157,56 +1333,57 @@ mod tests {
             promotion_policy: PromotionPolicy::Promotable,
             roles: vec![
                 RoleDefinition {
-                    name: "admin".to_owned(),
+                    name: "editor".to_owned(),
                     capabilities: HashSet::from([
                         Capability::MessagesRead,
                         Capability::MessagesWrite,
                     ]),
                 },
                 RoleDefinition {
-                    name: "member".to_owned(),
+                    name: "reader".to_owned(),
                     capabilities: HashSet::from([Capability::MessagesRead]),
                 },
             ],
-            outlets: vec![OutletRegistrationTerms {
-                outlet_id: "recipe-search".to_owned(),
-                kind: crate::context::outlets::OutletKind::Action,
-                reads_context: crate::context::outlets::ContextReadAreas::ALL,
-                declared_capabilities: Vec::new(),
-                name: "recipe-search".to_owned(),
-                description: "Search for recipes".to_owned(),
-                schema: OutletSchema {
-                    input_schema: serde_json::json!({"type": "object"}),
-                    output_schema: serde_json::json!({"type": "object"}),
-                    aggregate_schema: None,
-                },
-                implementation_hash: [0u8; 32],
-                test_vectors: vec![],
-                message_catalog: Vec::new(),
-                operator_did: "did:dht:z6MkTestOperator".into(),
-                cost: None,
-                registered_at: 0,
-            }],
+            outlets: vec![
+                OutletRegistrationTerms {
+                    outlet_id: "recipe-search".to_owned(),
+                    kind: crate::context::outlets::OutletKind::Action,
+                    reads_context: crate::context::outlets::ContextReadAreas::ALL,
+                    declared_capabilities: Vec::new(),
+                    name: "recipe-search".to_owned(),
+                    description: "Search for recipes".to_owned(),
+                    schema: OutletSchema {
+                        input_schema: serde_json::json!({"type": "object"}),
+                        output_schema: serde_json::json!({"type": "object"}),
+                        aggregate_schema: None,
+                    },
+                    implementation_hash: [0u8; 32],
+                    test_vectors: vec![],
+                    message_catalog: Vec::new(),
+                    operator_did: "did:dht:z6MkTestOperator".into(),
+                    cost: None,
+                    registered_at: 0,
+                }
+                .header_for_test(),
+            ],
             ttl: Some(Duration::from_hours(1)),
             memory_scope: MemoryScope::Full,
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernanceModelConfig::SingleAdmin {
+                admin_did: creator(),
+            },
             template_id: Some(TemplateId::PublicBroadcast),
             economic_policy: None,
             metadata_visibility: MetadataVisibilityPolicy::default(),
             projection_policy: None,
-            discoverable: false,
             max_chain_depth: None,
             max_nesting_depth: None,
             session_cap: None,
             counterparty_policy: CounterpartyPolicy::default(),
             participation_requirements: Vec::new(),
             capability_requirements: CapabilityRequirements::default(),
-            incomplete_verification_policy: IncompleteVerificationPolicy::default(),
             min_protocol_version: None,
-            migration_source: None,
             consequence_rules: Vec::new(),
-            consequence_config: ConsequenceConfig::default(),
-            sybil_policy: None,
+            allow_automatic_access_revocation: false,
             stream_window_default: 32,
             stream_credit_stall_secs: 30,
             stream_cancel_ack_secs: 5,
@@ -1218,6 +1395,14 @@ mod tests {
                 interval_secs: Some(86_400),
                 on_membership_change: true,
             }),
+            outlet_registration_policy: OutletRegistrationPolicy::empty(),
+            extensions: vec!["scp:extension/test".to_owned()],
+            stream_seal_idle_secs: 45,
+            stream_max_duration_secs: 900,
+            epoch_retention: NonZeroU32::MIN,
+            context_metadata_key: ContextMetadataKey::from_bytes([7; 32]),
+            predecessor_root: Some(PredecessorRoot([9; 32])),
+            parents: Vec::new(),
         };
 
         assert_eq!(params.mode, ContextMode::Broadcast);
@@ -1231,6 +1416,8 @@ mod tests {
         assert_eq!(params.memory_scope, MemoryScope::Full);
         assert_eq!(params.template_id, Some(TemplateId::PublicBroadcast));
         assert!(params.economic_policy.is_none());
+        assert_eq!(params.epoch_retention.get(), 1);
+        assert_eq!(params.predecessor_root, Some(PredecessorRoot([9; 32])));
     }
 
     #[test]
@@ -1286,7 +1473,7 @@ mod tests {
 
     #[test]
     fn context_params_without_pseudonym_rotation_key_deserializes_to_none() {
-        let mut value = serde_json::to_value(ContextParams::default()).expect("serialize");
+        let mut value = serde_json::to_value(ContextParams::for_test()).expect("serialize");
         let removed = value
             .as_object_mut()
             .expect("params serialize as an object")
@@ -1303,7 +1490,7 @@ mod tests {
                 interval_secs: Some(3_600),
                 on_membership_change: false,
             }),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let bytes = rmp_serde::to_vec_named(&params).expect("encode");
         let back: ContextParams = rmp_serde::from_slice(&bytes).expect("decode");
@@ -1319,7 +1506,7 @@ mod tests {
     #[test]
     fn role_definition_clone_eq() {
         let role = RoleDefinition {
-            name: "admin".to_owned(),
+            name: "editor".to_owned(),
             capabilities: HashSet::from([Capability::MessagesRead]),
         };
         let cloned = role.clone();
@@ -1419,31 +1606,29 @@ mod tests {
             ceiling_policy: CeilingPolicy::Immutable,
             promotion_policy: PromotionPolicy::NoPromotion,
             roles: vec![RoleDefinition {
-                name: "member".to_owned(),
+                name: "reader".to_owned(),
                 capabilities: HashSet::from([Capability::MessagesRead]),
             }],
             outlets: vec![],
             ttl: Some(Duration::from_mins(5)),
             memory_scope: MemoryScope::Summary,
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernanceModelConfig::SingleAdmin {
+                admin_did: creator(),
+            },
             template_id: Some(TemplateId::BilateralEphemeral),
             economic_policy: None,
             metadata_visibility: MetadataVisibilityPolicy::default(),
             projection_policy: None,
-            discoverable: false,
             max_chain_depth: None,
             max_nesting_depth: None,
             session_cap: None,
             counterparty_policy: CounterpartyPolicy::default(),
             participation_requirements: Vec::new(),
             capability_requirements: CapabilityRequirements::default(),
-            incomplete_verification_policy: IncompleteVerificationPolicy::default(),
             min_protocol_version: None,
-            migration_source: None,
             consequence_rules: Vec::new(),
-            consequence_config: ConsequenceConfig::default(),
-            sybil_policy: None,
-            ..ContextParams::default()
+            allow_automatic_access_revocation: false,
+            ..ContextParams::for_test()
         };
 
         let json = serde_json::to_string(&params).ok();
@@ -1469,7 +1654,9 @@ mod tests {
             outlets: vec![],
             ttl: None,
             memory_scope: MemoryScope::Full,
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernanceModelConfig::SingleAdmin {
+                admin_did: creator(),
+            },
             template_id: None,
             economic_policy: Some(EconomicPolicy {
                 locked: false,
@@ -1495,20 +1682,16 @@ mod tests {
             }),
             metadata_visibility: MetadataVisibilityPolicy::default(),
             projection_policy: None,
-            discoverable: false,
             max_chain_depth: None,
             max_nesting_depth: None,
             session_cap: None,
             counterparty_policy: CounterpartyPolicy::default(),
             participation_requirements: Vec::new(),
             capability_requirements: CapabilityRequirements::default(),
-            incomplete_verification_policy: IncompleteVerificationPolicy::default(),
             min_protocol_version: None,
-            migration_source: None,
             consequence_rules: Vec::new(),
-            consequence_config: ConsequenceConfig::default(),
-            sybil_policy: None,
-            ..ContextParams::default()
+            allow_automatic_access_revocation: false,
+            ..ContextParams::for_test()
         };
 
         let json = serde_json::to_string(&params).unwrap();
@@ -1530,7 +1713,15 @@ mod tests {
             "outlets": [],
             "ttl": null,
             "memory_scope": "Ephemeral",
-            "governance": "SingleAdmin",
+            "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkParamsJsonAdmin"}},
+            "outlet_registration_policy": {"rules": []},
+            "extensions": [],
+            "stream_seal_idle_secs": 45,
+            "stream_max_duration_secs": 900,
+            "epoch_retention": 8,
+            "context_metadata_key": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "predecessor_root": null,
+            "parents": [],
             "template_id": null
         }"#;
         let params: ContextParams = serde_json::from_str(json).unwrap();
@@ -1543,6 +1734,28 @@ mod tests {
         assert!(params.projection_policy.is_none());
         assert!(params.participation_requirements.is_empty());
         assert!(params.capability_requirements.is_empty());
+    }
+
+    /// Params JSON that omits a member no default fills is refused, naming
+    /// it: the creator chooses `outlet_registration_policy` and
+    /// `epoch_retention` and draws `context_metadata_key` (spec 05 §5.4,
+    /// §5.12.3).
+    #[test]
+    fn context_params_json_without_a_creator_member_is_refused() {
+        let full = serde_json::to_value(ContextParams::for_test()).unwrap();
+        for member in [
+            "outlet_registration_policy",
+            "epoch_retention",
+            "context_metadata_key",
+        ] {
+            let mut json = full.clone();
+            json.as_object_mut().unwrap().remove(member);
+            let refused = serde_json::from_value::<ContextParams>(json).unwrap_err();
+            assert!(refused.to_string().contains(member), "{member}: {refused}");
+        }
+        let mut zero = full;
+        zero["epoch_retention"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<ContextParams>(zero).is_err());
     }
 
     // -----------------------------------------------------------------------
@@ -1670,7 +1883,7 @@ mod tests {
         let params = ContextParams {
             ceiling: vec![Capability::new("messages:read").expect("known capability stem")],
             mode: ContextMode::Encrypted,
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let runtime = full_runtime();
         let meta = params.public_metadata(&runtime);
@@ -1681,7 +1894,7 @@ mod tests {
         assert_eq!(meta.mode, ContextMode::Encrypted);
         assert_eq!(meta.promotion_policy, PromotionPolicy::NoPromotion);
         assert_eq!(meta.memory_scope, MemoryScope::Ephemeral);
-        assert_eq!(meta.governance, GovernanceModel::SingleAdmin);
+        assert_eq!(meta.governance, PublicGovernanceModel::SingleAdmin);
         assert!(meta.template_id.is_none());
         assert!(meta.ttl.is_none());
         assert!(meta.roles.is_empty());
@@ -1713,7 +1926,7 @@ mod tests {
                 member_count: FieldVisibility::MemberOnly,
                 ..MetadataVisibilityPolicy::default()
             },
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let runtime = full_runtime();
         let meta = params.public_metadata(&runtime);
@@ -1737,7 +1950,7 @@ mod tests {
                 name: FieldVisibility::MemberOnly,
                 ..MetadataVisibilityPolicy::default()
             },
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let runtime = full_runtime();
         let meta = params.public_metadata(&runtime);
@@ -1760,10 +1973,12 @@ mod tests {
             ttl: Some(Duration::from_hours(2)),
             promotion_policy: PromotionPolicy::Promotable,
             memory_scope: MemoryScope::Full,
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernanceModelConfig::SingleAdmin {
+                admin_did: creator(),
+            },
             template_id: Some(TemplateId::PublicBroadcast),
             roles: vec![RoleDefinition {
-                name: "admin".to_owned(),
+                name: "editor".to_owned(),
                 capabilities: HashSet::from([Capability::MessagesRead, Capability::MessagesWrite]),
             }],
             metadata_visibility: MetadataVisibilityPolicy {
@@ -1776,7 +1991,7 @@ mod tests {
                 outlet_interface_count: FieldVisibility::MemberOnly,
                 child_context_info: FieldVisibility::MemberOnly,
             },
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let runtime = full_runtime();
         let meta = params.public_metadata(&runtime);
@@ -1788,7 +2003,7 @@ mod tests {
         assert_eq!(meta.ttl, Some(Duration::from_hours(2)));
         assert_eq!(meta.promotion_policy, PromotionPolicy::Promotable);
         assert_eq!(meta.memory_scope, MemoryScope::Full);
-        assert_eq!(meta.governance, GovernanceModel::SingleAdmin);
+        assert_eq!(meta.governance, PublicGovernanceModel::SingleAdmin);
         assert_eq!(meta.template_id, Some(TemplateId::PublicBroadcast));
         assert_eq!(meta.roles.len(), 1);
         assert_eq!(
@@ -1832,7 +2047,7 @@ mod tests {
         let params = ContextParams {
             economic_policy: Some(policy.clone()),
             metadata_visibility: MetadataVisibilityPolicy::default(),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let meta = params.public_metadata(&RuntimeMetadata::default());
         assert_eq!(meta.economic_policy, Some(policy.clone()));
@@ -1844,7 +2059,7 @@ mod tests {
                 economic_policy: FieldVisibility::MemberOnly,
                 ..MetadataVisibilityPolicy::default()
             },
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let meta_hidden = params_hidden.public_metadata(&RuntimeMetadata::default());
         assert!(meta_hidden.economic_policy.is_none());
@@ -1853,7 +2068,7 @@ mod tests {
     #[test]
     fn public_metadata_runtime_none_stays_none_even_when_pre_join() {
         // When runtime doesn't supply a value, field is None regardless of policy.
-        let params = ContextParams::default();
+        let params = ContextParams::for_test();
         let runtime = RuntimeMetadata::default();
         let meta = params.public_metadata(&runtime);
 
@@ -1876,7 +2091,7 @@ mod tests {
                 creator_identity: FieldVisibility::MemberOnly,
                 ..MetadataVisibilityPolicy::default()
             },
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let runtime = full_runtime();
         let meta = params.public_metadata(&runtime);
@@ -1899,7 +2114,12 @@ mod tests {
     #[test]
     fn public_metadata_gated_broadcast_template_hides_member_count() {
         use crate::context::templates::template_params;
-        let params = template_params(&TemplateId::GatedBroadcast);
+        let params = template_params(
+            &TemplateId::GatedBroadcast,
+            &creator(),
+            ContextParams::TEST_EPOCH_RETENTION,
+            ContextParams::TEST_METADATA_KEY,
+        );
         let runtime = full_runtime();
         let meta = params.public_metadata(&runtime);
 
@@ -1915,7 +2135,12 @@ mod tests {
     #[test]
     fn public_metadata_bilateral_ephemeral_template_hides_private_fields() {
         use crate::context::templates::template_params;
-        let params = template_params(&TemplateId::BilateralEphemeral);
+        let params = template_params(
+            &TemplateId::BilateralEphemeral,
+            &creator(),
+            ContextParams::TEST_EPOCH_RETENTION,
+            ContextParams::TEST_METADATA_KEY,
+        );
         let runtime = full_runtime();
         let meta = params.public_metadata(&runtime);
 
@@ -1942,7 +2167,7 @@ mod tests {
     fn public_metadata_serialization_roundtrip() {
         let params = ContextParams {
             ceiling: vec![Capability::new("messages:read").expect("known capability stem")],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let runtime = full_runtime();
         let meta = params.public_metadata(&runtime);
@@ -1975,7 +2200,7 @@ mod tests {
                     min_contexts: 1,
                 },
             ],
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
 
         let json = serde_json::to_string(&params).unwrap();
@@ -1996,7 +2221,15 @@ mod tests {
             "outlets": [],
             "ttl": null,
             "memory_scope": "Ephemeral",
-            "governance": "SingleAdmin",
+            "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkParamsJsonAdmin"}},
+            "outlet_registration_policy": {"rules": []},
+            "extensions": [],
+            "stream_seal_idle_secs": 45,
+            "stream_max_duration_secs": 900,
+            "epoch_retention": 8,
+            "context_metadata_key": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "predecessor_root": null,
+            "parents": [],
             "template_id": null
         }"#;
         let params: ContextParams = serde_json::from_str(json).unwrap();
@@ -2037,7 +2270,7 @@ mod tests {
             ]
             .try_into()
             .unwrap(),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
 
         let json = serde_json::to_string(&params).unwrap();
@@ -2058,7 +2291,15 @@ mod tests {
             "outlets": [],
             "ttl": null,
             "memory_scope": "Ephemeral",
-            "governance": "SingleAdmin",
+            "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkParamsJsonAdmin"}},
+            "outlet_registration_policy": {"rules": []},
+            "extensions": [],
+            "stream_seal_idle_secs": 45,
+            "stream_max_duration_secs": 900,
+            "epoch_retention": 8,
+            "context_metadata_key": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "predecessor_root": null,
+            "parents": [],
             "template_id": null
         }"#;
         let params: ContextParams = serde_json::from_str(json).unwrap();
@@ -2096,13 +2337,13 @@ mod tests {
 
     #[test]
     fn context_params_default_min_protocol_version_is_none() {
-        let params = ContextParams::default();
+        let params = ContextParams::for_test();
         assert!(params.min_protocol_version.is_none());
     }
 
     #[test]
     fn effective_min_protocol_version_defaults_to_1_0() {
-        let params = ContextParams::default();
+        let params = ContextParams::for_test();
         assert_eq!(params.effective_min_protocol_version(), (1, 0));
     }
 
@@ -2110,7 +2351,7 @@ mod tests {
     fn effective_min_protocol_version_returns_set_value() {
         let params = ContextParams {
             min_protocol_version: Some((1, 2)),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert_eq!(params.effective_min_protocol_version(), (1, 2));
     }
@@ -2119,7 +2360,7 @@ mod tests {
     fn check_version_compatibility_passes_for_matching_version() {
         let params = ContextParams {
             min_protocol_version: Some((1, 0)),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         assert!(params.check_version_compatibility(0x0100).is_ok());
     }
@@ -2128,7 +2369,7 @@ mod tests {
     fn check_version_compatibility_passes_for_higher_minor_version() {
         let params = ContextParams {
             min_protocol_version: Some((1, 0)),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         // SDK version 1.2 meets context requirement of 1.0.
         assert!(params.check_version_compatibility(0x0102).is_ok());
@@ -2138,7 +2379,7 @@ mod tests {
     fn check_version_compatibility_fails_for_lower_minor_version() {
         let params = ContextParams {
             min_protocol_version: Some((1, 2)),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         // SDK version 1.0 does not meet context requirement of 1.2.
         let result = params.check_version_compatibility(0x0100);
@@ -2159,7 +2400,7 @@ mod tests {
     fn check_version_compatibility_fails_for_different_major_version() {
         let params = ContextParams {
             min_protocol_version: Some((2, 0)),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         // SDK version 1.0 does not meet context requirement of 2.0.
         let result = params.check_version_compatibility(0x0100);
@@ -2168,7 +2409,7 @@ mod tests {
 
     #[test]
     fn check_version_compatibility_none_defaults_to_1_0_and_passes() {
-        let params = ContextParams::default();
+        let params = ContextParams::for_test();
         // SDK version 1.0 (0x0100) meets default requirement of 1.0.
         assert!(params.check_version_compatibility(0x0100).is_ok());
     }
@@ -2177,7 +2418,7 @@ mod tests {
     fn min_protocol_version_serialization_roundtrip() {
         let params = ContextParams {
             min_protocol_version: Some((1, 3)),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let json = serde_json::to_string(&params).unwrap();
         let deserialized: ContextParams = serde_json::from_str(&json).unwrap();
@@ -2196,7 +2437,15 @@ mod tests {
             "outlets": [],
             "ttl": null,
             "memory_scope": "Ephemeral",
-            "governance": "SingleAdmin",
+            "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkParamsJsonAdmin"}},
+            "outlet_registration_policy": {"rules": []},
+            "extensions": [],
+            "stream_seal_idle_secs": 45,
+            "stream_max_duration_secs": 900,
+            "epoch_retention": 8,
+            "context_metadata_key": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
+            "predecessor_root": null,
+            "parents": [],
             "template_id": null
         }"#;
         let params: ContextParams = serde_json::from_str(json).unwrap();
@@ -2207,7 +2456,7 @@ mod tests {
     fn public_metadata_includes_min_protocol_version() {
         let params = ContextParams {
             min_protocol_version: Some((1, 2)),
-            ..ContextParams::default()
+            ..ContextParams::for_test()
         };
         let meta = params.public_metadata(&RuntimeMetadata::default());
         assert_eq!(meta.min_protocol_version, Some((1, 2)));
@@ -2215,7 +2464,7 @@ mod tests {
 
     #[test]
     fn public_metadata_min_protocol_version_none_when_unset() {
-        let params = ContextParams::default();
+        let params = ContextParams::for_test();
         let meta = params.public_metadata(&RuntimeMetadata::default());
         assert!(meta.min_protocol_version.is_none());
     }

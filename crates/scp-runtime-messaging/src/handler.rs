@@ -45,7 +45,6 @@
 use scp_protocol::context::ContextError;
 use tokio::sync::oneshot;
 
-use scp_runtime_core::context::ContextHandle;
 use scp_runtime_core::context::actor::commands::MessagingCommand;
 use scp_runtime_core::context::actor::deps::ActorDeps;
 use scp_runtime_core::context::actor::outcome::{Outcome, outcome_error_sketch};
@@ -88,7 +87,6 @@ pub async fn dispatch(
                 cell,
                 deps,
                 &p.context_id,
-                p.params,
                 &p.sender_did,
                 &p.payload,
                 &p.signer,
@@ -156,7 +154,6 @@ pub async fn dispatch(
                 cell,
                 deps,
                 p.context_id,
-                p.params,
                 &p.sender_did,
                 &p.signer,
                 reply,
@@ -765,7 +762,6 @@ async fn handle_send_message(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
     context_id: &str,
-    params: scp_protocol::context::params::ContextParams,
     sender_did: &scp_did::DID,
     payload: &[u8],
     signer: &CommandSigner,
@@ -797,21 +793,7 @@ async fn handle_send_message(
         reservation.commit();
     }
 
-    // Step 2: rebuild an ephemeral `ContextHandle` and transition it to
-    // `Active` so the helper observes the same handle state every FFI
-    // bridge passes today.
-    let handle = ContextHandle::new(context_id.to_owned(), params);
-    if let Err(e) = handle.transition_to(&scp_protocol::context::ContextState::Active) {
-        // Manual rollback — restore the high-water mark prior to
-        // reservation. `from_persisted` rebuilds the tracker at the
-        // given last-issued value.
-        *view.send_tracker_mut() = SendSequenceTracker::from_persisted(high_water_before);
-        let sketch = outcome_error_sketch(&e);
-        let _ = reply.send(Err(e));
-        return Outcome::err(sketch);
-    }
-
-    // Step 3: delegate to the actor-shape helper, wrapped in the signing
+    // Step 2: delegate to the actor-shape helper, wrapped in the signing
     // handler budget (the send signs its inner envelope in this turn).
     // `send_message` is the spending-nonce-bearing path and takes the cell; the
     // `state` borrow above has ended (NLL) so `cell` is free here. The failure
@@ -819,7 +801,7 @@ async fn handle_send_message(
     let send_fut = crate::helpers::send_message(
         cell,
         deps,
-        &handle,
+        context_id,
         sender_did,
         payload,
         signer,
@@ -1120,20 +1102,12 @@ async fn handle_send_pseudonym_announcement(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
     context_id: String,
-    params: scp_protocol::context::params::ContextParams,
     sender_did: &scp_did::DID,
     signer: &CommandSigner,
     reply: oneshot::Sender<Result<(), ContextError>>,
 ) -> Outcome<()> {
-    let handle = ContextHandle::new(context_id.clone(), params);
-    if let Err(e) = handle.transition_to(&scp_protocol::context::ContextState::Active) {
-        let sketch = outcome_error_sketch(&e);
-        let _ = reply.send(Err(e));
-        return Outcome::err(sketch);
-    }
-
     let send_fut =
-        crate::helpers::send_pseudonym_announcement(cell, deps, &handle, sender_did, signer);
+        crate::helpers::send_pseudonym_announcement(cell, deps, &context_id, sender_did, signer);
 
     // The announcement seals an MLS message (send-ratchet advance) and may
     // clear `announce_pending`, so every arm reports `mutated`.

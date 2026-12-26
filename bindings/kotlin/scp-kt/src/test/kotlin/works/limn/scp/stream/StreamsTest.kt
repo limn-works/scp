@@ -1022,7 +1022,7 @@ class StubEventContextBindings : EventContextBindings {
         identityHandle: Long,
         paramsJson: String,
         consequenceRulesJson: String?,
-        consequenceConfigJson: String?,
+        allowAutomaticAccessRevocation: Boolean,
     ): Long = contextCreateResult
 
     override fun contextJoin(

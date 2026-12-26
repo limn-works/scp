@@ -566,7 +566,6 @@ async fn announce_pseudonym_best_effort(
     sup: &scp_core::context::supervisor::Supervisor,
     identity: &Identity,
     context_id: &str,
-    params: scp_core::context::ContextParams,
 ) {
     // A DID-only handle (no retained key material or custody) has nothing to
     // announce with.
@@ -589,7 +588,6 @@ async fn announce_pseudonym_best_effort(
     let cmd = MessagingCommand::SendPseudonymAnnouncement {
         payload: Box::new(SendPseudonymAnnouncementPayload {
             context_id: context_id.to_owned(),
-            params,
             sender_did: scp_did::DID(identity.did.clone()),
             signer,
         }),
@@ -2108,17 +2106,63 @@ pub enum MemoryScope {
     Full,
 }
 
-/// Governance model for context administration.
+/// A context's governance policy (spec 05 §5.13.3, "Governance policy").
 ///
-/// See spec §5.3 (Capability Ceiling Governance).
+/// Every field is required. A `SingleAdmin` context's admin is its creator,
+/// so the variant names none. The `Majority` and `Unanimity` voters are the
+/// members holding `governance:vote`, so the policy names no voter list.
 #[derive(Debug, Clone, uniffi::Enum)]
-pub enum GovernanceModel {
-    /// Single admin with unilateral control over governance decisions.
+pub enum GovernancePolicy {
+    /// The creator governs alone.
     SingleAdmin,
-    /// N-of-M multisig governance (threshold defined in context params).
-    Multisig,
-    /// Token-weighted voting governance.
-    TokenVoting,
+    /// `threshold` of `signers` approve.
+    Threshold {
+        /// The signer DIDs. Creation sorts them and refuses a repeat.
+        signers: Vec<String>,
+        /// Approvals required, `1..=signers.len()`.
+        threshold: u32,
+        /// Voting window in seconds, `300..=604_800`.
+        voting_window_secs: u64,
+    },
+    /// A majority of the members holding `governance:vote` approve.
+    Majority {
+        /// Voting window in seconds, `300..=604_800`.
+        voting_window_secs: u64,
+        /// Minimum participation in basis points, `1..=10_000`.
+        min_participation_bps: u32,
+    },
+    /// Every member holding `governance:vote` approves.
+    Unanimity {
+        /// Voting window in seconds, `300..=604_800`.
+        voting_window_secs: u64,
+    },
+}
+
+impl From<GovernancePolicy> for scp_ffi_common::context_params::GovernanceInput {
+    fn from(policy: GovernancePolicy) -> Self {
+        match policy {
+            GovernancePolicy::SingleAdmin => Self::SingleAdmin,
+            GovernancePolicy::Threshold {
+                signers,
+                threshold,
+                voting_window_secs,
+            } => Self::Threshold {
+                signers,
+                threshold,
+                voting_window_secs,
+            },
+            GovernancePolicy::Majority {
+                voting_window_secs,
+                min_participation_bps,
+            } => Self::Majority {
+                voting_window_secs,
+                min_participation_bps,
+            },
+            GovernancePolicy::Unanimity { voting_window_secs } => {
+                Self::Unanimity { voting_window_secs }
+            }
+        }
+    }
 }
 
 /// Context processing mode. Immutable after creation.
@@ -2228,8 +2272,16 @@ pub struct ContextParams {
     /// Ceiling mutability policy — `Immutable` (default) or `Governed`.
     /// See spec §5.3.
     pub ceiling_policy: CeilingPolicy,
-    /// Governance model for this context.
-    pub governance: GovernanceModel,
+    /// Governance policy for this context (spec 05 §5.13.3). Required.
+    pub governance: GovernancePolicy,
+    /// How many epochs the context and its members keep (spec 05 §5.16.2
+    /// item 11). Required, with no default; zero fails the create with
+    /// `SCP-VALID-7000`.
+    pub epoch_retention: u32,
+    /// Which outlet changes need a vote (spec 05 §5.4). Required, with no
+    /// default; an empty `rules` list lets every `outlet:register` holder
+    /// commit every change.
+    pub outlet_registration_policy: OutletRegistrationPolicy,
     /// Memory scope governing key destruction on close.
     pub memory_scope: MemoryScope,
     /// Optional time-to-live in seconds (0 = no TTL).
@@ -2259,12 +2311,11 @@ pub struct ContextParams {
     /// the UDL surface with the full `ConsequenceRule` type tree (mirrors the
     /// `aggregate_trust_input` JSON-string pattern). The string is parsed
     /// inside `bridge_params_to_core` and validated against
-    /// `consequence_config_json` before the manager is called.
+    /// `allow_automatic_access_revocation` before the manager is called.
     pub consequence_rules_json: Option<String>,
-    /// Optional consequence config as a JSON-encoded object (ADR-017, #1531).
-    /// `None` means the default config (severe enforcement tiers gated to
-    /// governance only).
-    pub consequence_config_json: Option<String>,
+    /// Whether a consequence rule may name `RevokeAccess` (spec 05
+    /// §5.12.3.5, §7.3.7). `false` keeps revocation a governance action.
+    pub allow_automatic_access_revocation: bool,
     /// The admission capability requirements as a JSON array of
     /// `CapabilityRequirement` (spec §7.3.4.4). `None` means none.
     pub capability_requirements_json: Option<String>,
@@ -2274,6 +2325,225 @@ pub struct ContextParams {
     /// `interval_secs` must be at least 600; otherwise the create fails with
     /// `SCP-VALID-7000`.
     pub pseudonym_rotation: Option<PseudonymRotationPolicy>,
+}
+
+/// A kind of outlet change (spec 05 §5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum OutletChange {
+    /// A new outlet is registered.
+    Add,
+    /// A registered outlet's header is replaced.
+    Update,
+    /// A registered outlet is removed.
+    Remove,
+}
+
+/// A term of a registration header an Update can change (spec 05 §5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum OutletField {
+    /// The outlet kind.
+    Kind,
+    /// The areas the executor reads.
+    ReadsContext,
+    /// The declared capabilities.
+    DeclaredCapabilities,
+    /// The name.
+    Name,
+    /// The description.
+    Description,
+    /// The operator DID.
+    Operator,
+    /// The schemas.
+    Schema,
+    /// The implementation hash.
+    Implementation,
+    /// The test vectors.
+    TestVectors,
+    /// The cost.
+    Cost,
+    /// The message catalog.
+    Catalog,
+}
+
+/// The price a rule's `price_above` compares a cost against (spec 05 §5.4).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OutletPriceFloor {
+    /// The ISO 4217 or §19.15.1 currency code, such as `"USD"`.
+    pub currency: String,
+    /// The amount, in the currency's smallest unit.
+    pub amount: u64,
+}
+
+/// What a change a rule matches needs (spec 05 §5.4).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum OutletApproval {
+    /// The change executes only as a governance action.
+    Vote,
+    /// The committer holds one of `roles`, or the change executes only as a
+    /// governance action.
+    Role {
+        /// The roles that may commit the change.
+        roles: Vec<String>,
+    },
+}
+
+/// One rule of an [`OutletRegistrationPolicy`] (spec 05 §5.4). A condition
+/// left empty, false, or absent holds for every change. Lists may come in
+/// any order; creation sorts them and refuses a repeat.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OutletRegistrationRule {
+    /// The changes the rule reads; empty reads every change.
+    pub changes: Vec<OutletChange>,
+    /// An Update matches only when it changes one of these terms.
+    pub updated_fields: Vec<OutletField>,
+    /// Holds for a header of one of these kinds; empty holds for either.
+    pub kinds: Vec<OutletKind>,
+    /// Holds for a header that reads one of these areas; empty holds for any.
+    pub reads_any: Vec<OutletReadArea>,
+    /// Holds for a header declaring a capability one of these covers or is
+    /// covered by; each is a canonical §5.3.1 name.
+    pub capabilities_any: Vec<String>,
+    /// Holds for a positive cost above the floor or in another currency.
+    pub price_above: Option<OutletPriceFloor>,
+    /// Holds for a cost whose payee is not the header's operator.
+    pub payee_differs: bool,
+    /// Holds for a cost that carries a cost formula.
+    pub dynamic_price: bool,
+    /// Holds for a header whose operator is not listed; each entry is an
+    /// identifier in its `scp:` text form (spec 03 §3.1).
+    pub operator_not_in: Option<Vec<String>>,
+    /// What a change the rule matches needs.
+    pub requires: OutletApproval,
+}
+
+/// A context's outlet registration policy (spec 05 §5.4).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OutletRegistrationPolicy {
+    /// The rules; every matching rule applies and none loosens another.
+    pub rules: Vec<OutletRegistrationRule>,
+}
+
+impl OutletRegistrationPolicy {
+    /// The policy's wire form `{"rules":[…]}` (spec 05 §5.4), which
+    /// `scp_ffi_common::context_params::parse_outlet_registration_policy`
+    /// decodes: the one path every binding's policy takes.
+    fn to_wire(&self) -> serde_json::Value {
+        serde_json::json!({ "rules": self.rules.iter().map(OutletRegistrationRule::to_wire).collect::<Vec<_>>() })
+    }
+
+    /// The record of a decoded policy; the round-trip test reads it back.
+    #[cfg(test)]
+    fn from_core(policy: &scp_core::context::outlets::OutletRegistrationPolicy) -> Self {
+        Self {
+            rules: policy
+                .rules()
+                .iter()
+                .map(OutletRegistrationRule::from_core)
+                .collect(),
+        }
+    }
+}
+
+impl OutletRegistrationRule {
+    fn to_wire(&self) -> serde_json::Value {
+        let reads_any = self
+            .reads_any
+            .iter()
+            .map(|area| scp_core::context::outlets::ContextReadAreas::from(*area).bits())
+            .fold(0u8, |bits, bit| bits | bit);
+        serde_json::json!({
+            "changes": self.changes.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>(),
+            "updated_fields": self.updated_fields.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>(),
+            "kinds": self.kinds.iter().map(|k| format!("{k:?}")).collect::<Vec<_>>(),
+            "reads_any": reads_any,
+            "capabilities_any": self.capabilities_any,
+            "price_above": self.price_above.as_ref().map(|floor| serde_json::json!({
+                "currency": floor.currency,
+                "amount": floor.amount.to_string(),
+            })),
+            "payee_differs": self.payee_differs,
+            "dynamic_price": self.dynamic_price,
+            "operator_not_in": self.operator_not_in,
+            "requires": match &self.requires {
+                OutletApproval::Vote => serde_json::json!("Vote"),
+                OutletApproval::Role { roles } => serde_json::json!({ "Role": roles }),
+            },
+        })
+    }
+
+    #[cfg(test)]
+    fn from_core(rule: &scp_core::context::outlets::OutletRegistrationRule) -> Self {
+        use scp_core::context::outlets::{
+            ContextReadAreas, OutletApproval as Core, OutletChange as C, OutletField as F,
+        };
+        let areas = [
+            (ContextReadAreas::MESSAGES, OutletReadArea::Messages),
+            (ContextReadAreas::EVENT_LOG, OutletReadArea::EventLog),
+            (ContextReadAreas::MEMBERSHIP, OutletReadArea::Membership),
+            (
+                ContextReadAreas::OUTLET_REGISTRY,
+                OutletReadArea::OutletRegistry,
+            ),
+        ];
+        Self {
+            changes: rule
+                .changes
+                .iter()
+                .map(|change| match change {
+                    C::Add => OutletChange::Add,
+                    C::Update => OutletChange::Update,
+                    C::Remove => OutletChange::Remove,
+                })
+                .collect(),
+            updated_fields: rule
+                .updated_fields
+                .iter()
+                .map(|field| match field {
+                    F::Kind => OutletField::Kind,
+                    F::ReadsContext => OutletField::ReadsContext,
+                    F::DeclaredCapabilities => OutletField::DeclaredCapabilities,
+                    F::Name => OutletField::Name,
+                    F::Description => OutletField::Description,
+                    F::Operator => OutletField::Operator,
+                    F::Schema => OutletField::Schema,
+                    F::Implementation => OutletField::Implementation,
+                    F::TestVectors => OutletField::TestVectors,
+                    F::Cost => OutletField::Cost,
+                    F::Catalog => OutletField::Catalog,
+                })
+                .collect(),
+            kinds: rule
+                .kinds
+                .iter()
+                .map(|kind| match kind {
+                    scp_core::context::outlets::OutletKind::Query => OutletKind::Query,
+                    scp_core::context::outlets::OutletKind::Action => OutletKind::Action,
+                })
+                .collect(),
+            reads_any: areas
+                .into_iter()
+                .filter(|(bit, _)| rule.reads_any.bits() & bit.bits() != 0)
+                .map(|(_, area)| area)
+                .collect(),
+            capabilities_any: rule.capabilities_any.clone(),
+            price_above: rule.price_above.as_ref().map(|floor| OutletPriceFloor {
+                currency: floor.currency.to_string(),
+                amount: floor.amount.0,
+            }),
+            payee_differs: rule.payee_differs,
+            dynamic_price: rule.dynamic_price,
+            operator_not_in: rule
+                .operator_not_in
+                .as_ref()
+                .map(|listed| listed.iter().map(ToString::to_string).collect()),
+            requires: match &rule.requires {
+                Core::Vote => OutletApproval::Vote,
+                Core::Role { roles } => OutletApproval::Role {
+                    roles: roles.clone(),
+                },
+            },
+        }
+    }
 }
 
 /// When members of a context rotate their relay routing ID (spec 09
@@ -3891,8 +4161,10 @@ pub struct ContextHandle {
     pub(crate) session_store: tokio::sync::Mutex<scp_core::context::outlets::SessionStore>,
     /// Optional economic policy as a JSON string (§19.3, ADR-033).
     pub(crate) economic_policy: std::sync::Mutex<Option<String>>,
-    /// Core context parameters, retained for `finalize_close` (`memory_scope`
-    /// governs key destruction) and `restore_context`.
+    /// The context's parameters when the handle was minted. `context_join`
+    /// reads their `mode` to decide whether the joiner derives a member
+    /// pseudonym (an encrypted context) or joins without one (a broadcast
+    /// context, spec §5.14).
     pub(crate) core_context_params: scp_core::context::ContextParams,
     /// Monotonic identifier of the bridge instance that minted this handle.
     ///
@@ -7537,9 +7809,12 @@ pub struct BatchPublishResult {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Converts bridge `ContextParams` to scp-core `ContextParams`.
+/// Converts bridge `ContextParams` to scp-core `ContextParams` for a
+/// context `creator` creates: a `SingleAdmin` policy names `creator` as its
+/// admin (spec 05 §5.13.3).
 fn bridge_params_to_core(
     params: &ContextParams,
+    creator: &scp_did::DID,
 ) -> Result<scp_core::context::ContextParams, ScpError> {
     // Convert UniFFI bridge enums/fields to canonical string values for the
     // shared context-params builder (#1447).
@@ -7557,12 +7832,6 @@ fn bridge_params_to_core(
         MemoryScope::Ephemeral => "ephemeral",
         MemoryScope::Summary => "summary",
         MemoryScope::Full => "full",
-    };
-
-    let governance_str = match params.governance {
-        GovernanceModel::SingleAdmin => "single_admin",
-        GovernanceModel::Multisig => "multisig",
-        GovernanceModel::TokenVoting => "token_voting",
     };
 
     let promotion_policy_str = if params.promotable {
@@ -7585,13 +7854,17 @@ fn bridge_params_to_core(
         None
     };
 
+    let refused = |e: scp_ffi_common::context_params::ContextParamsError| ScpError::Validation {
+        msg: e.to_string(),
+        code: e.code().to_owned(),
+    };
     let common = scp_ffi_common::context_params::CommonContextParams {
         mode: mode_str.to_owned(),
         ceiling: params.ceiling.clone(),
         ceiling_policy: ceiling_policy_str.to_owned(),
         promotion_policy: promotion_policy_str.to_owned(),
         memory_scope: memory_scope_str.to_owned(),
-        governance: governance_str.to_owned(),
+        governance: params.governance.clone().into(),
         ttl,
         min_protocol_version,
         max_chain_depth: params.max_chain_depth,
@@ -7599,20 +7872,26 @@ fn bridge_params_to_core(
         session_cap: params.session_cap,
         economic_policy_json: params.economic_policy.clone(),
         consequence_rules_json: params.consequence_rules_json.clone(),
-        consequence_config_json: params.consequence_config_json.clone(),
+        allow_automatic_access_revocation: params.allow_automatic_access_revocation,
         capability_requirements_json: params.capability_requirements_json.clone(),
         pseudonym_rotation: params.pseudonym_rotation.map(Into::into),
+        epoch_retention: scp_ffi_common::context_params::parse_epoch_retention(Some(i64::from(
+            params.epoch_retention,
+        )))
+        .map_err(refused)?,
+        outlet_registration_policy:
+            scp_ffi_common::context_params::parse_outlet_registration_policy(Some(
+                &params.outlet_registration_policy.to_wire(),
+            ))
+            .map_err(refused)?,
         // Named so a new common field does not compile until this bridge
         // reads it.
-        governance_threshold: None,
-        governance_signers: None,
-        governance_voters: None,
         roles: Vec::new(),
         outlets: Vec::new(),
         template_id: None,
     };
 
-    scp_ffi_common::context_params::build_context_params(&common).map_err(|e| {
+    scp_ffi_common::context_params::build_context_params(&common, creator).map_err(|e| {
         ScpError::Validation {
             msg: e.to_string(),
             code: e.code().to_owned(),
@@ -9460,9 +9739,8 @@ pub fn sandbox_validate_declaration(
     ceiling_capabilities: Vec<String>,
     role_capabilities: Vec<String>,
 ) -> Result<String, ScpError> {
-    use scp_core::context::app_sandbox::{CapabilityDeclaration, validate_declaration};
+    use scp_core::context::app_sandbox::{CapabilityDeclaration, check_declaration};
     use scp_core::context::roles::Capability;
-    use scp_core::context::{ContextHandle as CoreContextHandle, ContextParams};
 
     let decl: CapabilityDeclaration =
         serde_json::from_str(&declaration_json).map_err(|e| ScpError::Validation {
@@ -9493,12 +9771,9 @@ pub fn sandbox_validate_declaration(
         })
         .collect::<Result<Vec<_>, ScpError>>()?;
 
-    let handle = CoreContextHandle::new("validation-context".to_owned(), ContextParams::default());
-
-    match validate_declaration(&decl, &ceiling, &role_caps, handle) {
-        Ok(scoped) => {
-            let granted: Vec<String> = scoped
-                .allowed_capabilities()
+    match check_declaration(&decl, &ceiling, &role_caps) {
+        Ok(granted_set) => {
+            let granted: Vec<String> = granted_set
                 .iter()
                 .map(std::string::ToString::to_string)
                 .collect();
@@ -10072,15 +10347,35 @@ pub fn metadata_record_from_json(json_str: String) -> Result<String, ScpError> {
 // Context template inspection (§5.14, #615)
 // ---------------------------------------------------------------------------
 
-/// Returns the canonical `ContextParams` for a given template ID as JSON.
+/// Returns the canonical `ContextParams` for a given template ID as JSON,
+/// for a context `creator_did` creates.
+///
+/// Every template governs under
+/// `SingleAdmin`, whose admin at creation is the creator (spec 05 §5.13.3).
+/// `epoch_retention` is the one member a template leaves to the caller (spec
+/// 05 §5.12.1); a zero is `SCP-VALID-7000`. The returned record holds no
+/// `context_metadata_key`: the creator draws it at creation.
 #[uniffi::export]
-pub fn template_get_params(template_id: String) -> Result<String, ScpError> {
-    use scp_core::context::templates::template_params;
-
+pub fn template_get_params(
+    template_id: String,
+    creator_did: String,
+    epoch_retention: u32,
+) -> Result<String, ScpError> {
     let tid = parse_template_id_uniffi(&template_id)?;
-    let params = template_params(&tid);
-    serde_json::to_string(&params).map_err(|e| ScpError::Validation {
-        msg: format!("failed to serialize template params: {e}"),
+    validate_did(&creator_did)?;
+    let retention =
+        scp_ffi_common::context_params::parse_epoch_retention(Some(i64::from(epoch_retention)))
+            .map_err(|e| ScpError::Validation {
+                msg: e.to_string(),
+                code: e.code().to_owned(),
+            })?;
+    scp_ffi_common::context_params::template_record_json(
+        &tid,
+        &scp_did::DID(creator_did),
+        retention,
+    )
+    .map_err(|msg| ScpError::Validation {
+        msg,
         code: codes::VALID_7001.to_owned(),
     })
 }
@@ -10092,10 +10387,12 @@ pub fn template_get_params(template_id: String) -> Result<String, ScpError> {
 pub fn validate_against_template(params_json: String) -> Result<Option<String>, ScpError> {
     use scp_core::context::templates::validate_against_template as core_validate;
 
-    let params: scp_core::context::ContextParams =
-        serde_json::from_str(&params_json).map_err(|e| ScpError::Validation {
-            msg: format!("invalid ContextParams JSON: {e}"),
-            code: codes::VALID_7001.to_owned(),
+    let params =
+        scp_ffi_common::context_params::params_from_record_json(&params_json).map_err(|msg| {
+            ScpError::Validation {
+                msg,
+                code: codes::VALID_7001.to_owned(),
+            }
         })?;
 
     match core_validate(&params) {
@@ -10111,10 +10408,12 @@ pub fn validate_against_template(params_json: String) -> Result<Option<String>, 
 pub fn validate_context_params(params_json: String) -> Result<Option<String>, ScpError> {
     use scp_core::context::templates::validate_context_params as core_validate;
 
-    let params: scp_core::context::ContextParams =
-        serde_json::from_str(&params_json).map_err(|e| ScpError::Validation {
-            msg: format!("invalid ContextParams JSON: {e}"),
-            code: codes::VALID_7001.to_owned(),
+    let params =
+        scp_ffi_common::context_params::params_from_record_json(&params_json).map_err(|msg| {
+            ScpError::Validation {
+                msg,
+                code: codes::VALID_7001.to_owned(),
+            }
         })?;
 
     match core_validate(&params) {
@@ -11023,7 +11322,8 @@ impl Scp {
                 let context_id = scp_ffi_common::generate_context_id();
 
                 // Convert bridge ContextParams to scp-core ContextParams.
-                let core_params = bridge_params_to_core(&params)?;
+                let core_params =
+                    bridge_params_to_core(&params, &scp_did::DID(identity.did.clone()))?;
                 // Retain a clone for the FFI handle — finalize_close needs the real
                 // memory_scope to decide key destruction behavior.
                 let retained_core_params = core_params.clone();
@@ -11127,13 +11427,7 @@ impl Scp {
                 // restored/imported contexts with existing members the announcement
                 // is needed. Best-effort: if signing key is not available, skip.
                 if local_pseudonym.is_some() {
-                    announce_pseudonym_best_effort(
-                        sup,
-                        &identity,
-                        &context_id,
-                        retained_core_params.clone(),
-                    )
-                    .await;
+                    announce_pseudonym_best_effort(sup, &identity, &context_id).await;
                 }
 
                 let handle = Arc::new(ContextHandle {
@@ -11626,19 +11920,9 @@ impl Scp {
                     })
                     .transpose()?;
 
-                // Delegate to the shared ContextManager. Build a core ContextHandle
-                // to pass the context_id, then join via the manager.
-                //
-                // This ephemeral ContextHandle carries default params — the
-                // ContextManager ignores them, performing version compatibility
-                // checks against the stored context's params instead.
+                // Join through the shared supervisor, which checks the
+                // stored context's params.
                 let sup = bi.context_manager_or_error()?;
-                let core_handle = scp_core::context::ContextHandle::new(
-                    handle.context_id.clone(),
-                    scp_core::context::ContextParams::default(),
-                );
-                // Transition core handle to Active so join_context accepts it.
-                let _ = core_handle.transition_to(&scp_core::context::ContextState::Active);
 
                 // Generate a real MLS key package for the joining member. The
                 // `NodeMlsFactory` requires `Some(bytes)` — the old DID-less
@@ -11678,13 +11962,11 @@ impl Scp {
                     use scp_core::context::actor::commands::{
                         JoinContextPayload, LifecycleCommand,
                     };
-                    let join_ctx_id = core_handle.context_id().to_owned();
-                    let join_params = core_handle.params().clone();
+                    let join_ctx_id = handle.context_id.clone();
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let cmd = LifecycleCommand::JoinContext {
                         payload: Box::new(JoinContextPayload {
                             context_id: join_ctx_id,
-                            params: join_params,
                             key_package,
                             spending_ucan,
                             local_pseudonym,
@@ -11705,13 +11987,8 @@ impl Scp {
                 // §9.10.4: Send pseudonym announcement to inform existing members.
                 // Best-effort: if signing key is not available, skip silently.
                 if local_pseudonym.is_some() {
-                    announce_pseudonym_best_effort(
-                        sup,
-                        &identity,
-                        core_handle.context_id(),
-                        core_handle.params().clone(),
-                    )
-                    .await;
+                    announce_pseudonym_best_effort(sup, &identity, handle.context_id.as_str())
+                        .await;
                 }
 
                 // Post-commit discovery registration (mirrors
@@ -11780,11 +12057,6 @@ impl Scp {
 
                 // Route through the ADR-049 lifecycle dispatch surface.
                 let sup = bi.context_manager_or_error()?;
-                let core_handle = scp_core::context::ContextHandle::new(
-                    handle.context_id.clone(),
-                    scp_core::context::ContextParams::default(),
-                );
-                let _ = core_handle.transition_to(&scp_core::context::ContextState::Active);
 
                 let member_did: scp_did::DID = identity.did.clone().into();
                 {
@@ -11794,8 +12066,7 @@ impl Scp {
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let cmd = LifecycleCommand::LeaveContext {
                         payload: Box::new(LeaveContextPayload {
-                            context_id: core_handle.context_id().to_owned(),
-                            params: core_handle.params().clone(),
+                            context_id: handle.context_id.clone(),
                             caller_did: member_did.clone(),
                             member_did,
                         }),
@@ -11907,11 +12178,6 @@ impl Scp {
                 // capability.
                 if !close_already_happened {
                     let sup = bi.context_manager_or_error()?;
-                    let core_handle = scp_core::context::ContextHandle::new(
-                        handle.context_id.clone(),
-                        scp_core::context::ContextParams::default(),
-                    );
-                    let _ = core_handle.transition_to(&scp_core::context::ContextState::Active);
 
                     let initiator_did: scp_did::DID = identity_did.clone().into();
                     use scp_core::context::actor::commands::{
@@ -11920,8 +12186,7 @@ impl Scp {
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let cmd = LifecycleCommand::CloseContext {
                         payload: Box::new(CloseContextPayload {
-                            context_id: core_handle.context_id().to_owned(),
-                            params: core_handle.params().clone(),
+                            context_id: handle.context_id.clone(),
                             initiator_did,
                         }),
                         reply: tx,
@@ -11940,7 +12205,7 @@ impl Scp {
                 // #2199: the fabricated pre-disposal `CloseOrchestrator::initiate_close`
                 // attestation build was DELETED here. It minted a
                 // `KeyDestructionAttestation` with hardcoded `mls_group_destroyed =
-                // sender_keys_destroyed = true` off a fresh `ContextParams::default()`
+                // sender_keys_destroyed = true` off a fresh `ContextParams::for_test()`
                 // (a FAKE memory_scope) BEFORE any disposal ran, then discarded it in
                 // a log line — a lying provenance record decoupled from real key
                 // destruction. `context_close` only dispatches
@@ -12036,11 +12301,6 @@ impl Scp {
                 // Delegate to the shared ContextManager for message delivery
                 // through the transport provider.
                 let manager = bi.context_manager_or_error()?;
-                let core_handle = scp_core::context::ContextHandle::new(
-                    handle.context_id.clone(),
-                    scp_core::context::ContextParams::default(),
-                );
-                let _ = core_handle.transition_to(&scp_core::context::ContextState::Active);
 
                 // Parse optional spending UCAN JWT into a UcanToken for AND-composition.
                 let spending_ucan = spending_ucan_jwt
@@ -12055,7 +12315,7 @@ impl Scp {
                 let sender_did: scp_did::DID = identity.did.clone().into();
                 manager
                     .send_message(
-                        &core_handle,
+                        handle.context_id.as_str(),
                         &sender_did,
                         &payload,
                         // The `MessageSigner` is derived from the same persona
@@ -12240,45 +12500,6 @@ impl Scp {
             .map_err(ScpError::from)?;
         let action: scp_core::context::governance::GovernanceAction =
             serde_json::from_str(&action_json)?;
-        let outcome = self
-            .propose_governance_action(handle, proposer_did, action)
-            .await?;
-        Ok(
-            scp_ffi_common::governance_result::governance_propose_response(
-                &outcome.proposal.proposal_id,
-                &outcome.status,
-                outcome.execution_result.as_ref(),
-            ),
-        )
-    }
-
-    /// Proposes `ModifyCapabilityRequirements` (spec 07 §7.3.4.4) with the
-    /// complete new list in `requirements_json`, a JSON array; `[]` clears
-    /// it.
-    ///
-    /// # Errors
-    ///
-    /// `ScpError::Validation` with `SCP-VALID-7000` for a malformed list, and
-    /// with the requirement's own code (7147, 7148, 7150) for a requirement
-    /// that breaks a §7.3.4.4 rule; otherwise fails as `governance_propose`
-    /// does.
-    pub async fn governance_modify_capability_requirements(
-        &self,
-        handle: Arc<ContextHandle>,
-        proposer_did: String,
-        requirements_json: String,
-    ) -> Result<String, ScpError> {
-        self.inner
-            .core
-            .check_handle(handle.instance_id())
-            .map_err(ScpError::from)?;
-        let action = scp_ffi_common::context_params::modify_capability_requirements_action(
-            &requirements_json,
-        )
-        .map_err(|e| ScpError::Validation {
-            msg: e.to_string(),
-            code: e.code().to_owned(),
-        })?;
         let outcome = self
             .propose_governance_action(handle, proposer_did, action)
             .await?;
@@ -12578,27 +12799,16 @@ impl Scp {
         let context_id = handle.context_id.clone();
         let handle_ref = handle.clone();
 
-        // Use the handle's stored core_context_params (which carries correct
-        // memory_scope) instead of ContextParams::default(). memory_scope
-        // governs key destruction behavior in finalize_close — Ephemeral scope
-        // destroys keys, Full scope retains them.
-        let core_params = handle.core_context_params.clone();
-
+        // The context's actor finalizes the close from its own state, its
+        // memory scope included; the command names only the context.
         runtime()
             .spawn(async move {
                 let sup = bi.context_manager_or_error()?;
-                let core_handle = scp_core::context::ContextHandle::new(context_id, core_params);
-                let _ = core_handle.transition_to(&scp_core::context::ContextState::Active);
-                let _ = core_handle.transition_to(&scp_core::context::ContextState::Closing);
-
                 {
                     use scp_core::context::actor::commands::{TtlCloseCommand, TtlContextPayload};
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     let cmd = TtlCloseCommand::FinalizeClose {
-                        payload: Box::new(TtlContextPayload {
-                            context_id: core_handle.context_id().to_owned(),
-                            params: core_handle.params().clone(),
-                        }),
+                        payload: Box::new(TtlContextPayload { context_id }),
                         reply: tx,
                     };
                     sup.dispatch_ttl_close_command(cmd)
@@ -12800,7 +13010,6 @@ impl Scp {
                 let cmd = LifecycleCommand::RestoreContext {
                     payload: Box::new(RestoreContextPayload {
                         context_id: ctx_id.clone(),
-                        params: scp_core::context::ContextParams::default(),
                     }),
                     reply: tx,
                 };
@@ -15074,11 +15283,6 @@ impl Scp {
                     None => None,
                 };
 
-                let context_handle = scp_core::context::ContextHandle::new(
-                    handle.context_id.clone(),
-                    scp_core::context::ContextParams::default(),
-                );
-
                 let registry = handle
                     .outlet_registry
                     .lock()
@@ -15089,7 +15293,7 @@ impl Scp {
                 // holds the capability, because this entry point receives no
                 // caller identity.
                 let interface = scp_core::context::outlets::interface::expose_outlet(
-                    context_handle.context_id(),
+                    &handle.context_id,
                     &outlet_id,
                     &target_context_id,
                     &role_state,
@@ -15151,17 +15355,12 @@ impl Scp {
                         code: codes::VALID_7041.to_owned(),
                     })?;
 
-                let context_handle = scp_core::context::ContextHandle::new(
-                    handle.context_id.clone(),
-                    scp_core::context::ContextParams::default(),
-                );
-
                 // The capability check reads the supervisor's role state. It
                 // asks whether the context creator (`role_state.creator_did`)
                 // holds the capability, because this entry point receives no
                 // caller identity.
                 scp_core::context::outlets::interface::accept_outlet_interface(
-                    context_handle.context_id(),
+                    &handle.context_id,
                     &mut interface,
                     &role_state,
                     &role_state.creator_did,
@@ -15350,7 +15549,6 @@ impl Scp {
                     let cmd = TtlCloseCommand::ExecuteTtlClose {
                         payload: Box::new(TtlContextPayload {
                             context_id: handle.context_id.clone(),
-                            params: scp_core::context::ContextParams::default(),
                         }),
                         reply: tx,
                     };
@@ -19492,7 +19690,7 @@ impl Scp {
                         }
                     })?;
                 let context_id = export.snapshot.context_id.clone();
-                let imported_core_params = export.snapshot.context_params.clone();
+                let imported_core_params = export.snapshot.current_params();
                 let imported_is_broadcast = matches!(
                     imported_core_params.mode,
                     scp_core::context::params::ContextMode::Broadcast
@@ -19578,13 +19776,7 @@ impl Scp {
                 // announcement, which peers recover on the importer's next
                 // explicit announcement (a plain send does NOT auto-announce).
                 if !imported_is_broadcast {
-                    announce_pseudonym_best_effort(
-                        sup,
-                        &identity,
-                        &context_id,
-                        imported_core_params,
-                    )
-                    .await;
+                    announce_pseudonym_best_effort(sup, &identity, &context_id).await;
                 }
 
                 // Post-commit discovery registration (mirrors `context_create`
@@ -19712,6 +19904,81 @@ mod tests {
         assert_eq!(
             DIDDocument::from(&document).service_endpoints,
             scp_ffi_common::test_helpers::FIXTURE_ACCEPTED_ENDPOINTS,
+        );
+    }
+
+    /// The shared policy fixture, decoded by the policy's own decoder,
+    /// becomes the Swift and Kotlin record, whose wire form is the fixture
+    /// and decodes back to the same policy.
+    #[test]
+    fn outlet_registration_policy_record_round_trips_the_shared_fixture() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../common/tests/fixtures/outlet_registration_policy.json"
+        ))
+        .unwrap();
+        let decoded: scp_core::context::outlets::OutletRegistrationPolicy =
+            serde_json::from_value(fixture.clone()).unwrap();
+        let record = OutletRegistrationPolicy::from_core(&decoded);
+        assert_eq!(record.rules.len(), 2);
+        assert_eq!(record.to_wire(), fixture);
+        assert_eq!(
+            scp_ffi_common::context_params::parse_outlet_registration_policy(Some(
+                &record.to_wire()
+            ))
+            .unwrap(),
+            decoded
+        );
+    }
+
+    /// The record built field by field, with a `u64` amount, writes the
+    /// shared fixture's bytes: the bytes the TypeScript and Python SDKs write
+    /// for the same two rules, so the bridge reads one form from every
+    /// binding.
+    #[test]
+    fn outlet_registration_policy_record_built_by_hand_writes_the_fixture_bytes() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../common/tests/fixtures/outlet_registration_policy.json"
+        ))
+        .unwrap();
+        let record = OutletRegistrationPolicy {
+            rules: vec![
+                OutletRegistrationRule {
+                    changes: vec![OutletChange::Remove, OutletChange::Update],
+                    updated_fields: vec![OutletField::Cost, OutletField::Operator],
+                    kinds: vec![],
+                    reads_any: vec![],
+                    capabilities_any: vec!["messages:read".to_owned()],
+                    price_above: None,
+                    payee_differs: false,
+                    dynamic_price: true,
+                    operator_not_in: Some(vec![
+                        "scp:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                        "scp:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba".to_owned(),
+                    ]),
+                    requires: OutletApproval::Role {
+                        roles: vec!["admin".to_owned(), "moderator".to_owned()],
+                    },
+                },
+                OutletRegistrationRule {
+                    changes: vec![OutletChange::Add],
+                    updated_fields: vec![],
+                    kinds: vec![OutletKind::Action, OutletKind::Query],
+                    reads_any: vec![OutletReadArea::Messages, OutletReadArea::Membership],
+                    capabilities_any: vec![],
+                    price_above: Some(OutletPriceFloor {
+                        currency: "USD".to_owned(),
+                        amount: 1000,
+                    }),
+                    payee_differs: true,
+                    dynamic_price: false,
+                    operator_not_in: None,
+                    requires: OutletApproval::Vote,
+                },
+            ],
+        };
+        assert_eq!(
+            serde_json::to_string(&record.to_wire()).unwrap(),
+            serde_json::to_string(&fixture).unwrap()
         );
     }
 
@@ -20362,7 +20629,7 @@ mod tests {
             // A create must declare a non-empty ceiling (construction.md M2).
             ceiling: vec!["messages:read".to_owned()],
             ceiling_policy: CeilingPolicy::Immutable,
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernancePolicy::SingleAdmin,
             memory_scope: MemoryScope::Ephemeral,
             ttl_seconds: 0,
             promotable: false,
@@ -20372,9 +20639,11 @@ mod tests {
             session_cap: None,
             economic_policy: None,
             consequence_rules_json: None,
-            consequence_config_json: None,
+            allow_automatic_access_revocation: false,
             capability_requirements_json: None,
             pseudonym_rotation: None,
+            epoch_retention: 1,
+            outlet_registration_policy: OutletRegistrationPolicy { rules: Vec::new() },
         }
     }
 
@@ -20386,7 +20655,9 @@ mod tests {
     fn bridge_params_carry_pseudonym_rotation_policy() {
         let mut params = encrypted_join_test_params();
         assert_eq!(
-            bridge_params_to_core(&params).unwrap().pseudonym_rotation,
+            bridge_params_to_core(&params, &scp_did::DID::from("did:dht:creator"))
+                .unwrap()
+                .pseudonym_rotation,
             None
         );
 
@@ -20395,7 +20666,9 @@ mod tests {
             on_membership_change: true,
         });
         assert_eq!(
-            bridge_params_to_core(&params).unwrap().pseudonym_rotation,
+            bridge_params_to_core(&params, &scp_did::DID::from("did:dht:creator"))
+                .unwrap()
+                .pseudonym_rotation,
             Some(scp_core::context::PseudonymRotationPolicy {
                 interval_secs: Some(3600),
                 on_membership_change: true,
@@ -20413,7 +20686,7 @@ mod tests {
             },
         ] {
             params.pseudonym_rotation = Some(invalid);
-            match bridge_params_to_core(&params) {
+            match bridge_params_to_core(&params, &scp_did::DID::from("did:dht:creator")) {
                 Err(ScpError::Validation { code, .. }) => assert_eq!(code, codes::VALID_7000),
                 other => panic!("expected SCP-VALID-7000 for {invalid:?}, got {other:?}"),
             }
@@ -20672,7 +20945,6 @@ mod tests {
             sup.dispatch_lifecycle_command(LifecycleCommand::CloseContext {
                 payload: Box::new(CloseContextPayload {
                     context_id: context_id.clone(),
-                    params: scp_core::context::ContextParams::default(),
                     initiator_did: identity.did.clone().into(),
                 }),
                 reply: tx,
@@ -22786,7 +23058,7 @@ mod tests {
             outlet_handlers: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_store: tokio::sync::Mutex::new(scp_core::context::outlets::SessionStore::new()),
             economic_policy: std::sync::Mutex::new(None),
-            core_context_params: scp_core::context::ContextParams::default(),
+            core_context_params: scp_core::context::ContextParams::for_test(),
             instance_id: reopened.instance_id(),
         });
 
@@ -23002,7 +23274,6 @@ mod tests {
             sup.dispatch_lifecycle_command(LifecycleCommand::CloseContext {
                 payload: Box::new(CloseContextPayload {
                     context_id: handle.context_id(),
-                    params: scp_core::context::ContextParams::default(),
                     initiator_did: identity.did.clone().into(),
                 }),
                 reply: tx,
@@ -24315,8 +24586,8 @@ mod tests {
     }
 
     /// A requirement list that breaks a spec 07 §7.3.4.4 rule refuses
-    /// context creation and a `ModifyCapabilityRequirements` proposal with
-    /// the rule's own code; a valid proposal sets the list admission reads.
+    /// context creation with the rule's own code; a valid list the creation
+    /// carries is the list admission reads.
     #[test]
     #[cfg(feature = "testing")]
     fn capability_requirement_refusals_keep_their_codes() {
@@ -24337,44 +24608,26 @@ mod tests {
             MAX_CAPABILITY_REQUIREMENTS_PER_CONTEXT + 1
         ]);
         assert_eq!(
-            validation_code(context_with(&scp, &creator, no_verifier.clone())),
+            validation_code(context_with(&scp, &creator, no_verifier)),
             codes::VALID_7150
         );
         assert_eq!(
-            validation_code(context_with(&scp, &creator, too_many.clone())),
+            validation_code(context_with(&scp, &creator, too_many)),
             codes::VALID_7148
         );
 
-        let handle = runtime()
-            .block_on(scp.context_create(
-                Arc::clone(&creator),
-                ContextParams {
-                    ceiling: vec!["messages:read".to_owned(), "governance:propose".to_owned()],
-                    ..requirement_params(serde_json::json!([]))
-                },
-            ))
-            .unwrap();
-        let context_id = handle.context_id();
-        let modify = |requirements: &serde_json::Value| {
-            runtime().block_on(scp.governance_modify_capability_requirements(
-                Arc::clone(&handle),
-                creator.did.clone(),
-                requirements.to_string(),
-            ))
-        };
-        assert_eq!(validation_code(modify(&no_verifier)), codes::VALID_7150);
-        assert_eq!(validation_code(modify(&too_many)), codes::VALID_7148);
-        let admit = || {
+        let admit = |context_id: String| {
             runtime().block_on(scp.check_capability_requirements(
-                context_id.clone(),
+                context_id,
                 creator.did.clone(),
                 "[]".to_owned(),
                 "[]".to_owned(),
             ))
         };
-        admit().unwrap();
-        modify(&challenge_requirement(&creator.did)).unwrap();
-        assert_error_code(admit(), codes::VALID_7076);
+        let open = context_with(&scp, &creator, serde_json::json!([])).unwrap();
+        admit(open).unwrap();
+        let gated = context_with(&scp, &creator, challenge_requirement(&creator.did)).unwrap();
+        assert_error_code(admit(gated), codes::VALID_7076);
     }
 
     #[test]
@@ -24980,7 +25233,7 @@ mod tests {
             outlet_handlers: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_store: tokio::sync::Mutex::new(scp_core::context::outlets::SessionStore::new()),
             economic_policy: std::sync::Mutex::new(None),
-            core_context_params: scp_core::context::ContextParams::default(),
+            core_context_params: scp_core::context::ContextParams::for_test(),
             instance_id,
         })
     }
@@ -25099,7 +25352,7 @@ mod tests {
             outlet_handlers: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_store: tokio::sync::Mutex::new(scp_core::context::outlets::SessionStore::new()),
             economic_policy: std::sync::Mutex::new(None),
-            core_context_params: scp_core::context::ContextParams::default(),
+            core_context_params: scp_core::context::ContextParams::for_test(),
             instance_id,
         };
         (identity, handle, active_key, agent_key)
@@ -25248,7 +25501,7 @@ mod tests {
             outlet_handlers: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_store: tokio::sync::Mutex::new(scp_core::context::outlets::SessionStore::new()),
             economic_policy: std::sync::Mutex::new(None),
-            core_context_params: scp_core::context::ContextParams::default(),
+            core_context_params: scp_core::context::ContextParams::for_test(),
             instance_id,
         };
 
@@ -26184,7 +26437,7 @@ mod tests {
             outlet_handlers: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_store: tokio::sync::Mutex::new(scp_core::context::outlets::SessionStore::new()),
             economic_policy: std::sync::Mutex::new(None),
-            core_context_params: scp_core::context::ContextParams::default(),
+            core_context_params: scp_core::context::ContextParams::for_test(),
             instance_id: scp.instance_id(),
         });
 
@@ -27580,7 +27833,6 @@ mod tests {
             sup.dispatch_lifecycle_command(LifecycleCommand::CloseContext {
                 payload: Box::new(CloseContextPayload {
                     context_id: closing.clone(),
-                    params: scp_core::context::ContextParams::default(),
                     initiator_did: identity.did.clone().into(),
                 }),
                 reply: tx,
@@ -27874,7 +28126,7 @@ mod tests {
                 "ctx-events-resource".to_owned(),
                 scp_core::context::ContextParams {
                     ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(creator))
                 },
                 scp_did::DID(creator.to_owned()),
                 None,
@@ -29210,7 +29462,7 @@ mod tests {
 
         let params = scp_core::context::ContextParams {
             consequence_rules: rules,
-            ..scp_core::context::ContextParams::default()
+            ..scp_core::context::ContextParams::for_test()
         };
 
         assert_eq!(
@@ -29226,7 +29478,7 @@ mod tests {
 
     #[test]
     fn evaluate_invitation_accepts_spending_json() {
-        let params = scp_core::context::ContextParams::default();
+        let params = scp_core::context::ContextParams::for_test();
         let params_json = serde_json::to_string(&params).unwrap();
         let spending_json =
             r#"{"has_spending_ucan":true,"configured_adapters":["x402"],"available_balance":10000}"#
@@ -29249,7 +29501,7 @@ mod tests {
 
     #[test]
     fn evaluate_invitation_rejects_invalid_spending_json() {
-        let params = scp_core::context::ContextParams::default();
+        let params = scp_core::context::ContextParams::for_test();
         let params_json = serde_json::to_string(&params).unwrap();
 
         let result = scp_test().evaluate_invitation(
@@ -29265,7 +29517,7 @@ mod tests {
 
     #[test]
     fn evaluate_invitation_none_spending_accepted() {
-        let params = scp_core::context::ContextParams::default();
+        let params = scp_core::context::ContextParams::for_test();
         let params_json = serde_json::to_string(&params).unwrap();
 
         let result = scp_test().evaluate_invitation(
@@ -29300,7 +29552,9 @@ mod tests {
                 "ctx-denial".to_owned(),
                 scp_core::context::ContextParams {
                     ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(
+                        "did:dht:z6MkDenialCreator".to_owned(),
+                    ))
                 },
                 scp_did::DID("did:dht:z6MkDenialCreator".to_owned()),
                 None,
@@ -29392,7 +29646,7 @@ mod tests {
                         scp_core::context::roles::Capability::MessagesRead,
                         scp_core::context::roles::Capability::OutletCallAll,
                     ],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(issuer.clone()))
                 },
                 scp_did::DID(issuer.clone()),
                 None,
@@ -29540,7 +29794,7 @@ mod tests {
                         scp_core::context::roles::Capability::MessagesRead,
                         scp_core::context::roles::Capability::OutletCallAll,
                     ],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(issuer.clone()))
                 },
                 scp_did::DID(issuer.clone()),
                 None,
@@ -29690,7 +29944,7 @@ mod tests {
                         scp_core::context::roles::Capability::OutletCallAll,
                         scp_core::context::roles::Capability::ContextClose,
                     ],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(issuer.clone()))
                 },
                 scp_did::DID(issuer.clone()),
                 None,
@@ -29783,7 +30037,6 @@ mod tests {
             .dispatch_lifecycle_command(LifecycleCommand::CloseContext {
                 payload: Box::new(CloseContextPayload {
                     context_id: "ctx-test".to_owned(),
-                    params: scp_core::context::ContextParams::default(),
                     initiator_did: scp_did::DID(issuer.clone()),
                 }),
                 reply: tx,
@@ -30319,7 +30572,9 @@ mod tests {
                         scp_core::context::roles::Capability::MessagesRead,
                         scp_core::context::roles::Capability::MessagesWrite,
                     ],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(
+                        "did:dht:z6MkSubscriber".to_owned(),
+                    ))
                 },
                 scp_did::DID("did:dht:z6MkSubscriber".to_owned()),
                 None,
@@ -30463,7 +30718,9 @@ mod tests {
                         scp_core::context::roles::Capability::OutletCallAll,
                         scp_core::context::roles::Capability::OutletRegister,
                     ],
-                    ..scp_core::context::ContextParams::default()
+                    ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(
+                        "did:dht:z6MkSubscriber".to_owned(),
+                    ))
                 },
                 scp_did::DID("did:dht:z6MkSubscriber".to_owned()),
                 None,
@@ -30638,6 +30895,7 @@ mod tests {
         let role_state = scp_core::context::roles::ContextRoleState::new(
             "ctx-no-handle",
             "did:dht:z6MkAgent",
+            scp_core::context::ContextMode::Encrypted,
             scp_core::context::roles::default_ceiling(),
             vec![],
             &scp_clock::SystemClock,
@@ -32825,7 +33083,7 @@ mod tests {
                         .unwrap_or_else(|| panic!("test ceiling entry {entry:?} must parse"))
                 })
                 .collect(),
-            ..scp_core::context::ContextParams::default()
+            ..scp_core::context::ContextParams::for_test_by(&scp_did::DID::from(creator_did))
         };
         // `scp_test()` attaches no supervisor, so a fixture that never calls
         // `context_create` has no actor to answer the live reads. Attach one
@@ -32917,7 +33175,7 @@ mod tests {
             outlet_handlers: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_store: tokio::sync::Mutex::new(scp_core::context::outlets::SessionStore::new()),
             economic_policy: std::sync::Mutex::new(None),
-            core_context_params: scp_core::context::ContextParams::default(),
+            core_context_params: scp_core::context::ContextParams::for_test(),
             instance_id: scp.instance_id(),
         });
         (handle, verifying_key)
@@ -33254,7 +33512,7 @@ mod tests {
             outlet_handlers: std::sync::Mutex::new(std::collections::HashMap::new()),
             session_store: tokio::sync::Mutex::new(scp_core::context::outlets::SessionStore::new()),
             economic_policy: std::sync::Mutex::new(None),
-            core_context_params: scp_core::context::ContextParams::default(),
+            core_context_params: scp_core::context::ContextParams::for_test(),
             instance_id: scp.instance_id(),
         })
     }
@@ -34038,7 +34296,7 @@ mod tests {
                     scp_core::context::roles::Capability::new("messages:read")
                         .expect("messages:read parses"),
                 ],
-                ..scp_core::context::ContextParams::default()
+                ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(owner.did()))
             },
             scp_did::DID(owner.did()),
             None,
@@ -34184,7 +34442,7 @@ mod tests {
                     scp_core::context::roles::Capability::MessagesRead,
                     scp_core::context::roles::Capability::OutletRegister,
                 ],
-                ..scp_core::context::ContextParams::default()
+                ..scp_core::context::ContextParams::for_test_by(&scp_did::DID(owner.did()))
             },
             scp_did::DID(owner.did()),
             None,
@@ -34818,7 +35076,7 @@ mod tests {
                 mode: ContextMode::Encrypted,
                 ceiling: ceiling.iter().map(|s| (*s).to_owned()).collect(),
                 ceiling_policy: CeilingPolicy::Immutable,
-                governance: GovernanceModel::SingleAdmin,
+                governance: GovernancePolicy::SingleAdmin,
                 memory_scope: MemoryScope::Ephemeral,
                 ttl_seconds: 0,
                 promotable: false,
@@ -34828,9 +35086,11 @@ mod tests {
                 session_cap: None,
                 economic_policy: None,
                 consequence_rules_json: None,
-                consequence_config_json: None,
+                allow_automatic_access_revocation: false,
                 capability_requirements_json: None,
                 pseudonym_rotation: None,
+                epoch_retention: 1,
+                outlet_registration_policy: OutletRegistrationPolicy { rules: Vec::new() },
             }
         }
 

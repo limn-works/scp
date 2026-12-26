@@ -33,10 +33,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use scp_did::DID;
 use scp_protocol::context::ContextError;
 use scp_protocol::context::builder::ContextCreationError;
+use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::context::governance::KeyResolver;
-use scp_protocol::context::params::{
-    Capability, ContextMode, ContextParams, GovernanceModel, MemoryScope,
-};
+use scp_protocol::context::params::{Capability, ContextMode, ContextParams, MemoryScope};
 use scp_runtime_core::context::ContextHandle;
 use scp_runtime_core::context::builder::{ContextEventLogProvider, ContextTransportProvider};
 use scp_runtime_core::context::supervisor::{MessageSigner, Supervisor};
@@ -200,13 +199,14 @@ impl ContextTransportProvider for TransportShim {
 fn encrypted_params() -> ContextParams {
     ContextParams {
         ceiling: ceiling(),
-        governance: GovernanceModel::Threshold {
+        governance: GovernanceModelConfig::Threshold {
             // Alice alone signs, so her AddMember proposal executes at once:
             // a signer votes only once it is a member (ADR-031 §6).
             threshold: 1,
             signers: vec![alice()],
+            voting_window_secs: 86_400,
         },
-        ..ContextParams::default()
+        ..ContextParams::for_test_by(&alice())
     }
 }
 
@@ -257,10 +257,13 @@ async fn encrypted_send_fans_out_to_peer_registry_not_shared_rid() {
     // Clear any routing IDs captured during setup (none expected, but be safe).
     transport.routing_ids.lock().unwrap().clear();
 
-    let handle = ContextHandle::new(ctx_id.to_owned(), encrypted_params());
+    let handle = ContextHandle::new(
+        ctx_id.to_owned(),
+        scp_protocol::context::GenesisParams::encode(&encrypted_params()).expect("genesis c"),
+    );
     manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &alice(),
             b"hello",
             MessageSigner::Active(
@@ -320,11 +323,14 @@ async fn multi_member_empty_registry_send_errors_and_rolls_back() {
         "Alice alone signs, so the AddMember executes"
     );
 
-    let handle = ContextHandle::new(ctx_id.to_owned(), encrypted_params());
+    let handle = ContextHandle::new(
+        ctx_id.to_owned(),
+        scp_protocol::context::GenesisParams::encode(&encrypted_params()).expect("genesis c"),
+    );
     // No pseudonyms seeded → the registry is empty.
     let result = manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &alice(),
             b"hello",
             MessageSigner::Active(
@@ -353,7 +359,7 @@ async fn multi_member_empty_registry_send_errors_and_rolls_back() {
         .unwrap();
     manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &alice(),
             b"hello-again",
             MessageSigner::Active(
@@ -388,7 +394,10 @@ async fn lone_member_encrypted_send_is_noop_no_charge_no_event() {
         .unwrap();
 
     let sk_alice = signing_key_for_did(&alice());
-    let handle = ContextHandle::new(ctx_id.to_owned(), encrypted_params());
+    let handle = ContextHandle::new(
+        ctx_id.to_owned(),
+        scp_protocol::context::GenesisParams::encode(&encrypted_params()).expect("genesis c"),
+    );
 
     // Drain any setup events (e.g. context creation) so the post-send drain
     // observes ONLY what this send did — which must be nothing.
@@ -398,7 +407,7 @@ async fn lone_member_encrypted_send_is_noop_no_charge_no_event() {
     // The lone-member send is a no-op: it returns Ok with nothing on the wire.
     manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &alice(),
             b"hello-nobody",
             MessageSigner::Active(
@@ -458,7 +467,7 @@ async fn lone_member_encrypted_send_is_noop_no_charge_no_event() {
 
     manager
         .send_message(
-            &handle,
+            handle.context_id(),
             &alice(),
             b"hello-bob",
             MessageSigner::Active(
@@ -502,7 +511,7 @@ async fn local_pseudonym_query_on_broadcast_is_not_pseudonymous() {
         // Broadcast contexts only support full memory scope (no MLS group to
         // deliver key-destruction semantics for ephemeral/summary).
         memory_scope: MemoryScope::Full,
-        ..ContextParams::default()
+        ..ContextParams::for_test_by(&alice())
     };
     manager
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())

@@ -13,6 +13,7 @@ fn outside_code_reads_and_writes_role_state_through_methods()
     let mut state = ContextRoleState::new(
         "ctx-surface",
         "did:dht:creator",
+        scp_protocol::context::ContextMode::Encrypted,
         CapabilityCeiling::new([
             Capability::MessagesRead,
             Capability::MessagesWrite,

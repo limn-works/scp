@@ -44,6 +44,7 @@ from scp_sdk import (
     SealedInvitation,
     StorageConfig,
 )
+from scp_sdk.outlets import OutletRegistrationPolicy
 
 # A send fails with this code until the peer's routing announcement has
 # arrived over the relay (spec §9.10.4). The send is rolled back, so a retry
@@ -161,7 +162,9 @@ async def run_create(relay_url: str) -> None:
                     Capability.GOVERNANCE_PROPOSE.value,
                 ],
                 "memory_scope": MemoryScope.EPHEMERAL.value,
-                "governance": "single_admin",
+                "governance": {"model": "single_admin"},
+                "epoch_retention": 8,
+                "outlet_registration_policy": OutletRegistrationPolicy(rules=[]),
             },
         )
         print(f"Context created: {ctx.context_id}")

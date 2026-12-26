@@ -2817,16 +2817,17 @@ mod tests {
     /// Root `scp_context_params` extension fixture for the provider create path.
     fn provider_context_extension(context_id: &str) -> scp_protocol::context::ScpContextExtension {
         use scp_did::DID;
-        use scp_protocol::context::GovernanceModel;
+        use scp_protocol::context::GovernanceModelConfig;
         use scp_protocol::context::params::{CeilingPolicy, ContextMode};
         use scp_protocol::context::roles::{Capability, CapabilityCeiling};
 
-        let governance = GovernanceModel::Threshold {
-            threshold: 2,
+        let governance = GovernanceModelConfig::Threshold {
             signers: vec![
                 DID::from("did:dht:z6MkAlice".to_owned()),
                 DID::from("did:dht:z6MkBob".to_owned()),
             ],
+            threshold: 2,
+            voting_window_secs: 86_400,
         };
         let ceiling = CapabilityCeiling::new([Capability::MessagesRead, Capability::MessagesWrite]);
         scp_protocol::context::ScpContextExtension::for_root(

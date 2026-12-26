@@ -275,7 +275,7 @@ fn streaming_context_params(ceiling: &[&str]) -> crate::bridge::ContextParams {
         mode: crate::bridge::ContextMode::Encrypted,
         ceiling: ceiling.iter().map(|s| (*s).to_owned()).collect(),
         ceiling_policy: crate::bridge::CeilingPolicy::Immutable,
-        governance: crate::bridge::GovernanceModel::SingleAdmin,
+        governance: crate::bridge::GovernancePolicy::SingleAdmin,
         memory_scope: crate::bridge::MemoryScope::Ephemeral,
         ttl_seconds: 0,
         promotable: false,
@@ -285,9 +285,11 @@ fn streaming_context_params(ceiling: &[&str]) -> crate::bridge::ContextParams {
         session_cap: None,
         economic_policy: None,
         consequence_rules_json: None,
-        consequence_config_json: None,
+        allow_automatic_access_revocation: false,
         capability_requirements_json: None,
         pseudonym_rotation: None,
+        epoch_retention: 1,
+        outlet_registration_policy: crate::bridge::OutletRegistrationPolicy { rules: Vec::new() },
     }
 }
 
@@ -1065,7 +1067,6 @@ mod xctx_streaming_saga_tests {
         let cmd = LifecycleCommand::CloseContext {
             payload: Box::new(CloseContextPayload {
                 context_id: context_id.to_owned(),
-                params: scp_core::context::ContextParams::default(),
                 initiator_did: scp_did::DID(initiator_did.to_owned()),
             }),
             reply: tx,

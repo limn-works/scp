@@ -946,7 +946,7 @@ mod context_params {
     /// unknown fields. Verify msgpack deserialization with extra fields succeeds.
     #[test]
     fn unknown_fields_are_ignored_msgpack() {
-        let params = ContextParams::default();
+        let params = ContextParams::for_test();
         let bytes = rmp_serde::to_vec_named(&params).unwrap();
         let with_extras = inject_unknown_msgpack_fields(&bytes, &future_msgpack_fields());
 
@@ -958,7 +958,6 @@ mod context_params {
         );
         let decoded = result.unwrap();
         // Verify known fields are preserved at their defaults
-        assert!(!decoded.discoverable);
         assert!(decoded.ttl.is_none());
         assert!(decoded.economic_policy.is_none());
         assert!(decoded.template_id.is_none());
@@ -968,7 +967,7 @@ mod context_params {
     /// §13.5.1: `ContextParams` MUST ignore unknown fields in JSON as well.
     #[test]
     fn unknown_fields_are_ignored_json() {
-        let params = ContextParams::default();
+        let params = ContextParams::for_test();
         let json = serde_json::to_string(&params).unwrap();
         let with_extras = inject_unknown_json_fields(&json, &future_json_fields());
 
@@ -979,7 +978,6 @@ mod context_params {
             result.unwrap_err()
         );
         let decoded = result.unwrap();
-        assert!(!decoded.discoverable);
         assert!(decoded.ttl.is_none());
     }
 }

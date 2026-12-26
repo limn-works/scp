@@ -5074,14 +5074,6 @@ impl Supervisor {
                     let _ = reply.send(Err(e));
                     return Outcome::err(sketch);
                 }
-                let handle = crate::context::ContextHandle::new(p.context_id.clone(), p.params);
-                if let Err(e) = handle
-                    .transition_to(&scp_protocol::context::ContextState::Active)
-                {
-                    let sketch = crate::context::actor::outcome::outcome_error_sketch(&e);
-                    let _ = reply.send(Err(e));
-                    return Outcome::err(sketch);
-                }
                 let deps = match self.build_actor_deps(&owner).await {
                     Ok(deps) => deps,
                     Err(e) => {
@@ -5093,7 +5085,6 @@ impl Supervisor {
                 let fut = deps.domains.lifecycle.restore_context(
                     &deps,
                     &p.context_id,
-                    &handle,
                     None, // process-restart / dispatch arm: load the snapshot here
                 );
                 let (outcome, reply_result) = match tokio::time::timeout(LIFECYCLE_TIMEOUT, fut)
@@ -6051,6 +6042,7 @@ impl Supervisor {
             | QueriesCommand::MemberDids { .. }
             | QueriesCommand::MemberRole { .. }
             | QueriesCommand::ContextParams { .. }
+            | QueriesCommand::GenesisParams { .. }
             | QueriesCommand::RelayUrls { .. }
             | QueriesCommand::GetRoleState { .. }
             | QueriesCommand::HasEstablishedOutletInterface { .. }
@@ -6915,25 +6907,6 @@ impl Supervisor {
         owning_did: &DID,
         snapshot: &crate::context::state::ContextSnapshot,
     ) -> Result<(), ContextError> {
-        let handle =
-            crate::context::ContextHandle::new(ctx_id.to_owned(), snapshot.context_params.clone());
-        // Drive the handle to `Active` BEFORE restore — `restore_context`
-        // assumes a live handle and never transitions it itself, so a fresh
-        // `ContextHandle` (which starts `Creating`) would otherwise leave the
-        // respawned context stuck in `Creating`. This mirrors the
-        // `RestoreContext` direct dispatch arm, which transitions to `Active`
-        // before calling `restore_context`. On a transition failure, count it
-        // as a failed respawn.
-        if let Err(e) = handle.transition_to(&scp_protocol::context::ContextState::Active) {
-            return self
-                .record_respawn_failure(
-                    ctx_id,
-                    ContextError::ActorCrashed(format!(
-                        "{ctx_id} (could not activate respawned context handle: {e})"
-                    )),
-                )
-                .await;
-        }
         let deps = match self.build_actor_deps(owning_did).await {
             Ok(deps) => deps,
             Err(e) => return self.record_respawn_failure(ctx_id, e).await,
@@ -6966,7 +6939,7 @@ impl Supervisor {
         let restore_fut =
             deps.domains
                 .lifecycle
-                .restore_context(&deps, ctx_id, &handle, Some(snapshot.clone()));
+                .restore_context(&deps, ctx_id, Some(snapshot.clone()));
         match tokio::time::timeout(Self::LIFECYCLE_TIMEOUT, restore_fut).await {
             Ok(Ok(())) => {
                 // Respawn succeeded: clear the "silently dead" flag (the
@@ -12411,12 +12384,7 @@ impl Supervisor {
                 continue;
             }
 
-            let handle = crate::context::ContextHandle::new(
-                ctx_id.clone(),
-                ctx_snapshot.context_params.clone(),
-            );
-
-            match self.restore_context(ctx_id, &handle).await {
+            match self.restore_context(ctx_id).await {
                 Ok(()) => restored.push(ctx_id.clone()),
                 Err(e) => {
                     tracing::warn!(
@@ -12491,35 +12459,16 @@ impl Supervisor {
     /// the actor mailbox.
     ///
     /// Builds a [`LifecycleCommand::RestoreContext`] with an embedded
-    /// reply oneshot. Note: `context_id` and `handle.context_id()` must
-    /// agree (the legacy helper carries both for historical reasons);
-    /// the command payload uses `handle.context_id()`, and a caller-
-    /// supplied `context_id` argument that does not match is ignored.
+    /// reply oneshot. The restore runs under the params of the context's
+    /// persisted snapshot.
     ///
     /// # Errors
     ///
     /// Propagates [`ContextError`] from the handler.
-    pub async fn restore_context(
-        self: &Arc<Self>,
-        context_id: &str,
-        handle: &crate::context::ContextHandle,
-    ) -> Result<(), ContextError> {
-        // The legacy method takes both `context_id` and `handle`
-        // because the original helper signature predates `ContextHandle`
-        // exposing its own `context_id()` accessor. The boxed payload
-        // here is built from the handle (the authoritative source); the
-        // separate `context_id` parameter is retained on the signature
-        // for caller compatibility and silently overridden when the two
-        // disagree.
-        debug_assert_eq!(
-            context_id,
-            handle.context_id(),
-            "Supervisor::restore_context — context_id argument must match handle.context_id()"
-        );
+    pub async fn restore_context(self: &Arc<Self>, context_id: &str) -> Result<(), ContextError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let payload = Box::new(crate::context::actor::commands::RestoreContextPayload {
-            context_id: handle.context_id().to_owned(),
-            params: handle.params().clone(),
+            context_id: context_id.to_owned(),
         });
         let cmd = LifecycleCommand::RestoreContext { payload, reply: tx };
         self.dispatch_lifecycle_command(cmd).await?;
@@ -13478,9 +13427,7 @@ impl Supervisor {
         // intervention on a persistently-flapping pair) is a future hardening;
         // today the recreate is unconditional but now observable.
         let crash_window = self.begin_bootstrap_window(&context_id);
-        let params = scp_protocol::context::templates::template_params(
-            &scp_protocol::context::TemplateId::BilateralPersistent,
-        );
+        let params = scp_protocol::context::templates::standing_pair_params(local_did);
         let (create_result, first_state) = match self.build_actor_deps(local_did).await {
             Ok(deps) => {
                 // A recreate that fails puts back what it wrote (ADR-029
@@ -14300,6 +14247,29 @@ impl Supervisor {
         }
     }
 
+    /// Returns the context's genesis parameters with their bytes `c` (spec 05
+    /// §5.12.3.5), or `None` when the context is unknown or its actor could
+    /// not be reached. Routes through the actor mailbox via
+    /// [`Self::dispatch_query`].
+    #[must_use]
+    pub async fn genesis_params(
+        &self,
+        context_id: &str,
+    ) -> Option<scp_protocol::context::GenesisParams> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let cmd = QueriesCommand::GenesisParams {
+            context_id: context_id.to_owned(),
+            reply: tx,
+        };
+        if self.dispatch_query(cmd).await.is_err() {
+            return None;
+        }
+        match bounded_reply_await(rx).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) | Err(_) => None,
+        }
+    }
+
     /// Returns the context's stored relay set (§5.12.3.1 `relay_urls`), or
     /// `None` when the context is unknown or its actor could not be reached.
     /// Routes through the actor mailbox via [`Self::dispatch_query`].
@@ -14701,7 +14671,8 @@ impl Supervisor {
     }
 
     /// Reads the context's live capability requirements (spec §8.10), the
-    /// list a member must satisfy, as set by `ModifyCapabilityRequirements`.
+    /// list a member must satisfy, which the genesis `c` carries (spec 07
+    /// §7.3.4.4).
     ///
     /// Fails closed: an unknown, crashed, poisoned or busy context is an
     /// error, never an empty list, because an empty list admits everyone.
@@ -16615,16 +16586,14 @@ impl Supervisor {
     ///
     /// # Cryptographic notes
     ///
-    /// - **`context_metadata_key` (§9.10.4.B).** Spec §9.10.4.B has the creator
-    ///   generate this 32-byte key once at context creation and share it with all
-    ///   members so their metadata routing IDs converge. The runtime create path
-    ///   does not yet persist a genesis metadata key, so this method mints a
-    ///   fresh `OsRng` key per invitation. It is cryptographically sound (CSPRNG,
-    ///   signed into the bundle) and correct for a single-invitee (bilateral)
-    ///   context, but multiple invitees will NOT converge on one metadata routing
-    ///   ID until a genesis `context_metadata_key` is stored at creation and read
-    ///   here. Metadata-routing publish is itself not yet wired, so this is inert
-    ///   today.
+    /// - **`context_metadata_key` (§9.10.4.B).** The creator draws this 32-byte
+    ///   key once at creation into the genesis `c` (spec 05 §5.12.3.5), and every
+    ///   invitation carries that stored key, so every invitee derives the same
+    ///   metadata routing IDs. The bundle's key material and its `c` hold the
+    ///   same key.
+    /// - **`context_params`.** The bundle carries the context's genesis bytes
+    ///   `c` unchanged, so its `genesis_params_hash` is SHA-256(`c`), the
+    ///   `params_hash` a joiner checks (spec 05 §5.16.6 check 1).
     /// - **`sender_key_seed`.** `None` here: this flow is Encrypted-only (guarded
     ///   above), and Encrypted contexts carry no sender-key seed in the bundle
     ///   (§5.12.3.1). Broadcast admission is a separate flow.
@@ -16658,13 +16627,18 @@ impl Supervisor {
         invitee_key_package: Vec<u8>,
         proposer_signer: &crate::context::actor::signer::CommandSigner,
     ) -> Result<InviteMemberOutcome, ContextError> {
-        use rand::RngCore as _;
         use scp_protocol::context::governance::GovernanceAction;
-        use scp_protocol::context::{InvitationBundle, InvitationKeyMaterial};
+        use scp_protocol::context::{GovernedParams, InvitationBundle, InvitationKeyMaterial};
         use scp_protocol::crypto::envelope_seal;
 
-        // 1. Live genesis params — the authenticated authority source.
+        // 1. Live params — the authenticated authority source — and the
+        //    genesis bytes `c` the bundle carries.
         let params = self.context_params(&context_id).await.ok_or_else(|| {
+            ContextError::ContextNotRegistered(format!(
+                "invite_member: no live context '{context_id}'"
+            ))
+        })?;
+        let genesis = self.genesis_params(&context_id).await.ok_or_else(|| {
             ContextError::ContextNotRegistered(format!(
                 "invite_member: no live context '{context_id}'"
             ))
@@ -16690,7 +16664,7 @@ impl Supervisor {
         // `InviteMemberOutcome` variant carrying the tracked proposal id.
         if !matches!(
             params.governance,
-            scp_protocol::context::params::GovernanceModel::SingleAdmin
+            scp_protocol::context::governance::GovernanceModelConfig::SingleAdmin { .. }
         ) {
             return Err(ContextError::InvalidState(
                 "invite_member: governed-context invitations are not yet implemented; only \
@@ -16810,12 +16784,11 @@ impl Supervisor {
                     &params, facts,
                 );
 
-            // The key is drawn into a `Zeroizing` buffer and copied once into
-            // the bundle's `InvitationKeyMaterial`, which wipes itself on drop.
-            let mut metadata_key = Zeroizing::new([0u8; 32]);
-            rand::rngs::OsRng.fill_bytes(metadata_key.as_mut());
+            // The stored genesis key (spec 05 §5.12.3.5 `context_metadata_key`),
+            // copied once into the bundle's `InvitationKeyMaterial`, which
+            // wipes itself on drop.
             let key_material = InvitationKeyMaterial {
-                context_metadata_key: *metadata_key,
+                context_metadata_key: *genesis.params().context_metadata_key.as_bytes(),
                 sender_key_seed: None,
             };
 
@@ -16834,7 +16807,8 @@ impl Supervisor {
                 relay_urls,
                 welcome_message,
                 key_material,
-                context_params: params,
+                context_params: genesis,
+                governed: GovernedParams::of(&params),
                 metadata_snapshot,
                 signature: Vec::new(),
             };
@@ -17233,7 +17207,14 @@ impl Supervisor {
         // additionally binds these against the COMMITTED MLS group.
         let context_id = bundle.context_id.clone();
         let creator_did = bundle.creator_did.clone();
-        let params = bundle.context_params.clone();
+        // The bundle's `c` bytes, which `InvitationBundle::from_wire_bytes`
+        // read with `GenesisParams::from_wire` (spec 05 §5.12.3.5); the joiner
+        // keeps them unchanged. The parameters it enforces are the ones `c`
+        // holds with the signed governed values applied, the inviter's live
+        // parameters when it built the bundle (spec 05 §5.12.3.1); the
+        // joiner's handle builds them from these two values.
+        let genesis = bundle.context_params.clone();
+        let governed = bundle.governed;
         // §5.12.3.1: the creator-signed bundle names the relays that host the
         // context; the joiner stores that set (PUSH-025).
         let relay_urls = bundle.relay_urls.clone();
@@ -17294,7 +17275,7 @@ impl Supervisor {
         // params may be §5.10-promoted, so it runs with `Existing` and skips
         // the template check.
         crate::context::params_validation::validate_params(
-            &params,
+            &bundle.params(),
             crate::context::params_validation::ParamsOrigin::Existing,
         )
         .map_err(|e| ContextError::CreationFailed(e.to_string()))?;
@@ -17439,7 +17420,10 @@ impl Supervisor {
                             .map_err(|e| e.to_string()),
                         &context_id,
                         creator_did.as_ref(),
-                        &params,
+                        // The binding reads the mode, ceiling, ceiling policy,
+                        // governance and parents, none a governed value, so
+                        // the genesis parameters answer it.
+                        genesis.params(),
                         deps.clock.now_secs(),
                         None,
                         "spawn-from-Welcome",
@@ -17483,7 +17467,8 @@ impl Supervisor {
                         &deps,
                         WelcomeBundleFacts {
                             context_id: &context_id,
-                            params: &params,
+                            genesis: &genesis,
+                            governed,
                             creator_did: &creator_did,
                             relay_urls: &relay_urls,
                         },
@@ -17756,10 +17741,21 @@ impl Supervisor {
 
         let WelcomeBundleFacts {
             context_id,
-            params,
+            genesis,
+            governed,
             creator_did,
             relay_urls,
         } = bundle;
+        // The joiner's handle holds `c` unchanged and the governed values the
+        // inviter's bundle carried, so every reader of its parameters reads
+        // the values in effect, as a restore does.
+        let handle = crate::context::ContextHandle::restored(
+            context_id.to_owned(),
+            genesis.clone(),
+            &governed,
+        );
+        let params = handle.params().clone();
+        let params = &params;
 
         // NOTE: the reversible legible-param validations
         // (`check_version_compatibility` / `validate_governance_model`) are run by
@@ -17815,7 +17811,7 @@ impl Supervisor {
             created_at: deps.clock.now_secs(),
             creation_timestamp_secs,
             generation: 0,
-            handle: crate::context::ContextHandle::new(context_id.to_owned(), params.clone()),
+            handle,
             membership,
             members: initial_members.clone(),
             // Shared fresh-context governance bucket — identical to the create
@@ -17826,16 +17822,6 @@ impl Supervisor {
                 initial_members,
                 context_id,
                 Arc::clone(&deps.clock),
-                // A joiner arrives at an arbitrary later epoch, and `params` is the
-                // frozen genesis declaration, which records no outlet that
-                // governance removed after genesis. The joiner's registry
-                // therefore starts empty and STAYS empty: the creator's
-                // `OutletRegistered`/`OutletRemoved` leaves carry the
-                // registrations and the removals, but no runtime path replays
-                // another member's log into `registered_outlets`, so outlet
-                // invocation on this joiner fails closed. See
-                // `OutletRegistrySeed::AwaitingLeafReplication` (GitHub #2250).
-                crate::context::state::OutletRegistrySeed::AwaitingLeafReplication,
             ),
             role_state,
             receive_buffer: scp_protocol::context::membership::ReceiveBuffer::new(),
@@ -17961,7 +17947,7 @@ impl Supervisor {
         // delivery lives in a higher SDK layer. `into_params` carries the peer
         // out so callers that own the invitation path can lower the config
         // themselves; this engine entry rejects it instead of dropping it.
-        let (params, peer) = config.into_params();
+        let (params, peer) = config.into_params(&creator_did);
         if peer.is_some() {
             return Err(
                 scp_protocol::context::builder::ContextCreationError::BilateralPeerNotSupported,
@@ -17985,15 +17971,14 @@ impl Supervisor {
     /// Propagates [`ContextError`] from the handler.
     pub async fn join_context(
         self: &Arc<Self>,
-        handle: &crate::context::ContextHandle,
+        context_id: &str,
         key_package: scp_protocol::context::membership::KeyPackage,
         spending_ucan: Option<&scp_protocol::crypto::ucan::UcanToken>,
         local_pseudonym: Option<[u8; 32]>,
     ) -> Result<(), ContextError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let payload = Box::new(crate::context::actor::commands::JoinContextPayload {
-            context_id: handle.context_id().to_owned(),
-            params: handle.params().clone(),
+            context_id: context_id.to_owned(),
             key_package,
             spending_ucan: spending_ucan.cloned(),
             local_pseudonym,
@@ -18019,14 +18004,13 @@ impl Supervisor {
     /// Propagates [`ContextError`] from the handler.
     pub async fn leave_context(
         self: &Arc<Self>,
-        handle: &crate::context::ContextHandle,
+        context_id: &str,
         caller_did: &DID,
         member_did: &DID,
     ) -> Result<(), ContextError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let payload = Box::new(crate::context::actor::commands::LeaveContextPayload {
-            context_id: handle.context_id().to_owned(),
-            params: handle.params().clone(),
+            context_id: context_id.to_owned(),
             caller_did: caller_did.clone(),
             member_did: member_did.clone(),
         });
@@ -18072,7 +18056,7 @@ impl Supervisor {
     ///   actor shutdown).
     pub async fn send_message(
         &self,
-        handle: &crate::context::ContextHandle,
+        context_id: &str,
         sender_did: &DID,
         payload: &[u8],
         signer: MessageSigner<'_>,
@@ -18087,8 +18071,7 @@ impl Supervisor {
         // together here — there is no cross-crate seam to set them
         // inconsistently.
         let payload_box = Box::new(crate::context::actor::commands::SendMessagePayload {
-            context_id: handle.context_id().to_owned(),
-            params: handle.params().clone(),
+            context_id: context_id.to_owned(),
             sender_did: sender_did.clone(),
             payload: payload.to_vec(),
             signer: signer.signer().clone(),
@@ -18100,7 +18083,7 @@ impl Supervisor {
             payload: payload_box,
             reply: tx,
         };
-        self.dispatch_command(handle.context_id(), cmd).await?;
+        self.dispatch_command(context_id, cmd).await?;
         bounded_reply_await(rx).await.map_err(|_| {
             ContextError::TransportFailed(
                 "Supervisor::send_message — actor reply channel closed".to_owned(),
@@ -19062,21 +19045,8 @@ impl Supervisor {
     pub async fn restore_unrestored_contexts(
         self: &Arc<Self>,
     ) -> Result<Vec<String>, ContextError> {
-        let persistence = self.persistence_ref().ok_or_else(|| {
-            ContextError::PersistenceFailed("no persistence provider configured".to_owned())
-        })?;
         for context_id in self.unrestored_active_contexts().await? {
-            let snapshot = match persistence.load_context(&context_id).await {
-                Ok(Some(snapshot)) => snapshot,
-                Ok(None) => continue,
-                Err(e) => {
-                    tracing::warn!(context_id = %context_id, error = %e, "loading an unrestored context failed");
-                    continue;
-                }
-            };
-            let handle =
-                crate::context::ContextHandle::new(context_id.clone(), snapshot.context_params);
-            if let Err(e) = self.restore_context(&context_id, &handle).await {
+            if let Err(e) = self.restore_context(&context_id).await {
                 tracing::warn!(context_id = %context_id, error = %e, "restoring an unrestored context failed");
             }
         }
@@ -19426,6 +19396,7 @@ impl Supervisor {
             | QueriesCommand::MemberDids { context_id, .. }
             | QueriesCommand::MemberRole { context_id, .. }
             | QueriesCommand::ContextParams { context_id, .. }
+            | QueriesCommand::GenesisParams { context_id, .. }
             | QueriesCommand::RelayUrls { context_id, .. }
             | QueriesCommand::GetRoleState { context_id, .. }
             | QueriesCommand::HasEstablishedOutletInterface { context_id, .. }
@@ -19806,6 +19777,10 @@ fn reply_with_soft_default(cmd: QueriesCommand) {
         QueriesCommand::ContextParams { reply, .. } => {
             let _ = reply.send(Ok(None));
         }
+        // An unknown context has no genesis parameters.
+        QueriesCommand::GenesisParams { reply, .. } => {
+            let _ = reply.send(Ok(None));
+        }
         // An unknown context has no stored relay set.
         QueriesCommand::RelayUrls { reply, .. } => {
             let _ = reply.send(Ok(None));
@@ -19910,7 +19885,12 @@ fn reply_with_error(cmd: QueriesCommand, err: ContextError) {
 #[derive(Clone, Copy)]
 struct WelcomeBundleFacts<'a> {
     context_id: &'a str,
-    params: &'a scp_protocol::context::ContextParams,
+    /// The bundle's genesis bytes `c` and the parameters they parse to; the
+    /// joiner's handle holds these bytes unchanged (spec 05 §5.12.3.5).
+    genesis: &'a scp_protocol::context::GenesisParams,
+    /// The governed values the bundle carries, which the joiner's handle
+    /// applies to the parameters `c` holds.
+    governed: scp_protocol::context::GovernedParams,
     creator_did: &'a DID,
     relay_urls: &'a [String],
 }

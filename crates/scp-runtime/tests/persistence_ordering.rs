@@ -75,7 +75,7 @@ use std::sync::{Arc, Mutex};
 use scp_did::DID;
 use scp_protocol::context::builder::ContextCreationError;
 use scp_protocol::context::governance::{GovernanceAction, KeyResolver};
-use scp_protocol::context::params::{Capability, ContextParams, GovernanceModel};
+use scp_protocol::context::params::{Capability, ContextParams};
 use scp_protocol::context::{ContextError, ContextState};
 use scp_runtime_core::context::builder::{ContextEventLogProvider, ContextTransportProvider};
 use scp_runtime_core::context::persistence::ContextPersistence;
@@ -305,8 +305,7 @@ fn build_supervisor(persistence: RecordingPersistence) -> Arc<Supervisor> {
 async fn setup_context_with_member(supervisor: &Arc<Supervisor>, ctx_id: &str) {
     let params = ContextParams {
         ceiling: suspension_ceiling(),
-        governance: GovernanceModel::SingleAdmin,
-        ..ContextParams::default()
+        ..ContextParams::for_test_by(&alice())
     };
     let handle = supervisor
         .create_context(ctx_id.into(), params, alice(), None, Vec::new())

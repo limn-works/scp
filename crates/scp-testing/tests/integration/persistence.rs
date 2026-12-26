@@ -985,7 +985,7 @@ async fn executed_proposals_survive_restart_and_accumulate() {
         let params = ContextParams {
             mode: ContextMode::Encrypted,
             ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-            ..ContextParams::default()
+            ..ContextParams::for_test_by(&creator)
         };
         sup1.create_context(ctx_id.to_owned(), params, creator.clone(), None, Vec::new())
             .await
@@ -1218,7 +1218,7 @@ async fn expired_context_is_not_resurrected_and_refuses_operations() {
         let params = ContextParams {
             mode: ContextMode::Encrypted,
             ceiling: vec![scp_core::context::roles::Capability::MessagesRead],
-            ..ContextParams::default()
+            ..ContextParams::for_test_by(&creator)
         };
         sup1.create_context(ctx_id.to_owned(), params, creator.clone(), None, Vec::new())
             .await

@@ -27,7 +27,7 @@ use scp_ffi_uniffi::{
     CeilingPolicy,
     ContextMode,
     ContextParams,
-    GovernanceModel,
+    GovernancePolicy,
     MemoryScope,
     OutletDefinition,
     OutletKind,
@@ -63,7 +63,7 @@ fn full_capability_params() -> ContextParams {
             "role:assign".to_owned(),
         ],
         ceiling_policy: CeilingPolicy::Immutable,
-        governance: GovernanceModel::SingleAdmin,
+        governance: GovernancePolicy::SingleAdmin,
         memory_scope: MemoryScope::Ephemeral,
         ttl_seconds: 3600,
         promotable: false,
@@ -73,9 +73,11 @@ fn full_capability_params() -> ContextParams {
         session_cap: None,
         economic_policy: None,
         consequence_rules_json: None,
-        consequence_config_json: None,
+        allow_automatic_access_revocation: false,
         capability_requirements_json: None,
         pseudonym_rotation: None,
+        epoch_retention: 1,
+        outlet_registration_policy: scp_ffi_uniffi::OutletRegistrationPolicy { rules: Vec::new() },
     }
 }
 
@@ -88,7 +90,7 @@ fn default_encrypted_params() -> ContextParams {
             "outlet:call:*".to_owned(),
         ],
         ceiling_policy: CeilingPolicy::Immutable,
-        governance: GovernanceModel::SingleAdmin,
+        governance: GovernancePolicy::SingleAdmin,
         memory_scope: MemoryScope::Ephemeral,
         ttl_seconds: 3600,
         promotable: false,
@@ -98,9 +100,11 @@ fn default_encrypted_params() -> ContextParams {
         session_cap: None,
         economic_policy: None,
         consequence_rules_json: None,
-        consequence_config_json: None,
+        allow_automatic_access_revocation: false,
         capability_requirements_json: None,
         pseudonym_rotation: None,
+        epoch_retention: 1,
+        outlet_registration_policy: scp_ffi_uniffi::OutletRegistrationPolicy { rules: Vec::new() },
     }
 }
 
@@ -433,78 +437,58 @@ async fn context_join_accepts_none_spending_ucan_jwt() {
     assert_eq!(count, Some(2), "join with None spending UCAN must succeed");
 }
 
-/// C5 parity: `context_create` must thread `consequence_rules_json` and
-/// `consequence_config_json` from the bridge `ContextParams` Record through
-/// to the stored `ContextParams` and fail closed when a `RevokeAccess` rule
-/// is declared without the matching opt-in flag.
+/// `context_create` refuses params that list a consequence rule, because a
+/// context's genesis `c` holds `[]` for `consequence_rules` (spec 05
+/// §5.12.3.5): one rule is refused with the creation error naming the count,
+/// and the same params with no rule create a context.
 #[tokio::test]
-async fn context_create_rejects_revoke_access_when_config_disallows() {
+async fn context_create_refuses_a_consequence_rule_and_accepts_none() {
     let scp = Scp::new_in_memory_for_test();
     let alice = scp
         .identity_create("in_memory".to_owned(), None)
         .await
         .unwrap();
 
-    let bad_rules = serde_json::json!([
-        {
-            "trigger": "MessageVelocity",
-            "action": { "Enforcement": { "RevokeAccess": {
-                "did": "did:dht:z6MkSubject",
-                "access": "Both"
-            } } },
-            "threshold": 5,
-            "window": { "secs": 60, "nanos": 0 }
-        }
-    ])
-    .to_string();
-
-    let mut params = default_encrypted_params();
-    params.consequence_rules_json = Some(bad_rules);
-    // consequence_config_json left None -> default disallows RevokeAccess.
-
-    let result = scp.context_create(alice, params).await;
-    assert!(
-        result.is_err(),
-        "RevokeAccess rule must be rejected when config.allow_automatic_access_revocation is false"
-    );
-}
-
-/// C5 parity: when `consequence_config_json` opts in to
-/// `allow_automatic_access_revocation`, the same rule must be accepted and
-/// the context creation must succeed.
-#[tokio::test]
-async fn context_create_threads_consequence_rules_and_config() {
-    let scp = Scp::new_in_memory_for_test();
-    let alice = scp
-        .identity_create("in_memory".to_owned(), None)
-        .await
-        .unwrap();
-
-    let rules = serde_json::json!([
-        {
-            "trigger": "MessageVelocity",
-            "action": { "Enforcement": { "RevokeAccess": {
-                "did": "did:dht:z6MkSubject",
-                "access": "Both"
-            } } },
-            "threshold": 5,
-            "window": { "secs": 3600, "nanos": 0 }
-        }
-    ])
-    .to_string();
-    let config = serde_json::json!({
-        "allow_automatic_access_revocation": true
-    })
-    .to_string();
+    let revoke = serde_json::json!([{
+        "trigger": "MessageVelocity",
+        "action": { "Enforcement": { "RevokeAccess": {
+            "did": "did:dht:z6MkSubject",
+            "access": "Both"
+        } } },
+        "threshold": 5,
+        "window": { "secs": 3600, "nanos": 0 }
+    }]);
+    let suspend = serde_json::json!([{
+        "trigger": "MessageVelocity",
+        "action": { "Enforcement": "SuspendAccess" },
+        "threshold": 5,
+        "window": { "secs": 3600, "nanos": 0 }
+    }]);
+    // A RevokeAccess rule with its opt-in, and a SuspendAccess rule, which
+    // needs none: creation refuses each.
+    for (rules, opt_in) in [(revoke, true), (suspend, false)] {
+        let mut params = full_capability_params();
+        params.consequence_rules_json = Some(rules.to_string());
+        params.allow_automatic_access_revocation = opt_in;
+        let err = scp
+            .context_create(alice.clone(), params)
+            .await
+            .expect_err("a create that lists a consequence rule must be refused");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("SCP-CTX-2002")
+                && msg
+                    .contains("consequence_rules invalid: 1 given; a context is created with none"),
+            "refusal names the code and the rule ({rules}): {msg}"
+        );
+    }
 
     let mut params = full_capability_params();
-    params.consequence_rules_json = Some(rules);
-    params.consequence_config_json = Some(config);
-
+    params.allow_automatic_access_revocation = true;
     let handle = scp
         .context_create(alice, params)
         .await
-        .expect("context_create should succeed when config opts into RevokeAccess");
+        .expect("the same params with no consequence rule create a context");
     assert_eq!(handle.state().unwrap(), "active");
 }
 
@@ -1243,9 +1227,9 @@ async fn multiple_identities_produce_distinct_dids() {
 // Context with different governance models
 // ---------------------------------------------------------------------------
 
-/// `SingleAdmin` creates a context. `Multisig` and `TokenVoting` carry no
-/// signer or voter list through this record, so the bridge refuses them with
-/// a validation error and never substitutes `SingleAdmin`.
+/// Each of the four governance policies creates a context (spec 05
+/// §5.13.3), and a `Threshold` policy with no signer is refused with a
+/// validation error, never replaced by `SingleAdmin`.
 #[tokio::test]
 async fn context_create_with_all_governance_models() {
     let scp = Scp::new_in_memory_for_test();
@@ -1253,42 +1237,64 @@ async fn context_create_with_all_governance_models() {
         .identity_create("in_memory".to_owned(), None)
         .await
         .unwrap();
+    let params = |governance: GovernancePolicy| ContextParams {
+        mode: ContextMode::Encrypted,
+        ceiling: vec!["messages:read".to_owned(), "governance:vote".to_owned()],
+        ceiling_policy: CeilingPolicy::Immutable,
+        governance,
+        memory_scope: MemoryScope::Ephemeral,
+        ttl_seconds: 3600,
+        promotable: false,
+        min_protocol_version: 0,
+        max_chain_depth: None,
+        max_nesting_depth: None,
+        session_cap: None,
+        economic_policy: None,
+        consequence_rules_json: None,
+        allow_automatic_access_revocation: false,
+        capability_requirements_json: None,
+        pseudonym_rotation: None,
+        epoch_retention: 1,
+        outlet_registration_policy: scp_ffi_uniffi::OutletRegistrationPolicy { rules: Vec::new() },
+    };
 
-    for model in [
-        GovernanceModel::SingleAdmin,
-        GovernanceModel::Multisig,
-        GovernanceModel::TokenVoting,
+    for policy in [
+        GovernancePolicy::SingleAdmin,
+        GovernancePolicy::Threshold {
+            signers: vec![identity.did()],
+            threshold: 1,
+            voting_window_secs: 86_400,
+        },
+        GovernancePolicy::Majority {
+            voting_window_secs: 86_400,
+            min_participation_bps: 5_000,
+        },
+        GovernancePolicy::Unanimity {
+            voting_window_secs: 172_800,
+        },
     ] {
-        let single_admin = matches!(model, GovernanceModel::SingleAdmin);
-        let name = format!("{model:?}");
-        let params = ContextParams {
-            mode: ContextMode::Encrypted,
-            ceiling: vec!["messages:read".to_owned()],
-            ceiling_policy: CeilingPolicy::Immutable,
-            governance: model,
-            memory_scope: MemoryScope::Ephemeral,
-            ttl_seconds: 3600,
-            promotable: false,
-            min_protocol_version: 0,
-            max_chain_depth: None,
-            max_nesting_depth: None,
-            session_cap: None,
-            economic_policy: None,
-            consequence_rules_json: None,
-            consequence_config_json: None,
-            capability_requirements_json: None,
-            pseudonym_rotation: None,
-        };
-        let created = scp.context_create(identity.clone(), params).await;
-        if single_admin {
-            assert_eq!(created.unwrap().state().unwrap(), "active");
-        } else {
-            match created {
-                Err(ScpError::Validation { code, .. }) => assert_eq!(code, "SCP-VALID-7000"),
-                Err(other) => panic!("{name}: expected a validation error, got {other:?}"),
-                Ok(_) => panic!("{name}: a model with no signers or voters was created"),
-            }
-        }
+        let name = format!("{policy:?}");
+        let created = scp
+            .context_create(identity.clone(), params(policy))
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(created.state().unwrap(), "active", "{name}");
+    }
+
+    let refused = scp
+        .context_create(
+            identity.clone(),
+            params(GovernancePolicy::Threshold {
+                signers: Vec::new(),
+                threshold: 1,
+                voting_window_secs: 86_400,
+            }),
+        )
+        .await;
+    match refused {
+        Err(ScpError::Validation { code, .. }) => assert_eq!(code, "SCP-VALID-7000"),
+        Err(other) => panic!("expected a validation error, got {other:?}"),
+        Ok(_) => panic!("a threshold policy with no signer was created"),
     }
 }
 
@@ -1309,7 +1315,7 @@ async fn context_create_with_all_memory_scopes() {
             mode: ContextMode::Encrypted,
             ceiling: vec!["messages:read".to_owned()],
             ceiling_policy: CeilingPolicy::Immutable,
-            governance: GovernanceModel::SingleAdmin,
+            governance: GovernancePolicy::SingleAdmin,
             memory_scope: scope,
             ttl_seconds: 3600,
             promotable: false,
@@ -1319,9 +1325,13 @@ async fn context_create_with_all_memory_scopes() {
             session_cap: None,
             economic_policy: None,
             consequence_rules_json: None,
-            consequence_config_json: None,
+            allow_automatic_access_revocation: false,
             capability_requirements_json: None,
             pseudonym_rotation: None,
+            epoch_retention: 1,
+            outlet_registration_policy: scp_ffi_uniffi::OutletRegistrationPolicy {
+                rules: Vec::new(),
+            },
         };
         let handle = scp.context_create(identity.clone(), params).await.unwrap();
         assert_eq!(handle.state().unwrap(), "active");

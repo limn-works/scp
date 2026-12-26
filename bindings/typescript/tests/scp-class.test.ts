@@ -203,7 +203,9 @@ suite.describe("SCP class (Phase 4)", (addon) => {
     // or state work runs.
     const params = JSON.stringify({
       ceiling: ["messages:write"],
-      governance: "single_admin",
+      governance: { model: "single_admin" },
+      epochRetention: 8,
+      outletRegistrationPolicy: { rules: [] },
       memoryScope: "ephemeral",
     });
     await expect(scpB.contextCreate(identity, params)).rejects.toThrow(/SCP-PERM-3030/);

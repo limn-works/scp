@@ -18,9 +18,10 @@ import org.junit.jupiter.api.io.TempDir
 import uniffi.scp.CeilingPolicy
 import uniffi.scp.ContextMode
 import uniffi.scp.ContextParams
-import uniffi.scp.GovernanceModel
+import uniffi.scp.GovernancePolicy
 import uniffi.scp.InviteMemberOutcome
 import uniffi.scp.MemoryScope
+import uniffi.scp.OutletRegistrationPolicy
 import uniffi.scp.Scp
 import uniffi.scp.ScpException
 import uniffi.scp.SqliteKeyMaterial
@@ -55,7 +56,9 @@ class UniffiKeyCustodyJoinTest {
             mode = ContextMode.ENCRYPTED,
             ceiling = listOf("messages:read", "messages:write", "member:invite", "governance:propose"),
             ceilingPolicy = CeilingPolicy.IMMUTABLE,
-            governance = GovernanceModel.SINGLE_ADMIN,
+            governance = GovernancePolicy.SingleAdmin,
+            epochRetention = 8u,
+            outletRegistrationPolicy = OutletRegistrationPolicy(rules = emptyList()),
             memoryScope = MemoryScope.EPHEMERAL,
             ttlSeconds = 3600uL,
             promotable = false,
@@ -65,7 +68,7 @@ class UniffiKeyCustodyJoinTest {
             sessionCap = null,
             economicPolicy = null,
             consequenceRulesJson = null,
-            consequenceConfigJson = null,
+            allowAutomaticAccessRevocation = false,
             capabilityRequirementsJson = null,
             pseudonymRotation = null,
         )

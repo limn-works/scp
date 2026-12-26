@@ -11,34 +11,50 @@ use scp_protocol::context::outlets::lifecycle::OutletStatus;
 use scp_protocol::context::outlets::{
     OutletRegistrationTerms, OutletRegistry, OutletSchema, register_outlet,
 };
+use scp_protocol::context::params::ContextMetadataKey;
 use scp_protocol::context::roles::{Capability, CapabilityCeiling, ContextRoleState};
-use scp_protocol::context::{ContextParams, ContextState};
+use scp_protocol::context::{ContextMode, ContextState, TemplateId, template_params};
 use scp_runtime_core::context::ContextHandle;
 use scp_runtime_core::context::outlets::invoke::invoke_outlet_aggregating;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let creator: DID = "did:dht:z6MkCreator".into();
-
-    // 1. Set up a context handle in Active state.
-    let handle = ContextHandle::new("outlet-demo".to_owned(), ContextParams::default());
-    handle.transition_to(&ContextState::Active)?;
-
-    // 2. Build role state with outlet capabilities in the ceiling.
+/// The role state of an encrypted context whose ceiling holds the outlet
+/// capabilities, with `creator` as its admin.
+fn outlet_role_state(creator: &str) -> Result<ContextRoleState, String> {
     let ceiling = CapabilityCeiling::new([
         Capability::OutletRegister,
         Capability::OutletCallAll,
         Capability::MessagesRead,
         Capability::MessagesWrite,
     ]);
-    let role_state = ContextRoleState::new(
+    ContextRoleState::new(
         "outlet-demo",
-        &*creator,
+        creator,
+        ContextMode::Encrypted,
         ceiling,
         vec![],
         &scp_clock::SystemClock,
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let creator: DID = "did:dht:z6MkCreator".into();
+
+    // 1. Set up a context handle in Active state, from the coordination
+    //    template's parameters with a metadata key from the OS random source.
+    let params = template_params(
+        &TemplateId::Coordination,
+        &creator,
+        std::num::NonZeroU32::MIN.saturating_add(7),
+        ContextMetadataKey::random(),
+    );
+    let genesis = scp_protocol::context::GenesisParams::encode(&params)?;
+    let handle = ContextHandle::new("outlet-demo".to_owned(), genesis);
+    handle.transition_to(&ContextState::Active)?;
+
+    // 2. Build role state with outlet capabilities in the ceiling.
+    let role_state = outlet_role_state(&creator)?;
 
     // 3. Create a outlet registry and register a calculator outlet.
     let mut registry = OutletRegistry::new();

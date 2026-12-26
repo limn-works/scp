@@ -1509,7 +1509,6 @@ mod tests {
         let cmd = LifecycleCommand::CloseContext {
             payload: Box::new(CloseContextPayload {
                 context_id: context_id.to_owned(),
-                params: scp_core::context::ContextParams::default(),
                 initiator_did: scp_did::DID(creator.to_owned()),
             }),
             reply: tx,
@@ -2030,6 +2029,23 @@ mod tests {
         });
     }
 
+    /// A bridge instance over the `SQLCipher` store at `path`, as a process
+    /// that opens that store sees it.
+    fn sqlcipher_scp(path: &std::path::Path) -> crate::scp::PyScp {
+        crate::scp::PyScp::from_bridge_instance(std::sync::Arc::new(
+            crate::runtime::PyBridgeInstance::with_storage_py(
+                crate::runtime::StorageConfig::Sqlite {
+                    path: path.to_path_buf(),
+                    key: crate::runtime::SqliteKeyMaterial::Raw(zeroize::Zeroizing::new(vec![
+                        0x5Au8;
+                        32
+                    ])),
+                },
+            )
+            .expect("SQLCipher open must succeed"),
+        ))
+    }
+
     /// A token revoked and a nonce recorded on one bridge instance stay
     /// revoked and recorded on a new instance opened over the same store.
     ///
@@ -2045,19 +2061,7 @@ mod tests {
         pyo3::prepare_freethreaded_python();
         crate::init_runtime().ok();
         let tmp = tempfile::tempdir().expect("tempdir");
-        let open = || {
-            crate::scp::PyScp::from_bridge_instance(std::sync::Arc::new(
-                crate::runtime::PyBridgeInstance::with_storage_py(
-                    crate::runtime::StorageConfig::Sqlite {
-                        path: tmp.path().to_path_buf(),
-                        key: crate::runtime::SqliteKeyMaterial::Raw(zeroize::Zeroizing::new(
-                            vec![0x5Au8; 32],
-                        )),
-                    },
-                )
-                .expect("SQLCipher open must succeed"),
-            ))
-        };
+        let open = || sqlcipher_scp(tmp.path());
 
         Python::with_gil(|py| {
             let scp = open();
@@ -2070,6 +2074,9 @@ mod tests {
             params
                 .set_item("ceiling", vec!["messages:read", "messages:write"])
                 .unwrap();
+            let governance = crate::runtime::single_admin_governance_for_test(py);
+            params.set_item("governance", governance).unwrap();
+            crate::runtime::set_creation_members_for_test(&params).unwrap();
             params.set_item("memory_scope", "full").unwrap();
             let context_id = scp
                 .context_create(py, &creator, &params)
