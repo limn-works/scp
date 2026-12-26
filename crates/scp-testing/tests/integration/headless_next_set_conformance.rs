@@ -9,7 +9,7 @@ use std::sync::Arc;
 use scp_platform::encrypting_adapter::EncryptingAdapter;
 use scp_platform::headless_backup::{
     HeadlessBackupConfig, HeadlessBackupCustody, HeadlessBackupError, HeadlessBackupMethod,
-    HeadlessRecord, PaperCustodian, ShareDomain,
+    HeadlessRecord, PaperCustodian, PassphraseResidence, ShareDomain,
 };
 use scp_platform::in_memory::InMemoryStorage;
 use zeroize::Zeroizing;
@@ -33,6 +33,14 @@ async fn custody(
         runtime,
     })
     .await
+}
+
+mod encrypted {
+    use super::{HeadlessBackupMethod, PassphraseResidence, custody};
+
+    scp_testing::next_set_custody_conformance!(async custody(HeadlessBackupMethod::Encrypted {
+        passphrase: PassphraseResidence::EnteredAtEachRecovery,
+    }));
 }
 
 mod shamir {
