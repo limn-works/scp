@@ -814,7 +814,9 @@ mod tests {
                 Some(value) => object.insert("key_positions_hash".to_owned(), value),
                 None => object.remove("key_positions_hash"),
             };
-            ScpContextExtension::from_canonical_bytes(&serde_json::to_vec(&json).unwrap())
+            ScpContextExtension::from_canonical_bytes(
+                &crate::jcs::to_vec(&json, crate::jcs::IntegerBound::Safe).unwrap(),
+            )
         };
         let refused = [
             None,
@@ -1497,7 +1499,7 @@ mod tests {
             creation_timestamp_secs: over,
             ..root_fixture()
         };
-        let bytes = serde_json::to_vec(&ext).unwrap();
+        let bytes = crate::jcs::to_vec(&ext, crate::jcs::IntegerBound::Exact).unwrap();
         assert_eq!(
             ScpContextExtension::from_canonical_bytes(&bytes).unwrap_err(),
             ScpContextBindingError::CreationTimestampOutOfRange { value: over }

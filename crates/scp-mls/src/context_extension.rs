@@ -543,7 +543,7 @@ mod tests {
         let group = crate::group::create_group_with_raw_context_params(
             &test_credential("alice"),
             &scp_crypto::p256::testing::valid_uncompressed_point(0xAA),
-            serde_json::to_vec(&json).unwrap(),
+            scp_protocol::jcs::to_vec(&json, scp_protocol::jcs::IntegerBound::Exact).unwrap(),
             &SystemClock,
         )
         .unwrap();
@@ -566,7 +566,7 @@ mod tests {
         let group = crate::group::create_group_with_raw_context_params(
             &test_credential("alice"),
             &scp_crypto::p256::testing::valid_uncompressed_point(0xAA),
-            serde_json::to_vec(&ext).unwrap(),
+            scp_protocol::jcs::to_vec(&ext, scp_protocol::jcs::IntegerBound::Exact).unwrap(),
             &SystemClock,
         )
         .unwrap();

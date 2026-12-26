@@ -7277,7 +7277,8 @@ fn rule9_snapshot(
         .expect("test supervisor has crypto");
     let owned = crypto
         .create_mls_group_with_raw_context_params(
-            serde_json::to_vec(&json).expect("extension bytes"),
+            scp_protocol::jcs::to_vec(&json, scp_protocol::jcs::IntegerBound::Exact)
+                .expect("extension bytes"),
             scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
                 .0
                 .as_bytes(),

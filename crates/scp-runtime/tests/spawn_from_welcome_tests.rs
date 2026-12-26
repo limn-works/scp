@@ -2616,14 +2616,16 @@ async fn assert_join_refuses_creator_extension(seed: u8, raw: Vec<u8>, reason_pa
 }
 
 /// The committed extension of `ctx_hex(seed)` with `creation_timestamp_secs`
-/// set to `t0`, as JSON bytes (JCS refuses to write a value above 2^53 − 1,
-/// which is what a test of that bound needs to present).
+/// set to `t0`, in its RFC 8785 form (§5.13.3 "Serialization"), written with
+/// `IntegerBound::Exact` because the extension's own writer refuses a value
+/// above 2^53 − 1, which is what a test of that bound needs to present.
 fn extension_bytes_with_t0(seed: u8, t0: u64) -> Vec<u8> {
     let ext = ScpContextExtension {
         creation_timestamp_secs: t0,
         ..honest_ext(&ctx_hex(seed), &joiner_params())
     };
-    serde_json::to_vec(&ext).expect("extension serializes")
+    scp_protocol::jcs::to_vec(&ext, scp_protocol::jcs::IntegerBound::Exact)
+        .expect("extension serializes")
 }
 
 /// §5.13.3 rule 1: an extension that omits `creation_timestamp_secs` is not a
