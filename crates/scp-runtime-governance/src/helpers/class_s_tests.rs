@@ -337,3 +337,385 @@ macro_rules! impl_persistence {
 }
 
 impl_persistence!(OkPersistence, Ok(()));
+
+// ------------------------------------------------------------------
+// No GovernanceAction changes `capability_requirements`,
+// `metadata_visibility` or `projection_policy` (RCTX-003 criterion 6;
+// spec 07 §7.3.4.4 and `00-open-questions.md` "Governance actions for
+// capability requirements, metadata visibility and projection policy").
+// ------------------------------------------------------------------
+
+/// The position of `action`'s variant in [`one_action_per_variant`]. The
+/// match names every variant and has no `_` arm, so a variant added to
+/// `GovernanceAction` does not compile until it is given a position here
+/// and an action below.
+const fn variant_position(action: &scp_protocol::context::governance::GovernanceAction) -> usize {
+    use scp_protocol::context::governance::GovernanceAction as A;
+    match action {
+        A::AddMember { .. } => 0,
+        A::RemoveMember { .. } => 1,
+        A::ChangeRole { .. } => 2,
+        A::RegisterOutlet { .. } => 3,
+        A::RemoveOutlet { .. } => 4,
+        A::ModifyCeiling { .. } => 5,
+        A::ExtendTtl { .. } => 6,
+        A::CloseContext { .. } => 7,
+        A::TransferAdmin { .. } => 8,
+        A::CreateChildContext { .. } => 9,
+        A::SuspendCapability { .. } => 10,
+        A::SuspendAccess { .. } => 11,
+        A::RevokeAccess { .. } => 12,
+        A::RestoreAccess { .. } => 13,
+        A::ModifyPruningPolicy { .. } => 14,
+        A::AddSigner { .. } => 15,
+        A::RemoveSigner { .. } => 16,
+        A::ModifyThreshold { .. } => 17,
+        A::EstablishOutletInterface { .. } => 18,
+        A::ResetMember { .. } => 19,
+        A::ResolveConflict { .. } => 20,
+        A::PromoteContext => 21,
+        A::RotateContentKeys { .. } => 22,
+        A::ReconfigureGovernance { .. } => 23,
+        A::SetEconomicPolicy { .. } => 24,
+        A::ApproveSpend { .. } => 25,
+        A::LockEconomicPolicy => 26,
+        A::ProposeContextMigration { .. } => 27,
+        A::CancelContextMigration => 28,
+        A::ModifyHardRateLimit { .. } => 29,
+        A::ModifyPseudonymRotationPolicy { .. } => 30,
+    }
+}
+
+/// One action of each `GovernanceAction` variant, each well formed, aimed at
+/// the members of [`three_field_state`].
+fn one_action_per_variant() -> Vec<scp_protocol::context::governance::GovernanceAction> {
+    let mut actions = membership_and_role_actions();
+    actions.extend(context_wide_actions());
+    actions
+}
+
+/// The variants from `AddMember` to `ModifyThreshold`.
+fn membership_and_role_actions() -> Vec<scp_protocol::context::governance::GovernanceAction> {
+    use scp_protocol::context::governance::{AccessScope, GovernanceAction as A, PruningPolicy};
+    use scp_protocol::context::outlets::{
+        ContextReadAreas, OutletKind, OutletRegistrationTerms, OutletSchema,
+    };
+    use scp_protocol::context::params::ContextParams;
+    use scp_protocol::context::roles::Capability;
+
+    let member = DID(THREE_FIELD_MEMBER.to_owned());
+    let admin = DID("did:example:admin".to_owned());
+    vec![
+        A::AddMember {
+            did: DID("did:example:invitee".to_owned()),
+            role: "member".to_owned(),
+        },
+        A::RemoveMember {
+            did: member.clone(),
+            reason: None,
+        },
+        A::ChangeRole {
+            did: member.clone(),
+            new_role: "observer".to_owned(),
+        },
+        A::RegisterOutlet {
+            registration: Box::new(OutletRegistrationTerms {
+                outlet_id: "search".into(),
+                kind: OutletKind::Action,
+                reads_context: ContextReadAreas::NONE,
+                declared_capabilities: Vec::new(),
+                name: "search".to_owned(),
+                description: "Search outlet".to_owned(),
+                schema: OutletSchema::new(
+                    serde_json::json!({"type": "object"}),
+                    serde_json::json!({"type": "object"}),
+                ),
+                implementation_hash: [0; 32],
+                test_vectors: Vec::new(),
+                message_catalog: Vec::new(),
+                operator_did: admin,
+                cost: None,
+                registered_at: 0,
+            }),
+        },
+        A::RemoveOutlet {
+            outlet_id: "search".to_owned(),
+        },
+        A::ModifyCeiling {
+            new_ceiling: vec![Capability::MessagesRead],
+        },
+        A::ExtendTtl {
+            additional_secs: 60,
+        },
+        A::CloseContext { reason: None },
+        A::TransferAdmin {
+            new_admin: member.clone(),
+        },
+        A::CreateChildContext {
+            params: Box::new(ContextParams::for_test()),
+        },
+        A::SuspendCapability {
+            did: member.clone(),
+            capabilities: vec![Capability::MessagesRead],
+        },
+        A::SuspendAccess {
+            did: member.clone(),
+        },
+        A::RevokeAccess {
+            did: member.clone(),
+            access: AccessScope::Write,
+        },
+        A::RestoreAccess {
+            did: member.clone(),
+            capabilities: vec![Capability::MessagesRead],
+        },
+        A::ModifyPruningPolicy {
+            new_policy: PruningPolicy::default(),
+        },
+        A::AddSigner {
+            did: member.clone(),
+        },
+        A::RemoveSigner { did: member },
+        A::ModifyThreshold { new_threshold: 1 },
+    ]
+}
+
+/// The variants from `EstablishOutletInterface` to
+/// `ModifyPseudonymRotationPolicy`.
+fn context_wide_actions() -> Vec<scp_protocol::context::governance::GovernanceAction> {
+    use scp_protocol::context::governance::{
+        ConflictResolution, DeadlockJustification, GovernanceAction as A, GovernanceReconfigAction,
+    };
+    use scp_protocol::context::outlets::interface::OutletInterface;
+    use scp_protocol::context::params::{ContextParams, PseudonymRotationPolicy};
+    use scp_protocol::economy::antispam::HardRateLimitConfig;
+    use scp_protocol::economy::types::{Amount, CostSchedule, CurrencyCode, EconomicPolicy};
+
+    let member = DID(THREE_FIELD_MEMBER.to_owned());
+    let admin = DID("did:example:admin".to_owned());
+    let usd = CurrencyCode::from_code("USD").expect("USD is a currency code");
+    vec![
+        A::EstablishOutletInterface {
+            interface: OutletInterface {
+                source_context: "ctx-src".to_owned(),
+                target_context: "ctx-tgt".to_owned(),
+                outlet_id: "outlet-1".to_owned(),
+                rate_limit: None,
+                inbound_rate_limit: None,
+                per_caller_rate_limit: None,
+                approved_by_source: true,
+                approved_by_target: false,
+                outbound_policy: None,
+                inbound_policy: None,
+            },
+        },
+        A::ResetMember {
+            did: member.clone(),
+            reason: "Corrupted".to_owned(),
+        },
+        A::ResolveConflict {
+            proposal_a: [1; 32],
+            proposal_b: [2; 32],
+            resolution: ConflictResolution::InvalidateBoth,
+        },
+        A::PromoteContext,
+        A::RotateContentKeys { reason: None },
+        A::ReconfigureGovernance {
+            changes: vec![GovernanceReconfigAction::ReduceThreshold { new_threshold: 1 }],
+            justification: DeadlockJustification {
+                unavailable_dids: vec![member.clone()],
+                missed_windows: vec![(member.clone(), 5)],
+                detected_at: 1_700_000_000,
+            },
+        },
+        A::SetEconomicPolicy {
+            policy: EconomicPolicy {
+                locked: false,
+                cost_schedule: CostSchedule {
+                    currency: usd,
+                    per_message: Some(Amount::new(3)),
+                    per_outlet_call: None,
+                    per_join: None,
+                    per_period: None,
+                    per_byte_stored: None,
+                },
+                payment_adapters: Vec::new(),
+                pricing_formula: None,
+                payee: admin,
+            },
+        },
+        A::ApproveSpend {
+            spender: member,
+            amount: Amount::new(5),
+            purpose: "hosting".to_owned(),
+        },
+        A::LockEconomicPolicy,
+        A::ProposeContextMigration {
+            new_context_params: Box::new(ContextParams::for_test()),
+            reason: "move".to_owned(),
+            grace_period_secs: 60,
+            auto_invite: false,
+        },
+        A::CancelContextMigration,
+        A::ModifyHardRateLimit {
+            new_config: HardRateLimitConfig::default(),
+        },
+        A::ModifyPseudonymRotationPolicy {
+            new_policy: Some(PseudonymRotationPolicy {
+                interval_secs: None,
+                on_membership_change: true,
+            }),
+        },
+    ]
+}
+
+const THREE_FIELD_MEMBER: &str = "did:example:member";
+
+/// The three fields criterion 6 names, as the context holds them.
+fn three_fields(
+    cell: &ClassSCell,
+) -> (
+    scp_protocol::trust::CapabilityRequirements,
+    scp_protocol::context::params::MetadataVisibilityPolicy,
+    Option<scp_protocol::context::params::ProjectionPolicy>,
+) {
+    let params = cell.handle.params();
+    (
+        cell.governance().class_s.capability_requirements.clone(),
+        params.metadata_visibility.clone(),
+        params.projection_policy.clone(),
+    )
+}
+
+/// An active context whose three fields all hold values other than their
+/// defaults, so an action that reset one to its default would show, and
+/// whose membership holds [`THREE_FIELD_MEMBER`].
+fn three_field_state(byte: u8) -> PerContextState {
+    use scp_protocol::context::params::{
+        ContextParams, FieldVisibility, MetadataVisibilityPolicy, ProjectionPolicy, ProjectionRule,
+    };
+
+    let requirements: scp_protocol::trust::CapabilityRequirements = vec![
+        scp_protocol::trust::RawCapabilityRequirement {
+            capability: "scp:capability:schema-validation/v1"
+                .parse()
+                .expect("capability URI"),
+            verification_level: scp_protocol::trust::VerificationLevel::SelfAttested,
+            trusted_verifiers: Vec::new(),
+            retry_cap: None,
+        }
+        .try_into()
+        .expect("valid requirement"),
+    ]
+    .try_into()
+    .expect("valid list");
+    let params = ContextParams {
+        capability_requirements: requirements.clone(),
+        metadata_visibility: MetadataVisibilityPolicy {
+            member_count: FieldVisibility::MemberOnly,
+            ..MetadataVisibilityPolicy::default()
+        },
+        projection_policy: Some(ProjectionPolicy {
+            default_rule: ProjectionRule::Gated,
+            overrides: Vec::new(),
+        }),
+        ..ContextParams::for_test()
+    };
+    let mut state = fresh_state(byte);
+    state.handle = scp_runtime_core::context::ContextHandle::new(
+        ctx_hex(byte),
+        scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+    );
+    state
+        .handle
+        .transition_to(&scp_protocol::context::ContextState::Active)
+        .expect("transition to Active");
+    state.governance_mut().class_s.capability_requirements = requirements;
+    state.membership.add_member(
+        DID(THREE_FIELD_MEMBER.to_owned()),
+        "member".to_owned(),
+        Vec::new(),
+    );
+    state.role_state.insert_member_for_test(THREE_FIELD_MEMBER);
+    state
+}
+
+/// Every `GovernanceAction` variant, dispatched through the executor on a
+/// context whose persistence accepts every write, leaves
+/// `capability_requirements`, `metadata_visibility` and `projection_policy`
+/// as they were, whether the action applies or is refused. Nine of the 31
+/// apply on this fixture; the rest are refused by the ceiling, the roster or
+/// the missing MLS group, and a refusal must leave the fields as well.
+#[tokio::test]
+async fn every_governance_action_leaves_the_three_fields_unchanged() {
+    use scp_protocol::context::governance::{GovernanceProposal, ProposalStatus};
+
+    let actions = one_action_per_variant();
+    let mut seen = [false; 31];
+    for action in &actions {
+        seen[variant_position(action)] = true;
+    }
+    assert!(seen.iter().all(|s| *s), "one action per variant: {seen:?}");
+    assert_eq!(actions.len(), seen.len());
+
+    let deps = build_deps(Box::new(OkPersistence)).await;
+    let proposer = DID("did:example:admin".to_owned());
+    let mut applied = std::collections::BTreeSet::new();
+    for (byte, action) in (0x40_u8..).zip(actions) {
+        let name = action.variant_name();
+        let mut cell = ClassSCell::new_for_test(three_field_state(byte));
+        let before = three_fields(&cell);
+        assert!(
+            !before.0.is_empty()
+                && before.1 != scp_protocol::context::params::MetadataVisibilityPolicy::default()
+                && before.2.is_some(),
+            "non-vacuity: every field holds a value other than its default"
+        );
+        let context_id = ctx_hex(byte);
+        let created_at = 1_700_000_000;
+        let action_bytes =
+            scp_protocol::jcs::to_vec(&action, scp_protocol::jcs::IntegerBound::Exact)
+                .expect("action encodes");
+        let proposal = GovernanceProposal {
+            proposal_id: scp_protocol::context::governance::compute_proposal_id(
+                &context_id,
+                &proposer,
+                &action_bytes,
+                created_at,
+            ),
+            context_id: context_id.clone(),
+            proposer_did: proposer.clone(),
+            action,
+            status: ProposalStatus::Approved,
+            created_at,
+            voting_deadline: created_at + 3_600,
+            approvals: Vec::new(),
+            rejections: Vec::new(),
+            created_at_epoch: None,
+        };
+        let executed = crate::helpers::ExecutedProposal::new(&proposal, &proposer)
+            .expect("the action hashes to its proposal id");
+        let outcome = crate::helpers::dispatch_governance_action(
+            &mut cell,
+            &deps,
+            &context_id,
+            &executed,
+            None,
+            None,
+        )
+        .await;
+        if outcome.is_ok() {
+            applied.insert(name);
+        }
+        assert_eq!(three_fields(&cell), before, "{name} changed a field");
+    }
+    // Non-vacuity: the three actions that rewrite the handle's
+    // `ContextParams` applied, so the comparison saw a params write.
+    for name in [
+        "ExtendTtl",
+        "PromoteContext",
+        "ModifyPseudonymRotationPolicy",
+    ] {
+        assert!(applied.contains(name), "{name} applied: {applied:?}");
+    }
+}
