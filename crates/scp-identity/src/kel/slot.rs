@@ -80,6 +80,7 @@ trait ErasableNextSetCustody: Send + Sync {
         purpose: RestorePurpose,
     ) -> Result<NextSetKeyHandle, NextSetCustodyError>;
     fn custody_kind(&self) -> PreRotationCustodyKind;
+    fn copyable_declaration(&self) -> scp_did::CopyableDeclaration;
     fn custody_id(&self) -> [u8; 16];
 }
 
@@ -127,6 +128,10 @@ impl<N: NextSetCustody + 'static> ErasableNextSetCustody for N {
 
     fn custody_kind(&self) -> PreRotationCustodyKind {
         NextSetCustody::custody_kind(self)
+    }
+
+    fn copyable_declaration(&self) -> scp_did::CopyableDeclaration {
+        NextSetCustody::copyable_declaration(self)
     }
 
     fn custody_id(&self) -> [u8; 16] {
@@ -372,6 +377,12 @@ impl NextSetCustodySlot {
 
     pub(super) fn custody_kind(&self) -> PreRotationCustodyKind {
         self.custody().custody_kind()
+    }
+
+    /// What the slot's custody states about its method
+    /// (`09-security-model.md` §9.7.4.1 item 4, "Headless methods").
+    pub(super) fn copyable_declaration(&self) -> scp_did::CopyableDeclaration {
+        self.custody().copyable_declaration()
     }
 
     /// The id of the slot's custody (`09-security-model.md` §9.7.4.1,

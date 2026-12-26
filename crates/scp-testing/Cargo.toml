@@ -50,7 +50,7 @@ scp-identity = { path = "../scp-identity", optional = true }
 # `simulator/identity.rs`, and `simulator/mod.rs` name `scp_platform::testing` and
 # `scp_platform::in_memory` outside the `helpers` module, so every build of this library
 # needs it.
-scp-platform = { path = "../scp-platform", features = ["testing"] }
+scp-platform = { path = "../scp-platform", features = ["testing", "encrypting"] }
 # Optional, default features. `scp-dht/testing` gates `InMemoryDhtClient`, the §17.17.3
 # resolve nullifier, and `helpers.rs` is the only module here that names `scp_dht`, so the
 # edge and the feature both ride on this crate's `testing` feature and its
@@ -152,7 +152,7 @@ scp-clock = { path = "../scp-clock" }
 # here, alongside `scp-node` and `scp-runtime`.
 scp-identity = { path = "../scp-identity", features = ["testing"] }
 scp-dht = { path = "../scp-dht", features = ["testing"] }
-scp-platform = { path = "../scp-platform", features = ["testing"] }
+scp-platform = { path = "../scp-platform", features = ["testing", "encrypting"] }
 # The pool the persistence tests open `SqliteStorage` through (spec §17.6,
 # Connections at Process Exit).
 scp-sqlite-pools = { path = "../scp-sqlite-pools" }
@@ -206,6 +206,10 @@ hyper = "1"
 [[test]]
 name = "void_reader_callers"
 path = "tests/void_reader_callers.rs"
+
+[[test]]
+name = "headless_next_set_conformance"
+path = "tests/integration/headless_next_set_conformance.rs"
 
 [[test]]
 name = "outlet_stream_conformance"

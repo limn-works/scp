@@ -10,7 +10,7 @@ This section carries known-answer test vectors for SCP's cryptographic construct
 python3.12 scripts/gen-test-vectors-p256.py
 ```
 
-The script uses nothing outside the Python standard library, and it self-gates before it prints a byte: it checks itself against `SHA-256("")`, the RFC 6979 Appendix A.2.5 P-256 nonce and signature, RFC 5869 Appendix A.1 for HKDF-SHA256, FIPS 197 Appendix C.1 and the zero-key GCM test case for AES-128-GCM, RFC 8291 Appendix A for WebPush message encryption, and the Vector 35 `DataProvenance` hash, which the Rust KAT that §25.8 names computes independently through `rmp_serde`, and it computes every public key twice by two scalar multiplications sharing no arithmetic, and a third time through the `cryptography` package where that package imports. A mismatch raises before anything prints.
+The script uses nothing outside the Python standard library with one exception: it derives Vector 141's Argon2id key through the `cryptography` package, and without that package it exits with an error that names the package and prints no vector. A pure-Python Argon2id under the parameters of `17-persistence-and-storage.md` §17.8 took 45 seconds for one derivation when measured on 2026-12-25, and CI runs the generator on every pull request. The script self-gates before it prints a byte: it checks itself against `SHA-256("")`, the RFC 6979 Appendix A.2.5 P-256 nonce and signature, RFC 5869 Appendix A.1 for HKDF-SHA256, FIPS 197 Appendix C.1 and the zero-key GCM test case for AES-128-GCM, RFC 8291 Appendix A for WebPush message encryption, the 12-word and 24-word English cases of the Trezor BIP39 reference vectors (`https://github.com/trezor/python-mnemonic/blob/master/vectors.json`) for the BIP39 encoding of Vectors 141 and 143, and the Vector 35 `DataProvenance` hash, which the Rust KAT that §25.8 names computes independently through `rmp_serde`, and it computes every public key twice by two scalar multiplications sharing no arithmetic, and a third time through the `cryptography` package where that package imports. A mismatch raises before anything prints.
 
 **Identifier strings in the fixtures.** Where a signed or hashed structure takes a fixture party's identifier as UTF-8 bytes, the vectors print it in the `scp:` text form that Vector 57 of §25.29 pins: `"scp:"` followed by the lowercase, unpadded RFC 4648 base32 of the 32-byte identifier, 56 characters in all, so each such field carries the length prefix `BE32(56)` or the MessagePack header `0xd9 0x38`. Each fixture party's 32-byte identifier is `SHA-256("SCP test vector identifier <role>")` over the ASCII label, with one role per party, following the precedent of §25.9. Each `<role>` is the label the vector gives that party, spelled exactly as the vector spells it. A fixture identifier is bound to no key: the vectors that carry one pin a preimage, not a binding between an identifier and the key that signs it. The rule covers the fixture parties only: Vector 52's signed export preimage carries the literal snapshot string `"creator_did":"<scp-identifier:creator>"`, which is not an identifier in the `scp:` form, and Vectors 41 through 57 are unchanged by it.
 
@@ -3588,4 +3588,81 @@ envelope (233 bytes):
   29d04400000022534350207465737420766563746f722073756273637269626572207061796c6f6164
 submission_hash:
   0x6d5fb73bc1b34c189bc3cb70f4ca7cff8ac80042bed25618b7df0ab10f49ca26
+```
+
+## 25.40 Headless Copyable Next-Set Backups (`09-security-model.md` §9.7.4.1 item 4)
+
+Each vector backs up the scalar of §25.2's tertiary key, which is Vector 41's pre-rotation key, so the key's pre-rotation commitment is Vector 41's `prerotation_commitment`. Each fixture named here is SHA-256 of `"SCP test vector "` followed by the label in quotes, as in §25.38. A `restore` of each artifact against the commitment below returns a handle whose key reveals §25.2's `public_3_compressed`.
+
+```
+scalar:
+  0x55118deda48fbb900efe9692e644dc5971211c8d3dfcc50f117d842c6056be4f
+commitment:
+  0x421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb
+```
+
+### Vector 141: an encrypted offline backup
+
+The salt is the first 16 bytes of the fixture "next-set backup salt" and the nonce the first 12 bytes of the fixture "next-set backup nonce". The passphrase is "café", given once in NFC (U+00E9) and once in NFD (U+0065 U+0301); both forms normalize under NFKD to one byte string, so they derive one key and seal one backup. The key is Argon2id over those bytes and the salt, with 65,536 KiB of memory, 3 iterations, parallelism 1, version 0x13 and a 32-byte output (`17-persistence-and-storage.md` §17.8). The associated data is `"SCP-NEXT-SET-BACKUP-V1:"`, the byte 0x01, then the commitment. The backup is the version byte 0x01, the salt, the nonce, the AES-256-GCM ciphertext of the scalar and the 16-byte tag, 77 bytes; under any other commitment its tag does not verify. The generated passphrase is the 12-word BIP39 English mnemonic of the first 16 bytes of the fixture "generated passphrase", the entropy a seal with `PassphraseSource::Generate` draws from the CSPRNG.
+
+```
+salt:
+  0x609e8876ba510e8285941f8b2e3647d8
+nonce:
+  0x7848cb9d4baa274d99f6b234
+passphrase_nfc_utf8:
+  0x636166c3a9
+passphrase_nfd_utf8:
+  0x63616665cc81
+passphrase_nfkd_utf8 (both forms):
+  0x63616665cc81
+associated_data (56 bytes):
+  0x5343502d4e4558542d5345542d4241434b55502d56313a01
+  421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb
+key:
+  0x34d1807cbc07fe92f742f3fc6cfc2600a197ff7a279678a53ad3f23c7ded788c
+backup (77 bytes):
+  0x01609e8876ba510e8285941f8b2e3647d87848cb9d4baa274d99f6b234
+  efb8762c2acde5730f2a2768c7683235eb2fea4c621a304b72a5a0057c24b0d4
+  6d1750c58f0e804aa8aadb893985c203
+generated_entropy:
+  0x1ac4509ab5a773735448b7d35b5350bb
+generated_passphrase:
+  bracket card chase hero jaguar rifle eye black spy surround stage jazz
+```
+
+### Vector 142: a 3-of-5 Shamir split
+
+The split runs over GF(2^8) under the reduction polynomial 0x11B. Byte i of the scalar is the constant term of `s_i + a1_i·x + a2_i·x^2`, where `a1` is the first 32 coefficient bytes, the fixture "Shamir a1", and `a2` the last 32, the fixture "Shamir a2". Share x is the version byte 0x01, then x, then the 32 values of those polynomials at x. Every one of the ten sets of three shares reconstructs the scalar by Lagrange interpolation at 0, in any order; the vector prints the reconstruction from shares 2, 4 and 5.
+
+```
+coefficients (64 bytes, a1 then a2):
+  9bf0d9839f84abcfa848c478e401f3424742779eb0e0df2e94b892efd9027300
+  1b7be3f89738e61e1478ed21967790f441929b361734a69003e2b7afc9f170cd
+share_1 (34 bytes):
+  0x0101d59ab796ac33f641b2cebfcb9432bfef77f1f0259a28bcb18627a16c70a5bd82
+share_2:
+  0x0102141d853deb7c436d15959ce65b815720e0dba8721af7ce252eb35163c0bb8356
+share_3:
+  0x01039496bf46e3c00ebca9a5b5bf29f73496e60b44dabd23b79bb9e97423d048809b
+share_4:
+  0x0104a40d76ce5d04c37ac304f94ff871fe930ad1a88ea03c1a7447097fa30dd7282b
+share_5:
+  0x010524864cb555b88eab7f34d0168a079d250c01442607e863cad0535ae31d242be6
+combined from shares 2, 4 and 5:
+  0x55118deda48fbb900efe9692e644dc5971211c8d3dfcc50f117d842c6056be4f
+```
+
+### Vector 143: a 24-word paper backup
+
+The 32-byte scalar is the BIP39 entropy. Its checksum is the first byte of SHA-256 of the scalar, and the 264 bits of scalar and checksum, read as 24 indices of 11 bits each, most significant first, name the words of the BIP39 English list. The list is `crates/scp-platform/src/headless_backup/english.txt`, the BIP-0039 file, whose SHA-256 the vector prints. The words are joined by single ASCII spaces.
+
+```
+checksum:
+  0x74
+word_list_sha256:
+  0x2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda
+words:
+  fence midnight kiwi empower wing siege desk spot napkin cram damage real
+  bamboo mixture crunch sauce shallow joy garage analyst ship clip weird update
 ```

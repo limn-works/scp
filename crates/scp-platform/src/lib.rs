@@ -76,10 +76,15 @@ pub mod in_memory;
 #[cfg(feature = "testing")]
 pub mod testing;
 // Shared Argon2id passphrase→key derivation (spec §17.6 / §17.8). Single
-// source of the Argon2id parameterization; used by FileKeyCustody (`file`)
-// and the SqliteStorage passphrase constructor (`sqlite`).
-#[cfg(any(feature = "file", feature = "sqlite"))]
+// source of the Argon2id parameterization; used by FileKeyCustody (`file`),
+// the SqliteStorage passphrase constructor (`sqlite`) and the headless
+// next-set custody's encrypted offline backup (`software_platform`).
+#[cfg(any(feature = "file", feature = "sqlite", feature = "software_platform"))]
 pub mod kdf;
+// The headless copyable next-set custody (09-security-model.md §9.7.4.1
+// item 4; SCP-390).
+#[cfg(feature = "software_platform")]
+pub mod headless_backup;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 // Versioned storage envelope + spec §17.3 key conventions. The single source of
@@ -127,11 +132,11 @@ pub use store_value::{
     identity_document_key, sanitize_key_component, to_stored_value_bytes,
 };
 pub use traits::{
-    BackupArtifact, BackupCeremony, BackupCeremonyError, BackupRequest, CustodyType,
-    DeviceAttestation, DeviceAttestationToken, ENCRYPTED_BACKUP_BYTES, KeyCustody, KeyHandle,
-    KeyRole, KeyType, NextSetCustody, NextSetCustodyError, NextSetKeyHandle, PassphraseSource,
-    PreRotationCustody, PreRotationCustodyError, PreRotationCustodyKind, PreRotationKeyHandle,
-    Pseudonym, PublicKey, Push, PushToken, RestoreMaterial, RestorePurpose, SHAMIR_SHARE_BYTES,
-    SHAMIR_SHARE_COUNT, SHAMIR_THRESHOLD, SharedSecret, Signature, Storage, WakeSignal,
-    refuse_key_event_mint, require_derive_source,
+    ArtifactRefusal, BackupArtifact, BackupCeremony, BackupCeremonyError, BackupRequest,
+    CustodyType, DeviceAttestation, DeviceAttestationToken, ENCRYPTED_BACKUP_BYTES, KeyCustody,
+    KeyHandle, KeyRole, KeyType, NextSetCustody, NextSetCustodyError, NextSetKeyHandle,
+    PassphraseSource, PreRotationCustody, PreRotationCustodyError, PreRotationCustodyKind,
+    PreRotationKeyHandle, Pseudonym, PublicKey, Push, PushToken, RestoreMaterial, RestorePurpose,
+    SHAMIR_SHARE_BYTES, SHAMIR_SHARE_COUNT, SHAMIR_THRESHOLD, SharedSecret, Signature, Storage,
+    WakeSignal, refuse_key_event_mint, require_derive_source,
 };

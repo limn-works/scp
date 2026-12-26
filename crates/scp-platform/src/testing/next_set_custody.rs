@@ -7,9 +7,11 @@
 //!
 //! **Not suitable for production.** The keys sit in process memory beside the
 //! operational keys, so the §9.7.4.1 §3 substrate isolation does not hold. A
-//! shipped build compiles no `NextSetCustody` implementor from this crate;
-//! SCP-390, the headless copyable custody story, owns
-//! the production implementors.
+//! shipped build compiles this module out. The next-set custody SCP ships is
+//! [`HeadlessBackupCustody`](crate::headless_backup::HeadlessBackupCustody),
+//! the headless copyable custody (`09-security-model.md` §9.7.4.1 item 4).
+//! No production path builds it yet: a Rust caller can, and SCP-392's
+//! bridges will.
 
 // The module declaration in `testing/mod.rs` carries the same gate; this
 // file repeats it because scp-testing's `test_double_gating` test parses each
@@ -165,6 +167,10 @@ impl NextSetCustody for InMemoryNextSetCustody {
 
     fn custody_kind(&self) -> PreRotationCustodyKind {
         PreRotationCustodyKind::InMemory
+    }
+
+    fn copyable_declaration(&self) -> scp_did::CopyableDeclaration {
+        scp_did::CopyableDeclaration::NotCopyable
     }
 
     fn custody_id(&self) -> [u8; 16] {

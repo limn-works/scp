@@ -1531,9 +1531,9 @@ pub trait PreRotationCustody: Send + Sync {
 /// holder retrying a destroy after a crash treats
 /// [`NextSetCustodyError::HandleNotFound`] as already destroyed, and a
 /// reissued id would let that retry destroy a newer next-set key. A custody
-/// that keeps no store draws each id as 64 bits from the operating system's
-/// CSPRNG and draws again on 0 or on an id it holds, which bounds a reissue
-/// to at most 16 / 2^64 per retried destroy.
+/// that stores no scalar draws each id as 64 bits from the operating system's
+/// CSPRNG and draws again on 0 or on an id it holds or records, which bounds
+/// a reissue to at most 16 / 2^64 per retried destroy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NextSetKeyHandle(u64);
 
@@ -1576,6 +1576,64 @@ pub enum NextSetCustodyError {
     /// the sealing window).
     #[error("this next-set custody offers no backup method")]
     MethodNotOffered,
+    /// A headless custody holds the key, and no seal has reached it yet, so
+    /// it reveals no public key (`09-security-model.md` §9.7.4.1 item 4, the
+    /// sealing window).
+    #[error("the next-set key is not sealed yet")]
+    BackupNotSealed,
+    /// A headless custody already sealed the key, or reconstructed it with
+    /// [`restore`](NextSetCustody::restore), so it emits no further artifact
+    /// for it (`09-security-model.md` §9.7.4.1 item 4, the sealing window).
+    #[error("the next-set key's sealing window is closed")]
+    BackupWindowClosed,
+    /// The key a restore reconstructed derives another pre-rotation
+    /// commitment than the one the caller expects (`09-security-model.md`
+    /// §9.7.4.1 item 4, restore).
+    #[error("the restored key does not derive the expected commitment")]
+    CommitmentMismatch,
+    /// A seal of the encrypted offline backup named an empty supplied
+    /// passphrase, from which anyone who reads the salt derives the key
+    /// (`09-security-model.md` §9.7.4.1 item 4).
+    #[error("the backup passphrase is empty")]
+    EmptyPassphrase,
+    /// A restore refused the artifact before any key existed: the
+    /// [`ArtifactRefusal`] names the rule the artifact breaks, and no field
+    /// carries an artifact byte (`09-security-model.md` §9.7.4.1 item 4).
+    #[error("the backup artifact was refused: {0}")]
+    ArtifactRefused(ArtifactRefusal),
+}
+
+/// The rule a copyable artifact breaks, which
+/// [`NextSetCustodyError::ArtifactRefused`] carries (`09-security-model.md`
+/// §9.7.4.1 item 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum ArtifactRefusal {
+    /// The artifact's version byte is not 0x01.
+    #[error("unknown artifact version")]
+    Version,
+    /// The encrypted backup's AES-256-GCM tag does not verify under the
+    /// passphrase's key and the expected commitment: a wrong passphrase, a
+    /// modified backup, or a backup sealed under another commitment.
+    #[error("the encrypted backup does not open under this passphrase and commitment")]
+    TagMismatch,
+    /// Two Shamir shares carry one x.
+    #[error("two shares carry one x")]
+    DuplicateShareX,
+    /// A Shamir share's x is 0 or above 5.
+    #[error("a share's x is outside 1 to 5")]
+    ShareXOutOfRange,
+    /// The paper backup holds a word count other than 24.
+    #[error("the paper backup does not hold 24 words")]
+    WordCount,
+    /// The paper backup holds a word outside the BIP39 English list.
+    #[error("the paper backup holds a word outside the BIP39 English list")]
+    UnknownWord,
+    /// The paper backup's BIP39 checksum does not match its entropy.
+    #[error("the paper backup's checksum does not match")]
+    Checksum,
+    /// The reconstructed scalar is 0 or not below the P-256 group order n.
+    #[error("the reconstructed scalar is not a P-256 private key")]
+    ScalarOutOfRange,
 }
 
 /// The encoded width of an encrypted offline backup of a next-set key
@@ -1588,11 +1646,11 @@ pub const SHAMIR_SHARE_BYTES: usize = 34;
 
 /// The number of Shamir shares a seal emits (`09-security-model.md`
 /// §9.7.4.1 item 4, the 3-of-5 split).
-pub const SHAMIR_SHARE_COUNT: usize = 5;
+pub const SHAMIR_SHARE_COUNT: usize = scp_did::SHAMIR_SHARE_COUNT;
 
 /// The number of Shamir shares a restore combines (`09-security-model.md`
 /// §9.7.4.1 item 4, the 3-of-5 split).
-pub const SHAMIR_THRESHOLD: usize = 3;
+pub const SHAMIR_THRESHOLD: usize = scp_did::SHAMIR_THRESHOLD;
 
 /// Where the passphrase of an encrypted offline backup comes from
 /// (`09-security-model.md` §9.7.4.1 item 4, the sealing window).
@@ -1904,6 +1962,10 @@ pub enum BackupCeremonyError {
 ///         PreRotationCustodyKind::Callback
 ///     }
 ///
+///     fn copyable_declaration(&self) -> scp_did::CopyableDeclaration {
+///         scp_did::CopyableDeclaration::NotCopyable
+///     }
+///
 ///     fn custody_id(&self) -> [u8; 16] {
 ///         // A fixed id keeps the example short; a real custody draws its
 ///         // id from the OS CSPRNG once per key store.
@@ -1986,6 +2048,10 @@ pub enum BackupCeremonyError {
 ///         PreRotationCustodyKind::Callback
 ///     }
 ///
+///     fn copyable_declaration(&self) -> scp_did::CopyableDeclaration {
+///         scp_did::CopyableDeclaration::NotCopyable
+///     }
+///
 ///     fn custody_id(&self) -> [u8; 16] {
 ///         // A fixed id keeps the example short; a real custody draws its
 ///         // id from the OS CSPRNG once per key store.
@@ -2032,8 +2098,7 @@ pub trait NextSetCustody: Send + Sync + scp_kel::KeyEventSigner<Member = NextSet
     /// `handle`, wipes the key's scalar from the custody, and keeps its
     /// public key (`09-security-model.md` §9.7.4.1 item 4, the sealing
     /// window). Only a headless custody seals, and only by the method its
-    /// [`custody_kind`](Self::custody_kind) declares. The sealing-window
-    /// errors §9.7.4.1 names arrive with the headless custody.
+    /// [`custody_kind`](Self::custody_kind) declares.
     ///
     /// # Errors
     ///
@@ -2042,6 +2107,12 @@ pub trait NextSetCustody: Send + Sync + scp_kel::KeyEventSigner<Member = NextSet
     ///   when [`BackupRequest::custody_kind`] differs from its own kind.
     /// - [`NextSetCustodyError::HandleNotFound`] from a headless custody when
     ///   `handle` names no key it holds.
+    /// - [`NextSetCustodyError::BackupWindowClosed`] from a headless custody
+    ///   when the key under `handle` is sealed or restored.
+    /// - [`NextSetCustodyError::EmptyPassphrase`] when an encrypted request
+    ///   supplies an empty passphrase.
+    /// - [`NextSetCustodyError::Storage`] when the custody cannot record the
+    ///   sealed key; the key then stays unsealed.
     fn seal_backup(
         &self,
         handle: &NextSetKeyHandle,
@@ -2054,9 +2125,7 @@ pub trait NextSetCustody: Send + Sync + scp_kel::KeyEventSigner<Member = NextSet
     /// caller expects the restored key to derive, and `purpose` decides how
     /// long the restored scalar lives ([`RestorePurpose`]). Only a headless custody
     /// restores, and only material of the method its
-    /// [`custody_kind`](Self::custody_kind) declares. The check of
-    /// `expected_commitment`, and the error that reports a mismatch, arrive
-    /// with the headless custody.
+    /// [`custody_kind`](Self::custody_kind) declares.
     ///
     /// The returned handle differs from every handle the custody holds when
     /// `restore` returns, the handle of the key `material` copies included,
@@ -2064,9 +2133,13 @@ pub trait NextSetCustody: Send + Sync + scp_kel::KeyEventSigner<Member = NextSet
     ///
     /// # Errors
     ///
-    /// [`NextSetCustodyError::MethodNotOffered`] from every custody that is
-    /// not headless, whatever `material` holds, and from a headless custody
-    /// when [`RestoreMaterial::custody_kind`] differs from its own kind.
+    /// - [`NextSetCustodyError::MethodNotOffered`] from every custody that is
+    ///   not headless, whatever `material` holds, and from a headless custody
+    ///   when [`RestoreMaterial::custody_kind`] differs from its own kind.
+    /// - [`NextSetCustodyError::ArtifactRefused`] when `material` breaks a
+    ///   rule of its method, or reconstructs a scalar outside 1 to n − 1.
+    /// - [`NextSetCustodyError::CommitmentMismatch`] when the reconstructed
+    ///   key derives another commitment than `expected_commitment`.
     fn restore(
         &self,
         material: RestoreMaterial,
@@ -2085,6 +2158,16 @@ pub trait NextSetCustody: Send + Sync + scp_kel::KeyEventSigner<Member = NextSet
     /// passes the profile check falsely and signs a false method into the
     /// identity's log.
     fn custody_kind(&self) -> PreRotationCustodyKind;
+
+    /// What this custody states about its method (`09-security-model.md`
+    /// §9.7.4.1 item 4, "Headless methods"): for a copyable
+    /// [`custody_kind`](Self::custody_kind), where its passphrase, its shares
+    /// or its words reside; for every other kind,
+    /// [`CopyableDeclaration::NotCopyable`](scp_did::CopyableDeclaration::NotCopyable).
+    /// `Identity::create` decides it with
+    /// [`scp_did::check_copyable_declaration`] against the kind and refuses
+    /// a member whose declaration does not match or does not conform.
+    fn copyable_declaration(&self) -> scp_did::CopyableDeclaration;
 
     /// This custody's id: 16 bytes it draws from the operating system's
     /// CSPRNG once, when it creates its key store, and returns unchanged for
@@ -2354,10 +2437,7 @@ pub(crate) fn sign_p256_digest(
 /// # Errors
 ///
 /// [`PlatformError::CustodyError`] when the signature cannot be computed.
-#[cfg(all(
-    feature = "software_platform",
-    any(feature = "file", feature = "sqlite", feature = "testing")
-))]
+#[cfg(feature = "software_platform")]
 pub(crate) fn sign_key_event_digest(
     key: &scp_crypto::p256::P256SecretKey,
     digest: &[u8; 32],
@@ -2424,21 +2504,22 @@ pub(crate) fn p256_key_from_stored(
 }
 
 /// Generates a fresh P-256 scalar from the OS RNG by rejection sampling, for
-/// the persistent software backends and `InMemoryNextSetCustody`.
+/// the persistent software backends, the headless next-set custody and
+/// `InMemoryNextSetCustody`.
 ///
 /// # Errors
 ///
-/// [`PlatformError::CustodyError`] when 8 consecutive draws are all invalid
-/// scalars (probability below 2^-256; a broken RNG, never bad luck).
-#[cfg(all(
-    feature = "software_platform",
-    any(feature = "file", feature = "sqlite", feature = "testing")
-))]
+/// [`PlatformError::CustodyError`] when the OS RNG fails, or when 8
+/// consecutive draws are all invalid scalars (probability below 2^-256; a
+/// broken RNG, never bad luck).
+#[cfg(feature = "software_platform")]
 pub(crate) fn generate_p256_os_rng() -> Result<scp_crypto::p256::P256SecretKey, PlatformError> {
     use rand::RngCore as _;
     for _ in 0..8 {
         let mut scalar = zeroize::Zeroizing::new([0u8; 32]);
-        rand::rngs::OsRng.fill_bytes(scalar.as_mut());
+        rand::rngs::OsRng
+            .try_fill_bytes(scalar.as_mut())
+            .map_err(|e| PlatformError::CustodyError(e.to_string()))?;
         if let Ok(key) = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&scalar) {
             return Ok(key);
         }

@@ -82,6 +82,10 @@ impl NextSetCustody for Complete {
         PreRotationCustodyKind::Callback
     }
 
+    fn copyable_declaration(&self) -> scp_did::CopyableDeclaration {
+        scp_did::CopyableDeclaration::NotCopyable
+    }
+
     fn custody_id(&self) -> [u8; 16] {
         [0x5a; 16]
     }
@@ -165,10 +169,13 @@ fn backup_types_redact_their_secrets() {
             }
         ),
     ];
-    for text in &rendered {
-        assert!(!text.contains(secret), "{text}");
-        assert!(!text.contains("171"), "{text}");
-        assert!(!text.to_lowercase().contains("ab, "), "{text}");
+    for (case, text) in rendered.iter().enumerate() {
+        assert!(!text.contains(secret), "case {case} names the passphrase");
+        assert!(!text.contains("171"), "case {case} names a share byte");
+        assert!(
+            !text.to_lowercase().contains("ab, "),
+            "case {case} names a share byte"
+        );
     }
     assert!(rendered[1].contains("share_count: 5"), "{}", rendered[1]);
     assert!(rendered[2].contains("share_count: 3"), "{}", rendered[2]);
