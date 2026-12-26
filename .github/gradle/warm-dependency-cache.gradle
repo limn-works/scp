@@ -5,8 +5,12 @@
 // ktlint and detekt tool classpaths that no compile task resolves. It asserts nothing.
 // A configuration Gradle cannot resolve on its own, such as an Android variant without
 // its consumer attributes, contributes what it can and is skipped.
+// `syncRobolectricAndroidAll` in bindings/kotlin/scp-kt-android/build.gradle.kts downloads
+// the Robolectric Android jars through detached configurations, which
+// `project.configurations` does not list, so `warmDependencyCache` depends on that task.
 allprojects {
     tasks.register("warmDependencyCache") {
+        dependsOn(project.tasks.matching { it.name == "syncRobolectricAndroidAll" })
         doLast {
             project.configurations.findAll { it.canBeResolved }.each { configuration ->
                 try {

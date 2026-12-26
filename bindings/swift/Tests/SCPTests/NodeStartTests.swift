@@ -561,11 +561,13 @@
                 .map(\.path)
             #expect(files.count > 10, "the SDK sources were not found at \(sources.path)")
 
+            // Without `-whole-module-optimization`, swiftc starts one compiler process per
+            // source file, and each process parses every other file again.
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
             process.arguments = [
-                "--sdk", sdk, "swiftc", "-typecheck", "-target", target, "-swift-version", "5",
-                "-module-name", "SCP", "-I", packageRoot.appendingPathComponent("Headers").path
+                "--sdk", sdk, "swiftc", "-typecheck", "-whole-module-optimization",
+                "-target", target, "-swift-version", "5", "-module-name", "SCP", "-I", packageRoot.appendingPathComponent("Headers").path
             ] + files + [probe.path]
             let output = Pipe()
             process.standardOutput = output
