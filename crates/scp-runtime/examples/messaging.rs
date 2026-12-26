@@ -17,7 +17,8 @@ use scp_did::DID;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_protocol::context::governance::KeyResolver;
 use scp_protocol::context::membership::KeyPackage;
-use scp_protocol::context::{Capability, ContextMode, ContextParams};
+use scp_protocol::context::params::ContextMetadataKey;
+use scp_protocol::context::{Capability, ContextMode, ContextParams, TemplateId, template_params};
 use scp_runtime_core::context::supervisor::{MessageSigner, Supervisor, single_custody_source};
 
 mod support;
@@ -55,7 +56,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     manager.register_local_did(alice.clone()).await;
     manager.register_local_did(bob.clone()).await;
 
-    // 3. Alice creates a context with messaging capabilities.
+    // 3. Alice creates a context with messaging capabilities: the
+    //    group-discussion template, which names her its single admin, with
+    //    this example's ceiling and a metadata key from the OS random source.
+    //    The ceiling departs from the template's, so the context names no
+    //    template.
     let params = ContextParams {
         mode: ContextMode::Encrypted,
         ceiling: vec![
@@ -65,7 +70,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Capability::MemberInvite,
             Capability::MemberRemove,
         ],
-        ..ContextParams::for_test()
+        template_id: None,
+        ..template_params(
+            &TemplateId::GroupDiscussion,
+            &alice,
+            std::num::NonZeroU32::MIN.saturating_add(7),
+            ContextMetadataKey::random(),
+        )
     };
 
     // The example runs in process with no relay, so no relay hosts the context.

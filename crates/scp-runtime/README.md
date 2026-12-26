@@ -48,8 +48,11 @@ wires an in-memory MLS storage backend and no-op persistence:
 use std::sync::Arc;
 use scp_runtime::test_supervisor;
 use scp_runtime_core::crypto::mls::provider::NodeMlsFactory;
+use std::num::NonZeroU32;
+use scp_did::DID;
 use scp_protocol::context::roles::Capability;
-use scp_protocol::context::{ContextParams, ContextState};
+use scp_protocol::context::params::ContextMetadataKey;
+use scp_protocol::context::{ContextParams, ContextState, TemplateId, template_params};
 
 // `test_supervisor` returns an `Arc<Supervisor>` with the given providers and
 // an in-memory MLS store (a dev/test opt-in — production supplies a real
@@ -70,15 +73,25 @@ let supervisor = test_supervisor(
 // must declare a non-empty ceiling; an empty one fails with
 // `ContextCreationError::StateTransition(
 //     ContextError::CeilingRequired(CeilingDeclaration::Empty))`.
+// The group-discussion template names the creator its single admin; this
+// ceiling departs from the template's, so the context names no template.
+// The metadata key comes from the OS random source (spec 05 §5.12.3).
+let creator: DID = "did:dht:z6Mk...creator".into();
 let params = ContextParams {
     ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
-    ..ContextParams::for_test()     // encrypted mode, default TTL
+    template_id: None,
+    ..template_params(
+        &TemplateId::GroupDiscussion,
+        &creator,
+        NonZeroU32::MIN.saturating_add(7), // epochs each member keeps
+        ContextMetadataKey::random(),
+    )
 };
 let handle = supervisor
     .create_context(
         "my-context-1".into(),
         params,
-        "did:dht:z6Mk...creator".into(),
+        creator,
         None,                          // local pseudonym (§9.10.4)
         vec!["wss://relay.example.com/scp/v1".into()], // relays hosting it (§5.12.3.1)
     )

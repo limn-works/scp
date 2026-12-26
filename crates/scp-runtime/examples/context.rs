@@ -14,7 +14,10 @@ use std::sync::Arc;
 use scp_did::DID;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_protocol::context::governance::KeyResolver;
-use scp_protocol::context::{Capability, ContextMode, ContextParams, ContextState};
+use scp_protocol::context::params::ContextMetadataKey;
+use scp_protocol::context::{
+    Capability, ContextMode, ContextParams, ContextState, TemplateId, template_params,
+};
 use scp_runtime_core::context::supervisor::{MessageSigner, Supervisor, single_custody_source};
 
 mod support;
@@ -46,7 +49,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let alice: DID = "did:dht:z6MkAlice".into();
     manager.register_local_did(alice.clone()).await;
 
-    // 3. Define context parameters.
+    // 3. Define context parameters: the group-discussion template, which
+    //    names alice its single admin, with this example's ceiling, a
+    //    retention of 8 epochs and a metadata key from the OS random source.
+    //    The ceiling departs from the template's, so the context names no
+    //    template.
     let params = ContextParams {
         mode: ContextMode::Encrypted,
         ceiling: vec![
@@ -58,7 +65,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Capability::OutletRegister,
             Capability::OutletCallAll,
         ],
-        ..ContextParams::for_test()
+        template_id: None,
+        ..template_params(
+            &TemplateId::GroupDiscussion,
+            &alice,
+            std::num::NonZeroU32::MIN.saturating_add(7),
+            ContextMetadataKey::random(),
+        )
     };
 
     println!(
