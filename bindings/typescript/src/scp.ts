@@ -2815,45 +2815,6 @@ export class SCP {
   }
 
   /**
-   * Proposes `ModifyCapabilityRequirements` (spec 07 §7.3.4.4): replaces the
-   * context's admission capability requirements with `requirements`. An
-   * empty list clears them. The SDK encodes the typed list itself.
-   *
-   * @returns The bridge's JSON `{proposal_id, status, reason?, rejector?,
-   *   execution_result}` after {@link checkProposalResponse} checks every name
-   *   in it, as {@link contextGovernancePropose} returns it.
-   * @throws ValidationError {@link INVALID_REQUIREMENT_CODE} for a
-   *   `ChallengeVerified` requirement with no trusted verifier, before any
-   *   bridge call; {@link NON_CANONICAL_IDENTIFIER_CODE} or
-   *   {@link TOO_MANY_CAPABILITY_REQUIREMENTS_CODE} from the bridge.
-   */
-  async contextGovernanceModifyCapabilityRequirements(
-    context: Context,
-    requirements: readonly CapabilityRequirement[],
-    proposerDid: string,
-  ): Promise<string> {
-    const handle = contextHandle(
-      "contextGovernanceModifyCapabilityRequirements",
-      "context",
-      context,
-    );
-    const requirementsJson = encodeCapabilityRequirements(requirements);
-    let raw: string;
-    try {
-      raw = await (
-        this.#native.contextGovernanceModifyCapabilityRequirements as (
-          h: unknown,
-          r: string,
-          p: string,
-        ) => Promise<string>
-      )(handle, requirementsJson, proposerDid);
-    } catch (err) {
-      throw mapBridgeError(err);
-    }
-    return checkProposalResponse(raw);
-  }
-
-  /**
    * Approves a governance proposal.
    *
    * @returns The bridge's JSON `{status, reason?, rejector?}` after
@@ -4376,9 +4337,8 @@ export class SCP {
    * admission (spec 07 §7.3.4.4).
    *
    * The requirements are the ones the context's governance holds at the time
-   * of the call, set through {@link ContextParams.capabilityRequirements} or
-   * {@link contextGovernanceModifyCapabilityRequirements}; the caller cannot
-   * supply them. A `ChallengeVerified` requirement is met only
+   * of the call, set through {@link ContextParams.capabilityRequirements};
+   * the caller cannot supply them. A `ChallengeVerified` requirement is met only
    * by a passing record signed by one of its trusted verifiers, for this
    * subject and context, within the requirement's retry cap.
    *

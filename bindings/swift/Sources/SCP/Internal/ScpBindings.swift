@@ -2537,20 +2537,6 @@ public protocol ScpProtocol: AnyObject, Sendable {
     func governanceListProposals(handle: ContextHandle) async throws  -> String
     
     /**
-     * Proposes `ModifyCapabilityRequirements` (spec 07 §7.3.4.4) with the
-     * complete new list in `requirements_json`, a JSON array; `[]` clears
-     * it.
-     *
-     * # Errors
-     *
-     * `ScpError::Validation` with `SCP-VALID-7000` for a malformed list, and
-     * with the requirement's own code (7147, 7148, 7150) for a requirement
-     * that breaks a §7.3.4.4 rule; otherwise fails as `governance_propose`
-     * does.
-     */
-    func governanceModifyCapabilityRequirements(handle: ContextHandle, proposerDid: String, requirementsJson: String) async throws  -> String
-    
-    /**
      * Per-instance equivalent of the free-function `governance_propose`.
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
@@ -5415,35 +5401,6 @@ open func governanceListProposals(handle: ContextHandle)async throws  -> String 
                 uniffi_scp_ffi_uniffi_fn_method_scp_governance_list_proposals(
                     self.uniffiClonePointer(),
                     FfiConverterTypeContextHandle_lower(handle)
-                )
-            },
-            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
-            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
-            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeScpError_lift
-        )
-}
-    
-    /**
-     * Proposes `ModifyCapabilityRequirements` (spec 07 §7.3.4.4) with the
-     * complete new list in `requirements_json`, a JSON array; `[]` clears
-     * it.
-     *
-     * # Errors
-     *
-     * `ScpError::Validation` with `SCP-VALID-7000` for a malformed list, and
-     * with the requirement's own code (7147, 7148, 7150) for a requirement
-     * that breaks a §7.3.4.4 rule; otherwise fails as `governance_propose`
-     * does.
-     */
-open func governanceModifyCapabilityRequirements(handle: ContextHandle, proposerDid: String, requirementsJson: String)async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_scp_ffi_uniffi_fn_method_scp_governance_modify_capability_requirements(
-                    self.uniffiClonePointer(),
-                    FfiConverterTypeContextHandle_lower(handle),FfiConverterString.lower(proposerDid),FfiConverterString.lower(requirementsJson)
                 )
             },
             pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
@@ -23022,9 +22979,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_governance_list_proposals() != 5473) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_governance_modify_capability_requirements() != 45235) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_governance_propose() != 46255) {

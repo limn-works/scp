@@ -14,7 +14,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use scp_core::context::ContextParams;
-use scp_core::context::governance::{GovernanceAction, GovernanceModelConfig};
+use scp_core::context::governance::GovernanceModelConfig;
 use scp_core::context::params::{
     CeilingPolicy, ContextMetadataKey, ContextMode, MemoryScope, MetadataVisibilityPolicy,
     PromotionPolicy, PseudonymRotationPolicy, RoleDefinition,
@@ -630,15 +630,6 @@ fn parse_capability_requirements(
     let Some(json) = json.map(String::as_str).filter(|s| !s.is_empty()) else {
         return Ok(CapabilityRequirements::default());
     };
-    decode_capability_requirements(json)
-}
-
-/// Decodes a JSON array of capability requirements through the validating
-/// types: the wire form first, then each requirement, then the list, so every
-/// refusal keeps the code [`ContextParamsError::code`] gives it.
-fn decode_capability_requirements(
-    json: &str,
-) -> Result<CapabilityRequirements, ContextParamsError> {
     let raw: Vec<RawCapabilityRequirement> = serde_json::from_str(json).map_err(|e| {
         ContextParamsError::Invalid(format!("invalid capability_requirements JSON: {e}"))
     })?;
@@ -647,24 +638,6 @@ fn decode_capability_requirements(
         .map(CapabilityRequirement::try_from)
         .collect::<Result<Vec<_>, AdmissionError>>()?;
     Ok(CapabilityRequirements::try_from(validated)?)
-}
-
-/// Builds the `ModifyCapabilityRequirements` governance action (spec 07
-/// §7.3.4.4) from a JSON array holding the complete new list; `[]` clears it.
-///
-/// Every bridge's `modify capability requirements` export calls this, so a
-/// malformed requirement reaches the caller with its own code (7147, 7148,
-/// 7150) and malformed JSON with 7000, the same codes context creation gives.
-///
-/// # Errors
-///
-/// [`ContextParamsError`] when the JSON or a requirement is malformed.
-pub fn modify_capability_requirements_action(
-    requirements_json: &str,
-) -> Result<GovernanceAction, ContextParamsError> {
-    Ok(GovernanceAction::ModifyCapabilityRequirements {
-        requirements: decode_capability_requirements(requirements_json)?,
-    })
 }
 
 /// Parses consequence rules from a JSON string; `build_context_params`
@@ -994,43 +967,6 @@ mod tests {
                 .contains("invalid capability_requirements JSON"),
             "{err}"
         );
-    }
-
-    #[test]
-    fn modify_capability_requirements_action_keeps_each_refusal_code() {
-        let list = serde_json::json!([requirement_json(&[verifier(7)])]).to_string();
-        let GovernanceAction::ModifyCapabilityRequirements { requirements } =
-            modify_capability_requirements_action(&list).unwrap()
-        else {
-            panic!("the builder makes a ModifyCapabilityRequirements action");
-        };
-        assert_eq!(requirements.len(), 1);
-        let GovernanceAction::ModifyCapabilityRequirements { requirements } =
-            modify_capability_requirements_action("[]").unwrap()
-        else {
-            panic!("the builder makes a ModifyCapabilityRequirements action");
-        };
-        assert!(requirements.is_empty());
-
-        let code = |json: &str| {
-            modify_capability_requirements_action(json)
-                .unwrap_err()
-                .code()
-        };
-        assert_eq!(
-            code(&serde_json::json!([requirement_json(&[])]).to_string()),
-            crate::error_codes::VALID_7150
-        );
-        let over: Vec<_> = (0..=MAX_CAPABILITY_REQUIREMENTS_PER_CONTEXT)
-            .map(|_| requirement_json(&[verifier(7)]))
-            .collect();
-        assert_eq!(
-            code(&serde_json::Value::from(over).to_string()),
-            crate::error_codes::VALID_7148
-        );
-        // An absent list is not a clear: the caller must send `[]`.
-        assert_eq!(code(""), crate::error_codes::VALID_7000);
-        assert_eq!(code("{"), crate::error_codes::VALID_7000);
     }
 
     #[test]

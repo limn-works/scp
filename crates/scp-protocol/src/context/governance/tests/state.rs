@@ -29,7 +29,6 @@ use crate::context::outlets::{
 use crate::context::params::ContextParams;
 use crate::economy::antispam::HardRateLimitConfig;
 use crate::economy::types::{Amount, CostSchedule, CurrencyCode};
-use crate::trust::CapabilityRequirements;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -966,9 +965,6 @@ fn unkeyed_actions() -> Vec<GovernanceAction> {
         GovernanceAction::ModifyHardRateLimit {
             new_config: HardRateLimitConfig::default(),
         },
-        GovernanceAction::ModifyCapabilityRequirements {
-            requirements: CapabilityRequirements::default(),
-        },
     ]
 }
 
@@ -1077,8 +1073,8 @@ fn changing_actions() -> Vec<(GovernanceAction, Fixture)> {
     ]
 }
 
-/// The 32 variant names of `GovernanceAction` (`governance/mod.rs`).
-const EVERY_VARIANT: [&str; 32] = [
+/// The 31 variant names of `GovernanceAction` (`governance/mod.rs`).
+const EVERY_VARIANT: [&str; 31] = [
     "AddMember",
     "RemoveMember",
     "ChangeRole",
@@ -1109,7 +1105,6 @@ const EVERY_VARIANT: [&str; 32] = [
     "ProposeContextMigration",
     "CancelContextMigration",
     "ModifyHardRateLimit",
-    "ModifyCapabilityRequirements",
     "ModifyPseudonymRotationPolicy",
 ];
 

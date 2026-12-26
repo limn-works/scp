@@ -387,52 +387,6 @@ suite.describe("Trust FFI call-through", (scp) => {
       ).resolves.toBeUndefined();
     });
 
-    test("contextGovernanceModifyCapabilityRequirements tightens admission", async () => {
-      const verifier = await createInMemoryIdentity(live);
-      const subject = await createInMemoryIdentity(live);
-      const { context, creator } = await contextRequiring([
-        { kind: "SelfAttested", capability: SCHEMA_URI },
-      ]);
-      // The self-attested capability meets the requirement the context was created with.
-      await expect(
-        live.checkCapabilityRequirements(context.contextId, subject.did, [SCHEMA_URI], []),
-      ).resolves.toBeUndefined();
-
-      const outcome = JSON.parse(
-        await live.contextGovernanceModifyCapabilityRequirements(
-          context,
-          [{ kind: "ChallengeVerified", capability: SCHEMA_URI, trustedVerifiers: [verifier.did] }],
-          creator.did,
-        ),
-      ) as { status: string };
-      expect(outcome.status).toBe("Approved");
-
-      // The same subject and capability list is now refused: a record is required.
-      await expect(
-        live.checkCapabilityRequirements(context.contextId, subject.did, [SCHEMA_URI], []),
-      ).rejects.toMatchObject({ code: "SCP-VALID-7076" });
-
-      // An empty verifier list never reaches the bridge.
-      let caught: unknown;
-      try {
-        await live.contextGovernanceModifyCapabilityRequirements(
-          context,
-          [
-            {
-              kind: "ChallengeVerified",
-              capability: SCHEMA_URI,
-              trustedVerifiers: [],
-            } as unknown as CapabilityRequirement,
-          ],
-          creator.did,
-        );
-      } catch (e) {
-        caught = e;
-      }
-      expect(caught).toBeInstanceOf(ValidationError);
-      expect((caught as ValidationError).code).toBe(INVALID_REQUIREMENT_CODE);
-    });
-
     test("a second challenge inside the first one's window carries its retry time", async () => {
       const verifier = await createInMemoryIdentity(live);
       const subject = await createInMemoryIdentity(live);

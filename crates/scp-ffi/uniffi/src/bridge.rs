@@ -12509,45 +12509,6 @@ impl Scp {
         )
     }
 
-    /// Proposes `ModifyCapabilityRequirements` (spec 07 §7.3.4.4) with the
-    /// complete new list in `requirements_json`, a JSON array; `[]` clears
-    /// it.
-    ///
-    /// # Errors
-    ///
-    /// `ScpError::Validation` with `SCP-VALID-7000` for a malformed list, and
-    /// with the requirement's own code (7147, 7148, 7150) for a requirement
-    /// that breaks a §7.3.4.4 rule; otherwise fails as `governance_propose`
-    /// does.
-    pub async fn governance_modify_capability_requirements(
-        &self,
-        handle: Arc<ContextHandle>,
-        proposer_did: String,
-        requirements_json: String,
-    ) -> Result<String, ScpError> {
-        self.inner
-            .core
-            .check_handle(handle.instance_id())
-            .map_err(ScpError::from)?;
-        let action = scp_ffi_common::context_params::modify_capability_requirements_action(
-            &requirements_json,
-        )
-        .map_err(|e| ScpError::Validation {
-            msg: e.to_string(),
-            code: e.code().to_owned(),
-        })?;
-        let outcome = self
-            .propose_governance_action(handle, proposer_did, action)
-            .await?;
-        Ok(
-            scp_ffi_common::governance_result::governance_propose_response(
-                &outcome.proposal.proposal_id,
-                &outcome.status,
-                outcome.execution_result.as_ref(),
-            ),
-        )
-    }
-
     /// Per-instance equivalent of the free-function `governance_approve`.
     ///
     /// Routes through `&*self.inner`. Rejects any `ContextHandle` whose
@@ -24570,8 +24531,8 @@ mod tests {
     }
 
     /// A requirement list that breaks a spec 07 §7.3.4.4 rule refuses
-    /// context creation and a `ModifyCapabilityRequirements` proposal with
-    /// the rule's own code; a valid proposal sets the list admission reads.
+    /// context creation with the rule's own code; a valid list the creation
+    /// carries is the list admission reads.
     #[test]
     #[cfg(feature = "testing")]
     fn capability_requirement_refusals_keep_their_codes() {
@@ -24592,44 +24553,26 @@ mod tests {
             MAX_CAPABILITY_REQUIREMENTS_PER_CONTEXT + 1
         ]);
         assert_eq!(
-            validation_code(context_with(&scp, &creator, no_verifier.clone())),
+            validation_code(context_with(&scp, &creator, no_verifier)),
             codes::VALID_7150
         );
         assert_eq!(
-            validation_code(context_with(&scp, &creator, too_many.clone())),
+            validation_code(context_with(&scp, &creator, too_many)),
             codes::VALID_7148
         );
 
-        let handle = runtime()
-            .block_on(scp.context_create(
-                Arc::clone(&creator),
-                ContextParams {
-                    ceiling: vec!["messages:read".to_owned(), "governance:propose".to_owned()],
-                    ..requirement_params(serde_json::json!([]))
-                },
-            ))
-            .unwrap();
-        let context_id = handle.context_id();
-        let modify = |requirements: &serde_json::Value| {
-            runtime().block_on(scp.governance_modify_capability_requirements(
-                Arc::clone(&handle),
-                creator.did.clone(),
-                requirements.to_string(),
-            ))
-        };
-        assert_eq!(validation_code(modify(&no_verifier)), codes::VALID_7150);
-        assert_eq!(validation_code(modify(&too_many)), codes::VALID_7148);
-        let admit = || {
+        let admit = |context_id: String| {
             runtime().block_on(scp.check_capability_requirements(
-                context_id.clone(),
+                context_id,
                 creator.did.clone(),
                 "[]".to_owned(),
                 "[]".to_owned(),
             ))
         };
-        admit().unwrap();
-        modify(&challenge_requirement(&creator.did)).unwrap();
-        assert_error_code(admit(), codes::VALID_7076);
+        let open = context_with(&scp, &creator, serde_json::json!([])).unwrap();
+        admit(open).unwrap();
+        let gated = context_with(&scp, &creator, challenge_requirement(&creator.did)).unwrap();
+        assert_error_code(admit(gated), codes::VALID_7076);
     }
 
     #[test]

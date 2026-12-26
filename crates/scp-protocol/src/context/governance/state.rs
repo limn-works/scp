@@ -124,7 +124,6 @@ pub fn conflict_keys(action: &GovernanceAction) -> Vec<GovernanceConflictKey> {
         | GovernanceAction::ProposeContextMigration { .. }
         | GovernanceAction::CancelContextMigration
         | GovernanceAction::ModifyHardRateLimit { .. }
-        | GovernanceAction::ModifyCapabilityRequirements { .. }
         | GovernanceAction::ModifyPseudonymRotationPolicy { .. } => Vec::new(),
     }
 }
@@ -1642,8 +1641,7 @@ impl GovernanceState {
             | GovernanceAction::ApproveSpend { .. }
             | GovernanceAction::ProposeContextMigration { .. }
             | GovernanceAction::CancelContextMigration
-            | GovernanceAction::ModifyHardRateLimit { .. }
-            | GovernanceAction::ModifyCapabilityRequirements { .. } => Ok(()),
+            | GovernanceAction::ModifyHardRateLimit { .. } => Ok(()),
         }
     }
 

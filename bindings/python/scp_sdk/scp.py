@@ -88,7 +88,6 @@ if TYPE_CHECKING:
         BehavioralRecord,
         CachedAttestation,
         CachedAttestationEnvelope,
-        CapabilityRequirement,
         CapabilityValidation,
         ChallengeRequest,
         ChallengeResponse,
@@ -2388,57 +2387,6 @@ class SCP:
             raise _coded_bridge_error(exc) from exc
         # Checked outside the try block, so an unknown name is never re-coded
         # as a bridge error.
-        return check_proposal_response(raw)
-
-    async def governance_modify_capability_requirements(
-        self,
-        handle: Context,
-        identity_did: str,
-        requirements: list[CapabilityRequirement],
-    ) -> Any:
-        """Propose replacing the context's capability requirements with
-        ``requirements`` (spec 07 §7.3.4.4).
-
-        Delegates to ``_scp_core.SCP.governance_modify_capability_requirements``
-        after encoding ``requirements``; an empty list clears them. Returns
-        what :meth:`governance_propose` returns: a ``single_admin`` context
-        executes the proposal at once, and other governance models wait for
-        votes.
-
-        Args:
-            handle: The context whose requirements change.
-            identity_did: DID of the proposer.
-            requirements: The complete new list.
-
-        Raises:
-            ValidationError: :data:`scp_sdk.trust.INVALID_REQUIREMENT_CODE`
-                before any bridge call when ``requirements`` is not a list of
-                :class:`~scp_sdk.trust.SelfAttested` and
-                :class:`~scp_sdk.trust.ChallengeVerified`;
-                :data:`scp_sdk.trust.NON_CANONICAL_IDENTIFIER_CODE` or
-                :data:`scp_sdk.trust.TOO_MANY_CAPABILITY_REQUIREMENTS_CODE`
-                from the bridge.
-            UnknownGovernanceOutcomeError: The response names a status,
-                reason, or outcome this SDK version does not carry
-                (``SCP-GOV-11040``).
-        """
-        from scp_sdk.trust import _encode_capability_requirements
-
-        native_handle = _unwrap_handle(
-            handle, Context, "governance_modify_capability_requirements", "handle"
-        )
-        requirements_json = _encode_capability_requirements(
-            requirements, "governance_modify_capability_requirements requirements"
-        )
-        try:
-            raw = await asyncio.to_thread(
-                self._native.governance_modify_capability_requirements,
-                native_handle,
-                identity_did,
-                requirements_json,
-            )
-        except Exception as exc:
-            raise _coded_bridge_error(exc) from exc
         return check_proposal_response(raw)
 
     async def governance_reject(

@@ -766,11 +766,10 @@ fn canonical_action_bytes(action: &GovernanceAction) -> Result<Vec<u8>, Governan
 /// `_`.
 ///
 /// Not covered: the `trusted_verifiers` of a `CapabilityRequirement`, which
-/// `ModifyCapabilityRequirements` and a `ContextParams`'s
-/// `capability_requirements` hold. They are `CanonicalIdentifier`s, whose
-/// parser (`trust/identifier.rs`) accepts only `did:dht:`, so an action that
-/// names a verifier carries an identifier outside the 56-byte form check 3
-/// requires. Story SCP-315 moves that type to the `03-identity.md` §3.1 form;
+/// a `ContextParams`'s `capability_requirements` holds. They are
+/// `CanonicalIdentifier`s, whose parser (`trust/identifier.rs`) accepts only
+/// `did:dht:`, so a requirement that names a verifier carries an identifier
+/// outside the 56-byte form check 3 requires. Story SCP-315 moves that type to the `03-identity.md` §3.1 form;
 /// until then the walk does not read them.
 ///
 /// # Errors
@@ -868,11 +867,7 @@ fn action_identifiers<'a>(action: &'a GovernanceAction, out: &mut Found<'a>) {
         | A::LockEconomicPolicy
         | A::CancelContextMigration
         | A::ModifyHardRateLimit { new_config: _ }
-        | A::ModifyPseudonymRotationPolicy { new_policy: _ }
-        // Stub — see SCP-315
-        // The walk does not read a requirement's `trusted_verifiers` until
-        // `CanonicalIdentifier` takes the `03-identity.md` §3.1 form.
-        | A::ModifyCapabilityRequirements { requirements: _ } => {}
+        | A::ModifyPseudonymRotationPolicy { new_policy: _ } => {}
     }
 }
 

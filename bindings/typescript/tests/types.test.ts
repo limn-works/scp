@@ -881,16 +881,6 @@ describe("SCP governance wrappers", () => {
         (scp) => scp.contextGovernanceWithdraw(mockContext(scp), "ab", "did:dht:zA"),
         JSON.stringify({ status: "SomethingNew" }),
       ],
-      [
-        "contextGovernanceModifyCapabilityRequirements",
-        (scp) =>
-          scp.contextGovernanceModifyCapabilityRequirements(
-            mockContext(scp),
-            [{ kind: "SelfAttested", capability: "scp:capability:schema-validation/v1" }],
-            "did:dht:zA",
-          ),
-        JSON.stringify({ status: "SomethingNew" }),
-      ],
     ];
     for (const [method, call, bad] of cases) {
       const err = await call(scpReturning(method, bad)).catch((e: unknown) => e);

@@ -50,8 +50,6 @@ impl scp_runtime_core::context::builder::ContextEventLogProvider for TestEventLo
 
 /// Persistence that accepts every write (success path).
 struct OkPersistence;
-/// Persistence whose `persist_context` ALWAYS fails (fail-closed path).
-struct FailPersistence;
 /// Assemble an `ActorDeps` with the supplied persistence backend (and the
 /// minimal `TestEventLog`, whose entry reads are empty).
 async fn build_deps(persistence: Box<dyn ContextPersistence>) -> ActorDeps {
@@ -156,135 +154,6 @@ fn ceiling_commit_meta() -> scp_runtime_core::context::shared::governance::Commi
         pid: [7u8; 32],
         actor_did: "did:example:admin",
         timestamp_secs: 1_700_000_000,
-    }
-}
-
-// ------------------------------------------------------------------
-// execute_modify_capability_requirements — the direction a failed
-// persist leaves the live list in is chosen by the delta (spec 07
-// §7.3.4.4): a tightening stays in force, anything else is restored.
-// ------------------------------------------------------------------
-
-fn self_attested_requirements(uris: &[&str]) -> scp_protocol::trust::CapabilityRequirements {
-    let list: Vec<scp_protocol::trust::CapabilityRequirement> = uris
-        .iter()
-        .map(|uri| {
-            scp_protocol::trust::RawCapabilityRequirement {
-                capability: uri.parse().expect("capability URI"),
-                verification_level: scp_protocol::trust::VerificationLevel::SelfAttested,
-                trusted_verifiers: Vec::new(),
-                retry_cap: None,
-            }
-            .try_into()
-            .expect("valid requirement")
-        })
-        .collect();
-    list.try_into().expect("valid requirement list")
-}
-
-/// A failed persist keeps a tightening in force and restores the old list
-/// for a loosening and for a mixed change.
-#[tokio::test]
-async fn governance_modify_capability_requirements_failure_direction() {
-    let deps = build_deps(Box::new(FailPersistence)).await;
-    let schema = "scp:capability:schema-validation/v1";
-    let safety = "scp:capability:content-safety/v1";
-    // (old list, new list, whether the new list is a tightening)
-    let cases: [(&[&str], &[&str], bool); 3] = [
-        (&[schema], &[schema, safety], true),
-        (&[schema, safety], &[schema], false),
-        (&[schema], &[safety], false),
-    ];
-    for (byte, (old, new, tightening)) in (0xD0u8..).zip(cases) {
-        let old = self_attested_requirements(old);
-        let new = self_attested_requirements(new);
-        assert_eq!(new.is_tightening_of(&old), tightening);
-        let mut state = fresh_state(byte);
-        state.handle = scp_runtime_core::context::ContextHandle::new(
-            ctx_hex(byte),
-            scp_protocol::context::GenesisParams::encode(
-                &scp_protocol::context::params::ContextParams::for_test(),
-            )
-            .expect("genesis c"),
-        );
-        state
-            .handle
-            .transition_to(&scp_protocol::context::ContextState::Active)
-            .expect("transition to Active");
-        state.governance_mut().class_s.capability_requirements =
-            scp_runtime_core::context::state::Replicated::Live(old.clone());
-        let mut cell = ClassSCell::new_for_test(state);
-
-        let result = crate::helpers::execute_modify_capability_requirements(
-            &mut cell,
-            &deps,
-            &ctx_hex(byte),
-            &new,
-            ceiling_commit_meta(),
-        )
-        .await;
-
-        assert!(
-            matches!(result, Err(ContextError::PersistenceFailed(_))),
-            "a failed persist surfaces; got {result:?}"
-        );
-        let expected = if tightening { &new } else { &old };
-        assert_eq!(
-            &cell.governance().class_s.capability_requirements,
-            &scp_runtime_core::context::state::Replicated::Live(expected.clone()),
-            "tightening {tightening}: the live list after a failed persist"
-        );
-    }
-}
-
-/// T21, after replication. A joiner awaiting the live list takes the list
-/// a `ModifyCapabilityRequirements` sets, and admission then reads it; a
-/// failed persist of that first list leaves the joiner awaiting.
-#[tokio::test]
-async fn awaiting_joiner_takes_the_list_governance_sets() {
-    let tightened = self_attested_requirements(&[
-        "scp:capability:schema-validation/v1",
-        "scp:capability:code-execution/v1",
-    ]);
-    for (byte, persistence, expected) in [
-        (
-            0x71_u8,
-            Box::new(scp_runtime_core::context::providers::persistence::InMemoryPersistence::new())
-                as Box<dyn ContextPersistence>,
-            scp_runtime_core::context::state::Replicated::Live(tightened.clone()),
-        ),
-        (
-            0x72,
-            Box::new(FailPersistence),
-            scp_runtime_core::context::state::Replicated::AwaitingReplication,
-        ),
-    ] {
-        let deps = build_deps(persistence).await;
-        let mut state = fresh_state(byte);
-        state.handle = scp_runtime_core::context::ContextHandle::new(
-            ctx_hex(byte),
-            scp_protocol::context::GenesisParams::encode(
-                &scp_protocol::context::params::ContextParams::for_test(),
-            )
-            .expect("genesis c"),
-        );
-        state
-            .handle
-            .transition_to(&scp_protocol::context::ContextState::Active)
-            .expect("transition to Active");
-        state.governance_mut().class_s.capability_requirements =
-            scp_runtime_core::context::state::Replicated::AwaitingReplication;
-        assert!(scp_runtime_queries::testing_access::capability_requirements(&state).is_err());
-        let mut cell = ClassSCell::new_for_test(state);
-        let _ = crate::helpers::execute_modify_capability_requirements(
-            &mut cell,
-            &deps,
-            &ctx_hex(byte),
-            &tightened,
-            ceiling_commit_meta(),
-        )
-        .await;
-        assert_eq!(cell.governance().class_s.capability_requirements, expected);
     }
 }
 
@@ -468,4 +337,3 @@ macro_rules! impl_persistence {
 }
 
 impl_persistence!(OkPersistence, Ok(()));
-impl_persistence!(FailPersistence, Err("induced persist failure".into()));

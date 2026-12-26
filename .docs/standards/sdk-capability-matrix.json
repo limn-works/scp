@@ -1052,14 +1052,6 @@
           "notes": "GovernanceAction::RotateContentKeys variant dispatched via execute_action / propose_action across all three bridges. Wired to the crypto provider's advance_epoch / propose_update flow inside execute_rotate_content_keys (#1548, batch-2 wiring)."
         },
         {
-          "name": "modify_capability_requirements",
-          "python": true,
-          "typescript": true,
-          "kotlin": true,
-          "swift": true,
-          "notes": "GovernanceAction::ModifyCapabilityRequirements (spec 07 §7.3.4.4) replaces the context's capability-requirement list with a complete new list; an empty list clears it. Every bridge exports a dedicated proposal entry point taking the context handle, the proposer and the list as a JSON array (PyO3 SCP.governance_modify_capability_requirements, NAPI Scp.contextGovernanceModifyCapabilityRequirements, UniFFI Scp::governance_modify_capability_requirements); each decodes the list through scp_ffi_common::context_params::modify_capability_requirements_action, refusing a malformed list with SCP-VALID-7000 and a requirement that breaks a §7.3.4.4 rule with its own code (7147, 7148, 7150), then proposes the action as governance_propose does. All four SDKs expose a wrapper taking a typed CapabilityRequirement list and encoding it themselves (Python SCP.governance_modify_capability_requirements, TypeScript SCP.contextGovernanceModifyCapabilityRequirements, Kotlin SCP.governanceModifyCapabilityRequirements, Swift SCP.governanceModifyCapabilityRequirements)."
-        },
-        {
           "name": "propose_governance_action_checked",
           "python": true,
           "typescript": true,

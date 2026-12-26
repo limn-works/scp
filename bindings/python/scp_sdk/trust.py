@@ -678,8 +678,7 @@ class ChallengeVerified:
 #: One admission requirement of a context (spec 07 §7.3.4.4): a capability
 #: the agent declares (:class:`SelfAttested`), or one a trusted challenger
 #: graded (:class:`ChallengeVerified`). Pass a list of them to
-#: :meth:`scp_sdk.SCP.context_create` under ``params["capability_requirements"]``,
-#: or to :meth:`scp_sdk.SCP.governance_modify_capability_requirements`.
+#: :meth:`scp_sdk.SCP.context_create` under ``params["capability_requirements"]``.
 CapabilityRequirement: TypeAlias = SelfAttested | ChallengeVerified
 
 
