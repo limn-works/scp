@@ -36,7 +36,6 @@ use scp_protocol::crypto::access_keys::wrapping::{Recipient, unwrap_content, wra
 use scp_protocol::crypto::access_keys::{AccessKeyStore, ContentAccessState, generate_access_key};
 use scp_protocol::crypto::sender_keys::{BlockNotification, SenderKeyStore, generate_sender_key};
 use scp_protocol::identity::block_list::{BlockListEvent, BlockListState};
-use scp_runtime_core::context::ContextHandle;
 use scp_runtime_core::context::builder::{ContextEventLogProvider, ContextTransportProvider};
 use scp_runtime_core::context::state::ProposalOutcome;
 use scp_runtime_core::context::supervisor::{MessageSigner, Supervisor};
@@ -823,13 +822,9 @@ async fn tier3_governance_revoke_write_access() {
     assert_eq!(outcome.status, ProposalStatus::Approved);
 
     // Verify Author cannot publish (write access revoked).
-    let handle = ContextHandle::new(
-        ctx_id.to_owned(),
-        scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
-    );
     let send_result = manager
         .send_message(
-            handle.context_id(),
+            ctx_id,
             &author_did(),
             b"blocked message",
             MessageSigner::Active(
@@ -888,7 +883,7 @@ async fn tier3_governance_revoke_write_access() {
     // Author can send again.
     let send_result = manager
         .send_message(
-            handle.context_id(),
+            ctx_id,
             &author_did(),
             b"restored message",
             MessageSigner::Active(
@@ -1568,13 +1563,9 @@ async fn governance_tier_stacking_via_context_manager() {
     assert_eq!(outcome.status, ProposalStatus::Approved);
 
     // Dave cannot write.
-    let handle = ContextHandle::new(
-        ctx_id.to_owned(),
-        scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
-    );
     let send = manager
         .send_message(
-            handle.context_id(),
+            ctx_id,
             &dave(),
             b"should fail",
             MessageSigner::Active(
@@ -1606,7 +1597,7 @@ async fn governance_tier_stacking_via_context_manager() {
     // Dave STILL cannot write (governance Tier 3 still active).
     let send2 = manager
         .send_message(
-            handle.context_id(),
+            ctx_id,
             &dave(),
             b"still blocked",
             MessageSigner::Active(
@@ -1636,7 +1627,7 @@ async fn governance_tier_stacking_via_context_manager() {
     // Dave CAN write now (both tiers reversed).
     let send3 = manager
         .send_message(
-            handle.context_id(),
+            ctx_id,
             &dave(),
             b"success",
             MessageSigner::Active(

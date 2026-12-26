@@ -322,6 +322,23 @@ mod live {
         governance
     }
 
+    /// Sets the two members every create dict requires and no default fills:
+    /// `epoch_retention` (spec 05 §5.16.2 item 11) and an empty
+    /// `outlet_registration_policy` (§5.4).
+    fn set_creation_members(params: &pyo3::Bound<'_, pyo3::types::PyDict>) {
+        let policy = pyo3::types::PyDict::new(params.py());
+        pyo3::types::PyDictMethods::set_item(
+            &policy,
+            "rules",
+            pyo3::types::PyList::empty(params.py()),
+        )
+        .expect("a str key and a list convert");
+        pyo3::types::PyDictMethods::set_item(params, "epoch_retention", 8)
+            .expect("a str key and an int convert");
+        pyo3::types::PyDictMethods::set_item(params, "outlet_registration_policy", policy)
+            .expect("a str key and a dict convert");
+    }
+
     use std::sync::Once;
 
     use pyo3::prelude::*;
@@ -457,6 +474,7 @@ mod live {
             params
                 .set_item("governance", single_admin_governance(py))
                 .unwrap();
+            set_creation_members(&params);
             let handle = scp
                 .context_create(py, &creator, &params.as_borrowed())
                 .unwrap();

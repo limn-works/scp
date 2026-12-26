@@ -21,7 +21,8 @@
 //!   implement `Default`, because `creation` is a required security-critical
 //!   choice with no safe default. The [`ContextConfig::defaults`] factory takes
 //!   the irreducible required field and fills the rest with fail-safe defaults,
-//!   enabling the spread idiom `ContextConfig { ttl, ..ContextConfig::defaults(creation) }`.
+//!   enabling the spread idiom
+//!   `ContextConfig { ttl, ..ContextConfig::defaults(creation, epoch_retention) }`.
 
 use std::num::NonZeroU32;
 use std::time::Duration;
@@ -104,7 +105,7 @@ pub enum ContextCreation {
 
 // M4: intentionally NO `impl Default for ContextConfig` — `creation` is a
 // required security-critical choice with no safe default. Use
-// `ContextConfig::defaults(creation)` for the spread idiom.
+// `ContextConfig::defaults(creation, epoch_retention)` for the spread idiom.
 
 /// Flat options-object for context creation (ADR-052 / construction.md).
 ///
@@ -120,15 +121,20 @@ pub enum ContextCreation {
 /// ```
 /// use scp_runtime_types::context::config::{ContextConfig, ContextCreation};
 /// use scp_protocol::context::params::TemplateId;
+/// use std::num::NonZeroU32;
 /// use std::time::Duration;
 ///
 /// let config = ContextConfig {
 ///     ttl: Some(Duration::from_secs(300)),
-///     ..ContextConfig::defaults(ContextCreation::Template {
-///         template: TemplateId::BilateralEphemeral,
-///         peer: None,
-///     })
+///     ..ContextConfig::defaults(
+///         ContextCreation::Template {
+///             template: TemplateId::BilateralEphemeral,
+///             peer: None,
+///         },
+///         NonZeroU32::MIN.saturating_add(7),
+///     )
 /// };
+/// assert_eq!(config.epoch_retention.get(), 8);
 /// ```
 #[derive(Debug, Clone)]
 pub struct ContextConfig {
@@ -155,8 +161,9 @@ impl ContextConfig {
     /// (`ttl: None`, no outlets).
     ///
     /// This is the M4 `defaults(required…)` factory: it takes the irreducible
-    /// required field so the spread idiom
-    /// `ContextConfig { ttl, ..ContextConfig::defaults(creation) }` compiles.
+    /// required fields so the spread idiom
+    /// `ContextConfig { ttl, ..ContextConfig::defaults(creation, epoch_retention) }`
+    /// compiles.
     #[must_use]
     pub const fn defaults(creation: ContextCreation, epoch_retention: NonZeroU32) -> Self {
         Self {
