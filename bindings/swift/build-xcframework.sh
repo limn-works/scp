@@ -365,3 +365,5 @@ rm -rf "$BUILD_DIR"
 log "ScpFFI.xcframework created at $XCFRAMEWORK_OUTPUT"
 log "Contents:"
 ls -la "$XCFRAMEWORK_OUTPUT"
+
+# Temporary line that runs the Swift jobs on this pull request.
