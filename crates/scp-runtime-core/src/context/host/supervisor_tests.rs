@@ -17,12 +17,12 @@ use futures::FutureExt;
 use tokio::sync::{Notify, broadcast, oneshot, watch};
 
 use super::ObjectKind;
-use super::actor::{self, NoAnswer, Unsent, mailbox};
+use super::actor::{self, NoAnswer};
 use super::commands::RunningContextCommand;
-use super::supervisor::{ExitReport, await_exit};
+use super::supervisor::{ExitReport, RESPAWN_BOUND, await_exit};
 use super::testing::{ReopenAs, TestReopen, TestStoreHost};
 use super::*;
-use crate::context::actor::handle::{REPLY_TIMEOUT, SEND_TIMEOUT};
+use crate::context::actor::handle::REPLY_TIMEOUT;
 use crate::context::store::{ProbeClose, StoreProbe};
 use crate::context::supervisor::ACTOR_MAILBOX_CAPACITY;
 
@@ -101,8 +101,8 @@ enum OnFlush {
 }
 
 /// Records each start, the input it took and the task it ran on, and each
-/// flush; each method waits at its gate when it has one, then does what its
-/// behaviour says. A start's behaviour is `on_resume` for [`RESUME_INPUT`],
+/// flush; each method waits at its gate when it has one (a `Resume` start
+/// at its resume gate too), then does what its behaviour says. A start's behaviour is `on_resume` for [`RESUME_INPUT`],
 /// a refusal for [`REFUSE_INPUT`], a panic for [`PANIC_INPUT`], and
 /// `on_start` for any other input.
 #[derive(Default)]
@@ -113,6 +113,8 @@ struct RecordingDomain {
     on_start: OnStart,
     on_resume: OnStart,
     start_gate: Option<Arc<Gate>>,
+    /// A gate only a start with [`RESUME_INPUT`] waits at.
+    resume_gate: Option<Arc<Gate>>,
     flushes: AtomicUsize,
     on_flush: OnFlush,
     flush_gate: Option<Arc<Gate>>,
@@ -137,6 +139,11 @@ impl RunningContextDomain for RecordingDomain {
             .push(tokio::task::try_id());
         assert_eq!(deps.genesis_hash(), state.genesis_hash());
         if let Some(gate) = &self.start_gate {
+            gate.pass().await;
+        }
+        if input == RESUME_INPUT
+            && let Some(gate) = &self.resume_gate
+        {
             gate.pass().await;
         }
         let behaviour = match input {
@@ -1006,34 +1013,11 @@ async fn reopen_while_running_is_refused() -> TestResult {
     Ok(())
 }
 
-/// The delivery mappings: a full mailbox is `Full`, a closed inbox is
-/// `Closed`, a reply or a publication that does not arrive within the reply
-/// timeout is `Late`, and one whose sender dropped is `Dropped`.
+/// The delivery mappings: a reply or a publication that does not arrive
+/// within the reply timeout is `Late`, and one whose sender dropped is
+/// `Dropped`.
 #[tokio::test(start_paused = true)]
 async fn delivery_mappings() -> TestResult {
-    let (inbox, held) = mailbox();
-    for queued in 0..ACTOR_MAILBOX_CAPACITY {
-        assert!(
-            inbox.try_send(RunningContextCommand::Stop).is_ok(),
-            "command {queued}"
-        );
-    }
-    assert!(matches!(
-        inbox.try_send(RunningContextCommand::Stop),
-        Err(tokio::sync::mpsc::error::TrySendError::Full(_))
-    ));
-    let sent = tokio::time::Instant::now();
-    assert_eq!(
-        actor::send(&inbox, RunningContextCommand::Stop).await,
-        Err(Unsent::Full)
-    );
-    assert!(sent.elapsed() >= SEND_TIMEOUT);
-    drop(held);
-    assert_eq!(
-        actor::send(&inbox, RunningContextCommand::Stop).await,
-        Err(Unsent::Closed)
-    );
-
     let (reply, answer) = oneshot::channel::<()>();
     let asked = tokio::time::Instant::now();
     assert_eq!(actor::await_reply(answer).await, Err(NoAnswer::Late));
@@ -1059,41 +1043,74 @@ async fn delivery_mappings() -> TestResult {
     Ok(())
 }
 
-/// A stop to a full mailbox returns `NotTaken` once the send timeout
-/// passes, and nothing changed: the context still runs, and the queued
-/// `Stop` still stops it.
-#[tokio::test(start_paused = true)]
-async fn stop_to_a_full_mailbox_is_not_taken() -> TestResult {
+/// Fills the mailbox of `genesis_hash`'s actor with test commands that each
+/// count a run in `ran`, while the actor waits in its start.
+fn fill_mailbox(fx: &Fixture, genesis_hash: [u8; 32], ran: &Arc<AtomicUsize>) -> TestResult {
+    let inbox = fx.host.inbox_for_test(&genesis_hash).ok_or("registered")?;
+    for _ in 0..ACTOR_MAILBOX_CAPACITY {
+        let ran = Arc::clone(ran);
+        inbox
+            .try_send(RunningContextCommand::RunForTest(Box::new(move || {
+                ran.fetch_add(1, Ordering::SeqCst);
+            })))
+            .map_err(|_| "mailbox has room")?;
+    }
+    assert!(
+        inbox
+            .try_send(RunningContextCommand::RunForTest(Box::new(|| {})))
+            .is_err(),
+        "the mailbox is full"
+    );
+    Ok(())
+}
+
+/// Starts `store` on a task with the fixture's start gate held, and returns
+/// the task once the start waits at the gate.
+async fn start_gated(
+    fx: &Fixture,
+    gate: &Gate,
+    store: ContextSealedStorage,
+) -> Result<tokio::task::JoinHandle<Result<StartedContext, HostStartError<TestRefusal>>>, BoxError>
+{
+    let start = tokio::spawn({
+        let host = Arc::clone(&fx.host);
+        async move {
+            host.dispatch_start_context(RunningContextStart {
+                store,
+                input: START_INPUT,
+            })
+            .await
+        }
+    });
+    tokio::time::timeout(BOUND, gate.entered.notified()).await?;
+    Ok(start)
+}
+
+/// A stop to an actor whose mailbox is full reaches it: the stop returns
+/// `Ok` once the actor exits, the store closed, and the stop was taken
+/// ahead of every queued command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_reaches_an_actor_whose_mailbox_is_full() -> TestResult {
     let gate = Arc::new(Gate::default());
     let mut fx = Fixture::new(RecordingDomain {
         start_gate: Some(Arc::clone(&gate)),
         ..RecordingDomain::default()
     })
     .await?;
-    let store = fx.store("a.db", GENESIS_A).await?;
-    let start = tokio::spawn({
+    let (store, mut probe) = fx.probed("a.db", GENESIS_A, ProbeClose::Real).await?;
+    let start = start_gated(&fx, &gate, store).await?;
+    let ran = Arc::new(AtomicUsize::new(0));
+    fill_mailbox(&fx, GENESIS_A, &ran)?;
+    let stop = tokio::spawn({
         let host = Arc::clone(&fx.host);
-        async move {
-            host.dispatch_start_context(RunningContextStart { store, input: 1 })
-                .await
-        }
+        async move { host.dispatch_stop_context(GENESIS_A).await }
     });
-    gate.entered.notified().await;
-    let inbox = fx.host.inbox_for_test(&GENESIS_A).ok_or("registered")?;
-    for _ in 0..ACTOR_MAILBOX_CAPACITY {
-        inbox
-            .try_send(RunningContextCommand::Stop)
-            .map_err(|_| "mailbox has room")?;
-    }
-    drop(inbox);
-    assert!(matches!(
-        fx.host.dispatch_stop_context(GENESIS_A).await,
-        Err(HostError::NotTaken)
-    ));
-    assert_eq!(fx.host.running_count(), 1, "nothing changed");
-
     gate.release.notify_one();
-    start.await??;
+    tokio::time::timeout(BOUND, start).await???;
+    tokio::time::timeout(BOUND, stop).await???;
+    assert!(closed_already(&mut probe), "the store closed");
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "the stop came first");
+    assert_eq!(fx.host.running_count(), 0);
     assert!(matches!(fx.next_event().await?, HostEvent::Started { .. }));
     assert_eq!(
         fx.next_event().await?,
@@ -1101,6 +1118,79 @@ async fn stop_to_a_full_mailbox_is_not_taken() -> TestResult {
             genesis_hash: GENESIS_A
         }
     );
+    fx.assert_no_event();
+    Ok(())
+}
+
+/// A drain of an actor whose mailbox is full stops it: the drain finishes
+/// with no failure and nothing pending, and the store closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drain_ends_with_a_full_mailbox() -> TestResult {
+    let gate = Arc::new(Gate::default());
+    let mut fx = Fixture::new(RecordingDomain {
+        start_gate: Some(Arc::clone(&gate)),
+        ..RecordingDomain::default()
+    })
+    .await?;
+    let (store, mut probe) = fx.probed("a.db", GENESIS_A, ProbeClose::Real).await?;
+    let start = start_gated(&fx, &gate, store).await?;
+    let ran = Arc::new(AtomicUsize::new(0));
+    fill_mailbox(&fx, GENESIS_A, &ran)?;
+    let mut drain = Box::pin(fx.drain());
+    assert!(
+        futures::poll!(&mut drain).is_pending(),
+        "the drain waits for the actor"
+    );
+    gate.release.notify_one();
+    let report = drain.await;
+    assert!(
+        matches!(&report, HostDrain::Finished(DrainReport { failures }) if failures.is_empty()),
+        "{report:?}"
+    );
+    tokio::time::timeout(BOUND, start).await???;
+    assert!(closed_already(&mut probe), "the store closed");
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "the stop came first");
+    assert_eq!(fx.host.running_count(), 0);
+    assert!(matches!(fx.next_event().await?, HostEvent::Started { .. }));
+    assert_eq!(
+        fx.next_event().await?,
+        HostEvent::StoppedByHost {
+            genesis_hash: GENESIS_A
+        }
+    );
+    Ok(())
+}
+
+/// A stop after the store's connection fence began the process's exit
+/// returns `StopFailed { step: Close }` with the lock held until the
+/// process exits: the close leaked the connection with its lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_after_the_fence_reports_stop_failed() -> TestResult {
+    let mut fx = Fixture::new(RecordingDomain::default()).await?;
+    fx.start("a.db", GENESIS_A).await??;
+    assert!(matches!(fx.next_event().await?, HostEvent::Started { .. }));
+    scp_sqlite_pools::fence_for_testing(fx.custody.fence())?;
+    let stopped = fx.host.dispatch_stop_context(GENESIS_A).await;
+    assert!(
+        matches!(
+            &stopped,
+            Err(HostError::StopFailed {
+                step: StopStep::Close,
+                error,
+                lock: StoreLock::HeldUntilProcessExit,
+            }) if matches!(**error, ContextStoreError::Connection(_))
+        ),
+        "{stopped:?}"
+    );
+    assert_eq!(
+        fx.next_event().await?,
+        HostEvent::StopFailed {
+            genesis_hash: GENESIS_A,
+            step: StopStep::Close,
+            lock: StoreLock::HeldUntilProcessExit,
+        }
+    );
+    assert_eq!(fx.host.running_count(), 0);
     Ok(())
 }
 
@@ -1550,5 +1640,121 @@ async fn stop_start_and_drain_during_a_respawn() -> TestResult {
     );
     assert_eq!(fx.host.crash_record_for_test(&GENESIS_A), None);
     assert_eq!(fx.host.running_count(), 0);
+    Ok(())
+}
+
+/// The next host event, waiting past the respawn bound on a paused clock.
+async fn event_past_the_respawn_bound(fx: &mut Fixture) -> Result<HostEvent, BoxError> {
+    Ok(tokio::time::timeout(RESPAWN_BOUND * 2, fx.events.recv()).await??)
+}
+
+/// The next probe a reopen took, waiting for the reopen to open its store.
+async fn next_reopened(reopen: &TestReopen<RecordingDomain>) -> Result<StoreProbe, BoxError> {
+    Ok(tokio::time::timeout(BOUND, async {
+        loop {
+            if let Some(probe) = reopen.take_probes().pop() {
+                return probe;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?)
+}
+
+/// A reopen that does not answer within the respawn bound is a failed
+/// respawn: it counts a crash and reports `RespawnFailed { poisoned: false
+/// }`, and the store the reopen opens late is ended.
+#[tokio::test(start_paused = true)]
+async fn a_hung_reopen_counts_as_a_failed_respawn() -> TestResult {
+    let mut fx = Fixture::new(RecordingDomain::default()).await?;
+    fx.start("a.db", GENESIS_A).await??;
+    assert!(matches!(fx.next_event().await?, HostEvent::Started { .. }));
+    let hold = fx.reopen.hold_next();
+    fx.crash(GENESIS_A).await?;
+    assert!(matches!(fx.next_event().await?, HostEvent::Crashed { .. }));
+    tokio::time::timeout(BOUND, hold.entered.notified()).await?;
+    let waited = tokio::time::Instant::now();
+    assert_eq!(
+        event_past_the_respawn_bound(&mut fx).await?,
+        HostEvent::RespawnFailed {
+            genesis_hash: GENESIS_A,
+            poisoned: false
+        }
+    );
+    assert!(waited.elapsed() >= RESPAWN_BOUND);
+    assert_eq!(fx.host.crash_record_for_test(&GENESIS_A), Some((2, false)));
+    assert_eq!(fx.host.running_count(), 0);
+
+    hold.release.notify_one();
+    let mut late = next_reopened(&fx.reopen).await?;
+    assert!(close_ran(&mut late).await?, "the late store was ended");
+    assert_eq!(
+        fx.domain.starts.load(Ordering::SeqCst),
+        1,
+        "no Resume start"
+    );
+    fx.assert_no_event();
+    Ok(())
+}
+
+/// A `Resume` start that does not answer within the respawn bound is a
+/// failed respawn: it counts a crash and reports `RespawnFailed { poisoned:
+/// false }`, and the late actor stops and ends its store once its start
+/// returns.
+#[tokio::test(start_paused = true)]
+async fn a_hung_resume_start_counts_as_a_failed_respawn() -> TestResult {
+    let gate = Arc::new(Gate::default());
+    let mut fx = Fixture::new(RecordingDomain {
+        resume_gate: Some(Arc::clone(&gate)),
+        ..RecordingDomain::default()
+    })
+    .await?;
+    fx.start("a.db", GENESIS_A).await??;
+    assert!(matches!(fx.next_event().await?, HostEvent::Started { .. }));
+    fx.crash(GENESIS_A).await?;
+    assert!(matches!(fx.next_event().await?, HostEvent::Crashed { .. }));
+    tokio::time::timeout(BOUND, gate.entered.notified()).await?;
+    let waited = tokio::time::Instant::now();
+    assert_eq!(
+        event_past_the_respawn_bound(&mut fx).await?,
+        HostEvent::RespawnFailed {
+            genesis_hash: GENESIS_A,
+            poisoned: false
+        }
+    );
+    assert!(waited.elapsed() >= RESPAWN_BOUND);
+    assert_eq!(fx.host.crash_record_for_test(&GENESIS_A), Some((2, false)));
+    assert_eq!(fx.host.running_count(), 0);
+
+    let mut late = next_reopened(&fx.reopen).await?;
+    gate.release.notify_one();
+    assert!(
+        close_ran(&mut late).await?,
+        "the late actor ended its store"
+    );
+    Ok(())
+}
+
+/// Dropping every outside handle to the host while a respawn's reopen
+/// waits drops the host: no respawn holds it. The store the reopen opens
+/// afterwards is ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropping_the_host_during_a_respawn_frees_it() -> TestResult {
+    let mut fx = Fixture::new(RecordingDomain::default()).await?;
+    fx.start("a.db", GENESIS_A).await??;
+    assert!(matches!(fx.next_event().await?, HostEvent::Started { .. }));
+    let hold = fx.reopen.hold_next();
+    fx.crash(GENESIS_A).await?;
+    assert!(matches!(fx.next_event().await?, HostEvent::Crashed { .. }));
+    tokio::time::timeout(BOUND, hold.entered.notified()).await?;
+
+    let Fixture { host, reopen, .. } = fx;
+    let weak = Arc::downgrade(&host);
+    drop(host);
+    assert!(weak.upgrade().is_none(), "the respawn holds no host");
+
+    hold.release.notify_one();
+    let mut late = next_reopened(&reopen).await?;
+    assert!(close_ran(&mut late).await?, "the reopened store was ended");
     Ok(())
 }

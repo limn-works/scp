@@ -651,6 +651,65 @@ async fn open_store_dropped_outside_a_runtime_drops_its_body_in_place() -> TestR
     Ok(())
 }
 
+/// A store dropped inside a runtime while the task of an operation whose
+/// future was dropped holds its body, after that task finished, drops the
+/// body on a blocking thread, not on the thread of the task that dropped it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn store_dropped_with_a_finished_operation_drops_its_body_off_the_task_thread() -> TestResult
+{
+    let dir = tempfile::tempdir()?;
+    let (_config, mut store) = probed_store(&dir).await?;
+    let mut probe = store.probe_for_test(ProbeClose::Real);
+    {
+        let mut put = Box::pin(store.put(ObjectKind::Chain, "entry/1", b"one"));
+        assert!(
+            futures::poll!(&mut put).is_pending(),
+            "the put waits for its task"
+        );
+    }
+    let task = store
+        .in_flight
+        .as_ref()
+        .ok_or("the put's task is in flight")?;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let task_thread = std::thread::current().id();
+    drop(store);
+    let dropped_on = tokio::time::timeout(std::time::Duration::from_secs(10), probe.dropped_on())
+        .await?
+        .ok_or("the body never dropped")?;
+    assert_ne!(dropped_on, task_thread);
+    Ok(())
+}
+
+/// Once the store's fence began the process's exit, `end` leaks the
+/// connection with its file lock and reports `NotClosed` with the lock held
+/// until the process exits; the probe reports that the close ran.
+#[tokio::test]
+async fn a_store_ended_after_the_fence_reports_the_lock_held() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (config, mut store) = probed_store(&dir).await?;
+    let mut probe = store.probe_for_test(ProbeClose::Real);
+    scp_sqlite_pools::fence_for_testing(&config.fence)?;
+    let end = store.end().await;
+    assert!(
+        matches!(
+            &end,
+            StoreEnd::NotClosed {
+                error: ContextStoreError::Connection(scp_sqlite_pools::PoolsError::ProcessExiting),
+                lock: StoreLock::HeldUntilProcessExit,
+            }
+        ),
+        "{end:?}"
+    );
+    assert!(probe.close_ran().await, "the close ran");
+    Ok(())
+}
+
 /// `end` of a store whose close succeeds reports `Closed`, and the probe
 /// reports that the close ran.
 #[tokio::test]
@@ -769,12 +828,15 @@ async fn failed_close_keeps_the_store() -> TestResult {
     store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
 
     let failed = store
-        .close_with(|_| {
-            Err(ContextStoreError::WalNotTruncated {
-                busy: 1,
-                log: 2,
-                checkpointed: 0,
-            })
+        .close_with(|body| {
+            sealed::Closing::Kept(
+                body,
+                ContextStoreError::WalNotTruncated {
+                    busy: 1,
+                    log: 2,
+                    checkpointed: 0,
+                },
+            )
         })
         .await;
     assert!(

@@ -3,8 +3,8 @@
 //! One tokio task per running context owns that context's
 //! [`RunningContextDeps`] (its open sealed store among them) and its
 //! [`RunningContextState`] by move, and takes commands from a bounded mailbox
-//! (ADR-049 Decision 1). It runs its start before it reads the mailbox, and
-//! returns an [`ActorExit`] that tells the context's watchdog how it ended; a
+//! (ADR-049 Decision 1) until its stop signal fires. It runs its start before
+//! it reads the mailbox, and returns an [`ActorExit`] that tells the context's watchdog how it ended; a
 //! panic reaches the watchdog as a `JoinError`. Every path that ends the
 //! actor ends its store through
 //! [`ContextSealedStorage::end`](super::ContextSealedStorage::end).
@@ -20,7 +20,7 @@ use super::commands::RunningContextCommand;
 use super::domain::{RunningContextDeps, RunningContextDomain, RunningContextState};
 use super::events::HostEvent;
 use super::{ContextStoreError, StopStep, StoreEnd, StoreLock};
-use crate::context::actor::handle::{REPLY_TIMEOUT, SEND_TIMEOUT};
+use crate::context::actor::handle::REPLY_TIMEOUT;
 use crate::context::supervisor::ACTOR_MAILBOX_CAPACITY;
 
 /// A running context's mailbox: [`ACTOR_MAILBOX_CAPACITY`] commands, the
@@ -58,11 +58,12 @@ pub(super) struct StopFailure {
 pub(super) enum ActorExit {
     /// The domain refused its start; the start's caller has the refusal.
     StartRefused,
-    /// It ran `Stop`, with this outcome.
+    /// Its stop signal fired; it flushed and ended its store, with this
+    /// outcome.
     Stopped(Result<(), StopFailure>),
-    /// Every handle to it dropped before a `Stop`; it flushed and ended its
-    /// store.
-    InboxClosed,
+    /// Its stop signal dropped unfired, with the registry entry that held
+    /// it; it flushed and ended its store.
+    Abandoned,
 }
 
 /// What the domain-facing part of an actor's run ended with, before the
@@ -73,10 +74,10 @@ enum Served<R> {
         refusal: R,
         reply: oneshot::Sender<Result<(), StartRefused<R>>>,
     },
-    /// `Stop` arrived; holds the flush's outcome.
+    /// The stop signal fired; holds the flush's outcome.
     Stop(Result<(), ContextStoreError>),
-    /// The inbox closed; holds the flush's outcome.
-    InboxClosed(Result<(), ContextStoreError>),
+    /// The stop signal dropped unfired; holds the flush's outcome.
+    Abandoned(Result<(), ContextStoreError>),
 }
 
 /// A running context's actor.
@@ -85,6 +86,9 @@ pub(super) struct RunningContextActor<D: RunningContextDomain> {
     deps: RunningContextDeps,
     state: RunningContextState,
     inbox: mpsc::Receiver<RunningContextCommand>,
+    /// Fires once a stop or the drain claims the context; dropped unfired
+    /// with every other handle to the actor.
+    stop: oneshot::Receiver<()>,
     events: broadcast::Sender<HostEvent>,
     /// Set once the start completed, for the watchdog, which reads it after
     /// the task ends, a panic included.
@@ -97,6 +101,7 @@ impl<D: RunningContextDomain> RunningContextActor<D> {
         deps: RunningContextDeps,
         state: RunningContextState,
         inbox: mpsc::Receiver<RunningContextCommand>,
+        stop: oneshot::Receiver<()>,
         events: broadcast::Sender<HostEvent>,
         started: Arc<AtomicBool>,
     ) -> Self {
@@ -105,13 +110,14 @@ impl<D: RunningContextDomain> RunningContextActor<D> {
             deps,
             state,
             inbox,
+            stop,
             events,
             started,
         }
     }
 
-    /// Runs `start`, then takes commands until `Stop` or a closed inbox, and
-    /// ends the store on each path.
+    /// Runs `start`, then takes commands until its stop signal fires or every
+    /// handle to it drops, and ends the store on each path.
     ///
     /// The domain's calls and the mailbox run inside `catch_unwind`, with
     /// the deps outside it. A panic there ends the store here, then resumes
@@ -124,6 +130,7 @@ impl<D: RunningContextDomain> RunningContextActor<D> {
             mut deps,
             mut state,
             mut inbox,
+            mut stop,
             events,
             started,
         } = self;
@@ -131,7 +138,10 @@ impl<D: RunningContextDomain> RunningContextActor<D> {
             domain.as_ref(),
             &mut deps,
             &mut state,
-            &mut inbox,
+            Signals {
+                inbox: &mut inbox,
+                stop: &mut stop,
+            },
             &events,
             &started,
             start,
@@ -147,7 +157,7 @@ impl<D: RunningContextDomain> RunningContextActor<D> {
             Ok(Served::Stop(flushed)) => {
                 ActorExit::Stopped(end_after_flush(deps, &state, flushed).await)
             }
-            Ok(Served::InboxClosed(flushed)) => {
+            Ok(Served::Abandoned(flushed)) => {
                 if let Err(failure) = end_after_flush(deps, &state, flushed).await {
                     tracing::error!(
                         genesis_hash = hex::encode(state.genesis_hash()),
@@ -157,7 +167,7 @@ impl<D: RunningContextDomain> RunningContextActor<D> {
                         "running context ended after its host dropped it, and its stop failed"
                     );
                 }
-                ActorExit::InboxClosed
+                ActorExit::Abandoned
             }
             Err(payload) => {
                 if let StoreEnd::NotClosed { error, lock } = deps.into_store().end().await {
@@ -174,7 +184,8 @@ impl<D: RunningContextDomain> RunningContextActor<D> {
     }
 }
 
-/// The domain's start, then the mailbox, until `Stop` or a closed inbox. A
+/// The domain's start, then the mailbox, until the stop signal fires or
+/// drops unfired. A
 /// started context reports [`HostEvent::Started`] before it answers the
 /// start; a reply whose receiver was dropped is discarded, because its
 /// caller cancelled the call and the start's effect stands.
@@ -182,7 +193,7 @@ async fn serve<D: RunningContextDomain>(
     domain: &D,
     deps: &mut RunningContextDeps,
     state: &mut RunningContextState,
-    inbox: &mut mpsc::Receiver<RunningContextCommand>,
+    signals: Signals<'_>,
     events: &broadcast::Sender<HostEvent>,
     started: &AtomicBool,
     start: PendingStart<D>,
@@ -196,29 +207,67 @@ async fn serve<D: RunningContextDomain>(
         genesis_hash: *state.genesis_hash(),
     });
     let _cancelled = reply.send(Ok(()));
-    let flushed_for_stop = until_stop(inbox).await;
+    let flushed_for_stop = signals.until_stop().await;
     let flushed = domain.flush(deps, state).await;
     if flushed_for_stop {
         Served::Stop(flushed)
     } else {
-        Served::InboxClosed(flushed)
+        Served::Abandoned(flushed)
     }
 }
 
-/// Waits for `Stop`, `true`, or a closed inbox, `false`. A test build first
-/// runs each test closure that arrives.
-async fn until_stop(inbox: &mut mpsc::Receiver<RunningContextCommand>) -> bool {
-    let command = inbox.recv().await;
-    #[cfg(test)]
-    let command = {
-        let mut command = command;
-        while let Some(RunningContextCommand::RunForTest(run)) = command {
-            run();
-            command = inbox.recv().await;
+/// What an actor waits on once it started: its mailbox and its stop signal.
+struct Signals<'a> {
+    inbox: &'a mut mpsc::Receiver<RunningContextCommand>,
+    stop: &'a mut oneshot::Receiver<()>,
+}
+
+/// What woke a started actor.
+enum Wake {
+    /// The stop signal fired.
+    Stop,
+    /// The stop signal dropped unfired: the registry entry that held it is
+    /// gone, with the host or after the actor's respawn failed.
+    Gone,
+    /// A command arrived.
+    Command(RunningContextCommand),
+}
+
+impl Signals<'_> {
+    /// The next wake. The stop signal is read first, so a stop is taken
+    /// ahead of any command queued in the mailbox. A closed mailbox ends
+    /// nothing: a production build keeps no sender, and the actor then waits
+    /// on its stop signal alone.
+    async fn wake(&mut self) -> Wake {
+        tokio::select! {
+            biased;
+            signal = &mut *self.stop => {
+                if signal.is_ok() { Wake::Stop } else { Wake::Gone }
+            }
+            Some(command) = self.inbox.recv() => Wake::Command(command),
+            // The stop branch stays enabled until it completes, so every
+            // branch is disabled only after a wake was returned.
+            else => Wake::Gone,
         }
-        command
-    };
-    matches!(command, Some(RunningContextCommand::Stop))
+    }
+
+    /// Waits for the stop signal, `true`, or for it to drop unfired,
+    /// `false`. A test build runs each test closure that arrives first.
+    async fn until_stop(mut self) -> bool {
+        let wake = self.wake().await;
+        #[cfg(test)]
+        let wake = {
+            let mut wake = wake;
+            while let Wake::Command(RunningContextCommand::RunForTest(run)) = wake {
+                run();
+                wake = self.wake().await;
+            }
+            wake
+        };
+        // No command remains: a test build ran its closures above, and a
+        // production build has no command.
+        matches!(wake, Wake::Stop)
+    }
 }
 
 /// Ends the store after a flush, whether or not the flush succeeded, and
@@ -257,16 +306,6 @@ async fn end_after_flush(
     }
 }
 
-/// Why a command did not reach the actor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Unsent {
-    /// The mailbox stayed full for [`SEND_TIMEOUT`]: nothing reached the
-    /// actor.
-    Full,
-    /// The inbox is closed: the actor has exited.
-    Closed,
-}
-
 /// Why no answer arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NoAnswer {
@@ -274,18 +313,6 @@ pub(super) enum NoAnswer {
     Late,
     /// Its sender dropped first: the task that owed it ended without it.
     Dropped,
-}
-
-/// Sends `command`, bounding the send by [`SEND_TIMEOUT`].
-pub(super) async fn send(
-    inbox: &mpsc::Sender<RunningContextCommand>,
-    command: RunningContextCommand,
-) -> Result<(), Unsent> {
-    match tokio::time::timeout(SEND_TIMEOUT, inbox.send(command)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(_closed)) => Err(Unsent::Closed),
-        Err(_elapsed) => Err(Unsent::Full),
-    }
 }
 
 /// Awaits `reply`, bounding the wait by [`REPLY_TIMEOUT`].
