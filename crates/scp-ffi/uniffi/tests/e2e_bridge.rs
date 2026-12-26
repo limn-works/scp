@@ -437,73 +437,58 @@ async fn context_join_accepts_none_spending_ucan_jwt() {
     assert_eq!(count, Some(2), "join with None spending UCAN must succeed");
 }
 
-/// C5 parity: `context_create` must thread `consequence_rules_json` and
-/// `allow_automatic_access_revocation` from the bridge `ContextParams` Record through
-/// to the stored `ContextParams` and fail closed when a `RevokeAccess` rule
-/// is declared without the matching opt-in flag.
+/// `context_create` refuses params that list a consequence rule, because a
+/// context's genesis `c` holds `[]` for `consequence_rules` (spec 05
+/// §5.12.3.5): one rule is refused with the creation error naming the count,
+/// and the same params with no rule create a context.
 #[tokio::test]
-async fn context_create_rejects_revoke_access_when_config_disallows() {
+async fn context_create_refuses_a_consequence_rule_and_accepts_none() {
     let scp = Scp::new_in_memory_for_test();
     let alice = scp
         .identity_create("in_memory".to_owned(), None)
         .await
         .unwrap();
 
-    let bad_rules = serde_json::json!([
-        {
-            "trigger": "MessageVelocity",
-            "action": { "Enforcement": { "RevokeAccess": {
-                "did": "did:dht:z6MkSubject",
-                "access": "Both"
-            } } },
-            "threshold": 5,
-            "window": { "secs": 60, "nanos": 0 }
-        }
-    ])
-    .to_string();
+    let revoke = serde_json::json!([{
+        "trigger": "MessageVelocity",
+        "action": { "Enforcement": { "RevokeAccess": {
+            "did": "did:dht:z6MkSubject",
+            "access": "Both"
+        } } },
+        "threshold": 5,
+        "window": { "secs": 3600, "nanos": 0 }
+    }]);
+    let suspend = serde_json::json!([{
+        "trigger": "MessageVelocity",
+        "action": { "Enforcement": "SuspendAccess" },
+        "threshold": 5,
+        "window": { "secs": 3600, "nanos": 0 }
+    }]);
+    // A RevokeAccess rule with its opt-in, and a SuspendAccess rule, which
+    // needs none: creation refuses each.
+    for (rules, opt_in) in [(revoke, true), (suspend, false)] {
+        let mut params = full_capability_params();
+        params.consequence_rules_json = Some(rules.to_string());
+        params.allow_automatic_access_revocation = opt_in;
+        let err = scp
+            .context_create(alice.clone(), params)
+            .await
+            .expect_err("a create that lists a consequence rule must be refused");
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("SCP-CTX-2002")
+                && msg
+                    .contains("consequence_rules invalid: 1 given; a context is created with none"),
+            "refusal names the code and the rule ({rules}): {msg}"
+        );
+    }
 
-    let mut params = default_encrypted_params();
-    params.consequence_rules_json = Some(bad_rules);
-    // allow_automatic_access_revocation false -> RevokeAccess refused.
-
-    let result = scp.context_create(alice, params).await;
-    assert!(
-        result.is_err(),
-        "RevokeAccess rule must be rejected when allow_automatic_access_revocation is false"
-    );
-}
-
-/// C5 parity: when the params opt in to
-/// `allow_automatic_access_revocation`, the same rule must be accepted and
-/// the context creation must succeed.
-#[tokio::test]
-async fn context_create_threads_consequence_rules_and_config() {
-    let scp = Scp::new_in_memory_for_test();
-    let alice = scp
-        .identity_create("in_memory".to_owned(), None)
-        .await
-        .unwrap();
-
-    let rules = serde_json::json!([
-        {
-            "trigger": "MessageVelocity",
-            "action": { "Enforcement": { "RevokeAccess": {
-                "did": "did:dht:z6MkSubject",
-                "access": "Both"
-            } } },
-            "threshold": 5,
-            "window": { "secs": 3600, "nanos": 0 }
-        }
-    ])
-    .to_string();
     let mut params = full_capability_params();
-    params.consequence_rules_json = Some(rules);
     params.allow_automatic_access_revocation = true;
-
     let handle = scp
         .context_create(alice, params)
         .await
-        .expect("context_create should succeed when config opts into RevokeAccess");
+        .expect("the same params with no consequence rule create a context");
     assert_eq!(handle.state().unwrap(), "active");
 }
 
