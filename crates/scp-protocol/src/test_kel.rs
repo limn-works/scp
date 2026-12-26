@@ -36,16 +36,6 @@ pub fn point(seed: u8) -> [u8; 33] {
     key(seed).public_key().to_compressed()
 }
 
-/// A key for `index` from a space wider than [`key`]'s 256 seeds: spec 25's
-/// seed-to-scalar rule over the seed `0xA5` followed by `index` big-endian,
-/// for a log that installs more keys than [`key`] names.
-#[must_use]
-pub fn wide_key(index: u32) -> P256SecretKey {
-    let mut seed = [0xA5; 32];
-    seed[28..].copy_from_slice(&index.to_be_bytes());
-    P256SecretKey::from_seed(SeedLabel::TestVectorKey, &seed)
-}
-
 /// One identity: its root key, the next key its standing commitment names
 /// when the builder knows it, its log, and the digest and snapshot of the
 /// log's last event.
