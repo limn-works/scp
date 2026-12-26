@@ -112,6 +112,12 @@ pub enum HeadRouteError {
     /// The opened blob breaks the carrier's form rule.
     #[error("opened blob: {0}")]
     Form(CarrierError),
+    /// The opened blob is a first blob (form 0x01) under the label of a kind
+    /// that has no chunked form: a head record, a divergence post, a founding
+    /// confirmation, a re-attestation post, a resubmission or a context
+    /// misconduct attestation (§5.16.7, "Join-time key").
+    #[error("a first blob under the label of a kind that travels in one blob")]
+    FirstBlobOfSingleBlobKind,
     /// The seal refused the blob before any label was tried, or failed to
     /// seal.
     #[error("seal: {0}")]
@@ -558,9 +564,12 @@ pub struct CloseNoticeConfig<'a> {
 ///                ‖ BE32(m) ‖ m × assignment
 /// ```
 ///
-/// The decoder runs none of §5.16.6 check 11, which RCTX-036 owns,
-/// including the comparison of `i`'s item hash with `e`. It holds
-/// `leaf_key` in a `Zeroizing` buffer, so it has no `Clone`, and its
+/// A sender builds one with [`CloseNotice::new`] and posts it. A reader gets
+/// one only from [`CloseNoticeCheck::check`], which takes the
+/// [`ReceivedCloseNotice`] read from a blob, so every notice a reader holds
+/// has passed the signer count of §5.16.6 check 11. The rest of check 11,
+/// the comparison of `i`'s item hash with `e` included, is RCTX-036's. It
+/// holds `leaf_key` in a `Zeroizing` buffer, so it has no `Clone`, and its
 /// `Debug` prints no key byte.
 pub struct CloseNotice {
     entry: ReceivedChainEntry,
@@ -600,19 +609,20 @@ impl CloseNotice {
         })
     }
 
-    /// Reads a close notice.
+    /// Reads a close notice. Only this crate reads one into a
+    /// `CloseNotice`; a caller reads it through [`ReceivedCloseNotice`].
     ///
     /// # Errors
     ///
-    /// [`HeadRouteError::Truncated`] naming the field the bytes end in;
-    /// [`HeadRouteError::EntryLength`] and [`HeadRouteError::Entry`] for
-    /// `e`; [`HeadRouteError::ItemTooLong`] for `len(i)` past
+    /// [`HeadRouteError::Truncated`] naming the field the bytes end in, `e`
+    /// included when `len(e)` runs past the bytes; [`HeadRouteError::Entry`]
+    /// for `e`; [`HeadRouteError::ItemTooLong`] for `len(i)` past
     /// `MAX_ITEM_BYTES`, before any item byte is read;
     /// [`HeadRouteError::TooManyAssignments`] for `m` past `MAX_OPERATORS`,
     /// before any assignment byte is read; [`HeadRouteError::Assignment`];
     /// [`HeadRouteError::AssignmentOrder`]; and
     /// [`HeadRouteError::TrailingBytes`].
-    pub fn decode(bytes: &[u8]) -> Result<Self, HeadRouteError> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, HeadRouteError> {
         let mut reader = Reader::new(bytes);
         let entry_len = reader
             .be32()
@@ -653,13 +663,15 @@ impl CloseNotice {
         })
     }
 
-    /// The notice's bytes.
+    /// The notice's bytes, in a wiping buffer, because they hold
+    /// `leaf_key`.
     #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
         let entry = self.entry.encode();
         let assignments = self.assignment_field();
-        let mut out =
-            Vec::with_capacity(4 + entry.len() + 4 + self.item.len() + 16 + 4 + assignments.len());
+        let mut out = Zeroizing::new(Vec::with_capacity(
+            4 + entry.len() + 4 + self.item.len() + 16 + 4 + assignments.len(),
+        ));
         write_entry(&mut out, &entry);
         // `new` and `decode` bound the item by `MAX_ITEM_BYTES`, which fits a `BE32`.
         out.extend_from_slice(
@@ -717,6 +729,61 @@ impl CloseNotice {
     #[must_use]
     pub fn assignments(&self) -> &[HostAssignment] {
         &self.assignments
+    }
+}
+
+/// A close notice read from a blob, in one blob or reassembled from chunks,
+/// before its signers are counted.
+///
+/// No caller outside this crate reads its fields. The one way from it to a
+/// [`CloseNotice`] is [`CloseNoticeCheck::check`], so the single-blob and the
+/// chunked path pass one signer count:
+///
+/// ```compile_fail,E0599
+/// use scp_protocol::context::head_route::ReceivedCloseNotice;
+/// fn key(notice: &ReceivedCloseNotice) -> &[u8; 16] {
+///     notice.leaf_key()
+/// }
+/// ```
+///
+/// ```
+/// use scp_protocol::context::head_route::{
+///     CloseNotice, CloseNoticeCheck, HeadRouteError, ReceivedCloseNotice,
+/// };
+/// fn key(check: &CloseNoticeCheck<'_>, notice: ReceivedCloseNotice) -> Result<[u8; 16], HeadRouteError> {
+///     let notice: CloseNotice = check.check(notice)?;
+///     Ok(*notice.leaf_key())
+/// }
+/// ```
+pub struct ReceivedCloseNotice(CloseNotice);
+
+impl std::fmt::Debug for ReceivedCloseNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReceivedCloseNotice")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReceivedCloseNotice {
+    /// Reads a close notice's bytes: the `R` a chunked read's
+    /// [`super::record_carrier::AuthorizedHead::finish`] returns. The
+    /// head-route reader reads a notice in one blob itself.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`CloseNotice`]'s decoder: [`HeadRouteError::Truncated`],
+    /// [`HeadRouteError::Entry`], [`HeadRouteError::ItemTooLong`],
+    /// [`HeadRouteError::TooManyAssignments`],
+    /// [`HeadRouteError::Assignment`], [`HeadRouteError::AssignmentOrder`]
+    /// and [`HeadRouteError::TrailingBytes`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, HeadRouteError> {
+        CloseNotice::decode(bytes).map(Self)
+    }
+
+    /// The notice's bytes, in a wiping buffer.
+    #[must_use]
+    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
+        self.0.encode()
     }
 }
 
@@ -795,13 +862,23 @@ pub struct CloseNoticeCheck<'a> {
 }
 
 impl CloseNoticeCheck<'_> {
-    /// Runs the check on `e` and the notice's assignments.
+    /// Counts a received notice's signers and, when they reach the
+    /// threshold, yields the notice: the one way a reader reaches a close
+    /// notice's fields (§5.16.6 check 11's signature part). A first blob's
+    /// `A` meets the same count through this check's [`HeadCheck`].
     ///
     /// # Errors
     ///
     /// [`HeadRouteError::OtherContext`], [`HeadRouteError::AssignmentOrder`]
     /// and [`HeadRouteError::BelowThreshold`].
-    pub(crate) fn check_signers(
+    pub fn check(&self, notice: ReceivedCloseNotice) -> Result<CloseNotice, HeadRouteError> {
+        let ReceivedCloseNotice(notice) = notice;
+        self.check_signers(notice.entry(), notice.assignments())?;
+        Ok(notice)
+    }
+
+    /// The one signer count, on `e` and the notice's assignments.
+    fn check_signers(
         &self,
         entry: &ReceivedChainEntry,
         assignments: &[HostAssignment],
@@ -931,8 +1008,9 @@ pub enum HeadRouteRecord {
     Divergence(DivergencePost),
     /// A founding confirmation, under `SCP-CONTEXT-FOUNDING-SEAL-V1`.
     Founding(FoundingConfirmation),
-    /// A close notice in one blob, under `SCP-CONTEXT-CLOSE-SEAL-V1`.
-    Close(CloseNotice),
+    /// A close notice in one blob, under `SCP-CONTEXT-CLOSE-SEAL-V1`, whose
+    /// signers [`CloseNoticeCheck::check`] counts.
+    Close(ReceivedCloseNotice),
     /// A close notice's first blob, under `SCP-CONTEXT-CLOSE-SEAL-V1`, which
     /// only `CarrierRead::CloseNotice` reads.
     CloseFirst(OpenedPost),
@@ -1007,16 +1085,14 @@ fn read_opened(
                 opened,
             )));
         }
-        (_, Form::First(_)) => {
-            return Err(HeadRouteError::Form(CarrierError::UnknownForm(0x01)));
-        }
+        (_, Form::First(_)) => return Err(HeadRouteError::FirstBlobOfSingleBlobKind),
         (_, Form::Single(record)) => record,
     };
     Ok(match label {
         SealLabel::Head => HeadRouteRecord::Head(HeadRecord::decode(genesis_hash, record)?),
         SealLabel::Divergence => HeadRouteRecord::Divergence(DivergencePost::decode(record)?),
         SealLabel::Founding => HeadRouteRecord::Founding(FoundingConfirmation::decode(record)?),
-        SealLabel::Close => HeadRouteRecord::Close(CloseNotice::decode(record)?),
+        SealLabel::Close => HeadRouteRecord::Close(ReceivedCloseNotice::decode(record)?),
         SealLabel::Reattest => HeadRouteRecord::Reattest(ReattestPost::decode(record)?),
         SealLabel::Resubmit => HeadRouteRecord::Resubmission(record.to_vec()),
         SealLabel::Misconduct => HeadRouteRecord::Misconduct(record.to_vec()),
@@ -1106,9 +1182,10 @@ impl<'a> HeadRouteSeal<'a> {
     /// [`HeadRouteError::NoLabelOpens`] and
     /// [`HeadRouteError::SeveralLabelsOpen`], each a blob the reader
     /// discards; [`HeadRouteError::Seal`] for bytes too short to be sealed;
-    /// [`HeadRouteError::Form`] for a plaintext that breaks the form rule,
-    /// a first blob of a kind that travels in one blob included; and the
-    /// kind's decoder's error.
+    /// [`HeadRouteError::Form`] for a plaintext that breaks the form rule;
+    /// [`HeadRouteError::FirstBlobOfSingleBlobKind`] for a first blob under
+    /// the label of a kind that travels in one blob; and the kind's
+    /// decoder's error.
     pub fn open_head_route_blob(&self, sealed: &[u8]) -> Result<HeadRouteRecord, HeadRouteError> {
         let (label, opened) = select_label(|label| self.0.open(label, sealed))?;
         read_opened(*self.genesis_hash(), label, opened)
@@ -1170,9 +1247,10 @@ impl sealed::SealBlobs for HeadRouteSeal<'_> {
         kind: CarrierKind,
         part: sealed::Part,
         sealed: &[u8],
-    ) -> Result<Vec<u8>, RecordSealError> {
+    ) -> Result<Zeroizing<Vec<u8>>, RecordSealError> {
         self.0
             .open(carried_label(kind, part)?, sealed)
+            .map(Zeroizing::new)
             .map_err(|_| RecordSealError)
     }
 }

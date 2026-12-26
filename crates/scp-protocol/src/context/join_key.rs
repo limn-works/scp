@@ -613,6 +613,22 @@ mod tests {
         Ok(())
     }
 
+    /// Spec 25 Vector 112's CLOSE-CHUNK seal key: the label a close notice
+    /// past one blob seals each chunk under, `SCP-CONTEXT-CLOSE-CHUNK-SEAL-V1`.
+    #[test]
+    fn close_chunk_seal_key_matches_vector_112() -> TestResult {
+        let k = seal_key(
+            &fixture_key(),
+            SealLabel::CloseChunk,
+            &fixture("close notice chunk seal salt"),
+        )?;
+        assert_eq!(
+            hex::encode(k.as_ref()),
+            "a5b4383147abe0ba3379d0239028edb734f1627bb5359039d7074b780d7501e2"
+        );
+        Ok(())
+    }
+
     #[test]
     fn open_rejects_wrong_label() -> TestResult {
         let key = fixture_key();

@@ -5103,6 +5103,11 @@ def emit_founding_region_and_close() -> dict:
     )
     salt = fixture_digest("close notice seal salt")
     seal_key = hkdf(join_key, salt, b"SCP-CONTEXT-CLOSE-SEAL-V1", 32)
+    # A notice past one blob seals each chunk under CLOSE-CHUNK; this pins
+    # that label's bytes with the fixed salt "close notice chunk seal salt".
+    chunk_seal_key = hkdf(
+        join_key, fixture_digest("close notice chunk seal salt"), b"SCP-CONTEXT-CLOSE-CHUNK-SEAL-V1", 32
+    )
     # The notice travels in one blob as `0x00 ‖ notice` (§5.16.7, "Records
     # larger than one blob").
     sealed = salt + aes_gcm_encrypt(seal_key, bytes(12), b"\x00" + notice, genesis_hash)
@@ -5158,6 +5163,7 @@ def emit_founding_region_and_close() -> dict:
     emit("vector_112.notice_len", len(notice))
     emit_hex("vector_112.notice_sha256", sha256(notice))
     emit_hex("vector_112.seal_key", seal_key)
+    emit_hex("vector_112.chunk_seal_key", chunk_seal_key)
     emit("vector_112.sealed_len", len(sealed))
     emit_hex("vector_112.sealed_sha256", sha256(sealed))
     return {"genesis_hash": genesis_hash, "entry": entry, "entry_digest_3": entry_digest_3}
@@ -5325,6 +5331,10 @@ def emit_join_key_and_carrier() -> None:
     se = b""
     bh = fixture_digest("carrier baseline hash form")
     head = length_prefixed(genesis_record, c, si, se, bh)
+    # The first blob's `A` is `tag`, `g`, `c`, `si`, `se`, `bh` (05-contexts.md
+    # §5.16.7, "Records larger than one blob"); `R` carries `tag` as its first
+    # byte, unprefixed.
+    a = length_prefixed(b"\x04", genesis_record, c, si, se, bh)
     record_len = MAX_RECORD_CHUNK_BYTES + 1
     v_fixed = 4 + (8 + 32) + (8 + 32) + 8
     filler = record_len - 1 - len(head) - 4 - v_fixed
@@ -5349,7 +5359,7 @@ def emit_join_key_and_carrier() -> None:
     ]
     manifest = u64(record_len) + u32(len(chunks)) + b"".join(sha256(s) for s in sealed_chunks)
     manifest_hash = sha256(b"SCP-RECORD-MANIFEST-V1:", manifest)
-    first = b"\x01" + u32(len(head)) + head + manifest
+    first = b"\x01" + u32(len(a)) + a + manifest
     sealed_first = join_key_seal(
         join_key, "EVIDENCE", genesis_hash, fixture_digest("carrier first blob salt"), first
     )
@@ -5359,7 +5369,7 @@ def emit_join_key_and_carrier() -> None:
     emit("vector_120.v_field_8_len", filler)
     emit("vector_120.record_len", record_len)
     emit_hex("vector_120.evidence_hash", sha256(b"SCP-CONTEXT-EVIDENCE-V1:", record))
-    emit("vector_120.len_a", len(head))
+    emit("vector_120.len_a", len(a))
     emit("vector_120.first_blob_len", len(first))
     emit_hex("vector_120.first_blob_sha256", sha256(first))
     emit_hex("vector_120.manifest", manifest)

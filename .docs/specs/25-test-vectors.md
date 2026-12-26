@@ -3334,7 +3334,7 @@ Baseline frame body: 3044 bytes, SHA-256
 
 ### Vector 112: a close notice
 
-Vector 111's context closes by its TTL close at chain position 3, the Commit after the founding Commit, sent in epoch 1 by the context leaf at leaf index 0. The item is not a Commit any member could merge: its two MLS-encrypted fields are fixed bytes, `encrypted_sender_data` the fixture "encrypted sender data" and the content ciphertext SHA-256(`SCP test vector private message ciphertext`) twice. `group_id` is SHA-256("SCP-MLS-GROUP-ID-V1:" ‖ `genesis_hash` ‖ `context_metadata_key`) over Vector 111's genesis record and `c` (`05-contexts.md` §5.16.2, "Start"), the governance-leaf key the first 16 bytes of SHA-256(`SCP test vector governance leaf key`) in place of the exporter output, and the block nonce the first 12 bytes of SHA-256(`SCP test vector governance leaf nonce`). The vector covers the governance block, the item, its chain entry, the notice, its seal, and check 11's replay: the generator opens the seal, reads `group_id` and `epoch` from the item, rebuilds the block's additional data, opens the block under the notice's key, checks the zero padding and the canonical body, finds exactly one `ContextExpired` leaf, and checks that a key with one bit changed fails the AEAD check. The notice travels in one blob, so it is sealed as `0x00 ‖ notice` (`05-contexts.md` §5.16.7, "Records larger than one blob"), and the replay reads the notice after that form byte. The seal's salt is the fixture "close notice seal salt". The block body and the chain entry are printed in full, so an implementation rebuilds the item from them and the fixtures.
+Vector 111's context closes by its TTL close at chain position 3, the Commit after the founding Commit, sent in epoch 1 by the context leaf at leaf index 0. The item is not a Commit any member could merge: its two MLS-encrypted fields are fixed bytes, `encrypted_sender_data` the fixture "encrypted sender data" and the content ciphertext SHA-256(`SCP test vector private message ciphertext`) twice. `group_id` is SHA-256("SCP-MLS-GROUP-ID-V1:" ‖ `genesis_hash` ‖ `context_metadata_key`) over Vector 111's genesis record and `c` (`05-contexts.md` §5.16.2, "Start"), the governance-leaf key the first 16 bytes of SHA-256(`SCP test vector governance leaf key`) in place of the exporter output, and the block nonce the first 12 bytes of SHA-256(`SCP test vector governance leaf nonce`). The vector covers the governance block, the item, its chain entry, the notice, its seal, and check 11's replay: the generator opens the seal, reads `group_id` and `epoch` from the item, rebuilds the block's additional data, opens the block under the notice's key, checks the zero padding and the canonical body, finds exactly one `ContextExpired` leaf, and checks that a key with one bit changed fails the AEAD check. The notice travels in one blob, so it is sealed as `0x00 ‖ notice` (`05-contexts.md` §5.16.7, "Records larger than one blob"), and the replay reads the notice after that form byte. The seal's salt is the fixture "close notice seal salt". A notice longer than one blob seals each chunk under CLOSE-CHUNK (`SCP-CONTEXT-CLOSE-CHUNK-SEAL-V1`); the vector pins that label with its seal key under the salt fixture "close notice chunk seal salt". The block body and the chain entry are printed in full, so an implementation rebuilds the item from them and the fixtures.
 
 A vector built from the Rust implementation must cover what this one cannot: a TTL-close Commit of a group its context leaf founded, processed by a second member, with the governance-leaf key taken from that group's MLS exporter before the merge and the notice built from that member's state; and the founding Commit's item at position 2, whose `entry_digest_2` replaces Vector 103's fixture.
 
@@ -3375,6 +3375,8 @@ notice: 33841 bytes, SHA-256
   0x48bdc9bd1f60576241d74248a085f7b5153235a6048b88bd7cded9994131c121
 seal key:
   0xc9647da5d8394e33a8a24f86346978596cba87393925ae47f11b14fb3c9eb195
+CLOSE-CHUNK seal key:
+  0xa5b4383147abe0ba3379d0239028edb734f1627bb5359039d7074b780d7501e2
 sealed notice 0x00 ‖ notice: 33890 bytes, SHA-256
   0xf0d56f06a6653304d8f59cd79a0a5f7685e7929a0210fd6da41ce57a6f9a5137
 ```
@@ -3500,7 +3502,7 @@ join_key_seal (113 bytes):
 
 ### Vector 120: founding evidence one byte past one chunk
 
-The record `R` is founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) of 261121 bytes, `MAX_RECORD_CHUNK_BYTES` + 1. Its `g` is Vector 101's genesis record and its `c` is the `c` Vector 111 prints. `si` and `bh` are the fixtures "carrier start item" and "carrier baseline hash form", and `se` is empty, which the second condition allows; a non-empty `se` is a `chain_entry` that a reader decodes. `v` holds field 1, the fixture "carrier governance state", field 7, the fixture "carrier host assignments", and field 8, 258241 bytes of 0x6f. `A` is BE32-length-prefixed `g`, `c`, `si`, `se` and `bh`, 2783 bytes. `R` is longer than `MAX_RECORD_CHUNK_BYTES`, so it travels as a first blob and splits into two chunks of 261,120 bytes and 1 byte. Each chunk is sealed under the EVIDENCE-CHUNK seal (`SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1`) and the first blob under the EVIDENCE seal, each with a fixed salt: the fixtures "carrier chunk 0 salt", "carrier chunk 1 salt" and "carrier first blob salt".
+The record `R` is founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) of 261121 bytes, `MAX_RECORD_CHUNK_BYTES` + 1. Its `g` is Vector 101's genesis record and its `c` is the `c` Vector 111 prints. `si` and `bh` are the fixtures "carrier start item" and "carrier baseline hash form", and `se` is empty, which the second condition allows; a non-empty `se` is a `chain_entry` that a reader decodes. `v` holds field 1, the fixture "carrier governance state", field 7, the fixture "carrier host assignments", and field 8, 258241 bytes of 0x6f. `A` is BE32-length-prefixed `tag` (the one byte 0x04), `g`, `c`, `si`, `se` and `bh`, 2788 bytes (`05-contexts.md` §5.16.7, "Records larger than one blob"). `R` is longer than `MAX_RECORD_CHUNK_BYTES`, so it travels as a first blob and splits into two chunks of 261,120 bytes and 1 byte. Each chunk is sealed under the EVIDENCE-CHUNK seal (`SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1`) and the first blob under the EVIDENCE seal, each with a fixed salt: the fixtures "carrier chunk 0 salt", "carrier chunk 1 salt" and "carrier first blob salt".
 
 ```
 genesis record (g, 446 bytes):
@@ -3526,10 +3528,10 @@ sealed chunk 0: 261168 bytes, SHA-256
   0xa3725f533e826ae474b25ea2eb857d62c5e1cf64882be93a1056c0eb62b9ac11
 sealed chunk 1: 49 bytes, SHA-256
   0x20578162ed575b928071a0600de4a91220d2df42058d97bffb1e91a865e4ef34
-first blob 0x01 ‖ BE32(len A) ‖ A ‖ manifest: 2864 bytes, SHA-256
-  0xdf23c0cfb532cdc13c1ca9b4ad86ef9634c230d9b566598b0be915c4e8b17af4
-sealed first blob: 2912 bytes, SHA-256
-  0xe154588b7c6276ba5f1f9b5466110170e7a20196ad7d938b4857d58d9d4fec33
+first blob 0x01 ‖ BE32(len A) ‖ A ‖ manifest: 2869 bytes, SHA-256
+  0x8077cfb48b4f5c7dd31b4f698d7f06223f8007de11411642fe42b7b713aebf40
+sealed first blob: 2917 bytes, SHA-256
+  0x43011c96daa9b581a7ca73922ccc777cbaf7ddd54d8a74d70e03dc286ec88ffd
 ```
 
 ### Vector 121: a head record and a divergence post

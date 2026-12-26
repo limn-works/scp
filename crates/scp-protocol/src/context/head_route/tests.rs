@@ -531,9 +531,9 @@ fn close_notice_round_trips_and_exposes_parts() -> TestResult {
     let assignments = vec![fake_assignment(0x10), fake_assignment(0x20)];
     let notice = notice_with(entry.clone(), b"closing commit item", assignments.clone())?;
     let bytes = notice.encode();
-    assert_eq!(
-        bytes,
-        notice_bytes(&entry.encode(), b"closing commit item", 2, &assignments)
+    assert!(
+        *bytes == notice_bytes(&entry.encode(), b"closing commit item", 2, &assignments),
+        "the notice's bytes differ from the layout"
     );
     let decoded = CloseNotice::decode(&bytes)?;
     assert_eq!(decoded.entry(), &entry);
@@ -541,7 +541,7 @@ fn close_notice_round_trips_and_exposes_parts() -> TestResult {
     assert!(decoded.leaf_key() == &LEAF_KEY, "leaf_key differs");
     assert_eq!(decoded.sender_leaf_index(), 4);
     assert_eq!(decoded.assignments(), &assignments[..]);
-    assert_eq!(decoded.encode(), bytes);
+    assert!(decoded.encode() == bytes, "the re-encoded notice differs");
     Ok(())
 }
 
@@ -759,11 +759,14 @@ fn close_notice_chunked_round_trips() -> TestResult {
         assert!(seal.open_under(SealLabel::CloseChunk, &chunk.blob).is_ok());
     }
     let check = close.check();
+    let HeadRouteRecord::CloseFirst(post) = seal.open_head_route_blob(&first_blob)? else {
+        return Err("a close notice's first blob read as another kind".into());
+    };
     let ReadPost::First(first) = (CarrierRead::CloseNotice {
         check: &check,
         seal: &seal,
     })
-    .read(&first_blob)?
+    .read_opened_post(post)?
     else {
         return Err("a first blob read as a single blob".into());
     };
@@ -774,8 +777,9 @@ fn close_notice_chunked_round_trips() -> TestResult {
         head.accept_chunk(index, &chunk.blob)?;
     }
     let record = head.finish()?;
-    assert_eq!(record, notice.encode());
-    assert_eq!(CloseNotice::decode(&record)?.item(), &item[..]);
+    assert!(record == notice.encode(), "the reassembled notice differs");
+    let checked = check.check(ReceivedCloseNotice::decode(&record)?)?;
+    assert_eq!(checked.item(), &item[..]);
 
     // A notice of one blob posts as `0x00 ‖ R` under CLOSE.
     let small = notice_with(notice.entry().clone(), b"item", close.assignments.clone())?;
@@ -787,20 +791,18 @@ fn close_notice_chunked_round_trips() -> TestResult {
     else {
         return Err("a small notice was chunked".into());
     };
-    let ReadPost::Single(read) = (CarrierRead::CloseNotice {
-        check: &check,
-        seal: &seal,
-    })
-    .read(&blob)?
-    else {
-        return Err("a single blob read as a first blob".into());
+    let HeadRouteRecord::Close(received) = seal.open_head_route_blob(&blob)? else {
+        return Err("a close notice read as another kind".into());
     };
-    assert_eq!(read, small.encode());
+    let read = check.check(received)?;
+    assert!(read.encode() == small.encode(), "the read notice differs");
     Ok(())
 }
 
-/// A first blob whose `A` names another `e` than the reassembled notice's
-/// holds no record: `finish` compares each field of `A` with `R`'s.
+/// A first blob whose `A` differs from the reassembled notice's in one field
+/// holds no record: `finish` compares each field of `A` with `R`'s, `e`
+/// (field 0) and the assignment field (field 1), and refuses the first that
+/// differs; an `A` equal to `R`'s fields passes.
 #[test]
 fn close_notice_finish_compares_a_with_r() -> TestResult {
     use crate::context::record_carrier::{CarrierError, CarrierKind, post_record, testing};
@@ -809,27 +811,38 @@ fn close_notice_finish_compares_a_with_r() -> TestResult {
         &vec![0x5a; MAX_RECORD_CHUNK_BYTES + 1_000],
         vec![fake_assignment(0x10)],
     )?;
+    let entry_field = notice.entry().encode();
+    let assignment_field = notice.assignment_field();
     let other_entry = entry(genesis(), 10, 2)?.encode();
+    let other_assignments =
+        notice_with(notice.entry().clone(), b"item", vec![fake_assignment(0x20)])?
+            .assignment_field();
     let key = fixture_key();
     let seal = HeadRouteSeal::new(&key, genesis());
-    for (entry_field, refusal) in [
-        (other_entry.as_slice(), Some(CarrierError::FieldMismatch(0))),
-        (&notice.entry().encode()[..], None),
+    for (head, refusal) in [
+        (
+            [&other_entry[..], &assignment_field[..]],
+            Some(CarrierError::FieldMismatch(0)),
+        ),
+        (
+            [&entry_field[..], &other_assignments[..]],
+            Some(CarrierError::FieldMismatch(1)),
+        ),
+        ([&entry_field[..], &assignment_field[..]], None),
     ] {
-        let PostedRecord::Chunked { first_blob, chunks } = post_record(
-            CarrierKind::CloseNotice,
-            &notice.encode(),
-            &[entry_field, &notice.assignment_field()],
-            &seal,
-        )?
+        let PostedRecord::Chunked { first_blob, chunks } =
+            post_record(CarrierKind::CloseNotice, &notice.encode(), &head, &seal)?
         else {
             return Err("a notice past one blob was posted whole".into());
+        };
+        let HeadRouteRecord::CloseFirst(post) = seal.open_head_route_blob(&first_blob)? else {
+            return Err("a close notice's first blob read as another kind".into());
         };
         let ReadPost::First(first) = (CarrierRead::CloseNotice {
             check: &testing::PassingCheck,
             seal: &seal,
         })
-        .read(&first_blob)?
+        .read_opened_post(post)?
         else {
             return Err("a first blob read as a single blob".into());
         };
@@ -992,6 +1005,50 @@ fn reattest_post_opens_only_under_its_label() -> TestResult {
     Ok(())
 }
 
+/// A signature by an operator outside the reader's operator set is not
+/// counted, though its signer has a state the reader holds and an
+/// assignment the notice carries: with it the count would reach the
+/// threshold of 2, without it the count is 1.
+#[test]
+fn close_notice_head_check_refuses_signer_outside_operator_set() -> TestResult {
+    let mut operators = [
+        TestOperator::new(0x81)?,
+        TestOperator::new(0x91)?,
+        TestOperator::new(0xa1)?,
+    ];
+    operators.sort_by(|a, b| a.operator().as_bytes().cmp(b.operator().as_bytes()));
+    let [inside, outside] = [&operators[0], &operators[2]];
+    let other = &operators[1];
+    let set = OperatorSet::new(2, &[inside.operator(), other.operator()], inside.operator())?;
+    let states = OperatorStates::new(vec![inside.state()?, other.state()?, outside.state()?])?;
+    let check = CloseNoticeCheck {
+        genesis_hash: genesis(),
+        operator_set: &set,
+        operator_states: &states,
+    };
+    let signed = signed_entry(genesis(), &[inside, outside])?;
+    let assignments = vec![
+        inside.assignment(&genesis(), 1)?,
+        outside.assignment(&genesis(), 1)?,
+    ];
+    assert_eq!(
+        check.check_signers(&signed, &assignments),
+        Err(HeadRouteError::BelowThreshold {
+            counted: 1,
+            threshold: 2
+        })
+    );
+    // The positive control: the second operator of the set signs in the
+    // outsider's place.
+    let signed = signed_entry(genesis(), &[inside, other])?;
+    let assignments = vec![
+        inside.assignment(&genesis(), 1)?,
+        other.assignment(&genesis(), 1)?,
+    ];
+    check.check_signers(&signed, &assignments)?;
+    Ok(())
+}
+
 /// One blob of each kind, posted through its `CarrierRecord` variant (or
 /// sealed under its label for the two kinds this part posts no entry for),
 /// returns its kind from the reader.
@@ -1054,7 +1111,10 @@ fn head_route_blob_opens_under_its_one_label() -> TestResult {
     assert_eq!(read_head, &head);
     assert_eq!(read_divergence, &divergence);
     assert_eq!(read_confirmation, &confirmation);
-    assert_eq!(read_notice.encode(), notice.encode());
+    assert!(
+        read_notice.encode() == notice.encode(),
+        "the read notice differs"
+    );
     assert_eq!(read_reattest, &reattest);
     assert_eq!(read_resubmission, b"resubmission");
     assert_eq!(read_misconduct, b"attestation");
@@ -1195,8 +1255,111 @@ fn head_route_blob_opening_under_two_labels_discarded() {
     assert_eq!(tried, HEAD_ROUTE_LABELS);
 }
 
-/// A first blob under a label whose kind travels in one blob is refused by
-/// the form rule (ruling S10 (a)).
+/// GCM's field product: blocks as big-endian `u128`, bit 0 of the block the
+/// top bit (NIST SP 800-38D §6.3).
+fn gf_mul(x: u128, y: u128) -> u128 {
+    let mut z = 0u128;
+    let mut v = y;
+    for i in 0..128 {
+        if (x >> (127 - i)) & 1 == 1 {
+            z ^= v;
+        }
+        v = if v & 1 == 1 {
+            (v >> 1) ^ (0xe1 << 120)
+        } else {
+            v >> 1
+        };
+    }
+    z
+}
+
+/// `x^(2^128 - 2)`, the inverse of a non-zero `x`.
+fn gf_inv(x: u128) -> u128 {
+    let mut r = 1u128 << 127;
+    for bit in (0..128).rev() {
+        r = gf_mul(r, r);
+        if bit != 0 {
+            r = gf_mul(r, x);
+        }
+    }
+    r
+}
+
+/// For the AES-256 key a head-route seal derives under `label` from the
+/// salt `salt`: `H` = AES(0^128) and `E(J0)` = AES(0^96 ‖ BE32(1)).
+fn gcm_subkeys(label: SealLabel, salt: &[u8; 32]) -> TestResult<(u128, u128)> {
+    use aes::Aes256;
+    use aes::cipher::generic_array::GenericArray;
+    use aes::cipher::{BlockEncrypt, KeyInit};
+    use hkdf::Hkdf;
+    let mut k = zeroize::Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(Some(salt), &fixture("join key"))
+        .expand(label.as_bytes(), k.as_mut())
+        .map_err(|_| "HKDF expand")?;
+    let cipher = Aes256::new(GenericArray::from_slice(k.as_ref()));
+    let mut h = GenericArray::from([0u8; 16]);
+    cipher.encrypt_block(&mut h);
+    let mut j0 = [0u8; 16];
+    j0[15] = 1;
+    let mut ej0 = GenericArray::from(j0);
+    cipher.encrypt_block(&mut ej0);
+    Ok((
+        u128::from_be_bytes(h.into()),
+        u128::from_be_bytes(ej0.into()),
+    ))
+}
+
+/// One blob that AES-256-GCM, which commits to no key, opens under both the
+/// HEAD and the CLOSE seal: a one-block ciphertext `X` solved so the two
+/// keys' tags agree. With `aad` = `genesis_hash` (blocks `A1`, `A2`) and the
+/// length block `L`, each key's tag is `A1·H⁴ ⊕ A2·H³ ⊕ X·H² ⊕ L·H ⊕
+/// E(J0)`, so `X = (A1(H1⁴⊕H2⁴) ⊕ A2(H1³⊕H2³) ⊕ L(H1⊕H2) ⊕ E1 ⊕ E2) /
+/// (H1⊕H2)²`. Both openings are checked first, so the blob is one a
+/// two-label reader would read; the head-route reader, the one public read
+/// of a blob at a head route, holds no record for it.
+#[test]
+fn head_route_blob_opening_under_two_real_seals_holds_no_record() -> TestResult {
+    let genesis_hash = genesis();
+    let salt = fixture("two-label collision salt");
+    let (h1, e1) = gcm_subkeys(SealLabel::Head, &salt)?;
+    let (h2, e2) = gcm_subkeys(SealLabel::Close, &salt)?;
+    let a1 = u128::from_be_bytes(genesis_hash[..16].try_into()?);
+    let a2 = u128::from_be_bytes(genesis_hash[16..].try_into()?);
+    let l = (256u128 << 64) | 128;
+    let pow = |h: u128, n: u32| (1..n).fold(h, |acc, _| gf_mul(acc, h));
+    let rhs = gf_mul(a1, pow(h1, 4) ^ pow(h2, 4))
+        ^ gf_mul(a2, pow(h1, 3) ^ pow(h2, 3))
+        ^ gf_mul(l, h1 ^ h2)
+        ^ e1
+        ^ e2;
+    let x = gf_mul(rhs, gf_inv(gf_mul(h1 ^ h2, h1 ^ h2)));
+    let tag = gf_mul(a1, pow(h1, 4))
+        ^ gf_mul(a2, pow(h1, 3))
+        ^ gf_mul(x, pow(h1, 2))
+        ^ gf_mul(l, h1)
+        ^ e1;
+    let mut blob = salt.to_vec();
+    blob.extend_from_slice(&x.to_be_bytes());
+    blob.extend_from_slice(&tag.to_be_bytes());
+    let key = fixture_key();
+    let seal = HeadRouteSeal::new(&key, genesis_hash);
+    assert!(
+        seal.open_under(SealLabel::Head, &blob).is_ok(),
+        "HEAD opens"
+    );
+    assert!(
+        seal.open_under(SealLabel::Close, &blob).is_ok(),
+        "CLOSE opens"
+    );
+    assert_eq!(
+        seal.open_head_route_blob(&blob).err(),
+        Some(HeadRouteError::SeveralLabelsOpen)
+    );
+    Ok(())
+}
+
+/// A first blob under a label whose kind travels in one blob is refused with
+/// the error that names it (ruling S10 (a)).
 #[test]
 fn head_route_first_blob_of_single_kind_refused() -> TestResult {
     let key = fixture_key();
@@ -1207,7 +1370,7 @@ fn head_route_first_blob_of_single_kind_refused() -> TestResult {
     assert_eq!(
         seal.open_head_route_blob(&seal.seal_under(SealLabel::Head, &first)?)
             .err(),
-        Some(HeadRouteError::Form(CarrierError::UnknownForm(0x01)))
+        Some(HeadRouteError::FirstBlobOfSingleBlobKind)
     );
     let mut single = vec![0x00];
     single.extend_from_slice(&record);
@@ -1220,11 +1383,23 @@ fn head_route_first_blob_of_single_kind_refused() -> TestResult {
             .err(),
         Some(HeadRouteError::Form(CarrierError::Empty))
     );
-    assert_eq!(
-        seal.open_head_route_blob(&seal.seal_under(SealLabel::Divergence, &[0x02])?)
-            .err(),
-        Some(HeadRouteError::Form(CarrierError::UnknownForm(0x02)))
-    );
+    Ok(())
+}
+
+/// `UnknownForm` names only a form byte the form rule does not define: 0x02
+/// under any label, a single-blob kind's or a chunked kind's.
+#[test]
+fn head_route_undefined_form_byte_refused() -> TestResult {
+    let key = fixture_key();
+    let seal = HeadRouteSeal::new(&key, genesis());
+    for label in [SealLabel::Divergence, SealLabel::Close, SealLabel::Evidence] {
+        assert_eq!(
+            seal.open_head_route_blob(&seal.seal_under(label, &[0x02, 0x00])?)
+                .err(),
+            Some(HeadRouteError::Form(CarrierError::UnknownForm(0x02))),
+            "{label:?}"
+        );
+    }
     Ok(())
 }
 

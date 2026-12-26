@@ -9,20 +9,26 @@
 //! The first byte picks the decoder; the rest is its input. Selectors 0 to
 //! 4 run `HeadRecord::decode` under Vector 101's `genesis_hash`,
 //! `DivergencePost::decode`, `FoundingConfirmation::decode`,
-//! `CloseNotice::decode` and `ReattestPost::decode`. Selector 5 runs
+//! `ReceivedCloseNotice::decode` and `ReattestPost::decode`. Selector 5 runs
 //! `HeadRouteSeal::open_head_route_blob` under the fixture join key and
 //! Vector 101's `genesis_hash`, so Vector 121's sealed blobs open.
 //!
 //! I1: no input panics a decoder or the reader. Decode-encode identity:
-//! every input a decoder accepts re-encodes to itself, and every record the
-//! reader returns re-encodes to the `R` it opened to.
+//! every input a decoder accepts re-encodes to itself. Reader round trip: a
+//! head record, divergence post, founding confirmation or re-attestation
+//! post that a decoder accepts or the reader returns, posted through its
+//! `CarrierRecord` row under the same seal, reads back from
+//! `open_head_route_blob` as the same record. A close notice the reader
+//! returns re-encodes to bytes that decode to it again; it is not re-posted,
+//! because only its signer check yields the `CloseNotice` a post takes.
 
 use libfuzzer_sys::fuzz_target;
 use scp_protocol::context::head_route::{
-    CloseNotice, DivergencePost, FoundingConfirmation, HeadRecord, HeadRouteRecord,
-    HeadRouteSeal, ReattestPost,
+    DivergencePost, FoundingConfirmation, HeadRecord, HeadRouteRecord, HeadRouteSeal,
+    ReattestPost, ReceivedCloseNotice,
 };
 use scp_protocol::context::join_key::JoinKey;
+use scp_protocol::context::record_carrier::{CarrierRecord, PostedRecord};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -42,31 +48,53 @@ fn join_key() -> JoinKey {
     JoinKey::restore(Zeroizing::new(bytes), &hash).unwrap()
 }
 
-fn read_blob(sealed: &[u8]) {
-    let key = join_key();
-    let seal = HeadRouteSeal::new(&key, GENESIS_HASH);
-    let Ok(record) = seal.open_head_route_blob(sealed) else {
-        return;
+/// `record` posted under `seal` and read back by the head-route reader.
+fn reread(seal: &HeadRouteSeal<'_>, record: CarrierRecord<'_>) -> HeadRouteRecord {
+    let PostedRecord::Single { blob } = record.post().unwrap() else {
+        panic!("a single-blob record was chunked");
     };
+    seal.open_head_route_blob(&blob).unwrap()
+}
+
+/// Asserts the reader round trip of a record the reader can return.
+fn assert_reread(seal: &HeadRouteSeal<'_>, record: &HeadRouteRecord) {
     match record {
         HeadRouteRecord::Head(head) => {
-            assert_eq!(HeadRecord::decode(GENESIS_HASH, &head.encode()).unwrap(), head);
+            let HeadRouteRecord::Head(read) =
+                reread(seal, CarrierRecord::HeadRecord { record: head, seal })
+            else {
+                panic!("a head record read back as another kind");
+            };
+            assert_eq!(&read, head);
         }
         HeadRouteRecord::Divergence(post) => {
-            assert_eq!(DivergencePost::decode(&post.encode()).unwrap(), post);
+            let HeadRouteRecord::Divergence(read) =
+                reread(seal, CarrierRecord::DivergencePost { post, seal })
+            else {
+                panic!("a divergence post read back as another kind");
+            };
+            assert_eq!(&read, post);
         }
         HeadRouteRecord::Founding(confirmation) => {
-            assert_eq!(
-                FoundingConfirmation::decode(&confirmation.encode()).unwrap(),
-                confirmation
-            );
+            let HeadRouteRecord::Founding(read) =
+                reread(seal, CarrierRecord::FoundingConfirmation { confirmation, seal })
+            else {
+                panic!("a founding confirmation read back as another kind");
+            };
+            assert_eq!(&read, confirmation);
+        }
+        HeadRouteRecord::Reattest(post) => {
+            let HeadRouteRecord::Reattest(read) =
+                reread(seal, CarrierRecord::ReattestPost { post, seal })
+            else {
+                panic!("a re-attestation post read back as another kind");
+            };
+            assert_eq!(&read, post);
         }
         HeadRouteRecord::Close(notice) => {
             let bytes = notice.encode();
-            assert_eq!(CloseNotice::decode(&bytes).unwrap().encode(), bytes);
-        }
-        HeadRouteRecord::Reattest(post) => {
-            assert_eq!(ReattestPost::decode(&post.encode()).unwrap(), post);
+            let again = ReceivedCloseNotice::decode(&bytes).unwrap().encode();
+            assert!(again == bytes, "a read close notice does not re-encode");
         }
         HeadRouteRecord::Resubmission(_)
         | HeadRouteRecord::Misconduct(_)
@@ -79,32 +107,42 @@ fuzz_target!(|data: &[u8]| {
     let Some((&selector, input)) = data.split_first() else {
         return;
     };
+    let key = join_key();
+    let seal = HeadRouteSeal::new(&key, GENESIS_HASH);
     match selector % 6 {
         0 => {
             if let Ok(record) = HeadRecord::decode(GENESIS_HASH, input) {
                 assert_eq!(record.encode(), input);
+                assert_reread(&seal, &HeadRouteRecord::Head(record));
             }
         }
         1 => {
             if let Ok(post) = DivergencePost::decode(input) {
                 assert_eq!(post.encode(), input);
+                assert_reread(&seal, &HeadRouteRecord::Divergence(post));
             }
         }
         2 => {
             if let Ok(confirmation) = FoundingConfirmation::decode(input) {
                 assert_eq!(confirmation.encode(), input);
+                assert_reread(&seal, &HeadRouteRecord::Founding(confirmation));
             }
         }
         3 => {
-            if let Ok(notice) = CloseNotice::decode(input) {
-                assert_eq!(notice.encode(), input);
+            if let Ok(notice) = ReceivedCloseNotice::decode(input) {
+                assert!(*notice.encode() == *input, "a close notice does not re-encode");
             }
         }
         4 => {
             if let Ok(post) = ReattestPost::decode(input) {
                 assert_eq!(post.encode(), input);
+                assert_reread(&seal, &HeadRouteRecord::Reattest(post));
             }
         }
-        _ => read_blob(input),
+        _ => {
+            if let Ok(record) = seal.open_head_route_blob(input) {
+                assert_reread(&seal, &record);
+            }
+        }
     }
 });

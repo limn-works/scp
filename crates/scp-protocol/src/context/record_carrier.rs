@@ -23,7 +23,9 @@
 
 use sha2::{Digest, Sha256};
 
-use super::evidence::{EvidenceError, FoundingEvidence, founding_head_fields};
+use zeroize::Zeroizing;
+
+use super::evidence::{EvidenceError, FOUNDING_TAG, FoundingEvidence, founding_head_fields};
 use super::head_route::{
     CloseNotice, DivergencePost, FoundingConfirmation, HeadRecord, HeadRouteSeal, ReattestPost,
     close_notice_head_fields,
@@ -63,11 +65,11 @@ const SINGLE_FORM: u8 = 0x00;
 const FIRST_BLOB_FORM: u8 = 0x01;
 
 /// The kinds of record this carrier posts larger than one blob (§5.16.7
-/// table). Drop and observation evidence (tags 0x02 and 0x03) are RCTX-010's.
+/// table). Drop and observation evidence (tags 0x02 and 0x03) are RCTX-013's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CarrierKind {
     /// Founding evidence, `09-security-model.md` §9.9.3 step 1, tag 0x04.
-    /// `A` is `g`, `c`, `si`, `se`, `bh`.
+    /// `A` is `tag`, `g`, `c`, `si`, `se`, `bh`.
     FoundingEvidence,
     /// An invitation bundle (§5.12.3.1). `A` is `genesis_record`, the chain
     /// entry of `add_entry`, `address_record`, `metadata_snapshot.structural`.
@@ -82,7 +84,7 @@ impl CarrierKind {
     #[must_use]
     pub const fn head_field_count(self) -> usize {
         match self {
-            Self::FoundingEvidence => 5,
+            Self::FoundingEvidence => 6,
             Self::InvitationBundle => 4,
             Self::CloseNotice => 2,
         }
@@ -137,6 +139,8 @@ pub struct HeadRefusal;
 /// can implement them, and only this crate can call a seal, because
 /// [`sealed::Token`] has no constructor outside it.
 pub(crate) mod sealed {
+    use zeroize::Zeroizing;
+
     use super::{CarrierKind, HeadRefusal, RecordSealError};
 
     /// The proof that a seal call comes from this crate.
@@ -170,14 +174,15 @@ pub(crate) mod sealed {
             plaintext: &[u8],
         ) -> Result<Vec<u8>, RecordSealError>;
 
-        /// Opens one sealed blob.
+        /// Opens one sealed blob. The plaintext comes back in a wiping
+        /// buffer, because a close notice's holds its `leaf_key`.
         fn open(
             &self,
             token: Token,
             kind: CarrierKind,
             part: Part,
             sealed: &[u8],
-        ) -> Result<Vec<u8>, RecordSealError>;
+        ) -> Result<Zeroizing<Vec<u8>>, RecordSealError>;
     }
 
     /// Runs one record kind's check on `A`.
@@ -210,8 +215,8 @@ use sealed::{Part, TOKEN};
 ///         Ok(pt.to_vec())
 ///     }
 ///     fn open(&self, _: Token, _: CarrierKind, _: Part, sealed: &[u8])
-///         -> Result<Vec<u8>, RecordSealError> {
-///         Ok(sealed.to_vec())
+///         -> Result<zeroize::Zeroizing<Vec<u8>>, RecordSealError> {
+///         Ok(zeroize::Zeroizing::new(sealed.to_vec()))
 ///     }
 /// }
 /// impl RecordSeal<FoundingEvidenceKind> for Plaintext {}
@@ -276,13 +281,18 @@ pub enum CarrierError {
     /// The opened blob holds no form byte.
     #[error("opened blob is empty")]
     Empty,
-    /// The form byte is neither 0x00 nor 0x01.
+    /// The form byte is neither 0x00 nor 0x01, the two forms §5.16.7
+    /// defines.
     #[error("opened blob has form {0:#04x}, neither 0x00 nor 0x01")]
     UnknownForm(u8),
     /// A single-blob post carries an `R` longer than
     /// [`MAX_RECORD_CHUNK_BYTES`].
     #[error("single-blob record of {0} bytes is longer than MAX_RECORD_CHUNK_BYTES")]
     SingleTooLarge(usize),
+    /// `A`'s `tag` field is not the one byte of its kind's evidence tag,
+    /// 0x04 for founding evidence (§5.16.7, "Records larger than one blob").
+    #[error("A's tag is not its kind's evidence tag")]
+    TagMismatch,
     /// `A` does not hold exactly the kind's fields.
     #[error("A holds {found} fields where its kind names {expected}")]
     WrongFieldCount {
@@ -408,10 +418,11 @@ pub(crate) fn read_form(opened: &[u8]) -> Result<Form<'_>, CarrierError> {
     }
 }
 
-/// `0x00 ‖ R`, a record's single-blob form before its seal.
+/// `0x00 ‖ R`, a record's single-blob form before its seal, in a wiping
+/// buffer, because a close notice's `R` holds its `leaf_key`.
 #[must_use]
-fn encode_single(record: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + record.len());
+fn encode_single(record: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(1 + record.len()));
     out.push(SINGLE_FORM);
     out.extend_from_slice(record);
     out
@@ -494,8 +505,8 @@ pub enum CarrierRecord<'a> {
     /// Founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04),
     /// posted at the old context's head route.
     FoundingEvidence {
-        /// The evidence: `R` is its encoding, `A` its `g`, `c`, `si`, `se`
-        /// and `bh`.
+        /// The evidence: `R` is its encoding, `A` its `tag`, `g`, `c`,
+        /// `si`, `se` and `bh`.
         evidence: &'a FoundingEvidence,
         /// The old context's evidence seal.
         seal: &'a dyn RecordSeal<FoundingEvidenceKind>,
@@ -684,25 +695,27 @@ pub(crate) fn post_record(
     })
 }
 
-/// A read of a record kind's route: the kind, named once, with the check,
-/// the consent and the seal that kind needs.
+/// A read of a record kind found at a head route, founding evidence or a
+/// close notice: the kind, named once, with the check and the seal that kind
+/// needs.
 ///
-/// The reader keeps this value for the whole read, so every blob of one
-/// record opens under one seal and the first blob's `A` meets its own
-/// kind's check. A seal or a check of another kind does not compile in a
-/// variant:
+/// The reader keeps this value for the whole read, so every chunk of one
+/// record opens under one seal and the first blob's `A` meets its own kind's
+/// check. A seal or a check of another kind does not compile in a variant,
+/// and an invitation bundle, which a head route never holds, has its own
+/// read, [`InvitationBundleRead`]:
 ///
 /// ```compile_fail,E0277
 /// use scp_protocol::context::head_route::HeadRouteSeal;
 /// use scp_protocol::context::record_carrier::{
-///     CarrierRead, ConsentCheck, HeadCheck, InvitationBundleKind,
+///     ConsentCheck, HeadCheck, InvitationBundleKind, InvitationBundleRead,
 /// };
 /// fn bundle<'a>(
 ///     check: &'a dyn HeadCheck<InvitationBundleKind>,
 ///     consent: &'a dyn ConsentCheck,
 ///     seal: &'a HeadRouteSeal<'a>,
-/// ) -> CarrierRead<'a> {
-///     CarrierRead::InvitationBundle { check, consent, seal }
+/// ) -> InvitationBundleRead<'a> {
+///     InvitationBundleRead { check, consent, seal }
 /// }
 /// ```
 ///
@@ -716,29 +729,33 @@ pub(crate) fn post_record(
 ///     CarrierRead::FoundingEvidence { check, seal }
 /// }
 /// ```
+///
+/// It reads only an [`OpenedPost`], the blob
+/// [`HeadRouteSeal::open_head_route_blob`] opened under exactly one of the
+/// eight head-route labels (§5.16.7, "Join-time key"), so no read of these
+/// kinds opens a blob under its own label alone. No method takes the sealed
+/// bytes:
+///
+/// ```compile_fail,E0599
+/// use scp_protocol::context::record_carrier::{CarrierError, CarrierRead, ReadPost};
+/// fn read<'a>(read: CarrierRead<'a>, sealed: &[u8]) -> Result<ReadPost<'a>, CarrierError> {
+///     read.read(sealed)
+/// }
+/// ```
 #[derive(Clone, Copy)]
 pub enum CarrierRead<'a> {
     /// Founding evidence at an old context's head route.
     FoundingEvidence {
         /// Founding evidence's check on `A`.
         check: &'a dyn HeadCheck<FoundingEvidenceKind>,
-        /// The old context's evidence seal.
+        /// The old context's evidence seal, which opens its chunks.
         seal: &'a dyn RecordSeal<FoundingEvidenceKind>,
-    },
-    /// An invitation bundle at an invitee's invitations route.
-    InvitationBundle {
-        /// The bundle's check on `A`.
-        check: &'a dyn HeadCheck<InvitationBundleKind>,
-        /// The invitee's consent check.
-        consent: &'a dyn ConsentCheck,
-        /// The bundle's seal to the invitee.
-        seal: &'a dyn RecordSeal<InvitationBundleKind>,
     },
     /// A close notice at a context's head route.
     CloseNotice {
         /// A close notice's check on `A`.
         check: &'a dyn HeadCheck<CloseNoticeKind>,
-        /// The context's head-route seal.
+        /// The context's head-route seal, which opens its chunks.
         seal: &'a dyn RecordSeal<CloseNoticeKind>,
     },
 }
@@ -755,37 +772,13 @@ impl<'a> CarrierRead<'a> {
     pub const fn kind(&self) -> CarrierKind {
         match self {
             Self::FoundingEvidence { .. } => CarrierKind::FoundingEvidence,
-            Self::InvitationBundle { .. } => CarrierKind::InvitationBundle,
             Self::CloseNotice { .. } => CarrierKind::CloseNotice,
         }
     }
 
-    fn seal(&self) -> &'a dyn sealed::SealBlobs {
-        match *self {
-            Self::FoundingEvidence { seal, .. } => seal,
-            Self::InvitationBundle { seal, .. } => seal,
-            Self::CloseNotice { seal, .. } => seal,
-        }
-    }
-
-    /// Opens a blob from the record's route under the kind's seal and reads
-    /// it.
-    ///
-    /// # Errors
-    ///
-    /// [`CarrierError::Open`] for a blob that does not open, and otherwise
-    /// the [`CarrierError`] of the first rule the opened bytes break.
-    pub fn read(self, sealed: &[u8]) -> Result<ReadPost<'a>, CarrierError> {
-        let opened = self
-            .seal()
-            .open(TOKEN, self.kind(), Part::Route, sealed)
-            .map_err(|RecordSealError| CarrierError::Open)?;
-        self.read_opened(&opened)
-    }
-
     /// Reads a blob the head-route reader opened
     /// ([`HeadRouteSeal::open_head_route_blob`]), so a blob at a head route
-    /// opens once.
+    /// opens once, under the one label that opens it.
     ///
     /// # Errors
     ///
@@ -800,15 +793,70 @@ impl<'a> CarrierRead<'a> {
                 read: self.kind(),
             });
         }
-        self.read_opened(&opened)
+        read_opened(ReadOf::HeadRoute(self), &opened)
     }
+}
 
-    /// Reads an opened blob.
-    fn read_opened(self, opened: &[u8]) -> Result<ReadPost<'a>, CarrierError> {
-        match read_form(opened)? {
-            Form::Single(record) => Ok(ReadPost::Single(record.to_vec())),
-            Form::First(after_form) => FirstBlob::parse(self, after_form).map(ReadPost::First),
+/// A read of an invitation bundle at an invitee's invitations route
+/// (§5.12.3.1), which opens under the bundle's own seal and never at a head
+/// route.
+#[derive(Clone, Copy)]
+pub struct InvitationBundleRead<'a> {
+    /// The bundle's check on `A`.
+    pub check: &'a dyn HeadCheck<InvitationBundleKind>,
+    /// The invitee's consent check.
+    pub consent: &'a dyn ConsentCheck,
+    /// The bundle's seal to the invitee.
+    pub seal: &'a dyn RecordSeal<InvitationBundleKind>,
+}
+
+impl std::fmt::Debug for InvitationBundleRead<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("InvitationBundleRead")
+    }
+}
+
+impl<'a> InvitationBundleRead<'a> {
+    /// Opens a blob from the bundle's route under the bundle's seal and
+    /// reads it.
+    ///
+    /// # Errors
+    ///
+    /// [`CarrierError::Open`] for a blob that does not open, and otherwise
+    /// the [`CarrierError`] of the first rule the opened bytes break.
+    pub fn read(self, sealed: &[u8]) -> Result<ReadPost<'a>, CarrierError> {
+        let opened = self
+            .seal
+            .open(TOKEN, CarrierKind::InvitationBundle, Part::Route, sealed)
+            .map_err(|RecordSealError| CarrierError::Open)?;
+        read_opened(ReadOf::InvitationBundle, &opened)
+    }
+}
+
+/// The read a first blob was parsed under.
+#[derive(Debug, Clone, Copy)]
+enum ReadOf<'a> {
+    /// A kind found at a head route.
+    HeadRoute(CarrierRead<'a>),
+    /// An invitation bundle, whose first blob `authorize` refuses until its
+    /// seal and check exist (RCTX-013), so the read keeps no check.
+    InvitationBundle,
+}
+
+impl ReadOf<'_> {
+    const fn kind(&self) -> CarrierKind {
+        match self {
+            Self::HeadRoute(read) => read.kind(),
+            Self::InvitationBundle => CarrierKind::InvitationBundle,
         }
+    }
+}
+
+/// Reads an opened blob under `read`.
+fn read_opened<'a>(read: ReadOf<'a>, opened: &[u8]) -> Result<ReadPost<'a>, CarrierError> {
+    match read_form(opened)? {
+        Form::Single(record) => Ok(ReadPost::Single(Zeroizing::new(record.to_vec()))),
+        Form::First(after_form) => FirstBlob::parse(read, after_form).map(ReadPost::First),
     }
 }
 
@@ -836,12 +884,12 @@ impl<'a> CarrierRead<'a> {
 /// ```
 pub struct OpenedPost {
     kind: CarrierKind,
-    opened: zeroize::Zeroizing<Vec<u8>>,
+    opened: Zeroizing<Vec<u8>>,
 }
 
 impl OpenedPost {
     /// The opened blob of `kind`, form byte included.
-    pub(crate) const fn new(kind: CarrierKind, opened: zeroize::Zeroizing<Vec<u8>>) -> Self {
+    pub(crate) const fn new(kind: CarrierKind, opened: Zeroizing<Vec<u8>>) -> Self {
         Self { kind, opened }
     }
 
@@ -861,20 +909,33 @@ impl std::fmt::Debug for OpenedPost {
     }
 }
 
-/// What a blob at a record's route holds.
-#[derive(Debug)]
+/// What a blob at a record's route holds. Its `Debug` prints a single
+/// record's length and no byte of it, since a close notice's `R` holds
+/// `leaf_key`.
 pub enum ReadPost<'a> {
-    /// The whole record `R`, posted in one blob.
-    Single(Vec<u8>),
+    /// The whole record `R`, posted in one blob, in a wiping buffer.
+    Single(Zeroizing<Vec<u8>>),
     /// A first blob; its chunks follow once its head is authorized.
     First(FirstBlob<'a>),
+}
+
+impl std::fmt::Debug for ReadPost<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Single(record) => f
+                .debug_struct("Single")
+                .field("len", &record.len())
+                .finish(),
+            Self::First(first) => f.debug_tuple("First").field(first).finish(),
+        }
+    }
 }
 
 /// A parsed first blob. It exposes `A` and the record's length, and no chunk
 /// route.
 #[derive(Debug)]
 pub struct FirstBlob<'a> {
-    read: CarrierRead<'a>,
+    read: ReadOf<'a>,
     head_fields: Vec<Vec<u8>>,
     manifest: Manifest,
     manifest_hash: [u8; 32],
@@ -887,7 +948,7 @@ impl<'a> FirstBlob<'a> {
     /// # Errors
     ///
     /// The [`CarrierError`] of the first rule the bytes break.
-    fn parse(read: CarrierRead<'a>, after_form: &[u8]) -> Result<Self, CarrierError> {
+    fn parse(read: ReadOf<'a>, after_form: &[u8]) -> Result<Self, CarrierError> {
         let kind = read.kind();
         let mut reader = Reader::new(after_form);
         let head_len = reader.be32().ok_or(CarrierError::Truncated)?;
@@ -897,6 +958,11 @@ impl<'a> FirstBlob<'a> {
             .ok_or_else(|| CarrierError::HeadTooLarge(u64::from(head_len)))?;
         let head = reader.take(head_len).ok_or(CarrierError::Truncated)?;
         let head_fields = split_head(kind, head)?;
+        // Founding evidence's row reads `tag` first and refuses any tag but
+        // 0x04 before any chunk (§5.16.7, "Records larger than one blob").
+        if kind == CarrierKind::FoundingEvidence && head_fields[0] != [FOUNDING_TAG] {
+            return Err(CarrierError::TagMismatch);
+        }
         let manifest = reader.rest();
         let record_len = reader.be64().ok_or(CarrierError::Truncated)?;
         let k = reader.be32().ok_or(CarrierError::Truncated)?;
@@ -988,13 +1054,13 @@ impl<'a> FirstBlob<'a> {
     /// bundle, before its check or the invitee's consent runs.
     pub fn authorize(self) -> Result<AuthorizedHead<'a>, CarrierError> {
         let seal: &'a dyn sealed::SealBlobs = match self.read {
-            CarrierRead::FoundingEvidence { check, seal } => {
+            ReadOf::HeadRoute(CarrierRead::FoundingEvidence { check, seal }) => {
                 check
                     .check(&self.head_fields)
                     .map_err(|HeadRefusal| CarrierError::HeadCheckFailed)?;
                 seal
             }
-            CarrierRead::CloseNotice { check, seal } => {
+            ReadOf::HeadRoute(CarrierRead::CloseNotice { check, seal }) => {
                 check
                     .check(&self.head_fields)
                     .map_err(|HeadRefusal| CarrierError::HeadCheckFailed)?;
@@ -1004,7 +1070,7 @@ impl<'a> FirstBlob<'a> {
             // (§5.12.3.1) and its check on `A` are built by the part that
             // builds the bundle. Until then a bundle is refused here, before
             // its check, the invitee's consent, or any chunk route.
-            CarrierRead::InvitationBundle { .. } => {
+            ReadOf::InvitationBundle => {
                 return Err(CarrierError::InvitationBundleRefused);
             }
         };
@@ -1032,14 +1098,15 @@ pub struct ChunkProgress {
 /// A first blob whose `A` passed its kind's check.
 ///
 /// Only this type names chunk routes and accepts chunks, and it opens each chunk under
-/// the seal its first blob was read under.
+/// the seal its first blob was read under. It holds each opened chunk in a
+/// wiping buffer.
 pub struct AuthorizedHead<'a> {
     kind: CarrierKind,
     seal: &'a dyn sealed::SealBlobs,
     head_fields: Vec<Vec<u8>>,
     manifest: Manifest,
     manifest_hash: [u8; 32],
-    chunks: Vec<Option<Vec<u8>>>,
+    chunks: Vec<Option<Zeroizing<Vec<u8>>>>,
 }
 
 impl std::fmt::Debug for AuthorizedHead<'_> {
@@ -1126,10 +1193,11 @@ impl AuthorizedHead<'_> {
 
     /// Reassembles `R` and compares its fields with `A`'s.
     ///
-    /// It concatenates the `k` chunks in order into `R`, reads `R`'s fields
-    /// as its kind names them (founding evidence's `g`, `c`, `si`, `se` and
-    /// `bh`; a close notice's `e` and `BE32(m) ‖ m × assignment`), and
-    /// compares each with the same field of `A`.
+    /// It concatenates the `k` chunks in order into `R`, in a wiping buffer,
+    /// reads `R`'s fields as its kind names them (founding evidence's
+    /// `tag`, `g`, `c`, `si`, `se` and `bh`; a close notice's `e` and
+    /// `BE32(m) ‖ m × assignment`), and compares each with the same field of
+    /// `A`.
     ///
     /// # Errors
     ///
@@ -1139,7 +1207,7 @@ impl AuthorizedHead<'_> {
     /// not founding evidence, [`CarrierError::NotCloseNotice`] when a close
     /// notice's `R` does not frame as one, and
     /// [`CarrierError::FieldMismatch`] when a field differs.
-    pub fn finish(self) -> Result<Vec<u8>, CarrierError> {
+    pub fn finish(self) -> Result<Zeroizing<Vec<u8>>, CarrierError> {
         let progress = self.progress();
         if progress.held != progress.total {
             return Err(CarrierError::MissingChunks {
@@ -1150,9 +1218,9 @@ impl AuthorizedHead<'_> {
         // `len(R)` is reserved once, bounded by the kind in `parse`, and each
         // chunk is dropped once copied, so `R` is never held twice.
         let record_len = self.manifest.record_len;
-        let mut record = Vec::with_capacity(
+        let mut record = Zeroizing::new(Vec::with_capacity(
             usize::try_from(record_len).map_err(|_| CarrierError::RecordTooLarge(record_len))?,
-        );
+        ));
         for chunk in self.chunks.into_iter().flatten() {
             record.extend_from_slice(&chunk);
         }
@@ -1195,9 +1263,11 @@ fn compare_head(from_record: &[&[u8]], head_fields: &[Vec<u8>]) -> Result<(), Ca
 /// (`scripts/check-shipped-feature-graph.sh`).
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
+    use zeroize::Zeroizing;
+
     use super::{
         CarrierKind, CloseNoticeKind, FoundingEvidenceKind, HeadCheck, HeadRefusal,
-        InvitationBundleKind, RecordSeal, RecordSealError, sealed,
+        InvitationBundleKind, OpenedPost, RecordSeal, RecordSealError, sealed,
     };
 
     /// A seal whose blob is its plaintext, so a test can place any bytes on
@@ -1222,9 +1292,17 @@ pub mod testing {
             _: CarrierKind,
             _: sealed::Part,
             sealed: &[u8],
-        ) -> Result<Vec<u8>, RecordSealError> {
-            Ok(sealed.to_vec())
+        ) -> Result<Zeroizing<Vec<u8>>, RecordSealError> {
+            Ok(Zeroizing::new(sealed.to_vec()))
         }
+    }
+
+    /// The [`OpenedPost`] of `kind` that a [`PlainSeal`] blob stands for:
+    /// the blob is its own plaintext, so a test or fuzz target reads any
+    /// bytes as a post that opened under `kind`'s label.
+    #[must_use]
+    pub fn plain_opened_post(kind: CarrierKind, blob: &[u8]) -> OpenedPost {
+        OpenedPost::new(kind, Zeroizing::new(blob.to_vec()))
     }
 
     impl RecordSeal<FoundingEvidenceKind> for PlainSeal {}
@@ -1275,10 +1353,10 @@ mod tests {
 
     use zeroize::Zeroizing;
 
-    use super::testing::{PassingCheck, PlainSeal};
+    use super::testing::{PassingCheck, PlainSeal, plain_opened_post};
     use super::*;
     use crate::context::evidence::{Evidence, FoundingCondition, FoundingEvidenceFields};
-    use crate::context::head_route::carried_label;
+    use crate::context::head_route::{HeadRouteError, HeadRouteRecord, carried_label};
     use crate::context::join_key::{JoinKey, JoinKeySeal};
     use crate::context::test_fixtures::{
         fixture, fixture_key, spec_block, vector_101_genesis_hash,
@@ -1308,19 +1386,53 @@ mod tests {
     /// blob is its plaintext.
     fn read_plain(kind: CarrierKind, opened: &[u8]) -> Result<ReadPost<'static>, CarrierError> {
         match kind {
-            CarrierKind::FoundingEvidence => evidence_read(&PlainSeal).read(opened),
-            CarrierKind::InvitationBundle => CarrierRead::InvitationBundle {
+            CarrierKind::FoundingEvidence => read_plain_post(evidence_read(&PlainSeal), opened),
+            CarrierKind::InvitationBundle => InvitationBundleRead {
                 check: &PassingCheck,
                 consent: &Consenting,
                 seal: &PlainSeal,
             }
             .read(opened),
-            CarrierKind::CloseNotice => CarrierRead::CloseNotice {
-                check: &PassingCheck,
-                seal: &PlainSeal,
-            }
-            .read(opened),
+            CarrierKind::CloseNotice => read_plain_post(
+                CarrierRead::CloseNotice {
+                    check: &PassingCheck,
+                    seal: &PlainSeal,
+                },
+                opened,
+            ),
         }
+    }
+
+    /// Reads `blob`, posted under a seal whose blob is its plaintext, as
+    /// the post the head-route reader opened for `read`'s kind.
+    fn read_plain_post<'a>(
+        read: CarrierRead<'a>,
+        blob: &[u8],
+    ) -> Result<ReadPost<'a>, CarrierError> {
+        read.read_opened_post(plain_opened_post(read.kind(), blob))
+    }
+
+    /// Reads `blob`, sealed at the head route of `seal`, as a reader does:
+    /// the head-route reader opens it under exactly one label, and `read`
+    /// reads the opened post.
+    fn read_sealed<'a>(
+        read: CarrierRead<'a>,
+        seal: &HeadRouteSeal<'_>,
+        blob: &[u8],
+    ) -> TestResult<ReadPost<'a>> {
+        let (HeadRouteRecord::Evidence(post) | HeadRouteRecord::CloseFirst(post)) =
+            seal.open_head_route_blob(blob)?
+        else {
+            return Err("the blob read as a record the carrier does not read".into());
+        };
+        Ok(read.read_opened_post(post)?)
+    }
+
+    /// Founding evidence's `A`: its tag, then [`evidence_head`]'s fields.
+    fn tagged_head() -> Vec<Vec<u8>> {
+        let mut head = vec![vec![FOUNDING_TAG]];
+        head.extend(evidence_head());
+        head
     }
 
     /// A consent check that accepts every bundle.
@@ -1408,7 +1520,7 @@ mod tests {
         else {
             return Err("a record past one blob was posted whole".into());
         };
-        let ReadPost::First(first) = read.read(&first_blob)? else {
+        let ReadPost::First(first) = read_plain_post(read, &first_blob)? else {
             return Err("first blob read as a single blob".into());
         };
         Ok((first, chunks))
@@ -1432,8 +1544,8 @@ mod tests {
         assert_eq!(opened[0], 0x00);
         assert_eq!(opened[1..], record[..]);
         assert!(matches!(
-            evidence_read(&seal).read(&blob)?,
-            ReadPost::Single(read) if read == record
+            read_sealed(evidence_read(&seal), &seal, &blob)?,
+            ReadPost::Single(read) if *read == record
         ));
         Ok(())
     }
@@ -1441,8 +1553,13 @@ mod tests {
     #[test]
     fn first_blob_round_trips() -> TestResult {
         for kind in ALL_KINDS {
+            // Founding evidence's first field is its tag, which the read
+            // checks.
             let fields: Vec<Vec<u8>> = (0..kind.head_field_count())
-                .map(|i| vec![0x61 + u8::try_from(i).unwrap_or(0); i + 1])
+                .map(|i| match (kind, i) {
+                    (CarrierKind::FoundingEvidence, 0) => vec![FOUNDING_TAG],
+                    _ => vec![0x61 + u8::try_from(i).unwrap_or(0); i + 1],
+                })
                 .collect();
             let field_refs: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
             let record = vec![0x72; 2 * MAX_RECORD_CHUNK_BYTES + 5];
@@ -1484,11 +1601,13 @@ mod tests {
         out
     }
 
-    /// `A` of `count` one-byte fields.
+    /// `A` of `count` one-byte fields, the first 0x04, founding evidence's
+    /// tag, so a first blob of founding evidence passes its tag check.
     fn head_of(count: usize) -> Vec<u8> {
         let mut out = Vec::new();
-        for _ in 0..count {
-            out.extend_from_slice(&[0, 0, 0, 1, 0x66]);
+        for index in 0..count {
+            let byte = if index == 0 { FOUNDING_TAG } else { 0x66 };
+            out.extend_from_slice(&[0, 0, 0, 1, byte]);
         }
         out
     }
@@ -1506,21 +1625,21 @@ mod tests {
     fn first_blob_accepts_the_shortest_chunked_record() -> TestResult {
         let ReadPost::First(first) = read_plain(
             CarrierKind::FoundingEvidence,
-            &first_blob_bytes(&head_of(5), TWO_CHUNKS, 2, 2),
+            &first_blob_bytes(&head_of(6), TWO_CHUNKS, 2, 2),
         )?
         else {
             return Err("first blob read as a single blob".into());
         };
         assert_eq!(first.chunk_count(), 2);
-        assert_eq!(first.head_fields().len(), 5);
+        assert_eq!(first.head_fields().len(), 6);
         Ok(())
     }
 
     #[test]
     fn first_blob_rejects_a_wrong_field_count() {
         for (kind, count) in [
-            (CarrierKind::FoundingEvidence, 4),
-            (CarrierKind::FoundingEvidence, 6),
+            (CarrierKind::FoundingEvidence, 5),
+            (CarrierKind::FoundingEvidence, 7),
             (CarrierKind::InvitationBundle, 5),
             (CarrierKind::CloseNotice, 1),
             (CarrierKind::CloseNotice, 3),
@@ -1538,10 +1657,10 @@ mod tests {
 
     #[test]
     fn first_blob_rejects_bytes_that_end_early() {
-        let mut bytes = first_blob_bytes(&head_of(5), TWO_CHUNKS, 2, 2);
+        let mut bytes = first_blob_bytes(&head_of(6), TWO_CHUNKS, 2, 2);
         bytes.pop();
         assert_eq!(evidence_refusal(&bytes), Some(CarrierError::Truncated));
-        let mut field_cut = head_of(5);
+        let mut field_cut = head_of(6);
         field_cut.pop();
         assert_eq!(
             evidence_refusal(&first_blob_bytes(&field_cut, TWO_CHUNKS, 2, 2)),
@@ -1551,7 +1670,7 @@ mod tests {
 
     #[test]
     fn first_blob_rejects_bytes_after_the_manifest() {
-        let mut bytes = first_blob_bytes(&head_of(5), TWO_CHUNKS, 2, 2);
+        let mut bytes = first_blob_bytes(&head_of(6), TWO_CHUNKS, 2, 2);
         bytes.push(0);
         assert_eq!(
             evidence_refusal(&bytes),
@@ -1589,10 +1708,10 @@ mod tests {
         }
     }
 
-    /// A head of `len` bytes, five fields: four one-byte fields and a fifth
-    /// that fills the rest.
+    /// A head of `len` bytes, six fields: five one-byte fields, the tag
+    /// first, and a sixth that fills the rest.
     fn head_of_len(len: usize) -> Vec<u8> {
-        let mut head = head_of(4);
+        let mut head = head_of(5);
         let last = len - head.len() - 4;
         head.extend_from_slice(&u32::try_from(last).unwrap_or(0).to_be_bytes());
         head.extend(std::iter::repeat_n(0x66, last));
@@ -1605,9 +1724,9 @@ mod tests {
     /// and the reader refuses a first blob carrying it.
     #[test]
     fn head_bound_round_trips_at_each_side() -> TestResult {
-        // A is five 4-byte length prefixes, `g`, three 32-byte fields and
-        // `se`.
-        let others = 4 * 5 + 3 * 32 + SE_LEN;
+        // A is six 4-byte length prefixes, the one-byte tag, `g`, three
+        // 32-byte fields and `se`.
+        let others = 4 * 6 + 1 + 3 * 32 + SE_LEN;
         let head = evidence_head();
         for head_len in [
             MAX_RECORD_HEAD_BYTES - 1,
@@ -1635,14 +1754,15 @@ mod tests {
             let PostedRecord::Chunked { first_blob, chunks } = posted? else {
                 return Err(format!("{head_len}: a record past one blob was posted whole").into());
             };
-            let ReadPost::First(first) = evidence_read(&PlainSeal).read(&first_blob)? else {
+            let ReadPost::First(first) = read_plain_post(evidence_read(&PlainSeal), &first_blob)?
+            else {
                 return Err(format!("{head_len}: first blob read as a single blob").into());
             };
             let mut authorized = first.authorize()?;
             for (index, chunk) in (0u32..).zip(&chunks) {
                 authorized.accept_chunk(index, &chunk.blob)?;
             }
-            assert_eq!(authorized.finish()?, evidence.encode()?, "{head_len}");
+            assert_eq!(*authorized.finish()?, evidence.encode()?, "{head_len}");
             assert_eq!(
                 evidence_refusal(&first_blob_bytes(&head_of_len(head_len), TWO_CHUNKS, 2, 2)),
                 None,
@@ -1655,7 +1775,7 @@ mod tests {
     #[test]
     fn first_blob_rejects_a_chunk_count_other_than_the_ceiling() {
         assert_eq!(
-            evidence_refusal(&first_blob_bytes(&head_of(5), TWO_CHUNKS, 3, 3)),
+            evidence_refusal(&first_blob_bytes(&head_of(6), TWO_CHUNKS, 3, 3)),
             Some(CarrierError::ChunkCountMismatch {
                 expected: 2,
                 found: 3
@@ -1666,11 +1786,11 @@ mod tests {
     #[test]
     fn first_blob_rejects_a_record_that_travels_in_one_blob() {
         assert_eq!(
-            evidence_refusal(&first_blob_bytes(&head_of(5), 261_120, 1, 1)),
+            evidence_refusal(&first_blob_bytes(&head_of(6), 261_120, 1, 1)),
             Some(CarrierError::RecordFitsOneBlob(261_120))
         );
         assert_eq!(
-            evidence_refusal(&first_blob_bytes(&head_of(5), 0, 0, 0)),
+            evidence_refusal(&first_blob_bytes(&head_of(6), 0, 0, 0)),
             Some(CarrierError::RecordFitsOneBlob(0))
         );
     }
@@ -1702,7 +1822,10 @@ mod tests {
                 PostedRecord::Single { blob } => {
                     assert_eq!(chunks, 0, "{len} bytes went in one blob");
                     assert!(
-                        matches!(evidence_read(&seal).read(&blob)?, ReadPost::Single(read) if read == record),
+                        matches!(
+                            read_sealed(evidence_read(&seal), &seal, &blob)?,
+                            ReadPost::Single(read) if *read == record
+                        ),
                         "{len}"
                     );
                 }
@@ -1711,14 +1834,16 @@ mod tests {
                     chunks: posted,
                 } => {
                     assert_eq!(posted.len(), chunks, "{len} bytes chunked");
-                    let ReadPost::First(first) = evidence_read(&seal).read(&first_blob)? else {
+                    let ReadPost::First(first) =
+                        read_sealed(evidence_read(&seal), &seal, &first_blob)?
+                    else {
                         return Err(format!("{len}: first blob read as a single blob").into());
                     };
                     let mut authorized = first.authorize()?;
                     for (index, chunk) in (0u32..).zip(&posted) {
                         authorized.accept_chunk(index, &chunk.blob)?;
                     }
-                    assert_eq!(authorized.finish()?, record, "{len}");
+                    assert_eq!(*authorized.finish()?, record, "{len}");
                 }
             }
         }
@@ -1815,8 +1940,7 @@ mod tests {
             first.authorize().map(|head| head.chunk_routes()).err(),
             Some(CarrierError::HeadCheckFailed)
         );
-        let expected: Vec<Vec<u8>> = evidence_head().to_vec();
-        assert_eq!(*refusing.seen.borrow(), vec![expected]);
+        assert_eq!(*refusing.seen.borrow(), vec![tagged_head()]);
 
         let (first, chunks) = evidence_posted(&PlainSeal, evidence_read(&PlainSeal))?;
         let routes = first.authorize()?.chunk_routes();
@@ -1838,7 +1962,7 @@ mod tests {
         else {
             return Err("a bundle past one blob was posted whole".into());
         };
-        let ReadPost::First(first) = CarrierRead::InvitationBundle {
+        let ReadPost::First(first) = InvitationBundleRead {
             check,
             consent,
             seal: &PlainSeal,
@@ -1892,9 +2016,9 @@ mod tests {
             _: CarrierKind,
             _: Part,
             sealed: &[u8],
-        ) -> Result<Vec<u8>, RecordSealError> {
+        ) -> Result<Zeroizing<Vec<u8>>, RecordSealError> {
             self.opened.set(self.opened.get() + 1);
-            Ok(sealed.to_vec())
+            Ok(Zeroizing::new(sealed.to_vec()))
         }
     }
 
@@ -1945,7 +2069,7 @@ mod tests {
         head.accept_chunk(1, &chunks[1].blob)?;
         head.accept_chunk(0, &chunks[0].blob)?;
         let record = evidence_record(&head_refs(&evidence_head()), ONE_PAST_A_CHUNK)?;
-        assert_eq!(head.finish()?, record);
+        assert_eq!(*head.finish()?, record);
         Ok(())
     }
 
@@ -1967,10 +2091,10 @@ mod tests {
         blob_0: &[u8],
         blob_1: &[u8],
     ) -> TestResult<AuthorizedHead<'a>> {
-        let mut bytes = first_blob_bytes(&head_of(5), TWO_CHUNKS, 2, 0);
+        let mut bytes = first_blob_bytes(&head_of(6), TWO_CHUNKS, 2, 0);
         bytes.extend_from_slice(&Sha256::digest(blob_0));
         bytes.extend_from_slice(&Sha256::digest(blob_1));
-        let ReadPost::First(first) = evidence_read(seal).read_opened(&bytes)? else {
+        let ReadPost::First(first) = read_plain_post(evidence_read(seal), &bytes)? else {
             return Err("first blob read as a single blob".into());
         };
         Ok(first.authorize()?)
@@ -2033,7 +2157,8 @@ mod tests {
         else {
             return Err("a record past one blob was posted whole".into());
         };
-        let ReadPost::First(first) = evidence_read(&PlainSeal).read(&first_blob)? else {
+        let ReadPost::First(first) = read_plain_post(evidence_read(&PlainSeal), &first_blob)?
+        else {
             return Err("first blob read as a single blob".into());
         };
         let mut authorized = first.authorize()?;
@@ -2046,8 +2171,10 @@ mod tests {
     #[test]
     fn a_differs_from_r_rejected() -> TestResult {
         let record = evidence_record(&head_refs(&evidence_head()), ONE_PAST_A_CHUNK)?;
-        for differing in 0..5 {
-            let mut head = evidence_head();
+        // Field 0, the tag, is refused when the first blob is read
+        // (`founding_first_blob_tag_mismatch_rejected`), before `finish`.
+        for differing in 1..6 {
+            let mut head = tagged_head();
             head[differing][0] ^= 0x01;
             let refs: Vec<&[u8]> = head.iter().map(Vec::as_slice).collect();
             assert_eq!(
@@ -2061,7 +2188,7 @@ mod tests {
 
     #[test]
     fn finish_refuses_a_record_that_is_not_founding_evidence() -> TestResult {
-        let head = evidence_head();
+        let head = tagged_head();
         let refs: Vec<&[u8]> = head.iter().map(Vec::as_slice).collect();
         let mut observation = vec![0x03];
         for field in [vec![0x65; MAX_RECORD_CHUNK_BYTES], b"item".to_vec()] {
@@ -2103,7 +2230,7 @@ mod tests {
             _: CarrierKind,
             _: Part,
             _sealed: &[u8],
-        ) -> Result<Vec<u8>, RecordSealError> {
+        ) -> Result<Zeroizing<Vec<u8>>, RecordSealError> {
             Err(RecordSealError)
         }
     }
@@ -2157,10 +2284,10 @@ mod tests {
         else {
             return Err("Vector 120's record was posted whole".into());
         };
-        assert_eq!(first_blob.len(), 2912);
+        assert_eq!(first_blob.len(), 2917);
         assert_eq!(
             sha256_hex(&first_blob),
-            "e154588b7c6276ba5f1f9b5466110170e7a20196ad7d938b4857d58d9d4fec33"
+            "43011c96daa9b581a7ca73922ccc777cbaf7ddd54d8a74d70e03dc286ec88ffd"
         );
         let expected_chunks = [
             (
@@ -2185,12 +2312,15 @@ mod tests {
 
         let seal = HeadRouteSeal::new(&key, genesis_hash);
         let opened = seal.open_under(SealLabel::Evidence, &first_blob)?;
-        assert_eq!(opened.len(), 2864);
+        assert_eq!(opened.len(), 2869);
         assert_eq!(
             sha256_hex(&opened),
-            "df23c0cfb532cdc13c1ca9b4ad86ef9634c230d9b566598b0be915c4e8b17af4"
+            "8077cfb48b4f5c7dd31b4f698d7f06223f8007de11411642fe42b7b713aebf40"
         );
-        let ReadPost::First(first) = evidence_read(&seal).read(&first_blob)? else {
+        // `A` is `tag` first, then `g`, `c`, `si`, `se`, `bh`: 2788 bytes.
+        assert_eq!(u32::from_be_bytes(opened[1..5].try_into()?), 2788);
+        assert_eq!(opened[5..10], [0, 0, 0, 1, FOUNDING_TAG]);
+        let ReadPost::First(first) = read_sealed(evidence_read(&seal), &seal, &first_blob)? else {
             return Err("Vector 120's first blob read as a single blob".into());
         };
         assert_eq!(
@@ -2208,7 +2338,54 @@ mod tests {
         for (index, chunk) in (0u32..).zip(&chunks) {
             authorized.accept_chunk(index, &chunk.blob)?;
         }
-        assert_eq!(authorized.finish()?, record);
+        assert_eq!(*authorized.finish()?, record);
+        Ok(())
+    }
+
+    /// A founding-evidence first blob's `A` carries `tag` as its first
+    /// field, the one byte 0x04, as spec 05's carrier row lists it, and its
+    /// field count is six.
+    #[test]
+    fn founding_first_blob_carries_tag() -> TestResult {
+        assert_eq!(CarrierKind::FoundingEvidence.head_field_count(), 6);
+        let (first, _) = evidence_posted(&PlainSeal, evidence_read(&PlainSeal))?;
+        assert_eq!(first.head_fields(), &tagged_head()[..]);
+        assert_eq!(first.head_fields()[0], [FOUNDING_TAG]);
+        Ok(())
+    }
+
+    /// A founding-evidence first blob whose `A` names another tag, or a tag
+    /// of another length, is refused with `TagMismatch` before any check or
+    /// chunk; the tag 0x04 reads.
+    #[test]
+    fn founding_first_blob_tag_mismatch_rejected() -> TestResult {
+        let with_tag = |tag: &[u8]| -> TestResult<Vec<u8>> {
+            let mut head = Vec::new();
+            for field in std::iter::once(tag).chain(evidence_head().iter().map(Vec::as_slice)) {
+                head.extend_from_slice(&u32::try_from(field.len())?.to_be_bytes());
+                head.extend_from_slice(field);
+            }
+            Ok(first_blob_bytes(&head, TWO_CHUNKS, 2, 2))
+        };
+        for tag in [&[0x03][..], &[0x05], &[], &[0x04, 0x04]] {
+            assert_eq!(
+                evidence_refusal(&with_tag(tag)?),
+                Some(CarrierError::TagMismatch),
+                "tag {tag:02x?}"
+            );
+        }
+        assert_eq!(evidence_refusal(&with_tag(&[FOUNDING_TAG])?), None);
+        Ok(())
+    }
+
+    /// A single record's `Debug` names its length and no byte of it.
+    #[test]
+    fn read_post_debug_prints_no_record_byte() -> TestResult {
+        let debug = format!(
+            "{:?}",
+            read_plain(CarrierKind::CloseNotice, &[0x00, 0xa7, 0xa7, 0xa7])?
+        );
+        assert_eq!(debug, "Single { len: 3 }");
         Ok(())
     }
 
@@ -2251,8 +2428,8 @@ mod tests {
             return Err("a short record was chunked".into());
         };
         assert_eq!(
-            evidence_read(&seal).read(&blob).err(),
-            Some(CarrierError::Open)
+            seal.open_head_route_blob(&blob).err(),
+            Some(HeadRouteError::NoLabelOpens)
         );
         Ok(())
     }
@@ -2275,8 +2452,8 @@ mod tests {
         };
         for chunk in &chunks {
             assert_eq!(
-                evidence_read(&seal).read(&chunk.blob).err(),
-                Some(CarrierError::Open)
+                seal.open_head_route_blob(&chunk.blob).err(),
+                Some(HeadRouteError::NoLabelOpens)
             );
         }
         let opened = seal.open_under(SealLabel::EvidenceChunk, &chunks[1].blob)?;
@@ -2317,7 +2494,7 @@ mod tests {
         let ReadPost::First(first) = evidence_read(&seal).read_opened_post(post)? else {
             return Err("a first blob read as a single blob".into());
         };
-        assert_eq!(first.head_fields(), &evidence_head()[..]);
+        assert_eq!(first.head_fields(), &tagged_head()[..]);
         Ok(())
     }
 
@@ -2341,7 +2518,7 @@ mod tests {
             _: CarrierKind,
             _: Part,
             _sealed: &[u8],
-        ) -> Result<Vec<u8>, RecordSealError> {
+        ) -> Result<Zeroizing<Vec<u8>>, RecordSealError> {
             Err(RecordSealError)
         }
     }
