@@ -14,7 +14,10 @@ categories = ["cryptography", "network-programming"]
 # Turns on `testing` in every runtime crate; `scp-runtime-core/testing` turns it on in
 # the scp dependencies the tests use. Only test builds enable it; see
 # `scp-runtime-core`'s manifest for why no shipped artifact resolves it.
-testing = ["allow_unencrypted_storage", "scp-runtime-core/testing", "scp-runtime-messaging/testing", "scp-runtime-lifecycle/testing", "scp-runtime-governance/testing", "scp-runtime-broadcast/testing", "scp-runtime-economy/testing", "scp-runtime-trust-recovery/testing", "scp-runtime-standing/testing", "scp-runtime-ttl-close/testing", "scp-runtime-outlets/testing", "scp-runtime-push/testing", "scp-runtime-queries/testing", "scp-runtime-saga/testing", "scp-runtime-lifecycle-control/testing", "scp-protocol/testing"]
+# Compiles `running_context_domain()` with the lifecycle crate's running
+# context domain and `scp-runtime-core`'s context host.
+context-store = ["scp-runtime-lifecycle/context-store"]
+testing = ["context-store", "allow_unencrypted_storage", "scp-runtime-core/testing", "scp-runtime-messaging/testing", "scp-runtime-lifecycle/testing", "scp-runtime-governance/testing", "scp-runtime-broadcast/testing", "scp-runtime-economy/testing", "scp-runtime-trust-recovery/testing", "scp-runtime-standing/testing", "scp-runtime-ttl-close/testing", "scp-runtime-outlets/testing", "scp-runtime-push/testing", "scp-runtime-queries/testing", "scp-runtime-saga/testing", "scp-runtime-lifecycle-control/testing", "scp-protocol/testing"]
 # Forwards to `scp-runtime-core/allow_unencrypted_storage`, which gates
 # `ProtocolRepository::new_for_testing()`.
 allow_unencrypted_storage = ["scp-runtime-core/allow_unencrypted_storage"]
@@ -56,6 +59,10 @@ scp-mls = { workspace = true, features = ["testing"] }
 scp-protocol = { workspace = true, features = ["testing"] }
 scp-platform = { workspace = true, features = ["testing", "encrypting"] }
 scp-event-log = { workspace = true, features = ["testing"] }
+tempfile = "3"
+# The context host tests pass the connection fence their sealed stores open
+# under (`context::host::testing::TestStoreHost`).
+scp-sqlite-pools = { path = "../scp-sqlite-pools" }
 openmls_basic_credential = { workspace = true, features = ["test-utils"] }
 metrics-util = "0.19"
 arc-swap = { workspace = true }

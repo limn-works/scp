@@ -100,6 +100,29 @@ MLS commit-broadcast retry queue (§9 fail-closed, see
 `src/crypto/mls/README.md`) lives in `governance_helpers.rs` +
 `state.rs`.
 
+### `host/` — a node's context host
+
+The runtime of a node's context host (`05-contexts.md` §5.16.1 and §5.16.2
+"Start"). `ContextHostSupervisor<D>` registers one `RunningContextActor` per
+running context, keyed by its store's genesis hash; the actor owns its open
+sealed store (`store.rs`) by move, runs `RunningContextDomain::start` with the
+start's input, and on its stop signal, which travels outside the mailbox so a
+full mailbox never refuses a stop, runs `flush` and ends the store.
+`scp-runtime-lifecycle`'s `RunningContextHandler` implements the domain. It
+holds no `Supervisor`, `ActorDeps`, `KeyResolver`, transport, `KeyPackage`
+store or `OwnedIdentityDid`, so no member operation reaches it. Each context's
+watchdog removes its registry entry, publishes its exit's outcome, and reports
+every exit event. A panic after the start completed and before any stop is a
+crash: the watchdog counts it in the context's `CrashWindow` (ADR-049
+Decision 10's budget) and, below the threshold, respawns the context once by a
+`Resume` start over the store that `RunningContextReopen` opens again. The
+reopen and the `Resume` start are each bounded by the reply timeout, and the
+watchdog holds the host only weakly while it waits. A failed respawn, an
+elapsed bound included, counts as a crash, and the third crash in the window
+poisons the context. Any other panic is reported as `HostEvent::ActorExited`.
+`drain_with_deadline` stops every running context and every respawn at node
+shutdown.
+
 ### Supporting modules
 
 - `config.rs` — `ContextConfig` / `ContextCreation`, the flat options object

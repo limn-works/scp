@@ -1400,29 +1400,14 @@ fn changes_refuses_a_parameter_count_mismatch() -> TestResult {
     Ok(())
 }
 
-/// The body's own close closes its connection through the guard: while the
-/// closed body is still alive, every operation returns `StoreClosed`, a
-/// second close returns `Ok`, and the file's lock is released, so the file
-/// opens again.
+/// The body's own close closes its connection through the guard and
+/// consumes the body, so no operation reaches a closed body, and the file's
+/// lock is released, so the file opens again.
 #[test]
 fn close_closes_the_connection() -> TestResult {
     let (fixture, mut store) = fresh_store()?;
     store.put(ObjectKind::Chain, "entry/0", b"zero")?;
-    store.close()?;
-
-    let closed = |result: Result<(), ContextStoreError>| {
-        matches!(result, Err(ContextStoreError::StoreClosed))
-    };
-    assert!(closed(store.put(ObjectKind::Chain, "entry/1", b"one")));
-    assert!(closed(store.get(ObjectKind::Chain, "entry/0").map(drop)));
-    assert!(closed(store.delete(ObjectKind::Chain, "entry/0").map(drop)));
-    assert!(closed(
-        store.delete_prefix(ObjectKind::Chain, "entry/").map(drop)
-    ));
-    assert!(closed(store.list_names(ObjectKind::Chain, "").map(drop)));
-    let (new_key, new_wrap, _) = rotation();
-    assert!(closed(store.rotate(new_key, new_wrap).map(drop)));
-    store.close()?;
+    assert!(matches!(Box::new(store).close(), Closing::Closed));
 
     let (_, reopened) = reopen(&fixture.path, &[(fixture.wrap0, fixture.key0)])?;
     assert_eq!(
@@ -1431,6 +1416,5 @@ fn close_closes_the_connection() -> TestResult {
             .map(|v| v.to_vec()),
         Some(b"zero".to_vec())
     );
-    drop(store);
     Ok(())
 }

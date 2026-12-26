@@ -4,7 +4,10 @@
 //! [`LifecycleDomain`](scp_runtime_core::context::domains::LifecycleDomain) implementation
 //! that the assembly crate `scp-runtime` installs in
 //! [`DomainHandlers`](scp_runtime_core::context::domains::DomainHandlers). Every other item is
-//! private to the crate, except the `testing`-gated `testing_access` module.
+//! private to the crate, except the `testing`-gated `testing_access` module and,
+//! under the `context-store` feature, `RunningContextHandler`, the
+//! running-context domain a node's context host runs (`05-contexts.md` §5.16.2),
+//! and its start refusal `StartError`.
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
@@ -23,6 +26,8 @@ compile_error!(
 mod handler;
 mod helpers;
 mod logic;
+#[cfg(feature = "context-store")]
+mod running;
 #[cfg(test)]
 mod test_support;
 
@@ -40,6 +45,9 @@ pub mod testing_access {
 /// The lifecycle domain's [`LifecycleDomain`](scp_runtime_core::context::domains::LifecycleDomain)
 /// implementation, which the assembly's `domain_handlers()` installs.
 pub struct Lifecycle;
+
+#[cfg(feature = "context-store")]
+pub use running::{RunningContextHandler, StartError};
 
 #[async_trait::async_trait]
 impl scp_runtime_core::context::domains::LifecycleDomain for Lifecycle {

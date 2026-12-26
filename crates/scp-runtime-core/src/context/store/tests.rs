@@ -162,7 +162,11 @@ async fn open_refuses_handle_custody_does_not_hold() -> TestResult {
     let (handle, _) = host_key(&custody).await?;
     let erased = ErasedCustody(Arc::clone(&custody));
     let host = HostWrapping::new(&erased, &handle).await?;
-    drop(create_context_store(&host, config_in(&dir)?).await?);
+    let store = create_context_store(&host, config_in(&dir)?).await?;
+    // `end` returns once the connection closed; a dropped handle drops
+    // its body later, on a blocking thread, and the open could then find
+    // the file still locked.
+    assert!(matches!(store.end().await, StoreEnd::Closed));
     custody.destroy_key(&handle).await?;
     assert!(matches!(
         open_context_store(&host, config_in(&dir)?).await,
@@ -201,7 +205,9 @@ async fn custody_timeout_is_one_typed_error() -> TestResult {
         "{rotated:?}"
     );
     assert_eq!(store.state_key_seq(), 0);
-    drop(store);
+    // `end` returns once the connection closed; a dropped handle drops
+    // its body later, on a blocking thread.
+    assert!(matches!(store.end().await, StoreEnd::Closed));
 
     let opened = open_context_store(&host, config_in(&dir)?).await;
     assert!(opened.as_ref().is_err_and(is_custody_timeout), "{opened:?}");
@@ -243,7 +249,9 @@ async fn store_created_rotated_and_reopened_through_custody() -> TestResult {
     store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
     let fresh = rotate_context_store(&mut store, &host_b).await?;
     assert_eq!(fresh.state_key_seq(), 1);
-    drop(store);
+    // `end` returns once the connection closed; a dropped handle drops
+    // its body later, on a blocking thread.
+    assert!(matches!(store.end().await, StoreEnd::Closed));
 
     assert!(matches!(
         open_context_store(&host_a, config_in(&dir)?).await,
@@ -320,7 +328,9 @@ async fn async_operations_reach_the_file() -> TestResult {
     assert!(store.list_names(ObjectKind::MlsState, "").await?.is_empty());
     rotate_context_store(&mut store, &host).await?;
     assert_eq!((store.state_key_seq(), store.write_count()), (1, 1));
-    drop(store);
+    // `end` returns once the connection closed; a dropped handle drops
+    // its body later, on a blocking thread.
+    assert!(matches!(store.end().await, StoreEnd::Closed));
 
     let mut store = open_context_store(&host, config_in(&dir)?).await?;
     assert!(store.get(ObjectKind::MlsState, "group/a").await?.is_none());
@@ -416,7 +426,9 @@ async fn rotation_first_after_dropped_operation() -> TestResult {
             .map(|v| v.to_vec()),
         Some(b"zero".to_vec())
     );
-    drop(store);
+    // `end` returns once the connection closed; a dropped handle drops
+    // its body later, on a blocking thread.
+    assert!(matches!(store.end().await, StoreEnd::Closed));
     let mut store = open_context_store(&host, config_in(&dir)?).await?;
     assert_eq!(store.state_key_seq(), 1);
     assert_eq!(
@@ -476,7 +488,8 @@ fn is_closed<T>(result: &Result<T, ContextStoreError>) -> bool {
 /// Once the store's fence begins the process's exit (through
 /// `scp_sqlite_pools::fence_for_testing`, the entry point that crate gives
 /// tests), every store operation, an open and a create under that fence
-/// return `StoreClosed` and leave every file as it was
+/// return `StoreClosed`, the store's own close reports the leaked
+/// connection, and every file is left as it was
 /// (`17-persistence-and-storage.md` §17.6).
 #[tokio::test]
 async fn fenced_store_refuses_every_operation() -> TestResult {
@@ -525,8 +538,18 @@ async fn fenced_store_refuses_every_operation() -> TestResult {
         [None, None, None],
         "create made no file"
     );
-    // The store's own close after the fence runs no `SQLCipher` code.
-    store.close().await?;
+    // The store's own close after the fence runs no `SQLCipher` code: it
+    // leaks the connection with its file lock and reports the leak.
+    let closed = store.close().await;
+    assert!(
+        matches!(
+            closed,
+            Err(ContextStoreError::Connection(
+                scp_sqlite_pools::PoolsError::ProcessExiting
+            ))
+        ),
+        "{closed:?}"
+    );
     assert_eq!(store_files(&config.path), before, "no file changed");
     Ok(())
 }
@@ -570,6 +593,187 @@ async fn closed_store_refuses_every_operation() -> TestResult {
         Some(b"zero".to_vec())
     );
     drop(store);
+    Ok(())
+}
+
+/// The close truncates the write-ahead log and closes the file's last
+/// connection, so `SQLite` removes the `-wal` file while the handle is still
+/// alive; the context host's `Stop` relies on it (RCTX-015).
+#[tokio::test]
+async fn close_removes_the_wal_file() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let custody = Arc::new(DhCountingCustody::new());
+    let (handle, _) = host_key(&custody).await?;
+    let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
+    let config = config_in(&dir)?;
+    let mut wal = config.path.as_os_str().to_owned();
+    wal.push("-wal");
+    let wal = PathBuf::from(wal);
+    let mut store = create_context_store(&host, config).await?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
+    assert!(
+        wal.exists(),
+        "an open store in WAL mode keeps its -wal file"
+    );
+
+    store.close().await?;
+    assert!(
+        !wal.exists(),
+        "closing the last connection removes the -wal file"
+    );
+    drop(store);
+    Ok(())
+}
+
+/// A store handle on `dir`'s file, created through custody.
+async fn probed_store(
+    dir: &tempfile::TempDir,
+) -> Result<(ContextStoreConfig, ContextSealedStorage), Box<dyn std::error::Error>> {
+    let custody = Arc::new(DhCountingCustody::new());
+    let (handle, _) = host_key(&custody).await?;
+    let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
+    let config = config_in(dir)?;
+    let mut store = create_context_store(&host, config.clone()).await?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
+    Ok((config, store))
+}
+
+/// An open store dropped inside a runtime drops its body on a blocking
+/// thread, not on the thread of the task that dropped it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_store_dropped_in_a_runtime_drops_its_body_off_the_task_thread() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (_config, mut store) = probed_store(&dir).await?;
+    let mut probe = store.probe_for_test(ProbeClose::Real);
+    let task_thread = std::thread::current().id();
+    drop(store);
+    let dropped_on = tokio::time::timeout(std::time::Duration::from_secs(10), probe.dropped_on())
+        .await?
+        .ok_or("the body never dropped")?;
+    assert_ne!(dropped_on, task_thread);
+    assert!(!probe.close_ran().await, "a drop is no close");
+    Ok(())
+}
+
+/// Positive control: with no runtime current, an open store drops its body
+/// on the dropping thread.
+#[tokio::test]
+async fn open_store_dropped_outside_a_runtime_drops_its_body_in_place() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (_config, mut store) = probed_store(&dir).await?;
+    let mut probe = store.probe_for_test(ProbeClose::Real);
+    let dropper = std::thread::spawn(move || {
+        let id = std::thread::current().id();
+        drop(store);
+        id
+    });
+    let dropper_thread = dropper.join().map_err(|_| "the dropping thread panicked")?;
+    assert_eq!(probe.dropped_on().await, Some(dropper_thread));
+    Ok(())
+}
+
+/// A store dropped inside a runtime while the finished task of an operation
+/// whose future was dropped holds its body drops the body on a blocking
+/// thread, not on the thread that dropped the handle: dropping a finished
+/// task's `JoinHandle` would drop its output in place.
+#[tokio::test]
+async fn store_dropped_with_a_finished_operation_drops_its_body_off_the_task_thread() -> TestResult
+{
+    let dir = tempfile::tempdir()?;
+    let (_config, mut store) = probed_store(&dir).await?;
+    let mut probe = store.probe_for_test(ProbeClose::Real);
+    // The task an operation leaves when its future is dropped, holding the
+    // body it will hand back.
+    let body = std::mem::replace(&mut store.body, Body::Lost);
+    let task = tokio::spawn(async move { body });
+    // On the current-thread runtime, one yield runs the spawned task to its
+    // end before this task resumes.
+    tokio::task::yield_now().await;
+    assert!(task.is_finished(), "the operation's task has finished");
+    store.in_flight = Some(task);
+    let task_thread = std::thread::current().id();
+    drop(store);
+    let dropped_on = tokio::time::timeout(std::time::Duration::from_secs(10), probe.dropped_on())
+        .await?
+        .ok_or("the body never dropped")?;
+    assert_ne!(dropped_on, task_thread);
+    Ok(())
+}
+
+/// Once the store's fence began the process's exit, `end` leaks the
+/// connection with its file lock and reports `NotClosed` with the lock held
+/// until the process exits; the probe reports that the close ran.
+#[tokio::test]
+async fn a_store_ended_after_the_fence_reports_the_lock_held() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (config, mut store) = probed_store(&dir).await?;
+    let mut probe = store.probe_for_test(ProbeClose::Real);
+    scp_sqlite_pools::fence_for_testing(&config.fence)?;
+    let end = store.end().await;
+    assert!(
+        matches!(
+            &end,
+            StoreEnd::NotClosed {
+                error: ContextStoreError::Connection(scp_sqlite_pools::PoolsError::ProcessExiting),
+                lock: StoreLock::HeldUntilProcessExit,
+            }
+        ),
+        "{end:?}"
+    );
+    assert!(probe.close_ran().await, "the close ran");
+    Ok(())
+}
+
+/// `end` of a store whose close succeeds reports `Closed`, and the probe
+/// reports that the close ran.
+#[tokio::test]
+async fn end_reports_a_closed_store() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (_config, mut store) = probed_store(&dir).await?;
+    let mut probe = store.probe_for_test(ProbeClose::Real);
+    assert!(matches!(store.end().await, StoreEnd::Closed));
+    assert!(probe.close_ran().await);
+    assert!(!dir.path().join("context.db-wal").exists());
+    Ok(())
+}
+
+/// `end` of a store whose close fails reports the close's error, ends the
+/// connection itself, and reports the lock released: the file opens again
+/// at once.
+#[tokio::test]
+async fn end_of_a_failed_close_ends_the_connection_and_reports_the_lock() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let custody = Arc::new(DhCountingCustody::new());
+    let (handle, _) = host_key(&custody).await?;
+    let erased = ErasedCustody(Arc::clone(&custody));
+    let host = HostWrapping::new(&erased, &handle).await?;
+    let config = config_in(&dir)?;
+    let mut store = create_context_store(&host, config.clone()).await?;
+    store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
+    let mut probe = store.probe_for_test(ProbeClose::Fail);
+
+    let ended = store.end().await;
+    assert!(
+        matches!(
+            ended,
+            StoreEnd::NotClosed {
+                error: ContextStoreError::WalNotTruncated { .. },
+                lock: StoreLock::Released,
+            }
+        ),
+        "{ended:?}"
+    );
+    assert!(probe.close_ran().await);
+    let mut reopened = open_context_store(&host, config).await?;
+    assert_eq!(
+        reopened
+            .get(ObjectKind::Chain, "entry/0")
+            .await?
+            .map(|v| v.to_vec()),
+        Some(b"zero".to_vec())
+    );
     Ok(())
 }
 
@@ -640,12 +844,15 @@ async fn failed_close_keeps_the_store() -> TestResult {
     store.put(ObjectKind::Chain, "entry/0", b"zero").await?;
 
     let failed = store
-        .close_with(|_| {
-            Err(ContextStoreError::WalNotTruncated {
-                busy: 1,
-                log: 2,
-                checkpointed: 0,
-            })
+        .close_with(|body| {
+            sealed::Closing::Kept(
+                body,
+                ContextStoreError::WalNotTruncated {
+                    busy: 1,
+                    log: 2,
+                    checkpointed: 0,
+                },
+            )
         })
         .await;
     assert!(

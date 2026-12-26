@@ -12,7 +12,10 @@ categories = ["cryptography", "network-programming"]
 [features]
 # Turns on `scp-runtime-core/testing` and compiles this crate's `testing_access`
 # module, which other runtime crates' tests call. Only test builds enable it.
-testing = ["scp-runtime-core/testing", "scp-runtime-types/testing"]
+# Compiles the `running` module, the running-context domain, with
+# `scp-runtime-core`'s context host.
+context-store = ["scp-runtime-core/context-store", "dep:thiserror"]
+testing = ["context-store", "scp-runtime-core/testing", "scp-runtime-types/testing"]
 
 [dependencies]
 scp-runtime-types = { workspace = true }
@@ -35,6 +38,8 @@ hex = { workspace = true }
 base64 = { workspace = true }
 tracing = { workspace = true }
 futures = { workspace = true }
+# The running-context domain's start refusal (`running/error.rs`).
+thiserror = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The shared valid-P-256-point test fixture (`scp_crypto::p256::testing`).
@@ -61,6 +66,10 @@ scp-runtime-queries = { path = "../scp-runtime-queries", features = ["testing"] 
 scp-runtime-saga = { path = "../scp-runtime-saga", features = ["testing"] }
 scp-runtime-lifecycle-control = { path = "../scp-runtime-lifecycle-control", features = ["testing"] }
 dashmap = { workspace = true }
+tempfile = "3"
+# The context host tests pass the connection fence their sealed stores open
+# under (`context::host::testing::TestStoreHost`).
+scp-sqlite-pools = { path = "../scp-sqlite-pools" }
 
 [lints]
 workspace = true

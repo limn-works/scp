@@ -41,6 +41,19 @@ pub fn domain_handlers() -> DomainHandlers {
     }
 }
 
+/// Builds the running-context domain a production context host runs
+/// (`05-contexts.md` §5.16.2 "Start").
+///
+/// It is the lifecycle crate's `RunningContextHandler`, the
+/// [`RunningContextDomain`](scp_runtime_core::context::host::RunningContextDomain)
+/// a [`ContextHostSupervisor`](scp_runtime_core::context::host::ContextHostSupervisor)
+/// is generic over.
+#[cfg(feature = "context-store")]
+#[must_use]
+pub fn running_context_domain() -> Arc<scp_runtime_lifecycle::RunningContextHandler> {
+    Arc::new(scp_runtime_lifecycle::RunningContextHandler)
+}
+
 /// Builds a test [`Supervisor`] with every domain installed.
 ///
 /// Mirror of the legacy
