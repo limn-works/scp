@@ -507,7 +507,7 @@ async fn revoke_write_access_full_blocks_publishing() {
     // Verify Dave cannot publish messages.
     let handle = scp_runtime_core::context::ContextHandle::new(
         ctx_id.to_owned(),
-        ContextParams {
+        scp_protocol::context::GenesisParams::encode(&ContextParams {
             ceiling: governance_ceiling(),
             governance: GovernanceModelConfig::Threshold {
                 threshold: 2,
@@ -515,7 +515,8 @@ async fn revoke_write_access_full_blocks_publishing() {
                 voting_window_secs: 86_400,
             },
             ..ContextParams::for_test()
-        },
+        })
+        .expect("genesis c"),
     );
     let send_result = manager
         .send_message(
@@ -566,7 +567,7 @@ async fn revoke_write_access_future_only() {
     // Verify Dave cannot publish future messages.
     let handle = scp_runtime_core::context::ContextHandle::new(
         ctx_id.to_owned(),
-        ContextParams {
+        scp_protocol::context::GenesisParams::encode(&ContextParams {
             ceiling: governance_ceiling(),
             governance: GovernanceModelConfig::Threshold {
                 threshold: 2,
@@ -574,7 +575,8 @@ async fn revoke_write_access_future_only() {
                 voting_window_secs: 86_400,
             },
             ..ContextParams::for_test()
-        },
+        })
+        .expect("genesis c"),
     );
     let send_result = manager
         .send_message(
@@ -649,7 +651,7 @@ async fn restore_write_access_forward_only() {
     // but new messages are allowed.)
     let handle = scp_runtime_core::context::ContextHandle::new(
         ctx_id.to_owned(),
-        ContextParams {
+        scp_protocol::context::GenesisParams::encode(&ContextParams {
             ceiling: governance_ceiling(),
             governance: GovernanceModelConfig::Threshold {
                 threshold: 2,
@@ -657,7 +659,8 @@ async fn restore_write_access_forward_only() {
                 voting_window_secs: 86_400,
             },
             ..ContextParams::for_test()
-        },
+        })
+        .expect("genesis c"),
     );
     let send_result = manager
         .send_message(
@@ -1343,7 +1346,7 @@ async fn full_content_access_lifecycle() {
     // Verify Dave cannot write.
     let handle = scp_runtime_core::context::ContextHandle::new(
         ctx_id.to_owned(),
-        ContextParams {
+        scp_protocol::context::GenesisParams::encode(&ContextParams {
             ceiling: governance_ceiling(),
             governance: GovernanceModelConfig::Threshold {
                 threshold: 2,
@@ -1351,7 +1354,8 @@ async fn full_content_access_lifecycle() {
                 voting_window_secs: 86_400,
             },
             ..ContextParams::for_test()
-        },
+        })
+        .expect("genesis c"),
     );
     let send_result = manager
         .send_message(

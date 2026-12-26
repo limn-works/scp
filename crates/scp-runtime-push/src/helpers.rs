@@ -46,9 +46,7 @@ pub fn wake_target(state: &PerContextState) -> Option<ContextWakeTarget> {
 #[cfg(test)]
 mod tests {
     use scp_did::DID;
-    use scp_protocol::context::{
-        ContextParams, ContextState, broadcast_routing_id, context_routing_id,
-    };
+    use scp_protocol::context::{ContextState, broadcast_routing_id, context_routing_id};
 
     use super::wake_target;
     use scp_runtime_core::context::ContextHandle;
@@ -111,7 +109,7 @@ mod tests {
         for path in paths {
             let mut state = encrypted([0x77; 32]);
             let context_id = state.handle.context_id().to_owned();
-            state.handle = ContextHandle::new(context_id, ContextParams::for_test());
+            state.handle = ContextHandle::new(context_id, state.handle.genesis().clone());
             assert!(
                 state.handle.transition_to(&ContextState::Active).is_ok(),
                 "Creating to Active"

@@ -41,7 +41,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let creator: DID = "did:dht:z6MkCreator".into();
 
     // 1. Set up a context handle in Active state.
-    let handle = ContextHandle::new("outlet-demo".to_owned(), ContextParams::for_test());
+    let genesis = scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())?;
+    let handle = ContextHandle::new("outlet-demo".to_owned(), genesis);
     handle.transition_to(&ContextState::Active)?;
 
     // 2. Build role state with outlet capabilities in the ceiling.

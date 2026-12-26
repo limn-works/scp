@@ -165,10 +165,10 @@ fn signed_bundle(
         relay_urls: BUNDLE_RELAY_URLS.map(str::to_owned).to_vec(),
         welcome_message: welcome_bytes,
         key_material: InvitationKeyMaterial {
-            context_metadata_key: [7u8; 32],
+            context_metadata_key: *params.context_metadata_key.as_bytes(),
             sender_key_seed: None,
         },
-        context_params: params.clone(),
+        context_params: scp_protocol::context::GenesisParams::encode(params).expect("genesis c"),
         metadata_snapshot: build_metadata_snapshot(params, facts),
         signature: vec![],
     };
@@ -850,6 +850,7 @@ async fn welcome_joiner_does_not_install_the_genesis_outlet_declaration() {
     assert_eq!(
         snapshot
             .context_params
+            .params()
             .outlets
             .iter()
             .map(scp_protocol::context::outlets::OutletRegistrationHeader::outlet_id)
@@ -918,7 +919,11 @@ async fn welcome_joiner_capability_requirements_await_replication() {
         "the joiner seeds no live list from the genesis declaration"
     );
     assert!(
-        !snapshot.context_params.capability_requirements.is_empty(),
+        !snapshot
+            .context_params
+            .params()
+            .capability_requirements
+            .is_empty(),
         "non-vacuity: the genesis list reached the joiner's params"
     );
     let err = j
@@ -1058,20 +1063,6 @@ async fn welcome_rejects_an_empty_ceiling_before_the_kp_consume() {
         0x31,
         scp_runtime_core::context::params_validation::failing::empty_ceiling(joiner_params()),
         "ceiling is empty",
-    )
-    .await;
-}
-
-/// Precheck C refuses inviter params with an invalid consequence rule before
-/// the consume.
-#[tokio::test]
-async fn welcome_rejects_an_invalid_consequence_rule_before_the_kp_consume() {
-    assert_welcome_refuses_before_the_kp_consume(
-        0x32,
-        scp_runtime_core::context::params_validation::failing::empty_suspension_rule(
-            joiner_params(),
-        ),
-        "consequence_rules[0]",
     )
     .await;
 }
@@ -2305,53 +2296,91 @@ async fn tamper_governance_mismatch_is_refused_before_install() {
     assert_binding_refused_no_side_effects(result, &j, &rec).await;
 }
 
-/// Joins a group whose committed params and bundle both carry `signers`
-/// as the `Threshold` policy, so the policy hash matches and only the
-/// signer rule of spec 05 §5.13.3 can refuse it; asserts the join is
-/// refused naming `says` and installs nothing.
-async fn assert_join_refuses_signers(seed: u8, signers: Vec<DID>, says: &str) {
-    let rec = RecordingPersistence::default();
+/// Sends a creator-signed Welcome whose bundle `c` names `bad` in place of
+/// `good` as its `Threshold` signers, and asserts the join refuses it naming
+/// `says` before the KeyPackage consume, with no actor and no snapshot.
+///
+/// No `GenesisParams` holds such a policy (`ContextParams::from_wire` refuses
+/// it under the signer rule of spec 05 §5.13.3), so the test writes the
+/// honest bundle's wire form and replaces the signer list inside its `c`
+/// bytes, as a hostile inviter would. Non-vacuity: the honest wire form
+/// decodes.
+async fn assert_join_refuses_signers(seed: u8, good: [&str; 2], bad: [&str; 2], says: &str) {
+    let bob = DID::from(BOB_DID);
+    let ctx_id = ctx_hex(seed);
     let params = ContextParams {
         governance: GovernanceModelConfig::Threshold {
-            signers,
+            signers: good.map(DID::from).to_vec(),
             threshold: 1,
             voting_window_secs: 86_400,
         },
         ..joiner_params()
     };
-    let (result, j) = run_join_with(
-        seed,
-        Some(Box::new(rec.clone())),
-        Some(params.clone()),
-        params,
-        None,
-    )
-    .await;
-    let err = result.expect_err("the signer rule must refuse the join");
+    let rec = RecordingPersistence::default();
+    let (sup, _bob_crypto) = bob_supervisor(Some(Box::new(rec.clone())));
+    let (reservation_id, kp_public_bytes) = reserve_bob_kp(&sup, &bob).await;
+    let (_alice, welcome) = alice_welcome_for(&ctx_id, &kp_public_bytes);
+    let bob_recipient = wrapping_point(&sup, &bob).await;
+    let bundle = signed_bundle(
+        &alice_signing_key(),
+        &DID::from(ALICE_DID),
+        &ctx_id,
+        &params,
+        welcome,
+    );
+    let c = bundle.context_params.c().to_vec();
+    let honest = bundle.to_wire_bytes().expect("bundle serializes").to_vec();
+    let quoted = |pair: [&str; 2]| format!(r#""{}","{}""#, pair[0], pair[1]);
+    let bad_c = String::from_utf8(c.clone())
+        .expect("c is UTF-8")
+        .replace(&quoted(good), &quoted(bad));
+    assert_eq!(bad_c.len(), c.len(), "the replacement keeps c's length");
+    let at = honest
+        .windows(c.len())
+        .position(|w| w == c.as_slice())
+        .expect("the wire form carries c");
+    let mut hostile = honest.clone();
+    hostile[at..at + c.len()].copy_from_slice(bad_c.as_bytes());
+    let seal = |wire: &[u8]| {
+        let (ct, enc) =
+            hpke_seal_invitation(wire, &bob_recipient, &ctx_id, ALICE_DID).expect("HPKE seal");
+        WelcomeJoinRequest {
+            context_id: ctx_id.clone(),
+            creator_did: DID::from(ALICE_DID),
+            sealed_bundle_enc: enc.as_bytes().to_vec(),
+            sealed_bundle_ct: ct,
+            reservation_id: reservation_id.clone(),
+            local_pseudonym: some_pseudonym(),
+        }
+    };
+
+    let err = sup
+        .spawn_actor_from_welcome(bob.clone(), seal(&hostile))
+        .await
+        .expect_err("the signer rule must refuse the join");
     assert!(err.to_string().contains(says), "{err:?}");
-    assert!(j.sup.local_mls_epoch(&j.ctx_id).await.is_none());
-    assert!(j.sup.lookup_for_test(&j.ctx_id).is_none());
-    assert!(rec.store.is_empty(), "no snapshot may be persisted");
+    assert!(sup.lookup_for_test(&ctx_id).is_none(), "no actor");
+    assert!(rec.store.get(&ctx_id).is_none(), "no snapshot");
+    assert!(
+        InvitationBundle::from_wire_bytes(&honest).is_ok(),
+        "non-vacuity: the honest wire form decodes, so the replaced list decided the refusal"
+    );
 }
 
-/// A Welcome join refuses a `Threshold` policy naming a signer twice.
+/// A Welcome join refuses a bundle whose `c` names a `Threshold` signer
+/// twice.
 #[tokio::test]
 async fn welcome_join_rejects_bundle_with_repeated_signer() {
-    let bob = DID::from(BOB_DID);
-    assert_join_refuses_signers(0xb7, vec![bob.clone(), bob], "more than once").await;
+    let (low, high) = ("did:dht:z6MkSignerA", "did:dht:z6MkSignerB");
+    assert_join_refuses_signers(0xb7, [low, high], [low, low], "more than once").await;
 }
 
-/// A Welcome join refuses a `Threshold` policy whose signers are out of
-/// ascending order.
+/// A Welcome join refuses a bundle whose `c` lists its `Threshold` signers
+/// out of ascending order.
 #[tokio::test]
 async fn welcome_join_rejects_bundle_with_unsorted_signers() {
-    let (a, b) = (DID::from(ALICE_DID), DID::from(BOB_DID));
-    let (low, high) = if a.as_ref() < b.as_ref() {
-        (a, b)
-    } else {
-        (b, a)
-    };
-    assert_join_refuses_signers(0xb8, vec![high, low], "out of ascending order").await;
+    let (low, high) = ("did:dht:z6MkSignerA", "did:dht:z6MkSignerB");
+    assert_join_refuses_signers(0xb8, [low, high], [high, low], "ascending").await;
 }
 
 /// The caller's capability `ceiling` diverges from the committed one:
@@ -2781,10 +2810,10 @@ async fn structurally_inconsistent_bundle_is_rejected() {
         relay_urls: vec![],
         welcome_message: welcome,
         key_material: InvitationKeyMaterial {
-            context_metadata_key: [7u8; 32],
+            context_metadata_key: *params.context_metadata_key.as_bytes(),
             sender_key_seed: None,
         },
-        context_params: params,
+        context_params: scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
         metadata_snapshot: snapshot,
         signature: vec![],
     };

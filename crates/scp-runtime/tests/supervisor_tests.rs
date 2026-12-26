@@ -2672,10 +2672,13 @@ async fn actor_owned_ttl_arm_fires_and_despawns_self() {
     // independently drives the one-shot sleep timing.
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_key.clone(),
-        scp_protocol::context::params::ContextParams {
-            ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
-            ..scp_protocol::context::params::ContextParams::for_test()
-        },
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::params::ContextParams {
+                ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
+                ..scp_protocol::context::params::ContextParams::for_test()
+            },
+        )
+        .expect("genesis c"),
     );
     align_role_state_with_genesis(&mut state);
     // Arm a convergent TTL deadline `TTL_SECS` ahead of the actor's own
@@ -2951,11 +2954,14 @@ async fn restore_rearms_ttl_from_convergent_deadline() {
     // absolute deadline (`creation + ttl`) the live context held.
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_key.clone(),
-        scp_protocol::context::params::ContextParams {
-            ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
-            ..scp_protocol::context::params::ContextParams::for_test()
-        },
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::params::ContextParams {
+                ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
+                ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
+                ..scp_protocol::context::params::ContextParams::for_test()
+            },
+        )
+        .expect("genesis c"),
     );
     align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(T0 + TTL_SECS);
@@ -3060,16 +3066,19 @@ async fn restore_active_with_no_ttl_remaining() {
     let mut state = PerContextState::new_for_test_encrypted(ctx_id_bytes, T0, admin.clone());
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_key.clone(),
-        scp_protocol::context::params::ContextParams {
-            ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
-            // Ephemeral scope with a live TTL (`params.ttl == Some`) ⇒
-            // `convergent_ttl_deadline` derives the `creation + ttl` base and
-            // re-arms (D1). The promotion-disarm case (`params.ttl == None`)
-            // is covered by `restore_promoted_context_does_not_re_expire`.
-            memory_scope: scp_protocol::context::params::MemoryScope::Ephemeral,
-            ..scp_protocol::context::params::ContextParams::for_test()
-        },
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::params::ContextParams {
+                ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
+                ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
+                // Ephemeral scope with a live TTL (`params.ttl == Some`) ⇒
+                // `convergent_ttl_deadline` derives the `creation + ttl` base and
+                // re-arms (D1). The promotion-disarm case (`params.ttl == None`)
+                // is covered by `restore_promoted_context_does_not_re_expire`.
+                memory_scope: scp_protocol::context::params::MemoryScope::Ephemeral,
+                ..scp_protocol::context::params::ContextParams::for_test()
+            },
+        )
+        .expect("genesis c"),
     );
     align_role_state_with_genesis(&mut state);
     // No recorded deadline: model an Active snapshot persisted before the
@@ -3170,12 +3179,15 @@ async fn restore_promoted_context_does_not_re_expire() {
     // derive `None` from the prune-immune `params.ttl == None` and NOT re-arm.
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_key.clone(),
-        scp_protocol::context::params::ContextParams {
-            ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ttl: None,
-            memory_scope: scp_protocol::context::params::MemoryScope::Full,
-            ..scp_protocol::context::params::ContextParams::for_test()
-        },
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::params::ContextParams {
+                ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
+                ttl: None,
+                memory_scope: scp_protocol::context::params::MemoryScope::Full,
+                ..scp_protocol::context::params::ContextParams::for_test()
+            },
+        )
+        .expect("genesis c"),
     );
     align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(T0 + STALE_TTL);
@@ -3253,14 +3265,17 @@ async fn restore_created_full_scope_with_ttl_re_arms() {
     let mut state = PerContextState::new_for_test_encrypted(ctx_id_bytes, T0, admin.clone());
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_key.clone(),
-        scp_protocol::context::params::ContextParams {
-            ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
-            // Created `Full` scope (NOT promoted) — the case the old gate
-            // mis-classified.
-            memory_scope: scp_protocol::context::params::MemoryScope::Full,
-            ..scp_protocol::context::params::ContextParams::for_test()
-        },
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::params::ContextParams {
+                ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
+                ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
+                // Created `Full` scope (NOT promoted) — the case the old gate
+                // mis-classified.
+                memory_scope: scp_protocol::context::params::MemoryScope::Full,
+                ..scp_protocol::context::params::ContextParams::for_test()
+            },
+        )
+        .expect("genesis c"),
     );
     align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(T0 + TTL_SECS);
@@ -3354,11 +3369,14 @@ async fn restore_preserves_extended_ttl_deadline() {
     let mut state = PerContextState::new_for_test_encrypted(ctx_id_bytes, T0, admin.clone());
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_key.clone(),
-        scp_protocol::context::params::ContextParams {
-            ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-            ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
-            ..scp_protocol::context::params::ContextParams::for_test()
-        },
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::params::ContextParams {
+                ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
+                ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
+                ..scp_protocol::context::params::ContextParams::for_test()
+            },
+        )
+        .expect("genesis c"),
     );
     align_role_state_with_genesis(&mut state);
     // A prior unanimous extension pushed the deadline out past creation+ttl.
@@ -3594,13 +3612,16 @@ async fn ttl_expiry_aborts_when_convergent_deadline_is_none() {
     let mut state = PerContextState::new_for_test_encrypted(ctx_id_bytes, T0, admin);
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_key.clone(),
-        scp_protocol::context::params::ContextParams {
-            // Promoted ⇒ TTL removed (§5.10): `params.ttl == None` is the
-            // prune-immune authority that drives the derivation to `None`.
-            ttl: None,
-            memory_scope: scp_protocol::context::params::MemoryScope::Full,
-            ..scp_protocol::context::params::ContextParams::for_test()
-        },
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::params::ContextParams {
+                // Promoted ⇒ TTL removed (§5.10): `params.ttl == None` is the
+                // prune-immune authority that drives the derivation to `None`.
+                ttl: None,
+                memory_scope: scp_protocol::context::params::MemoryScope::Full,
+                ..scp_protocol::context::params::ContextParams::for_test()
+            },
+        )
+        .expect("genesis c"),
     );
     align_role_state_with_genesis(&mut state);
     // A STALE non-`None` recorded deadline (params.ttl == None ⇒ derive None).
@@ -3700,11 +3721,14 @@ async fn finalize_close_explicit_stamps_actual_close_time() {
     // deadline.
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_key.clone(),
-        scp_protocol::context::params::ContextParams {
-            ttl: Some(std::time::Duration::from_secs(CREATE_TTL)),
-            memory_scope: scp_protocol::context::params::MemoryScope::Full,
-            ..scp_protocol::context::params::ContextParams::for_test()
-        },
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::params::ContextParams {
+                ttl: Some(std::time::Duration::from_secs(CREATE_TTL)),
+                memory_scope: scp_protocol::context::params::MemoryScope::Full,
+                ..scp_protocol::context::params::ContextParams::for_test()
+            },
+        )
+        .expect("genesis c"),
     );
     align_role_state_with_genesis(&mut state);
     // finalize_close requires the context to be in `Closing`.
@@ -3893,7 +3917,10 @@ async fn a_checkpoint_whose_prune_fails_returns_the_error() {
     );
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_id.clone(),
-        scp_protocol::context::params::ContextParams::for_test(),
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::params::ContextParams::for_test(),
+        )
+        .expect("genesis c"),
     );
     align_role_state_with_genesis(&mut state);
     state
@@ -4008,11 +4035,14 @@ async fn retry_stamps_convergent_leaf_timestamp() {
     let mut state = PerContextState::new_for_test_encrypted(ctx_id_bytes, T0, admin.clone());
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_key.clone(),
-        scp_protocol::context::params::ContextParams {
-            ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
-            memory_scope: scp_protocol::context::params::MemoryScope::Full,
-            ..scp_protocol::context::params::ContextParams::for_test()
-        },
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::params::ContextParams {
+                ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
+                memory_scope: scp_protocol::context::params::MemoryScope::Full,
+                ..scp_protocol::context::params::ContextParams::for_test()
+            },
+        )
+        .expect("genesis c"),
     );
     align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(CONVERGENT_DEADLINE);
@@ -4149,11 +4179,14 @@ async fn retry_stamps_extended_convergent_deadline() {
     let mut state = PerContextState::new_for_test_encrypted(ctx_id_bytes, T0, admin.clone());
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_key.clone(),
-        scp_protocol::context::params::ContextParams {
-            ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
-            memory_scope: scp_protocol::context::params::MemoryScope::Full,
-            ..scp_protocol::context::params::ContextParams::for_test()
-        },
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::params::ContextParams {
+                ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
+                memory_scope: scp_protocol::context::params::MemoryScope::Full,
+                ..scp_protocol::context::params::ContextParams::for_test()
+            },
+        )
+        .expect("genesis c"),
     );
     align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(EXTENDED_DEADLINE);
@@ -4436,11 +4469,14 @@ async fn an_unreadable_log_at_expiry_stamps_no_shortened_deadline() {
     );
     state.handle = scp_runtime_core::context::ContextHandle::new(
         hex::encode(ctx_id_bytes),
-        scp_protocol::context::params::ContextParams {
-            ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
-            memory_scope: scp_protocol::context::params::MemoryScope::Full,
-            ..scp_protocol::context::params::ContextParams::for_test()
-        },
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::params::ContextParams {
+                ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
+                memory_scope: scp_protocol::context::params::MemoryScope::Full,
+                ..scp_protocol::context::params::ContextParams::for_test()
+            },
+        )
+        .expect("genesis c"),
     );
     align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(EXTENDED_DEADLINE);
@@ -4523,10 +4559,13 @@ async fn reconcile_timers_idempotent_no_rearm_when_deadline_unchanged() {
     // snapshot base) and the expiry does not ABORT (A3).
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_key.clone(),
-        scp_protocol::context::params::ContextParams {
-            ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
-            ..scp_protocol::context::params::ContextParams::for_test()
-        },
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::params::ContextParams {
+                ttl: Some(std::time::Duration::from_secs(TTL_SECS)),
+                ..scp_protocol::context::params::ContextParams::for_test()
+            },
+        )
+        .expect("genesis c"),
     );
     align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(T0 + TTL_SECS);
@@ -5450,7 +5489,9 @@ fn import_test_snapshot(
         context_id: context_id.to_owned(),
         creation_timestamp_secs: 1_700_000_000,
         state: ContextState::Active,
-        context_params,
+        governed_params: scp_runtime_core::context::GovernedParams::of(&context_params),
+        context_params: scp_protocol::context::GenesisParams::encode(&context_params)
+            .expect("genesis c"),
         membership: MembershipState::new(),
         role_state,
         event_log_merkle_root: [0u8; 32],
@@ -5578,7 +5619,9 @@ async fn import_rejects_broadcast_export() {
     let supervisor = supervisor_with_providers();
     let creator = "did:key:broadcast-import-creator";
     let mut snapshot = import_test_snapshot("broadcast-ctx", creator);
-    snapshot.context_params.mode = scp_protocol::context::ContextMode::Broadcast;
+    snapshot
+        .edit_params_for_test(|p| p.mode = scp_protocol::context::ContextMode::Broadcast)
+        .expect("c");
     snapshot.routing = scp_runtime_core::context::actor::state::ContextRouting::Broadcast;
     let event_log_data =
         create_event_log_data(&[0x22u8; 32], &[scp_event_log::EventType::ContextCreated]).await;
@@ -5932,15 +5975,17 @@ async fn imported_snapshot_with_out_of_ceiling_grant_is_denied() {
     let mut snapshot = import_test_snapshot(context_id, creator);
     // A governed ceiling that held messages:write at genesis and was lowered
     // after the member's role was assigned.
-    snapshot.context_params = ContextParams {
-        ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
-        ceiling_policy: CeilingPolicy::Governed,
-        ..ContextParams::for_test_by(&DID::from(creator))
-    };
+    snapshot
+        .set_params_for_test(&ContextParams {
+            ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
+            ceiling_policy: CeilingPolicy::Governed,
+            ..ContextParams::for_test_by(&DID::from(creator))
+        })
+        .expect("c");
     let mut role_state = ContextRoleState::from_genesis(
         context_id,
         creator,
-        &snapshot.context_params,
+        snapshot.context_params.params(),
         &scp_clock::SystemClock,
     )
     .expect("genesis role state");
@@ -6009,24 +6054,28 @@ fn role_state_case(
     use scp_protocol::context::params::CeilingPolicy;
     use scp_protocol::context::roles::{Capability, ContextRoleState};
 
-    snapshot.context_params.ceiling = vec![
-        Capability::MessagesRead,
-        Capability::MessagesWrite,
-        Capability::GovernanceVote,
-    ];
-    snapshot.context_params.ceiling_policy = CeilingPolicy::Immutable;
-    snapshot.context_params.roles = Vec::new();
-    snapshot.context_params.governance = if threshold {
-        GovernanceModelConfig::Threshold {
-            threshold: 1,
-            signers: vec![DID(creator.to_owned())],
-            voting_window_secs: 86_400,
-        }
-    } else {
-        GovernanceModelConfig::SingleAdmin {
-            admin_did: DID(creator.to_owned()),
-        }
-    };
+    snapshot
+        .edit_params_for_test(|p| {
+            p.ceiling = vec![
+                Capability::MessagesRead,
+                Capability::MessagesWrite,
+                Capability::GovernanceVote,
+            ];
+            p.ceiling_policy = CeilingPolicy::Immutable;
+            p.roles = Vec::new();
+            p.governance = if threshold {
+                GovernanceModelConfig::Threshold {
+                    threshold: 1,
+                    signers: vec![DID(creator.to_owned())],
+                    voting_window_secs: 86_400,
+                }
+            } else {
+                GovernanceModelConfig::SingleAdmin {
+                    admin_did: DID(creator.to_owned()),
+                }
+            };
+        })
+        .expect("c");
     snapshot.threshold_value = u32::from(threshold);
     // The stored engine configuration a snapshot of these params carries.
     snapshot.governance_model_config = Some(if threshold {
@@ -6043,7 +6092,7 @@ fn role_state_case(
     let mut roles = ContextRoleState::from_genesis(
         snapshot.context_id.clone(),
         creator,
-        &snapshot.context_params,
+        snapshot.context_params.params(),
         &scp_clock::SystemClock,
     )
     .expect("genesis role state");
@@ -6250,8 +6299,10 @@ fn config_refusals() -> Vec<RoleStateRefusal> {
             // A governed ceiling, so no immutable-ceiling check refuses the
             // record first.
             edit: Box::new(|s| {
-                s.context_params.ceiling_policy =
-                    scp_protocol::context::params::CeilingPolicy::Governed;
+                s.edit_params_for_test(|p| {
+                    p.ceiling_policy = scp_protocol::context::params::CeilingPolicy::Governed;
+                })
+                .expect("c");
                 s.role_state.ceiling = scp_protocol::context::roles::CapabilityCeiling::new([
                     scp_protocol::context::roles::Capability::MessagesRead,
                     scp_protocol::context::roles::Capability::MessagesWrite,
@@ -6430,9 +6481,9 @@ async fn restore_refuses_inconsistent_role_state() {
     }
 }
 
-/// Restores a persisted snapshot whose genesis `Threshold` policy (in both
-/// `context_params.governance` and `governance_model_config`) names
-/// `signers`, and asserts the restore is refused naming `says` with no
+/// Asserts that no genesis `c` carries a `Threshold` policy naming
+/// `signers` (refused naming `says`), and that a restore of a snapshot whose
+/// stored policy (`governance_model_config`) names them is refused with no
 /// resident actor (spec 05 §5.13.3, the signer rule every decode applies).
 async fn assert_restore_refuses_signers(seed: u8, signers: Vec<DID>, says: &str) {
     let admin = DID("did:example:role-state-restore-admin".to_owned());
@@ -6455,15 +6506,29 @@ async fn assert_restore_refuses_signers(seed: u8, signers: Vec<DID>, says: &str)
         threshold: 1,
         voting_window_secs: 86_400,
     };
-    snap.context_params.governance = policy.clone();
+    // The genesis `c` cannot carry such a policy: its form is refused under
+    // the signer rule (spec 05 §5.12.3.5).
+    let refused = snap
+        .edit_params_for_test(|p| p.governance = policy.clone())
+        .expect_err("c refuses the policy");
+    assert!(refused.to_string().contains(says), "{refused:?}");
+    // The stored engine configuration that carries it differs from `c`'s.
     snap.governance_model_config = Some(policy);
     persistence.persist_context(&ctx_key, &snap).await.unwrap();
     sup.load_wrapping_key_for_test(&admin)
         .await
         .expect("an entry point loads the owner's wrapping key");
     let result = sup.respawn_from_snapshot_for_test(&ctx_key, &admin).await;
-    let err = result.expect_err("the signer rule must refuse the restore");
-    assert!(err.to_string().contains(says), "{err:?}");
+    let err = result.expect_err("the restore must refuse the stored policy");
+    assert!(
+        matches!(
+            err,
+            ContextError::RoleStateRejected(
+                scp_protocol::context::roles::RoleStateError::GovernanceConfigDiffers { .. }
+            )
+        ),
+        "{err:?}"
+    );
     assert!(sup.lookup_for_test(&ctx_key).is_none(), "no resident actor");
 }
 
@@ -7120,7 +7185,9 @@ async fn import_ignores_over_long_scalar_derives_from_log() {
     let ctx_id_bytes = scp_runtime_core::context::state::context_id_to_bytes(context_id);
 
     let mut snapshot = import_test_snapshot(context_id, creator);
-    snapshot.context_params.ttl = Some(std::time::Duration::from_secs(TTL_SECS));
+    snapshot
+        .edit_params_for_test(|p| p.ttl = Some(std::time::Duration::from_secs(TTL_SECS)))
+        .expect("c");
     // Attacker signs an over-long deadline far beyond `creation + ttl`.
     snapshot.ttl_deadline_secs = Some(T0 + ONE_YEAR);
 
@@ -7213,7 +7280,9 @@ async fn import_rejects_future_dated_creation_timestamp() {
     let ctx_id_bytes = scp_runtime_core::context::state::context_id_to_bytes(context_id);
 
     let mut snapshot = import_test_snapshot(context_id, creator);
-    snapshot.context_params.ttl = Some(std::time::Duration::from_secs(TTL_SECS));
+    snapshot
+        .edit_params_for_test(|p| p.ttl = Some(std::time::Duration::from_secs(TTL_SECS)))
+        .expect("c");
     // Malicious: creation instant dated a year into the importer's future — a
     // `creation + ttl` base a year+1h out.
     snapshot.creation_timestamp_secs = T0 + ONE_YEAR;
@@ -7293,7 +7362,7 @@ fn rule9_snapshot(
     committed: Option<CommittedT0>,
 ) -> scp_runtime_core::context::state::ContextSnapshot {
     let mut snapshot = import_test_snapshot(context_id, creator);
-    snapshot.context_params = params.clone();
+    snapshot.set_params_for_test(params).expect("c");
     snapshot.creation_timestamp_secs = RULE9_T0;
     snapshot.routing =
         scp_runtime_core::context::actor::state::ContextRouting::for_mode(false, [0x5a; 32]);
@@ -8074,7 +8143,9 @@ async fn import_preserves_extended_deadline_with_history() {
     let ctx_id_bytes = scp_runtime_core::context::state::context_id_to_bytes(context_id);
 
     let mut snapshot = import_test_snapshot(context_id, creator);
-    snapshot.context_params.ttl = Some(std::time::Duration::from_secs(TTL_SECS));
+    snapshot
+        .edit_params_for_test(|p| p.ttl = Some(std::time::Duration::from_secs(TTL_SECS)))
+        .expect("c");
     // The VALID extended deadline (within the log-recorded bound).
     snapshot.ttl_deadline_secs = Some(EXTENDED_DEADLINE);
 
@@ -23145,7 +23216,8 @@ fn build_prepared_a_fields_with_escrow_for_test()
     let payee = DID("did:example:xctx-drain-payee".to_owned());
     let handle = scp_runtime_core::context::ContextHandle::new(
         "ctx-drain-escrow".to_owned(),
-        ContextParams::for_test(),
+        scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+            .expect("genesis c"),
     );
     let role_state = ContextRoleState::new(
         "ctx-drain-escrow",
@@ -23275,7 +23347,8 @@ fn build_prepared_a_fields_for_test() -> scp_runtime_core::context::actor::comma
     let invoker = DID("did:example:xctx-extractor".to_owned());
     let handle = scp_runtime_core::context::ContextHandle::new(
         "ctx-extractor".to_owned(),
-        ContextParams::for_test(),
+        scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+            .expect("genesis c"),
     );
     let role_state = ContextRoleState::new(
         "ctx-extractor",
@@ -23543,8 +23616,10 @@ fn grant_through_genesis(
         )
         .expect("the granted role is inside the genesis ceiling"),
     );
-    state.handle =
-        scp_runtime_core::context::ContextHandle::new(state.handle.context_id().to_owned(), params);
+    state.handle = scp_runtime_core::context::ContextHandle::new(
+        state.handle.context_id().to_owned(),
+        scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+    );
     if lifecycle != scp_protocol::context::ContextState::Creating {
         state
             .handle

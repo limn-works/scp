@@ -27,7 +27,10 @@ use scp_core::context::{
 #[tokio::test]
 async fn context_handle_creation() {
     let params = ContextParams::for_test();
-    let handle = ContextHandle::new("ctx-b4-001".to_owned(), params);
+    let handle = ContextHandle::new(
+        "ctx-b4-001".to_owned(),
+        scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+    );
 
     assert_eq!(handle.context_id(), "ctx-b4-001");
     assert_eq!(handle.state(), ContextState::Creating);
@@ -40,7 +43,11 @@ async fn context_handle_creation() {
 
 #[tokio::test]
 async fn state_transitions_happy_path() {
-    let handle = ContextHandle::new("ctx-b4-002".to_owned(), ContextParams::for_test());
+    let handle = ContextHandle::new(
+        "ctx-b4-002".to_owned(),
+        scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+            .expect("genesis c"),
+    );
 
     // Creating -> Active
     let new = handle.transition_to(&ContextState::Active).unwrap();
@@ -64,7 +71,11 @@ async fn state_transitions_happy_path() {
 
 #[tokio::test]
 async fn state_transition_active_to_expired() {
-    let handle = ContextHandle::new("ctx-b4-003".to_owned(), ContextParams::for_test());
+    let handle = ContextHandle::new(
+        "ctx-b4-003".to_owned(),
+        scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+            .expect("genesis c"),
+    );
     handle.transition_to(&ContextState::Active).unwrap();
 
     let new = handle.transition_to(&ContextState::Expired).unwrap();
@@ -79,7 +90,11 @@ async fn state_transition_active_to_expired() {
 #[tokio::test]
 async fn invalid_state_transitions() {
     // Closed -> Active
-    let handle = ContextHandle::new("ctx-b4-004a".to_owned(), ContextParams::for_test());
+    let handle = ContextHandle::new(
+        "ctx-b4-004a".to_owned(),
+        scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+            .expect("genesis c"),
+    );
     handle.transition_to(&ContextState::Active).unwrap();
     handle.transition_to(&ContextState::Closing).unwrap();
     handle.transition_to(&ContextState::Closed).unwrap();
@@ -99,7 +114,11 @@ async fn invalid_state_transitions() {
     assert_eq!(handle.state(), ContextState::Closed);
 
     // Expired -> Active
-    let handle2 = ContextHandle::new("ctx-b4-004b".to_owned(), ContextParams::for_test());
+    let handle2 = ContextHandle::new(
+        "ctx-b4-004b".to_owned(),
+        scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+            .expect("genesis c"),
+    );
     handle2.transition_to(&ContextState::Active).unwrap();
     handle2.transition_to(&ContextState::Expired).unwrap();
 
@@ -591,7 +610,11 @@ async fn child_ttl_validation() {
 
 #[tokio::test]
 async fn context_close_lifecycle() {
-    let handle = ContextHandle::new("ctx-b4-019".to_owned(), ContextParams::for_test());
+    let handle = ContextHandle::new(
+        "ctx-b4-019".to_owned(),
+        scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+            .expect("genesis c"),
+    );
 
     // Creating -> Active
     handle.transition_to(&ContextState::Active).unwrap();

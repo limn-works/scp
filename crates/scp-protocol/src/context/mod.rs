@@ -80,8 +80,8 @@ pub use nesting::{compute_ceiling_intersection, validate_child_ttl, validate_nes
 pub use node_address::{NODE_BRIDGE_LEN, NodeAddress, NodeAddressError, NodeBridge};
 pub use params::{
     CONTEXT_PARAMS_MEMBERS, Capability, CeilingPolicy, ContextMode, ContextParams,
-    ContextParamsWireError, FieldVisibility, MAX_CONTEXT_PARAMS_BYTES, MAX_CONTEXT_PARAMS_DEPTH,
-    MemoryScope, MetadataVisibilityPolicy, OutletRegistrationTerms,
+    ContextParamsWireError, FieldVisibility, GenesisParams, MAX_CONTEXT_PARAMS_BYTES,
+    MAX_CONTEXT_PARAMS_DEPTH, MemoryScope, MetadataVisibilityPolicy, OutletRegistrationTerms,
     PSEUDONYM_MIN_ROTATION_INTERVAL_SECS, PredecessorRoot, ProjectionOverride, ProjectionPolicy,
     ProjectionRule, PromotionPolicy, PseudonymRotationPolicy, PseudonymRotationPolicyError,
     PublicGovernanceModel, PublicMetadata, RoleDefinition, RuntimeMetadata, TemplateId,
@@ -384,6 +384,11 @@ pub enum ContextError {
         /// How many genesis outlets the params listed.
         count: usize,
     },
+
+    /// A context's genesis parameters have no RFC 8785 form `c`, or bytes
+    /// offered as `c` fail its acceptance checks (spec 05 §5.12.3.5).
+    #[error("genesis parameters are refused: {0}")]
+    GenesisParamsRefused(#[from] params::ContextParamsWireError),
 
     /// An operation was attempted that requires the context to be in the
     /// `Active` state, but the context is in a different state.

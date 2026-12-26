@@ -569,7 +569,10 @@ async fn an_actor_persists_under_its_handle_id_when_the_id_is_not_hex() {
     state.context_id = scp_runtime_core::context::state::context_id_to_bytes(name);
     state.handle = scp_runtime_core::context::ContextHandle::new(
         name.to_owned(),
-        scp_protocol::context::ContextParams::for_test(),
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::ContextParams::for_test(),
+        )
+        .expect("genesis c"),
     );
 
     let (tx, rx) = mpsc::channel::<ContextCommand>(4);
@@ -1127,10 +1130,13 @@ fn active_state_with_past_ttl(ctx_byte: u8, now_secs: u64) -> state::PerContextS
     // `handle_ttl_expiry` ABORTS (A3), so the scalar-armed expiry never fires.
     state.handle = scp_runtime_core::context::ContextHandle::new(
         context_id_hex,
-        scp_protocol::context::params::ContextParams {
-            ttl: Some(std::time::Duration::from_hours(1)),
-            ..scp_protocol::context::params::ContextParams::for_test()
-        },
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::params::ContextParams {
+                ttl: Some(std::time::Duration::from_hours(1)),
+                ..scp_protocol::context::params::ContextParams::for_test()
+            },
+        )
+        .expect("genesis c"),
     );
     state
         .handle
@@ -1313,10 +1319,13 @@ async fn execute_ttl_close_transitions_real_context_state() {
     // ExecuteTtlClose would no-op instead of transitioning to Expired.
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx.clone(),
-        scp_protocol::context::params::ContextParams {
-            ttl: Some(std::time::Duration::from_hours(1)),
-            ..scp_protocol::context::params::ContextParams::for_test()
-        },
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::params::ContextParams {
+                ttl: Some(std::time::Duration::from_hours(1)),
+                ..scp_protocol::context::params::ContextParams::for_test()
+            },
+        )
+        .expect("genesis c"),
     );
     state
         .handle

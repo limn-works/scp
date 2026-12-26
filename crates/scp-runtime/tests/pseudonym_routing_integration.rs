@@ -257,7 +257,10 @@ async fn encrypted_send_fans_out_to_peer_registry_not_shared_rid() {
     // Clear any routing IDs captured during setup (none expected, but be safe).
     transport.routing_ids.lock().unwrap().clear();
 
-    let handle = ContextHandle::new(ctx_id.to_owned(), encrypted_params());
+    let handle = ContextHandle::new(
+        ctx_id.to_owned(),
+        scp_protocol::context::GenesisParams::encode(&encrypted_params()).expect("genesis c"),
+    );
     manager
         .send_message(
             handle.context_id(),
@@ -320,7 +323,10 @@ async fn multi_member_empty_registry_send_errors_and_rolls_back() {
         "Alice alone signs, so the AddMember executes"
     );
 
-    let handle = ContextHandle::new(ctx_id.to_owned(), encrypted_params());
+    let handle = ContextHandle::new(
+        ctx_id.to_owned(),
+        scp_protocol::context::GenesisParams::encode(&encrypted_params()).expect("genesis c"),
+    );
     // No pseudonyms seeded → the registry is empty.
     let result = manager
         .send_message(
@@ -388,7 +394,10 @@ async fn lone_member_encrypted_send_is_noop_no_charge_no_event() {
         .unwrap();
 
     let sk_alice = signing_key_for_did(&alice());
-    let handle = ContextHandle::new(ctx_id.to_owned(), encrypted_params());
+    let handle = ContextHandle::new(
+        ctx_id.to_owned(),
+        scp_protocol::context::GenesisParams::encode(&encrypted_params()).expect("genesis c"),
+    );
 
     // Drain any setup events (e.g. context creation) so the post-send drain
     // observes ONLY what this send did — which must be nothing.

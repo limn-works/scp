@@ -739,6 +739,14 @@ pub const CTX_2147: &str = "SCP-CTX-2147";
 ///
 /// Maps from `ContextError::GenesisOutletsUnsupported`.
 pub const CTX_2148: &str = "SCP-CTX-2148";
+/// Genesis parameters refused.
+///
+/// A context's genesis parameters have no RFC 8785 form `c` (for example a
+/// TTL with a fraction of a second, a repeated list element, or a consequence
+/// rule), or bytes offered as `c` fail its acceptance checks.
+///
+/// Maps from `ContextError::GenesisParamsRefused`.
+pub const CTX_2149: &str = "SCP-CTX-2149";
 /// Media context error.
 pub const CTX_2500: &str = "SCP-CTX-2500";
 /// Media context key export error.

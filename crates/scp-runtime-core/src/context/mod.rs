@@ -59,7 +59,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 
 use scp_protocol::context::params;
-use scp_protocol::context::{ContextError, ContextParams, ContextState, transition};
+use scp_protocol::context::{ContextError, ContextParams, ContextState, GenesisParams, transition};
 
 // §7.3.8: the caveat/CID coupling type the FFI bridges mint from the validated
 // invocation UCAN and thread into `Supervisor::invoke_outlet_with_economy`.
@@ -95,15 +95,25 @@ pub use crate::context::push_routes::ContextWakeTarget;
 ///
 /// ```
 /// use scp_runtime_core::context::ContextHandle;
-/// use scp_protocol::context::{ContextParams, ContextState};
+/// use scp_protocol::context::{ContextParams, ContextState, GenesisParams};
 ///
-/// let handle = ContextHandle::new("ctx-001".to_owned(), ContextParams::for_test());
+/// let genesis = GenesisParams::encode(&ContextParams::for_test())?;
+/// let handle = ContextHandle::new("ctx-001".to_owned(), genesis);
+/// # Ok::<(), scp_protocol::context::ContextParamsWireError>(())
 /// ```
 #[derive(Debug, Clone)]
 pub struct ContextHandle {
     /// Unique identifier for this context.
     context_id: String,
-    /// Creation-time parameters. Immutable after creation.
+    /// Creation-time parameters with the bytes `c` they were written as or
+    /// read from (spec 05 §5.12.3.5). Immutable after creation: an invitation
+    /// bundle and a snapshot carry these bytes unchanged. Shared, because a
+    /// handle clone never changes them and every clone would otherwise copy
+    /// a second `ContextParams`.
+    genesis: Arc<GenesisParams>,
+    /// The genesis parameters with the members governance changed since
+    /// genesis applied ([`GovernedParams`]); every reader of the context's
+    /// current parameters reads this value.
     params: ContextParams,
     /// Cached lifecycle state in a lock-free `ArcSwap` for `Send + Sync`
     /// interior mutability. Reads are atomic loads; transitions atomically
@@ -113,6 +123,46 @@ pub struct ContextHandle {
     inner: Arc<ArcSwap<ContextState>>,
 }
 
+/// The members of a context's parameters that governance changes after
+/// genesis.
+///
+/// §5.10 promotion sets `memory_scope` to `Full` and clears `ttl`, and an
+/// executed `ModifyPseudonymRotationPolicy` replaces `pseudonym_rotation`
+/// (ADR-031 amendment of 2026-10-12).
+///
+/// The genesis bytes `c` never change (spec 05 §5.12.3.5), so a snapshot
+/// stores these values beside `c` and restore applies them to the parameters
+/// `c` holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GovernedParams {
+    /// The memory scope in effect.
+    pub memory_scope: params::MemoryScope,
+    /// The TTL in effect; `None` for a context created without one or
+    /// promoted.
+    pub ttl: Option<std::time::Duration>,
+    /// The pseudonym rotation policy in effect.
+    pub pseudonym_rotation: Option<params::PseudonymRotationPolicy>,
+}
+
+impl GovernedParams {
+    /// The governed values of `params`.
+    #[must_use]
+    pub const fn of(params: &ContextParams) -> Self {
+        Self {
+            memory_scope: params.memory_scope,
+            ttl: params.ttl,
+            pseudonym_rotation: params.pseudonym_rotation,
+        }
+    }
+
+    /// Writes these values into `params`.
+    pub const fn apply_to(&self, params: &mut ContextParams) {
+        params.memory_scope = self.memory_scope;
+        params.ttl = self.ttl;
+        params.pseudonym_rotation = self.pseudonym_rotation;
+    }
+}
+
 impl ContextHandle {
     /// Creates a new context handle in the [`Creating`](ContextState::Creating)
     /// state.
@@ -120,12 +170,24 @@ impl ContextHandle {
     /// The context starts in `Creating` and must transition to `Active` after
     /// MLS group formation and parameter validation complete.
     #[must_use]
-    pub fn new(context_id: String, params: ContextParams) -> Self {
+    pub fn new(context_id: String, genesis: GenesisParams) -> Self {
+        let params = genesis.params().clone();
         Self {
             context_id,
+            genesis: Arc::new(genesis),
             params,
             inner: Arc::new(ArcSwap::from_pointee(ContextState::Creating)),
         }
+    }
+
+    /// Creates a handle for a restored or imported context: its genesis
+    /// parameters `c` and the values governance had changed when its
+    /// snapshot was taken.
+    #[must_use]
+    pub fn restored(context_id: String, genesis: GenesisParams, governed: &GovernedParams) -> Self {
+        let mut handle = Self::new(context_id, genesis);
+        governed.apply_to(&mut handle.params);
+        handle
     }
 
     /// Returns the context's unique identifier.
@@ -134,10 +196,25 @@ impl ContextHandle {
         &self.context_id
     }
 
-    /// Returns a reference to the context's creation parameters.
+    /// Returns the context's current parameters: the genesis parameters
+    /// with every value governance changed since genesis applied.
     #[must_use]
     pub const fn params(&self) -> &ContextParams {
         &self.params
+    }
+
+    /// The values governance changed since genesis, which a snapshot stores
+    /// beside the genesis bytes `c`.
+    #[must_use]
+    pub const fn governed(&self) -> GovernedParams {
+        GovernedParams::of(&self.params)
+    }
+
+    /// Returns the context's genesis parameters with their bytes `c`, the
+    /// value an invitation bundle and a snapshot carry unchanged.
+    #[must_use]
+    pub fn genesis(&self) -> &GenesisParams {
+        &self.genesis
     }
 
     /// Applies the spec §5.10 promotion mutation to `ContextParams`: memory scope
@@ -260,13 +337,21 @@ mod tests {
 
     #[tokio::test]
     async fn context_handle_starts_in_creating_state() {
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::for_test());
+        let handle = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
         assert_eq!(handle.state(), ContextState::Creating);
     }
 
     #[tokio::test]
     async fn context_handle_context_id() {
-        let handle = ContextHandle::new("ctx-42".to_owned(), ContextParams::for_test());
+        let handle = ContextHandle::new(
+            "ctx-42".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
         assert_eq!(handle.context_id(), "ctx-42");
     }
 
@@ -276,13 +361,20 @@ mod tests {
             mode: ContextMode::Broadcast,
             ..ContextParams::for_test()
         };
-        let handle = ContextHandle::new("ctx-1".to_owned(), params.clone());
+        let handle = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+        );
         assert_eq!(*handle.params(), params);
     }
 
     #[tokio::test]
     async fn context_handle_transition_creating_to_active() {
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::for_test());
+        let handle = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
         let result = handle.transition_to(&ContextState::Active);
         assert_eq!(result.ok(), Some(ContextState::Active));
         assert_eq!(handle.state(), ContextState::Active);
@@ -290,7 +382,11 @@ mod tests {
 
     #[tokio::test]
     async fn context_handle_full_lifecycle() {
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::for_test());
+        let handle = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
 
         // Creating -> Active
         let result = handle.transition_to(&ContextState::Active);
@@ -310,7 +406,11 @@ mod tests {
 
     #[tokio::test]
     async fn context_handle_expiry_lifecycle() {
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::for_test());
+        let handle = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
 
         // Creating -> Active
         let result = handle.transition_to(&ContextState::Active);
@@ -324,7 +424,11 @@ mod tests {
 
     #[tokio::test]
     async fn context_handle_invalid_transition_preserves_state() {
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::for_test());
+        let handle = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
 
         // Creating -> Closing is invalid
         let result = handle.transition_to(&ContextState::Closing);
@@ -336,7 +440,11 @@ mod tests {
 
     #[tokio::test]
     async fn context_handle_closed_is_terminal() {
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::for_test());
+        let handle = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
         handle.transition_to(&ContextState::Active).ok();
         handle.transition_to(&ContextState::Closing).ok();
         handle.transition_to(&ContextState::Closed).ok();
@@ -349,7 +457,11 @@ mod tests {
 
     #[tokio::test]
     async fn context_handle_expired_is_terminal() {
-        let handle = ContextHandle::new("ctx-1".to_owned(), ContextParams::for_test());
+        let handle = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
         handle.transition_to(&ContextState::Active).ok();
         handle.transition_to(&ContextState::Expired).ok();
 
@@ -361,7 +473,11 @@ mod tests {
 
     #[tokio::test]
     async fn context_handle_clone_shares_state() {
-        let handle1 = ContextHandle::new("ctx-1".to_owned(), ContextParams::for_test());
+        let handle1 = ContextHandle::new(
+            "ctx-1".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
         let handle2 = handle1.clone();
 
         // Transition via handle1.

@@ -823,7 +823,10 @@ async fn tier3_governance_revoke_write_access() {
     assert_eq!(outcome.status, ProposalStatus::Approved);
 
     // Verify Author cannot publish (write access revoked).
-    let handle = ContextHandle::new(ctx_id.to_owned(), params.clone());
+    let handle = ContextHandle::new(
+        ctx_id.to_owned(),
+        scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+    );
     let send_result = manager
         .send_message(
             handle.context_id(),
@@ -1565,7 +1568,10 @@ async fn governance_tier_stacking_via_context_manager() {
     assert_eq!(outcome.status, ProposalStatus::Approved);
 
     // Dave cannot write.
-    let handle = ContextHandle::new(ctx_id.to_owned(), params.clone());
+    let handle = ContextHandle::new(
+        ctx_id.to_owned(),
+        scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+    );
     let send = manager
         .send_message(
             handle.context_id(),

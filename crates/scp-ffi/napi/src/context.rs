@@ -4906,7 +4906,7 @@ pub(crate) async fn context_import_on(
         })
     })?;
     let context_id = export.snapshot.context_id.clone();
-    let imported_core_params = export.snapshot.context_params.clone();
+    let imported_core_params = export.snapshot.current_params();
     let imported_is_broadcast = matches!(
         imported_core_params.mode,
         scp_core::context::params::ContextMode::Broadcast

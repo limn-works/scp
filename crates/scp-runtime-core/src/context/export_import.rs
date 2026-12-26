@@ -713,7 +713,7 @@ fn strip_snapshot_for_public(snapshot: &ContextSnapshot) -> Result<ContextSnapsh
     let role_state = ContextRoleState::from_genesis(
         &snapshot.context_id,
         snapshot.role_state.creator_did.as_str(),
-        &snapshot.context_params,
+        snapshot.context_params.params(),
         &scp_clock::SystemClock,
     )
     .map(|state| state.to_record())
@@ -732,6 +732,7 @@ fn strip_snapshot_for_public(snapshot: &ContextSnapshot) -> Result<ContextSnapsh
         creation_timestamp_secs: snapshot.creation_timestamp_secs,
         state: snapshot.state.clone(),
         context_params: snapshot.context_params.clone(),
+        governed_params: snapshot.governed_params,
         membership: MembershipState::new(),
         role_state,
         event_log_merkle_root: [0u8; 32],
@@ -1092,7 +1093,13 @@ mod tests {
             context_id: context_id.to_owned(),
             creation_timestamp_secs: 1_700_000_000,
             state: ContextState::Active,
-            context_params: ContextParams::for_test_by(&DID::from(TEST_CREATOR_DID)),
+            context_params: scp_protocol::context::GenesisParams::encode(
+                &ContextParams::for_test_by(&DID::from(TEST_CREATOR_DID)),
+            )
+            .expect("genesis c"),
+            governed_params: crate::context::GovernedParams::of(&ContextParams::for_test_by(
+                &DID::from(TEST_CREATOR_DID),
+            )),
             membership: MembershipState::new(),
             role_state,
             event_log_merkle_root: [0u8; 32],

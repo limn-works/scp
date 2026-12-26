@@ -6195,7 +6195,7 @@ impl EveryMember {
             "{case}"
         );
         assert_eq!(
-            now.context_params.memory_scope, before.snapshot.context_params.memory_scope,
+            now.governed_params.memory_scope, before.snapshot.governed_params.memory_scope,
             "{case}"
         );
         let refused = self.execute(ctx_id, proposal_id).await;
@@ -6243,8 +6243,12 @@ impl EveryMember {
             }
             Subject::PromoteContext => {
                 assert_eq!(now.ttl_deadline_secs, None, "{case}: no deadline");
-                assert_eq!(now.context_params.ttl, None, "{case}: no TTL");
-                assert_eq!(now.context_params.memory_scope, MemoryScope::Full, "{case}");
+                assert_eq!(now.governed_params.ttl, None, "{case}: no TTL");
+                assert_eq!(
+                    now.governed_params.memory_scope,
+                    MemoryScope::Full,
+                    "{case}"
+                );
             }
         }
     }
@@ -6870,7 +6874,7 @@ async fn an_action_the_context_can_never_execute_is_refused_at_proposal() {
         );
         assert!(h.decision_leaves(&ctx_id).is_empty(), "{case}: no leaf");
         let snapshot = h.snapshot(&ctx_id).await;
-        assert_eq!(snapshot.context_params.ttl.is_some(), ttl, "{case}");
+        assert_eq!(snapshot.governed_params.ttl.is_some(), ttl, "{case}");
         assert_eq!(snapshot.ttl_deadline_secs, deadline, "{case}: deadline");
         assert_eq!(
             snapshot.ttl_deadline_secs.is_some(),

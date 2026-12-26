@@ -89,6 +89,7 @@ pub fn classify_context_error(e: &ContextError) -> ContextErrorClass<'_> {
         ContextError::RoleStateRejected(_) => K::Context(codes::CTX_2145),
         ContextError::MajorityFloorNotMet { .. } => K::Context(codes::CTX_2146),
         ContextError::GenesisOutletsUnsupported { .. } => K::Context(codes::CTX_2148),
+        ContextError::GenesisParamsRefused(_) => K::Context(codes::CTX_2149),
         ContextError::PermissionDenied(msg) => K::PermissionDenied(msg),
         ContextError::Outlet(surface) => K::Outlet(&surface.code),
         // The reserve-gate carrier renders no lifecycle state (it runs before
@@ -246,6 +247,13 @@ mod tests {
         assert!(matches!(
             classify_context_error(&outlets),
             ContextErrorClass::Context(code) if code == codes::CTX_2148
+        ));
+        let refused = ContextError::GenesisParamsRefused(
+            scp_protocol::context::ContextParamsWireError::TooDeep,
+        );
+        assert!(matches!(
+            classify_context_error(&refused),
+            ContextErrorClass::Context(code) if code == codes::CTX_2149
         ));
         assert!(has_dedicated_code(&outlets));
         let model = ContextError::GovernanceModelForbidsAction {

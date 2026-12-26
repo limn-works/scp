@@ -39,7 +39,7 @@ use scp_protocol::context::membership::{
 use scp_protocol::context::outlets::interface::OutletInterface;
 use scp_protocol::context::params::OutletRegistrationTerms;
 use scp_protocol::context::roles::{Capability, ContextRoleState, RoleStateError};
-use scp_protocol::context::{ContextError, ContextParams, ContextState};
+use scp_protocol::context::{ContextError, ContextParams, ContextState, GenesisParams};
 use scp_protocol::economy::budget::MemberBudgetTracker;
 use scp_protocol::economy::types::EconomicPolicy;
 use scp_protocol::trust::consequence::ConsequenceRule;
@@ -56,6 +56,51 @@ pub const MAX_REGISTERED_OUTLETS: usize = 256;
 pub const MAX_OUTLET_INTERFACES: usize = 256;
 
 impl ContextSnapshot {
+    /// The context's parameters when the snapshot was taken: the genesis
+    /// parameters `c` holds with the values governance changed since
+    /// applied ([`GovernedParams`](crate::context::GovernedParams)).
+    #[must_use]
+    pub fn current_params(&self) -> ContextParams {
+        let mut params = self.context_params.params().clone();
+        self.governed_params.apply_to(&mut params);
+        params
+    }
+
+    /// Replaces the snapshot's parameters with `params`: their bytes `c` and
+    /// their governed values. A test builds a snapshot of other parameters
+    /// with it; no production path re-encodes a context's `c`.
+    ///
+    /// # Errors
+    ///
+    /// The [`ContextParamsWireError`](scp_protocol::context::ContextParamsWireError)
+    /// of parameters with no `c` form.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_params_for_test(
+        &mut self,
+        params: &ContextParams,
+    ) -> Result<(), scp_protocol::context::ContextParamsWireError> {
+        self.context_params = GenesisParams::encode(params)?;
+        self.governed_params = crate::context::GovernedParams::of(params);
+        Ok(())
+    }
+
+    /// Applies `edit` to the snapshot's current parameters and stores the
+    /// result as [`Self::set_params_for_test`] does.
+    ///
+    /// # Errors
+    ///
+    /// The [`ContextParamsWireError`](scp_protocol::context::ContextParamsWireError)
+    /// of edited parameters with no `c` form.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn edit_params_for_test(
+        &mut self,
+        edit: impl FnOnce(&mut ContextParams),
+    ) -> Result<(), scp_protocol::context::ContextParamsWireError> {
+        let mut params = self.current_params();
+        edit(&mut params);
+        self.set_params_for_test(&params)
+    }
+
     /// Rebuilds the role state this snapshot carries, for import and restore
     /// alike.
     ///
@@ -76,7 +121,7 @@ impl ContextSnapshot {
             self.role_state.clone(),
             &self.context_id,
             self.threshold_value,
-            &self.context_params,
+            self.context_params.params(),
         )
         .map_err(ContextError::RoleStateRejected)
     }
@@ -678,8 +723,14 @@ pub struct ContextSnapshot {
     pub creation_timestamp_secs: u64,
     /// The context's lifecycle state at the time of snapshot.
     pub state: ContextState,
-    /// The context's creation parameters (immutable after creation).
-    pub context_params: ContextParams,
+    /// The context's creation parameters as the bytes `c` the creator wrote
+    /// (spec 05 §5.12.3.5), immutable after creation. Restore and import read
+    /// them with `ContextParams::from_wire` and never re-encode them.
+    pub context_params: GenesisParams,
+    /// The values governance changed since genesis (§5.10 promotion, the
+    /// pseudonym rotation policy), which `context_params` does not hold;
+    /// restore applies them to the parameters `c` holds.
+    pub governed_params: crate::context::GovernedParams,
     /// The membership state (members, roles, sequence numbers).
     pub membership: MembershipState,
     /// The stored role state: ceiling, assignments, members, signer set,
@@ -2359,10 +2410,13 @@ pub fn restore_governance_engine_from_snapshot(
         |field| ContextError::RoleStateRejected(RoleStateError::GovernanceConfigDiffers { field });
     let built = |e: GovernanceError| ContextError::CreationFailed(e.to_string());
     let Some(config) = snapshot.governance_model_config.clone() else {
-        return create_governance_engine(&snapshot.context_params.governance, key_resolver)
-            .map_err(|e| ContextError::CreationFailed(e.to_string()));
+        return create_governance_engine(
+            &snapshot.context_params.params().governance,
+            key_resolver,
+        )
+        .map_err(|e| ContextError::CreationFailed(e.to_string()));
     };
-    match (&snapshot.context_params.governance, config) {
+    match (&snapshot.context_params.params().governance, config) {
         (
             GovernanceModelConfig::SingleAdmin { .. },
             GovernanceModelConfig::SingleAdmin { admin_did },

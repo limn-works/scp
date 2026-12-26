@@ -332,7 +332,10 @@ async fn alice_deps(
 /// Makes `state` an active context with Alice and Bob as writing members.
 fn activate(state: &mut PerContextState) {
     let params = state.handle.params().clone();
-    state.handle = ContextHandle::new(state.handle.context_id().to_owned(), params);
+    state.handle = ContextHandle::new(
+        state.handle.context_id().to_owned(),
+        scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+    );
     state
         .handle
         .transition_to(&ContextState::Active)

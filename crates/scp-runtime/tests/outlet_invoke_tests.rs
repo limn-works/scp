@@ -99,7 +99,11 @@ fn setup_registry_with_outlet(
 /// `Ephemeral` — the item-4 assertion that the scope is the REAL param,
 /// not a hardcoded `Full`.
 fn active_context() -> ContextHandle {
-    let handle = ContextHandle::new("ctx-invoke-test".to_owned(), ContextParams::for_test());
+    let handle = ContextHandle::new(
+        "ctx-invoke-test".to_owned(),
+        scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+            .expect("genesis c"),
+    );
     handle.transition_to(&ContextState::Active).unwrap();
     handle
 }

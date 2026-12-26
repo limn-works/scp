@@ -6042,6 +6042,7 @@ impl Supervisor {
             | QueriesCommand::MemberDids { .. }
             | QueriesCommand::MemberRole { .. }
             | QueriesCommand::ContextParams { .. }
+            | QueriesCommand::GenesisParams { .. }
             | QueriesCommand::RelayUrls { .. }
             | QueriesCommand::GetRoleState { .. }
             | QueriesCommand::HasEstablishedOutletInterface { .. }
@@ -14246,6 +14247,29 @@ impl Supervisor {
         }
     }
 
+    /// Returns the context's genesis parameters with their bytes `c` (spec 05
+    /// §5.12.3.5), or `None` when the context is unknown or its actor could
+    /// not be reached. Routes through the actor mailbox via
+    /// [`Self::dispatch_query`].
+    #[must_use]
+    pub async fn genesis_params(
+        &self,
+        context_id: &str,
+    ) -> Option<scp_protocol::context::GenesisParams> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let cmd = QueriesCommand::GenesisParams {
+            context_id: context_id.to_owned(),
+            reply: tx,
+        };
+        if self.dispatch_query(cmd).await.is_err() {
+            return None;
+        }
+        match bounded_reply_await(rx).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) | Err(_) => None,
+        }
+    }
+
     /// Returns the context's stored relay set (§5.12.3.1 `relay_urls`), or
     /// `None` when the context is unknown or its actor could not be reached.
     /// Routes through the actor mailbox via [`Self::dispatch_query`].
@@ -16561,16 +16585,14 @@ impl Supervisor {
     ///
     /// # Cryptographic notes
     ///
-    /// - **`context_metadata_key` (§9.10.4.B).** Spec §9.10.4.B has the creator
-    ///   generate this 32-byte key once at context creation and share it with all
-    ///   members so their metadata routing IDs converge. The runtime create path
-    ///   does not yet persist a genesis metadata key, so this method mints a
-    ///   fresh `OsRng` key per invitation. It is cryptographically sound (CSPRNG,
-    ///   signed into the bundle) and correct for a single-invitee (bilateral)
-    ///   context, but multiple invitees will NOT converge on one metadata routing
-    ///   ID until a genesis `context_metadata_key` is stored at creation and read
-    ///   here. Metadata-routing publish is itself not yet wired, so this is inert
-    ///   today.
+    /// - **`context_metadata_key` (§9.10.4.B).** The creator draws this 32-byte
+    ///   key once at creation into the genesis `c` (spec 05 §5.12.3.5), and every
+    ///   invitation carries that stored key, so every invitee derives the same
+    ///   metadata routing IDs. The bundle's key material and its `c` hold the
+    ///   same key.
+    /// - **`context_params`.** The bundle carries the context's genesis bytes
+    ///   `c` unchanged, so its `genesis_params_hash` is SHA-256(`c`), the
+    ///   `params_hash` a joiner checks (spec 05 §5.16.6 check 1).
     /// - **`sender_key_seed`.** `None` here: this flow is Encrypted-only (guarded
     ///   above), and Encrypted contexts carry no sender-key seed in the bundle
     ///   (§5.12.3.1). Broadcast admission is a separate flow.
@@ -16604,13 +16626,18 @@ impl Supervisor {
         invitee_key_package: Vec<u8>,
         proposer_signer: &crate::context::actor::signer::CommandSigner,
     ) -> Result<InviteMemberOutcome, ContextError> {
-        use rand::RngCore as _;
         use scp_protocol::context::governance::GovernanceAction;
         use scp_protocol::context::{InvitationBundle, InvitationKeyMaterial};
         use scp_protocol::crypto::envelope_seal;
 
-        // 1. Live genesis params — the authenticated authority source.
+        // 1. Live params — the authenticated authority source — and the
+        //    genesis bytes `c` the bundle carries.
         let params = self.context_params(&context_id).await.ok_or_else(|| {
+            ContextError::ContextNotRegistered(format!(
+                "invite_member: no live context '{context_id}'"
+            ))
+        })?;
+        let genesis = self.genesis_params(&context_id).await.ok_or_else(|| {
             ContextError::ContextNotRegistered(format!(
                 "invite_member: no live context '{context_id}'"
             ))
@@ -16756,12 +16783,11 @@ impl Supervisor {
                     &params, facts,
                 );
 
-            // The key is drawn into a `Zeroizing` buffer and copied once into
-            // the bundle's `InvitationKeyMaterial`, which wipes itself on drop.
-            let mut metadata_key = Zeroizing::new([0u8; 32]);
-            rand::rngs::OsRng.fill_bytes(metadata_key.as_mut());
+            // The stored genesis key (spec 05 §5.12.3.5 `context_metadata_key`),
+            // copied once into the bundle's `InvitationKeyMaterial`, which
+            // wipes itself on drop.
             let key_material = InvitationKeyMaterial {
-                context_metadata_key: *metadata_key,
+                context_metadata_key: *genesis.params().context_metadata_key.as_bytes(),
                 sender_key_seed: None,
             };
 
@@ -16780,7 +16806,7 @@ impl Supervisor {
                 relay_urls,
                 welcome_message,
                 key_material,
-                context_params: params,
+                context_params: genesis,
                 metadata_snapshot,
                 signature: Vec::new(),
             };
@@ -17179,7 +17205,11 @@ impl Supervisor {
         // additionally binds these against the COMMITTED MLS group.
         let context_id = bundle.context_id.clone();
         let creator_did = bundle.creator_did.clone();
-        let params = bundle.context_params.clone();
+        // The bundle's `c` bytes, which `InvitationBundle::from_wire_bytes`
+        // read with `ContextParams::from_wire` (spec 05 §5.12.3.5); the
+        // joiner keeps them unchanged and reads the parameters they hold.
+        let genesis = bundle.context_params.clone();
+        let params = genesis.params().clone();
         // §5.12.3.1: the creator-signed bundle names the relays that host the
         // context; the joiner stores that set (PUSH-025).
         let relay_urls = bundle.relay_urls.clone();
@@ -17429,7 +17459,7 @@ impl Supervisor {
                         &deps,
                         WelcomeBundleFacts {
                             context_id: &context_id,
-                            params: &params,
+                            genesis: &genesis,
                             creator_did: &creator_did,
                             relay_urls: &relay_urls,
                         },
@@ -17702,10 +17732,11 @@ impl Supervisor {
 
         let WelcomeBundleFacts {
             context_id,
-            params,
+            genesis,
             creator_did,
             relay_urls,
         } = bundle;
+        let params = genesis.params();
 
         // NOTE: the reversible legible-param validations
         // (`check_version_compatibility` / `validate_governance_model`) are run by
@@ -17761,7 +17792,7 @@ impl Supervisor {
             created_at: deps.clock.now_secs(),
             creation_timestamp_secs,
             generation: 0,
-            handle: crate::context::ContextHandle::new(context_id.to_owned(), params.clone()),
+            handle: crate::context::ContextHandle::new(context_id.to_owned(), genesis.clone()),
             membership,
             members: initial_members.clone(),
             // Shared fresh-context governance bucket — identical to the create
@@ -19356,6 +19387,7 @@ impl Supervisor {
             | QueriesCommand::MemberDids { context_id, .. }
             | QueriesCommand::MemberRole { context_id, .. }
             | QueriesCommand::ContextParams { context_id, .. }
+            | QueriesCommand::GenesisParams { context_id, .. }
             | QueriesCommand::RelayUrls { context_id, .. }
             | QueriesCommand::GetRoleState { context_id, .. }
             | QueriesCommand::HasEstablishedOutletInterface { context_id, .. }
@@ -19736,6 +19768,10 @@ fn reply_with_soft_default(cmd: QueriesCommand) {
         QueriesCommand::ContextParams { reply, .. } => {
             let _ = reply.send(Ok(None));
         }
+        // An unknown context has no genesis parameters.
+        QueriesCommand::GenesisParams { reply, .. } => {
+            let _ = reply.send(Ok(None));
+        }
         // An unknown context has no stored relay set.
         QueriesCommand::RelayUrls { reply, .. } => {
             let _ = reply.send(Ok(None));
@@ -19840,7 +19876,9 @@ fn reply_with_error(cmd: QueriesCommand, err: ContextError) {
 #[derive(Clone, Copy)]
 struct WelcomeBundleFacts<'a> {
     context_id: &'a str,
-    params: &'a scp_protocol::context::ContextParams,
+    /// The bundle's genesis bytes `c` and the parameters they parse to; the
+    /// joiner's handle holds these bytes unchanged (spec 05 §5.12.3.5).
+    genesis: &'a scp_protocol::context::GenesisParams,
     creator_did: &'a DID,
     relay_urls: &'a [String],
 }

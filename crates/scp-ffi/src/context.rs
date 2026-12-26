@@ -3984,7 +3984,7 @@ impl crate::scp::PyScp {
         // §9.10.4: capture the imported context's params + mode before `export`
         // is moved into the import call, so the post-import pseudonym
         // announcement can build a temporary handle without re-reading state.
-        let imported_core_params = export.snapshot.context_params.clone();
+        let imported_core_params = export.snapshot.current_params();
         let imported_is_broadcast = matches!(
             imported_core_params.mode,
             scp_core::context::params::ContextMode::Broadcast

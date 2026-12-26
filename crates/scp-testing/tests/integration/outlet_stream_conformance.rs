@@ -136,7 +136,13 @@ async fn open_vector(
     )
     .expect("register conformance outlet");
 
-    let handle_ctx = ContextHandle::new(ctx_id(), scp_protocol::context::ContextParams::for_test());
+    let handle_ctx = ContextHandle::new(
+        ctx_id(),
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::ContextParams::for_test(),
+        )
+        .expect("genesis c"),
+    );
     handle_ctx
         .transition_to(&ContextState::Active)
         .expect("context active");

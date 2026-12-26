@@ -3830,10 +3830,11 @@ mod tests {
             build_broadcast_state_with_authors(BroadcastAdmission::Open, &[CREATOR_DID]);
         state.handle = scp_runtime_core::context::ContextHandle::new(
             ctx_hex.clone(),
-            scp_protocol::context::ContextParams {
+            scp_protocol::context::GenesisParams::encode(&scp_protocol::context::ContextParams {
                 ttl: Some(std::time::Duration::from_secs(FIXTURE_TTL_SECS)),
                 ..scp_protocol::context::ContextParams::for_test()
-            },
+            })
+            .expect("genesis c"),
         );
         state
             .handle
@@ -4801,10 +4802,11 @@ mod tests {
         // deadline and appends the leaf.
         state.handle = scp_runtime_core::context::ContextHandle::new(
             ctx_hex.clone(),
-            scp_protocol::context::ContextParams {
+            scp_protocol::context::GenesisParams::encode(&scp_protocol::context::ContextParams {
                 ttl: Some(std::time::Duration::from_secs(3_600)),
                 ..scp_protocol::context::ContextParams::for_test()
-            },
+            })
+            .expect("genesis c"),
         );
         state
             .handle

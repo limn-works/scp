@@ -233,10 +233,11 @@ mod tests {
             relay_urls: vec![],
             welcome_message: vec![1, 2, 3],
             key_material: scp_protocol::context::InvitationKeyMaterial {
-                context_metadata_key: [0u8; 32],
+                context_metadata_key: *params.context_metadata_key.as_bytes(),
                 sender_key_seed: None,
             },
-            context_params: params,
+            context_params: scp_protocol::context::GenesisParams::encode(&params)
+                .expect("genesis c"),
             metadata_snapshot: snapshot,
             signature: vec![0u8; 64],
         };

@@ -269,7 +269,10 @@ fn activate(state: &mut PerContextState, members: &[&str]) {
         &scp_clock::SystemClock,
     )
     .expect("genesis role state");
-    state.handle = ContextHandle::new(state.handle.context_id().to_owned(), params);
+    state.handle = ContextHandle::new(
+        state.handle.context_id().to_owned(),
+        scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+    );
     state
         .handle
         .transition_to(&ContextState::Active)

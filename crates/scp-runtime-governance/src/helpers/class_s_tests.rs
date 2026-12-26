@@ -140,7 +140,10 @@ fn active_governed_cell(ctx_byte: u8) -> ClassSCell {
         ..scp_protocol::context::params::ContextParams::for_test()
     };
     // Replace the handle with one carrying the Governed policy, then activate.
-    state.handle = scp_runtime_core::context::ContextHandle::new(ctx_hex(ctx_byte), params);
+    state.handle = scp_runtime_core::context::ContextHandle::new(
+        ctx_hex(ctx_byte),
+        scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+    );
     state
         .handle
         .transition_to(&scp_protocol::context::ContextState::Active)
@@ -199,7 +202,10 @@ async fn governance_modify_capability_requirements_failure_direction() {
         let mut state = fresh_state(byte);
         state.handle = scp_runtime_core::context::ContextHandle::new(
             ctx_hex(byte),
-            scp_protocol::context::params::ContextParams::for_test(),
+            scp_protocol::context::GenesisParams::encode(
+                &scp_protocol::context::params::ContextParams::for_test(),
+            )
+            .expect("genesis c"),
         );
         state
             .handle
@@ -257,7 +263,10 @@ async fn awaiting_joiner_takes_the_list_governance_sets() {
         let mut state = fresh_state(byte);
         state.handle = scp_runtime_core::context::ContextHandle::new(
             ctx_hex(byte),
-            scp_protocol::context::params::ContextParams::for_test(),
+            scp_protocol::context::GenesisParams::encode(
+                &scp_protocol::context::params::ContextParams::for_test(),
+            )
+            .expect("genesis c"),
         );
         state
             .handle
@@ -294,7 +303,10 @@ async fn suspending_a_membership_only_did_is_refused() {
     let mut state = fresh_state(0xC5);
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_id.clone(),
-        scp_protocol::context::params::ContextParams::for_test(),
+        scp_protocol::context::GenesisParams::encode(
+            &scp_protocol::context::params::ContextParams::for_test(),
+        )
+        .expect("genesis c"),
     );
     state
         .handle

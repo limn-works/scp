@@ -170,7 +170,11 @@ async fn create_with_template_config_returns_active_handle() {
         handle.params().context_metadata_key.clone(),
     );
     expected.ttl = Some(Duration::from_mins(5));
-    assert_eq!(handle.params(), &expected);
+    // The handle holds the value its `c` parses to, whose lists are in `c`'s
+    // order, so the two are compared in that form.
+    let expected = scp_protocol::context::GenesisParams::encode(&expected).unwrap();
+    assert_eq!(handle.genesis().c(), expected.c());
+    assert_eq!(handle.params(), expected.params());
 }
 
 /// `Supervisor::create` (template config) and `Supervisor::create_context`

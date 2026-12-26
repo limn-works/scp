@@ -6526,7 +6526,11 @@ mod tests {
     /// `Ephemeral` — the item-4 assertion that the scope is the REAL param,
     /// not a hardcoded `Full`.
     fn active_context() -> ContextHandle {
-        let handle = ContextHandle::new("ctx-invoke-test".to_owned(), ContextParams::for_test());
+        let handle = ContextHandle::new(
+            "ctx-invoke-test".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
         handle.transition_to(&ContextState::Active).unwrap();
         handle
     }
@@ -6539,7 +6543,10 @@ mod tests {
             memory_scope,
             ..ContextParams::for_test()
         };
-        let handle = ContextHandle::new("ctx-invoke-test".to_owned(), params);
+        let handle = ContextHandle::new(
+            "ctx-invoke-test".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
+        );
         handle.transition_to(&ContextState::Active).unwrap();
         handle
     }
@@ -6617,7 +6624,11 @@ mod tests {
         let registry = setup_registry_with_outlet(&role_state, creator_did);
 
         // Context is in Creating state (not Active).
-        let context = ContextHandle::new("ctx-test".to_owned(), ContextParams::for_test());
+        let context = ContextHandle::new(
+            "ctx-test".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
 
         let result = invoke_outlet_aggregating(
             &context,
@@ -6953,7 +6964,11 @@ mod tests {
         let role_state = test_role_state(creator_did);
         let registry = setup_registry_with_outlet(&role_state, creator_did);
 
-        let context = ContextHandle::new("ctx-closing".to_owned(), ContextParams::for_test());
+        let context = ContextHandle::new(
+            "ctx-closing".to_owned(),
+            scp_protocol::context::GenesisParams::encode(&ContextParams::for_test())
+                .expect("genesis c"),
+        );
         context.transition_to(&ContextState::Active).unwrap();
         context.transition_to(&ContextState::Closing).unwrap();
 
