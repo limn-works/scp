@@ -92,7 +92,8 @@ fn no_proposal(resets: Vec<ResetRequestRecord>) -> GovernanceBody {
     }
 }
 
-fn proposal() -> GovernanceBody {
+/// A body with a block proposal record and one leaf placeholder.
+pub(super) fn proposal() -> GovernanceBody {
     GovernanceBody::Proposal {
         proposal: BlockProposalRecord {
             proposer_did: member(0x0A),

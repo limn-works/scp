@@ -433,3 +433,57 @@ pub enum LeafEntryError {
     #[error("the leaf is not current at its identity's position: {0:?}")]
     NotCurrent(super::StaleCause),
 }
+
+/// Why [`super::check_own_device_commit`] rejects an own-device Commit
+/// (`07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6, "With
+/// own-device changes").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum OwnDeviceError {
+    /// The Commit carries a `KeyHistoryAdvance`, a proposal record, or a
+    /// number of `GroupContextExtensions` proposals other than the one step
+    /// 1.1 derives.
+    #[error("an own-device Commit carries a proposal or an advance")]
+    CarriesProposalOrAdvance,
+    /// The Commit's block is not the empty block.
+    #[error("an own-device Commit carries a block that is not empty")]
+    BlockNotEmpty,
+    /// The Commit carries no Add and no Remove.
+    #[error("an own-device Commit carries no Add and no Remove")]
+    NoDeviceChange,
+    /// The committer's epoch-`E` leaf is not current.
+    #[error("the committer's leaf is not current: {0:?}")]
+    CommitterNotCurrent(super::LeafStanding),
+    /// An Add places a leaf binding an identity other than the committer's.
+    #[error("Add {index} places a leaf of another identity")]
+    AddForOtherIdentity {
+        /// The Add's position among the Commit's Adds.
+        index: usize,
+    },
+    /// An Add places a leaf that is not current.
+    #[error("Add {index} places a leaf that is not current: {standing:?}")]
+    AddNotCurrent {
+        /// The Add's position among the Commit's Adds.
+        index: usize,
+        /// The added leaf's standing.
+        standing: super::LeafStanding,
+    },
+    /// A Remove takes a leaf of an identity other than the committer's.
+    #[error("Remove {index} takes a leaf of another identity")]
+    RemoveOfOtherIdentity {
+        /// The Remove's position among the Commit's Removes.
+        index: usize,
+    },
+    /// A Remove takes a current leaf.
+    #[error("Remove {index} takes a current leaf")]
+    RemoveOfCurrentLeaf {
+        /// The Remove's position among the Commit's Removes.
+        index: usize,
+    },
+    /// The identity holds more than [`super::MAX_LEAVES_PER_IDENTITY`]
+    /// leaves after the Commit, whatever their standing.
+    #[error("the identity holds {after} leaves after the Commit")]
+    TooManyLeaves {
+        /// The identity's leaves in the created tree.
+        after: usize,
+    },
+}

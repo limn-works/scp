@@ -42,6 +42,7 @@ mod classes;
 mod entry;
 mod error;
 mod merge;
+mod own_device;
 mod position;
 mod standing;
 mod tree;
@@ -61,8 +62,9 @@ pub use entry::{
 };
 pub use error::{
     AdvanceDecodeError, AdvanceTooLarge, EpochTreeError, IntegerField, KeyAdvanceError,
-    KeyMergeError, LeafEntryError, SeatError,
+    KeyMergeError, LeafEntryError, OwnDeviceError, SeatError,
 };
+pub use own_device::{OwnDeviceCommit, check_own_device_commit};
 pub use position::{KeyPosition, PositionShape, RecoveredAt, Reseat};
 pub use standing::{AttestedKey, LeafStanding, StaleCause, installing_sequence};
 pub use tree::{EpochTree, EpochTreeFields, EpochTreeLeaf};

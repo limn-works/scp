@@ -18,7 +18,7 @@ use super::TestResult;
 const DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/context/key_positions");
 
 /// The files that define a leaf check or one of its inputs.
-const FILES: [&str; 2] = ["entry.rs", "standing.rs"];
+const FILES: [&str; 3] = ["entry.rs", "own_device.rs", "standing.rs"];
 
 /// Name fragments of the capabilities a leaf check must not take: a
 /// resolver, an identity backend, a clock, a relay, a transport or a node

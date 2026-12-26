@@ -18,6 +18,7 @@ mod advance;
 mod classes;
 mod entry;
 mod merge;
+mod own_device;
 mod pending;
 mod signatures;
 mod standing;
