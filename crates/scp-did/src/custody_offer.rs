@@ -300,20 +300,22 @@ pub struct CustodyBuilds {
     pub headless_backup: bool,
 }
 
-/// What this build ships: none of the gated custodies. The state is
-/// scp-did's own, so no caller can assert it. `fido2_token` and `hsm` are
-/// each `false` until SCP ships a custody for that method, which waits on
-/// `00-open-questions.md` §Identity and Custody, "Whether hardware next-set
-/// custody ships with the software and callback custodies"; until then each
-/// answers [`CustodyOffer::CallerSupplied`], so a custody the caller supplies
-/// is admitted, the `Headless` floor among them.
-// Stub — see SCP-390: the headless copyable custody sets `headless_backup`.
+/// What this build ships: the headless copyable custody, scp-platform's
+/// `HeadlessBackupCustody`, behind all three copyable methods
+/// (`09-security-model.md` §9.7.4.1 item 4), and neither hardware custody.
+/// The state is scp-did's own, so no caller can assert it. `fido2_token`
+/// and `hsm` are each `false` until SCP ships a custody for that method,
+/// which waits on `00-open-questions.md` §Identity and Custody, "Whether
+/// hardware next-set custody ships with the software and callback
+/// custodies"; until then each answers [`CustodyOffer::CallerSupplied`], so
+/// a custody the caller supplies is admitted, the `Headless` floor among
+/// them.
 // Stub — see SCP-393: the FIDO2 custody sets `fido2_token` once Alec's
 // hardware-custody ruling lets it ship.
 pub const THIS_BUILD: CustodyBuilds = CustodyBuilds {
     fido2_token: false,
     hsm: false,
-    headless_backup: false,
+    headless_backup: true,
 };
 
 impl CustodyType {
@@ -758,6 +760,13 @@ mod tests {
     const CALLER: CustodyOffer = CustodyOffer::CallerSupplied;
     const NOT_BUILT: CustodyOffer = CustodyOffer::NotBuilt;
 
+    /// What this build ships: the copyable methods' custody alone.
+    const SHIPPED: CustodyBuilds = CustodyBuilds {
+        fido2_token: false,
+        hsm: false,
+        headless_backup: true,
+    };
+
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     fn origin(effective_domain: &str, rp_id: &str) -> Result<RpOrigin, RpOriginError> {
@@ -886,16 +895,60 @@ mod tests {
     }
 
     #[test]
-    fn this_build_ships_no_gated_custody_and_offered_on_reads_it() -> TestResult {
-        assert_eq!(THIS_BUILD, NONE_BUILT);
+    fn this_build_ships_the_copyable_custody_and_offered_on_reads_it() -> TestResult {
+        assert_eq!(THIS_BUILD, SHIPPED);
         for &custody in CustodyType::ALL {
             for profile in profiles()? {
                 assert_eq!(
                     custody.offered_on(&profile),
-                    custody.offer_under(&profile, NONE_BUILT),
+                    custody.offer_under(&profile, SHIPPED),
                     "{custody} on {profile}"
                 );
             }
+        }
+        for custody in [
+            CustodyType::EncryptedOfflineBackup,
+            CustodyType::ShamirShares,
+            CustodyType::PaperBackup,
+        ] {
+            assert_eq!(
+                custody.offered_on(&CustodyProfile::Headless),
+                YES,
+                "{custody}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Each copyable method, now built, is selectable on `Headless` outside
+    /// any platform account, and its disclosure states both four-cell
+    /// columns, because the root's custody can sit on the host that holds the
+    /// artifact (`09-security-model.md` §9.7.4.1 item 4, "One disclosure
+    /// rule").
+    #[test]
+    fn copyable_disclosure_states_both_columns() -> TestResult {
+        for custody in [
+            CustodyType::EncryptedOfflineBackup,
+            CustodyType::ShamirShares,
+            CustodyType::PaperBackup,
+        ] {
+            let disclosure = CustodyDisclosure::at_selection(
+                custody,
+                PreRotationResidence::OutsidePlatformAccount,
+                &CustodyProfile::Headless,
+            )?;
+            let holders: Vec<CustodyCopyHolder> = disclosure
+                .copy_holder_column
+                .iter()
+                .map(|column| column.copy_holder)
+                .collect();
+            assert_eq!(
+                holders,
+                [CustodyCopyHolder::HoldsRoot, CustodyCopyHolder::HoldsNoRoot],
+                "{custody}"
+            );
+            assert_eq!(disclosure.co_residence, CustodyCoResidence::Separate);
+            assert!(disclosure.separations.is_empty());
         }
         Ok(())
     }
@@ -1183,11 +1236,7 @@ mod tests {
             (CustodyType::SecureEnclave, CustodyProfile::Mobile, NO),
             (CustodyType::Software, CustodyProfile::Headless, NO),
             (CustodyType::Passkey, CustodyProfile::Headless, NO),
-            (
-                CustodyType::PaperBackup,
-                CustodyProfile::Headless,
-                NOT_BUILT,
-            ),
+            (CustodyType::PaperBackup, CustodyProfile::Desktop, NO),
             (
                 CustodyType::Hsm,
                 CustodyProfile::Browser {
@@ -1206,6 +1255,20 @@ mod tests {
                 "{custody} on {profile}"
             );
         }
+        // A build that ships no copyable custody refuses a conforming
+        // copyable method as not built.
+        assert_eq!(
+            CustodyDisclosure::under(
+                CustodyType::PaperBackup,
+                PreRotationResidence::OutsidePlatformAccount,
+                &CustodyProfile::Headless,
+                NONE_BUILT,
+            ),
+            Err(CustodyDisclosureError::NotOffered {
+                custody: CustodyType::PaperBackup,
+                offer: NOT_BUILT,
+            })
+        );
         Ok(())
     }
 
