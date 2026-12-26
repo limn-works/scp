@@ -1034,3 +1034,46 @@ fn a_group_whose_required_capabilities_omit_0xff02_refuses_the_commit() -> TestR
     );
     Ok(())
 }
+
+/// The first prefix stays within `MAX_KEY_ADVANCES_PER_COMMIT` advances and
+/// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` body bytes even where the blob has
+/// room: fourteen small advances carry thirteen, and ten advances of 13,160
+/// bytes, 131,600 in all, carry nine.
+#[test]
+fn the_first_prefix_stays_within_thirteen_advances_and_131072_bytes() -> TestResult {
+    let positions = KeyPositions::default();
+
+    let small = small_frames(14, 70)?;
+    let small = decoded(&small)?;
+    let mut group = group_of(3)?;
+    let by_count = commit(
+        &mut group,
+        &positions,
+        &small,
+        &[None],
+        BlockLeaves::Derived,
+    )?;
+    assert_eq!(by_count.result.carried, 13);
+    receive_at_both(&mut group, &by_count, &positions)?;
+
+    let large = (0..10)
+        .map(|tag| frame_bytes(&identity(100 + tag, 9, 11)?))
+        .collect::<TestResult<Vec<_>>>()?;
+    let large = decoded(&large)?;
+    let lengths: Vec<usize> = bodies(&large)?.iter().map(Vec::len).collect();
+    assert_eq!(lengths, vec![13_160; 10]);
+    let mut group = group_of(3)?;
+    let by_bytes = commit(
+        &mut group,
+        &positions,
+        &large,
+        &[None],
+        BlockLeaves::Derived,
+    )?;
+    assert_eq!(by_bytes.result.carried, 9);
+    assert!(
+        by_bytes.result.blob_len + 13_160 < 262_144,
+        "the blob had room for a tenth"
+    );
+    receive_at_both(&mut group, &by_bytes, &positions)
+}
