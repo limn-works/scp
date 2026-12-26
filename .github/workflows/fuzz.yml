@@ -155,6 +155,10 @@ jobs:
             dict: fuzz_context_chain.dict
             max_len: 8192
             time: 900
+          - target: fuzz_context_answers
+            dict: fuzz_context_answers.dict
+            max_len: 8192
+            time: 900
           - target: fuzz_node_list_record
             dict: node_list_record.dict
             max_len: 4096

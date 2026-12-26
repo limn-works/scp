@@ -101,6 +101,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_context_answers"
+path = "fuzz_targets/fuzz_context_answers.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_node_list_record"
 path = "fuzz_targets/fuzz_node_list_record.rs"
 test = false
