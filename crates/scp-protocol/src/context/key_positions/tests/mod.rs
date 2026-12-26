@@ -15,6 +15,7 @@
 //! `RootRecovery{Lost}` ranks 2.
 
 mod advance;
+mod authority;
 mod classes;
 mod entry;
 mod merge;

@@ -38,6 +38,7 @@
 
 mod advance;
 mod apply;
+mod authority;
 mod classes;
 mod entry;
 mod error;
@@ -56,13 +57,17 @@ use scp_kel::ValidatedChain;
 use sha2::{Digest, Sha256};
 
 pub use advance::KeyHistoryAdvance;
+pub use authority::{
+    AuthorityInput, CommitSender, ProposalByReference, ProposalKind, ProposalSender,
+    check_authority, signer_leaf_is_current,
+};
 pub use classes::{CommitClassError, CommitContents, Forbidden};
 pub use entry::{
     Adder, LeafEntry, LeafEntryVerdict, LeafRole, LeafSite, ReplacedLeaf, check_leaf_entry,
 };
 pub use error::{
-    AdvanceDecodeError, AdvanceTooLarge, EpochTreeError, IntegerField, KeyAdvanceError,
-    KeyMergeError, LeafEntryError, OwnDeviceError, SeatError,
+    AdvanceDecodeError, AdvanceTooLarge, AuthorityError, EpochTreeError, IntegerField,
+    KeyAdvanceError, KeyMergeError, LeafEntryError, OwnDeviceError, SeatError,
 };
 pub use own_device::{OwnDeviceCommit, check_own_device_commit};
 pub use position::{KeyPosition, PositionShape, RecoveredAt, Reseat};

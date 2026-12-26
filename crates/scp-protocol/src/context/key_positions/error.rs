@@ -487,3 +487,30 @@ pub enum OwnDeviceError {
         after: usize,
     },
 }
+
+/// Why [`super::check_authority`] rejects a Commit at `E` (§9.7.1,
+/// "Authority from current leaves").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AuthorityError {
+    /// The committer's leaf is not current at `E`, and the Commit carries
+    /// more than its own leaf replacement and a key-position Commit's
+    /// advances.
+    #[error("the committer's leaf is not current: {0:?}")]
+    CommitterNotCurrent(super::LeafStanding),
+    /// A proposal included by reference comes from a leaf that is not
+    /// current at `E`, and is not an Update the exception admits.
+    #[error("proposal {index} comes from a leaf that is not current: {standing:?}")]
+    ProposalFromNonCurrentLeaf {
+        /// The proposal's position among those included by reference.
+        index: usize,
+        /// The sender leaf's standing at `E`.
+        standing: super::LeafStanding,
+    },
+    /// A proposal included by reference has a sender type other than
+    /// `member`.
+    #[error("proposal {index} has a sender type other than member")]
+    NonMemberSender {
+        /// The proposal's position among those included by reference.
+        index: usize,
+    },
+}
