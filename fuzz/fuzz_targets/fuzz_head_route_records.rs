@@ -14,19 +14,26 @@
 //! Vector 101's `genesis_hash`, so Vector 121's sealed blobs open.
 //!
 //! I1: no input panics a decoder or the reader. Decode-encode identity:
-//! every input a decoder accepts re-encodes to itself. Reader round trip: a
-//! head record, divergence post, founding confirmation or re-attestation
-//! post that a decoder accepts or the reader returns, posted through its
-//! `CarrierRecord` row under the same seal, reads back from
-//! `open_head_route_blob` as the same record. A close notice the reader
-//! returns re-encodes to bytes that decode to it again; it is not re-posted,
-//! because only its signer check yields the `CloseNotice` a post takes.
+//! every input the head-record, divergence-post, founding-confirmation and
+//! re-attestation decoders accept re-encodes to itself. Reader round trip: a
+//! record of those four kinds that a decoder accepts or the reader returns,
+//! posted through its `CarrierRecord` row under the same seal, reads back
+//! from `open_head_route_blob` as the same record. Close-notice layout:
+//! every input `ReceivedCloseNotice::decode` accepts is exactly
+//! `BE32(len(e)) ‖ e ‖ BE32(len(i)) ‖ i ‖ leaf_key (16) ‖
+//! BE32(sender_leaf_index) ‖ BE32(n) ‖ n × HOST_ASSIGNMENT_LEN` with
+//! `n ≤ MAX_OPERATORS`, and the decoder refuses the input with its last
+//! byte dropped or a byte appended. A `ReceivedCloseNotice` exposes no byte
+//! before its signer check, so a close notice the reader returns is checked
+//! for no panic only.
 
 use libfuzzer_sys::fuzz_target;
 use scp_protocol::context::head_route::{
     DivergencePost, FoundingConfirmation, HeadRecord, HeadRouteRecord, HeadRouteSeal,
     ReattestPost, ReceivedCloseNotice,
 };
+use scp_protocol::context::genesis::MAX_OPERATORS;
+use scp_protocol::context::host_assignment::HOST_ASSIGNMENT_LEN;
 use scp_protocol::context::join_key::JoinKey;
 use scp_protocol::context::record_carrier::{CarrierRecord, PostedRecord};
 use sha2::{Digest, Sha256};
@@ -91,16 +98,30 @@ fn assert_reread(seal: &HeadRouteSeal<'_>, record: &HeadRouteRecord) {
             };
             assert_eq!(&read, post);
         }
-        HeadRouteRecord::Close(notice) => {
-            let bytes = notice.encode();
-            let again = ReceivedCloseNotice::decode(&bytes).unwrap().encode();
-            assert!(again == bytes, "a read close notice does not re-encode");
-        }
-        HeadRouteRecord::Resubmission(_)
+        HeadRouteRecord::Close(_)
+        | HeadRouteRecord::Resubmission(_)
         | HeadRouteRecord::Misconduct(_)
         | HeadRouteRecord::Evidence(_)
         | HeadRouteRecord::CloseFirst(_) => {}
     }
+}
+
+/// Asserts that `input`, which `ReceivedCloseNotice::decode` accepted, is a
+/// close notice's layout end to end, and that the decoder refuses it one
+/// byte shorter or one byte longer.
+fn assert_close_notice_layout(input: &[u8]) {
+    let be32 = |at: usize| -> usize {
+        usize::try_from(u32::from_be_bytes(input[at..at + 4].try_into().unwrap())).unwrap()
+    };
+    let item_at = 4 + be32(0);
+    let key_at = item_at + 4 + be32(item_at);
+    let count = be32(key_at + 16 + 4);
+    assert!(count <= MAX_OPERATORS);
+    assert_eq!(input.len(), key_at + 16 + 4 + 4 + count * HOST_ASSIGNMENT_LEN);
+    assert!(ReceivedCloseNotice::decode(&input[..input.len() - 1]).is_err());
+    let mut longer = input.to_vec();
+    longer.push(0);
+    assert!(ReceivedCloseNotice::decode(&longer).is_err());
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -129,8 +150,8 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         3 => {
-            if let Ok(notice) = ReceivedCloseNotice::decode(input) {
-                assert!(*notice.encode() == *input, "a close notice does not re-encode");
+            if ReceivedCloseNotice::decode(input).is_ok() {
+                assert_close_notice_layout(input);
             }
         }
         4 => {

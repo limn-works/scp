@@ -6,8 +6,9 @@
 //! `compile_fail` doctests on the items they name: naming `SealLabel` from
 //! outside the crate (E0603, on `SealLabel`), building an `OpenedPost`
 //! (E0451, on `OpenedPost`), passing a `[u8; 32]` as `HeadFields::member`
-//! (E0308, on `HeadFields`), reading a field of a `ReceivedCloseNotice`
-//! (E0599, on `ReceivedCloseNotice`) and reading sealed bytes through a
+//! (E0308, on `HeadFields`), reading a field of a `ReceivedCloseNotice` or
+//! its bytes through `encode` (E0599, on `ReceivedCloseNotice`) and reading
+//! sealed bytes through a
 //! `CarrierRead` (E0599, on `CarrierRead`). `cargo nextest` runs no doctest; the positive
 //! control of each sits beside it in its doctest, and this file exercises
 //! the same items through their public paths.
@@ -225,8 +226,10 @@ mod with_test_kel {
     /// `ReceivedCloseNotice`, and only `CloseNoticeCheck::check` turns it
     /// into a `CloseNotice`: signed by one of two operators at a threshold
     /// of 2 it is refused with `BelowThreshold`; signed by both it yields
-    /// the notice and its `leaf_key`. The positive control of the E0599
-    /// doctest on `ReceivedCloseNotice`.
+    /// the notice and its `leaf_key`. Before the check, the received notice's
+    /// public items yield no field: `decode` yields another
+    /// `ReceivedCloseNotice`, and `Debug` prints the type name only. The
+    /// positive control of the E0599 doctests on `ReceivedCloseNotice`.
     #[test]
     fn single_blob_close_notice_is_read_only_through_the_signer_check() -> TestResult {
         let genesis_hash = [0x41; 32];
@@ -277,6 +280,7 @@ mod with_test_kel {
         let HeadRouteRecord::Close(received) = seal.open_head_route_blob(&both)? else {
             return Err("a close notice read as another kind".into());
         };
+        assert_eq!(format!("{received:?}"), "ReceivedCloseNotice { .. }");
         let notice = check.check(received)?;
         assert!(notice.leaf_key() == &[0xa7; 16], "leaf_key differs");
         assert_eq!(notice.item(), b"closing commit item");

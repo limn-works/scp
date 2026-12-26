@@ -1112,7 +1112,7 @@ fn head_route_blob_opens_under_its_one_label() -> TestResult {
     assert_eq!(read_divergence, &divergence);
     assert_eq!(read_confirmation, &confirmation);
     assert!(
-        read_notice.encode() == notice.encode(),
+        read_notice.0.encode() == notice.encode(),
         "the read notice differs"
     );
     assert_eq!(read_reattest, &reattest);

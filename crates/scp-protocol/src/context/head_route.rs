@@ -735,14 +735,22 @@ impl CloseNotice {
 /// A close notice read from a blob, in one blob or reassembled from chunks,
 /// before its signers are counted.
 ///
-/// No caller outside this crate reads its fields. The one way from it to a
-/// [`CloseNotice`] is [`CloseNoticeCheck::check`], so the single-blob and the
-/// chunked path pass one signer count:
+/// No public item on it returns or prints a byte of the notice: its `Debug`
+/// prints the type name only, and it has no field accessor and no `encode`.
+/// The one way from it to a [`CloseNotice`] is [`CloseNoticeCheck::check`],
+/// so the single-blob and the chunked path pass one signer count:
 ///
 /// ```compile_fail,E0599
 /// use scp_protocol::context::head_route::ReceivedCloseNotice;
 /// fn key(notice: &ReceivedCloseNotice) -> &[u8; 16] {
 ///     notice.leaf_key()
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use scp_protocol::context::head_route::ReceivedCloseNotice;
+/// fn bytes(notice: &ReceivedCloseNotice) -> Vec<u8> {
+///     notice.encode().to_vec()
 /// }
 /// ```
 ///
@@ -778,12 +786,6 @@ impl ReceivedCloseNotice {
     /// and [`HeadRouteError::TrailingBytes`].
     pub fn decode(bytes: &[u8]) -> Result<Self, HeadRouteError> {
         CloseNotice::decode(bytes).map(Self)
-    }
-
-    /// The notice's bytes, in a wiping buffer.
-    #[must_use]
-    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
-        self.0.encode()
     }
 }
 
