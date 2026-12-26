@@ -373,6 +373,49 @@ impl HeadRecord {
     }
 }
 
+/// A divergence post, `BE32(len(e)) ‖ e` (§5.16.7, "Divergence post"):
+/// the poster's own chain entry at a position where another chain's entry
+/// differs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DivergencePost {
+    entry: ReceivedChainEntry,
+}
+
+impl DivergencePost {
+    /// The post of `entry`, the poster's own chain entry with its full
+    /// record-signature set.
+    #[must_use]
+    pub const fn new(entry: ReceivedChainEntry) -> Self {
+        Self { entry }
+    }
+
+    /// Reads a divergence post.
+    ///
+    /// # Errors
+    ///
+    /// [`HeadRouteError::Truncated`] when the bytes end inside `BE32(len(e))`,
+    /// [`HeadRouteError::EntryLength`] when `len(e)` is not the bytes left,
+    /// and [`HeadRouteError::Entry`] when `e` is not a chain entry.
+    pub fn decode(bytes: &[u8]) -> Result<Self, HeadRouteError> {
+        read_last_entry(&mut Reader::new(bytes)).map(Self::new)
+    }
+
+    /// The post's bytes, `BE32(len(e)) ‖ e`.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let entry = self.entry.encode();
+        let mut out = Vec::with_capacity(4 + entry.len());
+        write_entry(&mut out, &entry);
+        out
+    }
+
+    /// The posted chain entry.
+    #[must_use]
+    pub const fn entry(&self) -> &ReceivedChainEntry {
+        &self.entry
+    }
+}
+
 /// The one log-anchored check of a head-route record's `#active`
 /// signature: the key `Current` at `key_state_head` of `state`, when `state`
 /// is `signer`'s, verifies `signature` over `digest` in low-S form.

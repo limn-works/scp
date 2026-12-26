@@ -147,6 +147,13 @@ fn head_record_entry_over_max_operators_rejected() -> TestResult {
             refusal,
             "{count} signatures"
         );
+        let mut post = Vec::new();
+        write_entry(&mut post, &e);
+        assert_eq!(
+            DivergencePost::decode(&post).err(),
+            refusal,
+            "divergence post, {count} signatures"
+        );
     }
     Ok(())
 }
@@ -239,5 +246,74 @@ fn head_record_posts_single_under_head_label() -> TestResult {
     let opened = seal.open_under(SealLabel::Head, &blob)?;
     assert_eq!(opened[0], 0x00);
     assert_eq!(opened[1..], record.encode()[..]);
+    Ok(())
+}
+
+#[test]
+fn divergence_post_round_trips() -> TestResult {
+    let post = DivergencePost::new(entry(genesis(), 5, 3)?);
+    let bytes = post.encode();
+    assert_eq!(bytes.len(), 4 + 104 + 4 + 3 * 161);
+    assert_eq!(bytes[..4], u32::try_from(bytes.len() - 4)?.to_be_bytes());
+    let decoded = DivergencePost::decode(&bytes)?;
+    assert_eq!(decoded, post);
+    assert_eq!(decoded.encode(), bytes);
+    assert_eq!(decoded.entry().fields().position, 5);
+    Ok(())
+}
+
+/// `len(e)` one under, equal to and one over the bytes left, and a prefix
+/// cut short.
+#[test]
+fn divergence_post_rejects_length_other_than_rest() -> TestResult {
+    let bytes = DivergencePost::new(entry(genesis(), 5, 3)?).encode();
+    let entry_len = bytes.len() - 4;
+    for (len, refusal) in [
+        (
+            entry_len - 1,
+            Some(HeadRouteError::EntryLength(u32::try_from(entry_len - 1)?)),
+        ),
+        (entry_len, None),
+        (
+            entry_len + 1,
+            Some(HeadRouteError::EntryLength(u32::try_from(entry_len + 1)?)),
+        ),
+    ] {
+        let mut changed = bytes.clone();
+        changed[..4].copy_from_slice(&u32::try_from(len)?.to_be_bytes());
+        assert_eq!(
+            DivergencePost::decode(&changed).err(),
+            refusal,
+            "len(e) = {len}"
+        );
+    }
+    assert_eq!(
+        DivergencePost::decode(&bytes[..3]),
+        Err(HeadRouteError::Truncated(HeadRouteField::EntryLength))
+    );
+    Ok(())
+}
+
+/// A divergence post posts in one blob under DIVERGENCE, as `0x00 ‖ R`.
+#[test]
+fn divergence_post_posts_single_under_divergence_label() -> TestResult {
+    let key = fixture_key();
+    let seal = HeadRouteSeal::new(&key, genesis());
+    let post = DivergencePost::new(entry(genesis(), 5, 3)?);
+    let PostedRecord::Single { blob } = (CarrierRecord::DivergencePost {
+        post: &post,
+        seal: &seal,
+    })
+    .post()?
+    else {
+        return Err("a divergence post was chunked".into());
+    };
+    let opened = seal.open_under(SealLabel::Divergence, &blob)?;
+    assert_eq!(opened[0], 0x00);
+    assert_eq!(opened[1..], post.encode()[..]);
+    assert_eq!(
+        seal.open_under(SealLabel::Head, &blob),
+        Err(JoinKeyError::Open)
+    );
     Ok(())
 }

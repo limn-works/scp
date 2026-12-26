@@ -174,7 +174,6 @@ pub(crate) enum SealLabel {
     /// A head record (§5.16.7, "Heads").
     Head,
     /// A divergence post (§5.16.7, "Divergence post").
-    #[cfg(test)]
     Divergence,
     /// A resubmission (§5.16.7, "Resubmission").
     #[cfg(test)]
@@ -199,7 +198,6 @@ impl SealLabel {
     pub(crate) const fn as_bytes(self) -> &'static [u8] {
         match self {
             Self::Head => b"SCP-CONTEXT-HEAD-SEAL-V1",
-            #[cfg(test)]
             Self::Divergence => b"SCP-CONTEXT-DIVERGENCE-SEAL-V1",
             #[cfg(test)]
             Self::Resubmit => b"SCP-CONTEXT-RESUBMIT-SEAL-V1",

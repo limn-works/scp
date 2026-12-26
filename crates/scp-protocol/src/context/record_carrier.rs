@@ -24,7 +24,7 @@
 use sha2::{Digest, Sha256};
 
 use super::evidence::{EvidenceError, FoundingEvidence, founding_head_fields};
-use super::head_route::{HeadRecord, HeadRouteSeal};
+use super::head_route::{DivergencePost, HeadRecord, HeadRouteSeal};
 use super::join_key::SealLabel;
 use crate::bytes::{Reader, be32_len, put_var};
 
@@ -439,6 +439,14 @@ pub enum CarrierRecord<'a> {
         /// The member's head-route seal.
         seal: &'a HeadRouteSeal<'a>,
     },
+    /// A divergence post (§5.16.7, "Divergence post"), posted in one blob
+    /// under `SCP-CONTEXT-DIVERGENCE-SEAL-V1`.
+    DivergencePost {
+        /// The post of the member's own chain entry.
+        post: &'a DivergencePost,
+        /// The member's head-route seal.
+        seal: &'a HeadRouteSeal<'a>,
+    },
 }
 
 impl CarrierRecord<'_> {
@@ -467,6 +475,9 @@ impl CarrierRecord<'_> {
             }
             Self::HeadRecord { record, seal } => {
                 post_single(seal, SealLabel::Head, &record.encode())
+            }
+            Self::DivergencePost { post, seal } => {
+                post_single(seal, SealLabel::Divergence, &post.encode())
             }
         }
     }
