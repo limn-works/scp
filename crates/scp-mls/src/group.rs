@@ -526,13 +526,7 @@ pub fn create_group(
     let ext = crate::wrapping_extension::make_wrapping_key_extension(wrapping_pubkey);
     let leaf_extensions = Extensions::<LeafNode>::single(ext)
         .map_err(|e| MlsError::GroupCreationFailed(format!("wrapping key extension: {e}")))?;
-    create_group_inner(
-        credential,
-        crate::wrapping_extension::scp_capabilities_with_wrapping_key(),
-        None,
-        leaf_extensions,
-        clock,
-    )
+    create_group_inner(credential, None, leaf_extensions, clock)
 }
 
 /// Creates a new MLS group whose `group_context` binds the SCP context
@@ -546,14 +540,11 @@ pub fn create_group(
 ///   into the MLS key schedule and read back identically by every member
 ///   (spec §5.13.3, finding FFI-02).
 ///
-/// Members' [`Capabilities`] declare both
-/// extension types via
-/// [`scp_capabilities_with_context_params`](crate::context_extension::scp_capabilities_with_context_params).
-/// A joiner must present a `KeyPackage` from
-/// [`generate_key_package_with_context_params`] (which declares `0xFF02`):
-/// `OpenMLS` rejects an Add whose leaf does not support every `group_context`
-/// extension (`valn0502`). See the module docs on
-/// [`context_extension`](crate::context_extension).
+/// Every leaf declares
+/// [`scp_leaf_capabilities`](crate::capabilities::scp_leaf_capabilities),
+/// which lists both extension types: `OpenMLS` rejects an Add whose leaf does
+/// not support every `group_context` extension (`valn0502`). See the module
+/// docs on [`context_extension`](crate::context_extension).
 ///
 /// # Arguments
 ///
@@ -577,7 +568,6 @@ pub fn create_group_with_context(
     context_extension: &ScpContextExtension,
     clock: &dyn Clock,
 ) -> Result<ScpMlsGroup, MlsError> {
-    let capabilities = crate::context_extension::scp_capabilities_with_context_params();
     let group_context_extensions =
         crate::context_extension::group_context_extensions(context_extension)?;
 
@@ -587,7 +577,6 @@ pub fn create_group_with_context(
 
     create_group_inner(
         credential,
-        capabilities,
         Some(group_context_extensions),
         leaf_extensions,
         clock,
@@ -624,7 +613,6 @@ pub fn create_group_with_raw_context_params(
         .map_err(|e| MlsError::GroupCreationFailed(format!("wrapping key extension: {e}")))?;
     create_group_inner(
         credential,
-        crate::context_extension::scp_capabilities_with_context_params(),
         Some(group_context_extensions),
         leaf_extensions,
         clock,
@@ -636,19 +624,38 @@ pub fn create_group_with_raw_context_params(
 ///
 /// Builds a fresh in-memory provider and signer, embeds `credential` in the MLS
 /// `BasicCredential`, and creates a one-member group under [`SCP_CIPHERSUITE`].
-/// `capabilities` and the optional `group_context_extensions` and
-/// `leaf_node_extensions` are attached to the create config. Capabilities are
-/// applied **before** the leaf-node extensions because
+/// The creator's leaf declares
+/// [`scp_leaf_capabilities`](crate::capabilities::scp_leaf_capabilities), and
+/// the optional `group_context_extensions` and `leaf_node_extensions` are
+/// attached to the create config. Capabilities are applied **before** the
+/// leaf-node extensions because
 /// `with_leaf_node_extensions` validates each leaf extension type against the
 /// configured capabilities (`OpenMLS` `valn0107`).
 ///
 /// Every group's `group_context` carries a `RequiredCapabilities` extension
-/// listing `0xFF01`, so openmls itself refuses a leaf that cannot carry a
-/// wrapping key (`valn0103`, RFC 9420 §11.1). This is defence in depth behind
-/// [`crate::admission`], which requires the key to be present.
+/// listing `0xFF01` and `0xFF02` as extension types and `0xF000` as a
+/// proposal type (`05-contexts.md` §5.13.3, "The type names the rule set"),
+/// so openmls refuses a leaf that does not declare all three (`valn0103`,
+/// RFC 9420 §7.3 and §11.1). The `0xFF02` entry is also what lets a
+/// `GroupContextExtensions` proposal carry the context extension (openmls
+/// `valn1001`), which every key-position Commit does. The `0xFF01` entry is
+/// defence in depth behind [`crate::admission`], which requires the key to
+/// be present.
+/// The extension types every group requires of every leaf:
+/// `scp_wrapping_key` (`0xFF01`) and `scp_context_params` (`0xFF02`).
+const FOUNDING_REQUIRED_EXTENSION_TYPES: [ExtensionType; 2] = [
+    ExtensionType::Unknown(crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE),
+    ExtensionType::Unknown(scp_protocol::context::SCP_CONTEXT_EXTENSION_TYPE_ID),
+];
+
+/// The proposal type every group requires of every leaf: `KeyHistoryAdvance`
+/// (`0xF000`, `09-security-model.md` §9.18.7).
+const FOUNDING_REQUIRED_PROPOSAL_TYPES: [ProposalType; 1] = [ProposalType::Custom(
+    scp_protocol::context::key_positions::KEY_HISTORY_ADVANCE_PROPOSAL_TYPE,
+)];
+
 fn create_group_inner(
     credential: &ScpCredential,
-    capabilities: Capabilities,
     group_context_extensions: Option<Extensions<GroupContext>>,
     leaf_node_extensions: Extensions<LeafNode>,
     clock: &dyn Clock,
@@ -707,16 +714,14 @@ fn create_group_inner(
     gc_extensions
         .add(Extension::RequiredCapabilities(
             RequiredCapabilitiesExtension::new(
-                &[ExtensionType::Unknown(
-                    crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE,
-                )],
-                &[],
+                &FOUNDING_REQUIRED_EXTENSION_TYPES,
+                &FOUNDING_REQUIRED_PROPOSAL_TYPES,
                 &[],
             ),
         ))
         .map_err(|e| MlsError::GroupCreationFailed(format!("required capabilities: {e}")))?;
     builder = builder
-        .capabilities(capabilities)
+        .capabilities(crate::capabilities::scp_leaf_capabilities())
         .with_group_context_extensions(gc_extensions);
     builder = builder
         .with_leaf_node_extensions(leaf_node_extensions)
@@ -1347,12 +1352,13 @@ pub fn destroy_group(group: &mut ScpMlsGroup) -> Result<(), MlsError> {
 /// addition to a group created by [`create_group`].
 ///
 /// The `KeyPackage` is signed by the participant's P-256 key, contains their
-/// SCP credential, and uses [`SCP_CIPHERSUITE`]. Its `LeafNode` declares the
-/// `0xFF01` capability and carries the `scp_wrapping_key` extension with
-/// `wrapping_pubkey`, which SCP admission requires of every added leaf
-/// (spec 09 §9.16.1, [`crate::admission`]). A `KeyPackage` for a context group
-/// (one carrying `0xFF02`) comes from
-/// [`generate_key_package_with_context_params`].
+/// SCP credential, and uses [`SCP_CIPHERSUITE`]. Its `LeafNode` declares
+/// [`scp_leaf_capabilities`](crate::capabilities::scp_leaf_capabilities) and
+/// carries the `scp_wrapping_key` extension with `wrapping_pubkey`, which SCP
+/// admission requires of every added leaf (spec 09 §9.16.1,
+/// [`crate::admission`]). It builds the same `KeyPackage` as
+/// [`generate_key_package_with_context_params`], since every SCP leaf declares
+/// one capability set.
 ///
 /// # Arguments
 ///
@@ -1383,7 +1389,6 @@ pub fn generate_key_package(
 ) -> Result<(KeyPackageBundle, SignatureKeyPair, InMemoryMlsProvider), MlsError> {
     generate_key_package_inner(
         credential,
-        crate::wrapping_extension::scp_capabilities_with_wrapping_key(),
         Some(wrapping_leaf_extensions(wrapping_pubkey)?),
         clock,
     )
@@ -1401,12 +1406,7 @@ pub fn generate_key_package_without_wrapping_key(
     credential: &ScpCredential,
     clock: &dyn Clock,
 ) -> Result<(KeyPackageBundle, SignatureKeyPair, InMemoryMlsProvider), MlsError> {
-    generate_key_package_inner(
-        credential,
-        crate::context_extension::scp_capabilities_with_context_params(),
-        None,
-        clock,
-    )
+    generate_key_package_inner(credential, None, clock)
 }
 
 fn wrapping_leaf_extensions(wrapping_pubkey: &[u8; 65]) -> Result<Extensions<LeafNode>, MlsError> {
@@ -1418,20 +1418,16 @@ fn wrapping_leaf_extensions(wrapping_pubkey: &[u8; 65]) -> Result<Extensions<Lea
 /// Generates a `KeyPackage` for joining an SCP **context** group (one whose
 /// `group_context` carries the `scp_context_params` extension, `0xFF02`).
 ///
-/// The generated `KeyPackage`'s `LeafNode` **unconditionally** declares support
-/// for **both** SCP extension types (`0xFF01` + `0xFF02`) via
-/// [`scp_capabilities_with_context_params`](crate::context_extension::scp_capabilities_with_context_params).
-/// It carries the `scp_wrapping_key` (`0xFF01`) `LeafNode` extension with the
-/// participant's wrapping public key.
+/// The generated `KeyPackage`'s `LeafNode` declares
+/// [`scp_leaf_capabilities`](crate::capabilities::scp_leaf_capabilities), which
+/// lists both SCP extension types (`0xFF01` + `0xFF02`), and carries the
+/// `scp_wrapping_key` (`0xFF01`) `LeafNode` extension with the participant's
+/// wrapping public key.
 ///
 /// The `0xFF02` capability declaration is **required** to join a context group:
 /// `OpenMLS` rejects an Add proposal (RFC 9420 §12.1.8.2, `valn0502`) unless the
 /// joiner's leaf supports every extension present in the group's `group_context`
-/// — including the `scp_context_params` extension. A `KeyPackage` produced by
-/// [`generate_key_package`] (which declares only `0xFF01`)
-/// therefore cannot be added to a context
-/// group; use this function instead for **any** `KeyPackage` destined for an
-/// encrypted (`0xFF02`) context.
+/// — including the `scp_context_params` extension.
 ///
 /// # Capability vs. leaf extension
 ///
@@ -1460,11 +1456,10 @@ pub fn generate_key_package_with_context_params(
     wrapping_pubkey: &[u8; 65],
     clock: &dyn Clock,
 ) -> Result<(KeyPackageBundle, SignatureKeyPair, InMemoryMlsProvider), MlsError> {
-    // Declare BOTH 0xFF01 + 0xFF02 capabilities so the KP satisfies valn0502
-    // for a context group, and carry the 0xFF01 leaf extension.
+    // The leaf declares `scp_leaf_capabilities`, whose 0xFF02 entry satisfies
+    // valn0502 for a context group, and carries the 0xFF01 leaf extension.
     generate_key_package_inner(
         credential,
-        crate::context_extension::scp_capabilities_with_context_params(),
         Some(wrapping_leaf_extensions(wrapping_pubkey)?),
         clock,
     )
@@ -1474,11 +1469,11 @@ pub fn generate_key_package_with_context_params(
 /// [`generate_key_package_with_context_params`].
 ///
 /// Builds a fresh in-memory provider and signer, embeds `credential`, and
-/// generates a single-use `KeyPackage` under [`SCP_CIPHERSUITE`] with the given
-/// optional leaf capabilities and leaf-node extensions.
+/// generates a single-use `KeyPackage` under [`SCP_CIPHERSUITE`] whose leaf
+/// declares [`scp_leaf_capabilities`](crate::capabilities::scp_leaf_capabilities)
+/// and carries the optional leaf-node extensions.
 fn generate_key_package_inner(
     credential: &ScpCredential,
-    capabilities: Capabilities,
     leaf_node_extensions: Option<Extensions<LeafNode>>,
     clock: &dyn Clock,
 ) -> Result<(KeyPackageBundle, SignatureKeyPair, InMemoryMlsProvider), MlsError> {
@@ -1494,7 +1489,8 @@ fn generate_key_package_inner(
         signature_key: signer.to_public_vec().into(),
     };
 
-    let mut builder = KeyPackage::builder().leaf_node_capabilities(capabilities);
+    let mut builder =
+        KeyPackage::builder().leaf_node_capabilities(crate::capabilities::scp_leaf_capabilities());
 
     if let Some(leaf_extensions) = leaf_node_extensions {
         builder = builder.leaf_node_extensions(leaf_extensions);
@@ -1798,7 +1794,7 @@ pub fn group_holding_carol_leaf_over_max_range() -> Result<(ScpMlsGroup, u64), M
     };
     let over_long_not_after = real_now + KEY_PACKAGE_LIFETIME_MAX_RANGE_SECS + 3600;
     let carol_bundle = KeyPackage::builder()
-        .leaf_node_capabilities(crate::wrapping_extension::scp_capabilities_with_wrapping_key())
+        .leaf_node_capabilities(crate::capabilities::scp_leaf_capabilities())
         .leaf_node_extensions(wrapping_leaf_extensions(
             scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
                 .0
@@ -3323,7 +3319,7 @@ mod tests {
         };
         let over_long_not_after = real_now + KEY_PACKAGE_LIFETIME_MAX_RANGE_SECS + 3600;
         let bob_bundle = KeyPackage::builder()
-            .leaf_node_capabilities(crate::wrapping_extension::scp_capabilities_with_wrapping_key())
+            .leaf_node_capabilities(crate::capabilities::scp_leaf_capabilities())
             .leaf_node_extensions(wrapping_leaf_extensions(
                 &scp_crypto::p256::testing::uncompressed_point_for(&test_credential("bob").did),
             )?)

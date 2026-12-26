@@ -348,6 +348,55 @@ pub enum MlsError {
     /// (`09-security-model.md` §9.10.3).
     #[error("commit padding: {0}")]
     CommitPadding(String),
+
+    /// A key-position Commit was asked to carry no advance.
+    #[error("a key-position Commit needs at least one advance")]
+    NoKeyAdvance,
+
+    /// A key-position Commit was given no node to publish to, so no blob size
+    /// bounds it (`09-security-model.md` §9.7.1 "Packing (sender rule)").
+    #[error("a key-position Commit needs at least one node to publish to")]
+    NoPublishNode,
+
+    /// A `KeyHistoryAdvance` body would pass
+    /// `MAX_KEY_ADVANCE_BYTES_PER_COMMIT` (§9.18.17).
+    #[error("key advance body: {0}")]
+    KeyAdvanceBody(scp_protocol::context::key_positions::AdvanceTooLarge),
+
+    /// An advance repeats an earlier advance of the same Commit, which openmls
+    /// would commit as one proposal.
+    #[error("advance {index} repeats an earlier advance")]
+    RepeatedKeyAdvance {
+        /// The index of the repeating advance in the input.
+        index: usize,
+    },
+
+    /// A key-position Commit's replacement leaf sets capabilities other than
+    /// `scp_leaf_capabilities`, so a member could not accept the next one.
+    #[error("the replacement leaf's capabilities are not the SCP leaf capabilities")]
+    ReplacedLeafCapabilities,
+
+    /// The framed key-position Commit carrying the first advance alone is
+    /// larger than the smallest blob size among its nodes
+    /// (§9.7.1 "Packing (sender rule)").
+    #[error(
+        "a key-position Commit of one advance is {blob_len} bytes, over the {budget}-byte budget"
+    )]
+    KeyAdvanceDoesNotFit {
+        /// The smallest blob size among the nodes.
+        budget: u64,
+        /// The framed Commit's length.
+        blob_len: usize,
+    },
+
+    /// The key-position Commit's outer envelope could not be built.
+    #[error("framing the key-position commit: {0}")]
+    KeyPositionCommitFrame(scp_protocol::envelope::outer::MalformedFrame),
+
+    /// A key-position Commit was asked of a group that already holds a
+    /// pending Commit, which the committer would otherwise clear.
+    #[error("the group already holds a pending commit")]
+    CommitAlreadyPending,
 }
 
 /// Why a governance leaf block failed to seal or open

@@ -29,6 +29,8 @@
 //! - [`encrypt`] — Application-message encrypt/decrypt over the MLS group.
 //! - [`ratchet`] — Update proposals and MLS message serialization.
 //! - [`key_package`] — Single-use `KeyPackage` buffer management.
+//! - [`key_position_commit`] — Commits a member's `KeyHistoryAdvance`s, packed
+//!   to the smallest blob size among its nodes (spec 09 §9.7.1).
 //! - [`lifetime`] — `KeyPackage` `Lifetime` minting/validation via the injected
 //!   [`scp_clock::Clock`] (ADR-057 Prereq-1).
 //! - [`wrapping_extension`] — `scp_wrapping_key` `LeafNode` extension helpers.
@@ -42,6 +44,8 @@
 //!   drop and refuses to store the MLS signer (persistence spec §17.9).
 //! - [`error`] — MLS-specific error types.
 //! - [`admission`] — SCP leaf admission for added and replaced leaves.
+//! - [`capabilities`] — The one set of leaf capabilities every SCP leaf
+//!   declares (§5.13.3, §9.18.7).
 //! - [`attested_key_package`] — Mints a `KeyPackage` whose leaf carries a
 //!   `0xFF03` attestation over the keys the leaf holds (§9.7.1).
 //!
@@ -54,6 +58,7 @@
 
 pub mod admission;
 pub mod attested_key_package;
+pub mod capabilities;
 pub mod context_extension;
 pub mod convergent_timestamp;
 pub mod credential;
@@ -63,6 +68,7 @@ pub mod error;
 pub mod governance_leaf_block;
 pub mod group;
 pub mod key_package;
+pub mod key_position_commit;
 pub mod keypackage_attestation;
 pub mod lifetime;
 pub mod provider;
@@ -73,6 +79,7 @@ pub mod wrapping_extension;
 
 // Re-export primary public API types for convenience.
 pub use admission::{AdmittedLeaf, LeafAdmissionRejection, MAX_LEAVES_PER_DID, MemberLeaves};
+pub use capabilities::scp_leaf_capabilities;
 pub use convergent_timestamp::{
     CONVERGENT_TIMESTAMP_AAD_LEN, CONVERGENT_TIMESTAMP_AAD_MAGIC, CONVERGENT_TIMESTAMP_AAD_VERSION,
     decode_convergent_timestamp_aad, encode_convergent_timestamp_aad,
@@ -97,7 +104,6 @@ pub use keypackage_attestation::{
 // the type without taking a direct dependency on `openmls_basic_credential`.
 pub use context_extension::{
     extract_context_params, group_context_extensions, make_context_params_extension,
-    scp_capabilities_with_context_params,
 };
 pub use group::{
     AddMemberResult, RemoveMemberResult, SCP_CIPHERSUITE, ScpMlsGroup, add_member,
@@ -121,7 +127,7 @@ pub use snapshot::{restore_pending_join, serialize_pending_join};
 pub use wrapping_extension::{
     SCP_WRAPPING_KEY_EXTENSION_TYPE, extract_member_wrapping_key, extract_own_wrapping_key,
     extract_wrapping_key, find_leaf_index_by_did, leaf_node_params_with_wrapping_key,
-    make_wrapping_key_extension, scp_capabilities_with_wrapping_key,
+    make_wrapping_key_extension,
 };
 
 // The in-memory MLS provider holds all key material in process memory,
@@ -131,33 +137,3 @@ pub use wrapping_extension::{
 // (§17.9.1). It lives in `scp-mls` so the sync MLS machine is self-contained
 // (ADR-057).
 pub use provider::{InMemoryMlsProvider, InMemoryMlsStorage, InMemoryMlsStorageError};
-
-/// The exact capability lists every SCP leaf declares, asserted by the tests
-/// of each function that builds them.
-#[cfg(test)]
-mod capability_lists {
-    use openmls::prelude::{Capabilities, CredentialType, ExtensionType, ProtocolVersion};
-    use openmls_traits::types::VerifiableCiphersuite;
-
-    /// Asserts that `caps` lists exactly: version MLS 1.0; ciphersuites
-    /// `0x0001`, `0x0002` and `0x0003`, in that order; `extensions`, in that
-    /// order; no proposal types; and the Basic credential type alone.
-    ///
-    /// A leaf's capabilities are signed into its `LeafNode`, so a change to any
-    /// list changes every published `KeyPackage` and every leaf a member signs.
-    pub fn assert_exact(caps: &Capabilities, extensions: &[u16]) {
-        assert_eq!(caps.versions(), [ProtocolVersion::Mls10]);
-        assert_eq!(
-            caps.ciphersuites(),
-            [1, 2, 3].map(VerifiableCiphersuite::new),
-            "ciphersuites"
-        );
-        let expected: Vec<ExtensionType> = extensions
-            .iter()
-            .map(|t| ExtensionType::Unknown(*t))
-            .collect();
-        assert_eq!(caps.extensions(), expected.as_slice(), "extensions");
-        assert!(caps.proposals().is_empty(), "proposals");
-        assert_eq!(caps.credentials(), [CredentialType::Basic], "credentials");
-    }
-}

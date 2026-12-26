@@ -48,6 +48,7 @@ use scp_did::DID;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::key_positions::KeyPositions;
 use super::nesting::{ContextId, ParentGovernanceConfig, ParentRef};
 use super::params::{CeilingPolicy, ContextMode, ContextParams, GovernanceModel};
 use super::roles::CapabilityCeiling;
@@ -191,6 +192,13 @@ pub enum ScpContextBindingError {
     /// Canonical decoding of extension bytes failed.
     #[error("canonical deserialization failed: {0}")]
     DeserializationFailed(String),
+
+    /// The extension bytes decode, but are not the RFC 8785 form of the value
+    /// they decode to: an escaped character, whitespace, another key order or
+    /// an unknown key (spec §5.13.3, "Serialization": "A member rejects an
+    /// extension that writes any member in another form").
+    #[error("the extension is not written in its canonical form")]
+    NotCanonicalForm,
 }
 
 // ---------------------------------------------------------------------------
@@ -243,6 +251,13 @@ pub struct ScpContextExtension {
     /// `SHA-256(JCS(parent_governance_configs))` — commits the parent lineage's
     /// governance configuration. `None` for root contexts.
     pub parent_governance_hash: Option<[u8; 32]>,
+    /// [`KeyPositions::hash`]: the SHA-256 of the RFC 8785 form of the
+    /// group's recorded key positions (spec §5.13.3 "Key positions", rules 11
+    /// and 17). Written as 64 lowercase hexadecimal characters
+    /// (§5.13.3 "Serialization"); an extension that omits it, or writes it in
+    /// another form, does not decode.
+    #[serde(with = "crate::serde_util::lower_hex_32")]
+    pub key_positions_hash: [u8; 32],
 }
 
 /// The genesis facts every [`ScpContextExtension`] constructor commits (spec
@@ -265,6 +280,10 @@ pub struct ScpContextGenesis<'a> {
     pub ceiling_policy: CeilingPolicy,
     /// The capability ceiling `ceiling_hash` commits (rule 4).
     pub ceiling: &'a CapabilityCeiling,
+    /// The key positions the group starts with, whose
+    /// [`KeyPositions::hash`] the extension commits as `key_positions_hash`
+    /// ("Key positions", rule 17).
+    pub key_positions: &'a KeyPositions,
 }
 
 impl ScpContextGenesis<'_> {
@@ -286,6 +305,7 @@ impl ScpContextGenesis<'_> {
             ceiling_hash: jcs_sha256(self.ceiling)?,
             parent_context_ids,
             parent_governance_hash,
+            key_positions_hash: self.key_positions.hash(),
         })
     }
 }
@@ -411,11 +431,17 @@ impl ScpContextExtension {
     /// are not valid canonical JSON for this type, including bytes that omit a
     /// field such as `creation_timestamp_secs` (spec §5.13.3 rule 1), or
     /// [`ScpContextBindingError::CreationTimestampOutOfRange`] if the decoded
-    /// `creation_timestamp_secs` exceeds [`MAX_CREATION_TIMESTAMP_SECS`].
+    /// `creation_timestamp_secs` exceeds [`MAX_CREATION_TIMESTAMP_SECS`], or
+    /// [`ScpContextBindingError::NotCanonicalForm`] if the bytes are not
+    /// [`Self::to_canonical_bytes`] of the value they decode to, which refuses
+    /// every other writing of every member at once.
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, ScpContextBindingError> {
         let extension: Self = serde_json::from_slice(bytes)
             .map_err(|e| ScpContextBindingError::DeserializationFailed(e.to_string()))?;
         check_creation_timestamp_range(extension.creation_timestamp_secs)?;
+        if extension.to_canonical_bytes()? != bytes {
+            return Err(ScpContextBindingError::NotCanonicalForm);
+        }
         Ok(extension)
     }
 
@@ -661,6 +687,7 @@ mod tests {
             ceiling_hash: [0x22; 32],
             parent_context_ids: Vec::new(),
             parent_governance_hash: None,
+            key_positions_hash: [0x66; 32],
         }
     }
 
@@ -676,6 +703,7 @@ mod tests {
             ceiling_hash: [0x44; 32],
             parent_context_ids: vec!["ctx:a".to_owned(), "ctx:b".to_owned()],
             parent_governance_hash: Some([0x55; 32]),
+            key_positions_hash: [0x77; 32],
         }
     }
 
@@ -689,9 +717,11 @@ mod tests {
         let bytes = ext.to_canonical_bytes().unwrap();
         let json = String::from_utf8(bytes.clone()).unwrap();
 
-        // JCS sorts object keys by Unicode code point. `[u8; 32]` serializes as
-        // a JSON array of decimal numbers; `creator_did` (a `DID`) serializes as
-        // a JSON string (its `#[serde(transparent)]` inner `String`).
+        // JCS sorts object keys by Unicode code point. The three older hash
+        // fields serialize as JSON arrays of decimal numbers;
+        // `key_positions_hash` serializes as 64 lowercase hex characters;
+        // `creator_did` (a `DID`) serializes as a JSON string (its
+        // `#[serde(transparent)]` inner `String`).
         let expected = concat!(
             "{",
             "\"ceiling_hash\":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,",
@@ -703,6 +733,7 @@ mod tests {
             "\"creator_did\":\"did:example:root-creator\",",
             "\"governance_policy_hash\":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,",
             "17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],",
+            "\"key_positions_hash\":\"6666666666666666666666666666666666666666666666666666666666666666\",",
             "\"parent_context_ids\":[],",
             "\"parent_governance_hash\":null",
             "}"
@@ -716,7 +747,7 @@ mod tests {
             hex::encode(h.finalize())
         };
         assert_eq!(
-            digest, "1230cd6e542ed91e785362d35e9135acc87e4ed112bfecadefc54601e9e5a07b",
+            digest, "62e1438a8fdfcd21fc04673ceecb0bd22ed7332d521a5d38a207090c006fdb6a",
             "root canonical-bytes SHA-256 KAT"
         );
     }
@@ -738,6 +769,7 @@ mod tests {
             "\"creator_did\":\"did:example:child-creator\",",
             "\"governance_policy_hash\":[51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,",
             "51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51],",
+            "\"key_positions_hash\":\"7777777777777777777777777777777777777777777777777777777777777777\",",
             "\"parent_context_ids\":[\"ctx:a\",\"ctx:b\"],",
             "\"parent_governance_hash\":[85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,",
             "85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85]",
@@ -760,6 +792,119 @@ mod tests {
         let bytes = ext.to_canonical_bytes().unwrap();
         let decoded = ScpContextExtension::from_canonical_bytes(&bytes).unwrap();
         assert_eq!(ext, decoded);
+    }
+
+    /// `key_positions_hash` decodes only from 64 lowercase hexadecimal
+    /// characters: bytes that omit it, or write it as an array, in upper
+    /// case, short, long or with a non-hex character, are refused
+    /// (§5.13.3 "Serialization", rule 1).
+    #[test]
+    fn key_positions_hash_decodes_only_from_lowercase_hex() {
+        let bytes = root_fixture().to_canonical_bytes().unwrap();
+        let written: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            ScpContextExtension::from_canonical_bytes(&bytes).unwrap(),
+            root_fixture()
+        );
+
+        let with = |value: Option<serde_json::Value>| {
+            let mut json = written.clone();
+            let object = json.as_object_mut().unwrap();
+            match value {
+                Some(value) => object.insert("key_positions_hash".to_owned(), value),
+                None => object.remove("key_positions_hash"),
+            };
+            ScpContextExtension::from_canonical_bytes(
+                &crate::jcs::to_vec(&json, crate::jcs::IntegerBound::Safe).unwrap(),
+            )
+        };
+        let refused = [
+            None,
+            Some(serde_json::json!(vec![0x66_u8; 32])),
+            Some(serde_json::json!("66".repeat(31) + "6A")),
+            Some(serde_json::json!("6".repeat(63))),
+            Some(serde_json::json!("6".repeat(65))),
+            Some(serde_json::json!("66".repeat(31) + "6g")),
+            Some(serde_json::json!(null)),
+        ];
+        for value in refused {
+            let shown = format!("{value:?}");
+            assert!(
+                matches!(
+                    with(value),
+                    Err(ScpContextBindingError::DeserializationFailed(_))
+                ),
+                "{shown} must be refused"
+            );
+        }
+        let lower = "66".repeat(31) + "6a";
+        let mut expected = root_fixture();
+        expected.key_positions_hash[31] = 0x6a;
+        assert_eq!(with(Some(serde_json::json!(lower))), Ok(expected));
+    }
+
+    /// Bytes that decode to an extension but are not its RFC 8785 form are
+    /// refused, whichever member they write differently: an escaped hex
+    /// digit, added whitespace, an unknown key, or keys out of order
+    /// (§5.13.3 "Serialization": "A member rejects an extension that writes
+    /// any member in another form").
+    #[test]
+    fn an_extension_written_in_another_form_is_refused() {
+        let canonical = String::from_utf8(root_fixture().to_canonical_bytes().unwrap()).unwrap();
+        let member = format!(
+            "\"key_positions_hash\":\"{}\"",
+            hex::encode(root_fixture().key_positions_hash)
+        );
+        assert!(canonical.contains(&format!(",{member}")), "{canonical}");
+        let escaped = canonical.replacen(
+            "\"key_positions_hash\":\"6",
+            "\"key_positions_hash\":\"\\u0036",
+            1,
+        );
+        let spaced = canonical.replacen('{', "{ ", 1);
+        let unknown = format!("{},\"zz_unknown\":0}}", &canonical[..canonical.len() - 1]);
+        let reordered = canonical.replacen(&format!(",{member}"), "", 1).replacen(
+            '{',
+            &format!("{{{member},"),
+            1,
+        );
+        for (what, bytes) in [
+            ("an escaped hex digit", escaped),
+            ("added whitespace", spaced),
+            ("an unknown key", unknown),
+            ("keys out of order", reordered),
+        ] {
+            assert_ne!(bytes, canonical, "{what}");
+            assert_eq!(
+                ScpContextExtension::from_canonical_bytes(bytes.as_bytes()),
+                Err(ScpContextBindingError::NotCanonicalForm),
+                "{what} must be refused"
+            );
+        }
+        assert_eq!(
+            ScpContextExtension::from_canonical_bytes(canonical.as_bytes()),
+            Ok(root_fixture())
+        );
+    }
+
+    /// Every constructor commits `genesis.key_positions.hash()`, the
+    /// positions the group starts with (§5.13.3 "Key positions").
+    #[test]
+    fn constructors_write_the_genesis_key_positions_hash() {
+        let gov = governance();
+        let cap = ceiling(&[Capability::MessagesRead]);
+        let positions = KeyPositions::default();
+        let expected: [u8; 32] = Sha256::digest(b"[]").into();
+        assert_eq!(positions.hash(), expected);
+        let root =
+            ScpContextExtension::for_root(genesis_at(TEST_T0, &gov, &cap, &positions)).unwrap();
+        assert_eq!(root.key_positions_hash, expected);
+        let child = ScpContextExtension::for_child_from_parents(
+            genesis_at(TEST_T0, &gov, &cap, &positions),
+            &two_parents(),
+        )
+        .unwrap();
+        assert_eq!(child.key_positions_hash, expected);
     }
 
     #[test]
@@ -787,6 +932,7 @@ mod tests {
             governance: &gov,
             ceiling_policy: CeilingPolicy::Immutable,
             ceiling: &cap,
+            key_positions: &KeyPositions::default(),
         })
         .unwrap();
 
@@ -811,6 +957,7 @@ mod tests {
             governance: &gov,
             ceiling_policy: CeilingPolicy::Immutable,
             ceiling: &cap,
+            key_positions: &KeyPositions::default(),
         })
         .unwrap();
 
@@ -836,6 +983,7 @@ mod tests {
             governance: &gov,
             ceiling_policy: CeilingPolicy::Immutable,
             ceiling: &cap_ab,
+            key_positions: &KeyPositions::default(),
         })
         .unwrap();
         let ext_ba = ScpContextExtension::for_root(ScpContextGenesis {
@@ -846,6 +994,7 @@ mod tests {
             governance: &gov,
             ceiling_policy: CeilingPolicy::Immutable,
             ceiling: &cap_ba,
+            key_positions: &KeyPositions::default(),
         })
         .unwrap();
         assert_eq!(ext_ab.ceiling_hash, ext_ba.ceiling_hash);
@@ -865,6 +1014,7 @@ mod tests {
             governance: &governance(),
             ceiling_policy: CeilingPolicy::Governed,
             ceiling: &ceiling(&[Capability::MessagesRead]),
+            key_positions: &KeyPositions::default(),
         })
         .unwrap();
         assert_eq!(ext.creator_did, creator());
@@ -885,6 +1035,7 @@ mod tests {
                 governance: &governance(),
                 ceiling_policy: CeilingPolicy::Immutable,
                 ceiling: &ceiling(&[Capability::MessagesRead]),
+                key_positions: &KeyPositions::default(),
             },
             vec!["ctx:b".to_owned(), "ctx:a".to_owned(), "ctx:b".to_owned()],
             [0x99; 32],
@@ -906,6 +1057,7 @@ mod tests {
                 governance: &governance(),
                 ceiling_policy: CeilingPolicy::Immutable,
                 ceiling: &ceiling(&[Capability::MessagesRead]),
+                key_positions: &KeyPositions::default(),
             },
             Vec::new(),
             [0x00; 32],
@@ -932,6 +1084,7 @@ mod tests {
                 governance: &governance(),
                 ceiling_policy: CeilingPolicy::Immutable,
                 ceiling: &ceiling(&[Capability::MessagesRead]),
+                key_positions: &KeyPositions::default(),
             },
             &parents,
         )
@@ -1004,6 +1157,7 @@ mod tests {
             governance: &params.governance,
             ceiling_policy: params.ceiling_policy,
             ceiling: &CapabilityCeiling::new(params.ceiling.iter().cloned()),
+            key_positions: &KeyPositions::default(),
         })
         .unwrap()
     }
@@ -1048,6 +1202,7 @@ mod tests {
             governance: &params.governance,
             ceiling_policy: params.ceiling_policy,
             ceiling: &CapabilityCeiling::new(params.ceiling.iter().cloned()),
+            key_positions: &KeyPositions::default(),
         })
         .unwrap();
         let err = ext
@@ -1182,6 +1337,7 @@ mod tests {
                 governance: &params.governance,
                 ceiling_policy: params.ceiling_policy,
                 ceiling: &CapabilityCeiling::new(params.ceiling.iter().cloned()),
+                key_positions: &KeyPositions::default(),
             },
             vec!["ctx:a".to_owned(), "ctx:b".to_owned()],
             [0x01; 32],
@@ -1202,6 +1358,7 @@ mod tests {
         creation_timestamp_secs: u64,
         gov: &'a GovernanceModel,
         cap: &'a CapabilityCeiling,
+        key_positions: &'a KeyPositions,
     ) -> ScpContextGenesis<'a> {
         ScpContextGenesis {
             context_id: "ctx:t".to_owned(),
@@ -1211,6 +1368,7 @@ mod tests {
             governance: gov,
             ceiling_policy: CeilingPolicy::Immutable,
             ceiling: cap,
+            key_positions,
         }
     }
 
@@ -1226,15 +1384,21 @@ mod tests {
     fn every_constructor_commits_the_genesis_creation_timestamp() {
         let gov = governance();
         let cap = ceiling(&[Capability::MessagesRead]);
-        let root = ScpContextExtension::for_root(genesis_at(TEST_T0, &gov, &cap)).unwrap();
+        let root = ScpContextExtension::for_root(genesis_at(
+            TEST_T0,
+            &gov,
+            &cap,
+            &KeyPositions::default(),
+        ))
+        .unwrap();
         let child = ScpContextExtension::for_child(
-            genesis_at(TEST_T0, &gov, &cap),
+            genesis_at(TEST_T0, &gov, &cap, &KeyPositions::default()),
             vec!["ctx:a".to_owned()],
             [0x01; 32],
         )
         .unwrap();
         let from_parents = ScpContextExtension::for_child_from_parents(
-            genesis_at(TEST_T0, &gov, &cap),
+            genesis_at(TEST_T0, &gov, &cap, &KeyPositions::default()),
             &two_parents(),
         )
         .unwrap();
@@ -1253,18 +1417,23 @@ mod tests {
         let cap = ceiling(&[Capability::MessagesRead]);
         let max = MAX_CREATION_TIMESTAMP_SECS;
         assert_eq!(max, 9_007_199_254_740_991);
-        let ext = ScpContextExtension::for_root(genesis_at(max, &gov, &cap)).unwrap();
+        let ext =
+            ScpContextExtension::for_root(genesis_at(max, &gov, &cap, &KeyPositions::default()))
+                .unwrap();
         let decoded =
             ScpContextExtension::from_canonical_bytes(&ext.to_canonical_bytes().unwrap()).unwrap();
         assert_eq!(decoded.creation_timestamp_secs, max);
         ScpContextExtension::for_child(
-            genesis_at(max, &gov, &cap),
+            genesis_at(max, &gov, &cap, &KeyPositions::default()),
             vec!["ctx:a".to_owned()],
             [1; 32],
         )
         .unwrap();
-        ScpContextExtension::for_child_from_parents(genesis_at(max, &gov, &cap), &two_parents())
-            .unwrap();
+        ScpContextExtension::for_child_from_parents(
+            genesis_at(max, &gov, &cap, &KeyPositions::default()),
+            &two_parents(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1274,12 +1443,13 @@ mod tests {
         let over = MAX_CREATION_TIMESTAMP_SECS + 1;
         let expected = ScpContextBindingError::CreationTimestampOutOfRange { value: over };
         assert_eq!(
-            ScpContextExtension::for_root(genesis_at(over, &gov, &cap)).unwrap_err(),
+            ScpContextExtension::for_root(genesis_at(over, &gov, &cap, &KeyPositions::default()))
+                .unwrap_err(),
             expected
         );
         assert_eq!(
             ScpContextExtension::for_child(
-                genesis_at(over, &gov, &cap),
+                genesis_at(over, &gov, &cap, &KeyPositions::default()),
                 vec!["ctx:a".to_owned()],
                 [0x01; 32],
             )
@@ -1288,14 +1458,20 @@ mod tests {
         );
         assert_eq!(
             ScpContextExtension::for_child_from_parents(
-                genesis_at(over, &gov, &cap),
+                genesis_at(over, &gov, &cap, &KeyPositions::default()),
                 &two_parents()
             )
             .unwrap_err(),
             expected
         );
         assert_eq!(
-            ScpContextExtension::for_root(genesis_at(u64::MAX, &gov, &cap)).unwrap_err(),
+            ScpContextExtension::for_root(genesis_at(
+                u64::MAX,
+                &gov,
+                &cap,
+                &KeyPositions::default()
+            ))
+            .unwrap_err(),
             ScpContextBindingError::CreationTimestampOutOfRange { value: u64::MAX }
         );
     }
@@ -1323,7 +1499,7 @@ mod tests {
             creation_timestamp_secs: over,
             ..root_fixture()
         };
-        let bytes = serde_json::to_vec(&ext).unwrap();
+        let bytes = crate::jcs::to_vec(&ext, crate::jcs::IntegerBound::Exact).unwrap();
         assert_eq!(
             ScpContextExtension::from_canonical_bytes(&bytes).unwrap_err(),
             ScpContextBindingError::CreationTimestampOutOfRange { value: over }

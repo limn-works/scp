@@ -2300,6 +2300,7 @@ fn test_ctx_ext(ctx: &[u8; 32]) -> scp_protocol::context::ScpContextExtension {
         governance: &params.governance,
         ceiling_policy: params.ceiling_policy,
         ceiling: &scp_protocol::context::roles::CapabilityCeiling::new(params.ceiling.clone()),
+        key_positions: &scp_protocol::context::key_positions::KeyPositions::default(),
     })
     .expect("build test 0xFF02 extension")
 }
@@ -7257,6 +7258,7 @@ fn rule9_snapshot(
             governance: &params.governance,
             ceiling_policy: params.ceiling_policy,
             ceiling: &scp_protocol::context::roles::CapabilityCeiling::new(params.ceiling.clone()),
+            key_positions: &scp_protocol::context::key_positions::KeyPositions::default(),
         },
     )
     .expect("honest extension");
@@ -7275,7 +7277,8 @@ fn rule9_snapshot(
         .expect("test supervisor has crypto");
     let owned = crypto
         .create_mls_group_with_raw_context_params(
-            serde_json::to_vec(&json).expect("extension bytes"),
+            scp_protocol::jcs::to_vec(&json, scp_protocol::jcs::IntegerBound::Exact)
+                .expect("extension bytes"),
             scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
                 .0
                 .as_bytes(),
@@ -9765,6 +9768,7 @@ async fn respawn_from_coalesce_lagged_snapshot_max_merges_floor() {
             governance: &ctx_params.governance,
             ceiling_policy: ctx_params.ceiling_policy,
             ceiling: &ctx_ceiling,
+            key_positions: &scp_protocol::context::key_positions::KeyPositions::default(),
         },
     )
     .expect("build scp_context_params (0xFF02) extension for respawn fixture");

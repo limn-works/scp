@@ -1038,3 +1038,66 @@ pub mod identifier_text_list_option {
         }))
     }
 }
+
+/// A `[u8; 32]` as a JSON string of 64 lowercase hexadecimal characters.
+///
+/// Decoding parses only that form: a string of another length, or one
+/// holding an upper-case or non-hex character, is refused, as is any value
+/// that is not a string (`05-contexts.md` §5.13.3, "Serialization": "A member
+/// rejects an extension that writes any member in another form").
+pub(crate) mod lower_hex_32 {
+    use std::fmt;
+
+    use serde::de::{self, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    /// The length of the hexadecimal form of 32 bytes.
+    const HEX_LEN: usize = 64;
+
+    /// Writes the 64 lowercase hexadecimal characters of `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// The serializer's error.
+    pub fn serialize<S>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&hex::encode(bytes))
+    }
+
+    /// Reads 64 lowercase hexadecimal characters into 32 bytes. The string is
+    /// checked before anything is allocated for it.
+    ///
+    /// # Errors
+    ///
+    /// A value that is not a string of exactly 64 characters of `0-9a-f`.
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 32], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_str(LowerHex32)
+    }
+
+    struct LowerHex32;
+
+    impl Visitor<'_> for LowerHex32 {
+        type Value = [u8; 32];
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a string of 64 lowercase hexadecimal characters")
+        }
+
+        fn visit_str<E: de::Error>(self, text: &str) -> Result<[u8; 32], E> {
+            if text.len() != HEX_LEN {
+                return Err(E::invalid_length(text.len(), &self));
+            }
+            if !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(E::invalid_value(de::Unexpected::Str(text), &self));
+            }
+            let mut out = [0u8; 32];
+            hex::decode_to_slice(text, &mut out).map_err(E::custom)?;
+            Ok(out)
+        }
+    }
+}

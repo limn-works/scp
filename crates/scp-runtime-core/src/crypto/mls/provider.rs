@@ -2838,6 +2838,7 @@ mod tests {
                 governance: &governance,
                 ceiling_policy: CeilingPolicy::Immutable,
                 ceiling: &ceiling,
+                key_positions: &scp_protocol::context::key_positions::KeyPositions::default(),
             },
         )
         .unwrap()

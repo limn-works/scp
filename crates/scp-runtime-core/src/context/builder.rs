@@ -1189,6 +1189,13 @@ pub(crate) async fn create_context(
             // schedule (spec §5.13.3, finding FFI-02). A root context has no
             // parents. Built before the side-effect-free owned birth so a
             // canonical-encoding failure aborts with nothing to roll back.
+            //
+            // The extension commits the key positions the group starts with
+            // (spec §5.13.3 "Key positions"). The creator is a `did:dht`
+            // identity with no key-event log, and `KeyPositions` records only
+            // key-event identities, so the founding holds no position.
+            // Stub — see SCP-404
+            let key_positions = scp_protocol::context::key_positions::KeyPositions::default();
             let context_extension =
                 ScpContextExtension::for_root(scp_protocol::context::ScpContextGenesis {
                     context_id,
@@ -1198,6 +1205,7 @@ pub(crate) async fn create_context(
                     governance: &params.governance,
                     ceiling_policy: params.ceiling_policy,
                     ceiling: &CapabilityCeiling::new(params.ceiling.clone()),
+                    key_positions: &key_positions,
                 })
                 .map_err(|e| {
                     ContextCreationError::CryptoFailed(format!(

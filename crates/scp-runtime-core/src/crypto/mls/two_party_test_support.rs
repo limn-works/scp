@@ -162,6 +162,7 @@ fn honest_ext(context_id: &str, creator_did: &str, params: &ContextParams) -> Sc
         governance: &params.governance,
         ceiling_policy: params.ceiling_policy,
         ceiling: &CapabilityCeiling::new(params.ceiling.iter().cloned()),
+        key_positions: &scp_protocol::context::key_positions::KeyPositions::default(),
     })
     .expect("honest context extension serializes")
 }

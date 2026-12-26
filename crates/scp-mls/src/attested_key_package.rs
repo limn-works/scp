@@ -39,13 +39,11 @@ use scp_did::{DID, SigningKeyId};
 use scp_protocol::crypto::hpke::p256::P256Point;
 use zeroize::Zeroizing;
 
+use crate::capabilities::scp_leaf_capabilities;
 use crate::credential::ScpCredential;
 use crate::error::MlsError;
 use crate::group::SCP_CIPHERSUITE;
-use crate::keypackage_attestation::{
-    KeyPackageAttestation, leaf_facts, leaf_public_key,
-    scp_capabilities_with_context_params_and_attestation,
-};
+use crate::keypackage_attestation::{KeyPackageAttestation, leaf_facts, leaf_public_key};
 use crate::lifetime::key_package_lifetime;
 use crate::provider::{InMemoryMlsProvider, InMemoryMlsStorage};
 use crate::wrapping_extension::make_wrapping_key_extension;
@@ -234,7 +232,7 @@ impl KeyPackageDraft {
             storage: &storage,
         };
         let bundle = KeyPackage::builder()
-            .leaf_node_capabilities(scp_capabilities_with_context_params_and_attestation())
+            .leaf_node_capabilities(scp_leaf_capabilities())
             .leaf_node_extensions(extensions)
             .key_package_lifetime(lifetime)
             .build(SCP_CIPHERSUITE, &provider, &signer, credential_with_key)
@@ -411,7 +409,7 @@ mod tests {
     }
 
     /// The keys `prepare_key_package` derives are the keys the built leaf
-    /// holds, and the leaf declares the context-group capabilities.
+    /// holds, and the leaf declares `scp_leaf_capabilities`.
     #[test]
     fn prepare_keys_equal_finished_leaf_keys() -> TestResult {
         let draft = draft()?;
@@ -431,19 +429,10 @@ mod tests {
         assert_eq!(signer.to_public_vec(), planned.leaf_signature_key.to_vec());
         assert_ne!(facts.init_key, facts.encryption_key);
 
-        let capabilities = bundle.key_package().leaf_node().capabilities();
-        for extension in [
-            0xFF01,
-            scp_protocol::context::SCP_CONTEXT_EXTENSION_TYPE_ID,
-            0xFF03,
-        ] {
-            assert!(
-                capabilities
-                    .extensions()
-                    .contains(&ExtensionType::Unknown(extension)),
-                "leaf does not declare extension {extension:#06x}"
-            );
-        }
+        assert_eq!(
+            bundle.key_package().leaf_node().capabilities(),
+            &scp_leaf_capabilities()
+        );
         Ok(())
     }
 
