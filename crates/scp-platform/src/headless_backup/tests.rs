@@ -485,6 +485,33 @@ async fn shamir_restore_matches_vector_142() -> TestResult {
     Ok(())
 }
 
+/// Spec 25 §25.40 Vector 141's backup, through `restore` under either
+/// passphrase form, returns a handle whose key is the vector's key.
+#[tokio::test]
+async fn encrypted_restore_matches_vector_141() -> TestResult {
+    const BACKUP: &str = concat!(
+        "01609e8876ba510e8285941f8b2e3647d87848cb9d4baa274d99f6b234efb8762c2acde5730f2a2768",
+        "c7683235eb2fea4c621a304b72a5a0057c24b0d46d1750c58f0e804aa8aadb893985c203"
+    );
+    let store = Arc::new(TestStore::default());
+    let custody = create(&store, ENCRYPTED).await?;
+    let commitment = array::<32>(COMMITMENT)?;
+    let expected = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&array(SCALAR)?)?
+        .public_key()
+        .to_compressed();
+    for passphrase in ["caf\u{e9}", "cafe\u{301}"] {
+        let material = RestoreMaterial::Encrypted {
+            backup: array(BACKUP)?,
+            passphrase: Zeroizing::new(passphrase.to_owned()),
+        };
+        let handle = custody
+            .restore(material, commitment, RestorePurpose::Rotation)
+            .await?;
+        assert_eq!(custody.reveal_public_key(&handle).await?, expected);
+    }
+    Ok(())
+}
+
 #[test]
 fn paper_matches_vector_143() -> TestResult {
     let scalar = array::<32>(SCALAR)?;
@@ -1196,8 +1223,14 @@ async fn debug_names_no_key_material() -> TestResult {
     let BackupArtifact::Paper { words } = &artifact else {
         return Err("a paper artifact".into());
     };
-    for shown in [format!("{custody:?}"), format!("{artifact:?}")] {
-        assert!(!shown.contains(words.as_str()), "{shown}");
+    for (what, shown) in [
+        ("the custody", format!("{custody:?}")),
+        ("the artifact", format!("{artifact:?}")),
+    ] {
+        assert!(
+            !shown.contains(words.as_str()),
+            "{what}'s Debug names the words"
+        );
     }
     Ok(())
 }

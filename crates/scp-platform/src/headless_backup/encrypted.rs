@@ -8,6 +8,19 @@
 //! parameterization of `17-persistence-and-storage.md` §17.8. The
 //! associated data is `"SCP-NEXT-SET-BACKUP-V1:" ‖ 0x01 ‖ commitment`, so a
 //! backup opens only under the commitment it was sealed for.
+//!
+//! **Copies this module cannot wipe.** The NFKD form is built in one
+//! `Zeroizing` string sized once. The two `unicode-normalization`
+//! `Decompositions` iterators that size and fill it each keep up to a few
+//! of the passphrase's characters in an inline buffer on the stack, which
+//! that crate does not wipe. `aes-gcm` 0.10 and `aes` 0.8 run without
+//! their `zeroize` features, so the `Aes256Gcm` value keeps its round keys
+//! and GHASH key until its stack slot is reused, and the CTR keystream
+//! blocks, which XOR with the public ciphertext to the scalar, stay in
+//! that crate's stack frames. Argon2id's memory blocks are heap
+//! allocations, which the wiping allocator of a shipped artifact wipes on
+//! free (`09-security-model.md` §9.15, "every shipped artifact wipes the heap
+//! memory it frees").
 
 use aes_gcm::{AeadInPlace as _, Aes256Gcm, KeyInit as _, Nonce};
 use rand::RngCore as _;
@@ -221,7 +234,7 @@ mod tests {
         let scalar = array::<32>(SCALAR)?;
         let commitment = array::<32>(COMMITMENT)?;
         assert_eq!(hex::encode(associated_data(&commitment)), AAD);
-        for passphrase in [NFC, NFD] {
+        for (form, passphrase) in [("NFC", NFC), ("NFD", NFD)] {
             let backup = seal_with(
                 &scalar,
                 passphrase,
@@ -229,7 +242,7 @@ mod tests {
                 &array(SALT)?,
                 &array(NONCE)?,
             )?;
-            assert_eq!(hex::encode(backup), BACKUP, "{passphrase:?}");
+            assert_eq!(hex::encode(backup), BACKUP, "{form}");
         }
         let backup = array::<77>(BACKUP)?;
         for passphrase in [NFC, NFD] {

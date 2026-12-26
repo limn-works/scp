@@ -7,10 +7,24 @@
 //! words of the BIP-0039 English list, joined by single ASCII spaces. The
 //! list is `english.txt` beside this file (its source and license are in
 //! `english.txt.license`), which `scripts/gen-test-vectors-p256.py` reads too.
-//! Every lookup scans all 2,048 words, so the number of steps a lookup takes
-//! does not depend on the word or the index it looks up.
+//!
+//! **The same steps for every word.** A lookup reads all 2,048 list words in
+//! their zero-padded 8-byte form and compares or selects with `subtle`, so
+//! it takes no branch on the secret word or the secret index. Only the
+//! word's length leaves the lookup: a decoded word longer than eight bytes
+//! is refused before the scan, and an encoded word is pushed at its length.
+//!
+//! **Copies this module cannot wipe.** The checksum runs `sha2`'s
+//! `Sha256` (0.10), which keeps no `zeroize`. This module overwrites the
+//! hasher's 64-byte block buffer after it finalizes, so the entropy and its
+//! padding leave that buffer; the compression function's message schedule,
+//! a stack array inside `sha2` that holds the entropy's words, stays on the
+//! calling thread's stack. The 11-bit indices and the single-byte
+//! intermediates live in registers and stack slots this module does not
+//! name.
 
 use sha2::{Digest as _, Sha256};
+use subtle::{Choice, ConditionallySelectable as _, ConstantTimeEq as _};
 use zeroize::Zeroizing;
 
 use crate::traits::ArtifactRefusal;
@@ -56,7 +70,7 @@ fn encode<const N: usize>(entropy: &[u8; N]) -> Option<Zeroizing<String>> {
     let mut bits: Bits = Zeroizing::new([0u8; PAPER_ENTROPY + 3]);
     bits.get_mut(..N)?.copy_from_slice(entropy);
     let checksum_bits = N / 4;
-    let checksum = Sha256::digest(entropy)[0] & (u8::MAX << (8 - checksum_bits));
+    let checksum = checksum_byte(entropy) & (u8::MAX << (8 - checksum_bits));
     *bits.get_mut(N)? = checksum;
     let count = (8 * N + checksum_bits) / WORD_BITS;
     // Sized once, so no reallocation leaves a copy of a word in freed memory.
@@ -65,7 +79,10 @@ fn encode<const N: usize>(entropy: &[u8; N]) -> Option<Zeroizing<String>> {
         if position > 0 {
             words.push(' ');
         }
-        words.push_str(word_at(index_at(&bits, position * WORD_BITS))?);
+        let (word, len) = word_at(index_at(&bits, position * WORD_BITS))?;
+        for &byte in word.get(..len)? {
+            words.push(char::from(byte));
+        }
     }
     Some(words)
 }
@@ -90,7 +107,7 @@ pub fn decode_24(words: &str) -> Result<Zeroizing<[u8; PAPER_ENTROPY]>, Artifact
     }
     let mut entropy = Zeroizing::new([0u8; PAPER_ENTROPY]);
     entropy.copy_from_slice(&bits[..PAPER_ENTROPY]);
-    if Sha256::digest(entropy.as_ref())[0] != bits[PAPER_ENTROPY] {
+    if checksum_byte(entropy.as_ref()) != bits[PAPER_ENTROPY] {
         return Err(ArtifactRefusal::Checksum);
     }
     Ok(entropy)
@@ -113,28 +130,68 @@ fn write_index(bits: &mut Bits, offset: usize, index: usize) {
     }
 }
 
-/// The word at `index`, scanning the whole list.
-fn word_at(index: usize) -> Option<&'static str> {
-    let mut found = None;
-    let mut count = 0;
-    for (position, word) in ENGLISH.lines().enumerate() {
-        if position == index {
-            found = Some(word);
-        }
-        count += 1;
-    }
-    found.filter(|_| count == LIST_LEN)
+/// The first byte of SHA-256 of `entropy`. The hasher's block buffer holds
+/// the entropy and its padding after finalizing, so 63 zero bytes overwrite
+/// it before the hasher drops.
+fn checksum_byte(entropy: &[u8]) -> u8 {
+    let mut hasher = Sha256::new();
+    hasher.update(entropy);
+    let byte = hasher.finalize_reset()[0];
+    hasher.update([0u8; 63]);
+    byte
 }
 
-/// The index of `word`, scanning the whole list.
-fn index_of(word: &str) -> Option<usize> {
-    let mut found = None;
+/// `word` zero-padded to [`LONGEST_WORD`] bytes, and its length; `None`
+/// for a word longer than that.
+fn padded(word: &str) -> Option<(Zeroizing<[u8; LONGEST_WORD]>, u8)> {
+    let bytes = word.as_bytes();
+    let len = u8::try_from(bytes.len())
+        .ok()
+        .filter(|len| usize::from(*len) <= LONGEST_WORD)?;
+    let mut out = Zeroizing::new([0u8; LONGEST_WORD]);
+    out.get_mut(..bytes.len())?.copy_from_slice(bytes);
+    Some((out, len))
+}
+
+/// The word at `index`, zero-padded, and its length. Every list word is
+/// read and selected with `subtle`, so no step branches on `index`.
+fn word_at(index: usize) -> Option<(Zeroizing<[u8; LONGEST_WORD]>, usize)> {
+    let target = u32::try_from(index).ok()?;
+    let mut word = Zeroizing::new([0u8; LONGEST_WORD]);
+    let mut len = 0u8;
+    let mut found = Choice::from(0);
+    let mut count = 0usize;
     for (position, candidate) in ENGLISH.lines().enumerate() {
-        if candidate == word {
-            found = Some(position);
+        let (candidate, candidate_len) = padded(candidate)?;
+        let hit = u32::try_from(position).ok()?.ct_eq(&target);
+        for (slot, byte) in word.iter_mut().zip(candidate.iter()) {
+            slot.conditional_assign(byte, hit);
         }
+        len.conditional_assign(&candidate_len, hit);
+        found |= hit;
+        count += 1;
     }
-    found
+    (bool::from(found) && count == LIST_LEN).then_some((word, usize::from(len)))
+}
+
+/// The index of `word`. Every list word is compared with `subtle` in its
+/// zero-padded form, length included, and the index selected without a
+/// branch on `word`.
+fn index_of(word: &str) -> Option<usize> {
+    let (secret, secret_len) = padded(word)?;
+    let mut index = 0u32;
+    let mut found = Choice::from(0);
+    for (position, candidate) in ENGLISH.lines().enumerate() {
+        let (candidate, candidate_len) = padded(candidate)?;
+        let hit = candidate[..].ct_eq(&secret[..]) & candidate_len.ct_eq(&secret_len);
+        index.conditional_assign(&u32::try_from(position).ok()?, hit);
+        found |= hit;
+    }
+    if bool::from(found) {
+        usize::try_from(index).ok()
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -267,6 +324,42 @@ mod tests {
             assert_eq!(Sha256::digest(&bits[..16])[0] >> 4, bits[16] >> 4);
             assert!(seen.insert(passphrase.to_string()), "a repeated draw");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn word_at_reads_the_first_and_last_word() -> TestResult {
+        for (index, expected) in [(0, "abandon"), (LIST_LEN - 1, "zoo")] {
+            let (word, len) = super::word_at(index).ok_or("an index of the list")?;
+            assert_eq!(word.get(..len).ok_or("a length")?, expected.as_bytes());
+        }
+        assert!(super::word_at(LIST_LEN).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn index_of_finds_the_first_and_last_word() {
+        assert_eq!(super::index_of("abandon"), Some(0));
+        assert_eq!(super::index_of("zoo"), Some(LIST_LEN - 1));
+        // A list word followed by a zero byte pads to the same eight bytes,
+        // and the length comparison refuses it.
+        for word in ["abando", "zoo\0", "abandon\0", "abandoned", "Zoo"] {
+            assert_eq!(super::index_of(word), None, "{}", word.len());
+        }
+    }
+
+    /// Spec 25 §25.40 Vector 141's generated passphrase is the 12-word
+    /// mnemonic of its `generated_entropy`.
+    #[test]
+    fn generated_passphrase_matches_vector_141() -> TestResult {
+        let entropy: [u8; 16] = hex::decode("1ac4509ab5a773735448b7d35b5350bb")?
+            .try_into()
+            .map_err(|_| "16 bytes")?;
+        let words = super::encode_16(&entropy).ok_or("a mnemonic")?;
+        assert_eq!(
+            words.as_str(),
+            "bracket card chase hero jaguar rifle eye black spy surround stage jazz"
+        );
         Ok(())
     }
 
