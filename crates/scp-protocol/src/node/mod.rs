@@ -4,6 +4,8 @@
 //! - [`key_events`]: the `0x02` key-event record frame at `scp:did:`.
 //! - [`service`]: the service record and its `0x05` frame at `scp:svc:`.
 //! - [`kind`]: which §9.10.12 record kind a blob is at its routing id.
+//! - [`list`]: the node-list record and its `0x06` frame at `scp:nls:`
+//!   (§9.6.3).
 //!
 //! These are pure types and codecs. A node holds no key and signs nothing
 //! (§9.7.4.2 definitions), so no type here carries a node key or a node
@@ -12,6 +14,7 @@
 pub mod frame;
 pub mod key_events;
 pub mod kind;
+pub mod list;
 pub mod service;
 
 pub use frame::{
@@ -23,6 +26,10 @@ pub use key_events::{
 };
 pub use kind::{
     KEY_PACKAGE_SET_FRAME_VERSION, NODE_LIST_FRAME_VERSION, NodeRecordKind, classify_node_record,
+};
+pub use list::{
+    MAX_ADDRESS_BRANCHES_PER_OPERATOR, NodeListConfig, NodeListError, NodeListField,
+    NodeListRecord, ReceivedNodeListRecord,
 };
 pub use service::{
     AdmittedServiceRecord, EncodedServiceRecord, IDENTITY_PRIVATE_STATE_TYPE, SCP_NODE_TYPE,

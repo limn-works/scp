@@ -473,3 +473,51 @@ fn new_rejects_each_operator_set_rule() {
         assert_eq!(built, Err(expected));
     }
 }
+
+/// G1: Vector 101's `operator_set` and `rest_digest` commit to its
+/// `genesis_hash`.
+///
+/// Mutant (run, then restored): `check_commitment` compares
+/// `set_digest(operator_set)` with `genesis_hash` in place of the recompute.
+#[test]
+fn check_commitment_accepts_vector_101() -> TestResult {
+    check_commitment(
+        &vector_101_set()?,
+        &hex32(VECTOR_101_REST_DIGEST)?,
+        &hex32(VECTOR_101_GENESIS_HASH)?,
+    )?;
+    Ok(())
+}
+
+/// G2 to G4: one byte of `rest_digest` flipped, another valid operator set
+/// (threshold 1 in place of 2), and one byte of `genesis_hash` flipped each
+/// recompute another hash.
+///
+/// Mutant (run, then restored): `check_commitment` returns `Ok(())` without
+/// comparing.
+#[test]
+fn check_commitment_refuses_a_changed_input() -> TestResult {
+    let set = vector_101_set()?;
+    let rest = hex32(VECTOR_101_REST_DIGEST)?;
+    let hash = hex32(VECTOR_101_GENESIS_HASH)?;
+    let mut flipped_rest = rest;
+    flipped_rest[7] ^= 0x01;
+    assert_eq!(
+        check_commitment(&set, &flipped_rest, &hash),
+        Err(CommitmentMismatch)
+    );
+    let admin = fixture("genesis operator admin");
+    let member = fixture("genesis operator member");
+    let threshold_one = OperatorSet::new(1, &[member, admin], admin)?;
+    assert_eq!(
+        check_commitment(&threshold_one, &rest, &hash),
+        Err(CommitmentMismatch)
+    );
+    let mut flipped_hash = hash;
+    flipped_hash[31] ^= 0x80;
+    assert_eq!(
+        check_commitment(&set, &rest, &flipped_hash),
+        Err(CommitmentMismatch)
+    );
+    Ok(())
+}

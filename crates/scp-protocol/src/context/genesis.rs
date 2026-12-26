@@ -364,6 +364,35 @@ pub fn genesis_hash_from_commitment(
     genesis_hash(&set_digest(operator_set), rest_digest)
 }
 
+/// `operator_set` and `rest_digest` recompute a genesis hash other than the
+/// one checked. It carries nothing from the input, so a refusal reports no
+/// bytes a sender chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("operator set and rest digest commit to another genesis hash")]
+pub struct CommitmentMismatch;
+
+/// Decides whether `operator_set` and `rest_digest` commit to
+/// `genesis_hash` (§5.16.6 "Public commitment"): whether
+/// [`genesis_hash_from_commitment`] recomputes it.
+///
+/// Every caller that checks a commitment calls this function and compares
+/// no hash itself, so one recompute decides every commitment check.
+///
+/// # Errors
+///
+/// [`CommitmentMismatch`] when the recomputed hash is another.
+pub fn check_commitment(
+    operator_set: &OperatorSet,
+    rest_digest: &[u8; 32],
+    genesis_hash: &[u8; 32],
+) -> Result<(), CommitmentMismatch> {
+    if genesis_hash_from_commitment(operator_set, rest_digest) == *genesis_hash {
+        Ok(())
+    } else {
+        Err(CommitmentMismatch)
+    }
+}
+
 /// The bytes of an operator set that lists `count` operators: 40 + 32n.
 fn encoded_len(count: u8) -> usize {
     OPERATOR_SET_PREFIX_LEN + usize::from(count) * IDENTIFIER_LEN + IDENTIFIER_LEN

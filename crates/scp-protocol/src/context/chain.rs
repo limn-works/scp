@@ -625,6 +625,34 @@ pub enum SigningAssignment<'a> {
     Current(&'a CurrentAssignment),
 }
 
+#[cfg(test)]
+impl RecordSig {
+    /// A record signature under `host` over `record`, signed in RFC 6979
+    /// form, for known-answer tests whose `key_state_head` is a spec 25
+    /// fixture digest that no resolved key state holds, so no
+    /// [`RecordSigRequest`] can be made for it.
+    pub(crate) fn sign_for_testing(
+        record: &dyn SignedRecord,
+        operator: Identifier,
+        host: &scp_crypto::p256::P256SecretKey,
+        key_state_head: [u8; 32],
+    ) -> Result<Self, P256Error> {
+        let record_digest = record.record_digest();
+        let host_key = host.public_key().to_compressed();
+        let signature = scp_crypto::p256::sign_prehash_rfc6979(
+            host,
+            &signer_digest(&record_digest, &operator, &host_key, &key_state_head),
+        )?;
+        Ok(Self {
+            operator,
+            host_key,
+            key_state_head,
+            record_digest,
+            signature,
+        })
+    }
+}
+
 /// The inputs of [`RecordSigRequest::new`].
 #[derive(Clone, Copy)]
 pub struct RecordSigRequestConfig<'a> {
