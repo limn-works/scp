@@ -18,6 +18,12 @@ software_platform = [
     "dep:sha2",
     "dep:subtle",
     "dep:uuid",
+    # The headless next-set custody's encrypted offline backup
+    # (09-security-model.md §9.7.4.1 item 4): AES-256-GCM under an Argon2id
+    # key over the NFKD-normalized passphrase.
+    "dep:aes-gcm",
+    "dep:argon2",
+    "dep:unicode-normalization",
 ]
 # Durability-only in-memory Storage adapter (`InMemoryStorage`, spec §17.6 /
 # §17.17.2). A durability-only affordance (`SCP-CAPSEL-8010`): it loses state
@@ -142,6 +148,7 @@ rmp-serde = { workspace = true }
 # drops; aes-gcm leaves that feature off by default.
 aes-gcm = { workspace = true, features = ["zeroize"], optional = true }
 argon2 = { workspace = true, optional = true }
+unicode-normalization = { workspace = true, optional = true }
 
 # software_platform dependencies, gated behind the `software_platform` feature flag.
 ed25519-dalek = { workspace = true, optional = true }

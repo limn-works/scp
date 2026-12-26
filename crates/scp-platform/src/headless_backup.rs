@@ -2,8 +2,9 @@
 //! item 4, "Headless methods", "The sealing window" and "Restore").
 //!
 //! [`HeadlessBackupCustody`] is the [`NextSetCustody`] of the copyable
-//! methods the headless profile admits beside its floor member: the 3-of-5
-//! Shamir split and the 24-word BIP39 paper backup. One type serves every
+//! methods the headless profile admits beside its floor member: the
+//! encrypted offline backup, the 3-of-5 Shamir split and the 24-word BIP39
+//! paper backup. One type serves every
 //! method, because the method decides only the codec and the declaration
 //! [`HeadlessBackupConfig::method`] carries.
 //!
@@ -11,6 +12,10 @@
 //! [`NextSetCustody::seal_backup`], and comes back only through
 //! [`NextSetCustody::restore`], which returns a handle. The codecs are
 //! private to this crate, so no public item returns a scalar:
+//!
+//! ```compile_fail,E0603
+//! use scp_platform::headless_backup::encrypted::open;
+//! ```
 //!
 //! ```compile_fail,E0603
 //! use scp_platform::headless_backup::shamir::combine;
@@ -30,6 +35,16 @@
 //!     RestorePurpose, SHAMIR_SHARE_BYTES,
 //! };
 //! use zeroize::Zeroizing;
+//!
+//! async fn encrypted<S: EncryptedStorage + 'static>(
+//!     custody: &HeadlessBackupCustody<S>,
+//!     backup: [u8; scp_platform::ENCRYPTED_BACKUP_BYTES],
+//!     passphrase: Zeroizing<String>,
+//!     commitment: [u8; 32],
+//! ) -> Result<NextSetKeyHandle, NextSetCustodyError> {
+//!     let material = RestoreMaterial::Encrypted { backup, passphrase };
+//!     custody.restore(material, commitment, RestorePurpose::Rotation).await
+//! }
 //!
 //! async fn shamir<S: EncryptedStorage + 'static>(
 //!     custody: &HeadlessBackupCustody<S>,
@@ -79,6 +94,7 @@
 //! any await leaves the key unsealed and signing nothing.
 
 mod bip39;
+mod encrypted;
 mod shamir;
 
 use std::collections::HashMap;
@@ -98,8 +114,8 @@ use crate::encrypted::EncryptedStorage;
 use crate::store_value::{from_stored_value_bytes, sanitize_key_component, to_stored_value_bytes};
 use crate::traits::{
     ArtifactRefusal, BackupArtifact, BackupRequest, NextSetCustody, NextSetCustodyError,
-    NextSetKeyHandle, PreRotationCustodyKind, RestoreMaterial, RestorePurpose, SHAMIR_SHARE_COUNT,
-    SHAMIR_THRESHOLD, generate_p256_os_rng, sign_key_event_digest,
+    NextSetKeyHandle, PassphraseSource, PreRotationCustodyKind, RestoreMaterial, RestorePurpose,
+    SHAMIR_SHARE_COUNT, SHAMIR_THRESHOLD, generate_p256_os_rng, sign_key_event_digest,
 };
 
 /// How many times one handle draw retries a CSPRNG value that is 0 or held.
@@ -145,6 +161,12 @@ pub enum HeadlessRecord {
 /// item 4 reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HeadlessBackupMethod {
+    /// The encrypted offline backup: where its passphrase, or the key that
+    /// encrypts it, resides.
+    Encrypted {
+        /// The passphrase's residence.
+        passphrase: PassphraseResidence,
+    },
     /// The 3-of-5 Shamir split: where each of the five shares resides, in
     /// share order.
     Shamir {
@@ -162,6 +184,7 @@ impl HeadlessBackupMethod {
     /// The custody kind this method declares.
     const fn kind(self) -> PreRotationCustodyKind {
         match self {
+            Self::Encrypted { .. } => PreRotationCustodyKind::EncryptedOfflineBackup,
             Self::Shamir { .. } => PreRotationCustodyKind::ShamirSecretSharing,
             Self::Paper { .. } => PreRotationCustodyKind::PaperBackupBip39,
         }
@@ -172,6 +195,19 @@ impl HeadlessBackupMethod {
     /// methods").
     fn check(self) -> Result<(), HeadlessBackupError> {
         match self {
+            Self::Encrypted {
+                passphrase: PassphraseResidence::ServerReachable,
+            } => Err(HeadlessBackupError::ServerReachablePassphrase),
+            Self::Paper {
+                custodian: PaperCustodian::UnattendedServer,
+            } => Err(HeadlessBackupError::PaperOnUnattendedServer),
+            Self::Encrypted {
+                passphrase:
+                    PassphraseResidence::KekIsolated { .. } | PassphraseResidence::EnteredAtEachRecovery,
+            }
+            | Self::Paper {
+                custodian: PaperCustodian::Human,
+            } => Ok(()),
             Self::Shamir { shares } => {
                 let independent = shares
                     .iter()
@@ -182,14 +218,37 @@ impl HeadlessBackupMethod {
                 }
                 Ok(())
             }
-            Self::Paper {
-                custodian: PaperCustodian::UnattendedServer,
-            } => Err(HeadlessBackupError::PaperOnUnattendedServer),
-            Self::Paper {
-                custodian: PaperCustodian::Human,
-            } => Ok(()),
         }
     }
+}
+
+/// Where an encrypted offline backup's passphrase, or the key that encrypts
+/// it, resides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PassphraseResidence {
+    /// A key-encryption key in an isolation domain the operational host
+    /// cannot read protects the passphrase.
+    KekIsolated {
+        /// The domain.
+        domain: IsolationDomain,
+    },
+    /// The user supplies the passphrase at each recovery, and nothing the
+    /// server can reach persists it.
+    EnteredAtEachRecovery,
+    /// The server can reach the passphrase, which makes the backup equal to
+    /// in-memory custody and does not conform.
+    ServerReachable,
+}
+
+/// The isolation a passphrase's key-encryption key inherits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IsolationDomain {
+    /// A key management service.
+    Kms,
+    /// A hardware security module.
+    Hsm,
+    /// A second device.
+    SecondDevice,
 }
 
 /// Where one Shamir share resides.
@@ -220,6 +279,9 @@ pub enum HeadlessBackupError {
     /// method.
     #[error("the copyable next-set methods are offered on the Headless profile only")]
     NotHeadless,
+    /// The server can reach the encrypted backup's passphrase.
+    #[error("an encrypted backup whose passphrase the server can reach does not conform")]
+    ServerReachablePassphrase,
     /// Fewer than three Shamir shares reside outside the operational host's
     /// blast radius, so the host's adversary gathers three.
     #[error("{independent} Shamir shares reside in independent domains; 3 are required")]
@@ -554,6 +616,7 @@ fn fresh_id(slots: &HashMap<u64, Slot>) -> Result<u64, NextSetCustodyError> {
 fn seal_artifact(
     request: &BackupRequest,
     scalar: &[u8; 32],
+    commitment: &[u8; 32],
 ) -> Result<BackupArtifact, NextSetCustodyError> {
     match request {
         BackupRequest::Shamir => shamir::split(scalar)
@@ -562,12 +625,23 @@ fn seal_artifact(
         BackupRequest::Paper => bip39::encode_32(scalar)
             .map(|words| BackupArtifact::Paper { words })
             .ok_or_else(|| NextSetCustodyError::Unavailable("the BIP39 word list".into())),
-        BackupRequest::Encrypted { .. } => Err(NextSetCustodyError::MethodNotOffered),
+        BackupRequest::Encrypted { passphrase } => {
+            let passphrase = match passphrase {
+                PassphraseSource::Generate => encrypted::generate_passphrase()?,
+                PassphraseSource::Supplied(passphrase) => passphrase.clone(),
+            };
+            let backup = encrypted::seal(scalar, &passphrase, commitment)?;
+            Ok(BackupArtifact::Encrypted { backup, passphrase })
+        }
     }
 }
 
-/// The scalar `material` carries, on the blocking pool.
-fn open_material(material: &RestoreMaterial) -> Result<Zeroizing<[u8; 32]>, NextSetCustodyError> {
+/// The scalar `material` carries, on the blocking pool. The encrypted
+/// backup opens only under `commitment`, which its associated data binds.
+fn open_material(
+    material: &RestoreMaterial,
+    commitment: &[u8; 32],
+) -> Result<Zeroizing<[u8; 32]>, NextSetCustodyError> {
     match material {
         RestoreMaterial::Shamir { shares } => {
             shamir::combine(shares).map_err(NextSetCustodyError::ArtifactRefused)
@@ -575,7 +649,9 @@ fn open_material(material: &RestoreMaterial) -> Result<Zeroizing<[u8; 32]>, Next
         RestoreMaterial::Paper { words } => {
             bip39::decode_24(words).map_err(NextSetCustodyError::ArtifactRefused)
         }
-        RestoreMaterial::Encrypted { .. } => Err(NextSetCustodyError::MethodNotOffered),
+        RestoreMaterial::Encrypted { backup, passphrase } => {
+            encrypted::open(backup, passphrase, commitment)
+        }
     }
 }
 
@@ -663,7 +739,9 @@ impl<S: EncryptedStorage> NextSetCustody for HeadlessBackupCustody<S> {
         };
         let artifact = self
             .runtime
-            .spawn_blocking(move || seal_artifact(&request, &scalar))
+            .spawn_blocking(move || {
+                seal_artifact(&request, &scalar, &prerotation_commitment(&point))
+            })
             .await
             .map_err(|e| join_failed(&e))??;
         // The key stays `Generated` until the record names it sealed, so a
@@ -685,7 +763,7 @@ impl<S: EncryptedStorage> NextSetCustody for HeadlessBackupCustody<S> {
         }
         let scalar = self
             .runtime
-            .spawn_blocking(move || open_material(&material))
+            .spawn_blocking(move || open_material(&material, &expected_commitment))
             .await
             .map_err(|e| join_failed(&e))??;
         let key = P256SecretKey::from_scalar_bytes(&scalar)

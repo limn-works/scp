@@ -37,6 +37,11 @@ const WORD_BITS: usize = 11;
 /// the last word's offset stays inside the buffer.
 type Bits = Zeroizing<[u8; PAPER_ENTROPY + 3]>;
 
+/// The 12 words of 16 bytes of entropy: a generated passphrase.
+pub fn encode_16(entropy: &[u8; 16]) -> Option<Zeroizing<String>> {
+    encode(entropy)
+}
+
 /// The 24 words of a 32-byte scalar: a paper backup.
 pub fn encode_32(entropy: &[u8; PAPER_ENTROPY]) -> Option<Zeroizing<String>> {
     encode(entropy)
@@ -240,6 +245,27 @@ mod tests {
                 Some(words)
             );
             assert_eq!(*decode_24(words)?, entropy);
+        }
+        Ok(())
+    }
+
+    /// A generated passphrase is 12 words of the list whose last four bits
+    /// are the checksum of the first 128, and 1,000 draws are pairwise
+    /// distinct (`09-security-model.md` §9.7.4.1 item 4: at least 128 bits).
+    #[test]
+    fn generated_passphrase_carries_128_bits() -> TestResult {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            let passphrase = crate::headless_backup::encrypted::generate_passphrase()?;
+            let words: Vec<&str> = passphrase.split(' ').collect();
+            assert_eq!(words.len(), 12);
+            let mut bits: super::Bits = zeroize::Zeroizing::new([0u8; 35]);
+            for (position, word) in words.iter().enumerate() {
+                let index = super::index_of(word).ok_or("a word outside the list")?;
+                super::write_index(&mut bits, position * super::WORD_BITS, index);
+            }
+            assert_eq!(Sha256::digest(&bits[..16])[0] >> 4, bits[16] >> 4);
+            assert!(seen.insert(passphrase.to_string()), "a repeated draw");
         }
         Ok(())
     }

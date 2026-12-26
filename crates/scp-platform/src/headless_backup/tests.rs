@@ -19,13 +19,15 @@ use zeroize::Zeroizing;
 
 use super::{
     HeadlessBackupConfig, HeadlessBackupCustody, HeadlessBackupError, HeadlessBackupMethod,
-    HeadlessRecord, PaperCustodian, ShareDomain, bip39, shamir,
+    HeadlessRecord, IsolationDomain, PaperCustodian, PassphraseResidence, ShareDomain, bip39,
+    encrypted, shamir,
 };
 use crate::encrypted::EncryptedStorage;
 use crate::error::PlatformError;
 use crate::traits::{
     ArtifactRefusal, BackupArtifact, BackupRequest, NextSetCustody, NextSetCustodyError,
-    NextSetKeyHandle, PreRotationCustodyKind, RestoreMaterial, RestorePurpose, Storage,
+    NextSetKeyHandle, PassphraseSource, PreRotationCustodyKind, RestoreMaterial, RestorePurpose,
+    Storage,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -159,6 +161,9 @@ const SHAMIR: HeadlessBackupMethod = HeadlessBackupMethod::Shamir {
 const PAPER: HeadlessBackupMethod = HeadlessBackupMethod::Paper {
     custodian: PaperCustodian::Human,
 };
+const ENCRYPTED: HeadlessBackupMethod = HeadlessBackupMethod::Encrypted {
+    passphrase: PassphraseResidence::EnteredAtEachRecovery,
+};
 
 fn config(
     store: &Arc<TestStore>,
@@ -193,6 +198,9 @@ async fn reopen(
 
 fn request(method: HeadlessBackupMethod) -> BackupRequest {
     match method {
+        HeadlessBackupMethod::Encrypted { .. } => BackupRequest::Encrypted {
+            passphrase: PassphraseSource::Generate,
+        },
         HeadlessBackupMethod::Shamir { .. } => BackupRequest::Shamir,
         HeadlessBackupMethod::Paper { .. } => BackupRequest::Paper,
     }
@@ -200,18 +208,18 @@ fn request(method: HeadlessBackupMethod) -> BackupRequest {
 
 /// The material a restore takes from `artifact`: the first three shares of
 /// a split.
-fn material(
-    artifact: BackupArtifact,
-) -> Result<RestoreMaterial, Box<dyn std::error::Error + Send + Sync>> {
+fn material(artifact: BackupArtifact) -> RestoreMaterial {
     match artifact {
         BackupArtifact::Shamir { shares } => {
             let [one, two, three, _, _] = shares;
-            Ok(RestoreMaterial::Shamir {
+            RestoreMaterial::Shamir {
                 shares: [one, two, three],
-            })
+            }
         }
-        BackupArtifact::Paper { words } => Ok(RestoreMaterial::Paper { words }),
-        BackupArtifact::Encrypted { .. } => Err("no encrypted method here".into()),
+        BackupArtifact::Paper { words } => RestoreMaterial::Paper { words },
+        BackupArtifact::Encrypted { backup, passphrase } => {
+            RestoreMaterial::Encrypted { backup, passphrase }
+        }
     }
 }
 
@@ -327,6 +335,98 @@ async fn paper_refused_on_unattended_server() -> TestResult {
 }
 
 #[tokio::test]
+async fn encrypted_offered_with_kek_isolation() -> TestResult {
+    for domain in [
+        IsolationDomain::Kms,
+        IsolationDomain::Hsm,
+        IsolationDomain::SecondDevice,
+    ] {
+        let store = Arc::new(TestStore::default());
+        let method = HeadlessBackupMethod::Encrypted {
+            passphrase: PassphraseResidence::KekIsolated { domain },
+        };
+        let custody = create(&store, method).await?;
+        assert_eq!(
+            custody.custody_kind(),
+            PreRotationCustodyKind::EncryptedOfflineBackup
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn encrypted_offered_when_entered_at_each_recovery() -> TestResult {
+    let store = Arc::new(TestStore::default());
+    let custody = create(&store, ENCRYPTED).await?;
+    assert_eq!(
+        custody.custody_kind(),
+        PreRotationCustodyKind::EncryptedOfflineBackup
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn encrypted_refused_when_server_reachable() -> TestResult {
+    let store = Arc::new(TestStore::default());
+    let method = HeadlessBackupMethod::Encrypted {
+        passphrase: PassphraseResidence::ServerReachable,
+    };
+    let outcome =
+        HeadlessBackupCustody::open(config(&store, method, HeadlessRecord::Create)?).await;
+    assert_eq!(
+        outcome.err(),
+        Some(HeadlessBackupError::ServerReachablePassphrase)
+    );
+    assert!(store.keys().is_empty());
+    Ok(())
+}
+
+/// A seal that names an empty supplied passphrase refuses it and leaves the
+/// key sealable; a supplied passphrase then seals, and its artifact carries
+/// that passphrase.
+#[tokio::test]
+async fn seal_refuses_an_empty_passphrase() -> TestResult {
+    let store = Arc::new(TestStore::default());
+    let custody = create(&store, ENCRYPTED).await?;
+    let handle = custody.generate().await?;
+    let empty = BackupRequest::Encrypted {
+        passphrase: PassphraseSource::Supplied(Zeroizing::new(String::new())),
+    };
+    assert!(matches!(
+        custody.seal_backup(&handle, empty).await,
+        Err(NextSetCustodyError::EmptyPassphrase)
+    ));
+    assert!(matches!(
+        custody.reveal_public_key(&handle).await,
+        Err(NextSetCustodyError::BackupNotSealed)
+    ));
+    let supplied = BackupRequest::Encrypted {
+        passphrase: PassphraseSource::Supplied(Zeroizing::new("caf\u{e9}".to_owned())),
+    };
+    let BackupArtifact::Encrypted { backup, passphrase } =
+        custody.seal_backup(&handle, supplied).await?
+    else {
+        return Err("an encrypted artifact".into());
+    };
+    assert_eq!(passphrase.as_str(), "caf\u{e9}");
+    let point = custody.reveal_public_key(&handle).await?;
+    // The decomposed form of the same passphrase restores the key.
+    let material = RestoreMaterial::Encrypted {
+        backup,
+        passphrase: Zeroizing::new("cafe\u{301}".to_owned()),
+    };
+    let restored = custody
+        .restore(
+            material,
+            prerotation_commitment(&point),
+            RestorePurpose::Probe,
+        )
+        .await?;
+    assert_eq!(custody.reveal_public_key(&restored).await?, point);
+    Ok(())
+}
+
+#[tokio::test]
 async fn open_refuses_every_profile_but_headless() -> TestResult {
     for profile in [CustodyProfile::Desktop, CustodyProfile::Mobile, browser()?] {
         let store = Arc::new(TestStore::default());
@@ -402,7 +502,7 @@ async fn paper_restore_matches_vector_143() -> TestResult {
 
 #[tokio::test]
 async fn sealing_window_holds_for_each_method() -> TestResult {
-    for method in [SHAMIR, PAPER] {
+    for method in [ENCRYPTED, SHAMIR, PAPER] {
         let store = Arc::new(TestStore::default());
         let custody = create(&store, method).await?;
         let handle = custody.generate().await?;
@@ -420,7 +520,9 @@ async fn sealing_window_holds_for_each_method() -> TestResult {
             Err(KeyEventSignError::NotRestored)
         ));
         let other = match method {
-            HeadlessBackupMethod::Shamir { .. } => BackupRequest::Paper,
+            HeadlessBackupMethod::Shamir { .. } | HeadlessBackupMethod::Encrypted { .. } => {
+                BackupRequest::Paper
+            }
             HeadlessBackupMethod::Paper { .. } => BackupRequest::Shamir,
         };
         assert!(matches!(
@@ -443,7 +545,7 @@ async fn sealing_window_holds_for_each_method() -> TestResult {
         ));
         let restored = custody
             .restore(
-                material(artifact)?,
+                material(artifact),
                 prerotation_commitment(&point),
                 RestorePurpose::Rotation,
             )
@@ -483,7 +585,7 @@ async fn probe_restore_signs_one_probe_and_no_change() -> TestResult {
     let (handle, artifact, point) = sealed(&custody, PAPER).await?;
     let probe_handle = custody
         .restore(
-            material(artifact)?,
+            material(artifact),
             prerotation_commitment(&point),
             RestorePurpose::Probe,
         )
@@ -518,7 +620,7 @@ async fn probe_restore_signs_one_probe_and_no_change() -> TestResult {
 
 #[tokio::test]
 async fn restore_refuses_commitment_mismatch_and_kind_mismatch() -> TestResult {
-    for method in [SHAMIR, PAPER] {
+    for method in [ENCRYPTED, SHAMIR, PAPER] {
         let store = Arc::new(TestStore::default());
         let custody = create(&store, method).await?;
         let (_, artifact, _) = sealed(&custody, method).await?;
@@ -530,17 +632,34 @@ async fn restore_refuses_commitment_mismatch_and_kind_mismatch() -> TestResult {
                 BackupArtifact::Paper { words } => RestoreMaterial::Paper {
                     words: words.clone(),
                 },
-                BackupArtifact::Encrypted { .. } => return Err("no encrypted method".into()),
+                BackupArtifact::Encrypted { backup, passphrase } => RestoreMaterial::Encrypted {
+                    backup: *backup,
+                    passphrase: passphrase.clone(),
+                },
             };
-            assert!(matches!(
-                custody.restore(again, [0x42; 32], purpose).await,
-                Err(NextSetCustodyError::CommitmentMismatch)
-            ));
+            // The encrypted backup's associated data binds the commitment, so
+            // its tag fails before the commitment check runs.
+            let outcome = custody.restore(again, [0x42; 32], purpose).await;
+            if method == ENCRYPTED {
+                assert!(matches!(
+                    outcome,
+                    Err(NextSetCustodyError::ArtifactRefused(
+                        ArtifactRefusal::TagMismatch
+                    ))
+                ));
+            } else {
+                assert!(matches!(
+                    outcome,
+                    Err(NextSetCustodyError::CommitmentMismatch)
+                ));
+            }
         }
         let foreign = match method {
-            HeadlessBackupMethod::Shamir { .. } => RestoreMaterial::Paper {
-                words: Zeroizing::new(WORDS.to_owned()),
-            },
+            HeadlessBackupMethod::Shamir { .. } | HeadlessBackupMethod::Encrypted { .. } => {
+                RestoreMaterial::Paper {
+                    words: Zeroizing::new(WORDS.to_owned()),
+                }
+            }
             HeadlessBackupMethod::Paper { .. } => RestoreMaterial::Shamir {
                 shares: [
                     Zeroizing::new(array(SHARES_245[0])?),
@@ -572,6 +691,20 @@ async fn restore_refuses_out_of_range_scalar() -> TestResult {
                     [0; 32],
                     RestorePurpose::Rotation
                 )
+                .await,
+            Err(NextSetCustodyError::ArtifactRefused(
+                ArtifactRefusal::ScalarOutOfRange
+            ))
+        ));
+        let sealed = create(&store, ENCRYPTED).await?;
+        let backup = encrypted::seal(&scalar, "passphrase", &[7; 32])?;
+        let material = RestoreMaterial::Encrypted {
+            backup,
+            passphrase: Zeroizing::new("passphrase".to_owned()),
+        };
+        assert!(matches!(
+            sealed
+                .restore(material, [7; 32], RestorePurpose::Rotation)
                 .await,
             Err(NextSetCustodyError::ArtifactRefused(
                 ArtifactRefusal::ScalarOutOfRange
@@ -670,7 +803,7 @@ async fn reopen_keeps_custody_id_and_sealed_points() -> TestResult {
     assert_eq!(reopened.reveal_public_key(&handle).await?, point);
     let restored = reopened
         .restore(
-            material(artifact)?,
+            material(artifact),
             prerotation_commitment(&point),
             RestorePurpose::Rotation,
         )
@@ -706,7 +839,7 @@ async fn reopen_answers_handle_not_found_for_an_unsealed_key() -> TestResult {
     let (_, artifact, point) = sealed(&custody, PAPER).await?;
     let restored = custody
         .restore(
-            material(artifact)?,
+            material(artifact),
             prerotation_commitment(&point),
             RestorePurpose::Rotation,
         )
