@@ -31,3 +31,9 @@ runs:
         COMPONENTS: ${{ inputs.components }}
         TARGETS: ${{ inputs.targets }}
       run: bash "$GITHUB_ACTION_PATH/install.sh" "$TOOLCHAIN_FILE" "$COMPONENTS" "$TARGETS"
+    # A workflow that ships what it compiles does not set the variable. Cargo starts the
+    # program directly, which Windows cannot do with a shell script.
+    - name: Compile our own crates with several rustc threads
+      if: env.CI_RUSTC_THREADS != '' && runner.os != 'Windows'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/use-rustc-threads.sh"
