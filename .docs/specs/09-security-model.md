@@ -606,14 +606,13 @@ A subscriber resolves the `#active` fragment under the arm §9.7.1's classificat
 
 | Order | Field | Encoding |
 |-------|-------|----------|
-| 1 | `requester_did` | 4-byte BE length + UTF-8 bytes |
-| 2 | `sender_did` | 4-byte BE length + UTF-8 bytes |
-| 3 | `epoch` | 8-byte BE u64 |
-| 4 | `wrapping_pubkey` | 4-byte BE length + raw bytes |
-| 5 | `nonce` | 16 bytes (fixed-size CSPRNG, prevents replay) |
-| 6 | `timestamp` | 8-byte BE u64 |
-
-Note: `context_id` is not in the current signed hash (the request struct does not carry it). Adding it is tracked by #346.
+| 1 | `context_id` | 4-byte BE length + UTF-8 bytes |
+| 2 | `requester_did` | 4-byte BE length + UTF-8 bytes |
+| 3 | `sender_did` | 4-byte BE length + UTF-8 bytes |
+| 4 | `epoch` | 8-byte BE u64 |
+| 5 | `wrapping_pubkey` | 4-byte BE length + raw bytes |
+| 6 | `nonce` | 16 bytes (fixed-size CSPRNG, prevents replay) |
+| 7 | `timestamp` | 8-byte BE u64 |
 
 **Attestation** — domain: `"SCP-ATTESTATION-V1:"`
 
@@ -1196,7 +1195,7 @@ The one exception is an Update proposal whose replacement leaf is current, or, a
 - `"SCP-INNER-ENVELOPE-V1:"`;
 - `"SCP-EPOCH-ADVANCE-V1:"`;
 - `"SCP-BLOCK-NOTIFICATION-V1:"`;
-- `"SCP-KEY-REQUEST-V1:"`, once its preimage binds `context_id` (§9.5.2).
+- `"SCP-KEY-REQUEST-V1:"`.
 
 Every other separator takes the arm the classification table below assigns it, whatever message carries it. The leaf is the MLS sender leaf of the carrying message, in the tree of the epoch whose secrets decrypted it, never the epoch the payload's own `epoch` field names. The signer that the payload names (`sender_did`, `requester_did`, `blocker`) MUST be the identifier that the `0xFF03` attestation on that leaf binds. On a mismatch the verifier rejects, and never falls back to the class arm.
 
