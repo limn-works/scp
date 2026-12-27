@@ -774,7 +774,7 @@ SIGNING_JOBS = {"sign-apple", "sign-windows", "sign-maven"}
 # Each key is a ci.yml job; each value is the set of packages whose
 # shipped-build assertions that job must run.
 SHIPPED_CONFIG_LANES = {
-    "rust-build-pyo3-production": {"scp-ffi"},
+    "rust-test-pyo3-production": {"scp-ffi"},
     "rust-build-uniffi-production": {"scp-ffi-uniffi"},
     "rust-test-napi-production": {"scp-ffi-napi", "scp-ffi-common"},
 }
@@ -992,6 +992,7 @@ NOT_ON_PUSH_FILTER_JOBS = (
     "python-test",
     "python-wheel-build",
     "rust-build-pyo3-production",
+    "rust-test-pyo3-production",
     "rust-build-pyo3-wheel-features",
     "rust-build-uniffi-library",
     "rust-build-uniffi-production",
@@ -1056,6 +1057,7 @@ RUST_ONLY_RUNS = {
     "python-test": True,
     "python-wheel-build": True,
     "rust-build-pyo3-production": True,
+    "rust-test-pyo3-production": True,
     "rust-build-pyo3-wheel-features": True,
     "rust-build-uniffi-library": True,
     "rust-build-uniffi-production": True,
@@ -3425,7 +3427,7 @@ def check_shipped_assertion_tripwires(jobs: dict) -> None:
     way, because it reads no manifest.
 
     Four of the five packages shipped_build_assertions names already had one:
-    job rust-build-pyo3-production for scp-ffi, job
+    job rust-test-pyo3-production for scp-ffi, job
     rust-build-uniffi-production for scp-ffi-uniffi, and job
     fail-closed-pre-rotation for scp-identity and scp-node. scp-ffi-common had
     only the unfiltered `cargo test -p scp-ffi-common` of job
@@ -9438,9 +9440,8 @@ def push_only_legs_repeat_other_legs(
     """Report whether every push-only leg repeats steps other events' legs run.
 
     A push to `main` may run a leg no other event runs only to write a cache those
-    legs restore: job rust-test-macos's `all` leg runs the steps its three
-    pull-request legs split between them, so one leg writes one entry holding all
-    three feature sets. Such a leg must run at least one command (leg_commands),
+    legs restore: one leg that runs the steps the pull-request legs split between
+    them writes one entry holding every feature set. Such a leg must run at least one command (leg_commands),
     and every step it runs must be, by leg_step_identities, a step some leg of
     pull_request and merge_group runs: the same `run:` script, `uses:`, `with:`
     and `env:`, under the same job keys. A leg whose steps leg_steps cannot read
@@ -9701,34 +9702,33 @@ CLIPPY_WORKSPACE_FEATURES = (
     "scp-ffi-uniffi/outlet-capability-test-grant"
 )
 NEXTEST = "cargo nextest run --no-tests=fail"
-# rust-test's four package shards. scripts/check-test-shard-features.py holds each
+# rust-test's eight package shards. scripts/check-test-shard-features.py holds each
 # shard's packages and features to the workspace resolution; this table pins the
 # commands so a leg cannot drop or repeat one.
 RUST_TEST_SHARDS = (
     (
-        f"{NEXTEST} -p scp-ffi -p scp-ffi-common -p scp-ffi-napi -p scp-ffi-napi-test-stubs "
-        "-p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi/testing,"
-        "scp-ffi-napi/testing,scp-ffi/outlet-capability-test-grant,"
-        "scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant,"
-        "scp-platform/filesystem,scp-testing/testing"
+        f"{NEXTEST} -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,"
+        "scp-ffi/outlet-capability-test-grant,scp-platform/filesystem,"
+        "scp-testing/testing"
     ),
     (
-        f"{NEXTEST} -p scp-runtime -p scp-runtime-types -p scp-runtime-core "
-        "-p scp-runtime-broadcast "
-        "-p scp-runtime-economy "
-        "-p scp-runtime-governance "
-        "-p scp-runtime-lifecycle "
-        "-p scp-runtime-lifecycle-control "
-        "-p scp-runtime-messaging "
-        "-p scp-runtime-outlets "
-        "-p scp-runtime-push "
-        "-p scp-runtime-queries "
-        "-p scp-runtime-saga "
-        "-p scp-runtime-standing "
-        "-p scp-runtime-trust-recovery "
-        "-p scp-runtime-ttl-close "
-        "-p scp-core --features scp-core/testing,"
-        "scp-core/allow_unencrypted_storage,scp-runtime/testing,"
+        f"{NEXTEST} -p scp-ffi-napi -p scp-ffi-napi-test-stubs --features scp-ffi-napi/testing,"
+        "scp-ffi-napi/outlet-capability-test-grant,scp-platform/filesystem,"
+        "scp-testing/testing"
+    ),
+    (
+        f"{NEXTEST} -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,"
+        "scp-ffi-uniffi/outlet-capability-test-grant,scp-platform/filesystem,"
+        "scp-testing/testing"
+    ),
+    (
+        f"{NEXTEST} -p scp-runtime -p scp-runtime-types -p scp-runtime-core -p "
+        "scp-runtime-broadcast -p scp-runtime-economy -p scp-runtime-governance -p "
+        "scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p "
+        "scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p "
+        "scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p "
+        "scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-core --features "
+        "scp-core/testing,scp-core/allow_unencrypted_storage,scp-runtime/testing,"
         "scp-runtime/saga-witness-test-mint,scp-core/outlet-capability-test-grant,"
         "serde_json/raw_value,serde_json/unbounded_depth,tracing/log,"
         "scp-runtime/outlet-capability-test-grant,scp-dht/production-dht,"
@@ -9736,18 +9736,26 @@ RUST_TEST_SHARDS = (
         "scp-runtime-core/context-store,tokio-util/codec,tokio-util/io"
     ),
     (
-        f"{NEXTEST} -p scp-testing -p scp-platform --features openmls_basic_credential/test-utils,"
-        "serde_json/unbounded_depth,scp-core/outlet-capability-test-grant,tokio/test-util,"
-        "scp-runtime/outlet-capability-test-grant,scp-runtime/saga-witness-test-mint,"
-        "scp-platform/filesystem,scp-ffi-common/custody,scp-ffi-common/server,"
-        "scp-ffi-common/testing"
+        f"{NEXTEST} -p scp-testing --features openmls_basic_credential/test-utils,"
+        "serde_json/unbounded_depth,scp-core/outlet-capability-test-grant,"
+        "tokio/test-util,scp-runtime/outlet-capability-test-grant,"
+        "scp-runtime/saga-witness-test-mint,scp-platform/filesystem,"
+        "scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing"
     ),
     (
-        f"{NEXTEST} -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did "
-        "-p scp-kel -p scp-dht -p scp-identity -p scp-event-log -p scp-protocol "
-        "-p scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p scp-relay-mock "
-        "-p scp-transport -p scp-mcp -p scp-media -p scp-node -p scp-relay --features "
-        "serde_json/unbounded_depth,rustix/net,scp-crypto/testing,scp-identity/testing,scp-testing/testing,"
+        f"{NEXTEST} -p scp-platform --features scp-platform/filesystem,scp-platform/sqlite"
+    ),
+    (
+        f"{NEXTEST} -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p "
+        "scp-kel -p scp-dht -p scp-identity -p scp-event-log -p scp-protocol -p "
+        "scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p "
+        "scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,"
+        "scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,"
+        "scp-sqlite-pools/testing"
+    ),
+    (
+        f"{NEXTEST} -p scp-transport -p scp-mcp -p scp-media -p scp-node -p scp-relay "
+        "--features serde_json/unbounded_depth,rustix/net,scp-testing/testing,"
         "scp-core/outlet-capability-test-grant,scp-mcp/testing,"
         "scp-node/allow_unencrypted_storage,scp-node/testing"
     ),
@@ -9849,7 +9857,7 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
             ),
         ),
     ),
-    # Job rust-test-optional-features, whose `group` axis has eight legs. The table pins every command of every group,
+    # Job rust-test-optional-features, whose `group` axis has nine legs. The table pins every command of every group,
     # as the one-leg job ran them.
     (
         ("rust-test-optional-features",),

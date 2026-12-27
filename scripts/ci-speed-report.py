@@ -27,10 +27,10 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
-TARGET_SECONDS = 300
+TARGET_SECONDS = 180
 REPOSITORY = "limn-works/scp"
 # A job every Rust change runs.
-RUST_JOB = "Rust / test (rest)"
+RUST_JOB = "Rust / test (network)"
 # One job per cargo cache group that a slow merge-queue job restores.
 CACHE_PROBE_JOBS = (
     RUST_JOB,

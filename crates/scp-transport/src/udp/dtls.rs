@@ -19,7 +19,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
-use openssl::ssl::{Ssl, SslContext, SslStream};
+use openssl::ssl::{ShutdownState, Ssl, SslContext, SslStream};
 use tokio::sync::Mutex;
 use tracing::debug;
 
@@ -179,11 +179,32 @@ impl DtlsStream {
     ///
     /// # Errors
     ///
-    /// Returns [`TransportError::ProtocolError`] if the read fails.
+    /// Returns [`TransportError::ProtocolError`] if the read fails or the peer
+    /// closed the session with a `close_notify` alert.
     pub fn recv(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
-        self.inner
+        let n = self
+            .inner
             .read(buf)
-            .map_err(|e| TransportError::ProtocolError(format!("DTLS recv failed: {e}")))
+            .map_err(|e| TransportError::ProtocolError(format!("DTLS recv failed: {e}")))?;
+        // OpenSSL reports a received `close_notify` as a zero-length read, and every
+        // later read returns zero at once, so a caller that looped on `Ok(0)` would spin.
+        if n == 0 && self.inner.get_shutdown().contains(ShutdownState::RECEIVED) {
+            return Err(TransportError::ProtocolError(
+                "DTLS session closed by peer".to_owned(),
+            ));
+        }
+        Ok(n)
+    }
+}
+
+impl Drop for DtlsStream {
+    /// Sends a `close_notify` alert (RFC 6347 §4.1, RFC 5246 §7.2.1), so the peer ends
+    /// its session at once instead of blocking in `recv` until [`DTLS_RECV_TIMEOUT`].
+    ///
+    /// The first `SSL_shutdown` call writes the alert and does not wait for the peer's
+    /// reply. Its result is ignored: a session whose peer is gone has nobody to notify.
+    fn drop(&mut self) {
+        let _ = self.inner.shutdown();
     }
 }
 
@@ -455,6 +476,46 @@ mod tests {
 
         let n = client_stream.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], reply);
+    }
+
+    /// Dropping one side ends the other side's `recv` with an error at once. Without the
+    /// `close_notify` that `DtlsStream` sends on drop, `recv` holds its blocking thread
+    /// until the socket's 10 s read timeout.
+    #[tokio::test]
+    async fn dropping_a_session_ends_the_peers_recv() {
+        let (sock_a, sock_b) = connected_socket_pair();
+        let client_ctx = build_test_client_ctx();
+        let server_ctx = build_test_server_ctx();
+        let client = tokio::task::spawn_blocking(move || {
+            let ssl = Ssl::new(&client_ctx).unwrap();
+            ssl.connect(ConnectedUdpSocket(sock_a)).unwrap()
+        });
+        let server = tokio::task::spawn_blocking(move || {
+            let ssl = Ssl::new(&server_ctx).unwrap();
+            ssl.accept(ConnectedUdpSocket(sock_b)).unwrap()
+        });
+        let (client, server) = tokio::join!(client, server);
+        let client = DtlsStream {
+            inner: client.unwrap(),
+        };
+        let server = AsyncDtlsSession {
+            inner: Arc::new(Mutex::new(DtlsStream {
+                inner: server.unwrap(),
+            })),
+        };
+
+        let receiving = tokio::spawn(async move { server.recv().await });
+        drop(client);
+
+        let result = tokio::time::timeout(Duration::from_secs(5), receiving)
+            .await
+            .expect("recv must end before the socket's 10 s read timeout")
+            .unwrap();
+        let error = result.expect_err("a closed session must not read as an empty datagram");
+        assert!(
+            error.to_string().contains("closed by peer"),
+            "unexpected error: {error}"
+        );
     }
 
     #[tokio::test]

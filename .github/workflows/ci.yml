@@ -112,7 +112,8 @@ env:
 #   workspace-debug   `target/debug` under build mode — rust-test (every leg),
 #                     fail-closed-pre-rotation, rust-test-prose,
 #                     rust-test-napi-production, rust-shipped-napi-addon,
-#                     rust-build-pyo3-production, rust-build-pyo3-wheel-features,
+#                     rust-build-pyo3-production, rust-test-pyo3-production,
+#                     rust-build-pyo3-wheel-features,
 #                     rust-build-uniffi-production, rust-build-uniffi-library, rust-doctest and uniffi-cdylib-linux.
 #   workspace-check   `target/debug` under check mode and the workspace feature
 #                     resolution — rust-clippy's `workspace` leg and rust-doc, whose
@@ -134,7 +135,7 @@ env:
 #                     of them runs cargo and none of them reads a cargo cache.
 #   optional-features
 #                     `target/debug` under the feature resolutions
-#                     rust-test-optional-features's four `transport-*` legs and its
+#                     rust-test-optional-features's `transport-*` legs and its
 #                     `node-*`, `platform` and `testing` legs run: `-p scp-transport`,
 #                     `-p scp-node`, `-p scp-relay`, `-p scp-platform` and
 #                     `-p scp-testing` selections that drop `scp-runtime/testing`, which
@@ -145,7 +146,7 @@ env:
 #   apple-transport-platform
 #                     `target/debug` on macOS under the feature resolutions of
 #                     rust-test-macos's `-p scp-transport` and `-p scp-platform`
-#                     selections, which no other macOS job compiles; its three legs
+#                     selections, which no other macOS job compiles; its four legs
 #                     restore it.
 #   wasm32            the wasm32 and host `target` directories under the release
 #                     profile `wasm-pack build` uses and the dev profile `cargo check`
@@ -361,6 +362,14 @@ jobs:
       - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         id: filter
         with:
+          # The commit a merge-queue entry was built on. Without it the action fetches
+          # 100 commits of both branches to find their merge base, 6 s that every job
+          # waits for. It is the entry ahead in the queue when there is one, and that
+          # entry's own run tests its changes. That is enough only while the queue's
+          # grouping strategy is ALLGREEN, which merges no entry whose own run failed;
+          # under HEADGREEN a failed entry can merge with the passing one behind it. Empty on every other event, where the
+          # action's default applies.
+          base: ${{ github.event.merge_group.base_sha }}
           filters: |
             # The files that decide how every lane compiles, rather than what any one lane
             # compiles. The `outputs:` block above ORs this filter into every other lane,
@@ -2017,7 +2026,7 @@ jobs:
   # job-level conditions, so neither could see it. That self-test now rejects
   # any `needs.changes.outputs.*` reference outside a job-level `if:`.
   #
-  # ── Why this job runs on Linux in four package shards ──────────────────────
+  # ── Why this job runs on Linux in package shards ───────────────────────────
   #
   # Linux only. Job rust-test-macos tests scp-transport and scp-platform on
   # macOS.
@@ -2034,9 +2043,8 @@ jobs:
   # graph those packages need, and still runs every test of each package it
   # selects. scp-testing depends on no bridge crate, so the `testing` leg never
   # compiles scp-ffi, scp-ffi-napi or scp-ffi-uniffi, the largest test units.
-  # scp-platform runs on the `testing` leg because its passphrase-KDF tests take
-  # 126 s of summed test time in a debug build; on the `rest` leg they made
-  # that leg the slowest of the four.
+  # scp-platform has the `platform` leg to itself because its passphrase-KDF tests
+  # take 126 s of summed test time in a debug build.
   #
   # `TEST_FEATURES` is the feature list the old `--workspace` command passed.
   # It is the canonical resolution each leg reproduces, and no leg passes it
@@ -2054,7 +2062,7 @@ jobs:
   # canonical resolution built. .github/workflows/compile-timings.yml times
   # each leg's build from the arguments that script's `--legs` mode prints.
   #
-  # Every event runs the four package legs, which restore the `workspace-debug`
+  # A pull request and a merge-queue run start every package leg; the legs restore the `workspace-debug`
   # entry and write nothing; job workspace-debug of .github/workflows/cache-warm.yml
   # writes it with each leg's dependency builds.
   rust-test:
@@ -2068,7 +2076,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: ["bridges", "runtime", "testing", "rest"]
+        leg: ["bridge-pyo3", "bridge-napi", "bridge-uniffi", "runtime", "testing", "platform", "protocol", "network"]
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -2112,7 +2120,7 @@ jobs:
           tool: nextest
           fallback: none
       # One leg runs the check: it reads ci.yml and the lockfile, which every leg
-      # shares, so a second run would only repeat its five `cargo tree` calls.
+      # shares, so a second run would only repeat its `cargo tree` calls.
       - name: Check the shards cover every member once under canonical features
         if: matrix.leg == 'testing'
         run: |
@@ -2126,25 +2134,41 @@ jobs:
       # `--no-tests=fail` on each leg: a leg whose package list selects no test
       # must fail rather than report success over zero assertions, which is the
       # zero-test defect scripts/tests/ci-gate/ci_gate_selftest.py records.
-      - name: Run the bridge crates' tests
-        if: matrix.leg == 'bridges'
+      - name: Run the PyO3 bridge's and the shared bridge crate's tests
+        if: matrix.leg == 'bridge-pyo3'
+        run: |
+          cargo nextest run --no-tests=fail -p scp-ffi -p scp-ffi-common --features scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing
+      - name: Run the napi bridge's tests
+        if: matrix.leg == 'bridge-napi'
+        run: |
+          cargo nextest run --no-tests=fail -p scp-ffi-napi -p scp-ffi-napi-test-stubs --features scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing
+      - name: Run the UniFFI bridge's tests
+        if: matrix.leg == 'bridge-uniffi'
         run: |
           # Enable testing for scp-ffi-uniffi so that in-memory custody tests
           # run. Mobile production builds (iOS XCFramework, Android .aar) MUST
           # NOT enable this feature. See GitHub issue #88.
-          cargo nextest run --no-tests=fail -p scp-ffi -p scp-ffi-common -p scp-ffi-napi -p scp-ffi-napi-test-stubs -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing
+          cargo nextest run --no-tests=fail -p scp-ffi-uniffi --features scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant,scp-platform/filesystem,scp-testing/testing
       - name: Run scp-runtime and scp-core tests
         if: matrix.leg == 'runtime'
         run: |
           cargo nextest run --no-tests=fail -p scp-runtime -p scp-runtime-types -p scp-runtime-core -p scp-runtime-broadcast -p scp-runtime-economy -p scp-runtime-governance -p scp-runtime-lifecycle -p scp-runtime-lifecycle-control -p scp-runtime-messaging -p scp-runtime-outlets -p scp-runtime-push -p scp-runtime-queries -p scp-runtime-saga -p scp-runtime-standing -p scp-runtime-trust-recovery -p scp-runtime-ttl-close -p scp-core --features scp-core/testing,scp-core/allow_unencrypted_storage,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-core/outlet-capability-test-grant,serde_json/raw_value,serde_json/unbounded_depth,tracing/log,scp-runtime/outlet-capability-test-grant,scp-dht/production-dht,scp-identity/production-dht,scp-platform/file,scp-platform/sqlite,scp-runtime-core/context-store,tokio-util/codec,tokio-util/io
-      - name: Run scp-testing and scp-platform tests
+      - name: Run scp-testing's tests
         if: matrix.leg == 'testing'
         run: |
-          cargo nextest run --no-tests=fail -p scp-testing -p scp-platform --features openmls_basic_credential/test-utils,serde_json/unbounded_depth,scp-core/outlet-capability-test-grant,tokio/test-util,scp-runtime/outlet-capability-test-grant,scp-runtime/saga-witness-test-mint,scp-platform/filesystem,scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing
-      - name: Run every other member's tests
-        if: matrix.leg == 'rest'
+          cargo nextest run --no-tests=fail -p scp-testing --features openmls_basic_credential/test-utils,serde_json/unbounded_depth,scp-core/outlet-capability-test-grant,tokio/test-util,scp-runtime/outlet-capability-test-grant,scp-runtime/saga-witness-test-mint,scp-platform/filesystem,scp-ffi-common/custody,scp-ffi-common/server,scp-ffi-common/testing
+      - name: Run scp-platform's tests
+        if: matrix.leg == 'platform'
         run: |
-          cargo nextest run --no-tests=fail -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-kel -p scp-dht -p scp-identity -p scp-event-log -p scp-protocol -p scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p scp-relay-mock -p scp-transport -p scp-mcp -p scp-media -p scp-node -p scp-relay --features serde_json/unbounded_depth,rustix/net,scp-crypto/testing,scp-identity/testing,scp-testing/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-node/allow_unencrypted_storage,scp-node/testing
+          cargo nextest run --no-tests=fail -p scp-platform --features scp-platform/filesystem,scp-platform/sqlite
+      - name: Run the tests of the protocol, cryptography and client crates
+        if: matrix.leg == 'protocol'
+        run: |
+          cargo nextest run --no-tests=fail -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-kel -p scp-dht -p scp-identity -p scp-event-log -p scp-protocol -p scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,scp-sqlite-pools/testing
+      - name: Run the tests of the transport, node and relay crates
+        if: matrix.leg == 'network'
+        run: |
+          cargo nextest run --no-tests=fail -p scp-transport -p scp-mcp -p scp-media -p scp-node -p scp-relay --features serde_json/unbounded_depth,rustix/net,scp-testing/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-node/allow_unencrypted_storage,scp-node/testing
 
   # ── Rust tests that read prose ──────────────────────────────────────────────
   #
@@ -2238,10 +2262,10 @@ jobs:
   # writes on a push to `main` because it is the only job that builds them.
   #
   # Builds and tests the code that sits behind features `--workspace` never
-  # activates. One job id, eight legs, one per group of commands, so the `ci`
+  # activates. One job id, nine legs, one per group of commands, so the `ci`
   # aggregate's `needs` names every leg through this one id. Each
   # command runs in exactly one group. The job first had three groups, transport,
-  # node-relay and platform-testing, which later became the eight below. Those three
+  # node-relay and platform-testing, which later became the nine below. Those three
   # were balanced on the macOS leg
   # of the single-step job this replaced, which took 12 min 11 s, 10 min 46 s of
   # it in its one test step (run 2026-10-03, job 111299315917): transport about
@@ -2267,18 +2291,17 @@ jobs:
   # Every leg restores the `optional-features` entry, which cache-warm.yml
   # writes by compiling every leg's selections.
   #
-  # ── Why the transport group runs on four legs, or on one ────────────────────
+  # ── Why the transport group runs on five legs ───────────────────────────────
   #
   # The transport group's 17 commands ran on one leg for 408 to 484 s, the last
   # job of every Rust run on 2026-11-01 (job 125113548646: 248 s compiling six
   # feature resolutions of scp-transport one after another, 165 s of tests). A
-  # pull request and a merge-queue run give its commands four legs, one per
+  # pull request and a merge-queue run give its commands five legs, one per
   # step: `transport-local` (the `combined,local-cache` run), `transport-network`
-  # (the eight optional-transport runs), `transport-push` (the two wake runs and
-  # the three push-store runs) and `transport-blob` (the two blob-backend
-  # runs). A push to `main` runs the one `transport` leg, which runs all four
-  # steps. cache-warm.yml's `optional-features` job writes the entry the four
-  # legs restore. Check `leg-commands` in
+  # (the eight optional-transport runs), `transport-wake` (the two listener wake
+  # runs), `transport-push` (the three push-store runs) and `transport-blob` (the
+  # blob-backend runs). cache-warm.yml's `optional-features` job writes the entry
+  # the five legs restore. Check `leg-commands` in
   # scripts/tests/ci-gate/ci_gate_selftest.py fails when the commands one
   # event's legs run differ from the commands the one `transport` leg ran, or
   # when a command runs on two legs of one event.
@@ -2291,7 +2314,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: ["transport-local", "transport-network", "transport-push", "transport-blob", "node-transport", "node-relay", "platform", "testing"]
+        group: ["transport-local", "transport-network", "transport-push", "transport-wake", "transport-blob", "node-transport", "node-relay", "platform", "testing"]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -2348,8 +2371,8 @@ jobs:
           cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc,push-store --lib -E 'test(=quic::listener::tests::enabled_quic_listener_rejects_a_tier3_publish_with_4060)'
           cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc,push-store --lib -E 'test(=udp::listener::tests::enabled_udp_listener_rejects_a_tier3_publish_with_4060)'
           cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,coap,nostr,webrtc,push-store --lib -E 'test(=webtransport::server::tests::enabled_webtransport_listener_rejects_a_tier3_publish_with_4060)'
-      - name: Run the listener wake and push-store tests
-        if: matrix.group == 'transport-push'
+      - name: Run the listener wake tests
+        if: matrix.group == 'transport-wake'
         run: |
           LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -2358,6 +2381,11 @@ jobs:
           # above leave off. Each run selects one listener's wake module.
           cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,push-store,testing --lib -E 'test(/^quic::listener::tests::wake::/)'
           cargo nextest run --no-tests=fail -p scp-transport --features quic,http3,udp,push-store,testing --lib -E 'test(/^udp::listener::tests::wake::/)'
+      - name: Run the push-store tests
+        if: matrix.group == 'transport-push'
+        run: |
+          LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # The relay push registration store (spec §10.7.1, PUSH-006) compiles
           # only under `push-store`, and its in-memory arm only under `testing`,
           # which --workspace leaves off. Each feature set runs the whole lib
@@ -2556,21 +2584,20 @@ jobs:
   # fourth over the crate's remaining tests under the same features, which
   # rust-test's macOS leg used to run under the workspace feature set.
   #
-  # ── Why this job runs on three legs, or on one ──────────────────────────────
+  # ── Why this job runs on four legs ──────────────────────────────────────────
   #
   # Run 37961866885 put this job at 416 s, the last job of that run to finish:
   # 57 s in the rust-cache step, 242 s testing scp-transport and 101 s testing
-  # scp-platform. Its commands fall into three feature sets that share no
-  # compiled SCP crate, so each set recompiled every SCP crate it needed after
-  # the one before it finished. A pull request and a merge-queue run give each
-  # set its own leg: `transport-local` (the `combined,local-cache` and
-  # `sqlite-blob,redb-blob,startup` runs), `transport-network` (the five
+  # scp-platform. Its commands fall into four feature sets, and each set
+  # recompiled the SCP crates whose features it changed after the one before it
+  # finished. A pull request and a merge-queue run give each set its own leg:
+  # `transport-local` (the `combined,local-cache` run), `transport-backends` (the
+  # `sqlite-blob,redb-blob,startup` run), `transport-network` (the five
   # optional-transport runs) and `platform` (the four scp-platform runs). Every
-  # leg pays its own checkout, toolchain install and cache restore, about 65 s.
+  # leg pays its own checkout, toolchain install and cache restore, about 45 s.
   #
-  # A push to `main` runs one leg, `all`, which runs every step, so the
-  # `apple-transport-platform` entry it alone writes holds all three feature
-  # sets and each pull-request leg restores it in full. Check `leg-commands` in
+  # cache-warm.yml writes the `apple-transport-platform` entry with every feature
+  # set, so each leg restores it in full. Check `leg-commands` in
   # scripts/tests/ci-gate/ci_gate_selftest.py fails when the commands one
   # event's legs run differ from the commands this job ran as one leg, or when
   # a command runs on two legs of one event.
@@ -2583,7 +2610,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: ["transport-local", "transport-network", "platform"]
+        leg: ["transport-local", "transport-backends", "transport-network", "platform"]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -2609,6 +2636,11 @@ jobs:
           LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export DYLD_LIBRARY_PATH="${LIBDIR}${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
           cargo test -p scp-transport --features combined,local-cache
+      - name: Run scp-transport tests under the node and relay storage features
+        if: matrix.leg == 'transport-backends'
+        run: |
+          LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export DYLD_LIBRARY_PATH="${LIBDIR}${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
           # Every scp-transport test under the features scp-node and scp-relay
           # turn on for it.
           cargo nextest run --no-tests=fail -p scp-transport --features sqlite-blob,redb-blob,startup
@@ -2650,9 +2682,13 @@ jobs:
   rust-test-napi-production:
     needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
-    name: Rust / test (napi production config)
+    name: Rust / test (napi production config, ${{ matrix.leg }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ["bridge", "common", "common-server"]
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -2684,6 +2720,7 @@ jobs:
           save-if: false
       - uses: ./.github/actions/cargo-fetch
       - name: Run napi tests in production config (no custody/testing features)
+        if: matrix.leg == 'bridge'
         run: |
           PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -2692,6 +2729,33 @@ jobs:
           # context-export tests run here for real; the bare/production target
           # must compile and pass without the testing affordances.
           cargo test -p scp-ffi-napi --features server
+          # The same tripwire for scp-ffi-napi. `cargo test -p scp-ffi-napi`
+          # above carries no name filter, so it exits 0 when the bridge's
+          # `#[cfg(not(feature = "testing"))]` tests compiled out. This filter
+          # names only those tests: a shipped build refuses custody
+          # "in_memory" with SCP-IDENT-1008, and refuses "encrypted_file" with
+          # SCP-IDENT-1100 before the key file opens, from `identityCreate` and
+          # `identityCreateWithAgentKey` (spec 03 §3.2.2 and §3.10.10). Job
+          # rust-shipped-napi-addon drives `identityCreateWithCustody`, which takes
+          # JS callbacks. A build that turned `scp-ffi-napi/testing`
+          # on selects zero tests and `--no-tests=fail` exits 4. SCP-327: the
+          # same build returns SCP-TRANS-5055 from `nodeStartInMemory` and
+          # `nodeStartLocal`, the development node-start pair cut from shipped
+          # builds.
+          cargo nextest run --no-tests=fail -p scp-ffi-napi --features server --lib \
+            -E 'test(in_memory_on_a_shipped_build_rejects_with_ident_1008) + test(encrypted_file_on_a_shipped_build_refuses_with_ident_1100_before_opening) + test(identity_create_with_agent_key_encrypted_file_refuses_with_ident_1100) + test(node_start_in_memory_on_a_shipped_build_returns_trans_5055) + test(node_start_local_on_a_shipped_build_returns_trans_5055)'
+          # SCP-322: `Scp.nodeStart` refuses an operator DID no identity on the
+          # instance holds with SCP-IDENT-1063 in the build a shipped bridge
+          # links. The test carries no cfg gate, so it runs in its own command:
+          # in the union above it would keep that command's selection non-empty
+          # and `--no-tests=fail` could never fire.
+          cargo nextest run --no-tests=fail -p scp-ffi-napi --features server --lib \
+            -E 'test(node_start_with_unregistered_operator_did_returns_ident_1063)'
+      - name: Run scp-ffi-common's tests in its default configuration
+        if: matrix.leg == 'common'
+        run: |
+          PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # Run scp-ffi-common with DEFAULT features (no `testing`, no
           # `testing`) so the DHT capability-injection ABSENCE
           # tripwires — `ffi_dht_client_is_pkarr_only_in_shipped_build` and
@@ -2716,7 +2780,7 @@ jobs:
           # resolved instead: both tests are
           # `#[cfg(not(feature = "testing"))]`, so a build carrying the feature
           # selects zero tests and `--no-tests=fail` exits 4 whatever spelling
-          # turned the feature on. Jobs rust-build-pyo3-production,
+          # turned the feature on. Jobs rust-test-pyo3-production,
           # rust-build-uniffi-production and fail-closed-pre-rotation already
           # carried such a command for their packages; scp-ffi-common was the
           # one package with shipped-build assertions and no such command, and
@@ -2724,6 +2788,11 @@ jobs:
           # one for every package that has them.
           cargo nextest run --no-tests=fail -p scp-ffi-common \
             -E 'test(ffi_dht_client_is_pkarr_only_in_shipped_build) + test(disabled_node_resolution_returns_ok_none_for_unknown_did)'
+      - name: Run scp-ffi-common's shipped node-start test under server
+        if: matrix.leg == 'common-server'
+        run: |
+          PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # SCP-321: `server::node_start` refuses an invalid reach and TLS pair
           # with SCP-STORAGE-8007 before it creates any file, in the build a
           # shipped bridge links. The test is `#[cfg(not(feature = "testing"))]`
@@ -2734,28 +2803,6 @@ jobs:
           # `--no-tests=fail` exits 4.
           cargo nextest run --no-tests=fail -p scp-ffi-common --features server --test node_start_shipped \
             -E 'test(node_start_rejects_invalid_reach_tls_with_storage_8007_in_shipped_build)'
-          # The same tripwire for scp-ffi-napi. `cargo test -p scp-ffi-napi`
-          # above carries no name filter, so it exits 0 when the bridge's
-          # `#[cfg(not(feature = "testing"))]` tests compiled out. This filter
-          # names only those tests: a shipped build refuses custody
-          # "in_memory" with SCP-IDENT-1008, and refuses "encrypted_file" with
-          # SCP-IDENT-1100 before the key file opens, from `identityCreate` and
-          # `identityCreateWithAgentKey` (spec 03 §3.2.2 and §3.10.10). Job
-          # rust-shipped-napi-addon drives `identityCreateWithCustody`, which takes
-          # JS callbacks. A build that turned `scp-ffi-napi/testing`
-          # on selects zero tests and `--no-tests=fail` exits 4. SCP-327: the
-          # same build returns SCP-TRANS-5055 from `nodeStartInMemory` and
-          # `nodeStartLocal`, the development node-start pair cut from shipped
-          # builds.
-          cargo nextest run --no-tests=fail -p scp-ffi-napi --features server --lib \
-            -E 'test(in_memory_on_a_shipped_build_rejects_with_ident_1008) + test(encrypted_file_on_a_shipped_build_refuses_with_ident_1100_before_opening) + test(identity_create_with_agent_key_encrypted_file_refuses_with_ident_1100) + test(node_start_in_memory_on_a_shipped_build_returns_trans_5055) + test(node_start_local_on_a_shipped_build_returns_trans_5055)'
-          # SCP-322: `Scp.nodeStart` refuses an operator DID no identity on the
-          # instance holds with SCP-IDENT-1063 in the build a shipped bridge
-          # links. The test carries no cfg gate, so it runs in its own command:
-          # in the union above it would keep that command's selection non-empty
-          # and `--no-tests=fail` could never fire.
-          cargo nextest run --no-tests=fail -p scp-ffi-napi --features server --lib \
-            -E 'test(node_start_with_unregistered_operator_did_returns_ident_1063)'
 
   # The shipped napi addon, driven through the TypeScript SDK. A job of its own because
   # the addon build and the test builds of rust-test-napi-production share only their
@@ -2854,7 +2901,7 @@ jobs:
   rust-build-pyo3-production:
     needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
-    name: Rust / build + fail-closed test (pyo3 production config)
+    name: Rust / build (pyo3 production config)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -2873,10 +2920,6 @@ jobs:
             df -h /
           fi
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
-        with:
-          tool: nextest
-          fallback: none
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: python
@@ -2958,6 +3001,46 @@ jobs:
           # rust-shipped-napi-addon, and scp-ffi-uniffi in job
           # rust-build-uniffi-library.
           python3 scripts/check-build-script-rerun.py --self-test
+
+  # The assertions of the shipped pyo3 bridge. A job of its own because the test build
+  # resolves scp-ffi's dev-dependencies, so it reuses few of the SCP crates that
+  # rust-build-pyo3-production compiles, and one job ran the two compiles in a row.
+  rust-test-pyo3-production:
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
+    name: Rust / fail-closed test (pyo3 production config)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Free disk space when the runner is short of it
+        run: |
+          # Conditional for the reason job rust-test's copy of this step states in
+          # full: the image these jobs run on reports `/dev/root 145G 40G 105G 28% /`
+          # AFTER the deletions, so about 85 GB was free before them, against the
+          # ~12 GB this workspace needs. The deletions reclaimed space nothing was
+          # short of and cost between 21 s and 2 min 12 s per job.
+          AVAILABLE_GB=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "available: ${AVAILABLE_GB}G"
+          if [ "$AVAILABLE_GB" -lt 40 ]; then
+            echo "under 40G — reclaiming the preinstalled SDK trees"
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+            df -h /
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+          fallback: none
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: workspace-debug
+          save-if: false
+      - uses: ./.github/actions/cargo-fetch
       - name: Shipped pyo3 fail-closed assertions
         run: |
           # Assigned before an export so a failing python3 stops this step
@@ -2967,9 +3050,9 @@ jobs:
           # A doc block at crates/scp-ffi/src/scp.rs:536 states that two
           # `#[cfg(not(feature = "testing"))]` tests below it run in a shipped
           # test lane, "`cargo test -p scp-ffi` with the crate's own `testing`
-          # feature OFF". No lane ran them: this job built that bridge and never
-          # tested it, and a workspace lane compiles them out by enabling
-          # `scp-ffi/testing`. This step is a lane that doc block names, so
+          # feature OFF". No lane ran them: job rust-build-pyo3-production
+          # built that bridge and never tested it, and a workspace lane
+          # compiles them out by enabling `scp-ffi/testing`. This step is a lane that doc block names, so
           # AC5 (identity_create, identity_create_with_agent_key and
           # identity_create_with_custody → SCP-IDENT-1100) and AC3
           # (device-attestation verify → SCP-IDENT-1016) per-bridge proofs now
@@ -3093,9 +3176,13 @@ jobs:
   rust-build-uniffi-production:
     needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
-    name: Rust / build + fail-closed test (uniffi production config)
+    name: Rust / build + fail-closed test (uniffi production config, ${{ matrix.leg }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ["lint", "test"]
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -3124,19 +3211,23 @@ jobs:
           shared-key: workspace-debug
           save-if: false
       - uses: ./.github/actions/cargo-fetch
-      - name: Lint and test every uniffi target in production config
+      - name: Lint every uniffi target in production config
+        if: matrix.leg == 'lint'
         run: |
           # Every other clippy and test lane enables `scp-ffi-uniffi/testing`, so a
           # test helper that only a `testing`-gated test constructs is dead code
           # in this configuration and no lane reported it, and a test that needs
           # `testing` but carries no gate failed here unseen. The step below
-          # names only selected tests; these two commands lint and run every
-          # target the shipped configuration compiles.
+          # names only selected tests; this command and the next step's lint and run
+          # every target the shipped configuration compiles.
           # `check_shipped_config_full_runs` in
           # scripts/tests/ci-gate/ci_gate_selftest.py fails when either goes.
           cargo clippy -p scp-ffi-uniffi --all-targets --features server -- -D warnings
-          cargo test -p scp-ffi-uniffi --features server
+      - name: Test every uniffi target in production config
+        if: matrix.leg == 'test'
+        run: cargo test -p scp-ffi-uniffi --features server
       - name: Shipped uniffi fail-closed assertion
+        if: matrix.leg == 'test'
         run: |
           # The six `#[cfg(not(feature = "testing"))]` assertions this bridge
           # defines for identity creation and operations, and what each one
@@ -3746,8 +3837,9 @@ jobs:
   #
   # WHICH PAIRS DO NOT SHARE, and why:
   #
-  #   * rust-build-pyo3-production, rust-build-uniffi-production,
-  #     rust-test-napi-production and rust-shipped-napi-addon each build a bridge with NO testing feature, to assert
+  #   * rust-build-pyo3-production, rust-test-pyo3-production,
+  #     rust-build-uniffi-production, rust-test-napi-production and
+  #     rust-shipped-napi-addon each build a bridge with NO testing feature, to assert
   #     that a shipped build fails closed where a test build does not. An artifact built
   #     here carries `scp-platform/testing`, which compiles the in-memory custody and
   #     attestation nullifiers, so handing one to those jobs would delete the property
@@ -6502,6 +6594,7 @@ jobs:
       - rust-test-napi-production
       - rust-shipped-napi-addon
       - rust-build-pyo3-production
+      - rust-test-pyo3-production
       - rust-build-pyo3-wheel-features
       - rust-build-uniffi-production
       - rust-build-uniffi-library
