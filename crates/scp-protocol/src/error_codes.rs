@@ -9,11 +9,18 @@
 //! as this one. `.docs/standards/sdk-common.md` registers every code.
 //!
 //! [`classify_event_log_error`] maps an [`EventLogError`] to the class and
-//! code every bridge and the browser client report, and
-//! [`custody_failure_code`] maps a [`CustodyFailure`] to its code.
+//! code every bridge and the browser client report,
+//! [`custody_failure_code`] maps a [`CustodyFailure`] to its code, and
+//! [`tree_key_error_code`], [`class_arm_error_code`] and
+//! [`install_refusal_code`] map the key-position errors of
+//! `09-security-model.md` §9.7.1 to theirs.
 
 use scp_crypto::CustodyFailure;
 use scp_event_log::EventLogError;
+
+use crate::context::key_positions::InstallRefusal;
+use crate::context::tree_key::TreeKeyError;
+use crate::crypto::class_arm::ClassArmError;
 
 /// A host-derived pseudonym the bridge rejects.
 ///
@@ -61,6 +68,29 @@ pub const CRYPTO_4061: &str = "SCP-CRYPTO-4061";
 /// Not a transport timeout: an unanswered biometric prompt or host callback is
 /// not a retryable network fault.
 pub const CRYPTO_4062: &str = "SCP-CRYPTO-4062";
+/// An in-group signature was rejected under the tree key, the leaf's
+/// attested `active_key` (spec 09 §9.7.1, "The attested key is group
+/// state").
+///
+/// Every `TreeKeyError` variant carries it ([`tree_key_error_code`]).
+pub const CRYPTO_4072: &str = "SCP-CRYPTO-4072";
+/// A leaf map could not be built, read or written, or the merge it rides
+/// failed (spec 09 §9.7.1, "The leaf map"); the group is unchanged.
+///
+/// Every bridge reports the MLS layer's leaf-map error with it.
+pub const CRYPTO_4073: &str = "SCP-CRYPTO-4073";
+/// A signature was rejected under a class arm that reads the signer's key
+/// state (spec 09 §9.7.1).
+///
+/// Every `ClassArmError` variant carries it ([`class_arm_error_code`]).
+pub const CRYPTO_4074: &str = "SCP-CRYPTO-4074";
+/// A member refused to install a tree it did not build (spec 09 §9.7.1, "a
+/// member that installs a tree it did not build"); the Welcome's group state
+/// is deleted.
+///
+/// Every `InstallRefusal` variant carries it ([`install_refusal_code`]), and
+/// so does every refusal of the MLS layer's tree installer.
+pub const CRYPTO_4075: &str = "SCP-CRYPTO-4075";
 /// Push wake payload invalid: a received push payload is not the platform's
 /// wake signal (`PushFailureKind::WakePayloadInvalid`).
 pub const TRANS_5080: &str = "SCP-TRANS-5080";
@@ -142,6 +172,64 @@ pub const fn custody_failure_code(e: &CustodyFailure) -> &'static str {
     }
 }
 
+/// The bridge error code for a [`TreeKeyError`]: [`CRYPTO_4072`] for every
+/// variant. The match is exhaustive with no wildcard arm, so a new variant
+/// does not compile until it gets a code here.
+#[must_use]
+pub const fn tree_key_error_code(e: &TreeKeyError) -> &'static str {
+    match e {
+        TreeKeyError::NoEntry { .. }
+        | TreeKeyError::Closed { .. }
+        | TreeKeyError::Stale { .. }
+        | TreeKeyError::Contested { .. }
+        | TreeKeyError::SignerMismatch
+        | TreeKeyError::LeafKeyHashMismatch
+        | TreeKeyError::NotActive
+        | TreeKeyError::ActiveKeyInvalid
+        | TreeKeyError::SignatureInvalid
+        | TreeKeyError::EpochMismatch { .. }
+        | TreeKeyError::PreimageUnencodable
+        | TreeKeyError::ContextMismatch
+        | TreeKeyError::ProvenanceHashMismatch
+        | TreeKeyError::VersionIncompatible { .. } => CRYPTO_4072,
+    }
+}
+
+/// The bridge error code for a [`ClassArmError`]: [`CRYPTO_4074`] for every
+/// variant. The match is exhaustive with no wildcard arm.
+#[must_use]
+pub const fn class_arm_error_code(e: &ClassArmError) -> &'static str {
+    match e {
+        ClassArmError::Key(_)
+        | ClassArmError::KeyNotHeld
+        | ClassArmError::SignatureInvalid
+        | ClassArmError::StaleKeyState
+        | ClassArmError::CompromisedWithoutFirstSeen { .. }
+        | ClassArmError::AfterBoundary
+        | ClassArmError::PreimageUnencodable => CRYPTO_4074,
+    }
+}
+
+/// The bridge error code for an installer's [`InstallRefusal`]:
+/// [`CRYPTO_4075`] for every variant. The match is exhaustive with no
+/// wildcard arm.
+#[must_use]
+pub const fn install_refusal_code(e: &InstallRefusal) -> &'static str {
+    match e {
+        InstallRefusal::Decode
+        | InstallRefusal::HashMismatch
+        | InstallRefusal::RebuiltDisagrees { .. }
+        | InstallRefusal::ChainUnfetchable { .. }
+        | InstallRefusal::ChainInvalid { .. }
+        | InstallRefusal::RankingNotReproduced { .. }
+        | InstallRefusal::Structure { .. }
+        | InstallRefusal::ContestedFramesMissing { .. }
+        | InstallRefusal::ContestedFramesInvalid { .. }
+        | InstallRefusal::ForkPointMismatch { .. }
+        | InstallRefusal::BranchEndsAtNoHead { .. } => CRYPTO_4075,
+    }
+}
+
 /// The error class and code of one [`EventLogError`] value, which every
 /// bridge and the browser client report for an event-log call that fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,5 +278,84 @@ pub const fn classify_event_log_error(e: &EventLogError) -> EventLogErrorClass<'
         // An event or payload that cannot be serialized: no code names the
         // case, so it takes the context's generic operation failure.
         EventLogError::SerializationFailed(_) => K::Context(CTX_2001),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use scp_did::Identifier;
+
+    use super::*;
+
+    /// Every code this module defines carries its allocated literal, and no
+    /// two constants share one (`.docs/standards/sdk-common.md`).
+    #[test]
+    fn every_code_carries_its_allocated_literal() {
+        let codes = [
+            (IDENT_1055, "SCP-IDENT-1055"),
+            (CTX_2001, "SCP-CTX-2001"),
+            (CTX_2150, "SCP-CTX-2150"),
+            (CTX_2151, "SCP-CTX-2151"),
+            (CRYPTO_4006, "SCP-CRYPTO-4006"),
+            (CRYPTO_4060, "SCP-CRYPTO-4060"),
+            (CRYPTO_4061, "SCP-CRYPTO-4061"),
+            (CRYPTO_4062, "SCP-CRYPTO-4062"),
+            (CRYPTO_4072, "SCP-CRYPTO-4072"),
+            (CRYPTO_4073, "SCP-CRYPTO-4073"),
+            (CRYPTO_4074, "SCP-CRYPTO-4074"),
+            (CRYPTO_4075, "SCP-CRYPTO-4075"),
+            (TRANS_5080, "SCP-TRANS-5080"),
+            (TRANS_5081, "SCP-TRANS-5081"),
+            (TRANS_5082, "SCP-TRANS-5082"),
+            (TRANS_5083, "SCP-TRANS-5083"),
+            (TRANS_5084, "SCP-TRANS-5084"),
+            (VALID_7020, "SCP-VALID-7020"),
+            (VALID_7022, "SCP-VALID-7022"),
+            (STORAGE_8005, "SCP-STORAGE-8005"),
+            (STORAGE_8006, "SCP-STORAGE-8006"),
+            (ATTEST_9001, "SCP-ATTEST-9001"),
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for (code, literal) in codes {
+            assert_eq!(code, literal);
+            assert!(seen.insert(code), "{code} is allocated twice");
+        }
+    }
+
+    /// Each key-position mapping gives every variant its code.
+    #[test]
+    fn key_position_errors_map_to_their_codes() {
+        let identifier = Identifier::from_bytes([0x41; 32]);
+        for error in [
+            TreeKeyError::SignerMismatch,
+            TreeKeyError::LeafKeyHashMismatch,
+            TreeKeyError::NotActive,
+            TreeKeyError::ActiveKeyInvalid,
+            TreeKeyError::SignatureInvalid,
+            TreeKeyError::PreimageUnencodable,
+            TreeKeyError::ContextMismatch,
+            TreeKeyError::ProvenanceHashMismatch,
+        ] {
+            assert_eq!(tree_key_error_code(&error), CRYPTO_4072, "{error:?}");
+        }
+        for error in [
+            ClassArmError::KeyNotHeld,
+            ClassArmError::SignatureInvalid,
+            ClassArmError::StaleKeyState,
+            ClassArmError::AfterBoundary,
+            ClassArmError::PreimageUnencodable,
+        ] {
+            assert_eq!(class_arm_error_code(&error), CRYPTO_4074, "{error:?}");
+        }
+        for error in [
+            InstallRefusal::Decode,
+            InstallRefusal::HashMismatch,
+            InstallRefusal::ContestedFramesMissing { identifier },
+            InstallRefusal::ContestedFramesInvalid { identifier },
+            InstallRefusal::ForkPointMismatch { identifier },
+            InstallRefusal::BranchEndsAtNoHead { identifier },
+        ] {
+            assert_eq!(install_refusal_code(&error), CRYPTO_4075, "{error:?}");
+        }
     }
 }

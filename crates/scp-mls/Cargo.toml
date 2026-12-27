@@ -58,6 +58,9 @@ sha2 = { workspace = true }
 zeroize = { workspace = true, features = ["serde"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+# The rebuilt key positions a Welcome tree install carries
+# (`tree_install::TreeInstall`); already in the graph through scp-protocol.
+scp-event-log = { path = "../scp-event-log", version = "=0.1.0-beta.2" }
 # `KeyPackageDraft::finish` takes the attesting identity key as a typed Ed25519
 # verifying key, the type `KeyResolver` returns (§9.7.1). Wasm32-safe.
 ed25519-dalek = { workspace = true }

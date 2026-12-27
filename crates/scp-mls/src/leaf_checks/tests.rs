@@ -907,3 +907,224 @@ fn check_set_structure_refuses_a_clock_parameter() -> TestResult {
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// The tree installer (`09-security-model.md` §9.7.1, "a member that installs
+// a tree it did not build"; SCP-403)
+// ---------------------------------------------------------------------------
+
+/// The installer's leaf scan refuses each key-state-free row at a leaf
+/// other than its own, naming that leaf, and checks nothing at its own
+/// leaf.
+#[tokio::test]
+async fn the_installer_refuses_every_key_state_free_row_at_another_leaf() -> TestResult {
+    use crate::tree_install::{TreeInstallError, check_other_leaves};
+    let f = Fixture::new().await?;
+    for (broken, error) in KEY_STATE_FREE_ROWS {
+        let forged = f.forged_key_package(&f.y, Some(broken)).await?;
+        let leaves = [
+            (CONTEXT_LEAF_INDEX, &f.context_leaf),
+            (Y_INDEX, forged.leaf_node()),
+        ];
+        let refused = check_other_leaves(X_INDEX, leaves);
+        assert!(
+            matches!(
+                refused,
+                Err(TreeInstallError::LeafCheck { leaf_index: Y_INDEX, error: found })
+                    if found == error
+            ),
+            "row {broken:?}: {refused:?}"
+        );
+        assert!(
+            check_other_leaves(Y_INDEX, leaves).is_ok(),
+            "row {broken:?} at the own leaf"
+        );
+    }
+    let valid = f.forged_key_package(&f.y, None).await?;
+    assert!(
+        check_other_leaves(
+            X_INDEX,
+            [
+                (CONTEXT_LEAF_INDEX, &f.context_leaf),
+                (Y_INDEX, valid.leaf_node())
+            ]
+        )
+        .is_ok()
+    );
+    Ok(())
+}
+
+/// X's group with Y's `KeyPackage` forged under `broken` added by X, so the
+/// tree holds a leaf other than X's that `broken` breaks.
+async fn group_with_forged_leaf(
+    f: &Fixture,
+    broken: Option<Break>,
+) -> TestResult<crate::group::ScpMlsGroup> {
+    use crate::attested_mint::{ReplacementMint, commit_with_attested_path, merge_attested_commit};
+    use crate::governance_leaf_block::GovernanceLeafBlockInput;
+    let mut group = crate::group::ScpMlsGroup::deserialize_state(&f.x_group.serialize_state()?)?;
+    let forged = f.forged_key_package(&f.y, broken).await?;
+    // The attested-path Commit runs no SCP admission, so the forged leaf
+    // reaches the tree as a dishonest committer would place it.
+    commit_with_attested_path(
+        &mut group,
+        &GovernanceLeafBlockInput::empty("ctx:leaf-checks"),
+        ReplacementMint {
+            wrapping_key: None,
+            clock: &scp_clock::SystemClock,
+            signer: &f.x.port.signer,
+        },
+        |builder| builder.propose_adds([forged.clone()]),
+    )
+    .await?;
+    merge_attested_commit(&mut group)?;
+    Ok(group)
+}
+
+/// Each way an installer comes to hold a group, one per
+/// [`crate::tree_install::TreeInstall`] variant.
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    FirstTime,
+    ResetReAdd,
+    FastForward,
+    ReSeated,
+    Loaded,
+}
+
+/// Installs `group` as `kind` under the empty positions X's group commits,
+/// with no chain fetched and the TTL ended. Each Welcome kind compares them
+/// with no rebuilt position, which is what the empty positions record.
+fn install_empty(
+    group: crate::group::ScpMlsGroup,
+    kind: Kind,
+) -> TestResult<
+    Result<crate::tree_install::TreeInstallOutcome, Box<crate::tree_install::TreeInstallRefusal>>,
+> {
+    use crate::tree_install::TreeInstall;
+    use scp_protocol::context::key_positions::{ContestedBranches, RecordedPositions};
+    use scp_protocol::node::chain_fetch::ChainFetch;
+    let recorded = RecordedPositions::decode(b"[]").map_err(|e| format!("{e:?}"))?;
+    let fetched = ChainFetch::new(&[]).finish();
+    let contested = ContestedBranches::default();
+    let (recorded, fetched, contested, rebuilt) = (&recorded, &fetched, &contested, &[][..]);
+    let input = match kind {
+        Kind::FirstTime => TreeInstall::FirstTime {
+            recorded,
+            rebuilt,
+            fetched,
+            contested,
+            ttl_ended: true,
+        },
+        Kind::ResetReAdd => TreeInstall::ResetReAdd {
+            recorded,
+            rebuilt,
+            fetched,
+            contested,
+            ttl_ended: true,
+        },
+        Kind::FastForward => TreeInstall::FastForward {
+            recorded,
+            rebuilt,
+            fetched,
+            contested,
+            ttl_ended: true,
+        },
+        Kind::ReSeated => TreeInstall::ReSeated {
+            recorded,
+            rebuilt,
+            fetched,
+            contested,
+            ttl_ended: true,
+        },
+        Kind::Loaded => TreeInstall::Loaded {
+            recorded,
+            fetched,
+            contested,
+            ttl_ended: true,
+        },
+    };
+    Ok(crate::tree_install::install_tree(group, input))
+}
+
+/// A tree whose leaves all pass installs and writes the epoch's leaf map.
+#[tokio::test]
+async fn a_valid_tree_installs_with_its_leaf_map() -> TestResult {
+    use crate::tree_install::TreeInstallOutcome;
+    let f = Fixture::new().await?;
+    let group = group_with_forged_leaf(&f, None).await?;
+    let epoch = group.epoch()?;
+    let outcome = install_empty(group, Kind::FirstTime)?;
+    let Ok(TreeInstallOutcome::Installed { group, positions }) = outcome else {
+        return Err(format!("not installed: {outcome:?}").into());
+    };
+    assert_eq!(positions.positions().count(), 0);
+    let maps = crate::leaf_map_store::read_leaf_maps(&group)?;
+    assert_eq!(maps.epochs().collect::<Vec<_>>(), [epoch]);
+    Ok(())
+}
+
+/// A tree holding one leaf other than the installer's whose `0xFF03`
+/// signature does not verify under its `active_key` is refused with the
+/// typed install refusal naming that leaf, and the first-time joiner's
+/// refusal carries exactly one message, its self-Remove proposal.
+#[tokio::test]
+async fn a_first_time_refusal_carries_one_self_remove() -> TestResult {
+    use crate::tree_install::TreeInstallError;
+    let f = Fixture::new().await?;
+    let group = group_with_forged_leaf(&f, Some(Break::OtherSigner)).await?;
+    let own = group.own_leaf_index()?.u32();
+    let forged_index = group
+        .members()?
+        .iter()
+        .map(|member| member.index.u32())
+        .find(|index| *index != own && *index != CONTEXT_LEAF_INDEX)
+        .ok_or("no forged leaf")?;
+    let Err(refusal) = install_empty(group, Kind::FirstTime)? else {
+        return Err("the forged tree installed".into());
+    };
+    assert!(
+        matches!(
+            refusal.error,
+            TreeInstallError::LeafCheck { leaf_index, error: E::SignatureInvalid }
+                if leaf_index == forged_index
+        ),
+        "{:?}",
+        refusal.error
+    );
+    let message = refusal
+        .self_remove
+        .ok_or("a first-time refusal sent nothing")??;
+    let bytes = tls_codec::Serialize::tls_serialize_detached(&message)?;
+    let parsed = crate::wire::parse_mls_message_in(&bytes)?;
+    assert!(
+        parsed.try_into_protocol_message().is_ok(),
+        "the self-Remove is not a group message"
+    );
+    let mls_error = crate::error::MlsError::from(crate::tree_install::TreeInstallRefusal {
+        error: refusal.error,
+        self_remove: None,
+    });
+    assert!(matches!(mls_error, crate::error::MlsError::TreeInstall(_)));
+    Ok(())
+}
+
+/// A re-add, fast-forward, re-seated or loaded installer's refusal sends
+/// nothing.
+#[tokio::test]
+async fn a_reseated_refusal_carries_none() -> TestResult {
+    let f = Fixture::new().await?;
+    for kind in [
+        Kind::ReSeated,
+        Kind::ResetReAdd,
+        Kind::FastForward,
+        Kind::Loaded,
+    ] {
+        let group = group_with_forged_leaf(&f, Some(Break::OtherSigner)).await?;
+        let Err(refusal) = install_empty(group, kind)? else {
+            return Err(format!("{kind:?}: the forged tree installed").into());
+        };
+        assert!(refusal.self_remove.is_none(), "{kind:?} sent a message");
+    }
+    Ok(())
+}

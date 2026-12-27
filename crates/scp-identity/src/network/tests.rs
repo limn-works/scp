@@ -55,6 +55,8 @@ struct Nodes {
     delays: Mutex<BTreeMap<String, std::time::Duration>>,
     /// The routing id of every QUERY any node was sent, in order.
     queried: Mutex<Vec<[u8; 32]>>,
+    /// The URL of every node a QUERY was sent to, in order.
+    asked: Mutex<Vec<String>>,
 }
 
 #[derive(Clone, Default)]
@@ -106,6 +108,15 @@ impl Source {
             .count()
     }
 
+    /// The URL of every node a QUERY was sent to, in the order sent.
+    fn asked_urls(&self) -> Vec<String> {
+        self.0
+            .asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Makes `url` answer every page `delay` after it is asked.
     fn delay(&self, url: &str, delay: std::time::Duration) {
         self.0
@@ -139,6 +150,11 @@ impl NodeListSource for Source {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(query.routing_id);
+        self.0
+            .asked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(url.as_str().to_owned());
         let page = if self.reachable(url) {
             let served = self
                 .0
@@ -1351,4 +1367,5 @@ async fn refresh_reports_an_unreachable_source() -> TestResult {
     Ok(())
 }
 
+mod chain_fetch;
 mod resolution;

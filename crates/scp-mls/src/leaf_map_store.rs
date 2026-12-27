@@ -230,7 +230,9 @@ fn write_leaf_maps(group: &ScpMlsGroup, maps: &LeafMaps) -> Result<(), LeafMapEr
 
 /// Each occupied leaf of `group`'s current tree with its decoded `0xFF03`
 /// attestation, ascending by leaf index.
-fn attested_leaves(group: &ScpMlsGroup) -> Result<Vec<(u32, LeafAttestation)>, LeafMapError> {
+pub(crate) fn attested_leaves(
+    group: &ScpMlsGroup,
+) -> Result<Vec<(u32, LeafAttestation)>, LeafMapError> {
     let inner = group.inner()?;
     let mut leaves = Vec::new();
     for member in inner.members() {
@@ -274,7 +276,7 @@ fn leaf_signature_key(
 /// the two name one leaf. The `0xFF02` extension this crate decodes does not
 /// carry `context_leaf_index` yet (RCTX-012 adds it); until it does, the
 /// store finds the context leaf by its role.
-fn epoch_tree(leaves: &[(u32, LeafAttestation)]) -> Result<EpochTree, LeafMapError> {
+pub(crate) fn epoch_tree(leaves: &[(u32, LeafAttestation)]) -> Result<EpochTree, LeafMapError> {
     let hosts: Vec<u32> = leaves
         .iter()
         .filter(|(_, attestation)| attestation.role == LeafRole::Host)
@@ -355,8 +357,17 @@ fn check_positions_hash(
 /// for an occupied leaf whose attestation is absent, undecodable or not
 /// under P-256; [`LeafMapError::ContextLeafCount`] when the tree does not
 /// hold exactly one `#host` leaf. Nothing is then written.
-pub fn install_leaf_map(
-    group: &mut ScpMlsGroup,
+///
+/// Crate-private: outside this crate a tree is installed only through
+/// [`crate::tree_install::install_tree`], whose Welcome variants compare
+/// the recorded positions with the log before this map is written. A call
+/// from outside does not compile:
+///
+/// ```compile_fail,E0603
+/// use scp_mls::leaf_map_store::install_leaf_map;
+/// ```
+pub(crate) fn install_leaf_map(
+    group: &ScpMlsGroup,
     positions: &KeyPositions,
 ) -> Result<(), LeafMapError> {
     check_positions_hash(group.inner()?.extensions(), positions.hash())?;

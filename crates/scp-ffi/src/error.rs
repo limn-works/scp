@@ -642,8 +642,9 @@ impl From<scp_core::crypto::mls::error::MlsError> for ScpPyError {
             }
             E::AttestationSign(_) => codes::CRYPTO_4070,
             E::OwnLeafNotAttested => codes::CRYPTO_4071,
-            E::TreeKey(_) => codes::CRYPTO_4072,
+            E::TreeKey(error) => scp_core::error_codes::tree_key_error_code(error),
             E::LeafMap(_) => codes::CRYPTO_4073,
+            E::TreeInstall(error) => error.code(),
             _ => codes::CRYPTO_4001,
         };
         Self::CryptoError {
@@ -1940,6 +1941,41 @@ mod tests {
                 other => panic!("expected ScpPyError::CryptoError, got {other:?}"),
             };
             assert_eq!(code, "SCP-CRYPTO-4073", "{shown}");
+        }
+    }
+
+    /// Every refused tree install, one value of each `TreeInstallError`
+    /// variant, reports `SCP-CRYPTO-4075` (spec 09 §9.7.1, "a member that
+    /// installs a tree it did not build"), not the generic `SCP-CRYPTO-4001`.
+    #[test]
+    fn tree_install_error_maps_to_crypto_4075() {
+        use scp_core::context::key_positions::InstallRefusal;
+        use scp_core::crypto::mls::error::MlsError;
+        use scp_core::crypto::mls::leaf_checks::LeafCheckError;
+        use scp_core::crypto::mls::leaf_map_store::LeafMapError;
+        use scp_core::crypto::mls::tree_install::TreeInstallError;
+        let variants = [
+            TreeInstallError::Positions(InstallRefusal::HashMismatch),
+            TreeInstallError::LeafCheck {
+                leaf_index: 1,
+                error: LeafCheckError::SignatureInvalid,
+            },
+            TreeInstallError::LeafMap(LeafMapError::NoContextParams),
+        ];
+        for error in variants {
+            // A variant added to `TreeInstallError` fails this match, so the
+            // list above names every one.
+            match &error {
+                TreeInstallError::Positions(_)
+                | TreeInstallError::LeafCheck { .. }
+                | TreeInstallError::LeafMap(_) => {}
+            }
+            let shown = error.to_string();
+            let code = match ScpPyError::from(MlsError::TreeInstall(error)) {
+                ScpPyError::CryptoError { code, .. } => code,
+                other => panic!("expected ScpPyError::CryptoError, got {other:?}"),
+            };
+            assert_eq!(code, "SCP-CRYPTO-4075", "{shown}");
         }
     }
 }

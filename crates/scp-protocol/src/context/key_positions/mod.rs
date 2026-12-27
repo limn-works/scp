@@ -31,6 +31,11 @@
 //! functions, fills the two [`EpochTree`]s and the [`LeafOwner`]s a received
 //! Commit needs, and calls the committer on the sender side is SCP-406.
 //!
+//! A member that installs a tree it did not build decodes the recorded
+//! positions ([`RecordedPositions`]) and builds its own with
+//! [`KeyPositions::install`], from chains nodes served and the branch
+//! frames the group state carries ([`ContestedBranches`]).
+//!
 //! Every leaf check reads the positions and a leaf's attested key
 //! ([`AttestedKey`]), which SCP-405 decodes from the `0xFF03` body:
 //! [`KeyPositions::leaf_standing`] gives a leaf's standing (§9.7.1,
@@ -39,9 +44,11 @@
 mod advance;
 mod apply;
 mod authority;
+mod branches;
 mod classes;
 mod entry;
 mod error;
+mod install;
 mod merge;
 mod own_device;
 mod position;
@@ -62,6 +69,9 @@ pub use authority::{
     AuthorityInput, CommitSender, ProposalByReference, ProposalKind, ProposalSender,
     check_authority, signer_leaf_is_current,
 };
+pub use branches::{
+    ContestedBranches, ContestedBranchesError, ContestedEntry, MAX_CONTESTED_BRANCHES,
+};
 pub use classes::{
     CommitClassError, CommitContents, Forbidden, GROUP_CONTEXT_EXTENSIONS_PER_COMMIT,
 };
@@ -71,6 +81,10 @@ pub use entry::{
 pub use error::{
     AdvanceDecodeError, AdvanceTooLarge, AuthorityError, EpochTreeError, IntegerField,
     KeyAdvanceError, KeyMergeError, LeafEntryError, OwnDeviceError, ReseatError, SeatError,
+};
+pub use install::{
+    InstallOutcome, InstallRefusal, PositionBasis, PositionField, PositionInstall,
+    RecordedPositions,
 };
 pub use own_device::{OwnDeviceCommit, check_own_device_commit};
 pub use position::{KeyPosition, PositionShape, RecoveredAt, Reseat};
@@ -332,6 +346,25 @@ impl KeyPositions {
     #[must_use]
     pub fn hash(&self) -> [u8; 32] {
         Sha256::digest(self.canonical_form()).into()
+    }
+
+    /// The RFC 8785 `positions` form [`Self::hash`] hashes
+    /// (`05-contexts.md` §5.13.3, "Key positions"): the bytes a baseline's
+    /// `key_positions` field carries, which [`RecordedPositions::decode`]
+    /// reads.
+    #[must_use]
+    pub fn positions_form(&self) -> Vec<u8> {
+        self.canonical_form().into_bytes()
+    }
+
+    /// The head digest of each chain kept for `identifier`'s position, in
+    /// the tips' order; `None` when no position is recorded or its bytes
+    /// are deleted. A test reads which branches a member still keeps.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn kept_chain_heads(&self, identifier: &Identifier) -> Option<Vec<[u8; 32]>> {
+        let chains = self.entries.get(&identifier.to_string())?.chains.as_ref()?;
+        Some(chains.iter().map(|chain| chain.head_digest()).collect())
     }
 
     /// The RFC 8785 form of the array of every position's element, in

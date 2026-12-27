@@ -3636,7 +3636,7 @@ def emit_largest_key_position_recorded(payloads: list[bytes]) -> None:
     emit("vector_80.largest_leaves_14_len", len(over))
 
 
-def emit_key_positions() -> None:
+def emit_key_positions() -> dict:
     section("§25.23 Vector 80 key positions, KeyHistoryAdvance bodies, KeyPositionRecorded")
     identifier = INCEPTION_IDENTIFIER
     identifier_text = scp_text_form(identifier)
@@ -3778,6 +3778,42 @@ def emit_key_positions() -> None:
         "vector_80.key_positions_hash_resolved",
         key_positions_hash([resolved, linear, unheld]),
     )
+    return {
+        "identifier_text": identifier_text,
+        "branches": sorted([(d53, frame53), (d54, frame54)]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# §25.39 Vector 150: a join bundle's `contested_branches` (`05-contexts.md`
+# §5.12.3.1): Vector 80's Contested position, whose two branches are one frame
+# each from the fork point at Vector 41's inception.
+# ---------------------------------------------------------------------------
+
+
+def contested_branches(positions: list[tuple[str, list[list[bytes]]]]) -> bytes:
+    """For each Contested position, in the order `positions` lists them,
+    BE32(len(identifier)) || identifier, BE32(b), and each branch as BE32(f)
+    and f length-prefixed key-event frames; empty when none is Contested."""
+    out = b""
+    for identifier_text, branches in positions:
+        assert branches and all(branches)
+        out += var_field(identifier_text) + u32(len(branches))
+        for frames in branches:
+            out += u32(len(frames)) + b"".join(var_field(frame) for frame in frames)
+    return out
+
+
+def emit_contested_branches(key_positions: dict) -> None:
+    section("§25.39 Vector 150 Contested branch frames")
+    branches = [[frame] for _, frame in key_positions["branches"]]
+    field = contested_branches([(key_positions["identifier_text"], branches)])
+    assert contested_branches([]) == b""
+    for index, (digest, _) in enumerate(key_positions["branches"]):
+        emit_hex(f"vector_150.branch_{index}_head", digest)
+    emit("vector_150.contested_branches_len", len(field))
+    emit_hex("vector_150.contested_branches", field)
+    emit_hex("vector_150.contested_branches_sha256", sha256(field))
 
 
 # --- §25.34 Vector 83: the custody-reachability probe ---
@@ -6536,7 +6572,7 @@ def main() -> int:
     emit_challenge_vectors()
     emit_participation_seed()
     emit_push_signing_bytes()
-    emit_key_positions()
+    key_positions = emit_key_positions()
     emit_custody_probe()
     emit_device_attestation()
     emit_context_leaf_commits()
@@ -6548,6 +6584,7 @@ def main() -> int:
     emit_head_route_records(close)
     emit_context_records(close)
     emit_join_bundle_parts(close)
+    emit_contested_branches(key_positions)
     emit_submissions()
     emit_answers_and_address_records()
     emit_reattestation_and_drop_proof()

@@ -95,6 +95,7 @@ pub mod lifetime;
 pub mod provider;
 pub mod ratchet;
 pub mod snapshot;
+pub mod tree_install;
 pub mod wire;
 pub mod wrapping_extension;
 
@@ -161,6 +162,9 @@ pub use openmls_basic_credential::SignatureKeyPair;
 // public signature (serde reaches them through the free fns / methods, which does
 // not need `pub`). Only the round-trip entry points are public API.
 pub use snapshot::{restore_pending_join, serialize_pending_join};
+pub use tree_install::{
+    TreeInstall, TreeInstallError, TreeInstallOutcome, TreeInstallRefusal, held_tips, install_tree,
+};
 pub use wrapping_extension::{
     SCP_WRAPPING_KEY_EXTENSION_TYPE, extract_member_wrapping_key, extract_own_wrapping_key,
     extract_wrapping_key, find_leaf_index_by_did, leaf_node_params_with_wrapping_key,

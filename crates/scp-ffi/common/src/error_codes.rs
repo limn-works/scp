@@ -1017,7 +1017,10 @@ pub const CRYPTO_4071: &str = "SCP-CRYPTO-4071";
 /// major version is not this implementation's (`VersionIncompatible`).
 ///
 /// Maps from `MlsError::TreeKey`.
-pub const CRYPTO_4072: &str = "SCP-CRYPTO-4072";
+///
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const CRYPTO_4072: &str = scp_protocol::error_codes::CRYPTO_4072;
 /// A leaf map could not be built, read or written, or the merge it rides
 /// failed (spec 09 §9.7.1, "The leaf map"); the group is unchanged.
 ///
@@ -1028,7 +1031,10 @@ pub const CRYPTO_4072: &str = "SCP-CRYPTO-4072";
 /// the caller. One after it loses the Commit to the group, which then
 /// recovers the epoch through Welcome-based fast-forward or a group state
 /// reset (spec 23 §23.4.1 source 3, §23.5). Maps from `MlsError::LeafMap`.
-pub const CRYPTO_4073: &str = "SCP-CRYPTO-4073";
+///
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const CRYPTO_4073: &str = scp_protocol::error_codes::CRYPTO_4073;
 /// A signature was rejected under a class arm that reads the signer's key
 /// state (spec 09 §9.7.1).
 ///
@@ -1044,7 +1050,26 @@ pub const CRYPTO_4073: &str = "SCP-CRYPTO-4073";
 ///
 /// Maps from `ContextError::ClassArm` and from
 /// `TrustError::ChallengeRequestClassArm`.
-pub const CRYPTO_4074: &str = "SCP-CRYPTO-4074";
+///
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const CRYPTO_4074: &str = scp_protocol::error_codes::CRYPTO_4074;
+/// A member refused to install a tree it did not build (spec 09 §9.7.1, "a
+/// member that installs a tree it did not build").
+///
+/// The cause is one `TreeInstallError` variant: the recorded key positions
+/// were refused (`Positions`: a `key_positions_hash` mismatch, a held chain
+/// no node served by the Welcome's TTL end, a chain or a Contested branch
+/// that fails verification, a ranking or structure the chains do not
+/// reproduce), a leaf other than the installer's own fails a key-state-free
+/// check (`LeafCheck`), or the tree gives the positions no leaf map
+/// (`LeafMap`). The Welcome's group state is deleted.
+///
+/// Maps from `MlsError::TreeInstall`.
+///
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const CRYPTO_4075: &str = scp_protocol::error_codes::CRYPTO_4075;
 
 // -------------------------------------------------------------------------
 // Transport (SCP-TRANS- 5000--5999)

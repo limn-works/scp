@@ -2,13 +2,15 @@
 //! §5.16.6 a running context delivers to a joiner after it finalizes the
 //! joiner's Add, with the context's metadata.
 //!
-//! The bundle is a `MessagePack` map of its thirteen fields in §5.12.3.1's
+//! The bundle is a `MessagePack` map of its fourteen fields in §5.12.3.1's
 //! order (§17.5). Each byte field is a bin holding the record its own codec
 //! reads, and an `Identifier` is its text form (`03-identity.md` §3.1):
 //!
 //! ```text
 //! add_entry              = chain_entry ‖ BE32(len(item)) ‖ item
 //! founding_confirmations = BE32(c) ‖ c × founding_confirmation (160)
+//! contested_branches     = per Contested position, ascending:
+//!                          BE32(len(id)) ‖ id ‖ BE32(b) ‖ b × (BE32(f) ‖ f × (BE32(len) ‖ frame))
 //! checkpoint_leaves[i]   = BE32(len(leaf)) ‖ leaf ‖ proof
 //! proof                  = BE64(leaf_index) ‖ BE64(tree_size) ‖ BE8(m) ‖ m × hash (32)
 //! ```
@@ -18,7 +20,7 @@
 //! and the bundle's own wire checks (§5.12.3.1 "Wire checks"): `context_id`
 //! and `creator_did` name the carried genesis record's context and creator,
 //! the founding confirmations and `checkpoint_read_bans` ascend with no
-//! repeat, a field the spec's field comments say is empty is empty, and the
+//! repeat, `contested_branches` passes its codec's checks, a field the spec's field comments say is empty is empty, and the
 //! Add's item length passes `MAX_ITEM_BYTES` before any byte of the item is
 //! read. `checkpoint` passes unparsed until the `ContextStateSnapshot` codec
 //! reaches this crate (SCP-337). The checks of §5.16.6, "Checks before
@@ -37,6 +39,7 @@ use super::genesis::{GenesisRecord, GenesisRecordError, MAX_OPERATORS, context_i
 use super::head_route::{FOUNDING_CONFIRMATION_LEN, FoundingConfirmation};
 use super::inclusion_path::{InclusionPath, InclusionPathError};
 use super::join_key::JOIN_KEY_GRANT_LEN;
+use super::key_positions::{ContestedBranches, ContestedBranchesError};
 use super::metadata::{IdentifierText, MetadataSnapshot};
 use super::params::{ContextMode, ContextParamsWireError, GenesisParams};
 use super::record_carrier::{MAX_BUNDLE_CHUNKS, MAX_RECORD_CHUNK_BYTES};
@@ -149,6 +152,10 @@ pub enum JoinBundleError {
     /// before it.
     #[error("checkpoint_read_bans is not in ascending order with no repeat")]
     ReadBansOrder,
+    /// `contested_branches` fails its codec or a wire check of §5.12.3.1,
+    /// "Contested branches".
+    #[error("contested_branches: {0}")]
+    ContestedBranches(ContestedBranchesError),
 }
 
 // ---------------------------------------------------------------------------
@@ -436,6 +443,9 @@ pub struct InvitationBundleConfig {
     pub checkpoint_leaves: Vec<CheckpointLeaf>,
     /// An authors group's full `read_bans` set, ascending; empty otherwise.
     pub checkpoint_read_bans: Vec<Identifier>,
+    /// The branch frames of every Contested position the baseline records,
+    /// each from its fork point to one head; empty when none is Contested.
+    pub contested_branches: ContestedBranches,
     /// The structural and operational metadata.
     pub metadata_snapshot: MetadataSnapshot,
 }
@@ -462,6 +472,7 @@ pub struct InvitationBundle {
     checkpoint: Vec<u8>,
     checkpoint_leaves: Vec<CheckpointLeaf>,
     checkpoint_read_bans: Vec<Identifier>,
+    contested_branches: ContestedBranches,
     metadata_snapshot: MetadataSnapshot,
 }
 
@@ -477,7 +488,7 @@ impl InvitationBundle {
         check_fields(config)
     }
 
-    /// The bundle's `MessagePack` bytes, the map of its thirteen fields in
+    /// The bundle's `MessagePack` bytes, the map of its fourteen fields in
     /// §5.12.3.1's order.
     ///
     /// The bytes are written into one [`Zeroizing`] buffer sized by a
@@ -542,6 +553,8 @@ impl InvitationBundle {
                 .into_iter()
                 .map(|text| text.0)
                 .collect(),
+            contested_branches: ContestedBranches::decode(&wire.contested_branches)
+                .map_err(JoinBundleError::ContestedBranches)?,
             metadata_snapshot: wire.metadata_snapshot,
         })?;
         if *bundle.to_wire_bytes()? != *bytes {
@@ -624,6 +637,13 @@ impl InvitationBundle {
         &self.checkpoint_read_bans
     }
 
+    /// The branch frames of the Contested positions, which a Welcome joiner
+    /// installs those positions from (`09-security-model.md` §9.7.1).
+    #[must_use]
+    pub const fn contested_branches(&self) -> &ContestedBranches {
+        &self.contested_branches
+    }
+
     /// The structural and operational metadata.
     #[must_use]
     pub const fn metadata_snapshot(&self) -> &MetadataSnapshot {
@@ -655,6 +675,7 @@ impl InvitationBundle {
                 .copied()
                 .map(IdentifierText)
                 .collect(),
+            contested_branches: self.contested_branches.encode(),
             metadata_snapshot: self.metadata_snapshot.clone(),
         })
     }
@@ -725,11 +746,12 @@ fn check_fields(config: InvitationBundleConfig) -> Result<InvitationBundle, Join
         checkpoint: config.checkpoint,
         checkpoint_leaves: config.checkpoint_leaves,
         checkpoint_read_bans: config.checkpoint_read_bans,
+        contested_branches: config.contested_branches,
         metadata_snapshot: config.metadata_snapshot,
     })
 }
 
-/// The bundle's `MessagePack` form: its thirteen fields in §5.12.3.1's
+/// The bundle's `MessagePack` form: its fourteen fields in §5.12.3.1's
 /// order, each byte field a bin.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -754,6 +776,8 @@ struct InvitationBundleWire {
     checkpoint: Vec<u8>,
     checkpoint_leaves: Vec<serde_bytes::ByteBuf>,
     checkpoint_read_bans: Vec<IdentifierText>,
+    #[serde(with = "serde_bytes")]
+    contested_branches: Vec<u8>,
     metadata_snapshot: MetadataSnapshot,
 }
 
@@ -776,6 +800,6 @@ impl std::io::Write for ByteCounter {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::context) mod tests;
 #[cfg(test)]
 mod vector_tests;

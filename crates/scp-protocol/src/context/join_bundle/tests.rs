@@ -25,8 +25,8 @@ use crate::context::test_fixtures::{
 };
 use crate::test_kel::TestResult;
 
-/// §5.12.3.1's thirteen field names, in order.
-const BUNDLE_FIELDS: [&str; 13] = [
+/// §5.12.3.1's fourteen field names, in order.
+const BUNDLE_FIELDS: [&str; 14] = [
     "context_id",
     "creator_did",
     "genesis_record",
@@ -39,6 +39,7 @@ const BUNDLE_FIELDS: [&str; 13] = [
     "checkpoint",
     "checkpoint_leaves",
     "checkpoint_read_bans",
+    "contested_branches",
     "metadata_snapshot",
 ];
 
@@ -113,7 +114,7 @@ fn baseline_at_p_add_5() -> TestResult<Vec<u8>> {
 
 /// A bundle with `p_add` 2, so no founding confirmations, a 40-byte
 /// checkpoint, three leaves and no `read_bans`.
-fn config() -> TestResult<InvitationBundleConfig> {
+pub(in crate::context) fn config() -> TestResult<InvitationBundleConfig> {
     let genesis = GenesisRecord::decode(&genesis_bytes()?, c()?)?;
     Ok(InvitationBundleConfig {
         context_id: context_id(&genesis.genesis_hash()),
@@ -128,6 +129,7 @@ fn config() -> TestResult<InvitationBundleConfig> {
         checkpoint: vec![0xc0; 40],
         checkpoint_leaves: vec![leaf(3, 3)?, leaf(4, 4)?, leaf(5, 5)?],
         checkpoint_read_bans: Vec::new(),
+        contested_branches: ContestedBranches::default(),
         metadata_snapshot: MetadataSnapshot {
             structural: vector_111_structural()?,
             operational: OperationalMetadata::default(),
@@ -742,6 +744,110 @@ fn accessors_return_built_fields() -> TestResult {
     assert_eq!(bundle.checkpoint(), config.checkpoint);
     assert_eq!(bundle.checkpoint_leaves(), config.checkpoint_leaves);
     assert_eq!(bundle.checkpoint_read_bans(), config.checkpoint_read_bans);
+    assert_eq!(bundle.contested_branches(), &config.contested_branches);
     assert_eq!(bundle.metadata_snapshot(), &config.metadata_snapshot);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `contested_branches` (§5.12.3.1, "Contested branches"; SCP-403)
+// ---------------------------------------------------------------------------
+
+/// `count` one-event key-event frames, each the head event of a distinct
+/// branch of one identity after event 1, in ascending byte order of their
+/// head digests: the order the field gives one position's branches.
+fn ascending_heads(count: u8) -> TestResult<Vec<Vec<u8>>> {
+    let prefix = crate::test_kel::incept(1, 2, 3)?.rotate(10)?;
+    let mut heads = (0..count)
+        .map(|seed| {
+            let branch = prefix.clone().rotate(seed.wrapping_add(40))?;
+            let last = branch.units().len().saturating_sub(1);
+            let unit = branch.units().get(last).ok_or("an empty log")?;
+            let frame = crate::node::key_events::encode_key_event_frame(
+                &branch.identifier,
+                u64::try_from(last)?,
+                &[unit.as_slice()],
+            )?;
+            Ok((branch.head, frame))
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+    heads.sort();
+    Ok(heads.into_iter().map(|(_, frame)| frame).collect())
+}
+
+/// Two branches of one identifier, in ascending order of their heads, the
+/// second carrying two frames.
+fn branches() -> TestResult<ContestedBranches> {
+    let heads = ascending_heads(3)?;
+    let [f0, f1, f2] = <[Vec<u8>; 3]>::try_from(heads).map_err(|_| "three frames")?;
+    Ok(ContestedBranches::new(vec![(
+        Identifier::from_bytes([0x31; 32]),
+        vec![vec![f0], vec![f2, f1]],
+    )])?)
+}
+
+/// A bundle carrying branch frames round-trips with them, and an empty
+/// field is the empty bin.
+#[test]
+fn bundle_round_trips_with_contested_branches() -> TestResult {
+    let mut config = config()?;
+    config.contested_branches = branches()?;
+    assert_round_trips(config.clone())?;
+    let bytes = InvitationBundle::new(config)?.to_wire_bytes()?;
+    assert_eq!(
+        InvitationBundle::from_wire_bytes(&bytes)?.contested_branches(),
+        &branches()?
+    );
+    let empty = InvitationBundle::new(self::config()?)?.to_wire_bytes()?;
+    let slot = top_map(&empty)?
+        .into_iter()
+        .find(|(key, _)| key.as_str() == Some("contested_branches"))
+        .ok_or("no contested_branches")?;
+    assert_eq!(slot.1, rmpv::Value::Binary(Vec::new()));
+    Ok(())
+}
+
+/// The reader runs the field's wire checks: bytes that end early, and a
+/// branch with no frame, are refused.
+#[test]
+fn reader_refuses_a_malformed_contested_branches() -> TestResult {
+    let bytes = InvitationBundle::new(config()?)?.to_wire_bytes()?;
+    let mut encoded_field = branches()?.encode();
+    let cut = encoded_field.len() - 1;
+    let mut no_frame = Identifier::from_bytes([0x31; 32]).to_string().into_bytes();
+    let mut prefixed = u32::try_from(no_frame.len())?.to_be_bytes().to_vec();
+    prefixed.append(&mut no_frame);
+    prefixed.extend_from_slice(&1u32.to_be_bytes());
+    prefixed.extend_from_slice(&0u32.to_be_bytes());
+    encoded_field.truncate(cut);
+    for (field, expected) in [
+        (encoded_field, None),
+        (
+            prefixed,
+            Some(ContestedBranchesError::EmptyBranch {
+                identifier: Identifier::from_bytes([0x31; 32]),
+            }),
+        ),
+    ] {
+        let mut map = top_map(&bytes)?;
+        let slot = map
+            .iter_mut()
+            .find(|(key, _)| key.as_str() == Some("contested_branches"))
+            .ok_or("no contested_branches")?;
+        slot.1 = rmpv::Value::Binary(field);
+        let refused = InvitationBundle::from_wire_bytes(&encoded(map)?);
+        match expected {
+            Some(error) => assert_eq!(refused, Err(JoinBundleError::ContestedBranches(error))),
+            None => assert!(
+                matches!(
+                    refused,
+                    Err(JoinBundleError::ContestedBranches(
+                        ContestedBranchesError::Truncated { .. }
+                    ))
+                ),
+                "{refused:?}"
+            ),
+        }
+    }
     Ok(())
 }
