@@ -15,6 +15,7 @@ import tempfile
 import threading
 import unittest
 import unittest.mock
+import urllib.error
 import zipfile
 
 import yaml
@@ -157,6 +158,8 @@ class GitHub(http.server.ThreadingHTTPServer):
         self.head = {"ref": "topic/x", "repo": {"full_name": "o/r"}}
         self.tokens_at_storage = []
         self.requests = []
+        self.ranges = True
+        self.parts = []
         self.position = "ahead"
         self.unreadable = "/none"
         if archive:
@@ -189,7 +192,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(500)
         elif self.path.startswith("/storage/"):
             self.server.tokens_at_storage.append(self.headers.get("Authorization"))
-            self.answer(200, self.server.zips[int(self.path.removeprefix("/storage/"))])
+            held = self.server.zips[int(self.path.removeprefix("/storage/"))]
+            asked = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))
+            if asked is None or not self.server.ranges:
+                self.answer(200, held)
+                return
+            first, last = int(asked[1]), min(int(asked[2]), len(held) - 1)
+            self.server.parts.append((first, last))
+            self.answer(206, held[first : last + 1], **{"Content-Range": f"bytes {first}-{last}/{len(held)}"})
         elif match := re.fullmatch(r"/repos/o/r/actions/artifacts/(\d+)/zip", self.path):
             self.answer(302, Location=f"{self.server.url}/storage/{match[1]}")
         elif self.path == "/repos/o/r/pulls/12":
@@ -241,7 +251,45 @@ def run_script(server: GitHub, root: pathlib.Path, *arguments: str, ref: str = "
     )
 
 
+# What `restore --background` tells ./.github/actions/rust-toolchain.
+STARTED = "TOOLCHAIN_RESTORE_STARTED=true\n"
 EMPTY_MAP = {"main": {}, "pull request": {}}
+
+
+class Transfer(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(unittest.mock.patch.object(snapshot, "DOWNLOAD_PART", 100))
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.packed = pathlib.Path(scratch.name, "artifact.zip")
+        self.server = GitHub(None)
+        self.location = f"{self.server.url}/storage/5"
+
+    def test_parts_of_any_size_make_the_whole_file(self):
+        for size in (1, 99, 100, 101, 2050):
+            with self.subTest(size=size):
+                self.server.parts.clear()
+                self.server.zips[5] = os.urandom(size)
+                snapshot.transfer(self.location, self.packed)
+                self.assertEqual(self.packed.read_bytes(), self.server.zips[5])
+                self.assertEqual(len(self.server.parts), -(-size // 100))
+
+    def test_a_server_without_ranges_sends_the_whole_file_once(self):
+        self.server.ranges = False
+        self.server.zips[5] = os.urandom(2050)
+        snapshot.transfer(self.location, self.packed)
+        self.assertEqual(self.packed.read_bytes(), self.server.zips[5])
+        self.assertEqual(self.server.requests, ["/storage/5"])
+
+    def test_a_part_that_fails_fails_the_download(self):
+        self.server.zips[5] = os.urandom(2050)
+        whole = snapshot.ranged
+
+        def one_missing(location, first, last):
+            return whole(location.replace("/storage/5", "/absent") if first == 1000 else location, first, last)
+
+        with unittest.mock.patch.object(snapshot, "ranged", one_missing), self.assertRaises(urllib.error.HTTPError):
+            snapshot.transfer(self.location, self.packed)
 
 
 class Locate(unittest.TestCase):
@@ -542,7 +590,7 @@ class CompleteArchive(unittest.TestCase):
     def test_a_background_restore_leaves_no_third_party_crate_to_compile(self):
         self.script("restore", "--background", "--name", "test-app", "--artifacts", '{"main": {"test-app": 5}}')
         self.assertIn("0 package(s) differ", self.script("finish"))
-        self.assertEqual(self.variables.read_text(), f"CRATE_SNAPSHOT_COMPLETE=true\n{MAIN_HAS_ALL}")
+        self.assertEqual(self.variables.read_text(), f"{STARTED}CRATE_SNAPSHOT_COMPLETE=true\n{MAIN_HAS_ALL}")
         messages = self.cargo("test", "--offline", "-p", "app", "--message-format=json", cwd=self.checkout).stdout
         artifacts = [json.loads(line) for line in messages.splitlines() if '"compiler-artifact"' in line]
         self.assertEqual({a["target"]["name"] for a in artifacts if not a["fresh"]}, {"app"})
@@ -598,7 +646,7 @@ class CompleteArchive(unittest.TestCase):
     def test_an_absent_snapshot_is_not_complete(self):
         self.script("restore", "--background", "--name", "test-app", "--artifacts", "{}")
         self.assertIn("no archive named test-app exists", self.script("finish"))
-        self.assertFalse(self.variables.exists())
+        self.assertEqual(self.variables.read_text(), STARTED)
 
     def test_a_restore_that_never_ends_is_stopped(self):
         sleeper = subprocess.Popen(["sleep", "60"], start_new_session=True)
@@ -670,6 +718,68 @@ class ScriptedLeg(unittest.TestCase):
             self.assertEqual(fresh, {"lib": True, "bin": False})
 
 
+class Toolchain(unittest.TestCase):
+    """A toolchain of one file, archived by a runner and restored by another."""
+
+    NAME = "1.2.3-x86_64-unknown-linux-gnu"
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.base = pathlib.Path(scratch.name).resolve()
+        (self.base / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.2.3"\n')
+        built = self.base / "builder/toolchains" / self.NAME
+        (built / "bin").mkdir(parents=True)
+        (built / "bin/rustc").write_text(f"#!/bin/sh\necho {built}\n")
+        (built / "bin/rustc").chmod(0o755)
+        self.home = self.base / "home"
+        self.archive = self.base / "toolchain.tar.zst"
+        self.variables = self.base / "github_env"
+        self.variables.touch()
+        environment = {
+            "PATH": f"{built / 'bin'}:{os.environ['PATH']}",
+            "RUSTUP_HOME": str(self.home),
+            "RUNNER_OS": "Linux",
+            "RUNNER_ARCH": "X64",
+            "RUNNER_TEMP": str(self.base),
+            "GITHUB_ENV": str(self.variables),
+        }
+        self.enterContext(unittest.mock.patch.dict(os.environ, environment))
+        saved = run_script(GitHub(None), self.base, "save-toolchain", "--archive", str(self.archive))
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.server = GitHub(self.archive)
+
+    def restore(self, artifacts: str) -> str:
+        run_script(self.server, self.base, "restore", "--background", "--name", "leg", "--artifacts", artifacts)
+        return run_script(self.server, self.base, "finish-toolchain").stdout
+
+    def installed(self) -> list[str]:
+        return sorted(path.relative_to(self.home).as_posix() for path in self.home.rglob("*") if path.is_file())
+
+    def test_the_archive_of_the_pin_becomes_an_installed_toolchain(self):
+        self.assertIn(f"{self.NAME}: downloaded in", self.restore('{"main": {"toolchain-1.2.3-Linux-X64": 5}}'))
+        self.assertEqual(self.installed(), [f"toolchains/{self.NAME}/bin/rustc"])
+        self.assertTrue(os.access(self.home / self.installed()[0], os.X_OK))
+        self.assertIn(STARTED, self.variables.read_text())
+
+    def test_no_archive_but_mains_own_of_the_same_pin_and_system_is_used(self):
+        for artifacts in (
+            '{"main": {"toolchain-1.2.4-Linux-X64": 5}}',
+            '{"main": {"toolchain-1.2.3-macOS-ARM64": 5}}',
+            '{"pull request": {"toolchain-1.2.3-Linux-X64": 5}}',
+        ):
+            with self.subTest(artifacts=artifacts):
+                self.assertIn("no archive named toolchain-1.2.3-Linux-X64", self.restore(artifacts))
+                self.assertFalse(self.home.exists())
+
+    def test_a_cut_archive_leaves_no_toolchain(self):
+        whole = self.archive.read_bytes()
+        self.archive.write_bytes(whole[: len(whole) // 2])
+        self.server.hold(5, self.archive)
+        self.assertIn("::warning::rustup installs", self.restore('{"main": {"toolchain-1.2.3-Linux-X64": 5}}'))
+        self.assertEqual(self.installed(), [])
+
+
 class Workflows(unittest.TestCase):
     """crate-snapshot.yml names legs that ci.yml has, on the runner and cache group each uses."""
 
@@ -680,6 +790,7 @@ class Workflows(unittest.TestCase):
         cls.rows = [
             {"os": job["runs-on"], "group": None, "name": job_id} | row
             for job_id, job in cls.writer["jobs"].items()
+            if job_id != "toolchain"
             for row in job.get("strategy", {"matrix": {"include": [{}]}})["matrix"]["include"]
         ]
 

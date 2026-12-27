@@ -42,6 +42,12 @@ env:
   # rejects a missing workflow-level key and any job-level or step-level one, in this
   # file and in compile-timings.yml.
   CARGO_PROFILE_DEV_DEBUG: "0"
+  # rustc threads for our own crates. ./.github/actions/rust-toolchain reads it, and
+  # rustc-threads.pl beside that action states what it does and why. No workflow that
+  # builds a published artifact sets it. crate-snapshot.yml and cache-warm.yml set it too.
+  CI_RUSTC_THREADS: "4"
+  # bindings/typescript-wasm/scripts/build-wasm.ts reads it and states what it saves.
+  SCP_WASM_OPT_LEVEL: "-O1"
   # rustup installs nothing on first use, so a cargo or rustc call that no
   # `./.github/actions/rust-toolchain` step covers fails with "toolchain '1.98.0' is not
   # installed" in place of a one-attempt download of every target and component
@@ -864,9 +870,14 @@ jobs:
   fail-closed-pre-rotation:
     needs: [changes, crate-snapshots]
     if: github.event_name != 'push' && needs.changes.outputs.code == 'true'
-    name: Fail-closed pre-rotation (SCP-IDENT-1059)
+    name: Fail-closed pre-rotation (SCP-IDENT-1059, ${{ matrix.leg }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Two builds share no crate of ours under one feature set, and one leg ran both in 98 s.
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ["node", "identity"]
     permissions:
       contents: read
       # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
@@ -894,6 +905,7 @@ jobs:
           save-if: false
       - uses: ./.github/actions/cargo-fetch
       - name: scp-node self-host create paths fail closed
+        if: matrix.leg == 'node'
         # nextest, not `cargo test`, because `cargo test <filter>` exits 0 when
         # its filter selects no test. Every test this filter selects (each
         # `pre_rotation_severance` test in crates/scp-node/src/lib.rs and
@@ -906,6 +918,7 @@ jobs:
         # This lane now reports such a loss instead of hiding it.
         run: cargo nextest run --no-tests=fail -p scp-node --lib -E 'test(pre_rotation_severance)'
       - name: scp-node shipped binary refuses --ephemeral before --health
+        if: matrix.leg == 'node'
         # The test spawns the shipped `scp-node` binary and asserts that `main`
         # calls `unavailable_mode` before the `--health` probe. It carries
         # `#[cfg(not(feature = "testing"))]`, and every other lane builds
@@ -918,6 +931,7 @@ jobs:
         # disappearing turns its own step red.
         run: cargo nextest run --no-tests=fail -p scp-node --test run_mode_selection -E 'test(shipped_build_refuses_ephemeral_before_the_health_probe)'
       - name: scp-identity create paths fail closed
+        if: matrix.leg == 'identity'
         # Three manifests turn `scp-identity/testing` on, each in its own
         # `[dev-dependencies]`: crates/scp-testing/Cargo.toml,
         # crates/scp-ffi/common/Cargo.toml and crates/scp-transport/Cargo.toml.
@@ -933,6 +947,7 @@ jobs:
         # with a lane whose build turns `testing` back on.
         run: cargo nextest run --no-tests=fail -p scp-identity --lib -E 'test(fails_closed_without_independent_substrate)'
       - name: scp-identity doctests in the shipped feature set
+        if: matrix.leg == 'identity'
         # The `with_pointer` doctest in crates/scp-identity/src/network/mod.rs
         # is `compile_fail,E0599` without `testing` and compiles with it. The
         # workspace doctest lane builds scp-identity with `testing` on (the
@@ -1913,25 +1928,18 @@ jobs:
   # writes its own rust-cache group (the group listing at the top of this file
   # names all three), and only `main` writes.
   #
-  # ── Why the per-package commands run on three legs, or on one ───────────────
+  # ── Why the per-package commands run on twelve legs ─────────────────────────
   #
-  # Run 37961866885 put the `packages` leg at 315 s: 38 s of cache restore, then
-  # its seven commands one after another at 44.7, 40.5, 30.7, 41.1, 40.5, 40.2
-  # and 32.7 s. A pull request and a merge-queue run split them over three legs,
-  # by the feature family each command lints: `packages-network` (the optional
-  # transports of scp-transport and scp-node, about 85 s of cargo time),
-  # `packages-platform` (scp-platform's Apple and sync modules and scp-testing's
-  # sync and combined tests, about 72 s), and `packages-blob` (the PostgreSQL and
-  # S3 backends, about 113 s, since joined by the local-cache and combined
-  # stores). A push to `main` runs one leg, `packages`, which runs every command
-  # of the three, so the `clippy-packages` entry it alone writes holds every
-  # feature resolution the three legs restore it for.
+  # Each command resolves its own feature set, so none reuses the crates of ours another
+  # one checked, and a change to scp-protocol makes each check about 23 of them. In
+  # merge-queue run 52180079144 the six legs that ran two or three commands each spent 40
+  # to 68 s on every one and ended at 126 to 231 s. A leg now runs one command, or two that
+  # differ in one crate. cache-warm.yml's `clippy-packages` job writes the entry they all
+  # restore by running every command.
   #
-  # Each command stays literal in one step, and that step's `if:` names the legs
-  # that run it: `packages` and exactly one of the three. Check `leg-commands` in
-  # scripts/tests/ci-gate/ci_gate_selftest.py fails when the commands one event's
-  # legs run differ from the commands this job ran as one leg, or when a command
-  # runs on two legs of one event.
+  # Each command stays literal in one step, and that step's `if:` names the one leg that
+  # runs it. Check `leg-commands` in scripts/tests/ci-gate/ci_gate_selftest.py fails when
+  # the commands the legs run differ from the pinned list, or when two legs run one.
   rust-clippy:
     needs: [changes, crate-snapshots]
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
@@ -1945,7 +1953,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: ["workspace", "examples", "packages-network", "packages-platform", "packages-blob", "packages-push", "packages-cloud", "packages-node-lib"]
+        leg: ["workspace", "examples", "packages-network", "packages-node-network", "packages-platform", "packages-testing", "packages-runtime-core", "packages-blob", "packages-push", "packages-storage", "packages-cloud", "packages-relay-cloud", "packages-node-lib", "packages-node-lib-tests"]
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -2000,11 +2008,10 @@ jobs:
         with:
           shared-key: clippy-examples
           save-if: false
-      # Writes the `clippy-packages` group: each `-p` command below resolves features
-      # over one package's subgraph under the features it names. Only the push leg
-      # `packages` writes it; the six pull-request legs restore it.
+      # Restores the `clippy-packages` group, which cache-warm.yml writes: each `-p` command below resolves features
+      # over one package's subgraph under the features it names.
       - uses: ./.github/actions/rust-cache
-        if: matrix.leg == 'packages-network' || matrix.leg == 'packages-platform' || matrix.leg == 'packages-blob' || matrix.leg == 'packages-push' || matrix.leg == 'packages-cloud' || matrix.leg == 'packages-node-lib'
+        if: matrix.leg == 'packages-network' || matrix.leg == 'packages-node-network' || matrix.leg == 'packages-platform' || matrix.leg == 'packages-testing' || matrix.leg == 'packages-runtime-core' || matrix.leg == 'packages-blob' || matrix.leg == 'packages-push' || matrix.leg == 'packages-storage' || matrix.leg == 'packages-cloud' || matrix.leg == 'packages-relay-cloud' || matrix.leg == 'packages-node-lib' || matrix.leg == 'packages-node-lib-tests'
         with:
           shared-key: clippy-packages
           save-if: false
@@ -2051,34 +2058,44 @@ jobs:
           # the listeners' store-site wake tests also need `testing`.
           cargo clippy -p scp-transport --features quic,http3,udp,coap,nostr,webrtc,push-store --all-targets -- -D warnings
           cargo clippy -p scp-transport --features quic,http3,udp,push-store,testing --all-targets -- -D warnings
+      - name: Run clippy over scp-node's optional network transports
+        if: matrix.leg == 'packages-node-network'
+        run: |
+          PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # Job rust-test-optional-features also runs code behind four more
           # feature sets that no other command of this job activates: scp-node's quic test
           # files and its http3/udp well_known arms (linted here), scp-platform's
           # `apple` SQLCipher adapter and `sync` storage module, and scp-testing's
-          # persistence_advanced tests (both linted by the next step). That job
+          # persistence_advanced tests (each linted by a step below). That job
           # denies no warnings, so these commands are the only lint those builds get.
           # scp-node's `coap` well_known arm and `upnp` port mapping compile only
           # under their own features, so this command enables them as well.
           cargo clippy -p scp-node --features quic,http3,udp,coap,upnp,testing --all-targets -- -D warnings
-      - name: Run clippy over the platform and scp-testing feature sets
+      - name: Run clippy over scp-platform's feature set
         if: matrix.leg == 'packages-platform'
         run: |
           PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          # The previous step's comment says why these two feature sets need a lint
-          # of their own.
+          # The step above says why this feature set and scp-testing's need a lint of
+          # their own.
           cargo clippy -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing --all-targets -- -D warnings
+      - name: Run clippy over scp-testing's sync and combined features
+        if: matrix.leg == 'packages-testing'
+        run: |
+          PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           cargo clippy -p scp-testing --features sync,combined --all-targets -- -D warnings
+      - name: Run clippy over scp-runtime-core's context store
+        if: matrix.leg == 'packages-runtime-core'
+        run: |
+          PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # `context-store` compiles scp-runtime-core's sealed context store and its
           # context host. This step lints the crate with only its own
           # `context-store` and `testing` features, so a dependency that only
           # another crate's feature enables fails here.
           cargo clippy -p scp-runtime-core --features context-store,testing --all-targets -- -D warnings
-      # The next four steps held one step of nine commands on one leg, which ran
-      # 365 to 405 s and was the second-slowest job of every Rust run. Each
-      # command now runs on one of four legs, so the slowest leg runs about 130 s;
-      # a push still runs all nine on its one `packages` leg, which writes the
-      # `clippy-packages` entry every leg restores.
       - name: Run clippy over the optional storage backends
         if: matrix.leg == 'packages-blob'
         run: |
@@ -2107,6 +2124,11 @@ jobs:
           # with and without its `testing`-only in-memory arm.
           cargo clippy -p scp-transport --features push-store --all-targets -- -D warnings
           cargo clippy -p scp-transport --features push-store,testing --all-targets -- -D warnings
+      - name: Run clippy over the other optional scp-transport features
+        if: matrix.leg == 'packages-storage'
+        run: |
+          PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # The `local-cache` blob cache, the `combined` SQLCipher store, the
           # `relay-persistence` store and the `upnp` port mappers compile only
           # under their own features, which no other clippy command enables;
@@ -2128,6 +2150,11 @@ jobs:
           # `cloud-blobs` would compile the backends for scp-relay even when
           # scp-relay's own `cloud-blobs` no longer enables them.
           cargo clippy -p scp-node --features cloud-blobs,testing --all-targets -- -D warnings
+      - name: Run clippy over scp-relay's cloud-blobs build
+        if: matrix.leg == 'packages-relay-cloud'
+        run: |
+          PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           cargo clippy -p scp-relay --features cloud-blobs --all-targets -- -D warnings
       - name: Run clippy over scp-node without node-bin
         if: matrix.leg == 'packages-node-lib'
@@ -2138,8 +2165,14 @@ jobs:
           # build each FFI bridge and scp-testing resolves through their
           # `default-features = false` edge: no Prometheus exporter, no startup
           # utilities, no redb backend, and no binary. Every other command here
-          # leaves `node-bin` on, so only these two lint the library without it.
+          # leaves `node-bin` on, so only this one and the next step's lint the library
+          # without it.
           cargo clippy -p scp-node --no-default-features --lib -- -D warnings
+      - name: Run clippy over scp-node's tests without node-bin
+        if: matrix.leg == 'packages-node-lib-tests'
+        run: |
+          PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           cargo clippy -p scp-node --no-default-features --features testing --all-targets -- -D warnings
       # Runs scripts/check-examples-compile.sh against throwaway one- and two-crate
       # workspaces, each carrying a defect the gate must reject or a layout it must accept.
@@ -2492,7 +2525,7 @@ jobs:
   #
   # The other two groups later split in two for the same reason: their feature sets share
   # no compiled SCP crate, and one leg spent 215 s and the other 229 s on them in a row.
-  # `node-transport` runs the quic and http3 sets, `node-relay` both binaries'
+  # `node-quic` runs the quic set, `node-http3` the http3 sets, `node-relay` both binaries'
   # `cloud-blobs` sets and `platform` the scp-platform runs. The scp-testing commands
   # have three groups, because one leg compiled for 61, 42 and 71 s in a row:
   # `testing-sync` the `sync,combined` runs, `testing-sqlite` the `sqlite` runs and
@@ -2528,7 +2561,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: ["transport-local", "transport-network", "transport-push", "transport-wake", "transport-blob", "node-transport", "node-relay", "platform", "testing-sync", "testing-sqlite", "testing-lib"]
+        group: ["transport-local", "transport-network", "transport-push", "transport-wake", "transport-blob", "node-quic", "node-http3", "node-relay", "platform", "testing-sync", "testing-sqlite", "testing-lib"]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -2677,8 +2710,8 @@ jobs:
           cargo nextest run --no-tests=fail -p scp-transport --features sqlite-blob,redb-blob,postgres-blob,s3-blob,startup --lib -E 'test(/^native::s3_blob::tests::/)'
           # The §17.11 conformance suite, applied to each live backend.
           cargo nextest run --no-tests=fail -p scp-transport --features sqlite-blob,redb-blob,postgres-blob,s3-blob,startup --test postgres_blob_conformance --test s3_blob_conformance
-      - name: Run the node's QUIC, HTTP/3 and UDP tests
-        if: matrix.group == 'node-transport'
+      - name: Run the node's QUIC tests
+        if: matrix.group == 'node-quic'
         run: |
           LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -2691,6 +2724,11 @@ jobs:
           # this lane.
           cargo nextest run --no-tests=fail -p scp-node --features quic,testing --test quic_listener
           cargo nextest run --no-tests=fail -p scp-node --features quic,testing --test quic_cross_transport
+      - name: Run the node's HTTP/3 and UDP tests
+        if: matrix.group == 'node-http3'
+        run: |
+          LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # scp-node's well_known module asserts its advertised-transport
           # list twice per transport: once for a feature-off arm and once for a
           # feature-on arm. --workspace activates neither http3 nor udp, so only
@@ -6615,6 +6653,9 @@ jobs:
       - name: Fetch crates, then take cargo offline
         id: cargo-fetch
         uses: ./.github/actions/cargo-fetch
+        with:
+          # The build below mounts the cargo home read-only, so it cannot unpack a package.
+          unpack: all
       - name: Pull the manylinux image
         uses: ./.github/actions/pull-image
         with:
