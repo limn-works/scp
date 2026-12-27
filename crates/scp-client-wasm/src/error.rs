@@ -22,6 +22,7 @@
 
 use scp_client::ClientError;
 use scp_mls::MlsError;
+use scp_protocol::error_codes::classify_event_log_error;
 use wasm_bindgen::JsValue;
 
 /// The code emitted for a browser-participant wire/input (de)serialization or
@@ -56,7 +57,11 @@ pub(crate) const WASM_INPUT_VALIDATION_CODE: &str = "SCP-VALID-7028";
 /// cross-surface overload — so `ContextAlreadyExists` took a fresh browser-owned
 /// number instead.) This crate cannot import the native registry (the ADR-057
 /// wasm/tokio fence), so these literals are hand-written and kept in agreement
-/// with the ledger by the exhaustive allowlist test below. The numbers are part
+/// with the ledger by the exhaustive allowlist test below. An event-log
+/// failure is not browser-owned: [`ClientError::EventLog`] takes the code the
+/// native bridges report for its variant, from
+/// [`classify_event_log_error`], which `scp-protocol` holds so that both
+/// sides of the fence read one mapping. The numbers are part
 /// of the public JS error contract — never silently renumber; a change must move
 /// the ledger row first (after re-running the cross-surface union check).
 ///
@@ -102,9 +107,11 @@ pub const fn error_code(err: &ClientError) -> &'static str {
         // CRYPTO-4010 ("MLS group create error"), whose narrower meaning this
         // catch-all does not share (see the registered-codes table in sdk-common.md).
         ClientError::Mls(_) => "SCP-CRYPTO-4041",
-        // Sender-key (§9.16) and event-log are the other browser crypto layers.
+        // Sender-key (§9.16) is the other browser crypto layer.
         ClientError::SenderKey(_) => "SCP-CRYPTO-4020",
-        ClientError::EventLog(_) => "SCP-CRYPTO-4030",
+        // An event-log failure takes the code the three native bridges report
+        // for its `EventLogError` variant, from the one mapping they share.
+        ClientError::EventLog(e) => classify_event_log_error(e).code(),
         // Wire (de)serialization of MLS objects is a validation failure on
         // attacker-suppliable bytes. Browser-owned VALID code (7028), free across
         // all five surfaces. The wasm free-function input validators
@@ -234,7 +241,9 @@ mod tests {
             ClientError::ClassArm(_) => "SCP-CRYPTO-4074",
             ClientError::Mls(_) => "SCP-CRYPTO-4041",
             ClientError::SenderKey(_) => "SCP-CRYPTO-4020",
-            ClientError::EventLog(_) => "SCP-CRYPTO-4030",
+            // The bridges' code for the variant, which
+            // `event_log_errors_take_the_bridges_code_per_variant` pins.
+            ClientError::EventLog(e) => classify_event_log_error(e).code(),
             ClientError::Codec(_) => "SCP-VALID-7028",
             ClientError::UnknownContext(_) => "SCP-CTX-2082",
             ClientError::ContextAlreadyExists(_) => "SCP-CTX-2083",
@@ -626,6 +635,76 @@ mod tests {
             error_code(&ClientError::Mls(MlsError::OwnLeafNotAttested)),
             "SCP-CRYPTO-4071"
         );
+    }
+
+    /// Each `EventLogError` variant reports the code the three native bridges
+    /// report for it (`scp_protocol::error_codes::classify_event_log_error`),
+    /// never the generic `SCP-CRYPTO-4030` the browser client once gave every
+    /// event-log failure.
+    #[test]
+    fn event_log_errors_take_the_bridges_code_per_variant() {
+        use scp_crypto::{CustodyFailure, CustodyFailureKind};
+        use scp_event_log::EventLogError;
+        let cases = [
+            (
+                EventLogError::PrevHashMismatch { sequence: 3 },
+                "SCP-VALID-7020",
+            ),
+            (
+                EventLogError::InvalidSignature {
+                    sequence: 3,
+                    reason: "bad".to_owned(),
+                },
+                "SCP-VALID-7020",
+            ),
+            (
+                EventLogError::SerializationFailed("cbor".to_owned()),
+                "SCP-CTX-2001",
+            ),
+            (
+                EventLogError::SequenceMismatch {
+                    expected: 1,
+                    actual: 2,
+                },
+                "SCP-VALID-7020",
+            ),
+            (
+                EventLogError::LeafIndexOutOfBounds { index: 9, count: 1 },
+                "SCP-VALID-7022",
+            ),
+            (EventLogError::EmptyLog, "SCP-CTX-2151"),
+            (EventLogError::AbsenceProofForPresentEvent, "SCP-CTX-2150"),
+            (
+                EventLogError::Custody(CustodyFailure {
+                    kind: CustodyFailureKind::TimedOut,
+                    detail: "sign".to_owned(),
+                }),
+                "SCP-CRYPTO-4062",
+            ),
+            (
+                EventLogError::ChunksBilledMismatch {
+                    recorded: 2,
+                    reference: 1,
+                },
+                "SCP-VALID-7020",
+            ),
+        ];
+        for (e, code) in cases {
+            // A new variant fails to compile here until it gets a row.
+            match &e {
+                EventLogError::PrevHashMismatch { .. }
+                | EventLogError::InvalidSignature { .. }
+                | EventLogError::SerializationFailed(_)
+                | EventLogError::SequenceMismatch { .. }
+                | EventLogError::LeafIndexOutOfBounds { .. }
+                | EventLogError::EmptyLog
+                | EventLogError::AbsenceProofForPresentEvent
+                | EventLogError::Custody(_)
+                | EventLogError::ChunksBilledMismatch { .. } => {}
+            }
+            let shown = format!("{e:?}");
+            assert_eq!(error_code(&ClientError::EventLog(e)), code, "{shown}");
+        }
     }
 
     #[test]

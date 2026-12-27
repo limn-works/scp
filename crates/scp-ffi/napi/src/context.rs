@@ -384,7 +384,7 @@ async fn derive_context_pseudonym_required(
 }
 
 /// The error a failed custody pseudonym derivation surfaces as, coded by
-/// [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code)
+/// [`custody_failure_code`](scp_core::error_codes::custody_failure_code)
 /// of its [`CustodyFailure`](scp_crypto::CustodyFailure). A key destroyed
 /// mid-derivation fails as key-not-found (§9.10.4.A).
 pub(crate) fn pseudonym_derivation_failed(e: &scp_platform::PlatformError) -> ScpNapiError {

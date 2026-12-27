@@ -1304,7 +1304,7 @@ OP_OUTLET_CAPABILITY_PARSE = OpSpec(
 #    log holds. Every bridge must refuse the claim with SCP-CTX-2150, the
 #    code the native registry (`CTX_2150`) defines as an absence claim
 #    refused because the event log holds the claimed hash. Every bridge takes
-#    it from `scp_ffi_common::event_log::classify_event_log_error`.
+#    it from `scp_protocol::error_codes::classify_event_log_error`.
 # ---------------------------------------------------------------------------
 
 

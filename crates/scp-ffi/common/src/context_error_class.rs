@@ -25,7 +25,7 @@ use crate::error_codes as codes;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextErrorClass<'a> {
     /// A key custody failure; the bridge's `custody_failure` constructor picks
-    /// its code ([`codes::custody_failure_code`]).
+    /// its code ([`custody_failure_code`](scp_protocol::error_codes::custody_failure_code)).
     Custody(&'a CustodyFailure),
     /// A context error with a dedicated code.
     Context(&'static str),

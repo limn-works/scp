@@ -206,7 +206,7 @@ impl From<PlatformError> for scp_kel::KeyEventSignError {
     /// a [`Substrate`](scp_kel::KeyEventSignError::Substrate) failure carrying
     /// the [`CustodyFailure`](scp_crypto::CustodyFailure) the same error
     /// classifies as, so a bridge reports the one code
-    /// `scp_ffi_common::error_codes::custody_failure_code` assigns. The match names every variant, so a new one is
+    /// `scp_protocol::error_codes::custody_failure_code` assigns. The match names every variant, so a new one is
     /// classified here before it compiles.
     fn from(e: PlatformError) -> Self {
         match e {

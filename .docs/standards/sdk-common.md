@@ -247,7 +247,7 @@ constant).
 
 | Code | Owner | Condition |
 |------|-------|-----------|
-| `SCP-CTX-2001` | native FFI-common registry (also Swift/Kotlin/ts-native SDKs) | Context operation failed (generic) — native meaning; NOT emitted by `scp-client-wasm` |
+| `SCP-CTX-2001` | native FFI-common registry (also Swift/Kotlin/ts-native SDKs) | Context operation failed (generic) — native meaning; `scp-client-wasm` emits it only for an event or payload that cannot be serialized (`EventLogError::SerializationFailed`, the code the bridges report) |
 | `SCP-CTX-2002` | native FFI-common registry | Context not found — native meaning; NOT emitted by `scp-client-wasm` |
 | `SCP-CTX-2003` | native FFI-common registry — **cross-surface OVERLOADED (pre-existing, out of #2144 scope)** | native = "Context already exists"; Swift = "message stream already active"; Kotlin = "not a member". NOT reused by `scp-client-wasm` precisely because of this overload |
 | `SCP-CTX-2004` | native FFI-common registry | Context creation failed — native meaning; NOT emitted by `scp-client-wasm` |
@@ -276,12 +276,11 @@ constant).
 | `SCP-CTX-2149` | native FFI-common registry | A context's genesis parameters have no RFC 8785 form `c`, or bytes offered as `c` fail its acceptance checks (`ContextError::GenesisParamsRefused`, spec 05 §5.12.3.5) — NOT emitted by `scp-client-wasm` |
 | `SCP-CTX-2148` | native FFI-common registry | Context creation refused a non-empty genesis `outlets` list: a header carries no body to seed a registry (`ContextError::GenesisOutletsUnsupported`, spec 05 §5.12.3.5; SCP-342 accepts them) — NOT emitted by `scp-client-wasm` |
 | `SCP-CTX-2147` | native FFI-common registry | `context_subscribe` refused because the `UniFFI` bridge has no path that delivers a context's messages to a listener; raised only by the `UniFFI` bridge (Swift, Kotlin) until RCTX-042 routes subscribe through the member client — NOT emitted by `scp-client-wasm` |
-| `SCP-CTX-2150` | native FFI-common registry | Absence claim refused: the context's event log holds a leaf whose hash is the claimed event hash, so no absence proof exists (`EventLogError::AbsenceProofForPresentEvent`, mapped by `scp_ffi_common::event_log::classify_event_log_error` in every bridge); the SDKs class it as a context error by its `SCP-CTX-` prefix (Python, TypeScript) or its `ScpError.Context` case (Swift, Kotlin) — NOT emitted by `scp-client-wasm` |
-| `SCP-CTX-2151` | native FFI-common registry | Event-log proof or checkpoint refused: the context's event log holds no leaf (`EventLogError::EmptyLog`, mapped by `scp_ffi_common::event_log::classify_event_log_error` in every bridge); the SDKs class it as a context error by its `SCP-CTX-` prefix (Python, TypeScript) or its `ScpError.Context` case (Swift, Kotlin) — NOT emitted by `scp-client-wasm` |
+| `SCP-CTX-2150` | native FFI-common registry | Absence claim refused: the context's event log holds a leaf whose hash is the claimed event hash, so no absence proof exists (`EventLogError::AbsenceProofForPresentEvent`, mapped by `scp_protocol::error_codes::classify_event_log_error` in every bridge and in `scp-client-wasm`); the SDKs class it as a context error by its `SCP-CTX-` prefix (Python, TypeScript, TypeScript-wasm) or its `ScpError.Context` case (Swift, Kotlin) |
+| `SCP-CTX-2151` | native FFI-common registry | Event-log proof or checkpoint refused: the context's event log holds no leaf (`EventLogError::EmptyLog`, mapped by `scp_protocol::error_codes::classify_event_log_error` in every bridge and in `scp-client-wasm`); the SDKs class it as a context error by its `SCP-CTX-` prefix (Python, TypeScript, TypeScript-wasm) or its `ScpError.Context` case (Swift, Kotlin) |
 | `SCP-CRYPTO-4006` | native FFI-common registry (`PyO3`, napi-rs, `UniFFI`), the ts-native, Python and `UniFFI` host custody contracts, and the Kotlin SDK key custody interface | Key not found: the key handle is unknown or its key was destroyed (`PlatformError::KeyNotFound`). A host custody callback signals key-not-found with this code, and the bridge maps a host failure with any other code to `SCP-CRYPTO-4060`. ADR-006's 2026-09-29 amendment fixes this mapping. The Kotlin SDK key custody interface (`AndroidKeyCustody`) throws this code for every key-not-found |
 | `SCP-CRYPTO-4010` | native FFI-common registry (also Kotlin SDK) | MLS group create error — native meaning; NOT emitted by `scp-client-wasm` |
 | `SCP-CRYPTO-4020` | `scp-client-wasm` (browser participant) | Sender-key (§9.16) layer failure (`ClientError::SenderKey`) |
-| `SCP-CRYPTO-4030` | `scp-client-wasm` (browser participant) | Event-log append / proof failure (`ClientError::EventLog`) |
 | `SCP-CRYPTO-4040` | `scp-client-wasm` (browser participant) | Convergent committer-timestamp AAD failure — missing or malformed (ADR-057) (`ClientError::Mls(ConvergentTimestampMissing \| ConvergentTimestampMalformed)`) |
 | `SCP-CRYPTO-4041` | `scp-client-wasm` (browser participant) | Generic MLS group operation failure — create/add/join/encrypt/decrypt/commit catch-all (`ClientError::Mls(_)`) |
 | `SCP-CRYPTO-4060` | native FFI-common registry (`PyO3`, napi-rs, `UniFFI`) | Key custody error: a key custody provider or a host custody callback failed for a reason that has no more specific code. Covers every custody failure except `KeyNotFound` (`SCP-CRYPTO-4006`), `PseudonymRejected` (`SCP-IDENT-1055`), `StorageLockHeld` (`SCP-STORAGE-8005`), `StorageClosed` (`SCP-STORAGE-8006`), `AttestationError` (`SCP-ATTEST-9001`), `Unsupported` (`SCP-CRYPTO-4061`), a custody sign past the ADR-049 Decision 7a budget (`CustodyFailureKind::TimedOut`, `SCP-CRYPTO-4062`) and `PushError` (`SCP-TRANS-5080` to `SCP-TRANS-5084`), whether it reaches the bridge as a `PlatformError` or as a `CustodyFailure` (ADR-006 2026-09-29 and 2026-10-12 amendments) |
@@ -347,10 +346,18 @@ constant).
 | `SCP-VALID-7153` | native FFI-common registry | An attempt was graded at or before its challenge's `created_at`; resubmit it at `created_at + 1` (`TrustError::ChallengeNotYetGradable`, spec 07 §7.3.4 step 3) |
 | `SCP-VALID-7082` | SDK-wrapper native-loader guard (**one meaning in every SDK that loads a native bridge**; never minted by a bridge). ts-native SDK: `src/internal/native.ts`, `src/scp.ts`. Python SDK: `scp_sdk/__init__.py`, `scp_sdk/_extension.py`, `scp_sdk/scp.py` | A native bridge is installed and failed to load (`dlopen` error, ABI or architecture mismatch, missing shared library), or it loaded without an export the SDK calls. A test skip guard fails on it |
 
-The browser participant reuses **only** `SCP-CTX-2095` from the shared band —
-its condition is semantically identical on all five surfaces. Every other
-browser condition took a distinct browser-owned number (`2082-2086`,
-`4020/4030/4040/4041`, `5005`, `7028/7029`, and the SDK-wrapper `7025/7026`),
+The browser participant reuses `SCP-CTX-2095` from the shared band — its
+condition is semantically identical on all five surfaces. An event-log failure
+(`ClientError::EventLog`) is not browser-owned either: the browser reports the
+code the native bridges report for its `EventLogError` variant, read from the one
+mapping both sides share, `scp_protocol::error_codes::classify_event_log_error`
+(`SCP-VALID-7020`, `SCP-VALID-7022`, `SCP-CTX-2001`, `SCP-CTX-2150`,
+`SCP-CTX-2151`, or the custody code `custody_failure_code` gives a
+`CustodyFailure`). `scp-protocol` holds those codes and both mappings because
+the native registry's crate cannot cross the ADR-057 wasm fence; the native
+registry defines its constants of the same names as the `scp-protocol` ones.
+Every other browser condition took a distinct browser-owned number (`2082-2086`,
+`4020/4040/4041`, `5005`, `7028/7029`, and the SDK-wrapper `7025/7026`),
 each verified absent from the native/Swift/Kotlin/ts-native union so no
 browser-owned code string collides with any other surface as of this change.
 Notably `SCP-CTX-2083` (already-exists) does **not** reuse native `2003`, because

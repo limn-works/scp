@@ -27,7 +27,7 @@ use scp_protocol::crypto::ucan::UcanError;
 ///
 /// Every validation variant maps to [`codes::PERM_3001`] ("generic UCAN
 /// validation failure"); [`UcanError::Custody`], a key custody failure while
-/// signing, maps through [`codes::custody_failure_code`]. The exhaustive `match` is deliberate — any
+/// signing, maps through [`custody_failure_code`](scp_protocol::error_codes::custody_failure_code). The exhaustive `match` is deliberate — any
 /// new variant added to [`UcanError`] in `scp-protocol` becomes a
 /// compile error here until a classification decision is made and the
 /// match arm is added. A blanket `_ => PERM_3001` catch-all would
@@ -100,7 +100,7 @@ pub const fn ucan_error_code(err: &UcanError) -> &'static str {
 
         // A key custody call failed while signing the token: the custody
         // code, not a UCAN validation code.
-        UcanError::Custody(failure) => codes::custody_failure_code(failure),
+        UcanError::Custody(failure) => scp_protocol::error_codes::custody_failure_code(failure),
     }
 }
 

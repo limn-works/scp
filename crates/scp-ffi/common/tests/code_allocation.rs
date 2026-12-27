@@ -60,9 +60,20 @@ fn code_tokens(text: &str) -> Vec<String> {
 }
 
 /// The literal of every `pub const NAME: &str = "SCP-...";` in the native
-/// registry, with how many constants carry it.
+/// registry, with how many constants carry it. The codes the browser client
+/// shares with the bridges are literals in `scp-protocol`'s `error_codes`,
+/// which the native registry's constants of the same names read, so that file
+/// is read too.
 fn native_codes() -> Result<BTreeMap<String, usize>, String> {
-    let text = read(&workspace_root()?.join("crates/scp-ffi/common/src/error_codes.rs"))?;
+    let root = workspace_root()?;
+    let text = [
+        "crates/scp-ffi/common/src/error_codes.rs",
+        "crates/scp-protocol/src/error_codes.rs",
+    ]
+    .iter()
+    .map(|path| read(&root.join(path)))
+    .collect::<Result<Vec<String>, String>>()?
+    .join("\n");
     let mut codes = BTreeMap::new();
     for line in text.lines() {
         let line = line.trim();
