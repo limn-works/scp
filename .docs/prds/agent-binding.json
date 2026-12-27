@@ -1021,33 +1021,14 @@
       "severity": "critical",
       "status": "done",
       "files": [
-        "crates/scp-core/src/trust/custody_violation.rs",
-        "crates/scp-core/src/trust/mod.rs"
+        "crates/scp-protocol/src/trust/mod.rs"
       ],
-      "description": "Implement ScpCustodyViolationAttestation per ADR-039 acceptance criteria 17-18 and Enforcement Stack layer 4. Unambiguous violations — Category A actions (DID document modifications) signed by #agent, or attestation mismatches with hardware proof — are permanently logged as ScpCustodyViolationAttestation records. These are append-only, never deleted. Create custody_violation.rs module in scp-core/src/trust/. Define violation types: CategoryAViolation (DID doc mod with #agent), AttestationMismatch (hardware proof contradicts behavior). DID owners can publish CounterAttestation records for reputation restoration. Violation records feed into trust evaluation (§7.1) as strong negative signals.",
+      "description": "Cut by the 2026-08-25 ruling `09-security-model.md` §9.5.2 records: no implementation builds, signs or verifies the custody-violation record or `CounterAttestation`. This story once built both records (ADR-039 acceptance criteria 17 and 18, which the same ruling cuts), so its one criterion is their absence. Implement ScpCustodyViolationAttestation per ADR-039 acceptance criteria 17-18 and Enforcement Stack layer 4. Unambiguous violations — Category A actions (DID document modifications) signed by #agent, or attestation mismatches with hardware proof — are permanently logged as ScpCustodyViolationAttestation records. These are append-only, never deleted. Create custody_violation.rs module in scp-core/src/trust/. Define violation types: CategoryAViolation (DID doc mod with #agent), AttestationMismatch (hardware proof contradicts behavior). DID owners can publish CounterAttestation records for reputation restoration. Violation records feed into trust evaluation (§7.1) as strong negative signals.",
       "acceptanceCriteria": [
-        "ScpCustodyViolationAttestation struct with fields: violation_type, violator_did, evidence, timestamp, reporter_did, reporter_signature",
-        "ViolationType enum: CategoryAViolation { action_type }, AttestationMismatch { expected, observed }",
-        "log_custody_violation() creates and persists violation attestation",
-        "Violation records are append-only (no delete or update)",
-        "get_violations_for_did(did) returns all violation records for a DID",
-        "CounterAttestation struct with fields: violation_id, counter_evidence, counter_did, counter_signature, timestamp",
-        "publish_counter_attestation() creates counter-attestation for reputation restoration",
-        "Violation records derive Debug, Clone, Serialize, Deserialize",
-        "Tests verify violation logging for CategoryA attempt with #agent",
-        "Tests verify violation logging for attestation mismatch",
-        "Tests verify counter-attestation creation and association with violation",
-        "Tests verify append-only property (cannot delete violations)"
+        "Neither record exists: `git grep -n -i -e custody_violation -e CounterAttestation -e CUSTODY-VIOLATION -e COUNTER-ATTESTATION -- crates bindings .docs/specs` prints only the sentence of `09-security-model.md` §9.5.2 that records the ruling (SCP-407 criterion 12)."
       ],
       "actionItems": [
-        "Create crates/scp-core/src/trust/custody_violation.rs module",
-        "Define ScpCustodyViolationAttestation, ViolationType, CounterAttestation types",
-        "Implement log_custody_violation()",
-        "Implement get_violations_for_did()",
-        "Implement publish_counter_attestation()",
-        "Persist violations to ProtocolRepository with append-only semantics",
-        "Update trust/mod.rs exports",
-        "Add unit tests"
+        "Delete the custody-violation module, its types, its tests and its gate rows, as SCP-407 does under the ruling."
       ],
       "blockedBy": [
         "SCP-AB-008"
@@ -1079,25 +1060,21 @@
         "crates/scp-core/src/crypto/ucan/validate.rs",
         "crates/scp-core/src/envelope/inner.rs"
       ],
-      "description": "Wire Enforcement Stack layer 3 (verifier validation) per ADR-039 acceptance criterion 15. All conformant verifiers must reject Category A actions (DID document modifications) signed by #agent. This is a network-level enforcement point: non-conformant SDKs can produce these signatures but they cannot propagate through the network. When a Category A action signed by #agent is detected, the verifier both rejects the action AND logs a ScpCustodyViolationAttestation (SCP-AB-019). Enforcement points: (1) UCAN validation — if the UCAN grants DID doc modification capability and kid is #agent, reject. (2) Inner envelope verification — if the action type is DID doc modification and signing_key_id is #agent, reject. Both rejection points call log_custody_violation() from SCP-AB-019.",
+      "description": "Wire Enforcement Stack layer 3 (verifier validation) per ADR-039 acceptance criterion 15. All conformant verifiers must reject Category A actions (DID document modifications) signed by #agent. This is a network-level enforcement point: non-conformant SDKs can produce these signatures but they cannot propagate through the network. When a Category A action signed by #agent is detected, the verifier rejects the action. Enforcement points: (1) UCAN validation — if the UCAN grants DID doc modification capability and kid is #agent, reject. (2) Inner envelope verification — if the action type is DID doc modification and signing_key_id is #agent, reject. The violation logging both rejection points once did is cut by the 2026-08-25 ruling `09-security-model.md` §9.5.2 records, which removed its criteria from this story.",
       "acceptanceCriteria": [
         "UCAN validator rejects tokens granting DID doc modification capability when kid is #agent",
         "UCAN validator returns UcanError::CategoryAViolation on rejection",
         "Inner envelope verifier rejects DID doc modification actions when signing_key_id is #agent",
         "Inner envelope verifier returns EnvelopeError::CategoryAViolation on rejection",
-        "Both rejection points log ScpCustodyViolationAttestation via log_custody_violation()",
-        "Violation log includes the rejected action details as evidence",
         "Non-Category-A actions signed by #agent are NOT rejected (they are valid operational actions)",
         "Actions signed by #active or #0 are never rejected by this check",
         "Tests verify rejection of DID doc mod UCAN signed by #agent",
         "Tests verify rejection of DID doc mod inner envelope signed by #agent",
-        "Tests verify that operational actions with #agent pass this check",
-        "Tests verify violation logging on rejection"
+        "Tests verify that operational actions with #agent pass this check"
       ],
       "actionItems": [
         "Add Category A action detection to UCAN validation pipeline",
         "Add Category A action detection to inner envelope verification",
-        "Wire rejection to log_custody_violation() from SCP-AB-019",
         "Add UcanError::CategoryAViolation and EnvelopeError::CategoryAViolation variants",
         "Define the set of Category A actions (DID doc modification capabilities)",
         "Add unit tests for all enforcement paths"
@@ -1134,7 +1111,7 @@
         "crates/scp-runtime/tests/agent_binding_integration.rs",
         "crates/scp-runtime/src/context/agent_binding_pipeline_tests.rs"
       ],
-      "description": "End-to-end integration test exercising the full shared-DID agent binding lifecycle per ADR-039 acceptance criterion 20. The test proves: identity with agent key works, scoped UCAN minting works, MLS group operations with agent credentials work, message sending and verification works, agent key rotation works, Category A enforcement works, custody attestation works. This is the ultimate acceptance criterion for the agent binding feature: create identity with agent key, mint scoped UCAN, join MLS group with agent credential, send message, verify at recipient (correct key resolved), rotate agent key, verify credential update propagates, attempt Category A action with #agent (rejected), verify violation logged. The criterion that checked a custody-violation record for the Category A attempt is removed: the 2026-08-25 ruling `09-security-model.md` §9.5.2 records cut that record from the protocol.",
+      "description": "End-to-end integration test exercising the full shared-DID agent binding lifecycle per ADR-039 acceptance criterion 20. The test proves: identity with agent key works, scoped UCAN minting works, MLS group operations with agent credentials work, message sending and verification works, agent key rotation works, Category A enforcement works, custody attestation works. This is the ultimate acceptance criterion for the agent binding feature: create identity with agent key, mint scoped UCAN, join MLS group with agent credential, send message, verify at recipient (correct key resolved), rotate agent key, verify credential update propagates, attempt Category A action with #agent (rejected). The criterion that checked a custody-violation record for the Category A attempt is removed: the 2026-08-25 ruling `09-security-model.md` §9.5.2 records cut that record from the protocol.",
       "acceptanceCriteria": [
         "Test creates identity with agent key via DidDht::create() with agent key parameter",
         "Test mints UCAN with scp_key_scope: '#agent' via self-delegation",

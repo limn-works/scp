@@ -105,6 +105,8 @@ Each story must be completable by a single agent in one iteration (~15-30 minute
 - `in-progress`: partial implementation
 - `done`: all acceptance criteria met, code merged, tests passing
 
+A story a ruling cuts whole keeps its required fields. Its description opens with the cut note citing the ruling, its one acceptance criterion is the check that its subject is absent, and it takes `done` once that check passes. A story a ruling cuts in part loses the criteria and action items the ruling cuts, and its description says which and cites the ruling.
+
 A story marked `done` must have zero stubs against its acceptance criteria (see `sdk-common.md` §Stub Policy). CI cross-references stub comments (`// Stub — see SCP-NNN`) against story status.
 
 ## Description Quality

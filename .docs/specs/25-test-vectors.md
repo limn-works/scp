@@ -3994,3 +3994,104 @@ words:
   fence midnight kiwi empower wing siege desk spot napkin cram damage real
   bamboo mixture crunch sauce shallow joy garage analyst ship clip weird update
 ```
+
+## 25.41 Broadcast Envelope and Key-Destruction Signatures (`09-security-model.md` §9.5.2; `05-contexts.md` §5.14.5)
+
+`scripts/gen-test-vectors-p256.py` produces both vectors. Each signature is the RFC 6979 P-256 signature of §25.2's reference key over the canonical hash, raw `r || s`.
+
+### Vector 148: a broadcast envelope signature
+
+The ten fields of the §9.5.2 `BroadcastEnvelope` table under `"SCP-BROADCAST-ENVELOPE-V1:"`. `signing_key_id` is `#active` and is in the preimage only, never on the wire; `content_hash` is SHA-256 of the envelope's `encrypted_content` as carried; the envelope carries no provenance, so `provenance_hash` is the bare absent sentinel SHA-256(0x00), the present form being a fixed 32 bytes (§9.5.1).
+
+```
+Input:
+  version:           0x0100
+  context_id:        "ctx:broadcast-vector"
+  author_did:        "scp:mhe6nmpij74wrgb46ngrakeetnlycmnfmcgppkfqqufyl7kkl3ia"
+                     (the fixture identifier issuer, §25.1)
+  signing_key_id:    "#active"
+  sequence:          7
+  key_epoch:         2
+  timestamp:         1700000000000
+  nonce:             0x000102030405060708090a0b
+  encrypted_content: the 40 bytes 0x20 to 0x47
+  provenance:        absent
+
+Canonical hash input:
+  "SCP-BROADCAST-ENVELOPE-V1:"                   (26 bytes, no length prefix)
+  || BE16(0x0100)                                 (2 bytes — version)
+  || BE32(20) || context_id                       (4 + 20 = 24 bytes)
+  || BE32(56) || author_did                       (4 + 56 = 60 bytes)
+  || BE32(7)  || "#active"                        (4 + 7 = 11 bytes — signing_key_id)
+  || BE64(7)                                      (8 bytes — sequence)
+  || BE64(2)                                      (8 bytes — key_epoch)
+  || BE64(1700000000000)                          (8 bytes — timestamp)
+  || nonce                                        (12 bytes, raw)
+  || content_hash                                 (32 bytes, raw)
+  || SHA-256(0x00)                                (32 bytes, raw — absent provenance_hash)
+
+Total: 26 + 2 + 24 + 60 + 11 + 8 + 8 + 8 + 12 + 32 + 32 = 223 bytes
+
+encrypted_content:
+  0x202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041424344454647
+content_hash:
+  0x5f383a6d28ddb122a6588dd244ff7400aa94b869fe217b06a0a90930d762de2f
+Preimage (hex, 223 bytes):
+  5343502d42524f4144434153542d454e56454c4f50452d56313a0100000000146374783a62726f6164636173742d766563746f72000000387363703a6d686536
+  6e6d70696a37347772676234366e6772616b6565746e6c79636d6e666d636770706b6671717566796c376b6b6c33696100000007236163746976650000000000
+  00000700000000000000020000018bcfe56800000102030405060708090a0b5f383a6d28ddb122a6588dd244ff7400aa94b869fe217b06a0a90930d762de2f6e
+  340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d
+Expected SHA-256:
+  0x57eb4d8046621b946c80f166265a244a905eb11b27e600f6ac0d7cf36de16e05
+Signature:
+  0x13bccf1be56b030592c4f69e0016504d3b317372e8e0e878b37f519170b9adba7ce476df7c24f8be7c22f9706a6bd2222a364bd7eebc4478ab9d5323dbdd1bc1
+```
+
+### Vector 149: a key-destruction signature
+
+The six fields of the §9.5.2 `KeyDestructionAttestation` table under `"SCP-KEY-DESTRUCTION-V1:"`, once with a platform attestation proof and once without. `key_state_head` is SHA-256 of `"SCP test vector key_state_head"`. `platform_attestation` is variable-length, so its absent form keeps the length prefix: `00 00 00 20` followed by SHA-256(0x00) (§9.5.1).
+
+```
+Input:
+  context_id:      "ctx:destroyed"
+  member_did:      "scp:ktarg6aqtsju6mh2ws3hk7t5kmsvmckq7d5eqwsmaw5di3e3p4ta"
+                   (the fixture identifier subject, §25.1)
+  destroyed_at:    1700000000
+  method:          HardwareBacked (0x01) with the proof; SoftwareOnly (0x00) without
+  platform:        "android-keystore"
+  attestation_data: 16 bytes of 0xcd
+
+Canonical hash input:
+  "SCP-KEY-DESTRUCTION-V1:"                      (23 bytes, no length prefix)
+  || BE32(13) || context_id                       (4 + 13 = 17 bytes)
+  || BE32(56) || member_did                       (4 + 56 = 60 bytes)
+  || BE64(1700000000)                             (8 bytes — destroyed_at)
+  || key_state_head                               (32 bytes, raw)
+  || method                                       (1 byte)
+  || BE32(36) || BE32(16) || platform || attestation_data
+                                                  (4 + 36 = 40 bytes — platform_attestation)
+     absent: BE32(32) || SHA-256(0x00)            (4 + 32 = 36 bytes)
+
+Total: 23 + 17 + 60 + 8 + 32 + 1 + 40 = 181 bytes; absent, 177 bytes
+
+key_state_head:
+  0xb967915d4364da02813abd28cb93a2f0e9c85d70da0d89f980c9ed382b58a361
+Preimage with the proof (hex, 181 bytes):
+  5343502d4b45592d4445535452554354494f4e2d56313a0000000d6374783a64657374726f796564000000387363703a6b7461726736617174736a75366d6832
+  777333686b3774356b6d73766d636b71376435657177736d617735646933653370347461000000006553f100b967915d4364da02813abd28cb93a2f0e9c85d70
+  da0d89f980c9ed382b58a361010000002400000010616e64726f69642d6b657973746f7265cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd
+Expected SHA-256:
+  0xb0e5b4e2bb3833fd873102fb404747ee15a179a05cc0d6ff602bc465892dd458
+Signature:
+  0xfc9547346767dfe655b6e5040b7a826bfbcbbdfdaaefe6251aab9e0fc0fb771c312d20dea9ead1326b97f4a977dfe867097ec4dd8dcd40f1911ffc2500227884
+Preimage without the proof (hex, 177 bytes):
+  5343502d4b45592d4445535452554354494f4e2d56313a0000000d6374783a64657374726f796564000000387363703a6b7461726736617174736a75366d6832
+  777333686b3774356b6d73766d636b71376435657177736d617735646933653370347461000000006553f100b967915d4364da02813abd28cb93a2f0e9c85d70
+  da0d89f980c9ed382b58a36100000000206e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d
+Expected SHA-256:
+  0xa2dad99e62fae0a8d43e3d24207060945930176d1bb4116895351517013b35a1
+Signature:
+  0x149b719da7b9ad6d1ccbed6a0bc6fac19bf2ff7ca991f81750d032478811d5860cc093a186c29f8ee93b78fb7080af82978cc932c94b926294c9e26c38f33a0d
+```
+
+`vector_148_broadcast_envelope_signature` and `vector_149_key_destruction_signature` in `crates/scp-runtime/tests/test_vectors.rs` assert these hashes through `broadcast_envelope_digest` and `PublishableKeyDestructionAttestation::signing_digest`, and the signatures against the reference key.
