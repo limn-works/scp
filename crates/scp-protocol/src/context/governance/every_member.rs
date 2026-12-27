@@ -22,6 +22,7 @@
 
 use std::collections::HashMap;
 
+use super::ProposalInput;
 use super::{
     CheckpointAttestationStatus, CosignedCheckpoint, GovernanceAction, GovernanceContext,
     GovernanceEngine, GovernanceError, GovernanceEvent, GovernanceModelConfig, GovernanceProposal,
@@ -213,10 +214,11 @@ impl EveryMemberStore {
     fn propose_signed(
         &mut self,
         proposer: &DID,
-        action: GovernanceAction,
+        input: ProposalInput,
         context: &GovernanceContext,
         proposer_vote: Option<SignedVote>,
     ) -> Result<(GovernanceProposal, Vec<GovernanceEvent>), GovernanceError> {
+        let (action, child_params) = input.into_parts();
         let intent = self.precheck_propose(proposer, &action, context)?;
         let proposal_id = intent.proposal_id();
         let vote = proposer_vote_for(&intent, proposer_vote)?.ok_or(
@@ -238,6 +240,7 @@ impl EveryMemberStore {
             context_id: context.context_id.clone(),
             proposer_did: proposer.clone(),
             action: action.clone(),
+            child_params,
             status: ProposalStatus::Pending,
             created_at: context.now,
             voting_deadline,
@@ -552,17 +555,17 @@ impl GovernanceEngine for GovernanceEngines {
     fn propose_signed(
         &mut self,
         proposer: &DID,
-        action: GovernanceAction,
+        input: ProposalInput,
         context: &GovernanceContext,
         proposer_vote: Option<SignedVote>,
     ) -> Result<(GovernanceProposal, Vec<GovernanceEvent>), GovernanceError> {
-        if action.requires_every_member() {
+        if input.action().requires_every_member() {
             self.model.check_proposer(proposer, context)?;
             self.every_member
-                .propose_signed(proposer, action, context, proposer_vote)
+                .propose_signed(proposer, input, context, proposer_vote)
         } else {
             self.model
-                .propose_signed(proposer, action, context, proposer_vote)
+                .propose_signed(proposer, input, context, proposer_vote)
         }
     }
 

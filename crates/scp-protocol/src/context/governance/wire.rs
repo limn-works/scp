@@ -26,6 +26,7 @@ use std::str::FromStr;
 use scp_did::{DID, Identifier, IdentifierError};
 use sha2::{Digest, Sha256};
 
+use super::child_params::{ChildParams, ChildParamsError};
 use super::{
     DeadlockJustification, GovernanceAction, GovernanceModelConfig, GovernanceReconfigAction,
     ProposalId,
@@ -70,7 +71,9 @@ pub const MAX_RESET_REASON_BYTES: usize = 256;
 /// The largest `child_params` (`05-contexts.md` §5.9.1, "Proposal record").
 ///
 /// It is `c_child` of 65,536 bytes, 16 operators with 64-byte roles, and the
-/// fixed fields: 67,164 bytes.
+/// fixed fields: 67,164 bytes. [`ChildParams::new`] cannot exceed it, because
+/// it bounds `c_child`, the operator count and each role; the decoder
+/// compares a record's item 7 with it before [`ChildParams::decode`] runs.
 pub const MAX_CHILD_PARAMS_BYTES: usize = 67_164;
 
 /// Domain separator of the proposal ID (`09-security-model.md` §9.5.2).
@@ -315,6 +318,14 @@ pub enum GovernanceWireError {
         /// Whether the record's action is a `CreateChildContext`.
         create_child_context: bool,
     },
+    /// A `CreateChildContext` record's `child_params` fail `05-contexts.md`
+    /// §5.9.1 check 3.
+    #[error("child_params: {0}")]
+    ChildParams(ChildParamsError),
+    /// SHA-256("SCP-CHILD-MATCH-V1:" ‖ `child_params`) is not the action's
+    /// `match_hash` (`05-contexts.md` §5.9.1 check 3).
+    #[error("child_params do not hash to the action's match_hash")]
+    MatchHashMismatch,
     /// A reset `reason` longer than [`MAX_RESET_REASON_BYTES`].
     #[error("reason takes {size} bytes, above {max}")]
     ResetReasonTooLong {
@@ -820,7 +831,6 @@ fn action_identifiers<'a>(action: &'a GovernanceAction, out: &mut Found<'a>) {
         A::RegisterOutlet { registration } => registration_identifiers(registration, out),
         A::SetEconomicPolicy { policy } => economic_policy_identifiers(policy, out),
         A::EstablishOutletInterface { interface } => interface_identifiers(interface, out),
-        A::CreateChildContext { params } => params_identifiers(params, out),
         A::ProposeContextMigration {
             new_context_params,
             reason: _,
@@ -852,6 +862,7 @@ fn action_identifiers<'a>(action: &'a GovernanceAction, out: &mut Found<'a>) {
             );
         }
         A::RemoveOutlet { outlet_id: _ }
+        | A::CreateChildContext { match_hash: _ }
         | A::ModifyCeiling { new_ceiling: _ }
         | A::CloseContext { reason: _ }
         | A::ExtendTtl { additional_secs: _ }
@@ -1611,8 +1622,9 @@ pub struct ProposalRecord {
     /// The `r ‖ s` P-256 signature over [`ProposalPreimage::digest`].
     pub signature: [u8; 64],
     /// The child's genesis parameters and founding operators, present exactly
-    /// when the action is a `CreateChildContext`.
-    pub child_params: Option<Vec<u8>>,
+    /// when the action is a `CreateChildContext`, whose `match_hash` they
+    /// hash to.
+    pub child_params: Option<ChildParams>,
 }
 
 impl ProposalRecord {
@@ -1636,7 +1648,9 @@ impl ProposalRecord {
     ///
     /// [`GovernanceWireError::ChildParamsMismatch`] when `child_params` is
     /// present for an action other than `CreateChildContext` or absent for
-    /// one, and [`GovernanceWireError::ChildParamsTooLarge`] for oversize
+    /// one, [`GovernanceWireError::MatchHashMismatch`] when they do not hash
+    /// to the action's `match_hash`, and
+    /// [`GovernanceWireError::ChildParamsTooLarge`] for oversize
     /// `child_params`.
     pub fn encode(&self) -> Result<Vec<u8>, GovernanceWireError> {
         let items = self.check_child_params()?;
@@ -1649,12 +1663,16 @@ impl ProposalRecord {
         put_bin(&mut out, &self.leaf_key_hash)?;
         put_bin(&mut out, &self.signature)?;
         if let Some(child_params) = &self.child_params {
-            put_bin(&mut out, child_params)?;
+            put_bin(&mut out, child_params.as_bytes())?;
         }
         Ok(out)
     }
 
-    /// Decodes one proposal record and refuses trailing bytes.
+    /// Decodes one proposal record and refuses trailing bytes. A seventh
+    /// item is compared with [`MAX_CHILD_PARAMS_BYTES`] before
+    /// [`ChildParams::decode`] reads it, and the record is accepted only when
+    /// it holds `child_params` exactly for a `CreateChildContext` whose
+    /// `match_hash` they hash to (`05-contexts.md` §5.9.1 check 3).
     ///
     /// # Errors
     ///
@@ -1676,41 +1694,56 @@ impl ProposalRecord {
         }
         let proposer_did = reader.identifier(Field::ProposerDid)?;
         let action = decode_action(reader.bin()?)?;
+        let anchor_seq = reader.uint()?;
+        let expires_epoch = reader.uint()?;
+        let leaf_key_hash = reader.fixed(Field::LeafKeyHash)?;
+        let signature = reader.fixed(Field::Signature)?;
+        let child_params = if found == 7 {
+            let child_params = reader.bin()?;
+            check_child_params_len(child_params.len())?;
+            if !action.is_create_child_context() {
+                return Err(GovernanceWireError::ChildParamsMismatch {
+                    create_child_context: false,
+                });
+            }
+            Some(ChildParams::decode(child_params).map_err(GovernanceWireError::ChildParams)?)
+        } else {
+            None
+        };
         let record = Self {
             proposer_did,
             action,
-            anchor_seq: reader.uint()?,
-            expires_epoch: reader.uint()?,
-            leaf_key_hash: reader.fixed(Field::LeafKeyHash)?,
-            signature: reader.fixed(Field::Signature)?,
-            child_params: if found == 7 {
-                let child_params = reader.bin()?;
-                check_child_params_len(child_params.len())?;
-                Some(child_params.to_vec())
-            } else {
-                None
-            },
+            anchor_seq,
+            expires_epoch,
+            leaf_key_hash,
+            signature,
+            child_params,
         };
         record.check_child_params()?;
         Ok(record)
     }
 
     /// Checks that `child_params` is present exactly for a
-    /// `CreateChildContext` and within its limit, and returns the record's
-    /// item count.
+    /// `CreateChildContext`, within its limit and hashing to the action's
+    /// `match_hash`, and returns the record's item count.
     fn check_child_params(&self) -> Result<usize, GovernanceWireError> {
-        let create_child_context = self.action.is_create_child_context();
-        if create_child_context != self.child_params.is_some() {
-            return Err(GovernanceWireError::ChildParamsMismatch {
-                create_child_context,
-            });
-        }
-        match &self.child_params {
-            Some(child_params) => {
-                check_child_params_len(child_params.len())?;
+        match (self.action.action(), &self.child_params) {
+            (GovernanceAction::CreateChildContext { match_hash }, Some(child_params)) => {
+                check_child_params_len(child_params.as_bytes().len())?;
+                if child_params.match_hash() != *match_hash {
+                    return Err(GovernanceWireError::MatchHashMismatch);
+                }
                 Ok(7)
             }
-            None => Ok(6),
+            (GovernanceAction::CreateChildContext { .. }, None) => {
+                Err(GovernanceWireError::ChildParamsMismatch {
+                    create_child_context: true,
+                })
+            }
+            (_, Some(_)) => Err(GovernanceWireError::ChildParamsMismatch {
+                create_child_context: false,
+            }),
+            (_, None) => Ok(6),
         }
     }
 

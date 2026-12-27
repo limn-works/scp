@@ -27,6 +27,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::ProposalInput;
 use super::{
     CheckpointAttestationStatus, CosignedCheckpoint, GovernanceAction, GovernanceContext,
     GovernanceEngine, GovernanceError, GovernanceEvent, GovernanceModelConfig, GovernanceProposal,
@@ -352,10 +353,11 @@ impl GovernanceEngine for UnanimityEngine {
     fn propose_signed(
         &mut self,
         proposer: &DID,
-        action: GovernanceAction,
+        input: ProposalInput,
         context: &GovernanceContext,
         proposer_vote: Option<SignedVote>,
     ) -> Result<(GovernanceProposal, Vec<GovernanceEvent>), GovernanceError> {
+        let (action, child_params) = input.into_parts();
         let intent = self.precheck_propose(proposer, &action, context)?;
         let proposal_id = intent.proposal_id();
         let proposer_vote = super::proposer_vote_for(&intent, proposer_vote)?.ok_or(
@@ -379,6 +381,7 @@ impl GovernanceEngine for UnanimityEngine {
             context_id: context.context_id.clone(),
             proposer_did: proposer.clone(),
             action: action.clone(),
+            child_params,
             status: ProposalStatus::Pending,
             created_at: context.now,
             voting_deadline,

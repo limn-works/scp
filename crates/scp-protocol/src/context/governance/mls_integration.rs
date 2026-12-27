@@ -499,7 +499,7 @@ mod tests {
     use crate::context::governance::{
         AccessScope, GovernanceAction, GovernanceProposal, ProposalStatus, VoteType, sign_vote,
     };
-    use crate::context::params::{Capability, ContextParams, OutletRegistrationTerms};
+    use crate::context::params::{Capability, OutletRegistrationTerms};
     use scp_did::DID;
 
     fn alice() -> DID {
@@ -540,6 +540,7 @@ mod tests {
             context_id: "ctx-mls-test".to_owned(),
             proposer_did: alice(),
             action,
+            child_params: None,
             status: ProposalStatus::Approved,
             created_at: 1_700_000_000,
             voting_deadline: 1_700_086_400,
@@ -565,6 +566,7 @@ mod tests {
             context_id: "ctx-mls-test".to_owned(),
             proposer_did: alice(),
             action,
+            child_params: None,
             status: ProposalStatus::Pending,
             created_at: 1_700_000_000,
             voting_deadline: 1_700_086_400,
@@ -672,7 +674,7 @@ mod tests {
     #[test]
     fn classify_create_child_context_is_no_mls_change() {
         let action = GovernanceAction::CreateChildContext {
-            params: Box::new(ContextParams::for_test()),
+            match_hash: [0x5c; 32],
         };
         assert_eq!(classify_action(&action), MlsImpact::NoMlsChange);
     }

@@ -4403,6 +4403,38 @@ def vector_103_confirmation() -> tuple[bytes, bytes]:
     return founding_digest, confirmation
 
 
+def vector_146_child_params() -> bytes:
+    """Vector 146's `child_params` (`05-contexts.md` §5.9.1 item 7): Vector
+    111's `c` as `c_child`, Vector 101's admin as `creator` and
+    `leaf_operator`, `operator_threshold` 2, and Vector 101's two operators
+    in ascending byte order with their roles."""
+    ops = vector_101_operators()
+    admin = identifier_bytes(CTX_ADMIN)
+    c = context_params_c()
+    entries = b"".join(
+        op + u8(len(ops[op][0].encode())) + ops[op][0].encode() for op in sorted(ops)
+    )
+    return u32(len(c)) + c + admin + u32(2) + u32(len(ops)) + entries + admin
+
+
+def emit_child_params() -> None:
+    section("§25.37 Vector 146 child_params and match_hash")
+    child_params = vector_146_child_params()
+    c = context_params_c()
+    tail = child_params[4 + len(c):]
+    assert child_params[:4] == u32(len(c)) and child_params[4 : 4 + len(c)] == c
+    match_hash = sha256(b"SCP-CHILD-MATCH-V1:", child_params)
+    action_bytes = json.dumps(
+        {"CreateChildContext": {"match_hash": hexs(match_hash)}}, separators=(",", ":")
+    ).encode()
+    assert len(action_bytes) == 104
+    emit("vector_146.child_params_len", len(child_params))
+    emit_hex("vector_146.child_params_after_c", tail)
+    emit_hex("vector_146.child_params_sha256", sha256(child_params))
+    emit_hex("vector_146.match_hash", match_hash)
+    emit("vector_146.action_bytes", action_bytes.decode())
+
+
 def emit_context_leaf_commits() -> None:
     section("§25.37 Vectors 101-110 Commits a context leaf authors")
     ops = vector_101_operators()
@@ -6383,6 +6415,7 @@ def main() -> int:
     emit_custody_probe()
     emit_device_attestation()
     emit_context_leaf_commits()
+    emit_child_params()
     close = emit_founding_region_and_close()
     emit_node_list()
     emit_context_leaf_leaf()

@@ -16,7 +16,9 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::context::governance::DeadlockJustification;
 use crate::context::governance::GovernanceModelConfig;
-use crate::context::params::ContextParams;
+use crate::context::governance::child_params::{ChildOperator, ChildParams, ChildParamsConfig};
+use crate::context::params::{ContextParams, GenesisParams};
+use crate::context::roles::RoleDefinition;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type BoxResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -193,10 +195,46 @@ fn close_action_of_len(len: usize) -> BoxResult<ActionBytes> {
     Ok(action)
 }
 
-fn child_action() -> BoxResult<ActionBytes> {
-    Ok(encode_action(&GovernanceAction::CreateChildContext {
-        params: Box::new(ContextParams::for_test()),
+/// A §25.37 fixture identifier.
+fn fixture_identifier(label: &str) -> Identifier {
+    Identifier::from_bytes(
+        Sha256::digest(format!("SCP test vector identifier {label}").as_bytes()).into(),
+    )
+}
+
+/// `ContextParams::TEST_ADMIN`, the `admin_did` of `for_test`'s
+/// `SingleAdmin`.
+fn child_admin() -> Identifier {
+    fixture_identifier("genesis operator admin")
+}
+
+/// `child_params` over `for_test`'s `c` with its admin as the one operator.
+fn child_params() -> BoxResult<ChildParams> {
+    Ok(ChildParams::new(ChildParamsConfig {
+        c_child: GenesisParams::encode(&ContextParams::for_test())?,
+        creator: child_admin(),
+        operator_threshold: 1,
+        operators: vec![ChildOperator {
+            operator: child_admin(),
+            role: "admin".to_owned(),
+        }],
+        leaf_operator: child_admin(),
     })?)
+}
+
+/// The `CreateChildContext` action carrying `child_params`' `match_hash`.
+fn child_action_for(child_params: &ChildParams) -> BoxResult<ActionBytes> {
+    Ok(encode_action(&GovernanceAction::CreateChildContext {
+        match_hash: child_params.match_hash(),
+    })?)
+}
+
+/// A `CreateChildContext` proposal record with its `child_params`.
+fn child_record(f: Fx) -> BoxResult<ProposalRecord> {
+    let child_params = child_params()?;
+    let mut record = f.proposal(child_action_for(&child_params)?, 4, 7);
+    record.child_params = Some(child_params);
+    Ok(record)
 }
 
 fn add_member_action() -> BoxResult<ActionBytes> {
@@ -239,7 +277,7 @@ fn proposal_items_with_action(record: &ProposalRecord, action_bytes: &[u8]) -> V
         bin(&record.signature),
     ];
     if let Some(child_params) = &record.child_params {
-        items.push(bin(child_params));
+        items.push(bin(child_params.as_bytes()));
     }
     items
 }
@@ -442,8 +480,7 @@ fn proposal_record_with_largest_action_encodes_in_180_plus_8192() -> TestResult 
 
 #[test]
 fn proposal_record_for_create_child_context_holds_seven_items() -> TestResult {
-    let mut record = fx()?.proposal(child_action()?, 4, 7);
-    record.child_params = Some(vec![0x5a; 200]);
+    let record = child_record(fx()?)?;
     let bytes = record.encode()?;
     assert_eq!(bytes.first(), Some(&0x97));
     assert_eq!(bytes, mp(&Value::Array(proposal_items(&record)))?);
@@ -451,17 +488,22 @@ fn proposal_record_for_create_child_context_holds_seven_items() -> TestResult {
     Ok(())
 }
 
+/// An item 7 one byte over the limit is refused before
+/// `ChildParams::decode` reads it: the zero bytes would otherwise fail as a
+/// truncated `c_child`.
 #[test]
 fn proposal_record_rejects_child_params_over_limit() -> TestResult {
-    let mut record = fx()?.proposal(child_action()?, 4, 7);
-    record.child_params = Some(vec![0; MAX_CHILD_PARAMS_BYTES + 1]);
-    let expected = GovernanceWireError::ChildParamsTooLarge {
-        size: MAX_CHILD_PARAMS_BYTES + 1,
-        max: MAX_CHILD_PARAMS_BYTES,
-    };
-    assert_eq!(record.encode(), Err(expected.clone()));
-    let bytes = mp(&Value::Array(proposal_items(&record)))?;
-    assert_eq!(ProposalRecord::decode(&bytes), Err(expected));
+    let record = child_record(fx()?)?;
+    let mut items = proposal_items(&record);
+    items.pop();
+    items.push(bin(&vec![0; MAX_CHILD_PARAMS_BYTES + 1]));
+    assert_eq!(
+        ProposalRecord::decode(&mp(&Value::Array(items))?),
+        Err(GovernanceWireError::ChildParamsTooLarge {
+            size: MAX_CHILD_PARAMS_BYTES + 1,
+            max: MAX_CHILD_PARAMS_BYTES,
+        })
+    );
     Ok(())
 }
 
@@ -821,8 +863,7 @@ fn decoder_rejects_action_bytes_longer_than_8192() -> TestResult {
 fn decoder_rejects_proposal_record_of_wrong_item_count() -> TestResult {
     let f = fx()?;
     let plain = f.proposal(add_member_action()?, 4, 7);
-    let mut child = f.proposal(child_action()?, 4, 7);
-    child.child_params = Some(vec![1, 2, 3]);
+    let child = child_record(f)?;
 
     let mut five = proposal_items(&plain);
     five.pop();
@@ -847,11 +888,10 @@ fn decoder_rejects_proposal_record_of_wrong_item_count() -> TestResult {
 fn proposal_record_rejects_child_params_mismatch() -> TestResult {
     let f = fx()?;
     let plain = f.proposal(add_member_action()?, 4, 7);
-    let mut child = f.proposal(child_action()?, 4, 7);
-    child.child_params = Some(vec![1, 2, 3]);
+    let mut child = child_record(f)?;
 
     let mut plain_seven = proposal_items(&plain);
-    plain_seven.push(bin(&[1, 2, 3]));
+    plain_seven.push(bin(child_params()?.as_bytes()));
     let mut child_six = proposal_items(&child);
     child_six.pop();
     for (items, create_child_context) in [(plain_seven, false), (child_six, true)] {
@@ -865,7 +905,7 @@ fn proposal_record_rejects_child_params_mismatch() -> TestResult {
     }
     // The encoder refuses the same mismatches.
     let mut plain_with_child = plain;
-    plain_with_child.child_params = Some(vec![1]);
+    plain_with_child.child_params = Some(child_params()?);
     assert_eq!(
         plain_with_child.encode(),
         Err(GovernanceWireError::ChildParamsMismatch {
@@ -882,23 +922,182 @@ fn proposal_record_rejects_child_params_mismatch() -> TestResult {
     Ok(())
 }
 
-/// `MAX_CHILD_PARAMS_BYTES` is the literal of `05-contexts.md` §5.9.1: a
-/// record carries 67,164 bytes of `child_params` and refuses 67,165.
+/// `MAX_CHILD_PARAMS_BYTES` is the literal of `05-contexts.md` §5.9.1: the
+/// decoder refuses an item 7 of 67,165 bytes before `ChildParams::decode`
+/// reads it, and hands one of 67,164 bytes to the decoder, which then
+/// refuses its content (a `c_child` length prefix of zero), not its size.
 #[test]
 fn child_params_limit_is_67164_bytes() -> TestResult {
-    let mut record = fx()?.proposal(child_action()?, 4, 7);
-    record.child_params = Some(vec![0x5a; 67_164]);
-    let bytes = record.encode()?;
-    assert_eq!(ProposalRecord::decode(&bytes)?, record);
-    record.child_params = Some(vec![0x5a; 67_165]);
-    let expected = GovernanceWireError::ChildParamsTooLarge {
-        size: 67_165,
-        max: 67_164,
+    assert_eq!(MAX_CHILD_PARAMS_BYTES, 67_164);
+    let record = child_record(fx()?)?;
+    let with_item_7 = |len: usize| -> BoxResult<Vec<u8>> {
+        let mut items = proposal_items(&record);
+        items.pop();
+        items.push(bin(&vec![0; len]));
+        mp(&Value::Array(items))
     };
-    assert_eq!(record.encode(), Err(expected.clone()));
-    let bytes = mp(&Value::Array(proposal_items(&record)))?;
-    assert_eq!(ProposalRecord::decode(&bytes), Err(expected));
+    assert_eq!(
+        ProposalRecord::decode(&with_item_7(67_165)?),
+        Err(GovernanceWireError::ChildParamsTooLarge {
+            size: 67_165,
+            max: 67_164,
+        })
+    );
+    assert!(
+        matches!(
+            ProposalRecord::decode(&with_item_7(67_164)?),
+            Err(GovernanceWireError::ChildParams(_))
+        ),
+        "67,164 bytes pass the bound and reach ChildParams::decode"
+    );
     Ok(())
+}
+
+/// `05-contexts.md` §5.9.1 c4: 16 operators with 64-byte roles and a
+/// 65,536-byte `c_child` make `child_params` of 67,105 bytes, and the record
+/// with `u64::MAX` integers fits 67,453 bytes and decodes to itself.
+#[test]
+fn child_record_16_operators_max_c_within_67453() -> TestResult {
+    let mut ids: Vec<Identifier> = (0..15)
+        .map(|i| fixture_identifier(&format!("child operator {i}")))
+        .chain([child_admin()])
+        .collect();
+    ids.sort();
+    let role_of = |i: usize| format!("{i:02}{}", "r".repeat(62));
+    let mut params = ContextParams::for_test();
+    params.roles = (0..15)
+        .map(|i| RoleDefinition {
+            name: role_of(i),
+            capabilities: std::collections::HashSet::new(),
+        })
+        .collect();
+    params.extensions = Vec::new();
+    let base = params.to_wire()?.len();
+    let prefix = "scp:ext/a";
+    let fill = 65_536 - base - 2 - prefix.len();
+    params.extensions = vec![format!("{prefix}{}", "x".repeat(fill))];
+    let c_child = GenesisParams::encode(&params)?;
+    assert_eq!(c_child.c().len(), 65_536);
+    let mut custom = 0..15;
+    let operators = ids
+        .iter()
+        .map(|id| ChildOperator {
+            operator: *id,
+            role: if *id == child_admin() {
+                "admin".to_owned()
+            } else {
+                custom.next().map_or_else(String::new, role_of)
+            },
+        })
+        .collect();
+    let child_params = ChildParams::new(ChildParamsConfig {
+        c_child,
+        creator: child_admin(),
+        operator_threshold: 1,
+        operators,
+        leaf_operator: child_admin(),
+    })?;
+    assert_eq!(
+        child_params.as_bytes().len(),
+        4 + 65_536 + 32 + 4 + 4 + 16 * 33 + 5 + 15 * 64 + 32
+    );
+    assert_eq!(child_params.as_bytes().len(), 67_105);
+    let mut record = fx()?.proposal(child_action_for(&child_params)?, u64::MAX, u64::MAX);
+    record.child_params = Some(child_params);
+    let bytes = record.encode()?;
+    // §5.9.1's 180 bytes allow a bin16 header for the action; the 104-byte
+    // action takes a bin8 header, one byte less. Then the action, item 7's
+    // bin32 header and its 67,105 bytes.
+    assert_eq!(bytes.len(), 180 - 1 + 104 + 5 + 67_105);
+    assert!(bytes.len() <= 67_453, "{} bytes", bytes.len());
+    assert_eq!(bytes, mp(&Value::Array(proposal_items(&record)))?);
+    assert_eq!(ProposalRecord::decode(&bytes)?, record);
+    Ok(())
+}
+
+/// A record whose `child_params` hash to another `match_hash` is refused by
+/// the decoder and the encoder (`05-contexts.md` §5.9.1 check 3).
+#[test]
+fn proposal_record_rejects_match_hash_mismatch() -> TestResult {
+    let f = fx()?;
+    let mut record = child_record(f)?;
+    record.action = encode_action(&GovernanceAction::CreateChildContext {
+        match_hash: [0x5c; 32],
+    })?;
+    assert_eq!(
+        ProposalRecord::decode(&mp(&Value::Array(proposal_items(&record)))?),
+        Err(GovernanceWireError::MatchHashMismatch)
+    );
+    Ok(())
+}
+
+#[test]
+fn proposal_record_encode_refuses_match_hash_mismatch() -> TestResult {
+    let mut record = child_record(fx()?)?;
+    record.action = encode_action(&GovernanceAction::CreateChildContext {
+        match_hash: [0x5c; 32],
+    })?;
+    assert_eq!(record.encode(), Err(GovernanceWireError::MatchHashMismatch));
+    Ok(())
+}
+
+/// Item 7 bytes that `ChildParams::decode` refuses fail the record with its
+/// error: a trailing byte, and a creator not listed among the operators.
+#[test]
+fn proposal_record_rejects_child_params_that_fail_check_3() -> TestResult {
+    let f = fx()?;
+    let record = child_record(f)?;
+    let good = child_params()?;
+    let mut trailing = good.as_bytes().to_vec();
+    trailing.push(0);
+    let mut stranger = good.as_bytes().to_vec();
+    let creator_at = 4 + good.c_child().c().len();
+    stranger[creator_at..creator_at + 32].copy_from_slice(f.new_member.as_bytes());
+    for (bytes, case) in [
+        (trailing, "trailing byte"),
+        (stranger, "creator not listed"),
+    ] {
+        let mut items = proposal_items(&record);
+        items.pop();
+        items.push(bin(&bytes));
+        let expected = ChildParams::decode(&bytes).err().ok_or("decode accepted")?;
+        assert_eq!(
+            ProposalRecord::decode(&mp(&Value::Array(items))?),
+            Err(GovernanceWireError::ChildParams(expected)),
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
+/// `match_hash` in `action_bytes` is the JSON string of its lowercase
+/// hexadecimal, so the action is 104 bytes (`05-contexts.md` §5.9.1).
+#[test]
+fn create_child_context_action_bytes_are_104_bytes() -> TestResult {
+    let action = encode_action(&GovernanceAction::CreateChildContext {
+        match_hash: [0xff; 32],
+    })?;
+    let expected = format!(
+        r#"{{"CreateChildContext":{{"match_hash":"{}"}}}}"#,
+        "ff".repeat(32)
+    );
+    assert_eq!(action.as_bytes(), expected.as_bytes());
+    assert_eq!(action.as_bytes().len(), 104);
+    assert_eq!(decode_action(expected.as_bytes())?, action);
+    Ok(())
+}
+
+/// Uppercase hexadecimal is not the action's one form.
+#[test]
+fn create_child_context_action_rejects_uppercase_hex() {
+    let upper = format!(
+        r#"{{"CreateChildContext":{{"match_hash":"{}"}}}}"#,
+        "FF".repeat(32)
+    );
+    assert_eq!(
+        decode_action(upper.as_bytes()),
+        Err(GovernanceWireError::ActionNotCanonical)
+    );
 }
 
 #[test]
@@ -2156,66 +2355,60 @@ fn action_identifier_sites() -> [SiteRow; 11] {
     ]
 }
 
-/// The sites inside `ContextParams`, reached through `CreateChildContext`
-/// and `ProposeContextMigration`.
-fn params_identifier_sites() -> [SiteRow; 9] {
+/// The sites inside `ContextParams`, reached through
+/// `ProposeContextMigration`. A `CreateChildContext` carries only
+/// `match_hash`, so it holds no identifier.
+fn params_identifier_sites() -> [SiteRow; 8] {
     [
         (
-            "child signers",
-            |d| child(&params_with("signers", d)),
+            "migration signers",
+            |d| migration(&params_with("signers", d)),
             "signers",
         ),
         (
-            "child single admin",
-            |d| child(&params_with("admin_did", d)),
+            "migration single admin",
+            |d| migration(&params_with("admin_did", d)),
             "admin_did",
         ),
         (
-            "child projection override",
-            |d| child(&params_with("override", d)),
+            "migration projection override",
+            |d| migration(&params_with("override", d)),
             "did",
         ),
         (
-            "child outlet operator_did",
-            |d| child(&params_with("outlet_operator", d)),
+            "migration outlet operator_did",
+            |d| migration(&params_with("outlet_operator", d)),
             "operator_did",
         ),
         (
-            "child outlet cost payee",
-            |d| child(&params_with("outlet_payee", d)),
+            "migration outlet cost payee",
+            |d| migration(&params_with("outlet_payee", d)),
             "payee",
         ),
         (
-            "child economic policy payee",
-            |d| child(&params_with("economic_payee", d)),
+            "migration economic policy payee",
+            |d| migration(&params_with("economic_payee", d)),
             "payee",
         ),
         (
-            "child RevokeAccess consequence",
-            |d| child(&params_with("revoke", d)),
+            "migration RevokeAccess consequence",
+            |d| migration(&params_with("revoke", d)),
             "did",
         ),
         (
-            "child RemoveMember consequence",
-            |d| child(&params_with("remove", d)),
+            "migration RemoveMember consequence",
+            |d| migration(&params_with("remove", d)),
             "did",
-        ),
-        (
-            "migration signers",
-            |d| GovernanceAction::ProposeContextMigration {
-                new_context_params: Box::new(params_with("signers", d)),
-                reason: "move".into(),
-                grace_period_secs: 60,
-                auto_invite: true,
-            },
-            "signers",
         ),
     ]
 }
 
-fn child(params: &ContextParams) -> GovernanceAction {
-    GovernanceAction::CreateChildContext {
-        params: Box::new(params.clone()),
+fn migration(params: &ContextParams) -> GovernanceAction {
+    GovernanceAction::ProposeContextMigration {
+        new_context_params: Box::new(params.clone()),
+        reason: "move".into(),
+        grace_period_secs: 60,
+        auto_invite: true,
     }
 }
 
@@ -2230,7 +2423,7 @@ fn every_action_identifier_site_is_checked() -> TestResult {
     let sites = action_identifier_sites()
         .into_iter()
         .chain(params_identifier_sites());
-    assert_eq!(sites.clone().count(), 20);
+    assert_eq!(sites.clone().count(), 19);
     for (site, build, member) in sites {
         encode_action(&build(NEW_MEMBER)).map_err(|e| format!("{site}: valid: {e}"))?;
         let invalid = build(INVALID_56);

@@ -45,6 +45,7 @@
 //! See ADR-031 in `.docs/adrs/phase-6.md` for the full specification.
 
 pub mod child_params;
+pub use child_params::ProposalInput;
 pub mod every_member;
 pub mod majority;
 pub mod mls_integration;
@@ -795,10 +796,16 @@ pub enum GovernanceAction {
         /// The DID of the new admin.
         new_admin: DID,
     },
-    /// Create a child context (spec section 5.13).
+    /// Create a child context (`05-contexts.md` §5.13.3). The action
+    /// carries only `match_hash`; the proposal record carries the
+    /// `child_params` it hashes (§5.9.1 item 7), and a proposer builds the
+    /// action from them with [`ProposalInput::create_child_context`].
     CreateChildContext {
-        /// The parameters for the child context.
-        params: Box<ContextParams>,
+        /// SHA-256("SCP-CHILD-MATCH-V1:" ‖ `child_params`)
+        /// ([`child_params::ChildParams::match_hash`]), in `action_bytes`
+        /// the JSON string of its lowercase hexadecimal (§5.9.1).
+        #[serde(with = "crate::identity::scpid::hex_serde_32")]
+        match_hash: [u8; 32],
     },
     /// Suspend specific capabilities for a member (application-level gate
     /// block).
@@ -1501,6 +1508,12 @@ pub struct GovernanceProposal {
     pub proposer_did: DID,
     /// The governance action being proposed.
     pub action: GovernanceAction,
+    /// The `child_params` the proposal record carries (`05-contexts.md`
+    /// §5.9.1 item 7): `Some` exactly when `action` is
+    /// `CreateChildContext`, and then its `match_hash` equals the action's.
+    /// [`GovernanceEngine::propose_signed`] sets it from the
+    /// [`ProposalInput`].
+    pub child_params: Option<child_params::ChildParams>,
     /// Current lifecycle status.
     ///
     /// **Invariant:** When `status` is [`ProposalStatus::Approved`], all vote
@@ -2070,6 +2083,28 @@ pub enum GovernanceError {
         did: String,
     },
 
+    /// A `CreateChildContext` was given as a bare action. Its proposal
+    /// carries the `child_params` its `match_hash` hashes, so a proposer
+    /// builds it with [`ProposalInput::create_child_context`]
+    /// (`05-contexts.md` §5.9.1 item 7).
+    #[error(
+        "a CreateChildContext proposal needs its child_params; build it with ProposalInput::create_child_context"
+    )]
+    ChildProposalNeedsInput,
+
+    /// A proposal's JSON input does not decode; `detail` names the field
+    /// and the rule.
+    #[error("invalid proposal input: {detail}")]
+    InvalidProposalInput {
+        /// The field and the rule it breaks.
+        detail: String,
+    },
+
+    /// A child creation proposal's `child_params` fail `05-contexts.md`
+    /// §5.9.1 check 3.
+    #[error("child_params: {0}")]
+    ChildParams(child_params::ChildParamsError),
+
     /// A proposal's action does not hash to its own identifier: the
     /// `"SCP-PROPOSAL-V1:"` identifier [`compute_proposal_id`] recomputes from
     /// the context, the proposer, the action's RFC 8785 bytes, and
@@ -2228,9 +2263,11 @@ pub trait GovernanceEngine: Send + Sync {
         context: &GovernanceContext,
     ) -> Result<ProposeIntent, GovernanceError>;
 
-    /// Record `proposer`'s proposal. Returns the proposal and events.
+    /// Record `proposer`'s proposal of `input`'s action. Returns the
+    /// proposal, which carries `input`'s `child_params`, and events.
     ///
-    /// Re-runs [`precheck_propose`](Self::precheck_propose). `proposer_vote`
+    /// Re-runs [`precheck_propose`](Self::precheck_propose) on
+    /// [`ProposalInput::action`]. `proposer_vote`
     /// is the proposer's implicit approval, signed over the digest the
     /// precheck returned; it is `Some` exactly when the precheck returned
     /// [`ProposeIntent::SignApproval`]. In single-admin mode the proposal is
@@ -2245,7 +2282,7 @@ pub trait GovernanceEngine: Send + Sync {
     fn propose_signed(
         &mut self,
         proposer: &DID,
-        action: GovernanceAction,
+        input: ProposalInput,
         context: &GovernanceContext,
         proposer_vote: Option<SignedVote>,
     ) -> Result<(GovernanceProposal, Vec<GovernanceEvent>), GovernanceError>;
@@ -2537,7 +2574,9 @@ pub trait GovernanceEngineRawKey: GovernanceEngine {
     ///
     /// # Errors
     ///
-    /// Every [`GovernanceEngine::propose_signed`] error.
+    /// [`GovernanceError::ChildProposalNeedsInput`] for a
+    /// `CreateChildContext`, and every [`GovernanceEngine::propose_signed`]
+    /// error.
     fn propose(
         &mut self,
         proposer: &DID,
@@ -2545,7 +2584,28 @@ pub trait GovernanceEngineRawKey: GovernanceEngine {
         context: &GovernanceContext,
         signing_key: &ed25519_dalek::SigningKey,
     ) -> Result<(GovernanceProposal, Vec<GovernanceEvent>), GovernanceError> {
-        let proposer_vote = match self.precheck_propose(proposer, &action, context)? {
+        self.propose_input(
+            proposer,
+            ProposalInput::from_action(action)?,
+            context,
+            signing_key,
+        )
+    }
+
+    /// Propose `input` as `proposer`, signing any approval with
+    /// `signing_key`; the one path to a `CreateChildContext`.
+    ///
+    /// # Errors
+    ///
+    /// Every [`GovernanceEngine::propose_signed`] error.
+    fn propose_input(
+        &mut self,
+        proposer: &DID,
+        input: ProposalInput,
+        context: &GovernanceContext,
+        signing_key: &ed25519_dalek::SigningKey,
+    ) -> Result<(GovernanceProposal, Vec<GovernanceEvent>), GovernanceError> {
+        let proposer_vote = match self.precheck_propose(proposer, input.action(), context)? {
             ProposeIntent::SignApproval {
                 timestamp, digest, ..
             } => Some(signed_vote(
@@ -2556,7 +2616,7 @@ pub trait GovernanceEngineRawKey: GovernanceEngine {
             )),
             ProposeIntent::NoSignature { .. } => None,
         };
-        self.propose_signed(proposer, action, context, proposer_vote)
+        self.propose_signed(proposer, input, context, proposer_vote)
     }
 
     /// Approve `proposal_id` as `voter`, signing with `signing_key`.
@@ -2718,10 +2778,11 @@ impl GovernanceEngine for SingleAdminEngine {
     fn propose_signed(
         &mut self,
         proposer: &DID,
-        action: GovernanceAction,
+        input: ProposalInput,
         context: &GovernanceContext,
         proposer_vote: Option<SignedVote>,
     ) -> Result<(GovernanceProposal, Vec<GovernanceEvent>), GovernanceError> {
+        let (action, child_params) = input.into_parts();
         let intent = self.precheck_propose(proposer, &action, context)?;
         let proposal_id = intent.proposal_id();
         let admin_vote = proposer_vote_for(&intent, proposer_vote)?.ok_or(
@@ -2744,6 +2805,7 @@ impl GovernanceEngine for SingleAdminEngine {
             context_id: context.context_id.clone(),
             proposer_did: proposer.clone(),
             action: action.clone(),
+            child_params,
             status: ProposalStatus::Approved,
             created_at: context.now,
             voting_deadline: context.now, // Immediate resolution.
@@ -3292,7 +3354,7 @@ mod tests {
             },
             GovernanceAction::TransferAdmin { new_admin: bob() },
             GovernanceAction::CreateChildContext {
-                params: Box::new(ContextParams::for_test()),
+                match_hash: [0x5c; 32],
             },
             GovernanceAction::SuspendCapability {
                 did: bob(),
@@ -3868,9 +3930,6 @@ mod tests {
                 additional_secs: 7200,
             },
             GovernanceAction::TransferAdmin { new_admin: carol() },
-            GovernanceAction::CreateChildContext {
-                params: Box::new(ContextParams::for_test()),
-            },
             GovernanceAction::SetEconomicPolicy {
                 policy: crate::economy::types::EconomicPolicy {
                     locked: false,
@@ -3907,7 +3966,50 @@ mod tests {
 
             assert_eq!(proposal.status, ProposalStatus::Approved);
             assert_eq!(events.len(), 3);
+            assert_eq!(proposal.child_params, None);
         }
+    }
+
+    /// A `CreateChildContext` is proposed through its input, and the
+    /// proposal carries the `child_params` its `match_hash` hashes; the bare
+    /// action is refused.
+    #[test]
+    fn single_admin_propose_create_child_context_carries_child_params() {
+        let admin = alice();
+        let mut engine = SingleAdminEngine::new(mock_resolver());
+        let ctx = test_context(&admin);
+        let sk = test_signing_key();
+        let child = child_params::ChildParams::for_test_of(&ContextParams::for_test())
+            .expect("child_params");
+        let (proposal, events) = engine
+            .propose_input(
+                &admin,
+                ProposalInput::create_child_context(child.clone()),
+                &ctx,
+                &sk,
+            )
+            .expect("propose CreateChildContext");
+        assert_eq!(proposal.status, ProposalStatus::Approved);
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            proposal.action,
+            GovernanceAction::CreateChildContext {
+                match_hash: child.match_hash()
+            }
+        );
+        assert_eq!(proposal.child_params, Some(child));
+        // The bare action is refused.
+        assert!(matches!(
+            engine.propose(
+                &admin,
+                GovernanceAction::CreateChildContext {
+                    match_hash: [0x5c; 32]
+                },
+                &ctx,
+                &sk
+            ),
+            Err(GovernanceError::ChildProposalNeedsInput)
+        ));
     }
 
     // -----------------------------------------------------------------------
@@ -4925,6 +5027,10 @@ mod tests {
             }
         }
 
+        fn input() -> ProposalInput {
+            ProposalInput::from_action(action()).unwrap()
+        }
+
         /// An action whose canonical bytes would also stand for another number
         /// is refused before any proposer signs its digest.
         #[test]
@@ -4959,7 +5065,7 @@ mod tests {
                 )),
                 ProposeIntent::NoSignature { .. } => None,
             };
-            e.propose_signed(&did(1), action(), &c, vote)
+            e.propose_signed(&did(1), input(), &c, vote)
                 .unwrap()
                 .0
                 .proposal_id
@@ -5088,7 +5194,7 @@ mod tests {
                 ];
                 for vote in bad {
                     let mut e = engine(model);
-                    let r = e.propose_signed(&did(1), action(), &c, Some(vote));
+                    let r = e.propose_signed(&did(1), input(), &c, Some(vote));
                     assert!(
                         matches!(r, Err(GovernanceError::InvalidSignature { .. })),
                         "{model:?}: {r:?}"
@@ -5103,7 +5209,7 @@ mod tests {
         fn propose_signed_none_where_signature_required_rejected() {
             for model in SIGN_APPROVAL {
                 let mut e = engine(model);
-                let r = e.propose_signed(&did(1), action(), &ctx(NOW), None);
+                let r = e.propose_signed(&did(1), input(), &ctx(NOW), None);
                 assert!(
                     matches!(
                         r,
@@ -5129,7 +5235,7 @@ mod tests {
             let d = vote_signing_digest(&proposal_id, did(1).as_ref(), &VoteType::Approve, NOW)
                 .unwrap();
             let vote = signed_vote(&VoteType::Approve, &did(1), NOW, sign(1, &d));
-            let r = e.propose_signed(&did(1), action(), &c, Some(vote));
+            let r = e.propose_signed(&did(1), input(), &c, Some(vote));
             assert!(
                 matches!(
                     r,

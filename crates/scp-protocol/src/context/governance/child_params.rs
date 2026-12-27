@@ -17,17 +17,21 @@
 //! with `c_child`'s parameters.
 
 use std::fmt;
+use std::str::FromStr;
 
 use scp_did::Identifier;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
+use super::{GovernanceAction, GovernanceError};
 use crate::bytes::Reader;
 use crate::context::genesis::{
     GenesisError, GenesisRecordError, MAX_OPERATORS, OperatorSet, check_operator_entries,
     check_operator_roles,
 };
-use crate::context::params::{ContextParamsWireError, GenesisParams, MAX_CONTEXT_PARAMS_BYTES};
+use crate::context::params::{
+    ContextParams, ContextParamsWireError, GenesisParams, MAX_CONTEXT_PARAMS_BYTES,
+};
 
 /// The domain separator of `match_hash` (`09-security-model.md` §9.18.2).
 pub const CHILD_MATCH_TAG: &[u8; 19] = b"SCP-CHILD-MATCH-V1:";
@@ -411,6 +415,205 @@ fn read_identifier(
         .array::<IDENTIFIER_LEN>()
         .map(Identifier::from_bytes)
         .ok_or(ChildParamsError::Truncated(field))
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl ChildParams {
+    /// `child_params` over `params` as `c_child`, with
+    /// [`ContextParams::TEST_ADMIN`] as creator, leaf operator and the one
+    /// operator, in the role `admin`, at threshold 1. `params` must name
+    /// that admin where its governance names one, as
+    /// [`ContextParams::for_test`] does. Compiled only under `test` or the
+    /// `testing` feature.
+    ///
+    /// # Errors
+    ///
+    /// Every [`ChildParams::new`] error, and [`ChildParamsError::Params`]
+    /// when `params` does not encode as `c`.
+    pub fn for_test_of(params: &ContextParams) -> Result<Self, ChildParamsError> {
+        // `TEST_ADMIN` is the §25.37 fixture identifier of this label.
+        let admin = Identifier::from_bytes(
+            Sha256::digest(b"SCP test vector identifier genesis operator admin").into(),
+        );
+        Self::new(ChildParamsConfig {
+            c_child: GenesisParams::encode(params).map_err(ChildParamsError::Params)?,
+            creator: admin,
+            operator_threshold: 1,
+            operators: vec![ChildOperator {
+                operator: admin,
+                role: "admin".to_owned(),
+            }],
+            leaf_operator: admin,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ProposalInput
+// ---------------------------------------------------------------------------
+
+/// What a proposer proposes: an action and, for a `CreateChildContext`
+/// only, the `child_params` whose `match_hash` the action carries
+/// (`05-contexts.md` §5.9.1 item 7).
+///
+/// [`ProposalInput::create_child_context`] derives the action from the
+/// `child_params`, and [`ProposalInput::from_action`] refuses a
+/// `CreateChildContext`, so no input pairs a `match_hash` with other bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalInput {
+    action: GovernanceAction,
+    child_params: Option<ChildParams>,
+}
+
+impl ProposalInput {
+    /// The input of every action but `CreateChildContext`.
+    ///
+    /// # Errors
+    ///
+    /// [`GovernanceError::ChildProposalNeedsInput`] for a
+    /// `CreateChildContext`, whose input
+    /// [`ProposalInput::create_child_context`] builds.
+    pub fn from_action(action: GovernanceAction) -> Result<Self, GovernanceError> {
+        if matches!(action, GovernanceAction::CreateChildContext { .. }) {
+            return Err(GovernanceError::ChildProposalNeedsInput);
+        }
+        Ok(Self {
+            action,
+            child_params: None,
+        })
+    }
+
+    /// The input of a `CreateChildContext` whose `match_hash` is
+    /// `child_params`' own.
+    #[must_use]
+    pub fn create_child_context(child_params: ChildParams) -> Self {
+        Self {
+            action: GovernanceAction::CreateChildContext {
+                match_hash: child_params.match_hash(),
+            },
+            child_params: Some(child_params),
+        }
+    }
+
+    /// Reads the JSON form a bridge passes: a `GovernanceAction`'s JSON, or
+    /// for a child context
+    /// `{"CreateChildContext": {"params": <ContextParams>, "creator": <id>,
+    /// "operator_threshold": <n>, "operators": [{"operator": <id>,
+    /// "role": <role>}], "leaf_operator": <id>}}`, with each identifier in
+    /// its 56-byte text form (`03-identity.md` §3.1). The child form names
+    /// no `match_hash`: the input derives it, and a member it does not name
+    /// is refused.
+    ///
+    /// # Errors
+    ///
+    /// [`GovernanceError::InvalidProposalInput`] for JSON that does not
+    /// decode, an unknown member or an identifier that does not parse;
+    /// [`GovernanceError::ChildParams`] for child parameters that
+    /// [`ChildParams::new`] or `c`'s encoder refuses; and the errors of
+    /// [`ProposalInput::from_action`].
+    pub fn from_json(json: &str) -> Result<Self, GovernanceError> {
+        let value: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| invalid_input("action", &e))?;
+        let child = match &value {
+            serde_json::Value::Object(members) if members.len() == 1 => {
+                members.get("CreateChildContext")
+            }
+            _ => None,
+        };
+        let Some(child) = child else {
+            let action: GovernanceAction =
+                serde_json::from_value(value).map_err(|e| invalid_input("action", &e))?;
+            return Self::from_action(action);
+        };
+        let input: ChildInputJson = serde_json::from_value(child.clone())
+            .map_err(|e| invalid_input("CreateChildContext", &e))?;
+        let c_child = GenesisParams::encode(&input.params)
+            .map_err(|e| GovernanceError::ChildParams(ChildParamsError::Params(e)))?;
+        let operators = input
+            .operators
+            .into_iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                Ok(ChildOperator {
+                    operator: parse_identifier(
+                        &format!("operators[{index}].operator"),
+                        &entry.operator,
+                    )?,
+                    role: entry.role,
+                })
+            })
+            .collect::<Result<Vec<_>, GovernanceError>>()?;
+        let child_params = ChildParams::new(ChildParamsConfig {
+            c_child,
+            creator: parse_identifier("creator", &input.creator)?,
+            operator_threshold: input.operator_threshold,
+            operators,
+            leaf_operator: parse_identifier("leaf_operator", &input.leaf_operator)?,
+        })
+        .map_err(GovernanceError::ChildParams)?;
+        Ok(Self::create_child_context(child_params))
+    }
+
+    /// The action proposed.
+    #[must_use]
+    pub const fn action(&self) -> &GovernanceAction {
+        &self.action
+    }
+
+    /// The `child_params` of a `CreateChildContext`, `None` for every other
+    /// action.
+    #[must_use]
+    pub const fn child_params(&self) -> Option<&ChildParams> {
+        self.child_params.as_ref()
+    }
+
+    /// The action and its `child_params`.
+    #[must_use]
+    pub fn into_parts(self) -> (GovernanceAction, Option<ChildParams>) {
+        (self.action, self.child_params)
+    }
+}
+
+/// The JSON form of a child creation proposal's input
+/// ([`ProposalInput::from_json`]).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChildInputJson {
+    params: ContextParams,
+    creator: String,
+    operator_threshold: u32,
+    operators: Vec<ChildOperatorJson>,
+    leaf_operator: String,
+}
+
+/// One operator of [`ChildInputJson`].
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChildOperatorJson {
+    operator: String,
+    role: String,
+}
+
+/// [`GovernanceError::InvalidProposalInput`] naming `field`, the kind of
+/// JSON error and its position. It leaves out serde's message, which can
+/// quote an input value, and the input may hold `c`'s
+/// `context_metadata_key`.
+fn invalid_input(field: &str, error: &serde_json::Error) -> GovernanceError {
+    GovernanceError::InvalidProposalInput {
+        detail: format!(
+            "{field}: {:?} error at line {} column {}",
+            error.classify(),
+            error.line(),
+            error.column()
+        ),
+    }
+}
+
+/// `text` as an identifier in its 56-byte text form.
+fn parse_identifier(field: &str, text: &str) -> Result<Identifier, GovernanceError> {
+    Identifier::from_str(text).map_err(|e| GovernanceError::InvalidProposalInput {
+        detail: format!("{field}: {e}"),
+    })
 }
 
 #[cfg(test)]
