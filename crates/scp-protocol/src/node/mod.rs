@@ -6,6 +6,9 @@
 //! - [`kind`]: which §9.10.12 record kind a blob is at its routing id.
 //! - [`list`]: the node-list record and its `0x06` frame at `scp:nls:`
 //!   (§9.6.3).
+//! - [`governed_list`]: the node list in force, the genesis `ContextParams`
+//!   member `node_list` and the governance-state field it starts, under the
+//!   URL rules of §9.6.3 "The record".
 //! - [`accept`]: a party's acceptance of that record under §9.6.3's three
 //!   steps, over a port to the nodes it reads.
 //! - [`resolve`]: the settlement of one identity resolution over the
@@ -23,6 +26,7 @@
 pub mod accept;
 pub mod address;
 pub mod frame;
+pub mod governed_list;
 pub mod key_events;
 pub mod kind;
 pub mod list;

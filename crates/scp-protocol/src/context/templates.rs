@@ -370,6 +370,7 @@ pub fn template_params(
             epoch_retention,
             context_metadata_key,
             predecessor_root: None,
+            node_list: None,
             parents: Vec::new(),
         },
         TemplateId::BilateralPersistent => ContextParams {
@@ -413,6 +414,7 @@ pub fn template_params(
             epoch_retention,
             context_metadata_key,
             predecessor_root: None,
+            node_list: None,
             parents: Vec::new(),
         },
         TemplateId::Coordination => ContextParams {
@@ -456,6 +458,7 @@ pub fn template_params(
             epoch_retention,
             context_metadata_key,
             predecessor_root: None,
+            node_list: None,
             parents: Vec::new(),
         },
         TemplateId::GroupDiscussion => ContextParams {
@@ -499,6 +502,7 @@ pub fn template_params(
             epoch_retention,
             context_metadata_key,
             predecessor_root: None,
+            node_list: None,
             parents: Vec::new(),
         },
         TemplateId::PublicBroadcast => ContextParams {
@@ -545,6 +549,7 @@ pub fn template_params(
             epoch_retention,
             context_metadata_key,
             predecessor_root: None,
+            node_list: None,
             parents: Vec::new(),
         },
         TemplateId::GatedBroadcast => ContextParams {
@@ -591,6 +596,7 @@ pub fn template_params(
             epoch_retention,
             context_metadata_key,
             predecessor_root: None,
+            node_list: None,
             parents: Vec::new(),
         },
         TemplateId::OutletInterfaceTemplate => ContextParams {
@@ -634,6 +640,7 @@ pub fn template_params(
             epoch_retention,
             context_metadata_key,
             predecessor_root: None,
+            node_list: None,
             parents: Vec::new(),
         },
         // Extends scp:template/outlet-interface -- same ceiling and governance,
@@ -679,6 +686,7 @@ pub fn template_params(
             epoch_retention,
             context_metadata_key,
             predecessor_root: None,
+            node_list: None,
             parents: Vec::new(),
         },
         // Extends scp:template/gated-broadcast -- broadcast mode with gated
@@ -727,6 +735,7 @@ pub fn template_params(
             epoch_retention,
             context_metadata_key,
             predecessor_root: None,
+            node_list: None,
             parents: Vec::new(),
         },
         // Context: encrypted mode with messaging + outlet invocation
@@ -773,6 +782,7 @@ pub fn template_params(
             epoch_retention,
             context_metadata_key,
             predecessor_root: None,
+            node_list: None,
             parents: Vec::new(),
         },
     }
@@ -1017,8 +1027,10 @@ pub fn validate_context_params(params: &ContextParams) -> Result<(), TemplateErr
 }
 
 /// Validates the members a template fixes that no other check reads:
-/// `outlet_registration_policy`, `extensions`, the two seal-phase stream
-/// bounds, `predecessor_root` and `parents` (spec 05 §5.12.1).
+/// `outlet_registration_policy`, `node_list`, `extensions`, the two
+/// seal-phase stream bounds, `predecessor_root` and `parents` (spec 05
+/// §5.12.1). No template is a node-list context, so each fixes `node_list`
+/// to `null`.
 fn validate_fixed_members(
     template_id: TemplateId,
     params: &ContextParams,
@@ -1037,6 +1049,13 @@ fn validate_fixed_members(
             "outlet_registration_policy",
             format!("{:?}", expected.outlet_registration_policy),
             format!("{:?}", params.outlet_registration_policy),
+        );
+    }
+    if params.node_list != expected.node_list {
+        return mismatch(
+            "node_list",
+            format!("{:?}", expected.node_list),
+            format!("{:?}", params.node_list),
         );
     }
     if params.extensions != expected.extensions {

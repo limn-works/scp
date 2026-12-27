@@ -2301,8 +2301,8 @@ mod tests {
     /// Vector 120's founding evidence.
     fn vector_120_evidence() -> TestResult<FoundingEvidence> {
         let g = hex::decode(spec_block("genesis record (g, 446 bytes):")?)?;
-        let c = spec_block("c (2253 bytes):")?.into_bytes();
-        assert_eq!((g.len(), c.len()), (446, 2253));
+        let c = spec_block("c (2270 bytes):")?.into_bytes();
+        assert_eq!((g.len(), c.len()), (446, 2270));
         let fixtures = evidence_head();
         evidence(&[&g, &c, &fixtures[2], &[], &fixtures[4]], 257_937)
     }
@@ -2355,7 +2355,7 @@ mod tests {
             (
                 "d4bb913576a6d7bae7e96e61eb0972eacd35700841856800cccb41e714679714",
                 49,
-                "20578162ed575b928071a0600de4a91220d2df42058d97bffb1e91a865e4ef34",
+                "ad55da4fef7fbb7b05bc4a0bc03629ffab9f3a0b81fd1b5d51cfeff4c0960946",
             ),
         ];
         assert_eq!(chunks.len(), expected_chunks.len());

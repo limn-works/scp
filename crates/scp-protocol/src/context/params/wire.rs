@@ -3,7 +3,7 @@
 //! [`ContextParams::from_wire`] runs the section's acceptance checks in its
 //! order: the size and depth scans on the raw bytes, one JSON object with no
 //! member named twice in any object, RFC 8785 canonical bytes, exactly the
-//! 38 listed members, each member in its row's form, and every list in its
+//! 39 listed members, each member in its row's form, and every list in its
 //! order with no repeat. [`ContextParams::to_wire`] writes each list in that
 //! order and then runs the same checks on the bytes it wrote, so a value it
 //! returns is one every reader accepts.
@@ -26,6 +26,7 @@ use crate::context::roles::{
     Capability, RoleDefinition, RoleError, check_threshold_counts, read_ceiling, validate_role_name,
 };
 use crate::jcs::{self, IntegerBound};
+use crate::node::governed_list::{NodeList, NodeListRuleError};
 
 /// `MAX_CONTEXT_PARAMS_BYTES` (spec 09 §9.18.6): the most bytes `c` holds.
 pub const MAX_CONTEXT_PARAMS_BYTES: usize = 65_536;
@@ -34,9 +35,9 @@ pub const MAX_CONTEXT_PARAMS_BYTES: usize = 65_536;
 /// and objects `c` holds, `c` itself counted as one.
 pub const MAX_CONTEXT_PARAMS_DEPTH: usize = 8;
 
-/// The 38 members of `c` for protocol version 1.0 (spec 05 §5.12.3.5), in
+/// The 39 members of `c` for protocol version 1.0 (spec 05 §5.12.3.5), in
 /// ascending order of their UTF-8 bytes, the order RFC 8785 writes them.
-pub const CONTEXT_PARAMS_MEMBERS: [&str; 38] = [
+pub const CONTEXT_PARAMS_MEMBERS: [&str; 39] = [
     "allow_automatic_access_revocation",
     "capability_requirements",
     "ceiling",
@@ -57,6 +58,7 @@ pub const CONTEXT_PARAMS_MEMBERS: [&str; 38] = [
     "metadata_visibility",
     "min_protocol_version",
     "mode",
+    "node_list",
     "outlet_registration_policy",
     "outlets",
     "parents",
@@ -150,6 +152,10 @@ pub enum ContextParamsWireError {
         /// The policy's `threshold`.
         threshold: u32,
     },
+    /// The `node_list` member breaks a rule of spec 09 §9.6.3 "The record"
+    /// (spec 05 §5.12.3.5 `node_list` row).
+    #[error("c member \"node_list\" breaks a rule of spec 09 §9.6.3: {0}")]
+    NodeList(#[from] NodeListRuleError),
     /// `roles` names a built-in role (spec 05 §5.12.3.5 `roles` row).
     #[error("c member \"roles\" names the built-in role {name:?}")]
     ReservedRoleName {
@@ -277,7 +283,7 @@ impl ContextParams {
     }
 
     /// The members of `c` whose serde form is their row's form.
-    fn value_members(&self) -> WireResult<[(&'static str, Value); 20]> {
+    fn value_members(&self) -> WireResult<[(&'static str, Value); 21]> {
         let template = self.template_id.map_or(Value::Null, |t| {
             Value::String(template_wire_name(t).to_owned())
         });
@@ -304,6 +310,7 @@ impl ContextParams {
                 to_value(&self.min_protocol_version)?,
             ),
             ("mode", to_value(&self.mode)?),
+            ("node_list", to_value(&self.node_list)?),
             (
                 "outlet_registration_policy",
                 to_value(&self.outlet_registration_policy)?,
@@ -561,7 +568,7 @@ fn check_sorted(name: &'static str, elements: &[Value]) -> WireResult<()> {
 /// `null`, or a variant without that member, reaches no list. An inner list
 /// comes before the list that holds it, so the encoder sorts the inner one
 /// first and the outer one by the forms that sorting gives.
-const NESTED_LISTS: [(&str, &[&str], &str); 5] = [
+const NESTED_LISTS: [(&str, &[&str], &str); 7] = [
     (
         "capability_requirements",
         &["*", "trusted_verifiers"],
@@ -587,6 +594,8 @@ const NESTED_LISTS: [(&str, &[&str], &str); 5] = [
         &["overrides"],
         "projection_policy.overrides",
     ),
+    ("node_list", &["bootstrap"], "node_list.bootstrap"),
+    ("node_list", &["entries"], "node_list.entries"),
 ];
 
 /// Calls `on_list` on each list `path` reaches from `value` (see
@@ -876,6 +885,39 @@ fn decode_parents(members: &Members) -> WireResult<Vec<GenesisParent>> {
         .collect()
 }
 
+/// The `node_list` member: `null`, or `{"bootstrap":[…],"entries":[…]}`
+/// whose URLs keep every rule of spec 09 §9.6.3 "The record", which
+/// [`NodeList::new`] checks (spec 05 §5.12.3.5 `node_list` row).
+fn decode_node_list(members: &Members) -> WireResult<Option<NodeList>> {
+    let value = members.get("node_list");
+    if value.is_null() {
+        return Ok(None);
+    }
+    let object = value
+        .as_object()
+        .filter(|object| object.len() == 2)
+        .ok_or_else(|| {
+            invalid(
+                "node_list",
+                "expected null or an object of bootstrap and entries",
+            )
+        })?;
+    let urls = |list: &str| -> WireResult<Vec<String>> {
+        object
+            .get(list)
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid("node_list", &format!("{list} is an array")))?
+            .iter()
+            .map(|url| {
+                url.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid("node_list", &format!("a {list} URL is a string")))
+            })
+            .collect()
+    };
+    Ok(Some(NodeList::new(&urls("entries")?, &urls("bootstrap")?)?))
+}
+
 fn decode_template(members: &Members) -> WireResult<Option<TemplateId>> {
     let value = members.get("template_id");
     if value.is_null() {
@@ -953,6 +995,7 @@ fn decode_members(members: &Members) -> WireResult<ContextParams> {
             .u32("max_concurrent_inbound_streams_per_outlet")?,
         pseudonym_rotation: members.exact("pseudonym_rotation")?,
         outlet_registration_policy: members.exact("outlet_registration_policy")?,
+        node_list: decode_node_list(members)?,
         extensions,
         stream_seal_idle_secs: members.u32("stream_seal_idle_secs")?,
         stream_max_duration_secs: members.u32("stream_max_duration_secs")?,

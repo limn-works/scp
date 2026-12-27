@@ -625,6 +625,9 @@ pub fn build_context_params(
         // A bridge creates a root context with no predecessor; migration and
         // child creation build their own params.
         predecessor_root: None,
+        // The bridge surface carries no node list, so a bridge-created
+        // context is not a node-list context (spec 05 §5.12.3.5).
+        node_list: None,
         parents: Vec::new(),
         // §9.18.B streaming ContextParams members (SCP-OUT-034) are not
         // projected onto the FFI `CommonContextParams` surface; a context

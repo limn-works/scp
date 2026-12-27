@@ -693,6 +693,7 @@ pub(super) fn governance() -> TestResult<GovernanceState> {
         memory_scope: MemoryScope::Ephemeral,
         ttl_deadline: None,
         outlet_policy: OutletRegistrationPolicy::try_new(Vec::new())?,
+        node_list: None,
     };
     let joined = leaf(
         EventType::MemberJoined,

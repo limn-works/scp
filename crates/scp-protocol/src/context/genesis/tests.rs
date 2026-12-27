@@ -62,9 +62,9 @@ const VECTOR_101_OPERATOR_SET: &str = "0000000200000002\
 const VECTOR_101_SET_DIGEST: &str =
     "0478b4ae56341b01a2b401bafb14d7272749104e4f3541a16f4751cc28fd4130";
 const VECTOR_101_REST_DIGEST: &str =
-    "d9d94d59516fbabfb6bda952c4144a990d99d1068bbde9a5e6f036696eb61d0e";
+    "4fb428e02e1fb92841ce1c444c7673284586da5a82340dad99f01e81540bd136";
 const VECTOR_101_GENESIS_HASH: &str =
-    "36fdc5571e7567818d59a3dec5de6ba1465f22322c24af575034b61fd04be9cd";
+    "e84534c48028487af2f57f52b971aef3cb6e4c45cd2ac366679da24403105e12";
 const VECTOR_108_SET_DIGEST: &str =
     "fc5008fdff3ec7883d9ad59005fe7b0d24236863e4ca07597b046f2522ab8afb";
 
@@ -537,7 +537,7 @@ fn operator_set_hash_matches_vector_111() -> TestResult {
     ];
     assert_eq!(
         hex::encode(operator_set_hash_over(&vector_101_set()?, &digests)),
-        "6a15800a6cacd0fcaf17d9d88914ca7e7d21dfacd65669eae386bd7da9039ccc"
+        "a453528c7f90c94a6cc41360df89c14fdf258c2b8880c0042efa83b2cd793e89"
     );
     Ok(())
 }
@@ -647,7 +647,7 @@ fn mls_group_id_matches_vector_112() -> TestResult {
     )?);
     assert_eq!(
         hex::encode(mls_group_id(&hex32(VECTOR_101_GENESIS_HASH)?, &key)),
-        "a66f23318d38b2cc12a20a25bea0845ca7620695c3eb6c6254dfb7f74a7be199"
+        "e8956c44dc29827edd260f9db2661d0b3cd5a4358dc867b7810a4b383b5a61a3"
     );
     Ok(())
 }

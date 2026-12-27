@@ -263,6 +263,7 @@ impl ContextConfig {
                     epoch_retention,
                     context_metadata_key,
                     predecessor_root: None,
+                    node_list: None,
                     parents: Vec::new(),
                 };
                 (params, None)

@@ -39,7 +39,7 @@ fn with_member(name: &str, value: Value) -> Result<Vec<u8>, Box<dyn std::error::
 #[test]
 fn vector_111_c_parses_and_hashes() -> TestResult {
     let c = VECTOR_111_C.as_bytes();
-    assert_eq!(c.len(), 2253);
+    assert_eq!(c.len(), 2270);
     assert_eq!(hex::encode(Sha256::digest(c)), VECTOR_111_PARAMS_HASH);
     let params = ContextParams::from_wire(c)?;
     assert_eq!(params.outlets.len(), 1);
@@ -59,7 +59,7 @@ fn params_hash_0_matches_vector_111() -> TestResult {
     let genesis = GenesisParams::from_wire(VECTOR_111_C.as_bytes().to_vec())?;
     assert_eq!(
         hex::encode(genesis.params_hash_0()),
-        "ef438013de49d8186b38b5a027ac6dbe307737c0d99ba361788cb1cbc9ac87c5"
+        "038d2581d593bd5311d5126b403a46cfde1c1ae19e7affa4b9675ffdf974421b"
     );
     assert_eq!(hex::encode(genesis.params_hash()), VECTOR_111_PARAMS_HASH);
     Ok(())
@@ -455,13 +455,13 @@ const GATED_BROADCAST_C: &str = concat!(
     r#"28,"max_nesting_depth":null,"memory_scope":"Full","metadata_visibility":{"child_context_in"#,
     r#"fo":"PreJoin","context_age":"PreJoin","creator_identity":"PreJoin","description":"PreJoin""#,
     r#","economic_policy":"PreJoin","member_count":"MemberOnly","name":"PreJoin","outlet_interfac"#,
-    r#"e_count":"PreJoin"},"min_protocol_version":null,"mode":"Broadcast","outlet_registration_po"#,
-    r#"licy":{"rules":[]},"outlets":[],"parents":[],"participation_requirements":[],"predecessor_"#,
-    r#"root":null,"projection_policy":{"default_rule":"Gated","overrides":[]},"promotion_policy":"#,
-    r#""NoPromotion","pseudonym_rotation":null,"roles":[],"session_cap":null,"stream_cancel_ack_s"#,
-    r#"ecs":5,"stream_credit_stall_secs":30,"stream_max_duration_secs":900,"stream_seal_idle_secs"#,
-    r#"":45,"stream_ucan_recheck_secs":10,"stream_window_default":32,"template_id":"scp:template/"#,
-    r#"gated-broadcast","ttl":null}"#,
+    r#"e_count":"PreJoin"},"min_protocol_version":null,"mode":"Broadcast","node_list":null,"outle"#,
+    r#"t_registration_policy":{"rules":[]},"outlets":[],"parents":[],"participation_requirements""#,
+    r#":[],"predecessor_root":null,"projection_policy":{"default_rule":"Gated","overrides":[]},"p"#,
+    r#"romotion_policy":"NoPromotion","pseudonym_rotation":null,"roles":[],"session_cap":null,"st"#,
+    r#"ream_cancel_ack_secs":5,"stream_credit_stall_secs":30,"stream_max_duration_secs":900,"stre"#,
+    r#"am_seal_idle_secs":45,"stream_ucan_recheck_secs":10,"stream_window_default":32,"template_i"#,
+    r#"d":"scp:template/gated-broadcast","ttl":null}"#,
 );
 
 #[test]
@@ -683,5 +683,110 @@ fn from_wire_refuses_threshold_counts_out_of_range() -> TestResult {
         })
     );
     GenesisParams::from_wire(with_member("governance", policy(many[..64].to_vec(), 64))?)?;
+    Ok(())
+}
+
+/// `c` has 39 members, `node_list` among them, in RFC 8785 order, and
+/// Vector 111's `c` writes it `null` (spec 05 §5.12.3.5).
+#[test]
+fn c_has_39_members_and_node_list_is_one() -> TestResult {
+    assert_eq!(CONTEXT_PARAMS_MEMBERS.len(), 39);
+    let at = CONTEXT_PARAMS_MEMBERS
+        .iter()
+        .position(|name| *name == "node_list")
+        .ok_or("node_list is a member of c")?;
+    assert_eq!(CONTEXT_PARAMS_MEMBERS[at - 1], "mode");
+    assert_eq!(CONTEXT_PARAMS_MEMBERS[at + 1], "outlet_registration_policy");
+    assert!(
+        CONTEXT_PARAMS_MEMBERS
+            .windows(2)
+            .all(|pair| pair[0].as_bytes() < pair[1].as_bytes())
+    );
+    assert_eq!(VECTOR_111_C.matches(r#","node_list":null,"#).count(), 1);
+    let params = ContextParams::from_wire(VECTOR_111_C.as_bytes())?;
+    assert_eq!(params.node_list, None);
+    Ok(())
+}
+
+/// A node list of three entries and one bootstrap URL.
+fn node_list_member() -> Value {
+    json!({
+        "bootstrap": ["ws://8.8.8.8/scp/v1"],
+        "entries": [
+            "wss://1.1.1.1/scp/v1",
+            "wss://node1.example.com/scp/v1",
+            "wss://node2.example.com/scp/v1",
+        ],
+    })
+}
+
+/// A `node_list` that keeps every rule of spec 09 §9.6.3 "The record"
+/// decodes into the parameters, and the parameters encode back to the same
+/// `c`.
+#[test]
+fn a_node_list_round_trips_through_c() -> TestResult {
+    let c = with_member("node_list", node_list_member())?;
+    let params = ContextParams::from_wire(&c)?;
+    let list = params.node_list.as_ref().ok_or("the node list decoded")?;
+    assert_eq!(
+        list.entries()
+            .iter()
+            .map(scp_did::NodeUrl::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "wss://1.1.1.1/scp/v1",
+            "wss://node1.example.com/scp/v1",
+            "wss://node2.example.com/scp/v1",
+        ]
+    );
+    assert_eq!(list.bootstrap()[0].as_str(), "ws://8.8.8.8/scp/v1");
+    assert_eq!(params.to_wire()?, c);
+    Ok(())
+}
+
+/// Creation reads `c` through `from_wire`, which refuses a `node_list` that
+/// breaks a rule of spec 09 §9.6.3 "The record" with that rule's typed
+/// error, and a value that is not the row's form.
+#[test]
+fn from_wire_rejects_a_node_list_that_breaks_a_rule() -> TestResult {
+    let mut local = node_list_member();
+    local["bootstrap"] = json!(["ws://192.0.0.8/scp/v1"]);
+    assert_eq!(
+        ContextParams::from_wire(&with_member("node_list", local)?),
+        Err(ContextParamsWireError::NodeList(
+            NodeListRuleError::LocalBootstrap {
+                index: 0,
+                refusal: crate::node::address::AddressRefusal::NotGloballyReachable,
+            }
+        ))
+    );
+    let mut short = node_list_member();
+    short["entries"] = json!(["wss://node1.example.com/scp/v1"]);
+    assert!(matches!(
+        ContextParams::from_wire(&with_member("node_list", short)?),
+        Err(ContextParamsWireError::NodeList(NodeListRuleError::Count {
+            count: 1,
+            ..
+        }))
+    ));
+    for shape in [
+        json!([]),
+        json!("wss://node1.example.com/scp/v1"),
+        json!({"entries": []}),
+        json!({"bootstrap": [], "entries": [], "extra": []}),
+        json!({"bootstrap": [7], "entries": []}),
+        json!({"bootstrap": "x", "entries": []}),
+    ] {
+        assert!(
+            matches!(
+                ContextParams::from_wire(&with_member("node_list", shape.clone())?),
+                Err(ContextParamsWireError::InvalidMember {
+                    name: "node_list",
+                    ..
+                })
+            ),
+            "{shape}"
+        );
+    }
     Ok(())
 }

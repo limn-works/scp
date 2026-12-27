@@ -111,6 +111,7 @@ fn genesis(model: GovernanceModelConfig) -> GenesisGovernance {
         memory_scope: MemoryScope::Ephemeral,
         ttl_deadline: Some(TTL),
         outlet_policy: no_outlet_policy(),
+        node_list: None,
     }
 }
 
@@ -3444,53 +3445,55 @@ const V111_HEADER: &str = concat!(
     "f8b30b9adde7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c988b8c4209e076cea",
     "f246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdc0c4209e076ceaf246b6003d9c2680a2b4cf0bff",
     "d069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d504",
-    "18c4012d6db1c440ff125e9259273fe9d2b1f7287bba7338045914776dd8b30a7568b5383b4daf4d7a0f38c5d07dd0bd",
-    "0f48b874788866b8f9fe9dab0eb2127b2061949efd915610",
+    "18c4012d6db1c44063b2a1163e0253627a3a5a40c2b0c9fbcc4ed9c4eb1aafa84135034688892a8252f13c2d841beaa5",
+    "3508bcbc8d4e8ae0b99776d6767bc369ccd4002ce2231404",
 );
 
 /// Vector 111's `governance_state` (`25-test-vectors.md`), the printed lines
 /// joined.
 const V111_STATE: &str = concat!(
     r#"{"members":[["scp:cqsrn5g3cgztf3ele3c4eqlsnztjsp46i42ytpgqx77qomkdzvaa","member"],["scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnj"#,
-    r#"tmaot5s5eoiq","admin"]],"memory_scope":"Full","outlet_policy":{"rules":[]},"outlets":["9faa6b61742d6f75746c6574000190aa4b4154206"#,
-    r#"f75746c6574c420b65ee975384f57bf2b393f2a06d36b9b3255a248e5daef9b98eacd3165fd9a87d9387363703a69716f6f636d796169356c6a377a3267626d3"#,
-    r#"2697169666170706f75626b77357337327568726e6a746d616f74357335656f6971c420eb5636a040c9238c5cbe265793ee6ef75072f37e95db0188f8b30b9ad"#,
-    r#"de7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c988b8c4209e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5e"#,
-    r#"deebf49039fe4bdc0c4209e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a4454e75b4ae46e361"#,
-    r#"90d456fb0e4bd3bb550d50418c4012d6db1c440ff125e9259273fe9d2b1f7287bba7338045914776dd8b30a7568b5383b4daf4d7a0f38c5d07dd0bd0f48b8747"#,
-    r#"88866b8f9fe9dab0eb2127b2061949efd915610"],"pseudonym_rotation":null,"roles":[],"ttl_deadline":1700003600,"ucan_revocations":[],""#,
-    r#"voters":["scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq"]}"#,
+    r#"tmaot5s5eoiq","admin"]],"memory_scope":"Full","node_list":null,"outlet_policy":{"rules":[]},"outlets":["9faa6b61742d6f75746c6574"#,
+    r#"000190aa4b4154206f75746c6574c420b65ee975384f57bf2b393f2a06d36b9b3255a248e5daef9b98eacd3165fd9a87d9387363703a69716f6f636d79616935"#,
+    r#"6c6a377a3267626d32697169666170706f75626b77357337327568726e6a746d616f74357335656f6971c420eb5636a040c9238c5cbe265793ee6ef75072f37e"#,
+    r#"95db0188f8b30b9adde7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c988b8c4209e076ceaf246b6003d9c2680a2b4cf0b"#,
+    r#"ffd069805902b0b5edeebf49039fe4bdc0c4209e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a"#,
+    r#"4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1c44063b2a1163e0253627a3a5a40c2b0c9fbcc4ed9c4eb1aafa84135034688892a8252f13c2d"#,
+    r#"841beaa53508bcbc8d4e8ae0b99776d6767bc369ccd4002ce2231404"],"pseudonym_rotation":null,"roles":[],"ttl_deadline":1700003600,"ucan_"#,
+    r#"revocations":[],"voters":["scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq"]}"#,
 );
 
 /// Vector 111's `governance_state_hash`.
-const V111_STATE_HASH: &str = "6d3d4499c63ba8c021b434fd1474b1fdcd52a4dff51f3cb1e997495057f78db7";
+const V111_STATE_HASH: &str = "5fc141b6d2d60148017f1c06f3fd5fa2296e24d0c67c75773bd32d49bc869a19";
 
 /// The criterion-3 fixture's value, written from the member definitions of
 /// `05-contexts.md` §5.13.3 "Governance state" by python3.12, with Vector
-/// 111's header as `outlets`' one entry.
+/// 111's header as `outlets`' one entry and [`fixture_node_list`] as
+/// `node_list`: the ten-member object.
 const FIXTURE_STATE: &str = concat!(
-    r#"{"members":[["scp:flrkfgy6ehrwj35ay57p36ldffarlcmh2mj7smr7rauyvpreyqfa","admin"],["scp:ykcz3x3dy"#,
-    r#"cntc6lkxzbe3nixvd7w5c37riaowlh26lczdnc5vmja","payer"]],"memory_scope":"Ephemeral","outlet_policy"#,
-    r#"":{"rules":[{"capabilities_any":[],"changes":[],"dynamic_price":false,"kinds":["Action"],"operat"#,
-    r#"or_not_in":null,"payee_differs":false,"price_above":null,"reads_any":0,"requires":"Vote","update"#,
-    r#"d_fields":[]},{"capabilities_any":[],"changes":[],"dynamic_price":false,"kinds":[],"operator_not"#,
-    r#"_in":null,"payee_differs":false,"price_above":null,"reads_any":1,"requires":{"Role":["admin"]},""#,
-    r#"updated_fields":[]}]},"outlets":["9faa6b61742d6f75746c6574000190aa4b4154206f75746c6574c420b65ee9"#,
-    r#"75384f57bf2b393f2a06d36b9b3255a248e5daef9b98eacd3165fd9a87d9387363703a69716f6f636d796169356c6a37"#,
-    r#"7a3267626d32697169666170706f75626b77357337327568726e6a746d616f74357335656f6971c420eb5636a040c923"#,
-    r#"8c5cbe265793ee6ef75072f37e95db0188f8b30b9adde7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b"#,
-    r#"64b31cd91ca00259c988b8c4209e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdc0c420"#,
-    r#"9e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a4454e7"#,
-    r#"5b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1c440ff125e9259273fe9d2b1f7287bba7338045914776dd8b3"#,
-    r#"0a7568b5383b4daf4d7a0f38c5d07dd0bd0f48b874788866b8f9fe9dab0eb2127b2061949efd915610"],"pseudonym_"#,
-    r#"rotation":{"interval_secs":86400,"on_membership_change":true},"roles":[["payer",["governance:vot"#,
-    r#"e","payments:read"]],["voter",["governance:vote","messages:read"]]],"ttl_deadline":1000,"ucan_re"#,
-    r#"vocations":[],"voters":["scp:flrkfgy6ehrwj35ay57p36ldffarlcmh2mj7smr7rauyvpreyqfa","scp:ykcz3x3d"#,
-    r#"ycntc6lkxzbe3nixvd7w5c37riaowlh26lczdnc5vmja"]}"#,
+    r#"{"members":[["scp:flrkfgy6ehrwj35ay57p36ldffarlcmh2mj7smr7rauyvpreyqfa","admin"],["scp:ykcz3x3dycn"#,
+    r#"tc6lkxzbe3nixvd7w5c37riaowlh26lczdnc5vmja","payer"]],"memory_scope":"Ephemeral","node_list":{"boot"#,
+    r#"strap":["ws://8.8.8.8/scp/v1"],"entries":["wss://1.1.1.1/scp/v1","wss://node1.example.com/scp/v1","#,
+    r#""wss://node2.example.com/scp/v1"]},"outlet_policy":{"rules":[{"capabilities_any":[],"changes":[],""#,
+    r#"dynamic_price":false,"kinds":["Action"],"operator_not_in":null,"payee_differs":false,"price_above""#,
+    r#":null,"reads_any":0,"requires":"Vote","updated_fields":[]},{"capabilities_any":[],"changes":[],"dy"#,
+    r#"namic_price":false,"kinds":[],"operator_not_in":null,"payee_differs":false,"price_above":null,"rea"#,
+    r#"ds_any":1,"requires":{"Role":["admin"]},"updated_fields":[]}]},"outlets":["9faa6b61742d6f75746c657"#,
+    r#"4000190aa4b4154206f75746c6574c420b65ee975384f57bf2b393f2a06d36b9b3255a248e5daef9b98eacd3165fd9a87d"#,
+    r#"9387363703a69716f6f636d796169356c6a377a3267626d32697169666170706f75626b77357337327568726e6a746d616"#,
+    r#"f74357335656f6971c420eb5636a040c9238c5cbe265793ee6ef75072f37e95db0188f8b30b9adde7bf2ec42038a09a6a8"#,
+    r#"f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c988b8c4209e076ceaf246b6003d9c2680a2b4cf0bffd0698"#,
+    r#"05902b0b5edeebf49039fe4bdc0c4209e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdce6"#,
+    r#"553f100c4209ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1c44063b2a1163e0253627a3"#,
+    r#"a5a40c2b0c9fbcc4ed9c4eb1aafa84135034688892a8252f13c2d841beaa53508bcbc8d4e8ae0b99776d6767bc369ccd40"#,
+    r#"02ce2231404"],"pseudonym_rotation":{"interval_secs":86400,"on_membership_change":true},"roles":[[""#,
+    r#"payer",["governance:vote","payments:read"]],["voter",["governance:vote","messages:read"]]],"ttl_de"#,
+    r#"adline":1000,"ucan_revocations":[],"voters":["scp:flrkfgy6ehrwj35ay57p36ldffarlcmh2mj7smr7rauyvpre"#,
+    r#"yqfa","scp:ykcz3x3dycntc6lkxzbe3nixvd7w5c37riaowlh26lczdnc5vmja"]}"#,
 );
 
 /// The SHA-256 of [`FIXTURE_STATE`], computed by python3.12 hashlib.
-const FIXTURE_STATE_HASH: &str = "eab165a6746325bfc011e8467d94e3643dde63c77c1eaa769b8a8427802a3cef";
+const FIXTURE_STATE_HASH: &str = "5d8505101a54121fa90155da0c60ae22a46ebb4dcea344d4259dbd9420faf142";
 
 /// Vector 111's ten ceiling entries.
 fn v111_ceiling() -> BoxResult<CapabilityCeiling> {
@@ -3526,6 +3529,7 @@ fn v111_state() -> BoxResult<GovernanceState> {
         memory_scope: MemoryScope::Full,
         ttl_deadline: Some(1_700_003_600),
         outlet_policy: no_outlet_policy(),
+        node_list: None,
     };
     Ok(GovernanceState::from_leaves(
         genesis,
@@ -3587,13 +3591,26 @@ const FIXTURE_ROTATION: PseudonymRotationPolicy = PseudonymRotationPolicy {
     on_membership_change: true,
 };
 
+/// The fixture's node list: three entries, one a public address literal,
+/// and one `ws` bootstrap URL.
+fn fixture_node_list() -> BoxResult<NodeList> {
+    Ok(NodeList::new(
+        &[
+            "wss://1.1.1.1/scp/v1".to_owned(),
+            "wss://node1.example.com/scp/v1".to_owned(),
+            "wss://node2.example.com/scp/v1".to_owned(),
+        ],
+        &["ws://8.8.8.8/scp/v1".to_owned()],
+    )?)
+}
+
 /// The criterion-3 fixture, every member of its value in a form other than
 /// the default but `ucan_revocations`, which no leaf fills until the
 /// `TokenRevoked` step exists: genesis under `Majority` over [`ceiling`]
 /// and `payments:read`, with the `voter` and `payer` custom roles, the
-/// pseudonym rotation policy [`FIXTURE_ROTATION`] and a policy of a vote
-/// rule for Action headers and an `admin` rule for headers that read
-/// `MESSAGES`; then A joins as `admin`, B as `payer`, and Vector 111's
+/// pseudonym rotation policy [`FIXTURE_ROTATION`], the node list
+/// [`fixture_node_list`] and a policy of a vote rule for Action headers and
+/// an `admin` rule for headers that read `MESSAGES`; then A joins as `admin`, B as `payer`, and Vector 111's
 /// outlet is registered.
 fn fixture_state() -> BoxResult<GovernanceState> {
     let mut values = genesis(majority());
@@ -3605,6 +3622,7 @@ fn fixture_state() -> BoxResult<GovernanceState> {
     );
     values.custom_roles.push(payer_role());
     values.pseudonym_rotation = Some(FIXTURE_ROTATION);
+    values.node_list = Some(fixture_node_list()?);
     values.outlet_policy = OutletRegistrationPolicy::try_new(vec![
         rule(
             Vec::new(),
@@ -4351,5 +4369,85 @@ fn an_error_from_a_mebibyte_of_hostile_text_holds_none_of_it() -> TestResult {
         assert!(text.len() < 512, "{} bytes", text.len());
         assert!(!text.contains("ZZZZ"), "{text}");
     }
+    Ok(())
+}
+
+/// `GenesisGovernance::of` takes each genesis value from its `ContextParams`
+/// member, `node_list` among them, and the TTL deadline from the creation
+/// time plus `ttl`; the state and its §5.13.3 value carry the node list.
+#[test]
+fn genesis_takes_the_node_list_from_context_params() -> BoxResult<()> {
+    let list = fixture_node_list()?;
+    let params = ContextParams {
+        node_list: Some(list.clone()),
+        ttl: Some(std::time::Duration::from_secs(3_600)),
+        memory_scope: MemoryScope::Full,
+        ..ContextParams::for_test()
+    };
+    let values = GenesisGovernance::of(&params, 1_700_000_000)?;
+    assert_eq!(values.node_list.as_ref(), Some(&list));
+    assert_eq!(values.ttl_deadline, Some(1_700_003_600));
+    assert_eq!(values.memory_scope, MemoryScope::Full);
+    assert_eq!(values.mode, params.mode);
+    assert_eq!(values.model, params.governance);
+    assert_eq!(values.custom_roles, params.roles);
+    assert_eq!(values.outlet_policy, params.outlet_registration_policy);
+    assert_eq!(values.pseudonym_rotation, params.pseudonym_rotation);
+    let state = GovernanceState::genesis(values)?;
+    assert_eq!(state.node_list(), Some(&list));
+    let value = GovernanceStateValue::decode(state.governance_state_value())?;
+    assert_eq!(value.node_list(), Some(&list));
+    let text = std::str::from_utf8(value.as_bytes())?;
+    assert!(text.contains(&format!(
+        r#""node_list":{},"#,
+        serde_json::to_string(&list)?
+    )));
+
+    let none = GovernanceState::genesis(GenesisGovernance::of(&ContextParams::for_test(), 0)?)?;
+    assert_eq!(none.node_list(), None);
+    let value = GovernanceStateValue::decode(none.governance_state_value())?;
+    assert_eq!(value.node_list(), None);
+    assert!(std::str::from_utf8(value.as_bytes())?.contains(r#""node_list":null,"#));
+    Ok(())
+}
+
+/// A creation time plus `ttl` past `u64::MAX` has no TTL deadline.
+#[test]
+fn genesis_refuses_a_ttl_deadline_past_u64_max() {
+    const CREATED: u64 = u64::MAX - 1;
+    let params = ContextParams {
+        ttl: Some(std::time::Duration::from_secs(2)),
+        ..ContextParams::for_test()
+    };
+    assert!(matches!(
+        GenesisGovernance::of(&params, CREATED),
+        Err(GovernanceStateError::TtlDeadlineOverflow {
+            creation_timestamp_secs: CREATED,
+            ttl_secs: 2,
+        })
+    ));
+}
+
+/// A §5.13.3 value whose `node_list` breaks a rule of spec 09 §9.6.3 "The
+/// record", or is not the row's form, is refused.
+#[test]
+fn a_value_with_a_node_list_that_breaks_a_rule_is_refused() -> TestResult {
+    for bad in [
+        serde_json::json!({"bootstrap": ["ws://192.0.0.8/scp/v1"], "entries": [
+            "wss://1.1.1.1/scp/v1", "wss://node1.example.com/scp/v1", "wss://node2.example.com/scp/v1"]}),
+        serde_json::json!({"bootstrap": ["ws://8.8.8.8/scp/v1"], "entries": ["wss://node1.example.com/scp/v1"]}),
+        serde_json::json!([]),
+    ] {
+        let bytes = edited(|value| value["node_list"] = bad.clone())?;
+        assert!(GovernanceStateValue::decode(&bytes).is_err(), "{bad}");
+    }
+    let bytes = edited(|value| value["node_list"] = serde_json::Value::Null)?;
+    assert_eq!(GovernanceStateValue::decode(&bytes)?.node_list(), None);
+    let removed = edited(|value| {
+        if let Some(object) = value.as_object_mut() {
+            object.remove("node_list");
+        }
+    })?;
+    assert!(GovernanceStateValue::decode(&removed).is_err());
     Ok(())
 }

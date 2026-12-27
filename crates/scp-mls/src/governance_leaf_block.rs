@@ -1193,21 +1193,22 @@ mod tests {
             .try_into()
             .unwrap();
         let group_id =
-            hex::decode("a66f23318d38b2cc12a20a25bea0845ca7620695c3eb6c6254dfb7f74a7be199")
+            hex::decode("e8956c44dc29827edd260f9db2661d0b3cd5a4358dc867b7810a4b383b5a61a3")
                 .unwrap();
         let leaf = hex::decode(concat!(
-                "99ae436f6e7465787445787069726564d9446374782d633830353839346135313164653036306532323930393336303363326332656163616231306661663662",
-                "65366338373764363036623061363165306231323532ce6553ff100491c40691ce6553ff10dc0020450b5662ccf7cc80cc9d7272ccd06874cca4ccd7cca6cce5",
-                "cced05cca74fcce4ccf1ccdb05ccc61b014e501cccb12bc440000000000000000000000000000000000000000000000000000000000000000000000000000000",
-                "00000000000000000000000000000000000000000000000000a423637478c4200000000000000000000000000000000000000000000000000000000000000000",
+                "99ae436f6e7465787445787069726564d9446374782d326464343363646563613732373566333362363366383033303032636630623639306330616663333766",
+                "33346330383863346563363966646365643164396264ce6553ff100491c40691ce6553ff10dc0020ccf851ccf8ccf938ccdb4accdfcc97cc851eccf7ccc7ccc4",
+                "0075cce161366ccc99235a2ecc9876ccad127bccff4fccd3c4400000000000000000000000000000000000000000000000000000000000000000000000000000",
+                "0000000000000000000000000000000000000000000000000000a423637478c42000000000000000000000000000000000000000000000000000000000000000",
+                "00",
             ))
         .unwrap();
-        assert_eq!(leaf.len(), 256);
-        // fixarray(4), nil, fixarray(0), fixarray(1), bin16(256), leaf, fixarray(0).
-        let mut b = vec![0x94, 0xc0, 0x90, 0x91, 0xc5, 0x01, 0x00];
+        assert_eq!(leaf.len(), 257);
+        // fixarray(4), nil, fixarray(0), fixarray(1), bin16(257), leaf, fixarray(0).
+        let mut b = vec![0x94, 0xc0, 0x90, 0x91, 0xc5, 0x01, 0x01];
         b.extend_from_slice(&leaf);
         b.push(0x90);
-        assert_eq!(b.len(), 264);
+        assert_eq!(b.len(), 265);
         let binding = BlockBinding {
             group_id: &group_id,
             epoch: 1,
@@ -1215,7 +1216,7 @@ mod tests {
         };
         assert_eq!(
             hex::encode(additional_data(&binding).unwrap()),
-            "534350470100000020a66f23318d38b2cc12a20a25bea0845ca7620695c3eb6c6254dfb7f74a7be199000000000000000100000000"
+            "534350470100000020e8956c44dc29827edd260f9db2661d0b3cd5a4358dc867b7810a4b383b5a61a3000000000000000100000000"
         );
 
         let provider = InMemoryMlsProvider::default();
@@ -1224,7 +1225,7 @@ mod tests {
         assert_eq!(block.len(), 32_805);
         assert_eq!(
             hex::encode(sha256(&block)),
-            "a1c8c4a218a33e9f6e4e7121e09cdc04cd98c8f6002df2632b834e81ecbd03d7"
+            "748793585585a40c4d3c7bb3d2adab6f986a0a1746fb44cfd813e06ecdbb844c"
         );
         assert_eq!(
             decode_block(provider.crypto(), &key, &binding, &block)
