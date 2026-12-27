@@ -27,3 +27,19 @@
 "\x00\x00\x00\x20"
 # An Abort's BE16(reason).
 "\x00\x01"
+# Selector 2, the join bundle (§5.12.3.1): its thirteen keys, each a
+# MessagePack fixstr, in field order.
+"\x02\x8d"
+"\xaacontext_id"
+"\xabcreator_did"
+"\xaegenesis_record"
+"\xaecontext_params"
+"\xaeaddress_record"
+"\xa9add_entry"
+"\xa8baseline"
+"\xadjoin_key_seal"
+"\xb6founding_confirmations"
+"\xaacheckpoint"
+"\xb1checkpoint_leaves"
+"\xb4checkpoint_read_bans"
+"\xb1metadata_snapshot"
