@@ -264,11 +264,9 @@ pub const IDENT_1053: &str = "SCP-IDENT-1053";
 pub const IDENT_1054: &str = "SCP-IDENT-1054";
 /// A host-derived pseudonym the bridge rejects.
 ///
-/// The bridge rejects a malformed key id or point, a `get_public_key(key_id)`
-/// that fails with any code or returns a different point, or a key id already
-/// bound to another point (ADR-021 2026-09-27 amendment). Custody failures of
-/// the derive call itself carry the code [`custody_failure_code`] assigns.
-pub const IDENT_1055: &str = "SCP-IDENT-1055";
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const IDENT_1055: &str = scp_protocol::error_codes::IDENT_1055;
 /// Pseudonym derivation: no custody provider available.
 pub const IDENT_1056: &str = "SCP-IDENT-1056";
 
@@ -418,7 +416,10 @@ pub const IDENT_1116: &str = "SCP-IDENT-1116";
 /// Generic context error.
 pub const CTX_2000: &str = "SCP-CTX-2000";
 /// Context operation failed.
-pub const CTX_2001: &str = "SCP-CTX-2001";
+///
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const CTX_2001: &str = scp_protocol::error_codes::CTX_2001;
 /// Context not found.
 pub const CTX_2002: &str = "SCP-CTX-2002";
 /// Context already exists.
@@ -777,17 +778,15 @@ pub const CTX_2148: &str = "SCP-CTX-2148";
 /// Maps from `ContextError::GenesisParamsRefused`.
 pub const CTX_2149: &str = "SCP-CTX-2149";
 /// Absence claim refused: the context's event log holds a leaf whose hash is
-/// the claimed event hash, so no absence proof exists.
 ///
-/// Maps from `EventLogError::AbsenceProofForPresentEvent`
-/// (`crate::event_log::classify_event_log_error`).
-pub const CTX_2150: &str = "SCP-CTX-2150";
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const CTX_2150: &str = scp_protocol::error_codes::CTX_2150;
 /// Event-log proof or checkpoint refused: the context's event log holds no
-/// leaf, so no proof or checkpoint covers it.
 ///
-/// Maps from `EventLogError::EmptyLog`
-/// (`crate::event_log::classify_event_log_error`).
-pub const CTX_2151: &str = "SCP-CTX-2151";
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const CTX_2151: &str = scp_protocol::error_codes::CTX_2151;
 /// Media context error.
 pub const CTX_2500: &str = "SCP-CTX-2500";
 /// Media context key export error.
@@ -880,12 +879,9 @@ pub const CRYPTO_4003: &str = "SCP-CRYPTO-4003";
 pub const CRYPTO_4004: &str = "SCP-CRYPTO-4004";
 /// Key not found: the key handle is unknown or its key was destroyed.
 ///
-/// Every native bridge reports `PlatformError::KeyNotFound` with this code,
-/// and a host custody callback signals key-not-found by failing with it; the
-/// bridge maps a host failure with any other code to a custody error
-/// ([`CRYPTO_4060`]). A pseudonym whose identity was destroyed fails with this
-/// code (`09-security-model.md` §9.10.4.A).
-pub const CRYPTO_4006: &str = "SCP-CRYPTO-4006";
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const CRYPTO_4006: &str = scp_protocol::error_codes::CRYPTO_4006;
 /// MLS group create error.
 pub const CRYPTO_4010: &str = "SCP-CRYPTO-4010";
 /// MLS proposal error.
@@ -913,22 +909,20 @@ pub const CRYPTO_4058: &str = "SCP-CRYPTO-4058";
 /// `UniFFI` HPKE error.
 pub const CRYPTO_4059: &str = "SCP-CRYPTO-4059";
 /// Key custody error: a key custody provider, or a host's custody callback,
-/// failed for a reason that has no more specific code.
 ///
-/// [`custody_failure_code`] decides which custody failures carry this code.
-pub const CRYPTO_4060: &str = "SCP-CRYPTO-4060";
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const CRYPTO_4060: &str = scp_protocol::error_codes::CRYPTO_4060;
 /// Unsupported platform operation.
 ///
-/// The backend does not support an optional operation
-/// (`PlatformError::Unsupported`), such as an HSM-backed custody
-/// asked for an extractable Ed25519 seed or a signature it cannot make.
-pub const CRYPTO_4061: &str = "SCP-CRYPTO-4061";
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const CRYPTO_4061: &str = scp_protocol::error_codes::CRYPTO_4061;
 /// Key custody timeout: a custody sign did not answer within the ADR-049
-/// Decision 7a signing budget ([`CustodyFailureKind::TimedOut`](scp_crypto::CustodyFailureKind::TimedOut)).
 ///
-/// Not a transport timeout: an unanswered biometric prompt or host callback is
-/// not a retryable network fault.
-pub const CRYPTO_4062: &str = "SCP-CRYPTO-4062";
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const CRYPTO_4062: &str = scp_protocol::error_codes::CRYPTO_4062;
 /// No key custody is registered for the identity's wrapping key (spec 09
 /// §9.16.1), so the invitation cannot be opened and no `KeyPackage` can carry
 /// the key.
@@ -1111,20 +1105,30 @@ pub const TRANS_5070: &str = "SCP-TRANS-5070";
 // `PlatformError::PushError` kind, assigned by [`custody_failure_code`].
 
 /// Push wake payload invalid: a received push payload is not the platform's
-/// wake signal (`PushFailureKind::WakePayloadInvalid`).
-pub const TRANS_5080: &str = "SCP-TRANS-5080";
+///
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const TRANS_5080: &str = scp_protocol::error_codes::TRANS_5080;
 /// Push registration rejected: the relay found the registration's signature,
-/// key state or encoding invalid (`PushFailureKind::RegistrationRejected`).
-pub const TRANS_5081: &str = "SCP-TRANS-5081";
+///
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const TRANS_5081: &str = scp_protocol::error_codes::TRANS_5081;
 /// Push verifier unavailable: the relay cannot verify a registration's
-/// signature yet (`PushFailureKind::VerifierUnavailable`).
-pub const TRANS_5082: &str = "SCP-TRANS-5082";
+///
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const TRANS_5082: &str = scp_protocol::error_codes::TRANS_5082;
 /// Push platform unavailable: the relay has no push sender for the
-/// registration's platform (`PushFailureKind::PlatformUnavailable`).
-pub const TRANS_5083: &str = "SCP-TRANS-5083";
+///
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const TRANS_5083: &str = scp_protocol::error_codes::TRANS_5083;
 /// Push provider failure: the device's push provider (APNs, FCM) failed, such
-/// as a failed token registration (`PushFailureKind::ProviderFailed`).
-pub const TRANS_5084: &str = "SCP-TRANS-5084";
+///
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const TRANS_5084: &str = scp_protocol::error_codes::TRANS_5084;
 
 // Push wake (ADR-029 §2 push-wake pull mode step 7): one code per
 // `push::WakeFailure` variant, assigned by `WakeFailure::code`.
@@ -1324,11 +1328,17 @@ pub const VALID_7016: &str = "SCP-VALID-7016";
 /// UCAN issuer validation error.
 pub const VALID_7017: &str = "SCP-VALID-7017";
 /// Event log validation error.
-pub const VALID_7020: &str = "SCP-VALID-7020";
+///
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const VALID_7020: &str = scp_protocol::error_codes::VALID_7020;
 /// Event log query validation error.
 pub const VALID_7021: &str = "SCP-VALID-7021";
 /// Event log verify validation error.
-pub const VALID_7022: &str = "SCP-VALID-7022";
+///
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const VALID_7022: &str = scp_protocol::error_codes::VALID_7022;
 /// SDK-wrapper local guard: the in-tab client is not initialized.
 ///
 /// The caller must `await initScp()` — or use `ScpBrowserClient.connect`, which
@@ -1700,26 +1710,15 @@ pub const STORAGE_8004: &str = "SCP-STORAGE-8004";
 
 /// The durable storage directory's advisory lock is still held.
 ///
-/// Returned when `SqliteStorage::new` or `SqliteStorage::with_passphrase`
-/// finds `{dir}/scp.db.lock` held by another store, in this process or
-/// another (`scp_platform::PlatformError::StorageLockHeld`). Spec §17.6 "One
-/// Opener per Durable Directory" makes the open fail at once: it does not
-/// wait for the lock and does not fall back to another backend.
-///
-/// Also returned by an SDK `shutdown` that left the instance's own store
-/// holding its lock: the Supervisor drain did not finish
-/// (`ShutdownOutcome::TimedOut` with `durable_store_open`), the store refused
-/// to close (`ShutdownError::DurableStoreClose`), or an earlier shutdown had
-/// not closed it (`ShutdownError::AlreadyShutDown` with
-/// `durable_store_open`). A reopen of the
-/// directory then fails with this code until the store is released.
-pub const STORAGE_8005: &str = "SCP-STORAGE-8005";
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const STORAGE_8005: &str = scp_protocol::error_codes::STORAGE_8005;
 
 /// The store has released its database connection.
 ///
-/// Each bridge's `From<scp_platform::PlatformError>` translation maps
-/// `scp_platform::PlatformError::StorageClosed` to this code.
-pub const STORAGE_8006: &str = "SCP-STORAGE-8006";
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const STORAGE_8006: &str = scp_protocol::error_codes::STORAGE_8006;
 
 /// The node start configuration is invalid.
 ///
@@ -1777,13 +1776,9 @@ pub const STORAGE_8016: &str = "SCP-STORAGE-8016";
 
 /// Device attestation provider call failed.
 ///
-/// The Android adapter throws it when a Play Integrity token request fails,
-/// and the Apple adapter throws it when Apple's App Attest service answers
-/// with an error that no narrower `SCP-ATTEST-` code names, or when the
-/// caller's task is cancelled while its App Attest call is queued or waiting
-/// for Apple's answer. Every native bridge reports
-/// `PlatformError::AttestationError` with it ([`custody_failure_code`]).
-pub const ATTEST_9001: &str = "SCP-ATTEST-9001";
+/// Defined once in [`scp_protocol::error_codes`], which the browser client
+/// also reads.
+pub const ATTEST_9001: &str = scp_protocol::error_codes::ATTEST_9001;
 
 /// Attestation signature verification requires raw JSON, which is absent.
 pub const ATTEST_9006: &str = "SCP-ATTEST-9006";
@@ -1955,36 +1950,6 @@ pub const SAGA_13065: &str = "SCP-SAGA-13065";
 /// Saga `Busy` terminal — the participant context set overlapped an in-flight
 /// saga (per-participant-context-set gating, §5.15.4).
 pub const SAGA_13066: &str = "SCP-SAGA-13066";
-
-/// The bridge error code for a runtime [`CustodyFailure`](scp_crypto::CustodyFailure).
-///
-/// One mapping for the `PyO3`, napi-rs and `UniFFI` bridges: key-not-found is
-/// [`CRYPTO_4006`], a rejected host pseudonym is [`IDENT_1055`], a closed
-/// custody store is [`STORAGE_8006`], a custody store whose directory lock is
-/// still held is [`STORAGE_8005`], a custody sign past the ADR-049 Decision 7a
-/// budget is [`CRYPTO_4062`], a device attestation failure is
-/// [`ATTEST_9001`], an unsupported operation is [`CRYPTO_4061`], each push
-/// failure kind has its own code from [`TRANS_5080`] to [`TRANS_5084`], and
-/// any other custody failure is [`CRYPTO_4060`].
-#[must_use]
-pub const fn custody_failure_code(e: &scp_crypto::CustodyFailure) -> &'static str {
-    use scp_crypto::CustodyFailureKind as Kind;
-    match e.kind {
-        Kind::KeyNotFound => CRYPTO_4006,
-        Kind::PseudonymRejected => IDENT_1055,
-        Kind::StorageClosed => STORAGE_8006,
-        Kind::StorageLockHeld => STORAGE_8005,
-        Kind::TimedOut => CRYPTO_4062,
-        Kind::AttestationFailed => ATTEST_9001,
-        Kind::Unsupported => CRYPTO_4061,
-        Kind::PushWakePayloadInvalid => TRANS_5080,
-        Kind::PushRegistrationRejected => TRANS_5081,
-        Kind::PushVerifierUnavailable => TRANS_5082,
-        Kind::PushPlatformUnavailable => TRANS_5083,
-        Kind::PushProviderFailed => TRANS_5084,
-        Kind::Failed => CRYPTO_4060,
-    }
-}
 
 /// The bridge error class a [`CustodyFailure`](scp_crypto::CustodyFailure)
 /// reaches the caller as; each bridge maps it to its own error variant.
@@ -2195,7 +2160,7 @@ pub const fn admission_error_code(
 /// The bridge error code for a [`ServerError`](crate::server::ServerError).
 ///
 /// One mapping for the `PyO3`, napi-rs and `UniFFI` bridges, following
-/// [`custody_failure_code`]; sdk-common.md §"Node start error codes" lists
+/// [`custody_failure_code`](scp_protocol::error_codes::custody_failure_code); sdk-common.md §"Node start error codes" lists
 /// every row.
 #[cfg(feature = "server")]
 #[must_use]

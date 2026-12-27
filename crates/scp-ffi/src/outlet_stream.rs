@@ -747,7 +747,7 @@ fn outlet_stream_poll_next_impl(
 // ---------------------------------------------------------------------------
 
 /// Maps a credit-grant signing failure to the caller's error. A custody
-/// failure carries the code [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code)
+/// failure carries the code [`custody_failure_code`](scp_core::error_codes::custody_failure_code)
 /// assigns; a canonicalization failure carries `SCP-CTX-2001`.
 fn credit_sign_error(e: &StreamSignerError) -> ScpPyError {
     e.custody_failure().map_or_else(
@@ -760,7 +760,7 @@ fn credit_sign_error(e: &StreamSignerError) -> ScpPyError {
 
 /// Maps a rejected stream cancel to the caller's error. A custody failure
 /// while signing the cancel carries the code
-/// [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code) assigns; every
+/// [`custody_failure_code`](scp_core::error_codes::custody_failure_code) assigns; every
 /// other rejection carries its §5.4.4 code.
 fn cancel_rejected_error(e: &scp_core::context::outlets::CancelError) -> ScpPyError {
     e.custody_failure().map_or_else(

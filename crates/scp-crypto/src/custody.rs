@@ -4,7 +4,7 @@
 //! live in crates below `scp-platform` (`scp-protocol`, `scp-event-log`),
 //! which therefore cannot hold a `PlatformError`. They hold a
 //! [`CustodyFailure`] instead, and every bridge reports the code
-//! `scp_ffi_common::error_codes::custody_failure_code` assigns to its
+//! `scp_protocol::error_codes::custody_failure_code` assigns to its
 //! [`CustodyFailureKind`], from the codes `.docs/standards/sdk-common.md`
 //! registers. A pseudonym whose identity key was destroyed fails with
 //! key-not-found (`09-security-model.md` §9.10.4.A).

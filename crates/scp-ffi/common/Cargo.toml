@@ -104,7 +104,7 @@ scp-transport = { path = "../../scp-transport", features = ["redb-blob"], option
 scp-node = { path = "../../scp-node", default-features = false, optional = true }
 scp-platform = { path = "../../scp-platform", features = ["encrypting", "sqlite", "in-memory-storage"], optional = true }
 scp-sqlite-pools = { path = "../../scp-sqlite-pools", optional = true }
-# Unconditional: `error_codes::custody_failure_code` and `ucan_errors` read the
+# Unconditional: `error_codes::custody_failure_class` and `ucan_errors` read the
 # `CustodyFailure` the runtime carries, and `custody_parse` uses the P-256 point.
 scp-crypto = { path = "../../scp-crypto" }
 async-trait = { workspace = true, optional = true }

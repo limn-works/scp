@@ -30,58 +30,6 @@
 
 use scp_event_log::{Event, EventLog, EventLogError};
 
-use crate::error_codes as codes;
-
-/// The error class and code of one [`EventLogError`] value, which every
-/// bridge reports for an event-log call that fails.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EventLogErrorClass<'a> {
-    /// A key custody failure; the bridge's `custody_failure` constructor picks
-    /// its class, and its code is [`codes::custody_failure_code`].
-    Custody(&'a scp_crypto::CustodyFailure),
-    /// A context error with this code.
-    Context(&'static str),
-    /// A rejected event or claim, with this code.
-    Validation(&'static str),
-}
-
-impl EventLogErrorClass<'_> {
-    /// The code the bridges report for this class.
-    #[must_use]
-    pub const fn code(self) -> &'static str {
-        match self {
-            Self::Custody(failure) => codes::custody_failure_code(failure),
-            Self::Context(code) | Self::Validation(code) => code,
-        }
-    }
-}
-
-/// Classifies `e` into the error class and code every bridge reports.
-///
-/// This is the one mapping from an [`EventLogError`]. The match is exhaustive
-/// with no wildcard arm, so a new variant does not compile until it gets a
-/// code here.
-#[must_use]
-pub const fn classify_event_log_error(e: &EventLogError) -> EventLogErrorClass<'_> {
-    use EventLogErrorClass as K;
-    match e {
-        EventLogError::Custody(failure) => K::Custody(failure),
-        // An event that breaks the log's hash chain, signature, sequence or
-        // §5.4.5 billing rule is refused at insert.
-        EventLogError::PrevHashMismatch { .. }
-        | EventLogError::InvalidSignature { .. }
-        | EventLogError::SequenceMismatch { .. }
-        | EventLogError::ChunksBilledMismatch { .. } => K::Validation(codes::VALID_7020),
-        // An inclusion claim names a leaf index past the end of the log.
-        EventLogError::LeafIndexOutOfBounds { .. } => K::Validation(codes::VALID_7022),
-        EventLogError::AbsenceProofForPresentEvent => K::Context(codes::CTX_2150),
-        EventLogError::EmptyLog => K::Context(codes::CTX_2151),
-        // An event or payload that cannot be serialized: no code names the
-        // case, so it takes the context's generic operation failure.
-        EventLogError::SerializationFailed(_) => K::Context(codes::CTX_2001),
-    }
-}
-
 /// Brings a bridge-local proof tree in line with the supervisor's log so an
 /// inclusion or absence proof covers the context's log of record.
 ///
@@ -658,11 +606,15 @@ mod tests {
         assert_eq!(out.len(), 1);
     }
 
-    /// Each `EventLogError` variant takes its one class and code; the custody
-    /// variant takes the code `custody_failure_code` gives its kind.
+    /// Each `EventLogError` variant takes its one class and code in the
+    /// mapping every bridge reports through; the custody variant takes the
+    /// code `custody_failure_code` gives its kind.
     #[test]
     fn every_event_log_error_variant_has_its_class_and_code() {
-        use EventLogErrorClass as K;
+        use crate::error_codes as codes;
+        use scp_protocol::error_codes::{
+            EventLogErrorClass as K, classify_event_log_error, custody_failure_code,
+        };
         let failure = scp_crypto::CustodyFailure {
             kind: scp_crypto::CustodyFailureKind::TimedOut,
             detail: "sign".to_owned(),
@@ -720,7 +672,7 @@ mod tests {
         assert_eq!(classify_event_log_error(&custody), K::Custody(&failure));
         assert_eq!(
             classify_event_log_error(&custody).code(),
-            codes::custody_failure_code(&failure)
+            custody_failure_code(&failure)
         );
         assert_eq!(codes::CTX_2150, "SCP-CTX-2150");
         assert_eq!(codes::CTX_2151, "SCP-CTX-2151");

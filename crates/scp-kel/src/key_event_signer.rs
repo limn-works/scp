@@ -272,7 +272,7 @@ pub enum KeyEventSignError {
     /// The substrate failed: closed or locked storage, a failed decrypt, or a
     /// host error. The [`CustodyFailure`](scp_crypto::CustodyFailure) carries
     /// the failure's kind and the substrate's description. A bridge reports
-    /// the code `scp_ffi_common::error_codes::custody_failure_code` assigns to
+    /// the code `scp_protocol::error_codes::custody_failure_code` assigns to
     /// that kind, the one table every custody failure's code comes from.
     #[error("the custody substrate failed ({kind:?}): {detail}", kind = .0.kind, detail = .0.detail)]
     Substrate(scp_crypto::CustodyFailure),

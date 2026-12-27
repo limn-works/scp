@@ -527,7 +527,7 @@ fn closed_adapter() -> napi::Error {
 
 /// The error production reports for a custody failure outside derivation:
 /// the bridge's `From<PlatformError>`, which codes it with
-/// [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code).
+/// [`custody_failure_code`](scp_core::error_codes::custody_failure_code).
 fn custody_err(e: scp_platform::PlatformError) -> napi::Error {
     napi::Error::from(ScpNapiError::from(e))
 }
@@ -727,7 +727,7 @@ impl TestingCallbackCustody {
     ///
     /// # Errors
     ///
-    /// The code [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code)
+    /// The code [`custody_failure_code`](scp_core::error_codes::custody_failure_code)
     /// assigns to the custody error, as production reports it.
     pub async fn run_generate_keypair(&self) -> napi::Result<String> {
         use scp_platform::KeyCustody;
@@ -743,7 +743,7 @@ impl TestingCallbackCustody {
     ///
     /// # Errors
     ///
-    /// The code [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code)
+    /// The code [`custody_failure_code`](scp_core::error_codes::custody_failure_code)
     /// assigns to the custody error, as production reports it.
     pub async fn run_generate_operational_keypair(
         &self,
@@ -764,7 +764,7 @@ impl TestingCallbackCustody {
     /// # Errors
     ///
     /// The adapter's custody error coded as production derivation reports it,
-    /// by [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code).
+    /// by [`custody_failure_code`](scp_core::error_codes::custody_failure_code).
     pub async fn run_derive_pseudonym(
         &self,
         identity_key_id: String,
@@ -809,7 +809,7 @@ impl TestingCallbackCustody {
     ///
     /// # Errors
     ///
-    /// The code [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code)
+    /// The code [`custody_failure_code`](scp_core::error_codes::custody_failure_code)
     /// assigns to the custody error, as production reports it.
     pub async fn run_sign(&self, key_id: String, data: Buffer) -> napi::Result<Buffer> {
         use scp_platform::KeyCustody;
@@ -831,7 +831,7 @@ impl TestingCallbackCustody {
     /// # Errors
     ///
     /// The code
-    /// [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code)
+    /// [`custody_failure_code`](scp_core::error_codes::custody_failure_code)
     /// assigns to the custody error, as production reports it.
     pub async fn run_dh_agree(&self, key_id: String, peer_public: Buffer) -> napi::Result<Buffer> {
         use scp_platform::KeyCustody;
@@ -847,7 +847,7 @@ impl TestingCallbackCustody {
     ///
     /// # Errors
     ///
-    /// The code [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code)
+    /// The code [`custody_failure_code`](scp_core::error_codes::custody_failure_code)
     /// assigns to the custody error, as production reports it.
     pub async fn run_destroy_key(&self, key_id: String) -> napi::Result<()> {
         use scp_platform::KeyCustody;

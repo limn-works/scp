@@ -165,6 +165,7 @@
 //! ```
 
 // --- Modules that exist ONLY in scp-protocol (no conflict) ---
+pub use scp_protocol::error_codes;
 pub use scp_protocol::jcs;
 pub use scp_protocol::serde_util;
 pub use scp_protocol::uri;
