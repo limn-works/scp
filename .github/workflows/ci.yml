@@ -6489,7 +6489,7 @@ jobs:
           key: swift-build-v1-package-${{ runner.os }}-${{ runner.arch }}-none
           restore-keys: swift-build-v1-package-${{ runner.os }}-${{ runner.arch }}-
       - name: Date the Swift sources by content
-        run: python3 scripts/ci-date-by-content.py bindings/swift/Sources bindings/swift/Tests bindings/swift/Package.swift bindings/python/tests/bridge_parity/helpers/swift_bridge_runner
+        run: python3 scripts/ci-date-by-content.py bindings/swift/Sources bindings/swift/Tests bindings/swift/Package.swift bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/Sources bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/Package.swift
       # `--build-tests` compiles the library and the test bundle in one pass. A plain
       # `swift build` first left `swift test` to plan again and recompile the module.
       #
@@ -6503,12 +6503,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The linked bundles go, so the build below must link this run's library
-          # whether or not SwiftPM tracks the static library as an input of the link.
-          find bindings/swift/.build -name '*.xctest' -prune -exec rm -rf {} + 2>/dev/null || true
+          touch "$RUNNER_TEMP/before-artifact"
           python3 scripts/ci-await-artifact.py --name swift-xcframework-dev \
             --producer "Bridge artifact / Swift XCFramework (macOS)" --into . \
             --exact bindings/swift/ScpFFI.xcframework --exact bindings/swift/Headers
+          # The linked bundles go when this run's framework or bindings differ from what it linked,
+          # so the build below must link this run's library whether or not SwiftPM tracks
+          # the static library as an input of the link.
+          if [ -n "$(find bindings/swift/ScpFFI.xcframework bindings/swift/Headers bindings/swift/Sources -newer "$RUNNER_TEMP/before-artifact" -print -quit)" ]; then
+            find bindings/swift/.build -name '*.xctest' -prune -exec rm -rf {} + 2>/dev/null || true
+          fi
       # Suite "node start is macOS-only" runs check-node-start-platform.sh for both
       # platforms, which starts two compilers and took 17 s where every other test took
       # 7 s. They run beside the build here, against this run's bindings.
@@ -7215,7 +7219,7 @@ jobs:
           key: swift-build-v1-parity-runner-${{ runner.os }}-${{ runner.arch }}-none
           restore-keys: swift-build-v1-parity-runner-${{ runner.os }}-${{ runner.arch }}-
       - name: Date the Swift sources by content
-        run: python3 scripts/ci-date-by-content.py bindings/swift/Sources bindings/swift/Tests bindings/swift/Package.swift bindings/python/tests/bridge_parity/helpers/swift_bridge_runner
+        run: python3 scripts/ci-date-by-content.py bindings/swift/Sources bindings/swift/Tests bindings/swift/Package.swift bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/Sources bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/Package.swift
       # A failure here says nothing about this change: the bindings are another
       # commit's. The build after the wait is the one that decides.
       - name: Compile the runner against the last run's XCFramework while this run's is built
@@ -7226,12 +7230,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The linked runner goes, so the build below must link this run's library
-          # whether or not SwiftPM tracks the static library as an input of the link.
-          rm -f bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/.build/debug/swift-bridge-runner
+          touch "$RUNNER_TEMP/before-artifact"
           python3 scripts/ci-await-artifact.py --name swift-xcframework-dev \
             --producer "Bridge artifact / Swift XCFramework (macOS)" --into . \
             --exact bindings/swift/ScpFFI.xcframework --exact bindings/swift/Headers
+          # The linked runner goes when this run's framework or bindings differ from what it linked,
+          # so the build below must link this run's library whether or not SwiftPM tracks
+          # the static library as an input of the link.
+          if [ -n "$(find bindings/swift/ScpFFI.xcframework bindings/swift/Headers bindings/swift/Sources -newer "$RUNNER_TEMP/before-artifact" -print -quit)" ]; then
+            rm -f bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/.build/debug/swift-bridge-runner
+          fi
       # Debug, not release: the runner only decodes JSON-RPC frames and calls the UniFFI
       # bindings, whose work runs in the prebuilt Rust static library, and no parity
       # case asserts on timing, so an optimized Swift build buys nothing for its

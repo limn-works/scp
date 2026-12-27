@@ -255,10 +255,11 @@ def main() -> int:
             return 1
         time.sleep(ARTIFACT_POLL_SECONDS)
 
-    waited = time.monotonic() - started
+    found = time.monotonic()
     data = api.download(artifact["archive_download_url"], artifact["digest"])
+    downloaded = time.monotonic()
     written, kept, removed = unpack(data, arguments.into, arguments.exact)
-    print(f"{arguments.name}: waited {waited:.0f} s, wrote {written} file(s), {kept} already up to date, removed {removed}")
+    print(f"{arguments.name}: waited {found - started:.0f} s, downloaded in {downloaded - found:.1f} s, unpacked in {time.monotonic() - downloaded:.1f} s, wrote {written} file(s), {kept} already up to date, removed {removed}")
     return 0
 
 
