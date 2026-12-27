@@ -43,14 +43,19 @@
 //!
 //! See spec §5.13.3 and `.docs/specs/05-contexts.md`.
 
+use std::time::Duration;
+
 use scp_did::DID;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::governance::GovernanceModelConfig;
 use super::key_positions::KeyPositions;
 use super::nesting::{ContextId, ParentGovernanceConfig, ParentRef};
-use super::params::{CeilingPolicy, ContextMode, ContextParams};
+use super::params::{
+    CeilingPolicy, ContextMode, ContextParams, ContextParamsWireError, GenesisParams,
+    PromotionPolicy,
+};
 use super::roles::CapabilityCeiling;
 
 /// MLS `group_context` extension type ID for SCP context parameters.
@@ -68,6 +73,11 @@ pub const SCP_CONTEXT_EXTENSION_TYPE_ID: u16 = 0xFF02;
 /// number as an IEEE 754 double, which holds every integer up to this value
 /// exactly.
 pub const MAX_CREATION_TIMESTAMP_SECS: u64 = (1 << 53) - 1;
+
+/// The largest `ttl_secs` an `0xFF02` extension may carry, 2^53 − 1 (spec
+/// §5.13.3 "Serialization"), for the reason [`MAX_CREATION_TIMESTAMP_SECS`]
+/// gives.
+pub const MAX_TTL_SECS: u64 = (1 << 53) - 1;
 
 /// How far past a member's own clock a committed `creation_timestamp_secs`
 /// may lie.
@@ -150,6 +160,108 @@ pub enum ScpContextBindingError {
         extension: u8,
         /// The `context_mode` byte derived from the context's parameters.
         params: u8,
+    },
+
+    /// Rule 10: `ttl_secs` does not equal the `ttl` of the genesis
+    /// parameters, in seconds, or a governed `ttl` that is present differs
+    /// from it.
+    #[error("ttl mismatch: extension commits {extension:?} s, parameters hold {params:?} s")]
+    TtlMismatch {
+        /// The `ttl_secs` committed in the extension.
+        extension: Option<u64>,
+        /// The `ttl` of the parameters checked against it, in seconds.
+        params: Option<u64>,
+    },
+
+    /// Rule 10: `promotion_policy` does not equal the promotion policy of the
+    /// genesis parameters.
+    #[error("promotion policy mismatch: extension={extension}, params={params}")]
+    PromotionPolicyMismatch {
+        /// The `promotion_policy` byte committed in the extension.
+        extension: u8,
+        /// The promotion policy byte of the genesis parameters.
+        params: u8,
+    },
+
+    /// Spec §5.13.3 "TTL and promotion policy": a `ttl` with a fractional
+    /// second has no `ttl_secs`, so creation refuses it.
+    #[error("a ttl of {nanos} ns is not a whole number of seconds")]
+    TtlNotWholeSeconds {
+        /// The refused `ttl`, in nanoseconds.
+        nanos: u128,
+    },
+
+    /// Spec §5.13.3 "Serialization": `ttl_secs` is above [`MAX_TTL_SECS`]
+    /// (2^53 − 1), a value RFC 8785 cannot write exactly.
+    #[error("ttl_secs {value} exceeds 2^53 - 1")]
+    TtlOutOfRange {
+        /// The out-of-range TTL, in seconds.
+        value: u64,
+    },
+
+    /// Rule 1: `promotion_policy` is neither 0 (`NoPromotion`) nor 1
+    /// (`Promotable`).
+    #[error("promotion_policy {value} is neither 0 nor 1")]
+    PromotionPolicyOutOfRange {
+        /// The decoded value.
+        value: u8,
+    },
+
+    /// Rule 1: `context_mode` is neither 0 (`Encrypted`) nor 1 (`Broadcast`).
+    #[error("context_mode {value} is neither 0 nor 1")]
+    ContextModeOutOfRange {
+        /// The decoded value.
+        value: u8,
+    },
+
+    /// Rule 10, state check: the SHA-256 of the held genesis
+    /// `context_params` bytes differs from the genesis record's
+    /// `params_hash`.
+    #[error("the held context_params bytes do not hash to the genesis record's params_hash")]
+    ParamsHashMismatch,
+
+    /// Rule 10, state check: the held genesis `context_params` bytes are not
+    /// a `c` a member accepts (spec §5.12.3.5 "Acceptance").
+    #[error("the held context_params bytes are refused: {0}")]
+    GenesisParamsRefused(ContextParamsWireError),
+
+    /// Rule 10: a bundle or snapshot carries no governed `ttl` in a context
+    /// whose committed `ttl_secs` is present and whose `promotion_policy`
+    /// is 1. The context may have been promoted, but no member checks the
+    /// promotion record of rule 13 yet, so the member refuses it.
+    // Stub — see RCTX-017
+    #[error(
+        "the governed ttl is absent while the extension commits ttl_secs {ttl_secs}, \
+         and no committed governance state records the promotion"
+    )]
+    PromotionUnverified {
+        /// The committed `ttl_secs`.
+        ttl_secs: u64,
+    },
+
+    /// Rule 1: the MLS group carries no `0xFF02` extension, so it is not an
+    /// SCP context.
+    #[error("the MLS group carries no scp_context_params (0xFF02) extension")]
+    ExtensionAbsent,
+
+    /// Rule 9: the snapshot records a creation timestamp other than the
+    /// committed `creation_timestamp_secs`.
+    #[error(
+        "the snapshot records creation timestamp {recorded}, the extension commits {committed}"
+    )]
+    RecordedCreationTimestampMismatch {
+        /// The creation timestamp the snapshot records.
+        recorded: u64,
+        /// The committed `creation_timestamp_secs`.
+        committed: u64,
+    },
+
+    /// Rule 11: a `GroupContextExtensions` proposal changes this genesis field
+    /// of the `0xFF02` extension.
+    #[error("the proposal changes the genesis field {field}")]
+    GenesisFieldChanged {
+        /// The name of the changed field.
+        field: &'static str,
     },
 
     /// Rules 5-6: the root/child parent structure is malformed (a root carries
@@ -236,19 +348,39 @@ pub struct ScpContextExtension {
     /// that omits it does not decode.
     pub creation_timestamp_secs: u64,
     /// Context processing mode: `0` = Encrypted, `1` = Broadcast
-    /// (matches [`ContextMode`] discriminants).
+    /// (matches [`ContextMode`] discriminants). A genesis fact (§5.13.3
+    /// "Context mode"); decode refuses any other value.
     pub context_mode: u8,
+    /// The genesis `ttl` in whole seconds, or `None` for a context created
+    /// without one (§5.13.3 "TTL and promotion policy"). A genesis fact no
+    /// Commit changes; members install the TTL-deadline base from it (rule
+    /// 10). At most [`MAX_TTL_SECS`]. Required on the wire, `null` for
+    /// `None`, so an extension that omits it does not decode.
+    #[serde(deserialize_with = "required_ttl_secs")]
+    pub ttl_secs: Option<u64>,
+    /// The genesis promotion policy: `0` = `NoPromotion`, `1` = `Promotable`
+    /// (matches [`PromotionPolicy`] discriminants). A genesis fact no Commit
+    /// changes; decode refuses any other value.
+    pub promotion_policy: u8,
     /// `SHA-256(JCS(governance_policy))` — commits the governance model.
+    /// Written as 64 lowercase hexadecimal characters (§5.13.3
+    /// "Serialization").
+    #[serde(with = "crate::serde_util::lower_hex_32")]
     pub governance_policy_hash: [u8; 32],
     /// Ceiling mutability policy: `0` = Immutable, `1` = Governed
     /// (matches [`CeilingPolicy`] discriminants).
     pub ceiling_policy: u8,
-    /// `SHA-256(JCS(capability_ceiling))` — commits the capability ceiling.
+    /// `SHA-256` of `capability_ceiling`'s RFC 8785 form — commits the
+    /// capability ceiling. Written as 64 lowercase hexadecimal characters
+    /// (§5.13.3 "Serialization").
+    #[serde(with = "crate::serde_util::lower_hex_32")]
     pub ceiling_hash: [u8; 32],
     /// Parent context IDs, sorted lexicographically. Empty for root contexts.
     pub parent_context_ids: Vec<ContextId>,
     /// `SHA-256(JCS(parent_governance_configs))` — commits the parent lineage's
-    /// governance configuration. `None` for root contexts.
+    /// governance configuration. `None` for root contexts. Written as `null`,
+    /// or as 64 lowercase hexadecimal characters (§5.13.3 "Serialization").
+    #[serde(with = "crate::serde_util::option_lower_hex_32")]
     pub parent_governance_hash: Option<[u8; 32]>,
     /// [`KeyPositions::hash`]: the SHA-256 of the RFC 8785 form of the
     /// group's recorded key positions (spec §5.13.3 "Key positions", rules 11
@@ -273,6 +405,11 @@ pub struct ScpContextGenesis<'a> {
     pub creation_timestamp_secs: u64,
     /// The context mode (rule 4).
     pub mode: ContextMode,
+    /// The genesis `ttl` `ttl_secs` commits (rule 10); a whole number of
+    /// seconds, at most [`MAX_TTL_SECS`].
+    pub ttl: Option<Duration>,
+    /// The genesis promotion policy `promotion_policy` commits (rule 10).
+    pub promotion_policy: PromotionPolicy,
     /// The governance policy `governance_policy_hash` commits (rule 3,
     /// spec 05 §5.13.3).
     pub governance: &'a GovernanceModelConfig,
@@ -288,7 +425,8 @@ pub struct ScpContextGenesis<'a> {
 
 impl ScpContextGenesis<'_> {
     /// Builds the extension with the given parent data, after rejecting a
-    /// creation timestamp above [`MAX_CREATION_TIMESTAMP_SECS`].
+    /// creation timestamp above [`MAX_CREATION_TIMESTAMP_SECS`] and a `ttl`
+    /// that [`ScpContextExtension::ttl_secs_of`] refuses.
     fn into_extension(
         self,
         parent_context_ids: Vec<ContextId>,
@@ -300,6 +438,8 @@ impl ScpContextGenesis<'_> {
             creator_did: self.creator_did,
             creation_timestamp_secs: self.creation_timestamp_secs,
             context_mode: self.mode as u8,
+            ttl_secs: ScpContextExtension::ttl_secs_of(self.ttl)?,
+            promotion_policy: ScpContextExtension::promotion_policy_code(self.promotion_policy),
             governance_policy_hash: jcs_sha256(self.governance)?,
             ceiling_policy: self.ceiling_policy as u8,
             ceiling_hash: ceiling_hash(self.ceiling)?,
@@ -308,6 +448,12 @@ impl ScpContextGenesis<'_> {
             key_positions_hash: self.key_positions.hash(),
         })
     }
+}
+
+/// Deserializes `ttl_secs` with no default, so an extension that omits the
+/// member does not decode (rule 1); `null` reads as `None`.
+fn required_ttl_secs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    Option::<u64>::deserialize(deserializer)
 }
 
 /// Rejects a creation timestamp above [`MAX_CREATION_TIMESTAMP_SECS`].
@@ -431,18 +577,88 @@ impl ScpContextExtension {
     /// are not valid canonical JSON for this type, including bytes that omit a
     /// field such as `creation_timestamp_secs` (spec §5.13.3 rule 1), or
     /// [`ScpContextBindingError::CreationTimestampOutOfRange`] if the decoded
-    /// `creation_timestamp_secs` exceeds [`MAX_CREATION_TIMESTAMP_SECS`], or
+    /// `creation_timestamp_secs` exceeds [`MAX_CREATION_TIMESTAMP_SECS`], the
+    /// error of [`Self::check_value_ranges`] for a `ttl_secs`,
+    /// `promotion_policy` or `context_mode` out of its range, or
     /// [`ScpContextBindingError::NotCanonicalForm`] if the bytes are not
     /// [`Self::to_canonical_bytes`] of the value they decode to, which refuses
-    /// every other writing of every member at once.
+    /// every other writing of every member at once. Bytes that omit
+    /// `ttl_secs`, `promotion_policy` or `context_mode` fail as
+    /// [`ScpContextBindingError::DeserializationFailed`] naming the member.
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, ScpContextBindingError> {
         let extension: Self = serde_json::from_slice(bytes)
             .map_err(|e| ScpContextBindingError::DeserializationFailed(e.to_string()))?;
-        check_creation_timestamp_range(extension.creation_timestamp_secs)?;
+        extension.check_value_ranges()?;
         if extension.to_canonical_bytes()? != bytes {
             return Err(ScpContextBindingError::NotCanonicalForm);
         }
         Ok(extension)
+    }
+
+    /// Checks every bounded member against its range (spec §5.13.3 rule 1 and
+    /// "Serialization"): `creation_timestamp_secs` and `ttl_secs` at most
+    /// 2^53 − 1, `context_mode` and `promotion_policy` 0 or 1.
+    ///
+    /// # Errors
+    ///
+    /// [`ScpContextBindingError::CreationTimestampOutOfRange`],
+    /// [`ScpContextBindingError::TtlOutOfRange`],
+    /// [`ScpContextBindingError::ContextModeOutOfRange`] or
+    /// [`ScpContextBindingError::PromotionPolicyOutOfRange`] for the first
+    /// member out of range, in that order.
+    pub fn check_value_ranges(&self) -> Result<(), ScpContextBindingError> {
+        check_creation_timestamp_range(self.creation_timestamp_secs)?;
+        if let Some(value) = self.ttl_secs
+            && value > MAX_TTL_SECS
+        {
+            return Err(ScpContextBindingError::TtlOutOfRange { value });
+        }
+        if self.context_mode > 1 {
+            return Err(ScpContextBindingError::ContextModeOutOfRange {
+                value: self.context_mode,
+            });
+        }
+        if self.promotion_policy > 1 {
+            return Err(ScpContextBindingError::PromotionPolicyOutOfRange {
+                value: self.promotion_policy,
+            });
+        }
+        Ok(())
+    }
+
+    /// The `ttl_secs` a `ttl` commits (spec §5.13.3 "TTL and promotion
+    /// policy"): its whole seconds, or `None` for no TTL. The creator writes
+    /// the field through this function, and rule 10 compares through it.
+    ///
+    /// # Errors
+    ///
+    /// [`ScpContextBindingError::TtlNotWholeSeconds`] for a `ttl` with a
+    /// fractional second, or [`ScpContextBindingError::TtlOutOfRange`] for one
+    /// above [`MAX_TTL_SECS`] seconds.
+    pub const fn ttl_secs_of(ttl: Option<Duration>) -> Result<Option<u64>, ScpContextBindingError> {
+        let Some(ttl) = ttl else {
+            return Ok(None);
+        };
+        if ttl.subsec_nanos() != 0 {
+            return Err(ScpContextBindingError::TtlNotWholeSeconds {
+                nanos: ttl.as_nanos(),
+            });
+        }
+        let value = ttl.as_secs();
+        if value > MAX_TTL_SECS {
+            return Err(ScpContextBindingError::TtlOutOfRange { value });
+        }
+        Ok(Some(value))
+    }
+
+    /// The `promotion_policy` byte a promotion policy commits: 0 for
+    /// `NoPromotion`, 1 for `Promotable`.
+    #[must_use]
+    pub const fn promotion_policy_code(policy: PromotionPolicy) -> u8 {
+        match policy {
+            PromotionPolicy::NoPromotion => 0,
+            PromotionPolicy::Promotable => 1,
+        }
     }
 
     /// The committed `T0` a member installs under spec §5.13.3 rule 9, after
@@ -483,6 +699,11 @@ impl ScpContextExtension {
     /// - **Rule 4:** `ceiling_hash == SHA-256(JCS(capability_ceiling))`,
     ///   `ceiling_policy == params.ceiling_policy`, and
     ///   `context_mode == params.mode`.
+    /// - **Rule 10:** `ttl_secs` equals `params.ttl` in whole seconds and is
+    ///   `None` exactly when it is, and `promotion_policy` equals
+    ///   `params.promotion_policy`. `params` are the genesis parameters `c`
+    ///   holds, never governed values.
+    /// - **Rule 1 (ranges):** [`Self::check_value_ranges`].
     /// - **Rules 5-6 (structural):** a root has empty parents and no
     ///   parent-governance hash; a child has non-empty, lexicographically-sorted
     ///   parents and a parent-governance hash.
@@ -527,20 +748,40 @@ impl ScpContextExtension {
             });
         }
 
+        // Rules 3 and 4a: the policy hashes, here against the same parameters.
+        self.verify_policy_hashes(
+            &params.governance,
+            &CapabilityCeiling::new(params.ceiling.iter().cloned()),
+        )?;
+        self.verify_genesis_facts(params)
+    }
+
+    /// Rules 3 and 4a: `governance_policy_hash` and `ceiling_hash` against a
+    /// governance policy and a capability ceiling.
+    fn verify_policy_hashes(
+        &self,
+        governance: &GovernanceModelConfig,
+        ceiling: &CapabilityCeiling,
+    ) -> Result<(), ScpContextBindingError> {
         // Rule 3: governance policy hash.
-        let expected_governance = jcs_sha256(&params.governance)?;
-        if self.governance_policy_hash != expected_governance {
+        if self.governance_policy_hash != jcs_sha256(governance)? {
             return Err(ScpContextBindingError::GovernanceHashMismatch);
         }
 
         // Rule 4a: ceiling hash, over `capability_ceiling`'s RFC 8785 form,
         // which sorts the entries, so the hash is independent of the ordering
-        // of `params.ceiling`.
-        let ceiling = CapabilityCeiling::new(params.ceiling.iter().cloned());
-        let expected_ceiling = ceiling_hash(&ceiling)?;
-        if self.ceiling_hash != expected_ceiling {
+        // of the parameters' ceiling list.
+        if self.ceiling_hash != ceiling_hash(ceiling)? {
             return Err(ScpContextBindingError::CeilingHashMismatch);
         }
+        Ok(())
+    }
+
+    /// The checks against the genesis parameters `c` holds: the value ranges,
+    /// rules 4b and 4c (ceiling policy and mode), rule 10 (TTL and promotion
+    /// policy) and rules 5-6 (parent structure).
+    fn verify_genesis_facts(&self, params: &ContextParams) -> Result<(), ScpContextBindingError> {
+        self.check_value_ranges()?;
 
         // Rule 4b: ceiling policy.
         let params_ceiling_policy = params.ceiling_policy as u8;
@@ -560,8 +801,105 @@ impl ScpContextExtension {
             });
         }
 
+        // Rule 10: the TTL and the promotion policy are the genesis ones.
+        let params_ttl = Self::ttl_secs_of(params.ttl)?;
+        if self.ttl_secs != params_ttl {
+            return Err(ScpContextBindingError::TtlMismatch {
+                extension: self.ttl_secs,
+                params: params_ttl,
+            });
+        }
+        let params_promotion = Self::promotion_policy_code(params.promotion_policy);
+        if self.promotion_policy != params_promotion {
+            return Err(ScpContextBindingError::PromotionPolicyMismatch {
+                extension: self.promotion_policy,
+                params: params_promotion,
+            });
+        }
+
         // Rules 5-6: root/child parent structure.
         self.verify_parent_structure()
+    }
+
+    /// Rule 10 for a governed `ttl` a bundle or a snapshot carries beside
+    /// `c`: a present value equals `ttl_secs`. An absent one while `ttl_secs`
+    /// is present is the state a promotion leaves (§5.10), which no context
+    /// whose `promotion_policy` is 0 reaches, so there it is refused. In a
+    /// context whose `promotion_policy` is 1, `origin` decides: state received
+    /// from another party is refused, because the receiver cannot learn from
+    /// it whether the promotion happened, and the member's own sealed state,
+    /// its record of the promotion it executed, is accepted.
+    ///
+    /// # Errors
+    ///
+    /// [`ScpContextBindingError::TtlMismatch`] when `governed_ttl` is present
+    /// and differs from `ttl_secs`, or is absent while `ttl_secs` is present
+    /// and `promotion_policy` is 0;
+    /// [`ScpContextBindingError::PromotionUnverified`] when it is absent while
+    /// `ttl_secs` is present, `promotion_policy` is 1 and `origin` is
+    /// [`StateOrigin::Received`]; or the error of [`Self::ttl_secs_of`].
+    pub fn verify_governed_ttl(
+        &self,
+        governed_ttl: Option<Duration>,
+        origin: StateOrigin,
+    ) -> Result<(), ScpContextBindingError> {
+        let governed = Self::ttl_secs_of(governed_ttl)?;
+        match (governed, self.ttl_secs) {
+            (None, Some(ttl_secs)) if self.promotion_policy == 1 => match origin {
+                // Stub — see RCTX-017: both arms become the comparison with
+                // the promotion record rule 13's `governance_state_hash`
+                // commits.
+                StateOrigin::Received => {
+                    Err(ScpContextBindingError::PromotionUnverified { ttl_secs })
+                }
+                StateOrigin::OwnSealedStore => Ok(()),
+            },
+            (governed, committed) if governed != committed => {
+                Err(ScpContextBindingError::TtlMismatch {
+                    extension: committed,
+                    params: governed,
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Rule 11, genesis half: checks that `proposed`, the `0xFF02` extension
+    /// a `GroupContextExtensions` proposal carries, keeps every genesis field
+    /// of `self`, the extension the receiver's group context holds.
+    ///
+    /// # Errors
+    ///
+    /// [`ScpContextBindingError::GenesisFieldChanged`] naming the first
+    /// changed field, in the order rule 11 lists them.
+    pub fn verify_genesis_fields_unchanged(
+        &self,
+        proposed: &Self,
+    ) -> Result<(), ScpContextBindingError> {
+        let changed = if self.context_id != proposed.context_id {
+            Some("context_id")
+        } else if self.creator_did != proposed.creator_did {
+            Some("creator_did")
+        } else if self.creation_timestamp_secs != proposed.creation_timestamp_secs {
+            Some("creation_timestamp_secs")
+        } else if self.ttl_secs != proposed.ttl_secs {
+            Some("ttl_secs")
+        } else if self.promotion_policy != proposed.promotion_policy {
+            Some("promotion_policy")
+        } else if self.context_mode != proposed.context_mode {
+            Some("context_mode")
+        } else if self.ceiling_policy != proposed.ceiling_policy {
+            Some("ceiling_policy")
+        } else if self.parent_context_ids != proposed.parent_context_ids {
+            Some("parent_context_ids")
+        } else if self.parent_governance_hash != proposed.parent_governance_hash {
+            Some("parent_governance_hash")
+        } else {
+            None
+        };
+        changed.map_or(Ok(()), |field| {
+            Err(ScpContextBindingError::GenesisFieldChanged { field })
+        })
     }
 
     /// Structural check for validation rules 5-6: a root context has empty
@@ -601,6 +939,113 @@ impl ScpContextExtension {
             }),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The §5.13.3 state check
+// ---------------------------------------------------------------------------
+
+/// Why a `GroupContextExtensions` proposal fails spec 05 §5.13.3 rule 11.
+///
+/// It covers rule 11's `RequiredCapabilities` sentence and its rule-set
+/// sentence ("The type names the rule set"), against the group context the
+/// proposal replaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum GroupContextRefusal {
+    /// The proposal changes, adds or drops the group's
+    /// `RequiredCapabilities` extension.
+    #[error("the proposal changes RequiredCapabilities")]
+    RequiredCapabilitiesChanged,
+    /// The group context carries no context extension type of a known rule
+    /// set.
+    #[error("the group context carries no context extension type of a known rule set")]
+    NoKnownRuleSet,
+}
+
+/// Where the state a member checks against its group's `0xFF02` extension
+/// came from (spec 05 §5.13.3 rule 10). A required argument of every rule 10
+/// check, so no caller chooses by omission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateOrigin {
+    /// The member's own sealed store: its restore and an actor respawn.
+    OwnSealedStore,
+    /// Another party: a Welcome join's invitation bundle or an imported
+    /// snapshot.
+    Received,
+}
+
+/// The state a running context in `Import` or `Resume` mode, or a restarted
+/// member client, loads and checks against its group's `0xFF02` extension
+/// (spec §5.13.3 rules 2, 3, 4 and 8).
+#[derive(Debug, Clone, Copy)]
+pub struct LoadedContextState<'a> {
+    /// The context the state belongs to (rule 2).
+    pub context_id: &'a ContextId,
+    /// The `creator` of the context's genesis record (rule 8).
+    pub creator_did: &'a DID,
+    /// The governance policy in effect, which a Commit may have changed
+    /// since genesis (rule 3).
+    pub governance: &'a GovernanceModelConfig,
+    /// The capability ceiling in effect, which a `ModifyCeiling` Commit may
+    /// have changed since genesis (rule 4).
+    pub capability_ceiling: &'a CapabilityCeiling,
+    /// The governed `ttl` the state carries beside its genesis parameters
+    /// (rule 10).
+    pub governed_ttl: Option<Duration>,
+    /// Where the state came from (rule 10).
+    pub origin: StateOrigin,
+}
+
+/// The spec §5.13.3 state check of a running context in `Import` or `Resume`
+/// mode and of a restarted member client, run before it installs any
+/// governance engine, admin set or TTL timer.
+///
+/// In order: the SHA-256 of `params_bytes`, the genesis `context_params`
+/// bytes the member holds, equals `genesis_params_hash`, the genesis
+/// record's `params_hash`; the bytes are a `c` a member accepts;
+/// `extension_data`, the `0xFF02` extension's data in the group context,
+/// decodes (rule 1, with every member required); rules 2 and 8 against
+/// `loaded`; rules 4b, 4c, 10 and 5-6 against the genesis parameters `c`
+/// holds; and rules 3 and 4a against the governance policy and the ceiling
+/// of the loaded current state, which can differ from the genesis ones.
+/// Returns the decoded extension, from which the member installs `T0`, the
+/// TTL-deadline base and the promotion policy (rules 9 and 10).
+///
+/// # Errors
+///
+/// [`ScpContextBindingError::ParamsHashMismatch`],
+/// [`ScpContextBindingError::GenesisParamsRefused`], any decoding error of
+/// [`ScpContextExtension::from_canonical_bytes`], or the error of the first
+/// failing rule.
+pub fn verify_state(
+    params_bytes: &[u8],
+    genesis_params_hash: &[u8; 32],
+    extension_data: &[u8],
+    loaded: &LoadedContextState<'_>,
+) -> Result<ScpContextExtension, ScpContextBindingError> {
+    let held_hash: [u8; 32] = Sha256::digest(params_bytes).into();
+    if &held_hash != genesis_params_hash {
+        return Err(ScpContextBindingError::ParamsHashMismatch);
+    }
+    let genesis = GenesisParams::from_wire(params_bytes.to_vec())
+        .map_err(ScpContextBindingError::GenesisParamsRefused)?;
+    let extension = ScpContextExtension::from_canonical_bytes(extension_data)?;
+    if &extension.context_id != loaded.context_id {
+        return Err(ScpContextBindingError::ContextIdMismatch {
+            expected: extension.context_id,
+            actual: loaded.context_id.clone(),
+        });
+    }
+    if &extension.creator_did != loaded.creator_did {
+        return Err(ScpContextBindingError::CreatorMismatch {
+            expected: extension.creator_did,
+            actual: loaded.creator_did.clone(),
+        });
+    }
+    extension.verify_genesis_facts(genesis.params())?;
+    extension.verify_governed_ttl(loaded.governed_ttl, loaded.origin)?;
+    extension.verify_policy_hashes(loaded.governance, loaded.capability_ceiling)?;
+    Ok(extension)
 }
 
 // ---------------------------------------------------------------------------
@@ -691,6 +1136,8 @@ mod tests {
             creator_did: DID("did:example:root-creator".to_owned()),
             creation_timestamp_secs: 1_700_000_000,
             context_mode: 0,
+            ttl_secs: Some(3600),
+            promotion_policy: 1,
             governance_policy_hash: [0x11; 32],
             ceiling_policy: 0,
             ceiling_hash: [0x22; 32],
@@ -707,6 +1154,8 @@ mod tests {
             creator_did: DID("did:example:child-creator".to_owned()),
             creation_timestamp_secs: 1_700_000_001,
             context_mode: 1,
+            ttl_secs: None,
+            promotion_policy: 0,
             governance_policy_hash: [0x33; 32],
             ceiling_policy: 1,
             ceiling_hash: [0x44; 32],
@@ -726,25 +1175,25 @@ mod tests {
         let bytes = ext.to_canonical_bytes().unwrap();
         let json = String::from_utf8(bytes.clone()).unwrap();
 
-        // JCS sorts object keys by Unicode code point. The three older hash
-        // fields serialize as JSON arrays of decimal numbers;
-        // `key_positions_hash` serializes as 64 lowercase hex characters;
+        // JCS sorts object keys by Unicode code point. Every 32-byte hash
+        // serializes as 64 lowercase hex characters, and an absent
+        // `parent_governance_hash` as `null` (§5.13.3 "Serialization");
         // `creator_did` (a `DID`) serializes as a JSON string (its
         // `#[serde(transparent)]` inner `String`).
         let expected = concat!(
             "{",
-            "\"ceiling_hash\":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,",
-            "34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34],",
+            "\"ceiling_hash\":\"2222222222222222222222222222222222222222222222222222222222222222\",",
             "\"ceiling_policy\":0,",
             "\"context_id\":\"ctx:root\",",
             "\"context_mode\":0,",
             "\"creation_timestamp_secs\":1700000000,",
             "\"creator_did\":\"did:example:root-creator\",",
-            "\"governance_policy_hash\":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,",
-            "17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],",
+            "\"governance_policy_hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",",
             "\"key_positions_hash\":\"6666666666666666666666666666666666666666666666666666666666666666\",",
             "\"parent_context_ids\":[],",
-            "\"parent_governance_hash\":null",
+            "\"parent_governance_hash\":null,",
+            "\"promotion_policy\":1,",
+            "\"ttl_secs\":3600",
             "}"
         );
         assert_eq!(json, expected, "root canonical JSON KAT");
@@ -756,7 +1205,7 @@ mod tests {
             hex::encode(h.finalize())
         };
         assert_eq!(
-            digest, "62e1438a8fdfcd21fc04673ceecb0bd22ed7332d521a5d38a207090c006fdb6a",
+            digest, "1797f62cc8ed78ce1f62b78c9b2aa11cb88c2c28c1f7de9b701702a1e5ca841b",
             "root canonical-bytes SHA-256 KAT"
         );
     }
@@ -769,19 +1218,18 @@ mod tests {
 
         let expected = concat!(
             "{",
-            "\"ceiling_hash\":[68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,",
-            "68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68],",
+            "\"ceiling_hash\":\"4444444444444444444444444444444444444444444444444444444444444444\",",
             "\"ceiling_policy\":1,",
             "\"context_id\":\"ctx:child\",",
             "\"context_mode\":1,",
             "\"creation_timestamp_secs\":1700000001,",
             "\"creator_did\":\"did:example:child-creator\",",
-            "\"governance_policy_hash\":[51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,",
-            "51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51],",
+            "\"governance_policy_hash\":\"3333333333333333333333333333333333333333333333333333333333333333\",",
             "\"key_positions_hash\":\"7777777777777777777777777777777777777777777777777777777777777777\",",
             "\"parent_context_ids\":[\"ctx:a\",\"ctx:b\"],",
-            "\"parent_governance_hash\":[85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,",
-            "85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85]",
+            "\"parent_governance_hash\":\"5555555555555555555555555555555555555555555555555555555555555555\",",
+            "\"promotion_policy\":0,",
+            "\"ttl_secs\":null",
             "}"
         );
         assert_eq!(json, expected, "child canonical JSON KAT");
@@ -850,6 +1298,139 @@ mod tests {
         let mut expected = root_fixture();
         expected.key_positions_hash[31] = 0x6a;
         assert_eq!(with(Some(serde_json::json!(lower))), Ok(expected));
+    }
+
+    /// `governance_policy_hash`, `ceiling_hash` and `parent_governance_hash`
+    /// decode only from 64 lowercase hexadecimal characters, the last also
+    /// from `null` (§5.13.3 "Serialization"): an array, upper case, a short
+    /// string, or an omitted member is refused.
+    #[test]
+    fn the_policy_hashes_decode_only_from_lowercase_hex() {
+        // Bytes whose hexadecimal form holds letters, so the upper-case form
+        // differs from the lower-case one.
+        let child = ScpContextExtension {
+            governance_policy_hash: [0xab; 32],
+            ceiling_hash: [0xcd; 32],
+            parent_governance_hash: Some([0xef; 32]),
+            ..child_fixture()
+        };
+        assert_eq!(
+            ScpContextExtension::from_canonical_bytes(&child.to_canonical_bytes().unwrap()),
+            Ok(child.clone())
+        );
+        let written = serde_json::to_value(&child).unwrap();
+        let with = |member: &str, value: Option<serde_json::Value>| {
+            let mut json = written.clone();
+            let object = json.as_object_mut().unwrap();
+            match value {
+                Some(value) => object.insert(member.to_owned(), value),
+                None => object.remove(member),
+            };
+            ScpContextExtension::from_canonical_bytes(
+                &crate::jcs::to_vec(&json, crate::jcs::IntegerBound::Safe).unwrap(),
+            )
+        };
+        for (member, byte) in [
+            ("governance_policy_hash", 0xab_u8),
+            ("ceiling_hash", 0xcd),
+            ("parent_governance_hash", 0xef),
+        ] {
+            assert_eq!(
+                written[member],
+                serde_json::json!(hex::encode([byte; 32])),
+                "{member} is written as lowercase hex"
+            );
+            for value in [
+                None,
+                Some(serde_json::json!(vec![byte; 32])),
+                Some(serde_json::json!(hex::encode_upper([byte; 32]))),
+                Some(serde_json::json!(hex::encode([byte; 31]))),
+            ] {
+                let shown = format!("{member} = {value:?}");
+                assert!(
+                    matches!(
+                        with(member, value),
+                        Err(ScpContextBindingError::DeserializationFailed(_))
+                    ),
+                    "{shown} must be refused"
+                );
+            }
+        }
+        for member in ["governance_policy_hash", "ceiling_hash"] {
+            assert!(
+                matches!(
+                    with(member, Some(serde_json::Value::Null)),
+                    Err(ScpContextBindingError::DeserializationFailed(_))
+                ),
+                "{member} = null must be refused"
+            );
+        }
+        let root = root_fixture();
+        let root_json = serde_json::to_value(&root).unwrap();
+        assert_eq!(root_json["parent_governance_hash"], serde_json::Value::Null);
+        assert_eq!(
+            ScpContextExtension::from_canonical_bytes(&root.to_canonical_bytes().unwrap()),
+            Ok(root)
+        );
+    }
+
+    /// Spec 25 Vector 111's epoch-1 `0xFF02` extension, read for the members
+    /// this extension holds, decodes, and the decoded extension writes those
+    /// members byte for byte as the vector prints them: every 32-byte hash as
+    /// lowercase hexadecimal and the absent `parent_governance_hash` as
+    /// `null` (§5.13.3 "Serialization").
+    #[test]
+    fn the_vector_111_extension_members_decode_and_write_back() {
+        const SPEC_25: &str = include_str!("../../../../.docs/specs/25-test-vectors.md");
+        const HEADER: &str = "in RFC 8785 form (1297 bytes):\n\n```\n";
+        let start = SPEC_25
+            .find(HEADER)
+            .expect("Vector 111 prints the extension")
+            + HEADER.len();
+        let block = &SPEC_25[start..];
+        let printed: String = block
+            .lines()
+            .map_while(|line| line.strip_prefix("  "))
+            .collect();
+        let digest_line = block
+            .lines()
+            .find_map(|line| line.strip_prefix("SHA-256: 0x"))
+            .expect("the extension's SHA-256");
+        assert_eq!(printed.len(), 1297, "the block holds the whole extension");
+        assert_eq!(
+            hex::encode(Sha256::digest(printed.as_bytes())),
+            digest_line,
+            "the block read is the extension the vector hashes"
+        );
+        let vector: serde_json::Value = serde_json::from_str(&printed).unwrap();
+        let members = serde_json::to_value(root_fixture()).unwrap();
+        let subset: serde_json::Map<String, serde_json::Value> = members
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|member| (member.clone(), vector[member.as_str()].clone()))
+            .collect();
+        let subset_bytes = crate::jcs::to_vec(
+            &serde_json::Value::Object(subset),
+            crate::jcs::IntegerBound::Safe,
+        )
+        .unwrap();
+        let decoded = ScpContextExtension::from_canonical_bytes(&subset_bytes).unwrap();
+        let hash = |member: &str| -> [u8; 32] {
+            hex::decode(vector[member].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        assert_eq!(
+            decoded.governance_policy_hash,
+            hash("governance_policy_hash")
+        );
+        assert_eq!(decoded.ceiling_hash, hash("ceiling_hash"));
+        assert_eq!(decoded.key_positions_hash, hash("key_positions_hash"));
+        assert_eq!(decoded.parent_governance_hash, None);
+        assert_eq!(decoded.ttl_secs, Some(3600));
+        assert_eq!(decoded.to_canonical_bytes().unwrap(), subset_bytes);
     }
 
     /// Bytes that decode to an extension but are not its RFC 8785 form are
@@ -938,6 +1519,8 @@ mod tests {
             creator_did: creator(),
             creation_timestamp_secs: TEST_T0,
             mode: ContextMode::Encrypted,
+            ttl: None,
+            promotion_policy: crate::context::params::PromotionPolicy::NoPromotion,
             governance: &gov,
             ceiling_policy: CeilingPolicy::Immutable,
             ceiling: &cap,
@@ -963,6 +1546,8 @@ mod tests {
             creator_did: creator(),
             creation_timestamp_secs: TEST_T0,
             mode: ContextMode::Encrypted,
+            ttl: None,
+            promotion_policy: crate::context::params::PromotionPolicy::NoPromotion,
             governance: &gov,
             ceiling_policy: CeilingPolicy::Immutable,
             ceiling: &cap,
@@ -994,6 +1579,8 @@ mod tests {
                 creator_did: creator(),
                 creation_timestamp_secs: TEST_T0,
                 mode: ContextMode::Encrypted,
+                ttl: None,
+                promotion_policy: crate::context::params::PromotionPolicy::NoPromotion,
                 governance: &gov,
                 ceiling_policy: CeilingPolicy::Immutable,
                 ceiling: &cap,
@@ -1016,6 +1603,8 @@ mod tests {
             creator_did: creator(),
             creation_timestamp_secs: TEST_T0,
             mode: ContextMode::Encrypted,
+            ttl: None,
+            promotion_policy: crate::context::params::PromotionPolicy::NoPromotion,
             governance: &gov,
             ceiling_policy: CeilingPolicy::Immutable,
             ceiling: &cap_ab,
@@ -1027,6 +1616,8 @@ mod tests {
             creator_did: creator(),
             creation_timestamp_secs: TEST_T0,
             mode: ContextMode::Encrypted,
+            ttl: None,
+            promotion_policy: crate::context::params::PromotionPolicy::NoPromotion,
             governance: &gov,
             ceiling_policy: CeilingPolicy::Immutable,
             ceiling: &cap_ba,
@@ -1047,6 +1638,8 @@ mod tests {
             creator_did: creator(),
             creation_timestamp_secs: TEST_T0,
             mode: ContextMode::Broadcast,
+            ttl: None,
+            promotion_policy: crate::context::params::PromotionPolicy::NoPromotion,
             governance: &governance(),
             ceiling_policy: CeilingPolicy::Governed,
             ceiling: &ceiling(&[Capability::MessagesRead]),
@@ -1068,6 +1661,8 @@ mod tests {
                 creator_did: creator(),
                 creation_timestamp_secs: TEST_T0,
                 mode: ContextMode::Encrypted,
+                ttl: None,
+                promotion_policy: crate::context::params::PromotionPolicy::NoPromotion,
                 governance: &governance(),
                 ceiling_policy: CeilingPolicy::Immutable,
                 ceiling: &ceiling(&[Capability::MessagesRead]),
@@ -1090,6 +1685,8 @@ mod tests {
                 creator_did: creator(),
                 creation_timestamp_secs: TEST_T0,
                 mode: ContextMode::Encrypted,
+                ttl: None,
+                promotion_policy: crate::context::params::PromotionPolicy::NoPromotion,
                 governance: &governance(),
                 ceiling_policy: CeilingPolicy::Immutable,
                 ceiling: &ceiling(&[Capability::MessagesRead]),
@@ -1117,6 +1714,8 @@ mod tests {
                 creator_did: creator(),
                 creation_timestamp_secs: TEST_T0,
                 mode: ContextMode::Encrypted,
+                ttl: None,
+                promotion_policy: crate::context::params::PromotionPolicy::NoPromotion,
                 governance: &governance(),
                 ceiling_policy: CeilingPolicy::Immutable,
                 ceiling: &ceiling(&[Capability::MessagesRead]),
@@ -1190,6 +1789,8 @@ mod tests {
             creator_did: creator(),
             creation_timestamp_secs: TEST_T0,
             mode: params.mode,
+            ttl: params.ttl,
+            promotion_policy: params.promotion_policy,
             governance: &params.governance,
             ceiling_policy: params.ceiling_policy,
             ceiling: &CapabilityCeiling::new(params.ceiling.iter().cloned()),
@@ -1238,6 +1839,8 @@ mod tests {
             creator_did: did("Alice"),
             creation_timestamp_secs: TEST_T0,
             mode: params.mode,
+            ttl: params.ttl,
+            promotion_policy: params.promotion_policy,
             governance: &params.governance,
             ceiling_policy: params.ceiling_policy,
             ceiling: &CapabilityCeiling::new(params.ceiling.iter().cloned()),
@@ -1375,6 +1978,8 @@ mod tests {
                 creator_did: creator(),
                 creation_timestamp_secs: TEST_T0,
                 mode: params.mode,
+                ttl: params.ttl,
+                promotion_policy: params.promotion_policy,
                 governance: &params.governance,
                 ceiling_policy: params.ceiling_policy,
                 ceiling: &CapabilityCeiling::new(params.ceiling.iter().cloned()),
@@ -1406,6 +2011,8 @@ mod tests {
             creator_did: creator(),
             creation_timestamp_secs,
             mode: ContextMode::Encrypted,
+            ttl: None,
+            promotion_policy: crate::context::params::PromotionPolicy::NoPromotion,
             governance: gov,
             ceiling_policy: CeilingPolicy::Immutable,
             ceiling: cap,
@@ -1672,6 +2279,714 @@ mod tests {
         assert_eq!(
             hex::encode(policy_hash(&gov)),
             "c7c7eb6c74707da2fbac54a4aaed6cffa852e796d455ca7557bf427d2d53feb5"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // ttl_secs, promotion_policy and context_mode (spec §5.13.3 "TTL and
+    // promotion policy", "Context mode", rules 1 and 10)
+    // -----------------------------------------------------------------------
+
+    /// The root fixture's JSON with `member` removed or set to `value`,
+    /// written in RFC 8785 form with every integer written exactly.
+    fn root_bytes_with(member: &str, value: Option<serde_json::Value>) -> Vec<u8> {
+        let mut json = serde_json::to_value(root_fixture()).unwrap();
+        let object = json.as_object_mut().unwrap();
+        match value {
+            Some(value) => object.insert(member.to_owned(), value),
+            None => object.remove(member),
+        }
+        .expect("the fixture carries the member");
+        crate::jcs::to_vec(&json, crate::jcs::IntegerBound::Exact).unwrap()
+    }
+
+    /// Rule 1: an extension that omits `ttl_secs`, `promotion_policy` or
+    /// `context_mode` does not decode, and the error names the member.
+    #[test]
+    fn decoding_rejects_an_extension_without_ttl_promotion_or_mode() {
+        for member in ["ttl_secs", "promotion_policy", "context_mode"] {
+            let err = ScpContextExtension::from_canonical_bytes(&root_bytes_with(member, None))
+                .unwrap_err();
+            assert!(
+                matches!(&err, ScpContextBindingError::DeserializationFailed(reason)
+                    if reason.contains(member)),
+                "{member}: {err:?}"
+            );
+        }
+    }
+
+    /// `ttl_secs` is written as `null` for no TTL and decodes back to `None`
+    /// (§5.13.3 "Serialization").
+    #[test]
+    fn a_null_ttl_secs_decodes_as_no_ttl() {
+        let bytes = root_bytes_with("ttl_secs", Some(serde_json::Value::Null));
+        assert!(
+            String::from_utf8(bytes.clone())
+                .unwrap()
+                .contains("\"ttl_secs\":null")
+        );
+        let decoded = ScpContextExtension::from_canonical_bytes(&bytes).unwrap();
+        assert_eq!(decoded.ttl_secs, None);
+    }
+
+    /// Rule 1 and "Serialization": a `promotion_policy` or `context_mode`
+    /// other than 0 or 1, and a `ttl_secs` above 2^53 − 1, do not decode,
+    /// each with its own typed error; 2^53 − 1 itself decodes.
+    #[test]
+    fn decoding_rejects_out_of_range_ttl_promotion_and_mode() {
+        let decode = |member: &str, value: serde_json::Value| {
+            ScpContextExtension::from_canonical_bytes(&root_bytes_with(member, Some(value)))
+        };
+        assert_eq!(
+            decode("promotion_policy", serde_json::json!(2)),
+            Err(ScpContextBindingError::PromotionPolicyOutOfRange { value: 2 })
+        );
+        assert_eq!(
+            decode("context_mode", serde_json::json!(2)),
+            Err(ScpContextBindingError::ContextModeOutOfRange { value: 2 })
+        );
+        assert_eq!(
+            decode("ttl_secs", serde_json::json!(MAX_TTL_SECS + 1)),
+            Err(ScpContextBindingError::TtlOutOfRange {
+                value: MAX_TTL_SECS + 1
+            })
+        );
+        assert_eq!(
+            decode("ttl_secs", serde_json::json!(MAX_TTL_SECS)).map(|ext| ext.ttl_secs),
+            Ok(Some(MAX_TTL_SECS))
+        );
+    }
+
+    /// A genesis with the given `ttl` and promotion policy.
+    fn genesis_with_ttl<'a>(
+        ttl: Option<Duration>,
+        promotion_policy: PromotionPolicy,
+        gov: &'a GovernanceModelConfig,
+        cap: &'a CapabilityCeiling,
+        key_positions: &'a KeyPositions,
+    ) -> ScpContextGenesis<'a> {
+        ScpContextGenesis {
+            ttl,
+            promotion_policy,
+            ..genesis_at(TEST_T0, gov, cap, key_positions)
+        }
+    }
+
+    /// "TTL and promotion policy": every constructor commits the `ttl` in
+    /// whole seconds, or `None`, and the promotion policy as 1 or 0.
+    #[test]
+    fn constructors_commit_ttl_secs_and_promotion_policy() {
+        let gov = governance();
+        let cap = ceiling(&[Capability::MessagesRead]);
+        let positions = KeyPositions::default();
+        let root = ScpContextExtension::for_root(genesis_with_ttl(
+            Some(Duration::from_secs(3600)),
+            PromotionPolicy::Promotable,
+            &gov,
+            &cap,
+            &positions,
+        ))
+        .unwrap();
+        assert_eq!((root.ttl_secs, root.promotion_policy), (Some(3600), 1));
+        let child = ScpContextExtension::for_child_from_parents(
+            genesis_with_ttl(None, PromotionPolicy::NoPromotion, &gov, &cap, &positions),
+            &two_parents(),
+        )
+        .unwrap();
+        assert_eq!((child.ttl_secs, child.promotion_policy), (None, 0));
+        let json = String::from_utf8(root.to_canonical_bytes().unwrap()).unwrap();
+        assert!(json.contains("\"ttl_secs\":3600"), "{json}");
+        assert!(json.contains("\"promotion_policy\":1"), "{json}");
+    }
+
+    /// "TTL and promotion policy" and "Serialization": every constructor
+    /// refuses a `ttl` with a fractional second and one above 2^53 − 1 s.
+    #[test]
+    fn constructors_reject_a_fractional_ttl_and_one_above_two_to_the_53_minus_one() {
+        let gov = governance();
+        let cap = ceiling(&[Capability::MessagesRead]);
+        let positions = KeyPositions::default();
+        let fractional = Duration::from_millis(3_600_500);
+        let over = Duration::from_secs(MAX_TTL_SECS + 1);
+        let at = |ttl| {
+            genesis_with_ttl(
+                Some(ttl),
+                PromotionPolicy::NoPromotion,
+                &gov,
+                &cap,
+                &positions,
+            )
+        };
+        assert_eq!(
+            ScpContextExtension::for_root(at(fractional)).unwrap_err(),
+            ScpContextBindingError::TtlNotWholeSeconds {
+                nanos: 3_600_500_000_000
+            }
+        );
+        assert_eq!(
+            ScpContextExtension::for_child(at(fractional), vec!["ctx:a".to_owned()], [1; 32])
+                .unwrap_err(),
+            ScpContextBindingError::TtlNotWholeSeconds {
+                nanos: 3_600_500_000_000
+            }
+        );
+        assert_eq!(
+            ScpContextExtension::for_root(at(over)).unwrap_err(),
+            ScpContextBindingError::TtlOutOfRange {
+                value: MAX_TTL_SECS + 1
+            }
+        );
+        assert_eq!(
+            ScpContextExtension::for_child_from_parents(at(over), &two_parents()).unwrap_err(),
+            ScpContextBindingError::TtlOutOfRange {
+                value: MAX_TTL_SECS + 1
+            }
+        );
+    }
+
+    /// Params with a TTL and a promotion policy, and their extension.
+    fn ttl_params(ttl: Option<u64>, promotion_policy: PromotionPolicy) -> ContextParams {
+        ContextParams {
+            ttl: ttl.map(Duration::from_secs),
+            promotion_policy,
+            ..params_for(ContextMode::Encrypted, CeilingPolicy::Immutable)
+        }
+    }
+
+    /// Rule 10: `verify_against` refuses parameters whose `ttl` differs from
+    /// `ttl_secs` (7,200 s against 3,600, and a `ttl` against none) with
+    /// `TtlMismatch`, and whose promotion policy differs with
+    /// `PromotionPolicyMismatch`; equal values pass.
+    #[test]
+    fn verify_against_rejects_ttl_and_promotion_mismatch() {
+        let committed = ttl_params(Some(3600), PromotionPolicy::NoPromotion);
+        let ext = extension_for(&committed, "ctx:r");
+        let check =
+            |params: &ContextParams| ext.verify_against(&"ctx:r".to_owned(), &creator(), params);
+        assert_eq!(check(&committed), Ok(()));
+        assert_eq!(
+            check(&ttl_params(Some(7200), PromotionPolicy::NoPromotion)),
+            Err(ScpContextBindingError::TtlMismatch {
+                extension: Some(3600),
+                params: Some(7200)
+            })
+        );
+        assert_eq!(
+            check(&ttl_params(Some(3600), PromotionPolicy::Promotable)),
+            Err(ScpContextBindingError::PromotionPolicyMismatch {
+                extension: 0,
+                params: 1
+            })
+        );
+        let no_ttl = extension_for(&ttl_params(None, PromotionPolicy::NoPromotion), "ctx:r");
+        assert_eq!(
+            no_ttl.verify_against(
+                &"ctx:r".to_owned(),
+                &creator(),
+                &ttl_params(Some(3600), PromotionPolicy::NoPromotion)
+            ),
+            Err(ScpContextBindingError::TtlMismatch {
+                extension: None,
+                params: Some(3600)
+            })
+        );
+    }
+
+    /// Rule 10: a governed `ttl` equal to `ttl_secs` passes from either
+    /// origin; one that differs, or that is present while `ttl_secs` is none,
+    /// is refused from either origin; an absent one while `ttl_secs` is
+    /// present is refused under `NoPromotion` from either origin, and under
+    /// `Promotable` is refused when received and accepted from the member's
+    /// own sealed store.
+    #[test]
+    fn verify_governed_ttl_reads_the_committed_ttl_and_the_origin() {
+        let ext = extension_for(
+            &ttl_params(Some(3600), PromotionPolicy::Promotable),
+            "ctx:r",
+        );
+        assert_eq!(
+            ext.verify_governed_ttl(None, StateOrigin::Received),
+            Err(ScpContextBindingError::PromotionUnverified { ttl_secs: 3600 })
+        );
+        assert_eq!(
+            ext.verify_governed_ttl(None, StateOrigin::OwnSealedStore),
+            Ok(())
+        );
+        let unpromotable = extension_for(
+            &ttl_params(Some(3600), PromotionPolicy::NoPromotion),
+            "ctx:r",
+        );
+        let no_ttl = extension_for(&ttl_params(None, PromotionPolicy::NoPromotion), "ctx:r");
+        for origin in [StateOrigin::Received, StateOrigin::OwnSealedStore] {
+            assert_eq!(
+                ext.verify_governed_ttl(Some(Duration::from_secs(3600)), origin),
+                Ok(()),
+                "{origin:?}"
+            );
+            assert_eq!(
+                unpromotable.verify_governed_ttl(None, origin),
+                Err(ScpContextBindingError::TtlMismatch {
+                    extension: Some(3600),
+                    params: None
+                }),
+                "{origin:?}"
+            );
+            assert_eq!(
+                ext.verify_governed_ttl(Some(Duration::from_secs(7200)), origin),
+                Err(ScpContextBindingError::TtlMismatch {
+                    extension: Some(3600),
+                    params: Some(7200)
+                }),
+                "{origin:?}"
+            );
+            assert_eq!(
+                no_ttl.verify_governed_ttl(None, origin),
+                Ok(()),
+                "{origin:?}"
+            );
+            assert_eq!(
+                no_ttl.verify_governed_ttl(Some(Duration::from_secs(3600)), origin),
+                Err(ScpContextBindingError::TtlMismatch {
+                    extension: None,
+                    params: Some(3600)
+                }),
+                "{origin:?}"
+            );
+        }
+    }
+
+    /// Rule 11, genesis half: each genesis field a proposal changes is named;
+    /// a proposal that changes only the hashes a Commit may update passes.
+    #[test]
+    fn verify_genesis_fields_unchanged_names_each_changed_field() {
+        let current = root_fixture();
+        let changed: [(&str, ScpContextExtension); 9] = [
+            (
+                "context_id",
+                ScpContextExtension {
+                    context_id: "ctx:other".to_owned(),
+                    ..root_fixture()
+                },
+            ),
+            (
+                "creator_did",
+                ScpContextExtension {
+                    creator_did: did("Mallory"),
+                    ..root_fixture()
+                },
+            ),
+            (
+                "creation_timestamp_secs",
+                ScpContextExtension {
+                    creation_timestamp_secs: TEST_T0 + 1,
+                    ..root_fixture()
+                },
+            ),
+            (
+                "ttl_secs",
+                ScpContextExtension {
+                    ttl_secs: Some(7200),
+                    ..root_fixture()
+                },
+            ),
+            (
+                "promotion_policy",
+                ScpContextExtension {
+                    promotion_policy: 0,
+                    ..root_fixture()
+                },
+            ),
+            (
+                "context_mode",
+                ScpContextExtension {
+                    context_mode: 1,
+                    ..root_fixture()
+                },
+            ),
+            (
+                "ceiling_policy",
+                ScpContextExtension {
+                    ceiling_policy: 1,
+                    ..root_fixture()
+                },
+            ),
+            (
+                "parent_context_ids",
+                ScpContextExtension {
+                    parent_context_ids: vec!["ctx:a".to_owned()],
+                    ..root_fixture()
+                },
+            ),
+            (
+                "parent_governance_hash",
+                ScpContextExtension {
+                    parent_governance_hash: Some([1; 32]),
+                    ..root_fixture()
+                },
+            ),
+        ];
+        for (field, proposed) in changed {
+            assert_eq!(
+                current.verify_genesis_fields_unchanged(&proposed),
+                Err(ScpContextBindingError::GenesisFieldChanged { field }),
+                "{field}"
+            );
+        }
+        let updated = ScpContextExtension {
+            governance_policy_hash: [0xaa; 32],
+            ceiling_hash: [0xbb; 32],
+            key_positions_hash: [0xcc; 32],
+            ..root_fixture()
+        };
+        assert_eq!(current.verify_genesis_fields_unchanged(&updated), Ok(()));
+    }
+
+    // -----------------------------------------------------------------------
+    // verify_state: the §5.13.3 state check (rules 1, 3, 4 and 10)
+    // -----------------------------------------------------------------------
+
+    /// Genesis parameters for the state check: a TTL of 3,600 s,
+    /// `NoPromotion`, the encrypted mode and a two-capability ceiling.
+    fn state_genesis_params() -> ContextParams {
+        ContextParams {
+            ttl: Some(Duration::from_secs(3600)),
+            promotion_policy: PromotionPolicy::NoPromotion,
+            ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
+            ..ContextParams::for_test_by(&creator())
+        }
+    }
+
+    /// The governance policy an `AddSigner` Commit set after genesis.
+    fn current_governance() -> GovernanceModelConfig {
+        GovernanceModelConfig::Threshold {
+            threshold: 1,
+            signers: vec![creator(), did("AddedSigner")],
+            voting_window_secs: 86_400,
+        }
+    }
+
+    /// The ceiling a `ModifyCeiling` Commit set after genesis.
+    fn current_ceiling() -> CapabilityCeiling {
+        ceiling(&[Capability::MessagesRead])
+    }
+
+    /// The `0xFF02` extension data a group holds after those Commits: the
+    /// genesis facts of `genesis`, with the policy hashes of `governance`
+    /// and `ceiling`.
+    fn state_extension_data(
+        genesis: &ContextParams,
+        governance: &GovernanceModelConfig,
+        ceiling: &CapabilityCeiling,
+    ) -> Vec<u8> {
+        ScpContextExtension::for_root(ScpContextGenesis {
+            context_id: "ctx:state".to_owned(),
+            ttl: genesis.ttl,
+            promotion_policy: genesis.promotion_policy,
+            mode: genesis.mode,
+            ceiling_policy: genesis.ceiling_policy,
+            ..genesis_at(TEST_T0, governance, ceiling, &KeyPositions::default())
+        })
+        .unwrap()
+        .to_canonical_bytes()
+        .unwrap()
+    }
+
+    /// Runs the state check over the genesis `c` of `genesis`, the genesis
+    /// record's `params_hash` of `recorded`, `extension_data`, and a loaded
+    /// state of the current governance and ceiling given.
+    fn check_state(
+        genesis: &ContextParams,
+        recorded: &ContextParams,
+        extension_data: &[u8],
+        governance: &GovernanceModelConfig,
+        ceiling: &CapabilityCeiling,
+    ) -> Result<ScpContextExtension, ScpContextBindingError> {
+        check_state_governed(
+            genesis,
+            recorded,
+            extension_data,
+            governance,
+            ceiling,
+            genesis.ttl,
+            StateOrigin::Received,
+        )
+    }
+
+    /// [`check_state`] with a loaded governed `ttl` of `governed_ttl` from
+    /// `origin`.
+    fn check_state_governed(
+        genesis: &ContextParams,
+        recorded: &ContextParams,
+        extension_data: &[u8],
+        governance: &GovernanceModelConfig,
+        ceiling: &CapabilityCeiling,
+        governed_ttl: Option<Duration>,
+        origin: StateOrigin,
+    ) -> Result<ScpContextExtension, ScpContextBindingError> {
+        let held = GenesisParams::encode(genesis).unwrap();
+        let record_hash = GenesisParams::encode(recorded).unwrap().params_hash();
+        verify_state(
+            held.c(),
+            &record_hash,
+            extension_data,
+            &LoadedContextState {
+                context_id: &"ctx:state".to_owned(),
+                creator_did: &creator(),
+                governance,
+                capability_ceiling: ceiling,
+                governed_ttl,
+                origin,
+            },
+        )
+    }
+
+    /// Rule 10 in the state check: the loaded governed `ttl` equals the
+    /// committed `ttl_secs`; one that differs is refused; an absent one while
+    /// `ttl_secs` is present is refused with `TtlMismatch` under
+    /// `NoPromotion`, and under `Promotable` is refused with
+    /// `PromotionUnverified` when received and accepted from the member's own
+    /// sealed store.
+    #[test]
+    fn verify_state_compares_the_loaded_governed_ttl() {
+        let governance = current_governance();
+        let ceiling = current_ceiling();
+        for policy in [PromotionPolicy::NoPromotion, PromotionPolicy::Promotable] {
+            let genesis = ContextParams {
+                promotion_policy: policy,
+                ..state_genesis_params()
+            };
+            let data = state_extension_data(&genesis, &governance, &ceiling);
+            for origin in [StateOrigin::Received, StateOrigin::OwnSealedStore] {
+                let check = |governed_ttl| {
+                    check_state_governed(
+                        &genesis,
+                        &genesis,
+                        &data,
+                        &governance,
+                        &ceiling,
+                        governed_ttl,
+                        origin,
+                    )
+                };
+                let case = format!("{policy:?} {origin:?}");
+                assert!(check(Some(Duration::from_secs(3600))).is_ok(), "{case}");
+                assert_eq!(
+                    check(Some(Duration::from_secs(7200))).err(),
+                    Some(ScpContextBindingError::TtlMismatch {
+                        extension: Some(3600),
+                        params: Some(7200),
+                    }),
+                    "{case}"
+                );
+                let absent = match (policy, origin) {
+                    (PromotionPolicy::NoPromotion, _) => {
+                        Some(ScpContextBindingError::TtlMismatch {
+                            extension: Some(3600),
+                            params: None,
+                        })
+                    }
+                    (PromotionPolicy::Promotable, StateOrigin::Received) => {
+                        Some(ScpContextBindingError::PromotionUnverified { ttl_secs: 3600 })
+                    }
+                    (PromotionPolicy::Promotable, StateOrigin::OwnSealedStore) => None,
+                };
+                assert_eq!(check(None).err(), absent, "{case}");
+            }
+        }
+    }
+
+    /// Rule 4: loaded state whose governance and ceiling are the ones later
+    /// Commits set is accepted while `c` still holds the genesis values, and
+    /// the check returns the committed TTL and promotion policy.
+    #[test]
+    fn verify_state_reads_the_current_governance_and_ceiling() {
+        let genesis = state_genesis_params();
+        assert_ne!(genesis.governance, current_governance());
+        assert_ne!(
+            CapabilityCeiling::new(genesis.ceiling.iter().cloned()),
+            current_ceiling()
+        );
+        let data = state_extension_data(&genesis, &current_governance(), &current_ceiling());
+        let ext = check_state(
+            &genesis,
+            &genesis,
+            &data,
+            &current_governance(),
+            &current_ceiling(),
+        )
+        .unwrap();
+        assert_eq!((ext.ttl_secs, ext.promotion_policy), (Some(3600), 0));
+    }
+
+    /// Rules 3 and 4: loaded state whose governance, or whose ceiling,
+    /// differs from the committed hash is refused with a typed error.
+    #[test]
+    fn verify_state_rejects_loaded_governance_or_ceiling_differing_from_the_extension() {
+        let genesis = state_genesis_params();
+        let data = state_extension_data(&genesis, &current_governance(), &current_ceiling());
+        assert_eq!(
+            check_state(
+                &genesis,
+                &genesis,
+                &data,
+                &genesis.governance,
+                &current_ceiling()
+            ),
+            Err(ScpContextBindingError::GovernanceHashMismatch)
+        );
+        assert_eq!(
+            check_state(
+                &genesis,
+                &genesis,
+                &data,
+                &current_governance(),
+                &CapabilityCeiling::new(genesis.ceiling.iter().cloned())
+            ),
+            Err(ScpContextBindingError::CeilingHashMismatch)
+        );
+    }
+
+    /// Rule 10: held bytes whose SHA-256 is not the genesis record's
+    /// `params_hash` are refused first; held bytes that match the record but
+    /// differ from the extension in `ttl`, or in promotion policy, are
+    /// refused with `TtlMismatch` and `PromotionPolicyMismatch`, though the
+    /// loaded governance and ceiling match.
+    #[test]
+    fn verify_state_rejects_forged_genesis_parameters() {
+        let genesis = state_genesis_params();
+        let data = state_extension_data(&genesis, &current_governance(), &current_ceiling());
+        let longer = ContextParams {
+            ttl: Some(Duration::from_secs(7200)),
+            ..state_genesis_params()
+        };
+        assert_eq!(
+            check_state(
+                &longer,
+                &genesis,
+                &data,
+                &current_governance(),
+                &current_ceiling()
+            ),
+            Err(ScpContextBindingError::ParamsHashMismatch)
+        );
+        assert_eq!(
+            check_state(
+                &longer,
+                &longer,
+                &data,
+                &current_governance(),
+                &current_ceiling()
+            ),
+            Err(ScpContextBindingError::TtlMismatch {
+                extension: Some(3600),
+                params: Some(7200)
+            })
+        );
+        let promotable = ContextParams {
+            promotion_policy: PromotionPolicy::Promotable,
+            ..state_genesis_params()
+        };
+        assert_eq!(
+            check_state(
+                &promotable,
+                &promotable,
+                &data,
+                &current_governance(),
+                &current_ceiling()
+            ),
+            Err(ScpContextBindingError::PromotionPolicyMismatch {
+                extension: 0,
+                params: 1
+            })
+        );
+    }
+
+    /// The state check's extension data with `member` removed or set to
+    /// `value`.
+    fn state_data_with(member: &str, value: Option<serde_json::Value>) -> Vec<u8> {
+        let data = state_extension_data(
+            &state_genesis_params(),
+            &current_governance(),
+            &current_ceiling(),
+        );
+        let mut json: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        let object = json.as_object_mut().unwrap();
+        match value {
+            Some(value) => object.insert(member.to_owned(), value),
+            None => object.remove(member),
+        }
+        .expect("the extension carries the member");
+        crate::jcs::to_vec(&json, crate::jcs::IntegerBound::Exact).unwrap()
+    }
+
+    /// Rule 1: the state check refuses an extension that omits `ttl_secs`,
+    /// `promotion_policy` or `context_mode`, or carries a `promotion_policy`
+    /// or `context_mode` other than 0 or 1, or a `ttl_secs` above
+    /// 2^53 − 1, one case each.
+    #[test]
+    fn verify_state_rejects_a_missing_or_out_of_range_member() {
+        let genesis = state_genesis_params();
+        let check = |data: Vec<u8>| {
+            check_state(
+                &genesis,
+                &genesis,
+                &data,
+                &current_governance(),
+                &current_ceiling(),
+            )
+        };
+        for member in ["ttl_secs", "promotion_policy", "context_mode"] {
+            let err = check(state_data_with(member, None)).unwrap_err();
+            assert!(
+                matches!(&err, ScpContextBindingError::DeserializationFailed(reason)
+                    if reason.contains(member)),
+                "{member}: {err:?}"
+            );
+        }
+        assert_eq!(
+            check(state_data_with(
+                "promotion_policy",
+                Some(serde_json::json!(2))
+            )),
+            Err(ScpContextBindingError::PromotionPolicyOutOfRange { value: 2 })
+        );
+        assert_eq!(
+            check(state_data_with("context_mode", Some(serde_json::json!(2)))),
+            Err(ScpContextBindingError::ContextModeOutOfRange { value: 2 })
+        );
+        assert_eq!(
+            check(state_data_with(
+                "ttl_secs",
+                Some(serde_json::json!(MAX_TTL_SECS + 1))
+            )),
+            Err(ScpContextBindingError::TtlOutOfRange {
+                value: MAX_TTL_SECS + 1
+            })
+        );
+    }
+
+    /// "Context mode", rule 10: the state check refuses held parameters
+    /// whose mode is not the committed `context_mode`.
+    #[test]
+    fn verify_state_rejects_a_mode_other_than_the_committed_one() {
+        let genesis = state_genesis_params();
+        let data = state_extension_data(&genesis, &current_governance(), &current_ceiling());
+        let broadcast = ContextParams {
+            mode: ContextMode::Broadcast,
+            ..state_genesis_params()
+        };
+        assert_eq!(
+            check_state(
+                &broadcast,
+                &broadcast,
+                &data,
+                &current_governance(),
+                &current_ceiling()
+            ),
+            Err(ScpContextBindingError::ModeMismatch {
+                extension: 0,
+                params: 1
+            })
         );
     }
 }

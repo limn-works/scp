@@ -58,6 +58,8 @@ fn context_extension() -> Result<ScpContextExtension, BoxError> {
         creator_did: DID::from("did:dht:z6MkAlice".to_owned()),
         creation_timestamp_secs: 1_700_000_000,
         mode: ContextMode::Encrypted,
+        ttl: None,
+        promotion_policy: scp_protocol::context::params::PromotionPolicy::NoPromotion,
         governance: &governance,
         ceiling_policy: CeilingPolicy::Immutable,
         ceiling: &ceiling,
@@ -263,13 +265,13 @@ async fn gce_changing_required_capabilities_is_refused() -> TestResult {
     ))?;
     assert_eq!(
         check_group_context_extensions(&current, &narrowed),
-        Err(CapabilityError::RequiredCapabilitiesChanged)
+        Err(GroupContextRefusal::RequiredCapabilitiesChanged)
     );
     let mut dropped = current.clone();
     dropped.remove(ExtensionType::RequiredCapabilities);
     assert_eq!(
         check_group_context_extensions(&current, &dropped),
-        Err(CapabilityError::RequiredCapabilitiesChanged)
+        Err(GroupContextRefusal::RequiredCapabilitiesChanged)
     );
     Ok(())
 }
@@ -282,10 +284,13 @@ async fn check_rule_set_refuses_no_known_type() -> TestResult {
     assert_eq!(check_rule_set(&current), Ok(RuleSet::Scp1));
     let mut bare = current.clone();
     bare.remove(ExtensionType::Unknown(0xFF02));
-    assert_eq!(check_rule_set(&bare), Err(CapabilityError::NoKnownRuleSet));
+    assert_eq!(
+        check_rule_set(&bare),
+        Err(GroupContextRefusal::NoKnownRuleSet)
+    );
     assert_eq!(
         check_group_context_extensions(&current, &bare),
-        Err(CapabilityError::NoKnownRuleSet)
+        Err(GroupContextRefusal::NoKnownRuleSet)
     );
     Ok(())
 }

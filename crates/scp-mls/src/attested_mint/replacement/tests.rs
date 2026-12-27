@@ -834,3 +834,47 @@ async fn replacement_futures_are_send() -> TestResult {
     drop(commit);
     Ok(())
 }
+
+/// Rule 11 (`05-contexts.md` §5.13.3) on the committer's own attested
+/// Commit: a pending Commit whose `GroupContextExtensions` proposal changes
+/// `ttl_secs` is refused before it merges, and the group keeps its epoch and
+/// its committed extension.
+#[tokio::test]
+async fn merge_attested_commit_refuses_a_change_of_ttl_secs() -> TestResult {
+    use openmls::prelude::{Extension, UnknownExtension};
+    let mut a = founder().await?;
+    let epoch = a.group.epoch()?;
+    let committed = a.group.group_context_extension()?.ok_or("no 0xFF02")?;
+    let mut proposed = committed.clone();
+    proposed.ttl_secs = Some(7_200);
+    assert_ne!(proposed.ttl_secs, committed.ttl_secs);
+    let mut extensions = a.group.inner()?.extensions().clone();
+    extensions.add_or_replace(Extension::Unknown(
+        scp_protocol::context::SCP_CONTEXT_EXTENSION_TYPE_ID,
+        UnknownExtension(proposed.to_canonical_bytes()?),
+    ))?;
+    let signer = a.group.signer.as_ref().ok_or("no signer")?;
+    a.group
+        .group
+        .as_mut()
+        .ok_or("no group")?
+        .propose_group_context_extensions(&a.group.provider, extensions, signer)?;
+    commit_with_attested_path(&mut a.group, &BLOCK, mint_of(&a.port), stage_nothing).await?;
+    let refused = merge_attested_commit(&mut a.group);
+    assert!(
+        matches!(
+            refused,
+            Err(MlsError::ContextExtensionRefused(
+                crate::ContextExtensionRefusal::GenesisChanged(
+                    scp_protocol::context::ScpContextBindingError::GenesisFieldChanged {
+                        field: "ttl_secs"
+                    }
+                )
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(a.group.epoch()?, epoch, "the group keeps its epoch");
+    assert_eq!(a.group.group_context_extension()?, Some(committed));
+    Ok(())
+}

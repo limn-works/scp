@@ -1529,6 +1529,11 @@ pub const fn delivery_reached_verdict(error: &ContextError) -> bool {
         | ContextError::GenesisOutletsUnsupported { .. }
         | ContextError::OutletRegistrationUnavailable
         | ContextError::GenesisParamsRefused(_)
+        | ContextError::ContextBindingRefused { .. }
+        | ContextError::GenesisExtensionChanged(_)
+        | ContextError::ContextExtensionRemoved
+        | ContextError::CommitContextExtensionUndecodable(_)
+        | ContextError::GroupContextExtensionsRefused(_)
         | ContextError::ContextNotActive
         | ContextError::ContextClosed
         | ContextError::ContextExpired

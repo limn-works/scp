@@ -2859,6 +2859,8 @@ mod tests {
                 creator_did: DID::from("did:dht:z6MkAlice".to_owned()),
                 creation_timestamp_secs: 1_700_000_000,
                 mode: ContextMode::Encrypted,
+                ttl: None,
+                promotion_policy: scp_protocol::context::params::PromotionPolicy::NoPromotion,
                 governance: &governance,
                 ceiling_policy: CeilingPolicy::Immutable,
                 ceiling: &ceiling,

@@ -7164,6 +7164,72 @@ async fn an_action_the_context_can_never_execute_is_refused_at_proposal() {
     }
 }
 
+/// Spec 05 §5.13.3 rule 10: a member that executes `PromoteContext` in a
+/// context created with a TTL respawns the context from its own sealed
+/// store. The group still commits `ttl_secs` while the governed `ttl` is
+/// absent, which a received bundle or snapshot may not carry; the member's
+/// own state is its record of the promotion it executed, so the respawn
+/// restores the context `Active` with no deadline armed, twice over.
+#[tokio::test]
+async fn a_member_that_promoted_its_context_respawns_it_from_its_own_store() {
+    use scp_protocol::context::params::PromotionPolicy;
+    let h = EveryMember::new();
+    let ctx_id = "ctx-every-member-promoted-respawn";
+    h.create(
+        ctx_id,
+        GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        true,
+        PromotionPolicy::Promotable,
+        &[],
+    )
+    .await;
+    let created = h.snapshot(ctx_id).await;
+    assert_eq!(
+        created.governed_params.ttl,
+        Some(std::time::Duration::from_secs(EM_TTL_SECS)),
+        "the context starts with its genesis TTL"
+    );
+    assert!(created.ttl_deadline_secs.is_some());
+    let proposal = h
+        .propose(ctx_id, &alice(), GovernanceAction::PromoteContext)
+        .await
+        .expect("Alice proposes the promotion");
+    assert_eq!(
+        proposal.status,
+        ProposalStatus::Approved,
+        "the sole member's proposal executes"
+    );
+    let promoted = h.snapshot(ctx_id).await;
+    assert_eq!(promoted.governed_params.ttl, None, "the promotion ran");
+    assert_eq!(promoted.ttl_deadline_secs, None);
+    assert!(
+        !promoted.mls_crypto_state.0.is_empty(),
+        "the context is keyed, so its group commits ttl_secs"
+    );
+
+    h.sup
+        .load_wrapping_key_for_test(&alice())
+        .await
+        .expect("an entry point loads the owner's wrapping key");
+    for round in 1..=2 {
+        h.sup
+            .respawn_from_snapshot_for_test(ctx_id, &alice())
+            .await
+            .unwrap_or_else(|e| panic!("respawn {round} restores the promoted context: {e:?}"));
+        assert_eq!(
+            h.sup.read_context_state(ctx_id).await,
+            Some(scp_protocol::context::ContextState::Active),
+            "respawn {round}"
+        );
+        let now = h.snapshot(ctx_id).await;
+        assert_eq!(now.governed_params.ttl, None, "respawn {round}");
+        assert_eq!(
+            now.ttl_deadline_secs, None,
+            "respawn {round}: no deadline is armed"
+        );
+    }
+}
+
 /// A vote cast at or after the voting deadline is refused before any tick
 /// marks the proposal `Expired`: Carol's approval, which would complete the
 /// set, and Bob's withdrawal both fail, the proposal stays `Pending`, and no
