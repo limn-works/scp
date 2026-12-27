@@ -2548,6 +2548,7 @@ dependencies = [
  "base64",
  "bs58",
  "ed25519-dalek",
+ "futures",
  "hex",
  "rand 0.8.8",
  "scp-clock",

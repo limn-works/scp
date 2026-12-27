@@ -1891,3 +1891,30 @@ fn an_unresolved_signer_keeps_a_held_record_undecided() -> TestResult {
     assert_eq!(state.adopted().map(AcceptedNodeList::sequence), Some(5));
     Ok(())
 }
+
+/// R9's walk deadline: a walk stopped mid-walk ends unexhausted, as at the
+/// fetch bound, keeping the blobs it read; a walk that already ended keeps
+/// how it ended.
+#[test]
+fn walk_deadline_ends_the_walk_unexhausted() -> TestResult {
+    let url = NodeUrl::new("wss://deadline.example.com/scp/v1")?;
+    let mut walk: PageWalk<String> = PageWalk::new(url.clone(), [7; 32]);
+    walk.feed(Ok(vec![PageBlob {
+        blob_id: [1; 32],
+        stored_at: 1,
+        blob: vec![0xab; 4],
+    }]));
+    assert!(walk.next_query().is_some());
+    walk.stop_at_walk_deadline();
+    assert!(walk.next_query().is_none());
+    let stopped = walk.finish();
+    assert_eq!(stopped.exhaustion, SourceExhaustion::StoppedAtFetchBound);
+    assert_eq!(stopped.blobs, vec![vec![0xab; 4]]);
+    assert!(stopped.answered);
+
+    let mut ended: PageWalk<String> = PageWalk::new(url, [7; 32]);
+    ended.feed(Ok(Vec::new()));
+    ended.stop_at_walk_deadline();
+    assert_eq!(ended.finish().exhaustion, SourceExhaustion::Exhausted);
+    Ok(())
+}

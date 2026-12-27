@@ -417,8 +417,10 @@ impl ValidatedChain {
     }
 
     /// Every event's preimage digest and the unit that carried it, from the
-    /// inception to the head: the copies R9 keeps and persists.
-    pub(crate) fn units(&self) -> impl Iterator<Item = ([u8; 32], Arc<[u8]>)> + '_ {
+    /// inception to the head: the copies R9 keeps and persists, and the raw
+    /// units a controller persists its retained log as and re-validates on
+    /// load (§9.7.4.2 R10).
+    pub fn units(&self) -> impl Iterator<Item = ([u8; 32], Arc<[u8]>)> + '_ {
         std::iter::once(&self.state.inception)
             .chain(&self.state.later)
             .map(|event| (event.digest, Arc::clone(&event.unit)))

@@ -507,6 +507,35 @@ async fn did_admits_logs_by_r10_and_keeps_every_held_chain() {
     assert_eq!(served, expected);
 }
 
+/// R9's bound on branches a resolver retains, `MAX_RETAINED_SUFFIXES`
+/// valid `KeyState` branches at sequence 1 of one inception: the node
+/// admits each and serves the inception with every branch, so a resolver
+/// reading it sees each branch a controller or a fork published
+/// (`09-security-model.md` §9.7.4.2 R9; `03-identity.md` §3.10.4).
+///
+/// Mutant: keep only the first branch admitted at a sequence.
+#[tokio::test]
+async fn node_keeps_every_valid_branch() {
+    let world = World::new();
+    let node = start_node(terms(QuotaLimits::UNBOUNDED)).await;
+    let mut client = Client::connect(&node).await;
+    let subject = &world.subject;
+    let routing = subject.did_routing();
+    let inception = subject.frame(&[&subject.inception]);
+    assert_eq!(client.retain(routing, inception.clone()).await, Reply::Ok);
+    let mut expected = vec![inception];
+    for at in 0..scp_kel::constants::MAX_RETAINED_SUFFIXES {
+        let successor = 0xB0 + u8::try_from(at).unwrap();
+        let branch = subject.frame(&[&subject.key_state(successor, &subject.root)]);
+        assert_eq!(client.retain(routing, branch.clone()).await, Reply::Ok);
+        expected.push(branch);
+    }
+    let mut served = client.query(routing).await;
+    served.sort();
+    expected.sort();
+    assert_eq!(served, expected);
+}
+
 /// An inception served under an identifier it does not recompute to fails
 /// R2's binding: `4040`, and the node stores nothing.
 #[tokio::test]

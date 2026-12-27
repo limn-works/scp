@@ -96,6 +96,18 @@ const ALLOWLIST: &[Allowed] = &[
         "re-exports the type from its defining crate; takes no input",
     ),
     allow(
+        "crates/scp-identity/src/network/observe.rs",
+        "use",
+        "7854b454e939ddc6bdd65a20e638857b79923544892345f2cf61a495d4b074d7",
+        "imports `ReplayedState`, the type `SelfLog::state` holds; takes no input",
+    ),
+    allow(
+        "crates/scp-identity/src/network/observe.rs",
+        "struct SelfLog",
+        "673d93b1c7ef97ca22c680642faf41636d8fc998aa70172ecc0d1f8344164fe5",
+        "holds the controller's own key state as the `ReplayedState` `replay` derives from the retained log it re-validates on load; returned, never taken in",
+    ),
+    allow(
         "crates/scp-kel/src/error.rs",
         "enum BodyField",
         "2832d73c7f86b5473b1b50eb7121153d95fcc5f4db256647a1376ffe86dbcd7d",

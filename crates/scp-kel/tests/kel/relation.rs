@@ -206,6 +206,26 @@ fn relation_extending_adopted() -> TestResult {
     assert_eq!(reading.withheld(), None);
     assert!(!reading.served_outranks_own());
     assert_eq!(adopted_head(&relations)?, Some(array(V50_DIGEST)?));
+    // R10's extending arm alerts on every adopted event the SDK did not
+    // author: Vector 50, the one event past own's head.
+    assert_eq!(reading.unauthored(), &[array(V50_DIGEST)?]);
+    Ok(())
+}
+
+/// An adopted event the SDK authored is no alert, and an event `own`
+/// already holds is never in the set.
+#[test]
+fn relation_extending_authored_event_is_not_unauthored() -> TestResult {
+    let own = own(&v41()?)?;
+    let relations = relate(&own, &v41_v50()?.refs(), &[array(V50_DIGEST)?])?;
+    let reading = single(&relations)?;
+    assert_eq!(
+        reading.relation(),
+        ChainRelation::Extending(ExtendingAct::Adopted)
+    );
+    assert!(reading.unauthored().is_empty());
+    let identical = relate(&own, &v41()?.refs(), &[])?;
+    assert!(single(&identical)?.unauthored().is_empty());
     Ok(())
 }
 

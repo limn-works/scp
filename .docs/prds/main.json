@@ -11529,6 +11529,7 @@
         "A change to the local `#active` key sends an MLS Update to every context actor: a pipeline assertion covers the fan-out (`09-security-model.md` §9.7.4.2 R8)",
         "The self-observation cadence SCP-370 builds runs once at actor spawn and then at least once per `SELF_OBSERVATION_INTERVAL` on the injected clock: `pipeline_wiring.rs` carries `identity_cadence_tick_reaches_observe_self` (`09-security-model.md` §9.7.4.2 R10)",
         "Verifiers resolve identities through the registry's `resolve`, and `git grep -e DispatchDidResolver -e BridgeDidResolver -e IdentityBackedDidResolver -e ensure_did_resolver_initialized_on -- crates bindings` prints nothing; the call invariant on `ensure_did_resolver_initialized_on` in `sdk-capability-matrix.json` and its `call-invariants-baseline.json` entry are deleted with the function",
+        "The registry exposes `set_contact_tier(identifier, tier)` and `cached_key_state(identifier)`, which reach `NodeNetwork::set_contact_tier` and `NodeNetwork::cached`: a test marks a contact `Inactive` through the registry and reads its cached key state at 7 d − 1 s and none at 7 d (`09-security-model.md` §9.10.7 item 3)",
         "No `unwrap()` or `expect()` in library code",
         "Join admission reads the joiner's service record through `read_service_record` and runs the `09-security-model.md` §9.3.1 device-attestation reader (SCP-316) on it for the context being joined, and adds the reader's signal to the joiner's assessment; a test shows a context whose `require_device_attestation` is true admits a joiner whose entry reads `Verified` and refuses one whose entry reads `Absent`",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
@@ -11601,6 +11602,7 @@
         "Each bridge returns `ResolutionOutcome.key_state` as a `KeyStateView` built from the `ResolvedState` through `From<&ResolvedState>`, and no bridge export or SDK function takes a `KeyStateView` parameter: a test per bridge resolves [Vector 41, Vector 50] and asserts every field (`03-identity.md` §3.10.10)",
         "Each bridge maps SCP-IDENT-1116 through SCP-IDENT-1122, SCP-IDENT-1128, SCP-IDENT-1129, SCP-IDENT-1130 and SCP-IDENT-1133 through SCP-IDENT-1135 to the host error type and exposes `SelfObservation.discarded_own` with `DiscardedOwnEvent` and `OwnDiscardClass`: a test per bridge per code, and one per bridge for the observation (`03-identity.md` §3.10.10)",
         "The change that creates `KeyStateView` in `crates/scp-ffi/common` adds to `crates/scp-testing/tests/integration/key_state_params.rs` the allowlist entries `(path, item, digest, reason)` for the defining struct and inherent impls of `KeyStateView`, and the gate asserts each entry matches at least once (SCP-310's `key_state_params.rs` criterion, `03-identity.md` §3.10.10)",
+        "PyO3, UniFFI and napi each export `identity_set_contact_tier` and `identity_cached_key_state`, which call the registry methods SCP-313 names, and each bridge delivers the `IdentityForkObserved` events the identity actor raises to the host's event stream with all three fields: a test per bridge (`09-security-model.md` §9.7.4.3, §9.10.7 item 3)",
         "No `unwrap()` or `expect()` in library code",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
@@ -14616,7 +14618,7 @@
       "gate": "gate-kel",
       "priority": "P0",
       "severity": "critical",
-      "status": "in-progress",
+      "status": "done",
       "files": [
         "crates/scp-protocol/src/node/mod.rs",
         "crates/scp-protocol/src/node/resolve.rs",
@@ -14638,7 +14640,23 @@
         "crates/scp-identity/src/network/resolve.rs",
         "crates/scp-identity/src/network/service_read.rs",
         "crates/scp-identity/src/network/observe.rs",
-        "crates/scp-identity/src/network/verifier_store.rs"
+        "crates/scp-identity/src/network/verifier_store.rs",
+        "crates/scp-kel/src/validate/chain.rs",
+        "crates/scp-identity/Cargo.toml",
+        "crates/scp-identity/src/network/mod.rs",
+        "crates/scp-identity/src/network/locks.rs",
+        "crates/scp-identity/src/network/tests.rs",
+        "crates/scp-identity/src/network/tests/resolution.rs",
+        "crates/scp-transport/src/native/node_client.rs",
+        "crates/scp-testing/Cargo.toml",
+        "crates/scp-testing/tests/integration/identity_resolve.rs",
+        "crates/scp-node/tests/public_records.rs",
+        "fuzz/Cargo.lock",
+        "crates/scp-kel/src/relation.rs",
+        "crates/scp-kel/src/validate/head.rs",
+        "crates/scp-kel/tests/kel/relation.rs",
+        "crates/scp-testing/src/nodes.rs",
+        "crates/scp-testing/tests/integration/adversarial_node.rs"
       ],
       "description": "`IdentityBackend::resolve` queries the publication set, walks each node's pages to exhaustion, and returns a `ResolutionOutcome` whose `ResolutionSources` separates the nodes reached, the listed URLs read to exhaustion, and the sources left unexhausted (`03-identity.md` §3.10.4, §3.10.10). The resolution criteria SCP-007 carried move here, reworded for nodes, together with SCP-006's W2 and the page-walk criteria SCP-RELAYRES-009 carried before its withdrawal. The decision logic sits in the `node` module of `scp-protocol`, so it compiles for `wasm32-unknown-unknown`, and `scp-identity` holds the trait methods, the driver and the store. The signature-class criteria moved to SCP-407 (sign and verify every `#active` artifact under P-256 and the tree key), and the deletion of the DHT resolution path moved to SCP-406 (flip runtime identities to key-event identifiers and delete did:dht). Node backend execution plan code PR C8. The page walk and the `NodeListSource` port are SCP-368's; `resolve` reuses them, and criterion 10 tests that reuse.",
       "acceptanceCriteria": [
@@ -14659,7 +14677,7 @@
         "`IdentityBackend::observe` over a retained log holding an own `KeyState` carrying A26, placed through the test-only signer, while an `AdversarialNode` serves a separator-flipped junk unit at the same position, returns one `DiscardedOwnEvent { class: Change, stage: Content }` naming the own event's digest, and the node receives no PUBLISH during the pass, and the pass sets `alerted` on that chain; a foreign threshold-signed A26 at that position, absent from the retained log, yields an alert and no `DiscardedOwnEvent` (`09-security-model.md` §9.7.4.2 R10)",
         "`resolve` skips an illegal event a node served: an `AdversarialNode` that stores every frame without the §9.10.12 admission check serves [Vector 41, C16-on-V41, the legal `KeyState` at sequence 1], and `resolve` returns the key state of [Vector 41, the legal `KeyState`]; serving [Vector 41, C16-on-V41] alone returns Vector 41's key state; neither returns `Invalid` (`09-security-model.md` §9.7.4.2 R3, R14)",
         "`resolve` over a node serving [Vector 41, A@1, B@1], two legal `KeyState`s signed by Vector 41's root, returns `Contested`: a test (`09-security-model.md` §9.7.4.2 R6, R7)",
-        "`observe` adopts a served chain R6 ranks above the chain carrying the device's own event and the pass never re-publishes the dropped event: a test holds an own `KeyState` E at n + 1, has an `AdversarialNode` serve a chain whose event at n + 1 R6 ranks above E, and sees the pass adopt the served chain, move the marker under R10's marker clause, yield one `DiscardedOwnEvent` naming E, and the node receives no PUBLISH across this pass and a second `observe` pass; SCP-007's `observe_self` owns the publish (`09-security-model.md` §9.7.4.2 R10)",
+        "`observe` adopts a served chain R6 ranks above the chain carrying the device's own event and the pass never re-publishes the dropped event: a test holds an own `KeyState` E at n + 1, has an `AdversarialNode` serve a chain whose event at n + 1 R6 ranks above E, and sees the pass adopt the served chain, move the marker under R10's marker clause, and yield for that entry one `ChainObservation` whose `relation` is `Diverged`, whose `alerted` is true and whose `republished` is absent, with `discarded_own` empty and E absent from the retained log after the pass, and the node receives no PUBLISH across this pass and a second `observe` pass; SCP-007's `observe_self` owns the publish (`09-security-model.md` §9.7.4.2 R10)",
         "`resolve` persists the contested verdict, the retained suffixes and the accepted-head baseline before it returns any verdict; an injected persist failure returns `IdentityError::PersistFailed` (SCP-IDENT-1104) and no verdict; a test retains a suffix, adopts a chain forking below that suffix's fork, restarts the resolver, and sees the contested verdict, every retained suffix in the order the resolver first observed each, and the baseline restored from the held copies' bytes (`09-security-model.md` §9.7.4.2 R14)",
         "`read_service_record` returns `ServiceRecordVerdict::Rejected { cause: IdentifierMismatch }` for a signature-valid record whose `identifier` is not the identifier read: a test has an `AdversarialNode` serve another identity's record at the read identity's `scp:svc:` address (`03-identity.md` §3.10.10, §3.10.13)",
         "No `unwrap()` or `expect()` in library code",
@@ -14790,6 +14808,8 @@
         "The identity registry exposes, for each identity it holds, the identifier, the `key_state_head` and the signing key that `Identity::signing_anchor` (SCP-312) returns, by calling that identity actor's `signing_anchor`: a test calls it through the registry, rotates `#active`, and asserts that the returned `key_state_head` names the rotating `KeyState` and the returned key is the new key (`09-security-model.md` §9.7.4.2 R10)",
         "`scp.identity_create(config, signers)` reaches the registry's `create`, which calls `scp-identity`'s create function, which returns `Result<Created, CreateError>` under the collection flow `03-identity.md` §3.10.10 states; `pipeline_wiring.rs` asserts the step (`03-identity.md` §3.10.10)",
         "`Created {identity, outcome}` carries an `IdentityHandle` for the new identity, whose actor the registry spawned, and the identity's key handles (never raw private keys) and pre-rotation commitment; `outcome` is the `PublishOutcome` of the inception's publication, naming every entry of the publication set once and carrying `fallback_reached`; a `compile_fail` doctest shows that no accessor returns secret bytes (`03-identity.md` §3.10.10)",
+        "After each `resolve` through the registry, the identity actor takes `NodeNetwork::take_fork_reports` and raises one `IdentityForkObserved { identifier, adopted_head, branch_head }` per report on the instance's event stream: a test resolves an identity two `AdversarialNode`s serve two valid branches of, sees one event, and sees none on a second resolution (`09-security-model.md` §9.7.4.3)",
+        "The identity actor reads the identity's persisted retained log and held-head marker through `NodeNetwork::retained_log` at spawn and composes every event from that log: a test persists a log through one `observe` pass, rebuilds the instance, and sees the actor's signing anchor at the log's head (`03-identity.md` §3.10.10, `17-persistence-and-storage.md` §17.3)",
         "No `unwrap()` or `expect()` in library code",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],

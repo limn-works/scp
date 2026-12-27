@@ -125,6 +125,12 @@ pub struct Settled {
     pub outcome: ResolutionOutcome,
     /// The set to persist.
     pub retention: Option<RetentionSet>,
+    /// Whether a source, exhausted or not, served a valid chain that R6
+    /// ranks above the held accepted basis or level with it
+    /// (`scp_kel::Classification::served_above_basis`), which the
+    /// service-record read reads before it settles under that basis
+    /// (`03-identity.md` §3.10.13).
+    pub served_above_basis: bool,
 }
 
 /// Why [`ResolutionQuery::settle`] settled nothing: the classifier's error,
@@ -319,6 +325,7 @@ impl ResolutionQuery {
                 unadopted_heads,
             },
             retention: classification.retention,
+            served_above_basis: classification.served_above_basis,
         })
     }
 

@@ -194,6 +194,15 @@ pub struct Classification {
     /// The candidates this resolution could not retain under R9's bounds;
     /// `Contested.residue` equals it.
     pub residue: u32,
+    /// Whether a source, exhausted or not, served a valid chain that R6
+    /// ranks above the held accepted basis or level with it: a chain the
+    /// basis is a proper prefix of, or one diverging from it whose suffix
+    /// the basis's suffix does not beat. False where no accepted basis is
+    /// held. A `Discarded` or `Inconclusive` verdict with this false leaves
+    /// the basis the best chain this resolution saw, which is what lets a
+    /// service-record read settle under it (`03-identity.md` §3.10.13;
+    /// R12).
+    pub served_above_basis: bool,
 }
 
 /// Why [`classify`] classified nothing.
@@ -510,8 +519,36 @@ pub fn classify_node_list_operator(
     classify_under(input.identifier, None, input.reads, None, input.now)
 }
 
+/// The cached return of a resolution every node failed (`03-identity.md`
+/// §3.10.4, "Where every node fails").
+///
+/// `Confirmed` over the accepted chain `held` holds, carrying the key state
+/// that chain replays to at `resolved_at`, the instant of the resolution
+/// that cached it, so [`ResolvedState::is_fresh`] counts from that instant and never from the
+/// cached return. The set is returned unchanged.
+///
+/// `None` where `held` holds no adopted key state: its basis is a
+/// contested prefix, or a `Contested` verdict recorded a tie prefix beside
+/// its accepted chain, because a contested identity has no adopted key
+/// state (R7). The caller's own bound on the cache's age is its own.
+#[must_use]
+pub fn classify_cached(held: &RetentionSet, resolved_at: SystemTime) -> Option<Classification> {
+    match held.basis() {
+        RetentionBasis::Accepted(chain) if held.tie_prefix().is_none() => Some(Classification {
+            verdict: ResolutionVerdict::Confirmed,
+            key_state: Some(ResolvedState::of(chain, resolved_at)),
+            retention: Some(held.clone()),
+            residue: 0,
+            served_above_basis: false,
+        }),
+        RetentionBasis::Accepted(_) | RetentionBasis::ContestedPrefix(_) => None,
+    }
+}
+
 /// [`classify`]'s steps, with R11's floor applied over `floor`'s listed and
-/// own-node sets where `floor` is `Some`.
+/// own-node sets where `floor` is `Some`, and
+/// [`Classification::served_above_basis`] read off every chain any source
+/// served against the held accepted basis.
 fn classify_under(
     identifier: Identifier,
     held: Option<&RetentionSet>,
@@ -519,6 +556,21 @@ fn classify_under(
     floor: Option<(&HashSet<NodeUrl>, &HashSet<NodeUrl>)>,
     now: SystemTime,
 ) -> Result<Classification, ClassifyError> {
+    check_held(identifier, held)?;
+    let Some(served) = Served::read(&identifier, reads) else {
+        return Ok(unchanged(held, ResolutionVerdict::Invalid));
+    };
+    let mut classification = classify_served(held, &served, floor, now)?;
+    classification.served_above_basis = match held.map(RetentionSet::basis) {
+        Some(RetentionBasis::Accepted(basis)) => served.above(basis)?,
+        Some(RetentionBasis::ContestedPrefix(_)) | None => false,
+    };
+    Ok(classification)
+}
+
+/// [`ClassifyError::HeldOfAnotherIdentifier`] where `held` is of another
+/// identifier than `identifier`.
+fn check_held(identifier: Identifier, held: Option<&RetentionSet>) -> Result<(), ClassifyError> {
     if let Some(set) = held {
         let held_identifier = set.basis().chain().identifier();
         if held_identifier != identifier {
@@ -528,9 +580,17 @@ fn classify_under(
             });
         }
     }
-    let Some(served) = Served::read(&identifier, reads) else {
-        return Ok(unchanged(held, ResolutionVerdict::Invalid));
-    };
+    Ok(())
+}
+
+/// [`classify`]'s steps over the validated reads, before
+/// [`Classification::served_above_basis`] is read.
+fn classify_served(
+    held: Option<&RetentionSet>,
+    served: &Served<'_>,
+    floor: Option<(&HashSet<NodeUrl>, &HashSet<NodeUrl>)>,
+    now: SystemTime,
+) -> Result<Classification, ClassifyError> {
     let held_chains: Vec<ValidatedChain> = held.map_or_else(Vec::new, |set| {
         std::iter::once(set.basis().chain().clone())
             .chain(set.suffixes().iter().map(|suffix| suffix.chain().clone()))
@@ -567,7 +627,7 @@ fn classify_under(
     let mut ranked = held_chains.clone();
     ranked.extend(served.all().cloned());
     let resolution = resolve_set(&ranked)?;
-    if let Some(contest) = early_stop(&served, &ranked, &resolution)? {
+    if let Some(contest) = early_stop(served, &ranked, &resolution)? {
         return contested(held, contest, &ranked, &exhausted);
     }
     if exhausted.is_empty() {
@@ -649,6 +709,29 @@ impl<'r> Served<'r> {
     /// Every chain any source served, however far it was read.
     fn all(&self) -> impl Iterator<Item = &ValidatedChain> + '_ {
         self.chains.iter().flatten()
+    }
+
+    /// Whether any source served a valid chain that R6 ranks above `basis`
+    /// or level with it (see [`Classification::served_above_basis`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ResolveError::Unrelated`] where a served chain shares no inception
+    /// with `basis`, which chains of one identifier never do.
+    fn above(&self, basis: &ValidatedChain) -> Result<bool, ResolveError> {
+        for chain in self.all() {
+            let above = match pair_chains(chain, basis)? {
+                ChainPairing::RightPrefixOfLeft => true,
+                ChainPairing::Diverged(divergence) => {
+                    !divergence.ranks[1].beats(divergence.ranks[0])
+                }
+                ChainPairing::Identical | ChainPairing::LeftPrefixOfRight => false,
+            };
+            if above {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Every chain an exhausted source served.
@@ -746,6 +829,7 @@ fn unchanged(held: Option<&RetentionSet>, verdict: ResolutionVerdict) -> Classif
         key_state: None,
         retention: held.cloned(),
         residue: 0,
+        served_above_basis: false,
     }
 }
 
@@ -870,6 +954,7 @@ fn contested(
         key_state: None,
         retention: Some(set),
         residue,
+        served_above_basis: false,
     })
 }
 
@@ -967,6 +1052,7 @@ fn on_baseline(
         key_state: Some(ResolvedState::of(next.basis().chain(), now)),
         retention: Some(next),
         residue,
+        served_above_basis: false,
     })
 }
 
@@ -1012,5 +1098,6 @@ fn adopted(
         key_state: Some(ResolvedState::of(next.basis().chain(), now)),
         retention: Some(next),
         residue,
+        served_above_basis: false,
     })
 }

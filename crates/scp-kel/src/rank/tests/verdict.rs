@@ -523,6 +523,45 @@ fn stale_chain_is_discarded_and_equal_chain_confirmed() -> TestResult {
     Ok(())
 }
 
+/// `served_above_basis` (`03-identity.md` §3.10.13; R12): an extension of
+/// the basis that only an unexhausted source served leaves the verdict
+/// `Inconclusive` and sets it; a stale prefix, the basis itself, and no
+/// held basis leave it false.
+///
+/// Mutants (each run, then restored): read only exhausted sources; count a
+/// proper prefix of the basis as above it.
+#[test]
+fn served_above_basis_reports_an_unread_extension() -> TestResult {
+    let mut keys = Keys::new()?;
+    let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
+    let mut o2 = o.clone();
+    o2.push(&mut keys, Kind::KeyState, 0)?;
+    let held = accepted(&o);
+    let unread = run(
+        Some(&held),
+        &[
+            exhausted("a", &[&o])?,
+            source("b", &[&o2], SourceExhaustion::StoppedAtFetchBound)?,
+        ],
+    )?;
+    assert!(
+        matches!(unread.verdict, ResolutionVerdict::Inconclusive { .. }),
+        "{:?}",
+        unread.verdict
+    );
+    assert!(unread.served_above_basis);
+
+    let longer = accepted(&o2);
+    let stale = run(Some(&longer), &[exhausted("a", &[&o])?])?;
+    assert!(matches!(stale.verdict, ResolutionVerdict::Discarded { .. }));
+    assert!(!stale.served_above_basis);
+    let equal = run(Some(&held), &[exhausted("a", &[&o])?])?;
+    assert!(!equal.served_above_basis);
+    let first = run(None, &floor_sources(&[&o2])?)?;
+    assert!(!first.served_above_basis);
+    Ok(())
+}
+
 /// R12: with an accepted baseline, one source suffices; an extension is
 /// adopted with `baseline_decreased` false, and a divergent winner at a lower
 /// sequence is adopted with it true, the replaced chain retained.
@@ -719,6 +758,46 @@ fn is_fresh_bounds() -> TestResult {
     assert!(state.is_fresh(at(0)?));
     assert!(state.is_fresh(at(299)?));
     assert!(!state.is_fresh(at(300)?));
+    Ok(())
+}
+
+/// §3.10.4's cached return: over an accepted chain it is `Confirmed` with
+/// the state the chain replays to, fresh from the cached instant and not
+/// from any later one; a contested prefix and an accepted chain beside a
+/// recorded tie return nothing.
+///
+/// Mutants (each run, then restored): `ResolvedState::of(chain, now)` in
+/// place of the cached instant; dropping the `tie_prefix` guard.
+#[test]
+fn cached_return_keeps_the_cached_instant_and_refuses_a_contest() -> TestResult {
+    let mut keys = Keys::new()?;
+    let a = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
+    let cached_at = now()?;
+    let cached = crate::classify_cached(&accepted(&a), cached_at).ok_or("a cached return")?;
+    assert_eq!(cached.verdict, ResolutionVerdict::Confirmed);
+    assert_eq!(cached.retention.as_ref(), Some(&accepted(&a)));
+    let state = key_state(&cached)?;
+    assert_eq!(state.head_digest(), a.head());
+    assert!(state.is_fresh(cached_at));
+    let later = cached_at
+        .checked_add(Duration::from_secs(300))
+        .ok_or("a representable instant")?;
+    assert!(!state.is_fresh(later));
+
+    let t1 = Branch::of(&mut keys, &[Kind::KeyState], 1)?;
+    let t2 = Branch::of(&mut keys, &[Kind::KeyState], 2)?;
+    let contest = run(None, &floor_sources(&[&t1, &t2])?)?;
+    assert!(crate::classify_cached(retention(&contest)?, cached_at).is_none());
+
+    let base = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
+    let mut r1 = base.clone();
+    r1.push(&mut keys, Kind::Reveal, 1)?;
+    let mut r2 = base.clone();
+    r2.push(&mut keys, Kind::CoSigns, 2)?;
+    let baselined = run(Some(&accepted(&base)), &[exhausted("a", &[&r1, &r2])?])?;
+    let set = retention(&baselined)?;
+    assert!(set.tie_prefix().is_some());
+    assert!(crate::classify_cached(set, cached_at).is_none());
     Ok(())
 }
 

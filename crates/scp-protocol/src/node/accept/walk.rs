@@ -245,6 +245,16 @@ impl<E> PageWalk<E> {
         }
     }
 
+    /// Ends the walk at `SOURCE_WALK_DEADLINE_SECS` (`09-security-model.md`
+    /// §9.7.4.2 R9): the source ends unexhausted, exactly as one stopped at
+    /// the fetch bound, and keeps what it served before the deadline. A
+    /// walk that already ended keeps how it ended.
+    pub const fn stop_at_walk_deadline(&mut self) {
+        if !self.ended {
+            self.end(SourceExhaustion::StoppedAtFetchBound);
+        }
+    }
+
     /// What the walk read, and how it ended. A walk its caller stops before
     /// it ended reports [`SourceExhaustion::Failed`].
     #[must_use]

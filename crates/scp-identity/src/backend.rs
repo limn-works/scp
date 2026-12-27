@@ -4,20 +4,37 @@
 //! [`IdentityBackend`] is sealed: its supertrait sits in a private module,
 //! so no crate outside this one implements it, and
 //! [`NodeNetwork`](crate::network::NodeNetwork) is its one implementor. The
-//! trait grows by story: this one carries `read_policy` and `node_list`, and
-//! each later method arrives with its implementation.
+//! trait grows by story: it carries `resolve`, `read_service_record`,
+//! `read_policy`, `node_list` and `observe`, and each later method arrives
+//! with its implementation.
 //!
 //! A type of another crate does not implement it:
 //!
 //! ```compile_fail,E0277
-//! use scp_did::NodeUrl;
+//! use scp_did::{Identifier, NodeUrl};
 //! use scp_identity::backend::IdentityBackend;
 //! use scp_identity::kel::IdentityError;
-//! use scp_identity::network::DeclaredWritePolicy;
-//! use scp_protocol::node::AcceptedNodeList;
+//! use scp_identity::network::{DeclaredWritePolicy, SelfObservation};
+//! use scp_protocol::node::{AcceptedNodeList, ResolutionOutcome, ServiceRecordVerdict};
 //!
 //! struct Local;
 //! impl IdentityBackend for Local {
+//!     async fn resolve(&self, _: &Identifier) -> Result<ResolutionOutcome, IdentityError> {
+//!         Err(IdentityError::NodeUnreachable)
+//!     }
+//!     async fn read_service_record(
+//!         &self,
+//!         _: &Identifier,
+//!     ) -> Result<ServiceRecordVerdict, IdentityError> {
+//!         Ok(ServiceRecordVerdict::Absent)
+//!     }
+//!     async fn observe(
+//!         &self,
+//!         _: &Identifier,
+//!         _: &[Vec<u8>],
+//!     ) -> Result<SelfObservation, IdentityError> {
+//!         Err(IdentityError::NodeUnreachable)
+//!     }
 //!     async fn read_policy(
 //!         &self,
 //!         _url: &NodeUrl,
@@ -32,11 +49,11 @@
 
 use std::future::Future;
 
-use scp_did::NodeUrl;
-use scp_protocol::node::AcceptedNodeList;
+use scp_did::{Identifier, NodeUrl};
+use scp_protocol::node::{AcceptedNodeList, ResolutionOutcome, ServiceRecordVerdict};
 
 use crate::kel::IdentityError;
-use crate::network::DeclaredWritePolicy;
+use crate::network::{DeclaredWritePolicy, SelfObservation};
 
 pub(crate) mod sealed {
     /// The supertrait no type outside this crate can implement.
@@ -46,6 +63,38 @@ pub(crate) mod sealed {
 /// What the identity model reads from and writes to the node network
 /// (`03-identity.md` §3.10.10).
 pub trait IdentityBackend: sealed::Sealed + Send + Sync {
+    /// Resolves `identifier`'s key-event log over the node network
+    /// (`03-identity.md` §3.10.4): the identity's own nodes and the
+    /// fallback set together, every source walked to exhaustion, failure or
+    /// `RESOLUTION_SOURCE_DEADLINE_SECS`. The verifier record, with the
+    /// retention set, the verdict, the baseline and every newly seen branch
+    /// head, is persisted before the outcome returns
+    /// (`09-security-model.md` §9.7.4.2 R14). Where no node answers, a
+    /// cached key state under seven days old returns as `Confirmed`.
+    ///
+    /// # Errors
+    ///
+    /// [`IdentityError::PersistFailed`] where the verifier record cannot be
+    /// read, rebuilt or written; no outcome returns then.
+    fn resolve(
+        &self,
+        identifier: &Identifier,
+    ) -> impl Future<Output = Result<ResolutionOutcome, IdentityError>> + Send;
+
+    /// Reads the identity's service record at `SHA-256("scp:svc:" ‖
+    /// identifier)` under the settlement rules of `03-identity.md`
+    /// §3.10.13, and persists the mark it leaves before the verdict
+    /// returns.
+    ///
+    /// # Errors
+    ///
+    /// [`IdentityError::PersistFailed`] where the verifier record cannot be
+    /// read, rebuilt or written.
+    fn read_service_record(
+        &self,
+        identifier: &Identifier,
+    ) -> impl Future<Output = Result<ServiceRecordVerdict, IdentityError>> + Send;
+
     /// Reads one node's declared write policy from the `node_config` object
     /// that node publishes at `.well-known/scp`
     /// (`18-addressability-and-deployment.md` §18.3.3). `url` names any node
@@ -64,4 +113,25 @@ pub trait IdentityBackend: sealed::Sealed + Send + Sync {
     /// The node list this network last accepted under
     /// `09-security-model.md` §9.6.3, or `None` where it holds none.
     fn node_list(&self) -> Option<AcceptedNodeList>;
+
+    /// Fetches every entry of the identity's publication set and compares
+    /// what each served against `retained`, the controller's own retained
+    /// log as raw units, under `09-security-model.md` §9.7.4.2 R10.
+    /// Publishes nothing: the caller publishes what R10's arms name. The
+    /// stored retained log is the source of truth: the pass merges
+    /// `retained` into it, so a stale `retained` never shortens it, and
+    /// persists the log it adopts, with its held-head marker in the mode it
+    /// was stored in, as raw units before the observation returns
+    /// (`17-persistence-and-storage.md` §17.3).
+    ///
+    /// # Errors
+    ///
+    /// [`IdentityError::IllegalKeyEvent`] where the stored log and
+    /// `retained` hold no valid inception of `identifier`, and [`IdentityError::PersistFailed`]
+    /// where a record cannot be read or written.
+    fn observe(
+        &self,
+        identifier: &Identifier,
+        retained: &[Vec<u8>],
+    ) -> impl Future<Output = Result<SelfObservation, IdentityError>> + Send;
 }

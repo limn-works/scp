@@ -1727,6 +1727,42 @@ async fn silence_leaves_messages_unanswered_on_an_open_connection() -> TestResul
     Ok(())
 }
 
+/// Under `StallQueriesAfter { pages: 1 }` the first QUERY is answered and
+/// a later one, on another connection, gets nothing while the connection
+/// stays open; `publishes_received` counts each PUBLISH a client sent, a
+/// refused one included.
+///
+/// Mutants: count the QUERY messages per connection; count only the
+/// PUBLISH messages the node stored.
+#[tokio::test]
+async fn stall_queries_after_answers_the_first_pages_only() -> TestResult {
+    let node = start(NodePolicy::StallQueriesAfter { pages: one() }).await?;
+    assert_eq!(node.publishes_received(), 0);
+    let mut client = Client::connect(&node).await?;
+    client.publish_ok(OPAQUE_ROUTING, ttl(), b"stored").await?;
+    assert_eq!(node.publishes_received(), 1);
+    let page = client.query(OPAQUE_ROUTING, None, None, 16).await?;
+    assert_eq!(page.blobs.len(), 1);
+    let mut other = Client::connect(&node).await?;
+    let query = other.query_message(OPAQUE_ROUTING, None, None, 16);
+    other.send(&query).await?;
+    assert_eq!(other.recv_within(QUIET).await?, None);
+    other.send(&ClientMessage::Ping { ts: 9 }).await?;
+    assert_eq!(other.recv().await?, RelayMessage::Pong { ts: 9 });
+    node.stop().await?;
+
+    let node = start(NodePolicy::RejectPublish {
+        code: code::KEY_EVENT_ILLEGAL,
+    })
+    .await?;
+    let mut client = Client::connect(&node).await?;
+    let refused = client.publish(OPAQUE_ROUTING, ttl(), b"refused").await?;
+    assert!(matches!(refused, RelayMessage::Err { .. }), "{refused:?}");
+    assert_eq!(node.publishes_received(), 1);
+    node.stop().await?;
+    Ok(())
+}
+
 /// Every answer arrives no sooner than `by` after its message was sent,
 /// and answers keep their order.
 #[tokio::test]

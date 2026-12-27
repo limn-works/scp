@@ -53,7 +53,9 @@ pub enum ServiceRecordVerdict {
     /// sources served) or, holding none, met the first-contact floor with
     /// nothing served.
     Absent,
-    /// The reader holds no mark and could not meet the first-contact floor.
+    /// The reader holds no mark and could not meet the first-contact floor,
+    /// or it holds no key state to verify a record under and sent no
+    /// `scp:svc:` query (`03-identity.md` §3.10.10, §3.10.13).
     /// `exhausted` counts the listed URLs read to exhaustion that served a
     /// candidate, and `reached` the listed URLs that answered, neither
     /// counting a node the verifier runs.

@@ -65,6 +65,12 @@ const SYSTEM_LOOKUP_PERMITS: usize = 16;
 /// [`NodeClient::well_known`] runs in all.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+// A resolution ends the walk of a source whose QUERY page goes unanswered
+// past `RESOLUTION_SOURCE_DEADLINE_SECS` (`09-security-model.md` §9.18.17),
+// so the request deadline this client applies to that page is the same one.
+const _: () =
+    assert!(REQUEST_TIMEOUT.as_secs() == scp_kel::constants::RESOLUTION_SOURCE_DEADLINE_SECS);
+
 /// How long a dial waits for the lookup, the TCP connect, TLS and the
 /// upgrade together.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
