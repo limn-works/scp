@@ -89,7 +89,10 @@ pub struct NodeSocketId(u64);
 pub trait NodeSocketPort: Send + Sync {
     /// Opens a socket to `url` under the id `socket`, and returns the sink
     /// that writes to it. The sink MAY buffer frames sent before the socket
-    /// is open.
+    /// is open. The embedder MAY report the socket's end from inside this
+    /// call, or at any time after it: an end reported before the call
+    /// returns makes the client discard the sink, call [`Self::close`] for
+    /// `socket`, and fail the page with [`NodePageError::Closed`].
     ///
     /// # Errors
     ///
@@ -163,10 +166,58 @@ pub enum NodeSocketEnd {
     Timeout,
 }
 
-/// A node socket the client holds open.
+/// A node socket the client holds: `sink` is `None` from the moment the
+/// client mints `id` until the port's `open` returns, so an end the embedder
+/// reports in that window removes the entry and the sink `open` returns is
+/// never installed.
 struct OpenSocket {
     id: NodeSocketId,
-    sink: Arc<dyn RelaySink>,
+    sink: Option<Arc<dyn RelaySink>>,
+}
+
+/// The entry `socket` reserved for an id whose `open` has not returned. On
+/// drop, an error, or an unwind out of the port, it removes that entry if
+/// it is still opening; [`Self::install`] consumes it.
+struct Opening<'a> {
+    inbox: &'a NodeInbox,
+    url: &'a str,
+    id: NodeSocketId,
+    /// Whether drop still removes the reservation.
+    armed: bool,
+}
+
+impl Opening<'_> {
+    /// Installs `sink` on the reserved entry, or reports `false` when an
+    /// end removed the entry while `open` ran.
+    fn install(mut self, sink: &Arc<dyn RelaySink>) -> bool {
+        let mut state = self.inbox.lock();
+        let installed = match state.open.get_mut(self.url) {
+            Some(entry) if entry.id == self.id && entry.sink.is_none() => {
+                entry.sink = Some(Arc::clone(sink));
+                true
+            }
+            _ => false,
+        };
+        drop(state);
+        self.armed = false;
+        installed
+    }
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self.inbox.lock();
+        if state
+            .open
+            .get(self.url)
+            .is_some_and(|entry| entry.id == self.id && entry.sink.is_none())
+        {
+            state.open.remove(self.url);
+        }
+    }
 }
 
 /// The QUERY page in flight.
@@ -395,31 +446,51 @@ impl NodeSocketSource {
     }
 
     /// The id and sink of the socket open to `url`, opening one under a
-    /// fresh id when none is. The port is called with no lock held, so an
-    /// embedder that hands a frame to the client from inside the port does
-    /// not block.
+    /// fresh id when none is.
+    ///
+    /// The id is reserved in the open set under the same lock that mints
+    /// it, so the client knows it from that moment. The port is called with
+    /// no lock held, so an embedder may hand a frame or report the socket's
+    /// end from inside `open`. An end reported before `open` returns removes
+    /// the reservation; the sink `open` then returns is never installed, the
+    /// port's `close` is called for the id, and the page fails
+    /// [`NodePageError::Closed`]. An `open` that fails, or unwinds, leaves
+    /// no entry.
     fn socket(&self, url: &NodeUrl) -> Result<(NodeSocketId, Arc<dyn RelaySink>), NodePageError> {
         let id = {
             let mut state = self.inbox.lock();
-            if let Some(open) = state.open.get(url.as_str()) {
-                return Ok((open.id, Arc::clone(&open.sink)));
+            match state.open.get(url.as_str()) {
+                Some(OpenSocket {
+                    id,
+                    sink: Some(sink),
+                }) => return Ok((*id, Arc::clone(sink))),
+                // Another page's `open` to this URL has not returned.
+                Some(OpenSocket { sink: None, .. }) => return Err(NodePageError::Open),
+                None => {}
             }
             let id = NodeSocketId(state.next_socket);
             state.next_socket = state.next_socket.wrapping_add(1);
+            state
+                .open
+                .insert(url.as_str().to_owned(), OpenSocket { id, sink: None });
             id
+        };
+        let opening = Opening {
+            inbox: &self.inbox,
+            url: url.as_str(),
+            id,
+            armed: true,
         };
         let sink = self
             .sockets
             .open(url, id)
             .map_err(|_| NodePageError::Open)?;
-        self.inbox.lock().open.insert(
-            url.as_str().to_owned(),
-            OpenSocket {
-                id,
-                sink: Arc::clone(&sink),
-            },
-        );
-        Ok((id, sink))
+        if opening.install(&sink) {
+            Ok((id, sink))
+        } else {
+            self.sockets.close(id);
+            Err(NodePageError::Closed)
+        }
     }
 
     /// Judges `url`, sends the QUERY for `query` on its socket, and returns

@@ -1110,3 +1110,143 @@ fn a_refused_literal_in_an_adopted_record_reaches_no_socket() -> TestResult {
     );
     Ok(())
 }
+
+/// How the first `open` of a [`Misbehaving`] port goes wrong.
+enum FirstOpen {
+    /// The embedder reports the socket's end from inside `open`, then
+    /// returns the sink.
+    EndsInside,
+    /// `open` returns an error.
+    Fails,
+}
+
+/// A port over `nodes` whose first `open` goes wrong as `first` says.
+struct Misbehaving {
+    nodes: Scripted,
+    client: Mutex<Option<Arc<ScpClient>>>,
+    first: Mutex<Option<FirstOpen>>,
+}
+
+impl NodeSocketPort for Misbehaving {
+    fn open(&self, url: &NodeUrl, socket: NodeSocketId) -> Result<Arc<dyn RelaySink>, String> {
+        let first = locked(&self.first).take();
+        let sink = self.nodes.open(url, socket)?;
+        match first {
+            Some(FirstOpen::EndsInside) => {
+                let client = locked(&self.client)
+                    .clone()
+                    .ok_or("no client to report to")?;
+                client.node_socket_ended(socket, NodeSocketEnd::Closed);
+                Ok(sink)
+            }
+            Some(FirstOpen::Fails) => Err("the embedder opened no socket".to_owned()),
+            None => Ok(sink),
+        }
+    }
+
+    fn close(&self, socket: NodeSocketId) {
+        self.nodes.close(socket);
+    }
+}
+
+/// A client, a reader over its inbox accepting under `NODE`, and the
+/// misbehaving port the reader reads through, which reports to the client.
+fn misbehaving(
+    nodes: &Scripted,
+    ctx: &Ctx,
+    first: FirstOpen,
+) -> TestResult<(Arc<ScpClient>, NodeListReader)> {
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new(NOW_SECS));
+    let client = Arc::new(ScpClient::new(
+        Arc::new(LocalSigner::active(DID)),
+        Arc::clone(&storage),
+        Arc::clone(&clock),
+        Arc::new(NoParticipantSocket),
+    )?);
+    let port = Arc::new(Misbehaving {
+        nodes: nodes.clone(),
+        client: Mutex::new(Some(Arc::clone(&client))),
+        first: Mutex::new(Some(first)),
+    });
+    let reader = NodeListReader::with_pointer(NodeListReaderConfig {
+        storage,
+        clock,
+        source: NodeSocketSource::new(NodeSocketSourceConfig {
+            inbox: client.node_inbox(),
+            sockets: port,
+            configured: Vec::new(),
+        }),
+        pointer: ctx.pointer(&[NODE])?,
+    })?;
+    Ok((client, reader))
+}
+
+/// An end the embedder reports from inside `open`, before `open` returns,
+/// is not lost: the sink `open` returns is never installed, the port's
+/// `close` is called for that id, the page fails `Closed`, the open set is
+/// empty, and the next refresh on the client runs and adopts.
+///
+/// Mutant (run alone, then restored): `socket` inserts the id only after
+/// `open` returns, with no reservation; the end finds no entry, the dead
+/// socket is installed, and the page waits on it.
+#[test]
+fn an_end_reported_inside_open_fails_the_page_closed() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(&a)?;
+    let nodes = Scripted::default();
+    serve_node(&nodes, &ctx, &a, &[LISTED_A])?;
+    let (client, reader) = misbehaving(&nodes, &ctx, FirstOpen::EndsInside)?;
+    let mut cx = Context::from_waker(Waker::noop());
+
+    let url = NodeUrl::new(NODE)?;
+    let mut page = pin!(reader.source().query_page(&url, QUERY));
+    assert_eq!(
+        page.as_mut().poll(&mut cx),
+        Poll::Ready(Err(NodePageError::Closed))
+    );
+    let ended = nodes.last_socket()?;
+    assert_eq!(nodes.closes(), vec![ended]);
+    // The open set is empty: closing the source closes nothing more.
+    reader.source().close();
+    assert_eq!(nodes.closes(), vec![ended]);
+    assert!(locked(&nodes.0.queries).is_empty());
+
+    let report = drive(reader.refresh_node_list(), &client, &nodes)??;
+    assert_eq!(
+        report.outcome,
+        RefreshOutcome::Adopted {
+            sequence: 1,
+            dropped: None
+        }
+    );
+    assert_ne!(nodes.last_socket()?, ended);
+    Ok(())
+}
+
+/// An `open` that returns an error leaves no entry for its id: the page
+/// fails `Open`, and the next page to the same URL opens a socket again.
+///
+/// Mutant (run alone, then restored): the reservation is never removed;
+/// the next page finds the stale entry and fails `Open` with no open.
+#[test]
+fn an_open_that_fails_leaves_no_entry() -> TestResult {
+    let ctx = Ctx::new(&op(0x10)?)?;
+    let nodes = Scripted::default();
+    let (_client, reader) = misbehaving(&nodes, &ctx, FirstOpen::Fails)?;
+    let mut cx = Context::from_waker(Waker::noop());
+    let url = NodeUrl::new(NODE)?;
+
+    let mut page = pin!(reader.source().query_page(&url, QUERY));
+    assert_eq!(
+        page.as_mut().poll(&mut cx),
+        Poll::Ready(Err(NodePageError::Open))
+    );
+    let failed = nodes.last_socket()?;
+
+    let mut page = pin!(reader.source().query_page(&url, QUERY));
+    assert!(page.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(nodes.opens(), vec![NODE.to_owned(), NODE.to_owned()]);
+    assert_ne!(nodes.last_socket()?, failed);
+    Ok(())
+}
