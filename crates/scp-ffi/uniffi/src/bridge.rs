@@ -1803,6 +1803,8 @@ impl From<scp_core::crypto::mls::error::MlsError> for ScpError {
             }
             E::AttestationSign(_) => codes::CRYPTO_4070,
             E::OwnLeafNotAttested => codes::CRYPTO_4071,
+            E::TreeKey(_) => codes::CRYPTO_4072,
+            E::LeafMap(_) => codes::CRYPTO_4073,
             _ => codes::CRYPTO_4001,
         };
         Self::Crypto {
@@ -36370,5 +36372,34 @@ mod tests {
             other => panic!("expected ScpError::Crypto, got {other:?}"),
         };
         assert_eq!(code, "SCP-CRYPTO-4071");
+    }
+
+    /// An in-group signature the tree-key arm rejects reports
+    /// `SCP-CRYPTO-4072` (spec 09 §9.7.1), not the generic
+    /// `SCP-CRYPTO-4001`.
+    #[test]
+    fn tree_key_error_maps_to_crypto_4072() {
+        use scp_core::context::tree_key::TreeKeyError;
+        use scp_core::crypto::mls::error::MlsError;
+        let code = match ScpError::from(MlsError::TreeKey(TreeKeyError::SignatureInvalid)) {
+            ScpError::Crypto { code, .. } => code,
+            other => panic!("expected ScpError::Crypto, got {other:?}"),
+        };
+        assert_eq!(code, "SCP-CRYPTO-4072");
+    }
+
+    /// A leaf map store failure reports `SCP-CRYPTO-4073` (spec 09 §9.7.1),
+    /// not the generic `SCP-CRYPTO-4001`.
+    #[test]
+    fn leaf_map_error_maps_to_crypto_4073() {
+        use scp_core::crypto::mls::error::MlsError;
+        use scp_core::crypto::mls::leaf_map_store::LeafMapError;
+        let code = match ScpError::from(MlsError::LeafMap(LeafMapError::Storage(
+            "storage lock poisoned".to_owned(),
+        ))) {
+            ScpError::Crypto { code, .. } => code,
+            other => panic!("expected ScpError::Crypto, got {other:?}"),
+        };
+        assert_eq!(code, "SCP-CRYPTO-4073");
     }
 }

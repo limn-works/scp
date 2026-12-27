@@ -940,6 +940,19 @@ pub const CRYPTO_4070: &str = "SCP-CRYPTO-4070";
 ///
 /// Maps from `MlsError::OwnLeafNotAttested`.
 pub const CRYPTO_4071: &str = "SCP-CRYPTO-4071";
+/// An in-group signature was rejected under the tree-key arm (spec 09 §9.7.1).
+///
+/// The cause is no leaf-map entry, a closed, stale or contested entry, a
+/// signer or key id the leaf does not bind, or a signature that does not
+/// verify.
+///
+/// Maps from `MlsError::TreeKey`.
+pub const CRYPTO_4072: &str = "SCP-CRYPTO-4072";
+/// A leaf map could not be read or written, or the merge it rides failed
+/// (spec 09 §9.7.1, "The leaf map"); the group is unchanged.
+///
+/// Maps from `MlsError::LeafMap`.
+pub const CRYPTO_4073: &str = "SCP-CRYPTO-4073";
 
 // -------------------------------------------------------------------------
 // Transport (SCP-TRANS- 5000--5999)
