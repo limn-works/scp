@@ -163,7 +163,8 @@ impl NostrAdapter {
             return Ok(());
         }
 
-        let connect_fut = tokio_tungstenite::connect_async(&self.config.relay_url);
+        let connect_fut =
+            tokio_tungstenite::connect_async_with_config(&self.config.relay_url, None, true);
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(self.config.connect_timeout_secs),
             connect_fut,

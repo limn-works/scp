@@ -302,6 +302,12 @@ impl RelayTransportDiscovery {
         }
     }
 
+    /// Whether a lookup for `relay_url` is served from the cache.
+    #[cfg(all(test, feature = "quic"))]
+    pub(crate) fn is_cached_for_test(&self, relay_url: &str) -> bool {
+        matches!(self.cached(relay_url), CacheLookup::Fresh(_))
+    }
+
     /// Consults the per-relay cache for a non-expired entry.
     ///
     /// Returns [`CacheLookup::Fresh`] (serve from cache, possibly with `None`

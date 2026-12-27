@@ -614,6 +614,24 @@ mod tests {
 
     // -- select_and_connect_discovering: end-to-end discovery → selection ---
 
+    /// One discovering connect to a relay with no QUIC listener. The well-known
+    /// fetch runs in real time; once its answer is cached, the clock is paused
+    /// until the connect ends, which skips the QUIC probe's 3s wait.
+    #[cfg(feature = "quic")]
+    async fn connect_skipping_probe_wait(selector: &TransportSelector, relay: &SourcedRelayUrl) {
+        let connect = async {
+            let _ = selector.select_and_connect_discovering(relay, None).await;
+        };
+        let pause_once_fetched = async {
+            while !selector.discovery.is_cached_for_test(&relay.url) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::time::pause();
+        };
+        tokio::join!(connect, pause_once_fetched);
+        tokio::time::resume();
+    }
+
     /// END-TO-END PROOF that QUIC is now actually selected (the gap PR-3a
     /// left): a relay whose `.well-known/scp` advertises `["quic",
     /// "websocket"]` is fetched at connect time, and the discovered list drives
@@ -648,31 +666,18 @@ mod tests {
         let relay_url = server.relay_url();
         let s = sourced(&relay_url, RelayUrlSource::WellKnown);
 
-        // Fetch the well-known in real time, so the connect below reads it from
-        // the cache; the paused clock then skips the probe's wait. The fetch is
-        // the connect's own code path, and its cached answer is what reaches the
-        // selector on every connect but the first.
-        let _ = selector.discovery.advertised_transports(&relay_url).await;
-        assert_eq!(server.request_count(), 1);
-        tokio::time::pause();
-
-        // The discovering connect reads transports (QUIC advertised), probes
+        // The discovering connect fetches transports (QUIC advertised), probes
         // QUIC (no listener → fails within ~3s → suppresses), then falls back
         // to WebSocket. The WS leg targets the same HTTPS-only port and so
         // cannot complete; we only care that QUIC was *attempted*, proven by
         // the suppression side effect.
-        let start = tokio::time::Instant::now();
-        let _ = selector.select_and_connect_discovering(&s, None).await;
-        let elapsed = start.elapsed();
+        // `quic_probe_dead_port_falls_back_and_suppresses` checks the 3s bound.
+        connect_skipping_probe_wait(&selector, &s).await;
 
         assert!(
             selector.is_quic_suppressed(&relay_url),
             "discovery must have fed the advertised QUIC list into the selector, \
              triggering a QUIC probe that failed and suppressed QUIC for the relay"
-        );
-        assert!(
-            elapsed <= Duration::from_secs(6),
-            "the QUIC probe must remain ~3s-bounded end-to-end, took {elapsed:?}"
         );
     }
 
@@ -742,7 +747,7 @@ mod tests {
             "version": 1,
             "did": "did:dht:z6MkRelay",
             "relay": "wss://127.0.0.1/scp/v1",
-            "relay_config": { "transports": ["websocket"] }
+            "relay_config": { "transports": ["websocket", "quic"] }
         }"#
         .to_owned();
         let server = start_well_known_server(body).await;
@@ -756,11 +761,11 @@ mod tests {
         let relay_url = server.relay_url();
         let s = sourced(&relay_url, RelayUrlSource::WellKnown);
 
-        // Two discovering connects. The WS leg of each fails, but the well-known
-        // fetch is what we are counting: the cached transports satisfy the second
-        // connect. The relay advertises no QUIC, so neither connect waits out a
-        // probe.
-        let _ = selector.select_and_connect_discovering(&s, None).await;
+        // Two discovering connects. Each fails its WS leg, but the well-known
+        // fetch is what we are counting. After the first connect QUIC is
+        // suppressed, so the second connect must NOT re-fetch from a cache miss —
+        // the cached transports satisfy it.
+        connect_skipping_probe_wait(&selector, &s).await;
         let _ = selector.select_and_connect_discovering(&s, None).await;
 
         assert_eq!(
