@@ -113,8 +113,10 @@ pub fn group_context_extensions(
 ///
 /// # Errors
 ///
-/// Returns [`MlsError::ContextExtensionUndecodable`] if the `0xFF02` extension
-/// is present but its payload fails canonical decoding.
+/// Returns [`MlsError::ContextExtensionRefused`] with
+/// [`ContextExtensionRefusal::Undecodable`](crate::ContextExtensionRefusal::Undecodable)
+/// if the `0xFF02` extension is present but its payload fails canonical
+/// decoding.
 pub fn extract_context_params(
     exts: &Extensions<GroupContext>,
 ) -> Result<Option<ScpContextExtension>, MlsError> {
@@ -122,7 +124,7 @@ pub fn extract_context_params(
         None => Ok(None),
         Some(unknown) => {
             let ext = ScpContextExtension::from_canonical_bytes(&unknown.0)
-                .map_err(MlsError::ContextExtensionUndecodable)?;
+                .map_err(crate::ContextExtensionRefusal::Undecodable)?;
             Ok(Some(ext))
         }
     }
@@ -146,8 +148,10 @@ impl ScpMlsGroup {
     /// # Errors
     ///
     /// Returns [`MlsError::GroupDestroyed`] if the group has been destroyed.
-    /// Returns [`MlsError::ContextExtensionUndecodable`] if the `0xFF02`
-    /// extension is present but its payload fails canonical decoding.
+    /// Returns [`MlsError::ContextExtensionRefused`] with
+    /// [`ContextExtensionRefusal::Undecodable`](crate::ContextExtensionRefusal::Undecodable)
+    /// if the `0xFF02` extension is present but its payload fails canonical
+    /// decoding.
     pub fn group_context_extension(&self) -> Result<Option<ScpContextExtension>, MlsError> {
         let exts = self.inner()?.extensions();
         extract_context_params(exts)
@@ -250,8 +254,10 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(MlsError::ContextExtensionUndecodable(
-                    scp_protocol::context::ScpContextBindingError::DeserializationFailed(_)
+                Err(MlsError::ContextExtensionRefused(
+                    crate::ContextExtensionRefusal::Undecodable(
+                        scp_protocol::context::ScpContextBindingError::DeserializationFailed(_)
+                    )
                 ))
             ),
             "malformed 0xFF02 payload must yield ContextExtensionUndecodable, got {result:?}"
@@ -558,8 +564,10 @@ mod tests {
         assert!(
             matches!(
                 &read,
-                Err(MlsError::ContextExtensionUndecodable(
-                    scp_protocol::context::ScpContextBindingError::DeserializationFailed(reason)
+                Err(MlsError::ContextExtensionRefused(
+                    crate::ContextExtensionRefusal::Undecodable(
+                        scp_protocol::context::ScpContextBindingError::DeserializationFailed(reason)
+                    )
                 )) if reason.contains("creation_timestamp_secs")
             ),
             "{read:?}"
@@ -586,10 +594,12 @@ mod tests {
         assert!(
             matches!(
                 &read,
-                Err(MlsError::ContextExtensionUndecodable(
-                    scp_protocol::context::ScpContextBindingError::CreationTimestampOutOfRange {
-                        value
-                    }
+                Err(MlsError::ContextExtensionRefused(
+                    crate::ContextExtensionRefusal::Undecodable(
+                        scp_protocol::context::ScpContextBindingError::CreationTimestampOutOfRange {
+                            value
+                        }
+                    )
                 )) if *value == over
             ),
             "{read:?}"
@@ -664,9 +674,9 @@ mod tests {
 
     /// The refusal text for a change of `field`.
     fn changed(field: &'static str) -> String {
-        MlsError::GenesisExtensionChanged(
+        MlsError::from(crate::ContextExtensionRefusal::GenesisChanged(
             scp_protocol::context::ScpContextBindingError::GenesisFieldChanged { field },
-        )
+        ))
         .to_string()
     }
 
@@ -756,7 +766,7 @@ mod tests {
         assert_bob_refuses(
             "ctx:r11-omitted",
             None,
-            &MlsError::ContextExtensionRemoved.to_string(),
+            &MlsError::from(crate::ContextExtensionRefusal::Removed).to_string(),
         );
     }
 
@@ -795,8 +805,10 @@ mod tests {
         assert!(
             matches!(
                 refused,
-                MlsError::GroupContextExtensionsRefused(
-                    crate::capability_checks::CapabilityError::RequiredCapabilitiesChanged
+                MlsError::ContextExtensionRefused(
+                    crate::ContextExtensionRefusal::GroupContextExtensions(
+                        scp_protocol::context::GroupContextRefusal::RequiredCapabilitiesChanged
+                    )
                 )
             ),
             "{refused:?}"

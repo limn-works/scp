@@ -1432,3 +1432,124 @@ fn the_first_prefix_stays_within_thirteen_advances_and_131072_bytes() -> TestRes
     );
     receive_at_both(&mut group, &by_bytes, &positions)
 }
+
+/// The TTL, in seconds, the TTL-bearing test context commits.
+const FOUNDED_TTL_SECS: u64 = 3_600;
+
+/// A root `0xFF02` extension committing a `ttl` of [`FOUNDED_TTL_SECS`] and
+/// `promotion_policy` 1.
+fn ttl_founding_extension() -> TestResult<ScpContextExtension> {
+    let ceiling = ceiling();
+    let positions = KeyPositions::default();
+    let governance = admin_policy();
+    Ok(ScpContextExtension::for_root(ScpContextGenesis {
+        ttl: Some(std::time::Duration::from_secs(FOUNDED_TTL_SECS)),
+        promotion_policy: scp_protocol::context::params::PromotionPolicy::Promotable,
+        ..genesis(&governance, &ceiling, &positions)
+    })?)
+}
+
+/// Spec 05 §5.13.3 "TTL and promotion policy" and rule 11: a key-position
+/// Commit, built, admitted and merged through `commit_key_positions`, whose
+/// `GroupContextExtensions` proposal moves `key_positions_hash`, leaves
+/// `ttl_secs` at 3,600 and `promotion_policy` at 1 at the committer and at
+/// both receivers.
+#[test]
+fn a_key_position_commit_keeps_ttl_secs_and_promotion_policy() -> TestResult {
+    let founded = ttl_founding_extension()?;
+    let frames = small_frames(1, 90)?;
+    let frames = decoded(&frames)?;
+    let positions = KeyPositions::default();
+    let mut group = group_on(3, &founded)?;
+    let committed = commit(
+        &mut group,
+        &positions,
+        &frames,
+        &[None],
+        BlockLeaves::Derived,
+    )?;
+    assert_eq!(committed.result.carried, 1);
+    receive_at_both(&mut group, &committed, &positions)?;
+    let moved = group
+        .committer
+        .group_context_extension()?
+        .ok_or("the group carries 0xFF02")?
+        .key_positions_hash;
+    assert_ne!(
+        moved, founded.key_positions_hash,
+        "the proposal moved key_positions_hash"
+    );
+    let [first, second] = &group.receivers;
+    for (who, member) in [
+        ("committer", &group.committer),
+        ("first receiver", first),
+        ("second receiver", second),
+    ] {
+        let after = member
+            .group_context_extension()?
+            .ok_or("the group carries 0xFF02")?;
+        assert_eq!(member.epoch()?, 2, "{who}: the Commit merged");
+        assert_eq!(after.key_positions_hash, moved, "{who}");
+        assert_eq!(after.ttl_secs, Some(FOUNDED_TTL_SECS), "{who}");
+        assert_eq!(after.promotion_policy, 1, "{who}");
+    }
+    Ok(())
+}
+
+/// Spec 05 §5.13.3 rule 11: a key-position Commit whose
+/// `GroupContextExtensions` proposal also changes `ttl_secs` is refused by
+/// the committer's own admission in `commit_key_positions`, naming
+/// `ttl_secs`, and the committer keeps its epoch, no pending Commit, and its
+/// committed extension.
+#[test]
+fn a_key_position_commit_that_changes_ttl_secs_is_refused() -> TestResult {
+    let founded = ttl_founding_extension()?;
+    let frames = small_frames(1, 91)?;
+    let frames = decoded(&frames)?;
+    let positions = KeyPositions::default();
+    let mut group = group_on(3, &founded)?;
+    let committer = Committer::of(&group, positions)?;
+    let bodies = bodies(&frames)?;
+    let epoch = group.committer.epoch()?;
+    let refused = commit_key_positions(
+        &mut group.committer,
+        CTX,
+        input(&frames, &[None]),
+        &mut |n| {
+            let fail = |e: String| MlsError::CommitProcessingFailed(e);
+            let (prefix, _) = committer
+                .prefix(&bodies, n, BlockLeaves::Derived)
+                .map_err(|e| fail(e.to_string()))?;
+            let mut changed =
+                crate::context_extension::extract_context_params(&prefix.group_context_extensions)?
+                    .ok_or_else(|| fail("the prefix carries 0xFF02".to_owned()))?;
+            changed.ttl_secs = Some(2 * FOUNDED_TTL_SECS);
+            Ok(KeyPositionPrefix {
+                group_context_extensions: with_extension(
+                    &prefix.group_context_extensions,
+                    &changed,
+                )
+                .map_err(|e| fail(e.to_string()))?,
+                ..prefix
+            })
+        },
+        &SystemClock,
+    );
+    assert!(
+        matches!(
+            &refused,
+            Err(MlsError::ContextExtensionRefused(
+                crate::ContextExtensionRefusal::GenesisChanged(
+                    scp_protocol::context::ScpContextBindingError::GenesisFieldChanged {
+                        field: "ttl_secs"
+                    }
+                )
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(group.committer.epoch()?, epoch, "the epoch is unchanged");
+    assert!(group.committer.inner()?.pending_commit().is_none());
+    assert_eq!(group.committer.group_context_extension()?, Some(founded));
+    Ok(())
+}

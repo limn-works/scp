@@ -809,12 +809,56 @@ type GenesisChange = (
 /// Spec 05 §5.13.3 rule 11, genesis half: Alice commits a `GroupContextExtensions`
 /// proposal whose `0xFF02` is `change` applied to the committed extension, or
 /// that omits `0xFF02` when `change` is `None`, through the test-only hostile
-/// builder (SCP's committer API builds no such proposal). Bob, delivering it
-/// through the production `DeliverIncoming` handler, refuses it with
+/// builder (SCP's committer API builds no such proposal). Bob refuses it with
 /// `GenesisExtensionChanged` naming the changed field, or with
-/// `ContextExtensionRemoved` when `change` is `None`, and keeps his epoch, his event log, his governance state and
-/// his group context's extension.
+/// `ContextExtensionRemoved` when `change` is `None`, as
+/// [`assert_bob_refuses_hostile_commit`] checks.
 async fn assert_bob_refuses_genesis_change(ctx: &str, change: Option<GenesisChange>) {
+    let field = change.map(|(field, _)| field);
+    Box::pin(assert_bob_refuses_hostile_commit(
+        ctx,
+        |committed, alice_group, block| {
+            let data = change.map(|(_, change)| {
+                let mut proposed = committed.clone();
+                change(&mut proposed);
+                assert_ne!(&proposed, committed, "the proposal changes the extension");
+                proposed.to_canonical_bytes().expect("JCS")
+            });
+            scp_mls::group::hostile_group_context_extensions_commit(alice_group, data, block)
+        },
+        |refused| {
+            field.map_or_else(
+                || matches!(refused, ContextError::ContextExtensionRemoved),
+                |field| {
+                    matches!(
+                        refused,
+                        ContextError::GenesisExtensionChanged(
+                            scp_protocol::context::ScpContextBindingError::GenesisFieldChanged {
+                                field: changed
+                            }
+                        ) if *changed == field
+                    )
+                },
+            )
+        },
+    ))
+    .await;
+}
+
+/// Spec 05 §5.13.3 rule 11: Alice builds a Commit with `build` from the
+/// committed `0xFF02` extension through a test-only hostile builder. Bob,
+/// delivering it through the production `DeliverIncoming` handler, refuses
+/// it with an error `refusal` accepts, and keeps his epoch, his event log,
+/// his governance state and his group context's extension.
+async fn assert_bob_refuses_hostile_commit(
+    ctx: &str,
+    build: impl FnOnce(
+        &scp_protocol::context::ScpContextExtension,
+        &mut scp_mls::ScpMlsGroup,
+        &scp_mls::GovernanceLeafBlockInput<'_>,
+    ) -> Result<Vec<u8>, scp_mls::MlsError>,
+    refusal: impl Fn(&ContextError) -> bool,
+) {
     let scp_runtime_core::crypto::mls::two_party_test_support::TwoPartyPair {
         mut alice_state,
         bob_provider,
@@ -834,21 +878,14 @@ async fn assert_bob_refuses_genesis_change(ctx: &str, change: Option<GenesisChan
         .group_context_extension_for_test()
         .expect("the extension reads")
         .expect("the pair's group carries 0xFF02");
-    let field = change.map(|(field, _)| field);
-    let data = change.map(|(_, change)| {
-        let mut proposed = committed.clone();
-        change(&mut proposed);
-        assert_ne!(proposed, committed, "the proposal changes the extension");
-        proposed.to_canonical_bytes().expect("JCS")
-    });
     let alice_group = alice_state
         .mode
         .crypto_mut()
         .and_then(|c| c.mls_group.as_mut())
         .expect("Alice's group");
-    let commit = scp_mls::group::hostile_group_context_extensions_commit(
+    let commit = build(
+        &committed,
         alice_group,
-        data,
         &scp_mls::GovernanceLeafBlockInput::empty(ctx),
     )
     .expect("the hostile committer builds the Commit");
@@ -866,18 +903,8 @@ async fn assert_bob_refuses_genesis_change(ctx: &str, change: Option<GenesisChan
 
     let refused = deliver(&mut bob, ctx, commit).await;
     assert!(
-        field.map_or_else(
-            || matches!(&refused, Err(ContextError::ContextExtensionRemoved)),
-            |field| matches!(
-                &refused,
-                Err(ContextError::GenesisExtensionChanged(
-                    scp_protocol::context::ScpContextBindingError::GenesisFieldChanged {
-                        field: changed
-                    }
-                )) if *changed == field
-            ),
-        ),
-        "expected the rule 11 refusal for {field:?}, got {refused:?}"
+        refused.as_ref().err().is_some_and(&refusal),
+        "expected the rule 11 refusal, got {refused:?}"
     );
     assert_eq!(epoch(&bob.cell), epoch_before, "Bob's epoch is unchanged");
     assert!(
@@ -901,6 +928,74 @@ async fn assert_bob_refuses_genesis_change(ctx: &str, change: Option<GenesisChan
         Some(committed),
         "Bob's group context keeps the committed extension"
     );
+}
+
+/// Rule 11: a Commit whose `GroupContextExtensions` proposal carries a
+/// `0xFF02` that does not decode reaches the SDK as
+/// `CommitContextExtensionUndecodable`, not as `CryptoFailed` text.
+#[tokio::test]
+async fn a_member_refuses_a_commit_whose_context_extension_does_not_decode() {
+    Box::pin(assert_bob_refuses_hostile_commit(
+        "r11-undecodable",
+        |_, alice_group, block| {
+            scp_mls::group::hostile_group_context_extensions_commit(
+                alice_group,
+                Some(b"not canonical json".to_vec()),
+                block,
+            )
+        },
+        |refused| {
+            matches!(
+                refused,
+                ContextError::CommitContextExtensionUndecodable(
+                    scp_protocol::context::ScpContextBindingError::DeserializationFailed(_)
+                )
+            )
+        },
+    ))
+    .await;
+}
+
+/// Rule 11's `RequiredCapabilities` sentence: a Commit whose
+/// `GroupContextExtensions` proposal keeps `0xFF02` and adds `0xFF03`, a type
+/// every leaf supports, to `RequiredCapabilities` reaches the SDK as
+/// `GroupContextExtensionsRefused(RequiredCapabilitiesChanged)`.
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_changes_required_capabilities() {
+    use openmls::prelude::{Extension, ExtensionType, RequiredCapabilitiesExtension};
+    Box::pin(assert_bob_refuses_hostile_commit(
+        "r11-required-capabilities",
+        |_, alice_group, block| {
+            let mut extensions = alice_group.inner()?.extensions().clone();
+            let required = extensions
+                .required_capabilities()
+                .expect("the founding group requires capabilities")
+                .clone();
+            let mut types = required.extension_types().to_vec();
+            types.push(ExtensionType::Unknown(
+                scp_mls::SCP_KEYPACKAGE_ATTESTATION_EXTENSION_TYPE,
+            ));
+            extensions
+                .add_or_replace(Extension::RequiredCapabilities(
+                    RequiredCapabilitiesExtension::new(
+                        &types,
+                        required.proposal_types(),
+                        required.credential_types(),
+                    ),
+                ))
+                .expect("replace RequiredCapabilities");
+            scp_mls::group::hostile_extensions_commit(alice_group, extensions, block)
+        },
+        |refused| {
+            matches!(
+                refused,
+                ContextError::GroupContextExtensionsRefused(
+                    scp_protocol::context::GroupContextRefusal::RequiredCapabilitiesChanged
+                )
+            )
+        },
+    ))
+    .await;
 }
 
 #[tokio::test]

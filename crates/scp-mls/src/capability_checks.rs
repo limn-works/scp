@@ -19,11 +19,11 @@
 //! The leaf rules call [`check_leaf_capabilities`], and every Commit a
 //! member admits or merges calls [`check_group_context_extensions`] when it
 //! changes the group context; SCP-406 maps [`CapabilityError`] in every
-//! binding.
+//! binding, and a group context refusal is a [`GroupContextRefusal`].
 
 use openmls::prelude::{Capabilities, ExtensionType, Extensions, GroupContext, ProposalType};
-use scp_protocol::context::SCP_CONTEXT_EXTENSION_TYPE_ID;
 use scp_protocol::context::key_positions::KEY_HISTORY_ADVANCE_PROPOSAL_TYPE;
+use scp_protocol::context::{GroupContextRefusal, SCP_CONTEXT_EXTENSION_TYPE_ID};
 
 use crate::capabilities::SCP_LEAF_EXTENSION_TYPES;
 
@@ -37,7 +37,7 @@ pub enum RuleSet {
 /// The context extension types of the known rule sets.
 const KNOWN_RULE_SETS: [(u16, RuleSet); 1] = [(SCP_CONTEXT_EXTENSION_TYPE_ID, RuleSet::Scp1)];
 
-/// Why a leaf's capabilities or a group context fail the checks.
+/// Why a leaf's capabilities fail the checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CapabilityError {
     /// The leaf's `capabilities.proposals` omits this proposal type.
@@ -46,14 +46,6 @@ pub enum CapabilityError {
     /// The leaf's `capabilities.extensions` omits this extension type.
     #[error("leaf capabilities omit extension type {0:#06x}")]
     MissingExtensionType(u16),
-    /// A `GroupContextExtensions` proposal changes, adds or drops the group's
-    /// `RequiredCapabilities` extension.
-    #[error("the proposal changes RequiredCapabilities")]
-    RequiredCapabilitiesChanged,
-    /// The group context carries no context extension type of a known rule
-    /// set.
-    #[error("the group context carries no context extension type of a known rule set")]
-    NoKnownRuleSet,
 }
 
 /// Checks that a leaf declares every type an SCP leaf must: proposal type
@@ -93,16 +85,16 @@ pub fn check_leaf_capabilities(capabilities: &Capabilities) -> Result<(), Capabi
 ///
 /// # Errors
 ///
-/// [`CapabilityError::NoKnownRuleSet`] when the extensions carry no known
-/// context extension type.
+/// [`GroupContextRefusal::NoKnownRuleSet`] when the extensions carry no
+/// known context extension type.
 pub fn check_rule_set(
     group_context: &Extensions<GroupContext>,
-) -> Result<RuleSet, CapabilityError> {
+) -> Result<RuleSet, GroupContextRefusal> {
     KNOWN_RULE_SETS
         .iter()
         .find(|(extension_type, _)| group_context.contains(ExtensionType::Unknown(*extension_type)))
         .map(|(_, rule_set)| *rule_set)
-        .ok_or(CapabilityError::NoKnownRuleSet)
+        .ok_or(GroupContextRefusal::NoKnownRuleSet)
 }
 
 /// Checks a `GroupContextExtensions` proposal against the group context it
@@ -113,15 +105,15 @@ pub fn check_rule_set(
 ///
 /// # Errors
 ///
-/// [`CapabilityError::RequiredCapabilitiesChanged`] when `proposed`'s
+/// [`GroupContextRefusal::RequiredCapabilitiesChanged`] when `proposed`'s
 /// `RequiredCapabilities` differs from `current`'s, one of them lacking it
 /// included; otherwise the error of [`check_rule_set`] on `proposed`.
 pub fn check_group_context_extensions(
     current: &Extensions<GroupContext>,
     proposed: &Extensions<GroupContext>,
-) -> Result<RuleSet, CapabilityError> {
+) -> Result<RuleSet, GroupContextRefusal> {
     if current.required_capabilities() != proposed.required_capabilities() {
-        return Err(CapabilityError::RequiredCapabilitiesChanged);
+        return Err(GroupContextRefusal::RequiredCapabilitiesChanged);
     }
     check_rule_set(proposed)
 }

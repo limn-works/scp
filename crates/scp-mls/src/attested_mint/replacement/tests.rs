@@ -864,10 +864,12 @@ async fn merge_attested_commit_refuses_a_change_of_ttl_secs() -> TestResult {
     assert!(
         matches!(
             refused,
-            Err(MlsError::GenesisExtensionChanged(
-                scp_protocol::context::ScpContextBindingError::GenesisFieldChanged {
-                    field: "ttl_secs"
-                }
+            Err(MlsError::ContextExtensionRefused(
+                crate::ContextExtensionRefusal::GenesisChanged(
+                    scp_protocol::context::ScpContextBindingError::GenesisFieldChanged {
+                        field: "ttl_secs"
+                    }
+                )
             ))
         ),
         "{refused:?}"

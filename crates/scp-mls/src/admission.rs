@@ -500,10 +500,13 @@ pub(crate) fn admit_staged_commit(
 ///
 /// # Errors
 ///
-/// [`MlsError::ContextExtensionRemoved`] when `proposed` drops the extension,
-/// [`MlsError::ContextExtensionUndecodable`] when either extension fails to
-/// decode, or
-/// [`MlsError::GenesisExtensionChanged`] naming the first changed field.
+/// [`MlsError::ContextExtensionRefused`] with
+/// [`ContextExtensionRefusal::Removed`](crate::ContextExtensionRefusal::Removed)
+/// when `proposed` drops the extension,
+/// [`ContextExtensionRefusal::Undecodable`](crate::ContextExtensionRefusal::Undecodable)
+/// when either extension fails to decode, or
+/// [`ContextExtensionRefusal::GenesisChanged`](crate::ContextExtensionRefusal::GenesisChanged)
+/// naming the first changed field.
 pub(crate) fn check_genesis_extension(
     current: &Extensions<GroupContext>,
     proposed: &Extensions<GroupContext>,
@@ -515,10 +518,10 @@ pub(crate) fn check_genesis_extension(
         return Ok(());
     };
     let proposed = crate::context_extension::extract_context_params(proposed)?
-        .ok_or(MlsError::ContextExtensionRemoved)?;
+        .ok_or(crate::ContextExtensionRefusal::Removed)?;
     current
         .verify_genesis_fields_unchanged(&proposed)
-        .map_err(MlsError::GenesisExtensionChanged)
+        .map_err(|e| crate::ContextExtensionRefusal::GenesisChanged(e).into())
 }
 
 /// Rule 11's `RequiredCapabilities` and rule-set sentence (`05-contexts.md`
@@ -529,8 +532,9 @@ pub(crate) fn check_genesis_extension(
 ///
 /// # Errors
 ///
-/// [`MlsError::GroupContextExtensionsRefused`] with the capability check's
-/// error.
+/// [`MlsError::ContextExtensionRefused`] with
+/// [`ContextExtensionRefusal::GroupContextExtensions`](crate::ContextExtensionRefusal::GroupContextExtensions)
+/// holding the capability check's error.
 pub(crate) fn check_changed_group_context(
     current: &Extensions<GroupContext>,
     proposed: &Extensions<GroupContext>,
@@ -540,7 +544,7 @@ pub(crate) fn check_changed_group_context(
     }
     crate::capability_checks::check_group_context_extensions(current, proposed)
         .map(|_| ())
-        .map_err(MlsError::GroupContextExtensionsRefused)
+        .map_err(|e| crate::ContextExtensionRefusal::GroupContextExtensions(e).into())
 }
 
 #[cfg(test)]

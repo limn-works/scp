@@ -801,6 +801,16 @@ pub const CTX_2153: &str = "SCP-CTX-2153";
 ///
 /// Maps from `ContextError::ContextExtensionRemoved`.
 pub const CTX_2154: &str = "SCP-CTX-2154";
+/// A received Commit's `0xFF02` extension does not decode (spec 05 §5.13.3
+/// rules 1 and 11).
+///
+/// Maps from `ContextError::CommitContextExtensionUndecodable`.
+pub const CTX_2155: &str = "SCP-CTX-2155";
+/// A received Commit changes the group's `RequiredCapabilities` or leaves no
+/// context extension type of a known rule set (spec 05 §5.13.3 rule 11).
+///
+/// Maps from `ContextError::GroupContextExtensionsRefused`.
+pub const CTX_2156: &str = "SCP-CTX-2156";
 /// Media context error.
 pub const CTX_2500: &str = "SCP-CTX-2500";
 /// Media context key export error.

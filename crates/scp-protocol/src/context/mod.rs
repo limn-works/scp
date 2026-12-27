@@ -115,9 +115,9 @@ pub use governance::{
 #[cfg(any(test, feature = "testing"))]
 pub use governance::{GovernanceEngineRawKey, sign_vote};
 pub use group_context_extension::{
-    CREATION_TIMESTAMP_FUTURE_BOUND_SECS, LoadedContextState, MAX_CREATION_TIMESTAMP_SECS,
-    MAX_TTL_SECS, SCP_CONTEXT_EXTENSION_TYPE_ID, ScpContextBindingError, ScpContextExtension,
-    ScpContextGenesis, verify_state,
+    CREATION_TIMESTAMP_FUTURE_BOUND_SECS, GroupContextRefusal, LoadedContextState,
+    MAX_CREATION_TIMESTAMP_SECS, MAX_TTL_SECS, SCP_CONTEXT_EXTENSION_TYPE_ID,
+    ScpContextBindingError, ScpContextExtension, ScpContextGenesis, StateOrigin, verify_state,
 };
 pub use host_assignment::{
     AnchoredAssignment, AssignmentInForce, AssignmentKeyField, AssignmentList, AssignmentListError,
@@ -499,6 +499,19 @@ pub enum ContextError {
     /// 11).
     #[error("the Commit removes the 0xFF02 extension from the group context")]
     ContextExtensionRemoved,
+
+    /// A received Commit's `GroupContextExtensions` proposal carries, or
+    /// replaces, a `0xFF02` extension that does not decode, so the member
+    /// does not merge it (spec 05 §5.13.3 rules 1 and 11).
+    #[error("the Commit's 0xFF02 extension does not decode: {0}")]
+    CommitContextExtensionUndecodable(group_context_extension::ScpContextBindingError),
+
+    /// A received Commit's `GroupContextExtensions` proposal changes the
+    /// group's `RequiredCapabilities` or leaves no context extension type of
+    /// a known rule set, so the member does not merge it (spec 05 §5.13.3
+    /// rule 11).
+    #[error("the Commit's group context extensions are refused: {0}")]
+    GroupContextExtensionsRefused(group_context_extension::GroupContextRefusal),
 
     /// An operation was attempted that requires the context to be in the
     /// `Active` state, but the context is in a different state.

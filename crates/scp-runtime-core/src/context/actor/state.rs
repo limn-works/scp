@@ -2189,16 +2189,21 @@ pub struct RotationPreimage {
     pending_distributions: Vec<PendingDistribution>,
 }
 
-/// A received MLS message's refusal as a [`ContextError`]: the two rule 11
-/// refusals of a Commit that rewrites the `0xFF02` genesis facts (spec 05
-/// §5.13.3) keep their type, and every other MLS failure is
-/// [`ContextError::CryptoFailed`].
+/// A received MLS message's refusal as a [`ContextError`]: every rule 11
+/// refusal of a Commit's `GroupContextExtensions` proposal (spec 05
+/// §5.13.3) keeps its type through an exhaustive match, and every other MLS
+/// failure is [`ContextError::CryptoFailed`].
 fn received_mls_refusal(e: scp_mls::MlsError) -> ContextError {
+    use scp_mls::ContextExtensionRefusal as Refusal;
     match e {
-        scp_mls::MlsError::GenesisExtensionChanged(reason) => {
-            ContextError::GenesisExtensionChanged(reason)
-        }
-        scp_mls::MlsError::ContextExtensionRemoved => ContextError::ContextExtensionRemoved,
+        scp_mls::MlsError::ContextExtensionRefused(refusal) => match refusal {
+            Refusal::Undecodable(reason) => ContextError::CommitContextExtensionUndecodable(reason),
+            Refusal::GenesisChanged(reason) => ContextError::GenesisExtensionChanged(reason),
+            Refusal::Removed => ContextError::ContextExtensionRemoved,
+            Refusal::GroupContextExtensions(reason) => {
+                ContextError::GroupContextExtensionsRefused(reason)
+            }
+        },
         other => ContextError::CryptoFailed(other.to_string()),
     }
 }
@@ -2425,9 +2430,11 @@ impl ContextCryptoState {
     ///
     /// # Errors
     ///
-    /// [`ContextError::GenesisExtensionChanged`] or
-    /// [`ContextError::ContextExtensionRemoved`] for a Commit that rewrites
-    /// the `0xFF02` genesis facts (spec 05 §5.13.3 rule 11);
+    /// [`ContextError::GenesisExtensionChanged`],
+    /// [`ContextError::ContextExtensionRemoved`],
+    /// [`ContextError::CommitContextExtensionUndecodable`] or
+    /// [`ContextError::GroupContextExtensionsRefused`] for a Commit whose
+    /// `GroupContextExtensions` proposal breaks spec 05 §5.13.3 rule 11;
     /// [`ContextError::CryptoFailed`] on a `context_id_str` resolution
     /// mismatch, or any other MLS / sender-key / decode failure.
     pub fn open(

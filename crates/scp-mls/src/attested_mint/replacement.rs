@@ -205,10 +205,7 @@ where
 ///   Commit, or the pending Commit has no `UpdatePath`.
 /// - [`MlsError::InvalidSigner`] with [`SignerDefect::LeafKeyMismatch`] if
 ///   the group holds no key pair for the `UpdatePath` leaf's key.
-/// - [`MlsError::ContextExtensionRemoved`],
-///   [`MlsError::ContextExtensionUndecodable`],
-///   [`MlsError::GenesisExtensionChanged`] or
-///   [`MlsError::GroupContextExtensionsRefused`] if the pending Commit's
+/// - [`MlsError::ContextExtensionRefused`] if the pending Commit's
 ///   group context breaks `05-contexts.md` §5.13.3 rule 11; the group keeps
 ///   its epoch.
 /// - [`MlsError::MergePendingCommitFailed`] if `openmls` fails the merge.

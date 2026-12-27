@@ -1747,9 +1747,9 @@ mod tests {
     /// Spec §5.13.3 "TTL and promotion policy" and "Context mode": the
     /// creator's `0xFF02` extension commits the `ttl` in whole seconds, or
     /// null, the promotion policy as 1 or 0, and `context_mode` 0 for an
-    /// encrypted context, and a Commit whose `GroupContextExtensions`
-    /// proposal changes only `key_positions_hash`, a field Commits update,
-    /// leaves the TTL and the promotion policy as they were.
+    /// encrypted context. The shipped committer's Commit that moves
+    /// `key_positions_hash` keeps both (`scp-mls`
+    /// `a_key_position_commit_keeps_ttl_secs_and_promotion_policy`).
     #[tokio::test]
     async fn created_context_commits_ttl_and_promotion() {
         use scp_protocol::context::PromotionPolicy;
@@ -1776,47 +1776,19 @@ mod tests {
                 ..ceilinged_params()
             };
             let (result, _provider, _id_bytes) = create_with(seed, params, 1_700_000_123).await;
-            let mut owned = result
+            let owned = result
                 .expect("create_context succeeds")
                 .expect("an encrypted context births an MLS group");
-            let before = owned
+            let committed = owned
                 .mls_group
                 .group_context_extension()
                 .expect("the extension reads")
                 .expect("the group carries the 0xFF02 extension");
-            let json =
-                String::from_utf8(before.to_canonical_bytes().expect("JCS")).expect("JCS is UTF-8");
+            let json = String::from_utf8(committed.to_canonical_bytes().expect("JCS"))
+                .expect("JCS is UTF-8");
             assert!(json.contains(ttl_member), "{json}");
             assert!(json.contains(policy_member), "{json}");
             assert!(json.contains("\"context_mode\":0"), "{json}");
-
-            let proposed = scp_protocol::context::ScpContextExtension {
-                key_positions_hash: [0x42; 32],
-                ..before.clone()
-            };
-            assert_ne!(proposed.key_positions_hash, before.key_positions_hash);
-            scp_mls::group::hostile_group_context_extensions_commit(
-                &mut owned.mls_group,
-                Some(proposed.to_canonical_bytes().expect("JCS")),
-                &scp_mls::GovernanceLeafBlockInput::empty("ctx:ttl-promotion"),
-            )
-            .expect("the creator commits the GroupContextExtensions proposal");
-            let after = owned
-                .mls_group
-                .group_context_extension()
-                .expect("the extension reads")
-                .expect("the group still carries the 0xFF02 extension");
-            assert_eq!(
-                owned.mls_group.epoch().expect("epoch"),
-                1,
-                "the Commit merged"
-            );
-            assert_eq!(
-                after.key_positions_hash, proposed.key_positions_hash,
-                "the GroupContextExtensions proposal took effect"
-            );
-            assert_eq!(after.ttl_secs, before.ttl_secs);
-            assert_eq!(after.promotion_policy, before.promotion_policy);
         }
     }
 

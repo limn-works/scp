@@ -185,6 +185,9 @@ pub struct PresentedContext<'a> {
     /// The governed `ttl` carried beside `c`; a present value equals the
     /// committed `ttl_secs` (rule 10).
     pub governed_ttl: Option<std::time::Duration>,
+    /// Where the presented state came from: another party's bundle or
+    /// snapshot, or the member's own sealed store (rule 10).
+    pub origin: scp_protocol::context::StateOrigin,
 }
 
 impl VerifiedRestoredCrypto {
@@ -474,7 +477,9 @@ pub(in crate::context) fn verify_scp_context_binding(
     let ext = match read {
         Ok(Some(ext)) => ext,
         Ok(None) => return Err(refused(Binding::ExtensionAbsent)),
-        Err(scp_mls::MlsError::ContextExtensionUndecodable(reason)) => {
+        Err(scp_mls::MlsError::ContextExtensionRefused(
+            scp_mls::ContextExtensionRefusal::Undecodable(reason),
+        )) => {
             return Err(refused(reason));
         }
         Err(e) => {
@@ -488,7 +493,7 @@ pub(in crate::context) fn verify_scp_context_binding(
         &scp_did::DID::from(presented.creator_did.to_owned()),
         presented.params,
     )
-    .and_then(|()| ext.verify_governed_ttl(presented.governed_ttl))
+    .and_then(|()| ext.verify_governed_ttl(presented.governed_ttl, presented.origin))
     .map_err(refused)?;
     let t0 = ext
         .committed_creation_timestamp(now_secs)

@@ -1915,7 +1915,7 @@ fn ttl_promotion_and_genesis_fields_are_written_and_checked() {
     );
     assert!(
         binding.contains(".verify_against(")
-            && binding.contains(".verify_governed_ttl(presented.governed_ttl)"),
+            && binding.contains(".verify_governed_ttl(presented.governed_ttl,presented.origin)"),
         "the shared binding check must run rules 2-6, 8 and 10 and the governed ttl check"
     );
     let welcome = compact_body(SUPERVISOR_SRC, "spawn_actor_from_welcome");
@@ -1925,20 +1925,24 @@ fn ttl_promotion_and_genesis_fields_are_written_and_checked() {
             "crate::context::restored_crypto::verify_scp_context_binding"
         )
         .is_some_and(|args| args.contains("params:genesis.params(),")
-            && args.contains("governed_ttl:governed.ttl,")),
-        "spawn_actor_from_welcome must check c and the bundle's governed ttl"
+            && args.contains("governed_ttl:governed.ttl,")
+            && args.contains("origin:scp_protocol::context::StateOrigin::Received,")),
+        "spawn_actor_from_welcome must check c and the bundle's governed ttl as received state"
     );
-    for (entry, snapshot) in [
-        ("import_context", "export.snapshot"),
-        ("restore_context", "ctx_snapshot"),
+    for (entry, snapshot, origin) in [
+        ("import_context", "export.snapshot", "Received"),
+        ("restore_context", "ctx_snapshot", "OwnSealedStore"),
     ] {
         let body = compact_body(MANAGER_SRC, entry);
         assert!(
-            call_args(&body, "VerifiedRestoredCrypto::verify_scp_context_binding")
-                .is_some_and(|args| args
-                    .contains(&format!("params:{snapshot}.context_params.params(),"))
-                    && args.contains(&format!("governed_ttl:{snapshot}.governed_params.ttl,"))),
-            "lifecycle_helpers::{entry} must check the snapshot's c and governed ttl"
+            call_args(&body, "VerifiedRestoredCrypto::verify_scp_context_binding").is_some_and(
+                |args| args.contains(&format!("params:{snapshot}.context_params.params(),"))
+                    && args.contains(&format!("governed_ttl:{snapshot}.governed_params.ttl,"))
+                    && args.contains(&format!(
+                        "origin:scp_protocol::context::StateOrigin::{origin},"
+                    ))
+            ),
+            "lifecycle_helpers::{entry} must check the snapshot's c and governed ttl as {origin} state"
         );
     }
 

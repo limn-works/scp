@@ -115,7 +115,7 @@ pub use convergent_timestamp::{
 };
 pub use credential::ScpCredential;
 pub use encrypt::{DecryptedContent, InboundChange};
-pub use error::{GovernanceLeafBlockError, MlsError, SignerDefect};
+pub use error::{ContextExtensionRefusal, GovernanceLeafBlockError, MlsError, SignerDefect};
 pub use governance_leaf_block::{
     BlockKey, GovernanceLeafBlockInput, MAX_GOVERNANCE_LEAF_BODY_LEN, StagedGovernanceCommit,
     open_block, receive_commit, seal_block,

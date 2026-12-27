@@ -17434,6 +17434,7 @@ impl Supervisor {
                             // `ttl_secs`.
                             params: genesis.params(),
                             governed_ttl: governed.ttl,
+                            origin: scp_protocol::context::StateOrigin::Received,
                         },
                         deps.clock.now_secs(),
                         None,

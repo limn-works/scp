@@ -1532,6 +1532,8 @@ pub const fn delivery_reached_verdict(error: &ContextError) -> bool {
         | ContextError::ContextBindingRefused { .. }
         | ContextError::GenesisExtensionChanged(_)
         | ContextError::ContextExtensionRemoved
+        | ContextError::CommitContextExtensionUndecodable(_)
+        | ContextError::GroupContextExtensionsRefused(_)
         | ContextError::ContextNotActive
         | ContextError::ContextClosed
         | ContextError::ContextExpired

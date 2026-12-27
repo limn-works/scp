@@ -99,6 +99,8 @@ pub fn classify_context_error(e: &ContextError) -> ContextErrorClass<'_> {
         ContextError::ContextBindingRefused { .. } => K::Context(codes::CTX_2152),
         ContextError::GenesisExtensionChanged(_) => K::Context(codes::CTX_2153),
         ContextError::ContextExtensionRemoved => K::Context(codes::CTX_2154),
+        ContextError::CommitContextExtensionUndecodable(_) => K::Context(codes::CTX_2155),
+        ContextError::GroupContextExtensionsRefused(_) => K::Context(codes::CTX_2156),
         ContextError::PermissionDenied(msg) => K::PermissionDenied(msg),
         ContextError::Outlet(surface) => K::Outlet(&surface.code),
         // The reserve-gate carrier renders no lifecycle state (it runs before
@@ -258,6 +260,26 @@ mod tests {
                 codes::CTX_2153,
             ),
             (ContextError::ContextExtensionRemoved, codes::CTX_2154),
+            (
+                ContextError::CommitContextExtensionUndecodable(
+                    scp_protocol::context::ScpContextBindingError::DeserializationFailed(
+                        "not canonical json".to_owned(),
+                    ),
+                ),
+                codes::CTX_2155,
+            ),
+            (
+                ContextError::GroupContextExtensionsRefused(
+                    scp_protocol::context::GroupContextRefusal::RequiredCapabilitiesChanged,
+                ),
+                codes::CTX_2156,
+            ),
+            (
+                ContextError::GroupContextExtensionsRefused(
+                    scp_protocol::context::GroupContextRefusal::NoKnownRuleSet,
+                ),
+                codes::CTX_2156,
+            ),
         ] {
             assert!(
                 matches!(

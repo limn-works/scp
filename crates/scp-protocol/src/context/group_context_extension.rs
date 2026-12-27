@@ -363,16 +363,24 @@ pub struct ScpContextExtension {
     /// changes; decode refuses any other value.
     pub promotion_policy: u8,
     /// `SHA-256(JCS(governance_policy))` — commits the governance model.
+    /// Written as 64 lowercase hexadecimal characters (§5.13.3
+    /// "Serialization").
+    #[serde(with = "crate::serde_util::lower_hex_32")]
     pub governance_policy_hash: [u8; 32],
     /// Ceiling mutability policy: `0` = Immutable, `1` = Governed
     /// (matches [`CeilingPolicy`] discriminants).
     pub ceiling_policy: u8,
-    /// `SHA-256(JCS(capability_ceiling))` — commits the capability ceiling.
+    /// `SHA-256` of `capability_ceiling`'s RFC 8785 form — commits the
+    /// capability ceiling. Written as 64 lowercase hexadecimal characters
+    /// (§5.13.3 "Serialization").
+    #[serde(with = "crate::serde_util::lower_hex_32")]
     pub ceiling_hash: [u8; 32],
     /// Parent context IDs, sorted lexicographically. Empty for root contexts.
     pub parent_context_ids: Vec<ContextId>,
     /// `SHA-256(JCS(parent_governance_configs))` — commits the parent lineage's
-    /// governance configuration. `None` for root contexts.
+    /// governance configuration. `None` for root contexts. Written as `null`,
+    /// or as 64 lowercase hexadecimal characters (§5.13.3 "Serialization").
+    #[serde(with = "crate::serde_util::option_lower_hex_32")]
     pub parent_governance_hash: Option<[u8; 32]>,
     /// [`KeyPositions::hash`]: the SHA-256 of the RFC 8785 form of the
     /// group's recorded key positions (spec §5.13.3 "Key positions", rules 11
@@ -814,10 +822,13 @@ impl ScpContextExtension {
     }
 
     /// Rule 10 for a governed `ttl` a bundle or a snapshot carries beside
-    /// `c`: a present value equals `ttl_secs`, and an absent one while
-    /// `ttl_secs` is present is refused, so every `ttl` a member installs is
-    /// `ttl_secs`. An absent governed `ttl` is the state a promotion leaves
-    /// (§5.10), which no context whose `promotion_policy` is 0 reaches.
+    /// `c`: a present value equals `ttl_secs`. An absent one while `ttl_secs`
+    /// is present is the state a promotion leaves (§5.10), which no context
+    /// whose `promotion_policy` is 0 reaches, so there it is refused. In a
+    /// context whose `promotion_policy` is 1, `origin` decides: state received
+    /// from another party is refused, because the receiver cannot learn from
+    /// it whether the promotion happened, and the member's own sealed state,
+    /// its record of the promotion it executed, is accepted.
     ///
     /// # Errors
     ///
@@ -825,19 +836,24 @@ impl ScpContextExtension {
     /// and differs from `ttl_secs`, or is absent while `ttl_secs` is present
     /// and `promotion_policy` is 0;
     /// [`ScpContextBindingError::PromotionUnverified`] when it is absent while
-    /// `ttl_secs` is present and `promotion_policy` is 1; or the error of
-    /// [`Self::ttl_secs_of`].
+    /// `ttl_secs` is present, `promotion_policy` is 1 and `origin` is
+    /// [`StateOrigin::Received`]; or the error of [`Self::ttl_secs_of`].
     pub fn verify_governed_ttl(
         &self,
         governed_ttl: Option<Duration>,
+        origin: StateOrigin,
     ) -> Result<(), ScpContextBindingError> {
         let governed = Self::ttl_secs_of(governed_ttl)?;
         match (governed, self.ttl_secs) {
-            (None, Some(ttl_secs)) if self.promotion_policy == 1 => {
-                // Stub — see RCTX-017: a promoted context is accepted on the
-                // promotion record rule 13's `governance_state_hash` commits.
-                Err(ScpContextBindingError::PromotionUnverified { ttl_secs })
-            }
+            (None, Some(ttl_secs)) if self.promotion_policy == 1 => match origin {
+                // Stub — see RCTX-017: both arms become the comparison with
+                // the promotion record rule 13's `governance_state_hash`
+                // commits.
+                StateOrigin::Received => {
+                    Err(ScpContextBindingError::PromotionUnverified { ttl_secs })
+                }
+                StateOrigin::OwnSealedStore => Ok(()),
+            },
             (governed, committed) if governed != committed => {
                 Err(ScpContextBindingError::TtlMismatch {
                     extension: committed,
@@ -929,6 +945,35 @@ impl ScpContextExtension {
 // The §5.13.3 state check
 // ---------------------------------------------------------------------------
 
+/// Why a `GroupContextExtensions` proposal fails spec 05 §5.13.3 rule 11.
+///
+/// It covers rule 11's `RequiredCapabilities` sentence and its rule-set
+/// sentence ("The type names the rule set"), against the group context the
+/// proposal replaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum GroupContextRefusal {
+    /// The proposal changes, adds or drops the group's
+    /// `RequiredCapabilities` extension.
+    #[error("the proposal changes RequiredCapabilities")]
+    RequiredCapabilitiesChanged,
+    /// The group context carries no context extension type of a known rule
+    /// set.
+    #[error("the group context carries no context extension type of a known rule set")]
+    NoKnownRuleSet,
+}
+
+/// Where the state a member checks against its group's `0xFF02` extension
+/// came from (spec 05 §5.13.3 rule 10). A required argument of every rule 10
+/// check, so no caller chooses by omission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateOrigin {
+    /// The member's own sealed store: its restore and an actor respawn.
+    OwnSealedStore,
+    /// Another party: a Welcome join's invitation bundle or an imported
+    /// snapshot.
+    Received,
+}
+
 /// The state a running context in `Import` or `Resume` mode, or a restarted
 /// member client, loads and checks against its group's `0xFF02` extension
 /// (spec §5.13.3 rules 2, 3, 4 and 8).
@@ -947,6 +992,8 @@ pub struct LoadedContextState<'a> {
     /// The governed `ttl` the state carries beside its genesis parameters
     /// (rule 10).
     pub governed_ttl: Option<Duration>,
+    /// Where the state came from (rule 10).
+    pub origin: StateOrigin,
 }
 
 /// The spec §5.13.3 state check of a running context in `Import` or `Resume`
@@ -996,7 +1043,7 @@ pub fn verify_state(
         });
     }
     extension.verify_genesis_facts(genesis.params())?;
-    extension.verify_governed_ttl(loaded.governed_ttl)?;
+    extension.verify_governed_ttl(loaded.governed_ttl, loaded.origin)?;
     extension.verify_policy_hashes(loaded.governance, loaded.capability_ceiling)?;
     Ok(extension)
 }
@@ -1128,22 +1175,20 @@ mod tests {
         let bytes = ext.to_canonical_bytes().unwrap();
         let json = String::from_utf8(bytes.clone()).unwrap();
 
-        // JCS sorts object keys by Unicode code point. The three older hash
-        // fields serialize as JSON arrays of decimal numbers;
-        // `key_positions_hash` serializes as 64 lowercase hex characters;
+        // JCS sorts object keys by Unicode code point. Every 32-byte hash
+        // serializes as 64 lowercase hex characters, and an absent
+        // `parent_governance_hash` as `null` (§5.13.3 "Serialization");
         // `creator_did` (a `DID`) serializes as a JSON string (its
         // `#[serde(transparent)]` inner `String`).
         let expected = concat!(
             "{",
-            "\"ceiling_hash\":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,",
-            "34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34],",
+            "\"ceiling_hash\":\"2222222222222222222222222222222222222222222222222222222222222222\",",
             "\"ceiling_policy\":0,",
             "\"context_id\":\"ctx:root\",",
             "\"context_mode\":0,",
             "\"creation_timestamp_secs\":1700000000,",
             "\"creator_did\":\"did:example:root-creator\",",
-            "\"governance_policy_hash\":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,",
-            "17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],",
+            "\"governance_policy_hash\":\"1111111111111111111111111111111111111111111111111111111111111111\",",
             "\"key_positions_hash\":\"6666666666666666666666666666666666666666666666666666666666666666\",",
             "\"parent_context_ids\":[],",
             "\"parent_governance_hash\":null,",
@@ -1160,7 +1205,7 @@ mod tests {
             hex::encode(h.finalize())
         };
         assert_eq!(
-            digest, "5d8355ff0928ce03344731f72585e69e498be8b8f4fcab5b7243b5a1b4cf1829",
+            digest, "1797f62cc8ed78ce1f62b78c9b2aa11cb88c2c28c1f7de9b701702a1e5ca841b",
             "root canonical-bytes SHA-256 KAT"
         );
     }
@@ -1173,19 +1218,16 @@ mod tests {
 
         let expected = concat!(
             "{",
-            "\"ceiling_hash\":[68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,",
-            "68,68,68,68,68,68,68,68,68,68,68,68,68,68,68,68],",
+            "\"ceiling_hash\":\"4444444444444444444444444444444444444444444444444444444444444444\",",
             "\"ceiling_policy\":1,",
             "\"context_id\":\"ctx:child\",",
             "\"context_mode\":1,",
             "\"creation_timestamp_secs\":1700000001,",
             "\"creator_did\":\"did:example:child-creator\",",
-            "\"governance_policy_hash\":[51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,",
-            "51,51,51,51,51,51,51,51,51,51,51,51,51,51,51,51],",
+            "\"governance_policy_hash\":\"3333333333333333333333333333333333333333333333333333333333333333\",",
             "\"key_positions_hash\":\"7777777777777777777777777777777777777777777777777777777777777777\",",
             "\"parent_context_ids\":[\"ctx:a\",\"ctx:b\"],",
-            "\"parent_governance_hash\":[85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,",
-            "85,85,85,85,85,85,85,85,85,85,85,85,85,85,85,85],",
+            "\"parent_governance_hash\":\"5555555555555555555555555555555555555555555555555555555555555555\",",
             "\"promotion_policy\":0,",
             "\"ttl_secs\":null",
             "}"
@@ -1256,6 +1298,128 @@ mod tests {
         let mut expected = root_fixture();
         expected.key_positions_hash[31] = 0x6a;
         assert_eq!(with(Some(serde_json::json!(lower))), Ok(expected));
+    }
+
+    /// `governance_policy_hash`, `ceiling_hash` and `parent_governance_hash`
+    /// decode only from 64 lowercase hexadecimal characters, the last also
+    /// from `null` (§5.13.3 "Serialization"): an array, upper case, a short
+    /// string, or an omitted member is refused.
+    #[test]
+    fn the_policy_hashes_decode_only_from_lowercase_hex() {
+        let child = child_fixture();
+        let written = serde_json::to_value(&child).unwrap();
+        let with = |member: &str, value: Option<serde_json::Value>| {
+            let mut json = written.clone();
+            let object = json.as_object_mut().unwrap();
+            match value {
+                Some(value) => object.insert(member.to_owned(), value),
+                None => object.remove(member),
+            };
+            ScpContextExtension::from_canonical_bytes(
+                &crate::jcs::to_vec(&json, crate::jcs::IntegerBound::Safe).unwrap(),
+            )
+        };
+        for (member, byte) in [
+            ("governance_policy_hash", 0x33_u8),
+            ("ceiling_hash", 0x44),
+            ("parent_governance_hash", 0x55),
+        ] {
+            assert_eq!(
+                written[member],
+                serde_json::json!(hex::encode([byte; 32])),
+                "{member} is written as lowercase hex"
+            );
+            for value in [
+                None,
+                Some(serde_json::json!(vec![byte; 32])),
+                Some(serde_json::json!(hex::encode_upper([byte; 32]))),
+                Some(serde_json::json!(hex::encode([byte; 31]))),
+            ] {
+                let shown = format!("{member} = {value:?}");
+                assert!(
+                    matches!(
+                        with(member, value),
+                        Err(ScpContextBindingError::DeserializationFailed(_))
+                    ),
+                    "{shown} must be refused"
+                );
+            }
+        }
+        for member in ["governance_policy_hash", "ceiling_hash"] {
+            assert!(
+                matches!(
+                    with(member, Some(serde_json::Value::Null)),
+                    Err(ScpContextBindingError::DeserializationFailed(_))
+                ),
+                "{member} = null must be refused"
+            );
+        }
+        let root = root_fixture();
+        let root_json = serde_json::to_value(&root).unwrap();
+        assert_eq!(root_json["parent_governance_hash"], serde_json::Value::Null);
+        assert_eq!(
+            ScpContextExtension::from_canonical_bytes(&root.to_canonical_bytes().unwrap()),
+            Ok(root)
+        );
+    }
+
+    /// Spec 25 Vector 111's epoch-1 `0xFF02` extension, read for the members
+    /// this extension holds, decodes, and the decoded extension writes those
+    /// members byte for byte as the vector prints them: every 32-byte hash as
+    /// lowercase hexadecimal and the absent `parent_governance_hash` as
+    /// `null` (§5.13.3 "Serialization").
+    #[test]
+    fn the_vector_111_extension_members_decode_and_write_back() {
+        const SPEC_25: &str = include_str!("../../../../.docs/specs/25-test-vectors.md");
+        const HEADER: &str = "in RFC 8785 form (1297 bytes):\n\n```\n";
+        let start = SPEC_25
+            .find(HEADER)
+            .expect("Vector 111 prints the extension")
+            + HEADER.len();
+        let block = &SPEC_25[start..];
+        let printed: String = block
+            .lines()
+            .map_while(|line| line.strip_prefix("  "))
+            .collect();
+        let digest_line = block
+            .lines()
+            .find_map(|line| line.strip_prefix("SHA-256: 0x"))
+            .expect("the extension's SHA-256");
+        assert_eq!(printed.len(), 1297, "the block holds the whole extension");
+        assert_eq!(
+            hex::encode(Sha256::digest(printed.as_bytes())),
+            digest_line,
+            "the block read is the extension the vector hashes"
+        );
+        let vector: serde_json::Value = serde_json::from_str(&printed).unwrap();
+        let members = serde_json::to_value(root_fixture()).unwrap();
+        let subset: serde_json::Map<String, serde_json::Value> = members
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|member| (member.clone(), vector[member.as_str()].clone()))
+            .collect();
+        let subset_bytes = crate::jcs::to_vec(
+            &serde_json::Value::Object(subset),
+            crate::jcs::IntegerBound::Safe,
+        )
+        .unwrap();
+        let decoded = ScpContextExtension::from_canonical_bytes(&subset_bytes).unwrap();
+        let hash = |member: &str| -> [u8; 32] {
+            hex::decode(vector[member].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        assert_eq!(
+            decoded.governance_policy_hash,
+            hash("governance_policy_hash")
+        );
+        assert_eq!(decoded.ceiling_hash, hash("ceiling_hash"));
+        assert_eq!(decoded.key_positions_hash, hash("key_positions_hash"));
+        assert_eq!(decoded.parent_governance_hash, None);
+        assert_eq!(decoded.ttl_secs, Some(3600));
+        assert_eq!(decoded.to_canonical_bytes().unwrap(), subset_bytes);
     }
 
     /// Bytes that decode to an extension but are not its RFC 8785 form are
@@ -2317,50 +2481,67 @@ mod tests {
         );
     }
 
-    /// Rule 10: a governed `ttl` that is absent (promoted) or equal to
-    /// `ttl_secs` passes; one that differs, or that is present while
-    /// `ttl_secs` is none, is refused.
+    /// Rule 10: a governed `ttl` equal to `ttl_secs` passes from either
+    /// origin; one that differs, or that is present while `ttl_secs` is none,
+    /// is refused from either origin; an absent one while `ttl_secs` is
+    /// present is refused under `NoPromotion` from either origin, and under
+    /// `Promotable` is refused when received and accepted from the member's
+    /// own sealed store.
     #[test]
-    fn verify_governed_ttl_reads_the_committed_ttl() {
+    fn verify_governed_ttl_reads_the_committed_ttl_and_the_origin() {
         let ext = extension_for(
             &ttl_params(Some(3600), PromotionPolicy::Promotable),
             "ctx:r",
         );
         assert_eq!(
-            ext.verify_governed_ttl(None),
+            ext.verify_governed_ttl(None, StateOrigin::Received),
             Err(ScpContextBindingError::PromotionUnverified { ttl_secs: 3600 })
         );
         assert_eq!(
-            ext.verify_governed_ttl(Some(Duration::from_secs(3600))),
+            ext.verify_governed_ttl(None, StateOrigin::OwnSealedStore),
             Ok(())
         );
         let unpromotable = extension_for(
             &ttl_params(Some(3600), PromotionPolicy::NoPromotion),
             "ctx:r",
         );
-        assert_eq!(
-            unpromotable.verify_governed_ttl(None),
-            Err(ScpContextBindingError::TtlMismatch {
-                extension: Some(3600),
-                params: None
-            })
-        );
-        assert_eq!(
-            ext.verify_governed_ttl(Some(Duration::from_secs(7200))),
-            Err(ScpContextBindingError::TtlMismatch {
-                extension: Some(3600),
-                params: Some(7200)
-            })
-        );
         let no_ttl = extension_for(&ttl_params(None, PromotionPolicy::NoPromotion), "ctx:r");
-        assert_eq!(no_ttl.verify_governed_ttl(None), Ok(()));
-        assert_eq!(
-            no_ttl.verify_governed_ttl(Some(Duration::from_secs(3600))),
-            Err(ScpContextBindingError::TtlMismatch {
-                extension: None,
-                params: Some(3600)
-            })
-        );
+        for origin in [StateOrigin::Received, StateOrigin::OwnSealedStore] {
+            assert_eq!(
+                ext.verify_governed_ttl(Some(Duration::from_secs(3600)), origin),
+                Ok(()),
+                "{origin:?}"
+            );
+            assert_eq!(
+                unpromotable.verify_governed_ttl(None, origin),
+                Err(ScpContextBindingError::TtlMismatch {
+                    extension: Some(3600),
+                    params: None
+                }),
+                "{origin:?}"
+            );
+            assert_eq!(
+                ext.verify_governed_ttl(Some(Duration::from_secs(7200)), origin),
+                Err(ScpContextBindingError::TtlMismatch {
+                    extension: Some(3600),
+                    params: Some(7200)
+                }),
+                "{origin:?}"
+            );
+            assert_eq!(
+                no_ttl.verify_governed_ttl(None, origin),
+                Ok(()),
+                "{origin:?}"
+            );
+            assert_eq!(
+                no_ttl.verify_governed_ttl(Some(Duration::from_secs(3600)), origin),
+                Err(ScpContextBindingError::TtlMismatch {
+                    extension: None,
+                    params: Some(3600)
+                }),
+                "{origin:?}"
+            );
+        }
     }
 
     /// Rule 11, genesis half: each genesis field a proposal changes is named;
@@ -2516,10 +2697,12 @@ mod tests {
             governance,
             ceiling,
             genesis.ttl,
+            StateOrigin::Received,
         )
     }
 
-    /// [`check_state`] with a loaded governed `ttl` of `governed_ttl`.
+    /// [`check_state`] with a loaded governed `ttl` of `governed_ttl` from
+    /// `origin`.
     fn check_state_governed(
         genesis: &ContextParams,
         recorded: &ContextParams,
@@ -2527,6 +2710,7 @@ mod tests {
         governance: &GovernanceModelConfig,
         ceiling: &CapabilityCeiling,
         governed_ttl: Option<Duration>,
+        origin: StateOrigin,
     ) -> Result<ScpContextExtension, ScpContextBindingError> {
         let held = GenesisParams::encode(genesis).unwrap();
         let record_hash = GenesisParams::encode(recorded).unwrap().params_hash();
@@ -2540,14 +2724,17 @@ mod tests {
                 governance,
                 capability_ceiling: ceiling,
                 governed_ttl,
+                origin,
             },
         )
     }
 
     /// Rule 10 in the state check: the loaded governed `ttl` equals the
-    /// committed `ttl_secs`; one that differs, and an absent one while
-    /// `ttl_secs` is present, are refused, with `TtlMismatch` under
-    /// `NoPromotion` and `PromotionUnverified` under `Promotable`.
+    /// committed `ttl_secs`; one that differs is refused; an absent one while
+    /// `ttl_secs` is present is refused with `TtlMismatch` under
+    /// `NoPromotion`, and under `Promotable` is refused with
+    /// `PromotionUnverified` when received and accepted from the member's own
+    /// sealed store.
     #[test]
     fn verify_state_compares_the_loaded_governed_ttl() {
         let governance = current_governance();
@@ -2558,35 +2745,42 @@ mod tests {
                 ..state_genesis_params()
             };
             let data = state_extension_data(&genesis, &governance, &ceiling);
-            let check = |governed_ttl| {
-                check_state_governed(
-                    &genesis,
-                    &genesis,
-                    &data,
-                    &governance,
-                    &ceiling,
-                    governed_ttl,
-                )
-            };
-            assert!(check(Some(Duration::from_secs(3600))).is_ok(), "{policy:?}");
-            assert_eq!(
-                check(Some(Duration::from_secs(7200))).err(),
-                Some(ScpContextBindingError::TtlMismatch {
-                    extension: Some(3600),
-                    params: Some(7200),
-                }),
-                "{policy:?}"
-            );
-            let absent = match policy {
-                PromotionPolicy::NoPromotion => ScpContextBindingError::TtlMismatch {
-                    extension: Some(3600),
-                    params: None,
-                },
-                PromotionPolicy::Promotable => {
-                    ScpContextBindingError::PromotionUnverified { ttl_secs: 3600 }
-                }
-            };
-            assert_eq!(check(None).err(), Some(absent), "{policy:?}");
+            for origin in [StateOrigin::Received, StateOrigin::OwnSealedStore] {
+                let check = |governed_ttl| {
+                    check_state_governed(
+                        &genesis,
+                        &genesis,
+                        &data,
+                        &governance,
+                        &ceiling,
+                        governed_ttl,
+                        origin,
+                    )
+                };
+                let case = format!("{policy:?} {origin:?}");
+                assert!(check(Some(Duration::from_secs(3600))).is_ok(), "{case}");
+                assert_eq!(
+                    check(Some(Duration::from_secs(7200))).err(),
+                    Some(ScpContextBindingError::TtlMismatch {
+                        extension: Some(3600),
+                        params: Some(7200),
+                    }),
+                    "{case}"
+                );
+                let absent = match (policy, origin) {
+                    (PromotionPolicy::NoPromotion, _) => {
+                        Some(ScpContextBindingError::TtlMismatch {
+                            extension: Some(3600),
+                            params: None,
+                        })
+                    }
+                    (PromotionPolicy::Promotable, StateOrigin::Received) => {
+                        Some(ScpContextBindingError::PromotionUnverified { ttl_secs: 3600 })
+                    }
+                    (PromotionPolicy::Promotable, StateOrigin::OwnSealedStore) => None,
+                };
+                assert_eq!(check(None).err(), absent, "{case}");
+            }
         }
     }
 

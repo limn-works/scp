@@ -2359,6 +2359,7 @@ fn verified_test_floors(
             creator_did: "",
             params: &scp_protocol::context::ContextParams::for_test(),
             governed_ttl: None,
+            origin: scp_protocol::context::StateOrigin::OwnSealedStore,
         },
         1_700_000_000,
         1_700_000_000,
@@ -3144,7 +3145,8 @@ async fn restore_active_with_no_ttl_remaining() {
 }
 
 /// H1/E2 (promote→re-expiry, REGRESSION GATE — prune-safe rewrite): restoring
-/// a PROMOTED context (`params.ttl == None`, the prune-immune promotion
+/// a PROMOTED context (genesis `ttl` present, governed `params.ttl == None`,
+/// the prune-immune promotion
 /// authority set by `execute_promote_context` per §5.10) must NOT re-arm a TTL
 /// timer — a promoted context is permanent. Crucially this must hold even with
 /// an EMPTY event log: the promotion signal lives in the snapshot params, not
@@ -3179,22 +3181,26 @@ async fn restore_promoted_context_does_not_re_expire() {
 
     let mut state = PerContextState::new_for_test_encrypted(ctx_id_bytes, T0, admin.clone());
     // Model a PROMOTED context exactly as `execute_promote_context` leaves it:
-    // `params.ttl == None` (TTL removed, §5.10) and scope `Full`. Deliberately
-    // leave a STALE non-`None` recorded deadline scalar (`T0 + STALE_TTL`) —
-    // the STRONGER case: even with a live-looking cached deadline, restore must
-    // derive `None` from the prune-immune `params.ttl == None` and NOT re-arm.
+    // a genesis `ttl` of `STALE_TTL` in a `Promotable` context, then
+    // `promote_params`, so the governed `ttl` is `None` (TTL removed, §5.10)
+    // and the scope `Full`. Deliberately leave a STALE non-`None` recorded
+    // deadline scalar (`T0 + STALE_TTL`) — the STRONGER case: even with a
+    // live-looking cached deadline and a genesis `ttl`, restore must derive
+    // `None` from the prune-immune governed `ttl == None` and NOT re-arm.
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_key.clone(),
         scp_protocol::context::GenesisParams::encode(
             &scp_protocol::context::params::ContextParams {
                 ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                ttl: None,
-                memory_scope: scp_protocol::context::params::MemoryScope::Full,
+                ttl: Some(std::time::Duration::from_secs(STALE_TTL)),
+                promotion_policy: scp_protocol::context::PromotionPolicy::Promotable,
+                memory_scope: scp_protocol::context::params::MemoryScope::Ephemeral,
                 ..scp_protocol::context::params::ContextParams::for_test()
             },
         )
         .expect("genesis c"),
     );
+    state.handle.promote_params();
     align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(T0 + STALE_TTL);
     state
@@ -8018,20 +8024,48 @@ async fn restore_refuses_an_absent_governed_ttl_under_no_promotion() {
     .await;
 }
 
-/// Rule 10 and rule 13: in a context whose `promotion_policy` is 1, a
-/// restore whose snapshot's governed `ttl` is absent while the group commits
-/// `ttl_secs` is refused with `PromotionUnverified` (RCTX-017 checks the
-/// committed promotion record).
+/// Rule 10: in a context whose `promotion_policy` is 1, a member's own
+/// restore of the state a `PromoteContext` leaves (governed `ttl` absent,
+/// scope `Full`) while the group commits `ttl_secs` is accepted: the actor
+/// runs, the context is `Active`, and no TTL deadline is armed. State
+/// received in that condition is refused (`import_refuses_an_absent_governed_
+/// ttl_under_promotable`, `welcome_join_refuses_an_absent_governed_ttl_under_
+/// promotable`).
 #[tokio::test]
-async fn restore_refuses_an_absent_governed_ttl_under_promotable() {
-    assert_restore_refuses_an_absent_governed_ttl(
+async fn restore_accepts_its_own_promoted_state_under_promotable() {
+    let (result, sup, contexts, context_id, _stored) = rule9_restore_edited(
         0xAB,
-        scp_protocol::context::PromotionPolicy::Promotable,
-        &scp_protocol::context::ScpContextBindingError::PromotionUnverified {
-            ttl_secs: RULE9_TTL_SECS,
+        &rule9_params_with(scp_protocol::context::PromotionPolicy::Promotable),
+        Some(CommittedT0::Value(RULE9_T0)),
+        RULE9_T0,
+        |snapshot| {
+            snapshot.governed_params.ttl = None;
+            snapshot.governed_params.memory_scope =
+                scp_protocol::context::params::MemoryScope::Full;
+            snapshot.ttl_deadline_secs = None;
         },
     )
     .await;
+    result.expect("the member restores its own promoted context");
+    assert!(
+        sup.lookup_for_test(&context_id).is_some(),
+        "the restored actor is registered"
+    );
+    assert_eq!(
+        sup.read_context_state(&context_id).await,
+        Some(scp_protocol::context::ContextState::Active)
+    );
+    sup.flush_all_contexts().await.expect("flush");
+    let persisted = contexts
+        .get(&context_id)
+        .expect("the restored context stays persisted")
+        .value()
+        .clone();
+    assert_eq!(persisted.governed_params.ttl, None, "the promotion stays");
+    assert_eq!(
+        persisted.ttl_deadline_secs, None,
+        "no deadline is armed for a promoted context"
+    );
 }
 
 /// Counts `restore_event_log` and `init_event_log` calls; every call is a

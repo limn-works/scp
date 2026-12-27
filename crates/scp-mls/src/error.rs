@@ -4,6 +4,30 @@
 //! as [`MlsError`], defined via `thiserror`. These errors wrap `OpenMLS` errors
 //! and add SCP-specific failure modes. See ADR-001 for the MLS wrapper design.
 
+/// Why a group context's `0xFF02` extension, or a Commit's
+/// `GroupContextExtensions` proposal, is refused (`05-contexts.md` §5.13.3
+/// rules 1 and 11).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ContextExtensionRefusal {
+    /// The `0xFF02` extension does not decode as an
+    /// [`scp_protocol::context::ScpContextExtension`] (rule 1 and
+    /// "Serialization").
+    #[error("the 0xFF02 extension does not decode: {0}")]
+    Undecodable(scp_protocol::context::ScpContextBindingError),
+    /// The proposal changes a genesis field of the `0xFF02` extension
+    /// (rule 11).
+    #[error("the Commit changes the 0xFF02 genesis facts: {0}")]
+    GenesisChanged(scp_protocol::context::ScpContextBindingError),
+    /// The proposal drops the `0xFF02` extension the group context carries
+    /// (rule 11).
+    #[error("the Commit removes the 0xFF02 extension from the group context")]
+    Removed,
+    /// The proposal changes the group's `RequiredCapabilities` or leaves no
+    /// context extension type of a known rule set (rule 11).
+    #[error("the Commit's group context extensions are refused: {0}")]
+    GroupContextExtensions(scp_protocol::context::GroupContextRefusal),
+}
+
 /// Errors produced by MLS group lifecycle operations.
 ///
 /// Each variant covers a distinct failure mode in the SCP MLS wrapper.
@@ -145,29 +169,12 @@ pub enum MlsError {
         reason: crate::admission::LeafAdmissionRejection,
     },
 
-    /// The group context's `0xFF02` extension does not decode as an
-    /// [`scp_protocol::context::ScpContextExtension`] (`05-contexts.md`
-    /// §5.13.3 rule 1 and "Serialization").
-    #[error("the 0xFF02 extension does not decode: {0}")]
-    ContextExtensionUndecodable(scp_protocol::context::ScpContextBindingError),
-
-    /// A Commit's `GroupContextExtensions` proposal changes a genesis field of
-    /// the `0xFF02` extension, so the receiver does not merge it
-    /// (`05-contexts.md` §5.13.3 rule 11).
-    #[error("the Commit changes the 0xFF02 genesis facts: {0}")]
-    GenesisExtensionChanged(scp_protocol::context::ScpContextBindingError),
-
-    /// A Commit's `GroupContextExtensions` proposal drops the `0xFF02`
-    /// extension the group context carries (`05-contexts.md` §5.13.3 rule
-    /// 11).
-    #[error("the Commit removes the 0xFF02 extension from the group context")]
-    ContextExtensionRemoved,
-
-    /// A Commit's `GroupContextExtensions` proposal changes the group's
-    /// `RequiredCapabilities` or leaves no context extension type of a known
-    /// rule set (`05-contexts.md` §5.13.3 rule 11).
-    #[error("the Commit's group context extensions are refused: {0}")]
-    GroupContextExtensionsRefused(crate::capability_checks::CapabilityError),
+    /// A group context's `0xFF02` extension, or a Commit's
+    /// `GroupContextExtensions` proposal, breaks `05-contexts.md` §5.13.3
+    /// rule 1 or rule 11. One variant holds every such refusal, so a caller
+    /// that classifies it matches [`ContextExtensionRefusal`] exhaustively.
+    #[error(transparent)]
+    ContextExtensionRefused(#[from] ContextExtensionRefusal),
 
     /// A member with the given leaf index was not found in the group.
     #[error("member not found at leaf index {0}")]
