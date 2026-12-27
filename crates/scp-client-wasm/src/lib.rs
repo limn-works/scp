@@ -49,6 +49,7 @@
 
 pub mod custody;
 pub mod error;
+pub mod node_list;
 pub mod socket;
 pub mod storage;
 pub mod time;
@@ -57,14 +58,19 @@ pub mod time;
 // freeing it (09-security-model.md §9.15, freed heap memory).
 use scp_alloc as _;
 
+#[cfg(target_arch = "wasm32")]
 use std::sync::Arc;
 
-use scp_client::{ContextStatus, RelaySink, ScpClient, Signer, Storage};
+use scp_client::{ClientError, ContextStatus, NodeSocketId, ScpClient, ScpClientConfig};
+#[cfg(target_arch = "wasm32")]
+use scp_client::{NodeListTimer, NodeSocketPort, RelaySink, Signer, Storage};
+#[cfg(target_arch = "wasm32")]
 use scp_clock::Clock;
 use scp_protocol::crypto::hpke::p256::P256Point;
 use wasm_bindgen::prelude::*;
 
 use crate::error::{WASM_INPUT_VALIDATION_CODE, map_err};
+pub use crate::node_list::{WasmNodeList, WasmNodeListRefresh, node_page_deadline_ms};
 
 /// Initializes the browser surface.
 ///
@@ -297,15 +303,36 @@ impl WasmScpClient {
     /// Returns the mapped `[SCP-STORAGE-…]` / `[SCP-CRYPTO-…]` error if restore
     /// fails closed (corrupt/foreign/unreadable snapshot).
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn from_parts(
-        signer: Arc<dyn Signer>,
-        storage: Arc<dyn Storage>,
-        clock: Arc<dyn Clock>,
-        relay_sink: Arc<dyn RelaySink>,
-    ) -> Result<Self, JsValue> {
+    pub fn from_parts(config: ScpClientConfig) -> Result<Self, JsValue> {
         Ok(Self {
-            inner: map_err(ScpClient::new(signer, storage, clock, relay_sink))?,
+            inner: map_err(ScpClient::new(config))?,
         })
+    }
+
+    /// The facade over a driver the native host test built itself, such as
+    /// one whose node list sits under a test pointer
+    /// (`ScpClient::with_node_list_pointer`). Gated off `wasm32` as
+    /// [`Self::from_parts`] is, for the same reason.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub const fn from_client(inner: ScpClient) -> Self {
+        Self { inner }
+    }
+
+    /// One node-list refresh, as `refreshNodeList` runs it: `None` in a
+    /// build with no pointer, else the refresh's report. The future holds
+    /// the reader, not the client.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::NodeListRefreshInFlight`] while another refresh runs,
+    /// and [`ClientError::StorageBackend`] when the state cannot be written.
+    pub fn refresh_node_list_report(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Option<WasmNodeListRefresh>, ClientError>> + 'static
+    {
+        let refresh = self.inner.refresh_node_list();
+        async move { Ok(refresh.await?.as_ref().map(WasmNodeListRefresh::from)) }
     }
 }
 
@@ -335,6 +362,7 @@ impl WasmScpClient {
         custody: crate::custody::JsKeyCustody,
         storage: crate::storage::JsStorage,
         socket: crate::socket::JsSocket,
+        node_sockets: crate::node_list::JsNodeSocketPort,
     ) -> Result<Self, JsValue> {
         let signer: Arc<dyn Signer> = Arc::new(crate::custody::JsSigner::from_custody(custody)?);
         let storage: Arc<dyn Storage> = Arc::new(crate::storage::JsStorageAdapter::new(storage));
@@ -343,9 +371,86 @@ impl WasmScpClient {
         // substituted). Construct the driver inline rather than through `from_parts`.
         let clock: Arc<dyn Clock> = Arc::new(crate::time::WasmClock::new());
         let relay_sink: Arc<dyn RelaySink> = Arc::new(crate::socket::JsSocketAdapter::new(socket));
+        let node_sockets: Arc<dyn NodeSocketPort> =
+            Arc::new(crate::node_list::JsNodeSocketPortAdapter::new(node_sockets));
+        // The timer is built here, as the clock is: the cadence runs on the
+        // browser's own task queue, never on one a caller injects.
+        let timer: std::rc::Rc<dyn NodeListTimer> = std::rc::Rc::new(crate::node_list::WasmTimer);
         Ok(Self {
-            inner: map_err(ScpClient::new(signer, storage, clock, relay_sink))?,
+            inner: map_err(ScpClient::new(ScpClientConfig {
+                signer,
+                storage,
+                clock,
+                relay_sink,
+                node_sockets,
+                timer,
+            }))?,
         })
+    }
+
+    /// Runs one node-list refresh now (`09-security-model.md` §9.6.3 "The
+    /// fetch"), beside the cadence the client runs at launch and once per
+    /// `SELF_OBSERVATION_INTERVAL`. Resolves to `null` in a build that
+    /// carries no pointer, which fetches nothing, and otherwise to a
+    /// [`WasmNodeListRefresh`].
+    ///
+    /// # Errors
+    ///
+    /// Rejects with `[SCP-CTX-2152]` while another refresh runs, and with
+    /// `[SCP-STORAGE-8010]` when the state cannot be written.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name = "refreshNodeList")]
+    pub fn refresh_node_list(&self) -> js_sys::Promise {
+        let refresh = self.refresh_node_list_report();
+        wasm_bindgen_futures::future_to_promise(async move {
+            match refresh.await {
+                Ok(Some(report)) => Ok(JsValue::from(report)),
+                Ok(None) => Ok(JsValue::NULL),
+                Err(error) => Err(crate::error::to_js(&error)),
+            }
+        })
+    }
+
+    /// The node list this client holds; `undefined` where it holds none or
+    /// the build carries no pointer (`09-security-model.md` §9.6.4).
+    #[must_use]
+    #[wasm_bindgen(getter, js_name = "nodeList")]
+    pub fn node_list(&self) -> Option<WasmNodeList> {
+        self.inner.node_list().as_ref().map(WasmNodeList::from)
+    }
+
+    /// Hands the client one frame the node socket opened under `socket`
+    /// received. Only the node-list page in flight on that socket takes it;
+    /// it never reaches the participant path.
+    ///
+    /// # Errors
+    ///
+    /// Throws `[SCP-VALID-7028]` when the frame is not a node frame.
+    #[wasm_bindgen(js_name = "handleNodeFrame")]
+    pub fn handle_node_frame(&self, socket: u64, frame: Vec<u8>) -> Result<(), JsValue> {
+        map_err(
+            self.inner
+                .handle_node_frame(NodeSocketId::from_raw(socket), &frame),
+        )
+    }
+
+    /// Reports that the node socket opened under `socket` ended: `end` is
+    /// `"closed"` when it closed or failed, and `"timeout"` when a page
+    /// passed `nodePageDeadlineMs`.
+    ///
+    /// # Errors
+    ///
+    /// Throws `[SCP-VALID-7028]` for any other `end`.
+    #[wasm_bindgen(js_name = "nodeSocketEnded")]
+    pub fn node_socket_ended(&self, socket: u64, end: String) -> Result<(), JsValue> {
+        let end = crate::node_list::socket_end(&end).ok_or_else(|| {
+            JsValue::from_str(&format!(
+                "[{WASM_INPUT_VALIDATION_CODE}] a node socket end is \"closed\" or \"timeout\""
+            ))
+        })?;
+        self.inner
+            .node_socket_ended(NodeSocketId::from_raw(socket), end);
+        Ok(())
     }
 
     /// This participant's DID.
@@ -1922,6 +2027,133 @@ mod pure_wrapper_wasm_tests {
         assert!(
             err_message(err).contains("caveats_binding must be 32 bytes"),
             "credit preimage: wrong-length caveats binding fails closed"
+        );
+    }
+}
+
+// wasm-target tests: the node-list exports through `from_js`, the browser
+// path (`WasmScpClient::from_js` → `ScpClient::new` → the reader's
+// production constructor), over JS shims for custody, storage, the relay
+// socket and the node-socket port.
+#[cfg(all(test, target_arch = "wasm32"))]
+mod node_list_wasm_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use wasm_bindgen::JsValue;
+    use wasm_bindgen_futures::JsFuture;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    use super::*;
+    use crate::custody::JsKeyCustody;
+    use crate::node_list::JsNodeSocketPort;
+    use crate::socket::JsSocket;
+    use crate::storage::JsStorage;
+
+    #[wasm_bindgen(inline_js = "\
+        export function shimCustody() { \
+            return { did() { return 'did:dht:znodelistshim'; } }; \
+        } \
+        export function shimStorage() { \
+            const m = new Map(); \
+            return { \
+                get(k) { return m.has(k) ? m.get(k) : undefined; }, \
+                set(k, v) { m.set(k, v); }, \
+                delete(k) { m.delete(k); }, \
+                listKeys(p) { return [...m.keys()].filter((k) => k.startsWith(p)); } \
+            }; \
+        } \
+        export function shimSocket() { return { send() {} }; } \
+        export function shimNodeSockets() { \
+            return { open() { return { send() {} }; }, close() {} }; \
+        }")]
+    extern "C" {
+        #[wasm_bindgen(js_name = "shimCustody")]
+        fn shim_custody() -> JsKeyCustody;
+        #[wasm_bindgen(js_name = "shimStorage")]
+        fn shim_storage() -> JsStorage;
+        #[wasm_bindgen(js_name = "shimSocket")]
+        fn shim_socket() -> JsSocket;
+        #[wasm_bindgen(js_name = "shimNodeSockets")]
+        fn shim_node_sockets() -> JsNodeSocketPort;
+    }
+
+    fn client() -> WasmScpClient {
+        WasmScpClient::from_js(
+            shim_custody(),
+            shim_storage(),
+            shim_socket(),
+            shim_node_sockets(),
+        )
+        .expect("the browser client is built")
+    }
+
+    /// `refreshNodeList` resolves to `null` on a build with no pointer, and
+    /// to a report on one that carries a pointer.
+    #[wasm_bindgen_test]
+    async fn refresh_node_list_resolves_per_the_build() {
+        let resolved = JsFuture::from(client().refresh_node_list()).await;
+        if scp_protocol::node::NODE_LIST_POINTER.is_none() {
+            assert!(resolved.expect("the refresh resolves").is_null());
+        } else {
+            assert!(!resolved.expect("the refresh resolves").is_null());
+        }
+    }
+
+    /// `nodeList` is `undefined` on a client that has adopted no list.
+    #[wasm_bindgen_test]
+    fn node_list_is_undefined_before_an_adoption() {
+        assert!(client().node_list().is_none());
+    }
+
+    /// `handleNodeFrame` takes an encoded node frame no page awaits, and
+    /// refuses bytes that are not a node frame with `[SCP-VALID-7028]`.
+    #[wasm_bindgen_test]
+    fn handle_node_frame_takes_a_node_frame() {
+        let client = client();
+        let pong = scp_relay_client::RelayMessage::Pong { ts: 1 }
+            .to_bytes()
+            .expect("PONG encodes");
+        client.handle_node_frame(3, pong).expect("a PONG is taken");
+        let err = client
+            .handle_node_frame(3, vec![0xff, 0x00])
+            .expect_err("garbage is refused");
+        assert!(
+            err.as_string()
+                .unwrap_or_default()
+                .contains("[SCP-VALID-7028]"),
+            "garbage fails closed"
+        );
+    }
+
+    /// `nodeSocketEnded` takes `"closed"` and `"timeout"`, and refuses any
+    /// other end with `[SCP-VALID-7028]`.
+    #[wasm_bindgen_test]
+    fn node_socket_ended_takes_two_ends() {
+        let client = client();
+        client
+            .node_socket_ended(3, "closed".to_owned())
+            .expect("closed is taken");
+        client
+            .node_socket_ended(3, "timeout".to_owned())
+            .expect("timeout is taken");
+        let err: JsValue = client
+            .node_socket_ended(3, "bogus".to_owned())
+            .expect_err("bogus is refused");
+        assert!(
+            err.as_string()
+                .unwrap_or_default()
+                .contains("[SCP-VALID-7028]"),
+            "an unknown end fails closed"
+        );
+    }
+
+    /// `nodePageDeadlineMs` is `RESOLUTION_SOURCE_DEADLINE_SECS` in
+    /// milliseconds.
+    #[wasm_bindgen_test]
+    fn node_page_deadline_is_exported() {
+        assert_eq!(
+            u64::from(node_page_deadline_ms()),
+            scp_kel::constants::RESOLUTION_SOURCE_DEADLINE_SECS * 1000
         );
     }
 }

@@ -13,14 +13,16 @@ use scp_protocol::crypto::anchored_key::FreshState;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::pin;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, SystemTime};
 
+use scp_client::testing::{ClosedNodeSockets, ManualTimer};
 use scp_client::{
-    LocalSigner, MemoryStorage, NodeListReadError, NodeListReader, NodeListReaderConfig,
+    LocalSigner, MemoryStorage, NodeListReadError, NodeListReader, NodeListReaderTestConfig,
     NodePageError, NodeSocketEnd, NodeSocketId, NodeSocketPort, NodeSocketSource,
-    NodeSocketSourceConfig, RelaySink, ScpClient, Storage,
+    NodeSocketSourceConfig, RelaySink, ScpClient, ScpClientConfig, Storage,
 };
 use scp_clock::{Clock, TestClock};
 use scp_crypto::p256::sign_prehash_rfc6979;
@@ -32,8 +34,9 @@ use scp_protocol::context::host_assignment::{HostAssignment, current_assignment}
 use scp_protocol::context::submission::HeldGenesis;
 use scp_protocol::node::address::AddressRefusal;
 use scp_protocol::node::{
-    NodeListConfig, NodeListPointer, NodeListRecord, NodeListSource, NodeListState, PageBlob,
-    PageQuery, RefreshOutcome, RefreshRun, encode_key_event_frame,
+    NODE_LIST_POINTER, NodeListConfig, NodeListPointer, NodeListPointerConfig, NodeListRecord,
+    NodeListSource, NodeListState, PageBlob, PageQuery, RefreshOutcome, RefreshRun,
+    encode_key_event_frame,
 };
 use scp_protocol::test_kel::{Identity, TestResult, host_point, incept, key};
 use scp_relay_client::{ClientMessage, NodeEvent, RelayMessage};
@@ -66,7 +69,8 @@ struct Nodes {
     served: Mutex<Served>,
     opens: Mutex<Vec<(String, NodeSocketId)>>,
     closes: Mutex<Vec<NodeSocketId>>,
-    queries: Mutex<Vec<String>>,
+    /// The node and routing id of every QUERY a socket took, in order.
+    queries: Mutex<Vec<(String, [u8; 32])>>,
     outbox: Mutex<Vec<(NodeSocketId, Vec<u8>)>>,
 }
 
@@ -153,7 +157,7 @@ impl RelaySink for ScriptedSocket {
         else {
             return Err("the scripted node takes QUERY only".to_owned());
         };
-        locked(&self.nodes.0.queries).push(self.url.clone());
+        locked(&self.nodes.0.queries).push((self.url.clone(), routing_id));
         let limit = usize::try_from(limit.unwrap_or(100)).unwrap_or(usize::MAX);
         let page = self
             .nodes
@@ -267,15 +271,20 @@ impl Ctx {
         genesis_hash_from_commitment(&self.set, &self.rest)
     }
 
+    /// The pointer at this context over `bootstrap`, sorted as §9.6.3
+    /// requires. The scripted nodes are named by host or loopback, so it
+    /// skips the two address rules.
     fn pointer(&self, bootstrap: &[&str]) -> TestResult<NodeListPointer> {
-        Ok(NodeListPointer {
+        let mut bootstrap: Vec<NodeUrl> = bootstrap
+            .iter()
+            .map(|url| NodeUrl::new(url))
+            .collect::<Result<_, _>>()?;
+        bootstrap.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        Ok(NodeListPointer::with_any_address(NodeListPointerConfig {
             genesis_hash: self.genesis_hash(),
-            bootstrap: bootstrap
-                .iter()
-                .map(|url| NodeUrl::new(url))
-                .collect::<Result<_, _>>()?,
+            bootstrap,
             min_list_sequence: 1,
-        })
+        })?)
     }
 
     /// The record at `sequence` naming `urls`, carrying `op`'s assignment of
@@ -346,12 +355,14 @@ fn browser(
     pointer: NodeListPointer,
     configured: Vec<NodeUrl>,
 ) -> TestResult<(ScpClient, NodeListReader)> {
-    let client = ScpClient::new(
-        Arc::new(LocalSigner::active(DID)),
-        Arc::clone(storage),
-        Arc::new(TestClock::new(NOW_SECS)),
-        Arc::new(NoParticipantSocket),
-    )?;
+    let client = ScpClient::new(ScpClientConfig {
+        signer: Arc::new(LocalSigner::active(DID)),
+        storage: Arc::clone(storage),
+        clock: Arc::new(TestClock::new(NOW_SECS)),
+        relay_sink: Arc::new(NoParticipantSocket),
+        node_sockets: Arc::new(ClosedNodeSockets::default()),
+        timer: std::rc::Rc::new(ManualTimer::default()),
+    })?;
     let reader = reader_over(&client, nodes, storage, pointer, configured)?;
     Ok((client, reader))
 }
@@ -366,7 +377,7 @@ fn reader_over(
     configured: Vec<NodeUrl>,
 ) -> TestResult<NodeListReader> {
     let clock: Arc<dyn Clock> = Arc::new(TestClock::new(NOW_SECS));
-    Ok(NodeListReader::with_pointer(NodeListReaderConfig {
+    Ok(NodeListReader::with_pointer(NodeListReaderTestConfig {
         storage: Arc::clone(storage),
         clock,
         source: NodeSocketSource::new(NodeSocketSourceConfig {
@@ -1163,18 +1174,20 @@ fn misbehaving(
 ) -> TestResult<(Arc<ScpClient>, NodeListReader)> {
     let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
     let clock: Arc<dyn Clock> = Arc::new(TestClock::new(NOW_SECS));
-    let client = Arc::new(ScpClient::new(
-        Arc::new(LocalSigner::active(DID)),
-        Arc::clone(&storage),
-        Arc::clone(&clock),
-        Arc::new(NoParticipantSocket),
-    )?);
+    let client = Arc::new(ScpClient::new(ScpClientConfig {
+        signer: Arc::new(LocalSigner::active(DID)),
+        storage: Arc::clone(&storage),
+        clock: Arc::clone(&clock),
+        relay_sink: Arc::new(NoParticipantSocket),
+        node_sockets: Arc::new(ClosedNodeSockets::default()),
+        timer: std::rc::Rc::new(ManualTimer::default()),
+    })?);
     let port = Arc::new(Misbehaving {
         nodes: nodes.clone(),
         client: Mutex::new(Some(Arc::clone(&client))),
         first: Mutex::new(Some(first)),
     });
-    let reader = NodeListReader::with_pointer(NodeListReaderConfig {
+    let reader = NodeListReader::with_pointer(NodeListReaderTestConfig {
         storage,
         clock,
         source: NodeSocketSource::new(NodeSocketSourceConfig {
@@ -1253,5 +1266,194 @@ fn an_open_that_fails_leaves_no_entry() -> TestResult {
     assert!(page.as_mut().poll(&mut cx).is_pending());
     assert_eq!(nodes.opens(), vec![NODE.to_owned(), NODE.to_owned()]);
     assert_ne!(nodes.last_socket()?, failed);
+    Ok(())
+}
+
+// --- the client's cadence --------------------------------------------------
+
+/// A client under `pointer` whose node sockets are `nodes` and whose
+/// refresh cadence runs on `timer`.
+fn cadenced(
+    nodes: &Scripted,
+    timer: &Rc<ManualTimer>,
+    pointer: NodeListPointer,
+) -> TestResult<ScpClient> {
+    Ok(ScpClient::with_node_list_pointer(
+        ScpClientConfig {
+            signer: Arc::new(LocalSigner::active(DID)),
+            storage: Arc::new(MemoryStorage::new()),
+            clock: Arc::new(TestClock::new(NOW_SECS)),
+            relay_sink: Arc::new(NoParticipantSocket),
+            node_sockets: Arc::new(nodes.clone()),
+            timer: Rc::clone(timer) as Rc<dyn scp_client::NodeListTimer>,
+        },
+        pointer,
+    )?)
+}
+
+/// Polls `timer`'s tasks, handing the client every frame the nodes queue,
+/// until no frame is queued, and returns how many tasks still wait.
+fn settle(timer: &ManualTimer, client: &ScpClient, nodes: &Scripted) -> TestResult<usize> {
+    for _ in 0..100_000 {
+        let pending = timer.run();
+        let frames = nodes.take_outbox();
+        if frames.is_empty() {
+            return Ok(pending);
+        }
+        for (socket, frame) in frames {
+            client.handle_node_frame(socket, &frame)?;
+        }
+    }
+    Err("the cadence did not settle".into())
+}
+
+/// How many QUERYs `NODE` took at `ctx`'s `scp:nls:` routing id.
+fn list_queries(nodes: &Scripted, ctx: &Ctx) -> usize {
+    let routing = node_list_routing_id(&ctx.genesis_hash());
+    locked(&nodes.0.queries)
+        .iter()
+        .filter(|(url, queried)| url == NODE && *queried == routing)
+        .count()
+}
+
+/// The interval the cadence must sleep between refreshes (§9.18.17).
+const INTERVAL: Duration = Duration::from_secs(scp_kel::constants::SELF_OBSERVATION_INTERVAL);
+
+/// A client built under a pointer hands its timer one task, which sends a
+/// QUERY at the `scp:nls:` routing id on its first poll, before the timer
+/// fires, adopts the list, and then sleeps `SELF_OBSERVATION_INTERVAL`
+/// (`09-security-model.md` §9.6.3 "The fetch").
+///
+/// Mutants: `build` spawns no cadence; the cadence sleeps before its first
+/// refresh.
+#[test]
+fn client_refreshes_at_launch() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(&a)?;
+    let nodes = Scripted::default();
+    serve_node(&nodes, &ctx, &a, &[LISTED_A])?;
+    let timer = Rc::new(ManualTimer::default());
+    let client = cadenced(&nodes, &timer, ctx.pointer(&[NODE])?)?;
+    assert_eq!(timer.spawned(), 1);
+    assert_eq!(list_queries(&nodes, &ctx), 0);
+    assert_eq!(settle(&timer, &client, &nodes)?, 1);
+    assert_eq!(list_queries(&nodes, &ctx), 1);
+    assert_eq!(timer.sleeps(), vec![INTERVAL]);
+    assert_eq!(client.node_list().map(|list| list.sequence()), Some(1));
+    assert!(timer.failures().is_empty());
+    Ok(())
+}
+
+/// Each time the interval passes the cadence refreshes again: a record at
+/// sequence 2 served after the first refresh is adopted once the timer
+/// fires, and the cadence sleeps the interval again.
+///
+/// Mutant: the cadence returns after its first refresh.
+#[test]
+fn client_refreshes_each_interval() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(&a)?;
+    let nodes = Scripted::default();
+    serve_node(&nodes, &ctx, &a, &[LISTED_A])?;
+    let timer = Rc::new(ManualTimer::default());
+    let client = cadenced(&nodes, &timer, ctx.pointer(&[NODE])?)?;
+    settle(&timer, &client, &nodes)?;
+    nodes.serve(
+        NODE,
+        node_list_routing_id(&ctx.genesis_hash()),
+        ctx.record(&a, 2, &[LISTED_A])?,
+    );
+    settle(&timer, &client, &nodes)?;
+    assert_eq!(
+        list_queries(&nodes, &ctx),
+        1,
+        "no refresh before the timer fires"
+    );
+    timer.fire();
+    assert_eq!(settle(&timer, &client, &nodes)?, 1);
+    assert_eq!(list_queries(&nodes, &ctx), 2);
+    assert_eq!(client.node_list().map(|list| list.sequence()), Some(2));
+    assert_eq!(timer.sleeps(), vec![INTERVAL, INTERVAL]);
+    Ok(())
+}
+
+/// The cadence holds the reader weakly: once the client is dropped, a
+/// fired timer ends the task and no refresh runs.
+///
+/// Mutant: the cadence holds the reader strongly.
+#[test]
+fn dropped_client_ends_the_cadence() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(&a)?;
+    let nodes = Scripted::default();
+    serve_node(&nodes, &ctx, &a, &[LISTED_A])?;
+    let timer = Rc::new(ManualTimer::default());
+    let client = cadenced(&nodes, &timer, ctx.pointer(&[NODE])?)?;
+    settle(&timer, &client, &nodes)?;
+    let queries = locked(&nodes.0.queries).len();
+    let opens = nodes.opens().len();
+    drop(client);
+    timer.fire();
+    assert_eq!(timer.run(), 0);
+    assert_eq!(locked(&nodes.0.queries).len(), queries);
+    assert_eq!(nodes.opens().len(), opens);
+    Ok(())
+}
+
+/// A refresh the cadence runs, which no caller awaits, reports its failure
+/// to the timer's `refresh_failed`: with a caller's refresh in flight the
+/// cadence's is refused `RefreshInFlight`, and the cadence still sleeps
+/// the interval. A caller's second refresh meanwhile is refused with
+/// `NodeListRefreshInFlight` (SCP-CTX-2152).
+///
+/// Mutant: the cadence drops the error.
+#[test]
+fn a_cadence_failure_reaches_the_timer() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(&a)?;
+    let nodes = Scripted::default();
+    serve_node(&nodes, &ctx, &a, &[LISTED_A])?;
+    let timer = Rc::new(ManualTimer::default());
+    let client = cadenced(&nodes, &timer, ctx.pointer(&[NODE])?)?;
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut manual = pin!(client.refresh_node_list());
+    assert!(manual.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        pin!(client.refresh_node_list()).poll(&mut cx),
+        Poll::Ready(Err(scp_client::ClientError::NodeListRefreshInFlight))
+    ));
+    assert_eq!(timer.run(), 1);
+    assert_eq!(timer.failures(), vec![NodeListReadError::RefreshInFlight]);
+    assert_eq!(timer.sleeps(), vec![INTERVAL]);
+    Ok(())
+}
+
+/// The production constructor reads the build's pointer: a build with no
+/// pointer spawns no cadence, opens no node socket, holds no list, and its
+/// refresh resolves to `None` (`09-security-model.md` §9.6.4); a build with
+/// one spawns exactly one cadence.
+///
+/// Mutant: `new` spawns the cadence for the absent state.
+#[test]
+fn absent_pointer_client_opens_no_socket() -> TestResult {
+    let nodes = Scripted::default();
+    let timer = Rc::new(ManualTimer::default());
+    let client = ScpClient::new(ScpClientConfig {
+        signer: Arc::new(LocalSigner::active(DID)),
+        storage: Arc::new(MemoryStorage::new()),
+        clock: Arc::new(TestClock::new(NOW_SECS)),
+        relay_sink: Arc::new(NoParticipantSocket),
+        node_sockets: Arc::new(nodes.clone()),
+        timer: Rc::clone(&timer) as Rc<dyn scp_client::NodeListTimer>,
+    })?;
+    if NODE_LIST_POINTER.is_some() {
+        assert_eq!(timer.spawned(), 1);
+        return Ok(());
+    }
+    assert_eq!(timer.spawned(), 0);
+    let refreshed = drive(client.refresh_node_list(), &client, &nodes)??;
+    assert!(refreshed.is_none());
+    assert!(client.node_list().is_none());
+    assert!(nodes.opens().is_empty());
     Ok(())
 }

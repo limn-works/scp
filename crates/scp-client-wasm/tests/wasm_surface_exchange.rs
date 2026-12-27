@@ -102,8 +102,15 @@ mod native_host {
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::active(did));
         let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
         let clock: Arc<dyn Clock> = Arc::new(TestClock::new(now_secs));
-        let client = WasmScpClient::from_parts(signer, storage, clock, sink)
-            .expect("construct fresh surface client");
+        let client = WasmScpClient::from_parts(scp_client::ScpClientConfig {
+            signer,
+            storage,
+            clock,
+            relay_sink: sink,
+            node_sockets: Arc::new(scp_client::testing::ClosedNodeSockets::default()),
+            timer: std::rc::Rc::new(scp_client::testing::ManualTimer::default()),
+        })
+        .expect("construct fresh surface client");
         (client, conn)
     }
 
@@ -119,8 +126,15 @@ mod native_host {
         let (conn, sink) = relay.connect();
         let signer: Arc<dyn Signer> = Arc::new(LocalSigner::active(did));
         let clock: Arc<dyn Clock> = Arc::new(TestClock::new(now_secs));
-        let client = WasmScpClient::from_parts(signer, storage, clock, sink)
-            .expect("construct/restore surface client");
+        let client = WasmScpClient::from_parts(scp_client::ScpClientConfig {
+            signer,
+            storage,
+            clock,
+            relay_sink: sink,
+            node_sockets: Arc::new(scp_client::testing::ClosedNodeSockets::default()),
+            timer: std::rc::Rc::new(scp_client::testing::ManualTimer::default()),
+        })
+        .expect("construct/restore surface client");
         (client, conn)
     }
 

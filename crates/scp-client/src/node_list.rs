@@ -38,27 +38,55 @@
 //! starts it. A refresh that ends, or whose future is dropped, closes every
 //! socket it opened and leaves no page in flight.
 //!
-//! The reader is built only by `NodeListReader::with_pointer`, under
-//! `#[cfg(any(test, feature = "testing"))]`, as the native network is: the
-//! pointer is the trust root, and no production caller chooses it.
+//! [`NodeListReader::from_release`] takes no pointer: it reads the build's
+//! `NODE_LIST_POINTER` through [`release_pointer`], so no production caller
+//! chooses the trust root. A build with no pointer gets
+//! [`NodeListReading::Absent`], an [`AbsentNodeList`] that holds no list and
+//! has no fetch (`09-security-model.md` §9.6.4); a call to a fetch on it
+//! does not compile:
+//!
+//! ```compile_fail,E0599
+//! fn refresh(absent: &scp_client::AbsentNodeList) {
+//!     drop(absent.refresh_node_list());
+//! }
+//! ```
+//!
+//! The positive control reads the list the absent state holds:
+//!
+//! ```
+//! fn read(absent: &scp_client::AbsentNodeList) {
+//!     assert!(absent.node_list().is_none());
+//! }
+//! ```
+//!
+//! `NodeListReader::with_pointer`, under `#[cfg(any(test, feature =
+//! "testing"))]`, builds a reader under a pointer a test chooses, as the
+//! native network's does.
+//!
+//! [`ScpClient`](crate::ScpClient) runs the cadence §9.6.3 "The fetch"
+//! names: it refreshes once when it is built and once per
+//! `SELF_OBSERVATION_INTERVAL` after that, in a task the injected
+//! [`NodeListTimer`] spawns, which holds the reader weakly and ends when the
+//! client is dropped.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, SystemTime};
 
 use scp_clock::Clock;
 use scp_did::NodeUrl;
 use scp_kel::MaybeSend;
-#[cfg(any(test, feature = "testing"))]
-use scp_protocol::node::DecodedListState;
+use scp_kel::constants::SELF_OBSERVATION_INTERVAL;
 use scp_protocol::node::address::{AddressRefusal, Nat64Prefixes, check_global};
 use scp_protocol::node::{
-    AcceptedNodeList, NodeListPointer, NodeListRejection, NodeListSource, NodeListState, PageBlob,
-    PageQuery, PersistedListError, Refresh, RefreshRun,
+    AcceptedNodeList, DecodedListState, NodeListPointer, NodeListPointerError, NodeListRejection,
+    NodeListSource, NodeListState, PageBlob, PageQuery, PersistedListError, Refresh, RefreshRun,
+    release_pointer,
 };
 use scp_relay_client::{
     ClientMessage, DEFAULT_QUERY_LIMIT, MAX_BLOB_SIZE, NodeEvent, RelayMessage,
@@ -76,6 +104,21 @@ use crate::storage::Storage;
 /// no page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeSocketId(u64);
+
+impl NodeSocketId {
+    /// The id's number, as a binding hands it to the embedder.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// The id whose number is `raw`, as the embedder hands it back with a
+    /// frame or an end. A number the client never minted matches no socket.
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+}
 
 /// The embedder's port to the browser's node sockets.
 ///
@@ -623,10 +666,27 @@ pub enum NodeListReadError {
     /// before the refresh.
     #[error("storage backend error: {0}")]
     StorageBackend(String),
+    /// The build's `NODE_LIST_POINTER` breaks a bootstrap rule of
+    /// `09-security-model.md` §9.6.3 "The record", so no reader is built
+    /// (§9.6.4).
+    #[error("the build's NODE_LIST_POINTER is refused: {0}")]
+    ReleasePointerRefused(NodeListPointerError),
 }
 
-/// What `NodeListReader::with_pointer` takes.
+/// What [`NodeListReader::from_release`] takes.
 pub struct NodeListReaderConfig {
+    /// The client's storage, where the reader persists its state.
+    pub storage: Arc<dyn Storage>,
+    /// The client's clock, which dates the operators' resolution.
+    pub clock: Arc<dyn Clock>,
+    /// The port the reader reads nodes through.
+    pub source: NodeSocketSource,
+}
+
+/// What `NodeListReader::with_pointer` takes: [`NodeListReaderConfig`]'s
+/// fields and the pointer a test chooses.
+#[cfg(any(test, feature = "testing"))]
+pub struct NodeListReaderTestConfig {
     /// The client's storage, where the reader persists its state.
     pub storage: Arc<dyn Storage>,
     /// The client's clock, which dates the operators' resolution.
@@ -635,6 +695,99 @@ pub struct NodeListReaderConfig {
     pub source: NodeSocketSource,
     /// The pointer the reader accepts node lists under.
     pub pointer: NodeListPointer,
+}
+
+/// What [`NodeListReader::from_release`] builds: a reader under the build's pointer,
+/// or the absent state of a build that carries none.
+#[derive(Debug)]
+pub enum NodeListReading {
+    /// The build carries no pointer: no list, and no fetch
+    /// (`09-security-model.md` §9.6.4).
+    Absent(AbsentNodeList),
+    /// The reader under the build's pointer.
+    Pointer(Arc<NodeListReader>),
+}
+
+impl NodeListReading {
+    /// The reading under `pointer`, or the absent state for `None`.
+    pub(crate) fn under(
+        config: NodeListReaderConfig,
+        pointer: Option<NodeListPointer>,
+    ) -> Result<Self, NodeListReadError> {
+        Ok(match pointer {
+            Some(pointer) => Self::Pointer(Arc::new(NodeListReader::load(config, pointer)?)),
+            None => Self::Absent(AbsentNodeList { _built_by_new: () }),
+        })
+    }
+
+    /// The list held, or `None` where none is held or the build carries no
+    /// pointer.
+    #[must_use]
+    pub fn node_list(&self) -> Option<AcceptedNodeList> {
+        match self {
+            Self::Absent(absent) => absent.node_list(),
+            Self::Pointer(reader) => reader.node_list(),
+        }
+    }
+}
+
+/// The node list of a build that carries no pointer: it holds no list and
+/// has no fetch method (`09-security-model.md` §9.6.4). Only
+/// [`NodeListReader::from_release`] makes one.
+#[derive(Debug)]
+pub struct AbsentNodeList {
+    _built_by_new: (),
+}
+
+impl AbsentNodeList {
+    /// Always `None`: a build with no pointer holds no list.
+    #[must_use]
+    pub const fn node_list(&self) -> Option<AcceptedNodeList> {
+        None
+    }
+}
+
+/// The embedder's timer, which paces the client's node-list refresh
+/// (`09-security-model.md` §9.6.3 "The fetch").
+///
+/// A browser implements it over `setTimeout` and its task queue. The client calls it from its own
+/// thread and keeps no handle to it past construction, so neither the timer
+/// nor a future it returns or takes need be `Send`.
+pub trait NodeListTimer {
+    /// A future that completes `duration` after the call.
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()>>>;
+
+    /// Runs `task` to completion on the embedder's task queue.
+    fn spawn(&self, task: Pin<Box<dyn Future<Output = ()>>>);
+
+    /// Receives the failure of a refresh the cadence ran, which no caller
+    /// awaits; the reader keeps the state it held, and the next interval
+    /// refreshes again.
+    fn refresh_failed(&self, error: &NodeListReadError);
+}
+
+/// The client's refresh cadence over `reader`: one refresh now, then one
+/// after each `SELF_OBSERVATION_INTERVAL`, until the client that holds the
+/// reader drops it. A failed refresh reaches `timer`'s
+/// [`NodeListTimer::refresh_failed`].
+pub fn cadence(
+    reader: Weak<NodeListReader>,
+    timer: Rc<dyn NodeListTimer>,
+) -> Pin<Box<dyn Future<Output = ()>>> {
+    Box::pin(async move {
+        loop {
+            let Some(held) = reader.upgrade() else {
+                return;
+            };
+            if let Err(error) = held.refresh_node_list().await {
+                timer.refresh_failed(&error);
+            }
+            drop(held);
+            timer
+                .sleep(Duration::from_secs(SELF_OBSERVATION_INTERVAL))
+                .await;
+        }
+    })
 }
 
 /// The browser client's node list: the list it accepted under its pointer,
@@ -681,19 +834,52 @@ impl Drop for RefreshScope<'_> {
 }
 
 impl NodeListReader {
-    /// A reader over `config` that accepts node lists under its pointer,
-    /// holding the state the storage persisted for the pointer's context.
-    /// Persisted bytes that do not decode for the pointer leave it holding
-    /// no list, and [`Self::load_refusal`] names why.
+    /// The production constructor: the reading over `config`, under this build's pointer
+    /// ([`release_pointer`]): a reader holding the state the storage
+    /// persisted for the pointer's context, or [`NodeListReading::Absent`] where the
+    /// build carries no pointer, which reads nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeListReadError::ReleasePointerRefused`] when the build's pointer
+    /// breaks a bootstrap rule, never read as absence, and
+    /// [`NodeListReadError::StorageBackend`] when the storage read fails.
+    pub fn from_release(
+        config: NodeListReaderConfig,
+    ) -> Result<NodeListReading, NodeListReadError> {
+        let pointer = release_pointer().map_err(NodeListReadError::ReleasePointerRefused)?;
+        NodeListReading::under(config, pointer)
+    }
+
+    /// A reader over `config` that accepts node lists under its pointer, as
+    /// [`NodeListReader::from_release`] builds one for a pointer a test chooses.
     ///
     /// # Errors
     ///
     /// [`NodeListReadError::StorageBackend`] when the storage read fails.
     #[cfg(any(test, feature = "testing"))]
-    pub fn with_pointer(config: NodeListReaderConfig) -> Result<Self, NodeListReadError> {
+    pub fn with_pointer(config: NodeListReaderTestConfig) -> Result<Self, NodeListReadError> {
+        Self::load(
+            NodeListReaderConfig {
+                storage: config.storage,
+                clock: config.clock,
+                source: config.source,
+            },
+            config.pointer,
+        )
+    }
+
+    /// The reader under `pointer`, holding the state the storage persisted
+    /// for the pointer's context. Persisted bytes that do not decode for the
+    /// pointer leave it holding no list, and [`Self::load_refusal`] names
+    /// why.
+    fn load(
+        config: NodeListReaderConfig,
+        pointer: NodeListPointer,
+    ) -> Result<Self, NodeListReadError> {
         let stored = config
             .storage
-            .get(&state_key(&config.pointer.genesis_hash))
+            .get(&state_key(pointer.genesis_hash()))
             .map_err(NodeListReadError::StorageBackend)?;
         let decoded = stored.map_or_else(
             || {
@@ -702,7 +888,7 @@ impl NodeListReader {
                     dropped: None,
                 })
             },
-            |bytes| NodeListState::decode(&bytes, &config.pointer),
+            |bytes| NodeListState::decode(&bytes, &pointer),
         );
         let (state, load_refusal, dropped_record) = match decoded {
             Ok(decoded) => (decoded.state, None, decoded.dropped),
@@ -712,7 +898,7 @@ impl NodeListReader {
             storage: config.storage,
             clock: config.clock,
             source: config.source,
-            pointer: config.pointer,
+            pointer,
             state: Mutex::new(state),
             load_refusal,
             dropped_record,
@@ -767,8 +953,8 @@ impl NodeListReader {
     /// "The fetch"): reads every bootstrap node and every node of the held
     /// list through the source, one page at a time as a [`RefreshRun`]
     /// names them, runs the acceptance procedure, closes the node sockets,
-    /// and persists the resulting state before the reader acts on it. The
-    /// embedder schedules it on every launch and once per
+    /// and persists the resulting state before the reader acts on it.
+    /// [`ScpClient`](crate::ScpClient) runs it on every launch and once per
     /// `SELF_OBSERVATION_INTERVAL`.
     ///
     /// # Errors
@@ -796,7 +982,7 @@ impl NodeListReader {
         let now = SystemTime::UNIX_EPOCH + Duration::from_millis(self.clock.now_millis());
         let report = run.finish(&mut state, now);
         self.storage
-            .put(&state_key(&self.pointer.genesis_hash), state.encode())
+            .put(&state_key(self.pointer.genesis_hash()), state.encode())
             .map_err(NodeListReadError::StorageBackend)?;
         *self.lock_state() = state;
         Ok(report)
@@ -827,6 +1013,34 @@ mod tests {
         }
 
         fn close(&self, _socket: NodeSocketId) {}
+    }
+
+    /// `NodeListReader::from_release` holds exactly the build's pointer: a reader
+    /// carrying `release_pointer()`'s pointer, or the absent state where
+    /// the build carries none.
+    ///
+    /// Mutant: `new` passes `None` whatever the constant holds.
+    #[test]
+    fn new_holds_the_release_pointer() -> Result<(), Box<dyn std::error::Error>> {
+        let reading = NodeListReader::from_release(NodeListReaderConfig {
+            storage: Arc::new(crate::MemoryStorage::new()),
+            clock: Arc::new(scp_clock::TestClock::new(0)),
+            source: NodeSocketSource::new(NodeSocketSourceConfig {
+                inbox: NodeInbox::new(),
+                sockets: Arc::new(Port),
+                configured: Vec::new(),
+            }),
+        })?;
+        match (reading, release_pointer()?) {
+            (NodeListReading::Absent(absent), None) => assert!(absent.node_list().is_none()),
+            (NodeListReading::Pointer(reader), Some(pointer)) => {
+                assert_eq!(reader.pointer(), &pointer);
+            }
+            (reading, pointer) => {
+                return Err(format!("{reading:?} under {pointer:?}").into());
+            }
+        }
+        Ok(())
     }
 
     /// A page whose future is dropped before its answer leaves no page in

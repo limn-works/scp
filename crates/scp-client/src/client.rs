@@ -9,9 +9,12 @@
 //! `drain_events` / `close_context`, and a pull-based event model) while
 //! calling shared protocol code for every body.
 //!
-//! Single-threaded throughout: no tokio, no actors. The driver owns its state
-//! by `&mut self`; there is no internal concurrency. A browser runs one of
-//! these per tab.
+//! Single-threaded throughout: no tokio, no actors. The driver owns its
+//! participant state by `&mut self`. One task runs beside it: the node-list
+//! refresh cadence (`09-security-model.md` §9.6.3 "The fetch"), which the
+//! injected [`crate::NodeListTimer`] spawns on the embedder's task queue,
+//! which touches only the node-list reader and the node inbox, and which
+//! ends when the client is dropped. A browser runs one of these per tab.
 //!
 //! # Scope fence (ADR-057)
 //!
@@ -24,6 +27,8 @@
 //! `scp-identity` / `tokio`).
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use openmls::prelude::KeyPackageBundle;
@@ -45,6 +50,9 @@ use scp_protocol::context::pseudonym::{
 };
 use scp_protocol::crypto::sender_keys::generate_wrapping_keypair;
 use scp_protocol::envelope::outer::{BlobTtl, OuterEnvelope};
+#[cfg(any(test, feature = "testing"))]
+use scp_protocol::node::NodeListPointer;
+use scp_protocol::node::{AcceptedNodeList, Refresh};
 use scp_relay_client::{ClientMessage, RelayMessage};
 use serde::{Deserialize, Serialize};
 use tls_codec::Serialize as TlsSerialize;
@@ -53,7 +61,10 @@ use zeroize::Zeroizing;
 use crate::context::PerContextState;
 use crate::crypto_state::{ContextCryptoState, Inbound, RecvChannel, SenderKeyDistribution};
 use crate::error::ClientError;
-use crate::node_list::{NodeInbox, NodeSocketEnd, NodeSocketId};
+use crate::node_list::{
+    NodeInbox, NodeListReader, NodeListReaderConfig, NodeListReading, NodeListTimer, NodePageError,
+    NodeSocketEnd, NodeSocketId, NodeSocketPort, NodeSocketSource, NodeSocketSourceConfig, cadence,
+};
 use crate::relay_sink::RelaySink;
 use crate::signer::Signer;
 use crate::snapshot::ContextSnapshot;
@@ -225,6 +236,24 @@ pub enum ContextStatus {
     Absent,
 }
 
+/// What [`ScpClient::new`] takes.
+pub struct ScpClientConfig {
+    /// This participant's on-device DID identity.
+    pub signer: Arc<dyn Signer>,
+    /// Out-of-band snapshot storage, which also holds the node list.
+    pub storage: Arc<dyn Storage>,
+    /// Hardened time source.
+    pub clock: Arc<dyn Clock>,
+    /// The outbound relay port to the participant's node.
+    pub relay_sink: Arc<dyn RelaySink>,
+    /// The embedder's port to the browser's node sockets, which the
+    /// node-list refresh opens (`09-security-model.md` §9.6.3).
+    pub node_sockets: Arc<dyn NodeSocketPort>,
+    /// The embedder's timer, which paces the node-list refresh. An `Rc`,
+    /// since the client hands it only to the cadence on its own thread.
+    pub timer: Rc<dyn NodeListTimer>,
+}
+
 /// The single-threaded SCP participant driver.
 pub struct ScpClient {
     /// This participant's on-device DID identity.
@@ -281,6 +310,9 @@ pub struct ScpClient {
     /// fetch"). It holds no page until a [`crate::NodeSocketSource`] built
     /// over [`Self::node_inbox`] sends one.
     node_inbox: NodeInbox,
+    /// The node list under the build's pointer, or the absent state of a
+    /// build that carries none (`09-security-model.md` §9.6.4).
+    node_list: NodeListReading,
 }
 
 impl ScpClient {
@@ -308,26 +340,104 @@ impl ScpClient {
     /// [`ClientError::StorageIdentityMismatch`] if a snapshot belongs to a
     /// different identity, or [`ClientError::Mls`] / [`ClientError::EventLog`] if
     /// the crypto/event-log state cannot be reconstructed.
-    pub fn new(
-        signer: Arc<dyn Signer>,
-        storage: Arc<dyn Storage>,
-        clock: Arc<dyn Clock>,
-        relay_sink: Arc<dyn RelaySink>,
+    ///
+    /// It also builds the node list under the build's pointer
+    /// ([`NodeListReader::from_release`]) and, where the build carries one, spawns
+    /// the refresh cadence through `config.timer`: one refresh at once, then
+    /// one per `SELF_OBSERVATION_INTERVAL` (`09-security-model.md` §9.6.3
+    /// "The fetch"). A build with no pointer spawns nothing and opens no
+    /// node socket. [`ClientError::ReleasePointerRefused`] when the build's
+    /// pointer breaks a bootstrap rule, never read as absence (§9.6.4).
+    pub fn new(config: ScpClientConfig) -> Result<Self, ClientError> {
+        Self::build(config, NodeListReader::from_release)
+    }
+
+    /// A client whose node list accepts lists under `pointer`, as
+    /// [`Self::new`] builds one for a pointer a test chooses.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`].
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_node_list_pointer(
+        config: ScpClientConfig,
+        pointer: NodeListPointer,
     ) -> Result<Self, ClientError> {
+        Self::build(config, |reader| {
+            NodeListReading::under(reader, Some(pointer))
+        })
+    }
+
+    /// The client over `config`, its node list built by `reading`; the
+    /// cadence starts only once every restore has succeeded.
+    fn build(
+        config: ScpClientConfig,
+        reading: impl FnOnce(NodeListReaderConfig) -> Result<NodeListReading, crate::NodeListReadError>,
+    ) -> Result<Self, ClientError> {
+        let node_inbox = NodeInbox::new();
+        let node_list = reading(NodeListReaderConfig {
+            storage: Arc::clone(&config.storage),
+            clock: Arc::clone(&config.clock),
+            source: NodeSocketSource::new(NodeSocketSourceConfig {
+                inbox: node_inbox.clone(),
+                sockets: config.node_sockets,
+                // A browser deployer configures no node URL: every URL a
+                // pointer or a list names meets the dial-time address rule.
+                configured: Vec::new(),
+            }),
+        })?;
         let mut client = Self {
-            signer,
-            storage,
-            clock,
-            relay_sink,
+            signer: config.signer,
+            storage: config.storage,
+            clock: config.clock,
+            relay_sink: config.relay_sink,
             contexts: HashMap::new(),
             pending_joins: HashMap::new(),
             routing_index: HashMap::new(),
             dropped_self_echo: 0,
             dropped_undecryptable: 0,
-            node_inbox: NodeInbox::new(),
+            node_inbox,
+            node_list,
         };
         client.restore_from_storage()?;
+        if let NodeListReading::Pointer(reader) = &client.node_list {
+            let timer = config.timer;
+            timer.spawn(cadence(Arc::downgrade(reader), Rc::clone(&timer)));
+        }
         Ok(client)
+    }
+
+    /// The node list this client holds, or `None` where it holds none or
+    /// the build carries no pointer (`09-security-model.md` §9.6.4).
+    #[must_use]
+    pub fn node_list(&self) -> Option<AcceptedNodeList> {
+        self.node_list.node_list()
+    }
+
+    /// Runs one node-list refresh now, beside the cadence
+    /// (`09-security-model.md` §9.6.3 "The fetch"). The future holds the
+    /// reader, not the client, so it outlives a borrow of the client. It
+    /// resolves to `None` in a build that carries no pointer, which
+    /// fetches nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::NodeListRefreshInFlight`] while another refresh runs,
+    /// and [`ClientError::StorageBackend`] when the state cannot be
+    /// written; the client then keeps the list it held.
+    pub fn refresh_node_list(
+        &self,
+    ) -> impl Future<Output = Result<Option<Refresh<NodePageError>>, ClientError>> + 'static {
+        let reader = match &self.node_list {
+            NodeListReading::Pointer(reader) => Some(Arc::clone(reader)),
+            NodeListReading::Absent(_) => None,
+        };
+        async move {
+            match reader {
+                Some(reader) => Ok(Some(reader.refresh_node_list().await?)),
+                None => Ok(None),
+            }
+        }
     }
 
     /// Observability counts of inbound relay frames the pump **benign-dropped**:
@@ -2440,7 +2550,10 @@ mod received_proposal_tests {
     use scp_mls::ScpCredential;
     use scp_mls::group::{generate_key_package_with_context_params, propose_add_member_bare};
 
-    use super::ScpClient;
+    use std::rc::Rc;
+
+    use super::{ScpClient, ScpClientConfig};
+    use crate::testing::{ClosedNodeSockets, ManualTimer};
     use crate::{LocalSigner, MemoryStorage, RelaySink};
 
     const CTX: &str = "ctx-client-received-proposal-unit";
@@ -2458,12 +2571,14 @@ mod received_proposal_tests {
     }
 
     fn client(did: &str, clock: Arc<dyn Clock>) -> ScpClient {
-        ScpClient::new(
-            Arc::new(LocalSigner::active(did)),
-            Arc::new(MemoryStorage::new()),
+        ScpClient::new(ScpClientConfig {
+            signer: Arc::new(LocalSigner::active(did)),
+            storage: Arc::new(MemoryStorage::new()),
             clock,
-            Arc::new(DroppingSink),
-        )
+            relay_sink: Arc::new(DroppingSink),
+            node_sockets: Arc::new(ClosedNodeSockets::default()),
+            timer: Rc::new(ManualTimer::default()),
+        })
         .expect("construct client")
     }
 
