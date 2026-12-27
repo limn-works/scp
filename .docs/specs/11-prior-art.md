@@ -5,7 +5,7 @@
 | Identity | KERI, Key Event Receipt Infrastructure | Modelled on; ADR-063 states what SCP adopts, adapts and owns (§11.2.5). A W3C DID facade is deferred (§11.2.4) |
 | Identity resolution | Key-event log replay over the SCP relay network (§3.10) | Own construction (§11.2.2) |
 | Capability tokens | UCAN | Build on directly |
-| Key custody | Passkeys, WebAuthn, Secure Enclave | Delegate custody to |
+| Key custody | Passkeys, WebAuthn, platform key stores | Delegate custody to |
 | Group encryption | MLS (RFC 9420) | Build on directly |
 | Transport | Matrix, libp2p, Nostr | Build on / interop |
 | Data sovereignty | Solid, AT Protocol PDS | Informed by, evaluate |
@@ -47,7 +47,7 @@ Hypercore and SCP's event logs serve a structurally similar function: tamper-evi
 | Structure | Append-only log, Merkle tree | Append-only log, Merkle tree |
 | Hash function | BLAKE2b-256 | SHA-256 |
 | Tree shape | Flat in-order (Ogham tree) | Standard binary Merkle |
-| Signing | Ed25519, single writer per log | ECDSA on P-256, multi-writer per context (MLS-authenticated) |
+| Signing | Ed25519, single writer per log | ML-DSA-87 with ECDSA on P-384, multi-writer per context (MLS-authenticated) |
 | Verification | Sparse — verify any entry without full history | Proof-of-inclusion and proof-of-absence |
 | Multi-writer | Autobase (app-layer DAG linearization over single-writer cores) | Native via MLS group membership — the group key proves write authority |
 | Encryption | None at log level; transport-level only (Noise XX + ChaCha20-Poly1305) | MLS + sender-side AES-256-GCM at log level |
@@ -537,7 +537,7 @@ In 2019, Ian Clarke began a ground-up rewrite of Freenet in Rust. Originally cod
 
 **Relevance to SCP's context model:** Freenet 2023's contracts share a conceptual surface area with SCP's contexts — both are bounded computational spaces with defined rules for state mutation. The differences are significant: SCP contexts have cryptographic membership (MLS), governance models (§5.9), capability-based authorization (UCAN, §4, §7), and identity-bound participation. Freenet 2023 contracts have WebAssembly-defined validation logic but no built-in membership, governance, or identity primitives — these must be implemented per-contract by application developers.
 
-Freenet 2023's delegate model — where private keys are held locally and operations are performed through a message-passing interface — parallels SCP's key custody architecture (ADR-006), where custody backends (Secure Enclave, Android Keystore, file-based) hold signing keys and perform operations on behalf of the protocol layer. Both systems recognize that private key material must never leave a trust boundary; they differ in how that boundary is defined (WebAssembly sandbox vs. hardware-backed custody).
+Freenet 2023's delegate model — where private keys are held locally and operations are performed through a message-passing interface — parallels SCP's key custody architecture (ADR-006), where custody backends (platform key store, file-based, HSM) hold signing keys and perform operations on behalf of the protocol layer. Both systems recognize that private key material must never leave a trust boundary; they differ in how that boundary is defined (WebAssembly sandbox vs. hardware-backed custody).
 
 As of early 2026, Freenet 2023 has a working peer network, contract execution, and a demonstration chat application (River), but remains in active development with limited production deployment compared to Hyphanet's 25-year operational history.
 
@@ -573,7 +573,7 @@ SCP's relay model applies the same provider-blind principle (see also §11.4.6 f
 |----------|---------------------|---------------|
 | **Confidentiality** | AES-128-CTR, key in client-held capability | MLS group key (AES-256-GCM), distributed via MLS key schedule |
 | **Integrity** | Merkle hash trees + SHA-256d, roots embedded in caps | MLS authenticated encryption (AEAD) + event log Merkle trees |
-| **Unforgeability** | RSA-2048 signatures (mutable files), content-hash binding (immutable) | P-256 signatures on MLS messages + UCAN chain verification |
+| **Unforgeability** | RSA-2048 signatures (mutable files), content-hash binding (immutable) | Composite ML-DSA-87 and P-384 signatures on MLS messages + UCAN chain verification |
 | **Relay/server access** | Sees encrypted shares + storage index | Sees encrypted blobs + pseudonym-derived routing IDs |
 | **Key management** | Embedded in capability URIs (no separate key distribution) | MLS key schedule (ratcheting, forward secrecy, post-compromise security) |
 
@@ -692,7 +692,7 @@ Tahoe's immutable files are write-once: the capability is derived from the conte
 | Dimension | Tahoe Mutable Files | SCP Event Logs (§7.3.1) |
 |-----------|--------------------|--------------------|
 | **Mutability model** | Replace-in-place (latest version wins) | Append-only (events accumulate) |
-| **Signing** | RSA-2048 (single writer per file) | ECDSA on P-256 via MLS (multi-writer per context) |
+| **Signing** | RSA-2048 (single writer per file) | ML-DSA-87 with ECDSA on P-384 via MLS (multi-writer per context) |
 | **Multi-writer** | Discouraged — "Prime Coordination Directive" warns of corruption | Native — MLS group membership defines write authority |
 | **Versioning** | Sequence number (64-bit monotonic counter) | MLS epoch + generation + sequence triple |
 | **Conflict resolution** | Last-writer-wins (no CRDT, no merge) | Ordered by MLS epoch (no conflict — append-only) |
@@ -741,7 +741,7 @@ Three ideas flow directly from Tahoe-LAFS into SCP's design:
 
 2. **Provider-independent security.** The principle that infrastructure operators should have zero access to the data they handle. Tahoe applied this to file storage (servers cannot read files). SCP applies it to message delivery (relays cannot read messages). Same principle, different scope. In both cases, the client/participant performs all encryption and the infrastructure handles only opaque ciphertext.
 
-3. **The math enforces access, not the infrastructure.** Tahoe's entire security model derives from the hardness of AES, SHA-256, and RSA — not from trusting servers to enforce permissions. SCP's security model derives from the hardness of AES-256-GCM (MLS AEAD), of ML-KEM-1024 and P-384 together (key agreement), of SHA-256 (Merkle trees, storage indices), and of ECDSA on P-256 (signatures, identity binding) — not from trusting relays or governance servers. Both protocols are designed so that a fully adversarial infrastructure cannot compromise confidentiality or integrity. Only availability is at risk.
+3. **The math enforces access, not the infrastructure.** Tahoe's entire security model derives from the hardness of AES, SHA-256, and RSA — not from trusting servers to enforce permissions. SCP's security model derives from the hardness of AES-256-GCM (MLS AEAD), of ML-KEM-1024 and P-384 together (key agreement), of SHA-256 (Merkle trees, storage indices), and of ML-DSA-87 and ECDSA on P-384 together (signatures, identity binding) — not from trusting relays or governance servers. Both protocols are designed so that a fully adversarial infrastructure cannot compromise confidentiality or integrity. Only availability is at risk.
 
 The intellectual lineage: object-capability theory (Dennis & Van Horn 1966) → E language (Mark Miller 1997) → Tahoe-LAFS (Wilcox-O'Hearn & Warner 2007) → UCAN (Fission/Brooklyn Zelenka 2021) → SCP. Each step adds structure: E added language-level enforcement; Tahoe added cryptographic enforcement for distributed storage; UCAN added delegation, attenuation, and identity binding; SCP added governance, group encryption, and context isolation.
 

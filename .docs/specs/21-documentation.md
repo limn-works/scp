@@ -78,7 +78,7 @@ scaffolds/                       Clonable barebones project setups
 ├── typescript-node/             Node.js agent with NAPI binding
 ├── typescript-web/              In-tab browser participant over scp-ts-wasm, keys on-device (ADR-057)
 ├── swift-ios/                   iOS app with Keychain custody
-├── swift-macos/                 macOS app with Secure Enclave custody
+├── swift-macos/                 macOS app with Keychain custody
 ├── kotlin-android/              Android app with Keystore custody
 └── relay/                       Minimal relay with scp-node, TLS, monitoring
 
@@ -132,7 +132,7 @@ Each binding directory gets a README answering:
 1. **What is this** — One sentence (e.g., "Python SDK for SCP, providing identity, contexts, encryption, and transport")
 2. **Install** — `pip install scp-python` / SPM / npm
 3. **Quickstart** — 10-20 lines of working code: create identity, create context, send message
-4. **Platform notes** — Language-specific considerations (Python: async, Swift: Keychain/Secure Enclave, TypeScript: NAPI in-process for Node/Bun; browser = in-tab client over scp-client-wasm with keys on-device per ADR-057)
+4. **Platform notes** — Language-specific considerations (Python: async, Swift: Keychain, TypeScript: NAPI in-process for Node/Bun; browser = in-tab client over scp-client-wasm with keys on-device per ADR-057)
 5. **API overview** — Brief listing of main classes/modules with one-line descriptions
 6. **Link to full docs** — Point to `docs/guides/sdk-quickstart.md` and generated API reference
 
@@ -440,7 +440,7 @@ Each scaffold is a minimal, working project structure with:
 | `scaffolds/typescript-node/` | TypeScript | Node.js agent using NAPI binding |
 | `scaffolds/typescript-web/` | TypeScript | In-tab browser participant over `@limn-works/scp-ts-wasm`, keys on-device (ADR-057) |
 | `scaffolds/swift-ios/` | Swift | iOS app with Keychain custody, push notifications |
-| `scaffolds/swift-macos/` | Swift | macOS app with Secure Enclave custody |
+| `scaffolds/swift-macos/` | Swift | macOS app with Keychain custody |
 | `scaffolds/kotlin-android/` | Kotlin | Android app with Keystore custody |
 | `scaffolds/relay/` | Rust | Minimal relay setup with scp-node, TLS, monitoring |
 

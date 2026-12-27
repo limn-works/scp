@@ -113,7 +113,7 @@ EventLogCheckpoint {
   membership_snapshot: MembershipDigest, // SHA-256 hash of the sorted membership list at checkpoint time
   timestamp:        u64,          // Wall-clock time of checkpoint creation (best-effort)
   creator_did:      Identifier,   // the member who created this checkpoint
-  signature:        P256Signature,  // Signed by creator's signing key
+  signature:        ScpSignature,  // Signed by creator's signing key
 }
 ```
 
@@ -166,7 +166,7 @@ Devices that aren't always online need nodes for message delivery. A node serves
 
 **Storage and quotas.** A node stores each TTL-bearing blob for the `blob_ttl` its publisher requests, up to `MAX_BLOB_TTL` (`09-security-model.md` §9.18.11), and no operator setting lowers or raises that ceiling. Asked whether the operator setting `SCP_RELAY_MAX_BLOB_TTL` should go away, Alec ruled on 2026-10-24: "Remove we will add and design quotas later". A retained public record carries no TTL (`09-security-model.md` §9.10.12). The protocol defines four quota classes, each keyed on routing id: retained public records, KeyPackages, identity private state, and TTL-bearing blobs (§9.10.12). It sets no quota value yet.
 
-**Every conforming node validates public records.** `BRIDGE_REGISTER` (§10.12.4) establishes the pattern that a node performs a control-plane cryptographic check — verify a P-256 signature, replay a key-event log, and confirm the `SHA-256("scp:did:" || identifier)` identifier-to-routing-id binding — while remaining an untrusted, encrypted-content-blind data plane: session payloads are carried opaquely (**Sessions**), and the client re-verifies everything end-to-end regardless of the node's acceptance. The same check extends from the control plane to a *stored public record*. **Every conforming SCP node MUST run, before it stores a key-event record frame, the full check order of `09-security-model.md` §9.7.4.2 R3 on every event the frame carries — R2's identifier binding and R13's routing-id binding at the inception, and steps 1 through 9 at every event against the chain at that event's predecessor — and MUST refuse to store or serve a frame carrying an event that fails it.** `09-security-model.md` §9.10.12 states the refusal and its code, and states the admission and selection rule of every other retained kind, which a conforming node runs and keeps the same way. The check is an availability and anti-suppression measure: an event the node refuses is one no reader would apply, so refusing it keeps junk out of the retained storage R9 bounds and keeps the pages a node serves to events a reader can use. It is defense-in-depth, never a trust dependency. Every reader runs the same check order on every event it reads, so a node that skips or botches the check is non-conforming and degrades availability only, and a reader discards an illegal event such a node served exactly as it would discard one from any other source. What a node keeps, reclaims or charges for is the subject of ADR-065, node public-record storage; the tag `archive/kel-combined-pre-split` preserves this branch's combined text. The check never touches MLS-encrypted context content, which nodes can neither read nor validate.
+**Every conforming node validates public records.** `BRIDGE_REGISTER` (§10.12.4) establishes the pattern that a node performs a control-plane cryptographic check — verify a composite signature, replay a key-event log, and confirm the `SHA-256("scp:did:" || identifier)` identifier-to-routing-id binding — while remaining an untrusted, encrypted-content-blind data plane: session payloads are carried opaquely (**Sessions**), and the client re-verifies everything end-to-end regardless of the node's acceptance. The same check extends from the control plane to a *stored public record*. **Every conforming SCP node MUST run, before it stores a key-event record frame, the full check order of `09-security-model.md` §9.7.4.2 R3 on every event the frame carries — R2's identifier binding and R13's routing-id binding at the inception, and steps 1 through 9 at every event against the chain at that event's predecessor — and MUST refuse to store or serve a frame carrying an event that fails it.** `09-security-model.md` §9.10.12 states the refusal and its code, and states the admission and selection rule of every other retained kind, which a conforming node runs and keeps the same way. The check is an availability and anti-suppression measure: an event the node refuses is one no reader would apply, so refusing it keeps junk out of the retained storage R9 bounds and keeps the pages a node serves to events a reader can use. It is defense-in-depth, never a trust dependency. Every reader runs the same check order on every event it reads, so a node that skips or botches the check is non-conforming and degrades availability only, and a reader discards an illegal event such a node served exactly as it would discard one from any other source. What a node keeps, reclaims or charges for is the subject of ADR-065, node public-record storage; the tag `archive/kel-combined-pre-split` preserves this branch's combined text. The check never touches MLS-encrypted context content, which nodes can neither read nor validate.
 
 **Identity private state.** A node stores identity private state (`03-identity.md` §3.7) without reading it, under a write proof. The first write to a private-state routing id stores `SHA-256(write_key)` at the node. Every later append and every delete at that routing id presents `write_key`, and the node refuses a write whose key does not hash to the stored value. The node retains the blobs at a private-state routing id until a delete that presents that routing id's `write_key` succeeds, and serves them to any reader, because the encryption is the access control. The owner derives a different `write_key` for each node, so a node that saw one cannot replay it at another node.
 
@@ -671,7 +671,7 @@ HOLE_PUNCH_REQUEST (peer → intermediary node → self-hosted node) {
   target_routing_id: [u8; 32],         // routing ID of the self-hosted node
   nonce:             [u8; 16],         // Random nonce for replay prevention
   timestamp:         u64,             // Unix timestamp (ms)
-  signature:         P256Signature, // Signs "SCP-HOLE-PUNCH-V1:" || requester_address || target_routing_id || nonce || timestamp
+  signature:         ScpSignature, // Signs "SCP-HOLE-PUNCH-V1:" || requester_address || target_routing_id || nonce || timestamp
 }
 ```
 
@@ -681,7 +681,7 @@ HOLE_PUNCH_RESPONSE (self-hosted node → intermediary node → peer) {
   requester_did:     Identifier,       // echo of the requester
   nonce:             [u8; 16],         // Echo of request nonce
   timestamp:         u64,
-  signature:         P256Signature, // Signs "SCP-HOLE-PUNCH-V1:" || responder_address || requester_did || nonce || timestamp
+  signature:         ScpSignature, // Signs "SCP-HOLE-PUNCH-V1:" || responder_address || requester_did || nonce || timestamp
 }
 ```
 
@@ -718,8 +718,8 @@ Five frames support node bridging: `BRIDGE_REGISTER` (self-hosted node → bridg
 ```
 BRIDGE_REGISTER {
     routing_id: [u8; 32],            // Routing ID to register
-    public_key: [u8; 33],            // SEC1 compressed P-256 public key (09 §9.5)
-    signature: [u8; 64],             // P-256 signature (SCP-247, see below)
+    public_key: [u8; 2689],          // composite public key (09 §9.5)
+    signature: [u8; 4732],           // composite signature field (SCP-247, 09 §9.5, see below)
     timestamp: u64,                  // Unix timestamp included in signed payload
     target_node_hint: Option<String> // URL hint for reaching this node directly
 }
@@ -784,9 +784,9 @@ BRIDGE_SESSION_CLOSE (either direction, on either leg) {
 
 **Authentication (SCP-247):**
 
-`BRIDGE_REGISTER` requires a P-256 ownership proof to prevent unauthorized routing ID claims. The signature covers the domain-separated payload `"SCP-BRIDGE-REGISTER-V1:" || identifier || public_key || routing_id || big-endian-u64(timestamp)` (129 bytes): the registrant's 32-byte inception-derived identifier (`09-security-model.md` §9.7.4.2 R13), its 33-byte SEC1 compressed public key, the 32-byte routing id, and the timestamp. **The preimage binds `public_key` and `identifier`** so that the signed bytes name the claimant; a preimage over the routing id and the timestamp alone is a signature any party makes under any key it chose, and it narrows the claimant to nobody. The bridge verifies:
+`BRIDGE_REGISTER` requires a composite-signature ownership proof to prevent unauthorized routing ID claims. The signature covers the domain-separated payload `"SCP-BRIDGE-REGISTER-V1:" || identifier || public_key || routing_id || big-endian-u64(timestamp)` (2,784 bytes): the registrant's 32-byte inception-derived identifier (`09-security-model.md` §9.7.4.2 R13), its 2,689-byte composite public key, the 32-byte routing id, and the timestamp. **The preimage binds `public_key` and `identifier`** so that the signed bytes name the claimant; a preimage over the routing id and the timestamp alone is a signature any party makes under any key it chose, and it narrows the claimant to nobody. The bridge verifies:
 
-1. The P-256 signature is valid for the provided `public_key`.
+1. The composite signature is valid for the provided `public_key`.
 2. `SHA-256("scp:did:" || identifier)` equals the claimed `routing_id` (`09-security-model.md` §9.7.4.2 R13), **and** `public_key` is the key that identifier's key-event log lists `Current` in the `#active` role, resolved and verified under `09-security-model.md` §9.7.4.2 R2, R3 and R8. **No function maps a public key to an identifier**, because the identifier is the inception event's digest and encodes no key (R13), so the registrant supplies the identifier and the bridge recomputes the routing id from it.
 3. The `timestamp` is within 60 seconds of the server's current time (replay window).
 
@@ -808,7 +808,7 @@ The protocol uses two distinct routing ID derivation schemes for different purpo
 **Bridge establishment:**
 
 1. The self-hosted node behind symmetric NAT connects outbound to a bridge node (outbound connections are not blocked by NAT).
-2. The self-hosted node registers its routing ID with the bridge via `BRIDGE_REGISTER`, proving control of its identifier with a P-256 signature.
+2. The self-hosted node registers its routing ID with the bridge via `BRIDGE_REGISTER`, proving control of its identifier with a composite signature.
 3. The bridge node accepts incoming connections from peers. A peer opens a session to the registered self-hosted node with `BRIDGE_SESSION_OPEN` and exchanges node frames with it over the existing outbound connection (**Sessions**).
 4. The tier 3 address travels in the context's address record (`05-contexts.md` §5.16.5), under its operators' record signatures: a `NodeAddress` whose `url` is the bridge node's URL and whose `bridge` carries the identity routing ID (§10.12.4.1) the self-hosted node registered in step 2 as `bridge_target`, and the `wrapping_key` of the §10.7.1 **Tier 3 envelope**. A peer dials the bridge node's own URL and opens a session to `bridge_target`. A service record's `SCPNode` entry carries a URL alone and never a tier 3 address (`18-addressability-and-deployment.md` §18.2.1).
 5. When the self-hosted node disconnects, the bridge deregisters all its routing IDs and closes every session of its connection (**Connection loss**). A subsequent `BRIDGE_SESSION_OPEN` for those IDs returns `BRIDGE_TARGET_NOT_FOUND`.
@@ -957,7 +957,7 @@ The reachability tiers introduce attack surfaces beyond the standard node threat
 | STUN hole punching + keepalive | Phase 2 | `scp-transport` | `stun-rs` or `webrtc-rs/stun` |
 | `.no_domain()` builder mode | Phase 2 | `scp-node` | `ApplicationNodeBuilder` extension |
 | `ws://` transport for service-record-discovered nodes | Phase 2 | `scp-transport` | Enforcement: reject `ws://` from any source but a verified service record (§18.2.1) |
-| Node bridging (BRIDGE_REGISTER + BRIDGE_DATA) | Phase 3 | `scp-transport` | Wire operations, P-256-authenticated registration, transparent forwarding |
+| Node bridging (BRIDGE_REGISTER + BRIDGE_DATA) | Phase 3 | `scp-transport` | Wire operations, signature-authenticated registration, transparent forwarding |
 | STUN service on SCP nodes | Phase 3 | `scp-transport` | Coexists with WebSocket endpoint |
 
 Phase 2 delivers the zero-config floor: a self-hosted node behind most consumer NATs becomes reachable without any manual configuration. Phase 3 closes the remaining ~15% (symmetric NAT) with node bridging and adds STUN service to the node fleet, making the network self-reinforcing. Domain-based deployment (Tier 4) is already specified in Phase 2 via §18.6.
