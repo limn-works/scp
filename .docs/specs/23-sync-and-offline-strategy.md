@@ -350,7 +350,7 @@ Raised when a member verifies a proof of misconduct by its running context (`09-
 | `evidence` | bytes | The `evidence` bytes of `09-security-model.md` §9.9.3 step 1, tag 0x01 for an equivocation or 0x02 for a drop |
 | `operators` | array of string | The identifiers of the operators the evidence names (§9.9.3, "Who the evidence names") |
 | `detected_at` | u64 | Unix seconds when the alert was raised |
-| `local_epoch` | u64 or null | MLS epoch on the detector's device |
+| `local_epoch` | u64 or null | Context epoch (`05-contexts.md` §5.13.3) on the detector's device |
 
 ### 23.16.7 ResetRequest
 
@@ -360,7 +360,7 @@ Sent as plaintext, because the member cannot encrypt at the current epoch; how i
 |-------|------|-------------|
 | `context_id` | string | Context identifier |
 | `member_did` | string | The requesting member's identifier |
-| `last_known_epoch` | u64 | The last MLS epoch the member holds state for |
+| `last_known_epoch` | u64 | The last context epoch (`05-contexts.md` §5.13.3) the member holds state for |
 | `reset_counter` | u64 | Greater than every counter the member signed before during this membership |
 | `member_since` | u64 | The member's join point (`07-trust-validation-and-capabilities.md` §7.3.1.1) |
 | `key_package_hash` | bytes (32) | SHA-256 of the TLS-serialized MLS `KeyPackage` (RFC 9420 §10, not wrapped in `MLSMessage`) whose leaf the reset re-adds (§23.5.2 step 2) |
@@ -378,7 +378,7 @@ Sent as plaintext, because the member cannot encrypt at the current epoch; how i
 
 ## 23.17 Snapshot Sequence-Floor Invariants
 
-A running context's stored state (ADR-049 §9; `05-contexts.md` §5.16.2 item 8) and a member client's kept state (`05-contexts.md` §5.16.7, "What it keeps") hold per-sender monotonic counters: MLS epoch, `send_sequence`, sender-key epoch, and the receive-side sequence tracker. To prevent snapshot-mediated replay — where an attacker uses an older snapshot to roll a node's accepted-sequence high-water mark backward — this section specifies the normative invariants that a running context in `Resume` or `Import` mode and a restarted member client MUST enforce.
+A running context's stored state (ADR-049 §9; `05-contexts.md` §5.16.2 item 8) and a member client's kept state (`05-contexts.md` §5.16.7, "What it keeps") hold per-sender monotonic counters: context epoch (`05-contexts.md` §5.13.3), `send_sequence`, sender-key epoch, and the receive-side sequence tracker. To prevent snapshot-mediated replay — where an attacker uses an older snapshot to roll a node's accepted-sequence high-water mark backward — this section specifies the normative invariants that a running context in `Resume` or `Import` mode and a restarted member client MUST enforce.
 
 ### 23.17.1 Definitions
 
