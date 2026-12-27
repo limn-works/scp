@@ -2,6 +2,8 @@
 
 The **clock port** for SCP (Shared Context Protocol): the `Clock` trait plus its
 production (`SystemClock`) and deterministic-test (`TestClock`) implementations.
+`TestClock` compiles only under `cfg(test)` or the crate's `testing` feature,
+which no shipped artifact enables.
 
 This is a wasm-safe capability leaf — `std`-only, no async, no other SCP crate —
 so it compiles to `wasm32-unknown-unknown` for the in-browser SCP client

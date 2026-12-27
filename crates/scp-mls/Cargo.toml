@@ -11,7 +11,7 @@ homepage.workspace = true
 default = []
 # Enables non-production DID formats (did:key:, did:test:) in ScpCredential
 # construction, mirroring scp-protocol/testing. Used by the broad test suite.
-testing = ["scp-protocol/testing", "scp-did/testing"]
+testing = ["scp-protocol/testing", "scp-did/testing", "scp-clock/testing"]
 
 [dependencies]
 # scp-mls depends ONLY on the wasm-safe capability crates plus the openmls
@@ -79,6 +79,7 @@ getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] 
 uuid = { version = "1", features = ["v4", "js"] }
 
 [dev-dependencies]
+scp-clock = { workspace = true, features = ["testing"] }
 # The shared valid-P-256-point test fixture (`scp_crypto::p256::testing`).
 scp-crypto = { path = "../scp-crypto", features = ["testing"] }
 scp-did = { path = "../scp-did", features = ["testing"] }

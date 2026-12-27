@@ -202,26 +202,25 @@ pub trait DidMethod: Send + Sync {
     /// `build_domain_inner` / `build_no_domain_inner` in `scp-node`, which call
     /// this inside the builder ahead of the startup publish.
     ///
-    /// The default is a no-op success: a DID method with no monotonic-sequence
-    /// semantics (nothing to bootstrap) legitimately has nothing to initialize.
-    /// `did:dht` overrides it to recover its BEP44 sequence from the store and/or
-    /// a DHT resolve. A resolve failure there is fail-closed (propagated): the
-    /// caller must not publish at an unknown sequence.
+    /// `did:dht` recovers its BEP44 sequence from the store and/or a DHT
+    /// resolve. A resolve failure there is fail-closed (propagated): the caller
+    /// must not publish at an unknown sequence.
     ///
-    /// **Implementors:** any method with monotonic BEP44-style sequence
-    /// semantics MUST override this to bootstrap its counter to
-    /// `max(persisted, live)` before the first publish. Inheriting the no-op
-    /// default reintroduces the restart-within-TTL collision this method exists
-    /// to prevent: a fresh counter republishes at `seq = 1` beneath a live
-    /// `seq = N` record, and the network rejects the lower-seq write (fail-open —
-    /// the stale document stays authoritative). The default is correct ONLY for
-    /// methods with no monotonic-sequence semantics at all.
+    /// **Implementors:** the trait gives no default, so every DID method states
+    /// what it initializes. A method with monotonic BEP44-style sequence
+    /// semantics bootstraps its counter to `max(persisted, live)` before the
+    /// first publish. Skipping that reintroduces the restart-within-TTL
+    /// collision this method exists to prevent: a fresh counter republishes at
+    /// `seq = 1` beneath a live `seq = N` record, and the network rejects the
+    /// lower-seq write (fail-open — the stale document stays authoritative). A
+    /// method with no monotonic-sequence semantics at all has nothing to
+    /// bootstrap and returns `Ok(())`. A no-op default would turn the deletion
+    /// of a `did:dht` override into that fail-open publish with no compile
+    /// error, which is why none exists.
     fn initialize_sequence(
         &self,
-        _did: &str,
-    ) -> impl Future<Output = Result<(), dht::IdentityError>> + Send {
-        async { Ok(()) }
-    }
+        did: &str,
+    ) -> impl Future<Output = Result<(), dht::IdentityError>> + Send;
 
     /// Resolves a DID string to its DID document via the underlying infrastructure.
     ///

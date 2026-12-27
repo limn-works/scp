@@ -218,6 +218,7 @@ natpmp = { version = "0.5", optional = true, features = ["tokio"] }
 tracing-subscriber = { version = "0.3", optional = true, features = ["env-filter", "json", "tracing-log"] }
 
 [dev-dependencies]
+scp-clock = { workspace = true, features = ["testing"] }
 # `testing` compiles `scp_core::push::PushSigningKey::for_testing` and
 # `scp_platform::testing::InMemoryKeyCustody`, which the push publisher tests
 # (PUSH-014) sign with. Dev-only, so no shipped build contains either.

@@ -78,7 +78,7 @@ openmls = { workspace = true }
 rand = { workspace = true }
 rmp-serde = { workspace = true }
 rmpv = { workspace = true }
-scp-clock = { workspace = true }
+scp-clock = { workspace = true, features = ["testing"] }
 scp-did = { workspace = true }
 scp-identity = { workspace = true }
 # The push tests match relay `ERR` codes through `scp_relay_client::code`.

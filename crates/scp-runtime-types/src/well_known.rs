@@ -439,6 +439,12 @@ mod tests {
             async { unreachable!("not needed for well_known tests") }
         }
 
+        /// This double carries no sequence counter, so it has nothing to
+        /// bootstrap before a publish.
+        async fn initialize_sequence(&self, _did: &str) -> Result<(), IdentityError> {
+            Ok(())
+        }
+
         fn resolve(
             &self,
             _did_string: &str,

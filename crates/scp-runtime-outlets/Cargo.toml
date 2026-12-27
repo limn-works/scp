@@ -44,7 +44,7 @@ scp-runtime-push = { path = "../scp-runtime-push", features = ["testing"] }
 scp-runtime-queries = { path = "../scp-runtime-queries", features = ["testing"] }
 scp-runtime-saga = { path = "../scp-runtime-saga", features = ["testing"] }
 scp-runtime-lifecycle-control = { path = "../scp-runtime-lifecycle-control", features = ["testing"] }
-scp-clock = { workspace = true }
+scp-clock = { workspace = true, features = ["testing"] }
 ed25519-dalek = { workspace = true }
 base64 = { workspace = true }
 

@@ -10,6 +10,11 @@ readme = "README.md"
 keywords = ["protocol", "time", "clock"]
 categories = ["date-and-time"]
 
+[features]
+# Compiles `TestClock`, the clock whose reading a test sets by hand. No
+# shipped artifact enables it (scripts/check-shipped-feature-graph.sh).
+testing = []
+
 [dependencies]
 
 [lints]

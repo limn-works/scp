@@ -279,7 +279,7 @@ impl WasmScpClient {
     /// any persisted contexts and pending joins from `storage` (ADR-057 T2).
     ///
     /// This is the native-host test seam: the host test builds in-memory adapters
-    /// (including a soft [`TestClock`](scp_clock::TestClock)) and calls this
+    /// (including a soft `scp_clock::TestClock`) and calls this
     /// directly, exercising the same driver construction the browser path uses.
     ///
     /// **Gated off the `wasm32` target** (`#[cfg(not(target_arch = "wasm32"))]`):
