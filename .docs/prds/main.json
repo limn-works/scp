@@ -16227,7 +16227,7 @@
         },
         {
           "file": ".docs/adrs/ADR-054-pre-rotation-custody-substrate-isolation.md",
-          "section": "### Assertion-arm and store-set host interfaces"
+          "section": "### Unlock and store-set host interfaces"
         },
         {
           "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
