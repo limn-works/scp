@@ -188,9 +188,10 @@ env:
 #
 # The cap is per repository, so the groups above, the Gradle entries kotlin-test
 # restores, and every other workflow's entries share the same 10 GB. The newest entry
-# of each sums to 8.7 GB (2026-11-03), and the budget is 9 GB: least-recently-used
-# eviction removes superseded entries first only while the current set fits under the
-# cap with room for one push's new entries. Only a run on `main` saves an entry, which
+# of each sums to 8.7 GB (2026-11-03), and the budget is 9 GB. cache-prune.yml deletes
+# the entries each cache-warm.yml run replaced, because least-recently-used eviction
+# removes a current entry first when a run that began before cache-warm.yml finished
+# has just restored the superseded ones. Only a run on `main` saves an entry, which
 # ci_gate_selftest.py's main-only-writers check holds every workflow to; fuzz.yml
 # keeps only its corpus entries, for the reason its fuzz-nightly comment gives. The
 # bridge-artifact entries the producer jobs save are not rust-cache groups; the comment
@@ -6382,6 +6383,8 @@ jobs:
       - run: bash scripts/tests/signing-guard/run-tests.sh
       # release.yml job publish-spm runs this script only in a release.
       - run: bash scripts/tests/publish-swift-package/run-tests.sh
+      # cache-prune.yml runs this script only after a push to `main`.
+      - run: bash scripts/tests/prune-superseded-caches/run-tests.sh
       # The criterion that decides whether the native-c-* jobs run.
       - run: bash scripts/tests/native-c-lock-change/run-tests.sh
       # Jobs rust-build, python-wheels, python-wheels-linux, typescript-napi,

@@ -11,8 +11,8 @@ Reads the newest N successful runs of `.github/workflows/ci.yml` for one event t
     end, against the five-minute target;
   * for each job, the median second at which it ended and how long it ran. The run ends
     when its last job does, so the job at the top of this list is the one to shorten;
-  * the runs in which a job found no cargo cache, when `--caches` is given. That reads
-    one job log per run and is slower.
+  * each run and job that compiled with no cargo cache, when `--caches` is given. That
+    reads the log of one job per cache group and is slower.
 
 It changes nothing.
 """
@@ -24,12 +24,24 @@ import json
 import statistics
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 TARGET_SECONDS = 300
 REPOSITORY = "limn-works/scp"
-# A job every Rust change runs and that restores the largest cache group.
-CACHE_PROBE_JOB = "Rust / test (rest)"
+# A job every Rust change runs.
+RUST_JOB = "Rust / test (rest)"
+# One job per cargo cache group that a slow merge-queue job restores.
+CACHE_PROBE_JOBS = (
+    RUST_JOB,
+    "Rust / test (macos-latest, transport-local)",
+    "Rust / test (optional features, transport-blob)",
+    "Bridge artifact / Swift XCFramework (macOS)",
+    "Bridge artifact / PyO3 module (macOS)",
+    "Bridge artifact / PyO3 module (linux)",
+    "Kotlin / instrumented (API 30)",
+    "TypeScript-wasm / build + check + lint + guards + test",
+)
 
 
 def api(path: str) -> str:
@@ -56,6 +68,13 @@ def jobs_of(run_id: int) -> list[dict]:
         page += 1
 
 
+def built_cold(job: dict) -> bool:
+    """Whether rust-cache found no entry and .github/actions/rust-cache's fallback,
+    which restores the group's newest entry under any digest, found none either."""
+    log = api(f"actions/jobs/{job['id']}/logs")
+    return "No cache found" in log and "Cache restored from key: v0-rust-" not in log
+
+
 def clock(value: float) -> str:
     return f"{int(value) // 60}:{int(value) % 60:02d}"
 
@@ -73,11 +92,11 @@ def main() -> int:
     walls: list[float] = []
     ends: dict[str, list[float]] = {}
     durations: dict[str, list[float]] = {}
-    cold: list[int] = []
+    probes: list[tuple[int, dict]] = []
     for run in listed:
         jobs = jobs_of(run["id"])
         # A run that skipped the Rust jobs is a prose change; it says nothing about speed.
-        if not any(job["name"] == CACHE_PROBE_JOB for job in jobs):
+        if not any(job["name"] == RUST_JOB for job in jobs):
             continue
         start = seconds(run["run_started_at"])
         walls.append(max(seconds(job["completed_at"]) for job in jobs) - start)
@@ -87,9 +106,7 @@ def main() -> int:
                 seconds(job["completed_at"]) - seconds(job["started_at"])
             )
         if args.caches:
-            probe = next(job for job in jobs if job["name"] == CACHE_PROBE_JOB)
-            if "No cache found" in api(f"actions/jobs/{probe['id']}/logs"):
-                cold.append(run["id"])
+            probes += [(run["id"], job) for job in jobs if job["name"] in CACHE_PROBE_JOBS]
     if not walls:
         print(f"no successful {args.event} run that built Rust among the newest {len(listed)}")
         return 1
@@ -108,7 +125,12 @@ def main() -> int:
             f"{clock(statistics.median(durations[name])):>10}  {len(ends[name]):>4}  {name}"
         )
     if args.caches:
-        print(f"runs with no cargo cache: {len(cold)} of {len(walls)} {cold}")
+        with ThreadPoolExecutor(8) as pool:
+            verdicts = list(pool.map(built_cold, [job for _, job in probes]))
+        cold = [(run_id, job["name"]) for (run_id, job), hit in zip(probes, verdicts) if hit]
+        print(f"jobs that built with no cargo cache: {len(cold)} of {len(probes)} read")
+        for run_id, name in cold:
+            print(f"  run {run_id}: {name}")
     return 0
 
 

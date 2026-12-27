@@ -1,0 +1,45 @@
+name: Cache prune
+
+# Deletes the Actions cache entries on `main` that a newer entry replaced, after each
+# cache-warm.yml run wrote the newer ones. scripts/prune-superseded-caches.py says which
+# entries those are and why waiting for GitHub to evict them costs current entries:
+# merge-queue run 52056883251 found no apple-parity-ci-bridge entry, compiled 390 crates
+# in its macOS PyO3 job, and took 9:17.
+#
+# This is a separate workflow because .github/actions/rust-cache digests cache-warm.yml
+# into every cargo cache key, so an edit there makes every group compile again. A
+# workflow_run event runs this file and the script from `main`, never from a branch.
+
+on:
+  workflow_run:
+    workflows: [Cache warm]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache-prune
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    name: Delete replaced cache entries
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write # deletes cache entries
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      - name: Delete each entry a newer entry replaced
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3.12 scripts/prune-superseded-caches.py --delete
