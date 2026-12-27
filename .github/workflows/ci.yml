@@ -4871,6 +4871,10 @@ jobs:
           python3 scripts/ci-await-artifact.py --name scp-ts-wasm-release
           --producer "TypeScript-web scaffold / build wasm dep + guards + check + lint + build"
           --into bindings/typescript-wasm/src/wasm
+      # examples/ imports the package by its own name, which resolves to dist/.
+      - name: Bundle dist/ around the release build's glue
+        working-directory: bindings/typescript-wasm
+        run: bun run build:bundle
       - name: Check + lint + test (real wasm)
         working-directory: bindings/typescript-wasm
         run: |
