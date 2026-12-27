@@ -10,6 +10,10 @@
  * path. See scripts/wasm-build.ts for the profile invariant the
  * check-release-only guard enforces.
  *
+ * `SCP_WASM_OPT_LEVEL` (for example `-O1`) runs wasm-opt from PATH at that level in place of
+ * wasm-pack's `-O`. On this module `-O1` took a sixth of the time and wrote 5% more bytes.
+ * ci.yml sets it; a build that gets published leaves it unset.
+ *
  * The test build also writes `tests/.wasm-test/inputs.stamp.json` after it has fully
  * succeeded; see scripts/test-wasm-stamp.ts for what the stamp covers and why.
  */
@@ -64,15 +68,27 @@ if (test) {
   before = { files, digest: digestInputs(repoRoot, files, args) };
 }
 
-console.log(`wasm-pack ${args.join(" ")}`);
-const result = spawnSync("wasm-pack", args, { stdio: "inherit", cwd: repoRoot });
-
-if (result.error) {
-  console.error(`FATAL: could not launch wasm-pack: ${result.error.message}`);
-  process.exit(1);
+function run(command: string, argv: readonly string[]): void {
+  console.log(`${command} ${argv.join(" ")}`);
+  const result = spawnSync(command, argv, { stdio: "inherit", cwd: repoRoot });
+  if (result.error) {
+    console.error(`FATAL: could not launch ${command}: ${result.error.message}`);
+    process.exit(1);
+  }
+  if ((result.status ?? 1) !== 0) {
+    process.exit(result.status ?? 1);
+  }
 }
-if ((result.status ?? 1) !== 0) {
-  process.exit(result.status ?? 1);
+
+const optLevel = process.env.SCP_WASM_OPT_LEVEL;
+if (optLevel) {
+  // wasm-pack hands cargo whatever follows an option it does not know, `--features` among them.
+  const [build = "build", ...rest] = args;
+  run("wasm-pack", [build, "--no-opt", ...rest]);
+  const wasm = join(outDir, `${OUT_NAME}_bg.wasm`);
+  run("wasm-opt", [wasm, "-o", wasm, optLevel]);
+} else {
+  run("wasm-pack", args);
 }
 
 // Normalize the generated glue's wasm reference to a `./`-relative specifier so

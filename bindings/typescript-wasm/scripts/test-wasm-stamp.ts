@@ -21,7 +21,8 @@
  *     `.cargo/config.toml`;
  *   - the wasm-pack argv `buildArgs` returns for the test build;
  *   - the values of RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS and RUSTUP_TOOLCHAIN, which
- *     change the code rustc emits or the rustc that emits it.
+ *     change the code rustc emits or the rustc that emits it, and of
+ *     SCP_WASM_OPT_LEVEL, the level wasm-opt runs at.
  * The crate directories are a wider set than the files rustc reads: an edit to a crate's
  * own `tests/` or README changes the digest and asks for a rebuild that produces the
  * same wasm. That costs one rebuild and never accepts a stale wasm.
@@ -48,13 +49,14 @@ export const FIXED_INPUTS: readonly string[] = [
   ".cargo/config.toml",
 ];
 
-export const STAMP_SCHEMA = 2;
+export const STAMP_SCHEMA = 3;
 
-/** Environment variables that change the wasm cargo builds from unchanged sources. */
+/** Environment variables that change the wasm a build writes from unchanged sources. */
 export const HASHED_ENV: readonly string[] = [
   "RUSTFLAGS",
   "CARGO_ENCODED_RUSTFLAGS",
   "RUSTUP_TOOLCHAIN",
+  "SCP_WASM_OPT_LEVEL",
 ];
 
 /** Each {@link HASHED_ENV} variable's value, or null when it is unset. */

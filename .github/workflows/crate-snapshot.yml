@@ -51,6 +51,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   # As ci.yml does.
   CI_RUSTC_THREADS: "4"
+  SCP_WASM_OPT_LEVEL: "-O1"
   RUSTUP_AUTO_INSTALL: "0"
   PYO3_PYTHON: python3.12
 
