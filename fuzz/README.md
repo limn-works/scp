@@ -116,6 +116,7 @@ Highest priority. Raw bytes + dictionary. Any of these panicking is a P0 securit
 | `fuzz_sender_key_dist` | B2 | Raw bytes | `msgpack_sender_key.dict` | 64 KiB |
 | `fuzz_scp_credential` | B2 | Raw bytes | `msgpack_credential.dict` | 32 KiB |
 | `fuzz_record_carrier` | B2 | Raw bytes | `record_carrier.dict` | 256 KiB |
+| `fuzz_head_route_records` | B2 | Raw bytes | `head_route_records.dict` | 256 KiB |
 | `fuzz_context_evidence` | B2 | Raw bytes | `context_evidence.dict` | 256 KiB |
 | `fuzz_context_submission` | B1 | Raw bytes | `fuzz_context_submission.dict` | 128 KiB |
 | `fuzz_context_chain` | B1 | Raw bytes | `fuzz_context_chain.dict` | 8 KiB |

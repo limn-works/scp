@@ -292,6 +292,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_head_route_records"
+path = "fuzz_targets/fuzz_head_route_records.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_context_evidence"
 path = "fuzz_targets/fuzz_context_evidence.rs"
 test = false

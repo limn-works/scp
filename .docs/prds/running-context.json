@@ -35,6 +35,7 @@
         "RCTX-016",
         "RCTX-017",
         "RCTX-060",
+        "RCTX-061",
         "RCTX-062",
         "RCTX-018",
         "RCTX-019",
@@ -754,7 +755,8 @@
         "`governance_state` has nine members, and its hash matches a vector.",
         "The join bundle encodes in §5.16.6 order, with founding confirmations sorted by operator, and round-trips a bundle with a checkpoint snapshot and its leaves, a bundle with an empty snapshot and every leaf from sequence 0, and an authors-group bundle with its `read_bans` set.",
         "`InvitationBundle` has no `welcome_message`, and carries `checkpoint`, `checkpoint_leaves` (each leaf followed by its inclusion proof) and `checkpoint_read_bans` in §5.12.3.1 order.",
-        "`StructuralMetadata` carries the genesis operator set, `operator_threshold`, `leaf_operator` and the current operator set."
+        "`StructuralMetadata` carries the genesis operator set, `operator_threshold`, `leaf_operator` and the current operator set.",
+        "The context-leaf item decoders refuse an item longer than `MAX_ITEM_BYTES` (`09-security-model.md` §9.18.11), a boundary table at `MAX_ITEM_BYTES` − 1, `MAX_ITEM_BYTES` and `MAX_ITEM_BYTES` + 1 through each decoder's length prefix."
       ],
       "actionItems": [
         "Add the context record, baseline and join bundle codecs.",
@@ -810,7 +812,8 @@
         "For founding evidence in hash form, the verifier recomputes `baseline_digest` from `bh` and checks each `v` field.",
         "A proof still verifies after a later compromise mark of a signer.",
         "The evidence codec applies `09-security-model.md` §9.9.3 step 1's reader rules that need no signature: it rejects a tag other than 0x01 to 0x04, bytes that end early, a byte after the last field of each tag, an equivocation whose entries are not chain entries or are not in ascending order of `entry_digest`, and a founding `v` whose indices are neither none nor exactly 1, 7 and 8 in ascending order; a test per rule, the trailing-byte rule once per tag, and every evidence it accepts re-encodes to its input bytes.",
-        "`assignments_in_force_at(genesis, records, position)` returns, for each operator, an `AssignmentInForce`: the assignment that the last start, host-change or move record at or before `position` carries for that operator, verified with `verify_anchored`; at positions 0 and 1 the start record at position 1's assignments, and in a host-change record the changing operator's carried assignment and each other operator's assignment in force before it (`05-contexts.md` §5.16.4, §5.16.5 \"Acceptance\"): one test per record kind, one for position 0, and one in which an address record holds a higher-ordered assignment that the result does not return."
+        "`assignments_in_force_at(genesis, records, position)` returns, for each operator, an `AssignmentInForce`: the assignment that the last start, host-change or move record at or before `position` carries for that operator, verified with `verify_anchored`; at positions 0 and 1 the start record at position 1's assignments, and in a host-change record the changing operator's carried assignment and each other operator's assignment in force before it (`05-contexts.md` §5.16.4, §5.16.5 \"Acceptance\"): one test per record kind, one for position 0, and one in which an address record holds a higher-ordered assignment that the result does not return.",
+        "The evidence decoder refuses a `bh` carrying more than `MAX_OPERATORS` record signatures, a drop's `s` or an observation's `i` longer than `MAX_ITEM_BYTES`, and a first blob of tag 0x01; equivocation evidence of two entries with `MAX_OPERATORS` signatures each and 32 assignments is 11,845 bytes and posts in the single form (`equivocation_at_max_operators_is_11845_bytes_and_posts_single`, `record_sigs_over_max_operators_rejected` at 15, 16 and 17 signatures, `equivocation_first_blob_rejected`)."
       ],
       "actionItems": [
         "Add the acceptance rules, head re-attestation and proof verifiers.",
@@ -902,7 +905,8 @@
         "Each sealed blob is hashed against the manifest before it is opened.",
         "`A` equals `R` after reassembly, or the read fails.",
         "Each chunk of founding evidence is sealed under the join-time key with label `SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1`, and a chunk presented to the reader as a post is refused.",
-        "An invitation bundle posts and reads under HPKE Base per blob to the invitee's `scp_wrapping_key` with §5.12.3.1's `info` and `aad`, each blob `enc (65) ‖ ct`, and each chunk under the `\"scp-invitation-chunk-v1\"` `info`, so no chunk opens as a bundle or a first blob; a bundle longer than `MAX_RECORD_CHUNK_BYTES` round-trips under that seal. Until that seal exists, the reader refuses a bundle's first blob before it names any chunk route."
+        "An invitation bundle posts and reads under HPKE Base per blob to the invitee's `scp_wrapping_key` with §5.12.3.1's `info` and `aad`, each blob `enc (65) ‖ ct`, and each chunk under the `\"scp-invitation-chunk-v1\"` `info`, so no chunk opens as a bundle or a first blob; a bundle longer than `MAX_RECORD_CHUNK_BYTES` round-trips under that seal. Until that seal exists, the reader refuses a bundle's first blob before it names any chunk route.",
+        "Drop evidence (tag 0x02) and observation evidence (tag 0x03) travel through the carrier with `A` = `tag`, `r`, `e` and `A` = `tag`, `e`, each row's `A` beginning with its own `tag`, and the reader runs the row's check on `A` before any chunk (`drop_evidence_chunked_round_trips`, `observation_evidence_chunked_round_trips`, `drop_head_check_runs_before_any_chunk`, `observation_head_check_refuses_unheld_position`, `first_blob_tag_mismatch_rejected`, and a boundary table per tag at `len(R)` = 261,119, 261,120 and 261,121). The founding row's `tag` is RCTX-014's."
       ],
       "actionItems": [
         "Add the chunked record carrier and its reader.",
@@ -926,25 +930,46 @@
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-protocol/src/context/join_key.rs",
         "crates/scp-protocol/src/context/head_route.rs",
         "crates/scp-protocol/src/context/mod.rs",
         ".docs/specs/25-test-vectors.md",
-        "scripts/gen-test-vectors-p256.py"
+        "scripts/gen-test-vectors-p256.py",
+        "crates/scp-protocol/src/context/head_route/tests.rs",
+        "crates/scp-protocol/src/context/record_carrier.rs",
+        "crates/scp-protocol/src/context/submission.rs",
+        "crates/scp-protocol/src/context/test_fixtures.rs",
+        "crates/scp-protocol/tests/head_route_misuse.rs",
+        "crates/scp-protocol/tests/carrier_misuse.rs",
+        ".docs/specs/05-contexts.md",
+        ".docs/specs/07-trust-validation-and-capabilities.md",
+        ".docs/specs/09-security-model.md",
+        "fuzz/Cargo.toml",
+        "fuzz/README.md",
+        "fuzz/fuzz_targets/fuzz_head_route_records.rs",
+        "fuzz/fuzz_targets/fuzz_record_carrier.rs",
+        "fuzz/dicts/head_route_records.dict",
+        "fuzz/corpus/fuzz_head_route_records/",
+        ".github/workflows/fuzz.yml",
+        "crates/scp-protocol/src/context/evidence.rs"
       ],
-      "description": "`05-contexts.md` §5.16.7 \"Join-time key\", \"Heads\", \"Divergence post\", \"Founding confirmation\" and \"Close notice\": the join-time key, its hash and grant (`\"SCP-CONTEXT-JOIN-KEY-GRANT-V1:\"`), the seal labels HEAD, DIVERGENCE, RESUBMIT, EVIDENCE, FOUNDING, CLOSE and REATTEST, each seal with a fresh 32-byte salt, `head_route` (`\"SCP-CONTEXT-HEADS-V1:\"`), head records (`\"SCP-CONTEXT-HEAD-V1:\"`) with their appended `BE32(len(e)) ‖ e`, divergence posts (`BE32(len(e)) ‖ e`), founding confirmations (`\"SCP-CONTEXT-FOUNDING-OK-V1:\"`), and close notices. This story is the pure codec that RCTX-036 and RCTX-037 use. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.7 \"Join-time key\", \"Heads\", \"Divergence post\", \"Founding confirmation\" and \"Close notice\": the join-time key, its hash and grant (`\"SCP-CONTEXT-JOIN-KEY-GRANT-V1:\"`), the seal labels HEAD, DIVERGENCE, RESUBMIT, EVIDENCE, MISCONDUCT, FOUNDING, CLOSE and REATTEST, the head-route blob reader, each seal with a fresh 32-byte salt, `head_route` (`\"SCP-CONTEXT-HEADS-V1:\"`), head records (`\"SCP-CONTEXT-HEAD-V1:\"`) with their appended `BE32(len(e)) ‖ e`, divergence posts (`BE32(len(e)) ‖ e`), founding confirmations (`\"SCP-CONTEXT-FOUNDING-OK-V1:\"`), and close notices. This story is the pure codec that RCTX-036 and RCTX-037 use. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "`join_key_hash`, the grant (`\"SCP-CONTEXT-JOIN-KEY-GRANT-V1:\"`) and each seal label (HEAD, DIVERGENCE, RESUBMIT, EVIDENCE, FOUNDING, CLOSE, REATTEST) match vectors, and each seal uses a fresh 32-byte salt.",
+        "`join_key_hash`, the grant (`\"SCP-CONTEXT-JOIN-KEY-GRANT-V1:\"`) and each seal label (HEAD, DIVERGENCE, RESUBMIT, EVIDENCE, MISCONDUCT, FOUNDING, CLOSE, REATTEST) match vectors, and each seal uses a fresh 32-byte salt.",
         "`reattest_post` encodes to 168 bytes, and its seal opens only under `SCP-CONTEXT-REATTEST-SEAL-V1` and not under the head-record label: a test per case.",
         "`head_route` (`\"SCP-CONTEXT-HEADS-V1:\"`) matches a vector.",
-        "A head record (`\"SCP-CONTEXT-HEAD-V1:\"`) with its appended `BE32(len(e)) ‖ e` round-trips, and a `divergence_post` (`BE32(len(e)) ‖ e`) round-trips.",
+        "A head record (`\"SCP-CONTEXT-HEAD-V1:\"`) with its appended `BE32(len(e)) ‖ e` round-trips, and a `divergence_post` (`BE32(len(e)) ‖ e`) round-trips, and the head record and divergence post of Vector 121 match their bytes.",
         "A founding confirmation (`\"SCP-CONTEXT-FOUNDING-OK-V1:\"`) verifies as log-anchored evidence.",
         "A close notice decodes and exposes its entry, item, assignment and key.",
         "`resubmission_seal_salt_unique` passes.",
         "`seal_join_key_grant` outputs 113 bytes, `enc (65) ‖ ct (48)`, under `aad = \"\"`, and `open_join_key_grant` opens it. Opening refuses a seal of any other length, a seal opened under another `genesis_hash`, another `p_add` or another `joiner`, and a seal whose opened key fails check 8 against `join_key_hash`: a test per case, and a fixed-input test against an RFC 9180 reference computation.",
-        "`JoinKey::restore` rebuilds a kept join-time key from its 32 bytes only when their `join_key_hash` equals the hash it is given, compared in constant time, and one named method returns the key bytes in a wiping buffer for the caller's encrypted store (`05-contexts.md` §5.16.7, \"What it keeps\"): a test restores a stored key and opens a seal under it, and a test refuses bytes whose hash differs."
+        "`JoinKey::restore` rebuilds a kept join-time key from its 32 bytes only when their `join_key_hash` equals the hash it is given, compared in constant time, and one named method returns the key bytes in a wiping buffer for the caller's encrypted store (`05-contexts.md` §5.16.7, \"What it keeps\"): a test restores a stored key and opens a seal under it, and a test refuses bytes whose hash differs.",
+        "A reader of a blob at a head route opens it under each of the eight head-route labels and keeps it only when exactly one opens it, returning that label's kind with the record it decodes; it discards a blob that opens under no label or under two, and a chunk sealed under `SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1` opens under none (`head_route_blob_opens_under_its_one_label`, `head_route_blob_opening_under_no_label_discarded`, `head_route_blob_opening_under_two_labels_discarded`, `evidence_chunk_at_head_route_discarded`).",
+        "A head record's signature verifies as log-anchored evidence under the `#active` key its member's log lists `Current` at its `key_state_head` over `head_digest` of its context's `genesis_hash`, and names whether that log marks the key `Compromised`; it refuses another identity's key state, a head off that identity's chain and a signature over another `genesis_hash` (`head_record_signature_verifies_log_anchored`, `head_record_signature_rejects_other_identitys_state`, `head_record_signature_rejects_other_genesis`, `head_record_signature_names_later_compromise`).",
+        "A close notice longer than `MAX_RECORD_CHUNK_BYTES` posts as a first blob and chunks under its row of `05-contexts.md` §5.16.7 \"Records larger than one blob\": `A` is `e` and `BE32(m) ‖ m × assignment`, each chunk is sealed under `SCP-CONTEXT-CLOSE-CHUNK-SEAL-V1`, `len(R)` is at most `MAX_CLOSE_NOTICE_CHUNKS` (4,064) × `MAX_RECORD_CHUNK_BYTES`, and the reader runs the row's check on `A` before any chunk and compares `A` with the reassembled notice (`close_notice_chunked_round_trips`, `close_notice_head_check_refuses_below_threshold`, `close_notice_head_check_refuses_unnamed_host_key`, `close_notice_chunk_opens_under_no_head_route_label`).",
+        "The founding-evidence row's `A` is `tag`, `g`, `c`, `si`, `se`, `bh`, as `05-contexts.md` §5.16.7 \"Records larger than one blob\" gives it, and the reader refuses a first blob whose `tag` is not 0x04 with a typed error before any chunk (`founding_first_blob_carries_tag`, `founding_first_blob_tag_mismatch_rejected`); spec 25 Vector 120 is generated over that `A`."
       ],
       "actionItems": [
         "Add the join-time key, grant, seal, head route, head record, divergence post, founding confirmation and close notice codecs.",
@@ -957,6 +982,10 @@
         {
           "file": ".docs/specs/05-contexts.md",
           "section": "### 5.16.7 Member Client"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.9.3 Equivocation Detection — Context Chain Proofs"
         }
       ],
       "details": {}
@@ -2010,10 +2039,10 @@
       "description": "`05-contexts.md` §5.16.6 \"Checks before joining\" and \"Founding region\", and §5.16.7 \"Founding confirmation\" and \"Close notice\": check 9 verifies the founding region for a genesis operator at `p_add` 2; a passing operator posts its founding confirmation and a failing one posts founding evidence (tag 0x04) at its head route. Check 10 verifies leaves 0 to F−1 by inclusion and counts confirmations from `operator_threshold` operators. Check 11 rejects a join below a valid close notice, and a close notice found after install stops submissions and raises `CloseNoticeAfterInstall` without deleting. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "Check 9 passes for a genesis operator at `p_add` 2 and fails, one test each, on every condition it lists.",
-        "A passing genesis operator posts its founding confirmation, and a failing one posts founding evidence (tag 0x04) at its head route.",
+        "A passing genesis operator posts its founding confirmation, and a failing one posts founding evidence (tag 0x04) at its head route, sealed under its join-time key with label `SCP-CONTEXT-EVIDENCE-SEAL-V1`.",
         "Check 10 verifies leaves 0 to F−1 by inclusion and counts confirmations from `operator_threshold` operators.",
-        "Check 11 rejects a join below a valid close notice.",
-        "A close notice found after install stops submissions and raises `CloseNoticeAfterInstall` without deleting."
+        "Check 11 rejects a join below a valid close notice. A close notice read from a blob, in one blob or in chunks, is a `ReceivedCloseNotice`, whose fields no caller outside `scp-protocol` can read; check 11 counts its signers only through `CloseNoticeCheck::check`, the one function that turns it into a `CloseNotice`, so a caller cannot read a notice's fields without that check.",
+        "A close notice found after install that `CloseNoticeCheck::check` accepts stops submissions and raises `CloseNoticeAfterInstall` without deleting."
       ],
       "actionItems": [
         "Add join checks 9 to 11, founding confirmation and founding evidence posting.",
@@ -2059,9 +2088,10 @@
       "acceptanceCriteria": [
         "Each member posts a signed head record sealed under the join-time key at `head_route` after every reconnect and every `HEAD_RECORD_INTERVAL_SECS`, with a `blob_ttl` of `HEAD_RECORD_BLOB_TTL_SECS`, with or without a context link, each head record carrying its `chain_entry` at its position with its full `record_sig` set (`head_record_published_after_reconnect`, `head_record_published_every_interval_without_link`).",
         "The member client reads other heads and builds equivocation and drop proofs (`equivocation_proof_verifies_from_bytes`, `drop_proof_verifies_from_bytes`, `proof_survives_later_compromise_mark`); it posts its own entry as a divergence post when a head record or post carries another entry at a position it holds signed by at least `operator_threshold` operators of an operator set its own chain puts in force at or below that position, checked before any key-event log is resolved, under host keys `Current` at their `key_state_head`, walks down to the lowest position both sides hold, counts both entries under its own chain's assignments, and raises the §9.9.2 alert for an entry that passes that trigger and fails the count, a host-change record on one branch included.",
-        "A member whose submission was refused or never answered posts it sealed at its head route, and any member that finds that submission absent from its chain resubmits it unchanged as the `side` of a kind-0x05 submission naming itself (RCTX-007, RCTX-028), one test.",
+        "A submitter whose submission its running context refuses or never answers posts `BE8(0x05) ‖ BE32(len(submission)) ‖ submission`, sealed under its join-time key with label `SCP-CONTEXT-RESUBMIT-SEAL-V1`, at its head route, and any member that finds that submission absent from its chain resubmits it unchanged as the `side` of a kind-0x05 submission naming itself (RCTX-007, RCTX-028) (`resubmission_post_carries_no_refusal`, `resubmission_post_never_answered_posts_same_form`).",
         "`context_head`, `context_publish_head` and `context_resubmit` are exported on every bridge, wrapped in every SDK and listed in the capability matrix.",
-        "The member client reads every head-route node by paging with `after_blob` from a cursor it keeps per node, stops at `HEAD_ROUTE_PAGE_LIMIT` blobs per node per reconnect, and resumes at that cursor on the next reconnect (`head_route_paging_resumes_at_cursor`)."
+        "The member client reads every head-route node by paging with `after_blob` from a cursor it keeps per node, stops at `HEAD_ROUTE_PAGE_LIMIT` blobs per node per reconnect, and resumes at that cursor on the next reconnect (`head_route_paging_resumes_at_cursor`).",
+        "A resubmission post longer than `MAX_RECORD_CHUNK_BYTES` travels as a first blob and chunks: this story adds the resubmission post's row to `05-contexts.md` §5.16.7 \"Records larger than one blob\", naming its `A`, its check on `A`, its chunk label and its bound on `len(R)`, and builds that row in the record carrier, so a resubmission of a kind-0x02 submission at the largest padding bucket reaches every member (`resubmission_post_chunked_round_trips`, `resubmission_head_check_runs_before_any_chunk`)."
       ],
       "actionItems": [
         "Add head publication, head reading and proof building to the member client.",
@@ -2527,7 +2557,7 @@
       ],
       "description": "`05-contexts.md` §5.16.7 \"Heads\" and \"Divergence post\", `09-security-model.md` §9.9.2 and §9.9.3, and `23-sync-and-offline-strategy.md` §23.15 and §23.16.6: a reader rejects a head record whose appended entry names another position or digest or fails the divergence trigger; a member client posts its own entry at a position where no post of its own is still stored, and walks down by posting its entry at p − 1 when the other entry's `previous_hash` also differs; a reader checks a divergence post in the §5.16.7 order and discards one that fails; a verified proof raises the §23.16.6 `EquivocationAlert`; and a failure to publish or read head records reports `HeadRecordFailed`. RCTX-037 builds publication, proofs and the walk's outline. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "A reader rejects a head record whose appended `e` names another position or another `entry_digest`, and one whose `e` fails the divergence-post trigger, one test each; a head record whose `e` passes the trigger and fails the \"Re-founding\" count yields no proof and raises the `09-security-model.md` §9.9.2 alert (`head_record_entry_mismatch_rejected`, `head_record_entry_failing_count_raises_alert`).",
+        "A reader uses a head record only after RCTX-014's head-record verification accepts its signature and its signer was a member at its named position; a reader rejects a head record whose appended `e` names another position or another `entry_digest`, and one whose `e` fails the divergence-post trigger, one test each; a head record whose `e` passes the trigger and fails the \"Re-founding\" count yields no proof and raises the `09-security-model.md` §9.9.2 alert (`head_record_entry_mismatch_rejected`, `head_record_entry_failing_count_raises_alert`).",
         "A member client that holds another chain's entry at p posts its own entry at p only at a position where no post of its own is still stored, and also posts its entry at p − 1 when the other entry's `previous_hash` differs from its own entry at p − 1 and it holds that entry; two clients on chains forked at f each reach the lowest position both hold (`divergence_walk_reaches_fork`, `divergence_post_not_repeated_while_stored`).",
         "A reader of a divergence post checks, in the §5.16.7 order, the genesis hash, that it holds its own entry at that position, that the digests differ, and the trigger, and discards a post that fails any check, one test each; a test with a signer whose key-event log cannot be resolved shows the operator-set part of the trigger runs before any resolution.",
         "Two entries at one position that pass the count are an equivocation proof whose evidence carries the first such pair the reader holds, and a posted entry that passes the trigger and fails the count raises the §9.9.2 alert and the walk continues below it (`evidence_carries_first_pair`, `trigger_pass_count_fail_alerts_and_walks`).",
@@ -2583,8 +2613,8 @@
       "description": "`05-contexts.md` §5.16.7 \"Close notice\", \"Founding confirmation\", \"Resubmission\" and \"Divergence post\", `09-security-model.md` §9.9.3 step 1, §9.10.2 and §9.10.11 \"Head-route TTLs\": a member client that merges a closing Commit posts a close notice; a re-founding member posts its context misconduct attestation at the old context's head route; a head record takes `HEAD_RECORD_BLOB_TTL_SECS`, and a divergence post, a resubmission, a close notice, a founding confirmation, founding evidence and a context misconduct attestation take `MAX_BLOB_TTL`. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "A member client that merges a closing Commit posts its `close_notice` at its head route, sealed under its join-time key with label `SCP-CONTEXT-CLOSE-SEAL-V1`, with a `blob_ttl` of `MAX_BLOB_TTL` (`close_notice_posted_after_closing_commit`).",
-        "A member that re-founds posts its context misconduct attestation, founding evidence included, sealed under the old context's join-time key with label `SCP-CONTEXT-EVIDENCE-SEAL-V1` at the old context's head route, with a `blob_ttl` of `MAX_BLOB_TTL` (`misconduct_attestation_posted_at_old_head_route`).",
-        "One test captures every blob the member client posts at its head route and finds a head record with `blob_ttl` `HEAD_RECORD_BLOB_TTL_SECS` and each divergence post, resubmission, close notice, founding confirmation, founding evidence and context misconduct attestation with `blob_ttl` `MAX_BLOB_TTL` (`head_route_blob_ttls_match_table`)."
+        "A member that re-founds posts its evidence once under `SCP-CONTEXT-EVIDENCE-SEAL-V1` and each context misconduct attestation under `SCP-CONTEXT-MISCONDUCT-SEAL-V1`, at the old context's head route with a `blob_ttl` of `MAX_BLOB_TTL`, and posts the evidence when it names no operator (`misconduct_evidence_and_attestations_posted_at_old_head_route`, `evidence_naming_no_operator_still_posted`).",
+        "One test captures every blob the member client posts at its head route and finds a head record with `blob_ttl` `HEAD_RECORD_BLOB_TTL_SECS` and each divergence post, resubmission, close notice, founding confirmation, evidence, context misconduct attestation and re-attestation post with `blob_ttl` `MAX_BLOB_TTL`, the re-attestation post's from `05-contexts.md` §5.16.5 \"Head re-attestation\" (`head_route_blob_ttls_match_table`)."
       ],
       "actionItems": [
         "Add close-notice posting after a closing Commit merges.",
@@ -2596,7 +2626,8 @@
         "RCTX-036",
         "RCTX-037",
         "RCTX-039",
-        "RCTX-048"
+        "RCTX-048",
+        "RCTX-061"
       ],
       "sources": [
         {
@@ -3105,6 +3136,59 @@
         {
           "file": ".docs/specs/25-test-vectors.md",
           "section": "## 25.37 Commits a Context Leaf Authors (`05-contexts.md` §5.12.3.5, §5.13.3, §5.16.4 to §5.16.7; `07-trust-validation-and-capabilities.md` §7.3.1.1; `09-security-model.md` §9.5.2, §9.9.3)"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "RCTX-061",
+      "title": "Define, encode and verify the context misconduct attestation",
+      "gate": "gate-rctx-7",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/misconduct.rs",
+        "crates/scp-protocol/src/context/mod.rs",
+        ".docs/specs/07-trust-validation-and-capabilities.md",
+        ".docs/specs/09-security-model.md",
+        ".docs/specs/25-test-vectors.md",
+        "scripts/gen-test-vectors-p256.py",
+        "fuzz/Cargo.toml",
+        "fuzz/README.md",
+        "fuzz/fuzz_targets/fuzz_misconduct_attestation.rs",
+        ".github/workflows/fuzz.yml"
+      ],
+      "description": "`07-trust-validation-and-capabilities.md` §7.4.1 and §7.4.2 \"Context misconduct\" define the context misconduct attestation that a re-founding member posts at the old context's head route under `SCP-CONTEXT-MISCONDUCT-SEAL-V1` (`05-contexts.md` §5.16.7, \"Join-time key\"; `09-security-model.md` §9.9.3 step 1). The shipped `trust::Attestation` cannot carry it: its `AttestationType` has no context-misconduct member, its `subject` is a `DID` that cannot hold the 64 bytes `genesis_hash ‖ operator`, its signature is an `Ed25519Signature` where §7.4.1 names `P256Signature`, and its signed preimage (§9.5.2, \"Attestation\", separator `SCP-ATTESTATION-V1:`) encodes `subject` as identifier text and `claim` as RFC 8785 JSON. This story fixes the attestation's bytes and signed digest in spec 07 §7.4.2, and defines, encodes and verifies the type in `scp-protocol`. RCTX-011 verifies the evidence and names its operators; RCTX-049 signs and posts the attestation through this story's digest; the head-route reader of RCTX-014 returns its raw bytes for this story's decoder. Module and file locations named here are indicators.",
+      "acceptanceCriteria": [
+        "Spec 07 §7.4.2 fixes the attestation's bytes and its signed digest, with the digest's separator registered in spec 09 §9.18: `subject` is the 64 bytes `genesis_hash ‖ operator`, `claim` is the 32-byte `evidence_hash`, the form has no `evidence` field, and the issuer's signature is a 64-byte raw `r ‖ s` P-256 signature over the digest as a prehash (§7.4.1 `P256Signature`; spec 09 §9.5). The same edit fixes which of the issuer's keys signs, which acceptance class of spec 09 §9.7.1 a verifier applies, and which §7.4.1 envelope fields (`id`, `issued_at`, `expires`, `revocation_status`) the form keeps. A cryptographer checks that edit before any code.",
+        "`ContextMisconductAttestation` encodes and decodes the §7.4.2 bytes and refuses any other length, layout or trailing byte (`misconduct_attestation_round_trips`, `misconduct_attestation_rejects_trailing_bytes`, a boundary table on each variable field).",
+        "`verify` accepts an attestation only when its P-256 signature verifies under the key and class §7.4.2 names (`misconduct_attestation_rejects_other_signer`, `misconduct_attestation_rejects_high_s`), with spec 25 Vector 140.",
+        "`names_evidence(&self, verified_evidence)` accepts only when `claim` equals the evidence's `evidence_hash`, `subject`'s first 32 bytes equal the evidence's `genesis_hash`, and `subject`'s operator is one the verified evidence names (`attestation_rejects_other_claim`, `attestation_rejects_unnamed_operator`).",
+        "The type shares no code path with `trust::Attestation`: `misconduct.rs` imports nothing from `crate::trust` and no Ed25519 type, which a structural test reads from the module's source (`misconduct_module_uses_no_trust_attestation_path`), and an outside-crate test shows that a `trust::Attestation` does not convert into it."
+      ],
+      "actionItems": [
+        "Fix the attestation's bytes, digest, signing key and acceptance class in spec 07 §7.4.2, and register the digest's separator in spec 09 §9.18.",
+        "Add `ContextMisconductAttestation`, its codec, `verify` and `names_evidence`.",
+        "Add spec 25 Vector 140 from the generator, and a fuzz target over the decoder.",
+        "Add the tests the criteria name."
+      ],
+      "blockedBy": [
+        "RCTX-011",
+        "RCTX-006"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "### 7.4.1 Attestation Format"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "### 7.4.2 Attestation Types"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.9.3 Equivocation Detection — Context Chain Proofs"
         }
       ],
       "details": {}

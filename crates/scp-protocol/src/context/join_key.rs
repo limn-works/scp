@@ -1,5 +1,6 @@
-//! The join-time key of a running context, its hash, the six seals under it,
-//! and the head route it names.
+//! The join-time key of a running context, its hash, the seals under it
+//! (eight head-route labels and two chunk labels), and the head route it
+//! names.
 //!
 //! Source: `05-contexts.md` §5.16.7, "Join-time key". A running context draws
 //! a random 32-byte `join_key` at founding, and no Commit rotates it. Its group
@@ -164,53 +165,75 @@ impl fmt::Debug for JoinKey {
 /// another.
 ///
 /// Crate-private, because no public operation takes a label: each record
-/// kind's own seal type fixes its label, so no caller pairs a record with
-/// another kind's label. A label whose record kind has no seal entry yet is
-/// compiled for the vector tests only; the part that adds that kind's entry
-/// (head records, divergence posts, resubmissions, founding confirmations
-/// and close notices, RCTX-014) compiles its label in.
+/// kind's posting entry fixes its label, so no caller pairs a record with
+/// another kind's label. A caller outside the crate cannot name it:
+///
+/// ```compile_fail,E0603
+/// use scp_protocol::context::join_key::SealLabel;
+/// ```
+///
+/// ```
+/// use scp_protocol::context::join_key::JoinKey;
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SealLabel {
     /// A head record (§5.16.7, "Heads").
-    #[cfg(test)]
     Head,
     /// A divergence post (§5.16.7, "Divergence post").
-    #[cfg(test)]
     Divergence,
     /// A resubmission (§5.16.7, "Resubmission").
-    #[cfg(test)]
     Resubmit,
-    /// A context misconduct attestation (`09-security-model.md` §9.9.3 step 1),
-    /// or the first blob of one larger than one blob.
+    /// Evidence (`09-security-model.md` §9.9.3 step 1), or the first blob of
+    /// evidence larger than one blob.
     Evidence,
+    /// A context misconduct attestation (`07-trust-validation-and-capabilities.md`
+    /// §7.4.2).
+    Misconduct,
     /// A chunk of founding evidence larger than one blob (§5.16.7, "Records
     /// larger than one blob"), so a chunk opens under no head-route label.
     EvidenceChunk,
     /// A founding confirmation (§5.16.7, "Founding confirmation").
-    #[cfg(test)]
     Founding,
-    /// A close notice (§5.16.7, "Close notice").
-    #[cfg(test)]
+    /// A close notice (§5.16.7, "Close notice"), or the first blob of one
+    /// larger than one blob.
     Close,
+    /// A chunk of a close notice larger than one blob (§5.16.7, "Records
+    /// larger than one blob"), so a chunk opens under no head-route label.
+    CloseChunk,
+    /// An operator's head re-attestation signature (§5.16.5, "Head
+    /// re-attestation").
+    Reattest,
 }
+
+/// The eight head-route labels, in the order §5.16.7 "Join-time key" lists
+/// them. The two chunk labels are not among them, because a chunk travels
+/// at a chunk route.
+pub(crate) const HEAD_ROUTE_LABELS: [SealLabel; 8] = [
+    SealLabel::Head,
+    SealLabel::Divergence,
+    SealLabel::Resubmit,
+    SealLabel::Evidence,
+    SealLabel::Misconduct,
+    SealLabel::Founding,
+    SealLabel::Close,
+    SealLabel::Reattest,
+];
 
 impl SealLabel {
     /// The label bytes §5.16.7 fixes; none ends in a colon.
     #[must_use]
     pub(crate) const fn as_bytes(self) -> &'static [u8] {
         match self {
-            #[cfg(test)]
             Self::Head => b"SCP-CONTEXT-HEAD-SEAL-V1",
-            #[cfg(test)]
             Self::Divergence => b"SCP-CONTEXT-DIVERGENCE-SEAL-V1",
-            #[cfg(test)]
             Self::Resubmit => b"SCP-CONTEXT-RESUBMIT-SEAL-V1",
             Self::Evidence => b"SCP-CONTEXT-EVIDENCE-SEAL-V1",
+            Self::Misconduct => b"SCP-CONTEXT-MISCONDUCT-SEAL-V1",
             Self::EvidenceChunk => b"SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1",
-            #[cfg(test)]
             Self::Founding => b"SCP-CONTEXT-FOUNDING-SEAL-V1",
-            #[cfg(test)]
             Self::Close => b"SCP-CONTEXT-CLOSE-SEAL-V1",
+            Self::CloseChunk => b"SCP-CONTEXT-CLOSE-CHUNK-SEAL-V1",
+            Self::Reattest => b"SCP-CONTEXT-REATTEST-SEAL-V1",
         }
     }
 }
@@ -431,6 +454,11 @@ impl<'a> JoinKeySeal<'a> {
         Self { key, genesis_hash }
     }
 
+    /// The genesis hash every seal binds.
+    pub(crate) const fn genesis_hash(&self) -> &[u8; 32] {
+        &self.genesis_hash
+    }
+
     /// Seals `plaintext` under `label` with a fresh 32-byte salt.
     ///
     /// # Errors
@@ -533,18 +561,41 @@ fn seal_cipher(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::test_fixtures::{fixture, fixture_key, vector_101_genesis_hash};
+    use crate::context::test_fixtures::{
+        REFERENCE_SCALAR, SECONDARY_SCALAR, fixture, fixture_key, vector_101_genesis_hash,
+    };
     use crate::test_kel::TestResult;
 
-    /// The six labels in the order §5.16.7 lists them.
-    const LABELS: [SealLabel; 6] = [
+    /// The eight head-route labels in the order spec 25 Vector 119 seals
+    /// them: the six it first held, then REATTEST and MISCONDUCT.
+    const LABELS: [SealLabel; 8] = [
         SealLabel::Head,
         SealLabel::Divergence,
         SealLabel::Resubmit,
         SealLabel::Evidence,
         SealLabel::Founding,
         SealLabel::Close,
+        SealLabel::Reattest,
+        SealLabel::Misconduct,
     ];
+
+    /// Vector 119's labels are the head-route labels: every one of them,
+    /// and neither chunk label.
+    #[test]
+    fn vector_119_labels_are_the_head_route_labels() {
+        assert!(LABELS.iter().all(|label| HEAD_ROUTE_LABELS.contains(label)));
+        assert!(HEAD_ROUTE_LABELS.iter().all(|label| LABELS.contains(label)));
+        assert!(!HEAD_ROUTE_LABELS.contains(&SealLabel::EvidenceChunk));
+        assert!(!HEAD_ROUTE_LABELS.contains(&SealLabel::CloseChunk));
+        let mut bytes: Vec<&[u8]> = HEAD_ROUTE_LABELS.iter().map(|l| l.as_bytes()).collect();
+        bytes.extend([
+            SealLabel::EvidenceChunk.as_bytes(),
+            SealLabel::CloseChunk.as_bytes(),
+        ]);
+        bytes.sort_unstable();
+        bytes.dedup();
+        assert_eq!(bytes.len(), 10, "two labels share their bytes");
+    }
 
     /// Spec 25 Vector 112: the CLOSE seal key under the fixture join key and
     /// the fixture "close notice seal salt".
@@ -558,6 +609,22 @@ mod tests {
         assert_eq!(
             hex::encode(k.as_ref()),
             "c9647da5d8394e33a8a24f86346978596cba87393925ae47f11b14fb3c9eb195"
+        );
+        Ok(())
+    }
+
+    /// Spec 25 Vector 112's CLOSE-CHUNK seal key: the label a close notice
+    /// past one blob seals each chunk under, `SCP-CONTEXT-CLOSE-CHUNK-SEAL-V1`.
+    #[test]
+    fn close_chunk_seal_key_matches_vector_112() -> TestResult {
+        let k = seal_key(
+            &fixture_key(),
+            SealLabel::CloseChunk,
+            &fixture("close notice chunk seal salt"),
+        )?;
+        assert_eq!(
+            hex::encode(k.as_ref()),
+            "a5b4383147abe0ba3379d0239028edb734f1627bb5359039d7074b780d7501e2"
         );
         Ok(())
     }
@@ -633,10 +700,6 @@ mod tests {
         assert_eq!(seal.open(SealLabel::Resubmit, &second)?, record);
         Ok(())
     }
-
-    /// §25.2 reference scalar: the joiner's `0xFF01` key in Vector 119.
-    const REFERENCE_SCALAR: &str =
-        "6f0712104c3f61ba04526a822836d3f4a13be12e09a8c3c7586b2da0c795998b";
 
     struct Joiner {
         secret: [u8; 32],
@@ -882,6 +945,18 @@ mod tests {
                 "88c1f4c1a06c5b6367a31d76e9a3b9fdebc71e1da7677a9582903013979d8ff6",
                 "456cb8d548295b12a6573af22381f7d504f7bf0c44be01dcbf98dab11b0ab3fc1734b1e5f9ceaa278e5e26e500b06de36afa73bf0f244ebe1da33f68686bb0c59cba9d2946b11ba2741cab7987",
             ),
+            (
+                SealLabel::Reattest,
+                "reattest",
+                "d7df77070d9afd296f9d01a598b10d50ccdcd7879b42b8960e885c9dea4c8420",
+                "e8556d575c1eb2eb447b265601359c36aa4840988a081a81e49ef659ef1c4967d179095afd3fa89b0b0b7de6fd7ed88500c1547e415947e32957650bb7c1599a7aa5ca58cde5077dae77fc6b93",
+            ),
+            (
+                SealLabel::Misconduct,
+                "misconduct",
+                "7cac410acd27d0e366905a7cf96774e9a046999e6575fe2923aba156944437cb",
+                "9ad7e09756a81ac23293857c8f48cb1c4a500896fd02b424cfbce75ea1e564bde18f281b45f885b9cf6519beaf62f592762309f8e588e636dcac3ec968d3ec6bdea70344b6b841e5879e90ae07",
+            ),
         ];
         assert_eq!(expected.map(|(label, ..)| label), LABELS);
         for (label, name, seal_key_hex, sealed_hex) in expected {
@@ -897,10 +972,6 @@ mod tests {
         }
         Ok(())
     }
-
-    /// §25.2 secondary scalar: the HPKE ephemeral key in Vector 119.
-    const SECONDARY_SCALAR: &str =
-        "0fed5549df222a5cf0b537e423fbd60875c6fb2b334b381a0c0a6c89eae9ac6a";
 
     /// Spec 25 Vector 119's grant, whose bytes the generator computes from
     /// RFC 9180's key schedule after reproducing RFC 9180 Appendix A.3.1.

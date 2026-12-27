@@ -1,0 +1,14 @@
+# Head records, divergence posts, founding confirmations, close notices,
+# re-attestation posts and the head-route labels (05-contexts.md §5.16.7).
+"SCP-CONTEXT-HEAD-SEAL-V1"
+"SCP-CONTEXT-DIVERGENCE-SEAL-V1"
+"SCP-CONTEXT-RESUBMIT-SEAL-V1"
+"SCP-CONTEXT-EVIDENCE-SEAL-V1"
+"SCP-CONTEXT-MISCONDUCT-SEAL-V1"
+"SCP-CONTEXT-FOUNDING-SEAL-V1"
+"SCP-CONTEXT-CLOSE-SEAL-V1"
+"SCP-CONTEXT-REATTEST-SEAL-V1"
+"SCP-CONTEXT-HEAD-V1:"
+"\x00\x00\x00\x10"
+"\x00\x00\x00\x11"
+"\x00\x00\x01\xae"

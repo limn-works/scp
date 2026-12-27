@@ -36,6 +36,51 @@ impl SignedRecord for CarryingRecord {
     }
 }
 
+/// Spec 25's text and its blocks, read for vector inputs too long to repeat
+/// in a test. The module carries its own `#[cfg(test)]`, so the spec read
+/// sits in a test module the CI's prose routing finds by reading this file.
+#[cfg(test)]
+pub(crate) mod spec_25 {
+    /// Spec 25, read for vector inputs too long to repeat in a test.
+    const SPEC_25: &str = include_str!("../../../../.docs/specs/25-test-vectors.md");
+
+    /// The lines under `header` in spec 25 that carry its two-space indent,
+    /// joined with the indent removed.
+    pub fn spec_block(header: &str) -> super::TestResult<String> {
+        let mut lines = SPEC_25.lines().skip_while(|line| *line != header);
+        if lines.next().is_none() {
+            return Err(format!("spec 25 has no line {header:?}").into());
+        }
+        Ok(lines
+            .map_while(|line| line.strip_prefix("  "))
+            .collect::<String>())
+    }
+
+    /// [`spec_block`] read as hexadecimal bytes, a leading `0x` dropped.
+    pub fn spec_bytes(header: &str) -> super::TestResult<Vec<u8>> {
+        let block = spec_block(header)?;
+        Ok(hex::decode(block.strip_prefix("0x").unwrap_or(&block))?)
+    }
+}
+
+pub(crate) use spec_25::{spec_block, spec_bytes};
+
+/// §25.2 reference scalar, reference key 1.
+pub(crate) const REFERENCE_SCALAR: &str =
+    "6f0712104c3f61ba04526a822836d3f4a13be12e09a8c3c7586b2da0c795998b";
+
+/// §25.2 secondary scalar, reference key 2.
+pub(crate) const SECONDARY_SCALAR: &str =
+    "0fed5549df222a5cf0b537e423fbd60875c6fb2b334b381a0c0a6c89eae9ac6a";
+
+/// The P-256 key of a §25.2 scalar.
+pub(crate) fn scalar_key(scalar: &str) -> TestResult<P256SecretKey> {
+    let bytes: [u8; 32] = hex::decode(scalar)?
+        .try_into()
+        .map_err(|_| "scalar is not 32 bytes")?;
+    Ok(P256SecretKey::from_scalar_bytes(&bytes)?)
+}
+
 /// Spec 25 §25.2's fixture `label`: `SHA-256("SCP test vector " ‖ label)`.
 pub(crate) fn fixture(label: &str) -> [u8; 32] {
     Sha256::digest(format!("SCP test vector {label}").as_bytes()).into()

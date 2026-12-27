@@ -38,6 +38,7 @@ pub mod address_record;
 pub mod answer;
 pub mod chain;
 pub mod evidence;
+pub mod head_route;
 pub mod host_assignment;
 pub mod join_key;
 pub mod record_carrier;
