@@ -22,7 +22,7 @@ use scp_protocol::node::{
     NodeListConfig, NodeListPointer, NodeListRecord, NodeListRejection, RefreshOutcome,
     encode_key_event_frame,
 };
-use scp_protocol::test_kel::{Identity, TestResult, incept, key, point};
+use scp_protocol::test_kel::{Identity, TestResult, host_point, incept, key};
 use scp_relay_client::BlobLifetime;
 use scp_testing::nodes::{AdversarialNode, AdversarialNodeConfig, NodePolicy, Silenced};
 use zeroize::Zeroizing;
@@ -83,8 +83,8 @@ impl Ctx {
         let mut assignment = HostAssignment {
             operator: log.identifier,
             assign_seq: 0,
-            host_key: point(HOST.0),
-            host_wrap_key: point(HOST.1),
+            host_key: host_point(HOST.0),
+            host_wrap_key: host_point(HOST.1),
             key_state_head: log.head,
             signature: [0; 64],
         };

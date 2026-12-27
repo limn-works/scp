@@ -15,7 +15,7 @@ use crate::context::test_fixtures::{
     SECONDARY_SCALAR, TestOperator, VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_MEMBER_ASSIGNMENT,
     fixture, fixture_key, scalar_key, spec_bytes, two_operators, vector_101_genesis_hash,
 };
-use crate::test_kel::{Identity, TestResult, incept, key, point};
+use crate::test_kel::{Identity, TestResult, host_point, incept, key, point};
 
 /// A chain entry at `position` of the context `genesis_hash` with `count`
 /// record signatures of ascending fixture operators, each under a host key
@@ -478,8 +478,8 @@ fn fake_assignment(operator: u8) -> HostAssignment {
     HostAssignment {
         operator: Identifier::from_bytes([operator; 32]),
         assign_seq: 1,
-        host_key: point(1),
-        host_wrap_key: point(2),
+        host_key: host_point(1),
+        host_wrap_key: host_point(2),
         key_state_head: fixture("close notice assignment head"),
         signature: [0x11; SIGNATURE_LEN],
     }
@@ -941,7 +941,7 @@ fn close_notice_head_check_refuses_unnamed_host_key() -> TestResult {
     let close = close_set()?;
     let both = signed_entry(genesis(), &[&close.operators[0], &close.operators[1]])?;
     let mut assignments = close.assignments.clone();
-    assignments[1].host_key = point(0x7a);
+    assignments[1].host_key = host_point(0x7a);
     assert_eq!(
         close.check().check_signers(&both, &listed(&assignments)?),
         Err(HeadRouteError::BelowThreshold {

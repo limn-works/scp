@@ -31,8 +31,90 @@ pub const HOST_ASSIGNMENT_LEN: usize = 202;
 
 const _: () = assert!(32 + 8 + 33 + 33 + 32 + SIGNATURE_LEN == HOST_ASSIGNMENT_LEN);
 
-/// A host assignment as its bytes carry it. Its fields are public because
-/// every value of them is a well-formed assignment; whether one counts is
+/// A SEC1 compressed P-256 point.
+///
+/// Only [`Self::new`], which runs [`P256PublicKey::from_sec1`] on the 33
+/// bytes, and the conversion from a [`P256PublicKey`] build one, so a host
+/// assignment's two keys are points whatever code builds it:
+///
+/// ```compile_fail,E0308
+/// use scp_protocol::context::HostAssignment;
+/// fn with_raw_key(mut assignment: HostAssignment, raw: [u8; 33]) -> HostAssignment {
+///     assignment.host_key = raw;
+///     assignment
+/// }
+/// ```
+///
+/// ```
+/// use scp_protocol::context::{CompressedPoint, HostAssignment, NotACompressedPoint};
+/// fn with_key(mut assignment: HostAssignment, raw: [u8; 33]) -> Result<HostAssignment, NotACompressedPoint> {
+///     assignment.host_key = CompressedPoint::new(raw)?;
+///     Ok(assignment)
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CompressedPoint([u8; 33]);
+
+/// Bytes that are no SEC1 compressed P-256 point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+#[error("the bytes are not a SEC1 compressed P-256 point")]
+pub struct NotACompressedPoint;
+
+impl CompressedPoint {
+    /// `bytes` as a point.
+    ///
+    /// # Errors
+    ///
+    /// [`NotACompressedPoint`] when `bytes` is no SEC1 compressed P-256
+    /// point.
+    pub fn new(bytes: [u8; 33]) -> Result<Self, NotACompressedPoint> {
+        P256PublicKey::from_sec1(&bytes).map_err(|_| NotACompressedPoint)?;
+        Ok(Self(bytes))
+    }
+
+    /// The point's 33 bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 33] {
+        &self.0
+    }
+}
+
+impl From<&P256PublicKey> for CompressedPoint {
+    fn from(key: &P256PublicKey) -> Self {
+        Self(key.to_compressed())
+    }
+}
+
+impl std::ops::Deref for CompressedPoint {
+    type Target = [u8; 33];
+
+    fn deref(&self) -> &[u8; 33] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for CompressedPoint {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl PartialEq<[u8; 33]> for CompressedPoint {
+    fn eq(&self, other: &[u8; 33]) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<CompressedPoint> for [u8; 33] {
+    fn eq(&self, other: &CompressedPoint) -> bool {
+        *self == other.0
+    }
+}
+
+/// A host assignment as its bytes carry it.
+///
+/// Its fields are public because every value of them is a well-formed
+/// assignment, its two keys points by their type; whether one counts is
 /// what a reader's check decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HostAssignment {
@@ -40,11 +122,10 @@ pub struct HostAssignment {
     pub operator: Identifier,
     /// The operator's sequence for its assignments in this context.
     pub assign_seq: u64,
-    /// The host key, a SEC1 compressed P-256 point.
-    pub host_key: [u8; 33],
-    /// The host wrapping key listed beside `host_key`, a SEC1 compressed
-    /// P-256 point.
-    pub host_wrap_key: [u8; 33],
+    /// The host key.
+    pub host_key: CompressedPoint,
+    /// The host wrapping key listed beside `host_key`.
+    pub host_wrap_key: CompressedPoint,
     /// The preimage digest of the operator's key-event log event whose
     /// `#active` key signs.
     pub key_state_head: [u8; 32],
@@ -118,9 +199,9 @@ impl HostAssignment {
         let (assign_seq, rest) = rest.split_at_mut(8);
         assign_seq.copy_from_slice(&self.assign_seq.to_be_bytes());
         let (host_key, rest) = rest.split_at_mut(33);
-        host_key.copy_from_slice(&self.host_key);
+        host_key.copy_from_slice(self.host_key.as_bytes());
         let (host_wrap_key, rest) = rest.split_at_mut(33);
-        host_wrap_key.copy_from_slice(&self.host_wrap_key);
+        host_wrap_key.copy_from_slice(self.host_wrap_key.as_bytes());
         let (key_state_head, signature) = rest.split_at_mut(32);
         key_state_head.copy_from_slice(&self.key_state_head);
         signature.copy_from_slice(&self.signature);
@@ -141,19 +222,16 @@ impl HostAssignment {
             .map_err(|_| HostAssignmentError::Length(bytes.len()))?;
         let mut reader = Reader::new(exact);
         let length = || HostAssignmentError::Length(bytes.len());
-        let assignment = Self {
+        Ok(Self {
             operator: Identifier::from_bytes(reader.array().ok_or_else(length)?),
             assign_seq: reader.be64().ok_or_else(length)?,
-            host_key: reader.array().ok_or_else(length)?,
-            host_wrap_key: reader.array().ok_or_else(length)?,
+            host_key: CompressedPoint::new(reader.array().ok_or_else(length)?)
+                .map_err(|_| HostAssignmentError::NotAPoint(AssignmentKeyField::HostKey))?,
+            host_wrap_key: CompressedPoint::new(reader.array().ok_or_else(length)?)
+                .map_err(|_| HostAssignmentError::NotAPoint(AssignmentKeyField::HostWrapKey))?,
             key_state_head: reader.array().ok_or_else(length)?,
             signature: reader.array().ok_or_else(length)?,
-        };
-        P256PublicKey::from_sec1(&assignment.host_key)
-            .map_err(|_| HostAssignmentError::NotAPoint(AssignmentKeyField::HostKey))?;
-        P256PublicKey::from_sec1(&assignment.host_wrap_key)
-            .map_err(|_| HostAssignmentError::NotAPoint(AssignmentKeyField::HostWrapKey))?;
-        Ok(assignment)
+        })
     }
 
     /// Whether `other` is this assignment: their `assignment_digest` values
@@ -368,13 +446,13 @@ impl VerifiedAssignment {
     /// The host key the assignment names.
     #[must_use]
     pub const fn host_key(&self) -> &[u8; 33] {
-        &self.assignment.host_key
+        self.assignment.host_key.as_bytes()
     }
 
     /// The host wrapping key the assignment names.
     #[must_use]
     pub const fn host_wrap_key(&self) -> &[u8; 33] {
-        &self.assignment.host_wrap_key
+        self.assignment.host_wrap_key.as_bytes()
     }
 
     /// The assignment's order: the position of its `key_state_head`, then
@@ -420,13 +498,13 @@ impl AnchoredAssignment {
     /// The host key the assignment names.
     #[must_use]
     pub const fn host_key(&self) -> &[u8; 33] {
-        &self.assignment.host_key
+        self.assignment.host_key.as_bytes()
     }
 
     /// The host wrapping key the assignment names.
     #[must_use]
     pub const fn host_wrap_key(&self) -> &[u8; 33] {
-        &self.assignment.host_wrap_key
+        self.assignment.host_wrap_key.as_bytes()
     }
 }
 
@@ -464,13 +542,13 @@ impl AssignmentInForce {
     /// The host key the assignment names.
     #[must_use]
     pub const fn host_key(&self) -> &[u8; 33] {
-        &self.assignment.assignment.host_key
+        self.assignment.assignment.host_key.as_bytes()
     }
 
     /// The host wrapping key the assignment names.
     #[must_use]
     pub const fn host_wrap_key(&self) -> &[u8; 33] {
-        &self.assignment.assignment.host_wrap_key
+        self.assignment.assignment.host_wrap_key.as_bytes()
     }
 
     /// The `genesis_hash` of the context the assignment verified for.
@@ -551,17 +629,24 @@ pub enum AssignmentListError {
 /// (§5.16.2), and an operator set lists 1 to 16 operators (§5.16.6 check 3).
 ///
 /// [`AssignmentList::new`] and the reader run one check on each count and
-/// on each pair of neighbours, so no value breaks a rule the reader
-/// enforces. An unsorted list does not build:
+/// on each pair of neighbours, and each assignment's two keys are points by
+/// their type, so no value breaks a rule the reader enforces. An unsorted
+/// list does not build:
 ///
 /// ```
 /// use scp_did::Identifier;
-/// use scp_protocol::context::{AssignmentList, AssignmentListError, HostAssignment};
+/// use scp_protocol::context::{AssignmentList, AssignmentListError, CompressedPoint, HostAssignment};
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// // The even-tagged point whose x is 5.
+/// let mut x5 = [0u8; 33];
+/// x5[0] = 0x02;
+/// x5[32] = 5;
+/// let key = CompressedPoint::new(x5)?;
 /// let at = |byte| HostAssignment {
 ///     operator: Identifier::from_bytes([byte; 32]),
 ///     assign_seq: 0,
-///     host_key: [2; 33],
-///     host_wrap_key: [2; 33],
+///     host_key: key,
+///     host_wrap_key: key,
 ///     key_state_head: [0; 32],
 ///     signature: [0; 64],
 /// };
@@ -570,6 +655,8 @@ pub enum AssignmentListError {
 ///     Some(AssignmentListError::Order)
 /// );
 /// assert!(AssignmentList::new(vec![at(1), at(2)]).is_ok());
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AssignmentList(Vec<HostAssignment>);
@@ -714,13 +801,13 @@ impl CurrentAssignment {
     /// The host key the assignment names.
     #[must_use]
     pub const fn host_key(&self) -> &[u8; 33] {
-        &self.assignment.host_key
+        self.assignment.host_key.as_bytes()
     }
 
     /// The host wrapping key the assignment names.
     #[must_use]
     pub const fn host_wrap_key(&self) -> &[u8; 33] {
-        &self.assignment.host_wrap_key
+        self.assignment.host_wrap_key.as_bytes()
     }
 
     /// The operator the assignment is for.

@@ -133,7 +133,7 @@ fn phase_record_encode_refuses_before_allocating() {
 }
 
 /// Positive control: an encoding under the bound allocates its output, so
-/// the allocator records the block the two tests above assert is absent.
+/// the allocator records the block the three tests above assert is absent.
 #[test]
 fn encode_under_the_bound_allocates_its_output() {
     let item = ContextCommitItem {

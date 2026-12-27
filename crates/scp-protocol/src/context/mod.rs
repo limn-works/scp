@@ -103,9 +103,9 @@ pub use group_context_extension::{
 };
 pub use host_assignment::{
     AnchoredAssignment, AssignmentInForce, AssignmentKeyField, AssignmentList, AssignmentListError,
-    AssignmentListField, CurrentAssignment, HOST_ASSIGN_TAG, HOST_ASSIGNMENT_LEN, HostAssignment,
-    HostAssignmentError, NoCurrentAssignment, VerifiedAssignment, VoidCause, current_assignment,
-    void_cause,
+    AssignmentListField, CompressedPoint, CurrentAssignment, HOST_ASSIGN_TAG, HOST_ASSIGNMENT_LEN,
+    HostAssignment, HostAssignmentError, NoCurrentAssignment, NotACompressedPoint,
+    VerifiedAssignment, VoidCause, current_assignment, void_cause,
 };
 pub use invitation_bundle::{
     InvitationBundle, InvitationBundleError, InvitationKeyMaterial, JoinResponse,

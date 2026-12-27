@@ -20,7 +20,7 @@ use crate::context::host_assignment::current_assignment;
 use crate::context::submission::HeldGenesis;
 use crate::node::key_events::encode_key_event_frame;
 use crate::node::list::{MAX_NODE_LIST_RECORDS_PER_SOURCE, NodeListConfig, NodeListRecord};
-use crate::test_kel::{Identity, TestResult, incept, key, point};
+use crate::test_kel::{Identity, TestResult, host_point, incept, key, point};
 use scp_kel::MaybeSend;
 
 /// One operator: its log, the seeds of its `#active` key and its host
@@ -91,8 +91,8 @@ impl Ctx {
         let mut assignment = HostAssignment {
             operator: op.id(),
             assign_seq,
-            host_key: point(host.0),
-            host_wrap_key: point(host.1),
+            host_key: host_point(host.0),
+            host_wrap_key: host_point(host.1),
             key_state_head: op.log.head,
             signature: [0; 64],
         };

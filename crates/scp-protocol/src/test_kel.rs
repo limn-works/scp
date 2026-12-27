@@ -4,6 +4,8 @@
 //! seed-to-scalar rule for every key, and the key state the verdict
 //! classifier accepts over its log.
 
+#![cfg(any(test, feature = "testing"))]
+
 use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
 use scp_did::{
     CommitmentEntry, CustodyType, EntryRole, FixedCommitment, Identifier, KeyAlgorithm,
@@ -33,6 +35,12 @@ pub fn key(seed: u8) -> P256SecretKey {
 #[must_use]
 pub fn point(seed: u8) -> [u8; 33] {
     key(seed).public_key().to_compressed()
+}
+
+/// [`point`] as the checked point a host assignment holds.
+#[must_use]
+pub fn host_point(seed: u8) -> crate::context::CompressedPoint {
+    crate::context::CompressedPoint::from(&key(seed).public_key())
 }
 
 /// One identity: its root key, the next key its standing commitment names

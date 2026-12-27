@@ -7,7 +7,7 @@ use scp_did::Identifier;
 use super::*;
 use crate::context::host_assignment::AssignmentListField;
 use crate::context::submission::MAX_ITEM_BYTES;
-use crate::test_kel::{TestResult, point};
+use crate::test_kel::{TestResult, host_point};
 
 /// An assignment of a fixture operator whose identifier is 32 bytes of
 /// `operator`, so ascending `operator` stands in ascending order. Its keys
@@ -17,8 +17,8 @@ fn assignment(operator: u8) -> HostAssignment {
     HostAssignment {
         operator: Identifier::from_bytes([operator; 32]),
         assign_seq: u64::from(operator),
-        host_key: point(1),
-        host_wrap_key: point(2),
+        host_key: host_point(1),
+        host_wrap_key: host_point(2),
         key_state_head: [operator; 32],
         signature: [0x11; SIGNATURE_LEN],
     }
