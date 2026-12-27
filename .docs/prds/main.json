@@ -344,7 +344,14 @@
         "SCP-403",
         "SCP-405",
         "SCP-406",
-        "SCP-407"
+        "SCP-407",
+        "SCP-408",
+        "SCP-409",
+        "SCP-410",
+        "SCP-411",
+        "SCP-412",
+        "SCP-413",
+        "SCP-414"
       ]
     },
     {
@@ -14454,7 +14461,7 @@
       "gate": "gate-kel",
       "priority": "P0",
       "severity": "critical",
-      "status": "in-progress",
+      "status": "done",
       "files": [
         "crates/scp-identity/src/network/mod.rs",
         "crates/scp-identity/src/network/list.rs",
@@ -14494,8 +14501,8 @@
       "description": "`IdentityBackend` is sealed, and `NodeNetwork` is its one implementation (`03-identity.md` §3.10.10). The network starts from `NODE_LIST_POINTER {genesis_hash, bootstrap, min_list_sequence}` (`09-security-model.md` §9.6.4), fetches the node-list record, and accepts it in the three steps of §9.6.3: commitment, operators and signatures, order and adoption. `NodeClient` speaks the frames spec 10 §10.4.1 lists. The relay-era resolution types this replaces, which the withdrawn SCP-RELAYRES stories shipped, are deleted with their tests. Renaming the `scp-relay-client` crate and its wire types belongs to the relay crate deletion (context-operation plan D8); this story extends the wire types in place. Node backend execution plan code PR C6. Its former criteria on the `scp:nls:` per-operator branch bound and on bytes past the last `record_sig` are SCP-399's, which builds and tests them. The bridge frames and their node side belong to GitHub issue #3336 (the node's bridge implements no session frame of `10-infrastructure-and-self-hosting.md` §10.12.4 and verifies `BRIDGE_REGISTER` under the earlier Ed25519 proof). The address judgement of ADR-004 **Endpoint refusal** lives in `crates/scp-protocol/src/node/address.rs`, which compiles for `wasm32-unknown-unknown`, so the native node client, the `WebPush` endpoint check and the browser client call one function.",
       "acceptanceCriteria": [
         "`IdentityBackend: sealed::Sealed`, and `NodeNetwork` is the only type that implements it: a `compile_fail` doctest implements it outside the crate",
-        "`NodeNetwork::new(storage, client)` is `pub` and takes no URL and no list; `NodeNetwork::with_pointer` exists only under `#[cfg(any(test, feature = \"testing\"))]` (`03-identity.md` §3.10.10)",
-        "`NODE_LIST_POINTER` carries `genesis_hash`, `bootstrap: [NodeUrl]` and `min_list_sequence`, and no operator list (`09-security-model.md` §9.6.4)",
+        "`NodeNetwork::with_pointer` exists only under `#[cfg(any(test, feature = \"testing\"))]` (`03-identity.md` §3.10.10)",
+        "The `NodeListPointer` type carries `genesis_hash`, `bootstrap: [NodeUrl]` and `min_list_sequence`, and no operator list (`09-security-model.md` §9.6.4)",
         "One test per acceptance step of `09-security-model.md` §9.6.3, each feeding the acceptance procedure through `NodeListSource`, because the procedure does no I/O (scp-protocol admits no `async fn`): a record whose `operator_set` and `rest_digest` do not recompute the pointer's `genesis_hash` is refused, and so is one whose own `genesis_hash` differs from the pointer's; an `operator_set` with `n` 0 or 17, a repeated or unsorted operator, a threshold outside 1 to `n`, or a `leaf_operator` outside the set is refused; a record carrying an assignment whose operator the set does not list, or two assignments of one operator, is refused; a record with fewer than `operator_threshold` valid `record_sig`s by distinct operators under host keys its assignments name is refused; a record whose URLs are not canonical or not strictly ascending is refused; a record below the persisted sequence or below `min_list_sequence` is refused; adoption persists the record and each operator's head, and a restart reads them back; and three tests decide the path from an `AdversarialNode` through `NodeReader`: a silent source, a corrupted copy refused beside an honest copy adopted, and a first-launch source that withholds an operator's newest events. Amended 2026-12-27: a scripted source hands the procedure the bytes a socket does, and the three wire tests decide what the socket path adds (was: each step test against `AdversarialNode`)",
         "A record signed by a threshold of operators outside the genesis operator set is refused even when every signature verifies, because no succession record exists (`09-security-model.md` §9.6.3, \"Operator changes\"): a test",
         "The reader's node-list floor follows `09-security-model.md` §9.6.3 steps 2 and 3, one test each: a record signed under a host key whose assignment is no longer its operator's current assignment is refused whatever its sequence; once the adopted record stops passing step 2 (its host key dropped), the reader drops it and its floor and adopts the highest-sequence record that passes, so a record at sequence 2^64−1 under a dropped key binds nothing; and among two records of one sequence that pass step 2 the reader adopts the lower `node_list_digest` whichever it adopted first: one test adopts the higher-digest record and then receives the lower, one receives both together, and both readers end on the lower",
@@ -14725,7 +14732,8 @@
       ],
       "blockedBy": [
         "SCP-006",
-        "SCP-312"
+        "SCP-312",
+        "SCP-409"
       ],
       "sources": [
         {
@@ -16106,6 +16114,426 @@
         {
           "file": ".docs/adrs/ADR-054-pre-rotation-custody-substrate-isolation.md",
           "section": "### Canonical method names (locked across bindings)"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "SCP-408",
+      "title": "`create` with own nodes",
+      "gate": "gate-kel",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-identity/src/kel/config.rs",
+        "crates/scp-identity/src/kel/create.rs",
+        "crates/scp-identity/src/kel/create_tests.rs",
+        "crates/scp-identity/src/kel/error.rs",
+        "crates/scp-identity/src/network/probe.rs"
+      ],
+      "description": "`IdentityConfig.own_nodes` and the inception's publication set (`03-identity.md` §3.10.5, §3.10.10; `09-security-model.md` §9.7.4.2 R10). An identity that names its own nodes is created without an accepted node list: `create` probes and publishes the inception to `own_nodes` together with the fallback set, then publishes a service record whose `SCPNode` entries are `own_nodes`. Only the inception's refusal changes; a reveal-authorized event is still refused without an accepted list. The node-list context's founding operators create their identities this way (ADR-072, founding the node-list context and changing its list, decision 3). The optional pointer is SCP-409. File locations are indicators.",
+      "acceptanceCriteria": [
+        "`IdentityConfig` has a required `own_nodes: Vec<NodeUrl>`; a test destructures it exhaustively.",
+        "With no accepted list and `own_nodes` that answer the probe, `create` publishes the inception to every own node, then a service record whose `SCPNode` entries are `own_nodes`, and returns `Created` whose `outcome` names each own node: a test against three `AdversarialNode`s.",
+        "With no accepted list and empty `own_nodes`, `create` returns `SCP-IDENT-1102` with zero custody reads: a test.",
+        "With no accepted list and own nodes that refuse the probe's PUBLISH or do not return its blob, `create` returns `SCP-IDENT-1102` with zero key generations: a test per failure.",
+        "The probe while no list is held is a non-retained PUBLISH with `blob_ttl` 60 at a CSPRNG routing id and a QUERY there: a test asserts the frames.",
+        "A reveal-authorized event (`CommitmentRollover`, `RootRecovery`) is refused with `SCP-IDENT-1102` when no list is held, whatever `own_nodes` the identity named: a test each.",
+        "With an accepted list, the inception goes to `own_nodes` ∪ the fallback set: a test.",
+        "No `unwrap()` or `expect()` in library code; CI-feature `cargo clippy` over the touched crates passes."
+      ],
+      "actionItems": [
+        "Add the required `own_nodes: Vec<NodeUrl>` field to `IdentityConfig` and to each binding's identity config.",
+        "Make the inception's publication set `own_nodes` together with the fallback set, and publish the first service record naming `own_nodes` after the inception.",
+        "Add the no-list probe (non-retained PUBLISH with `blob_ttl` 60 at a CSPRNG routing id, then a QUERY there) and apply the `SCP-IDENT-1102` refusal of `09-security-model.md` §9.7.4.2 \"The rules\"."
+      ],
+      "blockedBy": [
+        "SCP-006",
+        "SCP-409"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/03-identity.md",
+          "section": "### 3.10.5 Publishing Protocol"
+        },
+        {
+          "file": ".docs/specs/03-identity.md",
+          "section": "### 3.10.10 IdentityBackend, the Resolution Trait"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.7.4.2 Root-Authority Recovery and Fork Precedence"
+        },
+        {
+          "file": ".docs/adrs/ADR-072-node-list-founding.md",
+          "section": "## Decision"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "SCP-409",
+      "title": "The optional release pointer and the release gate",
+      "gate": "gate-kel",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-identity/src/network/mod.rs",
+        "crates/scp-identity/src/network/pointer.rs",
+        "crates/scp-protocol/src/node/accept.rs",
+        "crates/scp-client/src/node_list.rs",
+        "crates/scp-client/src/client.rs",
+        "crates/scp-client-wasm/src/lib.rs",
+        "crates/scp-client-wasm/src/socket.rs",
+        "bindings/typescript-wasm/",
+        ".docs/standards/sdk-capability-matrix.json",
+        "crates/scp-identity/src/resolution.rs",
+        "scripts/check-release-pointer.sh",
+        "scripts/fixtures/release-pointer/",
+        ".github/workflows/release.yml"
+      ],
+      "description": "`09-security-model.md` §9.6.4 and `03-identity.md` §3.10.10. `NODE_LIST_POINTER` admits absence: a build with no pointer fetches no list and holds none, and a release gate refuses an SDK release without a pointer or whose `bootstrap` differs from the genesis bootstrap set (ADR-072, founding the node-list context and changing its list, decisions 4 and 7). The `NodeNetwork::new` clause moved here word for word from SCP-368 criterion 2. This story also wires the browser reader through the four integration-checklist pieces: the reader's production constructor, the wasm exports, the TypeScript wrappers and the capability-matrix row. The pointer's value is SCP-413. File locations are indicators.",
+      "acceptanceCriteria": [
+        "`NODE_LIST_POINTER` is an `Option<NodeListPointer>` declared once in Rust, and no bridge declares its own copy: a test and a `git grep` assertion.",
+        "`NodeNetwork::new(storage, client)` is `pub` and takes no URL and no list",
+        "`NodeListPointer`'s constructor refuses a bootstrap URL whose host is not an address literal or is one that `check_global` refuses, and a set larger than `MAX_BOOTSTRAP_NODES`: a test per refusal (`09-security-model.md` §9.6.3, §9.6.4).",
+        "With the pointer absent, the network fetches nothing, `node_list()` returns `None` across restarts, and the type offers no fetch or acceptance method: a test and a `compile_fail` doctest calling one.",
+        "A resolution of an identity the held record's `operator_set` lists also queries every bootstrap URL of the pointer and of the held record, and those nodes count toward no floor and no fallback set (`03-identity.md` §3.10.1): a test.",
+        "`scripts/check-release-pointer.sh` fails on a release build whose pointer is absent, or whose `bootstrap` does not equal the genesis bootstrap set that the record-1 fixture of the pointer's context carries (a URL missing, and a URL added, each proved by a fixture); the gate also fails on a bootstrap host that `check_global` refuses, proved by a fixture.",
+        "The browser reader's production constructor (integration checklist item 1, member-client branch): `NodeListReader` in `crates/scp-client/src/node_list.rs` gains a production constructor that reads `NODE_LIST_POINTER` and takes no pointer from its caller; with the pointer absent it builds the absent-pointer reader, which has no refresh method; `ScpClient` runs the reader's refresh at each launch and at least once per `SELF_OBSERVATION_INTERVAL` while the tab runs (`09-security-model.md` §9.6.3, \"The fetch\"): a test of each, and a `compile_fail` doctest that calls refresh on the absent-pointer reader.",
+        "The wasm exports (integration checklist item 2): `crates/scp-client-wasm` exports the refresh, the read of the held list, `ScpClient::handle_node_frame` and `ScpClient::node_socket_ended`, together with the socket port the TypeScript side implements: a wasm-bindgen test calls each export.",
+        "The TypeScript wrappers (integration checklist item 3): the browser entry point of `bindings/typescript-wasm` wraps each export of the wasm-exports criterion and implements the socket port over the browser `WebSocket`: a `bun test` per wrapper.",
+        "The capability-matrix row (integration checklist item 5): `.docs/standards/sdk-capability-matrix.json` gains a `BrowserParticipant` row for the node-list refresh and the read, with the `typescript-wasm` cell true and each other cell carrying its reason, and `scripts/check-sdk-coverage.py` passes. Checklist item 4 has no site here, because `pipeline_wiring.rs` asserts Supervisor and bridge-instance paths and the browser client has neither; the wasm-bindgen test of the wasm-exports criterion asserts the path instead.",
+        "No `unwrap()` or `expect()` in library code; CI-feature `cargo clippy` over the touched crates passes."
+      ],
+      "actionItems": [
+        "Declare `NODE_LIST_POINTER: Option<NodeListPointer>` once in Rust with no value, and give `NodeListPointer` a constructor that applies the bootstrap URL rules of `09-security-model.md` §9.6.3.",
+        "Make `NodeNetwork::new(storage, client)` the production constructor, with no fetch or acceptance method in the absent-pointer state.",
+        "Query the bootstrap URLs when resolving an operator of the held record (`03-identity.md` §3.10.1).",
+        "Write `scripts/check-release-pointer.sh` with its fixtures and call it from `.github/workflows/release.yml`.",
+        "Wire the browser reader: production constructor, wasm exports, TypeScript wrappers, capability-matrix row."
+      ],
+      "blockedBy": [
+        "SCP-368"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.6.4 First-Contact Trust Bootstrapping"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.6.3 Node List Authentication"
+        },
+        {
+          "file": ".docs/specs/03-identity.md",
+          "section": "### 3.10.10 IdentityBackend, the Resolution Trait"
+        },
+        {
+          "file": ".docs/specs/03-identity.md",
+          "section": "### 3.10.1 Which Nodes a Resolution Queries"
+        },
+        {
+          "file": ".docs/adrs/ADR-072-node-list-founding.md",
+          "section": "## Decision"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "SCP-410",
+      "title": "The `node_list` genesis member and governance-state field",
+      "gate": "gate-kel",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/params.rs",
+        "crates/scp-protocol/src/context/governance/state.rs",
+        "crates/scp-protocol/src/node/address.rs",
+        "crates/scp-runtime/tests/test_vectors.rs",
+        ".docs/specs/25-test-vectors.md"
+      ],
+      "description": "`05-contexts.md` §5.12.3.5, §5.13.3 \"Governance state\"; `07-trust-validation-and-capabilities.md` §7.3.1.1; `09-security-model.md` §9.6.3 \"The record\". The 39th `ContextParams` member `node_list` holds `null` for every context except a node-list context, and the governance-state field `node_list` starts from it (ADR-072, founding the node-list context and changing its list, decisions 2, 5 and 6). `SetNodeList`, which changes the field, is SCP-411. File locations are indicators.",
+      "acceptanceCriteria": [
+        "`ContextParams` has 39 members, `node_list` among them; Vector 111 is re-derived: a test.",
+        "Creation rejects a `node_list` that breaks a rule of §9.6.3 \"The record\", one test each: an entry or bootstrap URL longer than 128 bytes, unsorted or repeated URLs, fewer than 3 or more than 16 entries, zero or more than 15 bootstrap URLs, an entry host that is an address literal `check_global` refuses, and a bootstrap host that is a name or an address literal `check_global` refuses; the tests include `[64:ff9b::7f00:1]`, `[2002:7f00:1::1]`, `[fec0::1]`, `198.18.0.1` and `192.0.0.8`, and one `git grep` assertion that no file of this story defines an address range of its own.",
+        "`governance_state_hash` covers a ten-member object with `node_list`: a test fixes its bytes and hash.",
+        "`GovernanceState::genesis` takes `node_list` from `ContextParams`, and the baseline carries it: a test.",
+        "No `unwrap()` or `expect()` in library code; CI-feature `cargo clippy` over the touched crates passes."
+      ],
+      "actionItems": [
+        "Add the `node_list` member to `ContextParams` and its creation checks, judging address literals with `check_global` and no range list of its own.",
+        "Add the `node_list` field to the governance state and to `governance_state_hash`.",
+        "This story's change makes spec edit `25-test-vectors.md` §25.37 Vector 111, \"the founding region\", re-derived for the 39-member `ContextParams`, because `scripts/check-test-vectors-p256.py` holds every value in spec 25 to `scripts/gen-test-vectors-p256.py`."
+      ],
+      "blockedBy": [
+        "RCTX-003",
+        "RCTX-062"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "#### 5.12.3.5 ContextParams Wire Form"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.13.3 Creation"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "#### 7.3.1.1 Governance Leaves Carried in the Commit"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.6.3 Node List Authentication"
+        },
+        {
+          "file": ".docs/adrs/ADR-072-node-list-founding.md",
+          "section": "## Decision"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "SCP-411",
+      "title": "`SetNodeList`, its approvals and its leaf",
+      "gate": "gate-kel",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/node/list.rs",
+        "crates/scp-protocol/src/node/list/tests.rs",
+        "crates/scp-protocol/src/node/frame.rs",
+        "crates/scp-node/src/public_records/admission.rs",
+        "crates/scp-node/tests/public_records.rs",
+        "crates/scp-runtime/tests/test_vectors.rs",
+        "scripts/gen-test-vectors-p256.py",
+        "scripts/check-test-vectors-p256.py",
+        "fuzz/fuzz_targets/fuzz_node_list_record.rs",
+        "fuzz/dicts/node_list_record.dict",
+        "crates/scp-protocol/src/context/governance/mod.rs",
+        "crates/scp-protocol/src/context/governance/state.rs",
+        "crates/scp-protocol/src/node/approval.rs",
+        "crates/scp-event-log/src/event_type.rs",
+        "crates/scp-client/src/node_list_approval.rs",
+        "bindings/python/",
+        "bindings/typescript/",
+        "bindings/swift/",
+        "bindings/kotlin/",
+        ".docs/standards/sdk-capability-matrix.json",
+        ".docs/specs/25-test-vectors.md"
+      ],
+      "description": "The node-list record layout of `09-security-model.md` §9.6.3 \"The record\" (criteria 1 to 3, moved from SCP-399, which stays `done`), and `09-security-model.md` §9.6.3 \"The list and its change\"; `05-contexts.md` §5.9, §5.9.1; `07-trust-validation-and-capabilities.md` §7.3.1.1. The governance action `SetNodeList` replaces the list in force; each operator's member client signs a `list_approval`; the running context executes the action only with `operator_threshold` approvals and carries them in a `NodeListApproved` leaf (ADR-072, founding the node-list context and changing its list, decisions 1, 5 and 6). The genesis member is SCP-410; the producer is SCP-412; the reader's approval check is SCP-414. File locations are indicators.",
+      "acceptanceCriteria": [
+        "`NodeListRecord` takes the `09-security-model.md` §9.6.3 layout (entries, bootstrap URLs, `list_approval`s, `record_sigs`) under its existing `SCP-NODE-LIST-V1:` separator and `0x06` frame, with `node_list_digest` over `entries_hash` and `bootstrap_hash`, no `NodeListEntry` binding, and a decoder that refuses a record carrying a node binding (indicator name `node_list_record_rejects_node_binding`); Vector 49 is re-derived for it; and a node admits a `0x06` frame only as §9.10.12's `scp:nls:` row states, the `list_approval` checks included: one node test per refusal that row names",
+        "`approval_digest` (`SCP-NODE-LIST-APPROVAL-V1:`) and `list_approval` encode as §9.6.3 states, and Vector 145 fixes them: a test",
+        "The decoder refuses, one test each: more than `MAX_NODE_LIST_ENTRIES` entries or fewer than `FIRST_CONTACT_FLOOR`; more than `MAX_BOOTSTRAP_NODES` bootstrap URLs or none; a URL longer than `MAX_NODE_URL_BYTES`; approvals out of ascending operator order or naming one operator twice; and the decoder sizes no allocation from a count before checking it against its cap",
+        "`GovernanceAction::SetNodeList { sequence, entries, bootstrap }` encodes as RFC 8785 `action_bytes`; Vector 144 fixes the 8,100-byte case: a test.",
+        "The running context refuses with reason 2, one test each: a `null` genesis `node_list`; a `sequence` other than the one in force plus 1; a `bootstrap` that omits a genesis bootstrap URL; a URL that breaks §9.6.3 \"The record\". A further test executes a `SetNodeList` that drops a bootstrap URL an earlier `SetNodeList` added.",
+        "It executes only in a Commit after the one whose `GovernanceProposalRecorded` leaf recorded it, and every member rejects an executing Commit without that earlier record: a test each.",
+        "A member client signs a `list_approval` only after displaying the sequence, entries and bootstrap URLs and receiving confirmation; a declined confirmation signs nothing and returns `IdentityError::UserVerificationDeclined`: a test each.",
+        "The member client posts the approval sealed under its join-time key at the head route, and the running context collects it: a test.",
+        "The running context executes only with approvals from `operator_threshold` distinct operators over the action's `approval_digest`; the executing Commit carries a `NodeListApproved` leaf after the `GovernanceActionExecuted` leaf; every member rejects a Commit whose leaf holds fewer valid approvals: a test each.",
+        "The leaf array of an executing Commit with an 8,192-byte action and 16 approvals is at most 15,616 bytes: a test asserts its size.",
+        "Each binding's `GovernanceAction` type gains `SetNodeList`, dispatched through the existing propose and execute entry points, and the capability matrix gains its row.",
+        "No `unwrap()` or `expect()` in library code; CI-feature `cargo clippy` over the touched crates passes."
+      ],
+      "actionItems": [
+        "Extend `NodeListRecord` with bootstrap URLs and `list_approval`s, and add `approval_digest` under `SCP-NODE-LIST-APPROVAL-V1:`.",
+        "Add `GovernanceAction::SetNodeList`, its receive checks, its recording and execution, and the `NodeListApproved` leaf.",
+        "Add the member client's approval signing and posting.",
+        "This story's change makes spec edit `25-test-vectors.md` §25.27 Vector 49, \"a node-list record\", re-derived for the `09-security-model.md` §9.6.3 layout with one operator, three entries and three bootstrap URLs, because `scripts/check-test-vectors-p256.py` holds every value in spec 25 to `scripts/gen-test-vectors-p256.py`.",
+        "This story's change makes spec edit `25-test-vectors.md` new section \"## 25.41 The Node List and Its Change\" after §25.40, holding Vector 144 (`SetNodeList` `action_bytes` at 16 entries and 15 bootstrap URLs of 128 bytes, 8,100 bytes) and Vector 145 (`approval_digest`, one `list_approval`, and `bootstrap_hash`)."
+      ],
+      "blockedBy": [
+        "SCP-410",
+        "RCTX-058"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.6.3 Node List Authentication"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "## 5.9 Governance"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.9.1 Governance Proposal and Vote Messages"
+        },
+        {
+          "file": ".docs/specs/07-trust-validation-and-capabilities.md",
+          "section": "#### 7.3.1.1 Governance Leaves Carried in the Commit"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "#### 9.18.17 Key-Event Log"
+        },
+        {
+          "file": ".docs/adrs/ADR-072-node-list-founding.md",
+          "section": "## Decision"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "SCP-412",
+      "title": "The node-list producer",
+      "gate": "gate-kel",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-client/src/node_list_approval.rs",
+        "crates/scp-node/src/host/node_list.rs",
+        "crates/scp-runtime/src/context/actor/handlers/lifecycle.rs",
+        "crates/scp-runtime/src/context/actor/handlers/lifecycle_helpers.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+      ],
+      "description": "The node-list context's running context builds, signs and publishes each record (`09-security-model.md` §9.6.3 \"The list and its change\", \"The fetch\", \"The operators' duty\"): record 1 at its `Found` start, a record after each executed `SetNodeList`, and a re-signed record at the same `sequence` after a host change, a move or an `#active` rotation (ADR-072, founding the node-list context and changing its list, decisions 1, 2 and 8). `SetNodeList` is SCP-411; the reader's acceptance is SCP-414; the host-change duty for every context is RCTX-019. File locations are indicators.",
+      "acceptanceCriteria": [
+        "At `Found`, the running context publishes record 1 for the genesis list once it holds `operator_threshold` approvals, to every bootstrap URL and every entry: a test against `AdversarialNode`s.",
+        "After each executed `SetNodeList` it publishes the record at that `sequence`, carrying the leaf's approvals and its `record_sig`s: a test.",
+        "After a host-change or move record it re-signs and republishes at the same `sequence`: a test.",
+        "Recovery after an `#active` rotation or compromise mark (`09-security-model.md` §9.6.3, \"The operators' duty\"): the operator's member client signs, with the new `#active` key, a new host assignment and a new `list_approval` of the list in force; the running context appends the assignment in a host-change record and republishes the record at the same `sequence`, carrying both, with no governance Commit. One test runs a routine `rotate_active` (`RotationReason::Routine`) by the one operator and then has three readers refresh: one that held the record, one at first launch, and a node that admits the frame; each ends holding an accepted record at the same `sequence`. A second test does the same after `RotationReason::Compromised`.",
+        "`Resume` recomputes the `sequence` from the chain and persists no counter: a test restarts and republishes at the same value.",
+        "A record it publishes passes SCP-414's acceptance: an end-to-end test.",
+        "`pipeline_wiring.rs` asserts the producer step from the lifecycle domain.",
+        "No `unwrap()` or `expect()` in library code; CI-feature `cargo clippy` over the touched crates passes."
+      ],
+      "actionItems": [
+        "Build and publish record 1 at the `Found` start once the operators' approvals arrive.",
+        "Publish after each executed `SetNodeList`, and re-sign at the same `sequence` after a host change, a move or an `#active` rotation.",
+        "Recompute the `sequence` from the chain at `Resume`, and assert the producer step in `pipeline_wiring.rs`."
+      ],
+      "blockedBy": [
+        "SCP-411",
+        "SCP-414",
+        "RCTX-015",
+        "RCTX-019"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.6.3 Node List Authentication"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures"
+        },
+        {
+          "file": ".docs/adrs/ADR-072-node-list-founding.md",
+          "section": "## Decision"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "SCP-413",
+      "title": "The pointer's value",
+      "gate": "gate-kel",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-identity/src/network/pointer.rs",
+        "crates/scp-identity/tests/fixtures/node_list_record_1.bin",
+        "crates/scp-identity/tests/pointer.rs",
+        "scripts/check-release-pointer.sh",
+        ".docs/runbooks/node-list-founding.md"
+      ],
+      "description": "Set `NODE_LIST_POINTER` from the founding ceremony (`.docs/runbooks/node-list-founding.md`; `09-security-model.md` §9.6.4). The ceremony is an operational act that the founder runs from the runbook; this story's change records its values (ADR-072, founding the node-list context and changing its list, decision 4). The optional pointer and the release gate are SCP-409. File locations are indicators.",
+      "acceptanceCriteria": [
+        "`NODE_LIST_POINTER` is `Some { genesis_hash, bootstrap, min_list_sequence: 1 }` with the ceremony's values.",
+        "A fixture of record 1's bytes recomputes the pointer's `genesis_hash` from its `operator_set` and `rest_digest`, its `operator_set` lists exactly the founder identifiers the runbook records, and its `sequence` equals `min_list_sequence`: a test each.",
+        "`scripts/check-release-pointer.sh` fails on a later change to `genesis_hash` that adds no re-founding entry to the runbook, proved by a fixture.",
+        "The pull request body records that the founder compared the `genesis_hash` the founding device displayed with the constant."
+      ],
+      "actionItems": [
+        "Run the founding ceremony of `.docs/runbooks/node-list-founding.md` and record the founder identifiers in it.",
+        "Set `NODE_LIST_POINTER` and add the record-1 fixture with its tests.",
+        "Make `scripts/check-release-pointer.sh` read the runbook's re-founding entries."
+      ],
+      "blockedBy": [
+        "SCP-408",
+        "SCP-412",
+        "RCTX-034"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.6.4 First-Contact Trust Bootstrapping"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.6.3 Node List Authentication"
+        },
+        {
+          "file": ".docs/adrs/ADR-072-node-list-founding.md",
+          "section": "## Decision"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "SCP-414",
+      "title": "Accept a node-list record by its operators' approvals and its bootstrap rules",
+      "gate": "gate-kel",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/node/accept.rs",
+        "crates/scp-protocol/src/node/accept/refresh.rs",
+        "crates/scp-protocol/src/node/accept/walk.rs",
+        "crates/scp-protocol/src/node/accept/tests.rs",
+        "crates/scp-identity/src/network/mod.rs",
+        "crates/scp-identity/src/network/tests.rs",
+        "crates/scp-transport/src/native/node_client.rs",
+        "crates/scp-client/src/node_list.rs",
+        "crates/scp-client/tests/node_list_refresh.rs",
+        "crates/scp-node/tests/public_records.rs"
+      ],
+      "description": "The reader side of `09-security-model.md` §9.6.3: step 2 counts the operators' `list_approval`s beside the host `record_sig`s, step 3 applies the entry and bootstrap rules and compares a record's bootstrap URLs with the pointer's, the fetch reads the held record's bootstrap URLs, and §9.13 admits `ws://` for node-list URLs (ADR-072, founding the node-list context and changing its list, decisions 1 and 5). SCP-368 built the reader; this story extends it with the approvals SCP-411's record layout carries. File locations are indicators.",
+      "acceptanceCriteria": [
+        "Step 2 approvals and host signatures, one test each: a record carrying fewer than `operator_threshold` valid `list_approval`s by distinct operators is refused; one whose approvals verify only under an `#active` key not `Current` at the reader's adopted state is refused; one whose approvals cover a different `sequence`, entries or bootstrap set is refused; and a record carrying valid approvals and fewer than `operator_threshold` valid `record_sig`s is refused.",
+        "Step 3 URL rules, one test each: a record whose entry host is an address literal `check_global` refuses is refused, and so is one whose bootstrap URL's host is a name or an address literal `check_global` refuses, with `[64:ff9b::7f00:1]`, `[2002:7f00:1::1]` and `198.18.0.1` among the refused hosts; a record whose bootstrap set omits a URL of the pointer's bootstrap set is refused; and a record that drops a bootstrap URL the held record carries and the pointer lacks is accepted.",
+        "A record at a high sequence whose only approval is under an `#active` key the operator later marks `Compromised` is dropped with its floor once the reader adopts the mark, and the reader adopts the highest record that passes: a test.",
+        "The fetch reads every bootstrap URL of the pointer, every bootstrap URL of the held record and every held entry (`09-security-model.md` §9.6.3, \"The fetch\"): a test with a bootstrap URL present only in the held record.",
+        "A `ws://` URL from the pointer's bootstrap set or from an accepted record is dialed without TLS, and a `ws://` URL from a record that failed acceptance is not (`09-security-model.md` §9.13): a test each.",
+        "Node admission refuses a frame whose approvals fall below `operator_threshold`, through the one step-2 function: a node test.",
+        "No `unwrap()` or `expect()` in library code; CI-feature `cargo clippy` over the touched crates passes."
+      ],
+      "actionItems": [
+        "Add the approval count to the one step-2 function in `crates/scp-protocol/src/node/accept.rs`, which readers and node admission both call.",
+        "Apply the entry and bootstrap rules of \"The record\" in step 3, and compare bootstrap URLs with the pointer's only.",
+        "Fetch from the held record's bootstrap URLs, and admit `ws://` for pointer and accepted node-list URLs in the node client."
+      ],
+      "blockedBy": [
+        "SCP-411",
+        "SCP-368"
+      ],
+      "sources": [
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.6.3 Node List Authentication"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "## 9.13 Transport Security Requirements"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.6.4 First-Contact Trust Bootstrapping"
+        },
+        {
+          "file": ".docs/adrs/ADR-072-node-list-founding.md",
+          "section": "## Decision"
         }
       ],
       "details": {}

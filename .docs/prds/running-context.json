@@ -1320,6 +1320,7 @@
         "`context_host_change` refuses an assignment naming a `host_key` or `host_wrap_key` that its host computer holds for another operator with `HostChangeError::HostKeyHeldForAnother { operator, host_key_fingerprint }`, and one naming a key its host computer does not hold with `HostChangeError::HostKeyNotHeld { operator, host_key_fingerprint }`, appends nothing for either, and reports which cause applies, so the operator drops the key as `Compromised` for `HostKeyHeldForAnother` or when none of its host computers holds the key for it, and otherwise assigns a key that computer holds for it: a test per variant asserts the refusal and an unchanged chain (`05-contexts.md` §5.16.5, \"Host key\").",
         "Routine order: after the operator lists a successor host key, a host-change record names it, and the operator retires the old key as `Retired`, the running context signs no record under the old key after the host-change record and accepts submissions after it: a test.",
         "Compromise order: after one `KeyState` drops the old host key as `Compromised{from: N}` and installs its successor, the running context stops accepting submissions, wraps no storage key to the old key's host wrapping key, appends a host-change record naming the successor and signed under it, replaces its storage key to the successor's host wrapping key and then its context leaf, and accepts submissions again: a test asserts each step.",
+        "`#active` order (`05-contexts.md` §5.16.5, \"Host assignment\"): after an operator runs `rotate_active` with `RotationReason::Routine`, it signs a new host assignment with its new `#active` key for each context it operates, each running context it operates appends that assignment in one host-change record, and each running context accepts submissions again after that record: a test with one operator operating two running contexts asserts that each stops accepting submissions at the rotation and accepts them after its one host-change record, and a second test does the same with `RotationReason::Compromised`.",
         "After an operator's log drops a host key and every running context on that host computer whose assignment named it has completed its storage-key replacement and its leaf replacement, the host custody destroys the private halves of that host key and its host wrapping key, and not before: a test with two running contexts naming one host key asserts both halves present after the first context's replacements and absent after the second's.",
         "`pipeline_wiring.rs` asserts that the lifecycle domain's host-change step reaches the Replacement."
       ],
@@ -1329,7 +1330,9 @@
         "Add the tests the criteria name."
       ],
       "blockedBy": [
-        "RCTX-017"
+        "RCTX-017",
+        "SCP-312",
+        "RCTX-034"
       ],
       "sources": [
         {
