@@ -4,9 +4,9 @@
 //! The browser owns its sockets, so the client reaches a node through two
 //! injected halves: a [`NodeSocketPort`] the embedder implements, whose
 //! `open` returns the existing outbound [`RelaySink`] port for that node's
-//! socket, and the inbound frames the embedder hands to
-//! [`ScpClient::handle_relay_frame`](crate::ScpClient::handle_relay_frame),
-//! which offers each one to the client's [`NodeInbox`] first.
+//! socket, and the inbound frames the embedder hands, each with its node
+//! socket's URL, to
+//! [`ScpClient::handle_node_frame`](crate::ScpClient::handle_node_frame).
 //! [`NodeSocketSource`] is `scp_protocol`'s [`NodeListSource`] port over
 //! those two halves, so [`NodeListReader::refresh_node_list`] runs the one
 //! acceptance procedure the native `NodeNetwork` runs: the same
@@ -21,9 +21,14 @@
 //! host name it checks nothing past the literal.
 //!
 //! One node socket is open at a time, and one QUERY is in flight on it: a
-//! [`RefreshRun`] names one page at a time, so a frame that answers the
-//! page in flight answers it from the socket open now. A frame the page in
-//! flight does not take goes on to the participant path.
+//! [`RefreshRun`] names one page at a time. The page takes a frame only
+//! when the embedder handed it in under the URL the page was sent to, so
+//! neither the participant's node nor another source can answer or fail a
+//! source's page; a frame from a node socket that the page does not take
+//! is dropped, and no frame from a node socket reaches the participant
+//! path. The embedder's duty: hand every frame a node socket receives to
+//! `handle_node_frame` with that socket's URL, and never to
+//! `handle_relay_frame`.
 //!
 //! The reader is built only by [`NodeListReader::with_pointer`], under
 //! `#[cfg(any(test, feature = "testing"))]`, as the native network is: the
@@ -60,8 +65,8 @@ use crate::storage::Storage;
 ///
 /// The client opens at most one node socket at a time and closes it before
 /// it opens another. The embedder hands every frame the socket receives to
-/// [`ScpClient::handle_relay_frame`](crate::ScpClient::handle_relay_frame),
-/// and reports the socket's end, or a page past the embedder's deadline,
+/// [`ScpClient::handle_node_frame`](crate::ScpClient::handle_node_frame)
+/// with the URL the socket was opened to, and reports the socket's end, or a page past the embedder's deadline,
 /// through
 /// [`ScpClient::node_socket_ended`](crate::ScpClient::node_socket_ended).
 pub trait NodeSocketPort: Send + Sync {
@@ -175,8 +180,8 @@ struct InboxState {
 /// The client's inbound half of the node socket: the page in flight, which
 /// takes the frames that answer it.
 ///
-/// [`ScpClient`](crate::ScpClient) holds one and offers it every inbound
-/// frame; [`ScpClient::node_inbox`](crate::ScpClient::node_inbox) hands a
+/// [`ScpClient`](crate::ScpClient) holds one and offers it each frame a
+/// node socket receives; [`ScpClient::node_inbox`](crate::ScpClient::node_inbox) hands a
 /// handle to the [`NodeSocketSource`] that sends the QUERY frames.
 #[derive(Clone, Default)]
 pub struct NodeInbox {
@@ -209,13 +214,19 @@ impl NodeInbox {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes `message` when it answers the page in flight, and returns it
-    /// otherwise. A BLOB answers the page by its routing id, since a BLOB
-    /// carries no `ref`; `query_complete` and `ERR` answer it by its `ref`.
-    pub(crate) fn take(&self, message: RelayMessage) -> Option<RelayMessage> {
+    /// Takes `message`, which arrived on the node socket to `url`, when it
+    /// answers the page in flight, and reports whether it did. Only a frame
+    /// from the socket the page was sent on answers it. A BLOB answers the
+    /// page by its routing id, since a BLOB carries no `ref`;
+    /// `query_complete` and `ERR` answer it by its `ref`.
+    pub(crate) fn take(&self, url: &NodeUrl, message: RelayMessage) -> bool {
         let mut state = self.lock();
-        let Some(page) = state.pending.as_mut().filter(|page| page.answer.is_none()) else {
-            return Some(message);
+        let Some(page) = state
+            .pending
+            .as_mut()
+            .filter(|page| page.answer.is_none() && page.url.as_str() == url.as_str())
+        else {
+            return false;
         };
         let waker = match message {
             RelayMessage::Blob {
@@ -253,13 +264,13 @@ impl NodeInbox {
                 code,
                 ..
             } if ref_id == page.ref_id => page.settle(Err(NodePageError::Rejected { code })),
-            other => return Some(other),
+            _ => return false,
         };
         drop(state);
         if let Some(waker) = waker {
             waker.wake();
         }
-        None
+        true
     }
 
     /// Records that the socket to `url` ended: the page in flight there

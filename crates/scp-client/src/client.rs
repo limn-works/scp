@@ -348,10 +348,31 @@ impl ScpClient {
     /// A handle to this client's node inbox, for the
     /// [`crate::NodeSocketSource`] that reads the node list over the
     /// browser's node sockets: the frames the embedder hands to
-    /// [`Self::handle_relay_frame`] reach the page that source has in flight.
+    /// [`Self::handle_node_frame`] reach the page that source has in flight.
     #[must_use]
     pub fn node_inbox(&self) -> NodeInbox {
         self.node_inbox.clone()
+    }
+
+    /// Hands the client one frame the node socket to `url` received
+    /// (`09-security-model.md` §9.6.3, "The fetch"). The node-list page in
+    /// flight takes it only when the page was sent on that socket and the
+    /// frame answers it; every other frame is dropped, since a node-list
+    /// source is not the participant's node and its frames never reach the
+    /// participant path. The embedder calls it for every binary frame a
+    /// socket that [`crate::NodeSocketPort::open`] opened receives, with
+    /// the URL it opened, and never hands such a frame to
+    /// [`Self::handle_relay_frame`].
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Codec`] when the frame is not a node frame.
+    pub fn handle_node_frame(&self, url: &NodeUrl, frame: &[u8]) -> Result<(), ClientError> {
+        let message = RelayMessage::from_bytes(frame)
+            .map_err(|e| ClientError::Codec(format!("deserializing node frame: {e}")))?;
+        // An untaken frame is dropped here, never passed on.
+        self.node_inbox.take(url, message);
+        Ok(())
     }
 
     /// Reports that the node socket open to `url` ended: the node-list page
@@ -1214,12 +1235,6 @@ impl ScpClient {
     pub fn handle_relay_frame(&mut self, frame: &[u8]) -> Result<(), ClientError> {
         let message = RelayMessage::from_bytes(frame)
             .map_err(|e| ClientError::Codec(format!("deserializing relay frame: {e}")))?;
-        // A frame that answers the node-list page in flight is that page's
-        // (`09-security-model.md` §9.6.3, "The fetch"); every other frame
-        // goes on to the participant path.
-        let Some(message) = self.node_inbox.take(message) else {
-            return Ok(());
-        };
         match message {
             RelayMessage::Blob {
                 routing_id, blob, ..

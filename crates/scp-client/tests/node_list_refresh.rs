@@ -1,8 +1,8 @@
 //! The browser client's node-list refresh (`09-security-model.md` §9.6.3,
 //! "The fetch"), over a scripted node set that answers each QUERY frame the
 //! client's socket sink takes with the BLOB frames and the `query_complete`
-//! EVENT a node sends, which the test hands to
-//! `ScpClient::handle_relay_frame`.
+//! EVENT a node sends, which the test hands to `ScpClient::handle_node_frame`
+//! with the URL of the socket that received them.
 //!
 //! The scripted nodes answer QUERY only: the node-list refresh opens no
 //! subscription, so the relay model of `tests/common` (subscriptions,
@@ -55,14 +55,14 @@ type Served = BTreeMap<(String, [u8; 32]), Vec<Vec<u8>>>;
 
 /// The blobs each node serves per routing id, the sockets the client opened
 /// and closed, the QUERY frames it sent, and the answer frames not yet
-/// handed to the client.
+/// handed to the client, each with the URL of the socket it arrived on.
 #[derive(Default)]
 struct Nodes {
     served: Mutex<Served>,
     opens: Mutex<Vec<String>>,
     closes: Mutex<Vec<String>>,
     queries: Mutex<Vec<String>>,
-    outbox: Mutex<Vec<Vec<u8>>>,
+    outbox: Mutex<Vec<(String, Vec<u8>)>>,
 }
 
 #[derive(Clone, Default)]
@@ -107,7 +107,7 @@ impl Scripted {
         locked(&self.0.opens).clone()
     }
 
-    fn take_outbox(&self) -> Vec<Vec<u8>> {
+    fn take_outbox(&self) -> Vec<(String, Vec<u8>)> {
         std::mem::take(&mut *locked(&self.0.outbox))
     }
 }
@@ -161,7 +161,8 @@ impl RelaySink for ScriptedSocket {
             .to_bytes()
             .map_err(|e| e.to_string())?,
         );
-        locked(&self.nodes.0.outbox).extend(frames);
+        locked(&self.nodes.0.outbox)
+            .extend(frames.into_iter().map(|frame| (self.url.clone(), frame)));
         Ok(())
     }
 }
@@ -340,8 +341,9 @@ fn browser(
 }
 
 /// Polls `future` to its end, handing the client every frame the scripted
-/// nodes queued whenever the future waits.
-fn drive<F: Future>(future: F, client: &mut ScpClient, nodes: &Scripted) -> TestResult<F::Output> {
+/// nodes queued, under the URL of the socket it arrived on, whenever the
+/// future waits.
+fn drive<F: Future>(future: F, client: &ScpClient, nodes: &Scripted) -> TestResult<F::Output> {
     let mut future = pin!(future);
     let mut cx = Context::from_waker(Waker::noop());
     for _ in 0..100_000 {
@@ -352,8 +354,8 @@ fn drive<F: Future>(future: F, client: &mut ScpClient, nodes: &Scripted) -> Test
         if frames.is_empty() {
             return Err("the refresh waits and no node frame is queued".into());
         }
-        for frame in frames {
-            client.handle_relay_frame(&frame)?;
+        for (url, frame) in frames {
+            client.handle_node_frame(&NodeUrl::new(&url)?, &frame)?;
         }
     }
     Err("the refresh did not end".into())
@@ -385,9 +387,8 @@ fn native(nodes: &Scripted, pointer: &NodeListPointer) -> TestResult<NodeListSta
 /// rebuilt over the same storage holds it before any fetch (the native
 /// path's F39).
 ///
-/// Mutant (run, then restored): `NodeInbox::take` hands every frame on to
-/// the participant path, so no page is answered and the refresh waits
-/// with no frame queued.
+/// Mutant (run, then restored): `NodeInbox::take` takes no frame, so no
+/// page is answered and the refresh waits with no frame queued.
 #[test]
 fn browser_port_refresh_adopts() -> TestResult {
     let a = op(0x10)?;
@@ -409,9 +410,9 @@ fn browser_port_refresh_adopts() -> TestResult {
     assert_eq!(native_list.record().encode_frame(), frame);
 
     let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
-    let (mut client, reader) = browser(&nodes, &storage, pointer.clone(), Vec::new())?;
+    let (client, reader) = browser(&nodes, &storage, pointer.clone(), Vec::new())?;
     assert!(reader.node_list().is_none());
-    let report = drive(reader.refresh_node_list(), &mut client, &nodes)??;
+    let report = drive(reader.refresh_node_list(), &client, &nodes)??;
     assert_eq!(
         report.outcome,
         RefreshOutcome::Adopted {
@@ -461,8 +462,8 @@ fn browser_port_counts_records_not_refused_blobs() -> TestResult {
     nodes.serve(NODE, list_routing, frame.clone());
 
     let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
-    let (mut client, reader) = browser(&nodes, &storage, ctx.pointer(&[NODE])?, Vec::new())?;
-    let report = drive(reader.refresh_node_list(), &mut client, &nodes)??;
+    let (client, reader) = browser(&nodes, &storage, ctx.pointer(&[NODE])?, Vec::new())?;
+    let report = drive(reader.refresh_node_list(), &client, &nodes)??;
     assert_eq!(
         report.outcome,
         RefreshOutcome::Adopted {
@@ -488,7 +489,7 @@ fn browser_refuses_literal_before_open() -> TestResult {
     let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
     let a = op(0x10)?;
     let ctx = Ctx::new(&a)?;
-    let (mut client, reader) = browser(&nodes, &storage, ctx.pointer(&[NODE])?, Vec::new())?;
+    let (client, reader) = browser(&nodes, &storage, ctx.pointer(&[NODE])?, Vec::new())?;
     let query = PageQuery {
         routing_id: [7; 32],
         after: None,
@@ -496,7 +497,7 @@ fn browser_refuses_literal_before_open() -> TestResult {
     for url in ["ws://127.0.0.1:1/scp/v1", "ws://[::ffff:10.0.0.5]/scp/v1"] {
         let answer = drive(
             reader.source().query_page(&NodeUrl::new(url)?, query),
-            &mut client,
+            &client,
             &nodes,
         )?;
         assert_eq!(
@@ -510,13 +511,13 @@ fn browser_refuses_literal_before_open() -> TestResult {
 
     // A refresh whose sources are those literals opens nothing either, and
     // reports each source short with the refusal.
-    let (mut client, reader) = browser(
+    let (client, reader) = browser(
         &nodes,
         &storage,
         ctx.pointer(&["ws://127.0.0.1:1/scp/v1", "ws://[::ffff:10.0.0.5]/scp/v1"])?,
         Vec::new(),
     )?;
-    let report = drive(reader.refresh_node_list(), &mut client, &nodes)??;
+    let report = drive(reader.refresh_node_list(), &client, &nodes)??;
     assert_eq!(
         report.outcome,
         RefreshOutcome::NoneAccepted { dropped: None }
@@ -533,8 +534,9 @@ fn browser_refuses_literal_before_open() -> TestResult {
 /// Row F45: a host name reaches the socket port unjudged, and a literal the
 /// deployer configured skips the refusal (`09-security-model.md` §9.13).
 ///
-/// Mutant (run, then restored): `NodeSocketSource::judge` refuses every
-/// URL; the name never reaches the port.
+/// Mutant (run alone, then restored): `NodeSocketSource::judge` refuses
+/// every host name that is not configured; the name never reaches the port,
+/// and this test fails with every other test whose node has a name.
 #[test]
 fn browser_passes_name_unjudged() -> TestResult {
     let nodes = Scripted::default();
@@ -542,7 +544,7 @@ fn browser_passes_name_unjudged() -> TestResult {
     let a = op(0x10)?;
     let ctx = Ctx::new(&a)?;
     let loopback = NodeUrl::new("ws://127.0.0.1:1/scp/v1")?;
-    let (mut client, reader) = browser(
+    let (client, reader) = browser(
         &nodes,
         &storage,
         ctx.pointer(&[NODE])?,
@@ -554,17 +556,13 @@ fn browser_passes_name_unjudged() -> TestResult {
     };
     let name = NodeUrl::new("wss://node.example/scp/v1")?;
     assert_eq!(
-        drive(
-            reader.source().query_page(&name, query),
-            &mut client,
-            &nodes
-        )?,
+        drive(reader.source().query_page(&name, query), &client, &nodes)?,
         Ok(Vec::new())
     );
     assert_eq!(
         drive(
             reader.source().query_page(&loopback, query),
-            &mut client,
+            &client,
             &nodes
         )?,
         Ok(Vec::new())
@@ -587,7 +585,7 @@ fn ended_socket_and_err_fail_the_page() -> TestResult {
     let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
     let a = op(0x10)?;
     let ctx = Ctx::new(&a)?;
-    let (mut client, reader) = browser(&nodes, &storage, ctx.pointer(&[NODE])?, Vec::new())?;
+    let (client, reader) = browser(&nodes, &storage, ctx.pointer(&[NODE])?, Vec::new())?;
     let url = NodeUrl::new(NODE)?;
     let query = PageQuery {
         routing_id: [7; 32],
@@ -608,7 +606,8 @@ fn ended_socket_and_err_fail_the_page() -> TestResult {
     assert!(page.as_mut().poll(&mut cx).is_pending());
     nodes.take_outbox();
     let ref_id = format!("n{}", 1);
-    client.handle_relay_frame(
+    client.handle_node_frame(
+        &url,
         &RelayMessage::Err {
             ref_id: Some(ref_id),
             code: 4290,
@@ -635,7 +634,7 @@ fn corrupt_blob_and_count_mismatch_fail_the_page() -> TestResult {
     let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
     let a = op(0x10)?;
     let ctx = Ctx::new(&a)?;
-    let (mut client, reader) = browser(&nodes, &storage, ctx.pointer(&[NODE])?, Vec::new())?;
+    let (client, reader) = browser(&nodes, &storage, ctx.pointer(&[NODE])?, Vec::new())?;
     let url = NodeUrl::new(NODE)?;
     let routing = [7; 32];
     let query = PageQuery {
@@ -655,7 +654,7 @@ fn corrupt_blob_and_count_mismatch_fail_the_page() -> TestResult {
     let mut page = pin!(reader.source().query_page(&url, query));
     assert!(page.as_mut().poll(&mut cx).is_pending());
     nodes.take_outbox();
-    client.handle_relay_frame(&blob([0; 32]).to_bytes()?)?;
+    client.handle_node_frame(&url, &blob([0; 32]).to_bytes()?)?;
     assert_eq!(
         page.as_mut().poll(&mut cx),
         Poll::Ready(Err(NodePageError::Malformed))
@@ -664,8 +663,9 @@ fn corrupt_blob_and_count_mismatch_fail_the_page() -> TestResult {
     let mut page = pin!(reader.source().query_page(&url, query));
     assert!(page.as_mut().poll(&mut cx).is_pending());
     nodes.take_outbox();
-    client.handle_relay_frame(&blob(Sha256::digest(b"served").into()).to_bytes()?)?;
-    client.handle_relay_frame(
+    client.handle_node_frame(&url, &blob(Sha256::digest(b"served").into()).to_bytes()?)?;
+    client.handle_node_frame(
+        &url,
         &RelayMessage::Event {
             ref_id: Some("n1".to_owned()),
             event: NodeEvent::QueryComplete { count: 2 },
@@ -679,5 +679,137 @@ fn corrupt_blob_and_count_mismatch_fail_the_page() -> TestResult {
             count: 2
         }))
     );
+    Ok(())
+}
+
+/// A node-list page takes a frame only from the socket it was sent on
+/// (`09-security-model.md` §9.6.3, reading from more than one source): a
+/// BLOB at the page's routing id, a `query_complete` and an `ERR` with the
+/// page's `ref`, each handed in through `handle_relay_frame` or under
+/// another node socket's URL, leave the page unsettled, and the page then
+/// settles from its own socket's frames alone.
+///
+/// Mutants (each run alone, then restored): `NodeInbox::take` drops the URL
+/// comparison, and the other socket's BLOB and `query_complete` settle the
+/// page; `handle_relay_frame` offers its frames to the inbox again, and the
+/// participant socket's BLOB and `query_complete` settle the page.
+#[test]
+fn page_takes_frames_only_from_its_own_socket() -> TestResult {
+    let nodes = Scripted::default();
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let a = op(0x10)?;
+    let ctx = Ctx::new(&a)?;
+    let (mut client, reader) = browser(&nodes, &storage, ctx.pointer(&[NODE])?, Vec::new())?;
+    let url = NodeUrl::new(NODE)?;
+    let other = NodeUrl::new(LISTED_A)?;
+    let routing = [7; 32];
+    let query = PageQuery {
+        routing_id: routing,
+        after: None,
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    let served = PageBlob {
+        blob_id: Sha256::digest(b"served").into(),
+        stored_at: 1,
+        blob: b"served".to_vec(),
+    };
+    let blob = RelayMessage::Blob {
+        routing_id: routing,
+        blob_id: served.blob_id,
+        recipient_hint: None,
+        blob_ttl: None,
+        stored_at: served.stored_at,
+        blob: served.blob.clone(),
+    }
+    .to_bytes()?;
+    let complete = |count| {
+        RelayMessage::Event {
+            ref_id: Some("n0".to_owned()),
+            event: NodeEvent::QueryComplete { count },
+        }
+        .to_bytes()
+    };
+    let err = RelayMessage::Err {
+        ref_id: Some("n0".to_owned()),
+        code: 4290,
+        msg: "slow down".to_owned(),
+    }
+    .to_bytes()?;
+
+    let mut page = pin!(reader.source().query_page(&url, query));
+    assert!(page.as_mut().poll(&mut cx).is_pending());
+    // The scripted node's own answer is set aside; this test speaks for it.
+    nodes.take_outbox();
+
+    // The participant socket: the BLOB's routing id names no context and
+    // `query_complete` is a control frame, so both are dropped; the `ERR`
+    // reaches the participant path's diagnostic, not the page.
+    client.handle_relay_frame(&blob)?;
+    assert!(page.as_mut().poll(&mut cx).is_pending());
+    client.handle_relay_frame(&complete(0)?)?;
+    assert!(page.as_mut().poll(&mut cx).is_pending());
+    assert!(client.handle_relay_frame(&err).is_err());
+    assert!(page.as_mut().poll(&mut cx).is_pending());
+
+    // Another node socket.
+    for frame in [&blob, &complete(0)?, &err] {
+        client.handle_node_frame(&other, frame)?;
+        assert!(page.as_mut().poll(&mut cx).is_pending());
+    }
+
+    // The page's own socket: one BLOB, then a count of one, so no frame
+    // above was counted.
+    client.handle_node_frame(&url, &blob)?;
+    assert!(page.as_mut().poll(&mut cx).is_pending());
+    client.handle_node_frame(&url, &complete(1)?)?;
+    assert_eq!(page.as_mut().poll(&mut cx), Poll::Ready(Ok(vec![served])));
+    Ok(())
+}
+
+/// A frame from a node socket that the page in flight does not take is
+/// dropped and reaches no participant handler: an `ERR` under a `ref` the
+/// page does not carry, which the participant path reports as a transport
+/// error, is accepted silently on the page's socket, and the page stays
+/// unsettled.
+///
+/// Mutant (run alone, then restored): `handle_node_frame` passes an untaken
+/// frame on to `handle_relay_frame`, and the `ERR` comes back as an error;
+/// `page_takes_frames_only_from_its_own_socket` fails under it too.
+#[test]
+fn untaken_node_frame_reaches_no_participant_handler() -> TestResult {
+    let nodes = Scripted::default();
+    let storage: Arc<dyn Storage> = Arc::new(MemoryStorage::new());
+    let a = op(0x10)?;
+    let ctx = Ctx::new(&a)?;
+    let (mut client, reader) = browser(&nodes, &storage, ctx.pointer(&[NODE])?, Vec::new())?;
+    let url = NodeUrl::new(NODE)?;
+    let query = PageQuery {
+        routing_id: [7; 32],
+        after: None,
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    let stray = RelayMessage::Err {
+        ref_id: Some("x9".to_owned()),
+        code: 4290,
+        msg: "slow down".to_owned(),
+    }
+    .to_bytes()?;
+    // The participant path reports this frame.
+    assert!(client.handle_relay_frame(&stray).is_err());
+
+    let mut page = pin!(reader.source().query_page(&url, query));
+    assert!(page.as_mut().poll(&mut cx).is_pending());
+    nodes.take_outbox();
+    client.handle_node_frame(&url, &stray)?;
+    assert!(page.as_mut().poll(&mut cx).is_pending());
+    // With no page in flight the frame is dropped too.
+    client.node_socket_ended(&url, NodeSocketEnd::Closed);
+    assert_eq!(
+        page.as_mut().poll(&mut cx),
+        Poll::Ready(Err(NodePageError::Closed))
+    );
+    client.handle_node_frame(&url, &stray)?;
+    // A frame that is no node frame is a typed codec error.
+    assert!(client.handle_node_frame(&url, b"not a frame").is_err());
     Ok(())
 }
