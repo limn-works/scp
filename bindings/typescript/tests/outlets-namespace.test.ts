@@ -294,7 +294,7 @@ describe("ctx.outlets", () => {
     expect(outlet.description).toBe("Reports the weather");
     expect(outlet.operatorDid).toBe(IDENTITY_DID);
     expect(outlet.registeredAt).toBe(1_700_000_000n);
-    expect(outlet.terms).toEqual(JSON.parse(termsJson()));
+    expect(outlet.terms).toEqual({ ...JSON.parse(termsJson()), registered_at: 1_700_000_000n });
   });
 
   it("get carries registered_at above 2^53 and at 2^64 - 1 without loss", async () => {
