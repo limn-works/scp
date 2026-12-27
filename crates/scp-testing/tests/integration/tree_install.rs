@@ -286,6 +286,26 @@ impl Ledger {
     /// C's Commit carrying `advances`, sent from the current tree, after
     /// which the tree holds `created`.
     fn commit(&mut self, created: &[Identifier], advances: &[Vec<u8>]) -> TestResult {
+        self.commit_with(created, advances, None)
+    }
+
+    /// Seats `identifier`: C's Commit with no advance, after which the tree
+    /// also holds `identifier`, whose `MemberJoined` leaf clears the
+    /// position's staging (§9.7.1, "What an Add or reset re-add of X
+    /// records"). Every new position is staged, and a staged position whose
+    /// leaf leaves stays pending, and so held, for `MAX_STAGED_EPOCHS`.
+    fn seat(&mut self, identifier: &Identifier) -> TestResult {
+        let mut created = self.holders.clone();
+        created.push(*identifier);
+        self.commit_with(&created, &[], Some(identifier))
+    }
+
+    fn commit_with(
+        &mut self,
+        created: &[Identifier],
+        advances: &[Vec<u8>],
+        seated: Option<&Identifier>,
+    ) -> TestResult {
         let body = GovernanceBody::NoProposal {
             leaves: Vec::new(),
             reset_requests: Vec::new(),
@@ -318,6 +338,17 @@ impl Ledger {
                     Actor::Identity(COMMITTER),
                 )
             })
+            .chain(seated.map(|subject| {
+                leaf(
+                    EventType::MemberJoined,
+                    1,
+                    encode_payload(&MembershipChangePayload {
+                        subject_did: subject.to_string(),
+                        role_name: "admin".to_owned(),
+                    })?,
+                    Actor::Context([0x11; 32]),
+                )
+            }))
             .collect::<TestResult<Vec<_>>>()?;
         let owners: Vec<LeafOwner<'_>> = events.iter().map(classify_leaf).collect();
         let merged = applied.merge(KeyPositionMerge {
@@ -437,8 +468,10 @@ async fn a_valid_tree_installs_by_fetching_held_chains() -> TestResult {
     let x = x_log(3)?;
     let p = incept(4, 5, 6)?.rotate(7)?;
     let u = incept(13, 14, 15)?;
-    let mut ledger = Ledger::new(&[x.identifier, u.identifier])?;
+    let mut ledger = Ledger::new(&[])?;
     ledger.advance(&[tail(&x, 0)?, tail(&p, 0)?, tail(&u, 0)?])?;
+    ledger.seat(&x.identifier)?;
+    ledger.seat(&u.identifier)?;
     ledger.commit(&[x.identifier], &[])?;
     let pending = ledger
         .positions
@@ -491,18 +524,20 @@ async fn a_forged_event_costs_one_fetch() -> TestResult {
     let x = x_log(3)?;
     let mut ledger = Ledger::new(&[x.identifier])?;
     ledger.advance(&[tail(&x, 0)?])?;
-    let honest = serving(&[&x]).await?;
     // The forging node must sort before the honest one, so it is asked
-    // first.
-    let mut forging = Vec::new();
-    let corrupt = loop {
-        let candidate = node(NodePolicy::CorruptRecords).await?;
-        publish_log(&candidate, &x).await?;
-        if candidate.url().as_str() < honest.url().as_str() {
-            break candidate;
+    // first. Loopback ports rise, so the forging node starts first; a pair
+    // whose URLs sort the other way (a port rolling to fewer digits) is kept
+    // open and another pair started.
+    let mut passed = Vec::new();
+    let (corrupt, honest) = loop {
+        let corrupt = node(NodePolicy::CorruptRecords).await?;
+        publish_log(&corrupt, &x).await?;
+        let honest = serving(&[&x]).await?;
+        if corrupt.url().as_str() < honest.url().as_str() {
+            break (corrupt, honest);
         }
-        forging.push(candidate);
-        if forging.len() > 32 {
+        passed.push((corrupt, honest));
+        if passed.len() > 8 {
             return Err("no forging node sorts before the honest one".into());
         }
     };
@@ -795,8 +830,10 @@ async fn a_fabricated_branch_refuses_a_later_joiner() -> TestResult {
 async fn a_departed_identity_costs_no_fetch() -> TestResult {
     let x = x_log(2)?;
     let z = incept(20, 21, 22)?;
-    let mut ledger = Ledger::new(&[x.identifier, z.identifier])?;
+    let mut ledger = Ledger::new(&[])?;
     ledger.advance(&[tail(&x, 0)?, tail(&z, 0)?])?;
+    ledger.seat(&x.identifier)?;
+    ledger.seat(&z.identifier)?;
     ledger.commit(&[z.identifier], &[])?;
     let honest = serving(&[&x, &z]).await?;
     let reader = Counted::over(&[&honest]);

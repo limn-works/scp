@@ -114,7 +114,7 @@ fn baseline_at_p_add_5() -> TestResult<Vec<u8>> {
 
 /// A bundle with `p_add` 2, so no founding confirmations, a 40-byte
 /// checkpoint, three leaves and no `read_bans`.
-pub fn config() -> TestResult<InvitationBundleConfig> {
+pub(in crate::context) fn config() -> TestResult<InvitationBundleConfig> {
     let genesis = GenesisRecord::decode(&genesis_bytes()?, c()?)?;
     Ok(InvitationBundleConfig {
         context_id: context_id(&genesis.genesis_hash()),

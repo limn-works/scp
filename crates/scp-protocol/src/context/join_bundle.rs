@@ -800,6 +800,6 @@ impl std::io::Write for ByteCounter {
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+pub(in crate::context) mod tests;
 #[cfg(test)]
 mod vector_tests;
