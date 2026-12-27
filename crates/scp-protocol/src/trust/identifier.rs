@@ -66,6 +66,9 @@ impl CanonicalIdentifier {
                 key: *parsed.as_bytes(),
             });
         }
+        // Stub — see SCP-315: spec 07 §7.3.4 "Identifiers" accepts only the
+        // §3.1 `scp:` form, and the runtime still presents `did:dht`
+        // identities; SCP-315 deletes this branch with `CanonicalIdentifier`.
         if identifier.starts_with("did:dht:") {
             let key = scp_did::extract_public_key_from_did(identifier).map_err(refuse)?;
             return Ok(Self {

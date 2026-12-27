@@ -18,7 +18,8 @@ use crate::context::governance::unanimity::UnanimityEngine;
 use crate::context::governance::wire::encode_action;
 use crate::context::governance::{
     GovernanceAction, GovernanceContext, GovernanceEngine, GovernanceEngineRawKey, GovernanceError,
-    GovernanceRoster, KeyResolver, ProposalStatus,
+    GovernanceProposal, GovernanceRoster, KeyResolver, ProposalStatus, SignedVote, VoteRule,
+    VoteType, sign_vote, verify_proposal_votes, verify_vote,
 };
 use crate::context::key_positions::{LeafStanding, StaleCause};
 use crate::context::tree_key::{LeafMap, LeafMapEntry, LeafStatus};
@@ -657,11 +658,11 @@ fn an_expired_vote_is_not_counted() -> TestResult {
 
 /// A proposal holding the proposer's Ed25519 approval and a tree-key
 /// approval verifies under `verify_proposal_votes`, each vote under the
-/// rule it was recorded on; without the voter's leaf in the maps, or with
-/// the tree-key vote relabelled Ed25519, it does not.
+/// rule it was recorded on and the tree-key vote at its acceptance record;
+/// without that record, without the voter's leaf in the maps, or with the
+/// tree-key vote relabelled Ed25519, it does not.
 #[test]
 fn a_proposal_holding_one_vote_of_each_rule_verifies() -> TestResult {
-    use crate::context::governance::{VoteRule, verify_proposal_votes};
     let mut engine: Box<dyn GovernanceEngine> = Box::new(ThresholdEngine::new(WINDOW, resolver())?);
     let ctx = context();
     let (proposal, _) = engine.propose(
@@ -671,11 +672,8 @@ fn a_proposal_holding_one_vote_of_each_rule_verifies() -> TestResult {
         &proposer_key(),
     )?;
     let pid = proposal.proposal_id;
-    engine.approve_verified(
-        &pid,
-        &ctx,
-        verified_approval(2, &pid, LeafStatus::Current)??,
-    )?;
+    let accepted = verified_approval(2, &pid, LeafStatus::Current)??;
+    engine.approve_verified(&pid, &ctx, accepted.clone())?;
     let held = engine.get_proposal(&pid).ok_or("held")?.clone();
     assert_eq!(
         held.approvals.iter().map(|v| v.rule).collect::<Vec<_>>(),
@@ -684,21 +682,210 @@ fn a_proposal_holding_one_vote_of_each_rule_verifies() -> TestResult {
             VoteRule::InGroup {
                 leaf_key_hash: leaf_key_hash(&signature_key(2)?),
                 expires_epoch: 9,
-                governance_epoch: 1,
-                epoch: 1,
-                leaf_index: 2,
             },
         ]
     );
-    let ed25519 = |d: &DID| (*d == did(1)).then(|| proposer_key().verifying_key());
     let own_maps = maps(1, 2, entry(2, LeafStatus::Current)?)?;
+    let records = [accepted];
     assert_eq!(
-        verify_proposal_votes(&held, CTX, &own_maps, ed25519).map_err(|e| e.to_string()),
+        verify_proposal_votes(&held, CTX, &own_maps, &records, proposer_only)
+            .map_err(|e| e.to_string()),
         Ok(())
     );
-    assert!(verify_proposal_votes(&held, CTX, &LeafMaps::default(), ed25519).is_err());
+    assert!(matches!(
+        verify_proposal_votes(&held, CTX, &own_maps, &[], proposer_only),
+        Err(GovernanceError::VoteAcceptanceMissing { .. })
+    ));
+    assert!(
+        verify_proposal_votes(&held, CTX, &LeafMaps::default(), &records, proposer_only).is_err()
+    );
     let mut relabelled = held;
     relabelled.approvals[1].rule = VoteRule::Ed25519;
-    assert!(verify_proposal_votes(&relabelled, CTX, &own_maps, ed25519).is_err());
+    assert!(verify_proposal_votes(&relabelled, CTX, &own_maps, &records, proposer_only).is_err());
+    Ok(())
+}
+
+/// The Ed25519 key resolver of [`verify_proposal_votes`] that knows only
+/// the proposer, member 1.
+fn proposer_only(d: &DID) -> Option<ed25519_dalek::VerifyingKey> {
+    (*d == did(1)).then(|| proposer_key().verifying_key())
+}
+
+/// The stored tree-key vote of `voter` on `pid`, as a store or a sync
+/// payload holds it: the choice, the signature and the two fields the
+/// signature covers.
+fn stored_vote(voter: u8, choice: VoteType, signature: &[u8; 64]) -> TestResult<SignedVote> {
+    Ok(SignedVote {
+        voter_did: did(voter),
+        vote: choice,
+        timestamp: NOW,
+        signature: signature.to_vec(),
+        rule: VoteRule::InGroup {
+            leaf_key_hash: leaf_key_hash(&signature_key(voter)?),
+            expires_epoch: 9,
+        },
+    })
+}
+
+/// The proposal member 1 proposes in a fresh Threshold engine, holding the
+/// proposer's Ed25519 approval only.
+fn proposed() -> TestResult<GovernanceProposal> {
+    let mut engine: Box<dyn GovernanceEngine> = Box::new(ThresholdEngine::new(WINDOW, resolver())?);
+    let (proposal, _) = engine.propose(
+        &did(1),
+        ProposalInput::try_from(add_member())?,
+        &context(),
+        &proposer_key(),
+    )?;
+    Ok(proposal)
+}
+
+/// §5.9.1 check 4 on a stored vote: the vote's message had governance
+/// epoch 10, past its `expires_epoch` 9, so no tally recorded it. Stored
+/// anyway, it carries no governance epoch of its own to lower; the
+/// verifier reads epoch 10 from its acceptance record and refuses the vote,
+/// and with no record refuses it as unaccepted.
+#[test]
+fn a_stored_vote_past_its_window_is_refused_at_its_records_governance_epoch() -> TestResult {
+    let mut held = proposed()?;
+    let pid = held.proposal_id;
+    let accepted = verified_approval_in(2, &pid, LeafStatus::Current, CTX, 10)??;
+    assert_eq!(accepted.governance_epoch(), 10);
+    held.approvals
+        .push(stored_vote(2, VoteType::Approve, accepted.signature())?);
+    let own_maps = maps(1, 2, entry(2, LeafStatus::Current)?)?;
+    assert!(matches!(
+        verify_proposal_votes(&held, CTX, &own_maps, &[accepted], proposer_only),
+        Err(GovernanceError::VotingWindowExpired { .. })
+    ));
+    assert!(matches!(
+        verify_proposal_votes(&held, CTX, &own_maps, &[], proposer_only),
+        Err(GovernanceError::VoteAcceptanceMissing { .. })
+    ));
+    Ok(())
+}
+
+/// Leaf 2 is `Current` in epoch 1 and `Stale` in epoch 2. Its approval,
+/// accepted in epoch 1, verifies at its record. A rejection signed under
+/// the same leaf key after the leaf went stale has no record of its own,
+/// since the verifier refuses it at epoch 2; stored with the approval's
+/// record of epoch 1, it is refused, because the record names another
+/// vote.
+#[test]
+fn a_stored_vote_under_a_leaf_gone_stale_is_refused_with_an_earlier_record() -> TestResult {
+    let mut held = proposed()?;
+    let pid = held.proposal_id;
+    let mut own_maps = maps(1, 2, entry(2, LeafStatus::Current)?)?;
+    own_maps.merge(
+        2,
+        LeafMap::new(BTreeMap::from([(2, entry(2, LeafStatus::Stale)?)])),
+        |_| LeafStanding::Current,
+    )?;
+    let mut approval = VoteRecord {
+        voter_did: id(2),
+        vote: VoteChoice::Approve,
+        leaf_key_hash: leaf_key_hash(&signature_key(2)?),
+        expires_epoch: 9,
+        signature: [0; 64],
+    };
+    approval.signature = sign_prehash_rfc6979(&leaf(2)?, &approval.preimage(CTX, &pid).digest()?)?;
+    let accepted = verify_vote_in_group(&approval, &pid, CTX, &own_maps, at(1, 2), 1)?;
+    let mut rejection = VoteRecord {
+        vote: VoteChoice::Reject,
+        ..approval
+    };
+    rejection.signature =
+        sign_prehash_rfc6979(&leaf(2)?, &rejection.preimage(CTX, &pid).digest()?)?;
+    assert_eq!(
+        verify_vote_in_group(&rejection, &pid, CTX, &own_maps, at(2, 2), 2),
+        Err(TreeKeyError::Stale {
+            epoch: 2,
+            leaf_index: 2
+        })
+    );
+    held.approvals
+        .push(stored_vote(2, VoteType::Approve, &approval.signature)?);
+    let records = [accepted];
+    assert_eq!(
+        verify_proposal_votes(&held, CTX, &own_maps, &records, proposer_only)
+            .map_err(|e| e.to_string()),
+        Ok(())
+    );
+    held.rejections
+        .push(stored_vote(2, VoteType::Reject, &rejection.signature)?);
+    assert!(matches!(
+        verify_proposal_votes(&held, CTX, &own_maps, &records, proposer_only),
+        Err(GovernanceError::VoteAcceptanceMissing { .. })
+    ));
+    Ok(())
+}
+
+/// Member 2's correctly signed Ed25519 approval of a proposal in a
+/// Majority engine whose resolver knows members 1 and 2, labelled with the
+/// tree-key rule.
+fn ed25519_approval_labelled_in_group()
+-> TestResult<(Box<dyn GovernanceEngine>, ProposalId, SignedVote)> {
+    let voter_key = SigningKey::from_bytes(&[2; 32]);
+    let voter_public = voter_key.verifying_key();
+    let resolver: KeyResolver = Arc::new(move |d: &DID, _kid: SigningKeyId| {
+        if *d == did(1) {
+            Some(proposer_key().verifying_key())
+        } else {
+            (*d == did(2)).then_some(voter_public)
+        }
+    });
+    let mut engine: Box<dyn GovernanceEngine> =
+        Box::new(MajorityVoteEngine::new(WINDOW, 5000, resolver)?);
+    let (proposal, _) = engine.propose(
+        &did(1),
+        ProposalInput::try_from(add_member())?,
+        &context(),
+        &proposer_key(),
+    )?;
+    let pid = proposal.proposal_id;
+    let mut vote = sign_vote(&pid, &VoteType::Approve, did(2).as_ref(), NOW, &voter_key)?;
+    verify_vote(&pid, &vote, &voter_public)?;
+    vote.rule = VoteRule::InGroup {
+        leaf_key_hash: leaf_key_hash(&signature_key(2)?),
+        expires_epoch: 9,
+    };
+    Ok((engine, pid, vote))
+}
+
+/// The Ed25519 verifier refuses a vote labelled with the tree-key rule,
+/// though its Ed25519 signature verifies, and no tally records it.
+#[test]
+fn an_ed25519_vote_labelled_in_group_is_refused_by_the_ed25519_verifier() -> TestResult {
+    let (mut engine, pid, vote) = ed25519_approval_labelled_in_group()?;
+    assert!(matches!(
+        verify_vote(
+            &pid,
+            &vote,
+            &SigningKey::from_bytes(&[2; 32]).verifying_key()
+        ),
+        Err(GovernanceError::VerificationFailed(_))
+    ));
+    let before = engine.get_proposal(&pid).ok_or("held")?.approvals.clone();
+    assert!(matches!(
+        engine.approve_signed(&pid, &did(2), &context(), vote),
+        Err(GovernanceError::InvalidSignature { .. })
+    ));
+    let after = &engine.get_proposal(&pid).ok_or("held")?.approvals;
+    assert_eq!(after.len(), before.len());
+    Ok(())
+}
+
+/// The tree-key verifier refuses an Ed25519 vote labelled with the
+/// tree-key rule: no acceptance record names it.
+#[test]
+fn an_ed25519_vote_labelled_in_group_is_refused_by_the_tree_key_verifier() -> TestResult {
+    let (engine, pid, vote) = ed25519_approval_labelled_in_group()?;
+    let mut held = engine.get_proposal(&pid).ok_or("held")?.clone();
+    held.approvals.push(vote);
+    let own_maps = maps(1, 2, entry(2, LeafStatus::Current)?)?;
+    assert!(matches!(
+        verify_proposal_votes(&held, CTX, &own_maps, &[], proposer_only),
+        Err(GovernanceError::VoteAcceptanceMissing { .. })
+    ));
     Ok(())
 }

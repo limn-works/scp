@@ -2030,6 +2030,7 @@ mod tests {
             &deserialized,
             "ctx",
             &crate::context::tree_key::LeafMaps::default(),
+            &[],
             |did| {
                 if *did == alice() {
                     Some(sk_alice().verifying_key())

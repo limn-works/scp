@@ -18,10 +18,12 @@
 //! payload it decoded from the signed bytes, the only payload a caller reads
 //! capabilities from.
 //!
-//! [`es256_signing_digest`] is the one function that turns a signing input
-//! into the digest both the signer and the verifier use. It accepts only
-//! two base64url segments whose header names ES256 under `#active`, so the
-//! digest is never the SHA-256 of another SCP preimage: every registered
+//! [`es256_signing_digest`] is the one public function that gives a signer
+//! the digest an ES256 UCAN signature covers. It takes the unsigned UCAN as
+//! types, a [`UcanHeader`] naming ES256 under `#active` and a
+//! [`UcanPayload`], and encodes both here, so the `#active` key signs only
+//! the signing input of a UCAN, never bytes a caller chose. The digest is
+//! never the SHA-256 of another SCP preimage either: every registered
 //! separator carries a `:`, which no base64url segment holds.
 
 use std::str::FromStr;
@@ -39,15 +41,54 @@ use crate::crypto::anchored_key::AnchoredKeyError;
 use crate::crypto::canonical::PreimageDigest;
 use crate::crypto::class_arm::{ClassArmError, verify_attestation_arm};
 
-/// The digest an ES256 UCAN signature covers, `SHA-256(signing_input)`, for
-/// a signing input `header_b64 "." payload_b64` whose header names `alg`
-/// `"ES256"` and `kid` `"#active"`.
+/// The digest an ES256 UCAN signature covers, `SHA-256(base64url(header)
+/// "." base64url(payload))`, for the unsigned UCAN `header` and `payload`,
+/// each JSON-encoded here as the token's segments encode it.
+///
+/// It takes no signing input or payload bytes, so a signer never signs
+/// bytes its caller chose under the ES256 header:
+///
+/// ```compile_fail,E0061
+/// let _ = scp_protocol::crypto::ucan::es256::es256_signing_digest("e30.e30");
+/// ```
 ///
 /// # Errors
 ///
-/// [`ClassArmError::SignatureInvalid`] when `signing_input` is not two
-/// base64url segments or its header does not name ES256 under `#active`.
-pub fn es256_signing_digest(signing_input: &str) -> Result<PreimageDigest, ClassArmError> {
+/// [`ClassArmError::SignatureInvalid`] when `header` does not name `alg`
+/// `"ES256"` and `kid` `"#active"`;
+/// [`ClassArmError::PreimageUnencodable`] when either cannot be encoded.
+pub fn es256_signing_digest(
+    header: &UcanHeader,
+    payload: &UcanPayload,
+) -> Result<PreimageDigest, ClassArmError> {
+    if !names_es256(header) {
+        return Err(ClassArmError::SignatureInvalid);
+    }
+    let segment = |json: Result<Vec<u8>, serde_json::Error>| {
+        json.map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
+            .map_err(|_| ClassArmError::PreimageUnencodable)
+    };
+    let signing_input = format!(
+        "{}.{}",
+        segment(serde_json::to_vec(header))?,
+        segment(serde_json::to_vec(payload))?
+    );
+    Ok(digest_of(&signing_input))
+}
+
+/// Whether `header` names `alg` `"ES256"` under `kid` `"#active"`.
+fn names_es256(header: &UcanHeader) -> bool {
+    header.alg == scp_crypto::p256::jose::ES256_ALG && header.kid.as_deref() == Some(ES256_KID)
+}
+
+/// `SHA-256(signing_input)` as the digest the attestation arm verifies.
+fn digest_of(signing_input: &str) -> PreimageDigest {
+    PreimageDigest::from_canonical_hash(Sha256::digest(signing_input.as_bytes()).into())
+}
+
+/// The digest of a signing input read from a token on the wire, when it is
+/// two base64url segments whose header names ES256 under `#active`.
+fn wire_signing_digest(signing_input: &str) -> Result<PreimageDigest, ClassArmError> {
     let Some((header, payload)) = signing_input.split_once('.') else {
         return Err(ClassArmError::SignatureInvalid);
     };
@@ -55,12 +96,10 @@ pub fn es256_signing_digest(signing_input: &str) -> Result<PreimageDigest, Class
         return Err(ClassArmError::SignatureInvalid);
     }
     let header: UcanHeader = decode_json(header)?;
-    if header.alg != scp_crypto::p256::jose::ES256_ALG || header.kid.as_deref() != Some(ES256_KID) {
+    if !names_es256(&header) {
         return Err(ClassArmError::SignatureInvalid);
     }
-    Ok(PreimageDigest::from_canonical_hash(
-        Sha256::digest(signing_input.as_bytes()).into(),
-    ))
+    Ok(digest_of(signing_input))
 }
 
 /// The three segments of a JWS compact serialization.
@@ -107,7 +146,7 @@ pub fn verify_signature_es256(
     now: SystemTime,
 ) -> Result<UcanPayload, ClassArmError> {
     let segments = segments(&token.encoded)?;
-    let digest = es256_signing_digest(segments.signing_input)?;
+    let digest = wire_signing_digest(segments.signing_input)?;
     let payload: UcanPayload = decode_json(segments.payload)?;
     let named = Identifier::from_str(&payload.iss)
         .map_err(|_| ClassArmError::Key(AnchoredKeyError::IdentityMismatch))?;

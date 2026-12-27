@@ -180,10 +180,34 @@ fn ucan_es256_high_s_refused() -> TestResult {
     Ok(())
 }
 
-/// The digest function admits only an ES256 JWS signing input, so no signer
-/// signs the SHA-256 of another SCP preimage through it.
+/// The signer's digest is the SHA-256 of the signing input the token's
+/// first two segments carry, so a token signed over it verifies; an `EdDSA`
+/// header, or an ES256 header under another `kid`, is refused.
 #[test]
-fn es256_signing_digest_refuses_other_inputs() -> TestResult {
+fn es256_signing_digest_covers_the_tokens_signing_input() -> TestResult {
+    let issuer = issuer()?;
+    let header = UcanHeader::es256();
+    let signed = token(&header, &payload(&issuer), 4)?;
+    let signing_input = signed.encoded.rsplit_once('.').ok_or("segments")?.0;
+    assert_eq!(
+        es256_signing_digest(&header, &payload(&issuer))?.as_bytes(),
+        &<[u8; 32]>::from(Sha256::digest(signing_input.as_bytes()))
+    );
+    let mut agent = UcanHeader::es256();
+    agent.kid = Some("#agent".to_owned());
+    for refused in [UcanHeader::new(), agent] {
+        assert_eq!(
+            es256_signing_digest(&refused, &payload(&issuer)),
+            Err(ClassArmError::SignatureInvalid)
+        );
+    }
+    Ok(())
+}
+
+/// The verifier reads only an ES256 JWS signing input from the wire, so no
+/// other input reaches the attestation arm.
+#[test]
+fn the_wire_digest_refuses_other_inputs() -> TestResult {
     let eddsa = format!(
         "{}.{}",
         URL_SAFE_NO_PAD.encode(serde_json::to_vec(&UcanHeader::new())?),
@@ -191,7 +215,7 @@ fn es256_signing_digest_refuses_other_inputs() -> TestResult {
     );
     for input in ["SCP-ATTESTATION-V1:abc", "no-segments", eddsa.as_str()] {
         assert_eq!(
-            es256_signing_digest(input),
+            wire_signing_digest(input),
             Err(ClassArmError::SignatureInvalid),
             "{input}"
         );

@@ -26,6 +26,12 @@ use crate::context::tree_key::{HeldRef, LeafMaps, TreeKeyError, current_leaf_in_
 /// step that records it (`VerifiedVote::into_signed`, in the parent module)
 /// refuses another context's vote and an expired one (`05-contexts.md`
 /// §5.9.1 check 4).
+///
+/// It is also the vote's acceptance record. A stored tree-key vote holds
+/// only the fields its signature covers, so the caller that accepted the
+/// vote keeps this verdict and passes it to `verify_proposal_votes`, which
+/// re-verifies the stored vote at the MLS epoch, sender leaf and
+/// governance epoch held here and refuses a stored vote no verdict names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedVote {
     proposal_id: ProposalId,

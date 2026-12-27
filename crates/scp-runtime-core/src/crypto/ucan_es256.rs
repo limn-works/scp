@@ -30,7 +30,7 @@ pub async fn mint_ucan_es256(
 ) -> Result<UcanToken, ContextError> {
     let unsigned = unsigned_ucan_es256(params, clock)
         .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
-    let digest = es256_signing_digest(unsigned.signing_input())?;
+    let digest = es256_signing_digest(unsigned.header(), unsigned.payload())?;
     let signature = signer.sign_bounded_p256(&digest).await?;
     Ok(unsigned.signed(&signature))
 }

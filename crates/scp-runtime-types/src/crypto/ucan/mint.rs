@@ -489,6 +489,18 @@ impl UnsignedUcan {
         &self.signing_input
     }
 
+    /// The header the signing input encodes.
+    #[must_use]
+    pub const fn header(&self) -> &UcanHeader {
+        &self.header
+    }
+
+    /// The payload the signing input encodes.
+    #[must_use]
+    pub const fn payload(&self) -> &UcanPayload {
+        &self.payload
+    }
+
     /// The token carrying `signature` over the signing input.
     #[must_use]
     pub fn signed(self, signature: &[u8]) -> UcanToken {
