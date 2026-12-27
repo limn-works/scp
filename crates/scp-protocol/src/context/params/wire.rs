@@ -340,18 +340,25 @@ impl ContextParams {
 pub struct GenesisParams {
     c: Vec<u8>,
     params: ContextParams,
+    /// SHA-256(`c_0`), computed from `c` when it is read.
+    params_hash_0: [u8; 32],
 }
 
 impl GenesisParams {
     /// Reads `c`, after the acceptance checks of spec 05 §5.12.3.5
-    /// "Acceptance", in that order.
+    /// "Acceptance", in that order, and computes `params_hash_0` from it.
     ///
     /// # Errors
     ///
     /// Returns the [`ContextParamsWireError`] of the first check `c` fails.
     pub fn from_wire(c: Vec<u8>) -> WireResult<Self> {
         let params = ContextParams::from_wire(&c)?;
-        Ok(Self { c, params })
+        let params_hash_0 = params_hash_0(&c)?;
+        Ok(Self {
+            c,
+            params,
+            params_hash_0,
+        })
     }
 
     /// Writes `params` as `c`: the creator's one encoding of a context's
@@ -386,6 +393,56 @@ impl GenesisParams {
         use sha2::Digest as _;
         sha2::Sha256::digest(&self.c).into()
     }
+
+    /// `params_hash_0`, SHA-256(`c_0`), where `c_0` is `c` with the last
+    /// 128 hexadecimal characters of each `outlets` entry, its
+    /// signature, replaced by `0` (spec 05 §5.4.1 "Signature scope"). A
+    /// genesis outlet's context term commits it in place of `params_hash`.
+    #[must_use]
+    pub const fn params_hash_0(&self) -> [u8; 32] {
+        self.params_hash_0
+    }
+}
+
+/// The hexadecimal characters of an outlet header's 64-byte signature, the
+/// last characters of its entry in `c` (spec 05 §5.4.1 "Signature scope").
+const SIGNATURE_HEX_LEN: usize = 128;
+
+/// SHA-256(`c_0`) for an accepted `c` (spec 05 §5.4.1 "Signature scope"):
+/// each string of the top-level `outlets` array keeps every character but
+/// its last [`SIGNATURE_HEX_LEN`], which become `0`, and `c_0` is the
+/// RFC 8785 form of the result.
+///
+/// # Errors
+///
+/// [`ContextParamsWireError::InvalidMember`] when an `outlets` entry is not
+/// a string of more than [`SIGNATURE_HEX_LEN`] ASCII characters, which no
+/// `c` that [`ContextParams::from_wire`] accepts holds, and
+/// [`ContextParamsWireError::IntegerOutOfRange`] when `c_0` has no RFC 8785
+/// form.
+fn params_hash_0(c: &[u8]) -> WireResult<[u8; 32]> {
+    use sha2::Digest as _;
+    let mut value: Value =
+        serde_json::from_slice(c).map_err(|e| ContextParamsWireError::NotJson {
+            detail: e.to_string(),
+        })?;
+    if let Some(Value::Array(entries)) = value.get_mut("outlets") {
+        for entry in entries {
+            let Value::String(text) = entry else {
+                return Err(invalid("outlets", "an outlet entry is a string"));
+            };
+            let kept = text
+                .len()
+                .checked_sub(SIGNATURE_HEX_LEN)
+                .filter(|kept| *kept > 0 && text.is_ascii())
+                .ok_or_else(|| invalid("outlets", "an outlet entry ends with its signature"))?;
+            text.truncate(kept);
+            text.extend(std::iter::repeat_n('0', SIGNATURE_HEX_LEN));
+        }
+    }
+    let c_0 = jcs::to_vec(&value, IntegerBound::Safe)
+        .map_err(|_| ContextParamsWireError::IntegerOutOfRange)?;
+    Ok(sha2::Sha256::digest(&c_0).into())
 }
 
 impl Serialize for GenesisParams {

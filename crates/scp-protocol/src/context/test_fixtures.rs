@@ -122,6 +122,40 @@ pub(crate) fn high_s(signature: &[u8; 64]) -> [u8; 64] {
     out
 }
 
+/// Spec 25 Vector 111's `c`, 2253 bytes, with one genesis outlet.
+pub(crate) const VECTOR_111_C: &str = concat!(
+    r#"{"allow_automatic_access_revocation":false,"capability_requirements":[],"ceiling":["govern"#,
+    r#"ance:propose","governance:vote","member:invite","member:remove","messages:read","messages:"#,
+    r#"write","metadata:edit","outlet:call:*","outlet:query:*","role:assign"],"ceiling_policy":"I"#,
+    r#"mmutable","consequence_rules":[],"context_metadata_key":"6163057314473af272271adf55d9ab3f7"#,
+    r#"bc984bf470528282e7c1d200ea8eacf","counterparty_policy":"Redacted","economic_policy":null,""#,
+    r#"epoch_retention":8,"extensions":[],"governance":{"SingleAdmin":{"admin_did":"scp:iqoocmyai"#,
+    r#"5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq"}},"max_chain_depth":null,"max_concurrent_inbo"#,
+    r#"und_streams_per_invoker":8,"max_concurrent_inbound_streams_per_origin_invoker":16,"max_con"#,
+    r#"current_inbound_streams_per_outlet":128,"max_nesting_depth":null,"memory_scope":"Full","me"#,
+    r#"tadata_visibility":{"child_context_info":"PreJoin","context_age":"PreJoin","creator_identi"#,
+    r#"ty":"PreJoin","description":"PreJoin","economic_policy":"PreJoin","member_count":"PreJoin""#,
+    r#","name":"PreJoin","outlet_interface_count":"PreJoin"},"min_protocol_version":null,"mode":""#,
+    r#"Encrypted","outlet_registration_policy":{"rules":[]},"outlets":["9faa6b61742d6f75746c65740"#,
+    r#"00190aa4b4154206f75746c6574c420b65ee975384f57bf2b393f2a06d36b9b3255a248e5daef9b98eacd3165f"#,
+    r#"d9a87d9387363703a69716f6f636d796169356c6a377a3267626d32697169666170706f75626b7735733732756"#,
+    r#"8726e6a746d616f74357335656f6971c420eb5636a040c9238c5cbe265793ee6ef75072f37e95db0188f8b30b9"#,
+    r#"adde7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c988b8c4209e076ceaf"#,
+    r#"246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdc0c4209e076ceaf246b6003d9c2680a2b4c"#,
+    r#"f0bffd069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a4454e75b4ae46e36190d456fb0e4b"#,
+    r#"d3bb550d50418c4012d6db1c440ff125e9259273fe9d2b1f7287bba7338045914776dd8b30a7568b5383b4daf4"#,
+    r#"d7a0f38c5d07dd0bd0f48b874788866b8f9fe9dab0eb2127b2061949efd915610"],"parents":[],"particip"#,
+    r#"ation_requirements":[],"predecessor_root":null,"projection_policy":null,"promotion_policy""#,
+    r#":"NoPromotion","pseudonym_rotation":null,"roles":[],"session_cap":null,"stream_cancel_ack_"#,
+    r#"secs":5,"stream_credit_stall_secs":30,"stream_max_duration_secs":900,"stream_seal_idle_sec"#,
+    r#"s":45,"stream_ucan_recheck_secs":10,"stream_window_default":32,"template_id":null,"ttl":36"#,
+    r#"00}"#,
+);
+
+/// Spec 25 Vector 111's `params_hash`, SHA-256(`c`).
+pub(crate) const VECTOR_111_PARAMS_HASH: &str =
+    "33b236e726e12dcd1840d31395932800af630e358754e706e78bd259cb43d0fe";
+
 /// Spec 25 Vector 111's member assignment, 202 bytes.
 pub(crate) const VECTOR_111_MEMBER_ASSIGNMENT: &str = concat!(
     "142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40000000000000000003ccb236e0f043a6490ac0c8463ee3cd2cb150fbca607531",
