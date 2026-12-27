@@ -3081,19 +3081,19 @@ signature:
 
 ### Vector 146: a child creation proposal's `child_params` and `match_hash`
 
-`c_child` is Vector 111's 2,253-byte `c`. `creator` and `leaf_operator` are Vector 101's admin operator, `operator_threshold` is 2, and the operators are Vector 101's two, member then admin in ascending byte order, with roles `member` and `admin`. `child_params` is BE32(2253) ‖ `c_child` ‖ the bytes printed after `c`, as `05-contexts.md` §5.9.1 item 7 lays it out. `match_hash` is SHA-256(`"SCP-CHILD-MATCH-V1:"` ‖ `child_params`), and the `CreateChildContext` action carries it as the JSON string of its lowercase hexadecimal, so its `action_bytes` are 104 bytes.
+`c_child` is Vector 111's 2,270-byte `c`. `creator` and `leaf_operator` are Vector 101's admin operator, `operator_threshold` is 2, and the operators are Vector 101's two, member then admin in ascending byte order, with roles `member` and `admin`. `child_params` is BE32(2270) ‖ `c_child` ‖ the bytes printed after `c`, as `05-contexts.md` §5.9.1 item 7 lays it out. `match_hash` is SHA-256(`"SCP-CHILD-MATCH-V1:"` ‖ `child_params`), and the `CreateChildContext` action carries it as the JSON string of its lowercase hexadecimal, so its `action_bytes` are 104 bytes.
 
 ```
-child_params (2406 bytes), after BE32(2253) ‖ c:
+child_params (2423 bytes), after BE32(2270) ‖ c:
   441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d23910000000200000002142516f4db11b332ec8b26c5c241726e66993f9e473589bc
   d0bfff073143cd40066d656d626572441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d23910561646d696e441ce1330047569fe7460b
   348820a07bdd40aadd97f543c5a99b00e9f65d2391
 SHA-256(child_params):
-  0x6d212fd5dbbb80974f2873b83177a85d7ed418257a13ffb688d7b77300e8b881
+  0x35f6fd1582504339352442130a24593f34478ea9b287349eca31aa1d1f251d59
 match_hash:
-  0xcd40acee19b81480b3a8d39f9e673896ec820433f4cd644929c39e0c94bdf642
+  0x9f6b876c11183bfa39d4f88ce974a61111bf6e5048f59503b3c081f40080bcc2
 action_bytes (104 bytes):
-  {"CreateChildContext":{"match_hash":"cd40acee19b81480b3a8d39f9e673896ec820433f4cd644929c39e0c94bdf642"}}
+  {"CreateChildContext":{"match_hash":"9f6b876c11183bfa39d4f88ce974a61111bf6e5048f59503b3c081f40080bcc2"}}
 ```
 
 ### Vector 105: `governance_epoch` over five Commits
