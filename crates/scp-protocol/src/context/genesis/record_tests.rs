@@ -57,7 +57,7 @@ const VECTOR_101_RECORD_SHA256: &str =
     "5db1b5301f949fb34c7391820b17f605d5bcae746cf00a637085eea6f88f0fb6";
 
 /// Vector 111's `c`, which Vector 101's `params_hash` commits.
-fn vector_111_params() -> Result<GenesisParams, Box<dyn std::error::Error>> {
+pub(super) fn vector_111_params() -> Result<GenesisParams, Box<dyn std::error::Error>> {
     Ok(GenesisParams::from_wire(VECTOR_111_C.as_bytes().to_vec())?)
 }
 
@@ -157,7 +157,7 @@ fn vector_101_fields() -> Result<UnsignedGenesisFields, Box<dyn std::error::Erro
 /// Vector 101's record, each operator signing `genesis_hash` in operator
 /// order with its §25.2 key: the member the secondary key, the admin the
 /// reference key.
-fn vector_101_record() -> Result<GenesisRecord, Box<dyn std::error::Error>> {
+pub(super) fn vector_101_record() -> Result<GenesisRecord, Box<dyn std::error::Error>> {
     let unsigned = UnsignedGenesis::new(vector_101_fields()?)?;
     let hash = unsigned.genesis_hash();
     let signatures = vec![
