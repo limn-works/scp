@@ -4788,7 +4788,7 @@ def parse_node_list_frame(frame: bytes) -> dict:
 
 
 def emit_child_extension(close: dict) -> None:
-    """Vector 150, a child context's `0xFF02` extension (`05-contexts.md`
+    """Vector 153, a child context's `0xFF02` extension (`05-contexts.md`
     §5.12.3.5 `parents` row, §5.13.3 rule 5): the child's `c` is Vector
     111's with a `parents` member naming two parents, Vector 111's context
     and a second one, and `parent_governance_hash` is SHA-256 of that
@@ -4797,7 +4797,7 @@ def emit_child_extension(close: dict) -> None:
     `parent_context_ids` and `parent_governance_hash`; every other member
     keeps Vector 111's value, so the vector pins rule 5 and the encoding,
     not a founding region."""
-    section("§25.37 Vector 150 a child context's 0xFF02 extension")
+    section("§25.37 Vector 153 a child context's 0xFF02 extension")
     parent_ids = [
         vector_101_genesis()["context_id"],
         "ctx-" + sha256(b"SCP-CONTEXT-ID-V1:", fixture_digest("second parent genesis")).hex(),
@@ -4832,14 +4832,14 @@ def emit_child_extension(close: dict) -> None:
     extension["parent_governance_hash"] = parent_governance_hash.hex()
     assert len(extension) == 24
     extension_bytes = jcs(extension)
-    emit("vector_150.parents", parents_bytes.decode())
-    emit_hex("vector_150.params_hash", sha256(c_child))
-    emit_hex("vector_150.genesis_hash", genesis_hash)
-    emit("vector_150.context_id", context_id)
-    emit_hex("vector_150.parent_governance_hash", parent_governance_hash)
-    emit("vector_150.extension_len", len(extension_bytes))
-    emit("vector_150.extension", extension_bytes.decode())
-    emit_hex("vector_150.extension_sha256", sha256(extension_bytes))
+    emit("vector_153.parents", parents_bytes.decode())
+    emit_hex("vector_153.params_hash", sha256(c_child))
+    emit_hex("vector_153.genesis_hash", genesis_hash)
+    emit("vector_153.context_id", context_id)
+    emit_hex("vector_153.parent_governance_hash", parent_governance_hash)
+    emit("vector_153.extension_len", len(extension_bytes))
+    emit("vector_153.extension", extension_bytes.decode())
+    emit_hex("vector_153.extension_sha256", sha256(extension_bytes))
 
 
 def emit_node_list() -> None:
