@@ -12,7 +12,9 @@ use sha2::{Digest, Sha256};
 use super::record::rest_digest;
 use super::*;
 use crate::context::governance::GovernanceModelConfig;
-use crate::context::params::{Capability, ContextMode, ContextParams, GenesisParams};
+use crate::context::params::{
+    Capability, ContextMetadataKey, ContextMode, ContextParams, GenesisParams,
+};
 use crate::context::roles::RoleDefinition;
 use crate::context::test_fixtures::{
     REFERENCE_SCALAR, SECONDARY_SCALAR, VECTOR_111_C, fixture, scalar_key,
@@ -616,22 +618,31 @@ fn decode_refuses_single_admin_not_creator() -> TestResult {
     Ok(())
 }
 
-/// A `Threshold` policy over `signers` and `threshold`, under a ceiling
-/// that holds `governance:vote`.
+/// `ContextParams::for_test` under a `Threshold` policy over `signers` and
+/// `threshold`, with a ceiling that holds `governance:vote`, as a value no
+/// `c` need hold.
+fn threshold_context(signers: &[Identifier], threshold: u32) -> ContextParams {
+    let mut signers: Vec<DID> = signers.iter().map(|s| DID::from(s.to_string())).collect();
+    signers.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    ContextParams {
+        ceiling: vec![Capability::GovernanceVote],
+        governance: GovernanceModelConfig::Threshold {
+            signers,
+            threshold,
+            voting_window_secs: 86_400,
+        },
+        ..ContextParams::for_test()
+    }
+}
+
+/// [`threshold_context`] as `c`.
 fn threshold_params(
     signers: &[Identifier],
     threshold: u32,
 ) -> Result<GenesisParams, Box<dyn std::error::Error>> {
-    let mut signers: Vec<DID> = signers.iter().map(|s| DID::from(s.to_string())).collect();
-    signers.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    params_with(|p| {
-        p.ceiling = vec![Capability::GovernanceVote];
-        p.governance = GovernanceModelConfig::Threshold {
-            signers,
-            threshold,
-            voting_window_secs: 86_400,
-        };
-    })
+    Ok(GenesisParams::encode(&threshold_context(
+        signers, threshold,
+    ))?)
 }
 
 /// Check 3 under `Threshold`: a signer whose role (`member`) does not
@@ -701,16 +712,85 @@ fn decode_accepts_a_threshold_signer_with_a_voting_custom_role() -> TestResult {
     Ok(())
 }
 
+/// Check 3 under `Threshold` (§5.13.3 "Governance policy"): no signer, a
+/// `threshold` of 0 and a `threshold` one above the signer count are
+/// refused. The parser of `c` refuses each such policy, so no record
+/// reaches check 3 with one; the governance check, called here on the
+/// `ContextParams` alone, refuses each too, and accepts the bound's edge.
 #[test]
-fn decode_refuses_threshold_above_signers() -> TestResult {
+fn governance_check_refuses_threshold_out_of_range() -> TestResult {
+    let listed = vector_101_set()?;
+    let operators = vector_101_fields()?.operators;
+    let check = |context: &ContextParams| {
+        super::record::check_governance(listed.operators(), &operators, admin(), context)
+    };
+    for (signers, threshold) in [(&[][..], 1), (&[admin()][..], 0), (&[admin()][..], 2)] {
+        let context = threshold_context(signers, threshold);
+        let expected = GenesisRecordError::ThresholdOutOfRange {
+            threshold,
+            signers: signers.len(),
+        };
+        assert_eq!(
+            check(&context),
+            Err(expected),
+            "{} signers, threshold {threshold}",
+            signers.len()
+        );
+        assert!(
+            matches!(
+                GenesisParams::encode(&context),
+                Err(crate::context::params::ContextParamsWireError::ThresholdOutOfRange { .. })
+            ),
+            "c refuses {} signers, threshold {threshold}",
+            signers.len()
+        );
+    }
+    check(&threshold_context(&[admin()], 1))?;
+    Ok(())
+}
+
+/// A record with two faults, an undefined role and a 96-byte tail on a
+/// record whose `pair_digest` is zero, gets `RoleNotDefined` from the parser
+/// and from the constructor path: both run the field checks first.
+#[test]
+fn two_faults_give_one_variant_from_both_paths() -> TestResult {
+    let tail = ConsentTail {
+        key_state_head: fixture("consent head"),
+        consent: [0x66; 64],
+    };
     let mut raw = Raw::vector_101()?;
+    raw.operators[0].1 = b"ghost".to_vec();
+    raw.tail = [tail.key_state_head.as_slice(), &tail.consent].concat();
+    let mut fields = vector_101_fields()?;
+    fields.operators[0].role = "ghost".to_owned();
+    let expected = GenesisRecordError::RoleNotDefined { index: 0 };
     assert_eq!(
-        decode_under(&mut raw, threshold_params(&[admin()], 2)?),
-        Err(GenesisRecordError::ThresholdAboveSigners {
-            threshold: 2,
-            signers: 1
-        })
+        GenesisRecord::decode(&raw.bytes(), vector_111_params()?),
+        Err(expected)
     );
+    assert_eq!(
+        UnsignedGenesis::new(fields).and_then(|u| u.into_record(raw.signatures, Some(tail))),
+        Err(expected)
+    );
+    Ok(())
+}
+
+/// Criterion 6: two genesis records whose `c` differ only in
+/// `context_metadata_key` give two MLS group IDs, each computed over the
+/// record's own `genesis_hash` and key.
+#[test]
+fn records_differing_only_in_metadata_key_give_different_group_ids() -> TestResult {
+    let group_id = |key: [u8; 32]| -> Result<[u8; 32], Box<dyn std::error::Error>> {
+        let mut raw = Raw::vector_101()?;
+        let params = params_with(|p| p.context_metadata_key = ContextMetadataKey::from_bytes(key))?;
+        let record = decode_under(&mut raw, params)?;
+        Ok(mls_group_id(
+            &record.genesis_hash(),
+            &record.params().params().context_metadata_key,
+        ))
+    };
+    assert_ne!(group_id([0x11; 32])?, group_id([0x12; 32])?);
+    assert_eq!(group_id([0x11; 32])?, group_id([0x11; 32])?);
     Ok(())
 }
 
@@ -829,14 +909,6 @@ fn governance_cases() -> Result<Vec<Alike>, Box<dyn std::error::Error>> {
             "threshold signer outside the operators",
             threshold_params(&[identifier("outsider")], 1)?,
             GenesisRecordError::SignerNotVotingOperator { index: 0 },
-        ),
-        (
-            "threshold above signers",
-            threshold_params(&[admin()], 2)?,
-            GenesisRecordError::ThresholdAboveSigners {
-                threshold: 2,
-                signers: 1,
-            },
         ),
     ];
     for (name, params, expected) in governance {

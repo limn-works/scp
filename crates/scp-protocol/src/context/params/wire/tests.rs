@@ -631,3 +631,37 @@ fn to_wire_sorts_every_nested_list() -> TestResult {
     assert_eq!(parsed.to_wire(), Ok(c));
     Ok(())
 }
+
+/// `c` with a `Threshold` policy that names no signer, one with a
+/// `threshold` of 0, one with a `threshold` one above its signer count and
+/// one with 65 signers are refused (spec 05 §5.13.3 "Governance policy");
+/// one signer with a `threshold` of 1, and 64 with 64, parse.
+#[test]
+fn from_wire_refuses_threshold_counts_out_of_range() -> TestResult {
+    let signer = ContextParams::TEST_ADMIN;
+    let policy = |signers: Vec<&str>, threshold: u32| json!({"Threshold": {"signers": signers, "threshold": threshold, "voting_window_secs": 86_400}});
+    for (signers, threshold) in [(vec![], 1), (vec![signer], 0), (vec![signer], 2)] {
+        let count = signers.len();
+        let c = with_member("governance", policy(signers, threshold))?;
+        assert_eq!(
+            GenesisParams::from_wire(c).err(),
+            Some(ContextParamsWireError::ThresholdOutOfRange {
+                signers: count,
+                threshold
+            }),
+            "{count} signers, threshold {threshold}"
+        );
+    }
+    GenesisParams::from_wire(with_member("governance", policy(vec![signer], 1))?)?;
+    let many: Vec<String> = (0..=64).map(|i| format!("did:dht:s{i:03}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert_eq!(
+        GenesisParams::from_wire(with_member("governance", policy(many.clone(), 1))?).err(),
+        Some(ContextParamsWireError::ThresholdOutOfRange {
+            signers: 65,
+            threshold: 1
+        })
+    );
+    GenesisParams::from_wire(with_member("governance", policy(many[..64].to_vec(), 64))?)?;
+    Ok(())
+}

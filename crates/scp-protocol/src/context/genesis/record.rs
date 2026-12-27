@@ -24,14 +24,15 @@ use scp_did::Identifier;
 use sha2::{Digest, Sha256};
 
 use super::{
-    CONSENT_TAIL_LEN, GenesisError, OperatorSet, REST_TAG, SetDigest, genesis_hash, set_digest,
+    CONSENT_TAIL_LEN, GenesisError, OperatorSet, PREDECESSOR_LEN, REST_TAG, SetDigest,
+    genesis_hash, set_digest,
 };
 use crate::bytes::Reader;
 use crate::context::governance::GovernanceModelConfig;
 use crate::context::params::{ContextMode, ContextParams, GenesisParams};
 use crate::context::roles::{
     Capability, CapabilityCeiling, MAX_ROLE_NAME_LENGTH, builtin_author, builtin_roles,
-    mode_role_names,
+    check_threshold_counts, mode_role_names,
 };
 
 /// The bytes of one operator's genesis signature.
@@ -194,9 +195,14 @@ pub enum GenesisRecordError {
         /// The assignment's position, from 0.
         index: usize,
     },
-    /// Under `Threshold`, `threshold` exceeds the number of signers.
-    #[error("Threshold threshold {threshold} exceeds the {signers} signers")]
-    ThresholdAboveSigners {
+    /// Under `Threshold`, the policy names no signer or more than 64, or its
+    /// `threshold` lies outside 1 to the number of signers (§5.13.3
+    /// "Governance policy"). The parser of `c` refuses such a policy first,
+    /// so only a `ContextParams` that no `c` holds reaches this variant.
+    #[error(
+        "Threshold names {signers} signers with threshold {threshold}, outside 1 to 64 signers and 1 to the signer count"
+    )]
+    ThresholdOutOfRange {
         /// The policy's `threshold`.
         threshold: u32,
         /// The policy's signers.
@@ -240,15 +246,19 @@ impl Predecessor {
         out.extend_from_slice(&self.carried_root);
     }
 
-    /// Reads the 136 bytes, or returns `None` when fewer remain.
+    /// Takes [`PREDECESSOR_LEN`] bytes from `reader` and parses them, or
+    /// returns `None` when fewer remain.
     fn read(reader: &mut Reader<'_>) -> Option<Self> {
-        Some(Self {
-            old_genesis_hash: reader.array()?,
-            last_position: reader.be64()?,
-            last_entry_digest: reader.array()?,
-            evidence_hash: reader.array()?,
-            carried_root: reader.array()?,
-        })
+        let bytes: [u8; PREDECESSOR_LEN] = reader.array()?;
+        let mut fields = Reader::new(&bytes);
+        let predecessor = Self {
+            old_genesis_hash: fields.array()?,
+            last_position: fields.be64()?,
+            last_entry_digest: fields.array()?,
+            evidence_hash: fields.array()?,
+            carried_root: fields.array()?,
+        };
+        (fields.remaining() == 0).then_some(predecessor)
     }
 }
 
@@ -322,7 +332,7 @@ impl UnsignedGenesis {
     /// [`GenesisRecordError::CreatorNotAdmin`],
     /// [`GenesisRecordError::AdminNotCreator`],
     /// [`GenesisRecordError::SignerNotVotingOperator`] and
-    /// [`GenesisRecordError::ThresholdAboveSigners`] as
+    /// [`GenesisRecordError::ThresholdOutOfRange`] as
     /// [`GenesisRecord::decode`] returns them.
     pub fn new(fields: UnsignedGenesisFields) -> Result<Self, GenesisRecordError> {
         let UnsignedGenesisFields {
@@ -431,9 +441,10 @@ pub struct GenesisRecord {
 impl GenesisRecord {
     /// Reads a genesis record from `bytes` in the order of §5.16.6 "Strict
     /// parsing": `operator_set` through [`OperatorSet::decode`] before any
-    /// other read and before any allocation, `genesis_rest` with `n` from
-    /// the set, `n` signatures, then the tail; then the field checks of
-    /// check 3 against `params`, the genesis `c` the reader holds.
+    /// other read and before any allocation, then `genesis_rest` with `n`
+    /// from the set. The field checks of check 3 against `params`, the
+    /// genesis `c` the reader holds, run next, as on the constructor path;
+    /// then the `n` signatures and the tail are read.
     ///
     /// # Errors
     ///
@@ -451,7 +462,7 @@ impl GenesisRecord {
     /// [`GenesisRecordError::CreatorNotAdmin`],
     /// [`GenesisRecordError::AdminNotCreator`],
     /// [`GenesisRecordError::SignerNotVotingOperator`] and
-    /// [`GenesisRecordError::ThresholdAboveSigners`] from the field checks.
+    /// [`GenesisRecordError::ThresholdOutOfRange`] from the field checks.
     pub fn decode(bytes: &[u8], params: GenesisParams) -> Result<Self, GenesisRecordError> {
         let (operator_set, set_len) = OperatorSet::decode(bytes)?;
         let count = operator_set.operators().len();
@@ -464,6 +475,10 @@ impl GenesisRecord {
         let (genesis_rest, _) = after_set
             .split_at_checked(rest_len)
             .ok_or(GenesisRecordError::Truncated(GenesisField::Nonce))?;
+        // The field checks run before the signatures and the tail are read,
+        // in the order the constructor path runs them, so a record with two
+        // faults gets one variant from both paths.
+        check_fields(&operator_set, &params, &rest)?;
         let mut signatures = Vec::with_capacity(count);
         for index in 0..count {
             signatures.push(reader.array::<SIGNATURE_LEN>().ok_or(
@@ -481,7 +496,6 @@ impl GenesisRecord {
             }),
             None => None,
         };
-        check_fields(&operator_set, &params, &rest)?;
         Ok(Self {
             unsigned: UnsignedGenesis {
                 operator_set,
@@ -721,40 +735,42 @@ fn check_fields(
     if creator_role != CREATOR_ROLE {
         return Err(GenesisRecordError::CreatorNotAdmin);
     }
-    check_governance(listed, context, rest)
+    check_governance(listed, &rest.operators, rest.creator, context)
 }
 
-/// Check 3's governance clauses: under `SingleAdmin`, `admin_did` is
-/// `creator`; under `Threshold`, every signer is an operator whose role
-/// grants `GovernanceVote`, and `threshold` is at most the number of
-/// signers.
-fn check_governance(
+/// Check 3's governance clauses for operators `listed` with entries
+/// `operators`: under `SingleAdmin`, `admin_did` is `creator`; under
+/// `Threshold`, the policy names 1 to 64 signers and a `threshold` from 1
+/// to their number ([`check_threshold_counts`]), and every signer is an
+/// operator whose role grants `GovernanceVote`.
+pub(super) fn check_governance(
     listed: &[Identifier],
+    operators: &[GenesisOperator],
+    creator: Identifier,
     context: &ContextParams,
-    rest: &Rest,
 ) -> Result<(), GenesisRecordError> {
     match &context.governance {
         GovernanceModelConfig::SingleAdmin { admin_did } => {
-            if admin_did.0 != rest.creator.to_string() {
+            if admin_did.0 != creator.to_string() {
                 return Err(GenesisRecordError::AdminNotCreator);
             }
         }
         GovernanceModelConfig::Threshold {
             signers, threshold, ..
         } => {
+            check_threshold_counts(signers.len(), *threshold).map_err(|_| {
+                GenesisRecordError::ThresholdOutOfRange {
+                    threshold: *threshold,
+                    signers: signers.len(),
+                }
+            })?;
             for (index, signer) in signers.iter().enumerate() {
-                let votes = listed.iter().zip(&rest.operators).any(|(operator, entry)| {
+                let votes = listed.iter().zip(operators).any(|(operator, entry)| {
                     signer.0 == operator.to_string() && role_grants_vote(context, &entry.role)
                 });
                 if !votes {
                     return Err(GenesisRecordError::SignerNotVotingOperator { index });
                 }
-            }
-            if usize::try_from(*threshold).map_or(true, |t| t > signers.len()) {
-                return Err(GenesisRecordError::ThresholdAboveSigners {
-                    threshold: *threshold,
-                    signers: signers.len(),
-                });
             }
         }
         GovernanceModelConfig::Majority { .. } | GovernanceModelConfig::Unanimity { .. } => {}
