@@ -1996,13 +1996,14 @@ pub async fn execute_transfer_admin(
 ///
 /// # Errors
 ///
-/// In order: [`ContextError::ChildParamsUnmatched`] when `input` holds no
-/// `child_params` whose `match_hash` is the action's (`ProposalInput` pairs
-/// them, so this is the check the type already made, kept where the bytes are
-/// read); [`ContextError::ChildParentNotListed`] when `c_child`'s `parents`
-/// do not list `context_id`; and [`ContextError::ChildCeilingExceedsParent`]
-/// naming each `c_child` ceiling capability `ceiling` does not cover
-/// (§5.3.1).
+/// In order: [`ContextError::PermissionDenied`] when `ceiling` lacks
+/// `ChildContextCreate` (§5.3.1); [`ContextError::ChildParamsUnmatched`] when
+/// `input` holds no `child_params` whose `match_hash` is the action's
+/// (`ProposalInput` pairs them, so this is the check the type already made,
+/// kept where the bytes are read); [`ContextError::ChildParentNotListed`] when
+/// `c_child`'s `parents` do not list `context_id`; and
+/// [`ContextError::ChildCeilingExceedsParent`] naming each `c_child` ceiling
+/// capability `ceiling` does not cover (§5.3.1).
 pub fn check_child_executable(
     ceiling: &roles::CapabilityCeiling,
     context_id: &str,
@@ -2012,6 +2013,11 @@ pub fn check_child_executable(
     let GovernanceAction::CreateChildContext { match_hash } = input.action() else {
         return Ok(());
     };
+    if !ceiling.contains(&Capability::ChildContextCreate) {
+        return Err(ContextError::PermissionDenied(
+            "context ceiling does not include child context creation capability".into(),
+        ));
+    }
     let child = input
         .child_params()
         .filter(|child| child.match_hash() == *match_hash)
@@ -2039,13 +2045,16 @@ pub fn check_child_executable(
 
 /// Executes an approved `CreateChildContext` (`05-contexts.md` §5.13.2
 /// item 2 (a)). `execute_governance_action` has already run
-/// [`check_child_executable`] on its proposal, before the replay marker.
+/// [`check_child_executable`] on its proposal, before the replay marker, so
+/// every refusal that no retry can clear (the ceiling's `ChildContextCreate`,
+/// the parents, the child's ceiling) expired the proposal there. The two
+/// refusals left here change no state and clear on a retry: a context that is
+/// not `Active` now, and a failed append.
 ///
 /// # Errors
 ///
-/// In order: the error of [`require_active`];
-/// [`ContextError::PermissionDenied`] when this context's ceiling lacks
-/// `ChildContextCreate`; and the error of the `ChildContextCreated` append.
+/// In order: the error of [`require_active`], and the error of the
+/// `ChildContextCreated` append.
 pub async fn execute_create_child_context(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
@@ -2063,16 +2072,6 @@ pub async fn execute_create_child_context(
     // coalesced checkpoint counter (no site persist today). Guards read through
     // the cell's `Deref`; the counter bumps via the non-persisting Class-C view.
     require_active(&cell.handle)?;
-
-    if !cell
-        .role_state
-        .ceiling()
-        .contains(&Capability::ChildContextCreate)
-    {
-        return Err(ContextError::PermissionDenied(
-            "context ceiling does not include child context creation capability".into(),
-        ));
-    }
 
     deps.event_log
         .append_context_event(

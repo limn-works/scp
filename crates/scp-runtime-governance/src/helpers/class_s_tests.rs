@@ -1599,3 +1599,193 @@ fn check_child_passes_every_other_action() {
         assert!(checked.is_ok(), "{:?}: {checked:?}", input.action());
     }
 }
+
+/// A parent whose ceiling lacks `ChildContextCreate` refuses every child,
+/// before the parents and the child's ceiling are read: the child lists the
+/// parent and asks only for a capability the parent's ceiling holds.
+#[test]
+fn check_child_refuses_a_parent_without_child_context_create() {
+    use scp_protocol::context::roles::Capability;
+    let cell = parent_cell(0xD9, vec![Capability::MessagesRead]);
+    let child = child_of(0xD9, vec![Capability::MessagesRead]);
+    let refused = check_child(&cell, 0xD9, child.clone());
+    assert!(
+        matches!(&refused, Err(ContextError::PermissionDenied(m)) if m.contains("child context creation")),
+        "{refused:?}"
+    );
+    let granted = parent_cell(
+        0xD9,
+        vec![Capability::ChildContextCreate, Capability::MessagesRead],
+    );
+    let checked = check_child(&granted, 0xD9, child);
+    assert!(checked.is_ok(), "the capability alone decides: {checked:?}");
+}
+
+/// A single-admin parent `byte` names, with the ceiling
+/// `[ChildContextCreate, MessagesRead, MessagesWrite]`, holding one approved
+/// `CreateChildContext` for a child whose ceiling is `[MessagesWrite]`,
+/// recorded as the propose path records it: the child checks pass at
+/// record, and the engine approves on the admin's signed vote.
+fn state_with_an_approved_child(
+    byte: u8,
+) -> (
+    PerContextState,
+    scp_protocol::context::governance::ProposalId,
+) {
+    use ed25519_dalek::Signer as _;
+    use scp_protocol::context::governance::every_member::{
+        GovernanceEngines, SINGLE_ADMIN_VOTING_WINDOW_SECS,
+    };
+    use scp_protocol::context::governance::{
+        GovernanceEngine as _, KeyResolver, ProposalInput, ProposalStatus, ProposeIntent,
+        SingleAdminEngine, VoteType, signed_vote,
+    };
+    use scp_protocol::context::roles::{Capability, CapabilityCeiling};
+
+    let admin = DID("did:example:admin".to_owned());
+    let admin_key = ed25519_dalek::SigningKey::from_bytes(&[0x2A; 32]);
+    let admin_public = admin_key.verifying_key();
+    let resolver: KeyResolver =
+        Arc::new(move |did: &DID, _| (did.as_ref() == "did:example:admin").then_some(admin_public));
+
+    let mut state = active_state(
+        byte,
+        scp_protocol::context::params::CeilingPolicy::Immutable,
+    );
+    state
+        .role_state
+        .set_ceiling(CapabilityCeiling::new(vec![
+            Capability::ChildContextCreate,
+            Capability::MessagesRead,
+            Capability::MessagesWrite,
+        ]))
+        .expect("parent ceiling");
+    state.governance_mut().engine = GovernanceEngines::new(
+        Box::new(SingleAdminEngine::new(Arc::clone(&resolver))),
+        SINGLE_ADMIN_VOTING_WINDOW_SECS,
+        resolver,
+    );
+
+    let input =
+        ProposalInput::create_child_context(child_of(byte, vec![Capability::MessagesWrite]));
+    let gov_ctx = crate::helpers::build_governance_context(&state, &scp_clock::SystemClock);
+    let intent = state
+        .governance()
+        .engine
+        .precheck_propose(&admin, input.action(), &gov_ctx)
+        .expect("the admin may propose");
+    let at_record = crate::helpers::check_child_executable(
+        state.role_state.ceiling(),
+        &ctx_hex(byte),
+        &intent.proposal_id(),
+        &input,
+    );
+    assert!(
+        at_record.is_ok(),
+        "the child is within the ceiling when it is recorded: {at_record:?}"
+    );
+    let ProposeIntent::SignApproval {
+        timestamp, digest, ..
+    } = intent
+    else {
+        panic!("a single-admin proposal carries the admin's signed approval");
+    };
+    let vote = signed_vote(
+        &VoteType::Approve,
+        &admin,
+        timestamp,
+        admin_key.sign(&digest).to_bytes(),
+    );
+    let (proposal, _) = state
+        .governance_mut()
+        .engine
+        .propose_signed(&admin, input, &gov_ctx, Some(vote))
+        .expect("the engine records the child");
+    assert_eq!(proposal.status, ProposalStatus::Approved);
+    let id = proposal.proposal_id;
+    state
+        .governance_mut()
+        .approved_proposals
+        .insert(id, (proposal, gov_ctx.now, gov_ctx.now));
+    (state, id)
+}
+
+/// An approved child proposal whose parent's ceiling narrowed after it was
+/// recorded is refused when it would execute: the engine marks it `Expired`,
+/// it leaves `approved_proposals`, no replay marker is written, nothing is
+/// appended, and a second execute is refused because it is expired
+/// (`05-contexts.md` §5.2.1 "Child context creation failure", §5.13.2 item 2
+/// (a)).
+#[tokio::test]
+async fn an_approved_child_refused_at_execution_expires() {
+    use scp_protocol::context::governance::{GovernanceEngine as _, ProposalStatus};
+    use scp_protocol::context::roles::{Capability, CapabilityCeiling};
+
+    const BYTE: u8 = 0xDA;
+    let (deps, appends) = counting_deps().await;
+    let (mut state, id) = state_with_an_approved_child(BYTE);
+
+    // Narrow the ceiling directly: no executor narrows one yet (stub, SCP-329).
+    state
+        .role_state
+        .set_ceiling(CapabilityCeiling::new(vec![
+            Capability::ChildContextCreate,
+            Capability::MessagesRead,
+        ]))
+        .expect("narrowed ceiling");
+    let mut cell = ClassSCell::new_for_test(state);
+
+    let refused = crate::helpers::execute_governance_action(
+        &mut cell,
+        &deps,
+        &ctx_hex(BYTE),
+        &id,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(
+            &refused,
+            Err(ContextError::ChildCeilingExceedsParent { capabilities })
+                if *capabilities == [Capability::MessagesWrite.to_string()]
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        cell.governance()
+            .engine
+            .get_proposal(&id)
+            .map(|p| p.status.clone()),
+        Some(ProposalStatus::Expired)
+    );
+    assert!(
+        !cell.governance().approved_proposals.contains_key(&id),
+        "the expired proposal leaves the approved set"
+    );
+    assert!(
+        !cell
+            .governance()
+            .class_s
+            .executed_proposals
+            .contains_key(&id),
+        "no replay marker"
+    );
+    assert_eq!(appends.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let again = crate::helpers::execute_governance_action(
+        &mut cell,
+        &deps,
+        &ctx_hex(BYTE),
+        &id,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(&again, Err(ContextError::PermissionDenied(m)) if m.contains("status: Expired")),
+        "{again:?}"
+    );
+}

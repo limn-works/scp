@@ -1940,9 +1940,127 @@ pub(crate) fn default_ceiling_strings() -> Vec<String> {
 // Governance proposal lifecycle (#621)
 // ---------------------------------------------------------------------------
 
-/// Proposes an input `parse_proposal_input` parsed and checked through the
-/// supervisor, for `governance_propose`, which builds its wire string from
-/// the outcome.
+/// The keys of `governance_propose_child`'s `proposal` dict; no other key
+/// is read.
+const CHILD_PROPOSAL_KEYS: &[&str] = &[
+    "creator",
+    "leaf_operator",
+    "operator_threshold",
+    "operators",
+    "params",
+    "parents",
+];
+
+/// The `ValidationError` with the one code every bridge reports for `e`.
+fn propose_input_refused(e: &scp_ffi_common::proposal_input::ProposeInputError) -> PyErr {
+    crate::error::ScpPyError::ValidationError {
+        message: e.to_string(),
+        code: e.code().to_owned(),
+    }
+    .into()
+}
+
+/// `SCP-CTX-2040` naming the `proposal` key `field` and the rule it breaks.
+fn malformed_child(field: &str, rule: &str) -> PyErr {
+    crate::error::ScpPyError::ValidationError {
+        message: format!("invalid child proposal: {field}: {rule}"),
+        code: codes::CTX_2040.to_owned(),
+    }
+    .into()
+}
+
+/// The key `field` of `dict`, extracted as `T`.
+///
+/// # Errors
+///
+/// [`malformed_child`] when the key is missing or not a `T`; the text names
+/// the key and the type, never the value.
+fn child_key<'py, T: FromPyObject<'py>>(
+    dict: &Bound<'py, PyDict>,
+    field: &str,
+    rule: &str,
+) -> PyResult<T> {
+    dict.get_item(field)?
+        .ok_or_else(|| malformed_child(field, rule))?
+        .extract()
+        .map_err(|_| malformed_child(field, rule))
+}
+
+/// Lowers `governance_propose_child`'s `proposal` dict: its `params`
+/// through [`PyContextParams::from_py_dict`] and
+/// [`build_core_context_params`], as `context_create` lowers its params,
+/// and the rest through
+/// [`scp_ffi_common::proposal_input::child_proposal_input`].
+fn child_proposal_from_py_dict(
+    proposal: &Bound<'_, PyDict>,
+) -> PyResult<scp_core::context::governance::ProposalInput> {
+    use scp_ffi_common::proposal_input::{
+        ChildOperatorFields, ChildProposalFields, child_proposal_input,
+    };
+    for key in proposal.keys() {
+        let key: String = key
+            .extract()
+            .map_err(|_| malformed_child("proposal", "keys are strings"))?;
+        if !CHILD_PROPOSAL_KEYS.contains(&key.as_str()) {
+            return Err(malformed_child(&key, "an unknown key"));
+        }
+    }
+    let creator: String = child_key(proposal, "creator", "a required string")?;
+    let params: Bound<'_, PyDict> = child_key(proposal, "params", "a required dict")?;
+    let params = build_core_context_params(
+        &PyContextParams::from_py_dict(&params)?,
+        &scp_did::DID(creator.clone()),
+    )?;
+    let operator_threshold: u32 = child_key(
+        proposal,
+        "operator_threshold",
+        "a required integer, 1 to the number of operators",
+    )?;
+    let operators: Vec<Bound<'_, PyDict>> = child_key(
+        proposal,
+        "operators",
+        "a required list of 1 to 16 dicts of operator and role",
+    )?;
+    let operators = operators
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let field = format!("operators[{index}]");
+            if entry.len() != 2 {
+                return Err(malformed_child(
+                    &field,
+                    "a dict of exactly operator and role",
+                ));
+            }
+            Ok(ChildOperatorFields {
+                operator: child_key(entry, "operator", "a required string")?,
+                role: child_key(entry, "role", "a required string")?,
+            })
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let leaf_operator: String = child_key(
+        proposal,
+        "leaf_operator",
+        "a required string, one of the operators",
+    )?;
+    let parents: Vec<String> = child_key(
+        proposal,
+        "parents",
+        "a required list of context identifiers",
+    )?;
+    child_proposal_input(ChildProposalFields {
+        params,
+        creator,
+        operator_threshold,
+        operators,
+        leaf_operator,
+        parents,
+    })
+    .map_err(|e| propose_input_refused(&e))
+}
+
+/// Proposes an input a propose call built and checked through the
+/// supervisor; the caller builds its wire string from the outcome.
 fn propose_governance_action(
     py: Python<'_>,
     bi: &crate::runtime::PyBridgeInstance,
@@ -4303,27 +4421,23 @@ impl crate::scp::PyScp {
     ///
     /// * `handle` -- The context handle.
     /// * `identity_did` -- DID of the proposer.
-    /// * `action_json` -- One of the forms
-    ///   `scp_ffi_common::proposal_input::parse_proposal_input` reads
-    ///   (`.docs/standards/sdk-common.md` §Child context proposals): a
-    ///   JSON-serialized `GovernanceAction`; for a child the proposer creates,
-    ///   `{"CreateChildContext": {params, creator, operator_threshold,
-    ///   operators, leaf_operator, parents}}`, for which the core draws the
-    ///   child's key; or for a co-parent, `{"CreateChildContext":
-    ///   {child_params}}`.
+    /// * `action_json` -- A JSON-serialized `GovernanceAction` other than a
+    ///   `CreateChildContext`, which
+    ///   `scp_ffi_common::proposal_input::parse_proposal_input` reads. A child
+    ///   is proposed only through `governance_propose_child` and
+    ///   `governance_co_propose_child` (`.docs/standards/sdk-common.md`
+    ///   §Child context proposals).
     ///
     /// # Returns
     ///
     /// JSON string with `{ "proposal_id": hex, "status": string,
-    /// "execution_result": string | null }`, and for a child `child_params`
-    /// and `match_hash` in lowercase hexadecimal.
+    /// "execution_result": string | null }`.
     ///
     /// # Errors
     ///
-    /// Raises `ValidationError` with the code
-    /// `ProposeInputError::code` gives (SCP-CTX-2040, SCP-CTX-2048, or a
-    /// create call's code for `params`) for an input it refuses, and the
-    /// supervisor's typed error when the proposal fails.
+    /// Raises `ValidationError` with `SCP-CTX-2040` for an input it refuses,
+    /// a top-level `CreateChildContext` included, and the supervisor's typed
+    /// error when the proposal fails.
     #[pyo3(signature = (handle, identity_did, action_json))]
     pub fn governance_propose(
         &self,
@@ -4334,15 +4448,106 @@ impl crate::scp::PyScp {
     ) -> PyResult<String> {
         let bi = &*self.inner;
         crate::pyscp_check_handle!(&bi.core, handle);
-        // One parse for every bridge: an action, a child's parameters (the
-        // core draws its key) or a co-parent's `child_params`.
-        let input =
-            scp_ffi_common::proposal_input::parse_proposal_input(action_json).map_err(|e| {
-                crate::error::ScpPyError::ValidationError {
-                    message: e.to_string(),
-                    code: e.code().to_owned(),
-                }
-            })?;
+        // One parse for every bridge: an action other than a child, whose
+        // user-authored strings it checks; a `CreateChildContext` is
+        // `SCP-CTX-2040`, because only the two child calls propose one.
+        let input = scp_ffi_common::proposal_input::parse_proposal_input(action_json)
+            .map_err(|e| propose_input_refused(&e))?;
+        let outcome = propose_governance_action(py, bi, handle, identity_did, input)?;
+        Ok(
+            scp_ffi_common::governance_result::governance_propose_response(
+                &outcome.proposal.proposal_id,
+                &outcome.status,
+                outcome.execution_result.as_ref(),
+                outcome.proposal.child_params(),
+            ),
+        )
+    }
+
+    /// Proposes a child context (spec 05 §5.13.3,
+    /// `.docs/standards/sdk-common.md` §Child context proposals).
+    ///
+    /// # Arguments
+    ///
+    /// * `handle` -- The parent context's handle.
+    /// * `identity_did` -- DID of the proposer.
+    /// * `proposal` -- A dict of exactly the keys `params` (a dict
+    ///   `context_create` accepts, lowered as `context_create` lowers it, for
+    ///   `creator`, which draws the child's `context_metadata_key`),
+    ///   `creator`, `operator_threshold` (1 to the number of operators; the
+    ///   operators number 1 to 16, and `leaf_operator` is one of them),
+    ///   `operators` (a list of dicts of exactly `operator` and `role`, in any
+    ///   order), `leaf_operator`, and `parents` (a list of context
+    ///   identifiers). Identifiers are in their 56-byte text form.
+    ///
+    /// # Returns
+    ///
+    /// JSON string with `{ "proposal_id", "status", "execution_result",
+    /// "child_params", "match_hash" }`; `child_params` is the lowercase
+    /// hexadecimal of the bytes, which hold the child's key, to hand to each
+    /// other parent's `governance_co_propose_child`.
+    ///
+    /// # Errors
+    ///
+    /// Raises `ValidationError` with `SCP-CTX-2040` for a missing, unknown or
+    /// mistyped key and an identifier not in its text form, `SCP-CTX-2048`
+    /// for operators the core refuses, and the error `context_create` raises
+    /// for `params` it refuses; the supervisor's typed error when the
+    /// proposal fails.
+    #[pyo3(signature = (handle, identity_did, proposal))]
+    pub fn governance_propose_child(
+        &self,
+        py: Python<'_>,
+        handle: &PyContextHandle,
+        identity_did: &str,
+        proposal: &Bound<'_, PyDict>,
+    ) -> PyResult<String> {
+        let bi = &*self.inner;
+        crate::pyscp_check_handle!(&bi.core, handle);
+        let input = child_proposal_from_py_dict(proposal)?;
+        let outcome = propose_governance_action(py, bi, handle, identity_did, input)?;
+        Ok(
+            scp_ffi_common::governance_result::governance_propose_response(
+                &outcome.proposal.proposal_id,
+                &outcome.status,
+                outcome.execution_result.as_ref(),
+                outcome.proposal.child_params(),
+            ),
+        )
+    }
+
+    /// Proposes, as a co-parent, the child another parent's proposer handed
+    /// this one (spec 05 §5.13.3 step 1).
+    ///
+    /// # Arguments
+    ///
+    /// * `handle` -- This parent context's handle.
+    /// * `identity_did` -- DID of the proposer.
+    /// * `child_params_hex` -- The `child_params` of that proposer's
+    ///   response, unchanged.
+    ///
+    /// # Returns
+    ///
+    /// The same JSON as `governance_propose_child`, whose `match_hash`
+    /// equals the first proposer's.
+    ///
+    /// # Errors
+    ///
+    /// Raises `ValidationError` with `SCP-CTX-2040` for text that is not
+    /// lowercase hexadecimal and `SCP-CTX-2048` for bytes §5.9.1 check 3
+    /// refuses; the supervisor's typed error when the proposal fails.
+    #[pyo3(signature = (handle, identity_did, child_params_hex))]
+    pub fn governance_co_propose_child(
+        &self,
+        py: Python<'_>,
+        handle: &PyContextHandle,
+        identity_did: &str,
+        child_params_hex: &str,
+    ) -> PyResult<String> {
+        let bi = &*self.inner;
+        crate::pyscp_check_handle!(&bi.core, handle);
+        let input = scp_ffi_common::proposal_input::co_parent_proposal_input(child_params_hex)
+            .map_err(|e| propose_input_refused(&e))?;
         let outcome = propose_governance_action(py, bi, handle, identity_did, input)?;
         Ok(
             scp_ffi_common::governance_result::governance_propose_response(

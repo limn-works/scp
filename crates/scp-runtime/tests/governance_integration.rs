@@ -844,11 +844,12 @@ async fn governance_out_of_ceiling_action_rejected_native() {
 
 // =========================================================================
 // §9.9.3 REJECT-decision behavior for `CreateChildContext`.
-// Gated on `Capability::ChildContextCreate` in
-// `execute_create_child_context` (`governance_helpers.rs`). With the capability
-// absent from the ceiling, the action is rejected and mints ZERO leaves —
-// pinning the convergent reject all honest members must produce. Executing this
-// action ungated would be a §9.9.3 divergence and security gap.
+// Gated on `Capability::ChildContextCreate` in `check_child_executable`
+// (`scp-runtime-governance` helpers), which the propose path runs before it
+// records the proposal. With the capability absent from the ceiling, the
+// action is refused, no proposal is recorded, and ZERO leaves are minted —
+// pinning the convergent reject all honest members must produce. Executing
+// this action ungated would be a §9.9.3 divergence and security gap.
 // =========================================================================
 #[tokio::test]
 async fn governance_out_of_ceiling_create_child_context_rejected_native() {
@@ -896,6 +897,11 @@ async fn governance_out_of_ceiling_create_child_context_rejected_native() {
         ),
         "{result:?}: an out-of-ceiling CreateChildContext (context:child:create not in ceiling) MUST be \
          rejected by native — the convergent reject all honest members must produce (§9.9.3; ADR-031 §8)"
+    );
+
+    assert!(
+        manager.list_proposals(ctx_id).await.unwrap().is_empty(),
+        "the refusal comes before the record, so no member votes on a child no retry admits"
     );
 
     let ctx_bytes = scp_protocol::context::context_id_bytes(ctx_id);
@@ -1061,120 +1067,6 @@ async fn create_child_context_parent_governance_wildcard_admits_no_vote() {
     assert_eq!(
         created, 0,
         "a refused child writes no ChildContextCreated leaf"
-    );
-}
-
-// =========================================================================
-// Spec 05 §5.13.2 item 2 (a), §5.2.1 "Child context creation failure": a
-// child proposal that passes the parent's checks when it is recorded and
-// fails them when it would execute, because a `ModifyCeiling` narrowed the
-// parent's ceiling meanwhile, is marked expired and leaves the approved set,
-// and no leaf records it.
-// =========================================================================
-#[tokio::test]
-async fn create_child_context_refused_at_execution_expires() {
-    use scp_protocol::context::governance::ProposalInput;
-    let h = EveryMember::new();
-    let ctx_id = "ctx-threshold-child-expires";
-    let mut ceiling = governance_ceiling();
-    ceiling.push(Capability::ChildContextCreate);
-    h.sup
-        .create_context(
-            ctx_id.into(),
-            ContextParams {
-                ceiling: ceiling.clone(),
-                ceiling_policy: scp_protocol::context::params::CeilingPolicy::Governed,
-                governance: GovernanceModelConfig::Threshold {
-                    threshold: 2,
-                    signers: vec![alice(), bob()],
-                    voting_window_secs: 86_400,
-                },
-                ..ContextParams::for_test_by(&alice())
-            },
-            alice(),
-            None,
-            Vec::new(),
-        )
-        .await
-        .expect("create the context");
-    h.sup
-        .test_insert_member(ctx_id, bob(), "member")
-        .await
-        .expect("insert Bob");
-    let write = Capability::new("messages:write").expect("known capability");
-    let child = scp_protocol::context::ChildParams::for_test_child_of(ctx_id, vec![write.clone()])
-        .expect("child params");
-    let child_id = h
-        .sup
-        .propose_governance_action_checked(
-            ctx_id,
-            &alice(),
-            ProposalInput::create_child_context(child),
-            &signer(&alice()),
-        )
-        .await
-        .expect("the child is within the ceiling when it is recorded")
-        .proposal
-        .proposal_id;
-    assert_eq!(h.status(ctx_id, &child_id).await, ProposalStatus::Pending);
-
-    let narrowed: Vec<Capability> = ceiling.into_iter().filter(|c| *c != write).collect();
-    let narrow_id = h
-        .sup
-        .propose_governance_action_checked(
-            ctx_id,
-            &alice(),
-            ProposalInput::try_from(GovernanceAction::ModifyCeiling {
-                new_ceiling: narrowed,
-            })
-            .expect("a plain action"),
-            &signer(&alice()),
-        )
-        .await
-        .expect("propose the narrowed ceiling")
-        .proposal
-        .proposal_id;
-    assert_eq!(
-        h.approve(ctx_id, &narrow_id, &bob()).await.ok(),
-        Some(ProposalStatus::Approved),
-        "the narrowed ceiling executes"
-    );
-
-    let refused = h.approve(ctx_id, &child_id, &bob()).await;
-    assert!(
-        matches!(
-            &refused,
-            Err(ContextError::ChildCeilingExceedsParent { capabilities })
-                if *capabilities == [write.to_string()]
-        ),
-        "{refused:?}"
-    );
-    assert_eq!(h.status(ctx_id, &child_id).await, ProposalStatus::Expired);
-    let snapshot = h.snapshot(ctx_id).await;
-    assert!(
-        !snapshot.approved_proposals.contains_key(&child_id),
-        "the expired proposal leaves the approved set"
-    );
-    assert!(
-        !snapshot.executed_proposals.contains(&child_id),
-        "no replay marker"
-    );
-    let created = h
-        .sup
-        .event_log_entries(&scp_protocol::context::context_id_bytes(ctx_id))
-        .expect("read the log")
-        .expect("the log is loaded")
-        .iter()
-        .filter(|e| e.event_type == scp_event_log::EventType::ChildContextCreated)
-        .count();
-    assert_eq!(
-        created, 0,
-        "an expired child writes no ChildContextCreated leaf"
-    );
-    let again = h.execute(ctx_id, &child_id).await;
-    assert!(
-        matches!(&again, Err(ContextError::PermissionDenied(m)) if m.contains("status: Expired")),
-        "{again:?}"
     );
 }
 

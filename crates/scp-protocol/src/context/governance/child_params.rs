@@ -594,9 +594,8 @@ impl ProposalInput {
     /// reads. A member the child form does not name, `match_hash` among
     /// them, is refused: the input derives the hash.
     ///
-    /// A bridge reads the parameter form of a child, which names the
-    /// child's `ContextParams` and operators, itself, and builds the input
-    /// with [`ProposalInput::create_child_context`].
+    /// A bridge builds a child the proposer creates from its own create
+    /// parameters and operators, with [`ProposalInput::create_child_context`].
     ///
     /// # Errors
     ///
@@ -620,9 +619,23 @@ impl ProposalInput {
         };
         let input: CoParentJson = serde_json::from_value(child.clone())
             .map_err(|e| invalid_json("CreateChildContext", &e))?;
-        let bytes = hex::decode(&input.child_params)
+        Self::from_child_params_hex(&input.child_params)
+    }
+
+    /// The `CreateChildContext` input of `child_params_hex`, the lowercase
+    /// hexadecimal of the `child_params` another parent's proposer handed
+    /// this one (`05-contexts.md` §5.13.3 step 1), which
+    /// [`ChildParams::decode`] reads.
+    ///
+    /// # Errors
+    ///
+    /// [`ProposalInputError::Json`] for text that is not lowercase
+    /// hexadecimal, and [`ProposalInputError::ChildParams`] for bytes
+    /// [`ChildParams::decode`] refuses.
+    pub fn from_child_params_hex(child_params_hex: &str) -> Result<Self, ProposalInputError> {
+        let bytes = hex::decode(child_params_hex)
             .ok()
-            .filter(|bytes| hex::encode(bytes) == input.child_params)
+            .filter(|bytes| hex::encode(bytes) == child_params_hex)
             .ok_or_else(|| ProposalInputError::Json {
                 detail: "CreateChildContext.child_params: not lowercase hexadecimal".to_owned(),
             })?;

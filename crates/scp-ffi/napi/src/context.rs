@@ -3660,16 +3660,11 @@ pub(crate) async fn context_governance_propose_on(
     proposer_did: String,
 ) -> napi::Result<String> {
     crate::napi_check_handle!(&bi.core, handle);
-    // One parse for every bridge: an action, a child's parameters (the core
-    // draws its key) or a co-parent's `child_params`; it also checks the
-    // input's user-authored strings.
-    let input =
-        scp_ffi_common::proposal_input::parse_proposal_input(&action_json).map_err(|e| {
-            NapiError::from(ScpNapiError::Validation {
-                message: e.to_string(),
-                code: e.code().to_owned(),
-            })
-        })?;
+    // One parse for every bridge: an action other than a child, whose
+    // user-authored strings it checks; a `CreateChildContext` is
+    // `SCP-CTX-2040`, because only the two child calls propose one.
+    let input = scp_ffi_common::proposal_input::parse_proposal_input(&action_json)
+        .map_err(|e| propose_input_refused(&e))?;
     let outcome = propose_governance_action_on(bi, handle, input, proposer_did).await?;
     Ok(
         scp_ffi_common::governance_result::governance_propose_response(
@@ -3681,7 +3676,128 @@ pub(crate) async fn context_governance_propose_on(
     )
 }
 
-/// Proposes an input `parse_proposal_input` parsed and checked through the
+/// One operator of a child context (spec 05 §5.12.3), as
+/// [`NapiChildContextProposal`] lists it.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct NapiChildContextOperator {
+    /// The operator's identifier in its 56-byte text form (`03-identity.md`
+    /// §3.1).
+    pub operator: String,
+    /// The operator's role, one the child's params define.
+    pub role: String,
+}
+
+/// A child context a parent proposes (spec 05 §5.13.3), the input of
+/// `contextGovernanceProposeChild` (`.docs/standards/sdk-common.md` §Child
+/// context proposals).
+///
+/// `params_json` is the JSON `contextCreate` takes, parsed by the same
+/// function, so a member the create params gain reaches a child with no
+/// other edit. No field carries a `context_metadata_key`: the core draws it.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct NapiChildContextProposal {
+    /// The child's create params, as the JSON `contextCreate` takes; a
+    /// `single_admin` policy names `creator`.
+    pub params_json: String,
+    /// The child's creator, in its 56-byte text form.
+    pub creator: String,
+    /// The number of operators that must sign: 1 to the number of
+    /// operators. The operators number 1 to 16, and `leaf_operator` is one
+    /// of them (§5.12.3); a set outside that rule is `SCP-CTX-2048`.
+    pub operator_threshold: u32,
+    /// The child's operators, in any order; the core sorts them by
+    /// identifier bytes, each with its role, and refuses a repeat.
+    pub operators: Vec<NapiChildContextOperator>,
+    /// The leaf operator, one of `operators`, in its 56-byte text form.
+    pub leaf_operator: String,
+    /// The parents' context identifiers; each takes the one configuration
+    /// §5.12.3.5 admits at creation.
+    pub parents: Vec<String>,
+}
+
+/// The Validation error with the one code every bridge reports for `e`.
+fn propose_input_refused(e: &scp_ffi_common::proposal_input::ProposeInputError) -> NapiError {
+    NapiError::from(ScpNapiError::Validation {
+        message: e.to_string(),
+        code: e.code().to_owned(),
+    })
+}
+
+/// Per-bridge-instance implementation of [`Scp::context_governance_propose_child`](crate::scp::Scp::context_governance_propose_child).
+///
+/// Lowers `proposal.params_json` as `context_create` lowers its params, for
+/// `proposal.creator`, which draws the child's `context_metadata_key`, then
+/// builds the `child_params` with
+/// `scp_ffi_common::proposal_input::child_proposal_input`.
+pub(crate) async fn context_governance_propose_child_on(
+    bi: &NapiBridgeInstance,
+    handle: &NapiContextHandle,
+    proposal: NapiChildContextProposal,
+    proposer_did: String,
+) -> napi::Result<String> {
+    crate::napi_check_handle!(&bi.core, handle);
+    let NapiChildContextProposal {
+        params_json,
+        creator,
+        operator_threshold,
+        operators,
+        leaf_operator,
+        parents,
+    } = proposal;
+    let params = parse_context_params(&params_json, &DID(creator.clone()))?.core;
+    let input = scp_ffi_common::proposal_input::child_proposal_input(
+        scp_ffi_common::proposal_input::ChildProposalFields {
+            params,
+            creator,
+            operator_threshold,
+            operators: operators
+                .into_iter()
+                .map(|NapiChildContextOperator { operator, role }| {
+                    scp_ffi_common::proposal_input::ChildOperatorFields { operator, role }
+                })
+                .collect(),
+            leaf_operator,
+            parents,
+        },
+    )
+    .map_err(|e| propose_input_refused(&e))?;
+    let outcome = propose_governance_action_on(bi, handle, input, proposer_did).await?;
+    Ok(
+        scp_ffi_common::governance_result::governance_propose_response(
+            &outcome.proposal.proposal_id,
+            &outcome.status,
+            outcome.execution_result.as_ref(),
+            outcome.proposal.child_params(),
+        ),
+    )
+}
+
+/// Per-bridge-instance implementation of [`Scp::context_governance_co_propose_child`](crate::scp::Scp::context_governance_co_propose_child):
+/// proposes, as a co-parent, the `child_params` another parent's proposer
+/// handed this one (spec 05 §5.13.3 step 1), unchanged.
+pub(crate) async fn context_governance_co_propose_child_on(
+    bi: &NapiBridgeInstance,
+    handle: &NapiContextHandle,
+    child_params_hex: String,
+    proposer_did: String,
+) -> napi::Result<String> {
+    crate::napi_check_handle!(&bi.core, handle);
+    let input = scp_ffi_common::proposal_input::co_parent_proposal_input(&child_params_hex)
+        .map_err(|e| propose_input_refused(&e))?;
+    let outcome = propose_governance_action_on(bi, handle, input, proposer_did).await?;
+    Ok(
+        scp_ffi_common::governance_result::governance_propose_response(
+            &outcome.proposal.proposal_id,
+            &outcome.status,
+            outcome.execution_result.as_ref(),
+            outcome.proposal.child_params(),
+        ),
+    )
+}
+
+/// Proposes an input a propose call built and checked through the
 /// supervisor's governance shim; the caller builds its wire string from the
 /// outcome.
 async fn propose_governance_action_on(

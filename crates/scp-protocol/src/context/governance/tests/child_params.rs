@@ -284,21 +284,15 @@ fn child_params_serde_form_is_lowercase_hex_of_its_bytes() -> TestResult {
     Ok(())
 }
 
-/// The texts of `from_json` refusals of an input whose key sits where a
-/// number belongs, of `child_params` with a trailing byte, and of
-/// `child_params` in uppercase, and of a serde refusal of `proposal` with
-/// its `match_hash` replaced. The uppercase refusal holds no uppercase key.
+/// The texts of `from_json` refusals of `child_params` with a trailing
+/// byte and of `child_params` in uppercase, and of a serde refusal of
+/// `proposal` with its `match_hash` replaced. The uppercase refusal holds no
+/// uppercase key.
 fn input_error_texts(
     proposal: &crate::context::governance::GovernanceProposal,
     bytes_hex: &str,
     key_hex: &str,
 ) -> BoxResult<Vec<(&'static str, String)>> {
-    let misplaced = format!(
-        r#"{{"CreateChildContext":{{"params":{{}},"creator":"x","operator_threshold":"{key_hex}","operators":[],"leaf_operator":"x"}}}}"#
-    );
-    let misplaced_error = ProposalInput::from_json(&misplaced)
-        .err()
-        .ok_or("misplaced key accepted")?;
     let trailing = format!(r#"{{"CreateChildContext":{{"child_params":"{bytes_hex}00"}}}}"#);
     let error = ProposalInput::from_json(&trailing)
         .err()
@@ -325,10 +319,6 @@ fn input_error_texts(
             .err()
             .ok_or("a mismatched pair deserialized")?;
     Ok(vec![
-        (
-            "misplaced key",
-            format!("{misplaced_error} {misplaced_error:?}"),
-        ),
         ("from_json error", format!("{error} {error:?}")),
         (
             "from_json uppercase",
@@ -340,9 +330,8 @@ fn input_error_texts(
 
 /// No `Debug` output of `ChildParams`, `ChildParamsConfig`,
 /// `ProposalInput` or `GovernanceProposal`, and no `Debug` or `Display` text
-/// of a `from_json` error over an input whose key sits where a number
-/// belongs or over `child_params` that hold the key (with a trailing byte,
-/// or in uppercase), of a proposal's serde error over a
+/// of a `from_json` error over `child_params` that hold the key (with a
+/// trailing byte, or in uppercase), of a proposal's serde error over a
 /// mismatched pair, or of a `decode` error over a `c_child` holding the key,
 /// holds the child's `context_metadata_key`, in hexadecimal or as a byte
 /// array, or the `child_params` bytes. The `decode` errors: an unlisted
@@ -854,7 +843,9 @@ fn child_params_for_test_of_names_test_admin() -> TestResult {
 }
 
 /// Child parameters `c`'s encoder refuses give no `child_params`: a custom
-/// ceiling entry that spells a built-in (§5.3.1.1), a `Threshold` policy
+/// ceiling entry that spells a built-in in its UCAN form (§5.3.1.1), which
+/// no list of the base repeats, so the refusal is the spelling and not
+/// general rule 7's order, a `Threshold` policy
 /// naming one signer twice (§5.13.3), a consequence rule, and a pseudonym
 /// rotation with no trigger (§5.12.3.5). Each refusal names its member of
 /// `c`, and the base parameters pass.
@@ -870,7 +861,7 @@ fn child_params_refuse_parameters_c_refuses() -> TestResult {
     };
     ChildParams::for_test_of(&base())?;
     let mut ceiling = base().ceiling;
-    ceiling.push(Capability::Custom("messages:read".to_owned()));
+    ceiling.push(Capability::Custom("context_child:create".to_owned()));
     let cases = [
         (ContextParams { ceiling, ..base() }, "ceiling"),
         (

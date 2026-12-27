@@ -7,13 +7,19 @@
 //!
 //! The parse refuses every member it does not read and every malformed value
 //! with a typed [`ContextParamsError`], then lowers the parameters through
-//! [`build_context_params`], which draws a fresh `context_metadata_key`.
+//! [`build_context_params`], which draws a fresh `context_metadata_key`. A
+//! member is absent only when it is missing or `null`; a present member of
+//! the wrong type, a fraction, a negative or out-of-range number, or a choice
+//! string the parse does not name is refused with `SCP-VALID-7000` naming the
+//! member, never read as absent (`.docs/standards/sdk-common.md` §Child
+//! context proposals).
 
 use scp_core::context::{CeilingDeclaration, ContextParams, PseudonymRotationPolicy};
 use scp_did::DID;
 
 use crate::context_params::{
-    CommonContextParams, ContextParamsError, GovernanceInput, KeyCase, build_context_params,
+    CEILING_POLICY_CHOICES, CommonContextParams, ContextParamsError, GovernanceInput, KeyCase,
+    MEMORY_SCOPE_CHOICES, MODE_CHOICES, PROMOTION_POLICY_CHOICES, build_context_params,
     governance_model_name, parse_epoch_retention, parse_outlet_registration_policy,
 };
 
@@ -99,7 +105,7 @@ pub fn parse_context_params_json(
 /// - every error of [`GovernanceInput::from_json`],
 ///   [`parse_epoch_retention`], [`parse_outlet_registration_policy`] and
 ///   [`build_context_params`].
-pub fn parse_context_params_value(
+pub(crate) fn parse_context_params_value(
     params: &serde_json::Value,
     creator: &DID,
 ) -> Result<ParsedContextParams, ContextParamsError> {
@@ -126,14 +132,12 @@ pub fn parse_context_params_value(
     let roles = parse_roles(&params["roles"])?;
     let outlets = parse_outlet_names(&params["outlets"])?;
 
-    let mode_str = params["mode"].as_str().unwrap_or("Encrypted").to_owned();
+    let mode_str = choice(members, "mode", MODE_CHOICES)?.unwrap_or_else(|| "Encrypted".to_owned());
     let ceiling = parse_ceiling(params)?;
-    let ceiling_policy = params["ceilingPolicy"]
-        .as_str()
-        .unwrap_or("immutable")
-        .to_owned();
-    let ttl_seconds = params["ttlSeconds"].as_u64();
-    let promotion_policy = params["promotionPolicy"].as_str().map(str::to_owned);
+    let ceiling_policy = choice(members, "ceilingPolicy", CEILING_POLICY_CHOICES)?
+        .unwrap_or_else(|| "immutable".to_owned());
+    let ttl_seconds = unsigned::<u64>(members, "ttlSeconds")?;
+    let promotion_policy = choice(members, "promotionPolicy", PROMOTION_POLICY_CHOICES)?;
     // The governance policy (spec 05 §5.13.3) is a required choice: no
     // default model is substituted (construction.md).
     if params["governance"].is_null() {
@@ -144,7 +148,7 @@ pub fn parse_context_params_value(
         ));
     }
     let governance_input = GovernanceInput::from_json(&params["governance"], KeyCase::Camel)?;
-    let economic_policy = params["economicPolicy"].as_str().map(str::to_owned);
+    let economic_policy = string(members, "economicPolicy")?;
 
     let consequence_rules_json = parse_consequence_rules(&params["consequenceRules"])?;
     let allow_automatic_access_revocation =
@@ -152,28 +156,16 @@ pub fn parse_context_params_value(
     let capability_requirements_json =
         parse_capability_requirements(&params["capabilityRequirements"])?;
 
-    // minProtocolVersion: [major, minor] array or null (spec §13.4).
-    let min_protocol_version = params["minProtocolVersion"].as_array().and_then(|arr| {
-        let major = u8::try_from(arr.first()?.as_u64()?).ok()?;
-        let minor = u8::try_from(arr.get(1)?.as_u64()?).ok()?;
-        Some((major, minor))
-    });
+    // minProtocolVersion: [major, minor], the §13.4 downgrade floor.
+    let min_protocol_version = parse_min_protocol_version(members)?;
 
     // Context-configurable limits (ADR-043).
-    let max_chain_depth = params["maxChainDepth"]
-        .as_u64()
-        .and_then(|v| u8::try_from(v).ok());
-    let max_nesting_depth = params["maxNestingDepth"]
-        .as_u64()
-        .and_then(|v| u32::try_from(v).ok());
-    let session_cap = params["sessionCap"]
-        .as_u64()
-        .and_then(|v| u32::try_from(v).ok());
+    let max_chain_depth = unsigned::<u8>(members, "maxChainDepth")?;
+    let max_nesting_depth = unsigned::<u32>(members, "maxNestingDepth")?;
+    let session_cap = unsigned::<u32>(members, "sessionCap")?;
 
-    let memory_scope_str = params["memoryScope"]
-        .as_str()
-        .unwrap_or("ephemeral")
-        .to_owned();
+    let memory_scope_str = choice(members, "memoryScope", MEMORY_SCOPE_CHOICES)?
+        .unwrap_or_else(|| "ephemeral".to_owned());
 
     let pseudonym_rotation = parse_pseudonym_rotation(&params["pseudonymRotation"])?;
 
@@ -193,7 +185,9 @@ pub fn parse_context_params_value(
         mode: mode_str.clone(),
         ceiling: ceiling.clone(),
         ceiling_policy: ceiling_policy.clone(),
-        promotion_policy: promotion_policy.clone().unwrap_or_default(),
+        promotion_policy: promotion_policy
+            .clone()
+            .unwrap_or_else(|| "no_promotion".to_owned()),
         memory_scope: memory_scope_str,
         governance: governance_input,
         ttl: ttl_seconds.map(std::time::Duration::from_secs),
@@ -232,6 +226,109 @@ pub fn parse_context_params_value(
 /// `ContextParamsError::Invalid` carrying `message`.
 const fn invalid(message: String) -> ContextParamsError {
     ContextParamsError::Invalid(message)
+}
+
+/// The value of `member`, `None` when it is missing or `null`: the one
+/// reading of absence every member below shares.
+fn present<'a>(
+    members: &'a serde_json::Map<String, serde_json::Value>,
+    member: &str,
+) -> Option<&'a serde_json::Value> {
+    members.get(member).filter(|value| !value.is_null())
+}
+
+/// The string `member`, `None` when absent.
+///
+/// # Errors
+///
+/// [`ContextParamsError::Invalid`] naming `member` for any other type.
+fn string(
+    members: &serde_json::Map<String, serde_json::Value>,
+    member: &str,
+) -> Result<Option<String>, ContextParamsError> {
+    present(members, member)
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| invalid(format!("{member} must be a string, got {value}")))
+        })
+        .transpose()
+}
+
+/// The choice string `member`, one of `choices`, `None` when absent.
+///
+/// # Errors
+///
+/// [`ContextParamsError::Invalid`] naming `member` for a value that is not a
+/// string or a string outside `choices`.
+fn choice(
+    members: &serde_json::Map<String, serde_json::Value>,
+    member: &str,
+    choices: &[&str],
+) -> Result<Option<String>, ContextParamsError> {
+    let value = string(members, member)?;
+    if let Some(text) = &value
+        && !choices.contains(&text.as_str())
+    {
+        return Err(invalid(format!(
+            "{member} {text:?} is not one of {choices:?}"
+        )));
+    }
+    Ok(value)
+}
+
+/// The non-negative integer `member`, in the range of `T`, `None` when
+/// absent.
+///
+/// # Errors
+///
+/// [`ContextParamsError::Invalid`] naming `member` for a value that is not
+/// a JSON integer from 0 to the largest `T`: another type, a fraction, a
+/// negative number, or one past the range.
+fn unsigned<T: TryFrom<u64>>(
+    members: &serde_json::Map<String, serde_json::Value>,
+    member: &str,
+) -> Result<Option<T>, ContextParamsError> {
+    present(members, member)
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|n| T::try_from(n).ok())
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "{member} must be a non-negative integer that fits in {}, got {value}",
+                        std::any::type_name::<T>()
+                    ))
+                })
+        })
+        .transpose()
+}
+
+/// `minProtocolVersion`, exactly `[major, minor]` with each from 0 to 255
+/// (spec §13.4), `None` when absent.
+///
+/// # Errors
+///
+/// [`ContextParamsError::Invalid`] naming `minProtocolVersion` for any other
+/// value: another type, a shorter or longer array, or an entry that is not
+/// an integer from 0 to 255.
+fn parse_min_protocol_version(
+    members: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<(u8, u8)>, ContextParamsError> {
+    let Some(value) = present(members, "minProtocolVersion") else {
+        return Ok(None);
+    };
+    let part = |entry: &serde_json::Value| entry.as_u64().and_then(|n| u8::try_from(n).ok());
+    match value.as_array().map(Vec::as_slice) {
+        Some([major, minor]) => part(major).zip(part(minor)).map(Some),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        invalid(format!(
+            "minProtocolVersion must be [major, minor], two integers from 0 to 255, got {value}"
+        ))
+    })
 }
 
 /// The `ceiling` member of `params`, a non-empty array of capability strings.
@@ -284,16 +381,20 @@ fn parse_ceiling(params: &serde_json::Value) -> Result<Vec<String>, ContextParam
 ///
 /// # Errors
 ///
-/// [`ContextParamsError::Invalid`] when the value does not serialize.
+/// [`ContextParamsError::Invalid`] for any other JSON type, or an array that
+/// does not serialize.
 fn parse_consequence_rules(
     value: &serde_json::Value,
 ) -> Result<Option<String>, ContextParamsError> {
     match value {
         serde_json::Value::Null => Ok(None),
         serde_json::Value::String(s) => Ok(Some(s.clone())),
-        other => serde_json::to_string(other)
+        serde_json::Value::Array(_) => serde_json::to_string(value)
             .map(Some)
             .map_err(|e| invalid(format!("invalid consequenceRules: {e}"))),
+        other => Err(invalid(format!(
+            "consequenceRules must be an array of rules or a JSON-encoded string of one, got {other}"
+        ))),
     }
 }
 
@@ -450,4 +551,140 @@ fn parse_pseudonym_rotation(
         interval_secs,
         on_membership_change,
     }))
+}
+
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn creator() -> DID {
+        DID(ContextParams::TEST_ADMIN.to_owned())
+    }
+
+    /// Params every create accepts: the required members only.
+    fn base() -> serde_json::Value {
+        serde_json::json!({
+            "ceiling": ["messages:read"],
+            "governance": { "model": "single_admin" },
+            "epochRetention": 8,
+            "outletRegistrationPolicy": { "rules": [] },
+        })
+    }
+
+    /// `member` as the error text spells it, in either casing.
+    fn folded(text: &str) -> String {
+        text.chars()
+            .filter(|c| *c != '_')
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+
+    /// Every member the parse reads, one bad value per kind it can hold: a
+    /// wrong type, a fraction, a negative, an out-of-range number, a short or
+    /// long `minProtocolVersion`, and an unknown choice string. Each is refused
+    /// with `SCP-VALID-7000` naming the member; none is read as absent.
+    #[test]
+    fn every_present_member_parses_strictly() -> TestResult {
+        let cases: &[(&str, serde_json::Value)] = &[
+            ("allowAutomaticAccessRevocation", serde_json::json!("yes")),
+            ("capabilityRequirements", serde_json::json!(5)),
+            ("ceiling", serde_json::json!("messages:read")),
+            ("ceilingPolicy", serde_json::json!("Governed")),
+            ("ceilingPolicy", serde_json::json!(1)),
+            ("consequenceRules", serde_json::json!(5)),
+            ("economicPolicy", serde_json::json!({ "locked": true })),
+            ("epochRetention", serde_json::json!(1.5)),
+            ("governance", serde_json::json!("single_admin")),
+            ("maxChainDepth", serde_json::json!(300)),
+            ("maxNestingDepth", serde_json::json!(-1)),
+            ("maxNestingDepth", serde_json::json!(4_294_967_296_u64)),
+            ("memoryScope", serde_json::json!("forever")),
+            ("minProtocolVersion", serde_json::json!([1])),
+            ("minProtocolVersion", serde_json::json!([1, 2, 3])),
+            ("minProtocolVersion", serde_json::json!([1, 300])),
+            ("minProtocolVersion", serde_json::json!("1.2")),
+            ("mode", serde_json::json!("encryptd")),
+            ("mode", serde_json::json!(7)),
+            ("outletRegistrationPolicy", serde_json::json!("none")),
+            ("outlets", serde_json::json!("x")),
+            ("promotionPolicy", serde_json::json!("maybe")),
+            ("pseudonymRotation", serde_json::json!(5)),
+            ("roles", serde_json::json!([])),
+            ("sessionCap", serde_json::json!(2.5)),
+            ("ttlSeconds", serde_json::json!(3600.5)),
+            ("ttlSeconds", serde_json::json!(-1)),
+            ("ttlSeconds", serde_json::json!("3600")),
+        ];
+        let named: std::collections::BTreeSet<&str> =
+            cases.iter().map(|(member, _)| *member).collect();
+        assert_eq!(
+            named,
+            CONTEXT_PARAMS_MEMBERS
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            "one case for every member the parse reads"
+        );
+        parse_context_params_value(&base(), &creator())?;
+        for (member, value) in cases {
+            let mut params = base();
+            params[*member] = value.clone();
+            let Err(refused) = parse_context_params_value(&params, &creator()) else {
+                panic!("{member} = {value}: accepted");
+            };
+            assert_eq!(
+                refused.code(),
+                crate::error_codes::VALID_7000,
+                "{member} = {value}: {refused}"
+            );
+            assert!(
+                folded(&refused.to_string()).contains(&folded(member)),
+                "{member} = {value}: the refusal names the member: {refused}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A missing or `null` optional member is absent and takes its default;
+    /// a present one is read as written.
+    #[test]
+    fn missing_or_null_is_absent_and_a_value_is_read() -> TestResult {
+        let mut nulls = base();
+        for member in [
+            "mode",
+            "ceilingPolicy",
+            "promotionPolicy",
+            "memoryScope",
+            "ttlSeconds",
+            "minProtocolVersion",
+            "maxChainDepth",
+            "economicPolicy",
+        ] {
+            nulls[member] = serde_json::Value::Null;
+        }
+        let absent = parse_context_params_value(&nulls, &creator())?;
+        assert_eq!(absent.mode, "Encrypted");
+        assert_eq!(absent.ceiling_policy, "immutable");
+        assert_eq!(absent.ttl_seconds, None);
+        assert_eq!(absent.core.min_protocol_version, None);
+        assert_eq!(absent.core.max_chain_depth, None);
+
+        let mut written = base();
+        written["ttlSeconds"] = serde_json::json!(3600);
+        written["minProtocolVersion"] = serde_json::json!([1, 2]);
+        written["maxChainDepth"] = serde_json::json!(255);
+        written["ceilingPolicy"] = serde_json::json!("governed");
+        let read = parse_context_params_value(&written, &creator())?;
+        assert_eq!(read.ttl_seconds, Some(3600));
+        assert_eq!(read.core.min_protocol_version, Some((1, 2)));
+        assert_eq!(read.core.max_chain_depth, Some(255));
+        assert_eq!(
+            read.core.ceiling_policy,
+            scp_core::context::params::CeilingPolicy::Governed
+        );
+        Ok(())
+    }
 }

@@ -10177,10 +10177,41 @@ fn reached_only_by_tests<'a>(name: &str, others: impl Iterator<Item = &'a String
     true
 }
 
-/// Spec 05 §5.9.1 item 7, §5.13.2 item 2 (a), §5.2.1: the parent's child
-/// checks are one function, `check_child_executable`, which reads `c_child`'s
-/// `parents` and then checks its ceiling with `.uncovered(`. The propose path
-/// runs it before the proposal is recorded (`propose_signed`), and
+/// Spec 05 §5.9.1 item 7, §5.13.2 item 2 (a), §5.3.1: the parent's child
+/// checks are one function, `check_child_executable`, which checks that the
+/// parent's ceiling holds `ChildContextCreate`, then reads `c_child`'s
+/// `parents`, and then checks its ceiling with `.uncovered(`, reading the
+/// child from the input's `child_params` whose hash it matches.
+#[test]
+fn check_child_executable_checks_capability_then_parents_then_ceiling() {
+    let check: String = extract_fn_body(MANAGER_SRC, "check_child_executable")
+        .expect("check_child_executable not found")
+        .split_whitespace()
+        .collect();
+    let capability = check
+        .find("ceiling.contains(&Capability::ChildContextCreate)")
+        .expect("check_child_executable must check the parent ceiling's ChildContextCreate");
+    let parents = check
+        .find(".parents")
+        .expect("check_child_executable must read c_child's parents");
+    let uncovered = check
+        .find(".uncovered(")
+        .expect("check_child_executable must check the child ceiling");
+    assert!(
+        capability < parents && parents < uncovered,
+        "the ChildContextCreate check must come first, and the parents check before the ceiling check"
+    );
+    assert!(
+        check.contains("input.child_params()") && check.contains("child.match_hash()"),
+        "check_child_executable must read the child from the input's child_params and match its hash"
+    );
+}
+
+/// Spec 05 §5.9.1 item 7, §5.13.2 item 2 (a), §5.2.1: the executor keeps no
+/// copy of `check_child_executable`'s capability check. The propose path
+/// runs `check_child_executable`, on the
+/// cell's ceiling and the input it records, before the proposal is recorded
+/// (`propose_signed`), and
 /// `execute_governance_action` runs it, through `check_still_executable`,
 /// before the replay marker (`begin_class_s`) and the dispatch that appends
 /// the `ChildContextCreated` leaf; `check_still_executable` makes its refusal
@@ -10197,26 +10228,14 @@ fn child_checks_run_at_propose_and_before_the_replay_marker() {
             .split_whitespace()
             .collect()
     };
-    let check = squash("check_child_executable");
-    let parents = check
-        .find(".parents")
-        .expect("check_child_executable must read c_child's parents");
-    let uncovered = check
-        .find(".uncovered(")
-        .expect("check_child_executable must check the child ceiling");
-    assert!(
-        parents < uncovered,
-        "the parents check must come before the ceiling check"
-    );
-    assert!(
-        check.contains("input.child_params()") && check.contains("child.match_hash()"),
-        "check_child_executable must read the child from the input's child_params and match its hash"
-    );
-
     let propose = squash("propose_governance_action_inner");
     let checked = propose
-        .find("check_child_executable(")
-        .expect("the propose path must run the child checks");
+        .find(
+            "check_child_executable(cell.role_state.ceiling(),context_id,&intent.proposal_id(),&input,)",
+        )
+        .expect(
+            "the propose path must run the child checks on the cell's ceiling, the id it records and the input it records",
+        );
     let recorded = propose
         .find(".propose_signed(proposer_did,input,&gov_ctx,proposer_vote)")
         .expect("the propose path must record the proposal");
@@ -10227,8 +10246,12 @@ fn child_checks_run_at_propose_and_before_the_replay_marker() {
 
     let still = squash("check_still_executable");
     let checked = still
-        .find("check_child_executable(")
-        .expect("check_still_executable must run the child checks");
+        .find(
+            "check_child_executable(cell.role_state.ceiling(),context_id,&proposal.proposal_id,proposal.input(),)",
+        )
+        .expect(
+            "check_still_executable must run the child checks on the cell's ceiling and the recorded proposal's own input",
+        );
     let expired = still
         .get(checked..)
         .and_then(|rest| rest.find(".map_err(Unexecutable::Expired)"))
@@ -10283,6 +10306,11 @@ fn child_checks_run_at_propose_and_before_the_replay_marker() {
     assert!(
         execute_child.contains("append_context_event("),
         "execute_create_child_context must append its leaf"
+    );
+    assert!(
+        !execute_child.contains("Capability::ChildContextCreate"),
+        "execute_create_child_context must keep no copy of the ChildContextCreate check, \
+         which refuses after the replay marker and leaves the proposal approved"
     );
 }
 

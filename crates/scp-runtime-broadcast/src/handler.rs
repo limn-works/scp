@@ -3043,48 +3043,68 @@ mod tests {
     }
 
     /// Proposes `arm` carrying `params` on a fresh context, as the admin, and
-    /// returns the outcome with whether a proposal was recorded.
+    /// returns the outcome with whether a proposal was recorded. A child's
+    /// params list the proposing context as their one parent, so the
+    /// parent's checks of the child pass and only `params` can refuse it.
     async fn propose_destination(
         arm: ProposedArm,
         params: scp_protocol::context::params::ContextParams,
     ) -> (Result<(), ContextError>, bool) {
-        use scp_protocol::context::governance::GovernanceAction;
+        use scp_protocol::context::governance::{GovernanceAction, ProposalInput};
 
-        let action = match arm {
-            ProposedArm::Migration => GovernanceAction::ProposeContextMigration {
-                new_context_params: Box::new(params),
-                reason: "fixture".to_owned(),
-                grace_period_secs: 60,
-                auto_invite: false,
-            },
+        match arm {
+            ProposedArm::Migration => {
+                let input = ProposalInput::try_from(GovernanceAction::ProposeContextMigration {
+                    new_context_params: Box::new(params),
+                    reason: "fixture".to_owned(),
+                    grace_period_secs: 60,
+                    auto_invite: false,
+                })
+                .expect("not a CreateChildContext");
+                Box::pin(propose_destination_input(|_| input)).await
+            }
             // A child's params ride its child_params. The fixtures `c`'s
             // encoder refuses never build an input; scp-protocol's
             // `child_params_refuse_parameters_c_refuses` tests them.
             ProposedArm::Child => {
-                return Box::pin(propose_destination_input(
-                    scp_protocol::context::governance::ProposalInput::create_child_context(
-                        scp_protocol::context::ChildParams::for_test_of(&params)
-                            .expect("the fixture encodes into c_child"),
-                    ),
-                ))
-                .await;
+                Box::pin(propose_destination_input(|ctx_hex| {
+                    ProposalInput::create_child_context(
+                        scp_protocol::context::ChildParams::for_test_of(
+                            &scp_protocol::context::params::ContextParams {
+                                parents: vec![scp_protocol::context::params::GenesisParent {
+                                    config: scp_protocol::context::nesting::ParentGovernanceConfig::at_creation(),
+                                    context_id: ctx_hex.to_owned(),
+                                }],
+                                ..params
+                            },
+                        )
+                        .expect("the fixture encodes into c_child"),
+                    )
+                }))
+                .await
             }
-        };
-        Box::pin(propose_destination_input(
-            scp_protocol::context::governance::ProposalInput::try_from(action)
-                .expect("not a CreateChildContext"),
-        ))
-        .await
+        }
     }
 
-    /// Proposes `input` on a fresh context, as the admin, and returns the
-    /// outcome with whether a proposal was recorded.
+    /// Proposes the input `input` builds for the context's identifier on a
+    /// fresh context whose ceiling also holds `context:child:create`, as the
+    /// admin, and returns the outcome with whether a proposal was recorded.
     async fn propose_destination_input(
-        input: scp_protocol::context::governance::ProposalInput,
+        input: impl FnOnce(&str) -> scp_protocol::context::governance::ProposalInput,
     ) -> (Result<(), ContextError>, bool) {
         let (deps, _appends) = build_deps().await;
-        let (state, ctx_hex) =
+        let (mut state, ctx_hex) =
             build_broadcast_state_with_authors(BroadcastAdmission::Open, &[CREATOR_DID]);
+        state
+            .role_state
+            .set_ceiling(CapabilityCeiling::new([
+                Capability::ChildContextCreate,
+                Capability::MessagesRead,
+                Capability::MessagesWrite,
+                Capability::MemberBan,
+            ]))
+            .expect("parent ceiling");
+        let input = input(&ctx_hex);
         let mut cell = ClassSCell::new_for_test(state);
         let outcome = scp_runtime_governance::testing_access::propose_governance_action_inner(
             &mut cell,
@@ -3233,23 +3253,35 @@ mod tests {
     );
 
     /// The control for every `proposal_refuses!` test: `destination_params`
-    /// itself passes the proposal-time check on both arms.
+    /// itself passes the proposal-time check on both arms. The child is
+    /// recorded; the migration passes every params check.
     #[tokio::test]
     async fn valid_destination_params_pass_the_proposal_check() {
-        for arm in [ProposedArm::Migration, ProposedArm::Child] {
-            let (outcome, _recorded) =
-                Box::pin(propose_destination(arm, destination_params())).await;
-            assert!(
-                !matches!(
-                    outcome,
-                    Err(ContextError::CeilingRequired(_)
-                        | ContextError::VersionIncompatible { .. }
-                        | ContextError::InvalidMemoryScopeForBroadcast
-                        | ContextError::TemplateMismatch(_))
-                ) && !matches!(&outcome, Err(ContextError::CreationFailed(m)) if m.contains("invalid")),
-                "{arm:?}: valid destination params must pass the proposal check; got {outcome:?}"
-            );
-        }
+        let (outcome, _recorded) = Box::pin(propose_destination(
+            ProposedArm::Migration,
+            destination_params(),
+        ))
+        .await;
+        assert!(
+            !matches!(
+                outcome,
+                Err(ContextError::CeilingRequired(_)
+                    | ContextError::VersionIncompatible { .. }
+                    | ContextError::InvalidMemoryScopeForBroadcast
+                    | ContextError::TemplateMismatch(_))
+            ) && !matches!(&outcome, Err(ContextError::CreationFailed(m)) if m.contains("invalid")),
+            "Migration: valid destination params must pass the proposal check; got {outcome:?}"
+        );
+        let (outcome, recorded) = Box::pin(propose_destination(
+            ProposedArm::Child,
+            destination_params(),
+        ))
+        .await;
+        assert!(
+            outcome.is_ok(),
+            "Child: a child within the parent's ceiling that lists it proposes; got {outcome:?}"
+        );
+        assert!(recorded, "Child: the proposal is recorded");
     }
 
     /// A `ProposeContextMigration` whose destination ceiling is empty would

@@ -888,7 +888,7 @@ pub fn validate_governance_action_strings(
 ///
 /// Returns [`ValidationError`] for the first string field that fails its
 /// check.
-pub fn validate_proposal_input_strings(
+pub(crate) fn validate_proposal_input_strings(
     input: &scp_protocol::context::governance::ProposalInput,
 ) -> Result<(), ValidationError> {
     validate_governance_action_strings(input.action())?;

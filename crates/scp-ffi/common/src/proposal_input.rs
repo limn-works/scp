@@ -1,18 +1,20 @@
-//! The JSON input of `context_governance_propose`, parsed once for every
-//! bridge (`.docs/standards/sdk-common.md` §Child context proposals).
+//! The inputs of the three propose calls every bridge exports, built once
+//! for every bridge (`.docs/standards/sdk-common.md` §Child context
+//! proposals).
 //!
-//! [`parse_proposal_input`] reads three forms:
-//!
-//! - an ordinary action, the JSON form of a [`GovernanceAction`] that is not
-//!   a `CreateChildContext`;
-//! - the parameter form of a child the proposer's SDK creates,
-//!   `{"CreateChildContext": {"params", "creator", "operator_threshold",
-//!   "operators", "leaf_operator", "parents"}}`, whose `params` is a create
-//!   call's context parameters ([`crate::context_params_json`]); the core
-//!   draws the child's `context_metadata_key` here, as a root creation does
-//!   (`05-contexts.md` §5.13.3 creation step 1);
-//! - the co-parent form, `{"CreateChildContext": {"child_params": hex}}`,
-//!   which [`ProposalInput::from_json`] reads.
+//! - [`parse_proposal_input`] reads the JSON of the generic
+//!   `governance_propose`: the JSON form of a [`GovernanceAction`] that is
+//!   not a `CreateChildContext`. It refuses a top-level `CreateChildContext`
+//!   in either form, because a child is proposed only through the two child
+//!   calls.
+//! - [`child_proposal_input`] builds the input of `governance_propose_child`
+//!   from the child's core [`ContextParams`], which each bridge lowers with
+//!   the function that lowers its root-creation params, and its operators.
+//!   The bridge's lowering drew the child's `context_metadata_key`, as a
+//!   root creation does (`05-contexts.md` §5.13.3 creation step 1).
+//! - [`co_parent_proposal_input`] builds the input of
+//!   `governance_co_propose_child` from the `child_params` another parent's
+//!   proposer handed this one.
 //!
 //! Every refusal is a [`ProposeInputError`], and [`ProposeInputError::code`]
 //! gives the one code each bridge reports for it.
@@ -24,16 +26,14 @@ use scp_core::context::governance::{ProposalInput, ProposalInputError};
 use scp_core::context::nesting::ParentGovernanceConfig;
 use scp_core::context::params::GenesisParent;
 use scp_core::context::{
-    ChildOperator, ChildParams, ChildParamsConfig, ChildParamsError, GenesisParams,
+    ChildOperator, ChildParams, ChildParamsConfig, ChildParamsError, ContextParams, GenesisParams,
 };
-use scp_did::DID;
 
 use crate::context_params::ContextParamsError;
-use crate::context_params_json::parse_context_params_value;
 use crate::error_codes::{CTX_2040, CTX_2048};
 use crate::validate::{ValidationError, validate_proposal_input_strings};
 
-/// Why [`parse_proposal_input`] refused a proposal input.
+/// Why a propose call refused its input.
 ///
 /// No variant's text carries a `child_params` byte or the child's
 /// `context_metadata_key`: [`ProposalInputError`] names a field and a rule,
@@ -44,12 +44,19 @@ pub enum ProposeInputError {
     /// §5.9.1 check 3.
     #[error("invalid governance proposal input: {0}")]
     Input(#[from] ProposalInputError),
-    /// The parameter form's `params` fail a create call's checks.
+    /// The child's params fail a create call's checks.
     #[error("invalid child context params: {0}")]
     Params(#[from] ContextParamsError),
     /// A user-authored string of the input fails its FFI boundary check.
     #[error("{0}")]
     Strings(#[from] ValidationError),
+    /// The generic propose call was handed a `CreateChildContext`.
+    #[error(
+        "a CreateChildContext is proposed only through governance_propose_child or \
+         governance_co_propose_child (napi: context_governance_propose_child or \
+         context_governance_co_propose_child), never through governance_propose"
+    )]
+    ChildThroughGenericPropose,
 }
 
 impl ProposeInputError {
@@ -65,142 +72,110 @@ impl ProposeInputError {
                 | ProposalInputError::Identifier { .. }
                 | ProposalInputError::Unpaired,
             )
-            | Self::Strings(_) => CTX_2040,
+            | Self::Strings(_)
+            | Self::ChildThroughGenericPropose => CTX_2040,
             Self::Params(e) => e.code(),
         }
     }
 }
 
-/// The parameter form's members, every one required; no other member is
-/// read.
-const CHILD_CREATION_MEMBERS: &[&str] = &[
-    "creator",
-    "leaf_operator",
-    "operator_threshold",
-    "operators",
-    "params",
-    "parents",
-];
-
-/// [`ProposalInputError::Json`] naming `field` and the rule it breaks.
-fn malformed(field: &str, rule: &str) -> ProposalInputError {
-    ProposalInputError::Json {
-        detail: format!("CreateChildContext.{field}: {rule}"),
-    }
+/// One operator of a child, as a bridge's child-proposal record carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildOperatorFields {
+    /// The operator's identifier in its 56-byte text form (`03-identity.md`
+    /// §3.1).
+    pub operator: String,
+    /// The operator's role, one the child's params define.
+    pub role: String,
 }
 
-/// The string member `field` of `child`.
-fn string_member<'a>(
-    child: &'a serde_json::Map<String, serde_json::Value>,
-    field: &str,
-) -> Result<&'a str, ProposalInputError> {
-    child
-        .get(field)
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| malformed(field, "a required string"))
+/// A bridge's child-proposal record, with its `params` already lowered.
+pub struct ChildProposalFields {
+    /// The child's core params, which the bridge lowered with the function
+    /// that lowers its root-creation params, for the creator `creator`
+    /// names, so they hold the `context_metadata_key` that lowering drew.
+    pub params: ContextParams,
+    /// The child's creator, in its 56-byte text form.
+    pub creator: String,
+    /// The number of operators that must sign: 1 to the number of
+    /// operators (§5.12.3).
+    pub operator_threshold: u32,
+    /// The child's operators, 1 to 16, in any order; the core sorts them
+    /// by identifier bytes, each with its role, and refuses a repeat.
+    pub operators: Vec<ChildOperatorFields>,
+    /// The leaf operator, one of `operators`, in its 56-byte text form.
+    pub leaf_operator: String,
+    /// The parents' context identifiers; each takes the one configuration
+    /// §5.12.3.5 admits at creation.
+    pub parents: Vec<String>,
 }
 
-/// The array member `field` of `child`.
-fn array_member<'a>(
-    child: &'a serde_json::Map<String, serde_json::Value>,
-    field: &str,
-) -> Result<&'a [serde_json::Value], ProposalInputError> {
-    child
-        .get(field)
-        .and_then(serde_json::Value::as_array)
-        .map(Vec::as_slice)
-        .ok_or_else(|| malformed(field, "a required array"))
-}
-
-/// Parses `json`, in one of the three forms the module documentation names,
-/// into a [`ProposalInput`], and checks its user-authored strings.
+/// Parses `json`, the input of the generic `governance_propose`, into a
+/// [`ProposalInput`], and checks its user-authored strings.
 ///
 /// # Errors
 ///
-/// - [`ProposeInputError::Input`] for JSON that does not parse, an unknown
-///   or missing member, an identifier that is not canonical, a bare
-///   `CreateChildContext`, or `child_params` that §5.9.1 check 3 refuses;
-/// - [`ProposeInputError::Params`] for `params` a create call refuses,
-///   a `context_metadata_key` member inside it included;
+/// - [`ProposeInputError::ChildThroughGenericPropose`] (`SCP-CTX-2040`) for
+///   a top-level `CreateChildContext`, in any form;
+/// - [`ProposeInputError::Input`] for JSON that does not parse into a
+///   [`GovernanceAction`](scp_core::context::governance::GovernanceAction);
 /// - [`ProposeInputError::Strings`] for a user-authored string that fails
 ///   [`validate_proposal_input_strings`].
 pub fn parse_proposal_input(json: &str) -> Result<ProposalInput, ProposeInputError> {
     let value: serde_json::Value = serde_json::from_str(json)
         .map_err(|e| ProposeInputError::Input(invalid_json("action", &e)))?;
-    let creation = match &value {
-        serde_json::Value::Object(members) if members.len() == 1 => members
-            .get("CreateChildContext")
-            .filter(|child| child.get("params").is_some()),
-        _ => None,
-    };
-    let input = match creation {
-        Some(child) => child_creation_input(child)?,
-        None => ProposalInput::from_json(json)?,
-    };
-    validate_proposal_input_strings(&input)?;
-    Ok(input)
+    if value
+        .as_object()
+        .is_some_and(|members| members.contains_key("CreateChildContext"))
+    {
+        return Err(ProposeInputError::ChildThroughGenericPropose);
+    }
+    checked(ProposalInput::from_json(json)?)
 }
 
-/// Lowers the parameter form `child` into a child creation input.
-fn child_creation_input(child: &serde_json::Value) -> Result<ProposalInput, ProposeInputError> {
-    let child = child
-        .as_object()
-        .ok_or_else(|| malformed("", "a JSON object"))?;
-    if let Some(unknown) = child
-        .keys()
-        .find(|key| !CHILD_CREATION_MEMBERS.contains(&key.as_str()))
-    {
-        return Err(malformed(unknown, "an unknown member").into());
-    }
-    let params_value = child
-        .get("params")
-        .ok_or_else(|| malformed("params", "a required object"))?;
-    let operator_threshold = child
-        .get("operator_threshold")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .ok_or_else(|| malformed("operator_threshold", "a required integer from 0 to 2^32-1"))?;
-    // The child's key is drawn here, by `build_context_params`, and never
-    // supplied: a caller's `context_metadata_key` is an unknown member of
-    // `params`, which the context params parse refuses.
-    let creator = parse_identifier("creator", string_member(child, "creator")?)?;
-    let leaf_operator = parse_identifier("leaf_operator", string_member(child, "leaf_operator")?)?;
-    let operators = array_member(child, "operators")?
-        .iter()
+/// Builds the input of `governance_propose_child` from `fields`, and checks
+/// its user-authored strings.
+///
+/// # Errors
+///
+/// - [`ProposeInputError::Input`] for an identifier that is not in its
+///   56-byte text form, and for operators, threshold or leaf operator that
+///   §5.9.1 check 3 refuses (`SCP-CTX-2048`), whose text states the rule;
+/// - [`ProposeInputError::Strings`] for a user-authored string that fails
+///   [`validate_proposal_input_strings`].
+pub fn child_proposal_input(
+    fields: ChildProposalFields,
+) -> Result<ProposalInput, ProposeInputError> {
+    let ChildProposalFields {
+        mut params,
+        creator,
+        operator_threshold,
+        operators,
+        leaf_operator,
+        parents,
+    } = fields;
+    let creator = parse_identifier("creator", &creator)?;
+    let leaf_operator = parse_identifier("leaf_operator", &leaf_operator)?;
+    let operators = operators
+        .into_iter()
         .enumerate()
         .map(|(index, entry)| {
-            let field = format!("operators[{index}]");
-            let entry = entry
-                .as_object()
-                .filter(|entry| {
-                    entry.len() == 2 && entry.contains_key("operator") && entry.contains_key("role")
-                })
-                .ok_or_else(|| malformed(&field, "an object of exactly operator and role"))?;
             Ok(ChildOperator {
                 operator: parse_identifier(
-                    &format!("{field}.operator"),
-                    string_member(entry, "operator")?,
+                    &format!("operators[{index}].operator"),
+                    &entry.operator,
                 )?,
-                role: string_member(entry, "role")?.to_owned(),
+                role: entry.role,
             })
         })
         .collect::<Result<Vec<_>, ProposalInputError>>()?;
-    let parents = array_member(child, "parents")?
-        .iter()
-        .enumerate()
-        .map(|(index, id)| {
-            id.as_str()
-                .map(|context_id| GenesisParent {
-                    config: ParentGovernanceConfig::at_creation(),
-                    context_id: context_id.to_owned(),
-                })
-                .ok_or_else(|| {
-                    malformed(&format!("parents[{index}]"), "a context identifier string")
-                })
+    params.parents = parents
+        .into_iter()
+        .map(|context_id| GenesisParent {
+            config: ParentGovernanceConfig::at_creation(),
+            context_id,
         })
-        .collect::<Result<Vec<_>, ProposalInputError>>()?;
-    let mut params = parse_context_params_value(params_value, &DID(creator.to_string()))?.core;
-    params.parents = parents;
+        .collect();
     let c_child = GenesisParams::encode(&params)
         .map_err(|e| ProposalInputError::ChildParams(ChildParamsError::Params(e)))?;
     let child_params = ChildParams::new(ChildParamsConfig {
@@ -211,52 +186,81 @@ fn child_creation_input(child: &serde_json::Value) -> Result<ProposalInput, Prop
         leaf_operator,
     })
     .map_err(ProposalInputError::ChildParams)?;
-    Ok(ProposalInput::create_child_context(child_params))
+    checked(ProposalInput::create_child_context(child_params))
+}
+
+/// Builds the input of `governance_co_propose_child` from `child_params_hex`.
+///
+/// `child_params_hex` is the lowercase hexadecimal of the bytes another
+/// parent's proposer handed this one (§5.13.3 step 1); the input's
+/// user-authored strings are checked.
+///
+/// # Errors
+///
+/// - [`ProposeInputError::Input`] for text that is not lowercase
+///   hexadecimal (`SCP-CTX-2040`), and for bytes §5.9.1 check 3 refuses
+///   (`SCP-CTX-2048`);
+/// - [`ProposeInputError::Strings`] for a user-authored string that fails
+///   [`validate_proposal_input_strings`].
+pub fn co_parent_proposal_input(
+    child_params_hex: &str,
+) -> Result<ProposalInput, ProposeInputError> {
+    checked(ProposalInput::from_child_params_hex(child_params_hex)?)
+}
+
+/// `input` once its user-authored strings pass their FFI boundary check.
+fn checked(input: ProposalInput) -> Result<ProposalInput, ProposeInputError> {
+    validate_proposal_input_strings(&input)?;
+    Ok(input)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scp_core::context::ContextParams;
     use scp_core::context::governance::GovernanceAction;
+    use scp_did::DID;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     const CREATOR: &str = ContextParams::TEST_ADMIN;
 
-    fn params() -> serde_json::Value {
-        serde_json::json!({
-            "mode": "Encrypted",
-            "ceiling": ["messages:read"],
-            "governance": { "model": "single_admin" },
-            "epochRetention": 8,
-            "outletRegistrationPolicy": { "rules": [] },
-        })
+    /// The child's params as napi's create lowering builds them for
+    /// [`CREATOR`].
+    fn params() -> Result<ContextParams, ContextParamsError> {
+        crate::context_params_json::parse_context_params_value(
+            &serde_json::json!({
+                "mode": "Encrypted",
+                "ceiling": ["messages:read"],
+                "governance": { "model": "single_admin" },
+                "epochRetention": 8,
+                "outletRegistrationPolicy": { "rules": [] },
+            }),
+            &DID(CREATOR.to_owned()),
+        )
+        .map(|parsed| parsed.core)
     }
 
-    fn child_json(params: &serde_json::Value, extra: Option<(&str, serde_json::Value)>) -> String {
-        let mut child = serde_json::json!({
-            "params": params,
-            "creator": CREATOR,
-            "operator_threshold": 1,
-            "operators": [{ "operator": CREATOR, "role": "admin" }],
-            "leaf_operator": CREATOR,
-            "parents": ["ctx-parent-a", "ctx-parent-b"],
-        });
-        if let Some((name, value)) = extra {
-            child[name] = value;
+    fn fields(params: ContextParams) -> ChildProposalFields {
+        ChildProposalFields {
+            params,
+            creator: CREATOR.to_owned(),
+            operator_threshold: 1,
+            operators: vec![ChildOperatorFields {
+                operator: CREATOR.to_owned(),
+                role: "admin".to_owned(),
+            }],
+            leaf_operator: CREATOR.to_owned(),
+            parents: vec!["ctx-parent-a".to_owned(), "ctx-parent-b".to_owned()],
         }
-        serde_json::json!({ "CreateChildContext": child }).to_string()
     }
 
-    /// The parameter form builds a child whose `c_child` lists each parent
-    /// in the one admitted configuration and holds a key the core drew: two
-    /// parses of one input draw two keys, so two `match_hash`es.
+    /// The child built from lowered params lists each parent in the one
+    /// admitted configuration and holds the key the lowering drew: two
+    /// lowerings draw two keys, so two `match_hash`es.
     #[test]
-    fn parameter_form_builds_a_child_with_a_drawn_key() -> TestResult {
-        let json = child_json(&params(), None);
-        let first = parse_proposal_input(&json)?;
-        let second = parse_proposal_input(&json)?;
+    fn child_proposal_lists_its_parents_and_carries_the_drawn_key() -> TestResult {
+        let first = child_proposal_input(fields(params()?))?;
+        let second = child_proposal_input(fields(params()?))?;
         let child = first.child_params().ok_or("a child carries child_params")?;
         assert_eq!(
             first.action(),
@@ -280,94 +284,117 @@ mod tests {
         assert_ne!(
             first.action(),
             second.action(),
-            "each parse draws its own key"
+            "each lowering draws its own key"
         );
         Ok(())
     }
 
-    /// The co-parent form of the bytes the initiator's response carried
-    /// proposes the same `child_params`, and an ordinary action parses.
+    /// The co-parent input of the bytes the initiator's response carried
+    /// proposes the same `child_params`, and an ordinary action parses
+    /// through the generic call.
     #[test]
-    fn co_parent_form_proposes_the_same_bytes() -> TestResult {
-        let initiator = parse_proposal_input(&child_json(&params(), None))?;
+    fn co_parent_input_proposes_the_same_bytes() -> TestResult {
+        let initiator = child_proposal_input(fields(params()?))?;
         let child = initiator.child_params().ok_or("child_params")?;
-        let co_parent = parse_proposal_input(
-            &serde_json::json!({
-                "CreateChildContext": { "child_params": hex::encode(child.as_bytes()) }
-            })
-            .to_string(),
-        )?;
+        let co_parent = co_parent_proposal_input(&hex::encode(child.as_bytes()))?;
         assert_eq!(co_parent, initiator);
         let plain = parse_proposal_input(r#"{"ExtendTtl":{"additional_secs":60}}"#)?;
         assert_eq!(plain.child_params(), None);
         Ok(())
     }
 
-    /// Each refusal carries its code: an unknown member, a missing member, a
-    /// non-canonical identifier, and a bare `match_hash` are `SCP-CTX-2040`;
-    /// `child_params` check 3 refuses are `SCP-CTX-2048`; `params` creation
-    /// refuses (an absent ceiling, a caller's `context_metadata_key`) carry
-    /// creation's code. No refusal's text holds the key a caller supplied.
+    /// The generic call refuses a top-level `CreateChildContext` in every
+    /// form, the co-parent form of valid bytes included, with `SCP-CTX-2040`
+    /// and a text naming the two child calls.
     #[test]
-    fn refusals_carry_one_code_each() -> TestResult {
-        let key_hex = "ab".repeat(32);
-        let mut keyed = params();
-        keyed["context_metadata_key"] = serde_json::json!(key_hex);
-        let mut ceilingless = params();
-        if let Some(members) = ceilingless.as_object_mut() {
-            members.remove("ceiling");
-        }
-        let missing_parents = serde_json::json!({
-            "CreateChildContext": {
-                "params": params(),
-                "creator": CREATOR,
-                "operator_threshold": 1,
-                "operators": [{ "operator": CREATOR, "role": "admin" }],
-                "leaf_operator": CREATOR,
-            }
-        })
-        .to_string();
-        let cases = [
-            (
-                child_json(&params(), Some(("match_hash", serde_json::json!(key_hex)))),
-                CTX_2040,
-            ),
-            (missing_parents, CTX_2040),
-            (
-                child_json(&params(), Some(("creator", serde_json::json!("did:dht:x")))),
-                CTX_2040,
-            ),
-            (
-                serde_json::json!({ "CreateChildContext": { "match_hash": key_hex } }).to_string(),
-                CTX_2040,
-            ),
-            (
-                serde_json::json!({ "CreateChildContext": { "child_params": "00" } }).to_string(),
-                CTX_2048,
-            ),
-            (
-                child_json(
-                    &params(),
-                    Some(("operator_threshold", serde_json::json!(2))),
-                ),
-                CTX_2048,
-            ),
-            (
-                child_json(&ceilingless, None),
-                crate::error_codes::VALID_7004,
-            ),
-            (child_json(&keyed, None), crate::error_codes::VALID_7000),
-        ];
-        for (json, code) in cases {
+    fn generic_propose_refuses_every_child_form() -> TestResult {
+        let child = child_proposal_input(fields(params()?))?;
+        let bytes_hex = hex::encode(child.child_params().ok_or("child_params")?.as_bytes());
+        for json in [
+            serde_json::json!({ "CreateChildContext": { "child_params": bytes_hex } }).to_string(),
+            serde_json::json!({ "CreateChildContext": { "match_hash": "ab".repeat(32) } })
+                .to_string(),
+            serde_json::json!({ "CreateChildContext": { "params": {}, "creator": CREATOR } })
+                .to_string(),
+        ] {
             let Err(refused) = parse_proposal_input(&json) else {
                 return Err(format!("{json}: accepted").into());
             };
-            assert_eq!(refused.code(), code, "{json}: {refused}");
+            assert!(
+                matches!(refused, ProposeInputError::ChildThroughGenericPropose),
+                "{refused:?}"
+            );
+            assert_eq!(refused.code(), CTX_2040);
+            let text = refused.to_string();
+            assert!(
+                text.contains("governance_propose_child")
+                    && text.contains("governance_co_propose_child"),
+                "{text}"
+            );
+            assert!(
+                !text.contains(&bytes_hex),
+                "the refusal prints child_params"
+            );
+        }
+        Ok(())
+    }
+
+    /// Each child refusal carries its code: a non-canonical identifier and
+    /// `child_params` that are not lowercase hexadecimal are `SCP-CTX-2040`;
+    /// an operator set check 3 refuses (threshold 0, above the operator
+    /// count, a leaf operator not listed) and bytes check 3 refuses are
+    /// `SCP-CTX-2048`, and the threshold refusal states the rule. No
+    /// refusal's text holds the child's key or its bytes.
+    #[test]
+    fn child_refusals_carry_one_code_each() -> TestResult {
+        let lowered = params()?;
+        let key_hex = hex::encode(lowered.context_metadata_key.as_bytes());
+        let good = child_proposal_input(fields(lowered.clone()))?;
+        let bytes_hex = hex::encode(good.child_params().ok_or("child_params")?.as_bytes());
+        let with = |edit: fn(&mut ChildProposalFields)| {
+            let mut f = fields(lowered.clone());
+            edit(&mut f);
+            child_proposal_input(f)
+        };
+        let cases = [
+            (
+                "creator",
+                with(|f| "did:dht:x".clone_into(&mut f.creator)),
+                CTX_2040,
+            ),
+            ("threshold 0", with(|f| f.operator_threshold = 0), CTX_2048),
+            ("threshold 2", with(|f| f.operator_threshold = 2), CTX_2048),
+            (
+                "leaf operator",
+                with(|f| {
+                    f.leaf_operator = scp_did::Identifier::from_bytes([7; 32]).to_string();
+                }),
+                CTX_2048,
+            ),
+            (
+                "uppercase hex",
+                co_parent_proposal_input(&bytes_hex.to_uppercase()),
+                CTX_2040,
+            ),
+            ("short bytes", co_parent_proposal_input("00"), CTX_2048),
+        ];
+        for (case, result, code) in cases {
+            let Err(refused) = result else {
+                return Err(format!("{case}: accepted").into());
+            };
+            assert_eq!(refused.code(), code, "{case}: {refused}");
             let text = format!("{refused} {refused:?}");
             assert!(
                 !text.contains(&key_hex),
-                "{json}: the refusal prints the key: {text}"
+                "{case}: the refusal prints the key"
             );
+            assert!(
+                !text.contains(&bytes_hex) && !text.contains(&bytes_hex.to_uppercase()),
+                "{case}: the refusal prints child_params"
+            );
+            if case.starts_with("threshold") {
+                assert!(text.contains("lies outside 1 to 1"), "{case}: {text}");
+            }
         }
         Ok(())
     }
