@@ -30,7 +30,7 @@ def archive(files: dict[str, bytes]) -> bytes:
 class GitHub(http.server.ThreadingHTTPServer):
     """Serves one run whose artifact appears on list request number `ready_after`."""
 
-    def __init__(self, *, data=b"", ready_after=1, status="in_progress", conclusion=None, digest=None, list_failures=0, other_jobs=0):
+    def __init__(self, *, data=b"", ready_after=1, status="in_progress", conclusion=None, digest=None, list_failures=0, other_jobs=0, limited=0, truncated=0, earlier=None):
         super().__init__(("127.0.0.1", 0), Handler)
         self.data = data
         self.ready_after = ready_after
@@ -39,13 +39,16 @@ class GitHub(http.server.ThreadingHTTPServer):
         self.digest = digest or "sha256:" + hashlib.sha256(data).hexdigest()
         self.list_failures = list_failures
         self.other_jobs = other_jobs
+        self.limited = limited
+        self.truncated = truncated
+        self.earlier = earlier
         self.list_requests = 0
         self.not_modified = 0
         self.blob_authorization = "unset"
         self.host = f"127.0.0.1:{self.server_port}"
 
     def job(self) -> dict:
-        return {"id": 5, "name": PRODUCER, "status": self.status, "conclusion": self.conclusion}
+        return {"id": 5, "name": PRODUCER, "started_at": "2026-01-02T00:00:00Z", "status": self.status, "conclusion": self.conclusion}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -78,21 +81,41 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if gh.list_requests <= gh.list_failures:
                 self.answer(b"", 502)
                 return
+            if gh.list_requests <= gh.limited:
+                self.answer(b"", 403, [("X-RateLimit-Remaining", "0")])
+                return
             found = []
+            if gh.earlier is not None:
+                link = f"http://{gh.host}/earlier"
+                # The higher id: ids do not follow creation order.
+                found.append({"id": 99, "name": query["name"][0], "expired": False, "created_at": "2026-01-01T00:00:00Z", "archive_download_url": link, "digest": "sha256:" + hashlib.sha256(gh.earlier).hexdigest()})
             if gh.ready_after and gh.list_requests >= gh.ready_after:
                 link = f"http://{gh.host}/archive"
-                found.append({"id": 9, "name": query["name"][0], "expired": False, "archive_download_url": link, "digest": gh.digest})
+                found.append({"id": 9, "name": query["name"][0], "expired": False, "created_at": "2026-01-02T00:05:00Z", "archive_download_url": link, "digest": gh.digest})
             self.answer_json({"artifacts": found})
         elif url.path == RUN + "/attempts/1/jobs":
             jobs = [{"id": 100 + n, "name": f"other {n}", "status": "queued", "conclusion": None} for n in range(gh.other_jobs)]
             jobs.append(gh.job())
-            start = (int(query["page"][0]) - 1) * 100
-            self.answer_json({"jobs": jobs[start : start + 100]})
+            size = int(query["per_page"][0])
+            if size > 70:  # as GitHub answers for a long run's second attempt
+                self.answer(b"", 502)
+                return
+            start = (int(query["page"][0]) - 1) * size
+            self.answer_json({"jobs": jobs[start : start + size]})
         elif url.path == "/repos/o/r/actions/jobs/5":
             self.answer_json(gh.job())
         elif url.path == "/archive":
             # `localhost` is another host name for this server, as the blob store is for GitHub.
             self.answer(b"", 302, [("Location", f"http://localhost:{gh.server_port}/blob")])
+        elif url.path == "/earlier":
+            self.answer(gh.earlier)
+        elif url.path == "/blob" and gh.truncated:
+            gh.truncated -= 1
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(gh.data)))
+            self.end_headers()
+            self.wfile.write(gh.data[:10])
+            self.close_connection = True
         elif url.path == "/blob":
             gh.blob_authorization = self.headers.get("Authorization")
             self.answer(gh.data)
@@ -160,7 +183,7 @@ class AwaitArtifact(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(f"ended in {conclusion}", result.stdout)
 
-    def test_finds_a_failed_producer_on_the_second_page_of_jobs(self):
+    def test_finds_a_failed_producer_on_a_later_page_of_jobs(self):
         result = self.run_script(GitHub(ready_after=0, status="completed", conclusion="failure", other_jobs=120))
         self.assertEqual(result.returncode, 1)
         self.assertIn("ended in failure", result.stdout)
@@ -179,6 +202,21 @@ class AwaitArtifact(unittest.TestCase):
         gh = GitHub(data=archive({"f": b"1"}), list_failures=2, status="completed", conclusion="success")
         result = self.run_script(gh)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_waits_out_a_rate_limit(self):
+        result = self.run_script(GitHub(data=archive({"f": b"1"}), limited=1))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_downloads_again_after_a_truncated_body(self):
+        result = self.run_script(GitHub(data=archive({"f": b"1"}), truncated=1))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.into / "f").read_bytes(), b"1")
+
+    def test_ignores_an_artifact_older_than_the_producers_start(self):
+        gh = GitHub(data=archive({"f": b"new"}), ready_after=3, earlier=archive({"f": b"old"}))
+        result = self.run_script(gh)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.into / "f").read_bytes(), b"new")
 
     def test_rejects_an_archive_whose_digest_differs(self):
         result = self.run_script(GitHub(data=archive({"f": b"1"}), digest="sha256:0"))

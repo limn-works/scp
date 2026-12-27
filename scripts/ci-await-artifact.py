@@ -12,6 +12,10 @@ The script asks for the artifact every 3 s with the ETag of the last answer. Git
 answers 304 while nothing changed, and a 304 does not count against the token's hourly
 request limit.
 
+It takes only an artifact created after job JOB_NAME last started, so when every job of a
+run is run again it waits for the new build instead of taking the first attempt's. A
+producer that a re-run of the failed jobs leaves alone keeps its start time and artifact.
+
 It exits 1 when job JOB_NAME ends in any conclusion but `success`, when that job
 succeeded without uploading the artifact, or after the timeout, so a consumer never
 outlives a failed producer.
@@ -28,6 +32,7 @@ whose token needs `actions: read`. Runs on the standard library alone.
 
 import argparse
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -40,10 +45,22 @@ import urllib.request
 import zipfile
 
 ARTIFACT_POLL_SECONDS = float(os.environ.get("CI_AWAIT_POLL_SECONDS", "3"))
-# The producer's status is read less often than the artifact: it only matters when the
-# producer fails, and finding the job costs a page of the run's job list.
+# Once found, the producer is read less often than the artifact: its status only matters
+# when it fails.
 JOB_POLL_SECONDS = 5 * ARTIFACT_POLL_SECONDS
+# GitHub answered 502 to 80 or more jobs a page on the second attempt of a run with about
+# 130 jobs, and took 4 s for 30.
+JOBS_PER_PAGE = 30
 TRANSIENT_STATUSES = frozenset((429, 500, 502, 503, 504))
+CONNECTION_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException)
+LONGEST_PAUSE_SECONDS = 20 * ARTIFACT_POLL_SECONDS
+
+
+def is_rate_limit(error: urllib.error.HTTPError) -> bool:
+    """Whether a 403 is GitHub's rate limit rather than a permission the token lacks."""
+    return error.code == 403 and (
+        "Retry-After" in error.headers or error.headers.get("X-RateLimit-Remaining") == "0"
+    )
 
 
 class NoCrossHostAuth(urllib.request.HTTPRedirectHandler):
@@ -83,10 +100,13 @@ class Api:
         except urllib.error.HTTPError as error:
             if error.code == 304:
                 return body
+            if is_rate_limit(error):
+                time.sleep(LONGEST_PAUSE_SECONDS)
+                return None
             if error.code in TRANSIENT_STATUSES:
                 return None
             raise SystemExit(f"::error::GET {path} answered {error.code} {error.reason}") from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError):
+        except (*CONNECTION_ERRORS, json.JSONDecodeError):
             return None
 
     def download(self, url: str, digest: str) -> bytes:
@@ -97,7 +117,7 @@ class Api:
             try:
                 with self._open(url) as response:
                     data = response.read()
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            except CONNECTION_ERRORS as error:
                 problem = str(error)
                 continue
             actual = "sha256:" + hashlib.sha256(data).hexdigest()
@@ -107,22 +127,30 @@ class Api:
         raise SystemExit(f"::error::cannot download the artifact: {problem}")
 
 
-def newest_artifact(listing: dict | None, name: str) -> dict | None:
-    """The newest unexpired artifact named exactly `name`."""
-    found = [a for a in (listing or {}).get("artifacts", ()) if a["name"] == name and not a["expired"]]
-    return max(found, key=lambda a: a["id"], default=None)
+def newest_artifact(listing: dict | None, name: str, since: str) -> dict | None:
+    """The newest unexpired artifact named exactly `name` and created at `since` or later.
+
+    Both times are GitHub's `YYYY-MM-DDTHH:MM:SSZ`, which sorts as text. Artifact ids do
+    not follow creation order.
+    """
+    found = [
+        artifact
+        for artifact in (listing or {}).get("artifacts", ())
+        if artifact["name"] == name and not artifact["expired"] and artifact["created_at"] >= since
+    ]
+    return max(found, key=lambda artifact: artifact["created_at"], default=None)
 
 
 def find_job(api: Api, run_path: str, attempt: str, name: str) -> dict | None:
-    """The job named `name` in this attempt of the run."""
+    """The job named `name` in this attempt of the run, or None when no page read holds it."""
     page = 1
     while True:
-        listing = api.get(f"{run_path}/attempts/{attempt}/jobs?per_page=100&page={page}")
+        listing = api.get(f"{run_path}/attempts/{attempt}/jobs?per_page={JOBS_PER_PAGE}&page={page}")
         jobs = (listing or {}).get("jobs", ())
         for job in jobs:
             if job["name"] == name:
                 return job
-        if len(jobs) < 100:
+        if len(jobs) < JOBS_PER_PAGE:
             return None
         page += 1
 
@@ -144,8 +172,7 @@ def unpack(data: bytes, into: pathlib.Path, exact: list[str]) -> tuple[int, int,
             if target.is_file() and target.read_bytes() == content:
                 kept += 1
                 continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content)
+            archive.extract(entry, root)
             written += 1
     if written + kept == 0:
         raise SystemExit("::error::the artifact holds no file")
@@ -163,7 +190,7 @@ def main() -> int:
     parser.add_argument("--producer", required=True)
     parser.add_argument("--into", required=True, type=pathlib.Path)
     parser.add_argument("--exact", action="append", default=[], metavar="SUBDIRECTORY")
-    parser.add_argument("--timeout", type=float, default=1800)
+    parser.add_argument("--timeout", type=float, default=2400)
     arguments = parser.parse_args()
 
     environment = os.environ
@@ -177,7 +204,7 @@ def main() -> int:
     while True:
         # Read before the artifact list: a producer seen as ended uploaded everything it
         # ever will, so an empty list read after that is final.
-        if time.monotonic() >= next_job_poll:
+        if job is None or time.monotonic() >= next_job_poll:
             next_job_poll = time.monotonic() + JOB_POLL_SECONDS
             if job is None:
                 job = find_job(api, run_path, environment.get("GITHUB_RUN_ATTEMPT", "1"), arguments.producer)
@@ -189,7 +216,7 @@ def main() -> int:
             return 1
 
         listing = api.get(f"{run_path}/artifacts?{query}")
-        artifact = newest_artifact(listing, arguments.name)
+        artifact = newest_artifact(listing, arguments.name, job["started_at"]) if job and job["started_at"] else None
         if artifact:
             break
         if ended and listing is not None:

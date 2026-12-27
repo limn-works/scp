@@ -634,6 +634,9 @@ jobs:
               - 'crates/scp-alloc/**'
               - 'crates/scp-ffi/common/**'
               - 'scripts/generate-uniffi-kotlin.sh'
+              # Jobs kotlin-test and bridge-parity-kotlin wait for their bridge
+              # artifact with this script.
+              - 'scripts/ci-await-artifact.py'
               # Both Kotlin binding generators build and run this tool, and
               # scripts/uniffi-bindgen.sh checks the tool's lock against the root
               # Cargo.lock before it builds.
@@ -643,6 +646,9 @@ jobs:
               - '.github/workflows/ci.yml'
             swift:
               - 'bindings/swift/**'
+              # Jobs swift-build-test and bridge-parity-swift wait for their bridge
+              # artifact with this script.
+              - 'scripts/ci-await-artifact.py'
               - 'crates/scp-ffi/uniffi/**'
               # scp-alloc is linked into every shipped artifact (its crate root
               # carries `use scp_alloc as _;`), so a change there changes what
@@ -3815,8 +3821,8 @@ jobs:
   # the others then wait on. A consumer starts only after every job in its `needs` list
   # finishes, so putting both macOS builds in one job makes bridge-parity-swift wait
   # for the whole of it and finish later than it does today. Job xcframework and job
-  # pyo3-module-macos run concurrently instead, and bridge-parity-swift starts when the
-  # slower of the two ends.
+  # pyo3-module-macos run concurrently instead, and bridge-parity-swift waits only for
+  # the slower of the two.
   #
   # WHICH FEATURE SETS ARE THE SAME, read out of the manifests rather than off the
   # command lines, because the four consumers spell one set three ways:
