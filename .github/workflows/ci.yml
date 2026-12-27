@@ -5463,7 +5463,9 @@ jobs:
   # The jars a release publishes and the attributes the scp-kt jar records. No test
   # reads either, so they run beside kotlin-test and not after it.
   kotlin-release-jars:
-    needs: [changes, uniffi-cdylib-linux]
+    # Starts together with uniffi-cdylib-linux and compiles against the last run's
+    # bindings until that job ends, as kotlin-test does.
+    needs: changes
     if: >-
       github.event_name != 'push' &&
       (needs.changes.outputs.python == 'true' ||
@@ -5472,6 +5474,10 @@ jobs:
     name: Kotlin / release jars
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
+      actions: read
     # cache-warm.yml's `gradle` job writes the Gradle home this job restores; its
     # comment says why every Kotlin job shares this key.
     env:
@@ -5502,14 +5508,44 @@ jobs:
       - uses: ./.github/actions/android-sdk
         with:
           packages: platforms;android-35
-      # The artifact root is the workspace (see the upload in uniffi-cdylib-linux), so `.`
-      # restores `target/debug/libscp_ffi_uniffi.so` and the generated `scp.kt` to the
-      # paths the producer wrote them at. A missing artifact fails this step.
-      - name: Download UniFFI cdylib and Kotlin bindings
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      # No entry has the key `none`, so this restores the newest entry job
+      # uniffi-cdylib-linux saved on `main`, whatever its inputs were.
+      - name: Restore the Kotlin bindings of the last run on main
+        id: previous
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          name: uniffi-kotlin-linux
-          path: .
+          path: |
+            target/debug/libscp_ffi_uniffi.so
+            bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal/uniffi/scp/scp.kt
+          key: bridge-artifact-v1-uniffi-cdylib-linux-${{ runner.os }}-${{ runner.arch }}-none
+          restore-keys: bridge-artifact-v1-uniffi-cdylib-linux-${{ runner.os }}-${{ runner.arch }}-
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+        with:
+          cache-read-only: true
+      # A failure here says nothing about this change: the bindings are another
+      # commit's. The next Gradle step builds the jars again, from this run's.
+      - name: Build the jars from the last run's bindings while this run's are built
+        if: steps.previous.outputs.cache-matched-key != ''
+        working-directory: bindings/kotlin
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: >-
+          ./gradlew :scp-kt:javadocJar :scp-kt:sourcesJar
+          :scp-kt-android:javaDocReleaseJar :scp-kt-android:releaseSourcesJar
+          -Pscp.uniffi.prebuiltBindings=true
+          || echo "::notice::this change does not compile against the bindings main last built"
+      # The artifact root is the workspace (see the upload in uniffi-cdylib-linux), so `.`
+      # writes `target/debug/libscp_ffi_uniffi.so` and the generated `scp.kt` to the
+      # paths the producer wrote them at. A missing artifact fails this step.
+      - name: Wait for this run's UniFFI cdylib and Kotlin bindings
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Without this a cdylib the producer left out would load as main's.
+          rm -f target/debug/libscp_ffi_uniffi.so
+          python3 scripts/ci-await-artifact.py --name uniffi-kotlin-linux \
+            --producer "Bridge artifact / UniFFI cdylib + Kotlin bindings (linux)" --into . \
+            --exact bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal/uniffi/scp
       # A download that left either file out or empty fails here, naming the file,
       # rather than as a Gradle compile error or a JNA load error in a later step.
       - name: Assert the downloaded cdylib and bindings are present
@@ -5523,9 +5559,6 @@ jobs:
               exit 1
             fi
           done
-      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
-        with:
-          cache-read-only: true
       # release.yml's publish-maven step builds these four jars, and the Android javadoc
       # jar resolves Dokka 1.4.32 through AGP, which no other task here resolves. Gradle
       # checks every dependency they resolve against gradle/verification-metadata.xml,
