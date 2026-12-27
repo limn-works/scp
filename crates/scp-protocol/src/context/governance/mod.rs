@@ -528,6 +528,11 @@ pub fn verify_vote(
 /// [`in_group::verify_vote_in_group`] builds one. No epoch, leaf or key the
 /// stored vote carries is read.
 ///
+/// A tree-key vote therefore re-verifies only in the process that still
+/// holds its acceptance record. A restarted process, or a member that
+/// received the proposal by sync, holds no record for it and refuses it
+/// with [`GovernanceError::VoteAcceptanceMissing`].
+///
 /// # Errors
 ///
 /// Returns [`GovernanceError::VerificationFailed`] if any vote signature is
