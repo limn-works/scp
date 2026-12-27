@@ -232,9 +232,7 @@ impl PyCapabilityValidation {
 ///
 /// `ucan_mint` and `ucan_delegate` read nothing else from that state, so
 /// without this check they would issue a token for a context whose state this
-/// bridge never registered or already released. `ucan_revoke` runs the same
-/// check before it refuses, so its refusal keeps the order of the other UCAN
-/// entry points.
+/// bridge never registered or already released.
 fn require_revocable_ucan_context(
     bi: &crate::runtime::PyBridgeInstance,
     context_id: &str,
@@ -246,8 +244,9 @@ fn require_revocable_ucan_context(
 /// Reads `context_id`'s role state for a UCAN entry point once its supervisor
 /// actor reports `Active`.
 ///
-/// Each of the five entry points reads the context's capability ceiling or
-/// creator from the supervisor actor (ADR-016 steps 4 and 8), so each first
+/// Each of the four entry points that authorize a caller reads the context's
+/// capability ceiling or creator from the supervisor actor (ADR-016 steps 4
+/// and 8), so each first
 /// asks that actor whether it still serves the context and then reads the role
 /// state. A context the supervisor closed, tombstoned or poisoned, and one no
 /// actor serves, refuse here with `SCP-CTX-2023`. The refusal withholds the
@@ -819,13 +818,13 @@ impl crate::scp::PyScp {
     /// malformed.
     ///
     /// Raises `ContextError` with `SCP-CTX-2023` when the context's supervisor
-    /// actor reports any state other than `Active` or when no actor serves the
-    /// context; the message withholds the lifecycle state.
+    /// actor reports any state other than `Active`, when no actor serves the
+    /// context, or when the actor did not answer; the message withholds the
+    /// answer.
     ///
-    /// Raises `ContextError` with `SCP-CTX-2001` when the supervisor admits the
-    /// context but this bridge holds no state for it.
-    ///
-    /// Otherwise raises `UcanError` with `SCP-PERM-3031`.
+    /// Otherwise raises `UcanError` with `SCP-PERM-3031`, whether or not this
+    /// bridge holds state for the context: the napi and `UniFFI` bridges run the
+    /// same checks in the same order.
     pub fn ucan_revoke(
         &self,
         py: Python<'_>,
@@ -837,8 +836,32 @@ impl crate::scp::PyScp {
         validate::validate_context_id(context_id)?;
         validate::validate_ucan_token(token)?;
         validate::validate_did(revoker_did)?;
-        active_ucan_role_state(py, bi, context_id, "revoke a UCAN in context")?;
-        require_revocable_ucan_context(bi, context_id)?;
+
+        // The supervisor must report `Active`. The refusal withholds every
+        // answer about the context from a caller this call has not
+        // authorized; a suspended bridge and a failed sync-to-async bridge
+        // describe this bridge, not the context, and pass through.
+        let sup = std::sync::Arc::clone(crate::runtime::supervisor(bi)?);
+        let ctx = context_id.to_owned();
+        let state = crate::actor_wait::block_on_released(py, async move {
+            sup.read_context_state_checked(&ctx).await
+        })?;
+        if !matches!(state, Ok(Some(scp_core::context::ContextState::Active))) {
+            tracing::debug!(
+                context_id,
+                ?state,
+                "pre-authorization lifecycle read did not report Active; withholding the \
+                 answer from the caller"
+            );
+            return Err(ScpPyError::ContextError {
+                message: format!(
+                    "cannot revoke a UCAN in context: {}",
+                    scp_ffi_common::CONTEXT_NOT_ACTIVE_WITHHELD
+                ),
+                code: scp_ffi_common::error_codes::CTX_2023.to_owned(),
+            }
+            .into());
+        }
 
         // Stub — see SCP-055
         Err(ScpPyError::UcanError {
@@ -1934,6 +1957,54 @@ mod tests {
                 "the refusal must come from the lifecycle gate: {message}"
             );
             crate::runtime::remove_context(&scp.inner, &ctx_id);
+        });
+    }
+
+    /// A context the supervisor reports `Active` but this bridge holds no
+    /// state for refuses with `UcanError` `SCP-PERM-3031`, the code the napi
+    /// and `UniFFI` bridges return for the same input.
+    #[test]
+    fn ucan_revoke_without_bridge_state_refuses_with_perm_3031() {
+        pyo3::prepare_freethreaded_python();
+        crate::init_runtime().ok();
+        Python::with_gil(|py| {
+            let scp = crate::scp::PyScp::new_in_memory_for_test();
+            let creator = scp
+                .identity_create(py, "in_memory", None)
+                .expect("identity_create should succeed")
+                .did()
+                .to_owned();
+            let params = pyo3::types::PyDict::new(py);
+            params.set_item("ceiling", vec!["messages:read"]).unwrap();
+            params
+                .set_item(
+                    "governance",
+                    crate::runtime::single_admin_governance_for_test(py),
+                )
+                .unwrap();
+            crate::runtime::set_creation_members_for_test(&params).unwrap();
+            params.set_item("memory_scope", "full").unwrap();
+            let context_id = scp
+                .context_create(py, &creator, &params)
+                .expect("context_create should succeed")
+                .context_id()
+                .to_owned();
+            crate::runtime::remove_context(&scp.inner, &context_id);
+            assert!(
+                crate::runtime::with_context(&scp.inner, &context_id, |_| Ok(())).is_err(),
+                "the bridge must hold no state for the context"
+            );
+
+            let err = scp
+                .ucan_revoke(py, &context_id, "aaa.bbb.ccc", &creator)
+                .expect_err("ucan_revoke must refuse");
+            assert!(
+                err.is_instance_of::<crate::error::UcanError>(py)
+                    && err
+                        .to_string()
+                        .contains(scp_ffi_common::error_codes::PERM_3031),
+                "the refusal must be UcanError SCP-PERM-3031, got: {err}"
+            );
         });
     }
 

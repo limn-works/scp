@@ -459,6 +459,25 @@ pub enum MessagingCommand {
         reply: oneshot::Sender<Result<(), ContextError>>,
     },
 
+    /// Install an outlet into the context's registered outlets through
+    /// [`install_registered_outlet_for_test`](crate::context::state::install_registered_outlet_for_test),
+    /// the one installer tests use while no production path adds a registered
+    /// outlet (SCP-342).
+    ///
+    /// Gated behind the `testing` feature — never compiled into production
+    /// builds, never reachable from any FFI bridge.
+    #[cfg(feature = "testing")]
+    TestInstallOutlet {
+        /// Context identifier.
+        context_id: String,
+        /// The registration to install.
+        registration: Box<scp_protocol::context::outlets::OutletRegistrationTerms>,
+        /// Oneshot reply channel. Replies `Ok(())` once the outlet is
+        /// installed, or `Err` if the context is inactive or the enlarged set
+        /// fails a registry check.
+        reply: oneshot::Sender<Result<(), ContextError>>,
+    },
+
     /// Grant a member a capability its context's ceiling contains, through the
     /// ceiling-checked signer-grant writer, bypassing the governance
     /// round-trip — test-only.

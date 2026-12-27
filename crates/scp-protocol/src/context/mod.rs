@@ -444,6 +444,21 @@ pub enum ContextError {
         count: usize,
     },
 
+    /// No outlet can enter the context's registered outlets: a member installs
+    /// an outlet only once it holds a body whose operator signature verifies
+    /// (`05-contexts.md` §5.4 "Registration and its policy"), and no code
+    /// builds the outlet Commit or verifies that signature yet. Proposing or
+    /// executing a `RegisterOutlet` action, and importing or restoring a
+    /// context that carries registered outlets, refuse with this error and
+    /// change no state.
+    // Stub — see SCP-342: each refusal goes once the registry installs only a
+    // `VerifiedOutletRegistration`.
+    #[error(
+        "outlet registration unavailable: no outlet Commit can be built and no operator \
+         signature verified"
+    )]
+    OutletRegistrationUnavailable,
+
     /// A context's genesis parameters have no RFC 8785 form `c`, or bytes
     /// offered as `c` fail its acceptance checks (spec 05 §5.12.3.5).
     #[error("genesis parameters are refused: {0}")]

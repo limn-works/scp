@@ -1177,10 +1177,12 @@ async fn three_field_cell(
 /// `capability_requirements`, `metadata_visibility` and `projection_policy`
 /// as they were. Each action gets the fixture its executor needs (the
 /// ceiling, the roster, the MLS group, the governance model and the state it
-/// acts on, see [`three_field_cell`]), so each of the 31 but two runs its
+/// acts on, see [`three_field_cell`]), so each of the 31 but three runs its
 /// executor to success. `ModifyCeiling` and `SetEconomicPolicy` run their
 /// executor to the `ProposalNotRecorded` refusal, because no code records a
-/// proposal yet (stub, SCP-329).
+/// proposal yet (stub, SCP-329), and `RegisterOutlet` runs its executor to the
+/// `OutletRegistrationUnavailable` refusal, because no code verifies an
+/// operator signature yet (stub, SCP-342).
 #[tokio::test]
 async fn every_governance_action_leaves_the_three_fields_unchanged() {
     use scp_protocol::context::governance::{GovernanceAction, GovernanceProposal, ProposalStatus};
@@ -1198,6 +1200,7 @@ async fn every_governance_action_leaves_the_three_fields_unchanged() {
     let proposer = DID("did:example:admin".to_owned());
     let mut applied = std::collections::BTreeSet::new();
     let mut unrecorded = std::collections::BTreeSet::new();
+    let mut unavailable = std::collections::BTreeSet::new();
     for (byte, action) in (0x40_u8..).zip(actions) {
         let name = action.variant_name();
         let mut cell = three_field_cell(byte, &deps, &action).await;
@@ -1263,12 +1266,15 @@ async fn every_governance_action_leaves_the_three_fields_unchanged() {
             Err(ContextError::ProposalNotRecorded { .. }) => {
                 unrecorded.insert(name);
             }
+            Err(ContextError::OutletRegistrationUnavailable) => {
+                unavailable.insert(name);
+            }
             Err(_) => {}
         }
         assert_eq!(three_fields(&cell), before, "{name} changed a field");
     }
     // Non-vacuity: every variant reached its executor, and every one but the
-    // two the stub refuses applied, so the comparison saw each executor's
+    // three the stubs refuse applied, so the comparison saw each executor's
     // writes.
     assert_eq!(
         unrecorded,
@@ -1276,8 +1282,78 @@ async fn every_governance_action_leaves_the_three_fields_unchanged() {
         "only the two actions SCP-329 records are refused as unrecorded"
     );
     assert_eq!(
+        unavailable,
+        std::collections::BTreeSet::from(["RegisterOutlet"]),
+        "only RegisterOutlet is refused until SCP-342"
+    );
+    assert_eq!(
         applied.len(),
-        actions_count - unrecorded.len(),
+        actions_count - unrecorded.len() - unavailable.len(),
         "every other variant applied; the ones that did: {applied:?}"
     );
+}
+
+/// An approved `RegisterOutlet` dispatched to its executor, on a context whose
+/// ceiling holds `outlet:register` and whose persistence accepts every write,
+/// is refused with `OutletRegistrationUnavailable` (`SCP-OUTLET-6036`) and
+/// leaves `registered_outlets` empty (`05-contexts.md` §5.4 "Registration and
+/// its policy", stub SCP-342).
+#[tokio::test]
+async fn register_outlet_execution_refuses_and_installs_nothing() {
+    use scp_protocol::context::governance::{GovernanceAction, GovernanceProposal, ProposalStatus};
+
+    let action = membership_and_role_actions()
+        .into_iter()
+        .find(|a| matches!(a, GovernanceAction::RegisterOutlet { .. }))
+        .expect("the fixture list holds a RegisterOutlet");
+    let deps = build_deps(Box::new(OkPersistence)).await;
+    let proposer = DID("did:example:admin".to_owned());
+    let byte = 0x7e;
+    let mut cell = three_field_cell(byte, &deps, &action).await;
+    assert!(
+        cell.role_state
+            .ceiling()
+            .contains(&scp_protocol::context::roles::Capability::OutletRegister),
+        "non-vacuity: the ceiling admits the registration, so the refusal is the stub's"
+    );
+    let context_id = ctx_hex(byte);
+    let created_at = 1_700_000_000;
+    let action_bytes = scp_protocol::jcs::to_vec(&action, scp_protocol::jcs::IntegerBound::Exact)
+        .expect("action encodes");
+    let proposal = GovernanceProposal {
+        proposal_id: scp_protocol::context::governance::compute_proposal_id(
+            &context_id,
+            &proposer,
+            &action_bytes,
+            created_at,
+        ),
+        context_id: context_id.clone(),
+        proposer_did: proposer.clone(),
+        action,
+        status: ProposalStatus::Approved,
+        created_at,
+        voting_deadline: created_at + 3_600,
+        approvals: Vec::new(),
+        rejections: Vec::new(),
+        created_at_epoch: None,
+    };
+    let executed = crate::helpers::ExecutedProposal::new(&proposal, &proposer)
+        .expect("the action hashes to its proposal id");
+
+    let err = crate::helpers::dispatch_governance_action(
+        &mut cell,
+        &deps,
+        &context_id,
+        &executed,
+        None,
+        None,
+    )
+    .await
+    .expect_err("an approved RegisterOutlet is refused");
+
+    assert!(
+        matches!(err, ContextError::OutletRegistrationUnavailable),
+        "{err:?}"
+    );
+    assert!(cell.governance().registered_outlets.is_empty());
 }

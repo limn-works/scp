@@ -610,17 +610,18 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
           operator: identity.did,
         }),
       ).rejects.toThrow(/SCP-OUTLET-6036/);
-      const ucan = await napi.ucanMint(ctx, identity.did, ["outlet:call:*"]);
+      // Invocation looks the outlet up before it reads the token, so a
+      // JWT-shaped placeholder reaches the not-registered refusal.
       await expect(
         napi.outletInvoke(
           ctx,
           "outlet-echo",
           JSON.stringify({ input: "x", mode: "y" }),
           identity.did,
-          ucan.encoded,
+          "aaa.bbb.ccc",
         ),
       ).rejects.toThrow(/not registered/);
-      await expect(napi.outletVerify(ctx, "outlet-echo")).rejects.toThrow();
+      await expect(napi.outletVerify(ctx, "outlet-echo")).rejects.toThrow(/SCP-OUTLET-6002/);
     });
 
     test("a definition with read areas, a capability and a two-entry catalog passes validation and refuses with SCP-OUTLET-6036", async () => {
@@ -3257,9 +3258,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     }
 
     // Creates a target (executing) context B owned by `ownerDid`. B's ceiling
-    // carries `governance:propose` + `outlet:register` so the saga outlet can be
-    // registered into B's ACTOR governance state (the saga's Prepare-B reads
-    // the outlet from there).
+    // carries `governance:propose` + `outlet:register`, so a `RegisterOutlet`
+    // proposal passes every check before the runtime's SCP-OUTLET-6036 refusal
+    // (the saga's Prepare-B reads B's registered outlets).
     async function createTargetContext(owner: IdentityHandle): Promise<ContextHandle> {
       return napi.contextCreate(
         owner,
@@ -3278,8 +3279,8 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     // two output properties clear the §9.2.1 specificity floor of 2.
     // `implementation_hash` is a 32-element JSON number array (serde expects a
     // fixed `[u8; 32]`); `reads_context` is the read-area bit set; an absent
-    // aggregate schema is `null`. Registering this into B's actor state via
-    // governance is what the saga's Prepare-B requires.
+    // aggregate schema is `null`. The runtime refuses this proposal with
+    // SCP-OUTLET-6036 until SCP-342.
     function registerOutletActionJson(operatorDid: string): string {
       return JSON.stringify({
         RegisterOutlet: {
@@ -3426,30 +3427,24 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     });
 
     // -----------------------------------------------------------------------
-    // 3. Committed terminal through the addon — result-object marshaling.
+    // 3. No outlet reaches B through the addon.
     //
-    // Establishes the full saga precondition entirely through the addon's
-    // governance surface (no Rust-internal handler hook is reachable from JS):
-    //
-    //   - RegisterOutlet into B's ACTOR governance state (Prepare-B reads it).
-    //   - EstablishOutletInterface (bidirectionally approved) into A (gate 2).
-    //
-    // No outlet handler is registered (the only handler-attach path is
-    // Rust-internal `register_outlet_handler`, not a napi export), so the
-    // supervisor-side executor runs the schema-echo fallback the FFI bridge
-    // builds — the producer captures whatever the executor returns as the
-    // signed `output_jcs`. The committed result object therefore marshals to a
-    // non-empty `sagaId`, a `receipt` Buffer, and an `output` Buffer that
-    // decodes to the echoed JSON.
+    // The only way an SDK could register the saga outlet into B's ACTOR
+    // governance state is a `RegisterOutlet` governance action, and the runtime
+    // refuses that proposal with SCP-OUTLET-6036 until a member can verify the
+    // operator's signature over the outlet (spec 05 §5.4 "Registration and its
+    // policy", SCP-342). With the interface established in A, the saga then
+    // passes the producer's gates and aborts at B's Prepare-B, which finds no
+    // outlet in B's registry (SCP-SAGA-13016).
     // -----------------------------------------------------------------------
-    test("commits via governance-established interface and marshals the result object", async () => {
+    test("a RegisterOutlet proposal refuses with SCP-OUTLET-6036 and the saga aborts at Prepare-B with SCP-SAGA-13016", async () => {
       const owner = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctxA = await createCallerContext(owner);
       const ctxB = await createTargetContext(owner);
 
-      // Register the saga outlet into B's actor governance state (auto-executes
-      // under single_admin). The outlet's operator is the owner DID.
-      await napi.contextGovernancePropose(ctxB, registerOutletActionJson(owner.did), owner.did);
+      await expect(
+        napi.contextGovernancePropose(ctxB, registerOutletActionJson(owner.did), owner.did),
+      ).rejects.toThrow(/SCP-OUTLET-6036/);
 
       // Establish the bidirectionally-approved interface in A (auto-executes
       // under single_admin). The id-form fields compare on the raw 64-hex
@@ -3460,32 +3455,19 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         owner.did,
       );
 
-      const result = await nativeSaga()(
-        ctxA,
-        ctxB,
-        owner.did,
-        OUTLET_ID,
-        JSON.stringify({ a: "x", b: "y" }),
-        NONCE_HEX,
-        nowMsBigInt(),
-        1,
-        undefined,
-      );
-
-      // The `#[napi(object)] NapiSagaResult` round-trips: a non-empty
-      // supervisor-minted saga id and the receipt/output buffers.
-      expect(typeof result.sagaId).toBe("string");
-      expect(result.sagaId.length).toBeGreaterThan(0);
-      expect(result.receipt).toBeInstanceOf(Uint8Array);
-      expect((result.receipt as Uint8Array).length).toBeGreaterThan(0);
-      expect(result.output).toBeInstanceOf(Uint8Array);
-
-      // The committed output decodes to the executor's (echo-fallback) JSON.
-      // Assert the parsed structure, not raw bytes, so a JCS-canonical
-      // encoding still passes: the echo carries the validated input back.
-      const decoded = JSON.parse(new TextDecoder().decode(result.output as Uint8Array));
-      expect(decoded).toBeTruthy();
-      expect(decoded.validated_input).toEqual({ a: "x", b: "y" });
+      await expect(
+        nativeSaga()(
+          ctxA,
+          ctxB,
+          owner.did,
+          OUTLET_ID,
+          JSON.stringify({ a: "x", b: "y" }),
+          NONCE_HEX,
+          nowMsBigInt(),
+          1,
+          undefined,
+        ),
+      ).rejects.toThrow(/SCP-SAGA-13016/);
     });
   });
 

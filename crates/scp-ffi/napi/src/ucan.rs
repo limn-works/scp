@@ -745,9 +745,11 @@ pub(crate) async fn ucan_revoke_on(
     validate_did(&revoker_did).map_err(ScpNapiError::from)?;
 
     // The supervisor must report `Active`, and the refusal withholds the
-    // lifecycle state from a caller this call has not authorized.
+    // lifecycle state from a caller this call has not authorized. The PyO3
+    // and UniFFI bridges run this same lifecycle-only gate before the same
+    // refusal.
     let context_id = handle.context_id();
-    crate::runtime::active_role_state_before_authz(
+    crate::runtime::require_active_context_before_authz(
         bi,
         &context_id,
         "revoke a UCAN in context",
@@ -1288,6 +1290,36 @@ mod tests {
             )
             .await
             .expect("a token whose revocation was refused still validates");
+        }
+
+        /// A context the supervisor reports `Active` but this bridge holds no
+        /// UCAN state for refuses with `SCP-PERM-3031`, the code the `PyO3` and
+        /// `UniFFI` bridges return for the same input.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn ucan_revoke_on_without_bridge_state_refuses_with_perm_3031() {
+            let scp = crate::scp::Scp::new_in_memory_for_test();
+            let bi = std::sync::Arc::clone(&scp.inner);
+            let owner = scp
+                .run_identity_create("in_memory".to_owned(), None)
+                .await
+                .expect("identity_create should succeed");
+            let owner_did = owner.did();
+            let handle = create_revocable_context(&bi, &owner).await;
+            let context_id = handle.context_id();
+            runtime::remove_context(&bi, &context_id);
+            assert!(
+                runtime::with_context(&bi, &context_id, |_| Ok(())).is_err(),
+                "the bridge must hold no state for the context"
+            );
+
+            let err = ucan_revoke_on(&bi, &handle, "aaa.bbb.ccc".to_owned(), owner_did)
+                .await
+                .expect_err("ucan_revoke_on must refuse");
+            let message = format!("{err}");
+            assert!(
+                message.contains(codes::PERM_3031),
+                "the refusal must carry SCP-PERM-3031, got: {message}"
+            );
         }
 
         /// A token that validated before a close is refused after the close

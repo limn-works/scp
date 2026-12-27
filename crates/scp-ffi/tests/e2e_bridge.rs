@@ -740,8 +740,13 @@ fn context_create_establishes_mls_group() {
 // Outlet registration and verification
 // ============================================================================
 
+/// `outlet_register` refuses with `SCP-OUTLET-6036` (SCP-342). `outlet_verify`
+/// then refuses the id that refusal left unregistered with `SCP-OUTLET-6002`,
+/// and, once the test installer puts the outlet in, refuses it with
+/// `SCP-OUTLET-6037`: no executor runs an outlet's vectors yet (SCP-026), so
+/// the bridge reports no verdict instead of one no outlet code produced.
 #[test]
-fn outlet_register_refuses_and_verify_runs_the_installed_vectors() {
+fn outlet_register_refuses_and_verify_refuses_an_absent_then_an_installed_outlet() {
     Python::with_gil(|py| {
         let scp = _scp_core::scp::PyScp::new_in_memory_for_test();
         runtime::init_context_manager_for_test(scp.bridge_instance())
@@ -789,12 +794,16 @@ fn outlet_register_refuses_and_verify_runs_the_installed_vectors() {
         reg.set_item("test_vectors", tv_list).unwrap();
         set_required_outlet_fields(py, &reg);
 
-        // The SDK entry point refuses until SCP-342 builds the outlet Commit,
-        // so the vectors run against terms the test-harness installer put in.
+        // The SDK entry point refuses until SCP-342 builds the outlet Commit.
         let refusal = scp
             .outlet_register(py, &ctx_id, &reg.as_borrowed())
             .expect_err("outlet_register refuses until SCP-342");
         assert!(refusal.to_string().contains("SCP-OUTLET-6036"), "{refusal}");
+        let absent = scp
+            .outlet_verify(py, &ctx_id, "outlet-test_outlet")
+            .expect_err("a refused registration leaves no outlet to verify");
+        assert!(absent.to_string().contains("SCP-OUTLET-6002"), "{absent}");
+
         let outlet_id = _scp_core::outlets::outlet_register_for_test(
             py,
             scp.bridge_instance(),
@@ -802,11 +811,14 @@ fn outlet_register_refuses_and_verify_runs_the_installed_vectors() {
             &reg.as_borrowed(),
         )
         .unwrap();
-        assert!(outlet_id.contains("test_outlet"));
-
-        let result = scp.outlet_verify(py, &ctx_id, &outlet_id).unwrap();
-        assert!(result.passed);
-        assert!(result.failures.is_empty());
+        assert_eq!(outlet_id, "outlet-test_outlet");
+        let unavailable = scp
+            .outlet_verify(py, &ctx_id, &outlet_id)
+            .expect_err("no executor runs an installed outlet's vectors until SCP-026");
+        assert!(
+            unavailable.to_string().contains("SCP-OUTLET-6037"),
+            "{unavailable}"
+        );
     });
 }
 
@@ -1622,9 +1634,12 @@ fn cross_domain_identity_context_outlet_eventlog_provenance() {
         .unwrap();
         assert!(!outlet_id.is_empty());
 
-        // Verify outlet.
-        let vr = scp.outlet_verify(py, &ctx_id, &outlet_id).unwrap();
-        assert!(vr.passed);
+        // Verification refuses until an executor runs the outlet's vectors
+        // (SCP-026).
+        let refusal = scp
+            .outlet_verify(py, &ctx_id, &outlet_id)
+            .expect_err("outlet_verify refuses until SCP-026");
+        assert!(refusal.to_string().contains("SCP-OUTLET-6037"), "{refusal}");
 
         // Append an event and query.
         runtime::with_context(scp.bridge_instance(), &ctx_id, |rt| {
@@ -2663,11 +2678,9 @@ fn establish_xctx_saga_commit_preconditions(
     let outlet_name = "xctx_saga_commit_outlet";
     let outlet_id = format!("outlet-{outlet_name}");
 
-    // Register the saga outlet into B's ACTOR governance state so the saga's
+    // Install the saga outlet into B's ACTOR governance state so the saga's
     // Prepare-B finds it.
-    let register_json = register_outlet_action_json(&outlet_id, outlet_name, &owner);
-    scp.governance_propose(py, &handle_b, &owner, &register_json)
-        .expect("RegisterOutlet must auto-execute under single_admin");
+    install_saga_outlet(bi, &ctx_b, &outlet_id, outlet_name, &owner);
 
     // The executor snapshots the handler from the FFI-side `outlet_handlers`
     // at Commit-B. `register_outlet_handler` requires the outlet to exist in
@@ -2702,48 +2715,59 @@ fn establish_xctx_saga_commit_preconditions(
     (scp, ctx_a, ctx_b, owner, outlet_id)
 }
 
-/// Serializes a `RegisterOutlet` governance action for the saga outlet. The schema
+/// Installs the saga outlet into context `ctx`'s ACTOR governance state through
+/// the supervisor's test installer, the one path that adds a registered outlet
+/// while a `RegisterOutlet` governance action refuses (SCP-342). The schema
 /// mirrors `build_outlet_reg`: 2 input + 2 output properties (clears the §9.2.1
 /// specificity floor of 2), numeric `{sum, ok}` output (so Commit-B's
 /// output-schema validation accepts the handler's response). `implementation_hash`
 /// is a fixed `[u8; 32]`; serde expects a 32-element JSON number array (the
 /// `json!` macro has no array-repeat sugar).
-fn register_outlet_action_json(outlet_id: &str, outlet_name: &str, owner: &str) -> String {
+fn install_saga_outlet(
+    bi: &PyBridgeInstance,
+    ctx: &str,
+    outlet_id: &str,
+    outlet_name: &str,
+    owner: &str,
+) {
     let impl_hash = serde_json::Value::from(vec![0u8; 32]);
-    let register_action = serde_json::json!({
-        "RegisterOutlet": {
-            "registration": {
-                "outlet_id": outlet_id,
-                "name": outlet_name,
-                "description": format!("Outlet: {outlet_name}"),
-                "schema": {
-                    "input_schema": {
-                        "type": "object",
-                        "properties": {
-                            "a": {"type": "string"},
-                            "b": {"type": "string"}
-                        }
-                    },
-                    "output_schema": {
-                        "type": "object",
-                        "properties": {
-                            "sum": {"type": "number"},
-                            "ok": {"type": "number"}
-                        }
-                    }
-                },
-                "implementation_hash": impl_hash,
-                "test_vectors": [],
-                "operator_did": owner,
-                "reads_context": 0,
-                "declared_capabilities": [],
-                "cost": null,
-                "message_catalog": [],
-                "registered_at": 0
+    let registration = serde_json::json!({
+        "outlet_id": outlet_id,
+        "name": outlet_name,
+        "description": format!("Outlet: {outlet_name}"),
+        "schema": {
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "a": {"type": "string"},
+                    "b": {"type": "string"}
+                }
+            },
+            "output_schema": {
+                "type": "object",
+                "properties": {
+                    "sum": {"type": "number"},
+                    "ok": {"type": "number"}
+                }
             }
-        }
+        },
+        "implementation_hash": impl_hash,
+        "test_vectors": [],
+        "operator_did": owner,
+        "reads_context": 0,
+        "declared_capabilities": [],
+        "cost": null,
+        "message_catalog": [],
+        "registered_at": 0
     });
-    serde_json::to_string(&register_action).unwrap()
+    let terms = serde_json::from_value(registration).expect("the saga outlet terms deserialize");
+    let supervisor = runtime::supervisor(bi)
+        .expect("the bridge holds a supervisor")
+        .clone();
+    let install_ctx = ctx.to_owned();
+    test_runtime()
+        .block_on(async move { supervisor.test_install_outlet(&install_ctx, terms).await })
+        .expect("the test installer installs the saga outlet");
 }
 
 /// Serializes the bidirectionally-approved `EstablishOutletInterface` governance
@@ -2948,11 +2972,9 @@ fn establish_xctx_streaming_saga_preconditions(
     let outlet_name = "xctx_streaming_saga_outlet";
     let outlet_id = format!("outlet-{outlet_name}");
 
-    // Register the saga outlet into B's ACTOR governance state (saga Prepare-B
+    // Install the saga outlet into B's ACTOR governance state (saga Prepare-B
     // reads it) AND the FFI-side registry (the executor snapshots the handler).
-    let register_json = register_outlet_action_json(&outlet_id, outlet_name, &owner);
-    scp.governance_propose(py, &handle_b, &owner, &register_json)
-        .expect("RegisterOutlet must auto-execute under single_admin");
+    install_saga_outlet(bi, &ctx_b, &outlet_id, outlet_name, &owner);
     let reg = build_outlet_reg(py, outlet_name, &owner);
     let ffi_outlet_id = _scp_core::outlets::outlet_register_for_test(
         py,

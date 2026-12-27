@@ -18315,6 +18315,43 @@ impl Supervisor {
         })?
     }
 
+    /// Installs `registration` into a context's registered outlets via the
+    /// actor mailbox — test-only.
+    ///
+    /// No production path adds a registered outlet until the outlet Commit and
+    /// the operator-signature check exist (SCP-342), so a test that needs one
+    /// (a cross-context saga's Prepare-B reads them) installs it here, through
+    /// [`install_registered_outlet_for_test`](crate::context::state::install_registered_outlet_for_test).
+    ///
+    /// Gated behind the `testing` feature — never compiled into production
+    /// builds, never reachable from any FFI bridge.
+    ///
+    /// # Errors
+    ///
+    /// - [`ContextError::ContextNotActive`] if the context is inactive.
+    /// - [`ContextError::InvalidState`] if the enlarged set fails a registry
+    ///   check.
+    /// - [`ContextError::TransportFailed`] if the actor reply channel closes.
+    #[cfg(feature = "testing")]
+    pub async fn test_install_outlet(
+        &self,
+        context_id: &str,
+        registration: scp_protocol::context::outlets::OutletRegistrationTerms,
+    ) -> Result<(), ContextError> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let cmd = MessagingCommand::TestInstallOutlet {
+            context_id: context_id.to_owned(),
+            registration: Box::new(registration),
+            reply: tx,
+        };
+        self.dispatch_command(context_id, cmd).await?;
+        bounded_reply_await(rx).await.map_err(|_| {
+            ContextError::TransportFailed(
+                "Supervisor::test_install_outlet — actor reply channel closed".to_owned(),
+            )
+        })?
+    }
+
     /// Answers a §9.16.2 sender-key PULL request on the OWNED actor crypto state
     /// via the actor mailbox — test-only (ADR-049 PR-7 / SCP-CRYPTOMOVE-001).
     ///

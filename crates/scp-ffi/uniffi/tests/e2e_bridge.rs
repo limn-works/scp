@@ -879,11 +879,13 @@ async fn outlet_register_refuses_and_installs_nothing() {
         matches!(&err, ScpError::Outlet { code, .. } if code == "SCP-OUTLET-6036"),
         "the refusal must be ScpError::Outlet SCP-OUTLET-6036, got: {err:?}"
     );
+    let absent = scp
+        .outlet_verify(handle, "outlet-calculator".to_owned())
+        .await
+        .expect_err("a refused registration leaves no outlet to verify");
     assert!(
-        scp.outlet_verify(handle, "outlet-calculator".to_owned())
-            .await
-            .is_err(),
-        "a refused registration leaves no outlet to verify"
+        matches!(&absent, ScpError::Outlet { code, .. } if code == "SCP-OUTLET-6002"),
+        "verify must refuse the unregistered id with SCP-OUTLET-6002, got: {absent:?}"
     );
 }
 

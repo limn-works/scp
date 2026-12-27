@@ -166,17 +166,18 @@ public extension Context {
         return try await scp.outletRegister(handle: handle, definition: definition)
     }
 
-    /// Verifies an outlet against its registered test vectors.
+    /// Refuses to verify an outlet: no executor runs an outlet's test
+    /// vectors until SCP-026.
     ///
     /// Delegates to the UniFFI ``outletVerify`` bridge function.
     ///
     /// - Parameters:
     ///   - outlet: The name of the outlet to verify.
-    ///   - verifyFn: Bridge function override for testing.
-    /// - Returns: A ``OutletVerificationResult`` describing the outcome.
-    /// - Throws: ``ScpError/Outlet(msg:code:)`` if the outlet is not found
-    ///   or verification fails. ``ScpError/Context(msg:code:)`` if the
-    ///   context is not active.
+    /// - Returns: Never, until SCP-026 gives the bridge an executor.
+    /// - Throws: ``ScpError/Outlet(msg:code:)`` with `SCP-OUTLET-6002` for an
+    ///   outlet the context does not hold and `SCP-OUTLET-6037` for a
+    ///   registered one. ``ScpError/Context(msg:code:)`` if the context is
+    ///   not active.
     ///
     /// ## Provenance
     ///

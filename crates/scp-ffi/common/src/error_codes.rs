@@ -1204,6 +1204,12 @@ pub const OUTLET_6035: &str = "SCP-OUTLET-6035";
 /// that `05-contexts.md` §5.4 "Registration and its policy" requires
 /// (SCP-342). Nothing is installed.
 pub const OUTLET_6036: &str = "SCP-OUTLET-6036";
+/// Outlet verification unavailable.
+///
+/// No bridge holds an executor that invokes an outlet with each test vector's
+/// input (SCP-026), so `outlet_verify` reports no pass and no fail for a
+/// registered outlet.
+pub const OUTLET_6037: &str = "SCP-OUTLET-6037";
 
 // -------------------------------------------------------------------------
 // Validation (SCP-VALID- 7000--7999)

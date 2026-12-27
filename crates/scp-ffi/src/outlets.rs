@@ -673,22 +673,25 @@ fn outlet_invoke_impl(
     json_to_py_dict(py, &outcome.output)
 }
 
-/// Verifies an outlet against its registered test vectors.
+/// Refuses to verify an outlet: no executor runs an outlet's test vectors yet.
+///
+/// The call checks its input and the context's lifecycle, refuses an
+/// `outlet_id` the context's registry does not hold, and refuses a registered
+/// one, because a verdict needs an executor that invokes the outlet with each
+/// vector's input and this bridge holds none (SCP-026).
 ///
 /// # Arguments
 ///
 /// * `context_id` — The ID of the context containing the outlet.
 /// * `outlet_id` — The ID of the outlet to verify.
 ///
-/// # Returns
-///
-/// A [`PyOutletVerificationResult`] with the outlet ID, overall pass/fail
-/// status, and any failure messages.
-///
 /// # Errors
 ///
-/// Raises `ContextError` if the context is not connected or the outlet
-/// is not found.
+/// Raises `ValidationError` for a malformed `context_id` or `outlet_id`,
+/// `ContextError` with `SCP-OUTLET-6007` when the supervisor does not report
+/// the context `Active`, `ContextError` with `SCP-OUTLET-6002` for an outlet
+/// the registry does not hold, and otherwise `ContextError` with
+/// `SCP-OUTLET-6037`.
 ///
 /// See ADR-013 §4.
 fn outlet_verify_impl(
@@ -706,48 +709,26 @@ fn outlet_verify_impl(
         "verify outlet in context",
         codes::OUTLET_6007,
     )?;
-    // Look up the context and verify the outlet against its test vectors.
-    // The executor returns the expected output (identity function) since the
-    // bridge layer has no external outlet executor. This verifies the test
-    // vector structure is intact.
-    let result = crate::runtime::with_context(bi, context_id, |rt| {
-        let (verification_result, _event) = scp_core::context::outlets::verify_outlet(
-            &rt.outlet_registry,
-            outlet_id,
-            // Identity executor: returns the expected output for each vector.
-            // This validates the test vector structure; real execution verification
-            // happens when a full executor is connected.
-            |input| {
-                // Look up the outlet to find the matching test vector.
-                if let Some(registration) = rt.outlet_registry.get(outlet_id) {
-                    for vector in &registration.test_vectors {
-                        if vector.input == *input {
-                            return vector.expected_output.clone();
-                        }
-                    }
-                }
-                // If no matching vector found, return null (will fail comparison).
-                serde_json::Value::Null
-            },
-        )
-        .map_err(|e| ScpPyError::context(format!("outlet verification failed: {e}")))?;
-
-        Ok(verification_result)
+    let registered = crate::runtime::with_context(bi, context_id, |rt| {
+        Ok(rt.outlet_registry.get(outlet_id).is_some())
     })?;
-
-    // Convert to PyOutletVerificationResult.
-    let failures: Vec<String> = result
-        .vector_results
-        .iter()
-        .filter(|r| !r.passed)
-        .map(|r| r.description.clone())
-        .collect();
-
-    Ok(PyOutletVerificationResult {
-        outlet_id: result.outlet_id,
-        passed: result.integrity_ok,
-        failures,
-    })
+    if !registered {
+        return Err(ScpPyError::ContextError {
+            message: format!(
+                "outlet verification failed: outlet '{outlet_id}' not found in context '{context_id}'"
+            ),
+            code: codes::OUTLET_6002.to_owned(),
+        }
+        .into());
+    }
+    // Stub — see SCP-026
+    Err(ScpPyError::ContextError {
+        message: format!(
+            "outlet verification unavailable: no executor runs the test vectors of outlet '{outlet_id}'"
+        ),
+        code: codes::OUTLET_6037.to_owned(),
+    }
+    .into())
 }
 
 // ---------------------------------------------------------------------------

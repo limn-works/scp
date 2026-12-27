@@ -35,7 +35,13 @@ except Exception as _exc:
     pytest.skip(skip_reason_if_extension_absent(_exc), allow_module_level=True)
 
 from scp_sdk import SCP, Context
-from scp_sdk.errors import ContextError, ScpError, UcanPermissionError, ValidationError
+from scp_sdk.errors import (
+    ContextError,
+    OutletError,
+    ScpError,
+    UcanPermissionError,
+    ValidationError,
+)
 from scp_sdk.outlets import OutletRegistrationPolicy
 from tests.harness_custody import (
     create_in_memory_identity,
@@ -761,8 +767,8 @@ class TestOutlets:
         )
         # No bridge builds the outlet Commit yet (SCP-342), so a valid
         # registration refuses with SCP-OUTLET-6036 and installs nothing.
-        with pytest.raises(Exception) as refused:
-            scp._native.outlet_register(
+        with pytest.raises(OutletError) as refused:
+            await scp.outlet_register(
                 handle.context_id,
                 {
                     "name": "test_outlet",
@@ -791,10 +797,11 @@ class TestOutlets:
                     },
                 },
             )
-        assert type(refused.value).__name__ == "ContextError"
-        assert "SCP-OUTLET-6036" in str(refused.value)
-        with pytest.raises(Exception):
-            scp._native.outlet_verify(handle.context_id, "outlet-test_outlet")
+        assert refused.value.code == "SCP-OUTLET-6036"
+        # The refusal installed nothing, so verification finds no outlet.
+        with pytest.raises(OutletError) as absent:
+            await scp.outlet_verify(handle.context_id, "outlet-test_outlet")
+        assert absent.value.code == "SCP-OUTLET-6002"
 
     async def test_a_typed_definition_passes_validation_and_refuses_with_outlet_6036(
         self, scp: SCP
@@ -838,10 +845,9 @@ class TestOutlets:
         # The bridge refuses a registration missing any signed term with a
         # validation code before its SCP-OUTLET-6036 refusal (SCP-342), so the
         # refusal code shows the SDK carried every term.
-        with pytest.raises(Exception) as refused:
+        with pytest.raises(OutletError) as refused:
             await scp.outlet_register(handle.context_id, definition)
-        assert type(refused.value).__name__ == "ContextError"
-        assert "SCP-OUTLET-6036" in str(refused.value)
+        assert refused.value.code == "SCP-OUTLET-6036"
 
 
 # ---------------------------------------------------------------------------

@@ -3164,12 +3164,21 @@ export class SCP {
     );
   }
 
+  /**
+   * Runs the lifecycle gate, then rejects: with `SCP-OUTLET-6002` for an outlet
+   * the context does not hold, and with `SCP-OUTLET-6037` for a registered one,
+   * because no executor runs an outlet's test vectors until SCP-026.
+   */
   async outletVerify(context: Context, outletId: string): Promise<unknown> {
     const handle = contextHandle("outletVerify", "context", context);
-    return await (this.#native.outletVerify as (h: unknown, t: string) => Promise<unknown>)(
-      handle,
-      outletId,
-    );
+    try {
+      return await (this.#native.outletVerify as (h: unknown, t: string) => Promise<unknown>)(
+        handle,
+        outletId,
+      );
+    } catch (err) {
+      throw mapBridgeError(err);
+    }
   }
 
   async outletInvokeCrossContext(

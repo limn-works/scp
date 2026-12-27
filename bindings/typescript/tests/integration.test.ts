@@ -1519,19 +1519,20 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
           }),
         ),
       ).rejects.toMatchObject({ code: "SCP-OUTLET-6036" });
-      const ucan = (await scp.ucanMint(ctx, identity.did, ["outlet:call:*"])) as {
-        encoded: string;
-      };
+      // Invocation looks the outlet up before it reads the token, so a
+      // JWT-shaped placeholder reaches the not-registered refusal.
       await expect(
         scp.outletInvoke(
           ctx,
           "outlet-scp-class-echo",
           JSON.stringify({ x: 7, mode: "double" }),
           identity.did,
-          ucan.encoded,
+          "aaa.bbb.ccc",
         ),
       ).rejects.toThrow(/not registered/);
-      await expect(scp.outletVerify(ctx, "outlet-scp-class-echo")).rejects.toThrow();
+      await expect(scp.outletVerify(ctx, "outlet-scp-class-echo")).rejects.toMatchObject({
+        code: "SCP-OUTLET-6002",
+      });
     });
 
     it("a definition carrying test vectors passes validation and refuses with SCP-OUTLET-6036", async () => {

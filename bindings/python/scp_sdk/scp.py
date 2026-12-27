@@ -3402,9 +3402,12 @@ class SCP:
 
     async def outlet_interface_accept(self, context_id: str, interface_json: str) -> Any:
         """Delegate to ``_scp_core.SCP.outlet_interface_accept``."""
-        return await asyncio.to_thread(
-            self._native.outlet_interface_accept, context_id, interface_json
-        )
+        try:
+            return await asyncio.to_thread(
+                self._native.outlet_interface_accept, context_id, interface_json
+            )
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from exc
 
     async def outlet_interface_expose(
         self,
@@ -3414,19 +3417,25 @@ class SCP:
         rate_limit_json: str | None = None,
     ) -> Any:
         """Delegate to ``_scp_core.SCP.outlet_interface_expose``."""
-        return await asyncio.to_thread(
-            self._native.outlet_interface_expose,
-            context_id,
-            outlet_id,
-            target_context_id,
-            rate_limit_json,
-        )
+        try:
+            return await asyncio.to_thread(
+                self._native.outlet_interface_expose,
+                context_id,
+                outlet_id,
+                target_context_id,
+                rate_limit_json,
+            )
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from exc
 
     async def outlet_interface_revoke(self, context_id: str, interface_id_hex: str) -> Any:
         """Delegate to ``_scp_core.SCP.outlet_interface_revoke``."""
-        return await asyncio.to_thread(
-            self._native.outlet_interface_revoke, context_id, interface_id_hex
-        )
+        try:
+            return await asyncio.to_thread(
+                self._native.outlet_interface_revoke, context_id, interface_id_hex
+            )
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from exc
 
     async def outlet_invoke(
         self,
@@ -3485,17 +3494,20 @@ class SCP:
                 f"chain_depth must be an integer in range 0-255, got {chain_depth!r}",
                 code="SCP-VALID-7002",
             )
-        return await asyncio.to_thread(
-            self._native.outlet_invoke_cross_context,
-            source_context_id,
-            target_context_id,
-            outlet_id,
-            input,
-            invoker_did,
-            ucan_token,
-            chain_depth,
-            proof_tokens,
-        )
+        try:
+            return await asyncio.to_thread(
+                self._native.outlet_invoke_cross_context,
+                source_context_id,
+                target_context_id,
+                outlet_id,
+                input,
+                invoker_did,
+                ucan_token,
+                chain_depth,
+                proof_tokens,
+            )
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from exc
 
     async def outlet_invoke_cross_context_saga(
         self,
@@ -3733,20 +3745,29 @@ class SCP:
         (passed through unchanged, e.g. for the bridge-parity harness).
 
         The bridge validates the registration and runs the lifecycle gate and
-        the ``outlet:register`` check, then raises ``ContextError`` with code
-        ``SCP-OUTLET-6036`` and installs nothing: no outlet Commit can be built
-        and no operator signature verified until SCP-342.
+        the ``outlet:register`` check, then raises
+        :class:`~scp_sdk.errors.OutletError` with code ``SCP-OUTLET-6036`` and
+        installs nothing: no outlet Commit can be built and no operator
+        signature verified until SCP-342.
         """
         from scp_sdk.outlets import OutletDefinition
 
         payload = (
             registration.to_dict() if isinstance(registration, OutletDefinition) else registration
         )
-        return await asyncio.to_thread(self._native.outlet_register, context_id, payload)
+        try:
+            return await asyncio.to_thread(self._native.outlet_register, context_id, payload)
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from exc
 
     async def outlet_session_close(self, context_id: str, session_id: str) -> Any:
         """Delegate to ``_scp_core.SCP.outlet_session_close``."""
-        return await asyncio.to_thread(self._native.outlet_session_close, context_id, session_id)
+        try:
+            return await asyncio.to_thread(
+                self._native.outlet_session_close, context_id, session_id
+            )
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from exc
 
     async def outlet_session_create(
         self,
@@ -3771,13 +3792,16 @@ class SCP:
                 f"ttl_seconds must be a non-negative integer or None, got {ttl_seconds!r}",
                 code="SCP-VALID-7002",
             )
-        return await asyncio.to_thread(
-            self._native.outlet_session_create,
-            context_id,
-            outlet_id,
-            source_context_id,
-            ttl_seconds,
-        )
+        try:
+            return await asyncio.to_thread(
+                self._native.outlet_session_create,
+                context_id,
+                outlet_id,
+                source_context_id,
+                ttl_seconds,
+            )
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from exc
 
     async def outlet_session_invoke(
         self,
@@ -3789,19 +3813,31 @@ class SCP:
         proof_tokens: list[str] | None = None,
     ) -> Any:
         """Delegate to ``_scp_core.SCP.outlet_session_invoke``."""
-        return await asyncio.to_thread(
-            self._native.outlet_session_invoke,
-            context_id,
-            session_id,
-            input,
-            invoker_did,
-            ucan_token,
-            proof_tokens,
-        )
+        try:
+            return await asyncio.to_thread(
+                self._native.outlet_session_invoke,
+                context_id,
+                session_id,
+                input,
+                invoker_did,
+                ucan_token,
+                proof_tokens,
+            )
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from exc
 
     async def outlet_verify(self, context_id: str, outlet_id: str) -> Any:
-        """Delegate to ``_scp_core.SCP.outlet_verify``."""
-        return await asyncio.to_thread(self._native.outlet_verify, context_id, outlet_id)
+        """Delegate to ``_scp_core.SCP.outlet_verify``.
+
+        Raises :class:`~scp_sdk.errors.OutletError` with code ``SCP-OUTLET-6002``
+        for an outlet the context does not hold, and with ``SCP-OUTLET-6037``
+        for a registered one: no executor runs an outlet's test vectors until
+        SCP-026.
+        """
+        try:
+            return await asyncio.to_thread(self._native.outlet_verify, context_id, outlet_id)
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from exc
 
     # endregion Outlets
 

@@ -90,6 +90,7 @@ pub fn classify_context_error(e: &ContextError) -> ContextErrorClass<'_> {
         ContextError::MajorityFloorNotMet { .. } => K::Context(codes::CTX_2146),
         ContextError::ProposalNotRecorded { .. } => K::Context(codes::CTX_2009),
         ContextError::GenesisOutletsUnsupported { .. } => K::Context(codes::CTX_2148),
+        ContextError::OutletRegistrationUnavailable => K::Outlet(codes::OUTLET_6036),
         ContextError::GenesisParamsRefused(_) => K::Context(codes::CTX_2149),
         ContextError::PermissionDenied(msg) => K::PermissionDenied(msg),
         ContextError::Outlet(surface) => K::Outlet(&surface.code),
@@ -252,6 +253,11 @@ mod tests {
             ContextErrorClass::Context(code) if code == codes::CTX_2009
         ));
         assert!(has_dedicated_code(&unrecorded));
+        let unavailable = ContextError::OutletRegistrationUnavailable;
+        assert!(matches!(
+            classify_context_error(&unavailable),
+            ContextErrorClass::Outlet(code) if code == codes::OUTLET_6036
+        ));
         let outlets = ContextError::GenesisOutletsUnsupported { count: 1 };
         assert!(matches!(
             classify_context_error(&outlets),
