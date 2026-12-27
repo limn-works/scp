@@ -1389,9 +1389,14 @@ jobs:
   fix-round-check-selftest:
     needs: changes
     if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
-    name: enforcement / fix-round-check runner
+    name: enforcement / fix-round-check runner (${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Each case runs the script's whole gate list, and all of them on one runner took 160 s.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -1433,7 +1438,7 @@ jobs:
           GITHUB_BASE_REF: ${{ github.base_ref }}
           PR_BODY: ${{ github.event.pull_request.body }}
           FIX_ROUND_CHECK_EVIDENCE_DIR: ${{runner.temp}}/fix-round-check-evidence
-        run: bash scripts/tests/fix-round-check/run-tests.sh
+        run: bash scripts/tests/fix-round-check/run-tests.sh --shard ${{ matrix.shard }}/3
       # The suite deletes its working directory on exit, so the runner output a
       # failed case read survives only in the copy the step above writes to
       # FIX_ROUND_CHECK_EVIDENCE_DIR. That directory sits outside the checkout,
@@ -1445,7 +1450,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: fix-round-check-evidence
+          name: fix-round-check-evidence-${{ matrix.shard }}
           path: ${{runner.temp}}/fix-round-check-evidence
           retention-days: 7
 
