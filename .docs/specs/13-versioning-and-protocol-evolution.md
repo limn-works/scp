@@ -241,7 +241,8 @@ Extensions follow the same highest-common model as version negotiation. There is
 | New `ContextMode` | Minor version bump (security implications require version gate); a mode is a genesis field of the context extension, and an SDK that lacks it refuses to join (§13.5.5), so every member of a context runs that mode's rules |
 | Changed field encoding in signed structure | Major version bump + domain separator increment |
 | Removed required field | Major version bump |
-| New encryption algorithm | Major version bump (security-critical) |
+| A replacement MLS suite or HPKE suite | A new row of the suite table and a suite move (§13.8.2). No version bump: the context extension type and its verdict rules stay the same |
+| Any other new encryption algorithm | Major version bump (security-critical) |
 | New MLS proposal type, governance action variant, derived event-log leaf type or Commit class; a new field of the context extension that a verdict reads; or a changed rule that decides whether a member accepts an MLS Commit, a proposal or a leaf, or the state it derives from one (`05-contexts.md` §5.13.3; `07-trust-validation-and-capabilities.md` §7.3.1.1; `09-security-model.md` §9.7.1, §9.7.4.2, and the §9.18 constants they read) | Major version bump with a new context extension type ID |
 
 **The context extension type names the rule set.** Each major version has its own context extension type ID (SCP/1: `0xFF02`, `05-contexts.md` §5.13.3). A group's GroupContext carries that type, and exactly one such type, and its `RequiredCapabilities` lists it. MLS admits no leaf that does not support every GroupContext extension and every required capability (RFC 9420 §7.3 and §11.1), so no implementation of another rule set joins the group. An implementation of several runs the rules of the type the group carries. A Commit's verdict therefore reads group state for its rules, never a version field a sender or a relay declares. `min_protocol_version` (§13.4) stays a floor on features outside Commits.
@@ -260,12 +261,63 @@ The extension registry is maintained as part of the protocol specification. Ther
 
 ## 13.8 Version Transition Procedure
 
+### 13.8.1 A New Major Version
+
 When a new major version is released:
 
 1. **Dual-serve period.** Relays SHOULD serve both the old and new major version paths simultaneously for a transition period. The transition period length is defined in the version's release notes (recommended minimum: 6 months).
 2. **Context migration.** Contexts do not automatically upgrade. A context created under SCP/1.x remains an SCP/1.x context. To use SCP/2.x features, create a new context and migrate members. Context migration tooling (member re-invitation, history reference) is an SDK concern, not a protocol concern.
 3. **Identity continuity.** An identity's service record MAY carry `SCPNode` entries for several major versions (`03-identity.md` §3.10.13), and the identifier does not change across protocol versions.
-4. **No implicit upgrade.** The protocol never silently upgrades a context or connection to a new major version. All major version transitions are explicit — new URL path, new context, new wire format.
+4. **No implicit upgrade.** The protocol never silently upgrades a context or connection to a new major version. A suite move (§13.8.2) is no major version transition. All major version transitions are explicit — new URL path, new context, new wire format.
+
+### 13.8.2 A Replacement Suite
+
+ADR-073, post-quantum cryptography and algorithm replacement, decision 4, has a context change its algorithms without its members founding a new context. A **suite** here is one row of the suite table (`09-security-model.md` §9.5, "The suite table"): an MLS ciphersuite, and the HPKE suite that seals every key of a context running that ciphersuite. A **suite move** replaces a context's MLS group with a new group under a later row. `05-contexts.md` §5.16.8 states its records and checks.
+
+**What a release states.** An SCP release that adds a row gives it two dates in Unix seconds:
+- `move_from`: from this date a running context moves each context it runs to the row's suite;
+- `refuse_from`: from this date a member treats every earlier row as retired, whether or not it saw its context move.
+
+A release sets `move_from` at least 90 days after its own publication, and `refuse_from` at least 90 days after `move_from`, so that members update before a move leaves them behind. A release that answers a published break of the current suite may set both sooner. A later release may change either date. Different releases may therefore hold different dates, so no member's verdict on a chain item reads a date or a clock: a date decides only when a running context starts a move, and what a client does with its own submissions and joins.
+
+**Who starts it.** The running context starts the move. No member proposes it and no vote decides it, because a context whose members do not vote would stay on a broken algorithm. It moves on or after `move_from`, or earlier once it holds a KeyPackage under the new suite for every member leaf.
+
+**What stays the same.** A context keeps its `genesis_hash`, its `context_id`, its members and their roles, its governance state, its operator set, its event log and its chain. The two items of the move take the next two positions of that chain. They carry no event-log leaf, so `log_head_hash` does not change. The new group carries the same context extension type, `0xFF02`, and so the same verdict rules (§13.7.4). Those rules hold the checks of a suite move from the first release on, so a client that knows one suite can still judge a move to a later one.
+
+**What is drawn again.** Every secret that was sealed or agreed under the old suite can be read by a party that recorded it and later breaks that suite. A move draws each of these again and seals it under the new suite:
+
+| Secret | Who draws it, and when |
+|---|---|
+| Every MLS secret of the group | The new group, from KeyPackages under the new suite |
+| Join-time key, and with it the head route | The running context, in the move (`05-contexts.md` §5.16.8) |
+| Storage key | The running context, before the move, under its leaf operator's host wrapping key of the new suite (`05-contexts.md` §5.16.2 item 9) |
+| Sender keys | Each member, before its first message after the move. The move sets `binding_epoch`, so every receiver refuses a message under an older key (`09-security-model.md` §9.16.10) |
+| Access keys | The running context, for each member when it opens the new group and for a returning member at its return (`09-security-model.md` §9.17.2 item 7) |
+| Broadcast keys | Each author, before its first message after the move. A subscriber registers again with a wrapping key of the new suite first (`05-contexts.md` §5.14.3) |
+| Stable wrapping keys (`0xFF01`), host wrapping keys and device wrapping keys | Each owner, when its client first runs a release that carries the new row |
+| Participation seed | The current admin's client, which MUST propose `RotateParticipationKey` when it installs the new group or returns (`07-trust-validation-and-capabilities.md` §7.3.2.1). Until that action executes, the old seed stays in use, and a party that breaks the old suite can sign participation statements with it |
+
+A move does not change the genesis `ContextParams` or the `context_metadata_key` they hold, because `genesis_hash` commits them. A party that breaks the old suite reads both from an invitation it recorded, with the names and rules the genesis `ContextParams` state. It also reads every message it recorded before the move. No later step can take back either.
+
+**A member whose app lacks the new suite.** Before the move it takes part as before, and nothing asks it to act. At the move:
+- its client verifies the first of the two items, learns that the context moved to a suite it does not implement, stops submitting, and reports `SuiteUpdateRequired` with the suite's number to the application. It keeps the history it holds;
+- it stays a member with its role, and holds no leaf in the new group. The move derives no `MemberLeft` leaf, and the member stays a voter where it was one, as a member that is offline does. Governance can still remove it;
+- once it updates, its client asks its running context for a leaf and receives a Welcome, with no invitation and no vote. It reads messages sent from then on. It cannot read a message sent between the move and its return, because no key of the new group reached it.
+
+**How a joiner and a restored device learn of a move.** Neither saw the move, so neither relies on having seen it:
+- the address record, which the operators' host keys sign, names the context's current suite. A joiner refuses a Welcome under an earlier row than the highest-sequence address record it accepted names, and a restored device opens no context link under one;
+- from `refuse_from`, both refuse every suite of an earlier row without reading any record.
+
+Between the two dates, a joiner that reaches only nodes that withhold the newer address record can be given a Welcome to the old group. That takes a threshold of the operators' host keys as well, because the chain entry, the baseline and the address record all carry their signatures.
+
+**From `refuse_from` on.** A client whose clock is at or past `refuse_from` of a row it implements, in a context still on an earlier row:
+- signs, seals and submits nothing under the retired suite, joins no context under it, and mints no KeyPackage under it;
+- still reads the chain up to the head its running context serves, through any move that chain holds, because operators' host keys sign each entry and the retired suite does not. It then closes its link and reports `SuiteRetired`;
+- installs the new group and resumes when the chain it reads holds the move.
+
+A running context may move after `refuse_from`, and a member accepts that move as it accepts one before that date. A context whose host never updates stops there. Its operators can move it to an updated host computer (`05-contexts.md` §5.16.2, "Move"), which then performs the suite move.
+
+**What a suite move does not replace.** A suite move changes the group's leaf signatures, because the MLS ciphersuite names them. It does not change the keys of an identity: an identity's `#active`, root, recovery and host keys change by key events (`09-security-model.md` §9.7.4.2). How SCP retires a signature algorithm that those keys use, when signatures already made under it can no longer be trusted, is open (`00-open-questions.md`, "Retiring an identity signature algorithm").
 
 ## 13.9 Implementation Conformance
 
@@ -280,5 +332,6 @@ An implementation claiming SCP/1.x conformance MUST:
 7. Refuse to join contexts with `min_protocol_version` higher than supported (§13.4).
 8. Report degraded-mode status to the application layer (§13.6.2).
 9. In an MLS context, run the verdict rules of the one context extension type the group's GroupContext carries, and refuse a group that carries none the implementation implements, or more than one (§13.7.4).
+10. Carry the suite table of its release, and refuse a retired suite as §13.8.2 states.
 
 Conformance testing for version handling is part of the SDK conformance suite (§16).

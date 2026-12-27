@@ -48,6 +48,17 @@
         "PQ-014",
         "PQ-015"
       ]
+    },
+    {
+      "id": "gate-pq-move",
+      "name": "Moving a context to a new suite",
+      "priority": "P0",
+      "status": "pending",
+      "stories": [
+        "PQ-016",
+        "PQ-017",
+        "PQ-018"
+      ]
     }
   ],
   "stories": [
@@ -110,12 +121,15 @@
       "gate": "gate-pq-spec",
       "priority": "P1",
       "severity": "major",
-      "status": "pending",
+      "status": "done",
       "files": [
         ".docs/specs/13-versioning-and-protocol-evolution.md",
         ".docs/specs/05-contexts.md",
         ".docs/specs/09-security-model.md",
-        ".docs/adrs/ADR-073-post-quantum-cryptography.md"
+        ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+        ".docs/specs/07-trust-validation-and-capabilities.md",
+        ".docs/specs/00-open-questions.md",
+        ".docs/prds/post-quantum.json"
       ],
       "description": "Step 3 of ADR-073. `13-versioning-and-protocol-evolution.md` §13.8 says that a context never upgrades. Decision 4 has a running context move its MLS group to a new suite by MLS ReInit at a date an SCP release states, and refuse the old suite from a second date. This story writes that into the specs. It changes documents only.",
       "acceptanceCriteria": [
@@ -816,7 +830,7 @@
         "A host assignment encodes in 4,868 bytes and a record signature in 4,828, and a decoder refuses another length: one test each",
         "A `chain_entry` with 8 record signatures encodes in at most 38,732 bytes and a receipt in at most 38,668, asserted at the maximum",
         "Verifying a record signature under a public key whose `key_id` differs from the assignment's `host_key_id`, or that the operator's key state does not list in the `Host` role, is refused: one test each",
-        "The address record signs under `SCP-CONTEXT-ADDRESS-V4:` and carries the 1,665-byte `host_wrap_key`, whose `wrapping_key_id` a reader compares with the assignment before it uses the key",
+        "The address record signs under the separator `05-contexts.md` §5.16.5 gives it and carries the 1,665-byte `host_wrap_key`, whose `wrapping_key_id` a reader compares with the assignment before it uses the key",
         "An operator set of 9 is refused at genesis and at an operator change",
         "The evidence bounds of `09-security-model.md` §9.18.11 hold for the largest proof of each kind, asserted by encoding one",
         "`context_leaf_key` is a 32-byte key id in every record that carries it",
@@ -842,6 +856,185 @@
         {
           "file": ".docs/specs/09-security-model.md",
           "section": "### 9.9.3 Equivocation Detection — Context Chain Proofs"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PQ-016",
+      "title": "Give the first release everything a later suite move needs",
+      "gate": "gate-pq-move",
+      "priority": "P0",
+      "severity": "major",
+      "status": "pending",
+      "files": [
+        "crates/scp-crypto/src/lib.rs",
+        "crates/scp-protocol/src/context/group_context_extension.rs",
+        "crates/scp-protocol/src/context/address_record.rs",
+        "crates/scp-protocol/src/context/genesis.rs",
+        ".docs/specs/25-test-vectors.md",
+        "crates/scp-protocol/src/context/submission.rs",
+        "crates/scp-client/src/context.rs"
+      ],
+      "description": "Everything a client of the first release needs so that a later release can move its contexts to a second suite: the bytes every context writes (`epoch_base` in the `0xFF02` extension, `suite` in the address record and in `Hello`), the suite table, and the reading side of a move for a client that does not implement the new suite. It ships in the first release. Nothing moves yet: `epoch_base` is 0 and the table has one row. File locations are indicators.",
+      "acceptanceCriteria": [
+        "The suite table of `09-security-model.md` §9.5 is one constant, and every place that names the MLS ciphersuite or the HPKE suite of a context reads it: a test adds a second row under the `testing` feature and founds a group under it",
+        "The `0xFF02` extension carries `epoch_base`, 0 at founding, and a member rejects one that omits it, one above 2^53 − 1, and a Commit that changes it: one test each",
+        "A `ContextEpoch` type holds `epoch_base` plus the MLS epoch, and no field `05-contexts.md` §5.13.3 \"Context epoch\" covers is set from an MLS epoch without it: a test runs a context with an `epoch_base` of 1,000 and reads each such field",
+        "The address record signs under `SCP-CONTEXT-ADDRESS-V5:` and carries `suite`, and a reader refuses a record whose suite is an earlier row than one it accepted for that context",
+        "The V2 group ID of `05-contexts.md` §5.16.8 has a vector in `25-test-vectors.md`",
+        "At an `epoch_base` of 1,000, an inner envelope, a retired key's boundary, a sender key's bound epoch and a governance block's additional data all verify under the context epoch and fail under the MLS epoch: one test each",
+        "A client whose table lacks suite `0xFFFF` decodes a ReInit Commit that names it, accepts it when every other check of `05-contexts.md` §5.16.8 passes, submits nothing more, and reports `SuiteUpdateRequired`; it does the same for an address record that names it. The change to OpenMLS this needs is part of this story",
+        "A client rejects a ReInit Commit from a member leaf, one that carries a second proposal, one whose suite its table lists at no later row, and one that differs from the value it recomputes in `version`, `group_id` or any member of the `0xFF02` extension but `join_key_hash`: one test each",
+        "The item kinds 0x06 and 0x12, reason 15 and link mode 0x05 decode, and `Hello` carries `suite`: a vector for each new layout",
+        "A member in the governance state that holds no leaf keeps its key position held, an advance for it needs no capability, and a `RemoveMember` for it carries no Remove and derives `MemberLeft` (`09-security-model.md` §9.7.1, `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6): one test each",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Add the table, the type and the two fields",
+        "Replace the address-record vectors"
+      ],
+      "blockedBy": [
+        "PQ-006",
+        "PQ-015",
+        "RCTX-012",
+        "RCTX-020",
+        "RCTX-032"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.8 Suite Move"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.13.3 Creation"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PQ-017",
+      "title": "Move a running context to a new suite",
+      "gate": "gate-pq-move",
+      "priority": "P1",
+      "severity": "major",
+      "status": "pending",
+      "files": [
+        "crates/scp-mls/src/group.rs",
+        "crates/scp-protocol/src/context/submission.rs",
+        "crates/scp-node/src/lib.rs"
+      ],
+      "description": "The running context's half of `05-contexts.md` §5.16.8: it takes suite packages, writes the ReInit Commit and the opening item in one durable step, and gives a returning member a leaf. OpenMLS 0.10 builds a ReInit proposal and a successor group. Its check that both groups hold the same members is off here, because SCP makes its own check. File locations are indicators.",
+      "acceptanceCriteria": [
+        "A test moves a context of five members between two suites and shows that `context_id`, members, roles, governance state and event log are the same before and after, and that a member then rejects a new object under the old suite",
+        "The running context starts no move before `move_from` while a leaf has no package, starts one before that date when every leaf has one, and starts none while its leaf operator's host wrapping key uses the old KEM: one test each, with an injected clock",
+        "A crash at each point of the durable step resumes to a chain that holds both items or neither, and a restart never appends another item between them",
+        "The new group holds one leaf for each package and none for a member without one, and that member keeps its role and derives no `MemberLeft`",
+        "The move draws a new join-time key, and the storage key was replaced under the new suite before it: a test compares both with the old ones",
+        "A return Commit is refused for an identity that is no member and for one that holds a leaf",
+        "A kind-0x06 submission joins no chain, and is refused with reason 15 for a suite the running context does not implement or that is no later row",
+        "After the opening item the running context holds no secret of the old group except the two secrets §5.16.8 names, and none after its next Commit",
+        "A host move whose move record follows the opening item directly imports and runs on",
+        "A move with no package at all opens a group that holds the context leaf alone, and each member returns to it",
+        "A member that was offline proves a leaf of the old group's last tree and catches up through p + 1 on a link that refuses every submission",
+        "A return removes the identity's leaves that are not current, carries the advances the submission holds, is refused when a leaf of it is current or its re-seat trigger held before the Commit, and is admitted when its own frames record a new `RootRecovery`: one test each",
+        "A member without a leaf that governance removed cannot return",
+        "The running context gives every member a new access key at the move",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Take suite packages on the context link",
+        "Write the two items in one step",
+        "Author return Commits"
+      ],
+      "blockedBy": [
+        "PQ-016",
+        "PQ-007",
+        "RCTX-016",
+        "RCTX-019",
+        "RCTX-020",
+        "RCTX-021",
+        "RCTX-022",
+        "RCTX-018",
+        "RCTX-023",
+        "RCTX-050"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.8 Suite Move"
+        },
+        {
+          "file": ".docs/specs/13-versioning-and-protocol-evolution.md",
+          "section": "### 13.8.2 A Replacement Suite"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PQ-018",
+      "title": "Follow a suite move in the member client",
+      "gate": "gate-pq-move",
+      "priority": "P1",
+      "severity": "major",
+      "status": "pending",
+      "files": [
+        "crates/scp-client/src/client.rs",
+        "crates/scp-client/src/context.rs"
+      ],
+      "description": "The member's half of `05-contexts.md` §5.16.8 and `13-versioning-and-protocol-evolution.md` §13.8.2. File locations are indicators.",
+      "acceptanceCriteria": [
+        "The client sends one suite package per leaf and context once its release holds a later row, and again when the package expires",
+        "The client rejects an opening item that fails each of the five checks of `05-contexts.md` §5.16.8 \"What a member checks\": one test each",
+        "A client without the new suite reports `SuiteUpdateRequired`, submits nothing more, and returns through a mode-0x05 link after it gains the suite: a test drives it through both states and shows that its role did not change",
+        "No verdict on a chain item reads a date: a test runs two clients with different `move_from` and `refuse_from` values over one chain and shows equal verdicts",
+        "At `refuse_from` the client submits nothing under the old suite, reads its backlog, reports `SuiteRetired`, and resumes when the chain holds the move",
+        "After a move the client rotates its sender key before it sends, signs its pending proposals and votes again, posts to the new head route, and reads the old one until `MAX_BLOB_TTL` has passed",
+        "A joiner refuses a Welcome under an earlier suite than the address record names, and any retired suite",
+        "A member rejects a return Commit that fails each of the five conditions of `05-contexts.md` §5.16.8 \"Return\": one test each",
+        "The client deletes the old group's epoch secrets when it merges the ReInit Commit and its last resumption PSK when it installs the new group, returns or its last package expires, keeps a sent package's private keys until the package expires or the group is installed, and reports `SuiteMoveOmitted` when it sent a package and finds no leaf of its own",
+        "The admin's client proposes `RotateParticipationKey` after it installs the new group, and each device mints a wrapping key of the new suite when it first runs the release",
+        "A broadcast subscriber registers again under the new suite and reads the first content sent after the move",
+        "An owner whose `#active` key was stolen, and whose thief returned first, gets the refusal, reports it, and takes the leaf back with a `KeyState` frame",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Send suite packages",
+        "Verify and install the new group",
+        "Return after an update",
+        "Apply the two dates to submissions and joins"
+      ],
+      "blockedBy": [
+        "PQ-017",
+        "RCTX-032",
+        "RCTX-035",
+        "RCTX-051",
+        "RCTX-031",
+        "RCTX-033",
+        "RCTX-037",
+        "RCTX-052"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.8 Suite Move"
+        },
+        {
+          "file": ".docs/specs/13-versioning-and-protocol-evolution.md",
+          "section": "### 13.8.2 A Replacement Suite"
         }
       ],
       "details": {}
