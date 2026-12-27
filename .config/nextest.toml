@@ -1,5 +1,12 @@
 # cargo-nextest configuration.
 
+# Every `cargo nextest run` in CI passes no `--profile`, so it runs this profile.
+# A run starts every selected test and lists every failure, in place of
+# nextest's default of starting no new test after the first failure. CI is the
+# first place a new test runs, so one failing test must not hide the rest.
+[profile.default]
+fail-fast = false
+
 [test-groups]
 # The exit tests of scp-sqlite-pools each run up to eight child processes of
 # their test binary at once, and several children wait out the fence's grace
