@@ -15,10 +15,65 @@ use crate::context::answer::Receipt;
 use crate::context::baseline::{BaselineFields, BaselineHashForm};
 use crate::context::chain::{ChainEntry, ChainEntryFields, RecordSig};
 use crate::context::evidence::{DropEvidence, FoundingEvidenceFields};
+use crate::context::first_seen::FirstSeenSet;
 use crate::context::founding_region::{FoundingRegionInput, founding_region_fields};
 use crate::context::submission::SubmissionKind;
 use crate::context::test_fixtures::{TestOperator, fixture, signed_genesis, two_operators};
 use crate::test_kel::{TestResult, key};
+
+/// A member's first-seen set that holds no record.
+const NO_RECORDS: &FirstSeenSet = &FirstSeenSet::new();
+
+/// Records in `set` the first-seen mark of each of `sigs` over `record`
+/// that verifies under `states` and whose host key is uncompromised there,
+/// as a member does that verifies the record at first sight.
+fn record_first_seen(
+    set: &mut FirstSeenSet,
+    record: &dyn SignedRecord,
+    sigs: &[ReceivedRecordSig],
+    states: &OperatorStates,
+) -> TestResult {
+    for sig in sigs {
+        let state = states.get(&sig.operator).ok_or("no state for a signer")?;
+        if let Some(mark) = sig.verify_log_anchored(record, state)?.first_seen_mark() {
+            set.record(mark);
+        }
+    }
+    Ok(())
+}
+
+/// The first-seen set of a member that verified, under `states`, every
+/// signature of the proof's records that `seen` selects, in the order
+/// e1, e2 or receipt, entry.
+fn first_seen_of(
+    evidence: &Evidence,
+    states: &OperatorStates,
+    seen: [bool; 2],
+) -> TestResult<FirstSeenSet> {
+    let mut set = FirstSeenSet::new();
+    match evidence {
+        Evidence::Equivocation(equivocation) => {
+            for (bytes, take) in [equivocation.e1(), equivocation.e2()].into_iter().zip(seen) {
+                let entry = read_chain_entry(bytes)?;
+                if take {
+                    record_first_seen(&mut set, &entry, entry.signatures(), states)?;
+                }
+            }
+        }
+        Evidence::Drop(drop) => {
+            let entry = read_chain_entry(drop.e())?;
+            let receipt = read_receipt(entry.fields().genesis_hash, drop.r())?;
+            if seen[0] {
+                record_first_seen(&mut set, &receipt, receipt.signatures(), states)?;
+            }
+            if seen[1] {
+                record_first_seen(&mut set, &entry, entry.signatures(), states)?;
+            }
+        }
+        _ => return Err("a proof has two records".into()),
+    }
+    Ok(set)
+}
 
 /// Two operators at threshold 2 in one context.
 struct Ctx {
@@ -164,7 +219,7 @@ impl Ctx {
     fn check<'a>(
         &'a self,
         states: &'a OperatorStates,
-        first_seen: FirstSeenRecords<'a>,
+        first_seen: &'a FirstSeenSet,
     ) -> EvidenceCheck<'a> {
         EvidenceCheck {
             genesis: &self.genesis,
@@ -177,7 +232,7 @@ impl Ctx {
 
     fn verify(&self, evidence: &Evidence) -> Result<VerifiedEvidence, Box<dyn std::error::Error>> {
         let states = self.states()?;
-        Ok(evidence.verify(self.check(&states, FirstSeenRecords::default()))?)
+        Ok(evidence.verify(self.check(&states, NO_RECORDS))?)
     }
 
     fn both_named(&self) -> Vec<Identifier> {
@@ -222,7 +277,7 @@ fn drop_proof_rejects_matching_item_hash() -> TestResult {
 /// The kind error of verifying `evidence`, or the other result.
 fn verify_error(c: &Ctx, evidence: &Evidence) -> TestResult<EvidenceVerifyError> {
     let states = c.states()?;
-    match evidence.verify(c.check(&states, FirstSeenRecords::default())) {
+    match evidence.verify(c.check(&states, NO_RECORDS)) {
         Ok(_) => Err("the evidence verified".into()),
         Err(error) => Ok(error),
     }
@@ -581,12 +636,14 @@ fn proof_assignment_under_later_compromised_active_verifies() -> TestResult {
 }
 
 /// A signing host key the operator's log marks `Compromised` counts toward
-/// the threshold and names no operator outside first-seen; inside the
-/// member's first-seen record it names its operator.
+/// the threshold and names no operator outside first-seen; with the
+/// member's first-seen records of its signatures, made by verifying them
+/// before the mark, it names its operator.
 #[test]
 fn proof_signing_host_key_compromised_names_no_operator() -> TestResult {
     let mut c = ctx()?;
     let proofs = [c.equivocation()?, c.drop_proof()?];
+    let before = c.states()?;
     let host = c.ops[0].host.0;
     c.ops[0].id = c.ops[0]
         .id
@@ -594,24 +651,26 @@ fn proof_signing_host_key_compromised_names_no_operator() -> TestResult {
         .drop_host(host, KeyCondition::Compromised)?;
     let states = c.states()?;
     for evidence in &proofs {
-        let outside = evidence.verify(c.check(&states, FirstSeenRecords::default()))?;
+        let outside = evidence.verify(c.check(&states, NO_RECORDS))?;
         assert_eq!(outside.named(), [c.ops[1].operator()].as_slice());
-        let digests = record_digests(evidence)?;
-        let inside = evidence.verify(c.check(&states, FirstSeenRecords::new(&digests)))?;
+        let seen = first_seen_of(evidence, &before, [true, true])?;
+        assert_eq!(seen.len(), 4);
+        let inside = evidence.verify(c.check(&states, &seen))?;
         assert_eq!(inside.named(), c.both_named().as_slice());
     }
     Ok(())
 }
 
-/// Each of a proof's two records is read under the member's first-seen
-/// standing for that record alone: with the first operator's host key
-/// marked `Compromised`, a member that holds only one record first-seen
-/// attributes on that record only, so the operator is named on neither
-/// proof; holding both, it is named.
+/// Each record signature of a proof is read under the member's first-seen
+/// record of that signature alone: with the first operator's host key
+/// marked `Compromised`, a member that first saw only one record's
+/// signatures attributes on that record only, so the operator is named on
+/// neither proof; having seen both, it is named.
 #[test]
 fn proof_records_read_under_their_own_first_seen_standing() -> TestResult {
     let mut c = ctx()?;
     let proofs = [c.equivocation()?, c.drop_proof()?];
+    let before = c.states()?;
     let host = c.ops[0].host.0;
     c.ops[0].id = c.ops[0]
         .id
@@ -619,14 +678,67 @@ fn proof_records_read_under_their_own_first_seen_standing() -> TestResult {
         .drop_host(host, KeyCondition::Compromised)?;
     let states = c.states()?;
     for evidence in &proofs {
-        let digests = record_digests(evidence)?;
-        for one in &digests {
-            let only = [*one];
-            let verified = evidence.verify(c.check(&states, FirstSeenRecords::new(&only)))?;
+        for seen in [[true, false], [false, true]] {
+            let only = first_seen_of(evidence, &before, seen)?;
+            let verified = evidence.verify(c.check(&states, &only))?;
             assert_eq!(verified.named(), [c.ops[1].operator()].as_slice());
         }
-        let both = evidence.verify(c.check(&states, FirstSeenRecords::new(&digests)))?;
-        assert_eq!(both.named(), c.both_named().as_slice());
+        let both = first_seen_of(evidence, &before, [true, true])?;
+        let verified = evidence.verify(c.check(&states, &both))?;
+        assert_eq!(verified.named(), c.both_named().as_slice());
+    }
+    Ok(())
+}
+
+/// First-seen belongs to a signature, never to its record
+/// (`09-security-model.md` §9.7.1): a member first saw an equivocation's
+/// and a drop's two records carrying the second operator's signature only.
+/// A holder of the first operator's host key, which its log then marks
+/// `Compromised`, appends that operator's signature to each record, which
+/// leaves every `record_digest` unchanged. The appended signatures count
+/// toward the threshold and name no one, and the second operator's
+/// first-seen signatures still name it.
+#[test]
+fn proof_signature_appended_to_first_seen_records_names_no_operator() -> TestResult {
+    let mut c = ctx()?;
+    let s = c.submission(SubmissionKind::ApplicationMessage, Vec::new())?;
+    let hash: [u8; 32] = Sha256::digest(&s).into();
+    let one = [(1, c.ops[1].host.0)];
+    let cases = [
+        (
+            Evidence::equivocation(
+                c.entry("equivocation a", 9, &one)?,
+                c.entry("equivocation b", 9, &one)?,
+                c.assignments()?,
+            )?,
+            c.equivocation()?,
+        ),
+        (
+            Evidence::Drop(DropEvidence::new(
+                c.receipt(9, hash, &one)?,
+                c.entry("drop item", 9, &one)?,
+                s.clone(),
+                c.assignments()?,
+            )?),
+            c.drop_of(s, hash)?,
+        ),
+    ];
+    let before = c.states()?;
+    let seen: Vec<FirstSeenSet> = cases
+        .iter()
+        .map(|(first, _)| first_seen_of(first, &before, [true, true]))
+        .collect::<TestResult<_>>()?;
+    let host = c.ops[0].host.0;
+    c.ops[0].id = c.ops[0]
+        .id
+        .clone()
+        .drop_host(host, KeyCondition::Compromised)?;
+    let states = c.states()?;
+    for ((first, appended), seen) in cases.iter().zip(&seen) {
+        assert_eq!(seen.len(), 2);
+        assert_eq!(record_digests(first)?, record_digests(appended)?);
+        let verified = appended.verify(c.check(&states, seen))?;
+        assert_eq!(verified.named(), [c.ops[1].operator()].as_slice());
     }
     Ok(())
 }
@@ -848,7 +960,7 @@ impl Founding {
         held: &HeldGenesis,
         states: &OperatorStates,
     ) -> Result<VerifiedEvidence, EvidenceVerifyError> {
-        self.verify_seen(evidence, held, states, FirstSeenRecords::default())
+        self.verify_seen(evidence, held, states, NO_RECORDS)
     }
 
     fn verify_seen(
@@ -856,7 +968,7 @@ impl Founding {
         evidence: &Evidence,
         held: &HeldGenesis,
         states: &OperatorStates,
-        first_seen: FirstSeenRecords<'_>,
+        first_seen: &FirstSeenSet,
     ) -> Result<VerifiedEvidence, EvidenceVerifyError> {
         evidence.verify(EvidenceCheck {
             genesis: held,
@@ -1207,19 +1319,72 @@ fn founding_genesis_checks_refuse() -> TestResult {
         f.verify_under(&honest, &f.held, &states),
         Err(EvidenceVerifyError::Genesis(_))
     ));
-    // A member that recorded `g` first-seen before the mark still reads `g`
-    // as passing check 4, so the evidence verifies and names both.
-    let recorded_g = [f.genesis_hash];
+    // A member that verified `g`'s signatures at first sight, before the
+    // mark, still reads `g` as passing check 4, so the evidence verifies
+    // and names both.
+    let before = [f.ops[0].state()?, f.ops[1].state()?];
+    let mut seen_g = FirstSeenSet::new();
+    for mark in f
+        .genesis
+        .clone()
+        .verify(GenesisCheck {
+            operator_states: &before,
+            first_seen: NO_RECORDS,
+            pair: PairCheck::NotAPair,
+        })?
+        .first_seen_marks()
+    {
+        seen_g.record(*mark);
+    }
+    assert_eq!(seen_g.len(), 2);
     assert_eq!(
-        f.verify_seen(
-            &honest,
-            &f.held,
-            &states,
-            FirstSeenRecords::new(&recorded_g)
-        )?
-        .named(),
+        f.verify_seen(&honest, &f.held, &states, &seen_g)?.named(),
         f.both_named().as_slice()
     );
 
+    Ok(())
+}
+
+/// A member first saw a misconduct baseline signed by the second operator
+/// only. A holder of the first operator's host key, which its log then
+/// marks `Compromised`, appends that operator's signature, which leaves
+/// the `baseline_digest` unchanged: the appended signature names no one,
+/// and the second operator's first-seen signature still names it. A member
+/// that first saw both signatures names both.
+#[test]
+fn founding_signature_appended_to_first_seen_baseline_names_no_operator() -> TestResult {
+    let f = founding(1)?;
+    let off = f.hashes_with(&[(2, b"{}")]);
+    let before = f.states()?;
+    let seen_of = |signers: &[usize]| -> TestResult<FirstSeenSet> {
+        let bh = read_baseline_hash(&f.bh(2, &off, signers)?)?;
+        let mut set = FirstSeenSet::new();
+        record_first_seen(
+            &mut set,
+            &bh.record(f.genesis_hash),
+            bh.signatures(),
+            &before,
+        )?;
+        Ok(set)
+    };
+    let (second_only, both) = (seen_of(&[1])?, seen_of(&[0, 1])?);
+    assert_eq!((second_only.len(), both.len()), (1, 2));
+    let evidence = f.first(f.bh(2, &off, &[0, 1])?)?;
+    let mut ops = f.ops.clone();
+    let host = ops[0].host.0;
+    ops[0].id = ops[0]
+        .id
+        .clone()
+        .drop_host(host, KeyCondition::Compromised)?;
+    let states = OperatorStates::new(vec![ops[0].state()?, ops[1].state()?])?;
+    assert_eq!(
+        f.verify_seen(&evidence, &f.held, &states, &second_only)?
+            .named(),
+        [f.ops[1].operator()].as_slice()
+    );
+    assert_eq!(
+        f.verify_seen(&evidence, &f.held, &states, &both)?.named(),
+        f.both_named().as_slice()
+    );
     Ok(())
 }

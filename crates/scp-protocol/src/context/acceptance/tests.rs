@@ -159,6 +159,10 @@ fn threshold_of_counted_operators_accepted() -> TestResult {
         &[c.ops[0].operator(), c.ops[1].operator()]
     );
     assert_eq!(accepted.record_digest(), &receipt.record_digest());
+    // Each counted signature's mark binds its own signer: two marks.
+    let marks = accepted.first_seen_marks();
+    assert_eq!(marks.len(), 2);
+    assert_ne!(marks[0], marks[1]);
     let record = c.carrying()?;
     let current = c.current()?;
     let accepted = accept(
@@ -574,6 +578,30 @@ fn operator_states_keyed_by_own_identifier() -> TestResult {
 // "Acceptance", "Attribution")
 // ---------------------------------------------------------------------------
 
+/// A member's first-seen set that holds no record.
+const NO_RECORDS: &FirstSeenSet = &FirstSeenSet::new();
+
+/// The first-seen set of a member that verified each of `sigs` over
+/// `record` under `states` at first sight: the mark of every signature
+/// that verifies there under an uncompromised host key.
+fn seen(
+    record: &dyn SignedRecord,
+    sigs: &[ReceivedRecordSig],
+    states: &OperatorStates,
+) -> FirstSeenSet {
+    let mut set = FirstSeenSet::new();
+    for sig in sigs {
+        if let Some(mark) = states
+            .get(&sig.operator)
+            .and_then(|state| sig.verify_log_anchored(record, state).ok())
+            .and_then(|verified| verified.first_seen_mark())
+        {
+            set.record(mark);
+        }
+    }
+    set
+}
+
 /// `accept_record`'s log-anchored arm for `record` under `in_force` and
 /// `states`.
 fn anchored(
@@ -582,7 +610,7 @@ fn anchored(
     sigs: &[ReceivedRecordSig],
     in_force: &[AssignmentInForce],
     states: &OperatorStates,
-    first_seen: FirstSeen,
+    first_seen: &FirstSeenSet,
 ) -> Result<AcceptedRecord, AcceptanceError> {
     accept_record(
         record,
@@ -614,24 +642,10 @@ fn anchored_below_threshold_refused() -> TestResult {
     let states = c.states()?;
     both_counted(
         &c,
-        &anchored(
-            &c,
-            &receipt,
-            &sigs,
-            &in_force,
-            &states,
-            FirstSeen::Unrecorded,
-        )?,
+        &anchored(&c, &receipt, &sigs, &in_force, &states, NO_RECORDS)?,
     );
     assert_eq!(
-        anchored(
-            &c,
-            &receipt,
-            &sigs[..1],
-            &in_force,
-            &states,
-            FirstSeen::Unrecorded
-        ),
+        anchored(&c, &receipt, &sigs[..1], &in_force, &states, NO_RECORDS),
         Err(ONE_OF_TWO)
     );
     Ok(())
@@ -650,7 +664,7 @@ fn anchored_signature_passed_twice_counts_once() -> TestResult {
             &[sigs[0], sigs[0]],
             &in_force,
             &c.states()?,
-            FirstSeen::Unrecorded
+            NO_RECORDS
         ),
         Err(ONE_OF_TWO)
     );
@@ -677,14 +691,7 @@ fn anchored_operator_outside_set_not_counted() -> TestResult {
         third.sign(&receipt, third.id.head)?,
     ];
     assert_eq!(
-        anchored(
-            &c,
-            &receipt,
-            &sigs,
-            &in_force,
-            &states,
-            FirstSeen::Unrecorded
-        ),
+        anchored(&c, &receipt, &sigs, &in_force, &states, NO_RECORDS),
         Err(ONE_OF_TWO)
     );
     Ok(())
@@ -698,14 +705,7 @@ fn anchored_head_not_on_log_not_counted() -> TestResult {
     let mut sigs = c.sigs(&receipt)?;
     sigs[1] = c.ops[1].sign(&receipt, fixture("a head on no log"))?;
     assert_eq!(
-        anchored(
-            &c,
-            &receipt,
-            &sigs,
-            &in_force,
-            &c.states()?,
-            FirstSeen::Unrecorded
-        ),
+        anchored(&c, &receipt, &sigs, &in_force, &c.states()?, NO_RECORDS),
         Err(ONE_OF_TWO)
     );
     Ok(())
@@ -725,27 +725,13 @@ fn anchored_host_key_not_current_at_head_not_counted() -> TestResult {
     let mut sigs = c.sigs(&receipt)?;
     sigs[0] = c.ops[0].sign(&receipt, before)?;
     assert_eq!(
-        anchored(
-            &c,
-            &receipt,
-            &sigs,
-            &in_force,
-            &states,
-            FirstSeen::Unrecorded
-        ),
+        anchored(&c, &receipt, &sigs, &in_force, &states, NO_RECORDS),
         Err(ONE_OF_TWO)
     );
     sigs[0] = c.ops[0].sign(&receipt, c.ops[0].id.head)?;
     both_counted(
         &c,
-        &anchored(
-            &c,
-            &receipt,
-            &sigs,
-            &in_force,
-            &states,
-            FirstSeen::Unrecorded,
-        )?,
+        &anchored(&c, &receipt, &sigs, &in_force, &states, NO_RECORDS)?,
     );
     Ok(())
 }
@@ -783,7 +769,7 @@ fn anchored_active_key_as_host_key_not_counted() -> TestResult {
             &sigs,
             &in_force,
             &c.states()?,
-            FirstSeen::Recorded
+            &seen(&receipt, &sigs, &c.states()?)
         ),
         Err(ONE_OF_TWO)
     );
@@ -804,14 +790,7 @@ fn anchored_host_key_not_named_by_in_force_assignment_not_counted() -> TestResul
             .encode(),
     )?;
     assert_eq!(
-        anchored(
-            &c,
-            &receipt,
-            &sigs,
-            &in_force,
-            &c.states()?,
-            FirstSeen::Unrecorded
-        ),
+        anchored(&c, &receipt, &sigs, &in_force, &c.states()?, NO_RECORDS),
         Err(ONE_OF_TWO)
     );
     Ok(())
@@ -829,47 +808,48 @@ fn anchored_counts_after_later_host_key_rotation() -> TestResult {
     c.ops[0].id = c.ops[0].id.clone().rotate_host(old, 0x1e, 0x1f)?;
     both_counted(
         &c,
-        &anchored(
-            &c,
-            &receipt,
-            &sigs,
-            &in_force,
-            &c.states()?,
-            FirstSeen::Unrecorded,
-        )?,
+        &anchored(&c, &receipt, &sigs, &in_force, &c.states()?, NO_RECORDS)?,
     );
     Ok(())
 }
 
 /// The signing host key marked `Compromised` after the signature counts
-/// inside the member's first-seen record only.
+/// only for a member that holds its first-seen record of that signature,
+/// the mark its own acceptance before the mark returned. A first-seen
+/// record of the other operator's signature on the same record admits no
+/// signature appended under the compromised key, whose `record_digest`
+/// the appended signature leaves unchanged.
 #[test]
 fn anchored_compromised_host_key_counts_only_first_seen() -> TestResult {
     let mut c = ctx()?;
     let receipt = c.receipt()?;
     let in_force = c.in_force(10)?;
     let sigs = c.sigs(&receipt)?;
+    let before = c.states()?;
+    let accepted = anchored(&c, &receipt, &sigs, &in_force, &before, NO_RECORDS)?;
+    let mut both = FirstSeenSet::new();
+    for mark in accepted.first_seen_marks() {
+        both.record(*mark);
+    }
+    assert_eq!(both.len(), 2);
+    let second_only = seen(&receipt, &sigs[1..], &before);
+    assert_eq!(second_only.len(), 1);
     let host = c.ops[0].host.0;
     c.ops[0].id = c.ops[0]
         .id
         .clone()
         .drop_host(host, KeyCondition::Compromised)?;
     let states = c.states()?;
-    assert_eq!(
-        anchored(
-            &c,
-            &receipt,
-            &sigs,
-            &in_force,
-            &states,
-            FirstSeen::Unrecorded
-        ),
-        Err(ONE_OF_TWO)
-    );
-    both_counted(
-        &c,
-        &anchored(&c, &receipt, &sigs, &in_force, &states, FirstSeen::Recorded)?,
-    );
+    for first_seen in [NO_RECORDS, &second_only] {
+        assert_eq!(
+            anchored(&c, &receipt, &sigs, &in_force, &states, first_seen),
+            Err(ONE_OF_TWO)
+        );
+    }
+    let accepted = anchored(&c, &receipt, &sigs, &in_force, &states, &both)?;
+    both_counted(&c, &accepted);
+    // The compromised key's signature earns no new mark.
+    assert_eq!(accepted.first_seen_marks().len(), 1);
     Ok(())
 }
 
@@ -889,14 +869,7 @@ fn anchored_void_assignment_stays_in_force() -> TestResult {
     );
     both_counted(
         &c,
-        &anchored(
-            &c,
-            &receipt,
-            &sigs,
-            &in_force,
-            &states,
-            FirstSeen::Unrecorded,
-        )?,
+        &anchored(&c, &receipt, &sigs, &in_force, &states, NO_RECORDS)?,
     );
     Ok(())
 }
@@ -915,14 +888,7 @@ fn anchored_other_context_refused() -> TestResult {
         previous_hash: fixture("acceptance previous"),
     })?)?;
     assert_eq!(
-        anchored(
-            &c,
-            &other,
-            &c.sigs(&other)?,
-            &in_force,
-            &states,
-            FirstSeen::Unrecorded
-        ),
+        anchored(&c, &other, &c.sigs(&other)?, &in_force, &states, NO_RECORDS),
         Err(AcceptanceError::ContextMismatch)
     );
     let other_genesis = fixture("another genesis");
@@ -941,7 +907,7 @@ fn anchored_other_context_refused() -> TestResult {
             &c.sigs(&receipt)?,
             &foreign,
             &states,
-            FirstSeen::Unrecorded
+            NO_RECORDS
         ),
         Err(AcceptanceError::ContextMismatch)
     );
@@ -960,7 +926,7 @@ fn anchored_position_mismatch_refused() -> TestResult {
             &c.sigs(&receipt)?,
             &in_force,
             &c.states()?,
-            FirstSeen::Unrecorded
+            NO_RECORDS
         ),
         Err(AcceptanceError::PositionMismatch)
     );
@@ -981,7 +947,7 @@ fn anchored_carried_rule_refused() -> TestResult {
             &c.sigs(&record)?,
             &in_force,
             &c.states()?,
-            FirstSeen::Recorded
+            &seen(&record, &c.sigs(&record)?, &c.states()?)
         ),
         Err(AcceptanceError::RuleMismatch)
     );
@@ -1012,14 +978,7 @@ fn live_arm_calls_accept_live() -> TestResult {
     assert_eq!(through_record, accept_live(&receipt, &sigs, live));
     both_counted(
         &c,
-        &anchored(
-            &c,
-            &receipt,
-            &sigs,
-            &in_force,
-            &states,
-            FirstSeen::Unrecorded,
-        )?,
+        &anchored(&c, &receipt, &sigs, &in_force, &states, NO_RECORDS)?,
     );
     Ok(())
 }

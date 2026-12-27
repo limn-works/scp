@@ -19,6 +19,7 @@ use crate::context::chain::{
     item_hash,
 };
 use crate::context::context_record::ContextRecord;
+use crate::context::first_seen::FirstSeenSet;
 use crate::context::founding_region::{
     FoundingRegionError, FoundingRegionInput, founding_region_fields,
 };
@@ -42,43 +43,14 @@ pub struct EvidenceCheck<'a> {
     pub operator_set: &'a OperatorSet,
     /// The member's adopted key state of each signer.
     pub operator_states: &'a OperatorStates,
-    /// The member's first-seen records, one standing per artifact
-    /// (`09-security-model.md` §9.7.1, §9.9.3): each record of the evidence
-    /// is read under the member's record of that record alone.
-    pub first_seen: FirstSeenRecords<'a>,
+    /// The member's first-seen records, one per signature
+    /// (`09-security-model.md` §9.7.1, §9.9.3): each record signature of
+    /// the evidence, and each signature of `g`, is read under the member's
+    /// record of that signature alone, never of the record carrying it.
+    pub first_seen: &'a FirstSeenSet,
     /// The standing pair founding evidence's `g` is checked against
     /// (`05-contexts.md` §5.16.6 check 4); proofs do not read it.
     pub pair: PairCheck<'a>,
-}
-
-/// The artifacts a member holds first-seen records of
-/// (`09-security-model.md` §9.7.1, log-anchored class).
-///
-/// Each is named by digest: a chain entry, receipt or baseline hash form by its `record_digest`, a
-/// genesis record by its `genesis_hash`. Every artifact it does not name is
-/// [`FirstSeen::Unrecorded`]; no value of this type stands for a whole
-/// evidence, so each record of one is read under its own standing.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct FirstSeenRecords<'a> {
-    digests: &'a [[u8; 32]],
-}
-
-impl<'a> FirstSeenRecords<'a> {
-    /// The records named by `digests`.
-    #[must_use]
-    pub const fn new(digests: &'a [[u8; 32]]) -> Self {
-        Self { digests }
-    }
-
-    /// The member's standing for the artifact named by `digest`.
-    #[must_use]
-    pub fn standing(&self, digest: &[u8; 32]) -> FirstSeen {
-        if self.digests.contains(digest) {
-            FirstSeen::Recorded
-        } else {
-            FirstSeen::Unrecorded
-        }
-    }
 }
 
 /// Evidence that verified, with the operators it names.
@@ -325,7 +297,6 @@ impl<'c> Counter<'c> {
     }
 
     fn count(&mut self, record: &dyn SignedRecord, sigs: &[ReceivedRecordSig]) -> Counted {
-        let first_seen = self.check.first_seen.standing(&record.record_digest());
         let mut counted = Vec::new();
         for sig in sigs {
             if !self.operators.contains(&sig.operator) {
@@ -347,8 +318,9 @@ impl<'c> Counter<'c> {
                 continue;
             };
             self.used[at] = true;
-            let attributes = first_seen == FirstSeen::Recorded
-                || verified.standing() == HostKeyStanding::Uncompromised;
+            let attributes = verified.standing() == HostKeyStanding::Uncompromised
+                || self.check.first_seen.standing(&verified.first_seen_key())
+                    == FirstSeen::Recorded;
             counted.push((sig.operator, attributes));
         }
         counted
@@ -518,7 +490,7 @@ fn verify_founding(
         .clone()
         .verify(GenesisCheck {
             operator_states: &states,
-            first_seen: check.first_seen.standing(&genesis.genesis_hash()),
+            first_seen: check.first_seen,
             pair: check.pair,
         })
         .map_err(EvidenceVerifyError::Genesis)?;

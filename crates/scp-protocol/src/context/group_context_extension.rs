@@ -616,7 +616,7 @@ impl ScpContextExtension {
 fn ceiling_hash(ceiling: &CapabilityCeiling) -> Result<[u8; 32], ScpContextBindingError> {
     let bytes = ceiling
         .rfc8785_form()
-        .map_err(ScpContextBindingError::SerializationFailed)?;
+        .map_err(|error| ScpContextBindingError::SerializationFailed(error.to_string()))?;
     Ok(Sha256::digest(&bytes).into())
 }
 
@@ -974,6 +974,36 @@ mod tests {
         let expected: [u8; 32] = Sha256::digest(br#"["messages:read","messages:write"]"#).into();
 
         assert_eq!(ext.ceiling_hash, expected);
+    }
+
+    /// A ceiling whose `Custom` entry names a built-in has no
+    /// `ceiling_hash`: building the extension is refused with the binding's
+    /// serialization refusal, beside the built-in and alone.
+    #[test]
+    fn ceiling_hash_refuses_custom_sharing_a_built_in_name() {
+        let gov = governance();
+        for cap in [
+            ceiling(&[
+                Capability::MessagesRead,
+                Capability::Custom("messages:read".to_owned()),
+            ]),
+            ceiling(&[Capability::Custom("messages:read".to_owned())]),
+        ] {
+            let built = ScpContextExtension::for_root(ScpContextGenesis {
+                context_id: "ctx:r".to_owned(),
+                creator_did: creator(),
+                creation_timestamp_secs: TEST_T0,
+                mode: ContextMode::Encrypted,
+                governance: &gov,
+                ceiling_policy: CeilingPolicy::Immutable,
+                ceiling: &cap,
+                key_positions: &KeyPositions::default(),
+            });
+            assert!(matches!(
+                built,
+                Err(ScpContextBindingError::SerializationFailed(_))
+            ));
+        }
     }
 
     #[test]

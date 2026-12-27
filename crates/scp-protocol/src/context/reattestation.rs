@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use super::acceptance::OperatorStates;
 use super::chain::{ChainItem, HostKeyStanding, ReceivedChainEntry, item_hash};
 use super::context_record::ContextRecord;
+use super::first_seen::{FirstSeenMark, FirstSeenSet};
 use super::genesis::{MAX_OPERATORS, OperatorSet, ReaderGenesis};
 use super::head_route::ReattestPost;
 use super::host_assignment::{AssignmentInForce, HostAssignment};
@@ -129,9 +130,9 @@ pub struct ReattestCheck<'a> {
     pub operator_set: &'a OperatorSet,
     /// The verifier's adopted key state of each operator.
     pub operator_states: &'a OperatorStates,
-    /// Whether the verifier holds its first-seen record for the
-    /// re-attestation (`09-security-model.md` §9.7.1).
-    pub first_seen: FirstSeen,
+    /// The verifier's first-seen records (`09-security-model.md` §9.7.1),
+    /// read for each entry by the digest its signature covers.
+    pub first_seen: &'a FirstSeenSet,
 }
 
 /// A head re-attestation that counts, for one context.
@@ -141,6 +142,7 @@ pub struct CountedReattestation {
     position: u64,
     entry_digest: [u8; 32],
     counted: Vec<Identifier>,
+    marks: Vec<FirstSeenMark>,
 }
 
 /// The entries a counted head re-attestation covers.
@@ -341,6 +343,7 @@ impl HeadReattestation {
     pub fn verify(&self, check: ReattestCheck<'_>) -> Result<CountedReattestation, ReattestError> {
         check_order(&self.sigs)?;
         let mut counted: Vec<Identifier> = Vec::new();
+        let mut marks: Vec<FirstSeenMark> = Vec::new();
         for sig in &self.sigs {
             if !check.operator_set.operators().contains(&sig.operator) {
                 continue;
@@ -349,13 +352,16 @@ impl HeadReattestation {
                 continue;
             };
             match signing_key(check.genesis, self.position, &self.entry_digest, sig, state) {
-                Some(HostKeyStanding::Uncompromised) => counted.push(sig.operator),
-                Some(HostKeyStanding::Compromised { .. })
-                    if check.first_seen == FirstSeen::Recorded =>
+                Some((HostKeyStanding::Uncompromised, digest)) => {
+                    counted.push(sig.operator);
+                    marks.push(FirstSeenMark::verified(digest));
+                }
+                Some((HostKeyStanding::Compromised { .. }, digest))
+                    if check.first_seen.standing(&digest) == FirstSeen::Recorded =>
                 {
                     counted.push(sig.operator);
                 }
-                Some(HostKeyStanding::Compromised { .. }) | None => {}
+                Some((HostKeyStanding::Compromised { .. }, _)) | None => {}
             }
         }
         // `counted` holds at most `MAX_OPERATORS` distinct operators.
@@ -372,6 +378,7 @@ impl HeadReattestation {
             position: self.position,
             entry_digest: self.entry_digest,
             counted,
+            marks,
         })
     }
 }
@@ -393,6 +400,17 @@ impl CountedReattestation {
     #[must_use]
     pub fn counted(&self) -> &[Identifier] {
         &self.counted
+    }
+
+    /// The first-seen mark of each counted entry whose key its operator's
+    /// log does not list `Compromised` (`09-security-model.md` §9.7.1): the
+    /// entry's `head_reattest_digest`, which binds the context, the
+    /// re-attested entry, the operator and its `key_state_head`. A member
+    /// that verifies the re-attestation at first sight records these in
+    /// its [`FirstSeenSet`].
+    #[must_use]
+    pub fn first_seen_marks(&self) -> &[FirstSeenMark] {
+        &self.marks
     }
 
     /// The entries of `entries` the re-attestation covers: they hold
@@ -442,7 +460,7 @@ impl CountedReattestation {
 
 /// The standing of the `#active` key that `sig` verifies under at its
 /// `key_state_head` over the re-attestation of (`position`,
-/// `entry_digest`), or `None` when the head is not on the log, the log
+/// `entry_digest`), with the digest it verified, or `None` when the head is not on the log, the log
 /// lists no one `#active` key there, or the signature does not verify.
 fn signing_key(
     genesis: &HeldGenesis,
@@ -450,7 +468,7 @@ fn signing_key(
     entry_digest: &[u8; 32],
     sig: &ReattestSig,
     state: &ResolvedState,
-) -> Option<HostKeyStanding> {
+) -> Option<(HostKeyStanding, [u8; 32])> {
     let (key, standing) = match active_at(state, &sig.operator, &sig.key_state_head).ok()? {
         AnchoredKey::Uncompromised(key) => (key, HostKeyStanding::Uncompromised),
         AnchoredKey::Compromised { key, from } => (key, HostKeyStanding::Compromised { from }),
@@ -463,7 +481,7 @@ fn signing_key(
         &sig.key_state_head,
     );
     verify_prehash_strict(&key, &digest, &sig.signature).ok()?;
-    Some(standing)
+    Some((standing, digest))
 }
 
 /// Entries in strictly ascending byte order of operators.

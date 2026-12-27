@@ -17,12 +17,18 @@
 //! I2: no decoded evidence panics the verifier (§9.9.3, "Two proofs" and
 //! the founding checks) under two fixed key states of two test identities,
 //! in Vector 101's context, whose genesis hash every seed names, with no
-//! first-seen record and with one of the genesis record. Evidence
-//! that verifies keeps its tag and its `evidence_hash`, and names operators
-//! of the operator set only, in ascending byte order, each once.
+//! first-seen record: a first-seen record is a mark the member's own
+//! verifier returned, which no input bytes stand for. Evidence that
+//! verifies keeps its tag and its `evidence_hash`, and names operators of
+//! the operator set only, in ascending byte order, each once.
+//!
+//! I3: the input read as a member's stored first-seen set either is refused
+//! or re-encodes to exactly the input (the marks are in strictly ascending
+//! order, so the form is canonical).
 
 use libfuzzer_sys::fuzz_target;
-use scp_protocol::context::evidence::{Evidence, EvidenceCheck, FirstSeenRecords};
+use scp_protocol::context::evidence::{Evidence, EvidenceCheck};
+use scp_protocol::context::first_seen::FirstSeenSet;
 use scp_protocol::context::genesis::{OperatorSet, PairCheck};
 use scp_protocol::context::{HeldGenesis, OperatorStates};
 use scp_protocol::test_kel::incept;
@@ -62,31 +68,29 @@ fn verify(evidence: &Evidence) {
             return;
         };
         let held = HeldGenesis::for_testing(GENESIS_HASH);
-        let recorded = [GENESIS_HASH];
-        for first_seen in [
-            FirstSeenRecords::default(),
-            FirstSeenRecords::new(&recorded),
-        ] {
-            let Ok(verified) = evidence.verify(EvidenceCheck {
-                genesis: &held,
-                operator_set: set,
-                operator_states: states,
-                first_seen,
-                pair: PairCheck::NotAPair,
-            }) else {
-                continue;
-            };
-            assert_eq!(verified.tag(), evidence.tag());
-            assert_eq!(verified.evidence_hash(), &evidence.hash().unwrap());
-            assert_eq!(verified.genesis_hash(), &GENESIS_HASH);
-            let named = verified.named();
-            assert!(named.windows(2).all(|w| w[0].as_bytes() < w[1].as_bytes()));
-            assert!(named.iter().all(|id| set.operators().contains(id)));
-        }
+        let first_seen = FirstSeenSet::new();
+        let Ok(verified) = evidence.verify(EvidenceCheck {
+            genesis: &held,
+            operator_set: set,
+            operator_states: states,
+            first_seen: &first_seen,
+            pair: PairCheck::NotAPair,
+        }) else {
+            return;
+        };
+        assert_eq!(verified.tag(), evidence.tag());
+        assert_eq!(verified.evidence_hash(), &evidence.hash().unwrap());
+        assert_eq!(verified.genesis_hash(), &GENESIS_HASH);
+        let named = verified.named();
+        assert!(named.windows(2).all(|w| w[0].as_bytes() < w[1].as_bytes()));
+        assert!(named.iter().all(|id| set.operators().contains(id)));
     });
 }
 
 fuzz_target!(|data: &[u8]| {
+    if let Ok(set) = FirstSeenSet::decode_own_store(data) {
+        assert_eq!(set.encode(), data);
+    }
     if let Ok(evidence) = Evidence::decode(data) {
         assert_eq!(evidence.encode().unwrap(), data);
         assert_eq!(evidence.tag() as u8, data[0]);

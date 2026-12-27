@@ -42,6 +42,9 @@ fn ctx() -> TestResult<Ctx> {
 /// The re-attested position of most tests, and its entry's digest.
 const POSITION: u64 = 5;
 
+/// A verifier's first-seen set that holds no record.
+const NO_RECORDS: &FirstSeenSet = &FirstSeenSet::new();
+
 impl Ctx {
     fn states(&self) -> TestResult<OperatorStates> {
         Ok(OperatorStates::new(vec![
@@ -109,10 +112,20 @@ impl Ctx {
         )
     }
 
+    /// The first-seen set of a verifier that counted `reattestation` at
+    /// first sight under the current states: the marks the count returned.
+    fn seen(&self, reattestation: &HeadReattestation) -> TestResult<FirstSeenSet> {
+        let mut set = FirstSeenSet::new();
+        for mark in self.verify(reattestation, NO_RECORDS)??.first_seen_marks() {
+            set.record(*mark);
+        }
+        Ok(set)
+    }
+
     fn verify(
         &self,
         reattestation: &HeadReattestation,
-        first_seen: FirstSeen,
+        first_seen: &FirstSeenSet,
     ) -> TestResult<Result<CountedReattestation, ReattestError>> {
         let states = self.states()?;
         Ok(reattestation.verify(ReattestCheck {
@@ -225,7 +238,7 @@ fn reattestation_of_host_change_by_active_threshold_counted() -> TestResult {
         fixture("reattestation prior entry"),
     )?;
     let reattestation = c.both(POSITION, entry.entry_digest())?;
-    let counted = c.verify(&reattestation, FirstSeen::Unrecorded)??;
+    let counted = c.verify(&reattestation, NO_RECORDS)??;
     assert_eq!(
         counted.counted(),
         &[c.ops[0].operator(), c.ops[1].operator()]
@@ -242,7 +255,7 @@ fn reattestation_below_threshold_refused() -> TestResult {
     let reattestation = c.assemble(POSITION, digest, &[c.post(0, POSITION, digest)?])?;
     assert_eq!(reattestation.sigs().len(), 1);
     assert_eq!(
-        c.verify(&reattestation, FirstSeen::Recorded)?,
+        c.verify(&reattestation, &c.seen(&c.both(POSITION, digest)?)?)?,
         Err(ONE_OF_TWO)
     );
     Ok(())
@@ -256,7 +269,7 @@ fn reattestation_two_entries_of_one_operator_refused() -> TestResult {
     let sig = as_sig(&c.post(0, POSITION, digest)?);
     let twice = raw(POSITION, digest, vec![sig, sig]);
     assert_eq!(
-        c.verify(&twice, FirstSeen::Recorded)?,
+        c.verify(&twice, &c.seen(&c.both(POSITION, digest)?)?)?,
         Err(ReattestError::RepeatedOperator)
     );
     assert_eq!(
@@ -284,32 +297,33 @@ fn reattestation_one_failing_entry_rest_counted() -> TestResult {
         digest,
         vec![bad, as_sig(&c.post(1, POSITION, digest)?)],
     );
-    let counted = c.verify(&reattestation, FirstSeen::Unrecorded)??;
+    let counted = c.verify(&reattestation, NO_RECORDS)??;
     assert_eq!(counted.counted(), &[c.ops[1].operator()]);
     Ok(())
 }
 
 /// An `#active` key its operator later drops `Compromised` counts only
-/// inside the verifier's first-seen record.
+/// for a verifier that holds its first-seen record of that entry, the mark
+/// its own count before the mark returned. The marks of one
+/// re-attestation admit no entry of another under the same key.
 #[test]
 fn reattestation_under_later_compromised_active_refused_outside_first_seen() -> TestResult {
     let mut c = ctx()?;
     let digest = fixture("reattested entry");
     let reattestation = c.both(POSITION, digest)?;
+    let other = c.both(POSITION, fixture("another reattested entry"))?;
+    let seen = c.seen(&reattestation)?;
+    assert_eq!(seen.len(), 2);
     c.ops[0].id = c.ops[0]
         .id
         .clone()
         .rotate_dropping(0x1d, KeyCondition::Compromised)?;
-    assert_eq!(
-        c.verify(&reattestation, FirstSeen::Unrecorded)?,
-        Err(ONE_OF_TWO)
-    );
-    assert_eq!(
-        c.verify(&reattestation, FirstSeen::Recorded)??
-            .counted()
-            .len(),
-        2
-    );
+    assert_eq!(c.verify(&reattestation, NO_RECORDS)?, Err(ONE_OF_TWO));
+    let counted = c.verify(&reattestation, &seen)??;
+    assert_eq!(counted.counted().len(), 2);
+    // The compromised key's entry earns no new mark.
+    assert_eq!(counted.first_seen_marks().len(), 1);
+    assert_eq!(c.verify(&other, &seen)?, Err(ONE_OF_TWO));
     Ok(())
 }
 
@@ -331,7 +345,7 @@ fn reattestation_under_host_key_refused() -> TestResult {
         vec![as_sig(&under_host), as_sig(&c.post(1, POSITION, digest)?)],
     );
     assert_eq!(
-        c.verify(&reattestation, FirstSeen::Recorded)?,
+        c.verify(&reattestation, &c.seen(&c.both(POSITION, digest)?)?)?,
         Err(ONE_OF_TWO)
     );
     Ok(())
@@ -351,7 +365,7 @@ fn covered_entry_under_later_compromised_key_accepted() -> TestResult {
     let in_force = c.in_force(4, 1)?;
     let last = entries.last().ok_or("no entries")?;
     let reattestation = c.both(POSITION, last.entry_digest())?;
-    let counted = c.verify(&reattestation, FirstSeen::Unrecorded)??;
+    let counted = c.verify(&reattestation, NO_RECORDS)??;
     let host = c.ops[0].host.0;
     c.ops[0].id = c.ops[0]
         .id
@@ -369,7 +383,7 @@ fn covered_entry_under_later_compromised_key_accepted() -> TestResult {
                 operator_set: &c.set,
                 in_force: &in_force,
                 operator_states: &states,
-                first_seen: FirstSeen::Unrecorded,
+                first_seen: NO_RECORDS,
             }),
         ),
         Err(AcceptanceError::BelowThreshold {
@@ -377,10 +391,7 @@ fn covered_entry_under_later_compromised_key_accepted() -> TestResult {
             threshold: 2
         })
     );
-    assert_eq!(
-        c.verify(&reattestation, FirstSeen::Unrecorded)?,
-        Err(ONE_OF_TWO)
-    );
+    assert_eq!(c.verify(&reattestation, NO_RECORDS)?, Err(ONE_OF_TWO));
     let covered = counted.covers(&entries)?;
     for entry in &entries {
         assert!(covered.covers_entry(entry.fields().position, &entry.entry_digest()));
@@ -397,10 +408,7 @@ fn covered_entries_refuse_another_entry_at_a_covered_position() -> TestResult {
     let c = ctx()?;
     let entries = c.chain(3, POSITION)?;
     let last = entries.last().ok_or("no entries")?;
-    let counted = c.verify(
-        &c.both(POSITION, last.entry_digest())?,
-        FirstSeen::Unrecorded,
-    )??;
+    let counted = c.verify(&c.both(POSITION, last.entry_digest())?, NO_RECORDS)??;
     let covered = counted.covers(&entries)?;
     let other = c.entry(
         4,
@@ -427,10 +435,7 @@ fn uncovered_entry_under_compromised_key_refused() -> TestResult {
         .clone()
         .drop_host(host, KeyCondition::Compromised)?;
     let states = c.states()?;
-    let counted = c.verify(
-        &c.both(POSITION, entries[2].entry_digest())?,
-        FirstSeen::Unrecorded,
-    )??;
+    let counted = c.verify(&c.both(POSITION, entries[2].entry_digest())?, NO_RECORDS)??;
     assert_eq!(counted.covers(&entries), Err(ReattestError::EndsElsewhere));
     let covered = counted.covers(&entries[..3])?;
     assert!(covered.covers_entry(POSITION, &entries[2].entry_digest()));
@@ -445,7 +450,7 @@ fn uncovered_entry_under_compromised_key_refused() -> TestResult {
                 operator_set: &c.set,
                 in_force: &in_force,
                 operator_states: &states,
-                first_seen: FirstSeen::Unrecorded,
+                first_seen: NO_RECORDS,
             }),
         ),
         Err(AcceptanceError::BelowThreshold {
@@ -493,7 +498,7 @@ fn head_reattestation_rejects_unsorted_operators() -> TestResult {
     assert_eq!(
         c.verify(
             &raw(POSITION, fixture("reattested entry"), sigs),
-            FirstSeen::Recorded
+            &c.seen(&reattestation)?
         )?,
         Err(ReattestError::OutOfOrder)
     );
@@ -543,10 +548,7 @@ fn head_reattestation_over_max_operators_rejected() -> TestResult {
 fn covers_rejects_unlinked_entry() -> TestResult {
     let c = ctx()?;
     let mut entries = c.chain(3, POSITION)?;
-    let counted = c.verify(
-        &c.both(POSITION, entries[2].entry_digest())?,
-        FirstSeen::Unrecorded,
-    )??;
+    let counted = c.verify(&c.both(POSITION, entries[2].entry_digest())?, NO_RECORDS)??;
     let linked = entries.clone();
     entries[1] = c.entry(
         4,
@@ -991,30 +993,17 @@ fn reattestation_counts_again_after_active_compromise_repost() -> TestResult {
     let digest = fixture("reattested entry");
     let first_posts = [c.post(0, POSITION, digest)?, c.post(1, POSITION, digest)?];
     let reattestation = c.assemble(POSITION, digest, &first_posts)?;
-    assert_eq!(
-        c.verify(&reattestation, FirstSeen::Unrecorded)??
-            .counted()
-            .len(),
-        2
-    );
+    assert_eq!(c.verify(&reattestation, NO_RECORDS)??.counted().len(), 2);
     c.ops[0].id = c.ops[0]
         .id
         .clone()
         .rotate_dropping(0x1d, KeyCondition::Compromised)?;
     c.ops[0].active = 0x1d;
-    assert_eq!(
-        c.verify(&reattestation, FirstSeen::Unrecorded)?,
-        Err(ONE_OF_TWO)
-    );
+    assert_eq!(c.verify(&reattestation, NO_RECORDS)?, Err(ONE_OF_TWO));
     let repost = c.post(0, POSITION, digest)?;
     let reassembled = c.assemble(POSITION, digest, &[first_posts[0], first_posts[1], repost])?;
     assert_eq!(reassembled.sigs()[0], as_sig(&repost));
-    assert_eq!(
-        c.verify(&reassembled, FirstSeen::Unrecorded)??
-            .counted()
-            .len(),
-        2
-    );
+    assert_eq!(c.verify(&reassembled, NO_RECORDS)??.counted().len(), 2);
     Ok(())
 }
 

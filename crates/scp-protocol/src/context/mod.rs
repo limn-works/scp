@@ -41,6 +41,7 @@ pub mod baseline;
 pub mod chain;
 pub mod context_record;
 pub mod evidence;
+pub mod first_seen;
 pub mod founding_region;
 pub mod head_route;
 pub mod host_assignment;

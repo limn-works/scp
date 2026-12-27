@@ -38,6 +38,7 @@ use scp_did::Identifier;
 use scp_kel::{ChainView, ResolvedState};
 
 use super::chain::{HostKeyStanding, ReceivedRecordSig, SignedRecord, SignerRule, signer_digest};
+use super::first_seen::{FirstSeenMark, FirstSeenSet};
 use super::genesis::OperatorSet;
 use super::host_assignment::{AssignmentInForce, CurrentAssignment};
 use super::submission::{FirstSeen, HeldGenesis};
@@ -161,6 +162,7 @@ pub struct AcceptedRecord {
     genesis_hash: [u8; 32],
     counted: Vec<Identifier>,
     signers: Vec<(Identifier, [u8; 33])>,
+    marks: Vec<FirstSeenMark>,
 }
 
 impl AcceptedRecord {
@@ -187,6 +189,15 @@ impl AcceptedRecord {
     #[must_use]
     pub fn counted_signers(&self) -> &[(Identifier, [u8; 33])] {
         &self.signers
+    }
+
+    /// The first-seen mark of each counted signature that verified under a
+    /// host key its operator's log does not list `Compromised`
+    /// (`09-security-model.md` §9.7.1), which a member that accepts the
+    /// record at first sight records in its [`FirstSeenSet`].
+    #[must_use]
+    pub fn first_seen_marks(&self) -> &[FirstSeenMark] {
+        &self.marks
     }
 }
 
@@ -349,6 +360,7 @@ pub fn accept_live(
     }
     let record_digest = record.record_digest();
     let mut counted: Vec<(Identifier, [u8; 33])> = Vec::new();
+    let mut marks: Vec<FirstSeenMark> = Vec::new();
     for sig in sigs {
         if counted
             .iter()
@@ -378,6 +390,14 @@ pub fn accept_live(
             last_head.map(|head| &head.key_state_head),
         ) {
             counted.push((sig.operator, sig.host_key));
+            // `counts` verified the signature under a host key the
+            // operator's state lists `Current`.
+            marks.push(FirstSeenMark::verified(signer_digest(
+                &record_digest,
+                &sig.operator,
+                &sig.host_key,
+                &sig.key_state_head,
+            )));
         }
     }
     counted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
@@ -394,6 +414,7 @@ pub fn accept_live(
         genesis_hash: *genesis_hash,
         counted: counted.iter().map(|(operator, _)| *operator).collect(),
         signers: counted,
+        marks,
     })
 }
 
@@ -409,10 +430,11 @@ pub struct AnchoredAcceptanceInput<'a> {
     pub in_force: &'a [AssignmentInForce],
     /// The member's adopted key state of each operator.
     pub operator_states: &'a OperatorStates,
-    /// Whether the member holds its first-seen record for the record
-    /// (`09-security-model.md` §9.7.1), which alone admits a signature
-    /// under a host key its operator's log marks `Compromised`.
-    pub first_seen: FirstSeen,
+    /// The member's first-seen records (`09-security-model.md` §9.7.1),
+    /// read for each signature by its own mark. A record of the signature
+    /// alone admits it under a host key its operator's log marks
+    /// `Compromised`.
+    pub first_seen: &'a FirstSeenSet,
 }
 
 /// How a member checks a record, a choice its caller states.
@@ -495,6 +517,7 @@ fn accept_anchored(
     }
     let record_digest = record.record_digest();
     let mut counted: Vec<(Identifier, [u8; 33])> = Vec::new();
+    let mut marks: Vec<FirstSeenMark> = Vec::new();
     for sig in sigs {
         if counted
             .iter()
@@ -513,11 +536,12 @@ fn accept_anchored(
             continue;
         };
         if matches!(verified.standing(), HostKeyStanding::Compromised { .. })
-            && input.first_seen == FirstSeen::Unrecorded
+            && input.first_seen.standing(&verified.first_seen_key()) == FirstSeen::Unrecorded
         {
             continue;
         }
         counted.push((sig.operator, sig.host_key));
+        marks.extend(verified.first_seen_mark());
     }
     counted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     let count = u32::try_from(counted.len()).unwrap_or(u32::MAX);
@@ -533,6 +557,7 @@ fn accept_anchored(
         genesis_hash: *genesis_hash,
         counted: counted.iter().map(|(operator, _)| *operator).collect(),
         signers: counted,
+        marks,
     })
 }
 

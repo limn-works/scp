@@ -510,10 +510,12 @@ pub enum SenderRole<'a> {
 /// A record means it verified the item against an adopted chain for the
 /// signer that did not list the signing key `Compromised`, and recorded it
 /// with that verification, before it adopted the event that lists the key
-/// `Compromised`. Holding the bytes earlier is not a record. Where one check
-/// covers more than one signer, as a genesis record's does for each
-/// operator and for the consent's `id_lo`, `Recorded` holds only when the
-/// verifier has such a record for every signer the check covers.
+/// `Compromised`. Holding the bytes earlier is not a record. A check that
+/// covers more than one signature, as a genesis record's, a record's
+/// signatures, or a head re-attestation's do, reads each signature's
+/// standing from the verifier's
+/// [`FirstSeenSet`](crate::context::first_seen::FirstSeenSet) by that
+/// signature's own mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirstSeen {
     /// The caller recorded the item with such a verification.

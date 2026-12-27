@@ -1016,7 +1016,7 @@ fn verify_without_states(evidence: &Evidence) -> TestResult<EvidenceVerifyError>
         genesis: &held,
         operator_set: &set,
         operator_states: &states,
-        first_seen: FirstSeenRecords::default(),
+        first_seen: &crate::context::first_seen::FirstSeenSet::new(),
         pair: PairCheck::NotAPair,
     }) {
         Ok(_) => Err("evidence verified with no operator state".into()),
