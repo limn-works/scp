@@ -13,10 +13,73 @@
 //! input's first byte, its `evidence_core` is a prefix of its input (the
 //! whole input for tags 0x03 and 0x04), and its `evidence_hash` is the hash
 //! of that core.
+//!
+//! I2: no decoded evidence panics the verifier (§9.9.3, "Two proofs" and
+//! the founding checks) under two fixed key states of two test identities,
+//! in Vector 101's context, whose genesis hash every seed names. Evidence
+//! that verifies keeps its tag and its `evidence_hash`, and names operators
+//! of the operator set only, in ascending byte order, each once.
 
 use libfuzzer_sys::fuzz_target;
-use scp_protocol::context::evidence::Evidence;
+use scp_protocol::context::evidence::{Evidence, EvidenceCheck};
+use scp_protocol::context::genesis::{OperatorSet, PairCheck};
+use scp_protocol::context::{FirstSeen, HeldGenesis, OperatorStates};
+use scp_protocol::test_kel::incept;
 use sha2::{Digest, Sha256};
+
+/// Vector 101's `genesis_hash`, which every seed names.
+const GENESIS_HASH: [u8; 32] = [
+    0x1d, 0x14, 0x18, 0xa4, 0x88, 0x27, 0xd1, 0x56, 0x40, 0x18, 0x5b, 0x4a, 0xd5, 0xab, 0xd6, 0x1b,
+    0xb6, 0x86, 0xe7, 0xec, 0xb4, 0xc3, 0xb3, 0x69, 0xa4, 0xc1, 0x16, 0xbf, 0x4c, 0x59, 0x3b, 0xb7,
+];
+
+thread_local! {
+    /// Two test identities' resolved key states, each with one host pair
+    /// installed, and their operator set at threshold 2.
+    static KEY_STATES: Option<(OperatorStates, OperatorSet)> = key_states();
+}
+
+fn key_states() -> Option<(OperatorStates, OperatorSet)> {
+    let a = incept(0x10, 0x11, 0x12)
+        .ok()?
+        .install_hosts(&[(0x13, 0x14)])
+        .ok()?;
+    let b = incept(0x20, 0x21, 0x22)
+        .ok()?
+        .install_hosts(&[(0x23, 0x24)])
+        .ok()?;
+    let mut ids = [a.identifier, b.identifier];
+    ids.sort_by(|x, y| x.as_bytes().cmp(y.as_bytes()));
+    let set = OperatorSet::new(2, &ids, ids[0]).ok()?;
+    let states = OperatorStates::new(vec![a.resolved().ok()?, b.resolved().ok()?]).ok()?;
+    Some((states, set))
+}
+
+fn verify(evidence: &Evidence) {
+    KEY_STATES.with(|key_states| {
+        let Some((states, set)) = key_states else {
+            return;
+        };
+        let held = HeldGenesis::for_testing(GENESIS_HASH);
+        for first_seen in [FirstSeen::Unrecorded, FirstSeen::Recorded] {
+            let Ok(verified) = evidence.verify(EvidenceCheck {
+                genesis: &held,
+                operator_set: set,
+                operator_states: states,
+                first_seen,
+                pair: PairCheck::NotAPair,
+            }) else {
+                continue;
+            };
+            assert_eq!(verified.tag(), evidence.tag());
+            assert_eq!(verified.evidence_hash(), &evidence.hash().unwrap());
+            assert_eq!(verified.genesis_hash(), &GENESIS_HASH);
+            let named = verified.named();
+            assert!(named.windows(2).all(|w| w[0].as_bytes() < w[1].as_bytes()));
+            assert!(named.iter().all(|id| set.operators().contains(id)));
+        }
+    });
+}
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(evidence) = Evidence::decode(data) {
@@ -33,5 +96,6 @@ fuzz_target!(|data: &[u8]| {
             .finalize()
             .into();
         assert_eq!(evidence.hash().unwrap(), expected);
+        verify(&evidence);
     }
 });
