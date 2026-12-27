@@ -436,13 +436,15 @@ fn first_contact_floor_at_two_three_and_four() -> TestResult {
 // --- The mark ----------------------------------------------------------------
 
 /// The mark at sequence 5, read from one node under no floor: a record at 4
-/// is `StaleSequence`; the held record again is `Adopted` and moves only
-/// `accepted_at`; another record at 5 is `Equivocation`; a record at 6 is
-/// `Adopted` and becomes the mark, anchored at the resolved head.
+/// is no candidate and the read is `Absent` with the mark kept; the held
+/// record again is `Adopted` and moves only `accepted_at`, under a state
+/// whose head differs from the anchor, so the anchor provably stays; another
+/// record at 5 is `Equivocation`; a record at 6 is `Adopted` and becomes the
+/// mark, anchored at the resolved head.
 ///
-/// Mutants: `StaleSequence` refuses at or below the mark, so the held record
-/// is refused; the re-read moves the anchor; a held record at the top
-/// sequence is not counted, so the other record at 5 is adopted.
+/// Mutants: the stale check refuses at or below the mark, so the held record
+/// is not adopted; the renewal re-anchors at the resolved head; a held record
+/// at the top sequence is not counted, so the other record at 5 is adopted.
 #[test]
 fn served_record_below_equal_and_above_the_mark() -> TestResult {
     let log = identity()?;
@@ -455,15 +457,18 @@ fn served_record_below_equal_and_above_the_mark() -> TestResult {
     net.serve_all(&node, &[record(4, "h")?])?;
     assert_eq!(
         settle_resolved(&read, &net, Some(&held))?,
-        (
-            rejected_by(ServiceRecordRejection::StaleSequence),
-            Some(held.clone())
-        )
+        (ServiceRecordVerdict::Absent, Some(held.clone()))
     );
 
+    let extended = log.install_hosts(&[(0x41, 0x42)])?;
+    let resolved = extended.resolved()?;
+    assert_ne!(
+        (resolved.head_digest(), resolved.head_sequence()),
+        (*held.anchor_head(), held.anchor_sequence())
+    );
     let mut net = Net::default();
     net.serve_all(&node, std::slice::from_ref(&held_frame))?;
-    let (verdict, mark) = settle_resolved(&read, &net, Some(&held))?;
+    let (verdict, mark) = settle(&read, &net, KeyStateBasis::Resolved(&resolved), Some(&held));
     assert_eq!(adopted_sequence(&verdict)?, 5);
     let mark = mark.ok_or("the held record keeps its mark")?;
     assert_eq!(mark.accepted_at(), now());
@@ -482,8 +487,6 @@ fn served_record_below_equal_and_above_the_mark() -> TestResult {
         )
     );
 
-    let extended = log.install_hosts(&[(0x41, 0x42)])?;
-    let resolved = extended.resolved()?;
     let mut net = Net::default();
     net.serve_all(&node, &[record(6, "h")?])?;
     let (verdict, mark) = settle(&read, &net, KeyStateBasis::Resolved(&resolved), Some(&held));
@@ -497,6 +500,52 @@ fn served_record_below_equal_and_above_the_mark() -> TestResult {
         (*mark.anchor_head(), mark.anchor_sequence()),
         (resolved.head_digest(), resolved.head_sequence())
     );
+    Ok(())
+}
+
+/// `frame`'s signed fields under a second valid signature by `#active`, its
+/// nonce hedged, as a randomized or hardware signer produces.
+fn resigned(frame: &[u8]) -> TestResult<Vec<u8>> {
+    let fields = frame
+        .get(33..frame.len() - 64)
+        .ok_or("a frame carries fields and a signature")?;
+    let digest: [u8; 32] = Sha256::new()
+        .chain_update(b"SCP-SERVICE-RECORD-V1:")
+        .chain_update(fields)
+        .finalize()
+        .into();
+    let mut value = fields.to_vec();
+    value.extend_from_slice(&scp_crypto::p256::testing::sign_prehash_hedged(
+        &key(ACTIVE),
+        &digest,
+        [0x07; 32],
+    )?);
+    Ok(join_frame(
+        SERVICE_RECORD_FRAME_VERSION,
+        identity()?.identifier.as_bytes(),
+        &value,
+    ))
+}
+
+/// A renewal returns the held record, not a served copy: the held record's
+/// signed bytes under another signature are the held record, and the
+/// verdict's frame is the held frame.
+///
+/// Mutant: the renewal returns the first served copy.
+#[test]
+fn renewal_returns_the_held_record() -> TestResult {
+    let held_frame = record(5, "h")?;
+    let held = mark_at(&held_frame, &identity()?, ACTIVE)?;
+    let copy = resigned(&held_frame)?;
+    assert_ne!(copy, held_frame);
+    let node = urls(&["a"])?;
+    let read = read_over(&node, &node)?;
+    let mut net = Net::default();
+    net.serve_all(&node, &[copy])?;
+    match settle_resolved(&read, &net, Some(&held))?.0 {
+        ServiceRecordVerdict::Adopted { record } => assert_eq!(record.frame(), &held_frame[..]),
+        other => return Err(format!("expected Adopted, got {other:?}").into()),
+    }
     Ok(())
 }
 
@@ -521,28 +570,22 @@ fn equivocation_at_the_top_sequence_only() -> TestResult {
     Ok(())
 }
 
-/// With no candidate, the read reports the refusal furthest down the check
-/// order: `StaleSequence` over `SignatureInvalid` over `IdentifierMismatch`
-/// over `SequenceExhausted` over `TooManyEntries`.
+/// With no candidate, a reader holding no mark reports the refusal furthest
+/// down the check order: `SignatureInvalid` over `IdentifierMismatch` over
+/// `SequenceExhausted` over `TooManyEntries`.
 ///
 /// Mutant: the read reports the first refusal it met, so each pair reports
 /// its first record's cause.
 #[test]
 fn refusal_precedence_without_a_candidate() -> TestResult {
     let log = identity()?;
-    let held = mark_at(&record(5, "h")?, &log, ACTIVE)?;
-    let node = urls(&["a"])?;
-    let read = read_over(&node, &node)?;
-    let stale = record(4, "p")?;
+    let nodes = urls(&["a", "b", "c"])?;
+    let read = read_over(&nodes, &nodes)?;
     let bad_signature = frame_of(&log.identifier, ROOT, 6, 1, "p")?;
     let mismatch = frame_of(&Identifier::from_bytes([0x5a; 32]), ACTIVE, 6, 1, "p")?;
     let exhausted = record(u64::MAX, "p")?;
     let too_many = frame_of(&log.identifier, ACTIVE, 6, 65, "p")?;
     let cases = [
-        (
-            vec![bad_signature.clone(), stale],
-            ServiceRecordRejection::StaleSequence,
-        ),
         (
             vec![mismatch.clone(), bad_signature],
             ServiceRecordRejection::SignatureInvalid,
@@ -559,10 +602,41 @@ fn refusal_precedence_without_a_candidate() -> TestResult {
     ];
     for (frames, cause) in cases {
         let mut net = Net::default();
-        net.serve_all(&node, &frames)?;
+        net.serve_all(&nodes, &frames)?;
+        assert_eq!(
+            settle_resolved(&read, &net, None)?,
+            (rejected_by(cause), None)
+        );
+    }
+    Ok(())
+}
+
+/// A reader holding a mark with no candidate returns `Absent` and keeps its
+/// mark whatever one node refused: an over-cap frame, a frame at the maximum
+/// sequence, another identity's record, a record under the wrong key, and a
+/// genuine record below the mark, each served alone.
+///
+/// Mutant: a refusal outranks `Absent` for a mark holder, so each read is
+/// `Rejected`.
+#[test]
+fn mark_holder_is_absent_whatever_was_refused() -> TestResult {
+    let log = identity()?;
+    let held = mark_at(&record(5, "h")?, &log, ACTIVE)?;
+    let node = urls(&["a"])?;
+    let read = read_over(&node, &node)?;
+    let refused = [
+        frame_of(&log.identifier, ACTIVE, 6, 65, "p")?,
+        record(u64::MAX, "p")?,
+        frame_of(&Identifier::from_bytes([0x5a; 32]), ACTIVE, 6, 1, "p")?,
+        frame_of(&log.identifier, ROOT, 6, 1, "p")?,
+        record(4, "p")?,
+    ];
+    for frame in refused {
+        let mut net = Net::default();
+        net.serve_all(&node, &[frame])?;
         assert_eq!(
             settle_resolved(&read, &net, Some(&held))?,
-            (rejected_by(cause), Some(held.clone()))
+            (ServiceRecordVerdict::Absent, Some(held.clone()))
         );
     }
     Ok(())
@@ -586,31 +660,132 @@ fn refused_record_never_defeats_a_candidate() -> TestResult {
 }
 
 /// §3.10.13 "The mark resets": after a rotation designates another key, the
-/// held mark at 9 is reset before the checks, so one node's record at 1
-/// signed by the new key is `Adopted` under no floor; a record by the old
-/// key is `SignatureInvalid`, and the reset leaves no mark.
+/// held mark at 9 is reset before the checks and the read settles as a
+/// first contact: one exhausted listed node's record at 1 under the new key
+/// is `Inconclusive{1, 1}` with no mark; three nodes' record at 1 is
+/// `Adopted` under no stale check; a record by the old key over three nodes
+/// is `SignatureInvalid`, and the reset leaves no mark.
 ///
-/// Mutant: the mark is kept across the key change, so the record at 1 is
-/// `StaleSequence`.
+/// Mutants: the reset read skips the floor, so the one-node read adopts;
+/// the mark is kept across the key change, so the record at 1 is stale.
 #[test]
 fn mark_resets_when_the_designated_key_changes() -> TestResult {
     let log = identity()?;
     let held = mark_at(&record(9, "r")?, &log, ACTIVE)?;
     let rotated = log.clone().rotate(0x13)?;
     let resolved = rotated.resolved()?;
-    let node = urls(&["a"])?;
-    let read = read_over(&node, &node)?;
+    let basis = KeyStateBasis::Resolved(&resolved);
+    let new_key_record = frame_of(&log.identifier, 0x13, 1, 1, "r")?;
+
+    let one = urls(&["a"])?;
     let mut net = Net::default();
-    net.serve_all(&node, &[frame_of(&log.identifier, 0x13, 1, 1, "r")?])?;
-    let (verdict, mark) = settle(&read, &net, KeyStateBasis::Resolved(&resolved), Some(&held));
+    net.serve_all(&one, std::slice::from_ref(&new_key_record))?;
+    assert_eq!(
+        settle(&read_over(&one, &one)?, &net, basis, Some(&held)),
+        (
+            ServiceRecordVerdict::Inconclusive {
+                exhausted: 1,
+                reached: 1
+            },
+            None
+        )
+    );
+
+    let three = urls(&["a", "b", "c"])?;
+    let read = read_over(&three, &three)?;
+    let mut net = Net::default();
+    net.serve_all(&three, &[new_key_record])?;
+    let (verdict, mark) = settle(&read, &net, basis, Some(&held));
     assert_eq!(adopted_sequence(&verdict)?, 1);
     let mark = mark.ok_or("the new key's record is the mark")?;
     assert_eq!((mark.sequence(), mark.designated_key()), (1, &point(0x13)));
+
     let mut net = Net::default();
-    net.serve_all(&node, &[record(10, "r")?])?;
+    net.serve_all(&three, &[record(10, "r")?])?;
     assert_eq!(
-        settle(&read, &net, KeyStateBasis::Resolved(&resolved), Some(&held)),
+        settle(&read, &net, basis, Some(&held)),
         (rejected_by(ServiceRecordRejection::SignatureInvalid), None)
+    );
+    Ok(())
+}
+
+/// A key state whose head sits below the mark's anchor keeps the mark and
+/// settles nothing, though it designates another key than the one the held
+/// record verifies under.
+///
+/// Mutant: the read resets the mark under the older state and adopts the old
+/// key's record.
+#[test]
+fn state_behind_the_mark_keeps_the_mark() -> TestResult {
+    let log = identity()?;
+    let rotated = log.clone().rotate(0x13)?;
+    let held = mark_at(&frame_of(&log.identifier, 0x13, 4, 1, "b")?, &rotated, 0x13)?;
+    let nodes = urls(&["a", "b", "c"])?;
+    let mut net = Net::default();
+    net.serve_all(&nodes, &[record(7, "b")?])?;
+    assert_eq!(
+        settle_resolved(&read_over(&nodes, &nodes)?, &net, Some(&held))?,
+        (
+            rejected_by(ServiceRecordRejection::StateBehindMark),
+            Some(held)
+        )
+    );
+    Ok(())
+}
+
+/// The identifier refusals no served record decides: a key state of another
+/// identity with nothing served, and walks opened for another identifier,
+/// each with no mark; and a mark of another identity with candidates served,
+/// which stays.
+///
+/// Mutants: each comparison is deleted, so the first two reads are `Absent`
+/// and the third adopts.
+#[test]
+fn identifier_refusals_without_a_served_record() -> TestResult {
+    let nodes = urls(&["a", "b", "c"])?;
+    let read = read_over(&nodes, &nodes)?;
+    let other = incept(0x31, 0x32, 0x35)?;
+    let other_state = other.resolved()?;
+    assert_eq!(
+        settle(
+            &read,
+            &Net::default(),
+            KeyStateBasis::Resolved(&other_state),
+            None
+        ),
+        (
+            rejected_by(ServiceRecordRejection::IdentifierMismatch),
+            None
+        )
+    );
+
+    let other_read = ServiceRecordRead {
+        identifier: other.identifier,
+        ..read.clone()
+    };
+    let resolved = identity()?.resolved()?;
+    assert_eq!(
+        read.settle(
+            other_read.walks::<()>(),
+            KeyStateBasis::Resolved(&resolved),
+            None,
+            now()
+        ),
+        (
+            rejected_by(ServiceRecordRejection::IdentifierMismatch),
+            None
+        )
+    );
+
+    let foreign = mark_at(&frame_of(&other.identifier, 0x32, 2, 1, "m")?, &other, 0x32)?;
+    let mut net = Net::default();
+    net.serve_all(&nodes, &[record(3, "m")?])?;
+    assert_eq!(
+        settle_resolved(&read, &net, Some(&foreign))?,
+        (
+            rejected_by(ServiceRecordRejection::IdentifierMismatch),
+            Some(foreign)
+        )
     );
     Ok(())
 }
@@ -937,5 +1112,23 @@ fn verify_contested_checks_the_identifier_before_the_signature() -> TestResult {
         decode_service_record_frame(&other)?.verify_contested(&basis),
         Err(ServiceRecordVerifyError::IdentifierMismatch)
     ));
+    Ok(())
+}
+
+/// A `ContestedBasis` of another identity is `Rejected{IdentifierMismatch}`.
+///
+/// Mutant: the arm skips the basis's identifier comparison, so the read's
+/// own mark fails the other prefix's key and the read is `IdentityContested`.
+#[test]
+fn contested_basis_of_another_identity_is_refused() -> TestResult {
+    let basis = contested_over(&incept(0x31, 0x32, 0x35)?)?;
+    let held = mark_at(&record(4, "c")?, &identity()?, ACTIVE)?;
+    assert_eq!(
+        settle_contested(&basis, Some(&held))?,
+        (
+            rejected_by(ServiceRecordRejection::IdentifierMismatch),
+            Some(held)
+        )
+    );
     Ok(())
 }

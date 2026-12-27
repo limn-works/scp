@@ -41,21 +41,26 @@ pub enum ServiceRecordVerdict {
         /// The record; `record.frame()` gives the bytes a node stores.
         record: VerifiedServiceRecord,
     },
-    /// The read refused every record it verified or decoded, or the
-    /// identity is contested and the held record does not qualify.
+    /// For a reader holding no mark, every record the read decoded was
+    /// refused; for any reader, two candidates equivocate, the mark or the
+    /// key state is of another identifier or behind the mark, or the identity
+    /// is contested and the held record does not qualify.
     Rejected {
         /// The refusal §3.10.13's precedence names.
         cause: ServiceRecordRejection,
     },
-    /// No node served a record, and the reader holds a mark or met the
-    /// first-contact floor.
+    /// No record is a candidate, and the reader holds a mark (whatever the
+    /// sources served) or, holding none, met the first-contact floor with
+    /// nothing served.
     Absent,
     /// The reader holds no mark and could not meet the first-contact floor.
     /// `exhausted` counts the listed URLs read to exhaustion that served a
     /// candidate, and `reached` the listed URLs that answered, neither
     /// counting a node the verifier runs.
     Inconclusive {
-        /// The floor's count.
+        /// The listed URLs read to exhaustion that served a candidate, so 0
+        /// where nothing was served (`09-security-model.md` §9.7.4.2 R14's
+        /// `BelowFloor.exhausted`).
         exhausted: u32,
         /// The listed URLs that answered, in the floor's unit.
         reached: u32,
@@ -70,9 +75,6 @@ pub enum ServiceRecordRejection {
     TooManyEntries,
     /// The record's sequence is the maximum representable value.
     SequenceExhausted,
-    /// The record verifies at a sequence below the reader's mark for this
-    /// identifier and this designated key.
-    StaleSequence,
     /// The signature does not verify against the designated key, or the key
     /// state designates none.
     SignatureInvalid,
@@ -82,9 +84,12 @@ pub enum ServiceRecordRejection {
     /// The identity's resolution returned `Contested` and the held record
     /// does not qualify under §3.10.13's contested paragraph.
     IdentityContested,
-    /// The record, the mark or the key state names an identifier other than
-    /// the one read.
+    /// The record, the mark, the key state or the walks name an identifier
+    /// other than the one read.
     IdentifierMismatch,
+    /// The key state's head sits below the head the reader's mark was
+    /// accepted under, so the read keeps the mark and settles nothing.
+    StateBehindMark,
 }
 
 impl ServiceRecordRejection {
@@ -96,8 +101,7 @@ impl ServiceRecordRejection {
             Self::SequenceExhausted => 1,
             Self::IdentifierMismatch => 2,
             Self::SignatureInvalid => 3,
-            Self::StaleSequence => 4,
-            Self::Equivocation | Self::IdentityContested => 5,
+            Self::Equivocation | Self::IdentityContested | Self::StateBehindMark => 4,
         }
     }
 }
@@ -107,8 +111,8 @@ impl ServiceRecordRejection {
 pub enum KeyStateBasis<'a> {
     /// The state a `Confirmed` or `Adopted` resolution accepted.
     Resolved(&'a ResolvedState),
-    /// The shared prefix of a standing `Contested` verdict, which only that
-    /// verdict's retention set builds.
+    /// The shared prefix of a standing `Contested` verdict, which only
+    /// `RetentionSet::contested_basis` builds.
     Contested(&'a ContestedBasis),
 }
 
@@ -234,12 +238,17 @@ pub struct ServiceRecordRead {
 ///
 /// Only [`ServiceRecordRead::walks`] builds one, and
 /// [`ServiceRecordRead::settle`] takes it whole, so a settlement never reads
-/// two walks of one URL nor a walk at another routing id. A value built any
-/// other way does not compile:
+/// two walks of one URL. It carries the identifier it was opened for, and
+/// `settle` refuses walks of another identifier with
+/// `Rejected{IdentifierMismatch}`. A value built any other way does not
+/// compile:
 ///
 /// ```compile_fail,E0451
 /// use scp_protocol::node::service_read::ServiceRecordWalks;
-/// let walks: ServiceRecordWalks<()> = ServiceRecordWalks { walks: Vec::new() };
+/// let walks: ServiceRecordWalks<()> = ServiceRecordWalks {
+///     identifier: scp_did::Identifier::ZERO,
+///     walks: Vec::new(),
+/// };
 /// ```
 ///
 /// and neither does a settlement over a key-event resolution's walks:
@@ -270,6 +279,7 @@ pub struct ServiceRecordRead {
 /// ```
 #[derive(Debug)]
 pub struct ServiceRecordWalks<E> {
+    identifier: Identifier,
     walks: Vec<PageWalk<E>>,
 }
 
@@ -287,31 +297,45 @@ struct Candidate {
     verified: VerifiedServiceRecord,
 }
 
-/// What the held mark is for this read: none, one the key state still
-/// designates (its sequence and signed bytes), or one reset because the key
-/// state designates another key.
+/// What the held mark is for this read: none (never held, or reset because
+/// the key state designates another key), or one the key state still
+/// designates, with the held record re-verified under that state.
 enum Held<'m> {
     None,
-    Current(&'m ServiceRecordMark),
-    Reset,
+    Current(&'m ServiceRecordMark, Box<VerifiedServiceRecord>),
 }
 
 impl<'m> Held<'m> {
-    /// The held mark against `resolved`. The mark resets where the key state
-    /// no longer designates the key its record verifies under; re-verifying
-    /// the held frame reads that key from the state, never from the stored
-    /// index. `None` where the mark names another identifier than the state.
-    fn against(held: Option<&'m ServiceRecordMark>, resolved: &ResolvedState) -> Option<Self> {
+    /// The held mark against `resolved` for a read of `identifier`. A mark of
+    /// another identifier is `Err(IdentifierMismatch)`, and a state whose
+    /// head sits below the mark's anchor is `Err(StateBehindMark)`, both
+    /// keeping the mark. The mark resets only under a state at or past its
+    /// anchor whose designated key no longer verifies the held frame;
+    /// re-verifying reads that key from the state, never from the stored
+    /// index.
+    fn against(
+        held: Option<&'m ServiceRecordMark>,
+        resolved: &ResolvedState,
+        identifier: &Identifier,
+    ) -> Result<Self, ServiceRecordRejection> {
         let Some(mark) = held else {
-            return Some(Self::None);
+            return Ok(Self::None);
         };
+        if mark.frame.identifier() != *identifier {
+            return Err(ServiceRecordRejection::IdentifierMismatch);
+        }
+        if resolved.head_sequence() < mark.anchor_sequence {
+            return Err(ServiceRecordRejection::StateBehindMark);
+        }
         match mark.frame.verify(resolved) {
-            Ok(_) => Some(Self::Current(mark)),
-            Err(ServiceRecordVerifyError::IdentifierMismatch) => None,
+            Ok(record) => Ok(Self::Current(mark, Box::new(record))),
+            Err(ServiceRecordVerifyError::IdentifierMismatch) => {
+                Err(ServiceRecordRejection::IdentifierMismatch)
+            }
             Err(
                 ServiceRecordVerifyError::NoDesignatedKey(_)
                 | ServiceRecordVerifyError::Signature(_),
-            ) => Some(Self::Reset),
+            ) => Ok(Self::None),
         }
     }
 }
@@ -324,15 +348,15 @@ fn sort<E>(
     held_state: &Held<'_>,
 ) -> (Vec<(usize, Box<Candidate>)>, Option<ServiceRecordRejection>) {
     let stale_below = match held_state {
-        Held::Current(mark) => Some(mark.sequence),
-        Held::None | Held::Reset => None,
+        Held::Current(mark, _) => Some(mark.sequence),
+        Held::None => None,
     };
     let mut candidates = Vec::new();
     let mut refused: Option<ServiceRecordRejection> = None;
     for (source, walk) in walks.iter().enumerate() {
         for blob in &walk.blobs {
             match check(blob, resolved, stale_below) {
-                Checked::Dropped => {}
+                Checked::Dropped | Checked::Stale => {}
                 Checked::Refused(cause) => {
                     refused = Some(refused.map_or(cause, |worst| {
                         if cause.precedence() > worst.precedence() {
@@ -358,6 +382,7 @@ impl ServiceRecordRead {
     pub fn walks<E>(&self) -> ServiceRecordWalks<E> {
         let routing = routing_id(RoutingKind::ServiceRecord, &self.identifier);
         ServiceRecordWalks {
+            identifier: self.identifier,
             walks: distinct(self.sources.iter())
                 .into_iter()
                 .map(|url| PageWalk::new(url, routing))
@@ -377,6 +402,12 @@ impl ServiceRecordRead {
         held: Option<&ServiceRecordMark>,
         now: SystemTime,
     ) -> (ServiceRecordVerdict, Option<ServiceRecordMark>) {
+        if walks.identifier != self.identifier {
+            return (
+                rejected(ServiceRecordRejection::IdentifierMismatch),
+                held.cloned(),
+            );
+        }
         match basis {
             KeyStateBasis::Contested(prefix) => (self.contested(prefix, held), held.cloned()),
             KeyStateBasis::Resolved(resolved) => self.resolved(walks, resolved, held, now),
@@ -420,17 +451,15 @@ impl ServiceRecordRead {
                 held.cloned(),
             );
         }
-        let Some(held_state) = Held::against(held, resolved) else {
-            return (
-                rejected(ServiceRecordRejection::IdentifierMismatch),
-                held.cloned(),
-            );
+        let held_state = match Held::against(held, resolved, &self.identifier) {
+            Ok(state) => state,
+            Err(cause) => return (rejected(cause), held.cloned()),
         };
         let walks: Vec<SourceWalk<E>> = walks.walks.into_iter().map(PageWalk::finish).collect();
         let (candidates, refused) = sort(&walks, resolved, &held_state);
-        let kept = match held_state {
-            Held::Current(mark) => Some(mark.clone()),
-            Held::None | Held::Reset => None,
+        let kept = match &held_state {
+            Held::Current(mark, _) => Some((*mark).clone()),
+            Held::None => None,
         };
         // The first candidate at the top sequence, in source order.
         let Some((_, winner)) = candidates
@@ -442,7 +471,7 @@ impl ServiceRecordRead {
         };
         let top = winner.verified.sequence();
         let digest = winner.frame.signing_digest();
-        let held_differs = matches!(held_state, Held::Current(mark)
+        let held_differs = matches!(&held_state, Held::Current(mark, _)
             if mark.sequence == top && mark.frame.signing_digest() != digest);
         let served_differs = candidates.iter().any(|(_, other)| {
             other.verified.sequence() == top && other.frame.signing_digest() != digest
@@ -451,11 +480,15 @@ impl ServiceRecordRead {
             return (rejected(ServiceRecordRejection::Equivocation), kept);
         }
         match held_state {
-            Held::Current(mark) if mark.sequence == top => {
+            Held::Current(mark, record) if mark.sequence == top => {
+                // The held record itself, under the state it re-verified
+                // against: only the acceptance instant moves.
                 let mut renewed = mark.clone();
                 renewed.accepted_at = now;
-                let record = winner.verified.clone();
-                return (ServiceRecordVerdict::Adopted { record }, Some(renewed));
+                return (
+                    ServiceRecordVerdict::Adopted { record: *record },
+                    Some(renewed),
+                );
             }
             Held::None => {
                 let exhausted = self.counted(
@@ -475,7 +508,7 @@ impl ServiceRecordRead {
                     );
                 }
             }
-            Held::Current(_) | Held::Reset => {}
+            Held::Current(..) => {}
         }
         let mark = ServiceRecordMark::accepted(winner, resolved, now);
         (
@@ -486,36 +519,35 @@ impl ServiceRecordRead {
         )
     }
 
-    /// The verdict of a read with no candidate: the refusal precedence
-    /// names, else `Absent` for a reader holding a mark (or one just reset)
-    /// and, for one holding none, `Absent` over the floor's count of
-    /// exhausted listed URLs and `Inconclusive` below it.
+    /// The verdict of a read with no candidate. A reader holding a mark
+    /// returns `Absent` whatever was refused, because one node can produce
+    /// every refusal cause. A reader holding none reports the refusal the
+    /// precedence names, else `Absent` where the floor's count of exhausted
+    /// listed URLs is met and `Inconclusive` below it.
     fn without_candidate<E>(
         &self,
         walks: &[SourceWalk<E>],
         held_state: &Held<'_>,
         refused: Option<ServiceRecordRejection>,
     ) -> ServiceRecordVerdict {
+        if let Held::Current(..) = held_state {
+            return ServiceRecordVerdict::Absent;
+        }
         if let Some(cause) = refused {
             return rejected(cause);
         }
-        match held_state {
-            Held::Current(_) | Held::Reset => ServiceRecordVerdict::Absent,
-            Held::None => {
-                let exhausted = self.counted(
-                    walks
-                        .iter()
-                        .filter(|walk| walk.exhaustion == SourceExhaustion::Exhausted)
-                        .map(|walk| &walk.url),
-                );
-                if exhausted >= FIRST_CONTACT_FLOOR {
-                    ServiceRecordVerdict::Absent
-                } else {
-                    ServiceRecordVerdict::Inconclusive {
-                        exhausted: 0,
-                        reached: self.reached(walks),
-                    }
-                }
+        let exhausted = self.counted(
+            walks
+                .iter()
+                .filter(|walk| walk.exhaustion == SourceExhaustion::Exhausted)
+                .map(|walk| &walk.url),
+        );
+        if exhausted >= FIRST_CONTACT_FLOOR {
+            ServiceRecordVerdict::Absent
+        } else {
+            ServiceRecordVerdict::Inconclusive {
+                exhausted: 0,
+                reached: self.reached(walks),
             }
         }
     }
@@ -540,9 +572,13 @@ impl ServiceRecordRead {
     }
 }
 
-/// One blob's outcome under §3.10.13's checks, in their order.
+/// One blob's outcome under §3.10.13's checks, in their order. A record
+/// below the mark is `Stale`: no candidate, and, because only a reader
+/// holding a mark meets one and that reader's refusals report nothing, no
+/// refusal either.
 enum Checked {
     Dropped,
+    Stale,
     Refused(ServiceRecordRejection),
     Candidate(Box<Candidate>),
 }
@@ -577,7 +613,7 @@ fn check(blob: &[u8], resolved: &ResolvedState, stale_below: Option<u64>) -> Che
         }
     };
     if stale_below.is_some_and(|mark| verified.sequence() < mark) {
-        return Checked::Refused(ServiceRecordRejection::StaleSequence);
+        return Checked::Stale;
     }
     Checked::Candidate(Box::new(Candidate { frame, verified }))
 }
