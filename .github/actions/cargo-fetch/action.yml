@@ -19,6 +19,13 @@ inputs:
       one that way (fuzz.yml). Empty passes none.
     required: false
     default: ""
+  unpack:
+    description: >-
+      `all` unpacks every package in this step, for a job whose later cargo commands see the
+      cargo home read-only, as a container with a `:ro` mount does. Empty leaves unpacking to
+      the cargo commands that use a package.
+    required: false
+    default: ""
 outputs:
   cargo-home:
     description: >-
@@ -35,4 +42,5 @@ runs:
       env:
         FETCH_DIRECTORY: ${{ inputs.working-directory }}
         FETCH_TOOLCHAIN: ${{ inputs.toolchain }}
+        CARGO_FETCH_UNPACK: ${{ inputs.unpack }}
       run: bash "$GITHUB_ACTION_PATH/fetch.sh" "$FETCH_DIRECTORY" "$FETCH_TOOLCHAIN"

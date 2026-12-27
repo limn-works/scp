@@ -6649,6 +6649,9 @@ jobs:
       - name: Fetch crates, then take cargo offline
         id: cargo-fetch
         uses: ./.github/actions/cargo-fetch
+        with:
+          # The build below mounts the cargo home read-only, so it cannot unpack a package.
+          unpack: all
       - name: Pull the manylinux image
         uses: ./.github/actions/pull-image
         with:
