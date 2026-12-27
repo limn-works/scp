@@ -91,9 +91,9 @@ pub trait Resolution: resolution::Sealed {
     /// The chain.
     fn chain(&self) -> &Self::Chain;
 
-    /// The instant the chain was fetched and verified, which freshness
-    /// measures from.
-    fn resolved_at(&self) -> SystemTime;
+    /// Whether the chain, fetched and verified at its resolution instant,
+    /// is fresh at `now` (§9.18.7).
+    fn is_fresh(&self, now: SystemTime) -> bool;
 }
 
 impl resolution::Sealed for ResolvedState {}
@@ -105,8 +105,8 @@ impl Resolution for ResolvedState {
         self
     }
 
-    fn resolved_at(&self) -> SystemTime {
-        Self::resolved_at(self)
+    fn is_fresh(&self, now: SystemTime) -> bool {
+        Self::is_fresh(self, now)
     }
 }
 
@@ -150,8 +150,8 @@ impl Resolution for ReadChain {
         &self.chain
     }
 
-    fn resolved_at(&self) -> SystemTime {
-        self.read_at
+    fn is_fresh(&self, now: SystemTime) -> bool {
+        is_fresh_at(self.read_at, now)
     }
 }
 
@@ -225,7 +225,7 @@ impl<'a, S: ChainView + ?Sized> FreshState<'a, S> {
         resolution: &'a R,
         now: SystemTime,
     ) -> Result<Self, AnchoredKeyError> {
-        if is_fresh_at(resolution.resolved_at(), now) {
+        if resolution.is_fresh(now) {
             Ok(Self {
                 state: resolution.chain(),
             })
