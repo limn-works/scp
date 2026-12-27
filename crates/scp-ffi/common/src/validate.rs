@@ -821,9 +821,6 @@ pub fn validate_governance_action_strings(
         GovernanceAction::RegisterOutlet { registration } => {
             validate_outlet_terms_strings(registration)?;
         }
-        GovernanceAction::CreateChildContext { params } => {
-            validate_context_params_strings(params)?;
-        }
         GovernanceAction::ModifyCeiling { new_ceiling } => {
             // Ceiling-entry grammar enforcement at the FFI boundary (spec
             // §5.3.1.1), defense-in-depth on top of the runtime construction
@@ -857,6 +854,7 @@ pub fn validate_governance_action_strings(
         | GovernanceAction::CloseContext { reason: None, .. }
         | GovernanceAction::RotateContentKeys { reason: None, .. }
         | GovernanceAction::RemoveOutlet { .. }
+        | GovernanceAction::CreateChildContext { .. }
         | GovernanceAction::ExtendTtl { .. }
         | GovernanceAction::TransferAdmin { .. }
         | GovernanceAction::RevokeAccess { .. }
@@ -875,6 +873,30 @@ pub fn validate_governance_action_strings(
         | GovernanceAction::ModifyHardRateLimit { .. }
         | GovernanceAction::ModifyPseudonymRotationPolicy { new_policy: None }
         | GovernanceAction::CancelContextMigration => {}
+    }
+    Ok(())
+}
+
+/// Validates every user-authored string of a proposal input.
+///
+/// [`validate_governance_action_strings`] checks its action, and for a
+/// `CreateChildContext` the strings of its `child_params` are checked too:
+/// the role names, outlet names and payment adapter refs of `c_child`, and
+/// each operator's role.
+///
+/// # Errors
+///
+/// Returns [`ValidationError`] for the first string field that fails its
+/// check.
+pub(crate) fn validate_proposal_input_strings(
+    input: &scp_protocol::context::governance::ProposalInput,
+) -> Result<(), ValidationError> {
+    validate_governance_action_strings(input.action())?;
+    if let Some(child) = input.child_params() {
+        validate_context_params_strings(child.c_child().params())?;
+        for role in child.roles() {
+            validate_role_name(role)?;
+        }
     }
     Ok(())
 }
@@ -1806,6 +1828,43 @@ mod tests {
     }
 
     // -- Governance action string validation --
+
+    /// A child creation input is checked through its `child_params`: a
+    /// `c_child` payment adapter ref with an HTML-special character, which
+    /// `c`'s encoder admits, is refused, as the same ref is in a migration's
+    /// params, and a clean child passes.
+    #[test]
+    fn validate_proposal_input_strings_checks_child_params() {
+        use scp_protocol::context::ChildParams;
+        use scp_protocol::context::governance::ProposalInput;
+        use scp_protocol::context::params::ContextParams;
+
+        let clean = ChildParams::for_test_of(&ContextParams::for_test()).expect("clean child");
+        assert!(
+            validate_proposal_input_strings(&ProposalInput::create_child_context(clean)).is_ok()
+        );
+
+        let mut params = ContextParams::for_test();
+        params.economic_policy = Some(scp_protocol::economy::types::EconomicPolicy {
+            locked: false,
+            cost_schedule: scp_protocol::economy::types::CostSchedule {
+                currency: scp_protocol::economy::types::CurrencyCode::from_code("USD")
+                    .expect("USD"),
+                per_message: Some(scp_protocol::economy::types::Amount::new(1)),
+                per_outlet_call: None,
+                per_join: None,
+                per_period: None,
+                per_byte_stored: None,
+            },
+            payment_adapters: vec!["<b>".to_owned()],
+            pricing_formula: None,
+            payee: scp_did::DID::from(ContextParams::TEST_ADMIN),
+        });
+        let dirty = ChildParams::for_test_of(&params).expect("c admits the adapter ref");
+        assert!(
+            validate_proposal_input_strings(&ProposalInput::create_child_context(dirty)).is_err()
+        );
+    }
 
     #[test]
     fn governance_action_register_outlet_braces_in_name_rejected() {

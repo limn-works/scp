@@ -27,7 +27,7 @@ use scp_did::DID;
 use scp_protocol::context::outlets::{OutletRegistrationHeader, OutletRegistrationPolicy};
 use scp_protocol::trust::{AdmissionError, CapabilityRequirement, RawCapabilityRequirement};
 
-use crate::error_codes::{VALID_7000, admission_error_code};
+use crate::error_codes::{VALID_7000, VALID_7004, VALID_7005, admission_error_code};
 
 /// Why [`build_context_params`] refused a bridge's parameters.
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +46,14 @@ pub enum ContextParamsError {
     /// `single_admin` for it. The bridge reports [`VALID_7000`].
     #[error("the threshold governance policy needs at least one signer, and none was given")]
     EmptySignerList,
+    /// The parameters declare no ceiling, a `null` one, or an empty one
+    /// (construction.md M2). The bridge reports [`VALID_7004`] for the first
+    /// two, a missing required field, and [`VALID_7005`] for the third, an
+    /// invalid field value, as for [`ContextError::CeilingRequired`].
+    ///
+    /// [`ContextError::CeilingRequired`]: scp_core::context::ContextError::CeilingRequired
+    #[error("context creation requires a non-empty capability ceiling: {0}")]
+    CeilingRequired(scp_core::context::CeilingDeclaration),
 }
 
 impl From<String> for ContextParamsError {
@@ -62,6 +70,11 @@ impl ContextParamsError {
         match self {
             Self::Invalid(_) | Self::EmptySignerList => VALID_7000,
             Self::Requirement(e) => admission_error_code(e).0,
+            Self::CeilingRequired(
+                scp_core::context::CeilingDeclaration::Absent
+                | scp_core::context::CeilingDeclaration::Null,
+            ) => VALID_7004,
+            Self::CeilingRequired(scp_core::context::CeilingDeclaration::Empty) => VALID_7005,
         }
     }
 }
@@ -476,6 +489,54 @@ pub fn parse_outlet_registration_policy(
 // Builder
 // ---------------------------------------------------------------------------
 
+/// The four choice members of `params`: `mode`, `ceiling_policy`,
+/// `promotion_policy` and `memory_scope`.
+///
+/// # Errors
+///
+/// [`ContextParamsError::Invalid`] naming the member, the string and the
+/// strings it accepts, for a string no arm names.
+fn parse_choices(
+    params: &CommonContextParams,
+) -> Result<(ContextMode, CeilingPolicy, PromotionPolicy, MemoryScope), ContextParamsError> {
+    // Each choice string maps to its value or is refused: a string no arm
+    // names never becomes a default the caller did not write.
+    let mode = match params.mode.as_str() {
+        "broadcast" | "Broadcast" => ContextMode::Broadcast,
+        "encrypted" | "Encrypted" => ContextMode::Encrypted,
+        other => return Err(unknown_choice("mode", other, MODE_CHOICES)),
+    };
+    let ceiling_policy = match params.ceiling_policy.as_str() {
+        "governed" => CeilingPolicy::Governed,
+        "immutable" => CeilingPolicy::Immutable,
+        other => {
+            return Err(unknown_choice(
+                "ceiling_policy",
+                other,
+                CEILING_POLICY_CHOICES,
+            ));
+        }
+    };
+    let promotion_policy = match params.promotion_policy.as_str() {
+        "promotable" => PromotionPolicy::Promotable,
+        "no_promotion" => PromotionPolicy::NoPromotion,
+        other => {
+            return Err(unknown_choice(
+                "promotion_policy",
+                other,
+                PROMOTION_POLICY_CHOICES,
+            ));
+        }
+    };
+    let memory_scope = match params.memory_scope.as_str() {
+        "summary" => MemoryScope::Summary,
+        "full" => MemoryScope::Full,
+        "ephemeral" => MemoryScope::Ephemeral,
+        other => return Err(unknown_choice("memory_scope", other, MEMORY_SCOPE_CHOICES)),
+    };
+    Ok((mode, ceiling_policy, promotion_policy, memory_scope))
+}
+
 /// Converts bridge-agnostic [`CommonContextParams`] into the core
 /// [`ContextParams`], performing all shared parsing and validation.
 ///
@@ -496,10 +557,7 @@ pub fn build_context_params(
     params: &CommonContextParams,
     creator: &DID,
 ) -> Result<ContextParams, ContextParamsError> {
-    let mode = match params.mode.as_str() {
-        "broadcast" | "Broadcast" => ContextMode::Broadcast,
-        _ => ContextMode::Encrypted,
-    };
+    let (mode, ceiling_policy, promotion_policy, memory_scope) = parse_choices(params)?;
     // Strict §5.4.2.1 parser — malformed outlet stems (e.g. `outlet:invoke:foo`,
     // `outlet_query:` empty suffix, `outlet_query:FOO` uppercase, suffix > 128
     // bytes) reject at the FFI boundary rather than silently degrading to
@@ -516,19 +574,6 @@ pub fn build_context_params(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let ceiling_policy = match params.ceiling_policy.as_str() {
-        "governed" => CeilingPolicy::Governed,
-        _ => CeilingPolicy::Immutable,
-    };
-    let promotion_policy = match params.promotion_policy.as_str() {
-        "promotable" => PromotionPolicy::Promotable,
-        _ => PromotionPolicy::NoPromotion,
-    };
-    let memory_scope = match params.memory_scope.as_str() {
-        "summary" => MemoryScope::Summary,
-        "full" => MemoryScope::Full,
-        _ => MemoryScope::Ephemeral,
-    };
     let governance = params.governance.clone().into_config(creator)?;
     let ttl = params.ttl;
     let economic_policy = parse_economic_policy(params.economic_policy_json.as_ref())?;
@@ -538,7 +583,8 @@ pub fn build_context_params(
     let template_id = params
         .template_id
         .as_deref()
-        .and_then(|tid| parse_template_id(tid).ok());
+        .map(parse_template_id)
+        .transpose()?;
     if let Some(policy) = &params.pseudonym_rotation {
         policy
             .validate()
@@ -607,6 +653,21 @@ pub fn build_context_params(
 // ---------------------------------------------------------------------------
 // Internal helpers (keep build_context_params under 100 lines)
 // ---------------------------------------------------------------------------
+
+/// The `mode` strings [`build_context_params`] reads.
+pub(crate) const MODE_CHOICES: &[&str] = &["encrypted", "Encrypted", "broadcast", "Broadcast"];
+/// The `ceiling_policy` strings [`build_context_params`] reads.
+pub(crate) const CEILING_POLICY_CHOICES: &[&str] = &["immutable", "governed"];
+/// The `promotion_policy` strings [`build_context_params`] reads.
+pub(crate) const PROMOTION_POLICY_CHOICES: &[&str] = &["no_promotion", "promotable"];
+/// The `memory_scope` strings [`build_context_params`] reads.
+pub(crate) const MEMORY_SCOPE_CHOICES: &[&str] = &["ephemeral", "summary", "full"];
+
+/// [`ContextParamsError::Invalid`] (`SCP-VALID-7000`) naming `member`, the
+/// string it holds, and the strings it may hold.
+fn unknown_choice(member: &str, value: &str, choices: &[&str]) -> ContextParamsError {
+    ContextParamsError::Invalid(format!("{member} {value:?} is not one of {choices:?}"))
+}
 
 /// Parses an optional economic policy JSON string.
 fn parse_economic_policy(
@@ -820,11 +881,11 @@ mod tests {
     /// field empty or absent.
     fn base() -> CommonContextParams {
         CommonContextParams {
-            mode: String::new(),
+            mode: "encrypted".to_owned(),
             ceiling: Vec::new(),
-            ceiling_policy: String::new(),
-            promotion_policy: String::new(),
-            memory_scope: String::new(),
+            ceiling_policy: "immutable".to_owned(),
+            promotion_policy: "no_promotion".to_owned(),
+            memory_scope: "ephemeral".to_owned(),
             governance: GovernanceInput::SingleAdmin,
             ttl: None,
             min_protocol_version: None,
@@ -1244,14 +1305,54 @@ mod tests {
         assert!(ctx.template_id.is_some());
     }
 
+    /// An unknown string in any choice field, the template id included, is
+    /// refused with `SCP-VALID-7000` naming the field; none becomes a default.
     #[test]
-    fn invalid_template_id_ignored() {
-        // Invalid template IDs are silently ignored (None), matching existing behavior
-        let ctx = build_ok(&CommonContextParams {
-            template_id: Some("invalid:template".to_owned()),
-            ..base()
-        });
-        assert!(ctx.template_id.is_none());
+    fn unknown_choice_strings_are_refused() {
+        let cases = [
+            (
+                "mode",
+                CommonContextParams {
+                    mode: "Encryptd".to_owned(),
+                    ..base()
+                },
+            ),
+            (
+                "ceiling_policy",
+                CommonContextParams {
+                    ceiling_policy: "Governed".to_owned(),
+                    ..base()
+                },
+            ),
+            (
+                "promotion_policy",
+                CommonContextParams {
+                    promotion_policy: String::new(),
+                    ..base()
+                },
+            ),
+            (
+                "memory_scope",
+                CommonContextParams {
+                    memory_scope: "forever".to_owned(),
+                    ..base()
+                },
+            ),
+            (
+                "template",
+                CommonContextParams {
+                    template_id: Some("invalid:template".to_owned()),
+                    ..base()
+                },
+            ),
+        ];
+        for (field, params) in cases {
+            let refused = build_context_params(&params, &creator())
+                .err()
+                .unwrap_or_else(|| panic!("{field}: an unknown string was accepted"));
+            assert_eq!(refused.code(), crate::error_codes::VALID_7000, "{field}");
+            assert!(refused.to_string().contains(field), "{field}: {refused}");
+        }
     }
 
     #[test]

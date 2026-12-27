@@ -334,7 +334,7 @@ async fn ac2_single_admin_auto_approve_and_execute() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            action,
+            action.try_into().expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk.clone()),
         )
         .await
@@ -386,7 +386,8 @@ async fn ac2_single_admin_checked_returns_execution_result() {
         .propose_governance_action_checked(
             ctx_id,
             &alice(),
-            action,
+            scp_protocol::context::governance::ProposalInput::try_from(action)
+                .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk.clone()),
         )
         .await
@@ -443,7 +444,7 @@ async fn ac3_threshold_propose_approve_execute() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            action,
+            action.try_into().expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -521,7 +522,7 @@ async fn ac4_majority_propose_approve_execute() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            action,
+            action.try_into().expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -618,7 +619,7 @@ async fn governance_action_executed_leaf_stamps_executor_not_proposer() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            action,
+            action.try_into().expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -725,7 +726,7 @@ async fn governance_quorum_voter_without_action_capability_mints_one_leaf() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            action,
+            action.try_into().expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -816,7 +817,7 @@ async fn governance_out_of_ceiling_action_rejected_native() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            action,
+            action.try_into().expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await;
@@ -843,11 +844,12 @@ async fn governance_out_of_ceiling_action_rejected_native() {
 
 // =========================================================================
 // §9.9.3 REJECT-decision behavior for `CreateChildContext`.
-// Gated on `Capability::ChildContextCreate` in
-// `execute_create_child_context` (`governance_helpers.rs`). With the capability
-// absent from the ceiling, the action is rejected and mints ZERO leaves —
-// pinning the convergent reject all honest members must produce. Executing this
-// action ungated would be a §9.9.3 divergence and security gap.
+// Gated on `Capability::ChildContextCreate` in `check_child_executable`
+// (`scp-runtime-governance` helpers), which the propose path runs before it
+// records the proposal. With the capability absent from the ceiling, the
+// action is refused, no proposal is recorded, and ZERO leaves are minted —
+// pinning the convergent reject all honest members must produce. Executing
+// this action ungated would be a §9.9.3 divergence and security gap.
 // =========================================================================
 #[tokio::test]
 async fn governance_out_of_ceiling_create_child_context_rejected_native() {
@@ -872,34 +874,34 @@ async fn governance_out_of_ceiling_create_child_context_rejected_native() {
         .await
         .unwrap();
 
-    // Built via serde to mirror the convergence KAT fixture exactly.
-    let action: GovernanceAction = serde_json::from_value(serde_json::json!({
-        "CreateChildContext": {"params": {
-            "mode": "Encrypted", "ceiling": [], "ceiling_policy": "Immutable",
-            "promotion_policy": "NoPromotion", "roles": [], "outlets": [],
-            "ttl": null, "memory_scope": "Ephemeral", "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkAlice"}},
-            "outlet_registration_policy": {"rules": []}, "extensions": [],
-            "stream_seal_idle_secs": 45, "stream_max_duration_secs": 900, "epoch_retention": 8,
-            "context_metadata_key": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
-            "predecessor_root": null, "parents": [],
-            "template_id": null
-        }}
-    }))
-    .expect("CreateChildContext action deserializes");
-
+    // The child lists this context and passes the propose-time params check,
+    // so only the `ChildContextCreate` ceiling gate refuses it.
+    let child = scp_protocol::context::ChildParams::for_test_child_of(
+        ctx_id,
+        vec![Capability::new("messages:read").expect("known capability")],
+    )
+    .expect("child params");
     let sk_alice = signing_key_for_did(&alice());
     let result = manager
-        .propose_governance_action(
+        .propose_governance_action_checked(
             ctx_id,
             &alice(),
-            action,
+            scp_protocol::context::governance::ProposalInput::create_child_context(child),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await;
     assert!(
-        result.is_err(),
-        "an out-of-ceiling CreateChildContext (context:child:create not in ceiling) MUST be \
+        matches!(
+            result,
+            Err(scp_protocol::context::ContextError::PermissionDenied(_))
+        ),
+        "{result:?}: an out-of-ceiling CreateChildContext (context:child:create not in ceiling) MUST be \
          rejected by native — the convergent reject all honest members must produce (§9.9.3; ADR-031 §8)"
+    );
+
+    assert!(
+        manager.list_proposals(ctx_id).await.unwrap().is_empty(),
+        "the refusal comes before the record, so no member votes on a child no retry admits"
     );
 
     let ctx_bytes = scp_protocol::context::context_id_bytes(ctx_id);
@@ -915,6 +917,156 @@ async fn governance_out_of_ceiling_create_child_context_rejected_native() {
         executed, 0,
         "a rejected out-of-ceiling CreateChildContext MUST mint ZERO GovernanceActionExecuted \
          leaves on native"
+    );
+}
+
+// =========================================================================
+// Spec 05 §5.13.2 item 2 (a): a checked propose of a child creation input
+// reaches `execute_create_child_context` through the governance handler and
+// the top-level dispatcher, which hands it the proposal's `child_params`.
+// =========================================================================
+#[tokio::test]
+async fn create_child_context_executes_through_the_supervisor() {
+    let manager = new_manager_with_real_event_log();
+    let ctx_id = "ctx-single-admin-child-executes";
+    let ceiling = vec![
+        Capability::new("messages:read").expect("known capability"),
+        Capability::new("governance:propose").expect("known capability"),
+        Capability::new("governance:vote").expect("known capability"),
+        Capability::ChildContextCreate,
+    ];
+    let params = ContextParams {
+        ceiling,
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
+    };
+    manager
+        .create_context(ctx_id.into(), params, alice(), None, Vec::new())
+        .await
+        .unwrap();
+    let child = scp_protocol::context::ChildParams::for_test_child_of(
+        ctx_id,
+        vec![Capability::new("messages:read").expect("known capability")],
+    )
+    .expect("child params");
+    let outcome = manager
+        .propose_governance_action_checked(
+            ctx_id,
+            &alice(),
+            scp_protocol::context::governance::ProposalInput::create_child_context(child.clone()),
+            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(signing_key_for_did(
+                &alice(),
+            )),
+        )
+        .await
+        .expect("the child creation executes");
+    assert_eq!(outcome.proposal.child_params(), Some(&child));
+    assert!(
+        matches!(
+            outcome.execution_result,
+            Some(scp_runtime_core::context::state::GovernanceActionResult::ChildContextCreated)
+        ),
+        "{:?}",
+        outcome.execution_result
+    );
+    let entries = manager
+        .event_log_entries(&scp_protocol::context::context_id_bytes(ctx_id))
+        .unwrap()
+        .expect("event log must exist for an active context");
+    let created = entries
+        .iter()
+        .filter(|e| e.event_type == scp_event_log::EventType::ChildContextCreated)
+        .count();
+    assert_eq!(created, 1, "one ChildContextCreated leaf");
+}
+
+// =========================================================================
+// A parent's `governance:*` grants a child no `governance:vote`. The parent
+// cannot hold the entry: creation validates its ceiling (spec 05 §5.3.1.1
+// "No built-in-resource wildcard shadow"). A parent without
+// `governance:vote` refuses, through `propose`, a child that asks for it.
+// =========================================================================
+#[tokio::test]
+async fn create_child_context_parent_governance_wildcard_admits_no_vote() {
+    let manager = new_manager_with_real_event_log();
+    let base = vec![
+        Capability::new("messages:read").expect("known capability"),
+        Capability::new("governance:propose").expect("known capability"),
+        Capability::ChildContextCreate,
+    ];
+    let wildcard_id = "ctx-single-admin-governance-wildcard";
+    let mut wildcard = base.clone();
+    wildcard.push(Capability::Custom("governance:*".to_owned()));
+    let refused = manager
+        .create_context(
+            wildcard_id.into(),
+            ContextParams {
+                ceiling: wildcard,
+                governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+                ..ContextParams::for_test_by(&alice())
+            },
+            alice(),
+            None,
+            Vec::new(),
+        )
+        .await;
+    assert!(
+        refused.is_err(),
+        "a parent ceiling holding governance:* is refused at creation: {refused:?}"
+    );
+
+    let ctx_id = "ctx-single-admin-child-asks-vote";
+    manager
+        .create_context(
+            ctx_id.into(),
+            ContextParams {
+                ceiling: base,
+                governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+                ..ContextParams::for_test_by(&alice())
+            },
+            alice(),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let child = scp_protocol::context::ChildParams::for_test_child_of(
+        ctx_id,
+        vec![Capability::GovernanceVote],
+    )
+    .expect("child params");
+    let result = manager
+        .propose_governance_action_checked(
+            ctx_id,
+            &alice(),
+            scp_protocol::context::governance::ProposalInput::create_child_context(child),
+            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(signing_key_for_did(
+                &alice(),
+            )),
+        )
+        .await;
+    assert!(
+        matches!(
+            &result,
+            Err(scp_protocol::context::ContextError::ChildCeilingExceedsParent { capabilities })
+                if *capabilities == ["governance:vote"]
+        ),
+        "{result:?}"
+    );
+    assert!(
+        manager.list_proposals(ctx_id).await.unwrap().is_empty(),
+        "the parent refuses the child when it would record it, so no member votes on it"
+    );
+    let created = manager
+        .event_log_entries(&scp_protocol::context::context_id_bytes(ctx_id))
+        .unwrap()
+        .expect("event log must exist for an active context")
+        .iter()
+        .filter(|e| e.event_type == scp_event_log::EventType::ChildContextCreated)
+        .count();
+    assert_eq!(
+        created, 0,
+        "a refused child writes no ChildContextCreated leaf"
     );
 }
 
@@ -963,7 +1115,7 @@ async fn governance_out_of_ceiling_establish_outlet_interface_rejected_native() 
         .propose_governance_action(
             ctx_id,
             &alice(),
-            action,
+            action.try_into().expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await;
@@ -1021,7 +1173,7 @@ async fn ac5_unanimity_all_approve_execute() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            action,
+            action.try_into().expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1089,7 +1241,7 @@ async fn ac6_rejected_proposal_not_executed_unanimity() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            action,
+            action.try_into().expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1164,7 +1316,7 @@ async fn ac6_rejected_threshold_proposal() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            action,
+            action.try_into().expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1238,7 +1390,9 @@ async fn ac7_expired_proposal_does_not_execute() {
             GovernanceAction::ChangeRole {
                 did: alice(),
                 new_role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &ctx,
             &sk_alice,
         )
@@ -1365,7 +1519,9 @@ async fn ac8_vote_withdrawn_event_via_manager() {
             GovernanceAction::ChangeRole {
                 did: alice(),
                 new_role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1404,7 +1560,9 @@ async fn ac9_non_admin_cannot_propose_in_single_admin() {
         .propose_governance_action(
             ctx_id,
             &bob(),
-            GovernanceAction::CloseContext { reason: None },
+            GovernanceAction::CloseContext { reason: None }
+                .try_into()
+                .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_bob.clone()),
         )
         .await;
@@ -1438,7 +1596,10 @@ async fn ac9_checked_propose_requires_capability() {
         .propose_governance_action_checked(
             ctx_id,
             &alice(),
-            GovernanceAction::CloseContext { reason: None },
+            scp_protocol::context::governance::ProposalInput::try_from(
+                GovernanceAction::CloseContext { reason: None },
+            )
+            .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await;
@@ -1478,7 +1639,9 @@ async fn ac10_remove_member_action() {
             GovernanceAction::AddMember {
                 did: bob(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1493,7 +1656,9 @@ async fn ac10_remove_member_action() {
             GovernanceAction::RemoveMember {
                 did: bob(),
                 reason: Some("test removal".into()),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1538,7 +1703,9 @@ async fn ctx_with_alice_admin_bob_member_on(
             GovernanceAction::AddMember {
                 did: bob(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1561,7 +1728,9 @@ async fn execute_remove_member_clears_suspension() {
             GovernanceAction::SuspendCapability {
                 did: bob(),
                 capabilities: vec![Capability::new("messages:write").expect("known capability")],
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1583,7 +1752,9 @@ async fn execute_remove_member_clears_suspension() {
             GovernanceAction::RemoveMember {
                 did: bob(),
                 reason: Some("test".into()),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1615,7 +1786,9 @@ async fn execute_remove_member_clears_read_exclusion() {
             GovernanceAction::RevokeAccess {
                 did: bob(),
                 access: AccessScope::Read,
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1644,7 +1817,9 @@ async fn execute_remove_member_clears_read_exclusion() {
             GovernanceAction::RemoveMember {
                 did: bob(),
                 reason: Some("test".into()),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1682,7 +1857,9 @@ async fn execute_remove_then_readmit_regression() {
             GovernanceAction::SuspendCapability {
                 did: bob(),
                 capabilities: vec![Capability::new("messages:write").expect("known capability")],
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1703,7 +1880,9 @@ async fn execute_remove_then_readmit_regression() {
             GovernanceAction::RemoveMember {
                 did: bob(),
                 reason: Some("test".into()),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1722,7 +1901,9 @@ async fn execute_remove_then_readmit_regression() {
             GovernanceAction::AddMember {
                 did: bob(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1763,7 +1944,9 @@ async fn leave_context_clears_suspension() {
             GovernanceAction::AddMember {
                 did: bob(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1778,7 +1961,9 @@ async fn leave_context_clears_suspension() {
             GovernanceAction::SuspendCapability {
                 did: bob(),
                 capabilities: vec![Capability::new("messages:write").expect("known capability")],
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1826,7 +2011,9 @@ async fn ac10_change_role_action() {
             GovernanceAction::ChangeRole {
                 did: alice(),
                 new_role: "admin".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1855,7 +2042,9 @@ async fn ac10_close_context_action() {
             &alice(),
             GovernanceAction::CloseContext {
                 reason: Some("done".into()),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1898,7 +2087,9 @@ async fn ac10_add_signer_action() {
             GovernanceAction::AddMember {
                 did: dave(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1922,7 +2113,9 @@ async fn ac10_add_signer_action() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            GovernanceAction::AddSigner { did: dave() },
+            GovernanceAction::AddSigner { did: dave() }
+                .try_into()
+                .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -2061,7 +2254,9 @@ async fn threshold_signer_admitted_by_add_member_holds_signer_capabilities() {
                 GovernanceAction::AddMember {
                     did,
                     role: "observer".into(),
-                },
+                }
+                .try_into()
+                .expect("a plain action"),
                 &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
             )
             .await
@@ -2148,7 +2343,9 @@ async fn ac10_extend_ttl_action() {
             &alice(),
             GovernanceAction::ExtendTtl {
                 additional_secs: 3600,
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -2186,7 +2383,9 @@ async fn ac10_revoke_write_access_action() {
             GovernanceAction::AddMember {
                 did: bob(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -2200,7 +2399,9 @@ async fn ac10_revoke_write_access_action() {
             GovernanceAction::RevokeAccess {
                 did: bob(),
                 access: AccessScope::Write,
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -2231,7 +2432,9 @@ async fn ac10_restore_write_access_action() {
             GovernanceAction::AddMember {
                 did: bob(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -2244,7 +2447,9 @@ async fn ac10_restore_write_access_action() {
             GovernanceAction::RevokeAccess {
                 did: bob(),
                 access: AccessScope::Write,
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -2257,7 +2462,9 @@ async fn ac10_restore_write_access_action() {
             GovernanceAction::RestoreAccess {
                 did: bob(),
                 capabilities: vec![Capability::MessagesWrite],
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -2305,7 +2512,9 @@ async fn ac11_extend_ttl_requires_unanimity_in_threshold() {
             &alice(),
             GovernanceAction::ExtendTtl {
                 additional_secs: 7200,
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -2390,7 +2599,9 @@ async fn ac12_promote_context_requires_unanimity_in_majority() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            GovernanceAction::PromoteContext,
+            GovernanceAction::PromoteContext
+                .try_into()
+                .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -2879,7 +3090,9 @@ async fn list_proposals_returns_all_proposals() {
             GovernanceAction::ChangeRole {
                 did: alice(),
                 new_role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -2888,7 +3101,9 @@ async fn list_proposals_returns_all_proposals() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            GovernanceAction::CloseContext { reason: None },
+            GovernanceAction::CloseContext { reason: None }
+                .try_into()
+                .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -2944,7 +3159,9 @@ async fn full_threshold_lifecycle_add_signer_then_change_role() {
             GovernanceAction::AddMember {
                 did: dave(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -2967,7 +3184,9 @@ async fn full_threshold_lifecycle_add_signer_then_change_role() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            GovernanceAction::AddSigner { did: dave() },
+            GovernanceAction::AddSigner { did: dave() }
+                .try_into()
+                .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -3004,7 +3223,9 @@ async fn full_threshold_lifecycle_add_signer_then_change_role() {
             GovernanceAction::ChangeRole {
                 did: alice(),
                 new_role: "observer".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -3178,7 +3399,9 @@ async fn multi_party_threshold_propose_approve_verify() {
             GovernanceAction::AddMember {
                 did: dave(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -3381,7 +3604,7 @@ async fn direct_execute_of_genuine_proposal_runs_once_then_replay_rejected() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            action,
+            action.try_into().expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -3481,7 +3704,7 @@ async fn governance_deadlock_recovery_appends_both_event_leaves() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            action,
+            action.try_into().expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -3612,7 +3835,7 @@ async fn reconfigure_governance_bumps_checkpoint_counter_by_exactly_two() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            action,
+            action.try_into().expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -3702,7 +3925,9 @@ async fn rotate_content_keys_broadcast_kea_governance_integration() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            GovernanceAction::RotateContentKeys { reason: None },
+            GovernanceAction::RotateContentKeys { reason: None }
+                .try_into()
+                .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -3788,7 +4013,9 @@ async fn rotate_content_keys_counter_multi_author() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            GovernanceAction::RotateContentKeys { reason: None },
+            GovernanceAction::RotateContentKeys { reason: None }
+                .try_into()
+                .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -3919,7 +4146,9 @@ async fn governance_ban_subscriber_bumps_counter_per_kea() {
             GovernanceAction::RevokeAccess {
                 did: carol(),
                 access: AccessScope::Both,
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -4364,7 +4593,9 @@ async fn revoke_kea_append_failure_after_durable_ban_does_not_fail_the_proposal(
             GovernanceAction::RevokeAccess {
                 did: carol(),
                 access: AccessScope::Both,
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -4424,7 +4655,7 @@ async fn rotate_content_keys_kea_append_failure_after_durable_advance_does_not_f
         .propose_governance_action(
             ctx_id,
             &alice(),
-            GovernanceAction::RotateContentKeys { reason: None },
+            GovernanceAction::RotateContentKeys { reason: None }.try_into().expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -4508,7 +4739,9 @@ async fn assert_dropped_kea_leaf_is_never_reappended(
             &alice(),
             GovernanceAction::RotateContentKeys {
                 reason: Some("follow-up rotation after a dropped KeyEpochAdvance leaf".to_string()),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -4591,7 +4824,9 @@ async fn revoke_dropped_kea_leaf_is_never_reappended_by_a_later_rotation() {
             GovernanceAction::RevokeAccess {
                 did: carol(),
                 access: AccessScope::Both,
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -4613,7 +4848,7 @@ async fn rotate_content_keys_dropped_kea_leaf_is_never_reappended_by_a_later_rot
         .propose_governance_action(
             ctx_id,
             &alice(),
-            GovernanceAction::RotateContentKeys { reason: None },
+            GovernanceAction::RotateContentKeys { reason: None }.try_into().expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -4731,7 +4966,12 @@ async fn a_migration_alongside_a_create_finishes_without_waiting_on_its_own_turn
             async {
                 loop {
                     match manager
-                        .propose_governance_action(source, &admin, migrate.clone(), &signer)
+                        .propose_governance_action(
+                            source,
+                            &admin,
+                            migrate.clone().try_into().expect("a plain action"),
+                            &signer,
+                        )
                         .await
                     {
                         Err(ContextError::ActorBusy(reason)) => {
@@ -4845,7 +5085,7 @@ async fn model_table_refuses_threshold_actions_outside_threshold() {
             .propose_governance_action(
                 ctx_id,
                 &alice(),
-                action,
+                action.try_into().expect("a plain action"),
                 &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
             )
             .await;
@@ -4903,7 +5143,7 @@ async fn suspend_access_then_add_signer_and_promotion_stay_denied() {
             .propose_governance_action(
                 ctx_id,
                 &alice(),
-                action,
+                action.try_into().expect("a plain action"),
                 &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
             )
             .await
@@ -4929,7 +5169,9 @@ async fn suspend_access_then_add_signer_and_promotion_stay_denied() {
             GovernanceAction::RestoreAccess {
                 did: bob(),
                 capabilities: vec![read.clone()],
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -5099,7 +5341,9 @@ async fn add_member_persist_failure_keeps_role_state_and_membership_together() {
             GovernanceAction::AddMember {
                 did: dave(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &local_signer(&alice()),
         )
         .await;
@@ -5198,7 +5442,9 @@ async fn transfer_admin_moves_single_admin_authority_live_and_after_restore() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            GovernanceAction::TransferAdmin { new_admin: bob() },
+            GovernanceAction::TransferAdmin { new_admin: bob() }
+                .try_into()
+                .expect("a plain action"),
             &local_signer(&alice()),
         )
         .await
@@ -5224,7 +5470,9 @@ async fn transfer_admin_moves_single_admin_authority_live_and_after_restore() {
                 GovernanceAction::AddMember {
                     did: newcomer.clone(),
                     role: "member".into(),
-                },
+                }
+                .try_into()
+                .expect("a plain action"),
                 &local_signer(&alice()),
             )
             .await;
@@ -5239,7 +5487,9 @@ async fn transfer_admin_moves_single_admin_authority_live_and_after_restore() {
                 GovernanceAction::AddMember {
                     did: newcomer.clone(),
                     role: "member".into(),
-                },
+                }
+                .try_into()
+                .expect("a plain action"),
                 &local_signer(&bob()),
             )
             .await
@@ -5292,7 +5542,12 @@ async fn execute_with(
 ) {
     let name = action.variant_name();
     let (proposal, _, _) = manager
-        .propose_governance_action(ctx_id, &alice(), action, &local_signer(&alice()))
+        .propose_governance_action(
+            ctx_id,
+            &alice(),
+            action.try_into().expect("a plain action"),
+            &local_signer(&alice()),
+        )
         .await
         .unwrap_or_else(|e| panic!("{name}: {e:?}"));
     let (status, _) = manager
@@ -5326,7 +5581,9 @@ async fn threshold_suspended_signer_approval_does_not_count() {
             GovernanceAction::SuspendCapability {
                 did: alice(),
                 capabilities: vec![Capability::GovernanceVote],
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &local_signer(&bob()),
         )
         .await
@@ -5434,7 +5691,9 @@ async fn threshold_modify_ceiling_without_governance_vote_refused() {
             &alice(),
             GovernanceAction::ModifyCeiling {
                 new_ceiling: lowered,
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &local_signer(&alice()),
         )
         .await;
@@ -5455,7 +5714,9 @@ async fn threshold_modify_ceiling_without_governance_vote_refused() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            GovernanceAction::ModifyCeiling { new_ceiling: kept },
+            GovernanceAction::ModifyCeiling { new_ceiling: kept }
+                .try_into()
+                .expect("a plain action"),
             &local_signer(&alice()),
         )
         .await
@@ -5512,7 +5773,12 @@ async fn threshold_context_after(
             .unwrap();
     }
     let (proposal, _, _) = manager
-        .propose_governance_action(ctx_id, &alice(), change, &local_signer(&alice()))
+        .propose_governance_action(
+            ctx_id,
+            &alice(),
+            change.try_into().expect("a plain action"),
+            &local_signer(&alice()),
+        )
         .await
         .unwrap();
     let (status, _) = manager
@@ -5559,7 +5825,9 @@ async fn alice_proposes(manager: &Arc<Supervisor>, ctx_id: &str) -> [u8; 32] {
             GovernanceAction::ChangeRole {
                 did: dave(),
                 new_role: "observer".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &local_signer(&alice()),
         )
         .await
@@ -5690,7 +5958,9 @@ async fn remove_signer_drops_the_removed_signers_pending_votes() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            GovernanceAction::RemoveSigner { did: carol() },
+            GovernanceAction::RemoveSigner { did: carol() }
+                .try_into()
+                .expect("a plain action"),
             &local_signer(&alice()),
         )
         .await
@@ -5742,7 +6012,9 @@ async fn threshold_only_action_refused_at_proposal_under_majority() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            GovernanceAction::AddSigner { did: bob() },
+            GovernanceAction::AddSigner { did: bob() }
+                .try_into()
+                .expect("a plain action"),
             &local_signer(&alice()),
         )
         .await;
@@ -6037,7 +6309,13 @@ impl EveryMember {
         action: GovernanceAction,
     ) -> Result<scp_protocol::context::governance::GovernanceProposal, ContextError> {
         self.sup
-            .propose_governance_action_checked(ctx_id, proposer, action, &signer(proposer))
+            .propose_governance_action_checked(
+                ctx_id,
+                proposer,
+                scp_protocol::context::governance::ProposalInput::try_from(action)
+                    .expect("not a CreateChildContext"),
+                &signer(proposer),
+            )
             .await
             .map(|outcome| outcome.proposal)
     }
@@ -6366,7 +6644,9 @@ async fn run_every_member_table(subject: Subject) {
                     GovernanceAction::SuspendCapability {
                         did: carol(),
                         capabilities: vec![Capability::GovernanceVote],
-                    },
+                    }
+                    .try_into()
+                    .expect("a plain action"),
                     &signer(&alice()),
                 )
                 .await

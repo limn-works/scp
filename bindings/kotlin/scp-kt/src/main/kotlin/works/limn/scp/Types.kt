@@ -817,8 +817,10 @@ private fun unreadableProposalResponse(why: String): ScpException =
  *
  * Propose, approve, reject, and withdraw each return a JSON object
  * `{status, reason?, rejector?}`; propose adds `proposal_id` and
- * `execution_result`. This function parses `status`, the `reason` of a
- * `Rejected` status, and a non-null `execution_result`. An `Invalidated`
+ * `execution_result`, and for a child proposal `child_params` and
+ * `match_hash`, which [checkChildProposalResponse] reads. This function parses
+ * `status`, the `reason` of a `Rejected` status, and a non-null
+ * `execution_result`. An `Invalidated`
  * status carries free-text `reason`, which must be a string.
  *
  * @throws ScpException.Context with code `SCP-GOV-11040` when [raw] is not a

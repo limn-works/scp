@@ -439,6 +439,12 @@ pub const CTX_2008: &str = "SCP-CTX-2008";
 ///
 /// Maps from `ContextError::ProposalNotRecorded`.
 pub const CTX_2009: &str = "SCP-CTX-2009";
+/// A parent refused to record or execute a `CreateChildContext` whose
+/// proposal carries no `child_params` hashing to its `match_hash`, and sent no
+/// Commit (spec 05 §5.9.1 item 7, §5.13.2 item 2 (a)).
+///
+/// Maps from `ContextError::ChildParamsUnmatched`.
+pub const CTX_2010: &str = "SCP-CTX-2010";
 /// Context mode error.
 pub const CTX_2011: &str = "SCP-CTX-2011";
 /// Context manager error.
@@ -475,6 +481,12 @@ pub const CTX_2026: &str = "SCP-CTX-2026";
 pub const CTX_2027: &str = "SCP-CTX-2027";
 /// Context broadcast subscriber check error.
 pub const CTX_2028: &str = "SCP-CTX-2028";
+/// A parent refused to record or execute a `CreateChildContext` whose
+/// `c_child` ceiling holds capabilities its own ceiling does not cover, and
+/// sent no Commit (spec 05 §5.13.2 item 2 (a), §5.3.1).
+///
+/// Maps from `ContextError::ChildCeilingExceedsParent`.
+pub const CTX_2029: &str = "SCP-CTX-2029";
 /// Context member count.
 pub const CTX_2030: &str = "SCP-CTX-2030";
 /// Context member check.
@@ -516,6 +528,17 @@ pub const CTX_2044: &str = "SCP-CTX-2044";
 pub const CTX_2045: &str = "SCP-CTX-2045";
 /// Context query error.
 pub const CTX_2046: &str = "SCP-CTX-2046";
+/// A parent refused to record or execute a `CreateChildContext` whose
+/// `c_child` does not list it among `parents`, and sent no Commit (spec 05
+/// §5.13.2 item 2 (a)).
+///
+/// Maps from `ContextError::ChildParentNotListed`.
+pub const CTX_2047: &str = "SCP-CTX-2047";
+/// A child creation proposal's `child_params` fail `05-contexts.md` §5.9.1
+/// check 3, and the proposal is not recorded.
+///
+/// Maps from `ProposalInputError::ChildParams`.
+pub const CTX_2048: &str = "SCP-CTX-2048";
 /// `UniFFI` context operation error.
 pub const CTX_2050: &str = "SCP-CTX-2050";
 /// `UniFFI` context create error.

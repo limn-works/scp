@@ -1061,7 +1061,9 @@ async fn application_layer_demo() {
             GovernanceAction::RemoveMember {
                 did: DID::from(CHARLIE_DID),
                 reason: Some("demo: testing governance removal".to_owned()),
-            },
+            }
+            .try_into()
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -1088,7 +1090,12 @@ async fn application_layer_demo() {
     println!();
 
     let close_proposal = alice
-        .propose_governance(ctx_id, GovernanceAction::CloseContext { reason: None })
+        .propose_governance(
+            ctx_id,
+            GovernanceAction::CloseContext { reason: None }
+                .try_into()
+                .unwrap(),
+        )
         .await
         .unwrap();
     println!("  Proposed & auto-executed: CloseContext");

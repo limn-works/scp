@@ -45,6 +45,7 @@
 //! See ADR-031 in `.docs/adrs/phase-6.md` for the full specification.
 
 pub mod child_params;
+pub use child_params::{ProposalInput, ProposalInputError};
 pub mod every_member;
 pub mod majority;
 pub mod mls_integration;
@@ -378,12 +379,44 @@ pub(super) fn discard_member_votes_in(
 ///
 /// # Errors
 ///
-/// `ProposalNotFound` when `proposals` lacks the id, `ProposalNotPending` when
-/// the proposal is neither `Pending` nor `Approved`.
+/// The errors of [`end_unexecuted_in`].
 pub(super) fn invalidate_in(
     proposals: &mut HashMap<ProposalId, GovernanceProposal>,
     proposal_id: &ProposalId,
     reason: String,
+) -> Result<Vec<GovernanceEvent>, GovernanceError> {
+    end_unexecuted_in(
+        proposals,
+        proposal_id,
+        ProposalStatus::Invalidated { reason },
+    )
+}
+
+/// Marks the `Pending` or `Approved` proposal `proposal_id` of `proposals`
+/// `Expired`, the one body of every engine's
+/// [`GovernanceEngine::expire_proposal`].
+///
+/// # Errors
+///
+/// The errors of [`end_unexecuted_in`].
+pub(super) fn expire_in(
+    proposals: &mut HashMap<ProposalId, GovernanceProposal>,
+    proposal_id: &ProposalId,
+) -> Result<Vec<GovernanceEvent>, GovernanceError> {
+    end_unexecuted_in(proposals, proposal_id, ProposalStatus::Expired)
+}
+
+/// Gives the `Pending` or `Approved` proposal `proposal_id` of `proposals`
+/// the terminal `status`, which ends it unexecuted.
+///
+/// # Errors
+///
+/// `ProposalNotFound` when `proposals` lacks the id, `ProposalNotPending` when
+/// the proposal is neither `Pending` nor `Approved`.
+fn end_unexecuted_in(
+    proposals: &mut HashMap<ProposalId, GovernanceProposal>,
+    proposal_id: &ProposalId,
+    status: ProposalStatus,
 ) -> Result<Vec<GovernanceEvent>, GovernanceError> {
     let proposal =
         proposals
@@ -399,7 +432,6 @@ pub(super) fn invalidate_in(
             status: format!("{:?}", proposal.status),
         });
     }
-    let status = ProposalStatus::Invalidated { reason };
     proposal.status = status.clone();
     Ok(vec![GovernanceEvent::ProposalResolved {
         proposal_id: *proposal_id,
@@ -795,10 +827,16 @@ pub enum GovernanceAction {
         /// The DID of the new admin.
         new_admin: DID,
     },
-    /// Create a child context (spec section 5.13).
+    /// Create a child context (`05-contexts.md` §5.13.3). The action
+    /// carries only `match_hash`; the proposal record carries the
+    /// `child_params` it hashes (§5.9.1 item 7), and a proposer builds the
+    /// action from them with [`ProposalInput::create_child_context`].
     CreateChildContext {
-        /// The parameters for the child context.
-        params: Box<ContextParams>,
+        /// SHA-256("SCP-CHILD-MATCH-V1:" ‖ `child_params`)
+        /// ([`child_params::ChildParams::match_hash`]), in `action_bytes`
+        /// the JSON string of its lowercase hexadecimal (§5.9.1).
+        #[serde(with = "crate::identity::scpid::hex_serde_32")]
+        match_hash: [u8; 32],
     },
     /// Suspend specific capabilities for a member (application-level gate
     /// block).
@@ -1491,7 +1529,14 @@ impl ProposalStatus {
 /// Created by [`GovernanceEngine::propose_signed`], stored in the event log and in
 /// the protocol repository for active tracking. The proposal tracks all votes and
 /// the current status.
+///
+/// The action and its `child_params` are one private [`ProposalInput`], so no
+/// proposal pairs a `CreateChildContext`'s `match_hash` with other bytes:
+/// [`GovernanceProposal::new`] takes the input, and the serde form keeps the
+/// `action` and `child_params` members and refuses a pair that does not
+/// match.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(into = "GovernanceProposalWire", try_from = "GovernanceProposalWire")]
 pub struct GovernanceProposal {
     /// Unique proposal identifier (SHA-256 of components).
     pub proposal_id: ProposalId,
@@ -1499,8 +1544,10 @@ pub struct GovernanceProposal {
     pub context_id: ContextId,
     /// The DID of the proposer.
     pub proposer_did: DID,
-    /// The governance action being proposed.
-    pub action: GovernanceAction,
+    /// The governance action being proposed and, for a
+    /// `CreateChildContext`, the `child_params` the proposal record carries
+    /// (`05-contexts.md` §5.9.1 item 7).
+    input: ProposalInput,
     /// Current lifecycle status.
     ///
     /// **Invariant:** When `status` is [`ProposalStatus::Approved`], all vote
@@ -1524,7 +1571,145 @@ pub struct GovernanceProposal {
     pub created_at_epoch: Option<u64>,
 }
 
+/// The fields of a [`GovernanceProposal`], the input of
+/// [`GovernanceProposal::new`] (`.docs/standards/construction.md`).
+#[derive(Debug, Clone)]
+pub struct GovernanceProposalConfig {
+    /// Unique proposal identifier (SHA-256 of components).
+    pub proposal_id: ProposalId,
+    /// The context this proposal belongs to.
+    pub context_id: ContextId,
+    /// The DID of the proposer.
+    pub proposer_did: DID,
+    /// The action and, for a `CreateChildContext`, its `child_params`.
+    pub input: ProposalInput,
+    /// Current lifecycle status.
+    pub status: ProposalStatus,
+    /// Unix timestamp (seconds) when the proposal was created.
+    pub created_at: u64,
+    /// Unix timestamp (seconds) after which the proposal expires.
+    pub voting_deadline: u64,
+    /// Approval votes collected so far.
+    pub approvals: Vec<SignedVote>,
+    /// Rejection votes collected so far.
+    pub rejections: Vec<SignedVote>,
+    /// MLS epoch at which the proposal was created.
+    pub created_at_epoch: Option<u64>,
+}
+
+/// The serde form of a [`GovernanceProposal`]: every field, with the input
+/// as its `action` and `child_params` members.
+#[derive(Serialize, Deserialize)]
+struct GovernanceProposalWire {
+    proposal_id: ProposalId,
+    context_id: ContextId,
+    proposer_did: DID,
+    action: GovernanceAction,
+    child_params: Option<child_params::ChildParams>,
+    status: ProposalStatus,
+    created_at: u64,
+    voting_deadline: u64,
+    approvals: Vec<SignedVote>,
+    rejections: Vec<SignedVote>,
+    created_at_epoch: Option<u64>,
+}
+
+impl From<GovernanceProposal> for GovernanceProposalWire {
+    fn from(proposal: GovernanceProposal) -> Self {
+        let (action, child_params) = proposal.input.into_parts();
+        Self {
+            proposal_id: proposal.proposal_id,
+            context_id: proposal.context_id,
+            proposer_did: proposal.proposer_did,
+            action,
+            child_params,
+            status: proposal.status,
+            created_at: proposal.created_at,
+            voting_deadline: proposal.voting_deadline,
+            approvals: proposal.approvals,
+            rejections: proposal.rejections,
+            created_at_epoch: proposal.created_at_epoch,
+        }
+    }
+}
+
+impl TryFrom<GovernanceProposalWire> for GovernanceProposal {
+    type Error = ProposalInputError;
+
+    fn try_from(wire: GovernanceProposalWire) -> Result<Self, Self::Error> {
+        Ok(Self {
+            proposal_id: wire.proposal_id,
+            context_id: wire.context_id,
+            proposer_did: wire.proposer_did,
+            input: ProposalInput::from_parts(wire.action, wire.child_params)?,
+            status: wire.status,
+            created_at: wire.created_at,
+            voting_deadline: wire.voting_deadline,
+            approvals: wire.approvals,
+            rejections: wire.rejections,
+            created_at_epoch: wire.created_at_epoch,
+        })
+    }
+}
+
 impl GovernanceProposal {
+    /// The proposal `config` describes.
+    #[must_use]
+    pub fn new(config: GovernanceProposalConfig) -> Self {
+        let GovernanceProposalConfig {
+            proposal_id,
+            context_id,
+            proposer_did,
+            input,
+            status,
+            created_at,
+            voting_deadline,
+            approvals,
+            rejections,
+            created_at_epoch,
+        } = config;
+        Self {
+            proposal_id,
+            context_id,
+            proposer_did,
+            input,
+            status,
+            created_at,
+            voting_deadline,
+            approvals,
+            rejections,
+            created_at_epoch,
+        }
+    }
+
+    /// The governance action being proposed.
+    #[must_use]
+    pub const fn action(&self) -> &GovernanceAction {
+        self.input.action()
+    }
+
+    /// The `child_params` the proposal record carries (`05-contexts.md`
+    /// §5.9.1 item 7): `Some` exactly when the action is
+    /// `CreateChildContext`, and then its `match_hash` is the action's.
+    #[must_use]
+    pub const fn child_params(&self) -> Option<&child_params::ChildParams> {
+        self.input.child_params()
+    }
+
+    /// The action with its `child_params`.
+    #[must_use]
+    pub const fn input(&self) -> &ProposalInput {
+        &self.input
+    }
+
+    /// Replaces the proposal's input, leaving its id, for a test of a check
+    /// that refuses an action its id does not hash. Compiled only under
+    /// `test` or the `testing` feature.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn replace_input_for_test(&mut self, input: ProposalInput) {
+        self.input = input;
+    }
+
     /// The proposal's RFC 8785 action bytes: the bytes the proposer hashed
     /// into [`proposal_id`](Self::proposal_id).
     ///
@@ -1548,7 +1733,7 @@ impl GovernanceProposal {
     /// - [`GovernanceError::ProposalIdMismatch`] when the recomputed
     ///   identifier differs from `proposal_id`.
     pub fn action_bytes(&self) -> Result<Vec<u8>, GovernanceError> {
-        let action_bytes = crate::jcs::to_vec(&self.action, crate::jcs::IntegerBound::Exact)
+        let action_bytes = crate::jcs::to_vec(self.action(), crate::jcs::IntegerBound::Exact)
             .map_err(GovernanceError::SerializationFailed)?;
         // Stub — see RCTX-043: the V1 identifier over `created_at`, not the
         // §9.5.2 V2 identifier over `anchor_seq` that
@@ -1581,11 +1766,11 @@ impl GovernanceProposal {
     ) -> Result<scp_event_log::payload::GovernanceActionExecutedPayload, GovernanceError> {
         Ok(scp_event_log::payload::GovernanceActionExecutedPayload {
             target_did: self
-                .action
+                .action()
                 .target_did()
                 .map(|d| d.as_ref().to_owned())
                 .unwrap_or_default(),
-            action_type: self.action.variant_name().to_owned(),
+            action_type: self.action().variant_name().to_owned(),
             proposal_id: self.proposal_id,
             action_bytes: self.action_bytes()?,
         })
@@ -1596,7 +1781,8 @@ impl GovernanceProposal {
 #[cfg(any(test, feature = "testing"))]
 pub const EXECUTED_PAYLOAD_FIXTURE_ADMIN: &str = "did:key:executed-payload-fixture-admin";
 
-/// The `GovernanceActionExecuted` leaf payload a committer writes for `action`.
+/// The `GovernanceActionExecuted` leaf payload a committer writes for
+/// `input`'s action.
 ///
 /// The admin [`EXECUTED_PAYLOAD_FIXTURE_ADMIN`] proposes it through
 /// a [`SingleAdminEngine`], which approves it at once, and the payload is that
@@ -1611,7 +1797,7 @@ pub const EXECUTED_PAYLOAD_FIXTURE_ADMIN: &str = "did:key:executed-payload-fixtu
 /// [`GovernanceProposal::executed_payload`].
 #[cfg(any(test, feature = "testing"))]
 pub fn executed_payload_fixture(
-    action: GovernanceAction,
+    input: ProposalInput,
 ) -> Result<scp_event_log::payload::GovernanceActionExecutedPayload, GovernanceError> {
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x5e; 32]);
     let verifying_key = signing_key.verifying_key();
@@ -1628,7 +1814,7 @@ pub fn executed_payload_fixture(
         current_epoch: Some(0),
         now: 1_700_000_000,
     };
-    let (proposal, _events) = engine.propose(&admin, action, &context, &signing_key)?;
+    let (proposal, _events) = engine.propose(&admin, input, &context, &signing_key)?;
     proposal.executed_payload()
 }
 
@@ -2228,9 +2414,11 @@ pub trait GovernanceEngine: Send + Sync {
         context: &GovernanceContext,
     ) -> Result<ProposeIntent, GovernanceError>;
 
-    /// Record `proposer`'s proposal. Returns the proposal and events.
+    /// Record `proposer`'s proposal of `input`'s action. Returns the
+    /// proposal, which carries `input`'s `child_params`, and events.
     ///
-    /// Re-runs [`precheck_propose`](Self::precheck_propose). `proposer_vote`
+    /// Re-runs [`precheck_propose`](Self::precheck_propose) on
+    /// [`ProposalInput::action`]. `proposer_vote`
     /// is the proposer's implicit approval, signed over the digest the
     /// precheck returned; it is `Some` exactly when the precheck returned
     /// [`ProposeIntent::SignApproval`]. In single-admin mode the proposal is
@@ -2245,7 +2433,7 @@ pub trait GovernanceEngine: Send + Sync {
     fn propose_signed(
         &mut self,
         proposer: &DID,
-        action: GovernanceAction,
+        input: ProposalInput,
         context: &GovernanceContext,
         proposer_vote: Option<SignedVote>,
     ) -> Result<(GovernanceProposal, Vec<GovernanceEvent>), GovernanceError>;
@@ -2452,6 +2640,21 @@ pub trait GovernanceEngine: Send + Sync {
         reason: String,
     ) -> Result<Vec<GovernanceEvent>, GovernanceError>;
 
+    /// Marks a pending or approved proposal `Expired`, so it never executes:
+    /// an approved `CreateChildContext` whose child the running context
+    /// refuses when it would execute (`05-contexts.md` §5.2.1 "Child context
+    /// creation failure", §5.13.2 item 2 (a)).
+    ///
+    /// # Errors
+    ///
+    /// [`GovernanceError::ProposalNotFound`] if the proposal cannot be found,
+    /// or [`GovernanceError::ProposalNotPending`] if it is neither `Pending`
+    /// nor `Approved`.
+    fn expire_proposal(
+        &mut self,
+        proposal_id: &ProposalId,
+    ) -> Result<Vec<GovernanceEvent>, GovernanceError>;
+
     /// Drop every vote `voter` cast on a pending proposal, without resolving
     /// any, because `voter` left the signer set (`RemoveSigner`,
     /// `ReconfigureGovernance`; ADR-031 §6). The next vote, withdrawal or
@@ -2533,7 +2736,10 @@ pub trait GovernanceEngine: Send + Sync {
 /// Decision 7a).
 #[cfg(any(test, feature = "testing"))]
 pub trait GovernanceEngineRawKey: GovernanceEngine {
-    /// Propose `action` as `proposer`, signing any approval with `signing_key`.
+    /// Propose `input` as `proposer`, signing any approval with
+    /// `signing_key`. A test builds a plain action's input with
+    /// `action.try_into()` and a child's with
+    /// [`ProposalInput::create_child_context`].
     ///
     /// # Errors
     ///
@@ -2541,11 +2747,11 @@ pub trait GovernanceEngineRawKey: GovernanceEngine {
     fn propose(
         &mut self,
         proposer: &DID,
-        action: GovernanceAction,
+        input: ProposalInput,
         context: &GovernanceContext,
         signing_key: &ed25519_dalek::SigningKey,
     ) -> Result<(GovernanceProposal, Vec<GovernanceEvent>), GovernanceError> {
-        let proposer_vote = match self.precheck_propose(proposer, &action, context)? {
+        let proposer_vote = match self.precheck_propose(proposer, input.action(), context)? {
             ProposeIntent::SignApproval {
                 timestamp, digest, ..
             } => Some(signed_vote(
@@ -2556,7 +2762,7 @@ pub trait GovernanceEngineRawKey: GovernanceEngine {
             )),
             ProposeIntent::NoSignature { .. } => None,
         };
-        self.propose_signed(proposer, action, context, proposer_vote)
+        self.propose_signed(proposer, input, context, proposer_vote)
     }
 
     /// Approve `proposal_id` as `voter`, signing with `signing_key`.
@@ -2718,10 +2924,11 @@ impl GovernanceEngine for SingleAdminEngine {
     fn propose_signed(
         &mut self,
         proposer: &DID,
-        action: GovernanceAction,
+        input: ProposalInput,
         context: &GovernanceContext,
         proposer_vote: Option<SignedVote>,
     ) -> Result<(GovernanceProposal, Vec<GovernanceEvent>), GovernanceError> {
+        let action = input.action().clone();
         let intent = self.precheck_propose(proposer, &action, context)?;
         let proposal_id = intent.proposal_id();
         let admin_vote = proposer_vote_for(&intent, proposer_vote)?.ok_or(
@@ -2743,7 +2950,7 @@ impl GovernanceEngine for SingleAdminEngine {
             proposal_id,
             context_id: context.context_id.clone(),
             proposer_did: proposer.clone(),
-            action: action.clone(),
+            input,
             status: ProposalStatus::Approved,
             created_at: context.now,
             voting_deadline: context.now, // Immediate resolution.
@@ -2866,6 +3073,13 @@ impl GovernanceEngine for SingleAdminEngine {
         reason: String,
     ) -> Result<Vec<GovernanceEvent>, GovernanceError> {
         invalidate_in(&mut self.proposals, proposal_id, reason)
+    }
+
+    fn expire_proposal(
+        &mut self,
+        proposal_id: &ProposalId,
+    ) -> Result<Vec<GovernanceEvent>, GovernanceError> {
+        expire_in(&mut self.proposals, proposal_id)
     }
 
     fn discard_votes_of_departed_member(&mut self, voter: &DID) {
@@ -3292,7 +3506,7 @@ mod tests {
             },
             GovernanceAction::TransferAdmin { new_admin: bob() },
             GovernanceAction::CreateChildContext {
-                params: Box::new(ContextParams::for_test()),
+                match_hash: [0x5c; 32],
             },
             GovernanceAction::SuspendCapability {
                 did: bob(),
@@ -3491,7 +3705,12 @@ mod tests {
         };
 
         let (proposal, events) = engine
-            .propose(&admin, action, &ctx, &test_signing_key())
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &test_signing_key(),
+            )
             .expect("propose");
 
         // Proposal should be immediately approved.
@@ -3535,7 +3754,12 @@ mod tests {
             role: "member".to_owned(),
         };
 
-        let result = engine.propose(&bob(), action, &ctx, &test_signing_key_2());
+        let result = engine.propose(
+            &bob(),
+            action.try_into().expect("a plain action"),
+            &ctx,
+            &test_signing_key_2(),
+        );
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), GovernanceError::NotAdmin));
     }
@@ -3552,7 +3776,12 @@ mod tests {
 
         let action = GovernanceAction::CloseContext { reason: None };
         let (proposal, _) = engine
-            .propose(&admin, action, &ctx, &test_signing_key())
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &test_signing_key(),
+            )
             .expect("propose");
 
         // Approve on an already-approved proposal returns the current status.
@@ -3575,7 +3804,12 @@ mod tests {
 
         let action = GovernanceAction::CloseContext { reason: None };
         let (proposal, _) = engine
-            .propose(&admin, action, &ctx, &test_signing_key())
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &test_signing_key(),
+            )
             .expect("propose");
 
         let (status, events) = engine
@@ -3597,7 +3831,12 @@ mod tests {
 
         let action = GovernanceAction::CloseContext { reason: None };
         let (proposal, _) = engine
-            .propose(&admin, action, &ctx, &test_signing_key())
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &test_signing_key(),
+            )
             .expect("propose");
 
         let result = engine.approve(&proposal.proposal_id, &bob(), &ctx, &test_signing_key_2());
@@ -3620,7 +3859,12 @@ mod tests {
 
         let action = GovernanceAction::CloseContext { reason: None };
         let (proposal, _) = engine
-            .propose(&admin, action, &ctx, &test_signing_key())
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &test_signing_key(),
+            )
             .expect("propose");
 
         let result = engine.reject(&proposal.proposal_id, &bob(), &ctx, &test_signing_key_2());
@@ -3712,7 +3956,12 @@ mod tests {
         };
 
         let (proposal, _) = engine
-            .propose(&admin, action, &ctx, &test_signing_key())
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &test_signing_key(),
+            )
             .expect("propose");
         let stored = engine.get_proposal(&proposal.proposal_id);
         assert!(stored.is_some());
@@ -3741,7 +3990,12 @@ mod tests {
 
         let action = GovernanceAction::TransferAdmin { new_admin: bob() };
         let (proposal, _) = engine
-            .propose(&admin, action, &ctx, &test_signing_key())
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &test_signing_key(),
+            )
             .expect("propose");
         assert_eq!(proposal.status, ProposalStatus::Approved);
 
@@ -3752,12 +4006,22 @@ mod tests {
             Some(GovernanceModelConfig::SingleAdmin { admin_did: bob() })
         );
         let action = GovernanceAction::CloseContext { reason: None };
-        let result = engine.propose(&admin, action, &after, &test_signing_key());
+        let result = engine.propose(
+            &admin,
+            action.try_into().expect("a plain action"),
+            &after,
+            &test_signing_key(),
+        );
         assert!(matches!(result.unwrap_err(), GovernanceError::NotAdmin));
         let action = GovernanceAction::CloseContext { reason: None };
         assert!(
             engine
-                .propose(&bob(), action, &after, &test_signing_key_2())
+                .propose(
+                    &bob(),
+                    action.try_into().expect("a plain action"),
+                    &after,
+                    &test_signing_key_2()
+                )
                 .is_ok()
         );
 
@@ -3767,7 +4031,12 @@ mod tests {
             ..GovernanceRoster::single_admin(admin.clone())
         });
         let action = GovernanceAction::RotateContentKeys { reason: None };
-        let result = engine.propose(&admin, action, &departed, &test_signing_key());
+        let result = engine.propose(
+            &admin,
+            action.try_into().expect("a plain action"),
+            &departed,
+            &test_signing_key(),
+        );
         assert!(matches!(result.unwrap_err(), GovernanceError::NotAdmin));
         assert!(engine.eligible_voters(&departed).is_empty());
     }
@@ -3802,10 +4071,20 @@ mod tests {
 
         let sk = test_signing_key();
         let (p1, _) = engine
-            .propose(&admin, action1, &ctx1, &sk)
+            .propose(
+                &admin,
+                action1.try_into().expect("a plain action"),
+                &ctx1,
+                &sk,
+            )
             .expect("propose 1");
         let (p2, _) = engine
-            .propose(&admin, action2, &ctx2, &sk)
+            .propose(
+                &admin,
+                action2.try_into().expect("a plain action"),
+                &ctx2,
+                &sk,
+            )
             .expect("propose 2");
 
         assert_ne!(p1.proposal_id, p2.proposal_id);
@@ -3868,9 +4147,6 @@ mod tests {
                 additional_secs: 7200,
             },
             GovernanceAction::TransferAdmin { new_admin: carol() },
-            GovernanceAction::CreateChildContext {
-                params: Box::new(ContextParams::for_test()),
-            },
             GovernanceAction::SetEconomicPolicy {
                 policy: crate::economy::types::EconomicPolicy {
                     locked: false,
@@ -3902,12 +4178,48 @@ mod tests {
             ctx_i.now = 1_700_000_000 + i as u64;
 
             let (proposal, events) = engine
-                .propose(&admin, action, &ctx_i, &sk)
+                .propose(
+                    &admin,
+                    action.try_into().expect("a plain action"),
+                    &ctx_i,
+                    &sk,
+                )
                 .unwrap_or_else(|e| panic!("propose action {i} failed: {e}"));
 
             assert_eq!(proposal.status, ProposalStatus::Approved);
             assert_eq!(events.len(), 3);
+            assert_eq!(proposal.child_params(), None);
         }
+    }
+
+    /// A `CreateChildContext` is proposed through its input, and the
+    /// proposal carries the `child_params` its `match_hash` hashes; the bare
+    /// action is refused.
+    #[test]
+    fn single_admin_propose_create_child_context_carries_child_params() {
+        let admin = alice();
+        let mut engine = SingleAdminEngine::new(mock_resolver());
+        let ctx = test_context(&admin);
+        let sk = test_signing_key();
+        let child = child_params::ChildParams::for_test_of(&ContextParams::for_test())
+            .expect("child_params");
+        let (proposal, events) = engine
+            .propose(
+                &admin,
+                ProposalInput::create_child_context(child.clone()),
+                &ctx,
+                &sk,
+            )
+            .expect("propose CreateChildContext");
+        assert_eq!(proposal.status, ProposalStatus::Approved);
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            proposal.action(),
+            &GovernanceAction::CreateChildContext {
+                match_hash: child.match_hash()
+            }
+        );
+        assert_eq!(proposal.child_params(), Some(&child));
     }
 
     // -----------------------------------------------------------------------
@@ -3947,7 +4259,12 @@ mod tests {
             role: "member".to_owned(),
         };
         let (proposal, events) = engine
-            .propose(&admin, action, &ctx, &test_signing_key())
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &test_signing_key(),
+            )
             .expect("propose");
 
         // Verify the events trace the full lifecycle.
@@ -4082,7 +4399,12 @@ mod tests {
         };
 
         let (_, events) = engine
-            .propose(&admin, action, &ctx, &test_signing_key())
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &test_signing_key(),
+            )
             .expect("propose");
 
         // All events must serialize to bytes for Merkle tree hashing.
@@ -4112,7 +4434,12 @@ mod tests {
         };
 
         let (proposal, _) = engine
-            .propose(&admin, action, &ctx, &test_signing_key())
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &test_signing_key(),
+            )
             .expect("propose");
 
         let json = serde_json::to_string(&proposal).expect("serialize proposal");
@@ -4339,7 +4666,14 @@ mod tests {
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::CloseContext { reason: None };
-        let (proposal, _) = engine.propose(&admin, action, &ctx, &sk).expect("propose");
+        let (proposal, _) = engine
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sk,
+            )
+            .expect("propose");
 
         // The admin's implicit approval should have a verifiable signature.
         assert_eq!(proposal.approvals.len(), 1);
@@ -4362,7 +4696,14 @@ mod tests {
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::CloseContext { reason: None };
-        let (proposal, _) = engine.propose(&admin, action, &ctx, &sk).expect("propose");
+        let (proposal, _) = engine
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sk,
+            )
+            .expect("propose");
 
         // All votes should verify successfully.
         verify_proposal_votes(&proposal, |did| if *did == admin { Some(vk) } else { None })
@@ -4377,7 +4718,14 @@ mod tests {
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::CloseContext { reason: None };
-        let (mut proposal, _) = engine.propose(&admin, action, &ctx, &sk).expect("propose");
+        let (mut proposal, _) = engine
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sk,
+            )
+            .expect("propose");
 
         // Tamper with the vote signature.
         proposal.approvals[0].signature[0] ^= 0xff;
@@ -4401,7 +4749,14 @@ mod tests {
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::CloseContext { reason: None };
-        let (proposal, _) = engine.propose(&admin, action, &ctx, &sk).expect("propose");
+        let (proposal, _) = engine
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sk,
+            )
+            .expect("propose");
 
         // Key resolver returns None for all DIDs -- simulates unresolvable key.
         let result = verify_proposal_votes(&proposal, |_did| None);
@@ -4422,7 +4777,14 @@ mod tests {
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::CloseContext { reason: None };
-        let (proposal, _) = engine.propose(&admin, action, &ctx, &sk).expect("propose");
+        let (proposal, _) = engine
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sk,
+            )
+            .expect("propose");
 
         // Resolve all voters to the wrong key.
         let result = verify_proposal_votes(&proposal, |_did| Some(wrong_vk));
@@ -4443,7 +4805,14 @@ mod tests {
         let ctx = test_context(&admin);
 
         let action = GovernanceAction::CloseContext { reason: None };
-        let (proposal, _) = engine.propose(&admin, action, &ctx, &sk).expect("propose");
+        let (proposal, _) = engine
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sk,
+            )
+            .expect("propose");
 
         // Serialize and deserialize the proposal (simulates persistence/sync).
         let json = serde_json::to_string(&proposal).expect("serialize");
@@ -4500,7 +4869,14 @@ mod tests {
             policy: test_economic_policy(),
         };
 
-        let (proposal, events) = engine.propose(&admin, action, &ctx, &sk).unwrap();
+        let (proposal, events) = engine
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sk,
+            )
+            .unwrap();
         assert_eq!(proposal.status, ProposalStatus::Approved);
         assert_eq!(events.len(), 3); // Created, VoteCast, Resolved
     }
@@ -4518,7 +4894,14 @@ mod tests {
             purpose: "outlet invocation budget".to_owned(),
         };
 
-        let (proposal, events) = engine.propose(&admin, action, &ctx, &sk).unwrap();
+        let (proposal, events) = engine
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sk,
+            )
+            .unwrap();
         assert_eq!(proposal.status, ProposalStatus::Approved);
         assert_eq!(events.len(), 3);
     }
@@ -4532,7 +4915,14 @@ mod tests {
 
         let action = GovernanceAction::LockEconomicPolicy;
 
-        let (proposal, events) = engine.propose(&admin, action, &ctx, &sk).unwrap();
+        let (proposal, events) = engine
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sk,
+            )
+            .unwrap();
         assert_eq!(proposal.status, ProposalStatus::Approved);
         assert_eq!(events.len(), 3);
     }
@@ -4925,6 +5315,10 @@ mod tests {
             }
         }
 
+        fn input() -> ProposalInput {
+            action().try_into().unwrap()
+        }
+
         /// An action whose canonical bytes would also stand for another number
         /// is refused before any proposer signs its digest.
         #[test]
@@ -4959,7 +5353,7 @@ mod tests {
                 )),
                 ProposeIntent::NoSignature { .. } => None,
             };
-            e.propose_signed(&did(1), action(), &c, vote)
+            e.propose_signed(&did(1), input(), &c, vote)
                 .unwrap()
                 .0
                 .proposal_id
@@ -5088,7 +5482,7 @@ mod tests {
                 ];
                 for vote in bad {
                     let mut e = engine(model);
-                    let r = e.propose_signed(&did(1), action(), &c, Some(vote));
+                    let r = e.propose_signed(&did(1), input(), &c, Some(vote));
                     assert!(
                         matches!(r, Err(GovernanceError::InvalidSignature { .. })),
                         "{model:?}: {r:?}"
@@ -5103,7 +5497,7 @@ mod tests {
         fn propose_signed_none_where_signature_required_rejected() {
             for model in SIGN_APPROVAL {
                 let mut e = engine(model);
-                let r = e.propose_signed(&did(1), action(), &ctx(NOW), None);
+                let r = e.propose_signed(&did(1), input(), &ctx(NOW), None);
                 assert!(
                     matches!(
                         r,
@@ -5129,7 +5523,7 @@ mod tests {
             let d = vote_signing_digest(&proposal_id, did(1).as_ref(), &VoteType::Approve, NOW)
                 .unwrap();
             let vote = signed_vote(&VoteType::Approve, &did(1), NOW, sign(1, &d));
-            let r = e.propose_signed(&did(1), action(), &c, Some(vote));
+            let r = e.propose_signed(&did(1), input(), &c, Some(vote));
             assert!(
                 matches!(
                     r,
@@ -5300,7 +5694,14 @@ mod tests {
                 let mut raw = engine(model);
                 let mut signed = engine(model);
                 let c = ctx(NOW);
-                let (raw_p, raw_ev) = raw.propose(&did(1), action(), &c, &sk(1)).unwrap();
+                let (raw_p, raw_ev) = raw
+                    .propose(
+                        &did(1),
+                        action().try_into().expect("a plain action"),
+                        &c,
+                        &sk(1),
+                    )
+                    .unwrap();
                 let pid = propose(signed.as_mut());
                 assert_eq!(raw_p.proposal_id, pid, "{model:?}");
                 if model != Model::SingleAdmin {
@@ -5356,7 +5757,12 @@ mod tests {
         let mut engine = SingleAdminEngine::new(mock_resolver());
         let ctx = test_context(&admin);
         engine
-            .propose(&admin, action, &ctx, &test_signing_key())
+            .propose(
+                &admin,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &test_signing_key(),
+            )
             .expect("propose")
             .0
     }
@@ -5447,7 +5853,8 @@ mod tests {
             did: bob(),
             access: AccessScope::Write,
         };
-        let payload = executed_payload_fixture(action.clone()).expect("fixture");
+        let payload = executed_payload_fixture(action.clone().try_into().expect("a plain action"))
+            .expect("fixture");
         assert_eq!(
             payload.action_bytes,
             crate::jcs::to_vec(&action, crate::jcs::IntegerBound::Exact).expect("jcs")
@@ -5486,10 +5893,12 @@ mod tests {
             reason: None,
         });
         // The stored action no longer matches the one the id committed to.
-        proposal.action = GovernanceAction::RemoveMember {
+        proposal.input = GovernanceAction::RemoveMember {
             did: carol(),
             reason: None,
-        };
+        }
+        .try_into()
+        .expect("a plain action");
         let stored = hex::encode(proposal.proposal_id);
         match proposal.executed_payload() {
             Err(GovernanceError::ProposalIdMismatch { id, recomputed }) => {

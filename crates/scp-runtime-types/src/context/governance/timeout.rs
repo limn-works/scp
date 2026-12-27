@@ -563,7 +563,9 @@ mod tests {
                 GovernanceAction::AddMember {
                     did: dave(),
                     role: "member".to_owned(),
-                },
+                }
+                .try_into()
+                .expect("a plain action"),
                 &ctx,
                 &test_signing_key(),
             )
@@ -596,7 +598,9 @@ mod tests {
         let (proposal, _events) = engine
             .propose(
                 &alice(),
-                GovernanceAction::CloseContext { reason: None },
+                GovernanceAction::CloseContext { reason: None }
+                    .try_into()
+                    .expect("a plain action"),
                 &ctx,
                 &test_signing_key(),
             )
@@ -635,7 +639,9 @@ mod tests {
         let (proposal, _events) = engine
             .propose(
                 &alice(),
-                GovernanceAction::CloseContext { reason: None },
+                GovernanceAction::CloseContext { reason: None }
+                    .try_into()
+                    .expect("a plain action"),
                 &ctx,
                 &test_signing_key(),
             )
@@ -671,7 +677,9 @@ mod tests {
                 GovernanceAction::AddMember {
                     did: dave(),
                     role: "member".to_owned(),
-                },
+                }
+                .try_into()
+                .expect("a plain action"),
                 &ctx,
                 &test_signing_key(),
             )
@@ -707,7 +715,9 @@ mod tests {
                 GovernanceAction::AddMember {
                     did: dave(),
                     role: "member".to_owned(),
-                },
+                }
+                .try_into()
+                .expect("a plain action"),
                 &ctx,
                 &test_signing_key(),
             )
@@ -725,7 +735,9 @@ mod tests {
         let (proposal2, _events) = engine
             .propose(
                 &alice(),
-                GovernanceAction::CloseContext { reason: None },
+                GovernanceAction::CloseContext { reason: None }
+                    .try_into()
+                    .expect("a plain action"),
                 &GovernanceContext {
                     now: now + 1,
                     ..ctx.clone()
@@ -931,7 +943,9 @@ mod tests {
                 GovernanceAction::AddMember {
                     did: dave(),
                     role: "member".to_owned(),
-                },
+                }
+                .try_into()
+                .expect("a plain action"),
                 &ctx,
                 &test_signing_key(),
             )
@@ -976,7 +990,9 @@ mod tests {
                 GovernanceAction::AddMember {
                     did: dave(),
                     role: "member".to_owned(),
-                },
+                }
+                .try_into()
+                .expect("a plain action"),
                 &ctx,
                 &test_signing_key(),
             )
@@ -1050,7 +1066,9 @@ mod tests {
             let (proposal, _) = engine
                 .propose(
                     &alice(),
-                    GovernanceAction::CloseContext { reason: None },
+                    GovernanceAction::CloseContext { reason: None }
+                        .try_into()
+                        .expect("a plain action"),
                     &ctx,
                     &test_signing_key(),
                 )

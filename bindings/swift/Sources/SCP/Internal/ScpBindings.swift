@@ -2504,6 +2504,24 @@ public protocol ScpProtocol: AnyObject, Sendable {
     func governanceApprove(handle: ContextHandle, voterDid: String, proposalIdHex: String) async throws  -> String
     
     /**
+     * Proposes, as a co-parent, the child another parent's proposer
+     * handed this one (spec 05 §5.13.3 step 1): `child_params_hex` is the
+     * `child_params` of that proposer's response, unchanged. Rejects any
+     * `ContextHandle` whose `instance_id` does not match this `SCP`'s.
+     *
+     * Returns the same propose response JSON as
+     * [`Self::governance_propose_child`], whose `match_hash` equals the
+     * first proposer's.
+     *
+     * # Errors
+     *
+     * `ScpError::Validation` with `SCP-CTX-2040` for text that is not
+     * lowercase hexadecimal and `SCP-CTX-2048` for bytes §5.9.1 check 3
+     * refuses; the supervisor's typed error when the proposal fails.
+     */
+    func governanceCoProposeChild(handle: ContextHandle, proposerDid: String, childParamsHex: String) async throws  -> String
+    
+    /**
      * Per-instance equivalent of the free-function `governance_execute`.
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
@@ -2534,6 +2552,30 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * `instance_id` does not match this `SCP`'s.
      */
     func governancePropose(handle: ContextHandle, proposerDid: String, actionJson: String) async throws  -> String
+    
+    /**
+     * Proposes the child `proposal` describes (spec 05 §5.13.3,
+     * `.docs/standards/sdk-common.md` §Child context proposals).
+     *
+     * `proposal.params` is lowered as `context_create` lowers its params,
+     * for `proposal.creator`, which draws the child's
+     * `context_metadata_key`; `scp_ffi_common::proposal_input::child_proposal_input`
+     * then builds the `child_params`. Rejects any `ContextHandle` whose
+     * `instance_id` does not match this `SCP`'s.
+     *
+     * Returns the propose response JSON `{ proposal_id, status,
+     * execution_result, child_params, match_hash }`; `child_params` is the
+     * lowercase hexadecimal of the bytes, which hold the child's key, to
+     * hand to each other parent's `governance_co_propose_child`.
+     *
+     * # Errors
+     *
+     * `ScpError::Validation` with the code creation gives a `params`
+     * refusal, `SCP-CTX-2040` for an identifier not in its text form, and
+     * `SCP-CTX-2048` for operators the core refuses; the supervisor's typed
+     * error when the proposal fails.
+     */
+    func governanceProposeChild(handle: ContextHandle, proposerDid: String, proposal: ChildContextProposal) async throws  -> String
     
     /**
      * Per-instance equivalent of the free-function `governance_reject`.
@@ -3210,6 +3252,13 @@ public protocol ScpProtocol: AnyObject, Sendable {
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
      * `instance_id` does not match this `SCP`'s.
+     *
+     * An outlet enters the registry only through an outlet Commit whose
+     * operator signature verifies (`05-contexts.md` §5.4 "Registration and
+     * its policy"). No code builds that Commit or verifies that signature yet
+     * (SCP-342), so this converts and validates the definition, runs the
+     * lifecycle gate and the registrant's capability check, and then refuses
+     * with `SCP-OUTLET-6036`, installing nothing.
      */
     func outletRegister(handle: ContextHandle, definition: OutletDefinition) async throws  -> String
     
@@ -3401,7 +3450,16 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * Per-instance equivalent of the free-function `outlet_verify`.
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
-     * `instance_id` does not match this `SCP`'s.
+     * `instance_id` does not match this `SCP`'s. Refuses every verification:
+     * a verdict needs an executor that invokes the outlet with each test
+     * vector's input, and this bridge holds none (SCP-026).
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-OUTLET-6007`
+     * when the supervisor does not report the context `Active`,
+     * `SCP-OUTLET-6002` for an outlet the handle's registry does not hold,
+     * and otherwise [`ScpError::Outlet`] with `SCP-OUTLET-6037`.
      */
     func outletVerify(handle: ContextHandle, outletId: String) async throws  -> OutletVerificationResult
     
@@ -3908,6 +3966,21 @@ public protocol ScpProtocol: AnyObject, Sendable {
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
      * `instance_id` does not match this `SCP`'s.
+     *
+     * Refuses every revocation. In a context with an MLS group a revocation
+     * travels as one Commit that carries a `TokenRevoked` leaf, and the
+     * revoker denies the token from the moment it builds that Commit
+     * (`07-trust-validation-and-capabilities.md` §7.3.1.1 "With a
+     * revocation"; ADR-066 decision 28). No code builds that Commit yet
+     * (SCP-055), so this checks the handle, the input and the context's
+     * lifecycle and then refuses, changing no state.
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-VALID-7010`
+     * or `SCP-VALID-7011` for a malformed token or DID, `SCP-CTX-2023` when
+     * the supervisor does not report the context `Active`, and otherwise
+     * [`ScpError::Permission`] with `SCP-PERM-3031`.
      */
     func ucanRevoke(handle: ContextHandle, token: String, revokerDid: String) async throws 
     
@@ -5310,6 +5383,39 @@ open func governanceApprove(handle: ContextHandle, voterDid: String, proposalIdH
 }
     
     /**
+     * Proposes, as a co-parent, the child another parent's proposer
+     * handed this one (spec 05 §5.13.3 step 1): `child_params_hex` is the
+     * `child_params` of that proposer's response, unchanged. Rejects any
+     * `ContextHandle` whose `instance_id` does not match this `SCP`'s.
+     *
+     * Returns the same propose response JSON as
+     * [`Self::governance_propose_child`], whose `match_hash` equals the
+     * first proposer's.
+     *
+     * # Errors
+     *
+     * `ScpError::Validation` with `SCP-CTX-2040` for text that is not
+     * lowercase hexadecimal and `SCP-CTX-2048` for bytes §5.9.1 check 3
+     * refuses; the supervisor's typed error when the proposal fails.
+     */
+open func governanceCoProposeChild(handle: ContextHandle, proposerDid: String, childParamsHex: String)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_scp_ffi_uniffi_fn_method_scp_governance_co_propose_child(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeContextHandle_lower(handle),FfiConverterString.lower(proposerDid),FfiConverterString.lower(childParamsHex)
+                )
+            },
+            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeScpError_lift
+        )
+}
+    
+    /**
      * Per-instance equivalent of the free-function `governance_execute`.
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
@@ -5391,6 +5497,45 @@ open func governancePropose(handle: ContextHandle, proposerDid: String, actionJs
                 uniffi_scp_ffi_uniffi_fn_method_scp_governance_propose(
                     self.uniffiClonePointer(),
                     FfiConverterTypeContextHandle_lower(handle),FfiConverterString.lower(proposerDid),FfiConverterString.lower(actionJson)
+                )
+            },
+            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeScpError_lift
+        )
+}
+    
+    /**
+     * Proposes the child `proposal` describes (spec 05 §5.13.3,
+     * `.docs/standards/sdk-common.md` §Child context proposals).
+     *
+     * `proposal.params` is lowered as `context_create` lowers its params,
+     * for `proposal.creator`, which draws the child's
+     * `context_metadata_key`; `scp_ffi_common::proposal_input::child_proposal_input`
+     * then builds the `child_params`. Rejects any `ContextHandle` whose
+     * `instance_id` does not match this `SCP`'s.
+     *
+     * Returns the propose response JSON `{ proposal_id, status,
+     * execution_result, child_params, match_hash }`; `child_params` is the
+     * lowercase hexadecimal of the bytes, which hold the child's key, to
+     * hand to each other parent's `governance_co_propose_child`.
+     *
+     * # Errors
+     *
+     * `ScpError::Validation` with the code creation gives a `params`
+     * refusal, `SCP-CTX-2040` for an identifier not in its text form, and
+     * `SCP-CTX-2048` for operators the core refuses; the supervisor's typed
+     * error when the proposal fails.
+     */
+open func governanceProposeChild(handle: ContextHandle, proposerDid: String, proposal: ChildContextProposal)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_scp_ffi_uniffi_fn_method_scp_governance_propose_child(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeContextHandle_lower(handle),FfiConverterString.lower(proposerDid),FfiConverterTypeChildContextProposal_lower(proposal)
                 )
             },
             pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
@@ -6630,6 +6775,13 @@ open func outletInvokeCrossContextSaga(sourceHandle: ContextHandle, targetHandle
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
      * `instance_id` does not match this `SCP`'s.
+     *
+     * An outlet enters the registry only through an outlet Commit whose
+     * operator signature verifies (`05-contexts.md` §5.4 "Registration and
+     * its policy"). No code builds that Commit or verifies that signature yet
+     * (SCP-342), so this converts and validates the definition, runs the
+     * lifecycle gate and the registrant's capability check, and then refuses
+     * with `SCP-OUTLET-6036`, installing nothing.
      */
 open func outletRegister(handle: ContextHandle, definition: OutletDefinition)async throws  -> String  {
     return
@@ -7031,7 +7183,16 @@ open func outletStreamingSagaRecoverTruncatedClose(sagaId: String, callerDid: St
      * Per-instance equivalent of the free-function `outlet_verify`.
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
-     * `instance_id` does not match this `SCP`'s.
+     * `instance_id` does not match this `SCP`'s. Refuses every verification:
+     * a verdict needs an executor that invokes the outlet with each test
+     * vector's input, and this bridge holds none (SCP-026).
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-OUTLET-6007`
+     * when the supervisor does not report the context `Active`,
+     * `SCP-OUTLET-6002` for an outlet the handle's registry does not hold,
+     * and otherwise [`ScpError::Outlet`] with `SCP-OUTLET-6037`.
      */
 open func outletVerify(handle: ContextHandle, outletId: String)async throws  -> OutletVerificationResult  {
     return
@@ -8061,6 +8222,21 @@ open func ucanMint(handle: ContextHandle, memberDid: String, capabilities: [Stri
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
      * `instance_id` does not match this `SCP`'s.
+     *
+     * Refuses every revocation. In a context with an MLS group a revocation
+     * travels as one Commit that carries a `TokenRevoked` leaf, and the
+     * revoker denies the token from the moment it builds that Commit
+     * (`07-trust-validation-and-capabilities.md` §7.3.1.1 "With a
+     * revocation"; ADR-066 decision 28). No code builds that Commit yet
+     * (SCP-055), so this checks the handle, the input and the context's
+     * lifecycle and then refuses, changing no state.
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-VALID-7010`
+     * or `SCP-VALID-7011` for a malformed token or DID, `SCP-CTX-2023` when
+     * the supervisor does not report the context `Active`, and otherwise
+     * [`ScpError::Permission`] with `SCP-PERM-3031`.
      */
 open func ucanRevoke(handle: ContextHandle, token: String, revokerDid: String)async throws   {
     return
@@ -9983,6 +10159,249 @@ public func FfiConverterTypeCheckpoint_lift(_ buf: RustBuffer) throws -> Checkpo
 #endif
 public func FfiConverterTypeCheckpoint_lower(_ value: Checkpoint) -> RustBuffer {
     return FfiConverterTypeCheckpoint.lower(value)
+}
+
+
+/**
+ * One operator of a child context (spec 05 §5.12.3), as
+ * [`ChildContextProposal`] lists it.
+ */
+public struct ChildContextOperator {
+    /**
+     * The operator's identifier in its 56-byte text form (`03-identity.md`
+     * §3.1).
+     */
+    public var `operator`: String
+    /**
+     * The operator's role, one the child's params define.
+     */
+    public var role: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The operator's identifier in its 56-byte text form (`03-identity.md`
+         * §3.1).
+         */`operator`: String, 
+        /**
+         * The operator's role, one the child's params define.
+         */role: String) {
+        self.`operator` = `operator`
+        self.role = role
+    }
+}
+
+#if compiler(>=6)
+extension ChildContextOperator: Sendable {}
+#endif
+
+
+extension ChildContextOperator: Equatable, Hashable {
+    public static func ==(lhs: ChildContextOperator, rhs: ChildContextOperator) -> Bool {
+        if lhs.`operator` != rhs.`operator` {
+            return false
+        }
+        if lhs.role != rhs.role {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(`operator`)
+        hasher.combine(role)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeChildContextOperator: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ChildContextOperator {
+        return
+            try ChildContextOperator(
+                operator: FfiConverterString.read(from: &buf), 
+                role: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ChildContextOperator, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.`operator`, into: &buf)
+        FfiConverterString.write(value.role, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeChildContextOperator_lift(_ buf: RustBuffer) throws -> ChildContextOperator {
+    return try FfiConverterTypeChildContextOperator.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeChildContextOperator_lower(_ value: ChildContextOperator) -> RustBuffer {
+    return FfiConverterTypeChildContextOperator.lower(value)
+}
+
+
+/**
+ * A child context a parent proposes (spec 05 §5.13.3), the input of
+ * [`Scp::governance_propose_child`]
+ * (`.docs/standards/sdk-common.md` §Child context proposals).
+ *
+ * `params` is lowered with the function that lowers `context_create`'s
+ * params, so a field `ContextParams` gains reaches a child with no other
+ * edit. No field carries a `context_metadata_key`: the core draws it.
+ */
+public struct ChildContextProposal {
+    /**
+     * The child's create params; a `SingleAdmin` policy names `creator`.
+     */
+    public var params: ContextParams
+    /**
+     * The child's creator, in its 56-byte text form.
+     */
+    public var creator: String
+    /**
+     * The number of operators that must sign: 1 to the number of
+     * operators. The operators number 1 to 16, and `leaf_operator` is one
+     * of them (§5.12.3); a set outside that rule is `SCP-CTX-2048`.
+     */
+    public var operatorThreshold: UInt32
+    /**
+     * The child's operators, in any order; the core sorts them by
+     * identifier bytes, each with its role, and refuses a repeat.
+     */
+    public var operators: [ChildContextOperator]
+    /**
+     * The leaf operator, one of `operators`, in its 56-byte text form.
+     */
+    public var leafOperator: String
+    /**
+     * The parents' context identifiers; each takes the one configuration
+     * §5.12.3.5 admits at creation.
+     */
+    public var parents: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The child's create params; a `SingleAdmin` policy names `creator`.
+         */params: ContextParams, 
+        /**
+         * The child's creator, in its 56-byte text form.
+         */creator: String, 
+        /**
+         * The number of operators that must sign: 1 to the number of
+         * operators. The operators number 1 to 16, and `leaf_operator` is one
+         * of them (§5.12.3); a set outside that rule is `SCP-CTX-2048`.
+         */operatorThreshold: UInt32, 
+        /**
+         * The child's operators, in any order; the core sorts them by
+         * identifier bytes, each with its role, and refuses a repeat.
+         */operators: [ChildContextOperator], 
+        /**
+         * The leaf operator, one of `operators`, in its 56-byte text form.
+         */leafOperator: String, 
+        /**
+         * The parents' context identifiers; each takes the one configuration
+         * §5.12.3.5 admits at creation.
+         */parents: [String]) {
+        self.params = params
+        self.creator = creator
+        self.operatorThreshold = operatorThreshold
+        self.operators = operators
+        self.leafOperator = leafOperator
+        self.parents = parents
+    }
+}
+
+#if compiler(>=6)
+extension ChildContextProposal: Sendable {}
+#endif
+
+
+extension ChildContextProposal: Equatable, Hashable {
+    public static func ==(lhs: ChildContextProposal, rhs: ChildContextProposal) -> Bool {
+        if lhs.params != rhs.params {
+            return false
+        }
+        if lhs.creator != rhs.creator {
+            return false
+        }
+        if lhs.operatorThreshold != rhs.operatorThreshold {
+            return false
+        }
+        if lhs.operators != rhs.operators {
+            return false
+        }
+        if lhs.leafOperator != rhs.leafOperator {
+            return false
+        }
+        if lhs.parents != rhs.parents {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(params)
+        hasher.combine(creator)
+        hasher.combine(operatorThreshold)
+        hasher.combine(operators)
+        hasher.combine(leafOperator)
+        hasher.combine(parents)
+    }
+}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeChildContextProposal: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ChildContextProposal {
+        return
+            try ChildContextProposal(
+                params: FfiConverterTypeContextParams.read(from: &buf), 
+                creator: FfiConverterString.read(from: &buf), 
+                operatorThreshold: FfiConverterUInt32.read(from: &buf), 
+                operators: FfiConverterSequenceTypeChildContextOperator.read(from: &buf), 
+                leafOperator: FfiConverterString.read(from: &buf), 
+                parents: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ChildContextProposal, into buf: inout [UInt8]) {
+        FfiConverterTypeContextParams.write(value.params, into: &buf)
+        FfiConverterString.write(value.creator, into: &buf)
+        FfiConverterUInt32.write(value.operatorThreshold, into: &buf)
+        FfiConverterSequenceTypeChildContextOperator.write(value.operators, into: &buf)
+        FfiConverterString.write(value.leafOperator, into: &buf)
+        FfiConverterSequenceString.write(value.parents, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeChildContextProposal_lift(_ buf: RustBuffer) throws -> ChildContextProposal {
+    return try FfiConverterTypeChildContextProposal.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeChildContextProposal_lower(_ value: ChildContextProposal) -> RustBuffer {
+    return FfiConverterTypeChildContextProposal.lower(value)
 }
 
 
@@ -21294,6 +21713,31 @@ fileprivate struct FfiConverterSequenceTypeAssetEntry: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeChildContextOperator: FfiConverterRustBuffer {
+    typealias SwiftType = [ChildContextOperator]
+
+    public static func write(_ value: [ChildContextOperator], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeChildContextOperator.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ChildContextOperator] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ChildContextOperator]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeChildContextOperator.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeContextReconnectResult: FfiConverterRustBuffer {
     typealias SwiftType = [ContextReconnectResult]
 
@@ -22936,6 +23380,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_governance_approve() != 14937) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_governance_co_propose_child() != 13222) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_governance_execute() != 15010) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -22946,6 +23393,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_governance_propose() != 46255) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_governance_propose_child() != 3326) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_governance_reject() != 58576) {
@@ -23086,7 +23536,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_invoke_cross_context_saga() != 6751) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_register() != 48642) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_register() != 40641) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_session_close() != 40222) {
@@ -23128,7 +23578,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_streaming_saga_recover_truncated_close() != 47469) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_verify() != 31142) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_verify() != 19005) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_participation_record() != 55185) {
@@ -23260,7 +23710,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_ucan_mint() != 2465) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_ucan_revoke() != 34885) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_ucan_revoke() != 47372) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_ucan_validate() != 28821) {

@@ -7,6 +7,7 @@
 //! SHA-256 of `"SCP test vector identifier "` and a label.
 
 use std::collections::HashSet;
+use std::str::FromStr;
 
 use scp_did::{DID, Identifier};
 use sha2::{Digest, Sha256};
@@ -283,16 +284,72 @@ fn child_params_serde_form_is_lowercase_hex_of_its_bytes() -> TestResult {
     Ok(())
 }
 
-/// No `Debug` output of `ChildParams` or `ChildParamsConfig`, and no
-/// `Debug` or `Display` text of a `decode` error over a `c_child` holding the
-/// key, holds the child's `context_metadata_key`, in hexadecimal or as a byte
-/// array, or the `child_params` bytes. The errors: an unlisted member, which
-/// `Params` names, and a key whose last hexadecimal digit is not one.
+/// The texts of `from_child_params_hex` refusals of `child_params` with a trailing
+/// byte and of `child_params` in uppercase, and of a serde refusal of
+/// `proposal` with its `match_hash` replaced. The uppercase refusal holds no
+/// uppercase key.
+fn input_error_texts(
+    proposal: &crate::context::governance::GovernanceProposal,
+    bytes_hex: &str,
+    key_hex: &str,
+) -> BoxResult<Vec<(&'static str, String)>> {
+    let error = ProposalInput::from_child_params_hex(&format!("{bytes_hex}00"))
+        .err()
+        .ok_or("a trailing byte accepted")?;
+    assert_eq!(
+        error,
+        ProposalInputError::ChildParams(ChildParamsError::TrailingBytes(1))
+    );
+    let upper_error = ProposalInput::from_child_params_hex(&bytes_hex.to_uppercase())
+        .err()
+        .ok_or("uppercase hexadecimal accepted")?;
+    assert!(
+        !format!("{upper_error} {upper_error:?}").contains(&key_hex.to_uppercase()),
+        "the uppercase refusal prints the key"
+    );
+    let mut mismatched = serde_json::to_value(proposal)?;
+    mismatched["action"]["CreateChildContext"]["match_hash"] = serde_json::json!("07".repeat(32));
+    let serde_error =
+        serde_json::from_value::<crate::context::governance::GovernanceProposal>(mismatched)
+            .err()
+            .ok_or("a mismatched pair deserialized")?;
+    Ok(vec![
+        ("from_json error", format!("{error} {error:?}")),
+        (
+            "from_json uppercase",
+            format!("{upper_error} {upper_error:?}"),
+        ),
+        ("proposal serde", format!("{serde_error} {serde_error:?}")),
+    ])
+}
+
+/// No `Debug` output of `ChildParams`, `ChildParamsConfig`,
+/// `ProposalInput` or `GovernanceProposal`, and no `Debug` or `Display` text
+/// of a `from_json` error over `child_params` that hold the key (with a
+/// trailing byte, or in uppercase), of a proposal's serde error over a
+/// mismatched pair, or of a `decode` error over a `c_child` holding the key,
+/// holds the child's `context_metadata_key`, in hexadecimal or as a byte
+/// array, or the `child_params` bytes. The `decode` errors: an unlisted
+/// member, which `Params` names, and a key whose last hexadecimal digit is
+/// not one.
 #[test]
 fn child_params_debug_omits_the_metadata_key() -> TestResult {
     let raw = Raw::two()?;
     let config = raw.config()?;
     let built = ChildParams::new(config.clone())?;
+    let input = ProposalInput::create_child_context(built.clone());
+    let proposal = crate::context::governance::GovernanceProposal {
+        proposal_id: [1; 32],
+        context_id: "ctx".to_owned(),
+        proposer_did: DID::from(ContextParams::TEST_ADMIN),
+        input: input.clone(),
+        status: crate::context::governance::ProposalStatus::Pending,
+        created_at: 0,
+        voting_deadline: 0,
+        approvals: Vec::new(),
+        rejections: Vec::new(),
+        created_at_epoch: None,
+    };
     let key = ContextParams::TEST_METADATA_KEY;
     let key_hex = hex::encode(key.as_bytes());
     let key_array = format!("{:?}", key.as_bytes());
@@ -313,10 +370,15 @@ fn child_params_debug_omits_the_metadata_key() -> TestResult {
     // The prefix of the key before the bad digit, which a message quoting
     // the malformed value would print.
     let bad_key_prefix = key_hex.get(..key_hex.len() - 1).ok_or("short key")?;
+    let input_errors = input_error_texts(&proposal, &bytes_hex, &key_hex)?;
+    // The first four are types' Debug, which print no member of c_child.
     let mut texts = vec![
         ("ChildParams", format!("{built:?}")),
         ("ChildParamsConfig", format!("{config:?}")),
+        ("ProposalInput", format!("{input:?}")),
+        ("GovernanceProposal", format!("{proposal:?}")),
     ];
+    texts.extend(input_errors);
     for (name, raw) in [("unlisted member", &unlisted), ("malformed key", &bad_key)] {
         let error = ChildParams::decode(&raw.bytes())
             .err()
@@ -339,10 +401,10 @@ fn child_params_debug_omits_the_metadata_key() -> TestResult {
         assert!(!text.contains(&key_hex), "{name} prints the key in hex");
         assert!(!text.contains(&key_array), "{name} prints the key bytes");
         assert!(!text.contains(&bytes_hex), "{name} prints child_params");
-        // The two types' Debug prints no member of c_child; an error may
+        // The four types' Debug prints no member of c_child; an error may
         // name the member it refuses.
         assert!(
-            index >= 2 || !text.contains("context_metadata_key"),
+            index >= 4 || !text.contains("context_metadata_key"),
             "{name} prints c_child"
         );
     }
@@ -533,11 +595,13 @@ fn child_params_operator_count_bounds() -> TestResult {
 fn child_params_refuse_operators_out_of_order_or_repeated() -> TestResult {
     let mut swapped = Raw::two()?;
     swapped.operators.swap(0, 1);
-    both_refuse(
-        &swapped,
-        &ChildParamsError::OperatorSet(GenesisError::OperatorsOutOfOrder { index: 1 }),
-        "out of order",
-    )?;
+    assert_eq!(
+        ChildParams::decode(&swapped.bytes()),
+        Err(ChildParamsError::OperatorSet(
+            GenesisError::OperatorsOutOfOrder { index: 1 }
+        )),
+        "decode reads the operator order the bytes hold"
+    );
     let mut repeated = Raw::two()?;
     repeated.operators[0] = repeated.operators[1].clone();
     both_refuse(
@@ -545,6 +609,22 @@ fn child_params_refuse_operators_out_of_order_or_repeated() -> TestResult {
         &ChildParamsError::OperatorSet(GenesisError::RepeatedOperator { index: 1 }),
         "repeated",
     )
+}
+
+/// `new` sorts operators into ascending byte order of identifiers, each
+/// with its role, so an order a caller picks (a text sort, which puts the
+/// base32 digits `2` to `7` before `a`) gives the bytes of the sorted
+/// order.
+#[test]
+fn child_params_new_sorts_operators_with_their_roles() -> TestResult {
+    let sorted = Raw::two()?;
+    let mut swapped = sorted.clone();
+    swapped.operators.swap(0, 1);
+    let built = ChildParams::new(swapped.config()?)?;
+    assert_eq!(built.as_bytes(), sorted.bytes());
+    assert_eq!(built.operator_set().operators(), [member(), admin()]);
+    assert_eq!(built.roles(), ["member", "admin"]);
+    Ok(())
 }
 
 /// `operator_threshold` 1 and `n` are accepted, 0 and `n` + 1 refused.
@@ -733,4 +813,332 @@ fn child_params_refuse_threshold_signer_not_voting_operator() -> TestResult {
     )?;
     raw.c = threshold_c(&[admin()])?.c().to_vec();
     both_accept(&raw, "admin signer")
+}
+
+/// `for_test_child_of` lists its parent and holds its ceiling.
+#[test]
+fn child_params_for_test_child_of_lists_its_parent() -> TestResult {
+    let child = ChildParams::for_test_child_of("ctx-parent", vec![Capability::MessagesRead])?;
+    let params = child.c_child().params();
+    assert_eq!(params.parents.len(), 1);
+    assert_eq!(params.parents[0].context_id, "ctx-parent");
+    assert_eq!(params.ceiling, vec![Capability::MessagesRead]);
+    Ok(())
+}
+
+/// `for_test_of`'s operator is `ContextParams::TEST_ADMIN`, so its
+/// `c_child` of `for_test` passes check 3.
+#[test]
+fn child_params_for_test_of_names_test_admin() -> TestResult {
+    let child = ChildParams::for_test_of(&ContextParams::for_test())?;
+    let admin = Identifier::from_str(ContextParams::TEST_ADMIN)?;
+    assert_eq!(child.creator(), admin);
+    assert_eq!(child.operator_set().leaf_operator(), admin);
+    Ok(())
+}
+
+/// Child parameters `c`'s encoder refuses give no `child_params`: a custom
+/// ceiling entry that spells a built-in in its UCAN form (§5.3.1.1), which
+/// no list of the base repeats, so the refusal is the spelling and not
+/// general rule 7's order, a `Threshold` policy
+/// naming one signer twice (§5.13.3), a consequence rule, and a pseudonym
+/// rotation with no trigger (§5.12.3.5). Each refusal names its member of
+/// `c`, and the base parameters pass.
+#[test]
+fn child_params_refuse_parameters_c_refuses() -> TestResult {
+    use crate::context::params::ContextParamsWireError;
+    use crate::trust::consequence::{
+        ConsequenceAction, ConsequenceRule, ConsequenceTrigger, EnforcementSeverity,
+    };
+    let base = || ContextParams {
+        ceiling: vec![Capability::MessagesRead],
+        ..ContextParams::for_test()
+    };
+    ChildParams::for_test_of(&base())?;
+    let mut ceiling = base().ceiling;
+    ceiling.push(Capability::Custom("context_child:create".to_owned()));
+    let cases = [
+        (ContextParams { ceiling, ..base() }, "ceiling"),
+        (
+            ContextParams {
+                governance: GovernanceModelConfig::Threshold {
+                    signers: vec![DID::from("did:dht:signer"), DID::from("did:dht:signer")],
+                    threshold: 1,
+                    voting_window_secs: 86_400,
+                },
+                ..base()
+            },
+            "governance",
+        ),
+        (
+            ContextParams {
+                consequence_rules: vec![ConsequenceRule {
+                    trigger: ConsequenceTrigger::WarningCount,
+                    action: ConsequenceAction::Enforcement(
+                        EnforcementSeverity::SuspendCapability {
+                            capabilities: Vec::new(),
+                        },
+                    ),
+                    threshold: 1,
+                    window: std::time::Duration::from_hours(1),
+                }],
+                ..base()
+            },
+            "consequence_rules",
+        ),
+        (
+            ContextParams {
+                pseudonym_rotation: Some(crate::context::PseudonymRotationPolicy {
+                    interval_secs: None,
+                    on_membership_change: false,
+                }),
+                ..base()
+            },
+            "pseudonym_rotation",
+        ),
+    ];
+    for (params, member) in cases {
+        match ChildParams::for_test_of(&params) {
+            Err(ChildParamsError::Params(ContextParamsWireError::InvalidMember {
+                name, ..
+            })) => {
+                assert_eq!(name, member);
+            }
+            other => return Err(format!("{member}: {other:?}").into()),
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// ProposalInput
+// ---------------------------------------------------------------------------
+
+/// The co-parent JSON form `{"CreateChildContext": {"child_params": hex}}`,
+/// which `from_json` refuses.
+fn co_parent_json(child_params_hex: &str) -> String {
+    format!(r#"{{"CreateChildContext":{{"child_params":"{child_params_hex}"}}}}"#)
+}
+
+/// `from_child_params_hex` reads the `child_params` another parent's
+/// proposer handed over, and the action carries their `match_hash`; an
+/// ordinary action's JSON gives that action and no `child_params`.
+#[test]
+fn proposal_input_co_parent_form_carries_its_params_hash() -> TestResult {
+    let expected = ChildParams::new(Raw::two()?.config()?)?;
+    let input = ProposalInput::from_child_params_hex(&hex::encode(expected.as_bytes()))?;
+    assert_eq!(
+        input.action(),
+        &GovernanceAction::CreateChildContext {
+            match_hash: expected.match_hash()
+        }
+    );
+    assert_eq!(input.child_params(), Some(&expected));
+    assert_eq!(input, ProposalInput::create_child_context(expected));
+    let plain = ProposalInput::from_json(r#"{"ExtendTtl":{"additional_secs":60}}"#)?;
+    assert_eq!(
+        plain.into_parts(),
+        (
+            GovernanceAction::ExtendTtl {
+                additional_secs: 60
+            },
+            None
+        )
+    );
+    Ok(())
+}
+
+/// A bare `CreateChildContext` does not convert into an input, so no input
+/// pairs a `match_hash` with other bytes; a plain action does.
+#[test]
+fn try_from_refuses_create_child_context() -> TestResult {
+    assert_eq!(
+        ProposalInput::try_from(GovernanceAction::CreateChildContext {
+            match_hash: [7; 32]
+        }),
+        Err(ProposalInputError::Unpaired)
+    );
+    let plain = ProposalInput::try_from(GovernanceAction::ExtendTtl {
+        additional_secs: 60,
+    })?;
+    assert_eq!(plain.child_params(), None);
+    Ok(())
+}
+
+/// `from_json` reads no child: a top-level `CreateChildContext` is refused
+/// in every form, the co-parent form, a bare `match_hash`, both together,
+/// and beside another action.
+#[test]
+fn from_json_refuses_every_child_form() -> TestResult {
+    let child = ChildParams::new(Raw::two()?.config()?)?;
+    let child_hex = hex::encode(child.as_bytes());
+    let match_hex = hex::encode(child.match_hash());
+    let cases = [
+        ("co-parent form", co_parent_json(&child_hex)),
+        (
+            "bare match_hash",
+            format!(r#"{{"CreateChildContext":{{"match_hash":"{match_hex}"}}}}"#),
+        ),
+        (
+            "match_hash beside child_params",
+            format!(
+                r#"{{"CreateChildContext":{{"child_params":"{child_hex}","match_hash":"{match_hex}"}}}}"#
+            ),
+        ),
+        (
+            "beside another action",
+            format!(
+                r#"{{"CreateChildContext":{{"child_params":"{child_hex}"}},"ExtendTtl":{{"additional_secs":60}}}}"#
+            ),
+        ),
+    ];
+    for (case, json) in cases {
+        assert_eq!(
+            ProposalInput::from_json(&json).err(),
+            Some(ProposalInputError::ChildThroughJson),
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
+/// Hexadecimal that is not lowercase and bytes `ChildParams::decode`
+/// refuses are each refused by `from_child_params_hex` with their error,
+/// and JSON that does not parse by `from_json`.
+#[test]
+fn proposal_input_from_json_refusals() -> TestResult {
+    let child = ChildParams::new(Raw::two()?.config()?)?;
+    let upper = hex::encode(child.as_bytes()).to_uppercase();
+    assert!(matches!(
+        ProposalInput::from_child_params_hex(&upper),
+        Err(ProposalInputError::Json { detail }) if detail.contains("lowercase")
+    ));
+    let mut trailing = child.as_bytes().to_vec();
+    trailing.push(0);
+    assert_eq!(
+        ProposalInput::from_child_params_hex(&hex::encode(trailing)),
+        Err(ProposalInputError::ChildParams(
+            ChildParamsError::TrailingBytes(1)
+        ))
+    );
+    let mut swapped = Raw::two()?;
+    swapped.operators.swap(0, 1);
+    assert_eq!(
+        ProposalInput::from_child_params_hex(&hex::encode(swapped.bytes())),
+        Err(ProposalInputError::ChildParams(
+            ChildParamsError::OperatorSet(GenesisError::OperatorsOutOfOrder { index: 1 })
+        ))
+    );
+    assert!(matches!(
+        ProposalInput::from_json("not json"),
+        Err(ProposalInputError::Json { .. })
+    ));
+    assert!(matches!(
+        parse_identifier("creator", "did:dht:z6MkAdmin"),
+        Err(ProposalInputError::Identifier { field, .. }) if field == "creator"
+    ));
+    Ok(())
+}
+
+/// A proposal's serde form keeps the `action` and `child_params` members,
+/// round-trips, and refuses a pair that does not match: a child's
+/// `child_params` beside another `match_hash`, none beside a
+/// `CreateChildContext`, and some beside another action.
+#[test]
+fn governance_proposal_serde_refuses_an_unpaired_child() -> TestResult {
+    let child = ChildParams::new(Raw::two()?.config()?)?;
+    let proposal = crate::context::governance::GovernanceProposal {
+        proposal_id: [1; 32],
+        context_id: "ctx".to_owned(),
+        proposer_did: DID::from(ContextParams::TEST_ADMIN),
+        input: ProposalInput::create_child_context(child.clone()),
+        status: crate::context::governance::ProposalStatus::Pending,
+        created_at: 0,
+        voting_deadline: 0,
+        approvals: Vec::new(),
+        rejections: Vec::new(),
+        created_at_epoch: None,
+    };
+    let value = serde_json::to_value(&proposal)?;
+    assert_eq!(
+        value["child_params"],
+        serde_json::json!(hex::encode(child.as_bytes()))
+    );
+    assert_eq!(
+        value["action"]["CreateChildContext"]["match_hash"],
+        serde_json::json!(hex::encode(child.match_hash()))
+    );
+    let back: crate::context::governance::GovernanceProposal =
+        serde_json::from_value(value.clone())?;
+    assert_eq!(back.child_params(), Some(&child));
+    let mut other_hash = value.clone();
+    other_hash["action"]["CreateChildContext"]["match_hash"] = serde_json::json!("07".repeat(32));
+    let mut no_child = value.clone();
+    no_child["child_params"] = serde_json::Value::Null;
+    let mut other_action = value;
+    other_action["action"] = serde_json::json!({"ExtendTtl": {"additional_secs": 60}});
+    for (case, value) in [
+        ("another match_hash", other_hash),
+        ("no child_params", no_child),
+        ("another action", other_action),
+    ] {
+        assert!(
+            serde_json::from_value::<crate::context::governance::GovernanceProposal>(value)
+                .is_err(),
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// §25.37 Vector 146
+// ---------------------------------------------------------------------------
+
+/// `25-test-vectors.md` §25.37 Vector 146: `child_params` over Vector 111's
+/// `c` with Vector 101's operators, and its `match_hash`, read from the
+/// spec's printed values.
+#[test]
+fn match_hash_matches_vector_146() -> TestResult {
+    use crate::context::params::VECTOR_111_C;
+    use crate::context::test_fixtures::{spec_block, spec_bytes};
+    let child = ChildParams::new(ChildParamsConfig {
+        c_child: GenesisParams::from_wire(VECTOR_111_C.as_bytes().to_vec())?,
+        creator: admin(),
+        operator_threshold: 2,
+        operators: vec![
+            ChildOperator {
+                operator: member(),
+                role: "member".to_owned(),
+            },
+            ChildOperator {
+                operator: admin(),
+                role: "admin".to_owned(),
+            },
+        ],
+        leaf_operator: admin(),
+    })?;
+    let bytes = child.as_bytes();
+    assert_eq!(bytes.len(), 2_406);
+    assert_eq!(bytes.get(..4), Some(&2_253_u32.to_be_bytes()[..]));
+    assert_eq!(bytes.get(4..2_257), Some(VECTOR_111_C.as_bytes()));
+    assert_eq!(
+        bytes.get(2_257..),
+        Some(&spec_bytes("child_params (2406 bytes), after BE32(2253) ‖ c:")?[..])
+    );
+    assert_eq!(
+        Sha256::digest(bytes).to_vec(),
+        spec_bytes("SHA-256(child_params):")?
+    );
+    assert_eq!(child.match_hash().to_vec(), spec_bytes("match_hash:")?);
+    let action =
+        crate::context::governance::wire::encode_action(&GovernanceAction::CreateChildContext {
+            match_hash: child.match_hash(),
+        })?;
+    assert_eq!(
+        action.as_bytes(),
+        spec_block("action_bytes (104 bytes):")?.as_bytes()
+    );
+    assert_eq!(ChildParams::decode(bytes)?, child);
+    Ok(())
 }

@@ -69,7 +69,15 @@ from scp_sdk.errors import (
     _require_type,
 )
 from scp_sdk.fullstack import FullStackNode
-from scp_sdk.governance import GovernanceActionResult, check_proposal_response
+from scp_sdk.governance import (
+    ChildContextOperator,
+    ChildContextProposal,
+    ChildParams,
+    ChildProposalResponse,
+    GovernanceActionResult,
+    _check_child_proposal_response,
+    check_proposal_response,
+)
 from scp_sdk.identity import Identity
 from scp_sdk.mcp import McpClient, McpServer
 from scp_sdk.server import Node, NodeStartConfig, Relay
@@ -668,6 +676,87 @@ def _requires_custody(
         return wrapper
 
     return decorate
+
+
+def _encode_context_params(params: dict[str, Any], method: str) -> dict[str, Any]:
+    """Return ``params`` with its typed members in the bridge's wire form.
+
+    ``outlet_registration_policy`` becomes its wire dict and
+    ``capability_requirements`` its JSON array; every other key stays as
+    written.
+
+    Raises:
+        ValidationError: ``SCP-VALID-7000`` when ``params`` is not a dict or
+            ``outlet_registration_policy`` is absent or not an
+            :class:`~scp_sdk.outlets.OutletRegistrationPolicy`;
+            :data:`scp_sdk.trust.INVALID_REQUIREMENT_CODE` when
+            ``capability_requirements`` is not a list of requirements.
+    """
+    from scp_sdk.outlets import INVALID_POLICY_CODE, OutletRegistrationPolicy
+    from scp_sdk.trust import _encode_capability_requirements
+
+    if not isinstance(params, dict):
+        msg = f"{method} params must be a dict of context parameters, got {params!r}"
+        raise ValidationError(msg, "SCP-VALID-7000")
+    policy = params.get("outlet_registration_policy")
+    if not isinstance(policy, OutletRegistrationPolicy):
+        msg = (
+            f'{method} params["outlet_registration_policy"] is required: an '
+            "OutletRegistrationPolicy, OutletRegistrationPolicy(rules=[]) for none; "
+            f"got {policy!r}"
+        )
+        raise ValidationError(msg, INVALID_POLICY_CODE)
+    params = {**params, "outlet_registration_policy": policy.to_wire()}
+    requirements = params.get("capability_requirements")
+    if requirements is not None:
+        params = {
+            **params,
+            "capability_requirements": _encode_capability_requirements(
+                requirements, f'{method} params["capability_requirements"]'
+            ),
+        }
+    return params
+
+
+def _child_proposal_dict(proposal: ChildContextProposal) -> dict[str, Any]:
+    """Return the ``proposal`` dict ``_scp_core.SCP.governance_propose_child`` takes.
+
+    ``params`` goes through :func:`_encode_context_params`, as
+    :meth:`SCP.context_create`'s params do, and the bridge lowers it with the
+    function that lowers root-creation params; every other field goes as
+    written.
+
+    Raises:
+        ValidationError: ``SCP-CTX-2040`` when ``proposal`` is not a
+            :class:`~scp_sdk.governance.ChildContextProposal` or an operator
+            is not a :class:`~scp_sdk.governance.ChildContextOperator`; every
+            error of :func:`_encode_context_params`.
+    """
+    if not isinstance(proposal, ChildContextProposal):
+        msg = (
+            "governance_propose_child proposal must be a ChildContextProposal, "
+            f"got {type(proposal).__name__}"
+        )
+        raise ValidationError(msg, "SCP-CTX-2040")
+    operators = []
+    for index, entry in enumerate(proposal.operators):
+        if not isinstance(entry, ChildContextOperator):
+            msg = (
+                f"governance_propose_child proposal.operators[{index}] must be a "
+                f"ChildContextOperator, got {type(entry).__name__}"
+            )
+            raise ValidationError(msg, "SCP-CTX-2040")
+        operators.append({"operator": entry.operator, "role": entry.role})
+    return {
+        "params": _encode_context_params(
+            proposal.params, "governance_propose_child proposal.params"
+        ),
+        "creator": proposal.creator,
+        "operator_threshold": proposal.operator_threshold,
+        "operators": operators,
+        "leaf_operator": proposal.leaf_operator,
+        "parents": list(proposal.parents),
+    }
 
 
 class SCP:
@@ -1530,26 +1619,7 @@ class SCP:
                 ``outlet_registration_policy`` is absent or not an
                 :class:`~scp_sdk.outlets.OutletRegistrationPolicy`.
         """
-        from scp_sdk.outlets import INVALID_POLICY_CODE, OutletRegistrationPolicy
-        from scp_sdk.trust import _encode_capability_requirements
-
-        policy = params.get("outlet_registration_policy")
-        if not isinstance(policy, OutletRegistrationPolicy):
-            msg = (
-                'context_create params["outlet_registration_policy"] is required: an '
-                "OutletRegistrationPolicy, OutletRegistrationPolicy(rules=[]) for none; "
-                f"got {policy!r}"
-            )
-            raise ValidationError(msg, INVALID_POLICY_CODE)
-        params = {**params, "outlet_registration_policy": policy.to_wire()}
-        requirements = params.get("capability_requirements")
-        if requirements is not None:
-            params = {
-                **params,
-                "capability_requirements": _encode_capability_requirements(
-                    requirements, 'context_create params["capability_requirements"]'
-                ),
-            }
+        params = _encode_context_params(params, "context_create")
         raw = await asyncio.to_thread(self._native.context_create, identity_did, params)
         return Context(raw, identity_did=identity_did, scp=self)
 
@@ -2356,8 +2426,111 @@ class SCP:
         native_handle = _unwrap_handle(handle, Context, "governance_list_proposals", "handle")
         return await asyncio.to_thread(self._native.governance_list_proposals, native_handle)
 
+    async def governance_propose_child(
+        self, handle: Context, identity_did: str, proposal: ChildContextProposal
+    ) -> ChildProposalResponse:
+        """Propose creating the child context ``proposal`` describes (spec 05 §5.13.3).
+
+        Delegates to ``_scp_core.SCP.governance_propose_child``. ``handle`` is
+        one of the child's parents. The bridge lowers ``proposal.params`` with
+        the function that lowers :meth:`context_create`'s params; the core
+        builds the child's ``child_params`` from ``proposal``, drawing the
+        child's ``context_metadata_key`` itself, and derives the action's
+        ``match_hash`` from them (§5.9.1 item 7). Hand the response's
+        ``child_params`` to each other parent's proposer, which passes it to
+        :meth:`governance_co_propose_child`.
+
+        Returns:
+            The response's ``proposal_id``, ``child_params`` and
+            ``match_hash``. ``child_params`` holds the child's
+            ``context_metadata_key`` and prints redacted.
+
+        Raises:
+            ValidationError: ``SCP-CTX-2040`` when ``proposal`` is not a
+                :class:`~scp_sdk.governance.ChildContextProposal`; the class
+                and code :meth:`context_create` gives a refused ``params``.
+            ContextError: ``SCP-CTX-2040`` when an identifier is not in its
+                text form; ``SCP-CTX-2048`` when the child's operators,
+                threshold or leaf operator fail §5.9.1 check 3;
+                ``SCP-CTX-2047`` when the child's ``parents`` omit
+                ``handle``'s context; and ``SCP-CTX-2029`` when the child's
+                ceiling holds a capability that context's ceiling does not
+                cover.
+            UnknownGovernanceOutcomeError: The response names a status,
+                reason, or outcome this SDK version does not carry
+                (``SCP-GOV-11040``).
+        """
+        native_handle = _unwrap_handle(handle, Context, "governance_propose_child", "handle")
+        proposal_dict = _child_proposal_dict(proposal)
+        try:
+            raw = await asyncio.to_thread(
+                self._native.governance_propose_child, native_handle, identity_did, proposal_dict
+            )
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from exc
+        # Checked outside the try block, so an unknown name is never re-coded
+        # as a bridge error.
+        return _check_child_proposal_response(raw)
+
+    async def governance_co_propose_child(
+        self, handle: Context, identity_did: str, child_params: ChildParams
+    ) -> ChildProposalResponse:
+        """Propose the child whose ``child_params`` another parent's proposer handed over.
+
+        Delegates to ``_scp_core.SCP.governance_co_propose_child``. ``handle``
+        is one more of the child's parents (spec 05 §5.13.3 step 1).
+        ``child_params`` is the ``child_params`` of the other parent's
+        :meth:`governance_propose_child` response, or
+        :meth:`~scp_sdk.governance.ChildParams.from_hex` of the hexadecimal
+        that parent's proposer sent; it holds the child's
+        ``context_metadata_key``.
+
+        Returns:
+            The response's ``proposal_id``, ``child_params`` and
+            ``match_hash``; the ``match_hash`` equals the first proposer's.
+
+        Raises:
+            ValidationError: ``SCP-CTX-2040`` when ``child_params`` is not a
+                :class:`~scp_sdk.governance.ChildParams`.
+            ContextError: ``SCP-CTX-2048`` when its bytes fail §5.9.1 check
+                3, ``SCP-CTX-2047`` when the child's parents omit
+                ``handle``'s context, and ``SCP-CTX-2029`` when the child's
+                ceiling holds a capability that context's ceiling does not
+                cover.
+            UnknownGovernanceOutcomeError: The response names a status,
+                reason, or outcome this SDK version does not carry
+                (``SCP-GOV-11040``).
+        """
+        native_handle = _unwrap_handle(handle, Context, "governance_co_propose_child", "handle")
+        if not isinstance(child_params, ChildParams):
+            msg = (
+                "governance_co_propose_child child_params must be a ChildParams, from a "
+                "child proposal's response or ChildParams.from_hex(), "
+                f"got {type(child_params).__name__}"
+            )
+            raise ValidationError(msg, "SCP-CTX-2040")
+        try:
+            raw = await asyncio.to_thread(
+                self._native.governance_co_propose_child,
+                native_handle,
+                identity_did,
+                child_params.to_hex(),
+            )
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from exc
+        # Checked outside the try block, so an unknown name is never re-coded
+        # as a bridge error.
+        return _check_child_proposal_response(raw)
+
     async def governance_propose(self, handle: Context, identity_did: str, action_json: str) -> Any:
         """Delegate to ``_scp_core.SCP.governance_propose``.
+
+        ``action_json`` is the JSON of a ``GovernanceAction`` other than a
+        child context's creation: a child is proposed only through
+        :meth:`governance_propose_child` or, by another parent,
+        :meth:`governance_co_propose_child`, and the bridge refuses a
+        top-level ``CreateChildContext``, in any form, with ``SCP-CTX-2040``
+        (a :class:`~scp_sdk.errors.ContextError`).
 
         Returns the bridge's JSON ``{proposal_id, status, reason?, rejector?,
         execution_result}`` after

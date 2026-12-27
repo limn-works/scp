@@ -188,7 +188,9 @@ async fn grant_budget(
                 spender: spender.clone(),
                 amount,
                 purpose: "outlet-economy wiring test budget".to_owned(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_core::context::actor::CommandSigner::local_ed25519(admin_key.clone()),
         )
         .await

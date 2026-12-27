@@ -108,6 +108,21 @@ pub struct ParentGovernanceConfig {
 }
 
 impl ParentGovernanceConfig {
+    /// The one configuration context creation accepts for a parent
+    /// (`05-contexts.md` §5.12.3.5 `parents` row, §5.13.4): the parent
+    /// cannot close the child, evict its members or restrict its ceiling,
+    /// requires approval for nothing, and preserves membership on sever.
+    #[must_use]
+    pub const fn at_creation() -> Self {
+        Self {
+            can_close_child: false,
+            can_evict_members: false,
+            can_restrict_ceiling: false,
+            requires_approval_for: BTreeSet::new(),
+            on_sever: OnSeverPolicy::PreserveMembership,
+        }
+    }
+
     /// Returns the canonical content hash of this governance configuration.
     ///
     /// Used in the MLS `group_context` extension to make the governance config

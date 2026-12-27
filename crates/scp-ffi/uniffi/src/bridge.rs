@@ -10739,18 +10739,64 @@ async fn mint_identity(
     Ok(handle)
 }
 
+/// One operator of a child context (spec 05 §5.12.3), as
+/// [`ChildContextProposal`] lists it.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ChildContextOperator {
+    /// The operator's identifier in its 56-byte text form (`03-identity.md`
+    /// §3.1).
+    pub operator: String,
+    /// The operator's role, one the child's params define.
+    pub role: String,
+}
+
+/// A child context a parent proposes (spec 05 §5.13.3), the input of
+/// [`Scp::governance_propose_child`]
+/// (`.docs/standards/sdk-common.md` §Child context proposals).
+///
+/// `params` is lowered with the function that lowers `context_create`'s
+/// params, so a field `ContextParams` gains reaches a child with no other
+/// edit. No field carries a `context_metadata_key`: the core draws it.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ChildContextProposal {
+    /// The child's create params; a `SingleAdmin` policy names `creator`.
+    pub params: ContextParams,
+    /// The child's creator, in its 56-byte text form.
+    pub creator: String,
+    /// The number of operators that must sign: 1 to the number of
+    /// operators. The operators number 1 to 16, and `leaf_operator` is one
+    /// of them (§5.12.3); a set outside that rule is `SCP-CTX-2048`.
+    pub operator_threshold: u32,
+    /// The child's operators, in any order; the core sorts them by
+    /// identifier bytes, each with its role, and refuses a repeat.
+    pub operators: Vec<ChildContextOperator>,
+    /// The leaf operator, one of `operators`, in its 56-byte text form.
+    pub leaf_operator: String,
+    /// The parents' context identifiers; each takes the one configuration
+    /// §5.12.3.5 admits at creation.
+    pub parents: Vec<String>,
+}
+
+/// Maps a [`ProposeInputError`](scp_ffi_common::proposal_input::ProposeInputError)
+/// to the Validation error with the one code every bridge reports for it.
+fn propose_input_refused(e: &scp_ffi_common::proposal_input::ProposeInputError) -> ScpError {
+    ScpError::Validation {
+        msg: e.to_string(),
+        code: e.code().to_owned(),
+    }
+}
+
 use crate::scp::Scp;
 
 impl Scp {
-    /// Validates and proposes a decoded governance action, for
-    /// `governance_propose` and the typed proposal exports.
-    /// The caller has already checked `handle` against this instance, and
-    /// builds its wire string from the outcome.
+    /// Proposes an input a propose call built and checked. The caller has
+    /// already checked `handle` against this instance, and builds its wire
+    /// string from the outcome.
     async fn propose_governance_action(
         &self,
         handle: Arc<ContextHandle>,
         proposer_did: String,
-        action: scp_core::context::governance::GovernanceAction,
+        input: scp_core::context::governance::ProposalInput,
     ) -> Result<scp_core::context::state::ProposalOutcome, ScpError> {
         let signer = resolve_uniffi_signer(&handle).await?;
         let bi = Arc::clone(&self.inner);
@@ -10758,18 +10804,10 @@ impl Scp {
 
         let result = runtime()
             .spawn(async move {
-                // Defense-in-depth: validate user-controlled string fields at the
-                // FFI boundary before the action reaches the ContextManager.
-                scp_ffi_common::validate::validate_governance_action_strings(&action).map_err(
-                    |e| ScpError::Validation {
-                        msg: e.message,
-                        code: codes::CTX_2041.to_owned(),
-                    },
-                )?;
                 let did = scp_did::DID(proposer_did);
                 let manager = bi.context_manager_or_error()?;
                 let outcome = manager
-                    .propose_governance_action_checked(&context_id, &did, action, &signer)
+                    .propose_governance_action_checked(&context_id, &did, input, &signer)
                     .await
                     .map_err(ScpError::from)?;
 
@@ -12559,16 +12597,127 @@ impl Scp {
             .core
             .check_handle(handle.instance_id())
             .map_err(ScpError::from)?;
-        let action: scp_core::context::governance::GovernanceAction =
-            serde_json::from_str(&action_json)?;
+        // One parse for every bridge: an action other than a child, whose
+        // user-authored strings it checks; a `CreateChildContext` is
+        // `SCP-CTX-2040`, because only the two child calls propose one.
+        let input = scp_ffi_common::proposal_input::parse_proposal_input(&action_json)
+            .map_err(|e| propose_input_refused(&e))?;
         let outcome = self
-            .propose_governance_action(handle, proposer_did, action)
+            .propose_governance_action(handle, proposer_did, input)
             .await?;
         Ok(
             scp_ffi_common::governance_result::governance_propose_response(
                 &outcome.proposal.proposal_id,
                 &outcome.status,
                 outcome.execution_result.as_ref(),
+                outcome.proposal.child_params(),
+            ),
+        )
+    }
+
+    /// Proposes the child `proposal` describes (spec 05 §5.13.3,
+    /// `.docs/standards/sdk-common.md` §Child context proposals).
+    ///
+    /// `proposal.params` is lowered as `context_create` lowers its params,
+    /// for `proposal.creator`, which draws the child's
+    /// `context_metadata_key`; `scp_ffi_common::proposal_input::child_proposal_input`
+    /// then builds the `child_params`. Rejects any `ContextHandle` whose
+    /// `instance_id` does not match this `SCP`'s.
+    ///
+    /// Returns the propose response JSON `{ proposal_id, status,
+    /// execution_result, child_params, match_hash }`; `child_params` is the
+    /// lowercase hexadecimal of the bytes, which hold the child's key, to
+    /// hand to each other parent's `governance_co_propose_child`.
+    ///
+    /// # Errors
+    ///
+    /// `ScpError::Validation` with the code creation gives a `params`
+    /// refusal, `SCP-CTX-2040` for an identifier not in its text form, and
+    /// `SCP-CTX-2048` for operators the core refuses; the supervisor's typed
+    /// error when the proposal fails.
+    pub async fn governance_propose_child(
+        &self,
+        handle: Arc<ContextHandle>,
+        proposer_did: String,
+        proposal: ChildContextProposal,
+    ) -> Result<String, ScpError> {
+        self.inner
+            .core
+            .check_handle(handle.instance_id())
+            .map_err(ScpError::from)?;
+        let ChildContextProposal {
+            params,
+            creator,
+            operator_threshold,
+            operators,
+            leaf_operator,
+            parents,
+        } = proposal;
+        let params = bridge_params_to_core(&params, &scp_did::DID(creator.clone()))?;
+        let input = scp_ffi_common::proposal_input::child_proposal_input(
+            scp_ffi_common::proposal_input::ChildProposalFields {
+                params,
+                creator,
+                operator_threshold,
+                operators: operators
+                    .into_iter()
+                    .map(|ChildContextOperator { operator, role }| {
+                        scp_ffi_common::proposal_input::ChildOperatorFields { operator, role }
+                    })
+                    .collect(),
+                leaf_operator,
+                parents,
+            },
+        )
+        .map_err(|e| propose_input_refused(&e))?;
+        let outcome = self
+            .propose_governance_action(handle, proposer_did, input)
+            .await?;
+        Ok(
+            scp_ffi_common::governance_result::governance_propose_response(
+                &outcome.proposal.proposal_id,
+                &outcome.status,
+                outcome.execution_result.as_ref(),
+                outcome.proposal.child_params(),
+            ),
+        )
+    }
+
+    /// Proposes, as a co-parent, the child another parent's proposer
+    /// handed this one (spec 05 §5.13.3 step 1): `child_params_hex` is the
+    /// `child_params` of that proposer's response, unchanged. Rejects any
+    /// `ContextHandle` whose `instance_id` does not match this `SCP`'s.
+    ///
+    /// Returns the same propose response JSON as
+    /// [`Self::governance_propose_child`], whose `match_hash` equals the
+    /// first proposer's.
+    ///
+    /// # Errors
+    ///
+    /// `ScpError::Validation` with `SCP-CTX-2040` for text that is not
+    /// lowercase hexadecimal and `SCP-CTX-2048` for bytes §5.9.1 check 3
+    /// refuses; the supervisor's typed error when the proposal fails.
+    pub async fn governance_co_propose_child(
+        &self,
+        handle: Arc<ContextHandle>,
+        proposer_did: String,
+        child_params_hex: String,
+    ) -> Result<String, ScpError> {
+        self.inner
+            .core
+            .check_handle(handle.instance_id())
+            .map_err(ScpError::from)?;
+        let input = scp_ffi_common::proposal_input::co_parent_proposal_input(&child_params_hex)
+            .map_err(|e| propose_input_refused(&e))?;
+        let outcome = self
+            .propose_governance_action(handle, proposer_did, input)
+            .await?;
+        Ok(
+            scp_ffi_common::governance_result::governance_propose_response(
+                &outcome.proposal.proposal_id,
+                &outcome.status,
+                outcome.execution_result.as_ref(),
+                outcome.proposal.child_params(),
             ),
         )
     }
@@ -26684,7 +26833,9 @@ mod tests {
                     scp_core::context::governance::GovernanceAction::RemoveMember {
                         did: scp_did::DID(target_did.to_owned()),
                         reason: None,
-                    },
+                    }
+                    .try_into()
+                    .expect("a plain action"),
                 )
                 .expect("a real proposal's payload"),
             )
@@ -31276,6 +31427,35 @@ mod tests {
         }
         .into();
         assert_eq!(context_code_of(err), codes::CTX_2009);
+    }
+
+    /// Spec 05 §5.13.2 item 2 (a): a parent's refusals of a child creation
+    /// surface SCP-CTX-2010, 2047 and 2029, not the catch-all SCP-CTX-2001.
+    #[test]
+    fn child_creation_refusals_surface_their_codes() {
+        for (err, expected) in [
+            (
+                scp_core::context::ContextError::ChildParamsUnmatched {
+                    proposal_id: "07".repeat(32),
+                },
+                codes::CTX_2010,
+            ),
+            (
+                scp_core::context::ContextError::ChildParentNotListed {
+                    context_id: "ctx-parent".to_owned(),
+                },
+                codes::CTX_2047,
+            ),
+            (
+                scp_core::context::ContextError::ChildCeilingExceedsParent {
+                    capabilities: vec!["messages:write".to_owned()],
+                },
+                codes::CTX_2029,
+            ),
+        ] {
+            let err: ScpError = err.into();
+            assert_eq!(context_code_of(err), expected);
+        }
     }
 
     /// construction.md M2: a create that declared no usable ceiling surfaces
@@ -36238,6 +36418,144 @@ mod tests {
                 .await
                 .expect("a sign-only custody proposes through CommandSigner");
             assert_governance_executed(&result, "SuspendCapability");
+        }
+
+        /// `.docs/standards/sdk-common.md` §Child context proposals: a
+        /// `ChildContextProposal`, its `params` lowered as `context_create`
+        /// lowers them, proposes and executes on a single-admin parent through
+        /// `governance_propose_child`, and the response carries the
+        /// `child_params` the core built (with the key it drew) and their
+        /// `match_hash`. Co-proposed bytes check 3 refuses are `SCP-CTX-2048`,
+        /// `params` creation refuses carry creation's `SCP-VALID-7000`, an
+        /// operator set check 3 refuses is `SCP-CTX-2048`, and the generic
+        /// `governance_propose` refuses a `CreateChildContext` in either form
+        /// with `SCP-CTX-2040`; no refusal records a proposal.
+        #[tokio::test]
+        async fn governance_propose_child_creates_a_child_and_refuses_bad_inputs() {
+            let scp = scp_persistent_test();
+            let bi = Arc::clone(&scp.inner);
+            install_seedable_resolver(&bi);
+            let owner_identity = scp
+                .identity_create_with_custody(Box::new(ProdLikeCustody::new()))
+                .await
+                .expect("identity_create_with_custody");
+            let owner = owner_identity.did.clone();
+            let handle = scp
+                .context_create(
+                    Arc::clone(&owner_identity),
+                    saga_context_params(&[
+                        "messages:read",
+                        "governance:propose",
+                        "context:child:create",
+                    ]),
+                )
+                .await
+                .expect("context_create");
+            let creator = scp_core::context::ContextParams::TEST_ADMIN.to_owned();
+            let proposal = |params: ContextParams, operator_threshold: u32| ChildContextProposal {
+                params,
+                creator: creator.clone(),
+                operator_threshold,
+                operators: vec![ChildContextOperator {
+                    operator: creator.clone(),
+                    role: "admin".to_owned(),
+                }],
+                leaf_operator: creator.clone(),
+                parents: vec![handle.context_id.clone()],
+            };
+            let refused_code = |refused: &ScpError| match refused {
+                ScpError::Validation { code, .. } => code.clone(),
+                other => format!("{other:?}"),
+            };
+
+            let refused = scp
+                .governance_co_propose_child(Arc::clone(&handle), owner.clone(), "00".to_owned())
+                .await
+                .expect_err("bytes check 3 refuses");
+            assert_eq!(refused_code(&refused), codes::CTX_2048, "{refused:?}");
+            let malformed = ContextParams {
+                consequence_rules_json: Some("not json".to_owned()),
+                ..saga_context_params(&["messages:read"])
+            };
+            let refused = scp
+                .governance_propose_child(
+                    Arc::clone(&handle),
+                    owner.clone(),
+                    proposal(malformed, 1),
+                )
+                .await
+                .expect_err("params creation refuses");
+            assert_eq!(refused_code(&refused), codes::VALID_7000, "{refused:?}");
+            let refused = scp
+                .governance_propose_child(
+                    Arc::clone(&handle),
+                    owner.clone(),
+                    proposal(saga_context_params(&["messages:read"]), 0),
+                )
+                .await
+                .expect_err("a threshold of 0 is refused");
+            assert_eq!(refused_code(&refused), codes::CTX_2048, "{refused:?}");
+            let refused = scp
+                .governance_propose(
+                    Arc::clone(&handle),
+                    owner.clone(),
+                    serde_json::json!({ "CreateChildContext": { "match_hash": "07".repeat(32) } })
+                        .to_string(),
+                )
+                .await
+                .expect_err("the generic call proposes no child");
+            assert_eq!(refused_code(&refused), codes::CTX_2040, "{refused:?}");
+            assert!(
+                scp.governance_list_proposals(Arc::clone(&handle))
+                    .await
+                    .is_ok_and(|listed| listed == "[]"),
+                "no refusal records a proposal"
+            );
+
+            let result = scp
+                .governance_propose_child(
+                    Arc::clone(&handle),
+                    owner.clone(),
+                    proposal(saga_context_params(&["messages:read"]), 1),
+                )
+                .await
+                .expect("the child proposes");
+            assert_governance_executed(&result, "CreateChildContext");
+            let parsed: serde_json::Value = serde_json::from_str(&result).expect("JSON result");
+            assert_eq!(
+                parsed["execution_result"], "ChildContextCreated",
+                "{parsed}"
+            );
+            let child_params_hex = parsed["child_params"]
+                .as_str()
+                .expect("child_params hex")
+                .to_owned();
+            let bytes = hex::decode(&child_params_hex).expect("lowercase hexadecimal");
+            let child =
+                scp_core::context::ChildParams::decode(&bytes).expect("child_params decode");
+            assert_eq!(
+                parsed["match_hash"].as_str(),
+                Some(hex::encode(child.match_hash()).as_str())
+            );
+            let c_child = child.c_child().params();
+            assert_eq!(c_child.parents.len(), 1);
+            assert_eq!(c_child.parents[0].context_id, handle.context_id);
+            assert_ne!(
+                c_child.context_metadata_key.as_bytes(),
+                &[0u8; 32],
+                "the core drew the child's key"
+            );
+
+            let refused = scp
+                .governance_propose(
+                    Arc::clone(&handle),
+                    owner,
+                    serde_json::json!({ "CreateChildContext": { "child_params": child_params_hex } })
+                        .to_string(),
+                )
+                .await
+                .expect_err("the generic call refuses valid child_params too");
+            assert_eq!(refused_code(&refused), codes::CTX_2040, "{refused:?}");
         }
 
         /// ADR-049 Decision 7a: a send builds its `CommandSigner` from

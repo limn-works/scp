@@ -434,7 +434,9 @@ async fn governance_ban_emits_key_epoch_advance_per_author() {
             GovernanceAction::RevokeAccess {
                 did: bob(),
                 access: AccessScope::Both,
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -534,7 +536,9 @@ async fn rotate_content_keys_broadcast_emits_key_epoch_advance_per_author() {
         .propose_governance_action(
             ctx_id,
             &alice(),
-            GovernanceAction::RotateContentKeys { reason: None },
+            GovernanceAction::RotateContentKeys { reason: None }
+                .try_into()
+                .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await

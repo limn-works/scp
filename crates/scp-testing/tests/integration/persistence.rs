@@ -998,7 +998,7 @@ async fn executed_proposals_survive_restart_and_accumulate() {
             .propose_governance_action(
                 ctx_id,
                 &creator,
-                first_action.clone(),
+                first_action.clone().try_into().expect("a plain action"),
                 &scp_core::context::actor::CommandSigner::local_ed25519(signing_key.clone()),
             )
             .await
@@ -1075,7 +1075,9 @@ async fn executed_proposals_survive_restart_and_accumulate() {
                 spender: creator.clone(),
                 amount: Amount::new(2_000),
                 purpose: "restore-replay durability probe (post-restart)".to_owned(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_core::context::actor::CommandSigner::local_ed25519(signing_key.clone()),
         )
         .await
@@ -1140,7 +1142,7 @@ async fn executed_proposals_survive_restart_and_accumulate() {
         .propose_governance_action(
             ctx_id,
             &creator,
-            first_action.clone(),
+            first_action.clone().try_into().expect("a plain action"),
             &scp_core::context::actor::CommandSigner::local_ed25519(signing_key.clone()),
         )
         .await;
@@ -1277,7 +1279,9 @@ async fn expired_context_is_not_resurrected_and_refuses_operations() {
                 spender: creator.clone(),
                 amount: Amount::new(1),
                 purpose: "operation against an expired context (must be refused)".to_owned(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_core::context::actor::CommandSigner::local_ed25519(signing_key.clone()),
         )
         .await;

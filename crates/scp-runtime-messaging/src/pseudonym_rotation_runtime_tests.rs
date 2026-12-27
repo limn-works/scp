@@ -353,7 +353,8 @@ impl Node {
             .propose_governance_action_checked(
                 ctx_id,
                 &local(),
-                action,
+                scp_protocol::context::governance::ProposalInput::try_from(action)
+                    .expect("not a CreateChildContext"),
                 &CommandSigner::local_ed25519(local_key()),
             )
             .await

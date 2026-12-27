@@ -334,7 +334,7 @@ async fn suspend_bob_governance_vote(
         .propose_governance_action(
             ctx_id,
             &alice(),
-            action,
+            action.try_into().expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk.clone()),
         )
         .await

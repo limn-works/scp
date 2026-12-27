@@ -28,6 +28,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::ProposalInput;
 use super::{
     CheckpointAttestationStatus, CosignedCheckpoint, GovernanceAction, GovernanceContext,
     GovernanceEngine, GovernanceError, GovernanceEvent, GovernanceModelConfig, GovernanceProposal,
@@ -576,10 +577,11 @@ impl GovernanceEngine for MajorityVoteEngine {
     fn propose_signed(
         &mut self,
         proposer: &DID,
-        action: GovernanceAction,
+        input: ProposalInput,
         context: &GovernanceContext,
         proposer_vote: Option<SignedVote>,
     ) -> Result<(GovernanceProposal, Vec<GovernanceEvent>), GovernanceError> {
+        let action = input.action().clone();
         let intent = self.precheck_propose(proposer, &action, context)?;
         let proposal_id = intent.proposal_id();
         if super::proposer_vote_for(&intent, proposer_vote)?.is_some() {
@@ -594,7 +596,7 @@ impl GovernanceEngine for MajorityVoteEngine {
             proposal_id,
             context_id: context.context_id.clone(),
             proposer_did: proposer.clone(),
-            action: action.clone(),
+            input,
             status: ProposalStatus::Pending,
             created_at: context.now,
             voting_deadline,
@@ -749,6 +751,13 @@ impl GovernanceEngine for MajorityVoteEngine {
         reason: String,
     ) -> Result<Vec<GovernanceEvent>, GovernanceError> {
         super::invalidate_in(&mut self.proposals, proposal_id, reason)
+    }
+
+    fn expire_proposal(
+        &mut self,
+        proposal_id: &ProposalId,
+    ) -> Result<Vec<GovernanceEvent>, GovernanceError> {
+        super::expire_in(&mut self.proposals, proposal_id)
     }
 
     fn discard_votes_of_departed_member(&mut self, voter: &DID) {
@@ -1033,7 +1042,12 @@ mod tests {
             role: "member".to_owned(),
         };
         let (proposal, _) = engine
-            .propose(proposer, action, ctx, signing_key)
+            .propose(
+                proposer,
+                action.try_into().expect("a plain action"),
+                ctx,
+                signing_key,
+            )
             .expect("propose");
         proposal
     }
@@ -1049,6 +1063,37 @@ mod tests {
         let engine = engine.unwrap();
         assert_eq!(engine.voting_window_secs(), WINDOW);
         assert_eq!(engine.min_participation_bps(), 5000);
+    }
+
+    /// A `CreateChildContext` proposed under `Majority` stores the
+    /// `child_params` its input carries, which hash to the action's
+    /// `match_hash` (`05-contexts.md` §5.9.1 item 7).
+    #[test]
+    fn majority_stores_a_childs_params() {
+        let child = crate::context::ChildParams::for_test_of(
+            &crate::context::params::ContextParams::for_test(),
+        )
+        .expect("child params");
+        let mut engine = default_engine();
+        let ctx = test_context(&three_voters(), T0);
+        let (proposal, _) = engine
+            .propose(
+                &alice(),
+                ProposalInput::create_child_context(child.clone()),
+                &ctx,
+                &sk_alice(),
+            )
+            .expect("propose the child");
+        let stored = engine
+            .get_proposal(&proposal.proposal_id)
+            .expect("the engine holds the proposal");
+        assert_eq!(stored.child_params(), Some(&child));
+        assert_eq!(
+            stored.action(),
+            &GovernanceAction::CreateChildContext {
+                match_hash: child.match_hash()
+            }
+        );
     }
 
     #[test]
@@ -1116,7 +1161,12 @@ mod tests {
         let ctx = test_context(&three_voters(), T0);
         let action = GovernanceAction::CloseContext { reason: None };
         let (_, events) = engine
-            .propose(&alice(), action, &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("propose");
 
         assert_eq!(events.len(), 1);
@@ -1132,7 +1182,12 @@ mod tests {
         let ctx = test_context(&three_voters(), T0);
         let action = GovernanceAction::CloseContext { reason: None };
 
-        let result = engine.propose(&dave(), action, &ctx, &sk_dave());
+        let result = engine.propose(
+            &dave(),
+            action.try_into().expect("a plain action"),
+            &ctx,
+            &sk_dave(),
+        );
         assert!(result.is_err());
         assert!(matches!(
             result.unwrap_err(),
@@ -1147,9 +1202,19 @@ mod tests {
         let action = GovernanceAction::CloseContext { reason: None };
 
         let _ = engine
-            .propose(&alice(), action.clone(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                action.clone().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("first propose");
-        let result = engine.propose(&alice(), action, &ctx, &sk_alice());
+        let result = engine.propose(
+            &alice(),
+            action.try_into().expect("a plain action"),
+            &ctx,
+            &sk_alice(),
+        );
         assert!(result.is_err());
         assert!(matches!(
             result.unwrap_err(),
@@ -1166,10 +1231,20 @@ mod tests {
         let action2 = GovernanceAction::CloseContext { reason: None };
 
         let (p1, _) = engine
-            .propose(&alice(), action1, &ctx1, &sk_alice())
+            .propose(
+                &alice(),
+                action1.try_into().expect("a plain action"),
+                &ctx1,
+                &sk_alice(),
+            )
             .expect("propose 1");
         let (p2, _) = engine
-            .propose(&alice(), action2, &ctx2, &sk_alice())
+            .propose(
+                &alice(),
+                action2.try_into().expect("a plain action"),
+                &ctx2,
+                &sk_alice(),
+            )
             .expect("propose 2");
         assert_ne!(p1.proposal_id, p2.proposal_id);
     }
@@ -1545,7 +1620,14 @@ mod tests {
         let sks: Vec<ed25519_dalek::SigningKey> = (0..10)
             .map(|i| ed25519_dalek::SigningKey::from_bytes(&[i + 10; 32]))
             .collect();
-        let (proposal, _) = engine.propose(&voters[0], action, &ctx, &sks[0]).unwrap();
+        let (proposal, _) = engine
+            .propose(
+                &voters[0],
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sks[0],
+            )
+            .unwrap();
 
         // 5 approvals out of 10 eligible.
         for i in 0..5 {
@@ -1587,7 +1669,14 @@ mod tests {
         let sks: Vec<ed25519_dalek::SigningKey> = (0..10)
             .map(|i| ed25519_dalek::SigningKey::from_bytes(&[i + 10; 32]))
             .collect();
-        let (proposal, _) = engine.propose(&voters[0], action, &ctx, &sks[0]).unwrap();
+        let (proposal, _) = engine
+            .propose(
+                &voters[0],
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sks[0],
+            )
+            .unwrap();
 
         // 4 approvals out of 10 eligible.
         for i in 0..4 {
@@ -2194,7 +2283,12 @@ mod tests {
         for (i, action) in actions.into_iter().enumerate() {
             let ctx = test_context(&three_voters(), T0 + i as u64);
             let (proposal, events) = engine
-                .propose(&alice(), action, &ctx, &sk_alice())
+                .propose(
+                    &alice(),
+                    action.try_into().expect("a plain action"),
+                    &ctx,
+                    &sk_alice(),
+                )
                 .unwrap_or_else(|e| panic!("propose action {i} failed: {e}"));
             assert_eq!(proposal.status, ProposalStatus::Pending);
             assert_eq!(events.len(), 1);
@@ -2213,8 +2307,14 @@ mod tests {
             did: dave(),
             role: "member".to_owned(),
         };
-        let (proposal, create_events) =
-            engine.propose(&alice(), action, &ctx, &sk_alice()).unwrap();
+        let (proposal, create_events) = engine
+            .propose(
+                &alice(),
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
+            .unwrap();
         assert_eq!(create_events.len(), 1);
         assert!(matches!(
             &create_events[0],
@@ -2508,7 +2608,14 @@ mod tests {
             },
         };
 
-        let (proposal, events) = engine.propose(&alice(), action, &ctx, &sk_alice()).unwrap();
+        let (proposal, events) = engine
+            .propose(
+                &alice(),
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
+            .unwrap();
         assert_eq!(proposal.status, ProposalStatus::Pending);
         assert_eq!(events.len(), 1); // ProposalCreated
     }
@@ -2526,7 +2633,14 @@ mod tests {
             purpose: "outlet budget".to_owned(),
         };
 
-        let (proposal, _) = engine.propose(&alice(), action, &ctx, &sk_alice()).unwrap();
+        let (proposal, _) = engine
+            .propose(
+                &alice(),
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
+            .unwrap();
         assert_eq!(proposal.status, ProposalStatus::Pending);
     }
 
@@ -2539,7 +2653,14 @@ mod tests {
 
         let action = GovernanceAction::LockEconomicPolicy;
 
-        let (proposal, _) = engine.propose(&alice(), action, &ctx, &sk_alice()).unwrap();
+        let (proposal, _) = engine
+            .propose(
+                &alice(),
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
+            .unwrap();
         assert_eq!(proposal.status, ProposalStatus::Pending);
     }
 
@@ -2657,7 +2778,9 @@ mod tests {
         let next = engine
             .propose(
                 &alice(),
-                GovernanceAction::CloseContext { reason: None },
+                GovernanceAction::CloseContext { reason: None }
+                    .try_into()
+                    .expect("a plain action"),
                 &granted,
                 &sk_alice(),
             )

@@ -1513,6 +1513,32 @@
       ]
     },
     {
+      "canonical": "context_governance_propose_child",
+      "category": "governance",
+      "pyo3": [
+        "governance_propose_child"
+      ],
+      "uniffi": [
+        "governance_propose_child"
+      ],
+      "napi": [
+        "context_governance_propose_child"
+      ]
+    },
+    {
+      "canonical": "context_governance_co_propose_child",
+      "category": "governance",
+      "pyo3": [
+        "governance_co_propose_child"
+      ],
+      "uniffi": [
+        "governance_co_propose_child"
+      ],
+      "napi": [
+        "context_governance_co_propose_child"
+      ]
+    },
+    {
       "canonical": "context_governance_approve",
       "category": "governance",
       "pyo3": [

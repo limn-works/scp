@@ -17,16 +17,20 @@
 //! with `c_child`'s parameters.
 
 use std::fmt;
+use std::str::FromStr;
 
 use scp_did::Identifier;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
+use super::GovernanceAction;
 use crate::bytes::Reader;
 use crate::context::genesis::{
     GenesisError, GenesisRecordError, MAX_OPERATORS, OperatorSet, check_operator_entries,
     check_operator_roles,
 };
+#[cfg(any(test, feature = "testing"))]
+use crate::context::params::ContextParams;
 use crate::context::params::{ContextParamsWireError, GenesisParams, MAX_CONTEXT_PARAMS_BYTES};
 
 /// The domain separator of `match_hash` (`09-security-model.md` §9.18.2).
@@ -56,8 +60,9 @@ pub struct ChildParamsConfig {
     pub creator: Identifier,
     /// The child's `operator_threshold`, 1 to the number of operators.
     pub operator_threshold: u32,
-    /// The child's operators with their roles, in ascending byte order of
-    /// identifiers.
+    /// The child's operators with their roles, in any order:
+    /// [`ChildParams::new`] sorts them into ascending byte order of
+    /// identifiers, the genesis record's operator order, each with its role.
     pub operators: Vec<ChildOperator>,
     /// The operator whose host key attests the child's context leaf.
     pub leaf_operator: Identifier,
@@ -164,22 +169,26 @@ pub struct ChildParams {
 
 impl ChildParams {
     /// Writes `child_params` from `config` after the checks
-    /// [`ChildParams::decode`] runs.
+    /// [`ChildParams::decode`] runs. The operators are first sorted into
+    /// ascending byte order of identifiers, each with its role, because that
+    /// order is the genesis record's encoding and carries no choice.
     ///
     /// # Errors
     ///
     /// [`ChildParamsError::OperatorSet`] for operators, an
     /// `operator_threshold` or a `leaf_operator` [`OperatorSet::new`]
-    /// refuses, and [`ChildParamsError::Operators`] for a role, a `creator`
+    /// refuses (after the sort, only a repeated identifier breaks the
+    /// order), and [`ChildParamsError::Operators`] for a role, a `creator`
     /// or a governance clause of §5.16.6 check 3 that `c_child` fails.
     pub fn new(config: ChildParamsConfig) -> Result<Self, ChildParamsError> {
         let ChildParamsConfig {
             c_child,
             creator,
             operator_threshold,
-            operators,
+            mut operators,
             leaf_operator,
         } = config;
+        operators.sort_by(|a, b| a.operator.as_bytes().cmp(b.operator.as_bytes()));
         let listed: Vec<Identifier> = operators.iter().map(|o| o.operator).collect();
         let operator_set = OperatorSet::new(operator_threshold, &listed, leaf_operator)
             .map_err(ChildParamsError::OperatorSet)?;
@@ -411,6 +420,276 @@ fn read_identifier(
         .array::<IDENTIFIER_LEN>()
         .map(Identifier::from_bytes)
         .ok_or(ChildParamsError::Truncated(field))
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl ChildParams {
+    /// `child_params` over `params` as `c_child`, with
+    /// [`ContextParams::TEST_ADMIN`] as creator, leaf operator and the one
+    /// operator, in the role `admin`, at threshold 1. `params` must name
+    /// that admin where its governance names one, as
+    /// [`ContextParams::for_test`] does. Compiled only under `test` or the
+    /// `testing` feature.
+    ///
+    /// # Errors
+    ///
+    /// Every [`ChildParams::new`] error, and [`ChildParamsError::Params`]
+    /// when `params` does not encode as `c`.
+    pub fn for_test_of(params: &ContextParams) -> Result<Self, ChildParamsError> {
+        // `TEST_ADMIN` is the §25.37 fixture identifier of this label.
+        let admin = Identifier::from_bytes(
+            Sha256::digest(b"SCP test vector identifier genesis operator admin").into(),
+        );
+        Self::new(ChildParamsConfig {
+            c_child: GenesisParams::encode(params).map_err(ChildParamsError::Params)?,
+            creator: admin,
+            operator_threshold: 1,
+            operators: vec![ChildOperator {
+                operator: admin,
+                role: "admin".to_owned(),
+            }],
+            leaf_operator: admin,
+        })
+    }
+
+    /// [`ChildParams::for_test_of`] over [`ContextParams::for_test`] with
+    /// `ceiling` and one parent, `parent_context_id`, in the one parent
+    /// configuration `c` admits at creation (no power, membership preserved
+    /// on sever; `05-contexts.md` §5.12.3.5). Compiled
+    /// only under `test` or the `testing` feature.
+    ///
+    /// # Errors
+    ///
+    /// Every [`ChildParams::for_test_of`] error.
+    pub fn for_test_child_of(
+        parent_context_id: &str,
+        ceiling: Vec<crate::context::roles::Capability>,
+    ) -> Result<Self, ChildParamsError> {
+        let params = ContextParams {
+            ceiling,
+            parents: vec![crate::context::params::GenesisParent {
+                config: crate::context::nesting::ParentGovernanceConfig::at_creation(),
+                context_id: parent_context_id.to_owned(),
+            }],
+            ..ContextParams::for_test()
+        };
+        Self::for_test_of(&params)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ProposalInput
+// ---------------------------------------------------------------------------
+
+/// What a proposer proposes: an action and, for a `CreateChildContext`
+/// only, the `child_params` whose `match_hash` the action carries
+/// (`05-contexts.md` §5.9.1 item 7).
+///
+/// [`ProposalInput::create_child_context`] derives the action from the
+/// `child_params`, and `TryFrom<GovernanceAction>` refuses a
+/// `CreateChildContext`, so no input pairs a `match_hash` with other bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalInput {
+    action: GovernanceAction,
+    child_params: Option<ChildParams>,
+}
+
+/// Why a proposal input is refused: by [`ProposalInput::from_json`], by
+/// `TryFrom<GovernanceAction>`, or by a bridge that lowers a child's
+/// parameters into [`ChildParams`].
+///
+/// No variant carries input bytes: a `detail` names the field and the kind
+/// of error, because the input can hold `c_child`'s `context_metadata_key`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProposalInputError {
+    /// The JSON does not decode into one of the input's forms; `detail`
+    /// names the field, the kind of error and its position.
+    #[error("invalid proposal input: {detail}")]
+    Json {
+        /// The field and the rule it breaks.
+        detail: String,
+    },
+    /// An identifier is not in its 56-byte text form (`03-identity.md`
+    /// §3.1).
+    #[error("invalid proposal input: {field}: {detail}")]
+    Identifier {
+        /// The field that holds the identifier, such as `creator` or
+        /// `operators[1].operator`.
+        field: String,
+        /// Why the text does not parse.
+        detail: String,
+    },
+    /// The child's `child_params` fail `05-contexts.md` §5.9.1 check 3.
+    #[error("child_params: {0}")]
+    ChildParams(ChildParamsError),
+    /// An action and `child_params` that do not pair: a
+    /// `CreateChildContext` needs the `child_params` its `match_hash`
+    /// hashes, built with [`ProposalInput::create_child_context`], and no
+    /// other action carries any.
+    #[error(
+        "a CreateChildContext proposal carries the child_params its match_hash hashes, and no other action carries child_params"
+    )]
+    Unpaired,
+    /// A `CreateChildContext` in the JSON form of an input. A child is
+    /// proposed from its parameters with
+    /// [`ProposalInput::create_child_context`], or from the `child_params`
+    /// another parent's proposer handed over with
+    /// [`ProposalInput::from_child_params_hex`], never from JSON.
+    #[error(
+        "a CreateChildContext is not read from JSON: propose a child through governance_propose_child or governance_co_propose_child"
+    )]
+    ChildThroughJson,
+}
+
+impl TryFrom<GovernanceAction> for ProposalInput {
+    type Error = ProposalInputError;
+
+    /// The input of every action but `CreateChildContext`.
+    ///
+    /// # Errors
+    ///
+    /// [`ProposalInputError::Unpaired`] for a `CreateChildContext`, whose
+    /// input [`ProposalInput::create_child_context`] builds.
+    fn try_from(action: GovernanceAction) -> Result<Self, Self::Error> {
+        Self::from_parts(action, None)
+    }
+}
+
+impl ProposalInput {
+    /// The input of a `CreateChildContext` whose `match_hash` is
+    /// `child_params`' own.
+    #[must_use]
+    pub fn create_child_context(child_params: ChildParams) -> Self {
+        Self {
+            action: GovernanceAction::CreateChildContext {
+                match_hash: child_params.match_hash(),
+            },
+            child_params: Some(child_params),
+        }
+    }
+
+    /// The input of `action` with `child_params`, when the two pair:
+    /// `child_params` are present exactly for a `CreateChildContext`, and
+    /// then hash to its `match_hash`.
+    ///
+    /// # Errors
+    ///
+    /// [`ProposalInputError::Unpaired`] when they do not pair.
+    pub(crate) fn from_parts(
+        action: GovernanceAction,
+        child_params: Option<ChildParams>,
+    ) -> Result<Self, ProposalInputError> {
+        let paired = match (&action, &child_params) {
+            (GovernanceAction::CreateChildContext { match_hash }, Some(child)) => {
+                child.match_hash() == *match_hash
+            }
+            (GovernanceAction::CreateChildContext { .. }, None) | (_, Some(_)) => false,
+            (_, None) => true,
+        };
+        if !paired {
+            return Err(ProposalInputError::Unpaired);
+        }
+        Ok(Self {
+            action,
+            child_params,
+        })
+    }
+
+    /// Reads the JSON form of a proposal input, a `GovernanceAction`'s
+    /// JSON for every action but `CreateChildContext`. A top-level
+    /// `CreateChildContext`, in any form, is refused: a child's input is
+    /// built with [`ProposalInput::create_child_context`] or
+    /// [`ProposalInput::from_child_params_hex`], the one entry for the
+    /// `child_params` another parent's proposer handed over
+    /// (`05-contexts.md` §5.13.3 step 1).
+    ///
+    /// # Errors
+    ///
+    /// [`ProposalInputError::ChildThroughJson`] for a top-level
+    /// `CreateChildContext`, and [`ProposalInputError::Json`] for JSON that
+    /// does not decode into a `GovernanceAction`.
+    pub fn from_json(json: &str) -> Result<Self, ProposalInputError> {
+        let value: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| invalid_json("action", &e))?;
+        if value
+            .as_object()
+            .is_some_and(|members| members.contains_key("CreateChildContext"))
+        {
+            return Err(ProposalInputError::ChildThroughJson);
+        }
+        let action: GovernanceAction =
+            serde_json::from_value(value).map_err(|e| invalid_json("action", &e))?;
+        Self::try_from(action)
+    }
+
+    /// The `CreateChildContext` input of `child_params_hex`, the lowercase
+    /// hexadecimal of the `child_params` another parent's proposer handed
+    /// this one (`05-contexts.md` §5.13.3 step 1), which
+    /// [`ChildParams::decode`] reads.
+    ///
+    /// # Errors
+    ///
+    /// [`ProposalInputError::Json`] for text that is not lowercase
+    /// hexadecimal, and [`ProposalInputError::ChildParams`] for bytes
+    /// [`ChildParams::decode`] refuses.
+    pub fn from_child_params_hex(child_params_hex: &str) -> Result<Self, ProposalInputError> {
+        let bytes = hex::decode(child_params_hex)
+            .ok()
+            .filter(|bytes| hex::encode(bytes) == child_params_hex)
+            .ok_or_else(|| ProposalInputError::Json {
+                detail: "CreateChildContext.child_params: not lowercase hexadecimal".to_owned(),
+            })?;
+        let child_params = ChildParams::decode(&bytes).map_err(ProposalInputError::ChildParams)?;
+        Ok(Self::create_child_context(child_params))
+    }
+
+    /// The action proposed.
+    #[must_use]
+    pub const fn action(&self) -> &GovernanceAction {
+        &self.action
+    }
+
+    /// The `child_params` of a `CreateChildContext`, `None` for every other
+    /// action.
+    #[must_use]
+    pub const fn child_params(&self) -> Option<&ChildParams> {
+        self.child_params.as_ref()
+    }
+
+    /// The action and its `child_params`.
+    #[must_use]
+    pub fn into_parts(self) -> (GovernanceAction, Option<ChildParams>) {
+        (self.action, self.child_params)
+    }
+}
+
+/// [`ProposalInputError::Json`] naming `field`, the error kind and position.
+///
+/// It leaves out serde's message, which can quote an input value, and the
+/// input may hold `c`'s `context_metadata_key`.
+#[must_use]
+pub(crate) fn invalid_json(field: &str, error: &serde_json::Error) -> ProposalInputError {
+    ProposalInputError::Json {
+        detail: format!(
+            "{field}: {:?} error at line {} column {}",
+            error.classify(),
+            error.line(),
+            error.column()
+        ),
+    }
+}
+
+/// `text` as an identifier in its 56-byte text form, or
+/// [`ProposalInputError::Identifier`] naming `field`.
+///
+/// # Errors
+///
+/// [`ProposalInputError::Identifier`] when `text` does not parse.
+pub fn parse_identifier(field: &str, text: &str) -> Result<Identifier, ProposalInputError> {
+    Identifier::from_str(text).map_err(|e| ProposalInputError::Identifier {
+        field: field.to_owned(),
+        detail: e.to_string(),
+    })
 }
 
 #[cfg(test)]

@@ -1856,7 +1856,9 @@ mod tests {
                     &scp_protocol::context::governance::executed_payload_fixture(
                         scp_protocol::context::governance::GovernanceAction::CloseContext {
                             reason: None,
-                        },
+                        }
+                        .try_into()
+                        .expect("a plain action"),
                     )
                     .unwrap(),
                 )

@@ -892,6 +892,35 @@ mod tests {
         assert_eq!(context_code_of(err), codes::CTX_2009);
     }
 
+    /// Spec 05 §5.13.2 item 2 (a): a parent's refusals of a child creation
+    /// surface SCP-CTX-2010, 2047 and 2029, not the catch-all SCP-CTX-2001.
+    #[test]
+    fn child_creation_refusals_surface_their_codes() {
+        for (err, expected) in [
+            (
+                scp_core::context::ContextError::ChildParamsUnmatched {
+                    proposal_id: "07".repeat(32),
+                },
+                codes::CTX_2010,
+            ),
+            (
+                scp_core::context::ContextError::ChildParentNotListed {
+                    context_id: "ctx-parent".to_owned(),
+                },
+                codes::CTX_2047,
+            ),
+            (
+                scp_core::context::ContextError::ChildCeilingExceedsParent {
+                    capabilities: vec!["messages:write".to_owned()],
+                },
+                codes::CTX_2029,
+            ),
+        ] {
+            let err: ScpNapiError = err.into();
+            assert_eq!(context_code_of(err), expected);
+        }
+    }
+
     /// construction.md M2: the core's empty-ceiling rejection, which reaches
     /// the bridge wrapped in `ContextCreationError::StateTransition`, keeps
     /// `SCP-VALID-7005`; every other creation failure keeps `SCP-CTX-2002`.

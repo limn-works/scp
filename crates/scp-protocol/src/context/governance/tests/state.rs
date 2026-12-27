@@ -951,7 +951,7 @@ fn unkeyed_actions() -> Vec<GovernanceAction> {
             additional_secs: 60,
         },
         GovernanceAction::CreateChildContext {
-            params: Box::new(ContextParams::for_test()),
+            match_hash: [0x5c; 32],
         },
         GovernanceAction::ModifyPruningPolicy {
             new_policy: PruningPolicy::default(),

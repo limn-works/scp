@@ -409,7 +409,13 @@ interface GovernanceBindings {
      *
      * @param contextHandle Opaque handle from context create.
      * @param proposerDid DID of the member submitting the proposal.
-     * @param actionJson JSON-serialized governance action to propose.
+     * @param actionJson JSON-serialized governance action to propose, other
+     *   than a child context's creation: the bridge refuses a top-level
+     *   `CreateChildContext`, in any form, with `SCP-CTX-2040`, because a
+     *   child is proposed only through
+     *   [works.limn.scp.SCP.governanceProposeChild] and
+     *   [works.limn.scp.SCP.governanceCoProposeChild]
+     *   (`.docs/standards/sdk-common.md` §Child context proposals).
      * @return JSON string with `proposal_id`, `status`, and
      *   `execution_result` (if auto-approved).
      * @throws BridgeException if the proposer lacks permission or

@@ -31,6 +31,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::ProposalInput;
 use super::{
     CheckpointAttestationStatus, CosignedCheckpoint, GovernanceAction, GovernanceContext,
     GovernanceEngine, GovernanceError, GovernanceEvent, GovernanceModelConfig, GovernanceProposal,
@@ -353,10 +354,11 @@ impl GovernanceEngine for ThresholdEngine {
     fn propose_signed(
         &mut self,
         proposer: &DID,
-        action: GovernanceAction,
+        input: ProposalInput,
         context: &GovernanceContext,
         proposer_vote: Option<SignedVote>,
     ) -> Result<(GovernanceProposal, Vec<GovernanceEvent>), GovernanceError> {
+        let action = input.action().clone();
         let intent = self.precheck_propose(proposer, &action, context)?;
         let proposal_id = intent.proposal_id();
         let proposer_vote = super::proposer_vote_for(&intent, proposer_vote)?.ok_or(
@@ -379,7 +381,7 @@ impl GovernanceEngine for ThresholdEngine {
             proposal_id,
             context_id: context.context_id.clone(),
             proposer_did: proposer.clone(),
-            action: action.clone(),
+            input,
             status: ProposalStatus::Pending,
             created_at: context.now,
             voting_deadline,
@@ -607,6 +609,13 @@ impl GovernanceEngine for ThresholdEngine {
         super::invalidate_in(&mut self.proposals, proposal_id, reason)
     }
 
+    fn expire_proposal(
+        &mut self,
+        proposal_id: &ProposalId,
+    ) -> Result<Vec<GovernanceEvent>, GovernanceError> {
+        super::expire_in(&mut self.proposals, proposal_id)
+    }
+
     fn discard_votes_of_departed_member(&mut self, voter: &DID) {
         super::discard_member_votes_in(&mut self.proposals, voter);
     }
@@ -828,7 +837,12 @@ mod tests {
         let abc = [alice(), bob(), carol()];
         let raised = test_context().with_quorum(quorum(&abc, &abc, 3));
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &raised, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &raised,
+                &sk_alice(),
+            )
             .expect("ok");
         let (status, _) = engine
             .approve(&proposal.proposal_id, &bob(), &raised, &sk_bob())
@@ -848,7 +862,12 @@ mod tests {
         let abcd = [alice(), bob(), carol(), dave()];
         let before = test_context().with_quorum(quorum(&abcd, &abcd, 3));
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &before, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &before,
+                &sk_alice(),
+            )
             .expect("ok");
         let pid = proposal.proposal_id;
         engine
@@ -889,7 +908,12 @@ mod tests {
         let abc = [alice(), bob(), carol()];
         let ctx = test_context().with_quorum(quorum(&abc, &[alice(), bob()], 2));
         assert!(matches!(
-            engine.propose(&carol(), default_action(), &ctx, &sk_carol()),
+            engine.propose(
+                &carol(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_carol()
+            ),
             Err(GovernanceError::NotEligible(_))
         ));
         let (required, minimum) = engine.checkpoint_cosignature_requirements(&ctx.quorum);
@@ -914,13 +938,20 @@ mod tests {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
         let ctx = test_context().with_quorum(quorum(&[alice()], &[alice()], 0));
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         assert_eq!(proposal.status, ProposalStatus::Pending);
         assert!(matches!(
             engine.propose(
                 &alice(),
-                GovernanceAction::CloseContext { reason: None },
+                GovernanceAction::CloseContext { reason: None }
+                    .try_into()
+                    .expect("a plain action"),
                 &test_context(),
                 &sk_alice()
             ),
@@ -939,7 +970,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, events) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
 
         // Proposal should be pending (2-of-3, only 1 approval so far).
@@ -962,7 +998,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 1));
 
         let (proposal, events) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
 
         // 1-of-3: proposer's approval meets threshold immediately.
@@ -982,7 +1023,12 @@ mod tests {
         let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
         let ctx = test_context().with_quorum(GovernanceRoster::all_members(&[alice(), bob()], 2));
 
-        let result = engine.propose(&dave(), default_action(), &ctx, &sk_dave());
+        let result = engine.propose(
+            &dave(),
+            default_action().try_into().expect("a plain action"),
+            &ctx,
+            &sk_dave(),
+        );
         assert!(matches!(
             result.unwrap_err(),
             GovernanceError::NotEligible(_)
@@ -1000,7 +1046,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         let pid = proposal.proposal_id;
 
@@ -1024,7 +1075,12 @@ mod tests {
         let ctx = test_context().with_quorum(GovernanceRoster::all_members(&[alice(), bob()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         let result = engine.approve(&proposal.proposal_id, &dave(), &ctx, &sk_dave());
         assert!(matches!(
@@ -1040,7 +1096,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 3));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         let result = engine.approve(&proposal.proposal_id, &alice(), &ctx, &sk_alice());
         assert!(matches!(result.unwrap_err(), GovernanceError::AlreadyVoted));
@@ -1058,7 +1119,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         let pid = proposal.proposal_id;
 
@@ -1091,7 +1157,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         let pid = proposal.proposal_id;
 
@@ -1113,7 +1184,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         let pid = proposal.proposal_id;
 
@@ -1135,7 +1211,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         let pid = proposal.proposal_id;
 
@@ -1158,7 +1239,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         let pid = proposal.proposal_id;
 
@@ -1187,7 +1273,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         let pid = proposal.proposal_id;
 
@@ -1204,7 +1295,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         let pid = proposal.proposal_id;
 
@@ -1229,7 +1325,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = boxed
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         let pid = proposal.proposal_id;
 
@@ -1249,7 +1350,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = boxed
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         let pid = proposal.proposal_id;
 
@@ -1268,7 +1374,12 @@ mod tests {
 
         let action = GovernanceAction::CloseContext { reason: None };
         let (proposal, _) = engine
-            .propose(&alice(), action, &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
 
         // SingleAdminEngine uses default trait impls which return OperationNotSupported.
@@ -1296,7 +1407,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         let pid = proposal.proposal_id;
 
@@ -1322,7 +1438,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         let pid = proposal.proposal_id;
 
@@ -1341,7 +1462,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         let pid = proposal.proposal_id;
 
@@ -1401,9 +1527,19 @@ mod tests {
         let ctx = test_context().with_quorum(GovernanceRoster::all_members(&[alice(), bob()], 2));
 
         let _ = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
-        let result = engine.propose(&alice(), default_action(), &ctx, &sk_alice());
+        let result = engine.propose(
+            &alice(),
+            default_action().try_into().expect("a plain action"),
+            &ctx,
+            &sk_alice(),
+        );
         assert!(matches!(
             result.unwrap_err(),
             GovernanceError::DuplicateProposal(_)
@@ -1452,7 +1588,12 @@ mod tests {
 
         // 1. Alice proposes (counts as first approval).
         let (proposal, create_events) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         assert_eq!(proposal.status, ProposalStatus::Pending);
         assert_eq!(create_events.len(), 2); // Created + VoteCast
@@ -1488,7 +1629,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         let pid = proposal.proposal_id;
 
@@ -1519,7 +1665,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
         let pid = proposal.proposal_id;
 
@@ -1546,7 +1697,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
 
         // Proposer's implicit approval should be verifiable.
@@ -1568,7 +1724,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
 
         engine
@@ -1594,7 +1755,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("ok");
 
         engine
@@ -1639,7 +1805,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("propose ok");
         let pid = proposal.proposal_id;
 
@@ -1671,7 +1842,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("propose ok");
         let pid = proposal.proposal_id;
 
@@ -1725,7 +1901,12 @@ mod tests {
         ));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("propose ok");
         let pid = proposal.proposal_id;
 
@@ -1749,7 +1930,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("propose ok");
         let pid = proposal.proposal_id;
 
@@ -1766,7 +1952,12 @@ mod tests {
         let mut engine2 = ThresholdEngine::new(86_400, mock_resolver()).expect("valid");
 
         let (proposal2, _) = engine2
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("propose ok");
         let pid2 = proposal2.proposal_id;
 
@@ -1808,7 +1999,14 @@ mod tests {
             },
         };
 
-        let (proposal, _) = engine.propose(&alice(), action, &ctx, &sk_alice()).unwrap();
+        let (proposal, _) = engine
+            .propose(
+                &alice(),
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
+            .unwrap();
         assert_eq!(proposal.status, ProposalStatus::Pending);
     }
 
@@ -1825,8 +2023,47 @@ mod tests {
             purpose: "outlet costs".to_owned(),
         };
 
-        let (proposal, _) = engine.propose(&alice(), action, &ctx, &sk_alice()).unwrap();
+        let (proposal, _) = engine
+            .propose(
+                &alice(),
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
+            .unwrap();
         assert_eq!(proposal.status, ProposalStatus::Pending);
+    }
+
+    /// A `CreateChildContext` proposed under `Threshold` stores the
+    /// `child_params` its input carries, which hash to the action's
+    /// `match_hash` (`05-contexts.md` §5.9.1 item 7).
+    #[test]
+    fn threshold_stores_a_childs_params() {
+        let child = crate::context::ChildParams::for_test_of(
+            &crate::context::params::ContextParams::for_test(),
+        )
+        .expect("child params");
+        let mut engine = ThresholdEngine::new(86_400, mock_resolver()).expect("valid config");
+        let ctx = test_context_at(1_700_000_000)
+            .with_quorum(GovernanceRoster::all_members(&[alice(), bob()], 2));
+        let (proposal, _) = engine
+            .propose(
+                &alice(),
+                ProposalInput::create_child_context(child.clone()),
+                &ctx,
+                &sk_alice(),
+            )
+            .expect("propose the child");
+        let stored = engine
+            .get_proposal(&proposal.proposal_id)
+            .expect("the engine holds the proposal");
+        assert_eq!(stored.child_params(), Some(&child));
+        assert_eq!(
+            stored.action(),
+            &GovernanceAction::CreateChildContext {
+                match_hash: child.match_hash()
+            }
+        );
     }
 
     #[test]
@@ -1838,7 +2075,14 @@ mod tests {
 
         let action = GovernanceAction::LockEconomicPolicy;
 
-        let (proposal, _) = engine.propose(&alice(), action, &ctx, &sk_alice()).unwrap();
+        let (proposal, _) = engine
+            .propose(
+                &alice(),
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
+            .unwrap();
         assert_eq!(proposal.status, ProposalStatus::Pending);
     }
 
@@ -1864,7 +2108,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 3));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("propose ok");
         let pid = proposal.proposal_id;
 
@@ -1890,7 +2139,12 @@ mod tests {
             .with_quorum(GovernanceRoster::all_members(&[alice(), bob(), carol()], 2));
 
         let (proposal, _) = engine
-            .propose(&alice(), default_action(), &ctx, &sk_alice())
+            .propose(
+                &alice(),
+                default_action().try_into().expect("a plain action"),
+                &ctx,
+                &sk_alice(),
+            )
             .expect("propose ok");
 
         // Dave is not in the signer set; sign with a mismatched key (sk_carol).

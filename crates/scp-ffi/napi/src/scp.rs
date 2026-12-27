@@ -2147,6 +2147,44 @@ impl Scp {
         })
     }
 
+    /// The JS entry point of [`Self::run_context_governance_propose_child`].
+    #[napi(js_name = "contextGovernanceProposeChild")]
+    pub fn context_governance_propose_child<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        proposal: crate::context::NapiChildContextProposal,
+        proposer_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.run_context_governance_propose_child(&handle, proposal, proposer_did)
+                .await
+        })
+    }
+
+    /// The JS entry point of [`Self::run_context_governance_co_propose_child`].
+    #[napi(js_name = "contextGovernanceCoProposeChild")]
+    pub fn context_governance_co_propose_child<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        child_params_hex: String,
+        proposer_did: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+
+            this.run_context_governance_co_propose_child(&handle, child_params_hex, proposer_did)
+                .await
+        })
+    }
+
     /// The JS entry point of [`Self::run_context_governance_approve`].
     #[napi(js_name = "contextGovernanceApprove")]
     pub fn context_governance_approve<'env>(
@@ -5140,6 +5178,40 @@ impl Scp {
             &self.inner,
             handle,
             action_json,
+            proposer_did,
+        )
+        .await
+    }
+
+    /// Per-instance equivalent of the free-function
+    /// `context_governance_propose_child`.
+    pub async fn run_context_governance_propose_child(
+        &self,
+        handle: &NapiContextHandle,
+        proposal: crate::context::NapiChildContextProposal,
+        proposer_did: String,
+    ) -> napi::Result<String> {
+        crate::context::context_governance_propose_child_on(
+            &self.inner,
+            handle,
+            proposal,
+            proposer_did,
+        )
+        .await
+    }
+
+    /// Per-instance equivalent of the free-function
+    /// `context_governance_co_propose_child`.
+    pub async fn run_context_governance_co_propose_child(
+        &self,
+        handle: &NapiContextHandle,
+        child_params_hex: String,
+        proposer_did: String,
+    ) -> napi::Result<String> {
+        crate::context::context_governance_co_propose_child_on(
+            &self.inner,
+            handle,
+            child_params_hex,
             proposer_did,
         )
         .await

@@ -16717,13 +16717,16 @@ impl Supervisor {
             .propose_governance_action_checked_carrying_key_package(
                 &context_id,
                 &creator_did,
-                GovernanceAction::AddMember {
-                    // The joiner self-assigns the default "member" role in
-                    // `build_welcome_joiner_state`; the creator-side add MUST
-                    // match it, so this is protocol-fixed, not a free parameter.
-                    did: invitee_did.clone(),
-                    role: "member".to_owned(),
-                },
+                scp_protocol::context::governance::ProposalInput::try_from(
+                    GovernanceAction::AddMember {
+                        // The joiner self-assigns the default "member" role in
+                        // `build_welcome_joiner_state`; the creator-side add MUST
+                        // match it, so this is protocol-fixed, not a free parameter.
+                        did: invitee_did.clone(),
+                        role: "member".to_owned(),
+                    },
+                )
+                .map_err(|e| ContextError::GovernanceFailed(e.to_string()))?,
                 proposer_signer,
                 Some(invitee_key_package),
             )
@@ -16903,12 +16906,16 @@ impl Supervisor {
                     .propose_governance_action_checked_carrying_key_package(
                         &context_id,
                         &creator_did,
-                        GovernanceAction::RemoveMember {
-                            did: invitee_did.clone(),
-                            reason: Some(
-                                "invitation could not be sealed/delivered after the add".to_owned(),
-                            ),
-                        },
+                        scp_protocol::context::governance::ProposalInput::try_from(
+                            GovernanceAction::RemoveMember {
+                                did: invitee_did.clone(),
+                                reason: Some(
+                                    "invitation could not be sealed/delivered after the add"
+                                        .to_owned(),
+                                ),
+                            },
+                        )
+                        .map_err(|e| ContextError::GovernanceFailed(e.to_string()))?,
                         proposer_signer,
                         None,
                     )
@@ -18679,7 +18686,7 @@ impl Supervisor {
         &self,
         context_id: &str,
         proposer_did: &DID,
-        action: scp_protocol::context::governance::GovernanceAction,
+        input: scp_protocol::context::governance::ProposalInput,
         signer: &crate::context::actor::signer::CommandSigner,
     ) -> Result<
         (
@@ -18694,7 +18701,7 @@ impl Supervisor {
             crate::context::actor::commands::ProposeGovernanceActionPayload {
                 context_id: context_id.to_owned(),
                 proposer_did: proposer_did.clone(),
-                action,
+                input,
                 signer: signer.clone(),
                 // The unchecked propose path never carries an invitee KeyPackage
                 // (the invitation path uses the checked variant).
@@ -18713,6 +18720,8 @@ impl Supervisor {
     /// Submits a governance proposal via the actor mailbox — checked
     /// variant. Validates the proposer's `GovernancePropose` capability
     /// inside the same lock as the proposal submission (no TOCTOU).
+    /// `input` carries the action and, for a `CreateChildContext`, its
+    /// `child_params` (`05-contexts.md` §5.9.1 item 7).
     ///
     /// # Errors
     ///
@@ -18721,13 +18730,13 @@ impl Supervisor {
         &self,
         context_id: &str,
         proposer_did: &DID,
-        action: scp_protocol::context::governance::GovernanceAction,
+        input: scp_protocol::context::governance::ProposalInput,
         signer: &crate::context::actor::signer::CommandSigner,
     ) -> Result<crate::context::state::ProposalOutcome, ContextError> {
         self.propose_governance_action_checked_carrying_key_package(
             context_id,
             proposer_did,
-            action,
+            input,
             signer,
             None,
         )
@@ -18752,7 +18761,7 @@ impl Supervisor {
         &self,
         context_id: &str,
         proposer_did: &DID,
-        action: scp_protocol::context::governance::GovernanceAction,
+        input: scp_protocol::context::governance::ProposalInput,
         signer: &crate::context::actor::signer::CommandSigner,
         key_package: Option<Vec<u8>>,
     ) -> Result<crate::context::state::ProposalOutcome, ContextError> {
@@ -18761,7 +18770,7 @@ impl Supervisor {
             crate::context::actor::commands::ProposeGovernanceActionPayload {
                 context_id: context_id.to_owned(),
                 proposer_did: proposer_did.clone(),
-                action,
+                input,
                 signer: signer.clone(),
                 key_package,
             },

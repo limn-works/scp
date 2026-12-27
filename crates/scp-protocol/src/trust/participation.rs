@@ -1563,9 +1563,11 @@ mod tests {
     /// writes for a real proposal of `action`, so its `target_did`,
     /// `action_type`, `proposal_id`, and `action_bytes` agree.
     fn make_gov_payload(action: GovernanceAction) -> Vec<u8> {
-        scp_event_log::payload::encode_payload(&executed_payload_fixture(action).unwrap())
-            .unwrap()
-            .data
+        scp_event_log::payload::encode_payload(
+            &executed_payload_fixture(action.try_into().expect("a plain action")).unwrap(),
+        )
+        .unwrap()
+        .data
     }
 
     fn remove_member(did: &str) -> GovernanceAction {
@@ -1766,10 +1768,14 @@ mod tests {
             {
                 // A real proposal's leaf with its `action_type` blanked: no
                 // honest committer writes it, which is the case under test.
-                let mut payload = executed_payload_fixture(GovernanceAction::RemoveMember {
-                    did: DID::from(victim),
-                    reason: None,
-                })
+                let mut payload = executed_payload_fixture(
+                    GovernanceAction::RemoveMember {
+                        did: DID::from(victim),
+                        reason: None,
+                    }
+                    .try_into()
+                    .expect("a plain action"),
+                )
                 .unwrap();
                 payload.action_type = String::new();
                 scp_event_log::payload::encode_payload(&payload)

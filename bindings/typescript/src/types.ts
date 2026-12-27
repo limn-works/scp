@@ -768,7 +768,9 @@ export function rejectionReasonFromBridge(raw: string): RejectionReason {
  *
  * Propose, approve, reject, and withdraw each return a JSON object
  * `{status, reason?, rejector?}`; propose adds `proposal_id` and
- * `execution_result`. This function parses `status`, the `reason` of a
+ * `execution_result`, and a child call's response `child_params` and
+ * `match_hash`, which {@link checkChildProposalResponse} reads. This function
+ * parses `status`, the `reason` of a
  * `"Rejected"` status, and a non-null `execution_result`. An `"Invalidated"`
  * status carries free-text `reason`, which must be a string.
  *
@@ -819,6 +821,189 @@ export function checkProposalResponse(raw: string): string {
     governanceActionResultFromBridge(executionResult);
   }
   return raw;
+}
+
+/**
+ * One founding operator of a child context and its role (spec 05 §5.13.3), as
+ * the napi bridge's `NapiChildContextOperator` takes it.
+ */
+export interface ChildContextOperator {
+  /** The operator's `scp:` identifier in its 56-byte text form (spec 03 §3.1). */
+  readonly operator: string;
+  /** The operator's role, one the child's params define. */
+  readonly role: string;
+}
+
+/**
+ * A child context a parent proposes to create (spec 05 §5.13.3), the record
+ * {@link SCP.contextGovernanceProposeChild} takes
+ * (`.docs/standards/sdk-common.md` §Child context proposals).
+ *
+ * `params` reaches the bridge as the JSON {@link SCP.contextCreate} sends, and
+ * the bridge lowers it with the parse root creation uses, so a member the
+ * create params gain reaches a child with no SDK edit. The core builds the
+ * child's `child_params` from these fields and draws the child's
+ * `context_metadata_key` itself, as a root creation does, so no field carries a
+ * key. Each parent in `parents` takes the one configuration spec 05 §5.12.3.5
+ * admits at creation. Operators may come in any order: the core sorts them by
+ * identifier bytes, each with its role, and refuses a repeated identifier.
+ */
+export interface ChildContextProposal {
+  /** The child's parameters, as {@link SCP.contextCreate} takes them. */
+  readonly params: ContextParams;
+  /** The child's creator, an `scp:` identifier in its 56-byte text form. */
+  readonly creator: string;
+  /**
+   * How many operators must sign for the child: 1 to the number of operators.
+   * The operators number 1 to 16, and `leafOperator` is one of them (spec 05
+   * §5.12.3); a set outside that rule is `SCP-CTX-2048`.
+   */
+  readonly operatorThreshold: number;
+  /** The child's founding operators, 1 to 16, in any order. */
+  readonly operators: readonly ChildContextOperator[];
+  /** The operator that signs the child's first leaf, one of `operators`. */
+  readonly leafOperator: string;
+  /** The context identifier of every parent, this context among them. */
+  readonly parents: readonly string[];
+}
+
+/** The text every printed or serialized form of a key-bearing value shows. */
+const REDACTED = "<redacted>";
+
+const LOWER_HEX = /^(?:[0-9a-f]{2})+$/;
+
+/**
+ * A child's `child_params` (spec 05 §5.13.3). A child proposal's response
+ * produces one, and so does {@link ChildParams.fromHex} on the hexadecimal
+ * another parent's proposer sent; {@link SCP.contextGovernanceCoProposeChild}
+ * takes it. The bytes hold the child's `context_metadata_key`, so its text,
+ * `JSON.stringify` and inspected forms are redacted; {@link ChildParams.toHex}
+ * returns the serialized form, the lowercase hexadecimal one parent's proposer
+ * sends another's inside an MLS-encrypted context both are members of
+ * (§5.13.3 step 1). A `matchHash` string is not a `ChildParams`, so passing
+ * one where a co-propose wants it does not type-check.
+ */
+export class ChildParams {
+  readonly #hex: string;
+
+  private constructor(hex: string) {
+    this.#hex = hex;
+  }
+
+  /**
+   * The `ChildParams` whose serialized form is `hex`, the lowercase
+   * hexadecimal another parent's proposer sent. The co-propose call's bridge
+   * checks the bytes themselves.
+   *
+   * @throws ValidationError `SCP-CTX-2040` when `hex` is not lowercase
+   *   hexadecimal of a whole number of bytes, the code the bridge gives that
+   *   text. The error does not carry `hex`.
+   */
+  static fromHex(hex: string): ChildParams {
+    if (typeof hex !== "string" || !LOWER_HEX.test(hex)) {
+      throw new ValidationError(
+        "ChildParams.fromHex() takes the lowercase hexadecimal of child_params",
+        "SCP-CTX-2040",
+      );
+    }
+    return new ChildParams(hex);
+  }
+
+  /** The serialized form: the `child_params` bytes in lowercase hexadecimal; they hold a key. */
+  toHex(): string {
+    return this.#hex;
+  }
+
+  /** Whether `other` holds the same bytes. */
+  equals(other: ChildParams): boolean {
+    return other instanceof ChildParams && other.#hex === this.#hex;
+  }
+
+  toString(): string {
+    return `ChildParams(${REDACTED})`;
+  }
+
+  toJSON(): string {
+    return REDACTED;
+  }
+
+  [Symbol.for("nodejs.util.inspect.custom")](): string {
+    return this.toString();
+  }
+}
+
+/**
+ * What a child proposal returned: its identifier, the `child_params` and the
+ * `match_hash` the core derived from them (spec 05 §5.9.1 item 7).
+ *
+ * `response` is the bridge's JSON without its `child_params` member, so no
+ * printed or serialized form of the response carries the key.
+ */
+export interface ChildProposalResponse {
+  /** The proposal's identifier, lowercase hexadecimal. */
+  readonly proposalId: string;
+  /**
+   * The child's `child_params`. It holds the child's `context_metadata_key`:
+   * hand it only to another parent's proposer, which passes it to
+   * {@link SCP.contextGovernanceCoProposeChild} (spec 05 §5.13.3 step 1).
+   */
+  readonly childParams: ChildParams;
+  /** The `match_hash` of `childParams`, 64 lowercase hexadecimal characters. */
+  readonly matchHash: string;
+  /**
+   * The bridge's JSON response without `child_params`, after
+   * {@link checkProposalResponse} checked it.
+   */
+  readonly response: string;
+}
+
+/**
+ * Reads a child proposal's response: takes `child_params` out of it, checks
+ * the rest as {@link checkProposalResponse} does, and reads `proposal_id`,
+ * `child_params` and `match_hash`. No error this function throws carries the
+ * `child_params` bytes.
+ *
+ * @internal Only the two child calls of {@link SCP} call it.
+ * @throws {UnknownGovernanceOutcomeError} `SCP-GOV-11040` when `raw` is not a
+ *   JSON object, {@link checkProposalResponse} refuses it, or `proposal_id`,
+ *   `child_params` or `match_hash` is absent or not lowercase hexadecimal, or
+ *   `match_hash` is not 32 bytes.
+ */
+export function checkChildProposalResponse(raw: string): ChildProposalResponse {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    parsed = undefined;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new UnknownGovernanceOutcomeError(
+      "child proposal response is not a JSON object",
+      REDACTED,
+    );
+  }
+  const { child_params: childParamsHex, ...rest } = parsed as Record<string, unknown>;
+  const response = JSON.stringify(rest);
+  checkProposalResponse(response);
+  const hexField = (name: string, value: unknown): string => {
+    if (typeof value !== "string" || !LOWER_HEX.test(value)) {
+      throw new UnknownGovernanceOutcomeError(
+        `child proposal response carries no lowercase hexadecimal ${name}`,
+        response,
+      );
+    }
+    return value;
+  };
+  const proposalId = hexField("proposal_id", rest.proposal_id);
+  const childParams = ChildParams.fromHex(hexField("child_params", childParamsHex));
+  const matchHash = hexField("match_hash", rest.match_hash);
+  if (matchHash.length !== 64) {
+    throw new UnknownGovernanceOutcomeError(
+      "child proposal response carries a match_hash that is not 32 bytes",
+      response,
+    );
+  }
+  return { proposalId, childParams, matchHash, response };
 }
 
 // ---------------------------------------------------------------------------

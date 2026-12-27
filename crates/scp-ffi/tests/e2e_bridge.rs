@@ -1016,7 +1016,9 @@ fn event_log_query_projects_governance_target_did_from_storage() {
                     scp_core::context::governance::GovernanceAction::RemoveMember {
                         did: scp_did::DID(target_did.to_owned()),
                         reason: None,
-                    },
+                    }
+                    .try_into()
+                    .expect("a plain action"),
                 )
                 .unwrap(),
             )

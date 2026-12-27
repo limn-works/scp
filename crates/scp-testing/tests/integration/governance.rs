@@ -189,7 +189,7 @@ fn all_governance_actions_for_test() -> Vec<GovernanceAction> {
         },
         GovernanceAction::TransferAdmin { new_admin: bob() },
         GovernanceAction::CreateChildContext {
-            params: Box::new(ContextParams::for_test()),
+            match_hash: [0x5c; 32],
         },
         GovernanceAction::RevokeAccess {
             did: bob(),
@@ -315,9 +315,21 @@ async fn proposal_id_deterministic() {
     let mut engine2 = SingleAdminEngine::new(mock_resolver());
 
     let (p1, _) = engine1
-        .propose(&alice(), action.clone(), &ctx, &sk_for(1))
+        .propose(
+            &alice(),
+            action.clone().try_into().expect("a plain action"),
+            &ctx,
+            &sk_for(1),
+        )
         .unwrap();
-    let (p2, _) = engine2.propose(&alice(), action, &ctx, &sk_for(1)).unwrap();
+    let (p2, _) = engine2
+        .propose(
+            &alice(),
+            action.try_into().expect("a plain action"),
+            &ctx,
+            &sk_for(1),
+        )
+        .unwrap();
 
     assert_eq!(
         p1.proposal_id, p2.proposal_id,
@@ -347,7 +359,9 @@ async fn proposal_id_differs_on_input_change() {
             GovernanceAction::AddMember {
                 did: dave(),
                 role: "member".to_owned(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &base_ctx,
             &sk_for(1),
         )
@@ -358,7 +372,9 @@ async fn proposal_id_differs_on_input_change() {
     let (diff_action, _) = engine2
         .propose(
             &alice(),
-            GovernanceAction::CloseContext { reason: None },
+            GovernanceAction::CloseContext { reason: None }
+                .try_into()
+                .expect("a plain action"),
             &base_ctx,
             &sk_for(1),
         )
@@ -379,7 +395,9 @@ async fn proposal_id_differs_on_input_change() {
             GovernanceAction::AddMember {
                 did: dave(),
                 role: "member".to_owned(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &bob_admin_ctx,
             &sk_for(2),
         )
@@ -401,7 +419,9 @@ async fn proposal_id_differs_on_input_change() {
             GovernanceAction::AddMember {
                 did: dave(),
                 role: "member".to_owned(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &diff_ts_ctx,
             &sk_for(1),
         )
@@ -477,7 +497,9 @@ async fn single_admin_auto_approves() {
             GovernanceAction::AddMember {
                 did: dave(),
                 role: "member".to_owned(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &ctx,
             &sk_for(1),
         )
@@ -512,7 +534,9 @@ async fn single_admin_non_admin_rejects() {
 
     let result = engine.propose(
         &bob(),
-        GovernanceAction::CloseContext { reason: None },
+        GovernanceAction::CloseContext { reason: None }
+            .try_into()
+            .expect("a plain action"),
         &ctx,
         &sk_for(2),
     );
@@ -551,7 +575,9 @@ async fn majority_approval() {
             GovernanceAction::ChangeRole {
                 did: bob(),
                 new_role: "observer".to_owned(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &ctx,
             &sk_for(1),
         )
@@ -594,7 +620,9 @@ async fn majority_rejection() {
     let (proposal, _) = engine
         .propose(
             &alice(),
-            GovernanceAction::CloseContext { reason: None },
+            GovernanceAction::CloseContext { reason: None }
+                .try_into()
+                .expect("a plain action"),
             &ctx,
             &sk_for(1),
         )
@@ -643,7 +671,9 @@ async fn majority_min_participation() {
     let (proposal, _) = engine
         .propose(
             &alice(),
-            GovernanceAction::CloseContext { reason: None },
+            GovernanceAction::CloseContext { reason: None }
+                .try_into()
+                .expect("a plain action"),
             &ctx,
             &sk_for(1),
         )
@@ -692,7 +722,9 @@ async fn threshold_m_of_n() {
             GovernanceAction::AddMember {
                 did: dave(),
                 role: "member".to_owned(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &ctx,
             &sk_for(1),
         )
@@ -731,7 +763,9 @@ async fn unanimity_all_approve() {
             &alice(),
             GovernanceAction::CloseContext {
                 reason: Some("test".to_owned()),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &ctx,
             &sk_for(1),
         )
@@ -774,7 +808,9 @@ async fn unanimity_single_reject() {
     let (proposal, _) = engine
         .propose(
             &alice(),
-            GovernanceAction::CloseContext { reason: None },
+            GovernanceAction::CloseContext { reason: None }
+                .try_into()
+                .expect("a plain action"),
             &ctx,
             &sk_for(1),
         )
@@ -815,7 +851,9 @@ async fn already_voted_error() {
             GovernanceAction::AddMember {
                 did: dave(),
                 role: "member".to_owned(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &ctx,
             &sk_for(1),
         )
@@ -851,7 +889,9 @@ async fn voting_window_expired() {
     let (proposal, _) = engine
         .propose(
             &alice(),
-            GovernanceAction::CloseContext { reason: None },
+            GovernanceAction::CloseContext { reason: None }
+                .try_into()
+                .expect("a plain action"),
             &ctx,
             &sk_for(1),
         )
@@ -1179,7 +1219,9 @@ async fn economic_governance_actions() {
             &alice(),
             GovernanceAction::SetEconomicPolicy {
                 policy: simple_economic_policy(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &ctx,
             &sk_for(1),
         )
@@ -1202,7 +1244,9 @@ async fn economic_governance_actions() {
                 spender: bob(),
                 amount: Amount::new(500),
                 purpose: "computation costs".to_owned(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &ctx2,
             &sk_for(1),
         )
@@ -1221,7 +1265,9 @@ async fn economic_governance_actions() {
     let (proposal, _) = engine
         .propose(
             &alice(),
-            GovernanceAction::LockEconomicPolicy,
+            GovernanceAction::LockEconomicPolicy
+                .try_into()
+                .expect("a plain action"),
             &ctx3,
             &sk_for(1),
         )

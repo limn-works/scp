@@ -25,14 +25,14 @@ use scp_protocol::context::governance::mls_integration::{
 };
 use scp_protocol::context::governance::{
     AccessScope, ApprovalEligibility, GovernanceAction, GovernanceContext, GovernanceEngine as _,
-    GovernanceEvent, GovernanceProposal, ProposalId, ProposalStatus, ProposeIntent, PruningPolicy,
-    VoteIntent, VoteType, signed_vote,
+    GovernanceEvent, GovernanceProposal, ProposalId, ProposalInput, ProposalStatus, ProposeIntent,
+    PruningPolicy, VoteIntent, VoteType, signed_vote,
 };
 use scp_protocol::context::membership::ContextEvent;
 use scp_protocol::context::outlets::interface::OutletInterface;
 use scp_protocol::context::params::OutletRegistrationTerms;
 use scp_protocol::context::roles::{self, Capability};
-use scp_protocol::context::{ContextError, ContextParams, ContextState};
+use scp_protocol::context::{ContextError, ContextState};
 use scp_protocol::economy::types::EconomicPolicy;
 use scp_runtime_core::context::actor::class_s::CommitBroadcastBorrows;
 use scp_runtime_core::context::shared::governance::conflicting_approved;
@@ -1990,11 +1990,75 @@ pub async fn execute_transfer_admin(
 // execute_create_child_context (per-action leaf helper)
 // ---------------------------------------------------------------------------
 
+/// The parent's checks of the child a `CreateChildContext` proposal carries
+/// (`05-contexts.md` §5.13.2 item 2 (a)), run when the proposal is recorded
+/// and again before it executes; every other action passes.
+///
+/// # Errors
+///
+/// In order: [`ContextError::PermissionDenied`] when `ceiling` lacks
+/// `ChildContextCreate` (§5.3.1); [`ContextError::ChildParamsUnmatched`] when
+/// `input` holds no `child_params` whose `match_hash` is the action's
+/// (`ProposalInput` pairs them, so this is the check the type already made,
+/// kept where the bytes are read); [`ContextError::ChildParentNotListed`] when
+/// `c_child`'s `parents` do not list `context_id`; and
+/// [`ContextError::ChildCeilingExceedsParent`] naming each `c_child` ceiling
+/// capability `ceiling` does not cover (§5.3.1).
+pub fn check_child_executable(
+    ceiling: &roles::CapabilityCeiling,
+    context_id: &str,
+    proposal_id: &ProposalId,
+    input: &ProposalInput,
+) -> Result<(), ContextError> {
+    let GovernanceAction::CreateChildContext { match_hash } = input.action() else {
+        return Ok(());
+    };
+    if !ceiling.contains(&Capability::ChildContextCreate) {
+        return Err(ContextError::PermissionDenied(
+            "context ceiling does not include child context creation capability".into(),
+        ));
+    }
+    let child = input
+        .child_params()
+        .filter(|child| child.match_hash() == *match_hash)
+        .ok_or_else(|| ContextError::ChildParamsUnmatched {
+            proposal_id: hex::encode(proposal_id),
+        })?;
+    let child_params = child.c_child().params();
+    if !child_params
+        .parents
+        .iter()
+        .any(|parent| parent.context_id == context_id)
+    {
+        return Err(ContextError::ChildParentNotListed {
+            context_id: context_id.to_owned(),
+        });
+    }
+    let uncovered = ceiling.uncovered(&child_params.ceiling);
+    if !uncovered.is_empty() {
+        return Err(ContextError::ChildCeilingExceedsParent {
+            capabilities: uncovered.iter().map(ToString::to_string).collect(),
+        });
+    }
+    Ok(())
+}
+
+/// Executes an approved `CreateChildContext` (`05-contexts.md` §5.13.2
+/// item 2 (a)). `execute_governance_action` has already run
+/// [`check_child_executable`] on its proposal, before the replay marker, so
+/// every refusal that no retry can clear (the ceiling's `ChildContextCreate`,
+/// the parents, the child's ceiling) expired the proposal there. The two
+/// refusals left here change no state and clear on a retry: a context that is
+/// not `Active` now, and a failed append.
+///
+/// # Errors
+///
+/// In order: the error of [`require_active`], and the error of the
+/// `ChildContextCreated` append.
 pub async fn execute_create_child_context(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
     context_id: &str,
-    _params: &ContextParams,
     meta: CommitMeta<'_>,
 ) -> Result<(), ContextError> {
     let CommitMeta {
@@ -2008,16 +2072,6 @@ pub async fn execute_create_child_context(
     // coalesced checkpoint counter (no site persist today). Guards read through
     // the cell's `Deref`; the counter bumps via the non-persisting Class-C view.
     require_active(&cell.handle)?;
-
-    if !cell
-        .role_state
-        .ceiling()
-        .contains(&Capability::ChildContextCreate)
-    {
-        return Err(ContextError::PermissionDenied(
-            "context ceiling does not include child context creation capability".into(),
-        ));
-    }
 
     deps.event_log
         .append_context_event(
@@ -2548,12 +2602,12 @@ pub async fn execute_resolve_conflict(
             .governance()
             .approved_proposals
             .get(proposal_a)
-            .map(|(p, _, _)| &p.action);
+            .map(|(p, _, _)| p.action());
         let action_b = view
             .governance()
             .approved_proposals
             .get(proposal_b)
-            .map(|(p, _, _)| &p.action);
+            .map(|(p, _, _)| p.action());
 
         let (Some(act_a), Some(act_b)) = (action_a, action_b) else {
             return Err(ContextError::PermissionDenied(
@@ -3727,7 +3781,7 @@ pub async fn propose_governance_action_inner(
     deps: &ActorDeps,
     context_id: &str,
     proposer_did: &DID,
-    action: GovernanceAction,
+    input: ProposalInput,
     signer: &CommandSigner,
     check_propose_capability: bool,
     // The invitee's MLS `KeyPackage` for an `AddMember` auto-execute, carried on
@@ -3749,6 +3803,7 @@ pub async fn propose_governance_action_inner(
     // from the legacy `state_mut` body). The cell is handed to the auto-execute
     // path once these reads/mutations complete.
     //
+    let action = input.action();
     // CancelContextMigration is allowed during MigratingOut (§5.11A);
     // all other actions require Active state.
     if matches!(action, GovernanceAction::CancelContextMigration) {
@@ -3815,7 +3870,10 @@ pub async fn propose_governance_action_inner(
         GovernanceAction::ProposeContextMigration {
             new_context_params, ..
         } => Some(new_context_params.as_ref()),
-        GovernanceAction::CreateChildContext { params } => Some(params.as_ref()),
+        // A child's params are its `c_child`, which the input carries.
+        GovernanceAction::CreateChildContext { .. } => {
+            input.child_params().map(|child| child.c_child().params())
+        }
         _ => None,
     };
     // ADR-049 Decision 7a: precheck, sign once, apply, all on this one
@@ -3846,7 +3904,7 @@ pub async fn propose_governance_action_inner(
     let intent = cell
         .governance()
         .engine
-        .precheck_propose(proposer_did, &action, &gov_ctx)
+        .precheck_propose(proposer_did, action, &gov_ctx)
         .map_err(|e| ContextError::GovernanceFailed(e.to_string()))?;
     // A member installs an outlet only once it holds a body whose operator
     // signature verifies (`05-contexts.md` §5.4 "Registration and its
@@ -3858,6 +3916,15 @@ pub async fn propose_governance_action_inner(
     if matches!(action, GovernanceAction::RegisterOutlet { .. }) {
         return Err(ContextError::OutletRegistrationUnavailable);
     }
+    // A child the parent would refuse at execution is refused before it is
+    // recorded, so no member votes on it (`05-contexts.md` §5.13.2 item 2
+    // (a)). The id is the one `propose_signed` records.
+    check_child_executable(
+        cell.role_state.ceiling(),
+        context_id,
+        &intent.proposal_id(),
+        &input,
+    )?;
     let proposer_vote = match intent {
         ProposeIntent::SignApproval {
             timestamp, digest, ..
@@ -3883,12 +3950,7 @@ pub async fn propose_governance_action_inner(
             .governance()
             .engine
             .boxed_clone()
-            .propose_signed(
-                proposer_did,
-                action.clone(),
-                &gov_ctx,
-                proposer_vote.clone(),
-            )
+            .propose_signed(proposer_did, input.clone(), &gov_ctx, proposer_vote.clone())
             .map_err(|e| ContextError::GovernanceFailed(e.to_string()))?;
         MigrationBootstrap::if_executed(cell, deps, context_id, &previewed, freeze_expires)?
     } else {
@@ -3929,7 +3991,7 @@ pub async fn propose_governance_action_inner(
         .class_c_view()
         .governance_class_c_mut()
         .engine_mut()
-        .propose_signed(proposer_did, action, &gov_ctx, proposer_vote)
+        .propose_signed(proposer_did, input, &gov_ctx, proposer_vote)
         .map_err(|e| ContextError::GovernanceFailed(e.to_string()))?;
 
     cell.class_c_view()
@@ -4040,7 +4102,7 @@ fn actor_check_proposer_eligibility(
 
     // Pending-removal defense-in-depth (read via the cell's `Deref`).
     for (proposal, _seq, _ts) in cell.governance().approved_proposals.values() {
-        if let GovernanceAction::RemoveMember { did, .. } = &proposal.action
+        if let GovernanceAction::RemoveMember { did, .. } = proposal.action()
             && did == proposer_did
         {
             return Err(ContextError::PermissionDenied(
@@ -4153,7 +4215,7 @@ pub async fn propose_governance_action_checked(
     deps: &ActorDeps,
     context_id: &str,
     proposer_did: &DID,
-    action: GovernanceAction,
+    input: ProposalInput,
     signer: &CommandSigner,
     // The invitee's MLS `KeyPackage` for an `AddMember` auto-execute, carried on
     // the actor command envelope by `Supervisor::invite_member`. `None` for the
@@ -4165,7 +4227,7 @@ pub async fn propose_governance_action_checked(
         deps,
         context_id,
         proposer_did,
-        action,
+        input,
         signer,
         true,
         key_package,
@@ -4249,7 +4311,7 @@ pub async fn vote_on_proposal_inner(
         .governance()
         .engine
         .get_proposal(proposal_id)
-        .map(|p| p.action.approval_eligibility());
+        .map(|p| p.action().approval_eligibility());
     if eligibility == Some(ApprovalEligibility::AnyMember) {
         if !cell.membership.contains(voter_did.as_ref()) {
             return Err(ContextError::PermissionDenied(format!(
@@ -4281,7 +4343,7 @@ pub async fn vote_on_proposal_inner(
         .governance()
         .engine
         .get_proposal(proposal_id)
-        .is_some_and(|p| matches!(p.action, GovernanceAction::ProposeContextMigration { .. }))
+        .is_some_and(|p| matches!(p.action(), GovernanceAction::ProposeContextMigration { .. }))
         .then(|| cell.governance().engine.boxed_clone());
     let resolved_bootstrap = match preview.as_mut() {
         Some(engine) => match engine.precheck_vote(proposal_id, voter_did, &vote_type, &gov_ctx) {
@@ -4933,21 +4995,6 @@ pub async fn dispatch_context_governance_action(
             .await?;
             Ok(GovernanceActionResult::AdminTransferred)
         }
-        GovernanceAction::CreateChildContext { params } => {
-            execute_create_child_context(
-                cell,
-                deps,
-                context_id,
-                params,
-                CommitMeta {
-                    pid,
-                    actor_did,
-                    timestamp_secs,
-                },
-            )
-            .await?;
-            Ok(GovernanceActionResult::ChildContextCreated)
-        }
         GovernanceAction::ModifyPruningPolicy { new_policy } => {
             execute_modify_pruning_policy(
                 cell,
@@ -5036,6 +5083,7 @@ pub async fn dispatch_context_governance_action(
         }
         GovernanceAction::PromoteContext
         | GovernanceAction::ExtendTtl { .. }
+        | GovernanceAction::CreateChildContext { .. }
         | GovernanceAction::SuspendCapability { .. }
         | GovernanceAction::SuspendAccess { .. }
         | GovernanceAction::RevokeAccess { .. }
@@ -5097,7 +5145,7 @@ async fn dispatch_governance_action(
     // receive-side append path is dormant, so cross-member leaf replication is
     // the forward step under ADR-051 (§7.3.1, §9.9.3).
     let ts = proposal.created_at;
-    match &proposal.action {
+    match proposal.action() {
         GovernanceAction::SuspendCapability { did, capabilities } => {
             execute_suspend_member(
                 cell,
@@ -5315,6 +5363,22 @@ async fn dispatch_governance_action(
             .await?;
             Ok(GovernanceActionResult::Executed)
         }
+        // `execute_governance_action` checked the child its proposal carries
+        // before the replay marker (`check_child_executable`).
+        GovernanceAction::CreateChildContext { .. } => {
+            execute_create_child_context(
+                cell,
+                deps,
+                context_id,
+                CommitMeta {
+                    pid,
+                    actor_did: actor,
+                    timestamp_secs: ts,
+                },
+            )
+            .await?;
+            Ok(GovernanceActionResult::ChildContextCreated)
+        }
         // Remaining actions dispatched to context-level handler.
         GovernanceAction::AddMember { .. }
         | GovernanceAction::RemoveMember { .. }
@@ -5324,7 +5388,6 @@ async fn dispatch_governance_action(
         | GovernanceAction::ModifyCeiling { .. }
         | GovernanceAction::CloseContext { .. }
         | GovernanceAction::TransferAdmin { .. }
-        | GovernanceAction::CreateChildContext { .. }
         | GovernanceAction::ModifyPruningPolicy { .. }
         | GovernanceAction::AddSigner { .. }
         | GovernanceAction::RemoveSigner { .. }
@@ -5340,7 +5403,7 @@ async fn dispatch_governance_action(
                 cell,
                 deps,
                 context_id,
-                &proposal.action,
+                proposal.action(),
                 key_package,
                 CommitMeta {
                     pid,
@@ -5442,7 +5505,7 @@ async fn finalize_governance_action(
     // the grace store (§23.11), record the coordination in the
     // EpochCoordinator (ADR-031 §8). Non-MLS actions leave the epoch
     // unchanged and report None.
-    let resulting_epoch = if classify_action(&proposal.action) == MlsImpact::MembershipChange {
+    let resulting_epoch = if classify_action(proposal.action()) == MlsImpact::MembershipChange {
         let mls_op = generate_mls_operations(proposal)
             .map_err(|e| ContextError::GovernanceFailed(e.to_string()))?;
 
@@ -5472,7 +5535,7 @@ async fn finalize_governance_action(
     // (ADR-031 §8, PRD SCP-269/SCP-270).
     let executed_event = GovernanceEvent::GovernanceActionExecuted {
         proposal_id: proposal.proposal_id,
-        action: Box::new(proposal.action.clone()),
+        action: Box::new(proposal.action().clone()),
         executor_did: executor_did.clone(),
         resulting_epoch,
     };
@@ -5494,8 +5557,8 @@ async fn finalize_governance_action(
         )
         .await?;
 
-    let action_summary = proposal.action.variant_name().to_owned();
-    let target_did = proposal.action.target_did().cloned();
+    let action_summary = proposal.action().variant_name().to_owned();
+    let target_did = proposal.action().target_did().cloned();
     state.checkpoint_events_since += 1;
 
     // 1. Push GovernanceActionExecuted to receive buffer.
@@ -5556,7 +5619,7 @@ async fn finalize_governance_action(
                 now,
                 convergent_now,
             );
-            let triggered_target = if let Some(target) = proposal.action.target_did()
+            let triggered_target = if let Some(target) = proposal.action().target_did()
                 && target != &proposal.proposer_did
             {
                 Some((
@@ -5763,7 +5826,7 @@ pub async fn execute_governance_action(
     // The model table (ADR-031 §6 amendment), checked before the replay
     // marker and before any per-action handler runs.
     proposal
-        .action
+        .action()
         .check_model(&cell.handle.params().governance)?;
 
     // Resolve the committing member. The direct-execute path (`None`) attributes
@@ -5772,36 +5835,7 @@ pub async fn execute_governance_action(
     // members and with the quorum path's own attribution.
     let executor_did: &DID = executor_did.unwrap_or(&proposal.proposer_did);
 
-    // The engine's own status — set to `Approved` only at genuine quorum.
-    if !matches!(proposal.status, ProposalStatus::Approved) {
-        return Err(ContextError::PermissionDenied(format!(
-            "governance proposal is not approved (status: {:?})",
-            proposal.status
-        )));
-    }
-
-    if proposal.context_id != context_id {
-        return Err(ContextError::PermissionDenied(format!(
-            "governance proposal targets context '{}' but was submitted to '{}'",
-            proposal.context_id, context_id
-        )));
-    }
-
-    // "Already executed" is answered before any check that can write: the
-    // refusals below invalidate the proposal, which must never happen to a
-    // proposal that already ran. The marker itself is written further down,
-    // in the same actor turn (actor-owned state, one linear sequence; the
-    // commit-fault gate already ran above).
-    if cell
-        .governance()
-        .class_s
-        .executed_proposals
-        .contains_key(&proposal.proposal_id)
-    {
-        return Err(ContextError::PermissionDenied(
-            "governance proposal has already been executed".into(),
-        ));
-    }
+    check_approved_unexecuted(cell, proposal, context_id)?;
 
     // A `Majority` proposal executes only at `floor(eligible / 2) + 1`
     // approvals (spec 07 §7.3.1.1), whichever path resolved it `Approved`: the
@@ -5815,17 +5849,25 @@ pub async fn execute_governance_action(
     let executed = match ExecutedProposal::new(proposal, executor_did) {
         Ok(executed) => executed,
         Err(refused) => {
-            return Err(
-                refuse_unexecutable_proposal(cell, deps, context_id, proposal, refused).await,
-            );
+            return Err(refuse_unexecutable_proposal(
+                cell,
+                deps,
+                context_id,
+                proposal,
+                Unexecutable::Invalidated(refused),
+            )
+            .await);
         }
     };
 
-    // The every-member re-check runs before the replay marker, and a proposal
-    // that fails it is invalidated (ADR-031 §7), so it never executes on
-    // approvals that no longer cover every member.
-    if let Err(refused) = check_every_member_still_approves(cell, deps, proposal) {
-        return Err(refuse_unexecutable_proposal(cell, deps, context_id, proposal, refused).await);
+    // The re-checks that end a proposal run before the replay marker: the
+    // every-member re-check invalidates (ADR-031 §7), and the child checks
+    // expire (`05-contexts.md` §5.2.1 "Child context creation failure",
+    // §5.13.2 item 2 (a)).
+    if let Err(unexecutable) = check_still_executable(cell, deps, context_id, proposal) {
+        return Err(
+            refuse_unexecutable_proposal(cell, deps, context_id, proposal, unexecutable).await,
+        );
     }
 
     // ADR-049 Decision 9: the replay marker below is this call's first
@@ -5944,6 +5986,69 @@ pub async fn execute_governance_action(
         .await
 }
 
+/// Refuses, reading only, a proposal the engine has not resolved
+/// `Approved`, one that targets a context other than `context_id`, and one
+/// already executed.
+fn check_approved_unexecuted(
+    cell: &scp_runtime_core::context::actor::class_s::ClassSCell,
+    proposal: &GovernanceProposal,
+    context_id: &str,
+) -> Result<(), ContextError> {
+    // The engine's own status, set to `Approved` only at genuine quorum.
+    if !matches!(proposal.status, ProposalStatus::Approved) {
+        return Err(ContextError::PermissionDenied(format!(
+            "governance proposal is not approved (status: {:?})",
+            proposal.status
+        )));
+    }
+
+    if proposal.context_id != context_id {
+        return Err(ContextError::PermissionDenied(format!(
+            "governance proposal targets context '{}' but was submitted to '{}'",
+            proposal.context_id, context_id
+        )));
+    }
+
+    // "Already executed" is answered before any check that can write: the
+    // refusals after this one invalidate or expire the proposal, which must
+    // never happen to a proposal that already ran. `execute_governance_action`
+    // writes the marker later in the same actor turn (actor-owned state, one
+    // linear sequence; its commit-fault gate runs first).
+    if cell
+        .governance()
+        .class_s
+        .executed_proposals
+        .contains_key(&proposal.proposal_id)
+    {
+        return Err(ContextError::PermissionDenied(
+            "governance proposal has already been executed".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The re-checks that end a still-`Approved` proposal before the replay
+/// marker. A proposal whose approvals no longer cover every member is
+/// [`Unexecutable::Invalidated`] (ADR-031 §7). A `CreateChildContext` whose
+/// child [`check_child_executable`] now refuses, as after a `ModifyCeiling`
+/// narrowed the parent ceiling since the proposal was recorded, is
+/// [`Unexecutable::Expired`] (`05-contexts.md` §5.2.1, §5.13.2 item 2 (a)).
+fn check_still_executable(
+    cell: &scp_runtime_core::context::actor::class_s::ClassSCell,
+    deps: &ActorDeps,
+    context_id: &str,
+    proposal: &GovernanceProposal,
+) -> Result<(), Unexecutable> {
+    check_every_member_still_approves(cell, deps, proposal).map_err(Unexecutable::Invalidated)?;
+    check_child_executable(
+        cell.role_state.ceiling(),
+        context_id,
+        &proposal.proposal_id,
+        proposal.input(),
+    )
+    .map_err(Unexecutable::Expired)
+}
+
 /// Checks the `Majority` row of spec 07 §7.3.1.1 over the state `proposal`
 /// executes against: `eligible` is every member holding `GovernanceVote` now,
 /// so a voter that left or lost the capability counts for nothing.
@@ -5968,7 +6073,7 @@ fn check_majority_floor_of(
         })
         .cloned()
         .collect();
-    proposal.action.check_majority_floor(
+    proposal.action().check_majority_floor(
         &cell.handle.params().governance,
         &eligible,
         &proposal.approvals,
@@ -5986,53 +6091,77 @@ fn check_every_member_still_approves(
     deps: &ActorDeps,
     proposal: &GovernanceProposal,
 ) -> Result<(), ContextError> {
-    if !proposal.action.requires_every_member() {
+    if !proposal.action().requires_every_member() {
         return Ok(());
     }
-    proposal.action.check_context_admits(cell.handle.params())?;
+    proposal
+        .action()
+        .check_context_admits(cell.handle.params())?;
     let members = build_governance_context(cell, &*deps.clock).members;
     proposal
-        .action
+        .action()
         .check_every_member_approved(&members, &proposal.approvals)
 }
 
+/// Why an approved proposal can never execute, with the error the caller
+/// sees, and so the terminal status its engine gives it.
+enum Unexecutable {
+    /// One that [`ExecutedProposal::new`] rejected, or an `ExtendTtl` or
+    /// `PromoteContext` that fails the every-member re-check: `Invalidated`
+    /// (ADR-031 §7).
+    Invalidated(ContextError),
+    /// A `CreateChildContext` whose child [`check_child_executable`] refuses
+    /// now: `Expired` (`05-contexts.md` §5.2.1 "Child context creation
+    /// failure").
+    Expired(ContextError),
+}
+
 /// Refuses an approved proposal that can never execute and returns the error
-/// the caller sees: one that [`ExecutedProposal::new`] rejected, or an
-/// `ExtendTtl` or `PromoteContext` that fails the every-member re-check.
+/// the caller sees.
 ///
-/// The engine marks the proposal `Invalidated` (ADR-031 §7), so no later
-/// execute runs it, and it leaves `approved_proposals`, the conflict-tracking
-/// set `detect_and_handle_conflicts` reads on each later approval, because an
-/// entry that stays there makes every later conflicting proposal lose to one
-/// that cannot run. Both changes commit fail-closed, keep-direction (a crash
-/// must not resurrect the entry). No replay marker is written and nothing is
-/// dispatched or recorded: the invalidation's `ProposalResolved` event is not
-/// appended, because no Commit or leaf records a proposal that never executes
-/// (spec 05 §5.10.1 step 6). A persist failure, or an engine that cannot
-/// invalidate the proposal, is returned in place of the refusal, because the
-/// caller must learn that the refusal is not durable.
+/// The engine marks the proposal `Invalidated` or `Expired`, as `refused`
+/// names, so no later execute runs it, and it leaves `approved_proposals`,
+/// the conflict-tracking set `detect_and_handle_conflicts` reads on each
+/// later approval, because an entry that stays there makes every later
+/// conflicting proposal lose to one that cannot run. Both changes commit
+/// fail-closed, keep-direction (a crash must not resurrect the entry). No
+/// replay marker is written and nothing is dispatched or recorded: the
+/// resolution's `ProposalResolved` event is not appended, because no Commit
+/// or leaf records a proposal that never executes (spec 05 §5.10.1 step 6).
+/// A persist failure, or an engine that cannot end the proposal, is returned
+/// in place of the refusal, because the caller must learn that the refusal is
+/// not durable.
 async fn refuse_unexecutable_proposal(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
     context_id: &str,
     proposal: &GovernanceProposal,
-    refused: ContextError,
+    refused: Unexecutable,
 ) -> ContextError {
+    let (expire, refused) = match refused {
+        Unexecutable::Invalidated(refused) => (false, refused),
+        Unexecutable::Expired(refused) => (true, refused),
+    };
     tracing::warn!(
         context_id,
         proposal_id = %hex::encode(proposal.proposal_id),
         error = %refused,
-        "approved governance proposal refused before dispatch; it is invalidated, \
+        expire,
+        "approved governance proposal refused before dispatch; it ends unexecuted, \
          leaves the approved set, and is neither executed nor recorded"
     );
     let reason = refused.to_string();
     match cell
         .commit_class_s_keep(deps, context_id, |mut view| {
             let governance = view.rest_mut().governance_mut();
-            governance
-                .engine
-                .invalidate_proposal(&proposal.proposal_id, reason)
-                .map_err(|e| ContextError::GovernanceFailed(e.to_string()))?;
+            if expire {
+                governance.engine.expire_proposal(&proposal.proposal_id)
+            } else {
+                governance
+                    .engine
+                    .invalidate_proposal(&proposal.proposal_id, reason)
+            }
+            .map_err(|e| ContextError::GovernanceFailed(e.to_string()))?;
             governance.approved_proposals.remove(&proposal.proposal_id);
             Ok(())
         })
@@ -8120,7 +8249,8 @@ mod commit_broadcast_retry_tests {
                 deps,
                 &ctx_hex(),
                 &did(proposer),
-                change_role(),
+                scp_protocol::context::governance::ProposalInput::try_from(change_role())
+                    .expect("not a CreateChildContext"),
                 signer,
                 false,
                 None,
@@ -8255,7 +8385,8 @@ mod commit_broadcast_retry_tests {
                 &deps,
                 &ctx_hex(),
                 &did(A),
-                action,
+                scp_protocol::context::governance::ProposalInput::try_from(action)
+                    .expect("not a CreateChildContext"),
                 &signer,
                 false,
                 None,
@@ -8394,7 +8525,8 @@ mod commit_broadcast_retry_tests {
                 deps,
                 &ctx_hex(),
                 &did(A),
-                migrate,
+                scp_protocol::context::governance::ProposalInput::try_from(migrate)
+                    .expect("not a CreateChildContext"),
                 &local(A),
                 false,
                 None,

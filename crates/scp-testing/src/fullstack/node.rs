@@ -1338,14 +1338,14 @@ impl FullStackNode {
     pub async fn propose_governance(
         &self,
         context_id: &str,
-        action: scp_core::context::governance::GovernanceAction,
+        input: scp_core::context::governance::ProposalInput,
     ) -> Result<scp_core::context::governance::GovernanceProposal, ContextError> {
         let (proposal, _events, _execution) = self
             .manager
             .propose_governance_action(
                 context_id,
                 &self.did,
-                action,
+                input,
                 &scp_core::context::actor::CommandSigner::local_ed25519(self.signing_key.clone()),
             )
             .await?;

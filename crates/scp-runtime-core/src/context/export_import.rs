@@ -1803,20 +1803,26 @@ mod tests {
 
         let prop_x: ProposalId = [0x11; 32];
         let prop_y: ProposalId = [0xEE; 32];
-        let make_proposal = |id: ProposalId| GovernanceProposal {
-            proposal_id: id,
-            context_id: "ctx-determinism".to_owned(),
-            proposer_did: DID::from("did:key:determinism-proposer"),
-            action: GovernanceAction::RemoveMember {
-                did: DID::from("did:key:determinism-target"),
-                reason: None,
-            },
-            status: ProposalStatus::Approved,
-            created_at: 0,
-            voting_deadline: 1_700_086_400,
-            approvals: vec![],
-            rejections: vec![],
-            created_at_epoch: Some(0),
+        let make_proposal = |id: ProposalId| {
+            GovernanceProposal::new(
+                scp_protocol::context::governance::GovernanceProposalConfig {
+                    proposal_id: id,
+                    context_id: "ctx-determinism".to_owned(),
+                    proposer_did: DID::from("did:key:determinism-proposer"),
+                    input: (GovernanceAction::RemoveMember {
+                        did: DID::from("did:key:determinism-target"),
+                        reason: None,
+                    })
+                    .try_into()
+                    .expect("a plain action"),
+                    status: ProposalStatus::Approved,
+                    created_at: 0,
+                    voting_deadline: 1_700_086_400,
+                    approvals: vec![],
+                    rejections: vec![],
+                    created_at_epoch: Some(0),
+                },
+            )
         };
 
         // ONE base snapshot — production signs a single snapshot value, so the

@@ -4392,9 +4392,12 @@ async fn an_extend_ttl_waits_for_the_second_approval_through_the_supervisor() {
         .propose_governance_action_checked(
             &h.ctx,
             &admin,
-            scp_protocol::context::governance::GovernanceAction::ExtendTtl {
-                additional_secs: 1_800,
-            },
+            scp_protocol::context::governance::ProposalInput::try_from(
+                scp_protocol::context::governance::GovernanceAction::ExtendTtl {
+                    additional_secs: 1_800,
+                },
+            )
+            .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(admin_key),
         )
         .await

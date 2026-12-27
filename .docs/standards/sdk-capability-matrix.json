@@ -917,6 +917,22 @@
           "swift": true
         },
         {
+          "name": "propose_child",
+          "python": true,
+          "typescript": true,
+          "kotlin": true,
+          "swift": true,
+          "notes": "The typed child-proposal record (spec 05 §5.13.3; .docs/standards/sdk-common.md §Child context proposals): Python governance_propose_child (scp_sdk.ChildContextProposal), TypeScript contextGovernanceProposeChild (ChildContextProposal), Kotlin SCP.governanceProposeChild and Swift SCP.governanceProposeChild (the UniFFI ChildContextProposal record) each call the bridge's governance_propose_child export (PyO3 governance_propose_child, NAPI context_governance_propose_child, UniFFI governance_propose_child), which lowers params with the function that lowers root-creation params. Each returns a ChildProposalResponse whose child_params is the opaque, redacted ChildParams, which holds the child's context_metadata_key, and whose match_hash is hex. The generic governance_propose refuses a top-level CreateChildContext with SCP-CTX-2040."
+        },
+        {
+          "name": "co_propose_child",
+          "python": true,
+          "typescript": true,
+          "kotlin": true,
+          "swift": true,
+          "notes": "A co-parent proposes the child another parent's proposer handed over (spec 05 §5.13.3 step 1): Python governance_co_propose_child, TypeScript contextGovernanceCoProposeChild, Kotlin SCP.governanceCoProposeChild and Swift SCP.governanceCoProposeChild each take the ChildParams of a propose-child response, or the ChildParams that ChildParams.fromHex (Python ChildParams.from_hex, Swift ChildParams(fromHex:)) builds from the hexadecimal another parent's proposer sent, and pass its toHex() (Python to_hex()) to the bridge's governance_co_propose_child export (PyO3 governance_co_propose_child, NAPI context_governance_co_propose_child, UniFFI governance_co_propose_child)."
+        },
+        {
           "name": "approve_proposal",
           "python": true,
           "typescript": true,

@@ -141,6 +141,17 @@ pub fn outcome_error_sketch(err: &ContextError) -> ContextError {
         ContextError::ProposalNotRecorded { proposal_id } => ContextError::ProposalNotRecorded {
             proposal_id: proposal_id.clone(),
         },
+        ContextError::ChildParamsUnmatched { proposal_id } => ContextError::ChildParamsUnmatched {
+            proposal_id: proposal_id.clone(),
+        },
+        ContextError::ChildParentNotListed { context_id } => ContextError::ChildParentNotListed {
+            context_id: context_id.clone(),
+        },
+        ContextError::ChildCeilingExceedsParent { capabilities } => {
+            ContextError::ChildCeilingExceedsParent {
+                capabilities: capabilities.clone(),
+            }
+        }
         ContextError::RoleStateRejected(err) => ContextError::RoleStateRejected(err.clone()),
         ContextError::InvalidState(msg) => ContextError::InvalidState(msg.clone()),
         ContextError::NotImplemented(msg) => ContextError::NotImplemented(msg.clone()),
@@ -305,6 +316,15 @@ mod outcome_sketch_tests {
             },
             ContextError::ProposalNotRecorded {
                 proposal_id: "07".repeat(32),
+            },
+            ContextError::ChildParamsUnmatched {
+                proposal_id: "07".repeat(32),
+            },
+            ContextError::ChildParentNotListed {
+                context_id: "ctx-parent".to_owned(),
+            },
+            ContextError::ChildCeilingExceedsParent {
+                capabilities: vec!["messages:write".to_owned()],
             },
             ContextError::RoleStateRejected(
                 scp_protocol::context::roles::RoleStateError::AssignmentRoleUndefined {

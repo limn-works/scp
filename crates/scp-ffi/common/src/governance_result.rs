@@ -18,6 +18,7 @@
 //! (`bindings/typescript/src/types.ts`) store as their values; Kotlin passes a
 //! bridge's string through unchanged.
 
+use scp_core::context::ChildParams;
 use scp_core::context::governance::{
     CheckpointAttestationStatus, ContextCheckpoint, ProposalId, ProposalStatus, RejectionReason,
 };
@@ -153,7 +154,8 @@ pub fn proposal_status_response(status: &ProposalStatus) -> String {
 }
 
 /// Builds a JSON body `{proposal_id, status, reason?, rejector?,
-/// execution_result}` that every bridge returns from `governance_propose`.
+/// execution_result, child_params?, match_hash?}` that every bridge returns
+/// from `governance_propose`.
 ///
 /// A `single_admin` context auto-approves and auto-executes a proposal, so a
 /// caller of such a context reads which action ran from `execution_result`
@@ -168,11 +170,18 @@ pub fn proposal_status_response(status: &ProposalStatus) -> String {
 /// * `status` -- Lifecycle status that proposal holds after creation.
 /// * `execution_result` -- What an auto-executed action did, or `None` while a
 ///   multi-admin proposal awaits votes.
+/// * `child_params` -- A child creation proposal's `child_params`, written as
+///   `child_params` and `match_hash`, each the lowercase hexadecimal of its
+///   bytes, so the initiator hands the same bytes to every other parent's
+///   proposer (`05-contexts.md` §5.13.3 creation step 1); `None` for every
+///   other action, which writes neither member. `child_params` holds the
+///   child's `context_metadata_key`.
 #[must_use]
 pub fn governance_propose_response(
     proposal_id: &ProposalId,
     status: &ProposalStatus,
     execution_result: Option<&GovernanceActionResult>,
+    child_params: Option<&ChildParams>,
 ) -> String {
     let mut map = serde_json::Map::new();
     map.insert(
@@ -186,6 +195,16 @@ pub fn governance_propose_response(
             serde_json::Value::from(governance_action_result_name(r))
         }),
     );
+    if let Some(child) = child_params {
+        map.insert(
+            "child_params".to_owned(),
+            serde_json::Value::from(hex::encode(child.as_bytes())),
+        );
+        map.insert(
+            "match_hash".to_owned(),
+            serde_json::Value::from(hex::encode(child.match_hash())),
+        );
+    }
     serde_json::Value::Object(map).to_string()
 }
 
@@ -397,6 +416,7 @@ mod tests {
                     capabilities: Vec::new(),
                 },
             )),
+            None,
         );
         let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(parsed["execution_result"].as_str(), Some("MemberSuspended"));
@@ -411,10 +431,36 @@ mod tests {
     /// JSON `null`.
     #[test]
     fn propose_response_reports_a_pending_proposal_as_null() {
-        let response = governance_propose_response(&[0; 32], &ProposalStatus::Pending, None);
+        let response = governance_propose_response(&[0; 32], &ProposalStatus::Pending, None, None);
         let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert!(parsed["execution_result"].is_null(), "got {response}");
         assert_eq!(parsed["status"].as_str(), Some("Pending"));
+        assert!(parsed.get("child_params").is_none(), "got {response}");
+        assert!(parsed.get("match_hash").is_none(), "got {response}");
+    }
+
+    /// A child creation proposal's response carries its `child_params` and
+    /// `match_hash` as lowercase hexadecimal, and the bytes decode back to
+    /// the same `child_params`.
+    #[test]
+    fn propose_response_carries_a_childs_params_and_hash() {
+        let child = scp_core::context::ChildParams::for_test_of(
+            &scp_core::context::ContextParams::for_test(),
+        )
+        .unwrap();
+        let response =
+            governance_propose_response(&[0; 32], &ProposalStatus::Pending, None, Some(&child));
+        let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let hex_params = parsed["child_params"].as_str().unwrap();
+        assert_eq!(hex_params, hex::encode(child.as_bytes()));
+        assert_eq!(
+            scp_core::context::ChildParams::decode(&hex::decode(hex_params).unwrap()).unwrap(),
+            child
+        );
+        assert_eq!(
+            parsed["match_hash"].as_str(),
+            Some(hex::encode(child.match_hash()).as_str())
+        );
     }
 
     /// A rejection travels as a bare `status` name plus a `reason` field, so
@@ -427,6 +473,7 @@ mod tests {
             &ProposalStatus::Rejected {
                 reason: RejectionReason::ApprovalImpossible,
             },
+            None,
             None,
         );
         let parsed: serde_json::Value = serde_json::from_str(&response).unwrap();

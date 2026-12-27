@@ -252,7 +252,9 @@ async fn setup_threshold_context_with_dave(ctx_id: &str) -> std::sync::Arc<Super
             GovernanceAction::AddMember {
                 did: dave(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -313,7 +315,8 @@ fn propose_and_approve_threshold<'a>(
             .propose_governance_action_checked(
                 ctx_id,
                 &alice(),
-                action,
+                scp_protocol::context::governance::ProposalInput::try_from(action)
+                    .expect("not a CreateChildContext"),
                 &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
             )
             .await
@@ -758,7 +761,9 @@ async fn revoked_member_can_still_participate_in_governance() {
             GovernanceAction::AddMember {
                 did: dave(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -785,7 +790,9 @@ async fn revoked_member_can_still_participate_in_governance() {
             GovernanceAction::RevokeAccess {
                 did: dave(),
                 access: AccessScope::Write,
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -816,7 +823,9 @@ async fn revoked_member_can_still_participate_in_governance() {
             GovernanceAction::ChangeRole {
                 did: alice(),
                 new_role: "admin".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -860,7 +869,9 @@ async fn revoked_member_can_still_participate_in_governance() {
             GovernanceAction::RevokeAccess {
                 did: dave(),
                 access: AccessScope::Read,
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -891,7 +902,9 @@ async fn revoked_member_can_still_participate_in_governance() {
             GovernanceAction::ChangeRole {
                 did: bob(),
                 new_role: "admin".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -950,7 +963,9 @@ async fn single_admin_auto_executes_revoke_read_access() {
             GovernanceAction::AddMember {
                 did: dave(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -962,10 +977,13 @@ async fn single_admin_auto_executes_revoke_read_access() {
         .propose_governance_action_checked(
             ctx_id,
             &alice(),
-            GovernanceAction::RevokeAccess {
-                did: dave(),
-                access: AccessScope::Read,
-            },
+            scp_protocol::context::governance::ProposalInput::try_from(
+                GovernanceAction::RevokeAccess {
+                    did: dave(),
+                    access: AccessScope::Read,
+                },
+            )
+            .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1019,7 +1037,9 @@ async fn single_admin_auto_executes_revoke_write_access() {
             GovernanceAction::AddMember {
                 did: dave(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1030,10 +1050,13 @@ async fn single_admin_auto_executes_revoke_write_access() {
         .propose_governance_action_checked(
             ctx_id,
             &alice(),
-            GovernanceAction::RevokeAccess {
-                did: dave(),
-                access: AccessScope::Write,
-            },
+            scp_protocol::context::governance::ProposalInput::try_from(
+                GovernanceAction::RevokeAccess {
+                    did: dave(),
+                    access: AccessScope::Write,
+                },
+            )
+            .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1077,7 +1100,9 @@ async fn single_admin_auto_executes_restore_read_access() {
             GovernanceAction::AddMember {
                 did: dave(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1090,7 +1115,9 @@ async fn single_admin_auto_executes_restore_read_access() {
             GovernanceAction::RevokeAccess {
                 did: dave(),
                 access: AccessScope::Read,
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1101,10 +1128,13 @@ async fn single_admin_auto_executes_restore_read_access() {
         .propose_governance_action_checked(
             ctx_id,
             &alice(),
-            GovernanceAction::RestoreAccess {
-                did: dave(),
-                capabilities: vec![Capability::MessagesRead],
-            },
+            scp_protocol::context::governance::ProposalInput::try_from(
+                GovernanceAction::RestoreAccess {
+                    did: dave(),
+                    capabilities: vec![Capability::MessagesRead],
+                },
+            )
+            .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1143,9 +1173,12 @@ async fn single_admin_auto_executes_rotate_content_keys() {
         .propose_governance_action_checked(
             ctx_id,
             &alice(),
-            GovernanceAction::RotateContentKeys {
-                reason: Some("compromise detected".into()),
-            },
+            scp_protocol::context::governance::ProposalInput::try_from(
+                GovernanceAction::RotateContentKeys {
+                    reason: Some("compromise detected".into()),
+                },
+            )
+            .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1190,7 +1223,9 @@ async fn unanimity_rotate_content_keys_requires_all_votes() {
             &alice(),
             GovernanceAction::RotateContentKeys {
                 reason: Some("unanimity test".into()),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1274,7 +1309,9 @@ async fn unanimity_rotate_content_keys_rejected_by_single_vote() {
             &alice(),
             GovernanceAction::RotateContentKeys {
                 reason: Some("should be rejected".into()),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1455,7 +1492,9 @@ async fn majority_revoke_write_access() {
             GovernanceAction::AddMember {
                 did: dave(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1495,7 +1534,9 @@ async fn majority_revoke_write_access() {
             GovernanceAction::RevokeAccess {
                 did: dave(),
                 access: AccessScope::Both,
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
