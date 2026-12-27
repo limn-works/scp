@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use axum::serve::ListenerExt as _;
 use scp_core::store::{CURRENT_STORE_VERSION, ProtocolRepository, StoredValue};
 use scp_did::DidDocument;
 use scp_identity::{
@@ -1096,7 +1097,7 @@ impl<S: Storage> ApplicationNode<S> {
                     })
             } else {
                 axum::serve(
-                    listener,
+                    listener.tap_io(http::disable_nagle),
                     merged.into_make_service_with_connect_info::<std::net::SocketAddr>(),
                 )
                 .with_graceful_shutdown(shutdown_token.cancelled_owned())

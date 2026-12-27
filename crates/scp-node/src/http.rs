@@ -17,6 +17,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
+use axum::serve::ListenerExt as _;
 use futures::{SinkExt, StreamExt};
 use tokio::sync::{RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
@@ -581,7 +582,7 @@ async fn relay_bridge(
         return;
     };
     request.headers_mut().insert("Authorization", header_value);
-    let relay_conn = tokio_tungstenite::connect_async(request).await;
+    let relay_conn = tokio_tungstenite::connect_async_with_config(request, None, true).await;
 
     let Ok((relay_ws, _)) = relay_conn else {
         tracing::error!(
@@ -1362,6 +1363,16 @@ fn spawn_dev_api(
 // Main server construction (extracted for clippy::too_many_lines)
 // ---------------------------------------------------------------------------
 
+/// Turns Nagle's algorithm off on an accepted connection. The node sends
+/// several small WebSocket frames in a row, and with the algorithm on every one
+/// after the first waits for the client's delayed acknowledgement, about 40 ms
+/// on Linux.
+pub(crate) fn disable_nagle(stream: &mut tokio::net::TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!(%error, "TCP_NODELAY not set; this connection's frames may be delayed");
+    }
+}
+
 /// Builds the main server future, branching on TLS configuration.
 ///
 /// Returns a boxed future that resolves when the server shuts down.
@@ -1386,7 +1397,7 @@ fn build_main_server(
         );
         Box::pin(async move {
             axum::serve(
-                listener,
+                listener.tap_io(disable_nagle),
                 merged.into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
             .with_graceful_shutdown(shutdown_token.cancelled_owned())

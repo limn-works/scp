@@ -352,12 +352,20 @@ trait Connector: Send + Sync {
     fn connect(&self, addr: SocketAddr) -> BoxFuture<'_, io::Result<Connection>>;
 }
 
-/// The production connector: a TCP connect.
+/// The production connector: a TCP connect, with Nagle's algorithm off so that
+/// a request sent just after another does not wait for the node's delayed
+/// acknowledgement.
 struct TcpConnector;
 
 impl Connector for TcpConnector {
     fn connect(&self, addr: SocketAddr) -> BoxFuture<'_, io::Result<Connection>> {
-        Box::pin(TcpStream::connect(addr))
+        Box::pin(async move {
+            let stream = TcpStream::connect(addr).await?;
+            if let Err(error) = stream.set_nodelay(true) {
+                tracing::debug!(%addr, %error, "TCP_NODELAY not set");
+            }
+            Ok(stream)
+        })
     }
 }
 

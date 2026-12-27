@@ -80,10 +80,10 @@ pub use scp_protocol::context::ContextError;
 // ---------------------------------------------------------------------------
 
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
-use tokio::time::{Interval, MissedTickBehavior, Sleep};
+use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 
 scp_runtime_types::pub_under_testing! {
     /// Coalesced-persistence interval. ADR-049 §Decision 9 (50 ms): a
@@ -301,9 +301,11 @@ pub struct ContextActor {
     /// one coalescing window (50 ms — ADR-049 §Decision 9, "Default: 50ms
     /// write-coalescing per actor") after it, so a failed write is retried
     /// after that window and never in a tight loop. Initialized to "now" at
-    /// actor construction.
+    /// actor construction. Tokio's instant, the clock the arm's sleep runs on:
+    /// under a paused clock a `std` instant falls behind it, and every retry
+    /// deadline is already past.
     // read by the run-loop's persistence coalesce arm
-    last_persist_attempt_at: std::time::Instant,
+    last_persist_attempt_at: Instant,
     /// Dirty flag set when any handler's [`outcome::Outcome`] carries
     /// `mutated: true` and when a flush's write fails. Cleared only when a
     /// coalesced write or a flush lands (ADR-049 §Decision 9). Initialized
@@ -598,9 +600,7 @@ impl ContextActor {
 
                 // --- Arm 4: persistence coalesce -------------------
                 () = tokio::time::sleep_until(
-                    tokio::time::Instant::from_std(
-                        self.last_persist_attempt_at + COALESCE_INTERVAL
-                    )
+                    self.last_persist_attempt_at + COALESCE_INTERVAL
                 ), if self.dirty => {
                     self.consecutive_inbox = 0;
                     let landed = self.persist_snapshot().await.is_ok();
@@ -897,7 +897,7 @@ impl ContextActor {
                 // First tick after a full interval (not immediately),
                 // matching the retired supervisor timer's initial sleep.
                 let mut interval = tokio::time::interval_at(
-                    tokio::time::Instant::now() + Duration::from_secs(GOVERNANCE_TIMEOUT_SECS),
+                    Instant::now() + Duration::from_secs(GOVERNANCE_TIMEOUT_SECS),
                     Duration::from_secs(GOVERNANCE_TIMEOUT_SECS),
                 );
                 // A stalled actor must not accrue a burst of catch-up ticks.

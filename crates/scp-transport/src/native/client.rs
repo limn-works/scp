@@ -325,6 +325,9 @@ impl NativeRelayClient {
     ///
     /// When a bearer token is configured, builds an `http::Request` with the
     /// `Authorization: Bearer <token>` header before upgrading the connection.
+    ///
+    /// The connection runs without Nagle's algorithm, so a request sent just
+    /// after another does not wait for the relay's delayed acknowledgement.
     async fn establish_connection(&self) -> Result<(), TransportError> {
         let (ws_stream, _response) = if let Some(ref token) = self.bearer_token {
             use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -345,11 +348,11 @@ impl NativeRelayClient {
                     },
                 )?,
             );
-            tokio_tungstenite::connect_async(request)
+            tokio_tungstenite::connect_async_with_config(request, None, true)
                 .await
                 .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?
         } else {
-            tokio_tungstenite::connect_async(&self.url)
+            tokio_tungstenite::connect_async_with_config(&self.url, None, true)
                 .await
                 .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?
         };

@@ -826,6 +826,11 @@ pub fn hex_encode_32(bytes: &[u8; 32]) -> String {
 ///
 /// When `bridge_secret` is `Some`, the WebSocket upgrade handshake validates
 /// an `Authorization: Bearer <hex>` header via [`BridgeSecretCallback`].
+///
+/// Turns Nagle's algorithm off: the relay answers one request with several
+/// small frames, such as a QUERY's blobs and then its completion, and with the
+/// algorithm on every frame after the first waits for the client's delayed
+/// acknowledgement, about 40 ms on Linux.
 async fn accept_websocket(
     stream: TcpStream,
     bridge_secret: Option<[u8; 32]>,
@@ -835,6 +840,9 @@ async fn accept_websocket(
         max_frame_size: Some(512 * 1024),
         ..Default::default()
     };
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!(%error, "TCP_NODELAY not set; this connection's frames may be delayed");
+    }
 
     if let Some(secret) = bridge_secret {
         tokio_tungstenite::accept_hdr_async_with_config(
@@ -1802,9 +1810,10 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::native::storage::BlobStorageBackend;
+    use crate::native::storage::{BlobStorageBackend, InMemoryBlobStorage};
     use crate::relay::push_gate::PushReservation;
     use futures::{SinkExt, StreamExt};
+    use scp_clock::Clock as _;
     use scp_relay_client::MAX_BLOB_TTL;
     use sha2::{Digest, Sha256};
     use tokio_tungstenite::connect_async;
@@ -2547,6 +2556,22 @@ mod tests {
         }
     }
 
+    /// A relay connection runs without Nagle's algorithm, so the frames of one
+    /// answer do not each wait for the client's delayed acknowledgement.
+    #[tokio::test]
+    async fn accepted_connection_sends_without_delay() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("ws://{}/scp/v1", listener.local_addr().unwrap());
+        let (client, accepted) = tokio::join!(connect_async(&url), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            accept_websocket(stream, None).await
+        });
+        client.unwrap();
+        assert!(accepted.unwrap().get_ref().nodelay().unwrap());
+    }
+
     #[tokio::test]
     async fn ttl_expiry_removes_expired_blobs() {
         // Use a very short TTL check interval.
@@ -2556,8 +2581,12 @@ mod tests {
             delivery_jitter_ms: 0,
             ..RelayConfig::defaults(crate::relay::push_gate::test_relay_url())
         };
-        let storage = Arc::new(BlobStorageBackend::in_memory());
-        let server = RelayServer::new(config, storage);
+        let clock = Arc::new(scp_clock::TestClock::new(1_700_000_000));
+        let now = Arc::clone(&clock);
+        let storage = Arc::new(BlobStorageBackend::InMemory(
+            InMemoryBlobStorage::with_clock(Arc::new(move || now.now_secs())),
+        ));
+        let server = RelayServer::new(config, Arc::clone(&storage));
         let (_handle, addr) = server.start().await.unwrap();
 
         let routing_id = [0x22; 32];
@@ -2576,9 +2605,18 @@ mod tests {
         };
         send_msg(&mut sink, &publish).await;
         let _ = recv_msg(&mut stream).await; // OK
+        assert_eq!(storage.count().await.unwrap(), 1);
 
-        // Wait for TTL to expire and background task to purge.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // Past the TTL, the background task purges the blob: `count` counts an
+        // expired blob the store still holds.
+        clock.advance(2);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while storage.count().await.unwrap() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the TTL task purges the expired blob");
 
         // Query should return no blobs.
         let query = ClientMessage::Query {

@@ -428,6 +428,17 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 1
 
+# Argon2id, with the BLAKE2b under it, is the one dependency whose cost sets the
+# length of a test: the tests that derive keys at the production cost run about a
+# quarter faster at opt-level 3 (0.43 s to 0.30 s for one that derives three keys,
+# 4-core Linux runner). The two crates are small, so the build pays under a second.
+# Every other dependency measured the same at opt-level 3 as at 1.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
 # ── Release profile ─────────────────────────────────────────────────────────
 # `debug-assertions = false` is the cargo release default; this line changes no
 # behavior and keeps the setting explicit. The shipped browser wasm is a

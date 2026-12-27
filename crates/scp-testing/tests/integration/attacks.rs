@@ -913,6 +913,8 @@ async fn ucan_expired_token_rejected() {
     let audience_did = "did:dht:zAudience";
     let context_id = "ctx-ucan-expired";
 
+    let clock = scp_clock::TestClock::new(1_700_000_000);
+
     // Mint a token with very short lifetime (1 second)
     let capabilities = vec!["messages:write".to_owned()];
     let token = mint_ucan(
@@ -931,13 +933,13 @@ async fn ucan_expired_token_rejected() {
             ceiling: None,
         },
         &custody,
-        &scp_clock::SystemClock,
+        &clock,
     )
     .await
     .unwrap();
 
-    // Wait for the token to expire
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    // The token expires one second after its mint
+    clock.advance(2);
 
     // Set up validation context
     let mut resolver_keys = HashMap::new();
@@ -959,7 +961,7 @@ async fn ucan_expired_token_rejected() {
         context_creator_did: issuer_did,
         presenting_agent_did: audience_did,
         clock_skew_tolerance_secs: 0, // No tolerance to ensure expiry is detected
-        clock: &scp_clock::SystemClock,
+        clock: &clock,
         caveat_resolver: &scp_core::crypto::ucan::validate::TokenNbCaveatResolver,
     };
 

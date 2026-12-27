@@ -1170,12 +1170,11 @@ async fn validate_ucan_rejects_expired_token() {
         ceiling: None,
     };
 
-    let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
-        .await
-        .unwrap();
+    let clock = scp_clock::TestClock::new(scp_clock::SystemClock.now_secs());
+    let token = mint_ucan(&params, &custody, &clock).await.unwrap();
 
-    // Wait for the token to expire.
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    // The token expires one second after its mint.
+    clock.advance(2);
 
     let resolver = InMemoryDidResolver {
         keys: std::iter::once((issuer_did.clone(), pk_bytes)).collect(),
@@ -1197,6 +1196,7 @@ async fn validate_ucan_rejects_expired_token() {
         &issuer_did,
         "did:dht:z6MkMember",
     );
+    ctx.clock = &clock;
     // Use zero tolerance so the 2-second expiry is detected.
     ctx.clock_skew_tolerance_secs = 0;
 
@@ -2368,12 +2368,11 @@ async fn evaluate_ucan_reports_expired_token() {
         ceiling: None,
     };
 
-    let token = mint_ucan(&params, &custody, &scp_clock::SystemClock)
-        .await
-        .unwrap();
+    let clock = scp_clock::TestClock::new(scp_clock::SystemClock.now_secs());
+    let token = mint_ucan(&params, &custody, &clock).await.unwrap();
 
-    // Wait for the token to expire.
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    // The token expires one second after its mint.
+    clock.advance(2);
 
     let resolver = InMemoryDidResolver {
         keys: std::iter::once((issuer_did.clone(), pk_bytes)).collect(),
@@ -2394,6 +2393,7 @@ async fn evaluate_ucan_reports_expired_token() {
         &issuer_did,
         "did:dht:z6MkMember",
     );
+    ctx.clock = &clock;
     // Use zero tolerance so the 2-second expiry is detected.
     ctx.clock_skew_tolerance_secs = 0;
 

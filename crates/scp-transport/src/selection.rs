@@ -587,7 +587,9 @@ mod tests {
 
         // Drive the probe directly to assert the 3s-bounded fallback + the
         // suppression side effect without depending on a wss:// WS listener.
-        let start = std::time::Instant::now();
+        // The paused clock skips the wait: nothing answers the probe.
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
         let probe = selector.try_quic_probe(&dead_quic_url, None).await;
         let elapsed = start.elapsed();
 
@@ -646,12 +648,20 @@ mod tests {
         let relay_url = server.relay_url();
         let s = sourced(&relay_url, RelayUrlSource::WellKnown);
 
-        // The discovering connect fetches transports (QUIC advertised), probes
+        // Fetch the well-known in real time, so the connect below reads it from
+        // the cache; the paused clock then skips the probe's wait. The fetch is
+        // the connect's own code path, and its cached answer is what reaches the
+        // selector on every connect but the first.
+        let _ = selector.discovery.advertised_transports(&relay_url).await;
+        assert_eq!(server.request_count(), 1);
+        tokio::time::pause();
+
+        // The discovering connect reads transports (QUIC advertised), probes
         // QUIC (no listener → fails within ~3s → suppresses), then falls back
         // to WebSocket. The WS leg targets the same HTTPS-only port and so
         // cannot complete; we only care that QUIC was *attempted*, proven by
         // the suppression side effect.
-        let start = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
         let _ = selector.select_and_connect_discovering(&s, None).await;
         let elapsed = start.elapsed();
 
@@ -732,7 +742,7 @@ mod tests {
             "version": 1,
             "did": "did:dht:z6MkRelay",
             "relay": "wss://127.0.0.1/scp/v1",
-            "relay_config": { "transports": ["websocket", "quic"] }
+            "relay_config": { "transports": ["websocket"] }
         }"#
         .to_owned();
         let server = start_well_known_server(body).await;
@@ -746,10 +756,10 @@ mod tests {
         let relay_url = server.relay_url();
         let s = sourced(&relay_url, RelayUrlSource::WellKnown);
 
-        // Two discovering connects. Each probes QUIC (no listener) and the WS
-        // leg fails, but the well-known fetch is what we are counting. After the
-        // first connect QUIC is suppressed, so the second connect must NOT
-        // re-fetch from a cache miss — the cached transports satisfy it.
+        // Two discovering connects. The WS leg of each fails, but the well-known
+        // fetch is what we are counting: the cached transports satisfy the second
+        // connect. The relay advertises no QUIC, so neither connect waits out a
+        // probe.
         let _ = selector.select_and_connect_discovering(&s, None).await;
         let _ = selector.select_and_connect_discovering(&s, None).await;
 

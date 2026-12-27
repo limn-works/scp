@@ -124,10 +124,20 @@ pub fn open(
         ));
     }
     let salt = field::<ARGON2_SALT_LEN>(backup, 1);
+    open_under(&cipher(passphrase, &salt)?, backup, commitment)
+}
+
+/// The scalar the nonce, ciphertext and tag of `backup` seal under `cipher`
+/// and `commitment`.
+fn open_under(
+    cipher: &Aes256Gcm,
+    backup: &[u8; ENCRYPTED_BACKUP_BYTES],
+    commitment: &[u8; 32],
+) -> Result<Zeroizing<[u8; 32]>, NextSetCustodyError> {
     let nonce = field::<NONCE_LEN>(backup, 1 + ARGON2_SALT_LEN);
     let mut scalar = Zeroizing::new(field::<32>(backup, 1 + ARGON2_SALT_LEN + NONCE_LEN));
     let tag = field::<TAG_LEN>(backup, ENCRYPTED_BACKUP_BYTES - TAG_LEN);
-    cipher(passphrase, &salt)?
+    cipher
         .decrypt_in_place_detached(
             &Nonce::from(nonce),
             &associated_data(commitment),
@@ -207,7 +217,8 @@ fn associated_data(commitment: &[u8; 32]) -> Vec<u8> {
 mod tests {
     //! Known answers from spec 25 §25.40, Vector 141.
 
-    use super::{associated_data, open, seal, seal_with};
+    use super::{associated_data, cipher, field, open, open_under, seal, seal_with};
+    use crate::kdf::ARGON2_SALT_LEN;
     use crate::traits::{ArtifactRefusal, NextSetCustodyError};
 
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -272,11 +283,15 @@ mod tests {
     }
 
     /// A flipped bit anywhere in the 77 bytes refuses the backup: the
-    /// version byte as `Version`, every other byte as `TagMismatch`.
+    /// version byte as `Version`, every other byte as `TagMismatch`. Only a
+    /// salt byte changes the derived key, so the bytes after the salt are
+    /// opened under one key, and Argon2id runs 17 times instead of 76.
     #[test]
     fn encrypted_refuses_a_flipped_byte() -> TestResult {
         let backup = array::<77>(BACKUP)?;
         let commitment = array::<32>(COMMITMENT)?;
+        let sealed_under = cipher(NFC, &field(&backup, 1))?;
+        assert!(open_under(&sealed_under, &backup, &commitment).is_ok());
         for position in 0..backup.len() {
             let mut modified = backup;
             modified[position] ^= 0x01;
@@ -285,9 +300,14 @@ mod tests {
             } else {
                 ArtifactRefusal::TagMismatch
             };
+            let opened = if position <= ARGON2_SALT_LEN {
+                open(&modified, NFC, &commitment)
+            } else {
+                open_under(&sealed_under, &modified, &commitment)
+            };
             assert!(
                 matches!(
-                    open(&modified, NFC, &commitment),
+                    opened,
                     Err(NextSetCustodyError::ArtifactRefused(refusal)) if refusal == expected
                 ),
                 "position {position}"
