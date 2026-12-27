@@ -25,8 +25,11 @@ use zeroize::Zeroizing;
 
 use super::acceptance::OperatorStates;
 use super::chain::{ChainError, HostKeyStanding, ReceivedChainEntry};
-use super::genesis::{MAX_OPERATORS, OperatorSet};
-use super::host_assignment::{HOST_ASSIGNMENT_LEN, HostAssignment, HostAssignmentError};
+use super::genesis::OperatorSet;
+use super::host_assignment::{
+    AssignmentList, AssignmentListError, AssignmentListField, HOST_ASSIGNMENT_LEN, HostAssignment,
+    HostAssignmentError,
+};
 use super::join_key::{HEAD_ROUTE_LABELS, JoinKey, JoinKeyError, JoinKeySeal, SealLabel};
 use super::record_carrier::{
     CarrierError, CarrierKind, CloseNoticeKind, Form, FoundingEvidenceKind, HeadCheck, HeadRefusal,
@@ -149,6 +152,10 @@ pub enum HeadRouteError {
     /// order of operators.
     #[error("assignments out of strictly ascending operator order")]
     AssignmentOrder,
+    /// A close notice names no assignment, so no record signature of its
+    /// entry can count (§5.16.6 check 11).
+    #[error("a close notice names no assignment")]
+    NoAssignments,
     /// An assignment does not decode.
     #[error("assignment: {0}")]
     Assignment(HostAssignmentError),
@@ -576,7 +583,7 @@ pub struct CloseNotice {
     item: Vec<u8>,
     leaf_key: Zeroizing<[u8; 16]>,
     sender_leaf_index: u32,
-    assignments: Vec<HostAssignment>,
+    assignments: AssignmentList,
 }
 
 impl std::fmt::Debug for CloseNotice {
@@ -585,7 +592,7 @@ impl std::fmt::Debug for CloseNotice {
             .field("position", &self.entry.fields().position)
             .field("item_len", &self.item.len())
             .field("sender_leaf_index", &self.sender_leaf_index)
-            .field("assignments", &self.assignments.len())
+            .field("assignments", &self.assignments.as_slice().len())
             .finish_non_exhaustive()
     }
 }
@@ -595,17 +602,18 @@ impl CloseNotice {
     ///
     /// # Errors
     ///
+    /// [`HeadRouteError::NoAssignments`] for no assignment,
     /// [`HeadRouteError::TooManyAssignments`] past `MAX_OPERATORS`
     /// assignments, and [`HeadRouteError::AssignmentOrder`] unless their
     /// operators stand in strictly ascending byte order.
     pub fn new(config: CloseNoticeConfig<'_>) -> Result<Self, HeadRouteError> {
-        check_assignments(&config.assignments)?;
+        let assignments = AssignmentList::new(config.assignments).map_err(list_error)?;
         Ok(Self {
             entry: config.entry,
             item: config.item.as_slice().to_vec(),
             leaf_key: config.leaf_key,
             sender_leaf_index: config.sender_leaf_index,
-            assignments: config.assignments,
+            assignments,
         })
     }
 
@@ -618,10 +626,11 @@ impl CloseNotice {
     /// included when `len(e)` runs past the bytes; [`HeadRouteError::Entry`]
     /// for `e`; [`HeadRouteError::ItemTooLong`] for `len(i)` past
     /// `MAX_ITEM_BYTES`, before any item byte is read;
+    /// [`HeadRouteError::NoAssignments`] for `m` of 0 and
     /// [`HeadRouteError::TooManyAssignments`] for `m` past `MAX_OPERATORS`,
-    /// before any assignment byte is read; [`HeadRouteError::Assignment`];
-    /// [`HeadRouteError::AssignmentOrder`]; and
-    /// [`HeadRouteError::TrailingBytes`].
+    /// each before any assignment byte is read;
+    /// [`HeadRouteError::Assignment`]; [`HeadRouteError::AssignmentOrder`];
+    /// and [`HeadRouteError::TrailingBytes`].
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, HeadRouteError> {
         let mut reader = Reader::new(bytes);
         let entry_len = reader
@@ -650,7 +659,7 @@ impl CloseNotice {
         let sender_leaf_index = reader
             .be32()
             .ok_or(HeadRouteError::Truncated(HeadRouteField::SenderLeafIndex))?;
-        let assignments = read_assignments(&mut reader)?;
+        let assignments = AssignmentList::read(&mut reader).map_err(list_error)?;
         if reader.remaining() != 0 {
             return Err(HeadRouteError::TrailingBytes(reader.remaining()));
         }
@@ -688,17 +697,7 @@ impl CloseNotice {
 
     /// `BE32(m) ‖ m × assignment`, the second field of the notice's `A`.
     pub(crate) fn assignment_field(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + HOST_ASSIGNMENT_LEN * self.assignments.len());
-        // `new` and `decode` bound `m` by `MAX_OPERATORS`.
-        out.extend_from_slice(
-            &u32::try_from(self.assignments.len())
-                .unwrap_or(u32::MAX)
-                .to_be_bytes(),
-        );
-        for assignment in &self.assignments {
-            out.extend_from_slice(&assignment.encode());
-        }
-        out
+        self.assignments.encode()
     }
 
     /// The closing Commit's chain entry `e`.
@@ -728,7 +727,7 @@ impl CloseNotice {
     /// The assignments, in strictly ascending byte order of operators.
     #[must_use]
     pub fn assignments(&self) -> &[HostAssignment] {
-        &self.assignments
+        self.assignments.as_slice()
     }
 }
 
@@ -781,6 +780,7 @@ impl ReceivedCloseNotice {
     ///
     /// The errors of [`CloseNotice`]'s decoder: [`HeadRouteError::Truncated`],
     /// [`HeadRouteError::Entry`], [`HeadRouteError::ItemTooLong`],
+    /// [`HeadRouteError::NoAssignments`],
     /// [`HeadRouteError::TooManyAssignments`],
     /// [`HeadRouteError::Assignment`], [`HeadRouteError::AssignmentOrder`]
     /// and [`HeadRouteError::TrailingBytes`].
@@ -789,42 +789,24 @@ impl ReceivedCloseNotice {
     }
 }
 
-/// Refuses more than `MAX_OPERATORS` assignments, or operators out of
-/// strictly ascending byte order (which also refuses an operator twice).
-fn check_assignments(assignments: &[HostAssignment]) -> Result<(), HeadRouteError> {
-    if assignments.len() > MAX_OPERATORS {
-        return Err(HeadRouteError::TooManyAssignments(
-            u32::try_from(assignments.len()).unwrap_or(u32::MAX),
-        ));
+/// Maps an assignment-list error into the close notice's own: an
+/// operator out of order and an operator twice are one refusal here.
+const fn list_error(e: AssignmentListError) -> HeadRouteError {
+    match e {
+        AssignmentListError::Empty => HeadRouteError::NoAssignments,
+        AssignmentListError::TooMany(m) => HeadRouteError::TooManyAssignments(m),
+        AssignmentListError::Order | AssignmentListError::DuplicateOperator => {
+            HeadRouteError::AssignmentOrder
+        }
+        AssignmentListError::Truncated(AssignmentListField::Count) => {
+            HeadRouteError::Truncated(HeadRouteField::AssignmentCount)
+        }
+        AssignmentListError::Truncated(AssignmentListField::Assignment) => {
+            HeadRouteError::Truncated(HeadRouteField::Assignment)
+        }
+        AssignmentListError::TrailingBytes(n) => HeadRouteError::TrailingBytes(n),
+        AssignmentListError::Assignment(e) => HeadRouteError::Assignment(e),
     }
-    if assignments
-        .windows(2)
-        .any(|pair| pair[0].operator.as_bytes() >= pair[1].operator.as_bytes())
-    {
-        return Err(HeadRouteError::AssignmentOrder);
-    }
-    Ok(())
-}
-
-/// Reads `BE32(m) ‖ m × assignment`, comparing `m` with `MAX_OPERATORS`
-/// before any assignment byte is read.
-fn read_assignments(reader: &mut Reader<'_>) -> Result<Vec<HostAssignment>, HeadRouteError> {
-    let count = reader
-        .be32()
-        .ok_or(HeadRouteError::Truncated(HeadRouteField::AssignmentCount))?;
-    let count_usize = usize::try_from(count)
-        .ok()
-        .filter(|count| *count <= MAX_OPERATORS)
-        .ok_or(HeadRouteError::TooManyAssignments(count))?;
-    let mut assignments = Vec::with_capacity(count_usize);
-    for _ in 0..count_usize {
-        let bytes = reader
-            .take(HOST_ASSIGNMENT_LEN)
-            .ok_or(HeadRouteError::Truncated(HeadRouteField::Assignment))?;
-        assignments.push(HostAssignment::decode(bytes).map_err(HeadRouteError::Assignment)?);
-    }
-    check_assignments(&assignments)?;
-    Ok(assignments)
 }
 
 /// The two fields of a close notice's `A`, `e` and `BE32(m) ‖ m ×
@@ -871,24 +853,24 @@ impl CloseNoticeCheck<'_> {
     ///
     /// # Errors
     ///
-    /// [`HeadRouteError::OtherContext`], [`HeadRouteError::AssignmentOrder`]
-    /// and [`HeadRouteError::BelowThreshold`].
+    /// [`HeadRouteError::OtherContext`] and
+    /// [`HeadRouteError::BelowThreshold`].
     pub fn check(&self, notice: ReceivedCloseNotice) -> Result<CloseNotice, HeadRouteError> {
         let ReceivedCloseNotice(notice) = notice;
-        self.check_signers(notice.entry(), notice.assignments())?;
+        self.check_signers(notice.entry(), &notice.assignments)?;
         Ok(notice)
     }
 
-    /// The one signer count, on `e` and the notice's assignments.
+    /// The one signer count, on `e` and the notice's assignments, whose
+    /// order [`AssignmentList`] holds.
     fn check_signers(
         &self,
         entry: &ReceivedChainEntry,
-        assignments: &[HostAssignment],
+        assignments: &AssignmentList,
     ) -> Result<(), HeadRouteError> {
         if entry.fields().genesis_hash != self.genesis_hash {
             return Err(HeadRouteError::OtherContext);
         }
-        check_assignments(assignments)?;
         let mut counted: Vec<Identifier> = Vec::new();
         for sig in entry.signatures() {
             if counted.contains(&sig.operator)
@@ -897,6 +879,7 @@ impl CloseNoticeCheck<'_> {
                 continue;
             }
             let Some(assignment) = assignments
+                .as_slice()
                 .iter()
                 .find(|assignment| assignment.operator == sig.operator)
             else {
@@ -931,11 +914,7 @@ impl sealed::CheckHead for CloseNoticeCheck<'_> {
             return Err(HeadRefusal);
         };
         let entry = ReceivedChainEntry::decode(entry).map_err(|_| HeadRefusal)?;
-        let mut reader = Reader::new(assignments);
-        let assignments = read_assignments(&mut reader).map_err(|_| HeadRefusal)?;
-        if reader.remaining() != 0 {
-            return Err(HeadRefusal);
-        }
+        let assignments = AssignmentList::decode_exact(assignments).map_err(|_| HeadRefusal)?;
         self.check_signers(&entry, &assignments)
             .map_err(|_| HeadRefusal)
     }

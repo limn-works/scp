@@ -59,8 +59,10 @@ impl From<ItemTooLong> for SubmissionError {
 }
 
 /// The one comparison of a length with [`MAX_ITEM_BYTES`]; only
-/// [`ItemBytes::new`], `ItemBuf::new`, `ItemBuf::output` and the close-notice
-/// decoder, before it reads an item byte, call it.
+/// [`ItemBytes::new`], `ItemBuf::new`, `ItemBuf::output`, the close-notice
+/// decoder, and the context-record decoder's phase-payload and
+/// baseline-field length prefixes, each before it reads a byte the length
+/// counts, call it.
 pub(crate) const fn check_item_len(len: usize) -> Result<(), ItemTooLong> {
     if len > MAX_ITEM_BYTES {
         return Err(ItemTooLong(len));
@@ -106,7 +108,7 @@ impl ItemBuf {
     /// total, allocated only after that length passes [`check_item_len`],
     /// so an over-length item is refused before its bytes are copied. A
     /// sum past `usize::MAX` is refused as `usize::MAX` bytes.
-    fn output(parts: &[usize]) -> Result<Vec<u8>, ItemTooLong> {
+    pub(crate) fn output(parts: &[usize]) -> Result<Vec<u8>, ItemTooLong> {
         let len = parts
             .iter()
             .try_fold(0usize, |sum, &part| sum.checked_add(part))
@@ -116,7 +118,7 @@ impl ItemBuf {
     }
 
     /// Takes `bytes` as an encoded item.
-    fn new(bytes: Vec<u8>) -> Result<Self, ItemTooLong> {
+    pub(crate) fn new(bytes: Vec<u8>) -> Result<Self, ItemTooLong> {
         check_item_len(bytes.len())?;
         Ok(Self(bytes))
     }

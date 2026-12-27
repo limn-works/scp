@@ -485,6 +485,11 @@ fn fake_assignment(operator: u8) -> HostAssignment {
     }
 }
 
+/// `assignments` as the checked list a notice holds.
+fn listed(assignments: &[HostAssignment]) -> TestResult<AssignmentList> {
+    Ok(AssignmentList::new(assignments.to_vec())?)
+}
+
 const LEAF_KEY: [u8; 16] = [0xa7; 16];
 
 fn build_notice(
@@ -570,6 +575,41 @@ fn close_notice_rejects_duplicate_operator() -> TestResult {
     );
     assert_eq!(
         CloseNotice::decode(&notice_bytes(&entry.encode(), b"item", 2, &twice)).err(),
+        Some(HeadRouteError::AssignmentOrder)
+    );
+    Ok(())
+}
+
+/// A notice with no assignment is refused through `new` and `decode`,
+/// because no record signature of its entry could count (§5.16.6 check
+/// 11); the assignment list's reader refuses `m` of 0.
+#[test]
+fn close_notice_rejects_no_assignments() -> TestResult {
+    let entry = entry(genesis(), 9, 2)?;
+    assert_eq!(
+        build_notice(entry.clone(), b"item", Vec::new()).err(),
+        Some(HeadRouteError::NoAssignments)
+    );
+    assert_eq!(
+        CloseNotice::decode(&notice_bytes(&entry.encode(), b"item", 0, &[])).err(),
+        Some(HeadRouteError::NoAssignments)
+    );
+    Ok(())
+}
+
+/// The reader stops at the first rule the bytes break: assignments out of
+/// order ahead of a cut-short assignment are refused for their order.
+#[test]
+fn close_notice_order_fault_precedes_a_later_truncation() -> TestResult {
+    let entry = entry(genesis(), 9, 2)?;
+    let bytes = notice_bytes(
+        &entry.encode(),
+        b"item",
+        3,
+        &[fake_assignment(0x20), fake_assignment(0x10)],
+    );
+    assert_eq!(
+        CloseNotice::decode(&bytes).err(),
         Some(HeadRouteError::AssignmentOrder)
     );
     Ok(())
@@ -862,20 +902,26 @@ fn close_notice_head_check_refuses_below_threshold() -> TestResult {
     let close = close_set()?;
     let one = signed_entry(genesis(), &[&close.operators[0]])?;
     assert_eq!(
-        close.check().check_signers(&one, &close.assignments),
+        close
+            .check()
+            .check_signers(&one, &listed(&close.assignments)?),
         Err(HeadRouteError::BelowThreshold {
             counted: 1,
             threshold: 2
         })
     );
     let both = signed_entry(genesis(), &[&close.operators[0], &close.operators[1]])?;
-    close.check().check_signers(&both, &close.assignments)?;
+    close
+        .check()
+        .check_signers(&both, &listed(&close.assignments)?)?;
     let other = signed_entry(
         fixture("another genesis"),
         &[&close.operators[0], &close.operators[1]],
     )?;
     assert_eq!(
-        close.check().check_signers(&other, &close.assignments),
+        close
+            .check()
+            .check_signers(&other, &listed(&close.assignments)?),
         Err(HeadRouteError::OtherContext)
     );
     // Through the carrier's sealed check, the refusal is the head check's.
@@ -897,7 +943,7 @@ fn close_notice_head_check_refuses_unnamed_host_key() -> TestResult {
     let mut assignments = close.assignments.clone();
     assignments[1].host_key = point(0x7a);
     assert_eq!(
-        close.check().check_signers(&both, &assignments),
+        close.check().check_signers(&both, &listed(&assignments)?),
         Err(HeadRouteError::BelowThreshold {
             counted: 1,
             threshold: 2
@@ -919,7 +965,9 @@ fn close_notice_head_check_refuses_compromised_host_key() -> TestResult {
         .drop_host(host, KeyCondition::Compromised)?;
     close.states = OperatorStates::new(vec![close.operators[0].state()?, dropped.resolved()?])?;
     assert_eq!(
-        close.check().check_signers(&both, &close.assignments),
+        close
+            .check()
+            .check_signers(&both, &listed(&close.assignments)?),
         Err(HeadRouteError::BelowThreshold {
             counted: 1,
             threshold: 2
@@ -1032,7 +1080,7 @@ fn close_notice_head_check_refuses_signer_outside_operator_set() -> TestResult {
         outside.assignment(&genesis(), 1)?,
     ];
     assert_eq!(
-        check.check_signers(&signed, &assignments),
+        check.check_signers(&signed, &listed(&assignments)?),
         Err(HeadRouteError::BelowThreshold {
             counted: 1,
             threshold: 2
@@ -1045,7 +1093,7 @@ fn close_notice_head_check_refuses_signer_outside_operator_set() -> TestResult {
         inside.assignment(&genesis(), 1)?,
         other.assignment(&genesis(), 1)?,
     ];
-    check.check_signers(&signed, &assignments)?;
+    check.check_signers(&signed, &listed(&assignments)?)?;
     Ok(())
 }
 

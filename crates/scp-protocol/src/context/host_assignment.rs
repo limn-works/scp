@@ -14,7 +14,7 @@ use scp_did::{EntryRole, Identifier, KeyCondition};
 use scp_kel::{ChainView, ResolvedState};
 use sha2::{Digest, Sha256};
 
-use super::genesis::ReaderGenesis;
+use super::genesis::{MAX_OPERATORS, ReaderGenesis};
 use super::submission::HeldGenesis;
 use crate::bytes::Reader;
 use crate::crypto::anchored_key::{
@@ -497,6 +497,202 @@ impl AssignmentInForce {
             assignment,
             position,
         }
+    }
+}
+
+/// The field of an assignment list that ended early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AssignmentListField {
+    /// `BE32(m)`.
+    Count,
+    /// One of the `m` assignments.
+    Assignment,
+}
+
+/// Why a list of assignments is refused.
+///
+/// No variant carries bytes from the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AssignmentListError {
+    /// `m` is 0.
+    #[error("an assignment list holds no assignment")]
+    Empty,
+    /// `m` exceeds [`MAX_OPERATORS`], refused before any assignment byte
+    /// is read.
+    #[error("{0} assignments exceed MAX_OPERATORS")]
+    TooMany(u32),
+    /// An assignment's operator sorts below the one before it.
+    #[error("assignments out of ascending operator order")]
+    Order,
+    /// Two assignments name one operator.
+    #[error("two assignments name one operator")]
+    DuplicateOperator,
+    /// The bytes end inside this field.
+    #[error("assignment list ends inside {0:?}")]
+    Truncated(AssignmentListField),
+    /// This many bytes follow the list in an input that holds the list
+    /// alone.
+    #[error("{0} bytes follow the assignment list")]
+    TrailingBytes(usize),
+    /// An assignment does not decode.
+    #[error("assignment: {0}")]
+    Assignment(HostAssignmentError),
+}
+
+/// `BE32(m) ‖ m × assignment`, with 1 ≤ `m` ≤ [`MAX_OPERATORS`] and the
+/// assignments in strictly ascending byte order of `operator`, so one set of
+/// assignments has one encoding.
+///
+/// It is the one checked form of the list a start record, a move record, a
+/// baseline's `host_assignments` field, a close notice and an address
+/// record carry (`05-contexts.md` §5.16.3, §5.16.5 "Address record", §5.16.6
+/// "Join bundle", §5.16.7 "Close notice"). `m` is at least 1 because a start
+/// record carries "one assignment per operator", `m` "counts operators"
+/// (§5.16.2), and an operator set lists 1 to 16 operators (§5.16.6 check 3).
+///
+/// [`AssignmentList::new`] and the reader run one check on each count and
+/// on each pair of neighbours, so no value breaks a rule the reader
+/// enforces. An unsorted list does not build:
+///
+/// ```
+/// use scp_did::Identifier;
+/// use scp_protocol::context::{AssignmentList, AssignmentListError, HostAssignment};
+/// let at = |byte| HostAssignment {
+///     operator: Identifier::from_bytes([byte; 32]),
+///     assign_seq: 0,
+///     host_key: [2; 33],
+///     host_wrap_key: [2; 33],
+///     key_state_head: [0; 32],
+///     signature: [0; 64],
+/// };
+/// assert_eq!(
+///     AssignmentList::new(vec![at(2), at(1)]).err(),
+///     Some(AssignmentListError::Order)
+/// );
+/// assert!(AssignmentList::new(vec![at(1), at(2)]).is_ok());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AssignmentList(Vec<HostAssignment>);
+
+impl AssignmentList {
+    /// The list of `assignments`, in the order given.
+    ///
+    /// # Errors
+    ///
+    /// [`AssignmentListError::Empty`] for no assignment,
+    /// [`AssignmentListError::TooMany`] for more than [`MAX_OPERATORS`],
+    /// and [`AssignmentListError::Order`] or
+    /// [`AssignmentListError::DuplicateOperator`] naming the first pair of
+    /// neighbours out of strictly ascending byte order of `operator`.
+    pub fn new(assignments: Vec<HostAssignment>) -> Result<Self, AssignmentListError> {
+        check_count(u32::try_from(assignments.len()).unwrap_or(u32::MAX))?;
+        for pair in assignments.windows(2) {
+            if let [before, after] = pair {
+                check_next(before, after)?;
+            }
+        }
+        Ok(Self(assignments))
+    }
+
+    /// Reads `BE32(m) ‖ m × assignment` from `reader`, comparing `m` with
+    /// 1 and [`MAX_OPERATORS`] before it reads any assignment byte, and
+    /// stopping at the first rule the bytes break.
+    ///
+    /// # Errors
+    ///
+    /// [`AssignmentListError::Truncated`] naming the field the bytes end
+    /// in; [`AssignmentListError::Empty`]; [`AssignmentListError::TooMany`];
+    /// [`AssignmentListError::Assignment`]; and
+    /// [`AssignmentListError::Order`] or
+    /// [`AssignmentListError::DuplicateOperator`].
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, AssignmentListError> {
+        let m = reader
+            .be32()
+            .ok_or(AssignmentListError::Truncated(AssignmentListField::Count))?;
+        let count = check_count(m)?;
+        let mut assignments: Vec<HostAssignment> = Vec::with_capacity(count);
+        for _ in 0..count {
+            let raw = reader
+                .take(HOST_ASSIGNMENT_LEN)
+                .ok_or(AssignmentListError::Truncated(
+                    AssignmentListField::Assignment,
+                ))?;
+            let assignment =
+                HostAssignment::decode(raw).map_err(AssignmentListError::Assignment)?;
+            if let Some(before) = assignments.last() {
+                check_next(before, &assignment)?;
+            }
+            assignments.push(assignment);
+        }
+        Ok(Self(assignments))
+    }
+
+    /// [`Self::read`] over an input that holds the list and nothing else,
+    /// such as a baseline's `host_assignments` field, which carries its own
+    /// length.
+    ///
+    /// # Errors
+    ///
+    /// [`AssignmentListError::TrailingBytes`] when bytes follow the list,
+    /// and every error [`Self::read`] returns.
+    pub(crate) fn decode_exact(bytes: &[u8]) -> Result<Self, AssignmentListError> {
+        let mut reader = Reader::new(bytes);
+        let list = Self::read(&mut reader)?;
+        match reader.remaining() {
+            0 => Ok(list),
+            n => Err(AssignmentListError::TrailingBytes(n)),
+        }
+    }
+
+    /// The assignments, in ascending byte order of `operator`.
+    #[must_use]
+    pub fn as_slice(&self) -> &[HostAssignment] {
+        &self.0
+    }
+
+    /// Appends `BE32(m) ‖ m × assignment`.
+    pub(crate) fn write(&self, out: &mut Vec<u8>) {
+        // `m` is at most `MAX_OPERATORS` in every value.
+        out.extend_from_slice(
+            &u32::try_from(self.0.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        for assignment in &self.0 {
+            out.extend_from_slice(&assignment.encode());
+        }
+    }
+
+    /// `BE32(m) ‖ m × assignment` as bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.write(&mut out);
+        out
+    }
+
+    /// The length of `BE32(m) ‖ m × assignment`.
+    #[must_use]
+    pub const fn encoded_len(&self) -> usize {
+        4 + self.0.len() * HOST_ASSIGNMENT_LEN
+    }
+}
+
+/// `m` as a count, when it lies from 1 to [`MAX_OPERATORS`].
+fn check_count(m: u32) -> Result<usize, AssignmentListError> {
+    match usize::try_from(m) {
+        Ok(0) => Err(AssignmentListError::Empty),
+        Ok(count) if count <= MAX_OPERATORS => Ok(count),
+        _ => Err(AssignmentListError::TooMany(m)),
+    }
+}
+
+/// `after` names an operator strictly above `before`'s.
+fn check_next(before: &HostAssignment, after: &HostAssignment) -> Result<(), AssignmentListError> {
+    match before.operator.as_bytes().cmp(after.operator.as_bytes()) {
+        std::cmp::Ordering::Less => Ok(()),
+        std::cmp::Ordering::Equal => Err(AssignmentListError::DuplicateOperator),
+        std::cmp::Ordering::Greater => Err(AssignmentListError::Order),
     }
 }
 

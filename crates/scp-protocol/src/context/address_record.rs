@@ -33,10 +33,10 @@ use super::chain::{
     RECORD_SIG_LEN, ReceivedRecordSig, RecordSig, RecordSigError, RecordSigListError, SignedRecord,
     SignerRule, read_record_sigs, sealed, write_record_sigs,
 };
-use super::genesis::{MAX_OPERATORS, OperatorSet, ReaderGenesis};
+use super::genesis::{OperatorSet, ReaderGenesis};
 use super::host_assignment::{
-    CurrentAssignment, HOST_ASSIGNMENT_LEN, HostAssignment, HostAssignmentError,
-    VerifiedAssignment, current_assignment,
+    AssignmentList, AssignmentListError, AssignmentListField, CurrentAssignment, HostAssignment,
+    HostAssignmentError, VerifiedAssignment, current_assignment,
 };
 use super::node_address::{NodeAddress, NodeAddressError};
 use super::submission::HeldGenesis;
@@ -80,7 +80,7 @@ pub enum AddressRecordError {
     /// This many bytes follow the last record signature.
     #[error("{0} bytes follow the last record signature")]
     TrailingBytes(usize),
-    /// More than [`MAX_OPERATORS`] assignments, refused before any is read.
+    /// More than [`MAX_OPERATORS`](super::genesis::MAX_OPERATORS) assignments, refused before any is read.
     #[error("{0} assignments exceed MAX_OPERATORS")]
     TooManyAssignments(u32),
     /// An assignment's operator sorts before the one ahead of it.
@@ -89,13 +89,17 @@ pub enum AddressRecordError {
     /// Two assignments name one operator.
     #[error("two assignments name one operator")]
     DuplicateAssignmentOperator,
+    /// The record names no assignment, so it names no operator of an
+    /// operator set (§5.16.5 "Address record"; §5.16.6 check 3).
+    #[error("the record names no assignment")]
+    NoAssignments,
     /// An assignment does not decode, or does not verify for the reader.
     #[error("assignment: {0}")]
     Assignment(HostAssignmentError),
     /// `route_field` is not a `NodeAddress`.
     #[error("route: {0}")]
     Route(NodeAddressError),
-    /// More than [`MAX_OPERATORS`] record signatures.
+    /// More than [`MAX_OPERATORS`](super::genesis::MAX_OPERATORS) record signatures.
     #[error("{0} record signatures exceed MAX_OPERATORS")]
     TooManySignatures(u32),
     /// A record signature's operator sorts before the one ahead of it.
@@ -159,7 +163,7 @@ pub struct AddressRecordConfig {
 struct Fields {
     genesis_hash: [u8; 32],
     sequence: u64,
-    assignments: Vec<HostAssignment>,
+    assignments: AssignmentList,
     route: NodeAddress,
     route_field: Vec<u8>,
     digest: [u8; 32],
@@ -174,7 +178,7 @@ impl Fields {
     fn new(
         genesis_hash: [u8; 32],
         sequence: u64,
-        assignments: Vec<HostAssignment>,
+        assignments: AssignmentList,
         route: NodeAddress,
         route_field: Vec<u8>,
     ) -> Self {
@@ -182,8 +186,8 @@ impl Fields {
         hasher.update(ADDRESS_TAG);
         hasher.update(genesis_hash);
         hasher.update(sequence.to_be_bytes());
-        hasher.update(count(assignments.len()));
-        for assignment in &assignments {
+        hasher.update(count(assignments.as_slice().len()));
+        for assignment in assignments.as_slice() {
             hasher.update(assignment.assignment_digest(&genesis_hash));
         }
         hasher.update(count(route_field.len()));
@@ -201,8 +205,7 @@ impl Fields {
     fn encode(&self, sigs: impl ExactSizeIterator<Item = [u8; RECORD_SIG_LEN]>) -> Vec<u8> {
         let mut out = Vec::with_capacity(
             32 + 8
-                + 4
-                + self.assignments.len() * HOST_ASSIGNMENT_LEN
+                + self.assignments.encoded_len()
                 + 4
                 + self.route_field.len()
                 + 4
@@ -210,10 +213,7 @@ impl Fields {
         );
         out.extend_from_slice(&self.genesis_hash);
         out.extend_from_slice(&self.sequence.to_be_bytes());
-        out.extend_from_slice(&count(self.assignments.len()));
-        for assignment in &self.assignments {
-            out.extend_from_slice(&assignment.encode());
-        }
+        self.assignments.write(&mut out);
         out.extend_from_slice(&count(self.route_field.len()));
         out.extend_from_slice(&self.route_field);
         write_record_sigs(&mut out, sigs);
@@ -239,33 +239,23 @@ impl AddressRecord {
     ///
     /// # Errors
     ///
+    /// [`AddressRecordError::NoAssignments`] for no assignment,
     /// [`AddressRecordError::TooManyAssignments`] for more than
-    /// [`MAX_OPERATORS`] assignments,
+    /// [`MAX_OPERATORS`](super::genesis::MAX_OPERATORS) assignments,
     /// [`AddressRecordError::DuplicateAssignmentOperator`] for two
     /// assignments of one operator, and [`AddressRecordError::Route`] for a
     /// route whose URL exceeds a `BE32` length.
     pub fn new(mut config: AddressRecordConfig) -> Result<Self, AddressRecordError> {
-        if config.assignments.len() > MAX_OPERATORS {
-            return Err(AddressRecordError::TooManyAssignments(
-                u32::try_from(config.assignments.len()).unwrap_or(u32::MAX),
-            ));
-        }
         config
             .assignments
             .sort_by(|a, b| a.operator.as_bytes().cmp(b.operator.as_bytes()));
-        if config
-            .assignments
-            .windows(2)
-            .any(|pair| pair[0].operator == pair[1].operator)
-        {
-            return Err(AddressRecordError::DuplicateAssignmentOperator);
-        }
+        let assignments = AssignmentList::new(config.assignments).map_err(assignment_error)?;
         let route_field = config.route.to_bytes().map_err(AddressRecordError::Route)?;
         Ok(Self {
             fields: Fields::new(
                 config.genesis_hash,
                 config.sequence,
-                config.assignments,
+                assignments,
                 config.route,
                 route_field,
             ),
@@ -287,7 +277,7 @@ impl AddressRecord {
 
     /// Adds `sig` in its place in ascending byte order of operators. Each
     /// signature then names a distinct operator a carried assignment
-    /// names, so a record holds at most [`MAX_OPERATORS`] signatures.
+    /// names, so a record holds at most [`MAX_OPERATORS`](super::genesis::MAX_OPERATORS) signatures.
     ///
     /// # Errors
     ///
@@ -301,7 +291,7 @@ impl AddressRecord {
         if *sig.record_digest() != self.fields.digest {
             return Err(AddressRecordError::SignatureForOtherRecord);
         }
-        if !self.fields.assignments.iter().any(|assignment| {
+        if !self.fields.assignments.as_slice().iter().any(|assignment| {
             assignment.operator == *sig.operator() && assignment.host_key == *sig.host_key()
         }) {
             return Err(AddressRecordError::SignerNotCarried);
@@ -332,7 +322,7 @@ impl SignedRecord for AddressRecord {
     }
 
     fn signer_rule(&self) -> SignerRule<'_> {
-        SignerRule::Carried(&self.fields.assignments)
+        SignerRule::Carried(self.fields.assignments.as_slice())
     }
 
     fn record_digest(&self) -> [u8; 32] {
@@ -364,19 +354,39 @@ const fn list_error(e: RecordSigListError) -> AddressRecordError {
     }
 }
 
+/// Maps an assignment-list error into the address record's own.
+const fn assignment_error(e: AssignmentListError) -> AddressRecordError {
+    match e {
+        AssignmentListError::Empty => AddressRecordError::NoAssignments,
+        AssignmentListError::TooMany(m) => AddressRecordError::TooManyAssignments(m),
+        AssignmentListError::Order => AddressRecordError::AssignmentOrder,
+        AssignmentListError::DuplicateOperator => AddressRecordError::DuplicateAssignmentOperator,
+        AssignmentListError::Truncated(AssignmentListField::Count) => {
+            AddressRecordError::Truncated(AddressField::AssignmentCount)
+        }
+        AssignmentListError::Truncated(AssignmentListField::Assignment) => {
+            AddressRecordError::Truncated(AddressField::Assignment)
+        }
+        AssignmentListError::TrailingBytes(n) => AddressRecordError::TrailingBytes(n),
+        AssignmentListError::Assignment(e) => AddressRecordError::Assignment(e),
+    }
+}
+
 impl ReceivedAddressRecord {
     /// Reads an address record. Every count and length is compared with
     /// the bytes left before any read or allocation sized from it: `m`
-    /// against [`MAX_OPERATORS`] before any assignment byte,
+    /// against [`MAX_OPERATORS`](super::genesis::MAX_OPERATORS) before any assignment byte,
     /// `len(route_field)` against the bytes left, and `k` against
-    /// [`MAX_OPERATORS`] before any signature byte. `route_field` decodes
+    /// [`MAX_OPERATORS`](super::genesis::MAX_OPERATORS) before any signature byte. `route_field` decodes
     /// as exactly one `NodeAddress`, and no byte follows the last
     /// signature, so `encode` returns the bytes read.
     ///
     /// # Errors
     ///
     /// [`AddressRecordError::Truncated`] naming the field the bytes end in;
-    /// [`AddressRecordError::TooManyAssignments`];
+    /// [`AddressRecordError::NoAssignments`] for `m` of 0 and
+    /// [`AddressRecordError::TooManyAssignments`], each before any
+    /// assignment byte;
     /// [`AddressRecordError::Assignment`];
     /// [`AddressRecordError::AssignmentOrder`] and
     /// [`AddressRecordError::DuplicateAssignmentOperator`] for assignments
@@ -395,29 +405,7 @@ impl ReceivedAddressRecord {
         let sequence = reader
             .be64()
             .ok_or(AddressRecordError::Truncated(AddressField::Sequence))?;
-        let m = reader
-            .be32()
-            .ok_or(AddressRecordError::Truncated(AddressField::AssignmentCount))?;
-        if !usize::try_from(m).is_ok_and(|m| m <= MAX_OPERATORS) {
-            return Err(AddressRecordError::TooManyAssignments(m));
-        }
-        let mut assignments: Vec<HostAssignment> = Vec::new();
-        for _ in 0..m {
-            let raw = reader
-                .take(HOST_ASSIGNMENT_LEN)
-                .ok_or(AddressRecordError::Truncated(AddressField::Assignment))?;
-            let assignment = HostAssignment::decode(raw).map_err(AddressRecordError::Assignment)?;
-            if let Some(last) = assignments.last() {
-                match last.operator.as_bytes().cmp(assignment.operator.as_bytes()) {
-                    std::cmp::Ordering::Less => {}
-                    std::cmp::Ordering::Equal => {
-                        return Err(AddressRecordError::DuplicateAssignmentOperator);
-                    }
-                    std::cmp::Ordering::Greater => return Err(AddressRecordError::AssignmentOrder),
-                }
-            }
-            assignments.push(assignment);
-        }
+        let assignments = AssignmentList::read(&mut reader).map_err(assignment_error)?;
         let len = reader
             .be32()
             .ok_or(AddressRecordError::Truncated(AddressField::RouteLength))?;
@@ -454,7 +442,7 @@ impl ReceivedAddressRecord {
     /// The carried host assignments, in the record's order.
     #[must_use]
     pub fn assignments(&self) -> &[HostAssignment] {
-        &self.fields.assignments
+        self.fields.assignments.as_slice()
     }
 
     /// Where members reach the running context.
@@ -491,7 +479,7 @@ impl SignedRecord for ReceivedAddressRecord {
     }
 
     fn signer_rule(&self) -> SignerRule<'_> {
-        SignerRule::Carried(&self.fields.assignments)
+        SignerRule::Carried(self.fields.assignments.as_slice())
     }
 
     fn record_digest(&self) -> [u8; 32] {
