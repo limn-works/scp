@@ -46,8 +46,9 @@ command can name them (cargo accepts `--features dep/feature` only for a depende
 selected package). The check prints each such difference and does not fail on it: the
 package's own tests run in the shard that selects it, with its canonical features.
 
-Job rust-test-prose runs a few test targets of packages the shards select, for pull
-requests that edit only prose those targets read. Each of its commands takes the shard
+Jobs rust-test-prose-testing and rust-test-prose-protocol run a few test targets of packages
+the shards select, for pull requests that edit only prose those targets read. Each of their
+commands takes the shard
 form plus target selectors (`--lib`, `--test <name>`), and the check fails when one takes
 any other argument, names a `--test` target with more than one `-p`, names a target the
 package lacks, or resolves a selected package to features other than the canonical
@@ -88,7 +89,7 @@ def load_yaml(source: object) -> object:
 
 
 JOB = "rust-test"
-READER_JOB = "rust-test-prose"
+READER_JOBS = ("rust-test-prose-testing", "rust-test-prose-protocol")
 AXIS = "leg"
 WORKFLOW = Path(".github/workflows/ci.yml")
 TARGET = "x86_64-unknown-linux-gnu"
@@ -173,7 +174,7 @@ def parse_targeted(
             index += 2
         elif targets_allowed:
             raise CheckError(
-                f"`{line}` passes `{token}`; a {READER_JOB} command takes only `-p <package>`, "
+                f"`{line}` passes `{token}`; a command of {' or '.join(READER_JOBS)} takes only `-p <package>`, "
                 f"one `--features <list>`, `--lib` and `--test <name>`"
             )
         else:
@@ -196,19 +197,22 @@ def parse_targeted(
 def read_reader_commands(
     document: dict,
 ) -> list[tuple[list[str], list[str], list[str]]]:
-    """Return (packages, features, targets) of each test command job rust-test-prose runs."""
-    job = (document.get("jobs") or {}).get(READER_JOB)
-    if not isinstance(job, dict):
-        return []
+    """Return (packages, features, targets) of each test command the READER_JOBS run."""
     commands = []
-    for step in job.get("steps") or []:
-        if not isinstance(step, dict) or "run" not in step:
-            continue
-        for line in logical_lines(str(step["run"])):
-            if line.startswith(("cargo nextest", "cargo test")):
-                commands.append(parse_targeted(line))
-    if not commands:
-        raise CheckError(f"job {READER_JOB} runs no test command")
+    for name in READER_JOBS:
+        job = (document.get("jobs") or {}).get(name)
+        if not isinstance(job, dict):
+            raise CheckError(f"the workflow declares no job {name}")
+        found = []
+        for step in job.get("steps") or []:
+            if not isinstance(step, dict) or "run" not in step:
+                continue
+            for line in logical_lines(str(step["run"])):
+                if line.startswith(("cargo nextest", "cargo test")):
+                    found.append(parse_targeted(line))
+        if not found:
+            raise CheckError(f"job {name} runs no test command")
+        commands += found
     return commands
 
 
@@ -216,13 +220,13 @@ def target_failures(
     members: dict[str, list[str]],
     commands: list[tuple[list[str], list[str], list[str]]],
 ) -> list[str]:
-    """Each rust-test-prose target its selected packages do not define."""
+    """Each target of a READER_JOBS command its selected packages do not define."""
     failures = []
     for packages, _, targets in commands:
         for package in packages:
             if package not in members:
                 failures.append(
-                    f"{READER_JOB} names {package}, which is not a workspace member"
+                    f"a prose reader command names {package}, which is not a workspace member"
                 )
                 continue
             for target in targets:
@@ -234,7 +238,7 @@ def target_failures(
                 )
                 if not present:
                     failures.append(
-                        f"{READER_JOB}: package {package} has no target {target}"
+                        f"prose reader command: package {package} has no target {target}"
                     )
     return failures
 
@@ -514,7 +518,7 @@ def check(workflow: Path) -> int:
         return 1
     for packages, features, _ in readers:
         graph, error = resolve(selection_args(packages), features)
-        label = f"{READER_JOB} -p {' -p '.join(packages)}"
+        label = f"prose reader command -p {' -p '.join(packages)}"
         if graph is None:
             failures.append(f"{label}: cargo tree rejected the command:\n{error}")
             continue
@@ -541,7 +545,7 @@ def check(workflow: Path) -> int:
         return 1
     print(
         f"check-test-shard-features: {len(shards)} shards cover every workspace member once, "
-        f"each selected package of every shard and of {len(readers)} {READER_JOB} command(s) "
+        f"each selected package of every shard and of {len(readers)} prose reader command(s) "
         f"resolves to its canonical features, and the default nextest "
         + (
             f"filter leaves out exactly {', '.join(sorted(f'{p}::{b}' for p, b in UNRUN_BINARIES))}"
@@ -861,34 +865,44 @@ def self_test() -> int:
     reader = load_yaml(
         SELF_TEST_WORKFLOW
         + f"""
-  {READER_JOB}:
+  {READER_JOBS[0]}:
     steps:
-      - run: |
-          cargo nextest run --no-tests=fail -p b --features a/x --test it
-          cargo nextest run --no-tests=fail -p a -p c --lib
+      - run: cargo nextest run --no-tests=fail -p b --features a/x --test it
+  {READER_JOBS[1]}:
+    steps:
+      - run: cargo nextest run --no-tests=fail -p a -p c --lib
 """
     )
     readers = read_reader_commands(reader)
     expect(
-        f"reads each {READER_JOB} command with its targets",
+        "reads each prose reader command with its targets",
         readers == [(["b"], ["a/x"], ["test:it"]), (["a", "c"], [], ["lib"])],
         readers,
     )
     expect(
-        f"{READER_JOB} targets every package defines pass",
+        "prose reader targets every package defines pass",
         not target_failures(members, readers),
     )
     found = target_failures(members, [(["c"], [], ["test:it"]), (["d"], [], ["lib"])])
     expect(
-        f"a {READER_JOB} target the package lacks, and a non-member, are reported",
+        "a prose reader target the package lacks, and a non-member, are reported",
         any("c has no target test:it" in f for f in found)
         and any("names d" in f for f in found),
         found,
     )
-    expect(
-        f"a workflow without {READER_JOB} has no reader commands",
-        read_reader_commands(base) == [],
-    )
+    for name in READER_JOBS:
+        without = {"jobs": {k: v for k, v in reader["jobs"].items() if k != name}}
+        silent = {"jobs": {**reader["jobs"], name: {"steps": [{"run": "true"}]}}}
+        for label, document, needle in (
+            ("no", without, f"no job {name}"),
+            ("a silent", silent, f"job {name} runs no test command"),
+        ):
+            try:
+                read_reader_commands(document)
+                refused = "accepted"
+            except CheckError as error:
+                refused = str(error)
+            expect(f"a workflow with {label} {name} is refused", needle in refused, refused)
     for label, run, needle in (
         (
             "a filter expression",
@@ -917,7 +931,7 @@ def self_test() -> int:
         except CheckError as error:
             refused = str(error)
         expect(
-            f"a {READER_JOB} command with {label} is refused",
+            f"a prose reader command with {label} is refused",
             needle in refused,
             refused,
         )

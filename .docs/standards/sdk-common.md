@@ -838,7 +838,7 @@ SDK CI follows the same three-tier structure as the Rust core. See `specs/16-tes
 
 ### Tier 1 — PR Checks
 
-Every push to a PR branch. Target: < 3 minutes. Must pass before review.
+Every push to a PR branch. Target: at most 2 minutes 30 seconds. Must pass before review.
 
 | Check | All SDKs |
 |-------|----------|

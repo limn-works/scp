@@ -100,7 +100,7 @@ jobs:
           cargo nextest run --no-run -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth
           cargo nextest run --no-run -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-kel -p scp-dht -p scp-identity -p scp-event-log -p scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,scp-sqlite-pools/testing
           cargo nextest run --no-run -p scp-transport -p scp-mcp -p scp-media -p scp-node -p scp-relay --features serde_json/unbounded_depth,rustix/net,scp-testing/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-node/allow_unencrypted_storage,scp-node/testing
-      # fail-closed-pre-rotation and rust-test-prose.
+      # fail-closed-pre-rotation and the two rust-test-prose jobs.
       - name: Compile the fail-closed and prose-reading test targets
         if: steps.cache.outputs.cache-hit != 'true'
         run: |

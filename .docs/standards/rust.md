@@ -528,7 +528,7 @@ Tests are organized into three tiers. See `specs/16-test-infrastructure.md` §16
 
 ### Tier 1 — PR Checks
 
-Every push to a PR branch. Target: < 3 minutes.
+Every push to a PR branch. Target: at most 2 minutes 30 seconds.
 
 | Job | Runs on | Command |
 |-----|---------|---------|

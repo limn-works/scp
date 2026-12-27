@@ -877,7 +877,8 @@ RUST_ONLY = {
     "swift": "false",
     "fuzz": "false",
     "code": "true",
-    "rust-prose": "false",
+    "rust-prose-testing": "false",
+    "rust-prose-protocol": "false",
     "native-c": "false",
     "sqlite-exit": "false",
     "toolchain": "false",
@@ -1008,7 +1009,8 @@ NOT_ON_PUSH_FILTER_JOBS = (
     "rust-test-macos",
     "rust-test-napi-production",
     "rust-test-optional-features",
-    "rust-test-prose",
+    "rust-test-prose-protocol",
+    "rust-test-prose-testing",
     "scaffold-typescript-web-check",
     "shipped-feature-graph",
     "sqlite-exit-windows",
@@ -1071,8 +1073,10 @@ RUST_ONLY_RUNS = {
     "rust-fmt": True,
     "rust-test": True,
     # rust-test runs its targets on every change `rust` selects, so it runs on a
-    # `rust-prose` change `rust` leaves out, and on a `toolchain` change.
-    "rust-test-prose": False,
+    # `rust-prose-testing` or `rust-prose-protocol` change `rust` leaves out, and on a
+    # `toolchain` change.
+    "rust-test-prose-protocol": False,
+    "rust-test-prose-testing": False,
     "rust-test-optional-features": True,
     "rust-test-macos": True,
     "rust-shipped-napi-addon": True,
@@ -1164,16 +1168,17 @@ FUZZ_ONLY_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys
     ("fuzz-build", "rust-deny-fuzz"), True
 )
 # A change confined to prose that only Rust test code reads, such as an ADR edit:
-# no filter but `rust-prose` lists it, and it is prose, so `code` is false too.
-RUST_PROSE_ONLY = DOCS_ONLY | {"rust-prose": "true"}
-RUST_PROSE_ONLY_RUNS = DOCS_ONLY_RUNS | {"rust-test-prose": True}
-# A change to Rust code and to prose its tests read: rust-test runs every target
-# rust-test-prose would, so dropping the `rust` clause from that job's `if:` changes
-# this scenario's answer.
-RUST_AND_PROSE = RUST_ONLY | {"rust-prose": "true"}
+# no filter but one `rust-prose-*` lists it, and it is prose, so `code` is false too.
+# Each output starts its own job and not the other.
+RUST_PROSE_ONLY = {kind: DOCS_ONLY | {f"rust-prose-{kind}": "true"} for kind in ("testing", "protocol")}
+RUST_PROSE_ONLY_RUNS = {kind: DOCS_ONLY_RUNS | {f"rust-test-prose-{kind}": True} for kind in RUST_PROSE_ONLY}
+# A change to Rust code and to prose its tests read: rust-test runs every target the
+# rust-test-prose jobs would, so dropping the `rust` clause from either job's `if:`
+# changes this scenario's answer.
+RUST_AND_PROSE = RUST_ONLY | {"rust-prose-testing": "true", "rust-prose-protocol": "true"}
 # A change to a file that decides how every lane compiles, such as ci.yml: `changes`
-# ORs the `toolchain` filter into every output, so every job runs, rust-test-prose
-# included, and dropping that job's `toolchain` clause changes this scenario's answer.
+# ORs the `toolchain` filter into every output, so every job runs, both rust-test-prose
+# jobs included, and dropping either job's `toolchain` clause changes this scenario's answer.
 TOOLCHAIN = dict.fromkeys(RUST_ONLY, "true")
 TOOLCHAIN_RUNS = dict.fromkeys(RUST_ONLY_RUNS, True)
 # A change whose only effect on the filters is the `native-c` output, so dropping
@@ -1253,12 +1258,13 @@ SCENARIOS = {
     )
     for event in ("pull_request", "merge_group", "push")
 } | {
-    f"rust-prose-only, {event}": Scenario(
-        name=f"rust-prose-only, {event}",
-        filters=RUST_PROSE_ONLY,
+    f"rust-prose-{kind}-only, {event}": Scenario(
+        name=f"rust-prose-{kind}-only, {event}",
+        filters=RUST_PROSE_ONLY[kind],
         event=event,
-        runs=on_event(RUST_PROSE_ONLY_RUNS, event),
+        runs=on_event(RUST_PROSE_ONLY_RUNS[kind], event),
     )
+    for kind in RUST_PROSE_ONLY
     for event in ("pull_request", "merge_group", "push")
 } | {
     f"rust-and-prose, {event}": Scenario(
@@ -11754,17 +11760,20 @@ def crate_sources(paths: list[str]) -> dict[str, str]:
 
 
 def rust_test_inputs_unselected(doc: dict, paths: list[str], reads: set[str]) -> list[str]:
-    """Return each tracked rust-test input neither `rust` nor `rust-prose` selects and no step mirrors.
+    """Return each tracked rust-test input neither `rust` nor a `rust-prose-*` output selects and no step mirrors.
 
-    A read only `rust-prose` selects is routed to job rust-test-prose, and
+    A read only a `rust-prose-*` output selects is routed to that output's job, and
     check_rust_prose_readers requires that job to run every test target that reads it.
     """
     patterns = output_patterns(doc, "rust")
     if isinstance(patterns, str):
         return [patterns]
-    prose = output_patterns(doc, RUST_PROSE_OUTPUT)
-    if isinstance(prose, str):
-        return [prose]
+    prose: set[str] = set()
+    for output in RUST_PROSE_JOBS:
+        listed = output_patterns(doc, output)
+        if isinstance(listed, str):
+            return [listed]
+        prose |= listed
     under = tuple(entry for entry in reads if entry.endswith("/"))
     inputs = [path for path in paths if path in reads or path.startswith(under)]
     return [
@@ -11774,22 +11783,24 @@ def rust_test_inputs_unselected(doc: dict, paths: list[str], reads: set[str]) ->
     ]
 
 
-# CRITERION for check_rust_prose_readers: a pull request that edits only files the
-# `rust-prose` output selects and `rust` does not runs job rust-test-prose and none of
-# the `rust` lanes, so every test that reads such a file must be one rust-test-prose
-# runs, and the file must change no shipped code. A `crates/` source that reads one
+# CRITERION for check_rust_prose_readers, applied to each RUST_PROSE_JOBS pair: a pull
+# request that edits only files the output selects and `rust` does not runs the output's
+# job and none of the `rust` lanes, so every test that reads such a file must be one that
+# job runs, and the file must change no shipped code. A `crates/` source that reads one
 # (rust_test_reads, per source) is therefore either a test target's root, named by a
 # `[[test]]` path or auto-discovered as `tests/<name>.rs` or `tests/<name>/main.rs`,
 # or a library source under `src/` whose every such read sits inside a
 # `#[cfg(test)] mod` block that opens and closes at column 0, which rustfmt guarantees
 # for a top-level module. Any other reader, a submodule of a test target among them,
 # is reported. The (package, target) pairs these sources compile into must equal the
-# pairs rust-test-prose's commands select, so the job runs no target that reads none
+# pairs the job's commands select, so the job runs no target that reads none
 # of them. Non-Rust readers need no rule here: check_binding_test_reads and
 # check_script_reads require each reading job's outputs to select what it reads, and
-# no output but `rust-prose` selects these files.
-RUST_PROSE_OUTPUT = "rust-prose"
-RUST_PROSE_JOB = "rust-test-prose"
+# no output but the `rust-prose-*` ones selects these files.
+RUST_PROSE_JOBS = {
+    "rust-prose-testing": "rust-test-prose-testing",
+    "rust-prose-protocol": "rust-test-prose-protocol",
+}
 RUST_CFG_TEST_MOD = re.compile(r"(?m)^#\[cfg\(test\)\]\n(?:#\[[^\n]*\]\n)*(?:pub(?:\([^)]*\))? )?mod \w+ \{\n")
 
 
@@ -11870,10 +11881,10 @@ def rust_prose_reader_targets(
     return targets, found
 
 
-def rust_prose_job_targets(doc: dict) -> set[tuple[str, str]]:
-    """The (package, target) pairs the `cargo nextest run` commands of job rust-test-prose select."""
+def rust_prose_job_targets(doc: dict, job: str) -> set[tuple[str, str]]:
+    """The (package, target) pairs the `cargo nextest run` commands of `job` select."""
     selected: set[tuple[str, str]] = set()
-    for step in (doc["jobs"].get(RUST_PROSE_JOB) or {}).get("steps") or []:
+    for step in (doc["jobs"].get(job) or {}).get("steps") or []:
         for line in str(step.get("run") or "").splitlines():
             tokens = shlex.split(line.strip())
             if tokens[:3] != ["cargo", "nextest", "run"]:
@@ -11886,10 +11897,10 @@ def rust_prose_job_targets(doc: dict) -> set[tuple[str, str]]:
     return selected
 
 
-def rust_prose_routed(doc: dict, paths: list[str]) -> set[str] | str:
-    """Each tracked path the `rust-prose` output selects and `rust` does not."""
+def rust_prose_routed(doc: dict, paths: list[str], output: str) -> set[str] | str:
+    """Each tracked path the `rust-prose-*` output `output` selects and `rust` does not."""
     rust = output_patterns(doc, "rust")
-    prose = output_patterns(doc, RUST_PROSE_OUTPUT)
+    prose = output_patterns(doc, output)
     for patterns in (rust, prose):
         if isinstance(patterns, str):
             return patterns
@@ -11897,30 +11908,45 @@ def rust_prose_routed(doc: dict, paths: list[str]) -> set[str] | str:
 
 
 def check_rust_prose_readers(doc: dict, paths: list[str], sources: dict[str, str]) -> None:
-    routed = rust_prose_routed(doc, paths)
-    check("ci.yml: `changes` publishes the `rust-prose` output", not isinstance(routed, str), f"{routed}")
-    if isinstance(routed, str):
-        return
+    expected = {
+        "rust-prose-testing": {("scp-testing", "test:ffi_conformance"), ("scp-testing", "test:trust")},
+        "rust-prose-protocol": {
+            ("scp-protocol", "lib"),
+            ("scp-event-log", "lib"),
+            ("scp-event-log", "test:test_vectors"),
+        },
+    }
+    files: dict[str, set[str]] = {}
+    for output, name in RUST_PROSE_JOBS.items():
+        listed = rust_prose_routed(doc, paths, output)
+        check(f"ci.yml: `changes` publishes the `{output}` output", not isinstance(listed, str), f"{listed}")
+        if isinstance(listed, str):
+            return
+        files[output] = listed
+        check(
+            f"the `{output}` output selects only prose",
+            listed and all(is_prose(path) for path in listed),
+            f"{sorted(p for p in listed if not is_prose(p))[:10]}",
+        )
+        derived, found = rust_prose_reader_targets(sources, paths, listed)
+        check(f"every Rust reader of `{output}` files is test code", not found, f"{found[:10]}")
+        runs = rust_prose_job_targets(doc, name)
+        check(
+            f"job {name} runs exactly the test targets that read `{output}` files",
+            bool(derived) and derived == runs,
+            f"derived {sorted(derived)}, job {sorted(runs)}",
+        )
+        for target in sorted(expected[output]):
+            check(f"the reader scan derives {target[0]} {target[1]} from `{output}`", target in derived)
+    # Must fail: a file listed under the output whose job does not run its readers.
+    moved, _ = rust_prose_reader_targets(sources, paths, files["rust-prose-testing"] | files["rust-prose-protocol"])
     check(
-        "the `rust-prose` output selects only prose",
-        routed and all(is_prose(path) for path in routed),
-        f"{sorted(p for p in routed if not is_prose(p))[:10]}",
+        "a `rust-prose-testing` filter that also lists the protocol prose derives targets its job does not run",
+        moved - rust_prose_job_targets(doc, "rust-test-prose-testing") == expected["rust-prose-protocol"],
+        f"{sorted(moved)}",
     )
-    derived, found = rust_prose_reader_targets(sources, paths, routed)
-    check("every Rust reader of `rust-prose` files is test code", not found, f"{found[:10]}")
-    job = rust_prose_job_targets(doc)
-    check(
-        "job rust-test-prose runs exactly the test targets that read `rust-prose` files",
-        bool(derived) and derived == job,
-        f"derived {sorted(derived)}, job {sorted(job)}",
-    )
-    for expected in (
-        ("scp-testing", "test:ffi_conformance"),
-        ("scp-testing", "test:trust"),
-        ("scp-protocol", "lib"),
-        ("scp-event-log", "lib"),
-    ):
-        check(f"the reader scan derives {expected[0]} {expected[1]}", expected in derived)
+    routed = files["rust-prose-testing"]
+    job = rust_prose_job_targets(doc, "rust-test-prose-testing")
     # Must fail: a library source that reads routed prose outside a test module, a
     # test-target submodule that reads it, and a new test root whose target the job
     # does not run. Must pass: the read inside a #[cfg(test)] module.
@@ -11955,12 +11981,12 @@ def check_rust_prose_readers(doc: dict, paths: list[str], sources: dict[str, str
         f"{targets}",
     )
     mutant = copy.deepcopy(doc)
-    for step in mutant["jobs"][RUST_PROSE_JOB]["steps"]:
+    for step in mutant["jobs"]["rust-test-prose-testing"]["steps"]:
         if "--test trust" in str(step.get("run") or ""):
             step["run"] = str(step["run"]).replace(" --test trust", "")
     check(
-        "a rust-test-prose job that drops `--test trust` no longer matches the derived targets",
-        rust_prose_job_targets(mutant) == job - {("scp-testing", "test:trust")},
+        "a rust-test-prose-testing job that drops `--test trust` no longer matches the derived targets",
+        rust_prose_job_targets(mutant, "rust-test-prose-testing") == job - {("scp-testing", "test:trust")},
     )
 
 
@@ -12121,10 +12147,10 @@ def check_every_path_routed(doc: dict) -> None:
     filters = load_yaml(step["with"]["filters"])
     dropped = (".docs/adrs/**", "bindings/python/scp_sdk/**")
     check(
-        f"filters rust-prose and rust list {dropped} for the mutant",
-        dropped[0] in filters[RUST_PROSE_OUTPUT] and dropped[1] in filters["rust"],
+        f"filters rust-prose-testing and rust list {dropped} for the mutant",
+        dropped[0] in filters["rust-prose-testing"] and dropped[1] in filters["rust"],
     )
-    filters[RUST_PROSE_OUTPUT] = [entry for entry in filters[RUST_PROSE_OUTPUT] if entry != dropped[0]]
+    filters["rust-prose-testing"] = [entry for entry in filters["rust-prose-testing"] if entry != dropped[0]]
     filters["rust"] = [entry for entry in filters["rust"] if entry != dropped[1]]
     step["with"]["filters"] = yaml.safe_dump(filters)
     unselected = rust_test_inputs_unselected(mutant, paths, reads)

@@ -27,7 +27,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
-TARGET_SECONDS = 180
+TARGET_SECONDS = 150
 REPOSITORY = "limn-works/scp"
 # A job every Rust change runs.
 RUST_JOB = "Rust / test (network)"
