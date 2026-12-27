@@ -14460,7 +14460,6 @@
         "crates/scp-client/src/client.rs",
         "crates/scp-did/src/node_url.rs",
         "crates/scp-client/src/lib.rs",
-        "crates/scp-client/src/error.rs",
         "crates/scp-client/Cargo.toml",
         "crates/scp-client/tests/node_list_refresh.rs",
         "crates/scp-protocol/src/node/mod.rs",
