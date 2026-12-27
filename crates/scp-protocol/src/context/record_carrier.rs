@@ -2726,15 +2726,13 @@ mod tests {
         Ok(())
     }
 
+    /// A record reassembled under founding evidence's `A` that is valid
+    /// observation evidence is refused with `OtherEvidenceTag`.
     #[test]
     fn finish_refuses_evidence_of_another_tag() -> TestResult {
         let head = tagged_head();
         let refs: Vec<&[u8]> = head.iter().map(Vec::as_slice).collect();
-        let mut observation = vec![0x03];
-        for field in [vec![0x65; MAX_RECORD_CHUNK_BYTES], b"item".to_vec()] {
-            observation.extend_from_slice(&u32::try_from(field.len())?.to_be_bytes());
-            observation.extend_from_slice(&field);
-        }
+        let observation = observation_of_len(MAX_RECORD_CHUNK_BYTES + 1)?.encode()?;
         assert_eq!(
             reassembled(&observation, &refs)?.finish(),
             Err(CarrierError::OtherEvidenceTag)
