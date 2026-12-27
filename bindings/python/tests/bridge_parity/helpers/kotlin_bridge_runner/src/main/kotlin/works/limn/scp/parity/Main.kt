@@ -655,6 +655,30 @@ private suspend fun opSignMessage(args: JsonObject): JsonObject =
         }
     }
 
+/**
+ * Replays the §5.4.2.1 parse fixture through the UniFFI scoped-capability
+ * check (`uniffi.scp.sandboxCheckCapability`): each input is both the one
+ * granted capability and the required one, so the check grants exactly when
+ * `Capability::new` parses the input. Mirrors
+ * `seed_operations.py::_py_outlet_capability_parse`.
+ */
+private fun opOutletCapabilityParse(args: JsonObject): JsonObject {
+    val inputs = args["inputs"] as? kotlinx.serialization.json.JsonArray
+        ?: throw IllegalArgumentException("outlet_capability_parse: args.inputs must be an array")
+    val verdicts = inputs.map { element ->
+        val value = (element as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?: throw IllegalArgumentException("outlet_capability_parse: every input must be a string")
+        val granted = uniffi.scp.sandboxCheckCapability(
+            grantedCapabilities = listOf(value),
+            requiredCapability = value
+        )
+        JsonPrimitive(if (granted) "accept" else "reject")
+    }
+    return buildJsonObject {
+        put("verdicts", kotlinx.serialization.json.JsonArray(verdicts))
+    }
+}
+
 private suspend fun dispatch(req: RawRequest): String {
     return try {
         val result = when (req.op) {
@@ -671,6 +695,7 @@ private suspend fun dispatch(req: RawRequest): String {
             "transport_status" -> opTransportStatus(req.args)
             "event_log_query_filtered" -> opEventLogQueryFiltered(req.args)
             "unregistered_did_rejected" -> opUnregisteredDidRejected(req.args)
+            "outlet_capability_parse" -> opOutletCapabilityParse(req.args)
             else -> return errResponse(
                 req.id,
                 type = "UnknownOp",

@@ -25,13 +25,15 @@ and emit identical canonical output. See `OpContext.attached_scp` for the
 full rationale. Non-context ops (identity_create, scpid_sign error paths,
 transport_status) need no supervisor and keep the bare `SCP({"type": "in_memory"})` constructor.
 
-Current op library: 12 ops. The first 5 are the MVP per ADR-046;
+Current op library: 14 ops (`SEED_OPS` below). The first 5 are the MVP per ADR-046;
 ops 6-10 cover outlet registration, UCAN mint/validate-error, transport
 status, and filtered event-log query; op 11 pins the
 unregistered-DID rejection code (SCP-IDENT-1001) across every bridge;
 the structured `ucan_evaluate` op pins the six-boolean
 `CapabilityValidation` return (no-throw partial-false path) across
-every bridge.
+every bridge; `outlet_capability_parse` replays the §5.4.2.1 parse
+fixture `tests/conformance/vectors/outlet_capability_parse.json` through
+every bridge's scoped-capability check.
 Crypto outputs compare byte-exactly: `identity_create_deterministic`
 pins DID + identity-key verifying bytes under a fixed seed, and
 `sign_message` pins the SCPID signature byte-exactly under the
@@ -86,6 +88,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .normalizer import FieldSpec, OpSchema
@@ -1171,6 +1174,65 @@ OP_UNREGISTERED_DID_REJECTED = OpSpec(
 
 
 # ---------------------------------------------------------------------------
+# op 12: outlet_capability_parse
+#
+# Every case of `tests/conformance/vectors/outlet_capability_parse.json`
+# (05-contexts.md §5.4.2.1, which requires bridge parsers to apply the stem
+# algorithm identically) runs through each bridge's scoped-capability check
+# with the case's string as both the one granted capability and the required
+# one: PyO3 `py_check_scoped_capability`, napi `checkScopedCapability`, UniFFI
+# `sandbox_check_capability` (Kotlin `sandboxCheckCapability`, Swift
+# `sandboxCheckCapability(grantedCapabilities:requiredCapability:)`). Each
+# check parses both strings with `Capability::new`, drops a granted string
+# that fails, and denies a required string that fails, so it grants exactly
+# when the string parses. A bridge returns "accept" or "reject" per case, in
+# fixture order, and both sides must also equal the fixture's verdicts.
+# ---------------------------------------------------------------------------
+
+
+_OUTLET_CAPABILITY_PARSE_FIXTURE = (
+    Path(__file__).resolve().parents[4] / "tests/conformance/vectors/outlet_capability_parse.json"
+)
+
+
+def _outlet_capability_parse_cases() -> list[dict[str, Any]]:
+    fixture = json.loads(_OUTLET_CAPABILITY_PARSE_FIXTURE.read_text(encoding="utf-8"))
+    cases = fixture["cases"]
+    verdicts = {case["verdict"] for case in cases}
+    if verdicts != {"accept", "reject"}:
+        raise AssertionError(
+            f"outlet_capability_parse.json must hold accept and reject cases, has {verdicts}"
+        )
+    return cases
+
+
+_OUTLET_CAPABILITY_PARSE_CASES = _outlet_capability_parse_cases()
+_OUTLET_CAPABILITY_PARSE_INPUTS = [case["input"] for case in _OUTLET_CAPABILITY_PARSE_CASES]
+
+
+def _py_outlet_capability_parse(ctx: OpContext) -> dict[str, Any]:
+    check = ctx.scp_core.py_check_scoped_capability
+    return {
+        "verdicts": [
+            "accept" if check([value], value) else "reject"
+            for value in _OUTLET_CAPABILITY_PARSE_INPUTS
+        ]
+    }
+
+
+OP_OUTLET_CAPABILITY_PARSE = OpSpec(
+    name="outlet_capability_parse",
+    py_call=_py_outlet_capability_parse,
+    node_call={
+        "op": "outlet_capability_parse",
+        "args": {"inputs": _OUTLET_CAPABILITY_PARSE_INPUTS},
+    },
+    schema=OpSchema(fields=(FieldSpec("verdicts", "exact"),)),
+    expected_values=(("verdicts", [case["verdict"] for case in _OUTLET_CAPABILITY_PARSE_CASES]),),
+)
+
+
+# ---------------------------------------------------------------------------
 # Why there is NO missing-signing-custody parity op here.
 #
 # The missing-signing-custody condition (a sign operation invoked for an
@@ -1206,4 +1268,5 @@ SEED_OPS: tuple[OpSpec, ...] = (
     OP_TRANSPORT_STATUS,
     OP_EVENT_LOG_FILTERED,
     OP_UNREGISTERED_DID_REJECTED,
+    OP_OUTLET_CAPABILITY_PARSE,
 )

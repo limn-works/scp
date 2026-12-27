@@ -7350,6 +7350,54 @@ mod tests {
         assert!(!ceiling.contains(&Capability::OutletQueryAll));
     }
 
+    /// The §5.4.2.1 parse fixture every bridge replays
+    /// (`tests/conformance/vectors/outlet_capability_parse.json`). This test
+    /// holds the fixture to the canonical parser; the bridge parity harness
+    /// (`bindings/python/tests/bridge_parity`) holds each bridge to the same
+    /// fixture.
+    const OUTLET_CAPABILITY_PARSE_FIXTURE: &str =
+        include_str!("../../../../tests/conformance/vectors/outlet_capability_parse.json");
+
+    #[test]
+    fn capability_parse_fixture_matches_the_canonical_parser() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(OUTLET_CAPABILITY_PARSE_FIXTURE).expect("fixture is JSON");
+        let cases = fixture["cases"]
+            .as_array()
+            .expect("fixture has a cases array");
+        assert!(
+            cases.iter().any(|c| c["verdict"] == "accept")
+                && cases.iter().any(|c| c["verdict"] == "reject"),
+            "the fixture holds both positive and negative cases"
+        );
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let input = case["input"].as_str().expect("case input");
+            let parsed = Capability::new(input);
+            match case["verdict"].as_str().expect("case verdict") {
+                "accept" => {
+                    let parsed = parsed.unwrap_or_else(|| panic!("{name}: {input:?} must parse"));
+                    assert_eq!(
+                        Some(parsed.to_string().as_str()),
+                        case["canonical"].as_str(),
+                        "{name}: canonical form"
+                    );
+                    // The bridges' scoped-capability check grants a holder of
+                    // exactly this string; the ceiling must admit its own entry.
+                    assert!(
+                        CapabilityCeiling::new([parsed.clone()]).contains(&parsed),
+                        "{name}: a ceiling of the parsed capability admits it"
+                    );
+                }
+                "reject" => {
+                    assert_eq!(parsed, None, "{name}: {input:?} must not parse");
+                    assert!(case["canonical"].is_null(), "{name}: no canonical form");
+                }
+                other => panic!("{name}: unknown verdict {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn out014_capability_uri_matches_rejects_cross_class() {
         // The UCAN-layer attenuation check (CapabilityUri::matches) MUST reject

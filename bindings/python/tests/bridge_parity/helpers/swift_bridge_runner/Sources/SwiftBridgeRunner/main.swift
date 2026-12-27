@@ -730,6 +730,33 @@ func opSignMessage(_ req: BridgeRequest) async throws -> [String: JSONValue] {
     ]
 }
 
+/// Replays the §5.4.2.1 parse fixture through the UniFFI scoped-capability
+/// check (`sandboxCheckCapability`): each input is both the one granted
+/// capability and the required one, so the check grants exactly when
+/// `Capability::new` parses the input. Mirrors
+/// `seed_operations.py::_py_outlet_capability_parse`.
+func opOutletCapabilityParse(_ req: BridgeRequest) throws -> [String: JSONValue] {
+    guard case let .array(inputs)? = req.args["inputs"] else {
+        throw NSError(
+            domain: "swift_bridge_runner",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "outlet_capability_parse: args.inputs must be an array"]
+        )
+    }
+    let verdicts: [JSONValue] = try inputs.map { element in
+        guard let value = element.stringValue else {
+            throw NSError(
+                domain: "swift_bridge_runner",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "outlet_capability_parse: every input must be a string"]
+            )
+        }
+        let granted = sandboxCheckCapability(grantedCapabilities: [value], requiredCapability: value)
+        return .string(granted ? "accept" : "reject")
+    }
+    return ["verdicts": .array(verdicts)]
+}
+
 func dispatch(_ req: BridgeRequest) async -> Any {
     do {
         let result: [String: JSONValue]
@@ -760,6 +787,8 @@ func dispatch(_ req: BridgeRequest) async -> Any {
             result = try await opEventLogQueryFiltered(req)
         case "unregistered_did_rejected":
             result = try await opUnregisteredDidRejected(req)
+        case "outlet_capability_parse":
+            result = try opOutletCapabilityParse(req)
         default:
             return ErrResponse(
                 id: req.id,

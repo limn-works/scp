@@ -351,6 +351,12 @@ async function dispatch(req: BridgeRequest): Promise<OkResponse | ErrResponse> {
           ok: true,
           result: await opUnregisteredDidRejected(req),
         };
+      case "outlet_capability_parse":
+        return {
+          id: req.id,
+          ok: true,
+          result: await opOutletCapabilityParse(req),
+        };
       default:
         return {
           id: req.id,
@@ -708,6 +714,26 @@ async function opUcanEvaluateStructured(
     nonce_valid: result.nonceValid,
     not_revoked: result.notRevoked,
     time_bounds_valid: result.timeBoundsValid,
+  };
+}
+
+// Replays the §5.4.2.1 parse fixture through the NAPI scoped-capability check
+// (`checkScopedCapability`, a free function on the addon): each input is both
+// the one granted capability and the required one, so the check grants exactly
+// when `Capability::new` parses the input. Mirrors
+// `seed_operations.py::_py_outlet_capability_parse`.
+async function opOutletCapabilityParse(
+  req: BridgeRequest,
+): Promise<Record<string, unknown>> {
+  requireNapi(req.bridgeMode);
+  const inputs = req.args.inputs;
+  if (!Array.isArray(inputs) || !inputs.every((value) => typeof value === "string")) {
+    throw new Error("outlet_capability_parse: args.inputs must be an array of strings");
+  }
+  const addon = await loadNapiAddon();
+  const check = addon.checkScopedCapability as (granted: string[], required: string) => boolean;
+  return {
+    verdicts: inputs.map((value: string) => (check([value], value) ? "accept" : "reject")),
   };
 }
 

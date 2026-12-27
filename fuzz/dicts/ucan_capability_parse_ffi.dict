@@ -1,0 +1,31 @@
+# Dictionary for fuzz_ucan_capability_parse_ffi: the outlet capability
+# stems of 05-contexts.md §5.4.2.1, their display aliases, and the stems
+# the parser hard-rejects.
+
+# Stems (wire form) and their display aliases
+"outlet_query:"
+"outlet_call:"
+"outlet:query:"
+"outlet:call:"
+
+# Hard-rejected stems
+"outlet:invoke:"
+"outlet_invoke:"
+"tool:invoke:"
+"tool_invoke:"
+
+# Suffix shapes: the wildcard, the separator a valid suffix never holds,
+# and the outlet-id alphabet
+"*"
+":"
+"-"
+"_"
+"abcdefghijklmnopqrstuvwxyz"
+"0123456789"
+"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+# Other capability names the parser recognizes
+"custom:"
+"messages:read"
+"outlet:register"
+"context_child:create"
