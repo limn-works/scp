@@ -293,8 +293,8 @@ check_one() {
   defined="$(printf '%s\n' "$defined" | grep -E "$SYMBOLS" || true)"
   if [[ -n "$bad" || -n "$undefined" || -n "$defined" ]]; then
     [[ -z "$bad" ]] || printf '%s\n' "$bad" | sed "s/^/    FAIL — a dependency outside the $platform list: /"
-    [[ -z "$undefined" ]] || printf '%s\n' "$undefined" | head -5 | sed 's/^/    FAIL — imports OpenSSL symbol: /'
-    [[ -z "$defined" ]] || printf '%s\n' "$defined" | head -5 | sed 's/^/    FAIL — defines OpenSSL symbol as global: /'
+    [[ -z "$undefined" ]] || printf '%s\n' "$undefined" | sed -n '1,5s/^/    FAIL — imports OpenSSL symbol: /p'
+    [[ -z "$defined" ]] || printf '%s\n' "$defined" | sed -n '1,5s/^/    FAIL — defines OpenSSL symbol as global: /p'
     return 1
   fi
   echo "    ok   — neither takes OpenSSL from nor offers OpenSSL to its process"

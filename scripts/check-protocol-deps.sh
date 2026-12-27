@@ -42,7 +42,7 @@ packages_from_other_sources() {
         [ -n "$line" ] || continue
         source=$(echo "$line" | sed -E 's/( \((\*|proc-macro)\))+$//' | sed -nE 's/^[^ ]+ [^ ]+ \((.*)\)$/\1/p')
         [ -n "$source" ] || continue
-        if ! printf '%s\n' "$2" | grep -Fxq -- "$source"; then
+        if ! grep -Fxq -- "$source" <<< "$2"; then
             echo "$line"
         fi
     done <<< "$1"

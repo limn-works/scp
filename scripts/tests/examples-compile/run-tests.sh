@@ -68,7 +68,7 @@ export CARGO_TARGET_DIR="$WORK/target"
 # Each fixture's toolchain file names the root file's channel alone: the components and
 # targets the root file lists would make rustup install them, in one attempt, on the first
 # cargo call in a fixture.
-PIN_CHANNEL=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$ROOT/rust-toolchain.toml" | head -n 1)
+PIN_CHANNEL=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$ROOT/rust-toolchain.toml" | sed -n 1p)
 [[ -n $PIN_CHANNEL ]] || { echo "ERROR: $ROOT/rust-toolchain.toml names no channel" >&2; exit 1; }
 
 # new_ws NAME [EXTRA_MANIFEST_LINES]: a workspace with one package `demo` and one example `good`.
@@ -99,7 +99,7 @@ add_member() {
 expect() {
     local out code=0
     out="$(bash "$2/scripts/check-examples-compile.sh" 2>&1)" || code=$?
-    if [ "$code" = "$3" ] && printf '%s\n' "$out" | grep -qF -- "$4"; then
+    if [ "$code" = "$3" ] && grep -qF -- "$4" <<< "$out"; then
         PASSED=$((PASSED + 1)); echo "ok   $1"
     else
         FAILED=$((FAILED + 1)); echo "FAIL $1: exit $code, want $3 with '$4'"; printf '%s\n' "$out" | tail -15

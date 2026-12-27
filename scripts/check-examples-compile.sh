@@ -271,7 +271,7 @@ while IFS=$'\t' read -r pkg pkgdir; do
     # (examples/support/mod.rs) is a helper module and is not expected to be a target.
     while IFS= read -r file; do
       [ -n "$file" ] || continue
-      printf '%s\n' "$SRCS" | grep -qxF -- "$file" && continue
+      grep -qxF -- "$file" <<< "$SRCS" && continue
       echo "FAIL: $pkg publishes '$file', which is no example target's source." >&2
       echo "      Nothing compiles it, in CI or for a consumer. Give it an [[example]]" >&2
       echo "      entry, drop 'autoexamples = false', or stop publishing the file." >&2

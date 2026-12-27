@@ -35,7 +35,7 @@ refuses() { # refuses <expected message> <publish arguments>...
   [ "$before" = "$after" ] && grep -qF -- "$message" "$WORK/log"
 }
 published() { git -C "$WORK/remote.git" show "$1"; }
-holds() { published "$1" | grep -qF -- "$2"; }
+holds() { published "$1" | grep -F -- "$2" >/dev/null; }
 no_file() { ! published "$1"; }
 
 git init -q --bare -b main "$WORK/remote.git"
