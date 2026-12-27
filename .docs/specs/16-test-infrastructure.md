@@ -1186,7 +1186,7 @@ macro_rules! key_custody_conformance {
                 // Attempt sign with a fabricated handle, verify error.
             }
 
-            // A key-event key (`KeyType::P256KeyEvent`, minted only by
+            // A key-event key (`KeyType::CompositeKeyEvent`, minted only by
             // `generate_key_event_keypair` in `KeyRole::Operational`) signs
             // only through `KeyEventSigner` over a `SigningChange`
             // (`09-security-model.md` §9.7.4.2 R10). Each case below runs on a
@@ -1217,31 +1217,31 @@ macro_rules! key_custody_conformance {
 
             #[tokio::test]
             async fn key_event_not_minted_by_generate_keypair() {
-                // `generate_keypair(KeyType::P256KeyEvent)` returns `WrongKeyType`.
+                // `generate_keypair(KeyType::CompositeKeyEvent)` returns `WrongKeyType`.
             }
 
             #[tokio::test]
             async fn identity_mint_never_key_event() {
                 // The custody record of a `generate_identity_keypair` handle has
-                // type `Ed25519`.
+                // type `CompositeSigning`.
             }
 
             #[tokio::test]
             async fn key_event_signs_change() {
                 // `sign_change` on a `SigningChange` over Vector 41's preimage
-                // returns a signature that `verify_prehash_strict` accepts over
-                // the change's digest under the handle's public key.
+                // returns a signature that the composite verifier accepts over
+                // the change's preimage under the handle's public key.
             }
 
             #[tokio::test]
             async fn signing_key_refuses_sign_change() {
-                // `sign_change` on a `P256Signing` handle returns `WrongKeyType`.
+                // `sign_change` on a `CompositeSigning` handle returns `WrongKeyType`.
             }
 
             #[tokio::test]
             async fn no_import_as_key_event() {
                 // Every import method the trait has returns a handle whose
-                // `KeyType` is not `P256KeyEvent`.
+                // `KeyType` is not `CompositeKeyEvent`.
             }
         }
     };
@@ -1272,15 +1272,15 @@ macro_rules! next_set_custody_conformance {
             use super::*;
 
             #[tokio::test]
-            async fn generate_then_reveal_gives_compressed_point() {
-                // `generate`, then `reveal_public_key` returns a 33-byte SEC1
-                // compressed point.
+            async fn generate_then_reveal_gives_public_key() {
+                // `generate`, then `reveal_public_key` returns the 48-byte
+                // SLH-DSA-SHA2-192s public key.
             }
 
             #[tokio::test]
             async fn sign_change_verifies() {
                 // `sign_change` on a `SigningChange` returns a signature that
-                // verifies over the change's digest under the revealed key.
+                // verifies over the change's preimage under the revealed key.
             }
 
             #[tokio::test]
@@ -1346,7 +1346,7 @@ macro_rules! next_set_custody_conformance {
                 // holds, returns a handle that differs from every handle the
                 // custody holds, the sealed key's included; `destroy` of a
                 // probe handle whose one `sign_probe` has returned succeeds,
-                // and the sealed key still reveals its point afterwards. On a
+                // and the sealed key still reveals its public key afterwards. On a
                 // custody that is not headless, `restore` returns
                 // `NextSetCustodyError::MethodNotOffered`
                 // (`09-security-model.md` §9.7.4.1 item 4, restore).
@@ -1358,7 +1358,7 @@ macro_rules! next_set_custody_conformance {
                 // `RestorePurpose::Probe` refuses `sign_change` with
                 // `KeyEventSignError::NotRestored` from the moment `restore`
                 // returns, answers one `sign_probe` whose signature verifies
-                // under the sealed key's point, and then refuses both
+                // under the sealed key's public key, and then refuses both
                 // signatures with `KeyEventSignError::NotRestored`. On a
                 // custody that is not headless, `restore` returns
                 // `NextSetCustodyError::MethodNotOffered`

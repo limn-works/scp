@@ -35,7 +35,7 @@ Each test specifies:
 | **Tier** | Core |
 | **Spec Sections** | §3.1, §3.2, `09-security-model.md` §9.7.4.2 R2, R13, definitions |
 | **Preconditions** | None. |
-| **Steps** | 1. Generate the root set's P-256 keypairs and the pre-rotation keypairs. 2. Compose the inception event under the preimage field order `09-security-model.md` §9.7.4.2's definitions fix, carrying the root set and its threshold, the first commitment list and next threshold, and the initial key state. 3. Sign it with a root signature verifying against the set it installs. 4. Compute the identifier as `SHA-256("SCP-KEL-ID-V1:" \|\| inception_signed_preimage)`. 5. Publish the key-event record frame at `SHA-256("scp:did:" \|\| identifier_bytes)`. |
+| **Steps** | 1. Generate the root set's composite keypairs and the pre-rotation keypairs. 2. Compose the inception event under the preimage field order `09-security-model.md` §9.7.4.2's definitions fix, carrying the root set and its threshold, the first commitment list and next threshold, and the initial key state. 3. Sign it with a root signature verifying against the set it installs. 4. Compute the identifier as `SHA-256("SCP-KEL-ID-V1:" \|\| inception_signed_preimage)`. 5. Publish the key-event record frame at `SHA-256("scp:did:" \|\| identifier_bytes)`. |
 | **Expected Outcome** | The identifier recomputes from the served inception event under R2. The derived key state names one `#active` key, no `Host` key, and no agent key. The identity resolves the moment its inception event is published. |
 
 ### CONF-002: Key-State Resolution and Self-Certification
@@ -57,7 +57,7 @@ Each test specifies:
 | **Tier** | Core |
 | **Spec Sections** | `03-identity.md` §3.2.1 case 1, §9.11, `09-security-model.md` §9.7.4.2 R3, R8 |
 | **Preconditions** | An identity with an established `#active` key. Existing messages signed with the old key. |
-| **Steps** | 1. Generate a new P-256 `#active` keypair. 2. Compose a `KeyState` carrying the new key `Current` in the `#active` role and the old key's `Superseded` drop entry. 3. Sign it with the standing root, publish the chain, and resolve the identity again. 4. Verify the old key reads `Superseded` and the fingerprint changed. |
+| **Steps** | 1. Generate a new composite `#active` keypair. 2. Compose a `KeyState` carrying the new key `Current` in the `#active` role and the old key's `Superseded` drop entry. 3. Sign it with the standing root, publish the chain, and resolve the identity again. 4. Verify the old key reads `Superseded` and the fingerprint changed. |
 | **Expected Outcome** | The derived key state lists the new key `Current`, and a replay reads the old key `Superseded` from that event's drop entry: a condition retires a key, not an absence. The key continuity fingerprint (§9.11) reflects the change. Messages signed with the old key still verify, because a content signature verifies against a retired key (§9.7.1). |
 
 ### CONF-004: An Identifier Whose Inception Names a Delegator Is Invalid
@@ -284,8 +284,8 @@ Each test specifies:
 | **Layer** | Trust |
 | **Tier** | Core |
 | **Spec Sections** | §7, §9.5 |
-| **Preconditions** | Issuer has P-256 keypair. |
-| **Steps** | 1. Construct UCAN token with: issuer, audience, capabilities, nonce, expiry. 2. Sign with ES256 — ECDSA on P-256 with SHA-256. 3. Verify signature. 4. Verify nonce freshness (within 5 min tolerance, §9.18.7). 5. Verify expiry < 24h (§9.18.7). |
+| **Preconditions** | Issuer has a composite keypair (`09-security-model.md` §9.5). |
+| **Steps** | 1. Construct UCAN token with: issuer, audience, capabilities, nonce, expiry. 2. Sign with `SCP-MLDSA87-ES384`, the composite of `09-security-model.md` §9.5. 3. Verify signature. 4. Verify nonce freshness (within 5 min tolerance, §9.18.7). 5. Verify expiry < 24h (§9.18.7). |
 | **Expected Outcome** | Token verifies. Nonce and expiry constraints pass. |
 
 ### CONF-024: UCAN Delegation Chain (A -> B -> C)

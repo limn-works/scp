@@ -24,7 +24,7 @@ Every establishment event commits to the digests of the next root keys before an
 
 **Readers report forks.** A node keeps every validly signed branch of a key-event log and signs nothing. A reader queries several nodes, adopts the branch the ranking puts first, and reports every other valid branch; no rule reads a report, so an identity is usable the moment it publishes its inception event (§9.7.4.3).
 
-**One ciphersuite, ECDSA on NIST P-256 with SHA-256**, no negotiation and no fallback (§9.5). Root custody defaults to a passkey, whose private key no code path exports, so the person manages no key material (§9.7.4.1 item 4).
+**One set of algorithms, each pairing a post-quantum algorithm with a classical one**, no negotiation and no fallback (§9.5). Signatures combine ML-DSA-87 with ECDSA on P-384, key agreement combines ML-KEM-1024 with ECDH on P-384, and recovery keys sign with SLH-DSA alone. By default a passkey unlocks the root key, so the person manages no key material beyond a second unlock method (§9.7.4.1).
 
 **Relays carry the log.** A resolver queries the identity's own relays and a fallback set from the community relay list, which the SDK fetches from a relay-list context its shipped pointer names, and every relay a first contact reads proves control of its declared operator identity (`.docs/specs/03-identity.md` §3.10.1, §3.10.4). Transport and service metadata live in a separately signed service record, so a relay-endpoint change appends no key event (§3.10.13).
 
@@ -72,7 +72,7 @@ Alice blocks Dave, she rotates her sender key and redistributes to everyone exce
 
 **Message lifecycle (14 security checkpoints):**
 plaintext → UCAN validation → sequence assignment → Merkle append →
-provenance tagging → inner envelope (ECDSA on P-256 sign) →
+provenance tagging → inner envelope (composite sign) →
 sender-side key encrypt (AES-256-GCM) → bucket padding →
 MLS encrypt → outer envelope (pseudonym routing, NO signature) →
 transport to 3+ relays
@@ -235,7 +235,7 @@ The vulnerability window from a key compromise is bounded: forward secrecy prote
 #### Key lifecycle
 
 ```
-Root set, Active Signing Key, Pre-Rotation Key (all P-256)
+Root set and Active Signing Key (ML-DSA-87 with P-384), Pre-Rotation Key (SLH-DSA)
 ├── The identity pillar above states each one's authority (§9.7.4.2 R1, R3, R5)
 ├── None of the three ever directly encrypts group content
 │
@@ -320,8 +320,8 @@ Plaintext
   ├─  4. Merkle event log append + proof computation
   ├─  5. Provenance metadata attached (for cross-context data)
   │
-  ├─  6. Inner envelope signed: ECDSA on P-256 over
-  │      SHA256(context_id ‖ sender_did ‖ epoch ‖ generation ‖
+  ├─  6. Inner envelope signed: ML-DSA-87 with ECDSA P-384 over
+  │      (context_id ‖ sender_did ‖ epoch ‖ generation ‖
   │             sequence ‖ timestamp ‖ payload_hash ‖ provenance_hash)
   │
   ├─  7. Sender-side key encrypt: AES-256-GCM with sender's key
@@ -343,7 +343,7 @@ Plaintext
   ═══════════════ NETWORK (relays see only opaque blobs) ═══════════════
 ```
 
-The two most critical checks are the P-256 inner signature and MLS membership_tag — two independent integrity checks (Active Signing Key and MLS epoch secrets), both inside encryption, both member-only verifiable. An attacker must compromise BOTH the identity key AND the MLS group state to forge a message.
+The two most critical checks are the inner composite signature and MLS membership_tag — two independent integrity checks (Active Signing Key and MLS epoch secrets), both inside encryption, both member-only verifiable. An attacker must compromise BOTH the identity key AND the MLS group state to forge a message.
 
 #### Three-layer replay prevention
 
@@ -361,7 +361,7 @@ Broadcast contexts encrypt content under per-author AES-256 broadcast keys inste
 |---|---|---|
 | Group encryption | MLS (one group) | None |
 | Content encryption | Per-sender AES-256-GCM + MLS | Per-author AES-256-GCM only |
-| Authentication | P-256 signature + MLS membership_tag | P-256 signature only |
+| Authentication | Composite signature + MLS membership_tag | Composite signature only |
 | Forward secrecy | MLS epoch ratchet | None (mitigated by epoch rotation on block) |
 | Routing ID | HKDF-derived pseudonym (private) | SHA-256(context_id) (public) |
 | Author identity | Inside encrypted payload (hidden) | Visible in BroadcastEnvelope |
@@ -380,7 +380,7 @@ pub struct BroadcastEnvelope {
     pub content_hash: [u8; 32],    // SHA-256 of plaintext
     pub content: Vec<u8>,          // AES-256-GCM encrypted
     pub provenance: Option<DataProvenance>,
-    pub signature: P256Signature,
+    pub signature: ScpSignature,
 }
 ```
 
@@ -421,7 +421,7 @@ Relays are explicitly untrusted:
 
 **CAN:** Read routing metadata (pseudonyms, TTLs, blob sizes). Drop messages (suppression). Delay messages. Replay messages. Equivocate (show different histories to different members). Correlate traffic timing. See broadcast author identifiers.
 
-**CANNOT:** Forge messages (requires P-256 key + MLS secrets). Decrypt content (requires MLS group key + sender-side key). Modify messages (inner signature + membership_tag fail). Inject members (requires HPKE Welcome to joiner's KeyPackage). Read broadcast content (requires author broadcast key).
+**CANNOT:** Forge messages (requires the sender's signing key + MLS secrets). Decrypt content (requires MLS group key + sender-side key). Modify messages (inner signature + membership_tag fail). Inject members (requires HPKE Welcome to joiner's KeyPackage). Read broadcast content (requires author broadcast key).
 
 Suppression is detected by sequence gap detection, heartbeat messages (60-second intervals in active contexts), and multi-relay cross-checking (publish to 3+ relays, compare delivery — inconsistency after 30s flags the relay).
 

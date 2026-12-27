@@ -106,9 +106,9 @@ Provenance Tagger: attach provenance metadata for cross-context data
     │
     ▼
 Inner Envelope Builder: sign inside encrypted payload
-    │  Sign: ECDSA on P-256 over SHA256(context_id || sender_did || epoch ||
+    │  Sign: ML-DSA-87 + ECDSA P-384 over (context_id || sender_did || epoch ||
     │         generation || sequence || timestamp || payload_hash)
-    │           🔒 P-256 inner signature — member-only verifiable (§9.8.1)
+    │           🔒 Composite inner signature — member-only verifiable (§9.8.1)
     │           🔒 Timestamp for replay bounds (§9.8.2)
     ▼
 Sender-Side Key Encrypt: AES-256-GCM with Alice's sender key (§9.16)
@@ -160,8 +160,8 @@ Bucket Unpad: strip padding to recover plaintext size
 Sender-Side Key Decrypt: AES-256-GCM with sender's cached key (§9.16)
     │
     ▼
-Inner Envelope Verify: verify P-256 signature over payload
-    │           🔒 P-256 inner signature — reject forged envelopes (§9.8.1)
+Inner Envelope Verify: verify composite signature over payload
+    │           🔒 Composite inner signature — reject forged envelopes (§9.8.1)
     ▼
 UCAN Validator: verify sender's capability token
     │           🔒 UCAN signature chain + nonce validation (§9.5)
@@ -175,9 +175,9 @@ Context Manager: deliver to context, check provenance
 SDK Public API: callback/stream delivers "hello" to Bob's app
 ```
 
-**Security checkpoint count:** 14 independent verification steps protect each message in Encrypted mode. The two most critical are P-256 inner signature and MLS membership_tag — two independent integrity checks (identity key and MLS epoch secrets), both inside encryption, both member-only verifiable. Relays see only opaque blobs and cannot verify, forge, or inspect any message content or metadata.
+**Security checkpoint count:** 14 independent verification steps protect each message in Encrypted mode. The two most critical are the inner composite signature and MLS membership_tag — two independent integrity checks (identity key and MLS epoch secrets), both inside encryption, both member-only verifiable. Relays see only opaque blobs and cannot verify, forge, or inspect any message content or metadata.
 
-**Broadcast mode (§5.14):** The message lifecycle differs — MLS Encrypt/Decrypt steps are replaced by per-author AES-256-GCM broadcast key encryption. There is no MLS membership_tag (authentication is signature-only via the P-256 signature). The routing_id is publicly derived as SHA-256(context_id) rather than HKDF-derived. Author identity is visible in the outer envelope (authors are public figures in broadcast contexts). See §5.14.5 for the BroadcastEnvelope format and send/receive paths.
+**Broadcast mode (§5.14):** The message lifecycle differs — MLS Encrypt/Decrypt steps are replaced by per-author AES-256-GCM broadcast key encryption. There is no MLS membership_tag (authentication is signature-only via the composite signature). The routing_id is publicly derived as SHA-256(context_id) rather than HKDF-derived. Author identity is visible in the outer envelope (authors are public figures in broadcast contexts). See §5.14.5 for the BroadcastEnvelope format and send/receive paths.
 
 ### 1.3 Data Flow: MCP Integration
 
@@ -299,7 +299,7 @@ scp/
 │   │
 │   ├── scp-clock/             # Clock port — wasm-safe capability leaf (Clock, SystemClock, TestClock)
 │   │
-│   ├── scp-crypto/            # P-256 primitives, ScpSigner, HKDF, pseudonym derivation, JOSE ES256 — wasm-safe capability leaf
+│   ├── scp-crypto/            # signature and KEM primitives, ScpSigner, HKDF, pseudonym derivation, UCAN and VAPID JOSE — wasm-safe capability leaf
 │   │
 │   ├── scp-did/               # Identity data model — wasm-safe (identifier, SigningKeyId, key state, attestation)
 │   │   ├── document.rs        # Retired document types; the key state replaces them
@@ -569,7 +569,7 @@ State:
 │  │   (for relay          │  │                      │            │
 │  │    consistency §9.9)  │  │ • create             │            │
 │  └──────────────────────┘  │ • parse              │            │
-│                             │ • sign (P-256 —    │            │
+│                             │ • sign (composite —│            │
 │                             │   binds all fields)  │            │
 │                             │ • verify_signature   │            │
 │                             └──────────────────────┘            │
@@ -695,9 +695,9 @@ Layer 0 ─ scp-alloc                 Wiping global allocator (09-security-model
            │                          no dependencies. Only the shipped binaries and cdylibs, and the
            │                          relay template and scaffold outside the workspace, depend on it.
            │  scp-clock               Clock port (wall-clock time). Wasm-safe leaf.
-           │  scp-crypto             P-256 primitives (verify, sign, ECDH, SEC1 encoding),
+           │  scp-crypto             signature and KEM primitives (09-security-model.md §9.5),
            │                          the ScpSigner trait, HKDF, pseudonym derivation and
-           │                          routing id, JOSE ES256, and CustodyFailure. Wasm-safe leaf.
+           │                          routing id, JOSE, and CustodyFailure. Wasm-safe leaf.
            │  scp-did                Identity data model (identifier, SigningKeyId, key state,
            │                          attestation). Wasm-safe leaf; deps =
            │                          the `p256` crate directly (no SCP deps).
@@ -745,7 +745,7 @@ Layer 4 ─ scp-testing               Dev-dependency only. Network simulation ha
                                       Never imported by production code.
 ```
 
-**Completed extractions:** `scp-identity` and `scp-event-log` have been extracted from `scp-core` into standalone Layer 1 crates. `scp-protocol` (pure sync types) and `scp-runtime` (async orchestration) have been extracted from the original `scp-core`, which is now a thin facade re-exporting both. The former `scp-primitives` junk-drawer was dissolved into three single-responsibility wasm-safe capability leaves — `scp-clock` (the `Clock` port), `scp-crypto` (P-256 signature verification), and `scp-did` (the identity data model, which also absorbed the document and attestation types that had been parked in `scp-protocol`) — per ADR-057's Amendment (no generality-tier crate: universality is not a domain). `scp-identity` keeps its native resolution and lifecycle subsystem as one crate, because the identity-**backend** layer is bidirectionally fused with the async, `scp-platform`-coupled identity types (ADR-057 rejected alternative 5), and it imports the identity model from `scp-did`. The DHT **transport** layer was separable and sits in the native `scp-dht` leaf behind a one-way edge (ADR-057 T1c-a), and ADR-063 retired the resolution path that read it. The synchronous MLS state machine was lifted into the wasm-safe `scp-mls`, shared by the native runtime and the in-browser client (`scp-client` / `scp-client-wasm`), per ADR-057.
+**Completed extractions:** `scp-identity` and `scp-event-log` have been extracted from `scp-core` into standalone Layer 1 crates. `scp-protocol` (pure sync types) and `scp-runtime` (async orchestration) have been extracted from the original `scp-core`, which is now a thin facade re-exporting both. The former `scp-primitives` junk-drawer was dissolved into three single-responsibility wasm-safe capability leaves — `scp-clock` (the `Clock` port), `scp-crypto` (signature verification), and `scp-did` (the identity data model, which also absorbed the document and attestation types that had been parked in `scp-protocol`) — per ADR-057's Amendment (no generality-tier crate: universality is not a domain). `scp-identity` keeps its native resolution and lifecycle subsystem as one crate, because the identity-**backend** layer is bidirectionally fused with the async, `scp-platform`-coupled identity types (ADR-057 rejected alternative 5), and it imports the identity model from `scp-did`. The DHT **transport** layer was separable and sits in the native `scp-dht` leaf behind a one-way edge (ADR-057 T1c-a), and ADR-063 retired the resolution path that read it. The synchronous MLS state machine was lifted into the wasm-safe `scp-mls`, shared by the native runtime and the in-browser client (`scp-client` / `scp-client-wasm`), per ADR-057.
 
 #### 2.5.2 Replaceable Subsystems
 
@@ -774,8 +774,8 @@ Each replaceable trait imposes invariants that every implementation must uphold.
 **`KeyCustody`** (scp-platform) — `Send + Sync`, async methods.
 - Private key material never leaves the custody boundary. Callers receive opaque `KeyHandle` values.
 - `generate_keypair` returns a new handle; implementations may back this with hardware (Secure Enclave, Keystore) or software.
-- `sign` and `decapsulate` enforce `KeyType` correctness (P-256 signing keys for signing, MLKEM1024-P384 keys for decapsulation). Wrong type returns `PlatformError::WrongKeyType`.
-- `derive_pseudonym` keys the HMAC with a private-derived `pseudonym_secret` (never the public key — that would be a membership-enumeration oracle): `HMAC-SHA256(pseudonym_secret, context_id || "scp-pseudonym")` fed through the seed-to-scalar step of spec §9.10.4 into a P-256 keygen. Software custody derives `pseudonym_secret` via HKDF-SHA256 over the P-256 private scalar and is cross-platform deterministic; hardware custody uses a device-local secret and is device-local by design. See spec §9.10.4.A (and ADR-006).
+- `sign` and `decapsulate` enforce `KeyType` correctness (composite signing keys for signing, MLKEM1024-P384 keys for decapsulation). Wrong type returns `PlatformError::WrongKeyType`.
+- `derive_pseudonym` keys the HMAC with a private-derived `pseudonym_secret` (never the public key — that would be a membership-enumeration oracle): `HMAC-SHA256(pseudonym_secret, context_id || "scp-pseudonym")` fed through the seed-to-scalar step of spec §9.10.4 into a P-256 keygen. Software custody derives `pseudonym_secret` via HKDF-SHA256 over the `#active` key's 32-byte seed and is cross-platform deterministic; hardware custody uses a device-local secret and is device-local by design. See spec §9.10.4.A (and ADR-006).
 - `destroy_key` irrevocably removes material. Subsequent operations on the handle return `PlatformError::KeyNotFound`.
 
 **`Storage`** (scp-platform) — `Send + Sync`, async methods.
@@ -1238,7 +1238,7 @@ Build:
   • Reference app integration: quests as contexts, AI guide as agent
 
 Test:
-  • iOS app creates identity in the Secure Enclave (every SCP key is a P-256 key, ADR-025's 2026-09-10 amendment)
+  • iOS app creates identity with its key seeds in the Keychain (17-persistence-and-storage.md §17.8)
   • Apple platform conformance: key_custody_conformance!(), attestation_conformance!(),
     push_conformance!() pass for Keychain/App Attest/APNs adapters (§16.12.3-5)
   • Quest runs as SCP context

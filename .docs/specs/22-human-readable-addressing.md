@@ -153,17 +153,17 @@ The `did` parameter in `handle_deregister` is explicit rather than inferred from
 
 1. **Canonical payload.** The request payload is serialized to canonical JSON (keys sorted lexicographically, no whitespace, no trailing commas). This produces a deterministic byte sequence regardless of JSON serialization library.
 2. **Signed content.** The signed bytes are: `"SCP-HANDLE-OUTLET-V1:" || outlet_name || ":" || canonical_json_bytes`, where `outlet_name` is one of `"handle_register"`, `"handle_lookup"`, `"handle_deregister"`, `"scope_register"`, `"scope_lookup"`, `"scope_deregister"`, and `||` denotes byte concatenation. The domain prefix `"SCP-HANDLE-OUTLET-V1:"` prevents cross-protocol signature reuse. Scope outlets sign with their own outlet name (e.g., `"scope_register"`), not the corresponding handle outlet name (`"handle_register"`). This maintains domain separation — a signature over a scope registration cannot be replayed as a handle registration, and vice versa.
-3. **Signature algorithm.** ECDSA on P-256 with SHA-256 (§9.5 of the security-model spec), using the `#active` signing key of the identity that issues the request — the requester's own, or an agent identity's where an agent initiates it under a UCAN delegation (`09-security-model.md` §9.1 invariant 1).
+3. **Signature algorithm.** The composite signature of §9.5 of the security-model spec, using the `#active` signing key of the identity that issues the request — the requester's own, or an agent identity's where an agent initiates it under a UCAN delegation (`09-security-model.md` §9.1 invariant 1).
 4. **Transport.** The signature is carried as an additional field in the outlet call request envelope:
    ```
    {
      "input": { ... },                    // the outlet's input payload
      "requester_did": "<scp-identifier:requester>", // explicit for verification
-     "signature": "<base64url(P256-ECDSA-sign(signing_key, signed_content))>",
+     "signature": "<base64url(composite-sign(signing_key, signed_content))>",
      "signing_key_id": "#active"          // which verification method signed
    }
    ```
-5. **Writer verification.** The writer derives the `requester_did`'s key state by replaying its key-event log (`03-identity.md` §3.10.4), takes the key that state names in the `signing_key_id` role, and verifies the P-256 signature over the reconstructed `signed_content`. If verification fails, the request is rejected. The writer MUST hold a key state resolved within the last 300 seconds or cached under a valid bound (§9.10.7).
+5. **Writer verification.** The writer derives the `requester_did`'s key state by replaying its key-event log (`03-identity.md` §3.10.4), takes the key that state names in the `signing_key_id` role, and verifies the composite signature over the reconstructed `signed_content`. If verification fails, the request is rejected. The writer MUST hold a key state resolved within the last 300 seconds or cached under a valid bound (§9.10.7).
 
 **Two-tier model.** Handle outlets follow the same two-tier architecture as existing discovery outlets (§6.2.2B [no such section]). Writers (MLS members) process handle registrations. Readers (identity-authenticated, unbounded) perform handle lookups. Registration is a write operation processed by writers; lookup is a read operation available to all.
 
@@ -1127,7 +1127,7 @@ Admin removal via governance produces standard governance events (§5.9), not `S
 | `token` | `Vec<u8>` (serde_bytes) | Yes | Platform-specific device token. A `WebPush` token follows the WebPush token encoding below. |
 | `routing_ids` | `Vec<[u8; 32]>` | Yes | The routing IDs to receive wake signals for, each a 32-byte routing ID: each context's `context_routing_id` and the device's own `pseudonym_routing_id` (`09-security-model.md` §9.10.4). The message carries no context ID. An empty list is invalid, and the relay rejects it with `4060` PUSH_REGISTRATION_REJECTED. |
 | `timestamp` | `u64` | Yes | Unix timestamp (seconds). |
-| `signature` | `Vec<u8>` (64 bytes) | Yes | P-256 signature — see construction below. |
+| `signature` | `Vec<u8>` (4,732 bytes) | Yes | Composite signature field (`09-security-model.md` §9.5) — see construction below. |
 
 **Signature construction.** The signature covers the §9.5.1 canonical hash of `"SCP-PUSH-REGISTER-V1:" || BE32(56) || registrant_text || platform_tag (1 byte) || BE32(len(token)) || token || BE32(count(routing_ids)) || routing_ids_encoded || timestamp (8-byte BE u64) || BE32(len(node_url)) || node_url || bridge_target`. `registrant_text` is the 56-byte `scp:` text form of the identifier that `03-identity.md` §3.1 fixes. `BE32(count(routing_ids))` is the number of entries in `routing_ids`, which is the 4-byte big-endian element count §9.5.1 requires before every repeated field. `routing_ids_encoded` is each 32-byte routing ID in list order, with no length prefix, because each element is fixed-length. `node_url` is the `url` (`09-security-model.md` §9.18.2) of the `NodeAddress` the message is published to, which the latest accepted address record (`05-contexts.md` §5.16.5) of the contexts the message lists names (`10-infrastructure-and-self-hosting.md` §10.7.1 step 2); no field of the message carries it. The node verifies against the URL from which it derived the reserved push routing ID the PUBLISH arrived at, so a message signed for a different node URL fails verification and the node rejects it with `4060` PUSH_REGISTRATION_REJECTED. `bridge_target` is the 32-byte `bridge_target` of that `NodeAddress`'s `bridge`, or `SHA-256(0x00)` when the address carries no `bridge` (`09-security-model.md` §9.18.2 **Tier 3 push routing ID**); no field of the message carries it either, and the node verifies against the target from which it derived the routing ID the PUBLISH arrived at. The `PushRegistration` table of `09-security-model.md` §9.5.2 lists the same fields in the same order. Re-registration, and what a node keeps when a registration matches a stored one, follow `10-infrastructure-and-self-hosting.md` §10.7.1.
 
@@ -1146,7 +1146,7 @@ A WebPush token is therefore `4 + len(endpoint) + 81` bytes, at most 2,133. The 
 | `platform` | `PushPlatform` | Yes | Platform to deregister from. |
 | `token` | `Vec<u8>` (serde_bytes) | Yes | The device token whose registration is removed. With `registrant` and `platform` it names one registration key (`10-infrastructure-and-self-hosting.md` §10.7.1), so deregistering one device leaves the identity's other devices registered. |
 | `timestamp` | `u64` | Yes | Unix timestamp (seconds). |
-| `signature` | `Vec<u8>` (64 bytes) | Yes | P-256 signature — see construction below. |
+| `signature` | `Vec<u8>` (4,732 bytes) | Yes | Composite signature field (`09-security-model.md` §9.5) — see construction below. |
 
 **Signature construction.** The signature covers the §9.5.1 canonical hash of `"SCP-PUSH-DEREGISTER-V1:" || BE32(56) || registrant_text || platform_tag (1 byte) || BE32(len(token)) || token || timestamp (8-byte BE u64) || BE32(len(node_url)) || node_url || bridge_target`, where `node_url` and `bridge_target` are the values that `PushRegistration` defines and the node verifies against its URL and target in the same way, rejecting a deregistration signed for a different node URL or target with `4060`. The `PushDeregistration` table of `09-security-model.md` §9.5.2 lists the same fields in the same order. The two domain separators differ, so a registration signature never verifies as a deregistration signature, and a deregistration signature never verifies as a registration signature.
 
