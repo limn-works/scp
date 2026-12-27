@@ -11,13 +11,19 @@
 
 use serde::{Deserialize, Serialize};
 
-use scp_did::DID;
+use scp_did::{DID, Identifier};
 
+use super::baseline::BaselineBody;
+use super::genesis::GenesisRecord;
+use super::genesis::{GenesisError, OperatorSet};
+use super::governance::GovernanceModelConfig;
 use super::params::{
     CeilingPolicy, ContextMode, MemoryScope, MetadataVisibilityPolicy, PromotionPolicy,
     PublicGovernanceModel, TemplateId,
 };
 use super::roles::{Capability, RoleDefinition};
+use crate::economy::EconomicPolicy;
+use crate::trust::consequence::ConsequenceRule;
 
 // ---------------------------------------------------------------------------
 // Type aliases (match codebase pattern)
@@ -82,7 +88,9 @@ pub struct MetadataRecord {
 /// to join a context. Hiding them would undermine informed consent.
 ///
 /// See spec §5.7.
-// Stub — see RCTX-043: the shipped actor path's structural metadata, which `MetadataRecord` carries; the §5.12.3.1 type is [`StructuralMetadata`], and RCTX-043 deletes it.
+// Stub — see RCTX-043: the shipped actor path's structural metadata, which
+// `MetadataRecord` carries; the §5.12.3.1 type is `StructuralMetadata`, and
+// RCTX-043 deletes this one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActorStructuralMetadata {
     /// Template ID, if created from a well-known template (§5.12).
@@ -169,7 +177,8 @@ pub struct OperationalMetadata {
 /// present in `context_params`.
 ///
 /// See spec §5.12.3.1.
-// Stub — see RCTX-043: the shipped actor path's snapshot; the §5.12.3.1 type is [`MetadataSnapshot`], and RCTX-043 deletes it.
+// Stub — see RCTX-043: the shipped actor path's snapshot; the §5.12.3.1
+// type is `MetadataSnapshot`, and RCTX-043 deletes this one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActorMetadataSnapshot {
     /// Structural metadata — derived from `context_params`, always visible.
@@ -179,116 +188,341 @@ pub struct ActorMetadataSnapshot {
 }
 
 // ---------------------------------------------------------------------------
-// Tests
+// StructuralMetadata (§5.12.3.1 block, the §5.7 structural fields)
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
+/// The structural metadata of `05-contexts.md` §5.12.3.1: §5.7's structural
+/// fields, which every prospective member reads before it joins, in the
+/// field order of §5.12.3.1's `StructuralMetadata` block.
+///
+/// [`StructuralMetadata::derive`] computes every field from the records
+/// §5.12.3.1 step 2 names: a field fixed at genesis from `c`, a governed
+/// field from the baseline, the genesis operators from the genesis record,
+/// and the current operator set from the baseline. A running context builds
+/// the snapshot it carries with it, and a joiner's step-2 check compares the
+/// carried value with its output, so the two cannot disagree on a rule.
+///
+/// Its `MessagePack` form is a map of the fields in this order (§17.5), each
+/// `Identifier` its text form and `current_operator_set` the map
+/// `{operator_threshold, operators, leaf_operator}`. The reader refuses a
+/// genesis or current operator set that breaks a rule of
+/// [`OperatorSet::new`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "StructuralMetadataWire", into = "StructuralMetadataWire")]
+pub struct StructuralMetadata {
+    /// `c`'s `template_id` (§5.12.1), fixed at genesis.
+    pub template_id: Option<TemplateId>,
+    /// The baseline's `capability_ceiling`, in its order (§5.3).
+    pub ceiling: Vec<Capability>,
+    /// `c`'s `ceiling_policy` (§5.3), fixed at genesis.
+    pub ceiling_policy: CeilingPolicy,
+    /// `c`'s `roles`, in its order (§5.5.1), fixed at genesis.
+    pub roles: Vec<RoleDefinition>,
+    /// The baseline's `governance_policy` without an admin (§5.7): a
+    /// `SingleAdmin` policy names its admin, and creator identity is an
+    /// operational field.
+    pub governance: PublicGovernanceModel,
+    /// The baseline's `governance_state` `ttl_deadline` (§5.10).
+    pub ttl_deadline: Option<u64>,
+    /// `c`'s `promotion_policy` (§5.10), fixed at genesis.
+    pub promotion_policy: PromotionPolicy,
+    /// The baseline's `governance_state` `memory_scope` (§5.11).
+    pub memory_scope: MemoryScope,
+    /// `c`'s `mode` (§5.14), fixed at genesis.
+    pub mode: ContextMode,
+    /// `c`'s `metadata_visibility` (§5.7).
+    pub metadata_visibility: MetadataVisibilityPolicy,
+    /// The baseline's `economic_policy` (§19.3), `None` for `null`.
+    pub economic_policy: Option<EconomicPolicy>,
+    /// The genesis record's operators, in its order: ascending byte order
+    /// of identifiers.
+    pub genesis_operators: Vec<Identifier>,
+    /// The genesis record's `operator_threshold`.
+    pub operator_threshold: u32,
+    /// The genesis record's `leaf_operator`.
+    pub leaf_operator: Identifier,
+    /// The baseline's `operator_set`.
+    pub current_operator_set: OperatorSet,
+    /// `c`'s `consequence_rules` (§7.3.7), fixed at genesis.
+    pub consequence_rules: Vec<ConsequenceRule>,
+    /// `c`'s `allow_automatic_access_revocation` (§7.3.7), fixed at genesis.
+    pub allow_automatic_access_revocation: bool,
+}
 
-    fn make_structural() -> ActorStructuralMetadata {
-        ActorStructuralMetadata {
-            template_id: Some(TemplateId::BilateralEphemeral),
-            ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
-            ceiling_policy: CeilingPolicy::Immutable,
-            roles: Vec::new(),
-            governance: PublicGovernanceModel::SingleAdmin,
-            ttl: Some(300),
-            promotion_policy: PromotionPolicy::NoPromotion,
-            memory_scope: MemoryScope::Ephemeral,
-            mode: ContextMode::Encrypted,
-            visibility_policy: MetadataVisibilityPolicy::default(),
-        }
-    }
+/// The records [`StructuralMetadata::derive`] reads.
+///
+/// `c` is the genesis record's own (`GenesisRecord::params`) and comes from
+/// nowhere else, so the `c` a field is read from is the one whose
+/// `params_hash` the record commits.
+#[derive(Debug, Clone, Copy)]
+pub struct StructuralSources<'a> {
+    /// The context's genesis record, decoded with its `c`.
+    pub genesis: &'a GenesisRecord,
+    /// The join baseline's body.
+    pub baseline: &'a BaselineBody,
+}
 
-    fn make_operational() -> OperationalMetadata {
-        OperationalMetadata {
-            member_count: Some(2),
-            context_age_secs: Some(60),
-            creator_did: Some(DID::from("did:dht:zAlice")),
-            name: Some("Test Context".to_owned()),
-            description: Some("A test context".to_owned()),
-            economic_policy: None,
-            outlet_count: Some(0),
-            child_contexts: None,
-        }
-    }
+/// Why [`StructuralMetadata::derive`] refused: a baseline JSON field does
+/// not parse into its type. Each variant names the field and where its
+/// parse stopped, never its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum StructuralMetadataError {
+    /// The baseline's `capability_ceiling` is no JSON array of strings.
+    #[error("capability_ceiling is no array of strings (line {line}, column {column})")]
+    CapabilityCeiling {
+        /// The line of the parse failure, from 1.
+        line: usize,
+        /// The column of the parse failure, from 1.
+        column: usize,
+    },
+    /// Entry `index` of the baseline's `capability_ceiling` is no
+    /// capability's colon form.
+    #[error("capability_ceiling entry {index} is no capability's colon form")]
+    CapabilityName {
+        /// The entry's position, from 0.
+        index: usize,
+    },
+    /// The baseline's `governance_policy` is no governance policy.
+    #[error("governance_policy is no governance policy (line {line}, column {column})")]
+    GovernancePolicy {
+        /// The line of the parse failure, from 1.
+        line: usize,
+        /// The column of the parse failure, from 1.
+        column: usize,
+    },
+    /// The baseline's `economic_policy` is neither `null` nor an economic
+    /// policy.
+    #[error("economic_policy is no economic policy (line {line}, column {column})")]
+    EconomicPolicy {
+        /// The line of the parse failure, from 1.
+        line: usize,
+        /// The column of the parse failure, from 1.
+        column: usize,
+    },
+}
 
-    fn make_record() -> MetadataRecord {
-        MetadataRecord {
-            context_id: "ctx-001".to_owned(),
-            sequence: 1,
-            signer_did: DID::from("did:dht:zAlice"),
-            timestamp: 1_700_000_000_000,
-            structural: make_structural(),
-            operational: make_operational(),
-            signature: vec![0u8; 64],
-        }
-    }
-
-    #[test]
-    fn metadata_record_serialization_roundtrip() {
-        let record = make_record();
-        let json = serde_json::to_string(&record).unwrap();
-        let deserialized: MetadataRecord = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.context_id, "ctx-001");
-        assert_eq!(deserialized.sequence, 1);
-        assert_eq!(deserialized.signer_did, DID::from("did:dht:zAlice"));
-        assert_eq!(deserialized.timestamp, 1_700_000_000_000);
-    }
-
-    #[test]
-    fn structural_metadata_serialization_roundtrip() {
-        let structural = make_structural();
-        let json = serde_json::to_string(&structural).unwrap();
-        let deserialized: ActorStructuralMetadata = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.ceiling.len(), 2);
-        assert_eq!(deserialized.ceiling_policy, CeilingPolicy::Immutable);
-        assert_eq!(deserialized.governance, PublicGovernanceModel::SingleAdmin);
-        assert_eq!(deserialized.ttl, Some(300));
-        assert_eq!(deserialized.mode, ContextMode::Encrypted);
-    }
-
-    #[test]
-    fn operational_metadata_default_is_all_none() {
-        let op = OperationalMetadata::default();
-        assert!(op.member_count.is_none());
-        assert!(op.context_age_secs.is_none());
-        assert!(op.creator_did.is_none());
-        assert!(op.name.is_none());
-        assert!(op.description.is_none());
-        assert!(op.economic_policy.is_none());
-        assert!(op.outlet_count.is_none());
-        assert!(op.child_contexts.is_none());
-    }
-
-    #[test]
-    fn operational_metadata_serialization_roundtrip() {
-        let operational = make_operational();
-        let json = serde_json::to_string(&operational).unwrap();
-        let deserialized: OperationalMetadata = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.member_count, Some(2));
-        assert_eq!(deserialized.context_age_secs, Some(60));
-        assert_eq!(deserialized.creator_did, Some(DID::from("did:dht:zAlice")));
-        assert_eq!(deserialized.name.as_deref(), Some("Test Context"));
-        assert_eq!(deserialized.outlet_count, Some(0));
-    }
-
-    #[test]
-    fn metadata_record_with_child_contexts() {
-        let mut record = make_record();
-        record.operational.child_contexts = Some(vec!["child-1".to_owned(), "child-2".to_owned()]);
-        let json = serde_json::to_string(&record).unwrap();
-        let deserialized: MetadataRecord = serde_json::from_str(&json).unwrap();
-        let children = deserialized.operational.child_contexts.unwrap();
-        assert_eq!(children.len(), 2);
-        assert_eq!(children[0], "child-1");
-    }
-
-    #[test]
-    fn metadata_record_sequence_starts_at_one() {
-        let record = make_record();
-        assert_eq!(record.sequence, 1, "sequence must start at 1 per spec");
+impl StructuralMetadata {
+    /// Computes every field from the records `sources` names
+    /// (`05-contexts.md` §5.12.3.1 step 2): each field fixed at genesis from
+    /// `c`, each governed field from the baseline field its §5.12.3.5 row
+    /// names, the genesis operators from the genesis record, and the current
+    /// operator set from the baseline.
+    ///
+    /// # Errors
+    ///
+    /// [`StructuralMetadataError::CapabilityCeiling`] and
+    /// [`StructuralMetadataError::CapabilityName`] when the baseline's
+    /// `capability_ceiling` is not an array of capabilities' colon forms;
+    /// [`StructuralMetadataError::GovernancePolicy`] and
+    /// [`StructuralMetadataError::EconomicPolicy`] when its
+    /// `governance_policy` or `economic_policy` does not parse into its type.
+    pub fn derive(sources: StructuralSources<'_>) -> Result<Self, StructuralMetadataError> {
+        let c = sources.genesis.params().params();
+        let fields = sources.baseline.fields();
+        let governance: GovernanceModelConfig = serde_json::from_slice(&fields.governance_policy)
+            .map_err(|error| {
+            StructuralMetadataError::GovernancePolicy {
+                line: error.line(),
+                column: error.column(),
+            }
+        })?;
+        let economic_policy: Option<EconomicPolicy> =
+            serde_json::from_slice(&fields.economic_policy).map_err(|error| {
+                StructuralMetadataError::EconomicPolicy {
+                    line: error.line(),
+                    column: error.column(),
+                }
+            })?;
+        let genesis_set = sources.genesis.operator_set();
+        Ok(Self {
+            template_id: c.template_id,
+            ceiling: ceiling_of(&fields.capability_ceiling)?,
+            ceiling_policy: c.ceiling_policy,
+            roles: c.roles.clone(),
+            governance: PublicGovernanceModel::from(&governance),
+            ttl_deadline: fields.governance_state.ttl_deadline(),
+            promotion_policy: c.promotion_policy,
+            memory_scope: fields.governance_state.memory_scope(),
+            mode: c.mode,
+            metadata_visibility: c.metadata_visibility.clone(),
+            economic_policy,
+            genesis_operators: genesis_set.operators().to_vec(),
+            operator_threshold: genesis_set.operator_threshold(),
+            leaf_operator: genesis_set.leaf_operator(),
+            current_operator_set: fields.operator_set,
+            consequence_rules: c.consequence_rules.clone(),
+            allow_automatic_access_revocation: c.allow_automatic_access_revocation,
+        })
     }
 }
+
+/// The capabilities of a `capability_ceiling` field, in its order: a JSON
+/// array whose every entry is a capability's colon form (§5.13.3 rule 4).
+fn ceiling_of(bytes: &[u8]) -> Result<Vec<Capability>, StructuralMetadataError> {
+    let names: Vec<String> = serde_json::from_slice(bytes).map_err(|error| {
+        StructuralMetadataError::CapabilityCeiling {
+            line: error.line(),
+            column: error.column(),
+        }
+    })?;
+    names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            Capability::new(name)
+                .filter(|capability| capability.name() == name.as_str())
+                .ok_or(StructuralMetadataError::CapabilityName { index })
+        })
+        .collect()
+}
+
+/// An [`Identifier`] in its text form (`03-identity.md` §3.1).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(super) struct IdentifierText(
+    #[serde(with = "crate::serde_util::identifier_text")] pub Identifier,
+);
+
+/// An [`OperatorSet`] as the map `{operator_threshold, operators,
+/// leaf_operator}`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperatorSetWire {
+    operator_threshold: u32,
+    operators: Vec<IdentifierText>,
+    leaf_operator: IdentifierText,
+}
+
+impl From<OperatorSet> for OperatorSetWire {
+    fn from(set: OperatorSet) -> Self {
+        Self {
+            operator_threshold: set.operator_threshold(),
+            operators: set
+                .operators()
+                .iter()
+                .copied()
+                .map(IdentifierText)
+                .collect(),
+            leaf_operator: IdentifierText(set.leaf_operator()),
+        }
+    }
+}
+
+impl TryFrom<OperatorSetWire> for OperatorSet {
+    type Error = GenesisError;
+
+    fn try_from(wire: OperatorSetWire) -> Result<Self, GenesisError> {
+        let operators: Vec<Identifier> = wire.operators.into_iter().map(|text| text.0).collect();
+        Self::new(wire.operator_threshold, &operators, wire.leaf_operator.0)
+    }
+}
+
+/// [`StructuralMetadata`]'s `MessagePack` form, its fields in §5.12.3.1's
+/// order.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StructuralMetadataWire {
+    template_id: Option<TemplateId>,
+    ceiling: Vec<Capability>,
+    ceiling_policy: CeilingPolicy,
+    roles: Vec<RoleDefinition>,
+    governance: PublicGovernanceModel,
+    ttl_deadline: Option<u64>,
+    promotion_policy: PromotionPolicy,
+    memory_scope: MemoryScope,
+    mode: ContextMode,
+    metadata_visibility: MetadataVisibilityPolicy,
+    economic_policy: Option<EconomicPolicy>,
+    genesis_operators: Vec<IdentifierText>,
+    operator_threshold: u32,
+    leaf_operator: IdentifierText,
+    current_operator_set: OperatorSetWire,
+    consequence_rules: Vec<ConsequenceRule>,
+    allow_automatic_access_revocation: bool,
+}
+
+impl From<StructuralMetadata> for StructuralMetadataWire {
+    fn from(value: StructuralMetadata) -> Self {
+        Self {
+            template_id: value.template_id,
+            ceiling: value.ceiling,
+            ceiling_policy: value.ceiling_policy,
+            roles: value.roles,
+            governance: value.governance,
+            ttl_deadline: value.ttl_deadline,
+            promotion_policy: value.promotion_policy,
+            memory_scope: value.memory_scope,
+            mode: value.mode,
+            metadata_visibility: value.metadata_visibility,
+            economic_policy: value.economic_policy,
+            genesis_operators: value
+                .genesis_operators
+                .into_iter()
+                .map(IdentifierText)
+                .collect(),
+            operator_threshold: value.operator_threshold,
+            leaf_operator: IdentifierText(value.leaf_operator),
+            current_operator_set: OperatorSetWire::from(value.current_operator_set),
+            consequence_rules: value.consequence_rules,
+            allow_automatic_access_revocation: value.allow_automatic_access_revocation,
+        }
+    }
+}
+
+impl TryFrom<StructuralMetadataWire> for StructuralMetadata {
+    type Error = GenesisError;
+
+    /// Refuses a genesis triple or a current set that is no operator set.
+    fn try_from(wire: StructuralMetadataWire) -> Result<Self, GenesisError> {
+        let genesis_operators: Vec<Identifier> = wire
+            .genesis_operators
+            .into_iter()
+            .map(|text| text.0)
+            .collect();
+        let genesis_set = OperatorSet::new(
+            wire.operator_threshold,
+            &genesis_operators,
+            wire.leaf_operator.0,
+        )?;
+        Ok(Self {
+            template_id: wire.template_id,
+            ceiling: wire.ceiling,
+            ceiling_policy: wire.ceiling_policy,
+            roles: wire.roles,
+            governance: wire.governance,
+            ttl_deadline: wire.ttl_deadline,
+            promotion_policy: wire.promotion_policy,
+            memory_scope: wire.memory_scope,
+            mode: wire.mode,
+            metadata_visibility: wire.metadata_visibility,
+            economic_policy: wire.economic_policy,
+            genesis_operators: genesis_set.operators().to_vec(),
+            operator_threshold: genesis_set.operator_threshold(),
+            leaf_operator: genesis_set.leaf_operator(),
+            current_operator_set: OperatorSet::try_from(wire.current_operator_set)?,
+            consequence_rules: wire.consequence_rules,
+            allow_automatic_access_revocation: wire.allow_automatic_access_revocation,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MetadataSnapshot (§5.12.3.1)
+// ---------------------------------------------------------------------------
+
+/// The `metadata_snapshot` of a §5.12.3.1 `InvitationBundle`.
+///
+/// It holds the structural metadata the joiner's step 2 checks against the
+/// records the bundle carries, and the visibility-filtered operational
+/// metadata, which is display only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetadataSnapshot {
+    /// §5.7's structural fields, computed by [`StructuralMetadata::derive`].
+    pub structural: StructuralMetadata,
+    /// Operational metadata, filtered by `MetadataVisibilityPolicy`.
+    pub operational: OperationalMetadata,
+}
+
+#[cfg(test)]
+pub mod tests;

@@ -123,7 +123,8 @@ pub use invitation_bundle::{
 pub use membership::{MemberInfo, MembershipState};
 pub use metadata::{
     ActorMetadataSnapshot, ActorStructuralMetadata, Ed25519Signature, MetadataRecord,
-    OperationalMetadata,
+    MetadataSnapshot, OperationalMetadata, StructuralMetadata, StructuralMetadataError,
+    StructuralSources,
 };
 pub use nesting::{
     ChildCreationProposal, compute_ceiling_intersection, validate_child_ttl, validate_nesting_depth,
