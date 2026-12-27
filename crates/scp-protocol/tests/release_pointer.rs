@@ -19,8 +19,15 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 /// A fixture's pointer: its three fields, or `None` for `null`.
 type Fixture = Option<([u8; 32], Vec<String>, u64)>;
 
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/fixtures/release-pointer")
+/// The fixture directory, relative to the repository root.
+const FIXTURES: &str = "scripts/fixtures/release-pointer";
+
+fn workspace_root() -> Result<PathBuf, String> {
+    Ok(Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .ok_or("scp-protocol sits at crates/scp-protocol")?
+        .to_path_buf())
 }
 
 /// The pointer a fixture writes: `None` for `null`, else its three fields.
@@ -90,14 +97,15 @@ fn expected() -> BTreeMap<&'static str, Result<(), ReleaseRefusal>> {
 #[test]
 fn every_fixture_gets_the_verdict_its_rule_gives() -> TestResult {
     let expected = expected();
-    let mut cases: Vec<String> = std::fs::read_dir(fixtures())?
+    let fixtures = workspace_root()?.join(FIXTURES);
+    let mut cases: Vec<String> = std::fs::read_dir(&fixtures)?
         .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
         .collect::<Result<_, _>>()?;
     cases.sort();
     let named: Vec<&str> = expected.keys().copied().collect();
     assert_eq!(cases, named);
     for (case, verdict) in &expected {
-        let dir = fixtures().join(case);
+        let dir = fixtures.join(case);
         let expect = std::fs::read_to_string(dir.join("expect"))?;
         let word = if verdict.is_ok() {
             "accepted"

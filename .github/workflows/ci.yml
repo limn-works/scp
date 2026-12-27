@@ -557,6 +557,9 @@ jobs:
               # `capability_nullifiers.rs` reads the impl-inventory baseline at run time.
               - 'ratchet/capability-impl-inventory.json'
               - 'scripts/tests/bridge-symmetry/fixtures/**'
+              # `crates/scp-protocol/tests/release_pointer.rs` reads every case of the
+              # release pointer gate's fixtures.
+              - 'scripts/fixtures/release-pointer/**'
               - 'bindings/python/scp_sdk/**'
               - 'bindings/typescript/src/**'
               # `crates/scp-ffi/common/tests/code_allocation.rs` walks the Swift and
