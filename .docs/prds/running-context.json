@@ -1807,6 +1807,7 @@
       "acceptanceCriteria": [
         "A peer link opens only to a context that an established outlet interface names, and closes on a `set_digest` mismatch.",
         "A SagaPhase frame is acted on only under the §5.16.7 checks, and the answering phase record is appended before it is sent (`saga_phase_record_rejected_without_interface_record`, `saga_phase_record_rejected_under_superseded_assignment`).",
+        "A running context that holds, for a `saga_id`, a Prepared (0x02) phase record from the target context rejects a later Abort (0x05) phase record from that target, appends nothing for it, and acts on nothing it carries (`saga_abort_from_target_after_prepared_rejected`); an Abort from the initiator after the target's Prepared is accepted (`saga_abort_from_initiator_after_prepared_accepted`).",
         "`saga_id` derives from the initiating chain position, and no supervisor mints a UUID `SagaId`.",
         "`outlet_invoke_cross_context_saga` and its streaming variants have zero occurrences in `crates/scp-ffi*` and `bindings/`, and their matrix rows are removed.",
         "No recovery arm drives another running context.",
