@@ -46,6 +46,7 @@ pub mod host_assignment;
 pub mod inclusion_path;
 pub mod join_bundle;
 pub mod join_key;
+pub mod reattestation;
 pub mod record_carrier;
 #[cfg(test)]
 pub mod test_fixtures;
@@ -146,6 +147,11 @@ pub use params::{
     ProjectionOverride, ProjectionPolicy, ProjectionRule, PromotionPolicy, PseudonymRotationPolicy,
     PseudonymRotationPolicyError, PublicGovernanceModel, PublicMetadata, RoleDefinition,
     RuntimeMetadata, TemplateId, decode_protocol_version, encode_protocol_version,
+};
+pub use reattestation::{
+    CountedReattestation, CoveredEntries, HEAD_REATTEST_TAG, HeadReattestation, ReattestCheck,
+    ReattestError, ReattestSig, ReattestTarget, SignRefusal, SignableInput, head_reattest_digest,
+    reattestation_signable,
 };
 pub use refusal_reason::{RefusalReason, UnknownRefusalReason};
 pub use roles::{
