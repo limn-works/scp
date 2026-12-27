@@ -16453,7 +16453,7 @@
       "gate": "gate-kel",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-identity/src/network/mod.rs",
         "crates/scp-protocol/src/node/pointer.rs",
@@ -16466,7 +16466,7 @@
         "crates/scp-client/src/client.rs",
         "crates/scp-client/src/error.rs",
         "crates/scp-client-wasm/src/lib.rs",
-        "crates/scp-client-wasm/src/socket.rs",
+        "crates/scp-client-wasm/src/node_list.rs",
         "crates/scp-client-wasm/src/error.rs",
         "crates/scp-client-wasm/Cargo.toml",
         "bindings/typescript-wasm/",
@@ -16476,7 +16476,8 @@
         "crates/scp-testing/src/bin/release_pointer_gate.rs",
         "scripts/check-release-pointer.sh",
         "scripts/fixtures/release-pointer/",
-        ".github/workflows/release.yml"
+        ".github/workflows/release.yml",
+        ".github/workflows/ci.yml"
       ],
       "description": "`09-security-model.md` §9.6.4 and `03-identity.md` §3.10.10. `NODE_LIST_POINTER` admits absence: a build with no pointer fetches no list and holds none, and a release gate refuses an SDK release without a pointer or whose `bootstrap` differs from the genesis bootstrap set (ADR-072, founding the node-list context and changing its list, decisions 4 and 7). The `NodeNetwork::new` clause moved here word for word from SCP-368 criterion 2. This story also wires the browser reader through the four integration-checklist pieces: the reader's production constructor, the wasm exports, the TypeScript wrappers and the capability-matrix row. The pointer's value is SCP-413. File locations are indicators.",
       "acceptanceCriteria": [

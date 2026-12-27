@@ -1180,6 +1180,14 @@ ALIASES: dict[tuple[str, str], dict[str, list[str]]] = {
     ("BrowserParticipant", "outlet_stream_compute_credit_preimage"): {
         "typescript-wasm": ["outletStreamComputeCreditPreimage"]
     },
+    # SCP-409: the browser node-list reader (09-security-model.md §9.6.3).
+    ("BrowserParticipant", "refresh_node_list"): {"typescript-wasm": ["refreshNodeList"]},
+    ("BrowserParticipant", "node_list"): {"typescript-wasm": ["nodeList"]},
+    ("BrowserParticipant", "handle_node_frame"): {"typescript-wasm": ["handleNodeFrame"]},
+    ("BrowserParticipant", "node_socket_ended"): {"typescript-wasm": ["nodeSocketEnded"]},
+    ("BrowserParticipant", "node_page_deadline_ms"): {
+        "typescript-wasm": ["nodePageDeadlineMs"]
+    },
 }
 
 

@@ -133,6 +133,12 @@ jobs:
             echo "::notice::Conformance fixture directory not yet created — workspace tests serve as gate"
           fi
 
+      # The release gate on NODE_LIST_POINTER (spec 09 §9.6.4): a release
+      # carries a pointer whose literal NodeListPointer's constructor accepts.
+      # version-tags needs this job, so no tag is cut for a build the gate refuses.
+      - name: Release pointer gate
+        run: bash scripts/check-release-pointer.sh
+
       - name: Verify clippy clean
         run: cargo clippy --workspace --all-targets -- -D warnings
 
