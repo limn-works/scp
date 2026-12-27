@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use openmls::prelude::{ExtensionType, KeyPackageIn, ProposalType, ProtocolVersion};
+use openmls::prelude::{ExtensionType, ProposalType, ProtocolVersion};
 use openmls_rust_crypto::RustCrypto;
 use scp_clock::{SystemClock, TestClock};
 use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
@@ -15,7 +15,7 @@ use scp_protocol::context::key_positions::KeyPositions;
 use scp_protocol::context::params::{CeilingPolicy, ContextMode};
 use scp_protocol::context::roles::{Capability, CapabilityCeiling};
 use scp_protocol::context::{GovernanceModelConfig, ScpContextGenesis};
-use tls_codec::{Deserialize as _, Serialize as _};
+use tls_codec::Serialize as _;
 
 use super::*;
 use crate::wrapping_extension::SCP_WRAPPING_KEY_EXTENSION_TYPE;
@@ -236,8 +236,10 @@ async fn key_package_mint_signs_through_custody() -> TestResult {
         signer_key(&minted.leaf_signer)?
     );
     let wire = key_package.tls_serialize_detached()?;
-    KeyPackageIn::tls_deserialize_exact(wire)?
-        .validate(&RustCrypto::default(), ProtocolVersion::Mls10)?;
+    let received = crate::wire::parse_key_package_in(&wire)?;
+    // The decode read every byte: the received form re-encodes to the wire.
+    assert_eq!(received.tls_serialize_detached()?, wire);
+    received.validate(&RustCrypto::default(), ProtocolVersion::Mls10)?;
     Ok(())
 }
 
