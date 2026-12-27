@@ -1,0 +1,37 @@
+name: Keep the workspace crates a pull request's job compiled
+description: >-
+  Uploads the units of our crates this leg used, so that the next push to the same pull
+  request, and its merge queue run, compile only what changed since.
+  scripts/ci-crate-snapshot.py finds them and ./.github/actions/crate-snapshot restores
+  them. Place this step last in a job whose snapshot restores in the background. It uploads
+  nothing in any other event, for a fork, or when `main` already had every crate, and a
+  failure here does not fail the job.
+runs:
+  using: composite
+  steps:
+    # A fork's run never uploads one, and `locate` reads none from a fork either: whoever
+    # writes an archive decides what the next run links.
+    - name: Archive the crates this job compiled
+      if: >-
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        env.CRATE_SNAPSHOT_CURRENT != 'true'
+      continue-on-error: true
+      shell: bash
+      env:
+        SNAPSHOT_LEG: ${{ join(matrix.*, '-') }}
+      run: |
+        name="$GITHUB_JOB${SNAPSHOT_LEG:+-$SNAPSHOT_LEG}"
+        python3 -m pip install --quiet --require-hashes -r .github/requirements/pyyaml.txt
+        python3 scripts/ci-crate-snapshot.py save --ours-only --name "$name" --archive "$RUNNER_TEMP/crate-snapshot.tar.zst"
+        if [ -f "$RUNNER_TEMP/crate-snapshot.tar.zst" ]; then echo "CRATE_SNAPSHOT_NAME=$name" >> "$GITHUB_ENV"; fi
+    - if: env.CRATE_SNAPSHOT_NAME != ''
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: crate-snapshot-${{ env.CRATE_SNAPSHOT_NAME }}
+        path: ${{ runner.temp }}/crate-snapshot.tar.zst
+        compression-level: 0
+        # A re-run of the job replaces the first attempt's.
+        overwrite: true
+        retention-days: 3

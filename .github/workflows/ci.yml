@@ -453,9 +453,11 @@ jobs:
               - 'Cargo.lock'
               - '.github/actions/pinned-tool/**'
             rust:
-              # Most Rust jobs restore the crates `main` compiled with these two.
+              # Most Rust jobs restore the crates `main` or an earlier run compiled with these.
               - 'scripts/ci-crate-snapshot.py'
               - '.github/actions/crate-snapshot/**'
+              - '.github/actions/crate-snapshot-finish/**'
+              - '.github/actions/crate-snapshot-save/**'
               - 'crates/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -770,15 +772,17 @@ jobs:
     # Runs beside `changes`, so no job waits longer for it. It looks the snapshots up once
     # for every job, because each lookup is an API request and GitHub limits those per
     # hour across every run of the repository.
-    name: Find the crates main already compiled
+    name: Find the crates earlier runs compiled
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
-      # scripts/ci-crate-snapshot.py lists the runs and artifacts of crate-snapshot.yml.
+      # scripts/ci-crate-snapshot.py lists the runs and artifacts of crate-snapshot.yml and
+      # of the pull request's branch, which it reads from the pull request.
       actions: read
+      pull-requests: read
     outputs:
-      # The artifact id of each snapshot, as JSON by snapshot name.
+      # The artifact id of each snapshot, as JSON by where it was built and snapshot name.
       found: ${{ steps.locate.outputs.found }}
     # Both steps may fail without failing the job, because GitHub would then skip every job
     # that needs it, and those compile every crate when they are given no snapshot.
@@ -2072,6 +2076,7 @@ jobs:
       - name: Run examples-compile cases
         if: matrix.leg == 'examples'
         run: bash scripts/tests/examples-compile/run-tests.sh
+      - uses: ./.github/actions/crate-snapshot-save
 
   # This job runs the workspace's nextest suite, so a merge gate rests on it.
   # It gates on `rust` at job level, never at step level. It carried seven
@@ -2242,6 +2247,7 @@ jobs:
         if: matrix.leg == 'network'
         run: |
           cargo nextest run --no-tests=fail -p scp-transport -p scp-mcp -p scp-media -p scp-node -p scp-relay --features serde_json/unbounded_depth,rustix/net,scp-testing/testing,scp-core/outlet-capability-test-grant,scp-mcp/testing,scp-node/allow_unencrypted_storage,scp-node/testing
+      - uses: ./.github/actions/crate-snapshot-save
 
   # ── Rust tests that read prose ──────────────────────────────────────────────
   #
@@ -2315,6 +2321,7 @@ jobs:
         run: |
           cargo nextest run --no-tests=fail -p scp-event-log -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth --lib
           cargo nextest run --no-tests=fail -p scp-event-log --features scp-event-log/testing,serde_json/unbounded_depth --test test_vectors
+      - uses: ./.github/actions/crate-snapshot-save
 
   # ── Optional-feature test lanes ─────────────────────────────────────────────
   #
@@ -2681,6 +2688,7 @@ jobs:
           # its own.
           cargo check -p scp-testing --lib
           cargo check -p scp-testing --lib --features testing
+      - uses: ./.github/actions/crate-snapshot-save
 
   # ── macOS tests of scp-transport and scp-platform ───────────────────────────
   #
@@ -2803,6 +2811,7 @@ jobs:
           # handler on a main thread whose thread-locals were destroyed, and the order
           # of the fence's handler against SQLCipher's.
           cargo nextest run --no-tests=fail -p scp-sqlite-pools
+      - uses: ./.github/actions/crate-snapshot-save
 
   # Exercises the napi bridge in its PRODUCTION configuration: default features
   # (`server` on) but WITHOUT `testing` / `scp-core/testing` /
@@ -3340,6 +3349,11 @@ jobs:
         with:
           tool: nextest
           fallback: none
+      # crate-snapshot-save installs PyYAML, which the image's own Python refuses.
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
       - uses: ./.github/actions/crate-snapshot
         with:
           background: "true"
@@ -3448,6 +3462,7 @@ jobs:
           # runs under its own `--no-tests=fail`, as the `ucan_*` tests do.
           cargo nextest run --no-tests=fail -p scp-ffi-uniffi --features server --lib \
             -E 'test(node_start_with_externally_loaded_identity_returns_ident_1063)'
+      - uses: ./.github/actions/crate-snapshot-save
 
   # The library a release ships, built as it ships: no dev-dependency takes part in the
   # resolution, so an operation gated behind a feature only a test turns on breaks this
@@ -3555,6 +3570,7 @@ jobs:
           PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           cargo test --workspace --doc --features scp-runtime-core/context-store,scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/outlet-capability-test-grant,scp-node/cloud-blobs,scp-relay/cloud-blobs
+      - uses: ./.github/actions/crate-snapshot-save
 
   rust-doc:
     needs: changes
