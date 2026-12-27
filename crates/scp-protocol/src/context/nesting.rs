@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::roles::{Capability, CapabilityCeiling};
-use scp_did::DID;
+use scp_did::{DID, Identifier};
 
 /// Context identifier (string alias used throughout the context module).
 pub type ContextId = String;
@@ -149,6 +149,44 @@ pub struct ParentRef {
     pub governance_config: ParentGovernanceConfig,
     /// Members of this parent context (tracked for eligibility enforcement).
     pub members: HashSet<DID>,
+}
+
+// ---------------------------------------------------------------------------
+// ChildCreationProposal
+// ---------------------------------------------------------------------------
+
+/// A parent's approved proposal to create a child context.
+///
+/// Its fields are those `05-contexts.md` §5.13.3 "Proposal format and
+/// matching algorithm" lists. It carries `match_hash` and not `child_params`,
+/// because `c_child` holds the child's `context_metadata_key` and a node
+/// stores a published proposal in the clear; the parent's proposal record
+/// carries `child_params` (§5.9.1 item 7).
+///
+/// Spec 05 §5.13.3 gives this record no wire form and no preimage for
+/// `approval_signature`, and no story builds its publication, its matching
+/// or a joiner's check of `match_hash`, so nothing produces or reads one
+/// yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildCreationProposal {
+    /// Unique per proposal.
+    pub proposal_id: uuid::Uuid,
+    /// SHA-256("SCP-CHILD-MATCH-V1:" ‖ `child_params`)
+    /// ([`ChildParams::match_hash`](crate::context::governance::child_params::ChildParams::match_hash)).
+    pub match_hash: [u8; 32],
+    /// Every proposed parent, sorted lexicographically.
+    pub parent_context_ids: Vec<ContextId>,
+    /// The member who initiated the proposal in this parent.
+    pub proposer_did: Identifier,
+    /// The parent publishing this proposal.
+    pub parent_context_id: ContextId,
+    /// Unix milliseconds.
+    pub created_at: u64,
+    /// Unix milliseconds: `created_at` plus the timeout.
+    pub expires_at: u64,
+    /// The governance approval signature under the admin's `#active` key,
+    /// a raw `r ‖ s` P-256 signature.
+    pub approval_signature: [u8; 64],
 }
 
 // ---------------------------------------------------------------------------
@@ -323,12 +361,20 @@ impl ContextNesting {
             return Err(NestingError::DepthExceeded { depth, max });
         }
 
-        // 3. Ceiling intersection validation.
-        let intersection = compute_ceiling_intersection(&parents);
-        let violating: Vec<Capability> = child_ceiling
-            .capabilities
+        // 3. Ceiling intersection validation: each child capability lies
+        // within every parent's ceiling, a wildcard entry of a parent covering
+        // a specific capability of its resource (§5.3.1).
+        let child: Vec<Capability> = child_ceiling.iter().cloned().collect();
+        let violating: Vec<Capability> = child
             .iter()
-            .filter(|cap| !intersection.contains(cap))
+            .filter(|capability| {
+                parents.iter().any(|parent| {
+                    !parent
+                        .ceiling
+                        .uncovered(std::slice::from_ref(*capability))
+                        .is_empty()
+                })
+            })
             .cloned()
             .collect();
         if !violating.is_empty() {
@@ -1517,5 +1563,141 @@ mod tests {
         assert!(nesting.child_members().is_empty());
         assert!(nesting.parent_governance_config("A").is_some());
         assert!(nesting.parent_governance_config("Z").is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Wildcard coverage and ChildCreationProposal
+    // -----------------------------------------------------------------------
+
+    fn capability(name: &str) -> Capability {
+        Capability::new(name).expect("a capability name")
+    }
+
+    /// A parent's `{resource}:*` entry covers a specific capability of its
+    /// resource in the child (§5.3.1), with one parent and with two parents
+    /// of which only one holds the wildcard; a capability of another
+    /// resource stays outside.
+    #[test]
+    fn child_ceiling_within_parent_wildcard() {
+        let alice = did("Alice");
+        let wildcard = make_parent(
+            "A",
+            &[capability("payments:*"), Capability::ChildContextCreate],
+            &[alice.clone()],
+            OnSeverPolicy::EvictUniqueMembers,
+        );
+        let specific = make_parent(
+            "B",
+            &[
+                capability("payments:refund"),
+                Capability::ChildContextCreate,
+            ],
+            &[alice.clone()],
+            OnSeverPolicy::EvictUniqueMembers,
+        );
+        for parents in [vec![wildcard.clone()], vec![wildcard.clone(), specific]] {
+            let ids: Vec<&str> = parents.iter().map(|p| p.context_id.as_str()).collect();
+            let result = ContextNesting::new(
+                "child".to_owned(),
+                parents.clone(),
+                make_ceiling(&[capability("payments:refund")]),
+                &alice,
+                &approvals(&ids),
+                1,
+                None,
+            );
+            assert!(result.is_ok(), "{ids:?}: {result:?}");
+        }
+        let result = ContextNesting::new(
+            "child".to_owned(),
+            vec![wildcard],
+            make_ceiling(&[capability("ledger:refund")]),
+            &alice,
+            &approvals(&["A"]),
+            1,
+            None,
+        );
+        assert!(
+            matches!(result, Err(NestingError::CeilingNotSubset(ref v)) if *v == [capability("ledger:refund")]),
+            "{result:?}"
+        );
+    }
+
+    /// A parent entry outside the §5.3.1.1 grammar grants a child no
+    /// capability by wildcard, and a child capability outside it is not
+    /// covered by one: parent A holds only the forged entry, parent B holds
+    /// the asked capability and the creator's `ChildContextCreate`, and each
+    /// child is refused for A, as main's exact check refused it.
+    #[test]
+    fn child_ceiling_refuses_coverage_by_entries_outside_the_grammar() {
+        let alice = did("Alice");
+        let custom = |name: &str| Capability::Custom(name.to_owned());
+        for (entry, asked) in [
+            (custom("governance:*"), Capability::GovernanceVote),
+            (custom("context:child:*"), Capability::ChildContextCreate),
+            (custom("member:*"), Capability::MemberBan),
+            (custom("prefix:*"), custom("prefix")),
+            (custom("prefix:*"), custom("prefix:")),
+        ] {
+            let forged = make_parent(
+                "A",
+                std::slice::from_ref(&entry),
+                &[alice.clone()],
+                OnSeverPolicy::EvictUniqueMembers,
+            );
+            let holder = make_parent(
+                "B",
+                &[asked.clone(), Capability::ChildContextCreate],
+                &[alice.clone()],
+                OnSeverPolicy::EvictUniqueMembers,
+            );
+            let result = ContextNesting::new(
+                "child".to_owned(),
+                vec![forged, holder],
+                make_ceiling(std::slice::from_ref(&asked)),
+                &alice,
+                &approvals(&["A", "B"]),
+                1,
+                None,
+            );
+            assert!(
+                matches!(result, Err(NestingError::CeilingNotSubset(ref v)) if *v == [asked.clone()]),
+                "{entry:?} must not cover {asked:?}: {result:?}"
+            );
+        }
+    }
+
+    /// The type holds the eight fields of §5.13.3 "Proposal format", named
+    /// with no rest pattern, so a ninth field, such as `child_params`, does
+    /// not compile here.
+    #[test]
+    fn child_creation_proposal_fields_are_the_spec_fields() {
+        let proposal = ChildCreationProposal {
+            proposal_id: uuid::Uuid::nil(),
+            match_hash: [7; 32],
+            parent_context_ids: vec!["A".to_owned(), "B".to_owned()],
+            proposer_did: Identifier::from_bytes([1; 32]),
+            parent_context_id: "A".to_owned(),
+            created_at: 1_000,
+            expires_at: 2_000,
+            approval_signature: [9; 64],
+        };
+        let ChildCreationProposal {
+            proposal_id,
+            match_hash,
+            parent_context_ids,
+            proposer_did,
+            parent_context_id,
+            created_at,
+            expires_at,
+            approval_signature,
+        } = proposal;
+        assert_eq!(proposal_id, uuid::Uuid::nil());
+        assert_eq!(match_hash, [7; 32]);
+        assert_eq!(parent_context_ids, ["A", "B"]);
+        assert_eq!(proposer_did, Identifier::from_bytes([1; 32]));
+        assert_eq!(parent_context_id, "A");
+        assert_eq!((created_at, expires_at), (1_000, 2_000));
+        assert_eq!(approval_signature, [9; 64]);
     }
 }

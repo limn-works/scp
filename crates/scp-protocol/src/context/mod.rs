@@ -87,6 +87,10 @@ pub use context_record::{
     PhaseBody, PhasePayload, RecordType, SAGA_PHASE_TAG, SagaPhase, move_record_digest,
 };
 pub use export::{EXPORT_SCOPE_TAG_FULL, EXPORT_SCOPE_TAG_PUBLIC};
+pub use governance::child_params::{
+    CHILD_MATCH_TAG, ChildOperator, ChildParams, ChildParamsConfig, ChildParamsError,
+    ChildParamsField,
+};
 pub use governance::{
     AccessScope, CheckpointAttestationStatus, ConflictResolution, CosignedCheckpoint,
     GovernanceAction, GovernanceContext, GovernanceEngine, GovernanceError, GovernanceEvent,
@@ -114,7 +118,9 @@ pub use membership::{MemberInfo, MembershipState};
 pub use metadata::{
     Ed25519Signature, MetadataRecord, MetadataSnapshot, OperationalMetadata, StructuralMetadata,
 };
-pub use nesting::{compute_ceiling_intersection, validate_child_ttl, validate_nesting_depth};
+pub use nesting::{
+    ChildCreationProposal, compute_ceiling_intersection, validate_child_ttl, validate_nesting_depth,
+};
 pub use node_address::{NODE_BRIDGE_LEN, NodeAddress, NodeAddressError, NodeBridge};
 pub use params::{
     CONTEXT_PARAMS_MEMBERS, Capability, CeilingPolicy, ContextMode, ContextParams,
