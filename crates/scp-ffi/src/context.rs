@@ -2007,6 +2007,18 @@ fn child_proposal_from_py_dict(
     }
     let creator: String = child_key(proposal, "creator", "a required string")?;
     let params: Bound<'_, PyDict> = child_key(proposal, "params", "a required dict")?;
+    // A child carries no template label: the napi and UniFFI child records
+    // cannot express one, so this bridge refuses it rather than build a
+    // child the other two bridges cannot.
+    if params.contains("template_id")? {
+        return Err(crate::error::ScpPyError::ValidationError {
+            message:
+                "invalid child proposal: params.template_id: a child context carries no template_id"
+                    .to_owned(),
+            code: codes::VALID_7000.to_owned(),
+        }
+        .into());
+    }
     let params = build_core_context_params(
         &PyContextParams::from_py_dict(&params)?,
         &scp_did::DID(creator.clone()),
@@ -8357,6 +8369,33 @@ mod tests {
             outlet_registration_policy: scp_core::context::outlets::OutletRegistrationPolicy::empty(
             ),
         }
+    }
+
+    /// A child proposal's `params` holding `template_id`, which the napi and
+    /// `UniFFI` child records cannot express, raises `ValidationError` with
+    /// `SCP-VALID-7000` naming the key, before any other member is read.
+    #[test]
+    fn child_proposal_refuses_a_template_id_in_params() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let params = PyDict::new(py);
+            params.set_item("template_id", "GroupDiscussion").unwrap();
+            let proposal = PyDict::new(py);
+            proposal.set_item("creator", "creator").unwrap();
+            proposal.set_item("params", params).unwrap();
+            let err = super::child_proposal_from_py_dict(&proposal).expect_err("must reject");
+            assert!(
+                err.is_instance_of::<crate::error::ValidationError>(py),
+                "expected ValidationError, got {err}"
+            );
+            let message = err.value(py).to_string();
+            assert!(
+                message.starts_with(&format!("[{}]", codes::VALID_7000))
+                    && message.contains("params.template_id"),
+                "expected {} naming params.template_id, got {message}",
+                codes::VALID_7000
+            );
+        });
     }
 
     /// Spec 09 §9.10.4.1: a `pseudonym_rotation` dict reaches the core

@@ -1628,10 +1628,13 @@ fn check_child_refuses_a_parent_without_child_context_create() {
 /// record, and the engine approves on the admin's signed vote.
 fn state_with_an_approved_child(
     byte: u8,
-) -> (
-    PerContextState,
-    scp_protocol::context::governance::ProposalId,
-) {
+) -> Result<
+    (
+        PerContextState,
+        scp_protocol::context::governance::ProposalId,
+    ),
+    String,
+> {
     use ed25519_dalek::Signer as _;
     use scp_protocol::context::governance::every_member::{
         GovernanceEngines, SINGLE_ADMIN_VOTING_WINDOW_SECS,
@@ -1688,7 +1691,7 @@ fn state_with_an_approved_child(
         timestamp, digest, ..
     } = intent
     else {
-        panic!("a single-admin proposal carries the admin's signed approval");
+        return Err("a single-admin proposal carries the admin's signed approval".to_owned());
     };
     let vote = signed_vote(
         &VoteType::Approve,
@@ -1707,7 +1710,7 @@ fn state_with_an_approved_child(
         .governance_mut()
         .approved_proposals
         .insert(id, (proposal, gov_ctx.now, gov_ctx.now));
-    (state, id)
+    Ok((state, id))
 }
 
 /// An approved child proposal whose parent's ceiling narrowed after it was
@@ -1717,13 +1720,13 @@ fn state_with_an_approved_child(
 /// (`05-contexts.md` §5.2.1 "Child context creation failure", §5.13.2 item 2
 /// (a)).
 #[tokio::test]
-async fn an_approved_child_refused_at_execution_expires() {
+async fn an_approved_child_refused_at_execution_expires() -> Result<(), String> {
     use scp_protocol::context::governance::{GovernanceEngine as _, ProposalStatus};
     use scp_protocol::context::roles::{Capability, CapabilityCeiling};
 
     const BYTE: u8 = 0xDA;
     let (deps, appends) = counting_deps().await;
-    let (mut state, id) = state_with_an_approved_child(BYTE);
+    let (mut state, id) = state_with_an_approved_child(BYTE)?;
 
     // Narrow the ceiling directly: no executor narrows one yet (stub, SCP-329).
     state
@@ -1788,4 +1791,5 @@ async fn an_approved_child_refused_at_execution_expires() {
         matches!(&again, Err(ContextError::PermissionDenied(m)) if m.contains("status: Expired")),
         "{again:?}"
     );
+    Ok(())
 }

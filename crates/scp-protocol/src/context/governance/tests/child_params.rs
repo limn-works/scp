@@ -284,7 +284,7 @@ fn child_params_serde_form_is_lowercase_hex_of_its_bytes() -> TestResult {
     Ok(())
 }
 
-/// The texts of `from_json` refusals of `child_params` with a trailing
+/// The texts of `from_child_params_hex` refusals of `child_params` with a trailing
 /// byte and of `child_params` in uppercase, and of a serde refusal of
 /// `proposal` with its `match_hash` replaced. The uppercase refusal holds no
 /// uppercase key.
@@ -293,19 +293,14 @@ fn input_error_texts(
     bytes_hex: &str,
     key_hex: &str,
 ) -> BoxResult<Vec<(&'static str, String)>> {
-    let trailing = format!(r#"{{"CreateChildContext":{{"child_params":"{bytes_hex}00"}}}}"#);
-    let error = ProposalInput::from_json(&trailing)
+    let error = ProposalInput::from_child_params_hex(&format!("{bytes_hex}00"))
         .err()
         .ok_or("a trailing byte accepted")?;
     assert_eq!(
         error,
         ProposalInputError::ChildParams(ChildParamsError::TrailingBytes(1))
     );
-    let upper = format!(
-        r#"{{"CreateChildContext":{{"child_params":"{}"}}}}"#,
-        bytes_hex.to_uppercase()
-    );
-    let upper_error = ProposalInput::from_json(&upper)
+    let upper_error = ProposalInput::from_child_params_hex(&bytes_hex.to_uppercase())
         .err()
         .ok_or("uppercase hexadecimal accepted")?;
     assert!(
@@ -919,18 +914,19 @@ fn child_params_refuse_parameters_c_refuses() -> TestResult {
 // ProposalInput
 // ---------------------------------------------------------------------------
 
-/// The co-parent form `{"CreateChildContext": {"child_params": hex}}`.
+/// The co-parent JSON form `{"CreateChildContext": {"child_params": hex}}`,
+/// which `from_json` refuses.
 fn co_parent_json(child_params_hex: &str) -> String {
     format!(r#"{{"CreateChildContext":{{"child_params":"{child_params_hex}"}}}}"#)
 }
 
-/// The co-parent form reads the `child_params` another parent's proposer
-/// handed over, and the action carries their `match_hash`; an ordinary
-/// action's JSON gives that action and no `child_params`.
+/// `from_child_params_hex` reads the `child_params` another parent's
+/// proposer handed over, and the action carries their `match_hash`; an
+/// ordinary action's JSON gives that action and no `child_params`.
 #[test]
 fn proposal_input_co_parent_form_carries_its_params_hash() -> TestResult {
     let expected = ChildParams::new(Raw::two()?.config()?)?;
-    let input = ProposalInput::from_json(&co_parent_json(&hex::encode(expected.as_bytes())))?;
+    let input = ProposalInput::from_child_params_hex(&hex::encode(expected.as_bytes()))?;
     assert_eq!(
         input.action(),
         &GovernanceAction::CreateChildContext {
@@ -969,48 +965,58 @@ fn try_from_refuses_create_child_context() -> TestResult {
     Ok(())
 }
 
-/// The child forms name no `match_hash`: a caller's is refused as an
-/// unknown member, alone or beside `child_params`.
+/// `from_json` reads no child: a top-level `CreateChildContext` is refused
+/// in every form, the co-parent form, a bare `match_hash`, both together,
+/// and beside another action.
 #[test]
-fn from_json_refuses_a_caller_match_hash() -> TestResult {
+fn from_json_refuses_every_child_form() -> TestResult {
     let child = ChildParams::new(Raw::two()?.config()?)?;
-    let bare = format!(
-        r#"{{"CreateChildContext":{{"match_hash":"{}"}}}}"#,
-        "07".repeat(32)
-    );
-    let beside = format!(
-        r#"{{"CreateChildContext":{{"child_params":"{}","match_hash":"{}"}}}}"#,
-        hex::encode(child.as_bytes()),
-        hex::encode(child.match_hash())
-    );
-    for (json, case) in [(bare, "bare"), (beside, "beside child_params")] {
-        match ProposalInput::from_json(&json) {
-            Err(ProposalInputError::Json { detail }) => {
-                assert!(
-                    detail.starts_with("CreateChildContext:"),
-                    "{case}: {detail}"
-                );
-            }
-            other => return Err(format!("{case}: {other:?}").into()),
-        }
+    let child_hex = hex::encode(child.as_bytes());
+    let match_hex = hex::encode(child.match_hash());
+    let cases = [
+        ("co-parent form", co_parent_json(&child_hex)),
+        (
+            "bare match_hash",
+            format!(r#"{{"CreateChildContext":{{"match_hash":"{match_hex}"}}}}"#),
+        ),
+        (
+            "match_hash beside child_params",
+            format!(
+                r#"{{"CreateChildContext":{{"child_params":"{child_hex}","match_hash":"{match_hex}"}}}}"#
+            ),
+        ),
+        (
+            "beside another action",
+            format!(
+                r#"{{"CreateChildContext":{{"child_params":"{child_hex}"}},"ExtendTtl":{{"additional_secs":60}}}}"#
+            ),
+        ),
+    ];
+    for (case, json) in cases {
+        assert_eq!(
+            ProposalInput::from_json(&json).err(),
+            Some(ProposalInputError::ChildThroughJson),
+            "{case}"
+        );
     }
     Ok(())
 }
 
-/// Hexadecimal that is not lowercase, bytes `ChildParams::decode` refuses,
-/// and JSON that does not parse are each refused with their error.
+/// Hexadecimal that is not lowercase and bytes `ChildParams::decode`
+/// refuses are each refused by `from_child_params_hex` with their error,
+/// and JSON that does not parse by `from_json`.
 #[test]
 fn proposal_input_from_json_refusals() -> TestResult {
     let child = ChildParams::new(Raw::two()?.config()?)?;
     let upper = hex::encode(child.as_bytes()).to_uppercase();
     assert!(matches!(
-        ProposalInput::from_json(&co_parent_json(&upper)),
+        ProposalInput::from_child_params_hex(&upper),
         Err(ProposalInputError::Json { detail }) if detail.contains("lowercase")
     ));
     let mut trailing = child.as_bytes().to_vec();
     trailing.push(0);
     assert_eq!(
-        ProposalInput::from_json(&co_parent_json(&hex::encode(trailing))),
+        ProposalInput::from_child_params_hex(&hex::encode(trailing)),
         Err(ProposalInputError::ChildParams(
             ChildParamsError::TrailingBytes(1)
         ))
@@ -1018,7 +1024,7 @@ fn proposal_input_from_json_refusals() -> TestResult {
     let mut swapped = Raw::two()?;
     swapped.operators.swap(0, 1);
     assert_eq!(
-        ProposalInput::from_json(&co_parent_json(&hex::encode(swapped.bytes()))),
+        ProposalInput::from_child_params_hex(&hex::encode(swapped.bytes())),
         Err(ProposalInputError::ChildParams(
             ChildParamsError::OperatorSet(GenesisError::OperatorsOutOfOrder { index: 1 })
         ))

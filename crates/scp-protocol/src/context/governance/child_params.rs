@@ -530,6 +530,15 @@ pub enum ProposalInputError {
         "a CreateChildContext proposal carries the child_params its match_hash hashes, and no other action carries child_params"
     )]
     Unpaired,
+    /// A `CreateChildContext` in the JSON form of an input. A child is
+    /// proposed from its parameters with
+    /// [`ProposalInput::create_child_context`], or from the `child_params`
+    /// another parent's proposer handed over with
+    /// [`ProposalInput::from_child_params_hex`], never from JSON.
+    #[error(
+        "a CreateChildContext is not read from JSON: propose a child through governance_propose_child or governance_co_propose_child"
+    )]
+    ChildThroughJson,
 }
 
 impl TryFrom<GovernanceAction> for ProposalInput {
@@ -586,40 +595,31 @@ impl ProposalInput {
         })
     }
 
-    /// Reads the JSON form of a proposal input: a `GovernanceAction`'s
-    /// JSON, or for a child context the co-parent form
-    /// `{"CreateChildContext": {"child_params": "<lowercase hex>"}}`, the
-    /// `child_params` another parent's proposer handed this one
-    /// (`05-contexts.md` §5.13.3 step 1), which [`ChildParams::decode`]
-    /// reads. A member the child form does not name, `match_hash` among
-    /// them, is refused: the input derives the hash.
-    ///
-    /// A bridge builds a child the proposer creates from its own create
-    /// parameters and operators, with [`ProposalInput::create_child_context`].
+    /// Reads the JSON form of a proposal input, a `GovernanceAction`'s
+    /// JSON for every action but `CreateChildContext`. A top-level
+    /// `CreateChildContext`, in any form, is refused: a child's input is
+    /// built with [`ProposalInput::create_child_context`] or
+    /// [`ProposalInput::from_child_params_hex`], the one entry for the
+    /// `child_params` another parent's proposer handed over
+    /// (`05-contexts.md` §5.13.3 step 1).
     ///
     /// # Errors
     ///
-    /// [`ProposalInputError::Json`] for JSON that does not decode, an
-    /// unknown member, or `child_params` that are not lowercase
-    /// hexadecimal; and [`ProposalInputError::ChildParams`] for
-    /// `child_params` [`ChildParams::decode`] refuses.
+    /// [`ProposalInputError::ChildThroughJson`] for a top-level
+    /// `CreateChildContext`, and [`ProposalInputError::Json`] for JSON that
+    /// does not decode into a `GovernanceAction`.
     pub fn from_json(json: &str) -> Result<Self, ProposalInputError> {
         let value: serde_json::Value =
             serde_json::from_str(json).map_err(|e| invalid_json("action", &e))?;
-        let child = match &value {
-            serde_json::Value::Object(members) if members.len() == 1 => {
-                members.get("CreateChildContext")
-            }
-            _ => None,
-        };
-        let Some(child) = child else {
-            let action: GovernanceAction =
-                serde_json::from_value(value).map_err(|e| invalid_json("action", &e))?;
-            return Self::try_from(action);
-        };
-        let input: CoParentJson = serde_json::from_value(child.clone())
-            .map_err(|e| invalid_json("CreateChildContext", &e))?;
-        Self::from_child_params_hex(&input.child_params)
+        if value
+            .as_object()
+            .is_some_and(|members| members.contains_key("CreateChildContext"))
+        {
+            return Err(ProposalInputError::ChildThroughJson);
+        }
+        let action: GovernanceAction =
+            serde_json::from_value(value).map_err(|e| invalid_json("action", &e))?;
+        Self::try_from(action)
     }
 
     /// The `CreateChildContext` input of `child_params_hex`, the lowercase
@@ -663,20 +663,12 @@ impl ProposalInput {
     }
 }
 
-/// The co-parent JSON form of a child creation proposal's input
-/// ([`ProposalInput::from_json`]).
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CoParentJson {
-    child_params: String,
-}
-
 /// [`ProposalInputError::Json`] naming `field`, the error kind and position.
 ///
 /// It leaves out serde's message, which can quote an input value, and the
 /// input may hold `c`'s `context_metadata_key`.
 #[must_use]
-pub fn invalid_json(field: &str, error: &serde_json::Error) -> ProposalInputError {
+pub(crate) fn invalid_json(field: &str, error: &serde_json::Error) -> ProposalInputError {
     ProposalInputError::Json {
         detail: format!(
             "{field}: {:?} error at line {} column {}",

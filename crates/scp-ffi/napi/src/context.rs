@@ -3705,8 +3705,10 @@ pub struct NapiChildContextProposal {
     pub creator: String,
     /// The number of operators that must sign: 1 to the number of
     /// operators. The operators number 1 to 16, and `leaf_operator` is one
-    /// of them (§5.12.3); a set outside that rule is `SCP-CTX-2048`.
-    pub operator_threshold: u32,
+    /// of them (§5.12.3); a set outside that rule is `SCP-CTX-2048`. A
+    /// JavaScript number that is not an integer from 0 to 2^32 - 1 is
+    /// refused with `SCP-VALID-7000`, never truncated or wrapped.
+    pub operator_threshold: f64,
     /// The child's operators, in any order; the core sorts them by
     /// identifier bytes, each with its role, and refuses a repeat.
     pub operators: Vec<NapiChildContextOperator>,
@@ -3722,6 +3724,28 @@ fn propose_input_refused(e: &scp_ffi_common::proposal_input::ProposeInputError) 
     NapiError::from(ScpNapiError::Validation {
         message: e.to_string(),
         code: e.code().to_owned(),
+    })
+}
+
+/// `value`, the JavaScript number of the record member `field`, as a `u32`.
+///
+/// Node-API's own `u32` conversion truncates a fraction and keeps the low
+/// 32 bits of a larger number, so the bridge takes the number as written
+/// and refuses one that is not an integer in range. Rust prints an `f64`
+/// in plain decimal, never with an exponent, and with a fraction part only
+/// when the number has one, so a `u32` parse of that text accepts the
+/// integers 0 to 2^32 - 1 and refuses every other number, `-0` among them.
+///
+/// # Errors
+///
+/// `SCP-VALID-7000` naming `field` for a fraction, a negative number, a
+/// number past 2^32 - 1, `NaN` or an infinity.
+fn integer_member_u32(field: &str, value: f64) -> napi::Result<u32> {
+    value.to_string().parse::<u32>().map_err(|_| {
+        NapiError::from(ScpNapiError::Validation {
+            message: format!("{field}: {value} is not an integer from 0 to 4294967295"),
+            code: scp_ffi_common::error_codes::VALID_7000.to_owned(),
+        })
     })
 }
 
@@ -3746,6 +3770,7 @@ pub(crate) async fn context_governance_propose_child_on(
         leaf_operator,
         parents,
     } = proposal;
+    let operator_threshold = integer_member_u32("operator_threshold", operator_threshold)?;
     let params = parse_context_params(&params_json, &DID(creator.clone()))?.core;
     let input = scp_ffi_common::proposal_input::child_proposal_input(
         scp_ffi_common::proposal_input::ChildProposalFields {
@@ -8015,6 +8040,33 @@ mod tests {
     /// without the object check an array, a double-encoded string, a number, a
     /// bool, or `null` would reach the field parsers as if every field were
     /// undeclared.
+    /// A child record's `operator_threshold` reaches the core only as the
+    /// integer the caller wrote: a fraction, a negative number, a number
+    /// past 2^32 - 1, `NaN` and an infinity are each refused with
+    /// `SCP-VALID-7000` naming the member, and the range's ends are read.
+    #[test]
+    fn integer_member_u32_refuses_every_number_it_would_narrow() {
+        for value in [1.9, -1.0, 4_294_967_296.0, 1e300, f64::NAN, f64::INFINITY] {
+            let refused = super::integer_member_u32("operator_threshold", value);
+            assert_eq!(refused.as_ref().ok(), None, "{value}: accepted");
+            if let Err(err) = refused {
+                assert!(
+                    err.reason.starts_with(&format!("[{}] ", codes::VALID_7000))
+                        && err.reason.contains("operator_threshold: "),
+                    "{value}: {}",
+                    err.reason
+                );
+            }
+        }
+        for (value, read) in [(0.0, 0_u32), (2.0, 2), (4_294_967_295.0, u32::MAX)] {
+            assert_eq!(
+                super::integer_member_u32("operator_threshold", value).ok(),
+                Some(read),
+                "{value}"
+            );
+        }
+    }
+
     #[test]
     fn parse_context_params_rejects_a_non_object_params_json() {
         for params_json in [

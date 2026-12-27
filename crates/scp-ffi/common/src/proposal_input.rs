@@ -21,7 +21,7 @@
 //!
 //! [`GovernanceAction`]: scp_core::context::governance::GovernanceAction
 
-use scp_core::context::governance::child_params::{invalid_json, parse_identifier};
+use scp_core::context::governance::child_params::parse_identifier;
 use scp_core::context::governance::{ProposalInput, ProposalInputError};
 use scp_core::context::nesting::ParentGovernanceConfig;
 use scp_core::context::params::GenesisParent;
@@ -70,7 +70,8 @@ impl ProposeInputError {
             Self::Input(
                 ProposalInputError::Json { .. }
                 | ProposalInputError::Identifier { .. }
-                | ProposalInputError::Unpaired,
+                | ProposalInputError::Unpaired
+                | ProposalInputError::ChildThroughJson,
             )
             | Self::Strings(_)
             | Self::ChildThroughGenericPropose => CTX_2040,
@@ -122,15 +123,11 @@ pub struct ChildProposalFields {
 /// - [`ProposeInputError::Strings`] for a user-authored string that fails
 ///   [`validate_proposal_input_strings`].
 pub fn parse_proposal_input(json: &str) -> Result<ProposalInput, ProposeInputError> {
-    let value: serde_json::Value = serde_json::from_str(json)
-        .map_err(|e| ProposeInputError::Input(invalid_json("action", &e)))?;
-    if value
-        .as_object()
-        .is_some_and(|members| members.contains_key("CreateChildContext"))
-    {
-        return Err(ProposeInputError::ChildThroughGenericPropose);
-    }
-    checked(ProposalInput::from_json(json)?)
+    let input = ProposalInput::from_json(json).map_err(|e| match e {
+        ProposalInputError::ChildThroughJson => ProposeInputError::ChildThroughGenericPropose,
+        e => ProposeInputError::Input(e),
+    })?;
+    checked(input)
 }
 
 /// Builds the input of `governance_propose_child` from `fields`, and checks

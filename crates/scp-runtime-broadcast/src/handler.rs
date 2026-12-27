@@ -3104,6 +3104,16 @@ mod tests {
                 Capability::MemberBan,
             ]))
             .expect("parent ceiling");
+        // A single-admin engine that resolves the creator's key, so a
+        // proposal every check admits is recorded and auto-executes.
+        let creator_vk = creator_key().verifying_key();
+        let resolver: RoutedKeyResolver = Arc::new(move |did: &DID, kid: SigningKeyId| {
+            (did.as_ref() == CREATOR_DID && kid == SigningKeyId::Active).then_some(creator_vk)
+        });
+        state.governance_mut().engine = routed(
+            scp_protocol::context::governance::SingleAdminEngine::new(resolver.clone()),
+            resolver,
+        );
         let input = input(&ctx_hex);
         let mut cell = ClassSCell::new_for_test(state);
         let outcome = scp_runtime_governance::testing_access::propose_governance_action_inner(
