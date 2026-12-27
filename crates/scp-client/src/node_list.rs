@@ -4,8 +4,8 @@
 //! The browser owns its sockets, so the client reaches a node through two
 //! injected halves: a [`NodeSocketPort`] the embedder implements, whose
 //! `open` returns the existing outbound [`RelaySink`] port for that node's
-//! socket, and the inbound frames the embedder hands, each with its node
-//! socket's URL, to
+//! socket, and the inbound frames the embedder hands, each with the
+//! [`NodeSocketId`] the client minted for its socket, to
 //! [`ScpClient::handle_node_frame`](crate::ScpClient::handle_node_frame).
 //! [`NodeSocketSource`] is `scp_protocol`'s [`NodeListSource`] port over
 //! those two halves, so [`NodeListReader::refresh_node_list`] runs the one
@@ -20,25 +20,32 @@
 //! literal the rule refuses unless the deployer configured that URL; for a
 //! host name it checks nothing past the literal.
 //!
-//! One node socket is open at a time, and one QUERY is in flight on it: a
-//! [`RefreshRun`] names one page at a time. The page takes a frame only
-//! when the embedder handed it in under the URL the page was sent to, so
-//! neither the participant's node nor another source can answer or fail a
-//! source's page; a frame from a node socket that the page does not take
-//! is dropped, and no frame from a node socket reaches the participant
-//! path. The embedder's duty: hand every frame a node socket receives to
-//! `handle_node_frame` with that socket's URL, and never to
+//! A refresh keeps one socket open to each source from its first page to
+//! its end, as the native reader holds its links, and one QUERY is in
+//! flight at a time: a [`RefreshRun`] names one page at a time. The client
+//! mints a [`NodeSocketId`] for every socket it asks the port to open, since
+//! a URL names a node and not a socket: one refresh can reach one URL over
+//! two sockets when the first ends. The page takes a frame only under the
+//! id of the socket it was sent on, so neither the participant's node,
+//! another source, nor a socket the client closed can answer or fail it; a
+//! frame from a node socket that the page does not take is dropped, and no
+//! frame from a node socket reaches the participant path. The embedder's
+//! duty: hand every frame a node socket receives to `handle_node_frame`
+//! with the id that socket was opened under, and never to
 //! `handle_relay_frame`.
 //!
-//! The reader is built only by [`NodeListReader::with_pointer`], under
+//! One refresh runs at a time over one client's inbox, whichever reader
+//! starts it. A refresh that ends, or whose future is dropped, closes every
+//! socket it opened and leaves no page in flight.
+//!
+//! The reader is built only by `NodeListReader::with_pointer`, under
 //! `#[cfg(any(test, feature = "testing"))]`, as the native network is: the
 //! pointer is the trust root, and no production caller chooses it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, SystemTime};
@@ -61,27 +68,38 @@ use sha2::{Digest, Sha256};
 use crate::relay_sink::RelaySink;
 use crate::storage::Storage;
 
+/// The id the client minted for one node socket.
+///
+/// The client mints it when it asks the [`NodeSocketPort`] to open the
+/// socket. No two sockets of one client share an id, so a frame or an end
+/// the embedder reports under the id of a socket the client closed matches
+/// no page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeSocketId(u64);
+
 /// The embedder's port to the browser's node sockets.
 ///
-/// The client opens at most one node socket at a time and closes it before
-/// it opens another. The embedder hands every frame the socket receives to
+/// The embedder hands every frame the socket opened under a
+/// [`NodeSocketId`] receives to
 /// [`ScpClient::handle_node_frame`](crate::ScpClient::handle_node_frame)
-/// with the URL the socket was opened to, and reports the socket's end, or a page past the embedder's deadline,
-/// through
-/// [`ScpClient::node_socket_ended`](crate::ScpClient::node_socket_ended).
+/// with that id, and reports the socket's end, or a page past the
+/// embedder's deadline, through
+/// [`ScpClient::node_socket_ended`](crate::ScpClient::node_socket_ended)
+/// with that id.
 pub trait NodeSocketPort: Send + Sync {
-    /// Opens a socket to `url` and returns the sink that writes to it. The
-    /// sink MAY buffer frames sent before the socket is open.
+    /// Opens a socket to `url` under the id `socket`, and returns the sink
+    /// that writes to it. The sink MAY buffer frames sent before the socket
+    /// is open.
     ///
     /// # Errors
     ///
     /// A diagnostic when the embedder opens no socket; the page that asked
     /// fails with [`NodePageError::Open`].
-    fn open(&self, url: &NodeUrl) -> Result<Arc<dyn RelaySink>, String>;
+    fn open(&self, url: &NodeUrl, socket: NodeSocketId) -> Result<Arc<dyn RelaySink>, String>;
 
-    /// Closes the socket open to `url`. The embedder hands the client no
-    /// frame that socket receives after this call.
-    fn close(&self, url: &NodeUrl);
+    /// Closes the socket opened under `socket`. The embedder hands the
+    /// client no frame that socket receives after this call.
+    fn close(&self, socket: NodeSocketId);
 }
 
 /// Why one QUERY page from one node was not read. No variant carries text
@@ -145,16 +163,16 @@ pub enum NodeSocketEnd {
     Timeout,
 }
 
-/// The node socket the client holds open.
+/// A node socket the client holds open.
 struct OpenSocket {
-    url: NodeUrl,
+    id: NodeSocketId,
     sink: Arc<dyn RelaySink>,
 }
 
 /// The QUERY page in flight.
 struct PendingPage {
     ref_id: String,
-    url: NodeUrl,
+    socket: NodeSocketId,
     routing_id: [u8; 32],
     blobs: Vec<PageBlob>,
     answer: Option<Result<Vec<PageBlob>, NodePageError>>,
@@ -172,13 +190,17 @@ impl PendingPage {
 
 #[derive(Default)]
 struct InboxState {
-    open: Option<OpenSocket>,
+    /// The sockets the refresh running holds open, by canonical node URL.
+    open: BTreeMap<String, OpenSocket>,
     pending: Option<PendingPage>,
+    /// Whether a refresh over this inbox is running.
+    refreshing: bool,
     next_ref: u64,
+    next_socket: u64,
 }
 
-/// The client's inbound half of the node socket: the page in flight, which
-/// takes the frames that answer it.
+/// The client's inbound half of the node sockets: the sockets open, and
+/// the page in flight, which takes the frames that answer it.
 ///
 /// [`ScpClient`](crate::ScpClient) holds one and offers it each frame a
 /// node socket receives; [`ScpClient::node_inbox`](crate::ScpClient::node_inbox) hands a
@@ -214,17 +236,17 @@ impl NodeInbox {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes `message`, which arrived on the node socket to `url`, when it
+    /// Takes `message`, which arrived on the node socket `socket`, when it
     /// answers the page in flight, and reports whether it did. Only a frame
     /// from the socket the page was sent on answers it. A BLOB answers the
     /// page by its routing id, since a BLOB carries no `ref`;
     /// `query_complete` and `ERR` answer it by its `ref`.
-    pub(crate) fn take(&self, url: &NodeUrl, message: RelayMessage) -> bool {
+    pub(crate) fn take(&self, socket: NodeSocketId, message: RelayMessage) -> bool {
         let mut state = self.lock();
         let Some(page) = state
             .pending
             .as_mut()
-            .filter(|page| page.answer.is_none() && page.url.as_str() == url.as_str())
+            .filter(|page| page.answer.is_none() && page.socket == socket)
         else {
             return false;
         };
@@ -273,17 +295,12 @@ impl NodeInbox {
         true
     }
 
-    /// Records that the socket to `url` ended: the page in flight there
-    /// fails with `end`, and the next page to `url` opens a socket again.
-    pub(crate) fn socket_ended(&self, url: &NodeUrl, end: NodeSocketEnd) {
+    /// Records that the socket `socket` ended: the page in flight on it
+    /// fails with `end`, and the next page to its URL opens a socket again.
+    /// An end for a socket that is not open matches nothing.
+    pub(crate) fn socket_ended(&self, socket: NodeSocketId, end: NodeSocketEnd) {
         let mut state = self.lock();
-        if state
-            .open
-            .as_ref()
-            .is_some_and(|open| open.url.as_str() == url.as_str())
-        {
-            state.open = None;
-        }
+        state.open.retain(|_, open| open.id != socket);
         let failure = match end {
             NodeSocketEnd::Closed => NodePageError::Closed,
             NodeSocketEnd::Timeout => NodePageError::Timeout,
@@ -291,11 +308,33 @@ impl NodeInbox {
         let waker = state
             .pending
             .as_mut()
-            .filter(|page| page.answer.is_none() && page.url.as_str() == url.as_str())
+            .filter(|page| page.answer.is_none() && page.socket == socket)
             .and_then(|page| page.settle(Err(failure)));
         drop(state);
         if let Some(waker) = waker {
             waker.wake();
+        }
+    }
+
+    /// Starts a refresh over this inbox, or reports `false` while one runs.
+    fn begin_refresh(&self) -> bool {
+        let mut state = self.lock();
+        !std::mem::replace(&mut state.refreshing, true)
+    }
+
+    fn end_refresh(&self) {
+        self.lock().refreshing = false;
+    }
+
+    /// Clears the page in flight when its `ref` is `ref_id`.
+    fn abandon(&self, ref_id: &str) {
+        let mut state = self.lock();
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|page| page.ref_id == ref_id)
+        {
+            state.pending = None;
         }
     }
 }
@@ -355,37 +394,39 @@ impl NodeSocketSource {
         })
     }
 
-    /// The sink of the socket open to `url`, opening it, and closing the
-    /// socket open to another node first. The port is called with no lock
-    /// held, so an embedder that hands a frame to the client from inside
-    /// the port does not block.
-    fn socket(&self, url: &NodeUrl) -> Result<Arc<dyn RelaySink>, NodePageError> {
-        let previous = {
+    /// The id and sink of the socket open to `url`, opening one under a
+    /// fresh id when none is. The port is called with no lock held, so an
+    /// embedder that hands a frame to the client from inside the port does
+    /// not block.
+    fn socket(&self, url: &NodeUrl) -> Result<(NodeSocketId, Arc<dyn RelaySink>), NodePageError> {
+        let id = {
             let mut state = self.inbox.lock();
-            match state.open.as_ref() {
-                Some(open) if open.url.as_str() == url.as_str() => {
-                    return Ok(Arc::clone(&open.sink));
-                }
-                Some(_) => state.open.take(),
-                None => None,
+            if let Some(open) = state.open.get(url.as_str()) {
+                return Ok((open.id, Arc::clone(&open.sink)));
             }
+            let id = NodeSocketId(state.next_socket);
+            state.next_socket = state.next_socket.wrapping_add(1);
+            id
         };
-        if let Some(previous) = previous {
-            self.sockets.close(&previous.url);
-        }
-        let sink = self.sockets.open(url).map_err(|_| NodePageError::Open)?;
-        self.inbox.lock().open = Some(OpenSocket {
-            url: url.clone(),
-            sink: Arc::clone(&sink),
-        });
-        Ok(sink)
+        let sink = self
+            .sockets
+            .open(url, id)
+            .map_err(|_| NodePageError::Open)?;
+        self.inbox.lock().open.insert(
+            url.as_str().to_owned(),
+            OpenSocket {
+                id,
+                sink: Arc::clone(&sink),
+            },
+        );
+        Ok((id, sink))
     }
 
     /// Judges `url`, sends the QUERY for `query` on its socket, and returns
     /// the `ref` the page in flight answers to.
     fn send_query(&self, url: &NodeUrl, query: PageQuery) -> Result<String, NodePageError> {
         self.judge(url)?;
-        let sink = self.socket(url)?;
+        let (socket, sink) = self.socket(url)?;
         let (ref_id, superseded) = {
             let mut state = self.inbox.lock();
             let ref_id = format!("n{}", state.next_ref);
@@ -394,7 +435,7 @@ impl NodeSocketSource {
                 .pending
                 .replace(PendingPage {
                     ref_id: ref_id.clone(),
-                    url: url.clone(),
+                    socket,
                     routing_id: query.routing_id,
                     blobs: Vec::new(),
                     answer: None,
@@ -418,25 +459,17 @@ impl NodeSocketSource {
         .map_err(|_| NodePageError::Encode);
         let sent = frame.and_then(|frame| sink.send(frame).map_err(|_| NodePageError::Send));
         if let Err(error) = sent {
-            let mut state = self.inbox.lock();
-            if state
-                .pending
-                .as_ref()
-                .is_some_and(|page| page.ref_id == ref_id)
-            {
-                state.pending = None;
-            }
-            drop(state);
+            self.inbox.abandon(&ref_id);
             return Err(error);
         }
         Ok(ref_id)
     }
 
-    /// Closes the node socket the source holds open, if any.
+    /// Closes every node socket the source holds open.
     pub fn close(&self) {
-        let open = self.inbox.lock().open.take();
-        if let Some(open) = open {
-            self.sockets.close(&open.url);
+        let open = std::mem::take(&mut self.inbox.lock().open);
+        for socket in open.into_values() {
+            self.sockets.close(socket.id);
         }
     }
 }
@@ -483,6 +516,16 @@ impl Future for PageAnswer {
     }
 }
 
+/// A page whose future is dropped before its answer leaves no page in
+/// flight, so no frame accumulates for a reader that is gone.
+impl Drop for PageAnswer {
+    fn drop(&mut self) {
+        if let Some(Ok(ref_id)) = self.sent.take() {
+            self.inbox.abandon(&ref_id);
+        }
+    }
+}
+
 impl NodeListSource for NodeSocketSource {
     type Error = NodePageError;
 
@@ -501,7 +544,8 @@ impl NodeListSource for NodeSocketSource {
 /// Why a browser node-list refresh did not complete.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NodeListReadError {
-    /// A refresh of this reader is already running.
+    /// A refresh over this client's node inbox is already running, from
+    /// this reader or another.
     #[error("a node-list refresh is already running")]
     RefreshInFlight,
     /// The storage backend failed; the reader keeps the state it held
@@ -510,7 +554,7 @@ pub enum NodeListReadError {
     StorageBackend(String),
 }
 
-/// What [`NodeListReader::with_pointer`] takes.
+/// What `NodeListReader::with_pointer` takes.
 pub struct NodeListReaderConfig {
     /// The client's storage, where the reader persists its state.
     pub storage: Arc<dyn Storage>,
@@ -531,7 +575,6 @@ pub struct NodeListReader {
     source: NodeSocketSource,
     pointer: NodeListPointer,
     state: Mutex<NodeListState>,
-    refreshing: AtomicBool,
     load_refusal: Option<PersistedListError>,
     dropped_record: Option<NodeListRejection>,
 }
@@ -555,13 +598,14 @@ fn state_key(genesis_hash: &[u8; 32]) -> String {
     key
 }
 
-/// Clears the reader's in-flight flag when the refresh ends, however it
-/// ends.
-struct Refreshing<'a>(&'a AtomicBool);
+/// Closes every socket the refresh opened and ends the inbox's refresh
+/// when the refresh ends, however it ends, a dropped future included.
+struct RefreshScope<'a>(&'a NodeSocketSource);
 
-impl Drop for Refreshing<'_> {
+impl Drop for RefreshScope<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.0.close();
+        self.0.inbox.end_refresh();
     }
 }
 
@@ -599,7 +643,6 @@ impl NodeListReader {
             source: config.source,
             pointer: config.pointer,
             state: Mutex::new(state),
-            refreshing: AtomicBool::new(false),
             load_refusal,
             dropped_record,
         })
@@ -652,22 +695,22 @@ impl NodeListReader {
     /// Runs one refresh of the node list (`09-security-model.md` §9.6.3,
     /// "The fetch"): reads every bootstrap node and every node of the held
     /// list through the source, one page at a time as a [`RefreshRun`]
-    /// names them, runs the acceptance procedure, closes the node socket,
+    /// names them, runs the acceptance procedure, closes the node sockets,
     /// and persists the resulting state before the reader acts on it. The
     /// embedder schedules it on every launch and once per
     /// `SELF_OBSERVATION_INTERVAL`.
     ///
     /// # Errors
     ///
-    /// [`NodeListReadError::RefreshInFlight`] while another refresh of this
-    /// reader runs, and [`NodeListReadError::StorageBackend`] when the state
+    /// [`NodeListReadError::RefreshInFlight`] while another refresh over the
+    /// client's node inbox runs, and [`NodeListReadError::StorageBackend`] when the state
     /// cannot be written; the reader then keeps the state it held before
     /// the refresh.
     pub async fn refresh_node_list(&self) -> Result<Refresh<NodePageError>, NodeListReadError> {
-        if self.refreshing.swap(true, Ordering::SeqCst) {
+        if !self.source.inbox.begin_refresh() {
             return Err(NodeListReadError::RefreshInFlight);
         }
-        let _one = Refreshing(&self.refreshing);
+        let _scope = RefreshScope(&self.source);
         let mut state = self.held();
         let mut run = RefreshRun::new(&self.pointer, &state);
         while let Some(request) = run.next_request() {
@@ -686,5 +729,61 @@ impl NodeListReader {
             .map_err(NodeListReadError::StorageBackend)?;
         *self.lock_state() = state;
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Sink;
+
+    impl RelaySink for Sink {
+        fn send(&self, _frame: Vec<u8>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct Port;
+
+    impl NodeSocketPort for Port {
+        fn open(
+            &self,
+            _url: &NodeUrl,
+            _socket: NodeSocketId,
+        ) -> Result<Arc<dyn RelaySink>, String> {
+            Ok(Arc::new(Sink))
+        }
+
+        fn close(&self, _socket: NodeSocketId) {}
+    }
+
+    /// A page whose future is dropped before its answer leaves no page in
+    /// flight; the socket it was sent on stays open, for the refresh to
+    /// close.
+    ///
+    /// Mutant (run alone, then restored): `PageAnswer` has no `Drop`; the
+    /// page stays in flight.
+    #[test]
+    fn a_dropped_page_leaves_no_page_in_flight() -> Result<(), scp_did::DidError> {
+        let inbox = NodeInbox::new();
+        let source = NodeSocketSource::new(NodeSocketSourceConfig {
+            inbox: inbox.clone(),
+            sockets: Arc::new(Port),
+            configured: Vec::new(),
+        });
+        let url = NodeUrl::new("wss://n.example/scp/v1")?;
+        let page = source.query_page(
+            &url,
+            PageQuery {
+                routing_id: [7; 32],
+                after: None,
+            },
+        );
+        assert!(inbox.lock().pending.is_some());
+        drop(page);
+        assert!(inbox.lock().pending.is_none());
+        assert_eq!(inbox.lock().open.len(), 1);
+        Ok(())
     }
 }

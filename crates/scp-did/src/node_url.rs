@@ -358,6 +358,7 @@ fn split_host_port(authority: &str) -> Result<(&str, Option<&str>), NodeUrlError
         if !host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
+            || reads_as_ipv4(host)
         {
             return Err(NodeUrlError::InvalidHost);
         }
@@ -367,6 +368,24 @@ fn split_host_port(authority: &str) -> Result<(&str, Option<&str>), NodeUrlError
         return Err(NodeUrlError::MissingHost);
     }
     Ok((host, port))
+}
+
+/// Whether a browser reads the name `host` as an IPv4 address that is not
+/// an IPv4 dotted quad (§9.18.2 step 5): its last label, after one
+/// trailing `.` is removed, is all decimal digits or begins with `0x`. The
+/// WHATWG URL parser's "ends in a number" rule then parses it as IPv4
+/// (decimal, octal and hexadecimal parts, fewer than four parts), so the
+/// browser dials that address with no name lookup.
+fn reads_as_ipv4(host: &str) -> bool {
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return false;
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    let last = name.rsplit('.').next().unwrap_or(name);
+    (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
+        || last
+            .get(..2)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("0x"))
 }
 
 #[cfg(test)]
@@ -395,12 +414,7 @@ mod tests {
     fn a_ws_node_url_names_an_address_literal() {
         for url in [
             "ws://a.example/scp/v1",
-            "ws://2130706433/scp/v1",
-            "ws://0x7f.1/scp/v1",
-            "ws://0177.0.0.1/scp/v1",
             "ws://127.0.0.1.example/scp/v1",
-            "ws://256.0.0.1/scp/v1",
-            "ws://1.2.3/scp/v1",
             "ws://localhost:8080/scp/v1",
         ] {
             assert_eq!(
@@ -435,6 +449,57 @@ mod tests {
                 reason: NodeEntryUrlError::PlaintextBridge,
             })
         );
+    }
+
+    /// §9.18.2 step 5: a name a browser reads as an IPv4 address that is not
+    /// a dotted quad has no canonical form, under `wss` and `ws` alike; a
+    /// name with a digit in a label that is not the last, and a dotted
+    /// quad, keep theirs.
+    #[test]
+    fn a_numeric_host_spelling_has_no_canonical_form() {
+        for host in [
+            "2130706433",
+            "0x7f.1",
+            "0X7F.1",
+            "0177.0.0.1",
+            "127.1",
+            "127.0.0.1.",
+            "256.0.0.1",
+            "1.2.3",
+            "node.0x1",
+            "node.example.123",
+        ] {
+            for scheme in ["wss", "ws"] {
+                let url = format!("{scheme}://{host}/scp/v1");
+                assert_eq!(
+                    NodeUrl::new(&url),
+                    Err(DidError::InvalidNodeUrl {
+                        url: url.clone(),
+                        reason: NodeEntryUrlError::Canonical(NodeUrlError::InvalidHost),
+                    }),
+                    "{url}"
+                );
+            }
+        }
+        for (url, literal) in [
+            ("wss://node1.example/scp/v1", None),
+            ("wss://1node.example/scp/v1", None),
+            ("wss://0xnode.example/scp/v1", None),
+            (
+                "wss://203.0.113.42/scp/v1",
+                Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                    203, 0, 113, 42,
+                ))),
+            ),
+            (
+                "ws://127.0.0.1:1/scp/v1",
+                Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            ),
+        ] {
+            let node = NodeUrl::new(url).unwrap();
+            assert_eq!(node.as_str(), url);
+            assert_eq!(node.address_literal(), literal, "{url}");
+        }
     }
 
     /// §9.13: a literal host yields the address it names, IPv6 without its
@@ -481,7 +546,7 @@ mod tests {
     /// each rejected row maps to the error of the step that rejects it.
     #[test]
     fn canonical_node_url_reproduces_section_9_18_2_vectors() {
-        let cases: [(&str, Result<&str, NodeUrlError>); 14] = [
+        let cases: [(&str, Result<&str, NodeUrlError>); 15] = [
             ("WSS://Relay.Example:443/", Ok("wss://relay.example")),
             ("ws://Relay.Example:80", Ok("ws://relay.example")),
             ("ws://relay.example:443", Ok("ws://relay.example:443")),
@@ -503,6 +568,7 @@ mod tests {
             ),
             ("wss://u@relay.example", Err(NodeUrlError::UserInfo)),
             ("wss://re*lay", Err(NodeUrlError::InvalidHost)),
+            ("wss://127.1", Err(NodeUrlError::InvalidHost)),
             ("wss://relay.example:0", Err(NodeUrlError::InvalidPort)),
             (
                 "wss://relay.example//",

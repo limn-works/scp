@@ -57,7 +57,7 @@
 //! [`NodeListReader`] reads the node list over the browser's node sockets:
 //! [`NodeSocketSource`] is `scp_protocol`'s `NodeListSource` port over an
 //! injected [`NodeSocketPort`] and the frames [`ScpClient::handle_node_frame`]
-//! takes with each node socket's URL, and the reader runs the one acceptance procedure of
+//! takes with each node socket's [`NodeSocketId`], and the reader runs the one acceptance procedure of
 //! `scp_protocol::node::accept`. The source judges an address-literal host
 //! before the port sees the URL (§9.13, **Dial-time address rule**).
 //!
@@ -106,7 +106,7 @@ pub use crypto_state::{
 pub use error::ClientError;
 pub use node_list::{
     NodeInbox, NodeListReadError, NodeListReader, NodeListReaderConfig, NodePageError,
-    NodeSocketEnd, NodeSocketPort, NodeSocketSource, NodeSocketSourceConfig,
+    NodeSocketEnd, NodeSocketId, NodeSocketPort, NodeSocketSource, NodeSocketSourceConfig,
 };
 pub use relay_sink::RelaySink;
 pub use signer::{LocalSigner, Signer};

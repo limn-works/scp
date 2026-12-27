@@ -28,7 +28,6 @@ use std::sync::Arc;
 
 use openmls::prelude::KeyPackageBundle;
 use scp_clock::Clock;
-use scp_did::NodeUrl;
 use scp_event_log::{Event, EventType};
 use scp_mls::group::{
     add_member_with_convergent_timestamp, create_group, destroy_group, generate_key_package,
@@ -54,7 +53,7 @@ use zeroize::Zeroizing;
 use crate::context::PerContextState;
 use crate::crypto_state::{ContextCryptoState, Inbound, RecvChannel, SenderKeyDistribution};
 use crate::error::ClientError;
-use crate::node_list::{NodeInbox, NodeSocketEnd};
+use crate::node_list::{NodeInbox, NodeSocketEnd, NodeSocketId};
 use crate::relay_sink::RelaySink;
 use crate::signer::Signer;
 use crate::snapshot::ContextSnapshot;
@@ -354,34 +353,36 @@ impl ScpClient {
         self.node_inbox.clone()
     }
 
-    /// Hands the client one frame the node socket to `url` received
-    /// (`09-security-model.md` §9.6.3, "The fetch"). The node-list page in
-    /// flight takes it only when the page was sent on that socket and the
-    /// frame answers it; every other frame is dropped, since a node-list
-    /// source is not the participant's node and its frames never reach the
-    /// participant path. The embedder calls it for every binary frame a
-    /// socket that [`crate::NodeSocketPort::open`] opened receives, with
-    /// the URL it opened, and never hands such a frame to
-    /// [`Self::handle_relay_frame`].
+    /// Hands the client one frame the node socket opened under `socket`
+    /// received (`09-security-model.md` §9.6.3, "The fetch"). The node-list
+    /// page in flight takes it only when the page was sent on that socket
+    /// and the frame answers it; every other frame is dropped, since a
+    /// node-list source is not the participant's node and its frames never
+    /// reach the participant path. The embedder calls it for every binary
+    /// frame a socket that [`crate::NodeSocketPort::open`] opened receives,
+    /// with the id it opened the socket under, and never hands such a frame
+    /// to [`Self::handle_relay_frame`].
     ///
     /// # Errors
     ///
     /// [`ClientError::Codec`] when the frame is not a node frame.
-    pub fn handle_node_frame(&self, url: &NodeUrl, frame: &[u8]) -> Result<(), ClientError> {
+    pub fn handle_node_frame(&self, socket: NodeSocketId, frame: &[u8]) -> Result<(), ClientError> {
         let message = RelayMessage::from_bytes(frame)
-            .map_err(|e| ClientError::Codec(format!("deserializing node frame: {e}")))?;
+            .map_err(|_| ClientError::Codec("a node frame did not decode".to_owned()))?;
         // An untaken frame is dropped here, never passed on.
-        self.node_inbox.take(url, message);
+        self.node_inbox.take(socket, message);
         Ok(())
     }
 
-    /// Reports that the node socket open to `url` ended: the node-list page
-    /// in flight there fails with [`crate::NodePageError::Closed`] or
-    /// [`crate::NodePageError::Timeout`], and the next page to `url` opens
-    /// a socket again. The embedder calls it when the socket closes or
-    /// fails, and when a page passes the embedder's deadline.
-    pub fn node_socket_ended(&self, url: &NodeUrl, end: NodeSocketEnd) {
-        self.node_inbox.socket_ended(url, end);
+    /// Reports that the node socket opened under `socket` ended: the
+    /// node-list page in flight on it fails with
+    /// [`crate::NodePageError::Closed`] or [`crate::NodePageError::Timeout`],
+    /// and the next page to its URL opens a socket again. The embedder calls
+    /// it when the socket closes or fails, and when a page passes the
+    /// embedder's deadline. An end for a socket the client already closed
+    /// matches nothing.
+    pub fn node_socket_ended(&self, socket: NodeSocketId, end: NodeSocketEnd) {
+        self.node_inbox.socket_ended(socket, end);
     }
 
     /// This participant's DID.
@@ -1234,7 +1235,7 @@ impl ScpClient {
     /// error.
     pub fn handle_relay_frame(&mut self, frame: &[u8]) -> Result<(), ClientError> {
         let message = RelayMessage::from_bytes(frame)
-            .map_err(|e| ClientError::Codec(format!("deserializing relay frame: {e}")))?;
+            .map_err(|_| ClientError::Codec("a relay frame did not decode".to_owned()))?;
         match message {
             RelayMessage::Blob {
                 routing_id, blob, ..

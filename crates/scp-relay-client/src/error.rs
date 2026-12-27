@@ -177,9 +177,12 @@ pub enum RelayProtocolError {
     #[error("serialization failed: {0}")]
     SerializationFailed(String),
 
-    /// A message failed deserialization from `MessagePack`.
-    #[error("deserialization failed: {0}")]
-    DeserializationFailed(String),
+    /// A message failed deserialization from `MessagePack`. The variant
+    /// holds no decoder text: that text quotes the frame's own bytes (an
+    /// unknown tag or field name), and a frame comes from a party the
+    /// reader does not trust.
+    #[error("deserialization failed: the bytes are not a well-formed message")]
+    DeserializationFailed,
 
     /// A constraint validation failed on a client message.
     #[error("validation failed: {0}")]
@@ -227,7 +230,7 @@ impl RelayProtocolError {
             Self::DeleteProof { error, .. } => error.code(),
             Self::ValidationFailed(_) => code::INVALID_FIELD,
             Self::SerializationFailed(_)
-            | Self::DeserializationFailed(_)
+            | Self::DeserializationFailed
             | Self::MessageTooLarge { .. } => code::INVALID_MESSAGE,
         }
     }
@@ -238,7 +241,7 @@ impl RelayProtocolError {
         match self {
             Self::Lifetime { ref_id, .. } | Self::DeleteProof { ref_id, .. } => ref_id.clone(),
             Self::SerializationFailed(_)
-            | Self::DeserializationFailed(_)
+            | Self::DeserializationFailed
             | Self::ValidationFailed(_)
             | Self::MessageTooLarge { .. } => None,
         }
@@ -362,8 +365,11 @@ mod tests {
         let err = RelayProtocolError::SerializationFailed("bad data".to_string());
         assert_eq!(err.to_string(), "serialization failed: bad data");
 
-        let err = RelayProtocolError::DeserializationFailed("corrupt".to_string());
-        assert_eq!(err.to_string(), "deserialization failed: corrupt");
+        let err = RelayProtocolError::DeserializationFailed;
+        assert_eq!(
+            err.to_string(),
+            "deserialization failed: the bytes are not a well-formed message"
+        );
 
         let err = RelayProtocolError::ValidationFailed("blob too large".to_string());
         assert_eq!(err.to_string(), "validation failed: blob too large");
