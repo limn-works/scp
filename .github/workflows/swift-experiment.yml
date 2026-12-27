@@ -1,0 +1,80 @@
+name: swift experiment (temporary)
+on:
+  push:
+    branches: [claude/project-thread-na6s9x]
+permissions:
+  contents: read
+env:
+  SCP_SWIFT_OMIT_DOCC_PLUGIN: "1"
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            bindings/swift/ScpFFI.xcframework
+            bindings/swift/Headers
+            bindings/swift/Sources/SCP/Internal/ScpBindings.swift
+          key: bridge-artifact-v1-xcframework-${{ runner.os }}-${{ runner.arch }}-none
+          restore-keys: bridge-artifact-v1-xcframework-${{ runner.os }}-${{ runner.arch }}-
+      - name: first build
+        working-directory: bindings/swift
+        run: |
+          python3 ../../scripts/ci-date-by-content.py Sources Tests Package.swift
+          time swift build --build-tests 2>&1 | grep -vE 'warning|note|\|' | perl -MPOSIX -ne '$|=1; print strftime("%H:%M:%S ",localtime), $_'
+      - name: sizes and pack
+        working-directory: bindings/swift
+        run: |
+          du -sh .build ScpFFI.xcframework .build/*/debug/* | sort -h | tail -15
+          time gtar --posix --exclude='*.xctest' --exclude='libscp_ffi_uniffi.a' -cf /tmp/b.tzst --use-compress-program 'zstd -T0' .build
+          ls -l /tmp/b.tzst
+      - name: restore over fresh checkout and rebuild
+        working-directory: bindings/swift
+        run: |
+          rm -rf .build; find Sources Tests Package.swift -type f -exec touch {} +
+          python3 ../../scripts/ci-date-by-content.py Sources Tests Package.swift
+          time gtar -xf /tmp/b.tzst --use-compress-program 'zstd -d'
+          time swift build --build-tests 2>&1 | grep -vE 'warning|note|\|' | perl -MPOSIX -ne '$|=1; print strftime("%H:%M:%S ",localtime), $_'
+      - name: edited test recompiles
+        working-directory: bindings/swift
+        run: |
+          echo 'let zzz_probe: Int = "x"' >> Tests/SCPTests/TypesTests.swift
+          python3 ../../scripts/ci-date-by-content.py Sources Tests Package.swift
+          time swift build --build-tests 2>&1 | grep -E 'error|Compiling|Emitting|Build' | sort | uniq -c | head -20
+          git checkout Tests; echo '// c' >> Sources/SCP/Types.swift
+          python3 ../../scripts/ci-date-by-content.py Sources Tests Package.swift
+          time swift build --build-tests 2>&1 | grep -vE 'warning|note|\|' | head -40
+          git checkout Sources/SCP/Types.swift
+      - name: planning after the library changes
+        working-directory: bindings/swift
+        run: |
+          python3 ../../scripts/ci-date-by-content.py Sources Tests Package.swift
+          swift build --build-tests > /dev/null 2>&1
+          time swift build --build-tests 2>&1 | tail -1
+          lib=$(find ScpFFI.xcframework -name '*.a'); cp $lib /tmp/l.a; rm $lib; cp /tmp/l.a $lib
+          find .build -name '*.xctest' -prune -exec rm -rf {} +
+          (sleep 1; sample $(pgrep -n swift-build) 6 -file /tmp/s.txt >/dev/null 2>&1; ps aux | sort -rnk3 | head -8) &
+          time swift build --build-tests -v 2>&1 | grep -vE 'warning|note|\|' | cut -c1-300 | perl -MPOSIX -ne '$|=1; print strftime("%H:%M:%S ",localtime), $_'
+          wait; head -120 /tmp/s.txt
+      - name: swift test
+        working-directory: bindings/swift
+        run: |
+          time swift test --skip-build --skip NodeStartPlatformTests 2>&1 | tail -3
+          time swift test --skip-build --filter NodeStartPlatformTests 2>&1 | tail -3
+      - name: framework by hand and archive cost
+        working-directory: bindings/swift
+        run: |
+          lib=$(find ScpFFI.xcframework -name '*.a'); ls -l $lib; find ScpFFI.xcframework Headers | xargs ls -ld; cat ScpFFI.xcframework/Info.plist
+          time xcodebuild -create-xcframework -library $lib -headers Headers -output /tmp/F.xcframework
+          diff -r /tmp/F.xcframework ScpFFI.xcframework && echo same
+          time zip -q -1 /tmp/1.zip $lib; time zip -q -6 /tmp/6.zip $lib; time zstd -q -T0 -3 $lib -o /tmp/3.zst
+          cp $lib /tmp/s.a; time strip -S -x /tmp/s.a 2>/dev/null || true; zstd -q -T0 /tmp/s.a -o /tmp/s.zst; ls -l /tmp/*.zip /tmp/*.zst /tmp/s.a
+          nm $lib 2>/dev/null | wc -l; which swiftformat swift-format; time xcrun swift-format Sources/SCP/Internal/ScpBindings.swift > /tmp/o.swift; git status --short | head
+          cat /tmp/o.swift | wc -l
+      - name: parity runner plan
+        run: |
+          cd bindings/python/tests/bridge_parity/helpers/swift_bridge_runner
+          for i in 1 2; do time swift build 2>&1 | grep -vE 'warning|note|\|' | perl -MPOSIX -ne '$|=1; print strftime("%H:%M:%S ",localtime), $_' | tail -8; done
