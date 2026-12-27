@@ -2160,7 +2160,7 @@
       "gate": "gate-push-relay",
       "priority": "P1",
       "severity": "major",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-transport/src/relay/push_gate.rs",
         "crates/scp-transport/src/relay/bridge.rs",

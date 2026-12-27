@@ -59,9 +59,11 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::VerifyingKey;
+use scp_protocol::discovery::push::PushRelay;
 use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, info, warn};
 
+use super::push_gate::LiveRelayUrl;
 use crate::error::TransportError;
 
 // ---------------------------------------------------------------------------
@@ -268,6 +270,130 @@ struct BridgeRegistryEntry {
     forward_tx: BridgeForwardSender,
 }
 
+/// The held-target index, in its own module so that only its methods reach
+/// its maps.
+mod held {
+    use std::collections::HashMap;
+
+    use scp_did::BridgeTarget;
+    use scp_protocol::discovery::push::PushRelay;
+
+    use super::BridgeRegistryEntry;
+
+    /// The targets a bridge node holds registrations for, with the tier 3 push
+    /// routing ID of each target behind each of the bridge node's own URLs
+    /// (`10-infrastructure-and-self-hosting.md` §10.7.1 **Misdirected
+    /// registrations**).
+    ///
+    /// [`insert`](Self::insert) and [`remove`](Self::remove) are the only
+    /// functions that change `entries`, and each changes `push_ids` in the same
+    /// call, so no path registers or deregisters a target without changing the
+    /// IDs the bridge node refuses.
+    #[derive(Debug, Default)]
+    pub(super) struct HeldTargets {
+        /// Map from routing ID to the registered self-hosted node's forwarding channel.
+        entries: HashMap<[u8; 32], BridgeRegistryEntry>,
+        /// The bridge node's own URLs, each with no target, that `push_ids` was
+        /// derived with.
+        derived_for: Vec<PushRelay>,
+        /// Tier 3 push routing ID → the held target it was derived from.
+        push_ids: HashMap<[u8; 32], [u8; 32]>,
+    }
+
+    impl HeldTargets {
+        /// The tier 3 push routing IDs of `target` behind each URL of `own`. A
+        /// routing ID equal to the absent sentinel names no `bridgeTarget`, so it
+        /// has no tier 3 ID.
+        fn push_ids_of<'a>(
+            own: &'a [PushRelay],
+            target: &[u8; 32],
+        ) -> impl Iterator<Item = [u8; 32]> + 'a {
+            BridgeTarget::new(*target)
+                .ok()
+                .into_iter()
+                .flat_map(move |t| own.iter().map(move |url| url.brokered_push_routing_id(t)))
+        }
+
+        pub(super) fn get(&self, target: &[u8; 32]) -> Option<&BridgeRegistryEntry> {
+            self.entries.get(target)
+        }
+
+        pub(super) fn contains_key(&self, target: &[u8; 32]) -> bool {
+            self.entries.contains_key(target)
+        }
+
+        pub(super) fn len(&self) -> usize {
+            self.entries.len()
+        }
+
+        /// Holds `entry` for `target`, replacing any earlier entry, and adds the
+        /// target's tier 3 push routing IDs.
+        pub(super) fn insert(
+            &mut self,
+            target: [u8; 32],
+            entry: BridgeRegistryEntry,
+        ) -> Option<BridgeRegistryEntry> {
+            for id in Self::push_ids_of(&self.derived_for, &target) {
+                self.push_ids.insert(id, target);
+            }
+            self.entries.insert(target, entry)
+        }
+
+        /// Stops holding `target` and drops its tier 3 push routing IDs.
+        pub(super) fn remove(&mut self, target: &[u8; 32]) -> Option<BridgeRegistryEntry> {
+            let removed = self.entries.remove(target)?;
+            for id in Self::push_ids_of(&self.derived_for, target) {
+                self.push_ids.remove(&id);
+            }
+            Some(removed)
+        }
+
+        /// Whether `push_ids` was derived with exactly the URLs of `own`.
+        pub(super) fn derived_with(&self, own: &[PushRelay]) -> bool {
+            self.derived_for == own
+        }
+
+        /// Derives `push_ids` again from every held target behind the URLs of
+        /// `own`.
+        pub(super) fn derive_with(&mut self, own: Vec<PushRelay>) {
+            self.push_ids = self
+                .entries
+                .keys()
+                .flat_map(|target| Self::push_ids_of(&own, target).map(move |id| (id, *target)))
+                .collect();
+            self.derived_for = own;
+        }
+
+        /// Whether `routing_id` is the tier 3 push routing ID of a held target.
+        pub(super) fn brokers(&self, routing_id: &[u8; 32]) -> bool {
+            self.push_ids.contains_key(routing_id)
+        }
+
+        /// The held targets registered on `connection_id`.
+        pub(super) fn targets_of(&self, connection_id: u64) -> Vec<[u8; 32]> {
+            self.entries
+                .iter()
+                .filter(|(_, e)| e.connection_id == connection_id)
+                .map(|(id, _)| *id)
+                .collect()
+        }
+    }
+}
+
+use held::HeldTargets;
+
+/// The bridge node's own URLs: each current entry of `own` that carries no
+/// `bridgeTarget`, which the node reserves the `"scp-push-registration"` ID
+/// of for itself.
+fn own_urls(own: &LiveRelayUrl) -> Vec<PushRelay> {
+    own.current()
+        .as_slice()
+        .iter()
+        .filter(|entry| entry.bridge_target().is_none())
+        .map(|entry| entry.push_relay().clone())
+        .collect()
+}
+
 /// Server-side registry tracking which routing IDs are bridged to which
 /// self-hosted relay connections.
 ///
@@ -275,8 +401,8 @@ struct BridgeRegistryEntry {
 /// concurrent, writes (registrations/deregistrations) are infrequent.
 #[derive(Debug)]
 pub struct BridgeRegistry {
-    /// Map from routing ID to the registered self-hosted relay's forwarding channel.
-    entries: RwLock<HashMap<[u8; 32], BridgeRegistryEntry>>,
+    /// The held targets and their tier 3 push routing IDs.
+    entries: RwLock<HeldTargets>,
 
     /// Track how many registrations each connection has (for limits).
     connection_counts: RwLock<HashMap<u64, usize>>,
@@ -290,7 +416,7 @@ impl BridgeRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            entries: RwLock::new(HashMap::new()),
+            entries: RwLock::new(HeldTargets::default()),
             connection_counts: RwLock::new(HashMap::new()),
             max_registrations: 1000,
         }
@@ -300,7 +426,7 @@ impl BridgeRegistry {
     #[must_use]
     pub fn with_max_registrations(max_registrations: usize) -> Self {
         Self {
-            entries: RwLock::new(HashMap::new()),
+            entries: RwLock::new(HeldTargets::default()),
             connection_counts: RwLock::new(HashMap::new()),
             max_registrations,
         }
@@ -466,11 +592,7 @@ impl BridgeRegistry {
         let mut entries = self.entries.write().await;
         let mut counts = self.connection_counts.write().await;
 
-        let routing_ids: Vec<[u8; 32]> = entries
-            .iter()
-            .filter(|(_, e)| e.connection_id == connection_id)
-            .map(|(id, _)| *id)
-            .collect();
+        let routing_ids = entries.targets_of(connection_id);
 
         for id in &routing_ids {
             entries.remove(id);
@@ -504,7 +626,36 @@ impl BridgeRegistry {
 
     /// Returns `true` if the registry has no entries.
     pub async fn is_empty(&self) -> bool {
-        self.entries.read().await.is_empty()
+        self.entries.read().await.len() == 0
+    }
+
+    /// Whether `routing_id` is `SHA-256("scp-push-bridge:" || own_url ||
+    /// target)` for one of the bridge node's own URLs in `own` and a target
+    /// this registry holds a registration for
+    /// (`10-infrastructure-and-self-hosting.md` §10.7.1 **Misdirected
+    /// registrations**).
+    ///
+    /// The answer compares `routing_id` with IDs derived from the held
+    /// targets; it verifies no signature and reads no identity. When the
+    /// node's own URLs changed since the IDs were derived, the call derives
+    /// them again before it answers.
+    pub(crate) async fn brokers_push_routing_id(
+        &self,
+        own: &LiveRelayUrl,
+        routing_id: &[u8; 32],
+    ) -> bool {
+        let own = own_urls(own);
+        {
+            let held = self.entries.read().await;
+            if held.derived_with(&own) {
+                return held.brokers(routing_id);
+            }
+        }
+        let mut held = self.entries.write().await;
+        if !held.derived_with(&own) {
+            held.derive_with(own);
+        }
+        held.brokers(routing_id)
     }
 }
 
@@ -545,6 +696,66 @@ mod tests {
             signature: signature.to_bytes(),
             timestamp,
         }
+    }
+
+    /// `SHA-256("scp-push-bridge:" || canonical url || target)`, recomposed
+    /// from the §9.18.2 preimage rather than through the derivation the
+    /// registry calls.
+    fn tier3_id(url: &str, target: [u8; 32]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let canonical = crate::relay::push_gate::PushReservation::new(url).unwrap();
+        Sha256::new()
+            .chain_update(b"scp-push-bridge:")
+            .chain_update(canonical.canonical().as_bytes())
+            .chain_update(target)
+            .finalize()
+            .into()
+    }
+
+    /// Every path that ends a registration drops the target's tier 3 push
+    /// routing ID with it: a per-ID deregistration and a connection close.
+    /// A URL change derives the IDs again from the held targets.
+    #[tokio::test]
+    async fn the_brokered_push_ids_follow_every_register_and_deregister_path() {
+        use crate::relay::push_gate::{LiveRelayUrl, PushReservation};
+        const OWN: &str = "wss://bridge.push.test";
+        const MOVED: &str = "wss://moved.push.test";
+        let live = LiveRelayUrl::new(PushReservation::new(OWN).unwrap());
+        let registry = BridgeRegistry::new();
+        let a = make_registration(&SigningKey::from_bytes(&[1; 32]), current_timestamp());
+        let b = make_registration(&SigningKey::from_bytes(&[2; 32]), current_timestamp());
+        let id_a = tier3_id(OWN, a.routing_id);
+        let id_b = tier3_id(OWN, b.routing_id);
+
+        assert!(!registry.brokers_push_routing_id(&live, &id_a).await);
+        let _rx_a = registry.register(&a, 1).await.unwrap();
+        let _rx_b = registry.register(&b, 2).await.unwrap();
+        assert!(registry.brokers_push_routing_id(&live, &id_a).await);
+        assert!(registry.brokers_push_routing_id(&live, &id_b).await);
+        assert!(
+            !registry
+                .brokers_push_routing_id(&live, &tier3_id("wss://other.push.test", a.routing_id))
+                .await
+        );
+
+        assert!(registry.deregister(&a.routing_id, 1).await);
+        assert!(!registry.brokers_push_routing_id(&live, &id_a).await);
+        assert!(registry.brokers_push_routing_id(&live, &id_b).await);
+
+        live.set(PushReservation::new(MOVED).unwrap());
+        assert!(!registry.brokers_push_routing_id(&live, &id_b).await);
+        assert!(
+            registry
+                .brokers_push_routing_id(&live, &tier3_id(MOVED, b.routing_id))
+                .await
+        );
+
+        registry.deregister_connection(2).await;
+        assert!(
+            !registry
+                .brokers_push_routing_id(&live, &tier3_id(MOVED, b.routing_id))
+                .await
+        );
     }
 
     /// Returns the current unix timestamp in seconds.
