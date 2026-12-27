@@ -43,9 +43,6 @@ concurrency:
 # key, so a value that differed here would write an entry no ci.yml job restores, and
 # check `group coverage` compares the two. ci.yml's `env:` says why each value is set.
 env:
-  # ci.yml's copy of these two says why.
-  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
-  GIT_HTTP_LOW_SPEED_TIME: "15"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 1

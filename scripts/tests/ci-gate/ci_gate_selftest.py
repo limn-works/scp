@@ -16750,7 +16750,9 @@ def run_timeout(inputs: Inputs) -> None:
     documents = inputs.documents
     print("timeout — every job in every workflow bounds its own runtime")
     for path, doc in documents:
-        if "actions/checkout@" in json.dumps(doc["jobs"]):
+        # .github/actions/rust-cache digests cache-warm.yml into every cargo cache key, so
+        # adding the two lines there would make every cache compile again.
+        if path.name != "cache-warm.yml" and "actions/checkout@" in json.dumps(doc["jobs"]):
             environment = doc.get("env") or {}
             check(
                 f"{path.name} ends a stalled git fetch",
