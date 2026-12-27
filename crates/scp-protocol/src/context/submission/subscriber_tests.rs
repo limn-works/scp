@@ -5,6 +5,7 @@ use proptest::prelude::*;
 use scp_crypto::p256::{P256Error, SIGNATURE_LEN, sign_prehash_rfc6979};
 use scp_did::{Identifier, KeyCondition};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 
 use super::*;
 use crate::context::test_fixtures::high_s;
@@ -139,6 +140,7 @@ fn subscriber_seen(
     submission.check(CheckInput {
         genesis: &HeldGenesis::for_testing(GENESIS),
         sender_role: SenderRole::Subscriber {
+            now: SystemTime::now(),
             key_state,
             first_seen,
         },
@@ -511,6 +513,7 @@ fn member_submission_in_the_subscriber_role_refused() -> TestResult {
         message.check(CheckInput {
             genesis: &held,
             sender_role: SenderRole::Subscriber {
+                now: SystemTime::now(),
                 key_state: &signed.key_state,
                 first_seen: FirstSeen::Unrecorded,
             },

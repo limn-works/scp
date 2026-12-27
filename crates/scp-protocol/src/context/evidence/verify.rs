@@ -3,6 +3,8 @@
 //! from evidence's bytes and its signers' key-event logs before it raises an
 //! alert or re-founds.
 
+use std::time::SystemTime;
+
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
@@ -43,6 +45,9 @@ pub struct EvidenceCheck<'a> {
     pub operator_set: &'a OperatorSet,
     /// The member's adopted key state of each signer.
     pub operator_states: &'a OperatorStates,
+    /// The verifier's current time, at which each operator state must be
+    /// fresh (`09-security-model.md` §9.7.1, log-anchored class).
+    pub now: SystemTime,
     /// The member's first-seen records, one per signature
     /// (`09-security-model.md` §9.7.1, §9.9.3): each record signature of
     /// the evidence, and each signature of `g`, is read under the member's
@@ -387,7 +392,9 @@ impl<'c> Counter<'c> {
                         .operator_states
                         .get(&assignment.operator)
                         .is_some_and(|state| {
-                            assignment.verify_anchored(check.genesis, state).is_ok()
+                            assignment
+                                .verify_anchored(check.genesis, state, check.now)
+                                .is_ok()
                         })
             })
             .collect();
@@ -419,7 +426,7 @@ impl<'c> Counter<'c> {
             let Some(state) = self.check.operator_states.get(&sig.operator) else {
                 continue;
             };
-            let Ok(verified) = sig.verify_log_anchored(record, state) else {
+            let Ok(verified) = sig.verify_log_anchored(record, state, self.check.now) else {
                 continue;
             };
             self.used[at] = true;
@@ -557,6 +564,25 @@ fn verify_drop(
     )
 }
 
+/// The member's state of each genesis operator, in `operators`' order.
+fn genesis_states(
+    operators: &[Identifier],
+    check: &EvidenceCheck<'_>,
+) -> Result<Vec<ResolvedState>, EvidenceVerifyError> {
+    operators
+        .iter()
+        .map(|operator| {
+            check
+                .operator_states
+                .get(operator)
+                .cloned()
+                .ok_or(EvidenceVerifyError::MissingState {
+                    operator: *operator,
+                })
+        })
+        .collect()
+}
+
 /// Founding evidence's checks (`09-security-model.md` §9.9.3 step 1, the
 /// founding bullet), in this order: `c` reads as `ContextParams` and hashes
 /// to `g`'s `params_hash`; `g` passes check 3 and is of the held context;
@@ -581,22 +607,13 @@ fn verify_founding(
         return Err(EvidenceVerifyError::ContextMismatch);
     }
     let operators = genesis.operator_set().operators();
-    let states =
-        operators
-            .iter()
-            .map(|operator| {
-                check.operator_states.get(operator).cloned().ok_or(
-                    EvidenceVerifyError::MissingState {
-                        operator: *operator,
-                    },
-                )
-            })
-            .collect::<Result<Vec<ResolvedState>, _>>()?;
+    let states = genesis_states(operators, check)?;
     let mut marks = genesis
         .clone()
         .verify(GenesisCheck {
             operator_states: &states,
             first_seen: check.first_seen,
+            now: check.now,
             pair: check.pair,
         })
         .map_err(EvidenceVerifyError::Genesis)?
@@ -752,7 +769,11 @@ fn verify_start(
         let verified = check
             .operator_states
             .get(&assignment.operator)
-            .is_some_and(|state| assignment.verify_anchored(check.genesis, state).is_ok());
+            .is_some_and(|state| {
+                assignment
+                    .verify_anchored(check.genesis, state, check.now)
+                    .is_ok()
+            });
         if !verified {
             return Err(EvidenceVerifyError::StartAssignment {
                 operator: assignment.operator,

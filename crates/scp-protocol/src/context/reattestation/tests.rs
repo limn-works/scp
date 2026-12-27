@@ -4,6 +4,7 @@
 
 use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::KeyCondition;
+use std::time::SystemTime;
 
 use super::*;
 use crate::context::acceptance::{
@@ -97,6 +98,7 @@ impl Ctx {
             posts,
             &self.set,
             &self.states()?,
+            SystemTime::now(),
         )?)
     }
 
@@ -129,6 +131,7 @@ impl Ctx {
     ) -> TestResult<Result<CountedReattestation, ReattestError>> {
         let states = self.states()?;
         Ok(reattestation.verify(ReattestCheck {
+            now: SystemTime::now(),
             genesis: &self.genesis,
             operator_set: &self.set,
             operator_states: &states,
@@ -184,7 +187,7 @@ impl Ctx {
             .map(|op| {
                 Ok(AssignmentInForce::for_testing(
                     op.assignment(&self.genesis_hash, assign_seq)?
-                        .verify_anchored(&self.genesis, &op.state()?)?,
+                        .verify_anchored(&self.genesis, &op.state()?, SystemTime::now())?,
                     position,
                 ))
             })
@@ -379,6 +382,7 @@ fn covered_entry_under_later_compromised_key_accepted() -> TestResult {
             entry,
             entry.signatures(),
             Acceptance::LogAnchored(AnchoredAcceptanceInput {
+                now: SystemTime::now(),
                 genesis: &c.genesis,
                 operator_set: &c.set,
                 in_force: &in_force,
@@ -446,6 +450,7 @@ fn uncovered_entry_under_compromised_key_refused() -> TestResult {
             after,
             after.signatures(),
             Acceptance::LogAnchored(AnchoredAcceptanceInput {
+                now: SystemTime::now(),
                 genesis: &c.genesis,
                 operator_set: &c.set,
                 in_force: &in_force,
@@ -583,6 +588,7 @@ fn signable_held(c: &Ctx, held: Option<[u8; 32]>) -> TestResult<Result<(), SignR
     let own_newest = c.ops[0].assignment(&c.genesis_hash, 1)?;
     let states = c.states()?;
     Ok(reattestation_signable(SignableInput {
+        now: SystemTime::now(),
         genesis: &c.genesis,
         target: ReattestTarget::Held {
             position: POSITION,
@@ -731,6 +737,7 @@ impl MoveCase {
     ) -> TestResult<Result<(), SignRefusal>> {
         let states = self.c.states()?;
         Ok(reattestation_signable(SignableInput {
+            now: SystemTime::now(),
             genesis: &self.c.genesis,
             target: ReattestTarget::Move {
                 entry,
@@ -903,7 +910,7 @@ fn signable_move_refuses_not_ordered_above() -> TestResult {
     in_force[1] = AssignmentInForce::for_testing(
         m.c.ops[1]
             .assignment(&m.c.genesis_hash, 5)?
-            .verify_anchored(&m.c.genesis, &m.c.ops[1].state()?)?,
+            .verify_anchored(&m.c.genesis, &m.c.ops[1].state()?, SystemTime::now())?,
         CHAIN_HEAD + 1,
     );
     let item = MoveCase::move_item(m.newest.to_vec())?;
@@ -1090,7 +1097,7 @@ fn signable_move_refuses_in_force_elsewhere() -> TestResult {
     other_context[1] = AssignmentInForce::for_testing(
         m.c.ops[1]
             .assignment(&fixture("another genesis"), 1)?
-            .verify_anchored(&other_genesis, &m.c.ops[1].state()?)?,
+            .verify_anchored(&other_genesis, &m.c.ops[1].state()?, SystemTime::now())?,
         CHAIN_HEAD + 1,
     );
     for in_force in [&at_head, &other_context] {
@@ -1144,8 +1151,54 @@ fn assemble_drops_posts_from_outside_the_operator_set() -> TestResult {
             })
         })
         .collect::<TestResult<Vec<_>>>()?;
-    let assembled = HeadReattestation::assemble(&genesis, POSITION, digest, &posts, &set, &states)?;
+    let assembled = HeadReattestation::assemble(
+        &genesis,
+        POSITION,
+        digest,
+        &posts,
+        &set,
+        &states,
+        SystemTime::now(),
+    )?;
     let named: Vec<Identifier> = assembled.sigs().iter().map(|sig| sig.operator).collect();
     assert_eq!(named, operators);
+    Ok(())
+}
+
+/// `09-security-model.md` §9.7.1, log-anchored class: a re-attestation
+/// counts each operator under a state fresh at the verifier's time, at the
+/// last instant inside `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS`, and
+/// counts no one one second past the bound.
+#[test]
+fn reattestation_refused_under_stale_operator_states() -> TestResult {
+    let c = ctx()?;
+    let digest = fixture("reattested entry");
+    let reattestation = c.both(POSITION, digest)?;
+    let at = SystemTime::now();
+    let states = OperatorStates::new(vec![
+        c.ops[0].id.resolved_at(at)?,
+        c.ops[1].id.resolved_at(at)?,
+    ])?;
+    let (inside, past) = crate::test_kel::freshness_edges(at);
+    let check = |now| {
+        reattestation.verify(ReattestCheck {
+            now,
+            genesis: &c.genesis,
+            operator_set: &c.set,
+            operator_states: &states,
+            first_seen: NO_RECORDS,
+        })
+    };
+    assert_eq!(
+        check(inside)?.counted(),
+        &[c.ops[0].operator(), c.ops[1].operator()]
+    );
+    assert_eq!(
+        check(past),
+        Err(ReattestError::BelowThreshold {
+            counted: 0,
+            threshold: 2,
+        })
+    );
     Ok(())
 }

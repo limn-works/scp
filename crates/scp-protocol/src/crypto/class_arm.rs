@@ -215,8 +215,11 @@ pub fn verify_log_anchored_arm(
     digest: &PreimageDigest,
     signature: &[u8; 64],
 ) -> Result<(), ClassArmError> {
-    let anchored = active_at(state, signer, key_state_head)?;
-    fresh(state, now)?;
+    // `active_at` holds the freshness check; its refusal is this arm's.
+    let anchored = active_at(state, now, signer, key_state_head).map_err(|error| match error {
+        AnchoredKeyError::StaleKeyState => ClassArmError::StaleKeyState,
+        other => ClassArmError::Key(other),
+    })?;
     let key = match anchored {
         AnchoredKey::Uncompromised(key) => key,
         AnchoredKey::Compromised { key, .. } if first_seen.recorded_before_compromise => key,

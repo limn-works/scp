@@ -10,6 +10,8 @@
 //! [`PairCheck::Pair`], so a verifier that does not hold both identifiers of
 //! the pair accepts no pair record.
 
+use std::time::SystemTime;
+
 use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
@@ -33,6 +35,9 @@ pub struct GenesisCheck<'a> {
     /// read for each operator signature and for the consent by that
     /// signature's own mark.
     pub first_seen: &'a FirstSeenSet,
+    /// The verifier's current time: each operator state must be fresh at
+    /// it (`09-security-model.md` §9.7.1, log-anchored class).
+    pub now: SystemTime,
     /// Whether the verifier checks a standing pair, and which.
     pub pair: PairCheck<'a>,
 }
@@ -206,6 +211,7 @@ impl GenesisRecord {
             let mark = genesis_sig_key(&genesis_hash, operator, &entry.key_state_head);
             let (key, uncompromised) = anchored_key(
                 state,
+                check.now,
                 operator,
                 &entry.key_state_head,
                 check.first_seen.standing(&mark),
@@ -226,6 +232,7 @@ impl GenesisRecord {
             let digest = standing_consent_digest(&genesis_hash, &id_lo, &tail.key_state_head);
             let (key, uncompromised) = anchored_key(
                 id_lo_state,
+                check.now,
                 &id_lo,
                 &tail.key_state_head,
                 check.first_seen.standing(&digest),
@@ -263,12 +270,13 @@ enum KeyRefusal {
 /// first-seen record of the signature (§9.7.1).
 fn anchored_key(
     state: &ResolvedState,
+    now: SystemTime,
     signer: &Identifier,
     key_state_head: &[u8; 32],
     first_seen: FirstSeen,
 ) -> Result<(P256PublicKey, bool), KeyRefusal> {
     match (
-        active_at(state, signer, key_state_head).map_err(KeyRefusal::Key)?,
+        active_at(state, now, signer, key_state_head).map_err(KeyRefusal::Key)?,
         first_seen,
     ) {
         (AnchoredKey::Uncompromised(key), _) => Ok((key, true)),

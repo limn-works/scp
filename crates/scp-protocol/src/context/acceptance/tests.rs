@@ -3,6 +3,7 @@
 //! operator's key state only.
 
 use scp_did::KeyCondition;
+use std::time::SystemTime;
 
 use super::*;
 use crate::context::answer::Receipt;
@@ -67,8 +68,11 @@ impl Ctx {
             .iter()
             .map(|op| {
                 Ok(AssignmentInForce::for_testing(
-                    op.assignment(&self.genesis_hash, 1)?
-                        .verify_anchored(&self.genesis, &op.state()?)?,
+                    op.assignment(&self.genesis_hash, 1)?.verify_anchored(
+                        &self.genesis,
+                        &op.state()?,
+                        SystemTime::now(),
+                    )?,
                     position,
                 ))
             })
@@ -451,9 +455,11 @@ fn signature_outside_operator_set_not_counted() -> TestResult {
     let receipt = c.receipt()?;
     let mut in_force = c.in_force(10)?;
     in_force[1] = AssignmentInForce::for_testing(
-        stranger
-            .assignment(&c.genesis_hash, 1)?
-            .verify_anchored(&c.genesis, &stranger.state()?)?,
+        stranger.assignment(&c.genesis_hash, 1)?.verify_anchored(
+            &c.genesis,
+            &stranger.state()?,
+            SystemTime::now(),
+        )?,
         10,
     );
     let sigs = [
@@ -593,7 +599,10 @@ fn seen(
     for sig in sigs {
         if let Some(mark) = states
             .get(&sig.operator)
-            .and_then(|state| sig.verify_log_anchored(record, state).ok())
+            .and_then(|state| {
+                sig.verify_log_anchored(record, state, SystemTime::now())
+                    .ok()
+            })
             .and_then(|verified| verified.first_seen_mark())
         {
             set.record(mark);
@@ -616,6 +625,7 @@ fn anchored(
         record,
         sigs,
         Acceptance::LogAnchored(AnchoredAcceptanceInput {
+            now: SystemTime::now(),
             genesis: &c.genesis,
             operator_set: &c.set,
             in_force,
@@ -680,9 +690,11 @@ fn anchored_operator_outside_set_not_counted() -> TestResult {
     let receipt = c.receipt()?;
     let mut in_force = c.in_force(10)?;
     in_force.push(AssignmentInForce::for_testing(
-        third
-            .assignment(&c.genesis_hash, 1)?
-            .verify_anchored(&c.genesis, &third.state()?)?,
+        third.assignment(&c.genesis_hash, 1)?.verify_anchored(
+            &c.genesis,
+            &third.state()?,
+            SystemTime::now(),
+        )?,
         10,
     ));
     let states = OperatorStates::new(vec![c.ops[0].state()?, c.ops[1].state()?, third.state()?])?;
@@ -894,9 +906,11 @@ fn anchored_other_context_refused() -> TestResult {
     let other_genesis = fixture("another genesis");
     let mut foreign = c.in_force(10)?;
     foreign[1] = AssignmentInForce::for_testing(
-        c.ops[1]
-            .assignment(&other_genesis, 1)?
-            .verify_anchored(&HeldGenesis::for_testing(other_genesis), &c.ops[1].state()?)?,
+        c.ops[1].assignment(&other_genesis, 1)?.verify_anchored(
+            &HeldGenesis::for_testing(other_genesis),
+            &c.ops[1].state()?,
+            SystemTime::now(),
+        )?,
         10,
     );
     let receipt = c.receipt()?;

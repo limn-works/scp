@@ -101,6 +101,7 @@ mod with_test_kel {
     use scp_protocol::crypto::anchored_key::AnchoredKeyError;
     use scp_protocol::test_kel::Identity;
     use scp_protocol::test_kel::{host_point, incept, key};
+    use std::time::SystemTime;
     use zeroize::Zeroizing;
 
     fn assignment(operator: u8) -> HostAssignment {
@@ -211,8 +212,11 @@ mod with_test_kel {
         })?;
         for (signer, seed) in signers {
             let state = signer.resolved()?;
-            let anchored = signed_assignment(signer, *seed, genesis_hash)?
-                .verify_anchored(&HeldGenesis::for_testing(genesis_hash), &state)?;
+            let anchored = signed_assignment(signer, *seed, genesis_hash)?.verify_anchored(
+                &HeldGenesis::for_testing(genesis_hash),
+                &state,
+                SystemTime::now(),
+            )?;
             let in_force = AssignmentInForce::for_testing(anchored, 9);
             let request = RecordSigRequest::new(RecordSigRequestConfig {
                 record: &entry,
@@ -258,6 +262,7 @@ mod with_test_kel {
         let states =
             OperatorStates::new(vec![operators[0].0.resolved()?, operators[1].0.resolved()?])?;
         let check = CloseNoticeCheck {
+            now: SystemTime::now(),
             genesis_hash,
             operator_set: &set,
             operator_states: &states,
@@ -322,10 +327,14 @@ mod with_test_kel {
         confirmation.signature =
             sign_prehash_rfc6979(&key(0x62), &confirmation.founding_digest(&genesis_hash))?;
         assert_eq!(
-            confirmation.verify_log_anchored(&genesis_hash, &other.resolved()?),
+            confirmation.verify_log_anchored(&genesis_hash, &other.resolved()?, SystemTime::now()),
             Err(HeadRouteError::Key(AnchoredKeyError::IdentityMismatch))
         );
-        confirmation.verify_log_anchored(&genesis_hash, &operator.resolved()?)?;
+        confirmation.verify_log_anchored(
+            &genesis_hash,
+            &operator.resolved()?,
+            SystemTime::now(),
+        )?;
         Ok(())
     }
 }

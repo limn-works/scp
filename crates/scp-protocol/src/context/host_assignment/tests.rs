@@ -2,6 +2,7 @@
 
 use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::KeyCondition;
+use std::time::SystemTime;
 
 use super::*;
 use crate::context::test_fixtures::{
@@ -298,7 +299,7 @@ fn assignment_host_key_read_in_operators_log_only() -> TestResult {
         ))
     );
     assert_eq!(
-        assignment.verify_anchored(&genesis(), &v.resolved()?),
+        assignment.verify_anchored(&genesis(), &v.resolved()?, SystemTime::now()),
         Err(HostAssignmentError::Key(
             AnchoredKeyError::HostKeyNotCurrent
         ))
@@ -642,7 +643,7 @@ fn honest_pre_rotation_host_change_record_accepted_from_backlog() -> TestResult 
     let assignment = at_head(&id, 0, HOST_A)?;
     let rotated = id.rotate(ROTATED)?;
     let state = rotated.resolved()?;
-    let anchored = assignment.verify_anchored(&genesis(), &state)?;
+    let anchored = assignment.verify_anchored(&genesis(), &state, SystemTime::now())?;
     assert_eq!(anchored.assignment(), &assignment);
     assert_eq!(anchored.host_key(), &point(HOST_A.0));
     assert_eq!(anchored.host_wrap_key(), &point(HOST_A.1));
@@ -653,7 +654,7 @@ fn honest_pre_rotation_host_change_record_accepted_from_backlog() -> TestResult 
     let mut forged = assignment;
     forged.assign_seq = 1;
     assert_eq!(
-        forged.verify_anchored(&genesis(), &state),
+        forged.verify_anchored(&genesis(), &state, SystemTime::now()),
         Err(HostAssignmentError::Signature(
             P256Error::VerificationFailed
         ))
@@ -768,7 +769,8 @@ fn current_assignment_refuses_other_context() -> TestResult {
 #[test]
 fn anchored_assignment_names_its_context() -> TestResult {
     let id = operator()?;
-    let anchored = at_head(&id, 0, HOST_A)?.verify_anchored(&genesis(), &id.resolved()?)?;
+    let anchored =
+        at_head(&id, 0, HOST_A)?.verify_anchored(&genesis(), &id.resolved()?, SystemTime::now())?;
     assert_eq!(anchored.genesis_hash(), &GENESIS);
     Ok(())
 }
@@ -786,7 +788,7 @@ fn anchored_assignment_after_active_key_compromised() -> TestResult {
     let assignment = at_head(&id, 0, HOST_A)?;
     let compromised = id.rotate_dropping(ROTATED, KeyCondition::Compromised)?;
     let state = compromised.resolved()?;
-    let anchored = assignment.verify_anchored(&genesis(), &state)?;
+    let anchored = assignment.verify_anchored(&genesis(), &state, SystemTime::now())?;
     assert_eq!(anchored.assignment(), &assignment);
     assert_eq!(anchored.genesis_hash(), &GENESIS);
     assert_eq!(
@@ -877,7 +879,7 @@ fn in_force(
         .collect();
     let set = in_force_set(operators).map_err(|_| InForceError::NoStartRecord)?;
     let states = in_force_states(operators).map_err(|_| InForceError::MissingState)?;
-    assignments_in_force_at(&genesis(), &set, &at, position, &states)
+    assignments_in_force_at(&genesis(), &set, &at, position, &states, SystemTime::now())
 }
 
 /// The assignments of `result`, each checked to be for `position`.
@@ -1166,6 +1168,31 @@ fn host_change_of_non_operator_refused() -> TestResult {
     assert_eq!(
         in_force(&operators, &[(1, &start), (3, &change)], 3).err(),
         Some(InForceError::NotGenesisOperator)
+    );
+    Ok(())
+}
+
+/// `09-security-model.md` §9.7.1, log-anchored class: an assignment read as
+/// log-anchored evidence verifies under an operator state fresh at the
+/// reader's time, at the last instant inside
+/// `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS`, and is refused one second
+/// past the bound.
+#[test]
+fn anchored_assignment_refused_under_stale_operator_state() -> TestResult {
+    let id = operator()?;
+    let assignment = at_head(&id, 0, HOST_A)?;
+    let at = SystemTime::now();
+    let state = id.resolved_at(at)?;
+    let (inside, past) = crate::test_kel::freshness_edges(at);
+    assert_eq!(
+        assignment
+            .verify_anchored(&genesis(), &state, inside)?
+            .assignment(),
+        &assignment
+    );
+    assert_eq!(
+        assignment.verify_anchored(&genesis(), &state, past),
+        Err(HostAssignmentError::Key(AnchoredKeyError::StaleKeyState))
     );
     Ok(())
 }

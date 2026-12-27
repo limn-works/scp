@@ -30,6 +30,7 @@ use scp_protocol::context::misconduct::{
     MisconductDecodeError, MisconductVerifyError,
 };
 use scp_protocol::test_kel::{incept, key};
+use std::time::SystemTime;
 
 /// The issuing identity: its identifier, its head, and its resolved key
 /// state before and after its log marks its `#active` key `Compromised`.
@@ -38,6 +39,9 @@ struct Issuer {
     head: [u8; 32],
     clean: ResolvedState,
     compromised: ResolvedState,
+    /// The instant just after both resolutions, the time every check
+    /// reads, so the states stay fresh however long the run lasts.
+    now: SystemTime,
 }
 
 /// The seed of the identity's `#active` key.
@@ -57,6 +61,7 @@ fn issuer() -> Option<Issuer> {
         head: identity.head,
         clean,
         compromised,
+        now: SystemTime::now(),
     })
 }
 
@@ -79,7 +84,11 @@ fuzz_target!(|data: &[u8]| {
             return;
         };
         if attestation.fields().issuer != issuer.identifier {
-            assert!(attestation.verify(&issuer.clean, &FirstSeenSet::new()).is_err());
+            assert!(
+                attestation
+                    .verify(&issuer.clean, issuer.now, &FirstSeenSet::new())
+                    .is_err()
+            );
         }
         let fields = MisconductAttestationFields {
             issuer: issuer.identifier,
@@ -89,23 +98,27 @@ fuzz_target!(|data: &[u8]| {
         let digest = fields.misconduct_digest();
         let signature = scp_crypto::p256::sign_prehash_rfc6979(&key(ACTIVE), &digest).unwrap();
         let signed = ContextMisconductAttestation::from_parts(fields, signature);
-        let verified = signed.verify(&issuer.clean, &FirstSeenSet::new()).unwrap();
+        let verified = signed
+            .verify(&issuer.clean, issuer.now, &FirstSeenSet::new())
+            .unwrap();
         let mark = verified.first_seen_mark().unwrap();
         assert_eq!(mark.as_bytes(), &digest);
         let mut altered = signature;
         altered[usize::from(data[0] % 64)] ^= 0x01;
         assert!(
             ContextMisconductAttestation::from_parts(fields, altered)
-                .verify(&issuer.clean, &FirstSeenSet::new())
+                .verify(&issuer.clean, issuer.now, &FirstSeenSet::new())
                 .is_err()
         );
         assert!(matches!(
-            signed.verify(&issuer.compromised, &FirstSeenSet::new()),
+            signed.verify(&issuer.compromised, issuer.now, &FirstSeenSet::new()),
             Err(MisconductVerifyError::CompromisedUnrecorded { .. })
         ));
         let mut seen = FirstSeenSet::new();
         seen.record(mark);
-        let admitted = signed.verify(&issuer.compromised, &seen).unwrap();
+        let admitted = signed
+            .verify(&issuer.compromised, issuer.now, &seen)
+            .unwrap();
         assert_eq!(admitted.first_seen_mark(), None);
     });
 });

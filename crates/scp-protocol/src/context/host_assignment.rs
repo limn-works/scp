@@ -9,6 +9,8 @@
 //! assignment        = operator ‖ BE64(assign_seq) ‖ host_key ‖ host_wrap_key ‖ key_state_head ‖ signature (64)
 //! ```
 
+use std::time::SystemTime;
+
 use scp_crypto::p256::{P256Error, P256PublicKey, SIGNATURE_LEN, verify_prehash_strict};
 use scp_did::{EntryRole, Identifier, KeyCondition};
 use scp_kel::{ChainView, ResolvedState};
@@ -20,8 +22,7 @@ use super::genesis::{MAX_OPERATORS, OperatorSet, ReaderGenesis};
 use super::submission::HeldGenesis;
 use crate::bytes::Reader;
 use crate::crypto::anchored_key::{
-    AnchoredHost, AnchoredKey, AnchoredKeyError, HostEntry, active_at, current_active,
-    host_entry_at,
+    AnchoredKey, AnchoredKeyError, active_at, current_active, listed_host_wrap_key,
 };
 
 /// The domain separator of `assignment_digest`.
@@ -331,8 +332,9 @@ impl HostAssignment {
         &self,
         genesis: &HeldGenesis,
         operator_state: &ResolvedState,
+        now: SystemTime,
     ) -> Result<AnchoredAssignment, HostAssignmentError> {
-        let key = match active_at(operator_state, &self.operator, &self.key_state_head)? {
+        let key = match active_at(operator_state, now, &self.operator, &self.key_state_head)? {
             AnchoredKey::Uncompromised(key) | AnchoredKey::Compromised { key, .. } => key,
         };
         self.check_signature(&key, genesis.genesis_hash())?;
@@ -372,19 +374,17 @@ impl HostAssignment {
     fn listed_pair<S: ChainView + ?Sized>(
         &self,
         operator_state: &S,
-    ) -> Result<HostEntry, HostAssignmentError> {
-        let entry = match host_entry_at(
+    ) -> Result<(), HostAssignmentError> {
+        let wrap_key = listed_host_wrap_key(
             operator_state,
             &self.operator,
             &self.key_state_head,
             &self.host_key,
-        )? {
-            AnchoredHost::Uncompromised(entry) | AnchoredHost::Compromised { entry, .. } => entry,
-        };
-        if entry.wrap_key != self.host_wrap_key {
+        )?;
+        if wrap_key != self.host_wrap_key {
             return Err(HostAssignmentError::HostPairNotListed);
         }
-        Ok(entry)
+        Ok(())
     }
 }
 
@@ -693,6 +693,7 @@ pub fn assignments_in_force_at(
     records: &[ChainRecordAt<'_>],
     position: u64,
     operator_states: &OperatorStates,
+    now: SystemTime,
 ) -> Result<Vec<AssignmentInForce>, InForceError> {
     if records
         .windows(2)
@@ -733,7 +734,7 @@ pub fn assignments_in_force_at(
     let mut in_force: Vec<(AnchoredAssignment, (u64, u64))> = start
         .as_slice()
         .iter()
-        .map(|assignment| anchored_with_order(assignment, genesis, operator_states))
+        .map(|assignment| anchored_with_order(assignment, genesis, operator_states, now))
         .collect::<Result<_, _>>()?;
     for at in carrying.take_while(|at| at.position <= position) {
         let (carried, applies) = match at.record {
@@ -748,7 +749,7 @@ pub fn assignments_in_force_at(
                 .iter()
                 .position(|operator| *operator == assignment.operator)
                 .ok_or(InForceError::NotGenesisOperator)?;
-            let verified = anchored_with_order(assignment, genesis, operator_states)?;
+            let verified = anchored_with_order(assignment, genesis, operator_states, now)?;
             let before = in_force
                 .get(index)
                 .ok_or(InForceError::NotGenesisOperator)?;
@@ -780,12 +781,13 @@ fn anchored_with_order(
     assignment: &HostAssignment,
     genesis: &HeldGenesis,
     operator_states: &OperatorStates,
+    now: SystemTime,
 ) -> Result<(AnchoredAssignment, (u64, u64)), InForceError> {
     let state = operator_states
         .get(&assignment.operator)
         .ok_or(InForceError::MissingState)?;
     let anchored = assignment
-        .verify_anchored(genesis, state)
+        .verify_anchored(genesis, state, now)
         .map_err(InForceError::Assignment)?;
     let order =
         assignment

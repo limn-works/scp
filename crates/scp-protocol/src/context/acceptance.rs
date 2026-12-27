@@ -33,6 +33,8 @@
 //! key state, found by its identifier in [`OperatorStates`], so another
 //! identity's log that lists the same key bytes bears on nothing.
 
+use std::time::SystemTime;
+
 use scp_crypto::p256::verify_prehash_strict;
 use scp_did::Identifier;
 use scp_kel::{ChainView, ResolvedState};
@@ -430,6 +432,9 @@ pub struct AnchoredAcceptanceInput<'a> {
     pub in_force: &'a [AssignmentInForce],
     /// The member's adopted key state of each operator.
     pub operator_states: &'a OperatorStates,
+    /// The verifier's current time, at which each operator state must be
+    /// fresh (`09-security-model.md` §9.7.1, log-anchored class).
+    pub now: SystemTime,
     /// The member's first-seen records (`09-security-model.md` §9.7.1),
     /// read for each signature by its own mark. A record of the signature
     /// alone admits it under a host key its operator's log marks
@@ -532,7 +537,7 @@ fn accept_anchored(
         let Some(state) = input.operator_states.get(&sig.operator) else {
             continue;
         };
-        let Ok(verified) = sig.verify_log_anchored(record, state) else {
+        let Ok(verified) = sig.verify_log_anchored(record, state, input.now) else {
             continue;
         };
         if matches!(verified.standing(), HostKeyStanding::Compromised { .. })

@@ -9,6 +9,7 @@
 //! bytes in the codec tests.
 
 use scp_did::KeyCondition;
+use std::time::SystemTime;
 
 use super::*;
 use crate::context::answer::Receipt;
@@ -35,7 +36,10 @@ fn record_first_seen(
 ) -> TestResult {
     for sig in sigs {
         let state = states.get(&sig.operator).ok_or("no state for a signer")?;
-        if let Some(mark) = sig.verify_log_anchored(record, state)?.first_seen_mark() {
+        if let Some(mark) = sig
+            .verify_log_anchored(record, state, SystemTime::now())?
+            .first_seen_mark()
+        {
             set.record(mark);
         }
     }
@@ -222,6 +226,7 @@ impl Ctx {
         first_seen: &'a FirstSeenSet,
     ) -> EvidenceCheck<'a> {
         EvidenceCheck {
+            now: SystemTime::now(),
             genesis: &self.genesis,
             operator_set: &self.set,
             operator_states: states,
@@ -1012,6 +1017,7 @@ impl Founding {
         first_seen: &FirstSeenSet,
     ) -> Result<VerifiedEvidence, EvidenceVerifyError> {
         evidence.verify(EvidenceCheck {
+            now: SystemTime::now(),
             genesis: held,
             operator_set: self.genesis.operator_set(),
             operator_states: states,
@@ -1369,6 +1375,7 @@ fn founding_genesis_checks_refuse() -> TestResult {
         .genesis
         .clone()
         .verify(GenesisCheck {
+            now: SystemTime::now(),
             operator_states: &before,
             first_seen: NO_RECORDS,
             pair: PairCheck::NotAPair,

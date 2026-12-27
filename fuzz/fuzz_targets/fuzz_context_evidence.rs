@@ -34,13 +34,14 @@
 //! order, so the form is canonical).
 
 use libfuzzer_sys::fuzz_target;
+use scp_did::KeyCondition;
 use scp_protocol::context::evidence::{Evidence, EvidenceCheck};
 use scp_protocol::context::first_seen::FirstSeenSet;
 use scp_protocol::context::genesis::{OperatorSet, PairCheck};
 use scp_protocol::context::{HeldGenesis, OperatorStates};
-use scp_did::KeyCondition;
 use scp_protocol::test_kel::incept;
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 
 /// Vector 101's `genesis_hash`, which every seed names.
 const GENESIS_HASH: [u8; 32] = [
@@ -56,6 +57,9 @@ struct KeyStates {
     set: OperatorSet,
     compromised: OperatorStates,
     active_compromised: OperatorStates,
+    /// The instant just after the resolutions, the time every check reads,
+    /// so the states stay fresh however long the run lasts.
+    now: SystemTime,
 }
 
 thread_local! {
@@ -76,8 +80,12 @@ fn key_states() -> Option<KeyStates> {
     let set = OperatorSet::new(2, &ids, ids[0]).ok()?;
     let clean = OperatorStates::new(vec![a.resolved().ok()?, b.resolved().ok()?]).ok()?;
     let (a_active, b_active) = (
-        a.clone().rotate_dropping(0x15, KeyCondition::Compromised).ok()?,
-        b.clone().rotate_dropping(0x25, KeyCondition::Compromised).ok()?,
+        a.clone()
+            .rotate_dropping(0x15, KeyCondition::Compromised)
+            .ok()?,
+        b.clone()
+            .rotate_dropping(0x25, KeyCondition::Compromised)
+            .ok()?,
     );
     let active_compromised =
         OperatorStates::new(vec![a_active.resolved().ok()?, b_active.resolved().ok()?]).ok()?;
@@ -89,6 +97,7 @@ fn key_states() -> Option<KeyStates> {
         set,
         compromised,
         active_compromised,
+        now: SystemTime::now(),
     })
 }
 
@@ -99,6 +108,7 @@ fn verify(evidence: &Evidence) {
             set,
             compromised,
             active_compromised,
+            now,
         }) = key_states
         else {
             return;
@@ -106,6 +116,7 @@ fn verify(evidence: &Evidence) {
         let held = HeldGenesis::for_testing(GENESIS_HASH);
         let check = |states: &OperatorStates, first_seen: &FirstSeenSet| {
             evidence.verify(EvidenceCheck {
+                now: *now,
                 genesis: &held,
                 operator_set: set,
                 operator_states: states,
@@ -143,7 +154,12 @@ fn verify(evidence: &Evidence) {
         let after = check(compromised, &recorded).unwrap();
         assert_eq!(after.named(), named);
         assert_eq!(after.evidence_hash(), verified.evidence_hash());
-        assert!(check(compromised, &FirstSeenSet::new()).unwrap().named().is_empty());
+        assert!(
+            check(compromised, &FirstSeenSet::new())
+                .unwrap()
+                .named()
+                .is_empty()
+        );
     });
 }
 

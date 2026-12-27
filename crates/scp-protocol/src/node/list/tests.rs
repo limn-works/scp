@@ -8,6 +8,7 @@
 
 use scp_crypto::p256::{P256Error, P256SecretKey, sign_prehash_rfc6979};
 use scp_did::Identifier;
+use std::time::SystemTime;
 
 use super::*;
 use crate::context::chain::{
@@ -809,8 +810,11 @@ fn record_sig_request_refuses_an_assignment_in_force_for_a_node_list_record() ->
         urls: Vec::new(),
     })?;
     let state = id.resolved()?;
-    let anchored =
-        assignment.verify_anchored(&HeldGenesis::for_testing(*record.genesis_hash()), &state)?;
+    let anchored = assignment.verify_anchored(
+        &HeldGenesis::for_testing(*record.genesis_hash()),
+        &state,
+        SystemTime::now(),
+    )?;
     let in_force = AssignmentInForce::for_testing(anchored, 1);
     assert_eq!(
         RecordSigRequest::new(RecordSigRequestConfig {

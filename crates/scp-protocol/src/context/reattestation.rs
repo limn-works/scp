@@ -9,6 +9,8 @@
 //! key's current status. [`reattestation_signable`] is the member client's
 //! rule for which entry its operator may sign.
 
+use std::time::SystemTime;
+
 use scp_crypto::p256::{SIGNATURE_LEN, verify_prehash_strict};
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
@@ -130,6 +132,9 @@ pub struct ReattestCheck<'a> {
     pub operator_set: &'a OperatorSet,
     /// The verifier's adopted key state of each operator.
     pub operator_states: &'a OperatorStates,
+    /// The verifier's current time, at which each operator state must be
+    /// fresh (`09-security-model.md` §9.7.1, log-anchored class).
+    pub now: SystemTime,
     /// The verifier's first-seen records (`09-security-model.md` §9.7.1),
     /// read for each entry by the digest its signature covers.
     pub first_seen: &'a FirstSeenSet,
@@ -282,6 +287,7 @@ impl HeadReattestation {
         posts: &[ReattestPost],
         operator_set: &OperatorSet,
         operator_states: &OperatorStates,
+        now: SystemTime,
     ) -> Result<Self, ReattestError> {
         let mut kept: Vec<(ReattestSig, u64)> = Vec::new();
         for post in posts {
@@ -299,7 +305,7 @@ impl HeadReattestation {
                 key_state_head: post.key_state_head,
                 signature: post.signature,
             };
-            if signing_key(genesis, position, &entry_digest, &sig, state).is_none() {
+            if signing_key(genesis, position, &entry_digest, &sig, state, now).is_none() {
                 continue;
             }
             let Ok(sequence) = state.sequence_of(&post.key_state_head) else {
@@ -351,7 +357,14 @@ impl HeadReattestation {
             let Some(state) = check.operator_states.get(&sig.operator) else {
                 continue;
             };
-            match signing_key(check.genesis, self.position, &self.entry_digest, sig, state) {
+            match signing_key(
+                check.genesis,
+                self.position,
+                &self.entry_digest,
+                sig,
+                state,
+                check.now,
+            ) {
                 Some((HostKeyStanding::Uncompromised, digest)) => {
                     counted.push(sig.operator);
                     marks.push(FirstSeenMark::verified(digest));
@@ -468,8 +481,9 @@ fn signing_key(
     entry_digest: &[u8; 32],
     sig: &ReattestSig,
     state: &ResolvedState,
+    now: SystemTime,
 ) -> Option<(HostKeyStanding, [u8; 32])> {
-    let (key, standing) = match active_at(state, &sig.operator, &sig.key_state_head).ok()? {
+    let (key, standing) = match active_at(state, now, &sig.operator, &sig.key_state_head).ok()? {
         AnchoredKey::Uncompromised(key) => (key, HostKeyStanding::Uncompromised),
         AnchoredKey::Compromised { key, from } => (key, HostKeyStanding::Compromised { from }),
     };
@@ -543,6 +557,9 @@ pub struct SignableInput<'a> {
     pub in_force: &'a [AssignmentInForce],
     /// The member's adopted key state of each operator.
     pub operator_states: &'a OperatorStates,
+    /// The verifier's current time, at which each operator state must be
+    /// fresh (`09-security-model.md` §9.7.1, log-anchored class).
+    pub now: SystemTime,
 }
 
 /// Why a member client may not sign a re-attestation of an entry.
@@ -667,7 +684,7 @@ fn move_signable(
             input
                 .operator_states
                 .get(&sig.operator)
-                .and_then(|state| sig.verify_log_anchored(entry, state).ok())
+                .and_then(|state| sig.verify_log_anchored(entry, state, input.now).ok())
                 .is_some_and(|counted| {
                     matches!(counted.standing(), HostKeyStanding::Compromised { .. })
                 })

@@ -16,6 +16,8 @@
 //! also needs the key `Current` at that context's latest adopted state for
 //! the subscriber, is RCTX-023's.
 
+use std::time::SystemTime;
+
 use scp_crypto::p256::{P256Error, P256PublicKey, SIGNATURE_LEN, verify_prehash_strict};
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
@@ -346,6 +348,7 @@ impl Submission {
         &self,
         genesis: &HeldGenesis,
         key_state: &ResolvedState,
+        now: SystemTime,
         first_seen: FirstSeen,
     ) -> Result<SubscriberEnvelope, SubmissionError> {
         if self.kind != SubmissionKind::ApplicationMessage {
@@ -357,7 +360,7 @@ impl Submission {
         let envelope = SubscriberEnvelope::decode(&self.mls)?;
         self.compare_ad(&envelope.ad)?;
         let key = match (
-            active_at(key_state, &self.sender, &envelope.key_state_head)
+            active_at(key_state, now, &self.sender, &envelope.key_state_head)
                 .map_err(SubscriberSignatureError::from)?,
             first_seen,
         ) {

@@ -11,9 +11,11 @@
 //! store's log constructs. They refuse another identity's state and a head
 //! off its chain.
 
+use std::time::SystemTime;
+
 use scp_crypto::p256::P256PublicKey;
 use scp_did::{EntryRole, Identifier, KeyCondition, KeyEntry};
-use scp_kel::ChainView;
+use scp_kel::{ChainView, ResolvedState};
 
 /// The `#active` key a log-anchored signature verifies under, and whether
 /// the signer's chain lists that key `Compromised`.
@@ -57,6 +59,21 @@ pub enum AnchoredKeyError {
     /// the key does not decode as a P-256 point.
     #[error("the named host key is not Current in a host role")]
     HostKeyNotCurrent,
+    /// The key state's resolution is older than
+    /// `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS` at the reader's `now`, or
+    /// `now` precedes it (`09-security-model.md` §9.7.1, §9.18.7): the
+    /// log-anchored class reads no key from a stale state.
+    #[error("the signer's key state is not fresh")]
+    StaleKeyState,
+}
+
+/// [`AnchoredKeyError::StaleKeyState`] unless `state` is fresh at `now`.
+fn fresh(state: &ResolvedState, now: SystemTime) -> Result<(), AnchoredKeyError> {
+    if state.is_fresh(now) {
+        Ok(())
+    } else {
+        Err(AnchoredKeyError::StaleKeyState)
+    }
 }
 
 /// One `Host` entry of an operator's key state: the host key as a point and
@@ -103,14 +120,20 @@ pub(crate) enum AnchoredHost {
 /// after `key_state_head`; whether the verifier's first-seen record admits
 /// it is the caller's to decide, because only the caller knows when it
 /// first verified the object.
-pub(crate) fn active_at<S: ChainView + ?Sized>(
-    resolved: &S,
+///
+/// The state must be fresh at `now`, the reader's current time, which every
+/// caller takes from its own caller (§9.7.1: the log-anchored arm rejects a
+/// state older than `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS`, §9.18.7).
+pub(crate) fn active_at(
+    resolved: &ResolvedState,
+    now: SystemTime,
     signer: &Identifier,
     key_state_head: &[u8; 32],
 ) -> Result<AnchoredKey, AnchoredKeyError> {
     if resolved.identifier() != signer {
         return Err(AnchoredKeyError::IdentityMismatch);
     }
+    fresh(resolved, now)?;
     let keys = resolved
         .keys_at(key_state_head)
         .map_err(|_| AnchoredKeyError::HeadNotOnChain)?;
@@ -145,8 +168,9 @@ pub(crate) fn current_active<S: ChainView + ?Sized>(
 /// The identity check comes first, so another identity's log that lists the
 /// same key bytes decides nothing about `operator`'s host key. The result
 /// names a `Compromised` entry for the host key on any event of the chain.
-pub(crate) fn host_entry_at<S: ChainView + ?Sized>(
-    resolved: &S,
+pub(crate) fn host_entry_at(
+    resolved: &ResolvedState,
+    now: SystemTime,
     operator: &Identifier,
     key_state_head: &[u8; 32],
     host_key: &[u8; 33],
@@ -154,15 +178,42 @@ pub(crate) fn host_entry_at<S: ChainView + ?Sized>(
     if resolved.identifier() != operator {
         return Err(AnchoredKeyError::IdentityMismatch);
     }
-    let keys = resolved
-        .keys_at(key_state_head)
-        .map_err(|_| AnchoredKeyError::HeadNotOnChain)?;
-    let entry = current_host_entry(&keys, host_key)?;
+    fresh(resolved, now)?;
+    let entry = host_entry_listed(resolved, key_state_head, host_key)?;
     Ok(resolved
         .compromised_from(host_key)
         .map_or(AnchoredHost::Uncompromised(entry), |from| {
             AnchoredHost::Compromised { entry, from }
         }))
+}
+
+/// The host wrapping key `resolved`'s chain lists beside `host_key`, `Current`
+/// in a host role at `key_state_head`, when `resolved` is `operator`'s: a
+/// listing check of an assignment's pair, over any chain a [`ChainView`]
+/// reads. It returns no key, so no signature is checked under a key it read;
+/// a signature's key comes from [`host_entry_at`], which checks freshness.
+pub(crate) fn listed_host_wrap_key<S: ChainView + ?Sized>(
+    resolved: &S,
+    operator: &Identifier,
+    key_state_head: &[u8; 32],
+    host_key: &[u8; 33],
+) -> Result<[u8; 33], AnchoredKeyError> {
+    if resolved.identifier() != operator {
+        return Err(AnchoredKeyError::IdentityMismatch);
+    }
+    Ok(host_entry_listed(resolved, key_state_head, host_key)?.wrap_key)
+}
+
+/// The host entry listing `host_key` `Current` at `key_state_head`.
+fn host_entry_listed<S: ChainView + ?Sized>(
+    resolved: &S,
+    key_state_head: &[u8; 32],
+    host_key: &[u8; 33],
+) -> Result<HostEntry, AnchoredKeyError> {
+    let keys = resolved
+        .keys_at(key_state_head)
+        .map_err(|_| AnchoredKeyError::HeadNotOnChain)?;
+    current_host_entry(&keys, host_key)
 }
 
 /// The host-role entry `Current` at the head of `resolved`'s chain whose key
@@ -243,19 +294,19 @@ mod tests {
         let state = rotated.resolved()?;
         let id = rotated.identifier;
         assert_eq!(
-            host_entry_at(&state, &id, &first_head, &point(0x54))?,
+            host_entry_at(&state, SystemTime::now(), &id, &first_head, &point(0x54))?,
             AnchoredHost::Uncompromised(host(0x54, 0x55))
         );
         assert_eq!(
-            host_entry_at(&state, &id, &rotated.head, &point(0x54)),
+            host_entry_at(&state, SystemTime::now(), &id, &rotated.head, &point(0x54)),
             Err(AnchoredKeyError::HostKeyNotCurrent)
         );
         assert_eq!(
-            host_entry_at(&state, &id, &rotated.head, &point(0x56))?,
+            host_entry_at(&state, SystemTime::now(), &id, &rotated.head, &point(0x56))?,
             AnchoredHost::Uncompromised(host(0x56, 0x57))
         );
         assert_eq!(
-            host_entry_at(&state, &id, &[0x22; 32], &point(0x54)),
+            host_entry_at(&state, SystemTime::now(), &id, &[0x22; 32], &point(0x54)),
             Err(AnchoredKeyError::HeadNotOnChain)
         );
         Ok(())
@@ -270,7 +321,13 @@ mod tests {
         let b = incept(0x61, 0x62, 0x63)?.install_hosts(&[(0x54, 0x55)])?;
         let b_state = b.resolved()?;
         assert_eq!(
-            host_entry_at(&b_state, &v.identifier, &b.head, &point(0x54)),
+            host_entry_at(
+                &b_state,
+                SystemTime::now(),
+                &v.identifier,
+                &b.head,
+                &point(0x54)
+            ),
             Err(AnchoredKeyError::IdentityMismatch)
         );
         assert_eq!(
@@ -278,7 +335,13 @@ mod tests {
             Err(AnchoredKeyError::IdentityMismatch)
         );
         assert_eq!(
-            host_entry_at(&v.resolved()?, &v.identifier, &v.head, &point(0x54))?,
+            host_entry_at(
+                &v.resolved()?,
+                SystemTime::now(),
+                &v.identifier,
+                &v.head,
+                &point(0x54)
+            )?,
             AnchoredHost::Uncompromised(host(0x54, 0x55))
         );
         Ok(())
@@ -311,11 +374,11 @@ mod tests {
         let state = dropped.resolved()?;
         let id = dropped.identifier;
         assert_eq!(
-            host_entry_at(&state, &id, &dropped.head, &point(0x52)),
+            host_entry_at(&state, SystemTime::now(), &id, &dropped.head, &point(0x52)),
             Err(AnchoredKeyError::HostKeyNotCurrent)
         );
         assert_eq!(
-            host_entry_at(&state, &id, &dropped.head, &point(0x54)),
+            host_entry_at(&state, SystemTime::now(), &id, &dropped.head, &point(0x54)),
             Err(AnchoredKeyError::HostKeyNotCurrent)
         );
         Ok(())
@@ -335,9 +398,10 @@ mod tests {
         assert_eq!(
             host_entry_at(
                 &marked.resolved()?,
+                SystemTime::now(),
                 &marked.identifier,
                 &first_head,
-                &point(0x54)
+                &point(0x54),
             )?,
             AnchoredHost::Compromised {
                 entry: host(0x54, 0x55),
@@ -357,11 +421,11 @@ mod tests {
         let alice = alice.rotate(0x54)?;
         let resolved = alice.resolved()?;
         assert_eq!(
-            active_at(&resolved, &alice.identifier, &first_head)?,
+            active_at(&resolved, SystemTime::now(), &alice.identifier, &first_head)?,
             AnchoredKey::Uncompromised(key(0x52).public_key())
         );
         assert_eq!(
-            active_at(&resolved, &alice.identifier, &alice.head)?,
+            active_at(&resolved, SystemTime::now(), &alice.identifier, &alice.head)?,
             AnchoredKey::Uncompromised(key(0x54).public_key())
         );
         assert_eq!(
@@ -370,7 +434,7 @@ mod tests {
         );
         let bob = incept(0x61, 0x62, 0x63)?;
         assert_eq!(
-            active_at(&resolved, &bob.identifier, &first_head),
+            active_at(&resolved, SystemTime::now(), &bob.identifier, &first_head),
             Err(AnchoredKeyError::IdentityMismatch)
         );
         assert_eq!(
@@ -378,7 +442,7 @@ mod tests {
             Err(AnchoredKeyError::IdentityMismatch)
         );
         assert_eq!(
-            active_at(&resolved, &alice.identifier, &[0x22; 32]),
+            active_at(&resolved, SystemTime::now(), &alice.identifier, &[0x22; 32]),
             Err(AnchoredKeyError::HeadNotOnChain)
         );
         Ok(())
@@ -403,23 +467,72 @@ mod tests {
         assert_eq!(
             active_at(
                 &compromised.resolved()?,
+                SystemTime::now(),
                 &compromised.identifier,
-                &first_head
+                &first_head,
             )?,
             expected
         );
         assert_eq!(
             active_at(
                 &compromised.resolved()?,
+                SystemTime::now(),
                 &compromised.identifier,
-                &compromised.head
+                &compromised.head,
             )?,
             AnchoredKey::Uncompromised(key(0x55).public_key())
         );
         let superseded = incept(0x51, 0x52, 0x53)?.rotate(0x54)?;
         assert_eq!(
-            active_at(&superseded.resolved()?, &superseded.identifier, &first_head)?,
+            active_at(
+                &superseded.resolved()?,
+                SystemTime::now(),
+                &superseded.identifier,
+                &first_head
+            )?,
             AnchoredKey::Uncompromised(key(0x52).public_key())
+        );
+        Ok(())
+    }
+
+    /// `09-security-model.md` §9.7.1, log-anchored class: both readers of
+    /// a key at a position refuse a state one second past
+    /// `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS` and read it at the last
+    /// instant inside the bound; the identity check runs first, so another
+    /// identity's stale state names the mismatch. The listing check of a
+    /// host pair reads no key a signature verifies under, so it reads a
+    /// stale state.
+    #[test]
+    fn key_readers_refuse_a_stale_state() -> TestResult {
+        let installed = incept(0x51, 0x52, 0x53)?.install_hosts(&[(0x54, 0x55)])?;
+        let at = SystemTime::now();
+        let state = installed.resolved_at(at)?;
+        let (inside, past) = crate::test_kel::freshness_edges(at);
+        let (id, head) = (installed.identifier, installed.head);
+        assert_eq!(
+            active_at(&state, inside, &id, &head)?,
+            AnchoredKey::Uncompromised(key(0x52).public_key())
+        );
+        assert_eq!(
+            active_at(&state, past, &id, &head),
+            Err(AnchoredKeyError::StaleKeyState)
+        );
+        assert_eq!(
+            host_entry_at(&state, inside, &id, &head, &point(0x54))?,
+            AnchoredHost::Uncompromised(host(0x54, 0x55))
+        );
+        assert_eq!(
+            host_entry_at(&state, past, &id, &head, &point(0x54)),
+            Err(AnchoredKeyError::StaleKeyState)
+        );
+        let other = incept(0x61, 0x62, 0x63)?.identifier;
+        assert_eq!(
+            active_at(&state, past, &other, &head),
+            Err(AnchoredKeyError::IdentityMismatch)
+        );
+        assert_eq!(
+            listed_host_wrap_key(&state, &id, &head, &point(0x54))?,
+            point(0x55)
         );
         Ok(())
     }

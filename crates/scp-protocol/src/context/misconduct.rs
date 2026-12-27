@@ -10,6 +10,8 @@
 //! evidence the evidence verifier accepted
 //! ([`VerifiedMisconductAttestation::names_evidence`]).
 
+use std::time::SystemTime;
+
 use scp_crypto::p256::verify_prehash_strict;
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
@@ -218,11 +220,13 @@ impl ContextMisconductAttestation {
     pub fn verify(
         &self,
         issuer_state: &ResolvedState,
+        now: SystemTime,
         first_seen: &FirstSeenSet,
     ) -> Result<VerifiedMisconductAttestation, MisconductVerifyError> {
         let digest = self.fields.misconduct_digest();
         let (key, uncompromised) = match active_at(
             issuer_state,
+            now,
             &self.fields.issuer,
             &self.fields.key_state_head,
         )

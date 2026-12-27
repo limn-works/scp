@@ -4,6 +4,7 @@
 
 use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979};
 use scp_did::KeyCondition;
+use std::time::SystemTime;
 
 use super::*;
 use crate::context::genesis::ReaderGenesis;
@@ -526,8 +527,11 @@ fn received(id: &Identity, host: u8, head: [u8; 32]) -> TestResult<ReceivedRecor
 fn record_sig_rejected_under_host_key_retired_at_head() -> TestResult {
     let retired = operator()?.drop_host(HOST.0, KeyCondition::Retired)?;
     assert_eq!(
-        received(&retired, HOST.0, retired.head)?
-            .verify_log_anchored(&record()?, &retired.resolved()?),
+        received(&retired, HOST.0, retired.head)?.verify_log_anchored(
+            &record()?,
+            &retired.resolved()?,
+            SystemTime::now()
+        ),
         Err(RecordSigError::Key(AnchoredKeyError::HostKeyNotCurrent))
     );
     Ok(())
@@ -539,8 +543,11 @@ fn record_sig_rejected_under_host_key_retired_at_head() -> TestResult {
 fn record_sig_rejected_under_host_key_compromised_at_head() -> TestResult {
     let marked = operator()?.drop_host(HOST.0, KeyCondition::Compromised)?;
     assert_eq!(
-        received(&marked, HOST.0, marked.head)?
-            .verify_log_anchored(&record()?, &marked.resolved()?),
+        received(&marked, HOST.0, marked.head)?.verify_log_anchored(
+            &record()?,
+            &marked.resolved()?,
+            SystemTime::now()
+        ),
         Err(RecordSigError::Key(AnchoredKeyError::HostKeyNotCurrent))
     );
     Ok(())
@@ -551,7 +558,11 @@ fn record_sig_rejected_under_host_key_compromised_at_head() -> TestResult {
 fn record_sig_rejected_under_key_not_host_role_at_head() -> TestResult {
     let id = operator()?;
     assert_eq!(
-        received(&id, ACTIVE, id.head)?.verify_log_anchored(&record()?, &id.resolved()?),
+        received(&id, ACTIVE, id.head)?.verify_log_anchored(
+            &record()?,
+            &id.resolved()?,
+            SystemTime::now()
+        ),
         Err(RecordSigError::Key(AnchoredKeyError::HostKeyNotCurrent))
     );
     Ok(())
@@ -569,11 +580,11 @@ fn record_sig_counts_after_later_retirement() -> TestResult {
     let sig = received(&id, HOST.0, id.head)?;
     let retired = id.drop_host(HOST.0, KeyCondition::Retired)?;
     let state = retired.resolved()?;
-    let counted = sig.verify_log_anchored(&record()?, &state)?;
+    let counted = sig.verify_log_anchored(&record()?, &state, SystemTime::now())?;
     assert_eq!(counted.standing(), HostKeyStanding::Uncompromised);
     assert_eq!(counted.sig(), &sig);
     assert_eq!(
-        sig.verify_log_anchored(&entry_at(POSITION + 1)?, &state),
+        sig.verify_log_anchored(&entry_at(POSITION + 1)?, &state, SystemTime::now()),
         Err(RecordSigError::Signature(P256Error::VerificationFailed))
     );
     Ok(())
@@ -587,7 +598,11 @@ fn record_sig_counts_after_later_retirement() -> TestResult {
 fn counted_record_sig_names_its_record() -> TestResult {
     let id = operator()?;
     let entry = record()?;
-    let counted = received(&id, HOST.0, id.head)?.verify_log_anchored(&entry, &id.resolved()?)?;
+    let counted = received(&id, HOST.0, id.head)?.verify_log_anchored(
+        &entry,
+        &id.resolved()?,
+        SystemTime::now(),
+    )?;
     assert_eq!(counted.record_digest(), &entry.entry_digest());
     assert_eq!(counted.genesis_hash(), &CONTEXT);
     Ok(())
@@ -602,7 +617,11 @@ fn record_sig_rejected_with_other_operators_state() -> TestResult {
     let id = operator()?;
     let other = incept(0x31, 0x32, 0x33)?.install_hosts(&[HOST])?;
     assert_eq!(
-        received(&id, HOST.0, id.head)?.verify_log_anchored(&record()?, &other.resolved()?),
+        received(&id, HOST.0, id.head)?.verify_log_anchored(
+            &record()?,
+            &other.resolved()?,
+            SystemTime::now()
+        ),
         Err(RecordSigError::OperatorMismatch)
     );
     Ok(())
@@ -618,7 +637,7 @@ fn record_sig_under_later_compromised_host_key_names_the_mark() -> TestResult {
     let sig = received(&id, HOST.0, id.head)?;
     let marked = id.drop_host(HOST.0, KeyCondition::Compromised)?;
     assert_eq!(
-        sig.verify_log_anchored(&record()?, &marked.resolved()?)?
+        sig.verify_log_anchored(&record()?, &marked.resolved()?, SystemTime::now())?
             .standing(),
         HostKeyStanding::Compromised { from: 2 }
     );
@@ -635,7 +654,7 @@ fn record_sig_rejected_high_s() -> TestResult {
     let mut sig = received(&id, HOST.0, id.head)?;
     sig.signature = high_s(&sig.signature);
     assert_eq!(
-        sig.verify_log_anchored(&record()?, &id.resolved()?),
+        sig.verify_log_anchored(&record()?, &id.resolved()?, SystemTime::now()),
         Err(RecordSigError::Signature(P256Error::HighS))
     );
     Ok(())
@@ -670,8 +689,11 @@ fn assigned(id: &Identity, context: [u8; 32], position: u64) -> TestResult<Assig
     };
     assignment.signature =
         sign_prehash_rfc6979(&key(ACTIVE), &assignment.assignment_digest(&context))?;
-    let anchored =
-        assignment.verify_anchored(&HeldGenesis::for_testing(context), &id.resolved()?)?;
+    let anchored = assignment.verify_anchored(
+        &HeldGenesis::for_testing(context),
+        &id.resolved()?,
+        SystemTime::now(),
+    )?;
     Ok(AssignmentInForce::for_testing(anchored, position))
 }
 
@@ -721,8 +743,11 @@ fn signed_record_sig_verifies_log_anchored() -> TestResult {
     let signature = sign_prehash_rfc6979(&key(HOST.0), &request.digest())?;
     let sig = request.signed(signature)?;
     assert_eq!(sig.record_digest(), &entry.entry_digest());
-    let counted = ReceivedRecordSig::decode(&sig.encode())?
-        .verify_log_anchored(&entry, &later.resolved()?)?;
+    let counted = ReceivedRecordSig::decode(&sig.encode())?.verify_log_anchored(
+        &entry,
+        &later.resolved()?,
+        SystemTime::now(),
+    )?;
     assert_eq!(counted.standing(), HostKeyStanding::Uncompromised);
     assert_eq!(counted.sig().encode(), sig.encode());
     Ok(())
@@ -1032,4 +1057,26 @@ fn every_record_sig_list_reads_through_read_record_sigs() {
     assert_eq!(address.matches("read_record_sigs(&mut reader)").count(), 1);
     assert_eq!(answer.matches(decode).count(), 0);
     assert_eq!(address.matches(decode).count(), 0);
+}
+
+/// `09-security-model.md` §9.7.1, log-anchored class: a record signature
+/// counts under an operator state fresh at the reader's time, at the last
+/// instant inside `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS`, and is
+/// refused one second past the bound, before its host key is read.
+#[test]
+fn record_sig_refused_under_stale_operator_state() -> TestResult {
+    let id = operator()?;
+    let sig = received(&id, HOST.0, id.head)?;
+    let at = SystemTime::now();
+    let state = id.resolved_at(at)?;
+    let (inside, past) = crate::test_kel::freshness_edges(at);
+    assert_eq!(
+        sig.verify_log_anchored(&record()?, &state, inside)?.sig(),
+        &sig
+    );
+    assert_eq!(
+        sig.verify_log_anchored(&record()?, &state, past),
+        Err(RecordSigError::Key(AnchoredKeyError::StaleKeyState))
+    );
+    Ok(())
 }

@@ -12,7 +12,7 @@ use scp_did::{
     KeyCondition, KeyEntry, KeyRole, NodeUrl,
 };
 use std::collections::HashSet;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use scp_kel::{
     CommitmentRolloverFields, Continuation, EncodedPreimage, EventPreimage, InceptionFields,
@@ -653,6 +653,22 @@ impl Identity {
     pub fn replayed(&self) -> TestResult<scp_kel::ReplayedState> {
         Ok(scp_kel::replay(&self.chain()?))
     }
+}
+
+/// The two instants a freshness test reads a state resolved at `at` at.
+///
+/// They are (`09-security-model.md` §9.18.7) the last instant before
+/// `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS` has passed, at which the state
+/// is fresh, and one second past the bound, at which it is not. A state
+/// exactly the bound old is not fresh, so the first is one nanosecond short
+/// of it.
+#[must_use]
+pub fn freshness_edges(at: SystemTime) -> (SystemTime, SystemTime) {
+    let bound = Duration::from_secs(scp_kel::constants::MAX_ATTESTATION_KEY_RESOLUTION_STALENESS);
+    (
+        at + bound - Duration::from_nanos(1),
+        at + bound + Duration::from_secs(1),
+    )
 }
 
 #[cfg(test)]

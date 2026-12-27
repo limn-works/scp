@@ -19,6 +19,8 @@
 //! ascending byte order of operators, one per operator
 //! (`09-security-model.md` §9.9.3, §9.18.11).
 
+use std::time::SystemTime;
+
 use scp_crypto::p256::{P256Error, P256PublicKey, SIGNATURE_LEN, verify_prehash_strict};
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
@@ -1203,6 +1205,7 @@ impl ReceivedRecordSig {
         &self,
         record: &dyn SignedRecord,
         operator_state: &ResolvedState,
+        now: SystemTime,
     ) -> Result<CountedRecordSig, RecordSigError> {
         let record_digest = record.record_digest();
         if operator_state.identifier() != &self.operator {
@@ -1210,6 +1213,7 @@ impl ReceivedRecordSig {
         }
         let (entry, standing) = match host_entry_at(
             operator_state,
+            now,
             &self.operator,
             &self.key_state_head,
             &self.host_key,

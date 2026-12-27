@@ -3,6 +3,7 @@
 
 use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::KeyCondition;
+use std::time::SystemTime;
 
 use super::*;
 use crate::context::acceptance::OperatorStates;
@@ -109,6 +110,7 @@ impl Case {
         states: &OperatorStates,
     ) -> TestResult<VerifiedEvidence> {
         Ok(evidence.verify(EvidenceCheck {
+            now: SystemTime::now(),
             genesis: &HeldGenesis::for_testing(self.genesis_hash),
             operator_set: &self.set,
             operator_states: states,
@@ -204,14 +206,14 @@ fn misconduct_attestation_rejects_other_signer() -> TestResult {
     let fields = c.fields(c.ops[1].operator(), fixture("misconduct claim"));
     let attestation = c.signed(fields)?;
     let none = FirstSeenSet::new();
-    let verified = attestation.verify(&c.issuer.state()?, &none)?;
+    let verified = attestation.verify(&c.issuer.state()?, SystemTime::now(), &none)?;
     assert_eq!(verified.attestation(), &attestation);
     assert_eq!(
         verified.first_seen_mark().map(|mark| *mark.as_bytes()),
         Some(fields.misconduct_digest())
     );
     assert_eq!(
-        attestation.verify(&c.ops[0].state()?, &none),
+        attestation.verify(&c.ops[0].state()?, SystemTime::now(), &none),
         Err(MisconductVerifyError::Key(
             AnchoredKeyError::IdentityMismatch
         ))
@@ -221,7 +223,7 @@ fn misconduct_attestation_rejects_other_signer() -> TestResult {
         sign_prehash_rfc6979(&key(c.ops[0].active), &fields.misconduct_digest())?,
     );
     assert_eq!(
-        by_other.verify(&c.issuer.state()?, &none),
+        by_other.verify(&c.issuer.state()?, SystemTime::now(), &none),
         Err(MisconductVerifyError::Signature)
     );
     let moved = ContextMisconductAttestation::from_parts(
@@ -232,7 +234,7 @@ fn misconduct_attestation_rejects_other_signer() -> TestResult {
         *attestation.signature(),
     );
     assert_eq!(
-        moved.verify(&c.issuer.state()?, &none),
+        moved.verify(&c.issuer.state()?, SystemTime::now(), &none),
         Err(MisconductVerifyError::Signature)
     );
     let off_chain = ContextMisconductAttestation::from_parts(
@@ -243,7 +245,7 @@ fn misconduct_attestation_rejects_other_signer() -> TestResult {
         *attestation.signature(),
     );
     assert_eq!(
-        off_chain.verify(&c.issuer.state()?, &none),
+        off_chain.verify(&c.issuer.state()?, SystemTime::now(), &none),
         Err(MisconductVerifyError::Key(AnchoredKeyError::HeadNotOnChain))
     );
     Ok(())
@@ -260,7 +262,7 @@ fn misconduct_attestation_rejects_high_s() -> TestResult {
     );
     assert_ne!(twin.signature(), attestation.signature());
     assert_eq!(
-        twin.verify(&c.issuer.state()?, &FirstSeenSet::new()),
+        twin.verify(&c.issuer.state()?, SystemTime::now(), &FirstSeenSet::new()),
         Err(MisconductVerifyError::Signature)
     );
     Ok(())
@@ -275,7 +277,7 @@ fn misconduct_attestation_under_compromised_key_needs_first_seen() -> TestResult
     let attestation = c.signed(c.fields(c.ops[1].operator(), fixture("misconduct claim")))?;
     let mut seen = FirstSeenSet::new();
     let mark = attestation
-        .verify(&c.issuer.state()?, &FirstSeenSet::new())?
+        .verify(&c.issuer.state()?, SystemTime::now(), &FirstSeenSet::new())?
         .first_seen_mark()
         .ok_or("an uncompromised key earns a mark")?;
     seen.record(mark);
@@ -286,10 +288,10 @@ fn misconduct_attestation_under_compromised_key_needs_first_seen() -> TestResult
         .rotate_dropping(0x6a, KeyCondition::Compromised)?;
     let state = c.issuer.state()?;
     assert!(matches!(
-        attestation.verify(&state, &FirstSeenSet::new()),
+        attestation.verify(&state, SystemTime::now(), &FirstSeenSet::new()),
         Err(MisconductVerifyError::CompromisedUnrecorded { .. })
     ));
-    let verified = attestation.verify(&state, &seen)?;
+    let verified = attestation.verify(&state, SystemTime::now(), &seen)?;
     assert_eq!(verified.first_seen_mark(), None);
     Ok(())
 }
@@ -343,14 +345,14 @@ fn attestation_rejects_other_claim() -> TestResult {
     let issuer = c.issuer.state()?;
     let naming = c
         .signed(c.fields(c.ops[1].operator(), *verified.evidence_hash()))?
-        .verify(&issuer, &none)?;
+        .verify(&issuer, SystemTime::now(), &none)?;
     assert_eq!(
         naming.names_evidence(&verified).map(|key| *key.operator()),
         Ok(c.ops[1].operator())
     );
     let other = c
         .signed(c.fields(c.ops[1].operator(), fixture("misconduct other claim")))?
-        .verify(&issuer, &none)?;
+        .verify(&issuer, SystemTime::now(), &none)?;
     assert_eq!(
         other.names_evidence(&verified),
         Err(NamesEvidenceError::ClaimMismatch)
@@ -360,7 +362,7 @@ fn attestation_rejects_other_claim() -> TestResult {
             genesis_hash: fixture("misconduct other genesis"),
             ..c.fields(c.ops[1].operator(), *verified.evidence_hash())
         })?
-        .verify(&issuer, &none)?;
+        .verify(&issuer, SystemTime::now(), &none)?;
     assert_eq!(
         elsewhere.names_evidence(&verified),
         Err(NamesEvidenceError::ContextMismatch)
@@ -388,7 +390,7 @@ fn attestation_rejects_unnamed_operator() -> TestResult {
     for unnamed in [c.ops[0].operator(), c.issuer.operator()] {
         let attestation = c
             .signed(c.fields(unnamed, *verified.evidence_hash()))?
-            .verify(&issuer, &none)?;
+            .verify(&issuer, SystemTime::now(), &none)?;
         assert_eq!(
             attestation.names_evidence(&verified),
             Err(NamesEvidenceError::OperatorNotNamed)
@@ -396,7 +398,7 @@ fn attestation_rejects_unnamed_operator() -> TestResult {
     }
     let named = c
         .signed(c.fields(c.ops[1].operator(), *verified.evidence_hash()))?
-        .verify(&issuer, &none)?;
+        .verify(&issuer, SystemTime::now(), &none)?;
     assert_eq!(
         named.names_evidence(&verified).map(|key| *key.operator()),
         Ok(c.ops[1].operator())
@@ -423,7 +425,7 @@ fn malleated_evidence_keeps_its_act_identity_and_count_key() -> TestResult {
     let operator = c.ops[0].operator();
     let key_over = |evidence: &VerifiedEvidence| -> TestResult<MisconductCountKey> {
         Ok(c.signed(c.fields(operator, *evidence.evidence_hash()))?
-            .verify(&issuer, &none)?
+            .verify(&issuer, SystemTime::now(), &none)?
             .names_evidence(evidence)?)
     };
     let original_key = key_over(&original)?;
@@ -507,5 +509,30 @@ fn misconduct_module_uses_no_trust_attestation_path() -> TestResult {
     assert!(!imports_trust(
         "use crate::context::first_seen::FirstSeenSet;\n"
     )?);
+    Ok(())
+}
+
+/// `09-security-model.md` §9.7.1, log-anchored class: an attestation
+/// verifies under an issuer state fresh at the reader's time, at the last
+/// instant inside `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS`, and is
+/// refused one second past the bound, so a stale state earns no mark.
+#[test]
+fn misconduct_attestation_refused_under_stale_issuer_state() -> TestResult {
+    let c = case()?;
+    let attestation = c.signed(c.fields(c.ops[1].operator(), fixture("misconduct claim")))?;
+    let at = SystemTime::now();
+    let state = c.issuer.id.resolved_at(at)?;
+    let (inside, past) = crate::test_kel::freshness_edges(at);
+    let none = FirstSeenSet::new();
+    assert!(
+        attestation
+            .verify(&state, inside, &none)?
+            .first_seen_mark()
+            .is_some()
+    );
+    assert_eq!(
+        attestation.verify(&state, past, &none),
+        Err(MisconductVerifyError::Key(AnchoredKeyError::StaleKeyState))
+    );
     Ok(())
 }

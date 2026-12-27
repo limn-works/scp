@@ -17,6 +17,8 @@
 //! `encode` returns the bytes `decode` read. No error carries bytes from the
 //! input.
 
+use std::time::SystemTime;
+
 use scp_crypto::p256::{P256Error, SIGNATURE_LEN, verify_prehash_strict};
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
@@ -392,14 +394,17 @@ impl HeadRecord {
     ///
     /// [`HeadRouteError::Key`] with [`AnchoredKeyError::IdentityMismatch`]
     /// for another identity's state, before any key is read, or with
-    /// [`AnchoredKeyError::HeadNotOnChain`] or
+    /// [`AnchoredKeyError::StaleKeyState`] when `member_state` is not fresh
+    /// at `now`, [`AnchoredKeyError::HeadNotOnChain`] or
     /// [`AnchoredKeyError::ActiveKey`]; and [`HeadRouteError::Signature`].
     pub fn verify_signature(
         &self,
         member_state: &ResolvedState,
+        now: SystemTime,
     ) -> Result<ActiveKeyStanding, HeadRouteError> {
         verify_anchored(
             member_state,
+            now,
             &self.fields.member,
             &self.fields.key_state_head,
             &self.fields.head_digest(),
@@ -532,9 +537,11 @@ impl FoundingConfirmation {
         &self,
         genesis_hash: &[u8; 32],
         operator_state: &ResolvedState,
+        now: SystemTime,
     ) -> Result<(), HeadRouteError> {
         match verify_anchored(
             operator_state,
+            now,
             &self.operator,
             &self.key_state_head,
             &self.founding_digest(genesis_hash),
@@ -843,6 +850,9 @@ pub struct CloseNoticeCheck<'a> {
     pub operator_set: &'a OperatorSet,
     /// The reader's adopted key state of each operator.
     pub operator_states: &'a OperatorStates,
+    /// The verifier's current time, at which each operator state must be
+    /// fresh (`09-security-model.md` §9.7.1, log-anchored class).
+    pub now: SystemTime,
 }
 
 impl CloseNoticeCheck<'_> {
@@ -890,7 +900,7 @@ impl CloseNoticeCheck<'_> {
             };
             if assignment.host_key == sig.host_key
                 && sig
-                    .verify_log_anchored(entry, state)
+                    .verify_log_anchored(entry, state, self.now)
                     .is_ok_and(|counted| counted.standing() == HostKeyStanding::Uncompromised)
             {
                 counted.push(sig.operator);
@@ -1097,12 +1107,13 @@ fn to_array<const N: usize>(bytes: &[u8]) -> [u8; N] {
 /// is `signer`'s, verifies `signature` over `digest` in low-S form.
 fn verify_anchored(
     state: &ResolvedState,
+    now: SystemTime,
     signer: &Identifier,
     key_state_head: &[u8; 32],
     digest: &[u8; 32],
     signature: &[u8; SIGNATURE_LEN],
 ) -> Result<ActiveKeyStanding, HeadRouteError> {
-    let (key, standing) = match active_at(state, signer, key_state_head)
+    let (key, standing) = match active_at(state, now, signer, key_state_head)
         .map_err(HeadRouteError::Key)?
     {
         AnchoredKey::Uncompromised(key) => (key, ActiveKeyStanding::Uncompromised),
