@@ -58,6 +58,11 @@ jobs:
     if: github.event_name == 'merge_group'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    # GitHub runs 50 macOS jobs at once for the organization, and up to five queue entries
+    # build together, so one entry at a time takes a macOS runner per leg. Linux has room.
+    concurrency:
+      group: crate-snapshot-${{ matrix.name }}-${{ matrix.os == 'macos-latest' && 'queue' || github.run_id }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -105,6 +110,16 @@ jobs:
           - { name: pyo3-module, group: workspace-ci-bridge, os: ubuntu-latest }
           - { name: typescript-wasm-check, group: wasm32, os: ubuntu-latest }
           - { name: scaffold-typescript-web-check, group: wasm32, os: ubuntu-latest }
+          - { name: fail-closed-pre-rotation, group: workspace-debug, os: ubuntu-latest }
+          - { name: wasm-protocol, group: wasm32, os: ubuntu-latest }
+          - { name: rust-test-napi-production-bridge, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-napi-production-common, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-napi-production-common-server, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-build-pyo3-production, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-pyo3-production, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-build-uniffi-library, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-doc, group: workspace-check, os: ubuntu-latest }
+          - { name: napi-addon, group: workspace-ci-bridge, os: ubuntu-latest }
           - { name: uniffi-cdylib-android, group: android-x86_64-testing, os: ubuntu-latest }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -178,7 +193,7 @@ jobs:
           name: crate-snapshot-${{ matrix.name }}
           path: ${{ runner.temp }}/${{ matrix.name }}.tar.zst
           compression-level: 0
-          # Outlasts a quiet week; the next push uploads a new set.
+          # Outlasts a quiet week; the next merge queue commit uploads a new set.
           retention-days: 14
           if-no-files-found: error
 

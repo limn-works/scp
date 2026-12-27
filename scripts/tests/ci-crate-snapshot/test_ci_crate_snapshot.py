@@ -81,6 +81,7 @@ class CompileOnly(unittest.TestCase):
             "cargo test -p a --doc": ["cargo", "test", "-p", "a", "--doc", "--", "--list"],
             "cargo clippy -p a -- -D warnings": ["cargo", "clippy", "-p", "a", "--", "-D", "warnings"],
             "cargo build -p a": ["cargo", "build", "-p", "a"],
+            "cargo doc --workspace --no-deps": ["cargo", "doc", "--workspace", "--no-deps"],
             "cargo metadata": None,
             "maturin build --release": ["maturin", "build", "--release"],
             "maturin develop --features a": ["maturin", "develop", "--features", "a"],

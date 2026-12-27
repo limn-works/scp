@@ -88,7 +88,8 @@ ACTION = "./.github/actions/crate-snapshot"
 ARTIFACT_PREFIX = "crate-snapshot-"
 MANIFEST = "ci-crate-snapshot.json"
 # How many runs `locate` reads before it settles for what it found.
-RUNS_SEARCHED = 10
+# Up to five queue entries build at once, and each failure starts the later ones again.
+RUNS_SEARCHED = 25
 PULL_REQUEST_RUNS_SEARCHED = 4
 # The two sources of an archive, as `locate` names them.
 MAIN = "main"
@@ -109,7 +110,7 @@ PAST = 978307200
 ROOT_INPUTS = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml")
 CLIPPY_CONFIGURATIONS = {"clippy.toml", ".clippy.toml"}
 # The cargo subcommands that compile and take `--message-format`.
-COMPILING = {"build", "b", "check", "c", "clippy", "run", "r", "rustc", "test", "t"}
+COMPILING = {"build", "b", "check", "c", "clippy", "doc", "run", "r", "rustc", "test", "t"}
 UNIT_PARENTS = {".fingerprint", "build"}
 # Cargo 1.98 and 1.100 name the directory of a unit's fingerprint so.
 UNIT_FINGERPRINTS = {".fingerprint", "fingerprint"}
@@ -173,7 +174,7 @@ def compile_only(line: str) -> list[str] | None:
             elif not word.startswith("--no-tests"):
                 kept.append(word)
         words = kept
-    if not words or words[0] not in ("build", "check", "clippy", "test"):
+    if not words or words[0] not in ("build", "check", "clippy", "doc", "test"):
         return None
     split = words.index("--") if "--" in words else len(words)
     before, after = words[:split], words[split:]
@@ -474,8 +475,8 @@ def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None
             recording |= {"VIRTUAL_ENV": str(environment), "PATH": f"{environment / 'bin'}{os.pathsep}{path}"}
         for command in commands:
             print("+", shlex.join(command.argv), flush=True)
-            # Cargo then compiles the libraries the doctests use, and rustdoc compiles none of the tests.
-            rustdoc = {"RUSTDOC": shutil.which("true") or "true"} if "--doc" in command.argv else {}
+            # Cargo then compiles or checks the libraries, and rustdoc writes no page and runs no doctest.
+            rustdoc = {"RUSTDOC": shutil.which("true") or "true"} if {"doc", "--doc"} & set(command.argv) else {}
             built = subprocess.run(
                 command.argv,
                 cwd=root / command.directory,
