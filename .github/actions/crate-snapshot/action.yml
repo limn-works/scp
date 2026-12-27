@@ -4,13 +4,20 @@ description: >-
   commands, and dates the checkout's files so that cargo rebuilds each crate this change
   touches and each crate above it. scripts/ci-crate-snapshot.py states what a snapshot
   holds and why a stale unit cannot survive. When nothing can be restored the job compiles
-  every crate, as it does with no snapshot. Place it after ./.github/actions/rust-cache,
-  which writes the target directory first. The job needs `actions: read`. The snapshot is
+  every crate, as it does with no snapshot. A leg whose archive is complete restores in the
+  background: place this step before ./.github/actions/rust-toolchain, then
+  ./.github/actions/crate-snapshot-finish, then ./.github/actions/rust-cache,
+  which restores its group only when `finish` found no complete archive. Any other leg places it after
+  ./.github/actions/rust-cache. The job needs `actions: read`. The snapshot is
   the one named after the calling job and its matrix values, joined by `-`.
 inputs:
   artifacts:
     description: The crate-snapshots job's `found` output, which maps a snapshot to its artifact.
     required: true
+  background:
+    description: Set to `true` to return at once and leave ./.github/actions/crate-snapshot-finish to wait.
+    required: false
+    default: "false"
 runs:
   using: composite
   steps:
@@ -20,4 +27,8 @@ runs:
         GH_TOKEN: ${{ github.token }}
         SNAPSHOT_LEG: ${{ join(matrix.*, '-') }}
         SNAPSHOT_ARTIFACTS: ${{ inputs.artifacts }}
-      run: python3 scripts/ci-crate-snapshot.py restore --name "$GITHUB_JOB${SNAPSHOT_LEG:+-$SNAPSHOT_LEG}" --artifacts "$SNAPSHOT_ARTIFACTS"
+        SNAPSHOT_BACKGROUND: ${{ inputs.background }}
+      run: |
+        options=()
+        if [ "$SNAPSHOT_BACKGROUND" = true ]; then options+=(--background); fi
+        python3 scripts/ci-crate-snapshot.py restore ${options[@]+"${options[@]}"} --name "$GITHUB_JOB${SNAPSHOT_LEG:+-$SNAPSHOT_LEG}" --artifacts "$SNAPSHOT_ARTIFACTS"

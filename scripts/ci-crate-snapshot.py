@@ -34,6 +34,13 @@ holds its tests and examples too. rust-cache restored no unit of a workspace cra
 one `save` finds was compiled by the leg's own commands. It takes each leg's commands from ci.yml, so an edited
 command changes the archive without a second edit.
 
+When every command of a leg is a cargo command, its archive is complete: it also holds the
+third-party units those commands use, which cargo's JSON messages name, and the registry
+files the lockfile needs. The leg then restores no rust-cache group, whose entry holds the
+units of every other leg that shares it: 1.2 GB where one leg needs a fraction of it. A
+complete archive downloads and unpacks in the background while the job installs its
+compiler (`restore --background`, then `finish`).
+
 With `--tree`, `save` keeps every library under one target directory, third-party ones
 and their build scripts' output included. That is for a leg that restores no rust-cache
 group, whose entry would not fit under the 10 GB GitHub allows the repository's caches.
@@ -46,6 +53,7 @@ native-c jobs exist to run those build scripts.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import io
 import json
@@ -53,6 +61,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -68,6 +77,10 @@ from typing import NamedTuple
 ACTION = "./.github/actions/crate-snapshot"
 ARTIFACT_PREFIX = "crate-snapshot-"
 MANIFEST = "ci-crate-snapshot.json"
+# Archive members under this name belong in cargo's home, and every other in the target directory.
+CARGO_HOME = "cargo-home"
+# Starts the last line a restore prints; what follows says whether the archive was complete.
+RESTORED = "restored-complete="
 # Any date before the archive's build serves; this one is recognizable in a listing.
 PAST = 978307200
 CLIPPY_CONFIGURATIONS = {"clippy.toml", ".clippy.toml"}
@@ -240,7 +253,43 @@ def unit_files(target: Path, member: str) -> list[Path]:
     return files
 
 
-def write_archive(archive: Path, manifest: bytes, target: Path, files: list[Path]) -> None:
+def cargo_home() -> Path:
+    return Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo").resolve()
+
+
+def dependency_hashes(messages: str) -> set[str]:
+    """The hash cargo gave each third-party unit that its JSON messages name."""
+    found = set()
+    for line in messages.splitlines():
+        if not line.startswith("{"):
+            continue
+        message = json.loads(line)
+        # A workspace member's id is a path, and a dependency's names a registry or a repository.
+        if str(message.get("package_id", "path+")).startswith("path+"):
+            continue
+        for path in [*message.get("filenames", ()), message.get("out_dir", "")]:
+            # `libserde-<hash>.rlib` and `build/ring-<hash>/out`, or `build/ring/<hash>/out`.
+            found |= set(re.findall(r"(?<![0-9a-f])[0-9a-f]{16}(?![0-9a-f])", path))
+    return found
+
+
+def dependency_files(target: Path, hashes: set[str]) -> list[Path]:
+    """Each file under a target directory whose own name or a directory above it holds one of `hashes`."""
+    kept = []
+    for path in sorted(target.rglob("*")):
+        words = re.findall(r"(?<![0-9a-f])[0-9a-f]{16}(?![0-9a-f])", path.relative_to(target).as_posix())
+        if not hashes.isdisjoint(words) and path.is_file() and not path.is_symlink():
+            kept.append(path)
+    return kept
+
+
+def registry_files(home: Path) -> list[Path]:
+    """What `cargo fetch` downloaded, without the sources cargo unpacks from it."""
+    parts = (home / "registry" / "index", home / "registry" / "cache", home / "git" / "db")
+    return [path for part in parts for path in sorted(part.rglob("*")) if path.is_file() and not path.is_symlink()]
+
+
+def write_archive(archive: Path, manifest: bytes, target: Path, files: list[Path], home_files: list[Path]) -> None:
     pack = ["zstd", "-q", "-T0", "-3", "-f", "-o", str(archive)]
     with subprocess.Popen(pack, stdin=subprocess.PIPE) as packer, tarfile.open(fileobj=packer.stdin, mode="w|") as out:
         info = tarfile.TarInfo(MANIFEST)
@@ -248,6 +297,8 @@ def write_archive(archive: Path, manifest: bytes, target: Path, files: list[Path
         out.addfile(info, io.BytesIO(manifest))
         for path in files:
             out.add(path, arcname=path.relative_to(target).as_posix(), recursive=False)
+        for path in home_files:
+            out.add(path, arcname=f"{CARGO_HOME}/{path.relative_to(cargo_home()).as_posix()}", recursive=False)
     if packer.returncode:
         raise SystemExit(f"::error::zstd exited {packer.returncode} writing {archive}")
 
@@ -285,15 +336,24 @@ def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None
     recorded = {"files": blobs}
     if tree:
         recorded |= {"workflow": workflow.as_posix(), "surroundings": surroundings(workflow, job, blobs)}
+    complete = not tree and all(command.argv[0] == "cargo" for command in commands)
+    recorded["complete"] = complete
     manifest = json.dumps(recorded).encode()
+    hashes = set()
     for command in commands:
-        print("+", shlex.join(command.argv), flush=True)
+        argv = list(command.argv)
+        if complete:
+            argv.insert(2, "--message-format=json-render-diagnostics")
+        print("+", shlex.join(argv), flush=True)
         built = subprocess.run(
-            command.argv,
+            argv,
             cwd=root / command.directory,
             env=os.environ | dict(command.environment),
             check=False,
+            stdout=subprocess.PIPE if complete else None,
+            text=True,
         )
+        hashes |= dependency_hashes(built.stdout or "")
         if built.returncode:
             print(f"::error::{command.argv[0]} exited {built.returncode}")
             return 1
@@ -304,7 +364,9 @@ def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None
     if not files:
         print(f"::error::the commands of {name} build no library `save` keeps")
         return 1
-    write_archive(archive, manifest, target, files)
+    if complete:
+        files += dependency_files(target, hashes)
+    write_archive(archive, manifest, target, files, registry_files(cargo_home()) if complete else [])
     print(f"{name}: {len(files)} files, {archive.stat().st_size / 1e6:.0f} MB")
     return 0
 
@@ -387,8 +449,8 @@ def download(artifact: int, into: Path) -> Path:
         return Path(listing.extract(entry, into))
 
 
-def unpack(archive: Path, root: Path) -> dict[str, str] | None:
-    """Extract an archive into the target directory, and return the blobs it records.
+def unpack(archive: Path, root: Path) -> dict | None:
+    """Extract an archive into the target directory and cargo's home, and return its manifest.
 
     None when the archive was built in other surroundings and stays packed. The files are
     moved into place only once all of them are extracted, because cargo would take a
@@ -421,10 +483,12 @@ def unpack(archive: Path, root: Path) -> dict[str, str] | None:
             raise OSError(f"zstd exited {unpacker.returncode} reading {archive.name}")
         for path in Path(staging).rglob("*"):
             if path.is_file():
-                destination = target / path.relative_to(staging)
+                member = path.relative_to(staging)
+                at_home = member.parts[0] == CARGO_HOME
+                destination = cargo_home() / Path(*member.parts[1:]) if at_home else target / member
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                path.replace(destination)
-    return manifest["files"]
+                shutil.move(path, destination)
+    return manifest
 
 
 def date_files(root: Path, recorded: dict[str, str]) -> set[str]:
@@ -450,29 +514,72 @@ def date_files(root: Path, recorded: dict[str, str]) -> set[str]:
     return changed
 
 
-def restore(root: Path, artifacts: str, name: str) -> int:
+def restore(root: Path, artifacts: str, name: str) -> bool:
+    """Restore one archive, and whether it holds the leg's third-party units too."""
     started = time.monotonic()
     try:
         artifact = json.loads(artifacts or "{}").get(name)
         if artifact is None:
             print(f"main holds no snapshot named {name}")
-            return 0
+            return False
         with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as scratch:
             archive = download(int(artifact), Path(scratch))
             downloaded = time.monotonic()
-            recorded = unpack(archive, root)
-            if recorded is None:
-                return 0
-            changed = date_files(root, recorded)
+            manifest = unpack(archive, root)
+            if manifest is None:
+                return False
+            changed = date_files(root, manifest["files"])
     # Every file keeps its checkout date until `date_files`, so a failure at any point
     # before it leaves cargo to rebuild each crate, and the job is only slower.
     except Exception as error:  # noqa: BLE001
         print(f"::warning::no compiled crates restored for {name}: {type(error).__name__}: {error}")
-        return 0
+        return False
     print(
         f"downloaded in {downloaded - started:.1f} s, unpacked in {time.monotonic() - downloaded:.1f} s; "
         f"{len(changed)} package(s) differ from main's build: {', '.join(sorted(changed)) or 'none'}"
     )
+    return bool(manifest.get("complete"))
+
+
+def background_log() -> Path:
+    return Path(os.environ["RUNNER_TEMP"]) / "ci-crate-snapshot.log"
+
+
+def start(root: Path, artifacts: str, name: str) -> int:
+    """Run `restore` in a process that outlives this step; `finish` waits for it."""
+    command = [sys.executable, __file__, "--root", str(root), "restore", "--name", name, "--artifacts", artifacts]
+    with background_log().open("w") as log:
+        process = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
+        )
+    background_log().with_suffix(".pid").write_text(str(process.pid))
+    return 0
+
+
+def finish(limit: float) -> int:
+    """Wait for the background restore, print what it printed, and say whether its archive was complete.
+
+    A restore that runs past the limit is stopped before anything compiles, because a file
+    it dated or unpacked later could belong to a crate cargo already looked at.
+    """
+    pid = int(background_log().with_suffix(".pid").read_text())
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline and RESTORED not in background_log().read_text():
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    text = background_log().read_text()
+    ended = RESTORED in text
+    if not ended:
+        print(f"::warning::the background restore did not finish within {limit:.0f} s, or died")
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGKILL)
+    print(text.replace(RESTORED, "complete archive: "), end="")
+    if f"{RESTORED}True" in text:
+        with Path(os.environ["GITHUB_ENV"]).open("a") as variables:
+            variables.write("CRATE_SNAPSHOT_COMPLETE=true\n")
     return 0
 
 
@@ -489,11 +596,19 @@ def main() -> int:
     restorer = commands.add_parser("restore")
     restorer.add_argument("--artifacts", required=True, help="the JSON `locate` printed")
     restorer.add_argument("--name", required=True)
+    restorer.add_argument("--background", action="store_true", help="return at once; `finish` waits")
+    finisher = commands.add_parser("finish")
+    finisher.add_argument("--limit", type=float, default=90, help="seconds to wait for a background restore")
     args = parser.parse_args()
     if args.command == "save":
         return save(args.root, args.workflow, args.name, args.archive, args.tree)
     if args.command == "restore":
-        return restore(args.root, args.artifacts, args.name)
+        if args.background:
+            return start(args.root, args.artifacts, args.name)
+        print(f"{RESTORED}{restore(args.root, args.artifacts, args.name)}")
+        return 0
+    if args.command == "finish":
+        return finish(args.limit)
     try:
         found = locate()
     except (OSError, ValueError, KeyError) as error:

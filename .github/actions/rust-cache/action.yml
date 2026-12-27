@@ -95,7 +95,13 @@ runs:
           echo "rust_cache_targets"
           echo "group-prefix=v0-rust-${CACHE_GROUP}-${RUNNER_OS:-}-${RUNNER_ARCH:-}-"
         } >> "$GITHUB_OUTPUT"
+    # ./.github/actions/crate-snapshot-finish sets CRATE_SNAPSHOT_COMPLETE when it unpacked
+    # an archive that holds every dependency unit the job's commands use and the registry
+    # files, so the group's entry would add only the units of other jobs. The step below
+    # that drops a pyo3 build configuration still runs, because the archive can hold one
+    # written on another runner image. A step that saves ignores the variable.
     - id: cache
+      if: env.CRATE_SNAPSHOT_COMPLETE != 'true' || inputs.save-if == 'true'
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         prefix-key: ${{ steps.manifest.outputs.group-prefix }}${{ steps.manifest.outputs.digest }}
@@ -141,7 +147,7 @@ runs:
           [[ -n $target ]] || continue
           target="${target#./}"
           if [[ -e $GITHUB_WORKSPACE/$target ]]; then
-            echo "$target exists, so rust-cache restored an entry"
+            echo "$target exists, so rust-cache restored an entry, or a complete crate snapshot made one unnecessary"
             exit 0
           fi
           paths+=("$(native "$GITHUB_WORKSPACE/$target")")

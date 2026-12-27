@@ -2133,6 +2133,7 @@ PUSH_ACTIONS = (
     "./.github/actions/rust-toolchain",
     "./.github/actions/rust-cache",
     "./.github/actions/crate-snapshot",
+    "./.github/actions/crate-snapshot-finish",
     "./.github/actions/cargo-fetch",
     "./.github/actions/android-sdk",
     "./.github/actions/toolcache-setup",

@@ -62,7 +62,8 @@ jobs:
           - { name: rust-test-platform, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-test-identity, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-test-network, group: workspace-debug, os: ubuntu-latest }
-          - { name: rust-test-prose, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-prose-testing, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-test-prose-protocol, group: workspace-debug, os: ubuntu-latest }
           - { name: uniffi-cdylib-linux, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-build-uniffi-production-lint, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-build-uniffi-production-test, group: workspace-debug, os: ubuntu-latest }
