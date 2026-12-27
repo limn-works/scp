@@ -542,9 +542,9 @@ bash scripts/check-protocol-deps.sh
 python3.12 scripts/check-block-in-place.py
 python3.12 scripts/check-block-in-place.py --self-test
 bash scripts/check-deleted-primitives.sh
-cargo test -p scp-runtime --features testing --test persistence_ordering
-cargo test -p scp-runtime --features testing --test cancel_safety
-cargo test -p scp-runtime --test shuttle_actor --features shuttle
+cargo test -p scp-runtime --features testing,saga-witness-test-mint --test suite persistence_ordering::
+cargo test -p scp-runtime --features testing,saga-witness-test-mint --test suite cancel_safety::
+cargo test -p scp-runtime --features testing,saga-witness-test-mint,shuttle --test suite shuttle_actor::
 ```
 
 Plus existing E2E test suites across all three bindings.

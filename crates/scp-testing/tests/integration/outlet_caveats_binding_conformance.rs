@@ -3,8 +3,8 @@
 //!
 //! `.docs/specs/05-contexts.md` §5.4.5 (the `effective_caveats` binding text)
 //! states the cross-SDK conformance for the omit-none JCS rule is "verified by
-//! `cargo test -p scp-testing --test outlet_caveats_binding_conformance`". This
-//! is that test.
+//! `cargo test -p scp-testing --test suite outlet_caveats_binding_conformance::`".
+//! This is that test.
 //!
 //! §5.4.5 mandates that absent `Option`-typed `InvocationCaveats` fields are
 //! **OMITTED** from the RFC 8785 (JCS) encoding, NOT serialized as explicit

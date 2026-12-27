@@ -6,6 +6,7 @@ edition.workspace = true
 repository.workspace = true
 license.workspace = true
 publish = false
+autotests = false
 
 [features]
 ci-tier2 = []
@@ -214,35 +215,6 @@ name = "void_reader_callers"
 path = "tests/void_reader_callers.rs"
 
 [[test]]
-name = "headless_next_set_conformance"
-path = "tests/integration/headless_next_set_conformance.rs"
-
-[[test]]
-name = "outlet_stream_conformance"
-path = "tests/integration/outlet_stream_conformance.rs"
-
-[[test]]
-name = "outlet_stream_vectors_through_open_path"
-path = "tests/integration/outlet_stream_vectors_through_open_path.rs"
-
-[[test]]
-name = "outlet_caveats_binding_conformance"
-path = "tests/integration/outlet_caveats_binding_conformance.rs"
-
-# SCP-OUT-049 (W10) — cross-context streaming-saga conformance vectors.
-[[test]]
-name = "outlet_streaming_saga_conformance"
-path = "tests/integration/outlet_streaming_saga_conformance.rs"
-
-[[test]]
-name = "harness_meta"
-path = "tests/integration/harness_meta.rs"
-
-[[test]]
-name = "encrypted_relay_roundtrip"
-path = "tests/integration/encrypted_relay_roundtrip.rs"
-
-[[test]]
 name = "persistence"
 path = "tests/integration/persistence.rs"
 
@@ -255,96 +227,12 @@ name = "persistence_sdk"
 path = "tests/integration/persistence_sdk.rs"
 
 [[test]]
-name = "multi_relay"
-path = "tests/integration/multi_relay.rs"
-
-[[test]]
-name = "saga_bridge_bootstrap"
-path = "tests/integration/saga_bridge_bootstrap.rs"
-
-[[test]]
 name = "saga_bridge_journal_swap"
 path = "tests/integration/saga_bridge_journal_swap.rs"
 
 [[test]]
-name = "protocol_repository"
-path = "tests/integration/protocol_repository.rs"
-
-[[test]]
-name = "identity"
-path = "tests/integration/identity.rs"
-
-[[test]]
-name = "agent_binding"
-path = "tests/integration/agent_binding.rs"
-
-[[test]]
-name = "context_lifecycle"
-path = "tests/integration/context_lifecycle.rs"
-
-[[test]]
-name = "broadcast"
-path = "tests/integration/broadcast.rs"
-
-[[test]]
-name = "transport_integration"
-path = "tests/integration/transport.rs"
-
-[[test]]
-name = "economics"
-path = "tests/integration/economics.rs"
-
-[[test]]
-name = "governance"
-path = "tests/integration/governance.rs"
-
-[[test]]
-name = "capabilities"
-path = "tests/integration/capabilities.rs"
-
-[[test]]
-name = "encryption"
-path = "tests/integration/encryption.rs"
-
-[[test]]
 name = "trust"
 path = "tests/integration/trust.rs"
-
-[[test]]
-name = "discovery"
-path = "tests/integration/discovery.rs"
-
-[[test]]
-name = "node"
-path = "tests/integration/node.rs"
-
-[[test]]
-name = "content_access"
-path = "tests/integration/content_access.rs"
-
-[[test]]
-name = "attacks"
-path = "tests/integration/attacks.rs"
-
-[[test]]
-name = "heartbeat_suppression"
-path = "tests/integration/heartbeat_suppression.rs"
-
-[[test]]
-name = "compromise_recovery"
-path = "tests/integration/compromise_recovery.rs"
-
-[[test]]
-name = "network_simulation"
-path = "tests/integration/network_simulation.rs"
-
-[[test]]
-name = "fullstack"
-path = "tests/integration/fullstack.rs"
-
-[[test]]
-name = "pseudonym_membership_rotation"
-path = "tests/integration/pseudonym_membership_rotation.rs"
 
 [[test]]
 name = "conformance"
@@ -359,60 +247,12 @@ name = "capability_nullifiers"
 path = "tests/integration/capability_nullifiers.rs"
 
 [[test]]
-name = "adversarial_node"
-path = "tests/integration/adversarial_node.rs"
-
-[[test]]
-name = "node_reader"
-path = "tests/integration/node_reader.rs"
-
-[[test]]
-name = "identity_resolve"
-path = "tests/integration/identity_resolve.rs"
-
-[[test]]
-name = "tree_install"
-path = "tests/integration/tree_install.rs"
-
-[[test]]
-name = "test_double_gating"
-path = "tests/integration/test_double_gating.rs"
-
-[[test]]
-name = "key_state_params"
-path = "tests/integration/key_state_params.rs"
-
-[[test]]
-name = "sdk_wrapper"
-path = "tests/integration/sdk_wrapper.rs"
-
-[[test]]
-name = "sdk_usability"
-path = "tests/integration/sdk_usability.rs"
-
-[[test]]
-name = "welcome_delivery"
-path = "tests/integration/welcome_delivery.rs"
-
-[[test]]
 name = "pipeline_wiring"
 path = "tests/integration/pipeline_wiring.rs"
 
 [[test]]
-name = "outlet_economy_wiring"
-path = "tests/integration/outlet_economy_wiring.rs"
-
-[[test]]
-name = "reconnect_sync"
-path = "tests/integration/reconnect_sync.rs"
-
-[[test]]
-name = "push_wake"
-path = "tests/integration/push_wake.rs"
-
-[[test]]
-name = "outlet_error_conformance"
-path = "tests/integration/outlet_error_conformance.rs"
+name = "suite"
+path = "tests/integration/suite.rs"
 
 [lints]
 workspace = true

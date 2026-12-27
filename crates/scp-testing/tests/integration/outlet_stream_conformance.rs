@@ -10,7 +10,7 @@
 //! The shared harness (vector schema, `ScriptedExecutor`, `ReceiverSequenceTracker`,
 //! transcript/terminal assertions, credit-grant signer, the §25.2 reference key,
 //! the caveats-binding KAT, and the `sequence_gap` + schema-shape tests) lives in
-//! the sibling [`outlet_stream_vectors_common`] module, included below and shared
+//! the sibling [`outlet_stream_vectors_common`] module, shared
 //! byte-for-byte with the through-open-path tier. This file keeps only the
 //! runtime-direct `drive_vector` + its setup and the thin `#[tokio::test]`
 //! wrappers.
@@ -22,8 +22,7 @@
     clippy::too_many_lines
 )]
 
-#[path = "outlet_stream_vectors_common.rs"]
-mod common;
+use crate::outlet_stream_vectors_common as common;
 
 use std::sync::{Arc, RwLock};
 use std::time::Duration;

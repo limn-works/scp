@@ -57,9 +57,9 @@
 //!   cargo test -p scp-testing
 //!
 //! # A specific integration test suite
-//! cargo test --test identity
-//! cargo test --test governance
-//! cargo test --test attacks
+//! cargo test -p scp-testing --test suite identity::
+//! cargo test -p scp-testing --test suite governance::
+//! cargo test -p scp-testing --test suite attacks::
 //! ```
 
 #![forbid(unsafe_code)]
