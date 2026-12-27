@@ -2927,6 +2927,12 @@ async fn nls_refuses_copied_honest_and_forged_assignments_after_one_log_read() {
 /// Step 2 has one implementation: node admission runs
 /// `scp_protocol::node::SignerCheck` and keeps no operator-threshold
 /// comparison and no loop over carried assignments of its own.
+///
+/// This substring test is an indicator, not the decision: a step-2 copy
+/// spelled another way survives it. What decides that admission holds no
+/// step 2 of its own is that scp-node cannot name `accept_current_in`,
+/// `current_assignment_in` or `counts`, which the `compile_fail` doctests in
+/// `src/public_records/mod.rs` pin.
 #[test]
 fn nls_admission_holds_no_step_two_of_its_own() {
     let source = include_str!("../src/public_records/admission.rs");

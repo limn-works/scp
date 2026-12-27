@@ -6,9 +6,10 @@ use std::time::SystemTime;
 use scp_did::NodeUrl;
 use scp_platform::EncryptedStorage;
 use scp_protocol::node::{
-    AcceptedNodeList, NodeListPointer, NodeListSource, NodeListState, PersistedListError, Refresh,
-    RefreshRun, VerifiedServiceRecord,
+    AcceptedNodeList, NodeListSource, Refresh, RefreshRun, VerifiedServiceRecord,
 };
+#[cfg(any(test, feature = "testing"))]
+use scp_protocol::node::{DecodedListState, NodeListPointer, NodeListState, PersistedListError};
 
 use super::NodeNetwork;
 use crate::kel::IdentityError;
@@ -46,17 +47,23 @@ pub fn fallback_set(
     }
 }
 
-/// The state persisted under `key`: `Ok(None)` where none is stored.
+/// The state persisted for `pointer`'s context, the default where none is
+/// stored, with the reason its record was dropped where it no longer passes
+/// step 1 or the release floor.
 ///
 /// # Errors
 ///
 /// [`IdentityError::PersistFailed`] when the store fails; and, inside the
 /// `Ok`, the [`PersistedListError`] of bytes that do not decode for
 /// `pointer`, which leave the network holding no list.
+///
+/// Its one caller is `NodeNetwork::with_pointer`, so it carries that
+/// constructor's `cfg` until the production constructor lands.
+#[cfg(any(test, feature = "testing"))]
 pub(super) async fn load_state<S: EncryptedStorage>(
     storage: &S,
     pointer: &NodeListPointer,
-) -> Result<Result<NodeListState, PersistedListError>, IdentityError> {
+) -> Result<Result<DecodedListState, PersistedListError>, IdentityError> {
     let bytes = storage
         .retrieve(&state_key(&pointer.genesis_hash))
         .await
@@ -65,7 +72,12 @@ pub(super) async fn load_state<S: EncryptedStorage>(
             IdentityError::PersistFailed
         })?;
     Ok(bytes.map_or_else(
-        || Ok(NodeListState::default()),
+        || {
+            Ok(DecodedListState {
+                state: NodeListState::default(),
+                dropped: None,
+            })
+        },
         |bytes| NodeListState::decode(&bytes, pointer),
     ))
 }

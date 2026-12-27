@@ -23,11 +23,16 @@ pub struct DeclaredWritePolicy {
 /// The port `read_policy` reads a node's `.well-known/scp` document
 /// through. The native transport implements it over its node client.
 pub trait WellKnownSource {
-    /// Why the node answered nothing.
+    /// Why the node answered nothing: the dial failed or passed its
+    /// deadline, or the link closed before the answer
+    /// (`03-identity.md` §3.10.10 `read_policy`).
     type FetchError;
 
     /// The bytes of the node's `.well-known/scp` document, or `None` where
-    /// the node serves none: a `ws` URL, a redirect, or a 404.
+    /// the node serves none: a `ws` URL, a redirect, a 404, or an answer
+    /// with another status, a body past the read bound, or a response that
+    /// is not HTTP. An implementation returns an error only for a node that
+    /// answered nothing.
     fn well_known(
         &self,
         url: &NodeUrl,

@@ -30,12 +30,41 @@ pub mod sealed {
 ///
 /// Sealed: [`ResolvedState`](crate::ResolvedState) and
 /// [`RetainedChain`](crate::RetainedChain) are its implementors, and no type
-/// outside this crate implements it:
+/// outside this crate implements it. A foreign type that supplies every
+/// method still fails, on the missing `sealed::Sealed` bound alone:
 ///
 /// ```compile_fail,E0277
-/// struct Fake;
-/// fn reads(_: &impl scp_kel::ChainView) {}
-/// reads(&Fake);
+/// use scp_did::{Identifier, KeyEntry};
+/// use scp_kel::NotOnChain;
+///
+/// struct Fake(Identifier);
+///
+/// impl scp_kel::ChainView for Fake {
+///     fn identifier(&self) -> &Identifier {
+///         &self.0
+///     }
+///     fn head_sequence(&self) -> u64 {
+///         0
+///     }
+///     fn head_keys(&self) -> &[KeyEntry] {
+///         &[]
+///     }
+///     fn keys_at(&self, digest: &[u8; 32]) -> Result<Vec<KeyEntry>, NotOnChain> {
+///         Err(NotOnChain { digest: *digest })
+///     }
+///     fn sequence_of(&self, digest: &[u8; 32]) -> Result<u64, NotOnChain> {
+///         Err(NotOnChain { digest: *digest })
+///     }
+///     fn compromised_from(&self, _: &[u8; 33]) -> Option<u64> {
+///         None
+///     }
+///     fn latest_root_recovery(&self) -> Option<u64> {
+///         None
+///     }
+///     fn first_non_current_after(&self, _: &[u8; 33], _: u64) -> Option<u64> {
+///         None
+///     }
+/// }
 /// ```
 ///
 /// The positive control:

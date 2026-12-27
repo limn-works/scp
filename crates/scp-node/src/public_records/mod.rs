@@ -28,6 +28,31 @@
 //!
 //! No path takes a `scp:did:` lock while it holds another routing id's lock,
 //! and no path holds two `blob_id` locks, so the order is acyclic.
+//!
+//! Admission holds no §9.6.3 step 2 of its own: the step's three checks are
+//! private to `scp-protocol`, so `admission.rs` reaches them only through
+//! `scp_protocol::node::SignerCheck`. Each `compile_fail` below names one of
+//! them from outside `scp-protocol`.
+//!
+//! ```compile_fail,E0624
+//! fn check(a: &scp_protocol::context::HostAssignment, chain: &scp_kel::RetainedChain) {
+//!     let _ = a.accept_current_in(&[0; 32], chain);
+//! }
+//! ```
+//!
+//! ```compile_fail,E0603
+//! let _ = scp_protocol::context::host_assignment::current_assignment_in::<scp_kel::RetainedChain>;
+//! ```
+//!
+//! ```compile_fail,E0603
+//! let _ = scp_protocol::context::acceptance::counts::<scp_kel::RetainedChain>;
+//! ```
+//!
+//! The positive control: the one public route compiles.
+//!
+//! ```
+//! let _ = scp_protocol::node::SignerCheck::<scp_kel::RetainedChain>::begin;
+//! ```
 
 mod admission;
 pub mod quota;

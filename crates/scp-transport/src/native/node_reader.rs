@@ -115,6 +115,49 @@ impl WellKnownSource for NodeReader {
         &self,
         url: &NodeUrl,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, DialError>> + Send {
-        self.client.well_known(url)
+        let fetch = self.client.well_known(url);
+        async move { well_known_answer(fetch.await) }
+    }
+}
+
+/// `answer` as the port states it (`03-identity.md` §3.10.10 `read_policy`):
+/// a node that answered with a status other than success, a body past
+/// `WELL_KNOWN_MAX_BYTES`, or a response that is not HTTP/1.1 serves no
+/// `.well-known/scp`, so the answer is `Ok(None)`; only a failed dial, a
+/// passed deadline or a closed link is an error.
+fn well_known_answer(
+    answer: Result<Option<Vec<u8>>, DialError>,
+) -> Result<Option<Vec<u8>>, DialError> {
+    match answer {
+        Err(error @ (DialError::Status(_) | DialError::BodyTooLarge | DialError::BadResponse)) => {
+            tracing::debug!(%error, "the node serves no usable .well-known/scp");
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A node that answers `500` serves no `.well-known/scp`; a node whose
+    /// dial times out answered nothing.
+    ///
+    /// Mutant (run, then restored): every `DialError` stays an error, so
+    /// the `500` is a node that answered nothing.
+    #[test]
+    fn well_known_answer_reads_a_status_as_no_document() {
+        assert_eq!(well_known_answer(Err(DialError::Status(500))), Ok(None));
+        assert_eq!(well_known_answer(Err(DialError::BodyTooLarge)), Ok(None));
+        assert_eq!(well_known_answer(Err(DialError::BadResponse)), Ok(None));
+        assert_eq!(
+            well_known_answer(Err(DialError::Timeout)),
+            Err(DialError::Timeout)
+        );
+        assert_eq!(
+            well_known_answer(Err(DialError::Closed)),
+            Err(DialError::Closed)
+        );
     }
 }

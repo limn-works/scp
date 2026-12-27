@@ -27,6 +27,23 @@ use crate::node::list::ReceivedNodeListRecord;
 /// The persisted state's version byte.
 const STATE_VERSION: u8 = 1;
 
+/// What persisted node-list bytes decode to.
+///
+/// It is the state, and why the persisted record was dropped where it no
+/// longer passes step 1 or the release floor (`09-security-model.md`
+/// §9.6.3 step 3). Each operator's
+/// floor is read either way, so a release that raises `min_list_sequence`
+/// drops the record alone and keeps every operator's persisted head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedListState {
+    /// The decoded state, holding no adopted record where `dropped` names
+    /// why.
+    pub state: NodeListState,
+    /// Why the persisted record was dropped, or `None` where it was kept or
+    /// none was persisted.
+    pub dropped: Option<NodeListRejection>,
+}
+
 /// Why persisted node-list bytes are refused. No variant carries bytes
 /// from the input.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -49,9 +66,6 @@ pub enum PersistedListError {
     /// A persisted assignment does not decode, or names another operator.
     #[error("a persisted assignment is refused")]
     Assignment(Option<HostAssignmentError>),
-    /// The adopted frame fails step 1 or the release floor.
-    #[error("the persisted record is refused: {0}")]
-    Record(NodeListRejection),
     /// This many bytes follow the last field.
     #[error("{0} bytes follow the persisted node list")]
     TrailingBytes(usize),
@@ -94,12 +108,17 @@ impl NodeListState {
     }
 
     /// Reads persisted bytes for `pointer`, re-running step 1 and the
-    /// release floor on the adopted record.
+    /// release floor on the adopted record. A record that fails either is
+    /// dropped alone, with its reason in [`DecodedListState::dropped`], and
+    /// the operator floors are read whatever the record's standing.
     ///
     /// # Errors
     ///
     /// A [`PersistedListError`] naming the first field that fails.
-    pub fn decode(bytes: &[u8], pointer: &NodeListPointer) -> Result<Self, PersistedListError> {
+    pub fn decode(
+        bytes: &[u8],
+        pointer: &NodeListPointer,
+    ) -> Result<DecodedListState, PersistedListError> {
         let mut reader = Reader::new(bytes);
         let version = reader.byte().ok_or(PersistedListError::Truncated)?;
         if version != STATE_VERSION {
@@ -111,7 +130,7 @@ impl NodeListState {
                 .ok()
                 .and_then(|len| reader.take(len))
                 .ok_or(PersistedListError::Truncated)?;
-            Some(adopted_list(frame, pointer)?)
+            Some(adopted_list(frame, pointer))
         } else {
             None
         };
@@ -120,14 +139,14 @@ impl NodeListState {
             return Err(PersistedListError::TooManyOperators(count));
         }
         let mut operators: BTreeMap<Identifier, OperatorFloor> = BTreeMap::new();
-        let mut last: Option<Identifier> = None;
+        let mut previous: Option<Identifier> = None;
         for _ in 0..count {
             let operator =
                 Identifier::from_bytes(reader.array().ok_or(PersistedListError::Truncated)?);
-            if last.is_some_and(|last| operator <= last) {
+            if previous.is_some_and(|previous| operator <= previous) {
                 return Err(PersistedListError::OperatorOrder);
             }
-            last = Some(operator);
+            previous = Some(operator);
             let head = reader.array().ok_or(PersistedListError::Truncated)?;
             let sequence = reader.be64().ok_or(PersistedListError::Truncated)?;
             let assignment = if present(&mut reader)? {
@@ -155,7 +174,15 @@ impl NodeListState {
         if reader.remaining() != 0 {
             return Err(PersistedListError::TrailingBytes(reader.remaining()));
         }
-        Ok(Self { adopted, operators })
+        let (adopted, dropped) = match adopted {
+            Some(Ok(list)) => (Some(list), None),
+            Some(Err(rejection)) => (None, Some(rejection)),
+            None => (None, None),
+        };
+        Ok(DecodedListState {
+            state: Self { adopted, operators },
+            dropped,
+        })
     }
 }
 
@@ -173,22 +200,19 @@ fn present(reader: &mut Reader<'_>) -> Result<bool, PersistedListError> {
 fn adopted_list(
     frame: &[u8],
     pointer: &NodeListPointer,
-) -> Result<AcceptedNodeList, PersistedListError> {
-    let record = ReceivedNodeListRecord::decode_frame(frame)
-        .map_err(|e| PersistedListError::Record(NodeListRejection::Decode(e)))?;
+) -> Result<AcceptedNodeList, NodeListRejection> {
+    let record = ReceivedNodeListRecord::decode_frame(frame).map_err(NodeListRejection::Decode)?;
     let genesis = CommittedGenesis::verify(
         record.operator_set(),
         record.rest_digest(),
         &pointer.genesis_hash,
     )
-    .map_err(|e| PersistedListError::Record(NodeListRejection::Commitment(e)))?;
+    .map_err(NodeListRejection::Commitment)?;
     if record.sequence() < pointer.min_list_sequence {
-        return Err(PersistedListError::Record(
-            NodeListRejection::BelowReleaseFloor {
-                sequence: record.sequence(),
-                min_list_sequence: pointer.min_list_sequence,
-            },
-        ));
+        return Err(NodeListRejection::BelowReleaseFloor {
+            sequence: record.sequence(),
+            min_list_sequence: pointer.min_list_sequence,
+        });
     }
     Ok(AcceptedNodeList { record, genesis })
 }

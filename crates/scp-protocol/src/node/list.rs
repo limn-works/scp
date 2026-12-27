@@ -48,6 +48,18 @@ use crate::envelope::did_record::MAX_BLOB_SIZE;
 /// "Per-operator branch bound", §9.18.17).
 pub const MAX_ADDRESS_BRANCHES_PER_OPERATOR: usize = 4;
 
+/// The most node-list records a party reads from one source at one
+/// `scp:nls:` routing id (`09-security-model.md` §9.6.3 "The fetch",
+/// §9.18.17).
+///
+/// It is what an honest node keeps there: at most
+/// [`genesis::MAX_OPERATORS`] operators, each with at most
+/// `MAX_RETAINED_SUFFIXES` + 1 chains the node retains, each chain counting
+/// at most [`MAX_ADDRESS_BRANCHES_PER_OPERATOR`] branches of one record each.
+pub const MAX_NODE_LIST_RECORDS_PER_SOURCE: usize = genesis::MAX_OPERATORS
+    * (scp_kel::constants::MAX_RETAINED_SUFFIXES as usize + 1)
+    * MAX_ADDRESS_BRANCHES_PER_OPERATOR;
+
 /// The domain separator of `node_list_digest`.
 const NODE_LIST_TAG: &[u8] = b"SCP-NODE-LIST-V1:";
 

@@ -62,6 +62,10 @@ pub struct SourceWalk<E> {
     pub exhaustion: SourceExhaustion,
     /// The port's error where the walk ended on one.
     pub failure: Option<E>,
+    /// Whether the source answered any page, so a port error on the first
+    /// query (a source that did not answer) tells apart from one after a
+    /// page.
+    pub answered: bool,
 }
 
 /// What one served blob costs against the fetch bound: its bytes and its
@@ -74,8 +78,9 @@ const CURSOR_COST: u64 = 40;
 /// A page whose cursor does not sort after the walk's cursor ends the walk
 /// as [`SourceExhaustion::Failed`], because a node that serves a cursor
 /// twice would hold the walk forever; reading more than
-/// [`MAX_RETAINED_BYTES`] ends it as [`SourceExhaustion::StoppedAtFetchBound`];
-/// a port error ends it as [`SourceExhaustion::Failed`] and is kept in
+/// [`MAX_RETAINED_BYTES`], or more blobs than the walk's record bound, ends
+/// it as [`SourceExhaustion::StoppedAtFetchBound`] and keeps the blobs read
+/// before the bound; a port error ends it as [`SourceExhaustion::Failed`] and is kept in
 /// [`SourceWalk::failure`].
 #[derive(Debug)]
 pub struct PageWalk<E> {
@@ -84,6 +89,7 @@ pub struct PageWalk<E> {
     after: Option<(u64, [u8; 32])>,
     spent: u64,
     bound: u64,
+    max_blobs: usize,
     ended: bool,
 }
 
@@ -92,22 +98,39 @@ impl<E> PageWalk<E> {
     /// [`MAX_RETAINED_BYTES`].
     #[must_use]
     pub fn new(url: NodeUrl, routing_id: [u8; 32]) -> Self {
-        Self::within(url, routing_id, u64::from(MAX_RETAINED_BYTES))
+        Self::within(url, routing_id, u64::from(MAX_RETAINED_BYTES), usize::MAX)
     }
 
-    /// A walk under the fetch bound `bound`.
-    pub(super) const fn within(url: NodeUrl, routing_id: [u8; 32], bound: u64) -> Self {
+    /// A walk that reads at most `max_blobs` blobs under the fetch bound
+    /// [`MAX_RETAINED_BYTES`]: the `scp:nls:` read bounds its records by
+    /// [`crate::node::list::MAX_NODE_LIST_RECORDS_PER_SOURCE`]
+    /// (`09-security-model.md` §9.6.3 "The fetch").
+    #[must_use]
+    pub fn records(url: NodeUrl, routing_id: [u8; 32], max_blobs: usize) -> Self {
+        Self::within(url, routing_id, u64::from(MAX_RETAINED_BYTES), max_blobs)
+    }
+
+    /// A walk under the fetch bound `bound` and the record bound
+    /// `max_blobs`.
+    pub(super) const fn within(
+        url: NodeUrl,
+        routing_id: [u8; 32],
+        bound: u64,
+        max_blobs: usize,
+    ) -> Self {
         Self {
             walk: SourceWalk {
                 url,
                 blobs: Vec::new(),
                 exhaustion: SourceExhaustion::Exhausted,
                 failure: None,
+                answered: false,
             },
             routing_id,
             after: None,
             spent: 0,
             bound,
+            max_blobs,
             ended: false,
         }
     }
@@ -138,7 +161,10 @@ impl<E> PageWalk<E> {
             return;
         }
         let page = match page {
-            Ok(page) => page,
+            Ok(page) => {
+                self.walk.answered = true;
+                page
+            }
             Err(e) => {
                 self.end(SourceExhaustion::Failed);
                 self.walk.failure = Some(e);
@@ -160,7 +186,7 @@ impl<E> PageWalk<E> {
                 .spent
                 .saturating_add(u64::try_from(blob.blob.len()).unwrap_or(u64::MAX))
                 .saturating_add(CURSOR_COST);
-            if self.spent > self.bound {
+            if self.spent > self.bound || self.walk.blobs.len() >= self.max_blobs {
                 self.end(SourceExhaustion::StoppedAtFetchBound);
                 return;
             }

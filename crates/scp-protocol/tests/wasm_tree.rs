@@ -1,4 +1,6 @@
-//! Story SCP-368 criterion 11: node-list acceptance lives in `scp-protocol`
+//! Story SCP-368, the criterion that reads "The node-list acceptance logic
+//! this story builds compiles for `wasm32-unknown-unknown`, takes every node
+//! query through a port ...": node-list acceptance lives in `scp-protocol`
 //! (`node/accept.rs`) behind a port, so the browser client runs it, and
 //! `scp-protocol`'s `wasm32-unknown-unknown` dependency tree holds no
 //! `tokio` "full" feature and no `mio` (ADR-057, the in-browser client).

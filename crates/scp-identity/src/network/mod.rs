@@ -29,7 +29,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use scp_did::NodeUrl;
 use scp_platform::EncryptedStorage;
 use scp_protocol::node::{
-    AcceptedNodeList, NodeListPointer, NodeListSource, NodeListState, PersistedListError,
+    AcceptedNodeList, NodeListPointer, NodeListRejection, NodeListSource, NodeListState,
+    PersistedListError,
 };
 
 use crate::backend::{IdentityBackend, sealed};
@@ -50,6 +51,7 @@ pub struct NodeNetwork<S, C> {
     state: Mutex<NodeListState>,
     refreshing: tokio::sync::Mutex<()>,
     load_refusal: Option<PersistedListError>,
+    dropped_record: Option<NodeListRejection>,
 }
 
 impl<S: EncryptedStorage, C> NodeNetwork<S, C> {
@@ -67,11 +69,21 @@ impl<S: EncryptedStorage, C> NodeNetwork<S, C> {
         client: C,
         pointer: NodeListPointer,
     ) -> Result<Self, IdentityError> {
-        let (state, load_refusal) = match list::load_state(&storage, &pointer).await? {
-            Ok(state) => (state, None),
+        let (state, load_refusal, dropped_record) = match list::load_state(&storage, &pointer)
+            .await?
+        {
+            Ok(decoded) => {
+                if let Some(rejection) = &decoded.dropped {
+                    tracing::warn!(
+                        %rejection,
+                        "the persisted node-list record is dropped; the operator floors are kept"
+                    );
+                }
+                (decoded.state, None, decoded.dropped)
+            }
             Err(refusal) => {
                 tracing::warn!(%refusal, "the persisted node list is refused; holding none");
-                (NodeListState::default(), Some(refusal))
+                (NodeListState::default(), Some(refusal), None)
             }
         };
         Ok(Self {
@@ -81,6 +93,7 @@ impl<S: EncryptedStorage, C> NodeNetwork<S, C> {
             state: Mutex::new(state),
             refreshing: tokio::sync::Mutex::new(()),
             load_refusal,
+            dropped_record,
         })
     }
 }
@@ -91,6 +104,15 @@ impl<S, C> NodeNetwork<S, C> {
     #[must_use]
     pub const fn load_refusal(&self) -> Option<&PersistedListError> {
         self.load_refusal.as_ref()
+    }
+
+    /// Why the persisted record was dropped when this network was built,
+    /// where it no longer passes step 1 or the pointer's
+    /// `min_list_sequence`; the operator floors were kept. `None` where the
+    /// record was kept or none was stored.
+    #[must_use]
+    pub const fn dropped_record(&self) -> Option<&NodeListRejection> {
+        self.dropped_record.as_ref()
     }
 
     /// The pointer this network accepts node lists under.
@@ -122,6 +144,8 @@ where
         &self,
         url: &NodeUrl,
     ) -> Result<Option<DeclaredWritePolicy>, IdentityError> {
+        // The port errs only for a node that answered nothing; a node that
+        // answered with no usable document is `Ok(None)` (§3.10.10).
         let document = self.client.well_known(url).await.map_err(|_| {
             tracing::warn!(
                 url = url.as_str(),

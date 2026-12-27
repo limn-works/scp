@@ -2,7 +2,7 @@
 //! [`accept_signers`], the page walk, the persisted state, and a refresh
 //! over a source the test serves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
@@ -19,7 +19,7 @@ use crate::context::genesis::{OperatorSet, ReaderGenesis, genesis_hash_from_comm
 use crate::context::host_assignment::current_assignment;
 use crate::context::submission::HeldGenesis;
 use crate::node::key_events::encode_key_event_frame;
-use crate::node::list::{NodeListConfig, NodeListRecord};
+use crate::node::list::{MAX_NODE_LIST_RECORDS_PER_SOURCE, NodeListConfig, NodeListRecord};
 use crate::test_kel::{Identity, TestResult, incept, key, point};
 use scp_kel::MaybeSend;
 
@@ -592,7 +592,10 @@ fn read_source_within<S: NodeListSource>(
     routing_id: [u8; 32],
     bound: u64,
 ) -> SourceWalk<S::Error> {
-    drive(source, PageWalk::within(url.clone(), routing_id, bound))
+    drive(
+        source,
+        PageWalk::within(url.clone(), routing_id, bound, usize::MAX),
+    )
 }
 
 /// One refresh driven over `source` to its end.
@@ -936,10 +939,15 @@ fn refresh_prefers_the_lowest_digest_at_one_sequence() -> TestResult {
 }
 
 /// Step 3: an operator whose served log ends below the head the party
-/// persisted for it is unresolved, so the record its signature carries
-/// stops passing.
+/// persisted for it is unresolved, so the refresh decides nothing about
+/// the record that operator's signature carries: with one source
+/// withholding the head and the other failing, the party keeps the record
+/// and its floor.
+///
+/// Mutant (run, then restored): an undecided held record dropped as a
+/// refused one, so the outcome is `NoneAccepted { dropped: Some(1) }`.
 #[test]
-fn refresh_refuses_an_operator_log_below_its_persisted_head() -> TestResult {
+fn refresh_keeps_the_held_list_when_a_source_withholds_the_persisted_head() -> TestResult {
     let a = op(0x10)?;
     let ctx = Ctx::new(1, &[&a])?;
     let source = Served::default();
@@ -949,11 +957,15 @@ fn refresh_refuses_an_operator_log_below_its_persisted_head() -> TestResult {
     let pointer = pointer(&ctx, &[NODE], 1)?;
     let mut state = NodeListState::default();
     refresh(&source, &pointer, &mut state, SystemTime::now());
+    let before = state.clone();
     let shorter = Op {
         log: incept(0x10, 0x11, 0x12)?,
         ..a
     };
-    source.clear()?;
+    let source = Served {
+        failing: vec![OTHER_NODE.to_owned()],
+        ..Served::default()
+    };
     serve_logs(&source, NODE, &[&shorter])?;
     serve_record(&source, NODE, &record)?;
     let report = refresh(&source, &pointer, &mut state, SystemTime::now());
@@ -961,10 +973,9 @@ fn refresh_refuses_an_operator_log_below_its_persisted_head() -> TestResult {
         report.unresolved,
         vec![(a.id(), OperatorUnresolved::BelowPersistedHead)]
     );
-    assert_eq!(
-        report.outcome,
-        RefreshOutcome::NoneAccepted { dropped: Some(1) }
-    );
+    assert_eq!(report.outcome, RefreshOutcome::Unchanged);
+    assert_eq!(report.rejected, Vec::new());
+    assert_eq!(state, before);
     Ok(())
 }
 
@@ -1010,7 +1021,12 @@ fn refresh_reads_bootstrap_and_listed_nodes() -> TestResult {
 // --- the persisted state --------------------------------------------------
 
 /// The state's bytes decode to the same state, and decoding re-runs step 1
-/// against the pointer.
+/// against the pointer. A record that fails step 1 or a raised
+/// `min_list_sequence` is dropped alone: every operator floor is kept
+/// (`09-security-model.md` §9.6.3 step 3).
+///
+/// Mutant (run, then restored): a refused record fails the whole decode, so
+/// the floors are lost with it.
 #[test]
 fn node_list_state_round_trips_and_rechecks_step_one() -> TestResult {
     let a = op(0x10)?;
@@ -1022,31 +1038,47 @@ fn node_list_state_round_trips_and_rechecks_step_one() -> TestResult {
     let mut state = NodeListState::default();
     refresh(&source, &pointer, &mut state, SystemTime::now());
     let bytes = state.encode();
-    assert_eq!(NodeListState::decode(&bytes, &pointer)?, state);
     assert_eq!(
-        NodeListState::decode(&NodeListState::default().encode(), &pointer)?,
+        NodeListState::decode(&bytes, &pointer)?,
+        DecodedListState {
+            state: state.clone(),
+            dropped: None
+        }
+    );
+    assert_eq!(
+        NodeListState::decode(&NodeListState::default().encode(), &pointer)?.state,
         NodeListState::default()
     );
+    let floors_only = NodeListState {
+        adopted: None,
+        operators: state.operators().clone(),
+    };
+    assert!(!floors_only.operators().is_empty());
     let other = NodeListPointer {
         genesis_hash: [0x11; 32],
         ..pointer.clone()
     };
     assert_eq!(
-        NodeListState::decode(&bytes, &other),
-        Err(PersistedListError::Record(NodeListRejection::Commitment(
-            CommitmentMismatch
-        )))
+        NodeListState::decode(&bytes, &other)?,
+        DecodedListState {
+            state: floors_only.clone(),
+            dropped: Some(NodeListRejection::Commitment(CommitmentMismatch)),
+        }
     );
     let raised = NodeListPointer {
         min_list_sequence: 2,
         ..pointer.clone()
     };
-    assert!(matches!(
-        NodeListState::decode(&bytes, &raised),
-        Err(PersistedListError::Record(
-            NodeListRejection::BelowReleaseFloor { .. }
-        ))
-    ));
+    assert_eq!(
+        NodeListState::decode(&bytes, &raised)?,
+        DecodedListState {
+            state: floors_only,
+            dropped: Some(NodeListRejection::BelowReleaseFloor {
+                sequence: 1,
+                min_list_sequence: 2
+            }),
+        }
+    );
     Ok(())
 }
 
@@ -1211,5 +1243,455 @@ fn refresh_run_stopped_early_reports_every_unread_source() -> TestResult {
     );
     assert!(!matches!(report.outcome, RefreshOutcome::Adopted { .. }));
     assert!(state.adopted().is_none());
+    Ok(())
+}
+
+/// Serves `log`'s whole log at `op`'s `scp:did:` routing id on `url`, as
+/// one more frame beside what the source holds.
+fn serve_log(source: &Served, url: &str, op: &Op, log: &Identity) -> TestResult {
+    let units: Vec<&[u8]> = log.units().iter().map(Vec::as_slice).collect();
+    source.serve(
+        &NodeUrl::new(url)?,
+        routing_id(RoutingKind::KeyEvents, &op.id()),
+        encode_key_event_frame(&op.id(), 0, &units)?,
+    )
+}
+
+/// A party adopted an operator head on a branch a root thief extended; the
+/// operator's `RootRecovery` from the fork, which R6 ranks above that
+/// branch, is then served beside it. The operator resolves to the recovery
+/// chain and its floor moves to that chain's head; the record its earlier
+/// assignment signed is void under the recovery and is dropped, and the
+/// record the operator re-signs after it is adopted. A source that serves the recovery chain alone, withholding the
+/// branch that holds the persisted head, still fails `BelowPersistedHead`.
+///
+/// Mutant (run, then restored): the floor test reads the adopted chain
+/// alone, so the recovered operator stays unresolved.
+#[test]
+fn refresh_follows_a_recovery_ranked_above_the_persisted_head() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let record = ctx.signed_by_all(1, OTHER_NODE, &[&a])?;
+    let thief = a.log.clone().install_hosts(&[(0x61, 0x62)])?;
+    let recovered = a.log.clone().recover(0x71, None, 0x72)?;
+    let pointer = pointer(&ctx, &[NODE], 1)?;
+    let source = Served::default();
+    serve_log(&source, NODE, &a, &thief)?;
+    serve_record(&source, NODE, &record)?;
+    let mut state = NodeListState::default();
+    let first = refresh(&source, &pointer, &mut state, SystemTime::now());
+    assert!(matches!(first.outcome, RefreshOutcome::Adopted { .. }));
+    assert_eq!(
+        state.operators().get(&a.id()).map(|floor| floor.head),
+        Some(thief.head)
+    );
+
+    let mut withheld = state.clone();
+    source.clear()?;
+    serve_log(&source, NODE, &a, &recovered)?;
+    serve_record(&source, NODE, &record)?;
+    let alone = refresh(&source, &pointer, &mut withheld, SystemTime::now());
+    assert_eq!(
+        alone.unresolved,
+        vec![(a.id(), OperatorUnresolved::BelowPersistedHead)]
+    );
+
+    serve_log(&source, NODE, &a, &thief)?;
+    let after = Op {
+        log: recovered.clone(),
+        ..a
+    };
+    serve_record(&source, NODE, &ctx.signed_by_all(2, OTHER_NODE, &[&after])?)?;
+    let report = refresh(&source, &pointer, &mut state, SystemTime::now());
+    assert_eq!(report.unresolved, Vec::new());
+    assert_eq!(
+        report.outcome,
+        RefreshOutcome::Adopted {
+            sequence: 2,
+            dropped: Some(1)
+        }
+    );
+    assert_eq!(
+        state.operators().get(&a.id()).map(|floor| floor.head),
+        Some(recovered.head)
+    );
+    Ok(())
+}
+
+// --- fix round: undecided records, bounds, one pool, dead sources ---------
+
+/// Sixteen operators, each with its own seeds.
+fn sixteen() -> TestResult<Vec<Op>> {
+    (0u8..16).map(|at| op(0x10 + at * 8)).collect()
+}
+
+/// Step 3: a refresh in which every source fails resolves no operator, so
+/// it decides nothing: the party keeps the record, every floor, and the
+/// bytes it persists.
+///
+/// Mutant (run, then restored): an undecided held record dropped as a
+/// refused one, so `state.adopted` is `None`.
+#[test]
+fn refresh_with_every_source_failing_keeps_the_held_list() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let source = Served::default();
+    serve_logs(&source, NODE, &[&a])?;
+    serve_record(&source, NODE, &ctx.signed_by_all(1, OTHER_NODE, &[&a])?)?;
+    let pointer = pointer(&ctx, &[NODE], 1)?;
+    let mut state = NodeListState::default();
+    refresh(&source, &pointer, &mut state, SystemTime::now());
+    let persisted = state.encode();
+    let dead = Served {
+        failing: vec![NODE.to_owned(), OTHER_NODE.to_owned()],
+        ..Served::default()
+    };
+    let report = refresh(&dead, &pointer, &mut state, SystemTime::now());
+    assert_eq!(report.outcome, RefreshOutcome::Unchanged);
+    assert_eq!(report.rejected, Vec::new());
+    assert_eq!(report.unresolved.len(), 1);
+    assert_eq!(state.adopted().map(AcceptedNodeList::sequence), Some(1));
+    assert_eq!(state.encode(), persisted);
+    Ok(())
+}
+
+/// Step 3: after a refresh leaves the held record undecided, its floor
+/// holds, so an older record that passes step 2 at the states resolved is
+/// refused `BelowFloor` and the held record stays.
+///
+/// Mutant (run, then restored): the floor of an undecided record set to
+/// `min_list_sequence`, so the older record is adopted.
+#[test]
+fn an_undecided_refresh_keeps_the_held_floor() -> TestResult {
+    let (a, b) = (op(0x10)?, op(0x30)?);
+    let ctx = Ctx::new(1, &[&a, &b])?;
+    let held = ctx.record(
+        5,
+        OTHER_NODE,
+        &[ctx.assignment(&a)?, ctx.assignment(&b)?],
+        &[&a],
+    )?;
+    let source = Served::default();
+    serve_logs(&source, NODE, &[&a, &b])?;
+    serve_record(&source, NODE, &held)?;
+    let pointer = pointer(&ctx, &[NODE], 1)?;
+    let mut state = NodeListState::default();
+    refresh(&source, &pointer, &mut state, SystemTime::now());
+    assert_eq!(state.adopted().map(AcceptedNodeList::sequence), Some(5));
+
+    source.clear()?;
+    serve_logs(&source, NODE, &[&a])?;
+    serve_record(
+        &source,
+        NODE,
+        &ctx.record(4, NODE, &[ctx.assignment(&a)?], &[&a])?,
+    )?;
+    let report = refresh(&source, &pointer, &mut state, SystemTime::now());
+    assert!(report.unresolved.iter().any(|(id, _)| *id == b.id()));
+    assert_eq!(report.outcome, RefreshOutcome::Unchanged);
+    assert_eq!(
+        report.rejected,
+        vec![(
+            Some(NodeUrl::new(NODE)?),
+            NodeListRejection::BelowFloor {
+                sequence: 4,
+                floor: 5
+            }
+        )]
+    );
+    assert_eq!(state.adopted().map(AcceptedNodeList::sequence), Some(5));
+    Ok(())
+}
+
+/// Step 3: a held record whose assignment a resolved operator's state
+/// refuses is dropped even where another operator it carries is withheld,
+/// whichever of the two step 2 reads first. Here the refusing operator's
+/// newer assignment, carried by a record of the same fetch, supersedes the
+/// one the held record carries.
+///
+/// Mutant (run, then restored): every held record step 2 stops at an
+/// unresolved operator kept as undecided, so the superseded record stays.
+#[test]
+fn a_withheld_operator_does_not_keep_a_record_a_resolved_one_refuses() -> TestResult {
+    let (a, b) = (op(0x10)?, op(0x30)?);
+    let ctx = Ctx::new(1, &[&a, &b])?;
+    let held = ctx.record(
+        5,
+        OTHER_NODE,
+        &[ctx.assignment(&a)?, ctx.assignment(&b)?],
+        &[&a, &b],
+    )?;
+    let pointer = pointer(&ctx, &[NODE], 1)?;
+    for (withheld, refusing) in [(&a, &b), (&b, &a)] {
+        let source = Served::default();
+        serve_logs(&source, NODE, &[&a, &b])?;
+        serve_record(&source, NODE, &held)?;
+        let mut state = NodeListState::default();
+        refresh(&source, &pointer, &mut state, SystemTime::now());
+        assert_eq!(state.adopted().map(AcceptedNodeList::sequence), Some(5));
+
+        let new_host = (0x7D, 0x7E);
+        let moved = Op {
+            log: refusing.log.clone().install_hosts(&[new_host])?,
+            host: new_host,
+            ..refusing.clone()
+        };
+        let newer = ctx.assignment_by(&moved, new_host, 1, refusing.active)?;
+        let source = Served::default();
+        serve_logs(&source, NODE, &[&moved])?;
+        serve_record(&source, NODE, &ctx.record(1, NODE, &[newer], &[&moved])?)?;
+        let report = refresh(&source, &pointer, &mut state, SystemTime::now());
+        assert!(report.unresolved.iter().any(|(id, _)| *id == withheld.id()));
+        assert_eq!(
+            report.outcome,
+            RefreshOutcome::Adopted {
+                sequence: 1,
+                dropped: Some(5)
+            }
+        );
+    }
+    Ok(())
+}
+
+/// `MAX_NODE_LIST_RECORDS_PER_SOURCE` is the §9.18.17 figure: 16 operators,
+/// 9 chains each, 4 branches each.
+#[test]
+fn max_node_list_records_per_source_is_576() {
+    assert_eq!(MAX_NODE_LIST_RECORDS_PER_SOURCE, 576);
+}
+
+/// "The fetch": a source that serves one record past the per-source bound
+/// ends that read as a short read, its refusals past the report bound are
+/// counted, not kept, and the refresh still adopts from another source.
+///
+/// Mutant (run, then restored): the `scp:nls:` walk opened without the
+/// record bound, so the source's read ends `Exhausted`.
+#[test]
+fn refresh_stops_a_source_at_the_record_bound() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let source = Served {
+        page: 64,
+        ..Served::default()
+    };
+    let flood = NodeUrl::new(NODE)?;
+    let list_id = node_list_routing_id(&ctx.genesis_hash());
+    for at in 0..=MAX_NODE_LIST_RECORDS_PER_SOURCE {
+        source.serve(&flood, list_id, u32::try_from(at)?.to_be_bytes().to_vec())?;
+    }
+    serve_logs(&source, OTHER_NODE, &[&a])?;
+    serve_record(
+        &source,
+        OTHER_NODE,
+        &ctx.signed_by_all(1, OTHER_NODE, &[&a])?,
+    )?;
+    let mut state = NodeListState::default();
+    let report = refresh(
+        &source,
+        &pointer(&ctx, &[NODE, OTHER_NODE], 1)?,
+        &mut state,
+        SystemTime::now(),
+    );
+    assert_eq!(
+        report.outcome,
+        RefreshOutcome::Adopted {
+            sequence: 1,
+            dropped: None
+        }
+    );
+    assert!(report.unexhausted.iter().any(|read| read.url == flood
+        && read.routing_id == list_id
+        && read.exhaustion == SourceExhaustion::StoppedAtFetchBound));
+    assert_eq!(report.rejected.len(), MAX_REPORTED_REFUSALS_PER_SOURCE);
+    assert_eq!(
+        report.unreported_refusals,
+        u64::try_from(MAX_NODE_LIST_RECORDS_PER_SOURCE - MAX_REPORTED_REFUSALS_PER_SOURCE)?
+    );
+    Ok(())
+}
+
+/// Ten thousand records that copy the context's commitment, from one
+/// source, finish: the read stops at the per-source bound, each read frame
+/// is decided once through a set keyed by its digest, and the report keeps
+/// a bounded number of refusals.
+///
+/// What decides "no comparison per pair" is the set's type, which this
+/// test names; the counts are what it produces.
+///
+/// Mutant (run, then restored): the per-source refusal bound lifted, so
+/// the report keeps every refusal.
+#[test]
+fn refresh_bounds_ten_thousand_copied_commitment_records() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let source = Served {
+        page: 256,
+        ..Served::default()
+    };
+    let flood = NodeUrl::new(NODE)?;
+    let list_id = node_list_routing_id(&ctx.genesis_hash());
+    for sequence in 1..=10_000u64 {
+        let copy = NodeListRecord::new(NodeListConfig {
+            operator_set: ctx.set,
+            rest_digest: ctx.rest,
+            sequence,
+            assignments: vec![ctx.assignment(&a)?],
+            urls: vec![flood.clone()],
+        })?;
+        source.serve(&flood, list_id, copy.encode_frame())?;
+    }
+    serve_logs(&source, OTHER_NODE, &[&a])?;
+    serve_record(
+        &source,
+        OTHER_NODE,
+        &ctx.signed_by_all(1, OTHER_NODE, &[&a])?,
+    )?;
+    let pointer = pointer(&ctx, &[NODE, OTHER_NODE], 1)?;
+    let mut state = NodeListState::default();
+    let run = RefreshRun::<&'static str>::new(&pointer, &state);
+    let _: &BTreeSet<[u8; 32]> = run.seen();
+    drop(run);
+    let report = refresh(&source, &pointer, &mut state, SystemTime::now());
+    assert!(report.unexhausted.iter().any(|read| read.url == flood
+        && read.routing_id == list_id
+        && read.exhaustion == SourceExhaustion::StoppedAtFetchBound));
+    let from_flood = report
+        .rejected
+        .iter()
+        .filter(|(url, _)| url.as_ref() == Some(&flood))
+        .count();
+    assert_eq!(from_flood, MAX_REPORTED_REFUSALS_PER_SOURCE);
+    assert_eq!(
+        u64::try_from(from_flood)? + report.unreported_refusals,
+        u64::try_from(MAX_NODE_LIST_RECORDS_PER_SOURCE)?
+    );
+    assert_eq!(
+        report.outcome,
+        RefreshOutcome::Adopted {
+            sequence: 1,
+            dropped: None
+        }
+    );
+    Ok(())
+}
+
+/// Step 2 decides each operator's current assignment over one pool per
+/// fetch (`09-security-model.md` §9.6.3 step 2): of the honest record
+/// carrying an operator's newer assignment and a higher-sequence record
+/// carrying its superseded one under a host key still `Current`, the
+/// honest record is adopted and the other refused, in either serve order.
+///
+/// Mutant (run, then restored): each record decided over the persisted
+/// assignments and its own, so the superseded one passes and, higher,
+/// wins.
+#[test]
+fn refresh_decides_assignments_over_one_pool() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let superseded = ctx.assignment(&a)?;
+    let new_host = (0x61, 0x62);
+    let moved = Op {
+        log: a.log.clone().install_hosts(&[new_host])?,
+        host: new_host,
+        ..a
+    };
+    let newer = ctx.assignment_by(&moved, new_host, 1, a.active)?;
+    let honest = ctx.record(1, OTHER_NODE, &[newer], &[&moved])?;
+    let old_key = Op {
+        host: a.host,
+        ..moved.clone()
+    };
+    let replayed = ctx.record(2, NODE, &[superseded], &[&old_key])?;
+    let pointer = pointer(&ctx, &[NODE], 1)?;
+    for order in [[&honest, &replayed], [&replayed, &honest]] {
+        let source = Served::default();
+        serve_logs(&source, NODE, &[&moved])?;
+        for record in order {
+            serve_record(&source, NODE, record)?;
+        }
+        let mut state = NodeListState::default();
+        let report = refresh(&source, &pointer, &mut state, SystemTime::now());
+        assert_eq!(
+            report.outcome,
+            RefreshOutcome::Adopted {
+                sequence: 1,
+                dropped: None
+            }
+        );
+        assert_eq!(
+            state.adopted().map(AcceptedNodeList::node_list_digest),
+            Some(honest.node_list_digest())
+        );
+        assert_eq!(report.rejected.len(), 1);
+    }
+    Ok(())
+}
+
+/// A refresh that finds no record reports no source it read to exhaustion
+/// as a short read.
+///
+/// Mutant (run, then restored): the run left in the list phase after its
+/// last source, so `finish` reports the second source short.
+#[test]
+fn refresh_reports_no_exhausted_source_short() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let source = Served::default();
+    let mut state = NodeListState::default();
+    let report = refresh(
+        &source,
+        &pointer(&ctx, &[NODE, OTHER_NODE], 1)?,
+        &mut state,
+        SystemTime::now(),
+    );
+    assert_eq!(source.queries.load(Ordering::SeqCst), 2);
+    assert_eq!(report.unexhausted.len(), 0);
+    assert_eq!(
+        report.outcome,
+        RefreshOutcome::NoneAccepted { dropped: None }
+    );
+    Ok(())
+}
+
+/// A source whose list walk failed before answering any page is not asked
+/// again in that refresh: with sixteen operators it costs one query, and
+/// each routing id it was not asked is reported short. A source that
+/// answered is still asked for every operator.
+///
+/// Mutant (run, then restored): no source marked dead, so the dead source
+/// costs seventeen queries.
+#[test]
+fn refresh_asks_a_dead_source_once() -> TestResult {
+    let ops = sixteen()?;
+    let refs: Vec<&Op> = ops.iter().collect();
+    let ctx = Ctx::new(1, &refs)?;
+    let first = &ops[0];
+    let record = ctx.record(1, NODE, &[ctx.assignment(first)?], &[first])?;
+    let source = Served::default();
+    serve_logs(&source, NODE, &refs)?;
+    serve_record(&source, NODE, &record)?;
+    let pointer = pointer(&ctx, &[NODE], 1)?;
+    let mut state = NodeListState::default();
+    refresh(&source, &pointer, &mut state, SystemTime::now());
+    assert!(state.adopted().is_some());
+
+    let dead = Served {
+        failing: vec![NODE.to_owned()],
+        ..Served::default()
+    };
+    let report = refresh(&dead, &pointer, &mut state, SystemTime::now());
+    assert_eq!(dead.queries.load(Ordering::SeqCst), 1);
+    let short = report
+        .unexhausted
+        .iter()
+        .filter(|read| read.url.as_str() == NODE)
+        .count();
+    assert_eq!(short, 17);
+    assert_eq!(report.outcome, RefreshOutcome::Unchanged);
+
+    let answered = Served::default();
+    let report = refresh(&answered, &pointer, &mut state, SystemTime::now());
+    assert_eq!(answered.queries.load(Ordering::SeqCst), 17);
+    assert_eq!(report.unexhausted.len(), 0);
     Ok(())
 }

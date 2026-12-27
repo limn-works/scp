@@ -1221,6 +1221,39 @@ async fn adoption_survives_restart() -> TestResult {
     Ok(())
 }
 
+/// A release that raises `min_list_sequence` past the persisted record
+/// drops that record alone when the network is rebuilt: every operator
+/// floor stays, and [`NodeNetwork::dropped_record`] names why
+/// (`09-security-model.md` §9.6.3 step 3).
+///
+/// Mutant (run, then restored): `with_pointer` drops `decoded.dropped`, so
+/// the network reports no reason.
+#[tokio::test]
+async fn raised_release_floor_drops_the_record_and_keeps_the_floors() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let source = Source::default();
+    serve_logs(&source, NODE, &[&a])?;
+    serve_frame(&source, NODE, &ctx, ctx.record(2, &[LISTED_A], &[&a])?);
+    let store = store();
+    let net = network(&source, &store, &ctx, 1).await?;
+    net.refresh_node_list().await?;
+    let floors = net.held().operators().clone();
+    assert!(!floors.is_empty());
+    let rebuilt = network(&source, &store, &ctx, 3).await?;
+    assert!(rebuilt.node_list().is_none());
+    assert_eq!(rebuilt.held().operators(), &floors);
+    assert!(rebuilt.load_refusal().is_none());
+    assert_eq!(
+        rebuilt.dropped_record(),
+        Some(&NodeListRejection::BelowReleaseFloor {
+            sequence: 2,
+            min_list_sequence: 3
+        })
+    );
+    Ok(())
+}
+
 /// F40: persisted bytes altered: the load refuses them and holds no list,
 /// and the next refresh adopts again.
 #[tokio::test]

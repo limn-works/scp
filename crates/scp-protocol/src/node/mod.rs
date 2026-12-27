@@ -21,9 +21,10 @@ pub mod list;
 pub mod service;
 
 pub use accept::{
-    AcceptedNodeList, AcceptedSigners, AdoptedStates, NoPendingPage, NodeListPointer,
-    NodeListRejection, NodeListSource, NodeListState, OperatorFloor, OperatorUnresolved, PageBlob,
-    PageQuery, PageRequest, PageWalk, PendingOperator, PersistedListError, Refresh, RefreshOutcome,
+    AcceptedNodeList, AcceptedSigners, AdoptedStates, DecodedListState,
+    MAX_REPORTED_REFUSALS_PER_SOURCE, NoPendingPage, NodeListPointer, NodeListRejection,
+    NodeListSource, NodeListState, OperatorFloor, OperatorUnresolved, PageBlob, PageQuery,
+    PageRequest, PageWalk, PendingOperator, PersistedListError, Refresh, RefreshOutcome,
     RefreshRun, ShortRead, SignerCheck, SourceWalk, accept_adopted, check_own_signatures,
 };
 pub use frame::{
@@ -37,8 +38,8 @@ pub use kind::{
     KEY_PACKAGE_SET_FRAME_VERSION, NODE_LIST_FRAME_VERSION, NodeRecordKind, classify_node_record,
 };
 pub use list::{
-    MAX_ADDRESS_BRANCHES_PER_OPERATOR, NodeListConfig, NodeListError, NodeListField,
-    NodeListRecord, ReceivedNodeListRecord,
+    MAX_ADDRESS_BRANCHES_PER_OPERATOR, MAX_NODE_LIST_RECORDS_PER_SOURCE, NodeListConfig,
+    NodeListError, NodeListField, NodeListRecord, ReceivedNodeListRecord,
 };
 pub use service::{
     AdmittedServiceRecord, EncodedServiceRecord, IDENTITY_PRIVATE_STATE_TYPE, SCP_NODE_TYPE,

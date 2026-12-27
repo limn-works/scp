@@ -3,7 +3,7 @@
 //! names each page to read, the caller reads it through its
 //! [`super::NodeListSource`] and feeds it back, and the run decides.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
 use scp_did::{Identifier, NodeUrl};
@@ -15,12 +15,21 @@ use scp_kel::{
 use super::walk::{PageBlob, PageQuery, PageWalk};
 use super::{
     AcceptedNodeList, AdoptedStates, NodeListPointer, NodeListRejection, NodeListState,
-    OperatorFloor, accept_adopted,
+    OperatorFloor, accept_adopted, accepted_under,
 };
-use crate::context::genesis::{CommittedGenesis, OperatorSet};
+use sha2::{Digest, Sha256};
+
+use crate::context::genesis::{CommittedGenesis, OperatorSet, ReaderGenesis};
 use crate::context::host_assignment::HostAssignment;
 use crate::node::key_events::decode_key_event_frame;
-use crate::node::list::ReceivedNodeListRecord;
+use crate::node::list::{MAX_NODE_LIST_RECORDS_PER_SOURCE, ReceivedNodeListRecord};
+
+/// The most refused records a refresh report keeps per source.
+///
+/// The report counts the rest in [`Refresh::unreported_refusals`], so a
+/// source that serves refused copies up to the fetch bound costs the report
+/// no more than this.
+pub const MAX_REPORTED_REFUSALS_PER_SOURCE: usize = 16;
 
 /// What a refresh did to the party's list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,8 +43,10 @@ pub enum RefreshOutcome {
         /// The sequence of the dropped record.
         dropped: Option<u64>,
     },
-    /// The record the party held still passes and no served record
-    /// replaces it.
+    /// No served record replaces the record the party held, which still
+    /// passes or which this refresh could not decide because an operator it
+    /// needs resolved to no state (`09-security-model.md` §9.6.3 step 3);
+    /// the party keeps it and its floor.
     Unchanged,
     /// No record passes. `dropped` names the sequence of the record the
     /// party held where it stopped passing step 2; the party then holds no
@@ -53,8 +64,12 @@ pub struct Refresh<E> {
     /// What the refresh did.
     pub outcome: RefreshOutcome,
     /// Each refused record copy, by the source that served it, and the
-    /// held record where it stopped passing.
+    /// held record where it stopped passing; at most
+    /// [`MAX_REPORTED_REFUSALS_PER_SOURCE`] per source.
     pub rejected: Vec<(Option<NodeUrl>, NodeListRejection)>,
+    /// The refusals past [`MAX_REPORTED_REFUSALS_PER_SOURCE`] of a source,
+    /// counted and not kept.
+    pub unreported_refusals: u64,
     /// Each read of one routing id at one source that ended short of
     /// exhaustion: the `scp:nls:` read and each operator's `scp:did:` read.
     pub unexhausted: Vec<ShortRead<E>>,
@@ -87,6 +102,48 @@ pub enum OperatorUnresolved {
     /// The settled log does not hold the head the party persisted for the
     /// operator at its persisted sequence, or ends below it.
     BelowPersistedHead,
+}
+
+/// Where the record the party held stands after step 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// The party holds no record.
+    Absent,
+    /// It passes at the states this refresh resolved.
+    Passes,
+    /// Step 2 refuses it at states this refresh resolved.
+    Refused,
+    /// An operator it needs resolved to no state, so this refresh decides
+    /// nothing about it.
+    Undecided,
+}
+
+/// The refusals a refresh keeps per source, and the count past the bound.
+#[derive(Debug, Default)]
+struct Refusals {
+    per_source: BTreeMap<Option<String>, usize>,
+}
+
+impl Refusals {
+    /// Keeps `rejection` of `source` in `report` within the per-source bound,
+    /// and counts it past the bound.
+    fn push<E>(
+        &mut self,
+        report: &mut Refresh<E>,
+        source: Option<NodeUrl>,
+        rejection: NodeListRejection,
+    ) {
+        let kept = self
+            .per_source
+            .entry(source.as_ref().map(|url| url.as_str().to_owned()))
+            .or_insert(0);
+        if *kept < MAX_REPORTED_REFUSALS_PER_SOURCE {
+            *kept += 1;
+            report.rejected.push((source, rejection));
+        } else {
+            report.unreported_refusals = report.unreported_refusals.saturating_add(1);
+        }
+    }
 }
 
 /// A record that passed step 1, and where it came from.
@@ -135,8 +192,14 @@ fn step_one(
 }
 
 /// Resolves `operator` from every source under §9.7.4.2 R2 and R3 with no
-/// first-contact floor, and keeps the state only where it holds the head
-/// the party persisted for the operator at or below its own head.
+/// first-contact floor, and keeps the state where it holds the head the
+/// party persisted for the operator at its persisted sequence, or where the
+/// resolution ranked a chain holding that head and retained it beside the
+/// adopted one: the key-event rules then decided the adopted chain above
+/// the persisted head (a `RootRecovery` R6 ranks above a branch a root
+/// thief extended). A resolution whose sources served no chain holding the
+/// persisted head decides nothing about it, so a source that withholds
+/// events fails as before.
 fn resolve_operator(
     operator: Identifier,
     reads: &[SourceRead],
@@ -149,6 +212,14 @@ fn resolve_operator(
         now,
     })
     .map_err(OperatorUnresolved::Classify)?;
+    let ranked_above = |floor: &OperatorFloor| {
+        classification.retention.as_ref().is_some_and(|set| {
+            set.suffixes()
+                .iter()
+                .any(|suffix| suffix.chain().digest_at(floor.sequence) == Some(floor.head))
+        })
+    };
+    let ranked_above_floor = floor.is_some_and(ranked_above);
     let state = match classification.verdict {
         ResolutionVerdict::Adopted { .. } | ResolutionVerdict::Confirmed => classification
             .key_state
@@ -162,8 +233,9 @@ fn resolve_operator(
     };
     match floor {
         Some(floor)
-            if state.head_sequence() < floor.sequence
-                || state.sequence_of(&floor.head) != Ok(floor.sequence) =>
+            if !ranked_above_floor
+                && (state.head_sequence() < floor.sequence
+                    || state.sequence_of(&floor.head) != Ok(floor.sequence)) =>
         {
             Err(OperatorUnresolved::BelowPersistedHead)
         }
@@ -225,6 +297,8 @@ enum Phase {
     /// The `scp:did:` routing id of the operator set's operator at the
     /// index.
     Operator(usize),
+    /// Every routing id was read at every source the run still asks.
+    Done,
 }
 
 /// One refresh of the party's list (§9.6.3, "The fetch" and "The
@@ -250,6 +324,15 @@ pub struct RefreshRun<E> {
     urls: Vec<NodeUrl>,
     held_record: Option<Candidate>,
     candidates: Vec<Candidate>,
+    /// `SHA-256` of every served frame taken, so a frame served twice, by
+    /// one source or several, is decoded once; a set, so the check costs a
+    /// lookup per frame and no comparison per pair.
+    seen: BTreeSet<[u8; 32]>,
+    /// The sources whose walk ended on a port error before any page: the
+    /// run asks them nothing more, and reports each routing id it did not
+    /// ask them short.
+    dead: BTreeSet<String>,
+    refusals: Refusals,
     operator_set: Option<OperatorSet>,
     /// Per operator, by index in the operator set, what each source served.
     reads: Vec<Vec<SourceRead>>,
@@ -271,11 +354,20 @@ impl<E> RefreshRun<E> {
             genesis: list.genesis,
             source: None,
         });
+        // The held record is a candidate already; a served copy of it is
+        // the same frame and is not decided twice.
+        let seen = held_record
+            .iter()
+            .map(|held| Sha256::digest(held.record.encode_frame()).into())
+            .collect();
         let mut run = Self {
             pointer: pointer.clone(),
             urls,
             held_record,
             candidates: Vec::new(),
+            seen,
+            dead: BTreeSet::new(),
+            refusals: Refusals::default(),
             operator_set: None,
             reads: Vec::new(),
             phase: Phase::List,
@@ -284,6 +376,7 @@ impl<E> RefreshRun<E> {
             report: Refresh {
                 outcome: RefreshOutcome::Unchanged,
                 rejected: Vec::new(),
+                unreported_refusals: 0,
                 unexhausted: Vec::new(),
                 unresolved: Vec::new(),
             },
@@ -325,26 +418,36 @@ impl<E> RefreshRun<E> {
         Ok(())
     }
 
-    /// Opens the walk at `(phase, at)`, moving to the next phase where
-    /// `at` passed the last source, or leaves no walk once every operator
-    /// was read.
+    /// Opens the walk at `(phase, at)`, skipping a source that did not
+    /// answer, moving to the next phase where `at` passed the last source,
+    /// and moving to [`Phase::Done`] once every operator was read.
     fn open_walk(&mut self) {
         loop {
+            let routing_id = match self.phase {
+                Phase::Done => return,
+                Phase::List => node_list_routing_id(&self.pointer.genesis_hash),
+                Phase::Operator(index) => {
+                    let Some(operator) = self
+                        .operator_set
+                        .as_ref()
+                        .and_then(|set| set.operators().get(index))
+                    else {
+                        self.phase = Phase::Done;
+                        return;
+                    };
+                    routing_id(RoutingKind::KeyEvents, operator)
+                }
+            };
             if let Some(url) = self.urls.get(self.at) {
-                let routing_id = match self.phase {
-                    Phase::List => node_list_routing_id(&self.pointer.genesis_hash),
-                    Phase::Operator(index) => {
-                        let Some(operator) = self
-                            .operator_set
-                            .as_ref()
-                            .and_then(|set| set.operators().get(index))
-                        else {
-                            return;
-                        };
-                        routing_id(RoutingKind::KeyEvents, operator)
-                    }
-                };
-                self.walk = Some(PageWalk::new(url.clone(), routing_id));
+                if self.dead.contains(url.as_str()) {
+                    self.at += 1;
+                    continue;
+                }
+                self.walk = Some(if self.phase == Phase::List {
+                    PageWalk::records(url.clone(), routing_id, MAX_NODE_LIST_RECORDS_PER_SOURCE)
+                } else {
+                    PageWalk::new(url.clone(), routing_id)
+                });
                 return;
             }
             self.at = 0;
@@ -354,11 +457,13 @@ impl<E> RefreshRun<E> {
                     0
                 }
                 Phase::Operator(index) => index + 1,
+                Phase::Done => return,
             };
-            if next >= self.reads.len() {
-                return;
-            }
-            self.phase = Phase::Operator(next);
+            self.phase = if next < self.reads.len() {
+                Phase::Operator(next)
+            } else {
+                Phase::Done
+            };
         }
     }
 
@@ -420,30 +525,39 @@ impl<E> RefreshRun<E> {
             .unwrap_or_default();
     }
 
+    /// The digests of the frames taken, for the test that names the set's
+    /// type.
+    #[cfg(test)]
+    pub(super) const fn seen(&self) -> &BTreeSet<[u8; 32]> {
+        &self.seen
+    }
+
     /// Takes what the open walk read into the run.
     fn close_walk(&mut self) {
         let Some(walk) = self.walk.take() else {
             return;
         };
         let walk = walk.finish();
+        if walk.failure.is_some() && !walk.answered {
+            self.dead.insert(walk.url.as_str().to_owned());
+        }
         match self.phase {
+            Phase::Done => {}
             Phase::List => {
                 let list_routing_id = node_list_routing_id(&self.pointer.genesis_hash);
                 for blob in &walk.blobs {
+                    if !self.seen.insert(Sha256::digest(blob).into()) {
+                        continue;
+                    }
                     match step_one(blob, &self.pointer) {
-                        Ok((record, genesis)) => {
-                            if !self.candidates.iter().any(|held| held.record == record) {
-                                self.candidates.push(Candidate {
-                                    record,
-                                    genesis,
-                                    source: Some(walk.url.clone()),
-                                });
-                            }
-                        }
+                        Ok((record, genesis)) => self.candidates.push(Candidate {
+                            record,
+                            genesis,
+                            source: Some(walk.url.clone()),
+                        }),
                         Err(rejection) => {
-                            self.report
-                                .rejected
-                                .push((Some(walk.url.clone()), rejection));
+                            self.refusals
+                                .push(&mut self.report, Some(walk.url.clone()), rejection);
                         }
                     }
                 }
@@ -483,10 +597,17 @@ impl<E> RefreshRun<E> {
     /// place; the caller persists it before it acts on the outcome. A walk
     /// still open is reported short, and every routing id the run did not
     /// reach is reported short and read as a source that failed.
+    ///
+    /// Step 3 (`09-security-model.md` §9.6.3): the held record is dropped
+    /// with its floor only when step 2 refuses it at states this refresh
+    /// resolved. Where an operator it needs resolved to no state, the party
+    /// keeps the record and its floor, and adopts another record only when
+    /// that record passes at or above that floor.
     pub fn finish(mut self, state: &mut NodeListState, now: SystemTime) -> Refresh<E> {
         self.close_walk();
         self.mark_unread();
         let mut report = self.report;
+        let mut refusals = self.refusals;
         let Some(operator_set) = self.operator_set else {
             report.outcome = RefreshOutcome::NoneAccepted { dropped: None };
             return report;
@@ -500,30 +621,37 @@ impl<E> RefreshRun<E> {
             }
         }
         let adopted_states = AdoptedStates::new(resolved);
-        let held: Vec<HostAssignment> = state
-            .operators
-            .values()
-            .filter_map(|floor| floor.assignment)
-            .collect();
-        let (held_passes, passing) = step_two(
+        let pool = assignment_pool(
+            state,
+            self.held_record.iter().chain(&self.candidates),
+            &adopted_states,
+        );
+        let (standing, passing) = step_two(
             self.held_record.into_iter().chain(self.candidates),
-            &held,
+            &pool,
             &adopted_states,
             &mut report,
+            &mut refusals,
         );
 
         // Step 3: the floor, the drop, and the order of adoption.
         let held_sequence = state.adopted.as_ref().map(AcceptedNodeList::sequence);
-        let floor = match (held_passes, held_sequence) {
-            (true, Some(sequence)) => sequence.max(self.pointer.min_list_sequence),
+        let floor = match (standing, held_sequence) {
+            (Standing::Passes | Standing::Undecided, Some(sequence)) => {
+                sequence.max(self.pointer.min_list_sequence)
+            }
             _ => self.pointer.min_list_sequence,
         };
-        let dropped = held_sequence.filter(|_| !held_passes);
-        let best = choose(passing, floor, &mut report);
+        let dropped = held_sequence.filter(|_| standing == Standing::Refused);
+        let best = choose(passing, floor, &mut report, &mut refusals);
         record_heads(state, &operator_set, &adopted_states);
         let Some((winner, assignments)) = best else {
-            state.adopted = None;
-            report.outcome = RefreshOutcome::NoneAccepted { dropped };
+            if standing == Standing::Undecided {
+                report.outcome = RefreshOutcome::Unchanged;
+            } else {
+                state.adopted = None;
+                report.outcome = RefreshOutcome::NoneAccepted { dropped };
+            }
             return report;
         };
         for assignment in assignments {
@@ -531,7 +659,7 @@ impl<E> RefreshRun<E> {
                 entry.assignment = Some(assignment);
             }
         }
-        let unchanged = held_passes
+        let unchanged = standing == Standing::Passes
             && state.adopted.as_ref().is_some_and(|held| {
                 held.record.node_list_digest() == winner.record.node_list_digest()
             });
@@ -551,21 +679,69 @@ impl<E> RefreshRun<E> {
     }
 }
 
-/// Step 2 over each candidate: whether the held record (the one with no
-/// source) passes, and every passing candidate with the assignments it was
-/// accepted under.
+/// The assignments that decide each operator's current assignment in this
+/// fetch (`09-security-model.md` §9.6.3 step 2): those the party persisted,
+/// and every assignment a step-1 record of this fetch carries that verifies
+/// under its operator's adopted state, each once by its digest. Step 2 runs
+/// every record against this one pool, so of two records one fetch serves,
+/// the one carrying a superseded assignment fails whichever came first.
+fn assignment_pool<'c>(
+    state: &NodeListState,
+    candidates: impl Iterator<Item = &'c Candidate>,
+    adopted_states: &AdoptedStates,
+) -> Vec<HostAssignment> {
+    let mut pool: BTreeMap<[u8; 32], HostAssignment> = BTreeMap::new();
+    let mut tried: BTreeSet<[u8; 32]> = BTreeSet::new();
+    for candidate in candidates {
+        let genesis_hash = candidate.genesis.genesis_hash();
+        for assignment in candidate.record.assignments() {
+            let digest = assignment.assignment_digest(genesis_hash);
+            if !tried.insert(digest) {
+                continue;
+            }
+            let verifies = adopted_states
+                .get(&assignment.operator)
+                .is_some_and(|operator_state| {
+                    assignment
+                        .accept_current(
+                            ReaderGenesis::Committed(&candidate.genesis),
+                            operator_state,
+                        )
+                        .is_ok()
+                });
+            if verifies {
+                pool.insert(digest, *assignment);
+            }
+        }
+    }
+    state
+        .operators
+        .values()
+        .filter_map(|floor| floor.assignment)
+        .chain(pool.into_values())
+        .collect()
+}
+
+/// Step 2 over each candidate: where the held record (the one with no
+/// source) stands, and every passing candidate with the assignments it was
+/// accepted under. A held record refused because an operator resolved to no
+/// state is undecided, not refused.
 fn step_two<E>(
     candidates: impl IntoIterator<Item = Candidate>,
-    held: &[HostAssignment],
+    pool: &[HostAssignment],
     adopted_states: &AdoptedStates,
     report: &mut Refresh<E>,
-) -> (bool, Vec<(Candidate, Vec<HostAssignment>)>) {
-    let mut held_passes = false;
+    refusals: &mut Refusals,
+) -> (Standing, Vec<(Candidate, Vec<HostAssignment>)>) {
+    let mut standing = Standing::Absent;
     let mut passing = Vec::new();
     for candidate in candidates {
-        match accept_adopted(&candidate.record, &candidate.genesis, held, adopted_states) {
+        let held = candidate.source.is_none();
+        match accept_adopted(&candidate.record, &candidate.genesis, pool, adopted_states) {
             Ok(accepted) => {
-                held_passes |= candidate.source.is_none();
+                if held {
+                    standing = Standing::Passes;
+                }
                 let assignments = accepted
                     .assignments()
                     .iter()
@@ -573,10 +749,47 @@ fn step_two<E>(
                     .collect();
                 passing.push((candidate, assignments));
             }
-            Err(rejection) => report.rejected.push((candidate.source, rejection)),
+            Err(NodeListRejection::OperatorUnresolved { .. }) if held => {
+                // Step 2 stops at the first operator it cannot read, so a
+                // resolved operator later in its order that refuses its
+                // assignment is read here: a refusal at a resolved state
+                // drops the record whichever operator is withheld.
+                match refused_at_resolved(&candidate, pool, adopted_states) {
+                    Some(rejection) => {
+                        standing = Standing::Refused;
+                        refusals.push(report, None, rejection);
+                    }
+                    None => standing = Standing::Undecided,
+                }
+            }
+            Err(rejection) => {
+                if held {
+                    standing = Standing::Refused;
+                }
+                refusals.push(report, candidate.source, rejection);
+            }
         }
     }
-    (held_passes, passing)
+    (standing, passing)
+}
+
+/// The refusal of the first carried assignment whose operator resolved and
+/// whose state refuses it, or `None` where every resolved operator accepts
+/// its assignment.
+fn refused_at_resolved(
+    candidate: &Candidate,
+    pool: &[HostAssignment],
+    adopted_states: &AdoptedStates,
+) -> Option<NodeListRejection> {
+    let genesis_hash = candidate.genesis.genesis_hash();
+    candidate
+        .record
+        .assignments()
+        .iter()
+        .find_map(|assignment| {
+            let state = adopted_states.get(&assignment.operator)?;
+            accepted_under(assignment, genesis_hash, pool, state).err()
+        })
 }
 
 /// Step 3's order of adoption over the passing candidates: each below
@@ -586,15 +799,17 @@ fn choose<E>(
     passing: Vec<(Candidate, Vec<HostAssignment>)>,
     floor: u64,
     report: &mut Refresh<E>,
+    refusals: &mut Refusals,
 ) -> Option<(Candidate, Vec<HostAssignment>)> {
     let mut best: Option<(Candidate, Vec<HostAssignment>)> = None;
     for (candidate, assignments) in passing {
         let sequence = candidate.record.sequence();
         if sequence < floor {
-            report.rejected.push((
+            refusals.push(
+                report,
                 candidate.source,
                 NodeListRejection::BelowFloor { sequence, floor },
-            ));
+            );
             continue;
         }
         let wins = best.as_ref().is_none_or(|(standing, _)| {
