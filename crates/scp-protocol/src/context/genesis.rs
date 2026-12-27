@@ -24,6 +24,9 @@
 //! operator, and it allocates nothing: the operators sit in a fixed array of
 //! [`MAX_OPERATORS`] slots (`09-security-model.md` §9.10.12, "it sizes no
 //! allocation from `n`").
+//!
+//! The record built on the set, its strict parser and its digests are in
+//! `record.rs`: [`UnsignedGenesis`], [`GenesisRecord`], [`context_id`].
 
 use std::fmt;
 
@@ -35,6 +38,19 @@ pub const OPERATOR_SET_TAG: &[u8; 28] = b"SCP-CONTEXT-OPERATOR-SET-V1:";
 
 /// The domain separator of `genesis_hash` (`09-security-model.md` §9.18.2).
 pub const GENESIS_TAG: &[u8; 23] = b"SCP-CONTEXT-GENESIS-V2:";
+
+/// The domain separator of `rest_digest` (`09-security-model.md` §9.18.2).
+pub const REST_TAG: &[u8; 28] = b"SCP-CONTEXT-GENESIS-REST-V1:";
+
+/// The domain separator of `context_id` (`09-security-model.md` §9.18.2).
+pub const CONTEXT_ID_TAG: &[u8; 18] = b"SCP-CONTEXT-ID-V1:";
+
+/// The bytes of a genesis record's `predecessor` (§5.16.6).
+pub const PREDECESSOR_LEN: usize = 136;
+
+/// The bytes of a standing pair's consent tail, `key_state_head (32) ‖
+/// consent (64)` (§5.16.6 "Strict parsing").
+pub const CONSENT_TAIL_LEN: usize = 32 + 64;
 
 /// The most operators an operator set lists (§5.16.6, "`n` is 1 to 16").
 pub const MAX_OPERATORS: usize = 16;
@@ -364,6 +380,18 @@ pub fn genesis_hash_from_commitment(
     genesis_hash(&set_digest(operator_set), rest_digest)
 }
 
+/// `context_id` = `"ctx-"` ‖ lowercase hex of SHA-256([`CONTEXT_ID_TAG`] ‖
+/// `genesis_hash`) (§5.16.6 "Context identifier").
+#[must_use]
+pub fn context_id(genesis_hash: &[u8; 32]) -> String {
+    let digest: [u8; 32] = Sha256::new()
+        .chain_update(CONTEXT_ID_TAG)
+        .chain_update(genesis_hash)
+        .finalize()
+        .into();
+    format!("ctx-{}", hex::encode(digest))
+}
+
 /// `operator_set` and `rest_digest` recompute a genesis hash other than the
 /// one checked. It carries nothing from the input, so a refusal reports no
 /// bytes a sender chose.
@@ -409,3 +437,13 @@ fn checked_count(n: u32) -> Result<u8, GenesisError> {
 
 #[cfg(test)]
 mod tests;
+
+mod record;
+
+pub use record::{
+    ConsentTail, GenesisField, GenesisOperator, GenesisRecord, GenesisRecordError, Predecessor,
+    UnsignedGenesis, UnsignedGenesisFields,
+};
+
+#[cfg(test)]
+mod record_tests;
