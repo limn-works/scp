@@ -2509,7 +2509,9 @@ pub fn py_metadata_record_to_json(
     operational_json: String,
     signature_hex: String,
 ) -> PyResult<String> {
-    use scp_core::context::metadata::{MetadataRecord, OperationalMetadata, StructuralMetadata};
+    use scp_core::context::metadata::{
+        ActorStructuralMetadata, MetadataRecord, OperationalMetadata,
+    };
 
     validate::validate_context_id(&context_id)?;
     validate::validate_did(&signer_did)?;
@@ -2521,9 +2523,10 @@ pub fn py_metadata_record_to_json(
         .into());
     }
 
-    let structural: StructuralMetadata = serde_json::from_str(&structural_json).map_err(|e| {
-        crate::error::ScpPyError::validation(format!("invalid structural metadata JSON: {e}"))
-    })?;
+    let structural: ActorStructuralMetadata =
+        serde_json::from_str(&structural_json).map_err(|e| {
+            crate::error::ScpPyError::validation(format!("invalid structural metadata JSON: {e}"))
+        })?;
 
     let operational: OperationalMetadata =
         serde_json::from_str(&operational_json).map_err(|e| {

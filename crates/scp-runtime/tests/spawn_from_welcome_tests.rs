@@ -46,7 +46,7 @@ use scp_protocol::context::governance::GovernanceModelConfig;
 use scp_protocol::context::governance::KeyResolver;
 use scp_protocol::context::roles::{Capability, CapabilityCeiling};
 use scp_protocol::context::{
-    CeilingPolicy, ContextMode, ContextParams, InvitationBundle, InvitationKeyMaterial,
+    ActorInvitationBundle, CeilingPolicy, ContextMode, ContextParams, InvitationKeyMaterial,
     ScpContextExtension,
 };
 use scp_protocol::crypto::envelope_seal::hpke_seal_invitation;
@@ -128,7 +128,7 @@ async fn wrapping_point(sup: &Arc<Supervisor>, owner: &DID) -> P256Point {
     P256Point::try_from(*key.public()).expect("a wrapping key is a valid P-256 point")
 }
 
-/// Builds a signed [`InvitationBundle`] (creator = `signer`) carrying `params`,
+/// Builds a signed [`ActorInvitationBundle`] (creator = `signer`) carrying `params`,
 /// `context_id`, and `welcome_bytes`, with a structural snapshot copied verbatim
 /// from `params` (so `verify_structural_consistency` passes). The signature is
 /// over the §5.12.3.1 signing hash produced with `signer` — pass the creator key
@@ -153,13 +153,13 @@ fn signed_bundle(
     context_id: &str,
     params: &ContextParams,
     welcome_bytes: Vec<u8>,
-) -> InvitationBundle {
+) -> ActorInvitationBundle {
     let facts = SnapshotRuntimeFacts {
         member_count: Some(1),
         creator_did: Some(creator_did.clone()),
         ..SnapshotRuntimeFacts::default()
     };
-    let mut bundle = InvitationBundle {
+    let mut bundle = ActorInvitationBundle {
         context_id: context_id.to_owned(),
         creator_did: creator_did.clone(),
         relay_urls: BUNDLE_RELAY_URLS.map(str::to_owned).to_vec(),
@@ -187,7 +187,7 @@ fn signed_bundle(
 /// signature / binding check is what rejects). `local_pseudonym` is passed
 /// through (use `None` to drive the BLACK-2J-04 precheck).
 fn seal_bundle(
-    bundle: &InvitationBundle,
+    bundle: &ActorInvitationBundle,
     recipient: &P256Point,
     hint_ctx: &str,
     hint_creator: &DID,
@@ -2356,7 +2356,7 @@ async fn assert_join_refuses_signers(seed: u8, good: [&str; 2], bad: [&str; 2], 
     assert!(sup.lookup_for_test(&ctx_id).is_none(), "no actor");
     assert!(rec.store.get(&ctx_id).is_none(), "no snapshot");
     assert!(
-        InvitationBundle::from_wire_bytes(&honest).is_ok(),
+        ActorInvitationBundle::from_wire_bytes(&honest).is_ok(),
         "non-vacuity: the honest wire form decodes, so the replaced list decided the refusal"
     );
 }
@@ -2800,7 +2800,7 @@ async fn structurally_inconsistent_bundle_is_rejected() {
         signers: vec![DID::from("did:dht:z6MkStructuralInconsistencySigner")],
         voting_window_secs: 86_400,
     };
-    let mut bundle = InvitationBundle {
+    let mut bundle = ActorInvitationBundle {
         context_id: ctx_id.clone(),
         creator_did: DID::from(ALICE_DID),
         relay_urls: vec![],
@@ -5677,7 +5677,7 @@ async fn invite_member_seals_to_the_invitee_key_package_wrapping_key() {
         .expect("the wrapping handle agrees");
     let wire =
         open_with(dh, *wrapping_key.public()).expect("the wrapping key opens the invitation");
-    let bundle = scp_protocol::context::InvitationBundle::from_wire_bytes(&wire)
+    let bundle = scp_protocol::context::ActorInvitationBundle::from_wire_bytes(&wire)
         .expect("the plaintext is the invitation bundle");
     assert_eq!(bundle.creator_did, DID::from(ALICE_DID));
 

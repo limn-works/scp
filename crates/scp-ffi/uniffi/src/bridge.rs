@@ -10265,7 +10265,9 @@ pub fn metadata_record_to_json(
     operational_json: String,
     signature_hex: String,
 ) -> Result<String, ScpError> {
-    use scp_core::context::metadata::{MetadataRecord, OperationalMetadata, StructuralMetadata};
+    use scp_core::context::metadata::{
+        ActorStructuralMetadata, MetadataRecord, OperationalMetadata,
+    };
 
     validate_context_id(&context_id)?;
     validate_did(&signer_did)?;
@@ -10277,7 +10279,7 @@ pub fn metadata_record_to_json(
         });
     }
 
-    let structural: StructuralMetadata =
+    let structural: ActorStructuralMetadata =
         serde_json::from_str(&structural_json).map_err(|e| ScpError::Validation {
             msg: format!("invalid structural metadata JSON: {e}"),
             code: codes::VALID_7001.to_owned(),

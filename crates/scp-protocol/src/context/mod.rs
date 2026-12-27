@@ -118,11 +118,12 @@ pub use host_assignment::{
     VerifiedAssignment, VoidCause, current_assignment, void_cause,
 };
 pub use invitation_bundle::{
-    InvitationBundle, InvitationBundleError, InvitationKeyMaterial, JoinResponse,
+    ActorInvitationBundle, InvitationBundleError, InvitationKeyMaterial, JoinResponse,
 };
 pub use membership::{MemberInfo, MembershipState};
 pub use metadata::{
-    Ed25519Signature, MetadataRecord, MetadataSnapshot, OperationalMetadata, StructuralMetadata,
+    ActorMetadataSnapshot, ActorStructuralMetadata, Ed25519Signature, MetadataRecord,
+    OperationalMetadata,
 };
 pub use nesting::{
     ChildCreationProposal, compute_ceiling_intersection, validate_child_ttl, validate_nesting_depth,

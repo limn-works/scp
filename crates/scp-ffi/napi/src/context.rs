@@ -5287,7 +5287,9 @@ pub(crate) fn metadata_record_to_json_on(
     operational_json: String,
     signature_hex: String,
 ) -> napi::Result<String> {
-    use scp_core::context::metadata::{MetadataRecord, OperationalMetadata, StructuralMetadata};
+    use scp_core::context::metadata::{
+        ActorStructuralMetadata, MetadataRecord, OperationalMetadata,
+    };
     use scp_ffi_common::validate::{validate_context_id, validate_did};
 
     validate_context_id(&context_id).map_err(|e| {
@@ -5310,12 +5312,13 @@ pub(crate) fn metadata_record_to_json_on(
         }));
     }
 
-    let structural: StructuralMetadata = serde_json::from_str(&structural_json).map_err(|e| {
-        NapiError::from(ScpNapiError::Validation {
-            message: format!("invalid structural metadata JSON: {e}"),
-            code: codes::VALID_7001.to_owned(),
-        })
-    })?;
+    let structural: ActorStructuralMetadata =
+        serde_json::from_str(&structural_json).map_err(|e| {
+            NapiError::from(ScpNapiError::Validation {
+                message: format!("invalid structural metadata JSON: {e}"),
+                code: codes::VALID_7001.to_owned(),
+            })
+        })?;
 
     let operational: OperationalMetadata =
         serde_json::from_str(&operational_json).map_err(|e| {

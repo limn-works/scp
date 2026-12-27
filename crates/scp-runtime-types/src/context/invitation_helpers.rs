@@ -7,9 +7,9 @@
 //! parts that need live context state and the network:
 //!
 //! - [`build_metadata_snapshot`] — projects the genesis [`ContextParams`] into
-//!   the visibility-filtered [`MetadataSnapshot`] carried in the bundle. Its
+//!   the visibility-filtered [`ActorMetadataSnapshot`] carried in the bundle. Its
 //!   `structural` fields are copied verbatim from `params` so the bundle always
-//!   passes [`InvitationBundle::verify_structural_consistency`](scp_protocol::context::InvitationBundle::verify_structural_consistency); its
+//!   passes [`ActorInvitationBundle::verify_structural_consistency`](scp_protocol::context::ActorInvitationBundle::verify_structural_consistency); its
 //!   `operational` fields are filtered by the context's
 //!   [`MetadataVisibilityPolicy`](scp_protocol::context::MetadataVisibilityPolicy) exactly as
 //!   [`ContextParams::public_metadata`](scp_protocol::context::ContextParams::public_metadata)
@@ -30,7 +30,9 @@
 use serde::{Deserialize, Serialize};
 
 use scp_did::DID;
-use scp_protocol::context::metadata::{MetadataSnapshot, OperationalMetadata, StructuralMetadata};
+use scp_protocol::context::metadata::{
+    ActorMetadataSnapshot, ActorStructuralMetadata, OperationalMetadata,
+};
 use scp_protocol::context::params::{ContextParams, FieldVisibility};
 use scp_protocol::economy::EconomicPolicy;
 
@@ -68,14 +70,14 @@ fn filter<T>(visibility: FieldVisibility, value: Option<T>) -> Option<T> {
     }
 }
 
-/// Builds the [`StructuralMetadata`] verbatim from genesis [`ContextParams`].
+/// Builds the [`ActorStructuralMetadata`] verbatim from genesis [`ContextParams`].
 ///
 /// Every field is copied directly so the resulting snapshot satisfies
-/// [`InvitationBundle::verify_structural_consistency`](scp_protocol::context::InvitationBundle::verify_structural_consistency)
+/// [`ActorInvitationBundle::verify_structural_consistency`](scp_protocol::context::ActorInvitationBundle::verify_structural_consistency)
 /// (which compares each `structural.*` against the corresponding `params.*`).
 /// `ttl` is projected `Duration -> seconds` to match the structural encoding.
-fn structural_from_params(params: &ContextParams) -> StructuralMetadata {
-    StructuralMetadata {
+fn structural_from_params(params: &ContextParams) -> ActorStructuralMetadata {
+    ActorStructuralMetadata {
         template_id: params.template_id,
         ceiling: params.ceiling.clone(),
         ceiling_policy: params.ceiling_policy,
@@ -105,14 +107,14 @@ fn summarize_economic_policy(policy: &EconomicPolicy) -> String {
 
 /// Projects genesis [`ContextParams`] + runtime `facts` into a metadata snapshot.
 ///
-/// The result is the visibility-filtered [`MetadataSnapshot`] carried in the
+/// The result is the visibility-filtered [`ActorMetadataSnapshot`] carried in the
 /// invitation bundle (spec §5.12.3.1). Structural fields are always present
 /// (copied from `params`); operational fields are filtered per
 /// `params.metadata_visibility`.
 pub fn build_metadata_snapshot(
     params: &ContextParams,
     facts: SnapshotRuntimeFacts,
-) -> MetadataSnapshot {
+) -> ActorMetadataSnapshot {
     let vis = &params.metadata_visibility;
     let operational = OperationalMetadata {
         member_count: filter(vis.member_count, facts.member_count),
@@ -130,7 +132,7 @@ pub fn build_metadata_snapshot(
         outlet_count: filter(vis.outlet_interface_count, facts.outlet_count),
         child_contexts: filter(vis.child_context_info, facts.child_contexts),
     };
-    MetadataSnapshot {
+    ActorMetadataSnapshot {
         structural: structural_from_params(params),
         operational,
     }
@@ -141,7 +143,7 @@ pub fn build_metadata_snapshot(
 /// joiner to build a `WelcomeJoinRequest`.
 ///
 /// `enc` / `ciphertext` are the RFC 9180 HPKE outputs of sealing the
-/// MessagePack-serialized [`InvitationBundle`](scp_protocol::context::InvitationBundle).
+/// MessagePack-serialized [`ActorInvitationBundle`](scp_protocol::context::ActorInvitationBundle).
 /// `context_id` / `creator_did` are the **binding hints** the joiner needs to
 /// rebuild the HPKE `info`/`aad` before opening; they are UNTRUSTED until the
 /// open succeeds (they are AEAD-authenticated) and the joiner additionally
@@ -189,7 +191,7 @@ impl SealedInvitation {
 mod tests {
     use std::time::Duration;
 
-    use scp_protocol::context::InvitationBundle;
+    use scp_protocol::context::ActorInvitationBundle;
     use scp_protocol::context::params::{
         CeilingPolicy, ContextMode, FieldVisibility, MemoryScope, MetadataVisibilityPolicy,
         PromotionPolicy, TemplateId,
@@ -227,7 +229,7 @@ mod tests {
 
         // A minimal signed bundle carrying this snapshot must pass the
         // in-bundle structural-consistency predicate.
-        let bundle = InvitationBundle {
+        let bundle = ActorInvitationBundle {
             context_id: "ctx:x".to_owned(),
             creator_did: DID::from("did:dht:z6MkCreator"),
             relay_urls: vec![],

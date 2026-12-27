@@ -10245,7 +10245,7 @@ fn execute_reset_member_appends_a_member_reset_payload() {
 fn invitation_bundle_hash_reads_sha256_of_stored_c() {
     let signing = inherent_method_body(
         INVITATION_BUNDLE_SRC,
-        "InvitationBundle",
+        "ActorInvitationBundle",
         "invitation_bundle_signing_hash",
     );
     assert!(

@@ -1951,7 +1951,7 @@ pub enum InviteMemberOutcome {
 /// wrapper) so it cannot be transposed with `creator_did`.
 ///
 /// The request carries the creator-signed, HPKE-sealed
-/// [`InvitationBundle`](scp_protocol::context::InvitationBundle) — NOT loose
+/// [`ActorInvitationBundle`](scp_protocol::context::ActorInvitationBundle) — NOT loose
 /// caller-supplied params. `spawn_actor_from_welcome` opens the bundle (split
 /// custody), verifies the creator signature, and derives ALL authority
 /// (`creator_did`, `context_params`, `welcome_message`) from the AUTHENTICATED
@@ -1972,7 +1972,7 @@ pub struct WelcomeJoinRequest {
     /// [`ContextError::CryptoFailed`].
     pub sealed_bundle_enc: Vec<u8>,
     /// RFC 9180 HPKE ciphertext (`ct`) of the MessagePack-serialized
-    /// [`InvitationBundle`](scp_protocol::context::InvitationBundle).
+    /// [`ActorInvitationBundle`](scp_protocol::context::ActorInvitationBundle).
     pub sealed_bundle_ct: Vec<u8>,
     /// The reservation id of the KeyPackage this Welcome was addressed to,
     /// obtained from the joiner's `KeyPackageStoreActor` `Reserve`.
@@ -16530,7 +16530,7 @@ impl Supervisor {
     }
 
     /// Produces, signs, HPKE-seals, and (best-effort) delivers a §5.12.3 signed
-    /// [`InvitationBundle`](scp_protocol::context::InvitationBundle) inviting
+    /// [`ActorInvitationBundle`](scp_protocol::context::ActorInvitationBundle) inviting
     /// `invitee_did` to the encrypted context `context_id` (ADR-049 Phase 2J,
     /// FFI-02 Option A — the creator-side peer of
     /// [`Self::spawn_actor_from_welcome`]).
@@ -16563,11 +16563,11 @@ impl Supervisor {
     ///    a compensating `RemoveMember` is routed through the same gate so no
     ///    added member is left without the sealed Welcome.
     /// 4. Assembles the bundle: genesis `context_params`, the visibility-filtered
-    ///    [`MetadataSnapshot`](scp_protocol::context::metadata::MetadataSnapshot),
+    ///    [`ActorMetadataSnapshot`](scp_protocol::context::metadata::ActorMetadataSnapshot),
     ///    the context's stored `relay_urls`, and the §9.10.4.B
     ///    `context_metadata_key`.
     /// 5. Signs it over
-    ///    [`invitation_bundle_signing_hash`](scp_protocol::context::InvitationBundle::invitation_bundle_signing_hash)
+    ///    [`invitation_bundle_signing_hash`](scp_protocol::context::ActorInvitationBundle::invitation_bundle_signing_hash)
     ///    with the creator's `#active` key — the SAME `proposer_signing_key`
     ///    that authorized the governance `AddMember` in step 3. Using one key
     ///    for both makes it structurally impossible for the bundle's
@@ -16628,7 +16628,7 @@ impl Supervisor {
         proposer_signer: &crate::context::actor::signer::CommandSigner,
     ) -> Result<InviteMemberOutcome, ContextError> {
         use scp_protocol::context::governance::GovernanceAction;
-        use scp_protocol::context::{GovernedParams, InvitationBundle, InvitationKeyMaterial};
+        use scp_protocol::context::{ActorInvitationBundle, GovernedParams, InvitationKeyMaterial};
         use scp_protocol::crypto::envelope_seal;
 
         // 1. Live params — the authenticated authority source — and the
@@ -16801,7 +16801,7 @@ impl Supervisor {
             //    while sealing a bundle claiming creator B; the joiner would only
             //    catch it after burning its single-use KeyPackage). One key, one
             //    identity, checked up-front.
-            let mut bundle = InvitationBundle {
+            let mut bundle = ActorInvitationBundle {
                 context_id: context_id.clone(),
                 creator_did: creator_did.clone(),
                 relay_urls,
@@ -17147,7 +17147,7 @@ impl Supervisor {
         // `bootstrap_spawn_lock`, so this is re-entrancy- and deadlock-free. No
         // custody call for the wrapping key runs under either lock.
         let bootstrap_guard = self.bootstrap_spawn_lock.lock().await;
-        let bundle = scp_protocol::context::InvitationBundle::from_wire_bytes(&bundle_wire)
+        let bundle = scp_protocol::context::ActorInvitationBundle::from_wire_bytes(&bundle_wire)
             .map_err(|e| {
                 ContextError::CryptoFailed(format!(
                     "spawn-from-Welcome: invitation bundle decode failed: {e}"

@@ -62,7 +62,7 @@ pub struct MetadataRecord {
     /// Informational — not used for ordering (sequence is authoritative).
     pub timestamp: u64,
     /// Structural metadata — always visible to prospective members.
-    pub structural: StructuralMetadata,
+    pub structural: ActorStructuralMetadata,
     /// Operational metadata — filtered by `MetadataVisibilityPolicy`.
     /// Fields with `MemberOnly` visibility are omitted from public records.
     pub operational: OperationalMetadata,
@@ -73,7 +73,7 @@ pub struct MetadataRecord {
 }
 
 // ---------------------------------------------------------------------------
-// StructuralMetadata (§5.7 — always visible)
+// ActorStructuralMetadata (§5.7 — always visible)
 // ---------------------------------------------------------------------------
 
 /// Structural metadata fields — always visible before joining.
@@ -82,8 +82,9 @@ pub struct MetadataRecord {
 /// to join a context. Hiding them would undermine informed consent.
 ///
 /// See spec §5.7.
+// Stub — see RCTX-043: the shipped actor path's structural metadata, which `MetadataRecord` carries; the §5.12.3.1 type is [`StructuralMetadata`], and RCTX-043 deletes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StructuralMetadata {
+pub struct ActorStructuralMetadata {
     /// Template ID, if created from a well-known template (§5.12).
     pub template_id: Option<TemplateId>,
     /// Capability ceiling — the maximum set of things that can happen in
@@ -152,26 +153,27 @@ pub struct OperationalMetadata {
 // Default derived — all fields are `Option<_>` and default to `None`.
 
 // ---------------------------------------------------------------------------
-// MetadataSnapshot (§5.12.3.1 — invitation bundle metadata view)
+// ActorMetadataSnapshot (§5.12.3.1 — invitation bundle metadata view)
 // ---------------------------------------------------------------------------
 
 /// A point-in-time, visibility-filtered VIEW of a context's metadata carried
-/// inside an [`InvitationBundle`](super::invitation_bundle::InvitationBundle)
+/// inside an [`ActorInvitationBundle`](super::invitation_bundle::ActorInvitationBundle)
 /// (spec §5.12.3.1).
 ///
 /// Unlike [`MetadataRecord`], a snapshot carries no signature or sequence of
 /// its own — it is authenticated as part of the enclosing bundle's creator
 /// signature over `metadata_snapshot_hash`. Its `structural` fields are derived
 /// from the bundle's `context_params` and MUST agree with them (verified by
-/// [`InvitationBundle::verify_structural_consistency`](super::invitation_bundle::InvitationBundle::verify_structural_consistency));
+/// [`ActorInvitationBundle::verify_structural_consistency`](super::invitation_bundle::ActorInvitationBundle::verify_structural_consistency));
 /// its `operational` fields carry runtime state (member count, age, name) not
 /// present in `context_params`.
 ///
 /// See spec §5.12.3.1.
+// Stub — see RCTX-043: the shipped actor path's snapshot; the §5.12.3.1 type is [`MetadataSnapshot`], and RCTX-043 deletes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MetadataSnapshot {
+pub struct ActorMetadataSnapshot {
     /// Structural metadata — derived from `context_params`, always visible.
-    pub structural: StructuralMetadata,
+    pub structural: ActorStructuralMetadata,
     /// Operational metadata — visibility-filtered runtime state.
     pub operational: OperationalMetadata,
 }
@@ -185,8 +187,8 @@ pub struct MetadataSnapshot {
 mod tests {
     use super::*;
 
-    fn make_structural() -> StructuralMetadata {
-        StructuralMetadata {
+    fn make_structural() -> ActorStructuralMetadata {
+        ActorStructuralMetadata {
             template_id: Some(TemplateId::BilateralEphemeral),
             ceiling: vec![Capability::MessagesRead, Capability::MessagesWrite],
             ceiling_policy: CeilingPolicy::Immutable,
@@ -240,7 +242,7 @@ mod tests {
     fn structural_metadata_serialization_roundtrip() {
         let structural = make_structural();
         let json = serde_json::to_string(&structural).unwrap();
-        let deserialized: StructuralMetadata = serde_json::from_str(&json).unwrap();
+        let deserialized: ActorStructuralMetadata = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.ceiling.len(), 2);
         assert_eq!(deserialized.ceiling_policy, CeilingPolicy::Immutable);
         assert_eq!(deserialized.governance, PublicGovernanceModel::SingleAdmin);
