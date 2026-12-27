@@ -269,8 +269,9 @@ fn query_manager_entries(
     for (seq, entry) in filtered {
         #[allow(clippy::cast_precision_loss)]
         let timestamp = entry.timestamp as f64;
-        let leaf_hash = scp_event_log::tree::leaf_hash(entry)
-            .map_err(|e| ScpPyError::context(format!("event leaf hash failed: {e}")))?;
+        let leaf_hash = scp_event_log::tree::leaf_hash(entry).map_err(|e| {
+            ScpPyError::event_log_failure(format!("event leaf hash failed: {e}"), &e)
+        })?;
         // Project the typed payload's bridge-facing fields (e.g. `target_did`
         // for governance/access-revocation events, `subject_did` for
         // role/membership events) through the single shared helper so all
@@ -600,7 +601,9 @@ fn event_log_verify_impl(
         if let Some(entries) = entries {
             crate::runtime::with_context(bi, context_id, |rt| {
                 scp_ffi_common::event_log::sync_leaves_from_entries(&mut rt.event_log, &entries)
-                    .map_err(|e| ScpPyError::context(format!("event leaf hash failed: {e}")))
+                    .map_err(|e| {
+                        ScpPyError::event_log_failure(format!("event leaf hash failed: {e}"), &e)
+                    })
             })?;
         }
     }
@@ -617,7 +620,9 @@ fn event_log_verify_impl(
             // Generate and verify the inclusion proof via scp-core.
             let proof_result = crate::runtime::with_context(bi, context_id, |rt| {
                 let proof = scp_event_log::proof::prove_inclusion(&rt.event_log, leaf_index)
-                    .map_err(|e| ScpPyError::context(format!("inclusion proof failed: {e}")))?;
+                    .map_err(|e| {
+                        ScpPyError::event_log_failure(format!("inclusion proof failed: {e}"), &e)
+                    })?;
                 let verified = scp_event_log::proof::verify_inclusion(&proof);
 
                 let path_steps: Vec<serde_json::Value> = proof
@@ -671,7 +676,9 @@ fn event_log_verify_impl(
             let proof_result =
                 crate::runtime::with_context(bi, context_id, |rt| {
                     let proof = scp_event_log::proof::prove_absence(&rt.event_log, &event_hash)
-                        .map_err(|e| ScpPyError::context(format!("absence proof failed: {e}")))?;
+                        .map_err(|e| {
+                            ScpPyError::event_log_failure(format!("absence proof failed: {e}"), &e)
+                        })?;
 
                     let lower = proof.lower.as_ref().map(|lwp| {
                         serde_json::json!({

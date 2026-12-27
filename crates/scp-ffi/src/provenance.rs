@@ -367,7 +367,7 @@ fn append_provenance_event(
         };
 
         scp_event_log::tree::append_unsigned_event(&mut rt.event_log, &event)
-            .map_err(|e| ScpPyError::context(e.to_string()))?;
+            .map_err(|e| ScpPyError::event_log_failure(e.to_string(), &e))?;
 
         Ok(())
     })?;

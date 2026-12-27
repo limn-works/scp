@@ -492,15 +492,7 @@ impl From<scp_core::envelope::EnvelopeError> for ScpNapiError {
 
 impl From<scp_event_log::EventLogError> for ScpNapiError {
     fn from(e: scp_event_log::EventLogError) -> Self {
-        if let scp_event_log::EventLogError::Custody(failure) = &e {
-            return Self::custody_failure(format!("event log operation failed: {e}"), failure);
-        }
-        Self::Context {
-            message: format!(
-                "event log operation failed: {e} — verify log integrity and sequence numbers"
-            ),
-            code: codes::CTX_2007.to_owned(),
-        }
+        Self::event_log_failure(format!("event log operation failed: {e}"), &e)
     }
 }
 
@@ -570,18 +562,26 @@ impl ScpNapiError {
 }
 
 impl ScpNapiError {
-    /// A failed checkpoint generation: a custody failure keeps its custody code
-    /// ([`Self::custody_failure`]), and any other event-log failure is
-    /// `SCP-CTX-2023`.
+    /// A failed checkpoint generation, coded as [`Self::event_log_failure`]
+    /// codes it.
     pub(crate) fn checkpoint_error(e: &scp_event_log::EventLogError) -> Self {
-        let message = format!("checkpoint generation failed: {e}");
-        match e {
-            scp_event_log::EventLogError::Custody(failure) => {
-                Self::custody_failure(message, failure)
-            }
-            _ => Self::Context {
+        Self::event_log_failure(format!("checkpoint generation failed: {e}"), e)
+    }
+
+    /// A failed event-log call: the class and code
+    /// `scp_ffi_common::event_log::classify_event_log_error` gives `e`, and a
+    /// custody failure keeps its custody class ([`Self::custody_failure`]).
+    pub(crate) fn event_log_failure(message: String, e: &scp_event_log::EventLogError) -> Self {
+        use scp_ffi_common::event_log::{EventLogErrorClass as K, classify_event_log_error};
+        match classify_event_log_error(e) {
+            K::Custody(failure) => Self::custody_failure(message, failure),
+            K::Context(code) => Self::Context {
                 message,
-                code: codes::CTX_2023.to_owned(),
+                code: code.to_owned(),
+            },
+            K::Validation(code) => Self::Validation {
+                message,
+                code: code.to_owned(),
             },
         }
     }

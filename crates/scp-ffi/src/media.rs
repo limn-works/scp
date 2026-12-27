@@ -170,9 +170,10 @@ fn append_media_session_event_py(
         scp_event_log::tree::append_unsigned_event(&mut rt.event_log, &event)
             .map(|_| ())
             .map_err(|e| {
-                crate::error::ScpPyError::context(format!(
-                    "failed to append media session event: {e}"
-                ))
+                crate::error::ScpPyError::event_log_failure(
+                    format!("failed to append media session event: {e}"),
+                    &e,
+                )
             })
     })?;
 
@@ -610,9 +611,11 @@ impl crate::scp::PyScp {
                 started_at: session.started_at,
             },
         )
-        .map_err(|e| ScpPyError::ContextError {
-            message: format!("failed to encode MediaSessionStarted payload: {e}"),
-            code: codes::CTX_2500.to_string(),
+        .map_err(|e| {
+            ScpPyError::event_log_failure(
+                format!("failed to encode MediaSessionStarted payload: {e}"),
+                &e,
+            )
         })?;
 
         let actor_did = session.participants.first().map_or("", |d| d.as_ref());
@@ -690,9 +693,11 @@ impl crate::scp::PyScp {
                 ended_at: metadata.ended_at,
             },
         )
-        .map_err(|e| ScpPyError::ContextError {
-            message: format!("failed to encode MediaSessionEnded payload: {e}"),
-            code: codes::CTX_2500.to_string(),
+        .map_err(|e| {
+            ScpPyError::event_log_failure(
+                format!("failed to encode MediaSessionEnded payload: {e}"),
+                &e,
+            )
         })?;
 
         let actor_did = metadata.participants.first().map_or("", |d| d.as_ref());
