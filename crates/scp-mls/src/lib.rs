@@ -46,6 +46,8 @@
 //! - [`admission`] — SCP leaf admission for added and replaced leaves.
 //! - [`capabilities`] — The one set of leaf capabilities every SCP leaf
 //!   declares (§5.13.3, §9.18.7).
+//! - [`capability_checks`] — The receiver capability checks on a leaf and a
+//!   group context (§5.13.3, §9.7.1 check 4b, §13.7.4).
 //! - [`attested_key_package`] — Mints a `KeyPackage` whose leaf carries a
 //!   `0xFF03` attestation over the keys the leaf holds (§9.7.1).
 //! - [`leaf_attestation`] — The ten-field leaf attestation and its `0xFF03`
@@ -66,6 +68,7 @@ pub mod admission;
 pub mod attested_key_package;
 pub mod attested_mint;
 pub mod capabilities;
+pub mod capability_checks;
 pub mod context_extension;
 pub mod convergent_timestamp;
 pub mod credential;
@@ -94,6 +97,10 @@ pub use attested_mint::{
     propose_attested_update,
 };
 pub use capabilities::scp_leaf_capabilities;
+pub use capability_checks::{
+    CapabilityError, RuleSet, check_group_context_extensions, check_leaf_capabilities,
+    check_rule_set,
+};
 pub use convergent_timestamp::{
     CONVERGENT_TIMESTAMP_AAD_LEN, CONVERGENT_TIMESTAMP_AAD_MAGIC, CONVERGENT_TIMESTAMP_AAD_VERSION,
     decode_convergent_timestamp_aad, encode_convergent_timestamp_aad,
