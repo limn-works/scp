@@ -630,7 +630,7 @@
       "gate": "gate-rename",
       "priority": "P0",
       "severity": "major",
-      "status": "in-progress",
+      "status": "done",
       "files": [
         ".docs/standards/sdk-capability-matrix.json",
         "crates/scp-testing/tests/integration/ffi_conformance.rs",
