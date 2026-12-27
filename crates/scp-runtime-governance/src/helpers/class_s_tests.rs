@@ -128,8 +128,9 @@ fn ctx_hex(byte: u8) -> String {
 // its own checks and then refuses, changing no state.
 // ------------------------------------------------------------------
 
-/// Build an ACTIVE state whose genesis declares `ceiling_policy`.
-fn active_state(
+/// Build a state whose genesis declares `ceiling_policy`, in the state a new
+/// handle starts in (not yet active).
+fn inactive_state(
     ctx_byte: u8,
     ceiling_policy: scp_protocol::context::params::CeilingPolicy,
 ) -> PerContextState {
@@ -142,6 +143,15 @@ fn active_state(
         ctx_hex(ctx_byte),
         scp_protocol::context::GenesisParams::encode(&params).expect("genesis c"),
     );
+    state
+}
+
+/// Build an ACTIVE state whose genesis declares `ceiling_policy`.
+fn active_state(
+    ctx_byte: u8,
+    ceiling_policy: scp_protocol::context::params::CeilingPolicy,
+) -> PerContextState {
+    let state = inactive_state(ctx_byte, ceiling_policy);
     state
         .handle
         .transition_to(&scp_protocol::context::ContextState::Active)
@@ -402,6 +412,96 @@ async fn set_economic_policy_without_a_recorded_proposal_is_refused_and_changes_
         "{res:?}"
     );
     assert_eq!(observed(&cell, &appends), before);
+}
+
+/// A policy whose formula reads a metric no member can observe keeps its
+/// policy-metrics refusal, which comes before the `ProposalNotRecorded`
+/// refusal and before the lock check.
+#[tokio::test]
+async fn set_economic_policy_reading_an_unavailable_metric_is_refused_before_the_unrecorded_check()
+{
+    use scp_protocol::economy::types::{
+        Amount, Coefficient, PricingFormula, PricingMetric, PricingVariable,
+    };
+    let mut proposed = economic_policy(false);
+    proposed.pricing_formula = Some(PricingFormula {
+        base_cost: Amount::new(10),
+        variables: vec![PricingVariable::Linear {
+            metric: PricingMetric::RelayQueueDepth,
+            coefficient: Coefficient(500_000),
+        }],
+        cap: None,
+        floor: None,
+    });
+    for locked_in_effect in [None, Some(economic_policy(true))] {
+        let mut state = active_state(
+            0xC7,
+            scp_protocol::context::params::CeilingPolicy::Immutable,
+        );
+        state.governance_mut().economic_policy = locked_in_effect.clone();
+        let cell = ClassSCell::new_for_test(state);
+        let res = crate::helpers::execute_set_economic_policy(
+            &cell,
+            &proposed,
+            &ceiling_commit_meta().pid,
+        );
+        assert!(
+            matches!(&res, Err(ContextError::PermissionDenied(m)) if m.starts_with("invalid economic policy: ")),
+            "policy in effect {locked_in_effect:?}: {res:?}"
+        );
+    }
+}
+
+/// A `SetEconomicPolicy` sent to a context that is not active keeps its
+/// `ContextNotActive` refusal, which comes before the `ProposalNotRecorded`
+/// refusal.
+#[tokio::test]
+async fn set_economic_policy_in_an_inactive_context_is_refused_before_the_unrecorded_check() {
+    let cell = ClassSCell::new_for_test(inactive_state(
+        0xC8,
+        scp_protocol::context::params::CeilingPolicy::Immutable,
+    ));
+    assert_ne!(
+        cell.handle.state(),
+        scp_protocol::context::ContextState::Active,
+        "non-vacuity: the context is not active"
+    );
+    let res = crate::helpers::execute_set_economic_policy(
+        &cell,
+        &economic_policy(false),
+        &ceiling_commit_meta().pid,
+    );
+    assert!(
+        matches!(&res, Err(ContextError::ContextNotActive)),
+        "{res:?}"
+    );
+}
+
+/// A well-formed `ModifyCeiling` under a `Governed` policy sent to a context
+/// that is not active keeps its `ContextNotActive` refusal, which comes
+/// before the `ProposalNotRecorded` refusal.
+#[tokio::test]
+async fn modify_ceiling_in_an_inactive_context_is_refused_before_the_unrecorded_check() {
+    use scp_protocol::context::roles::Capability;
+
+    let cell = ClassSCell::new_for_test(inactive_state(
+        0xC9,
+        scp_protocol::context::params::CeilingPolicy::Governed,
+    ));
+    assert_ne!(
+        cell.handle.state(),
+        scp_protocol::context::ContextState::Active,
+        "non-vacuity: the context is not active"
+    );
+    let res = crate::helpers::execute_modify_ceiling(
+        &cell,
+        &[Capability::MessagesRead],
+        &ceiling_commit_meta().pid,
+    );
+    assert!(
+        matches!(&res, Err(ContextError::ContextNotActive)),
+        "{res:?}"
+    );
 }
 
 /// A locked policy in effect keeps its `PermissionDenied` refusal, which

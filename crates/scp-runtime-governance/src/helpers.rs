@@ -450,16 +450,14 @@ pub fn detect_and_handle_conflicts(
                 // SECURITY (residual, accepted): `created_at` is proposer-chosen
                 // and backdatable (signature-bound only against third parties), so
                 // `freeze_start` — and thus the auto-resolution deadline — can be
-                // pulled earlier than honest wall-clock. Unlike the deferred
-                // ceiling / economic-policy windows (whose apply gate is pinned to
-                // a local non-backdatable `observed_at + PERIOD` floor in
-                // `is_effective`), the freeze is NOT an authorization control: it
-                // is a liveness safety valve that auto-resolves a stuck two-proposal
-                // deadlock. Backdating only ENDS a deadlock earlier (benign for
-                // safety, and never grants capability), and it requires TWO
+                // pulled earlier than honest wall-clock. The freeze is NOT an
+                // authorization control: it is a liveness safety valve that
+                // auto-resolves a stuck two-proposal deadlock. Backdating only ENDS
+                // a deadlock earlier (benign for safety, and never grants
+                // capability), and it requires TWO
                 // conflicting SIGNED proposals at the same sequence — i.e. two
-                // colluding signers, not a unilateral proposer. The
-                // local-floor treatment is therefore intentionally not applied
+                // colluding signers, not a unilateral proposer. A local
+                // non-backdatable floor is therefore intentionally not applied
                 // here: it would force widening the `governance.freeze` tuple and
                 // its expiry/leaf-deadline consumers for no authorization gain.
                 let freeze_start = new_proposal.created_at.max(conflicting_proposal.created_at);

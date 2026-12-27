@@ -629,8 +629,7 @@ pub enum ContextError {
     /// A running context refused to execute a `ModifyCeiling` or a
     /// `SetEconomicPolicy` whose proposal no earlier Commit recorded, and sent
     /// no Commit (`05-contexts.md` §5.3.2 item 4,
-    /// `19-economic-governance.md` §19.3, which name it
-    /// `GovernanceError::ProposalNotRecorded`).
+    /// `19-economic-governance.md` §19.3).
     #[error("proposal {proposal_id} was not recorded by an earlier Commit")]
     ProposalNotRecorded {
         /// Hex-encoded proposal ID.
