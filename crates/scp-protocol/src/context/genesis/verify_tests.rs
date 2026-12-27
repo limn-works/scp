@@ -933,7 +933,7 @@ fn another_contexts_term_refuses_vector_111s_header() -> TestResult {
 /// `09-security-model.md` §9.7.1, log-anchored class: check 4 verifies each
 /// operator's signature under a state fresh at the verifier's time, at the
 /// last instant inside `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS`, and
-/// refuses the first operator's one second past the bound.
+/// refuses the first operator's at the bound itself.
 #[test]
 fn genesis_refused_under_stale_operator_state() -> TestResult {
     let ([a, b], _) = three()?;

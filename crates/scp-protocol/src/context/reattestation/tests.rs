@@ -1168,7 +1168,7 @@ fn assemble_drops_posts_from_outside_the_operator_set() -> TestResult {
 /// `09-security-model.md` §9.7.1, log-anchored class: a re-attestation
 /// counts each operator under a state fresh at the verifier's time, at the
 /// last instant inside `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS`, and
-/// counts no one one second past the bound.
+/// counts no one at the bound itself.
 #[test]
 fn reattestation_refused_under_stale_operator_states() -> TestResult {
     let c = ctx()?;

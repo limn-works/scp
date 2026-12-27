@@ -22,9 +22,9 @@ use super::context_record::ContextRecord;
 use super::first_seen::{FirstSeenMark, FirstSeenSet};
 use super::genesis::{MAX_OPERATORS, OperatorSet, ReaderGenesis};
 use super::head_route::ReattestPost;
-use super::host_assignment::{AssignmentInForce, HostAssignment};
+use super::host_assignment::{AssignmentInForce, HostAssignment, HostAssignmentError};
 use super::submission::{FirstSeen, HeldGenesis, ItemBytes, ItemKind};
-use crate::crypto::anchored_key::{AnchoredKey, active_at};
+use crate::crypto::anchored_key::{AnchoredKey, FreshState, active_at};
 
 /// The domain tag of `reattest_digest`.
 pub const HEAD_REATTEST_TAG: &[u8] = b"SCP-CONTEXT-HEAD-REATTEST-V1:";
@@ -483,7 +483,10 @@ fn signing_key(
     state: &ResolvedState,
     now: SystemTime,
 ) -> Option<(HostKeyStanding, [u8; 32])> {
-    let (key, standing) = match active_at(state, now, &sig.operator, &sig.key_state_head).ok()? {
+    let (key, standing) = match FreshState::check(state, now)
+        .and_then(|fresh| active_at(&fresh, &sig.operator, &sig.key_state_head))
+        .ok()?
+    {
         AnchoredKey::Uncompromised(key) => (key, HostKeyStanding::Uncompromised),
         AnchoredKey::Compromised { key, from } => (key, HostKeyStanding::Compromised { from }),
     };
@@ -709,8 +712,9 @@ fn move_signable(
             .operator_states
             .get(&operator)
             .ok_or(SignRefusal::OtherAssignmentNotCurrent { operator })?;
-        let verified = assignment
-            .accept_current(ReaderGenesis::Held(input.genesis), state)
+        let verified = FreshState::check(state, input.now)
+            .map_err(HostAssignmentError::Key)
+            .and_then(|fresh| assignment.accept_current(ReaderGenesis::Held(input.genesis), &fresh))
             .map_err(|_| SignRefusal::OtherAssignmentNotCurrent { operator })?;
         let above = input
             .in_force

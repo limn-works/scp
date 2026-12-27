@@ -451,9 +451,10 @@ fn malleated_evidence_keeps_its_act_identity_and_count_key() -> TestResult {
     Ok(())
 }
 
-/// Every path of every `use` tree in `source`, its segments joined by
-/// `::`, a glob as `*`, a rename as its original name.
-fn use_paths(source: &str) -> TestResult<Vec<String>> {
+/// Every path in `source`, its segments joined by `::`: each path of every
+/// `use` tree, a glob as `*` and a rename as its original name, and every
+/// other path, of a type or an expression, through syn's `visit_path`.
+fn paths(source: &str) -> TestResult<Vec<String>> {
     fn walk(tree: &syn::UseTree, prefix: &str, out: &mut Vec<String>) {
         let join = |name: String| {
             if prefix.is_empty() {
@@ -474,40 +475,55 @@ fn use_paths(source: &str) -> TestResult<Vec<String>> {
             }
         }
     }
-    struct Uses(Vec<String>);
-    impl<'ast> syn::visit::Visit<'ast> for Uses {
+    struct Paths(Vec<String>);
+    impl<'ast> syn::visit::Visit<'ast> for Paths {
         fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
             walk(&item.tree, "", &mut self.0);
         }
+        fn visit_path(&mut self, path: &'ast syn::Path) {
+            let segments: Vec<String> = path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect();
+            self.0.push(segments.join("::"));
+            syn::visit::visit_path(self, path);
+        }
     }
-    let mut uses = Uses(Vec::new());
-    syn::visit::Visit::visit_file(&mut uses, &syn::parse_file(source)?);
-    Ok(uses.0)
+    let mut paths = Paths(Vec::new());
+    syn::visit::Visit::visit_file(&mut paths, &syn::parse_file(source)?);
+    Ok(paths.0)
 }
 
-/// Whether any `use` path of `source` names a `trust` segment.
-fn imports_trust(source: &str) -> TestResult<bool> {
-    Ok(use_paths(source)?
+/// Whether any path of `source` names a `trust` segment.
+fn names_trust(source: &str) -> TestResult<bool> {
+    Ok(paths(source)?
         .iter()
         .any(|path| path.split("::").any(|segment| segment == "trust")))
 }
 
-/// The module imports nothing from the credential-layer attestation module
-/// and names no Ed25519 type: every `use` tree of its source, parsed, holds
-/// no `trust` segment. A nested import of `trust` is caught, and a clean
-/// module passes.
+/// The module names nothing of the credential-layer attestation module and
+/// no Ed25519 type: no path of its source, parsed, holds a `trust` segment,
+/// whether in a `use` tree, a type or an expression. A nested import, a
+/// renamed import, a type path and an expression path naming `trust` are
+/// each caught, and a clean module passes.
 #[test]
 fn misconduct_module_uses_no_trust_attestation_path() -> TestResult {
     let source = include_str!("../misconduct.rs");
-    assert!(!imports_trust(source)?);
-    assert!(use_paths(source)?.contains(&"scp_crypto::p256::verify_prehash_strict".to_owned()));
+    assert!(!names_trust(source)?);
+    assert!(paths(source)?.contains(&"scp_crypto::p256::verify_prehash_strict".to_owned()));
+    assert!(paths(source)?.contains(&"AnchoredKey::Uncompromised".to_owned()));
     assert!(!source.to_ascii_lowercase().contains("ed25519"));
-    assert!(imports_trust(
+    assert!(names_trust(
         "use crate::{\n    context::first_seen,\n    trust::Attestation,\n};\n"
     )?);
-    assert!(imports_trust("use crate::trust as credentials;\n")?);
-    assert!(!imports_trust(
-        "use crate::context::first_seen::FirstSeenSet;\n"
+    assert!(names_trust("use crate::trust as credentials;\n")?);
+    assert!(names_trust("fn f(_: crate::trust::Attestation) {}\n")?);
+    assert!(names_trust(
+        "fn f() -> Vec<u8> { super::super::trust::encode(&[]) }\n"
+    )?);
+    assert!(!names_trust(
+        "use crate::context::first_seen::FirstSeenSet;\nfn f(_: FirstSeenSet) {}\n"
     )?);
     Ok(())
 }
@@ -515,7 +531,7 @@ fn misconduct_module_uses_no_trust_attestation_path() -> TestResult {
 /// `09-security-model.md` §9.7.1, log-anchored class: an attestation
 /// verifies under an issuer state fresh at the reader's time, at the last
 /// instant inside `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS`, and is
-/// refused one second past the bound, so a stale state earns no mark.
+/// refused at the bound itself, so a stale state earns no mark.
 #[test]
 fn misconduct_attestation_refused_under_stale_issuer_state() -> TestResult {
     let c = case()?;

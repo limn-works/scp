@@ -39,7 +39,7 @@ use super::record_carrier::{
 };
 use super::submission::{ItemBytes, ItemTooLong, check_item_len};
 use crate::bytes::Reader;
-use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at};
+use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, FreshState, active_at};
 
 /// The domain separator of `head_digest`.
 pub const HEAD_TAG: &[u8; 20] = b"SCP-CONTEXT-HEAD-V1:";
@@ -1113,7 +1113,8 @@ fn verify_anchored(
     digest: &[u8; 32],
     signature: &[u8; SIGNATURE_LEN],
 ) -> Result<ActiveKeyStanding, HeadRouteError> {
-    let (key, standing) = match active_at(state, now, signer, key_state_head)
+    let (key, standing) = match FreshState::check(state, now)
+        .and_then(|fresh| active_at(&fresh, signer, key_state_head))
         .map_err(HeadRouteError::Key)?
     {
         AnchoredKey::Uncompromised(key) => (key, ActiveKeyStanding::Uncompromised),

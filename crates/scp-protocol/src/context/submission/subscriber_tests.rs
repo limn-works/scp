@@ -573,6 +573,7 @@ fn unsigned_from(
     UnsignedSubscriberEnvelope::new(SubscriberEnvelopeFields {
         genesis: &HeldGenesis::for_testing(GENESIS),
         key_state: state,
+        now: SystemTime::now(),
         sender_seq: 5,
         head_position: 3,
         head_entry_digest: [0x44; 32],
@@ -708,6 +709,39 @@ fn subscriber_submission_signed_refuses_over_max_item_bytes() -> TestResult {
     assert_eq!(
         unsigned.signed(signature),
         Err(SubmissionError::TooLong(MAX_ITEM_BYTES + 1))
+    );
+    Ok(())
+}
+
+/// `09-security-model.md` §9.7.1: a subscriber reads the `#active` key it
+/// signs under only from its own key state fresh at its time, so a state
+/// exactly `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS` old yields no
+/// submission to sign, and the same state at the last instant inside the
+/// bound does.
+#[test]
+fn subscriber_submission_refused_under_stale_key_state() -> TestResult {
+    let identity = incept(0x01, 0x02, 0x03)?;
+    let at = SystemTime::now();
+    let state = identity.resolved_at(at)?;
+    let (inside, past) = crate::test_kel::freshness_edges(at);
+    let unsigned_at = |now| {
+        UnsignedSubscriberEnvelope::new(SubscriberEnvelopeFields {
+            genesis: &HeldGenesis::for_testing(GENESIS),
+            key_state: &state,
+            now,
+            sender_seq: 5,
+            head_position: 3,
+            head_entry_digest: [0x44; 32],
+            side: b"side".to_vec(),
+            payload: b"payload".to_vec(),
+        })
+    };
+    assert!(unsigned_at(inside).is_ok());
+    assert_eq!(
+        unsigned_at(past).err(),
+        Some(SubmissionError::SubscriberSignature(
+            SubscriberSignatureError::Key(AnchoredKeyError::StaleKeyState)
+        ))
     );
     Ok(())
 }

@@ -25,7 +25,9 @@ use std::time::SystemTime;
 use scp_did::{EntryRole, Identifier, KeyCondition, KeyEntry};
 use scp_kel::{ChainView, InconclusiveCause, ResolvedState};
 
-use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at, current_active};
+use crate::crypto::anchored_key::{
+    AnchoredKey, AnchoredKeyError, FreshState, active_at, current_active,
+};
 use crate::crypto::canonical::PreimageDigest;
 
 /// The result of content verification (§9.7.1, "Content verification returns
@@ -161,12 +163,13 @@ fn verifies(key: &P256PublicKey, digest: &PreimageDigest, signature: &[u8; 64]) 
     verify_prehash_strict(key, digest.as_bytes(), signature).is_ok()
 }
 
-/// [`ClassArmError::StaleKeyState`] unless `state` is fresh at `now`.
-fn fresh(state: &ResolvedState, now: SystemTime) -> Result<(), ClassArmError> {
-    if state.is_fresh(now) {
-        Ok(())
-    } else {
-        Err(ClassArmError::StaleKeyState)
+/// A key reader's refusal as this module's: a stale state is
+/// [`ClassArmError::StaleKeyState`], and every other refusal
+/// [`ClassArmError::Key`].
+const fn key_refusal(error: AnchoredKeyError) -> ClassArmError {
+    match error {
+        AnchoredKeyError::StaleKeyState => ClassArmError::StaleKeyState,
+        other => ClassArmError::Key(other),
     }
 }
 
@@ -186,8 +189,9 @@ pub fn verify_attestation_arm(
     digest: &PreimageDigest,
     signature: &[u8; 64],
 ) -> Result<(), ClassArmError> {
-    let key = current_active(state, signer)?;
-    fresh(state, now)?;
+    let key = FreshState::check(state, now)
+        .and_then(|fresh| current_active(&fresh, signer))
+        .map_err(key_refusal)?;
     if verifies(&key, digest, signature) {
         Ok(())
     } else {
@@ -215,11 +219,9 @@ pub fn verify_log_anchored_arm(
     digest: &PreimageDigest,
     signature: &[u8; 64],
 ) -> Result<(), ClassArmError> {
-    // `active_at` holds the freshness check; its refusal is this arm's.
-    let anchored = active_at(state, now, signer, key_state_head).map_err(|error| match error {
-        AnchoredKeyError::StaleKeyState => ClassArmError::StaleKeyState,
-        other => ClassArmError::Key(other),
-    })?;
+    let anchored = FreshState::check(state, now)
+        .and_then(|fresh| active_at(&fresh, signer, key_state_head))
+        .map_err(key_refusal)?;
     let key = match anchored {
         AnchoredKey::Uncompromised(key) => key,
         AnchoredKey::Compromised { key, .. } if first_seen.recorded_before_compromise => key,

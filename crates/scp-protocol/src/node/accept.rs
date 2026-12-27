@@ -7,7 +7,10 @@
 //!   operator's chains at a time in the order it names. A reader feeds it
 //!   the [`ResolvedState`] it adopted for each operator
 //!   ([`accept_adopted`]); a node's admission feeds it the chains the node
-//!   retains for each operator ("What a node keeps"). It is the one
+//!   retains for each operator ("What a node keeps"), each a
+//!   [`ReadChain`](crate::crypto::anchored_key::ReadChain) stamped with the
+//!   instant the node read it from its store. Every chain is read only
+//!   through a freshness check at the caller's current time. It is the one
 //!   implementation of that step.
 //! - [`NodeListSource`] is the port the native and the browser transports
 //!   implement: one QUERY page from one node. [`PageWalk`] decides each
@@ -22,7 +25,9 @@
 use std::collections::BTreeMap;
 
 use scp_did::{Identifier, NodeUrl};
-use scp_kel::{ChainView, ResolvedState};
+use std::time::SystemTime;
+
+use scp_kel::ResolvedState;
 
 use super::list::{NodeListError, ReceivedNodeListRecord};
 use crate::context::acceptance::counts;
@@ -31,6 +36,7 @@ use crate::context::genesis::{CommitmentMismatch, CommittedGenesis};
 use crate::context::host_assignment::{
     HostAssignment, HostAssignmentError, VerifiedAssignment, current_assignment_in,
 };
+use crate::crypto::anchored_key::{FreshState, Resolution};
 
 mod persist;
 mod refresh;
@@ -243,17 +249,23 @@ pub fn check_own_signatures(record: &ReceivedNodeListRecord) -> Result<(), NodeL
     Ok(())
 }
 
-/// The verdict on one carried assignment under one chain: the verified
-/// assignment, or the rejection the chain gives.
-fn accepted_under<C: ChainView>(
+/// The verdict on one carried assignment under one chain, read fresh at
+/// `now`: the verified assignment, or the rejection the chain gives.
+fn accepted_under<C: Resolution>(
     assignment: &HostAssignment,
     genesis_hash: &[u8; 32],
     held: &[HostAssignment],
-    chain: &C,
+    read: &C,
+    now: SystemTime,
 ) -> Result<VerifiedAssignment, NodeListRejection> {
     let operator = assignment.operator;
+    let fresh = FreshState::check(read, now).map_err(|stale| NodeListRejection::Assignment {
+        operator,
+        cause: HostAssignmentError::Key(stale),
+    })?;
+    let chain = fresh.state();
     let verified = assignment
-        .accept_current_in(genesis_hash, chain)
+        .accept_current_in(genesis_hash, &fresh)
         .map_err(|cause| NodeListRejection::Assignment { operator, cause })?;
     // The pool the current assignment is decided over: every held
     // assignment of the operator that still verifies at this chain, and this
@@ -261,7 +273,7 @@ fn accepted_under<C: ChainView>(
     let mut pool: Vec<VerifiedAssignment> = held
         .iter()
         .filter(|other| other.operator == operator)
-        .filter_map(|other| other.accept_current_in(genesis_hash, chain).ok())
+        .filter_map(|other| other.accept_current_in(genesis_hash, &fresh).ok())
         .collect();
     pool.push(verified);
     match current_assignment_in(genesis_hash, &pool, chain) {
@@ -314,6 +326,9 @@ pub struct SignerCheck<'r, C> {
     read: BTreeMap<Identifier, Vec<C>>,
     /// Per operator, the chains that pass its assignment, by index.
     passing: BTreeMap<Identifier, Vec<usize>>,
+    /// Per operator, the current time its chains were offered at, at which
+    /// the count reads them fresh.
+    offered_at: BTreeMap<Identifier, SystemTime>,
     verified: BTreeMap<Identifier, VerifiedAssignment>,
     /// The operators the caller resolved to no state, in the order named.
     withheld: Vec<Identifier>,
@@ -341,7 +356,7 @@ pub enum StepTwo<C> {
     },
 }
 
-impl<'r, C: ChainView> SignerCheck<'r, C> {
+impl<'r, C: Resolution> SignerCheck<'r, C> {
     /// Runs the checks that read no chain.
     ///
     /// # Errors
@@ -404,6 +419,7 @@ impl<'r, C: ChainView> SignerCheck<'r, C> {
             next: 0,
             read: BTreeMap::new(),
             passing: BTreeMap::new(),
+            offered_at: BTreeMap::new(),
             verified: BTreeMap::new(),
             withheld: Vec::new(),
         })
@@ -420,7 +436,9 @@ impl<'r, C: ChainView> SignerCheck<'r, C> {
     }
 
     /// Checks `pending`'s carried assignment under `chains`, every chain the
-    /// caller holds for that operator.
+    /// caller holds for that operator, each read fresh at `now`, the
+    /// caller's current time (`09-security-model.md` §9.7.1): a chain whose
+    /// read is not fresh passes nothing.
     ///
     /// # Errors
     ///
@@ -433,6 +451,7 @@ impl<'r, C: ChainView> SignerCheck<'r, C> {
         &mut self,
         pending: &PendingOperator,
         chains: Vec<C>,
+        now: SystemTime,
     ) -> Result<(), NodeListRejection> {
         let operator = pending.operator;
         let Some(assignment) = self
@@ -449,7 +468,7 @@ impl<'r, C: ChainView> SignerCheck<'r, C> {
         let mut first_refusal = None;
         let mut passed = Vec::new();
         for (at, chain) in chains.iter().enumerate() {
-            match accepted_under(&assignment, &self.genesis_hash, &self.held, chain) {
+            match accepted_under(&assignment, &self.genesis_hash, &self.held, chain, now) {
                 Ok(accepted) => {
                     self.verified.entry(operator).or_insert(accepted);
                     passed.push(at);
@@ -463,6 +482,7 @@ impl<'r, C: ChainView> SignerCheck<'r, C> {
             return Err(first_refusal.unwrap_or(NodeListRejection::OperatorUnresolved { operator }));
         }
         self.passing.insert(operator, passed);
+        self.offered_at.insert(operator, now);
         self.read.insert(operator, chains);
         self.next += 1;
         Ok(())
@@ -552,7 +572,13 @@ impl<'r, C: ChainView> SignerCheck<'r, C> {
     /// The signatures that count at the chains fed, and the threshold.
     fn count(&self) -> (Vec<(Identifier, [u8; 33])>, u32) {
         (
-            count_signatures(self.record, &self.named, &self.read, &self.passing),
+            count_signatures(
+                self.record,
+                &self.named,
+                &self.read,
+                &self.passing,
+                &self.offered_at,
+            ),
             self.record.operator_set().operator_threshold(),
         )
     }
@@ -583,6 +609,7 @@ pub fn accept_adopted(
     genesis: &CommittedGenesis,
     held: &[HostAssignment],
     states: &AdoptedStates,
+    now: SystemTime,
 ) -> StepTwo<ResolvedState> {
     let mut check = match SignerCheck::begin(record, genesis, held) {
         Ok(check) => check,
@@ -590,7 +617,7 @@ pub fn accept_adopted(
     };
     while let Some(pending) = check.next_operator() {
         let fed = match states.get(pending.operator()) {
-            Some(state) => check.offer(&pending, vec![state.clone()]),
+            Some(state) => check.offer(&pending, vec![state.clone()], now),
             None => check.withhold(&pending),
         };
         if let Err(rejection) = fed {
@@ -619,12 +646,14 @@ impl PendingOperator {
 
 /// The named signatures of `record` that count: each once, under the host
 /// key its assignment names, where any chain of its operator that passed
-/// that assignment lists the key `Current` at its head.
-fn count_signatures<C: ChainView>(
+/// that assignment, read fresh at the time it was offered at, lists the key
+/// `Current` at its head.
+fn count_signatures<C: Resolution>(
     record: &ReceivedNodeListRecord,
     named: &[(usize, HostAssignment)],
     read: &BTreeMap<Identifier, Vec<C>>,
     passing: &BTreeMap<Identifier, Vec<usize>>,
+    offered_at: &BTreeMap<Identifier, SystemTime>,
 ) -> Vec<(Identifier, [u8; 33])> {
     let record_digest = record.node_list_digest();
     let mut counted: Vec<(Identifier, [u8; 33])> = Vec::new();
@@ -633,11 +662,17 @@ fn count_signatures<C: ChainView>(
             continue;
         };
         let held_chains = read.get(&sig.operator).map_or(&[][..], Vec::as_slice);
+        let Some(now) = offered_at.get(&sig.operator).copied() else {
+            continue;
+        };
         let counts_once = passing.get(&sig.operator).is_some_and(|indices| {
             indices.iter().any(|index| {
-                held_chains.get(*index).is_some_and(|chain| {
-                    counts(sig, &record_digest, &assignment.host_key, chain, None)
-                })
+                held_chains
+                    .get(*index)
+                    .and_then(|chain| FreshState::check(chain, now).ok())
+                    .is_some_and(|fresh| {
+                        counts(sig, &record_digest, &assignment.host_key, &fresh, None)
+                    })
             })
         });
         if counts_once {

@@ -2,6 +2,7 @@
 //! known answers from spec 25 Vectors 109, 111, 113 and 115
 //! (`.docs/specs/25-test-vectors.md`).
 
+use crate::crypto::anchored_key::FreshState;
 use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979};
 use scp_did::KeyCondition;
 use std::time::SystemTime;
@@ -707,6 +708,7 @@ fn request(
         record,
         assignment: SigningAssignment::InForce(assignment),
         operator_state: &at.resolved()?,
+        now: SystemTime::now(),
     }))
 }
 
@@ -893,7 +895,10 @@ fn current(id: &Identity, assign_seq: u64) -> TestResult<CurrentAssignment> {
         sign_prehash_rfc6979(&key(ACTIVE), &assignment.assignment_digest(&CONTEXT))?;
     let genesis = HeldGenesis::for_testing(CONTEXT);
     let state = id.resolved()?;
-    let verified = assignment.accept_current(ReaderGenesis::Held(&genesis), &state)?;
+    let verified = assignment.accept_current(
+        ReaderGenesis::Held(&genesis),
+        &FreshState::check(&state, SystemTime::now())?,
+    )?;
     Ok(current_assignment(
         ReaderGenesis::Held(&genesis),
         &[verified],
@@ -921,6 +926,7 @@ fn request_current(
         record,
         assignment: SigningAssignment::Current(current),
         operator_state: &at.resolved()?,
+        now: SystemTime::now(),
     }))
 }
 
@@ -970,6 +976,7 @@ fn record_sig_request_refuses_an_assignment_in_force_for_a_carrying_record() -> 
             record: &record,
             assignment: SigningAssignment::InForce(&in_force),
             operator_state: &id.resolved()?,
+            now: SystemTime::now(),
         }),
         Err(RecordSigRequestError::RuleMismatch)
     );
@@ -1062,7 +1069,7 @@ fn every_record_sig_list_reads_through_read_record_sigs() {
 /// `09-security-model.md` §9.7.1, log-anchored class: a record signature
 /// counts under an operator state fresh at the reader's time, at the last
 /// instant inside `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS`, and is
-/// refused one second past the bound, before its host key is read.
+/// refused at the bound itself, before its host key is read.
 #[test]
 fn record_sig_refused_under_stale_operator_state() -> TestResult {
     let id = operator()?;
@@ -1077,6 +1084,36 @@ fn record_sig_refused_under_stale_operator_state() -> TestResult {
     assert_eq!(
         sig.verify_log_anchored(&record()?, &state, past),
         Err(RecordSigError::Key(AnchoredKeyError::StaleKeyState))
+    );
+    Ok(())
+}
+
+/// `09-security-model.md` §9.7.1: a record signature is requested only over
+/// an operator state fresh at the signer's time, because a host key an
+/// older state lists `Current` may be one a later event dropped. A state
+/// exactly `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS` old is refused as
+/// `KeyStateNotFresh` before its host key is read; at the last instant
+/// inside the bound the request is made.
+#[test]
+fn record_sig_request_refused_under_stale_operator_state() -> TestResult {
+    let id = operator()?;
+    let assignment = assigned(&id, CONTEXT, POSITION)?;
+    let at = SystemTime::now();
+    let state = id.resolved_at(at)?;
+    let (inside, past) = crate::test_kel::freshness_edges(at);
+    let record = record()?;
+    let request_at = |now| {
+        RecordSigRequest::new(RecordSigRequestConfig {
+            record: &record,
+            assignment: SigningAssignment::InForce(&assignment),
+            operator_state: &state,
+            now,
+        })
+    };
+    assert!(request_at(inside).is_ok());
+    assert_eq!(
+        request_at(past).err(),
+        Some(RecordSigRequestError::Stale(StaleCause::KeyStateNotFresh))
     );
     Ok(())
 }

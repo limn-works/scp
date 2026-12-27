@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use super::evidence::{ActId, VerifiedEvidence};
 use super::first_seen::{FirstSeenMark, FirstSeenSet};
 use super::submission::FirstSeen;
-use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at};
+use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, FreshState, active_at};
 
 /// The separator of `misconduct_digest` (`09-security-model.md` §9.18.2).
 pub const MISCONDUCT_TAG: &[u8] = b"SCP-CONTEXT-MISCONDUCT-V1:";
@@ -224,13 +224,9 @@ impl ContextMisconductAttestation {
         first_seen: &FirstSeenSet,
     ) -> Result<VerifiedMisconductAttestation, MisconductVerifyError> {
         let digest = self.fields.misconduct_digest();
-        let (key, uncompromised) = match active_at(
-            issuer_state,
-            now,
-            &self.fields.issuer,
-            &self.fields.key_state_head,
-        )
-        .map_err(MisconductVerifyError::Key)?
+        let (key, uncompromised) = match FreshState::check(issuer_state, now)
+            .and_then(|fresh| active_at(&fresh, &self.fields.issuer, &self.fields.key_state_head))
+            .map_err(MisconductVerifyError::Key)?
         {
             AnchoredKey::Uncompromised(key) => (key, true),
             AnchoredKey::Compromised { key, from } => {

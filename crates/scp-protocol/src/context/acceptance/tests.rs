@@ -2,6 +2,7 @@
 //! per condition, and the reads of a host key's condition from its own
 //! operator's key state only.
 
+use crate::crypto::anchored_key::FreshState;
 use scp_did::KeyCondition;
 use std::time::SystemTime;
 
@@ -85,9 +86,11 @@ impl Ctx {
             .iter()
             .map(|op| {
                 let state = op.state()?;
-                let verified: VerifiedAssignment = op
-                    .assignment(&self.genesis_hash, 1)?
-                    .accept_current(ReaderGenesis::Held(&self.genesis), &state)?;
+                let verified: VerifiedAssignment =
+                    op.assignment(&self.genesis_hash, 1)?.accept_current(
+                        ReaderGenesis::Held(&self.genesis),
+                        &FreshState::check(&state, SystemTime::now())?,
+                    )?;
                 Ok(current_assignment(
                     ReaderGenesis::Held(&self.genesis),
                     &[verified],
@@ -132,6 +135,7 @@ fn accept(
             operator_set: &c.set,
             signers,
             operator_states: states,
+            now: SystemTime::now(),
             last_accepted_heads: &[],
         },
     )
@@ -430,6 +434,7 @@ fn signature_below_last_accepted_head_not_counted() -> TestResult {
                 operator_set: &c.set,
                 signers: SignerAssignments::InForce(&in_force),
                 operator_states: &states,
+                now: SystemTime::now(),
                 last_accepted_heads: &last,
             },
         )
@@ -555,6 +560,7 @@ fn duplicate_inputs_refused() -> TestResult {
                 operator_set: &c.set,
                 signers: SignerAssignments::InForce(&in_force),
                 operator_states: &c.states()?,
+                now: SystemTime::now(),
                 last_accepted_heads: &[head, head],
             },
         ),
@@ -985,6 +991,7 @@ fn live_arm_calls_accept_live() -> TestResult {
         operator_set: &c.set,
         signers: SignerAssignments::InForce(&in_force),
         operator_states: &states,
+        now: SystemTime::now(),
         last_accepted_heads: &[],
     };
     let through_record = accept_record(&receipt, &sigs, Acceptance::Live(live));
@@ -994,5 +1001,57 @@ fn live_arm_calls_accept_live() -> TestResult {
         &c,
         &anchored(&c, &receipt, &sigs, &in_force, &states, NO_RECORDS)?,
     );
+    Ok(())
+}
+
+/// `09-security-model.md` §9.7.1: live acceptance reads a host key
+/// `Current` only from an operator state fresh at the verifier's time. At
+/// the instant one operator's state is exactly
+/// `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS` old and the other's was
+/// resolved then, the stale operator's signature counts for nothing and no
+/// first-seen mark is minted for it: at threshold 2 the record is refused
+/// with no mark at all, and at threshold 1 it passes with the fresh
+/// operator's mark alone.
+#[test]
+fn live_acceptance_mints_no_mark_under_a_stale_state() -> TestResult {
+    let c = ctx()?;
+    let at = SystemTime::now();
+    let (_, past) = crate::test_kel::freshness_edges(at);
+    let receipt = c.receipt()?;
+    let in_force = c.in_force(10)?;
+    let sigs = c.sigs(&receipt)?;
+    let live = |set: &OperatorSet, states: &OperatorStates, now| {
+        accept_live(
+            &receipt,
+            &sigs,
+            LiveAcceptanceInput {
+                genesis: &c.genesis,
+                operator_set: set,
+                signers: SignerAssignments::InForce(&in_force),
+                operator_states: states,
+                now,
+                last_accepted_heads: &[],
+            },
+        )
+    };
+    let both_fresh = OperatorStates::new(vec![
+        c.ops[0].id.resolved_at(past)?,
+        c.ops[1].id.resolved_at(past)?,
+    ])?;
+    let fresh_marks = live(&c.set, &both_fresh, past)?.first_seen_marks().to_vec();
+    assert_eq!(fresh_marks.len(), 2);
+    let one_stale = OperatorStates::new(vec![
+        c.ops[0].id.resolved_at(past)?,
+        c.ops[1].id.resolved_at(at)?,
+    ])?;
+    assert_eq!(live(&c.set, &one_stale, past).err(), Some(ONE_OF_TWO));
+    let one_of = OperatorSet::new(
+        1,
+        &[c.ops[0].operator(), c.ops[1].operator()],
+        c.ops[0].operator(),
+    )?;
+    let accepted = live(&one_of, &one_stale, past)?;
+    assert_eq!(accepted.counted(), &[c.ops[0].operator()]);
+    assert_eq!(accepted.first_seen_marks(), &fresh_marks[..1]);
     Ok(())
 }

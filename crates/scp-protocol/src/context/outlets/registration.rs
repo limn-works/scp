@@ -41,7 +41,7 @@ use scp_kel::ResolvedState;
 
 use super::hash::{OutletContext, outlet_registration_v3_digest, outlet_registration_v3_preimage};
 use crate::context::submission::FirstSeen;
-use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at};
+use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, FreshState, active_at};
 
 use super::message_catalog::{
     CATALOG_MAX_ENTRIES, MessageTemplate, MessageTemplateError, validate_key, validate_template,
@@ -884,7 +884,8 @@ pub fn verify_outlet_registration_signature(
                 operator: operator_did.to_owned(),
             })?;
     let key = match (
-        active_at(operator, now, &identifier, &registration.key_state_head)?,
+        FreshState::check(operator, now)
+            .and_then(|fresh| active_at(&fresh, &identifier, &registration.key_state_head))?,
         first_seen,
     ) {
         (

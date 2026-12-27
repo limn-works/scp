@@ -339,9 +339,26 @@ impl ResolvedState {
     /// stepped backward would otherwise extend that bound.
     #[must_use]
     pub fn is_fresh(&self, now: SystemTime) -> bool {
-        now.duration_since(self.resolved_at)
-            .is_ok_and(|d| d < STALENESS)
+        is_fresh_at(self.resolved_at, now)
     }
+
+    /// The instant of the resolution this state came from, which
+    /// [`Self::is_fresh`] measures from.
+    #[must_use]
+    pub const fn resolved_at(&self) -> SystemTime {
+        self.resolved_at
+    }
+}
+
+/// Whether a key state resolved, or a chain read, at `resolved_at` is fresh
+/// at `now` (`09-security-model.md` §9.18.7).
+///
+/// Less than [`MAX_ATTESTATION_KEY_RESOLUTION_STALENESS`] has passed, and
+/// `now` does not precede `resolved_at`, because a clock stepped backward
+/// would otherwise extend that bound. [`ResolvedState::is_fresh`] reads it.
+#[must_use]
+pub fn is_fresh_at(resolved_at: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(resolved_at).is_ok_and(|d| d < STALENESS)
 }
 
 /// Three facts about the resolved chain that `05-contexts.md` §5.16.5 "Host

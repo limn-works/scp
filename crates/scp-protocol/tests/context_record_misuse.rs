@@ -163,6 +163,7 @@ mod with_test_kel {
             record,
             assignment: SigningAssignment::InForce(&in_force),
             operator_state: &state,
+            now: SystemTime::now(),
         })?;
         let signature = sign_prehash_rfc6979(&key(SEED + 3), &request.digest())?;
         Ok(request.signed(signature)?)

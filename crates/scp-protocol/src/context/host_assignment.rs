@@ -22,7 +22,7 @@ use super::genesis::{MAX_OPERATORS, OperatorSet, ReaderGenesis};
 use super::submission::HeldGenesis;
 use crate::bytes::Reader;
 use crate::crypto::anchored_key::{
-    AnchoredKey, AnchoredKeyError, active_at, current_active, listed_host_wrap_key,
+    AnchoredKey, AnchoredKeyError, FreshState, active_at, current_active, listed_host_wrap_key,
 };
 
 /// The domain separator of `assignment_digest`.
@@ -267,6 +267,8 @@ impl HostAssignment {
     /// verifies in low-S form, and `host_key` and `host_wrap_key` are one
     /// `Current` host-role entry of the operator's key state at
     /// `key_state_head` (`05-contexts.md` §5.16.5 "Host assignment").
+    /// `operator_state` passed the freshness check (§9.7.1), so a key a
+    /// later event dropped is not read as `Current` from an old state.
     ///
     /// The void test runs before the signature, so an assignment whose head
     /// is off the reader's log, or whose signing `#active` key a later event
@@ -284,21 +286,22 @@ impl HostAssignment {
     pub fn accept_current(
         &self,
         genesis: ReaderGenesis<'_>,
-        operator_state: &ResolvedState,
+        operator_state: &FreshState<'_, ResolvedState>,
     ) -> Result<VerifiedAssignment, HostAssignmentError> {
         self.accept_current_in(genesis.genesis_hash(), operator_state)
     }
 
     /// [`Self::accept_current`] for the context `genesis_hash` over any
-    /// chain a [`ChainView`] reads: the one body a reader's acceptance and a
-    /// node's admission of a node-list record both run
+    /// chain a [`ChainView`] reads, checked fresh: the one body a reader's
+    /// acceptance and a node's admission of a node-list record both run
     /// (`09-security-model.md` §9.6.3 step 2).
     pub(crate) fn accept_current_in<S: ChainView + ?Sized>(
         &self,
         genesis_hash: &[u8; 32],
-        operator_state: &S,
+        fresh: &FreshState<'_, S>,
     ) -> Result<VerifiedAssignment, HostAssignmentError> {
-        let key = current_active(operator_state, &self.operator)?;
+        let key = current_active(fresh, &self.operator)?;
+        let operator_state = fresh.state();
         let order = self
             .order(operator_state)
             .ok_or(HostAssignmentError::Void(VoidCause::HeadNotOnChain))?;
@@ -334,7 +337,9 @@ impl HostAssignment {
         operator_state: &ResolvedState,
         now: SystemTime,
     ) -> Result<AnchoredAssignment, HostAssignmentError> {
-        let key = match active_at(operator_state, now, &self.operator, &self.key_state_head)? {
+        let key = match FreshState::check(operator_state, now)
+            .and_then(|fresh| active_at(&fresh, &self.operator, &self.key_state_head))?
+        {
             AnchoredKey::Uncompromised(key) | AnchoredKey::Compromised { key, .. } => key,
         };
         self.check_signature(&key, genesis.genesis_hash())?;

@@ -23,7 +23,7 @@ use super::{
 use crate::context::first_seen::{FirstSeenMark, FirstSeenSet, genesis_sig_key};
 use crate::context::params::{GenesisParams, STANDING_PAIR_EPOCH_RETENTION};
 use crate::context::submission::FirstSeen;
-use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at};
+use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, FreshState, active_at};
 
 /// What [`GenesisRecord::verify`] takes besides the record.
 #[derive(Debug, Clone, Copy)]
@@ -276,7 +276,9 @@ fn anchored_key(
     first_seen: FirstSeen,
 ) -> Result<(P256PublicKey, bool), KeyRefusal> {
     match (
-        active_at(state, now, signer, key_state_head).map_err(KeyRefusal::Key)?,
+        FreshState::check(state, now)
+            .and_then(|fresh| active_at(&fresh, signer, key_state_head))
+            .map_err(KeyRefusal::Key)?,
         first_seen,
     ) {
         (AnchoredKey::Uncompromised(key), _) => Ok((key, true)),
