@@ -6,6 +6,7 @@
 pub mod access_keys;
 pub mod anchored_key;
 pub mod canonical;
+pub mod class_arm;
 pub mod envelope_seal;
 pub mod hpke;
 pub mod key_continuity;
