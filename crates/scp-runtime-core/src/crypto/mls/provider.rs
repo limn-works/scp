@@ -35,7 +35,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use openmls::prelude::*;
-use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
 use scp_clock::Clock;
 use scp_did::SigningKeyId;
@@ -77,6 +76,8 @@ scp_runtime_types::pub_under_testing! {
     /// **This struct contains raw private key material:**
     ///
     /// - `signer_bytes` — P-256 private signing scalar (MLS credential signer, cs2)
+    /// - `pending_signer_bytes` — the P-256 private signing scalar of each pending
+    ///   leaf signer (§17.9.1), encoded and wiped as `signer_bytes` is
     /// - `local_sender_key` — AES-256 sender key (per-context message encryption)
     /// - `mls_storage_entries` — `OpenMLS` `MemoryStorage` dump, which includes MLS
     ///   epoch secrets, HPKE private keys, and the key schedule
@@ -164,6 +165,13 @@ scp_runtime_types::pub_under_testing! {
         /// `SignatureKeyPair` does not derive `Clone` without the `clonable`
         /// feature, so we serialize it separately and store the blob here.
         pub(crate) signer_bytes: Zeroizing<Vec<u8>>,
+        /// The group's pending leaf signers (§17.9.1), each encoded as
+        /// `signer_bytes` is, beside the signer and under the same protection:
+        /// a `Zeroizing` buffer that wipes every encoding on drop, inside a blob
+        /// the `Storage` backend encrypts at rest (§17.5). Required: a restore
+        /// that dropped them would leave a pending own Commit or Update with no
+        /// key to sign under after it merges.
+        pub(crate) pending_signer_bytes: scp_mls::snapshot::PendingSignerBytes,
         /// The MLS group ID bytes. Required to call `MlsGroup::load` on restore.
         pub(crate) group_id: Vec<u8>,
         /// Receive-side sequence tracking: `(sender_did, last_epoch, last_sequence)`.
@@ -232,6 +240,10 @@ impl std::fmt::Debug for MlsCryptoSnapshot {
                 &format_args!("[{} entries]", self.member_wrapping_keys.len()),
             )
             .field("signer_bytes", &"[REDACTED]")
+            .field(
+                "pending_signer_bytes",
+                &format_args!("[{} signers, REDACTED]", self.pending_signer_bytes.len()),
+            )
             .field("group_id", &format_args!("[{} bytes]", self.group_id.len()))
             .field(
                 "pending_distributions",
@@ -1077,10 +1089,13 @@ impl NodeMlsFactory {
             scp_mls::InMemoryMlsProvider::from_storage_entries(&mut snapshot.mls_storage_entries)
                 .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
 
-        // Deserialize the signer from the snapshot's raw bytes, which their
-        // `Zeroizing` type wipes when the snapshot drops.
-        let signer: SignatureKeyPair = rmp_serde::from_slice(&snapshot.signer_bytes)
-            .map_err(|e| ContextError::CryptoFailed(format!("signer deserialization: {e}")))?;
+        // Decode the signer and the pending leaf signers from the snapshot's
+        // raw bytes, which their `Zeroizing` types wipe when the snapshot drops.
+        let (signer, pending_signers) = scp_mls::snapshot::decode_signers(
+            &snapshot.signer_bytes,
+            &snapshot.pending_signer_bytes,
+        )
+        .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
 
         // Reconstruct the MLS group from persisted storage via MlsGroup::load.
         let group_id = GroupId::from_slice(&snapshot.group_id);
@@ -1094,12 +1109,13 @@ impl NodeMlsFactory {
             })?;
 
         // `ScpMlsGroup::from_parts` runs the restore checks (spec 09 §9.5): the
-        // loaded group runs `SCP_CIPHERSUITE`, the signer is a P-256 pair whose
-        // public key is scalar·G, and that key is the own leaf's signature key.
-        // SCP migrates no state from another suite, so any failure fails the
-        // restore closed. The signer stays beside the group, never in the
+        // loaded group runs `SCP_CIPHERSUITE`, the signer and each pending leaf
+        // signer are P-256 pairs whose public key is scalar·G, and the signer's
+        // key is the own leaf's signature key. SCP migrates no state from
+        // another suite, so any failure fails the restore closed. The signer and
+        // the pending leaf signers stay beside the group, never in the
         // provider's key store.
-        let scp_group = ScpMlsGroup::from_parts(mls_group, provider, signer)
+        let scp_group = ScpMlsGroup::from_parts(mls_group, provider, signer, pending_signers)
             .map_err(|e| ContextError::CryptoFailed(format!("restored group: {e}")))?;
 
         // Reconstruct SenderKeyStore. drain() moves keys out and clears the
@@ -1261,6 +1277,12 @@ impl MlsCryptoSnapshot {
         &self.signer_bytes
     }
 
+    /// The serialized pending leaf signers.
+    #[must_use]
+    pub const fn pending_signer_bytes_for_test(&self) -> &scp_mls::snapshot::PendingSignerBytes {
+        &self.pending_signer_bytes
+    }
+
     /// The `OpenMLS` provider storage entries.
     #[must_use]
     pub const fn mls_storage_entries_for_test(&self) -> &scp_mls::snapshot::ProviderStorageEntries {
@@ -1289,6 +1311,7 @@ impl MlsCryptoSnapshot {
 )]
 mod tests {
     use super::*;
+    use openmls_basic_credential::SignatureKeyPair;
     use scp_clock::{SystemClock, TestClock};
     use scp_mls::group::generate_key_package;
     use tls_codec::Serialize as TlsSerializeTrait;
@@ -2883,4 +2906,151 @@ mod tests {
     // path they compared against is deleted, so there is no second path to
     // compare. The surviving owned constructors' determinism is exercised by the
     // migrated birth/restore tests above and the actor `golden_*` suite.
+
+    /// A context whose group a custody port founded under an attested
+    /// `#host` leaf, with a pending own Commit whose `UpdatePath` leaf
+    /// carries a new signature key, built by `commit_with_attested_path` and
+    /// not yet merged. Returns the actor state and that leaf's key.
+    async fn context_with_pending_path_commit(ctx_id: &[u8; 32]) -> (PerContextState, Vec<u8>) {
+        use scp_platform::testing::InMemoryKeyCustody;
+        use scp_platform::{CustodySigner, KeyCustody, KeyType};
+
+        let custody = Arc::new(InMemoryKeyCustody::new());
+        let handle = custody
+            .generate_keypair(KeyType::P256Signing)
+            .await
+            .unwrap();
+        let port = CustodySigner::new(custody, handle, scp_crypto::SigAlg::EcdsaP256Sha256)
+            .await
+            .unwrap();
+        let ext = provider_context_extension("ctx:pending-leaf-signer");
+        let group = scp_mls::attested_mint::found_attested_group(
+            scp_mls::attested_mint::ContextLeafFounding {
+                leaf_operator: &scp_did::Identifier::from_bytes([0x5c; 32]),
+                wrapping_key: &wrapping_public(),
+                context_extension: &ext,
+                clock: &SystemClock,
+                host_signer: &port,
+            },
+        )
+        .await
+        .unwrap();
+        let mut state =
+            PerContextState::new_for_test_encrypted(*ctx_id, 0, DID::from(TEST_DID.to_owned()));
+        state.seed_encrypted_crypto_from_owned(OwnedMlsCryptoState::fresh_birth(group));
+        let mls_group = actor_crypto_mut(&mut state).mls_group.as_mut().unwrap();
+        let attested = scp_mls::attested_mint::commit_with_attested_path(
+            mls_group,
+            &scp_mls::GovernanceLeafBlockInput::empty("ctx:pending-leaf-signer"),
+            scp_mls::attested_mint::ReplacementMint {
+                wrapping_key: None,
+                clock: &SystemClock,
+                signer: &port,
+            },
+            |builder| builder,
+        )
+        .await
+        .unwrap();
+        let path_key = attested.attestation.leaf_signature_key.to_vec();
+        (state, path_key)
+    }
+
+    /// The public key of the signer `group` stores, read through the one
+    /// storage accessor, and the number of pending leaf signers beside it.
+    fn stored_signer(group: &ScpMlsGroup) -> (Vec<u8>, usize) {
+        let captured = group.capture_signers_and_storage().unwrap();
+        let (signer, _) = scp_mls::snapshot::decode_signers(&captured.signer_bytes, &[]).unwrap();
+        (
+            signer.public().to_vec(),
+            captured.pending_signer_bytes.len(),
+        )
+    }
+
+    /// The native snapshot carries the pending leaf signer of a pending own
+    /// Commit (§17.9.1): a context restored between `commit_with_attested_path`
+    /// and `merge_attested_commit` merges that Commit and then signs with the
+    /// `UpdatePath` leaf's key, holding no pending signer.
+    #[tokio::test]
+    async fn native_snapshot_carries_the_pending_leaf_signer_through_a_restore() {
+        let ctx_id = make_context_id();
+        let (state, path_key) = context_with_pending_path_commit(&ctx_id).await;
+        let exported = state.export_crypto_state(Vec::new(), Vec::new()).unwrap();
+        let snapshot: MlsCryptoSnapshot = rmp_serde::from_slice(&exported).unwrap();
+        assert_eq!(snapshot.pending_signer_bytes.len(), 1);
+
+        let (mut owned, _) = NodeMlsFactory::build_restored_owned(&ctx_id, &exported).unwrap();
+        let (old_key, pending) = stored_signer(&owned.mls_group);
+        assert_ne!(old_key, path_key);
+        assert_eq!(pending, 1);
+        let epoch = owned.mls_group.epoch().unwrap();
+
+        scp_mls::attested_mint::merge_attested_commit(&mut owned.mls_group).unwrap();
+        assert_eq!(owned.mls_group.epoch().unwrap(), epoch + 1);
+        let own_leaf_key = owned
+            .mls_group
+            .inner()
+            .unwrap()
+            .own_leaf_node()
+            .unwrap()
+            .signature_key()
+            .as_slice()
+            .to_vec();
+        assert_eq!(own_leaf_key, path_key);
+        assert_eq!(stored_signer(&owned.mls_group), (path_key, 0));
+    }
+
+    /// A native snapshot whose pending leaf signers were dropped restores a
+    /// group that refuses to merge its pending own Commit with
+    /// `LeafKeyMismatch` before the merge: it stays in its epoch with its
+    /// signer and its pending Commit.
+    #[tokio::test]
+    async fn native_restore_without_its_pending_signers_refuses_the_merge() {
+        let ctx_id = make_context_id();
+        let (state, _path_key) = context_with_pending_path_commit(&ctx_id).await;
+        let mut snapshot: MlsCryptoSnapshot =
+            rmp_serde::from_slice(&state.export_crypto_state(Vec::new(), Vec::new()).unwrap())
+                .unwrap();
+        snapshot.pending_signer_bytes = Zeroizing::default();
+        let bytes = rmp_serde::to_vec_named(&snapshot).unwrap();
+
+        let (mut owned, _) = NodeMlsFactory::build_restored_owned(&ctx_id, &bytes).unwrap();
+        let (old_key, _) = stored_signer(&owned.mls_group);
+        let epoch = owned.mls_group.epoch().unwrap();
+        let result = scp_mls::attested_mint::merge_attested_commit(&mut owned.mls_group);
+        assert!(
+            matches!(
+                result,
+                Err(scp_mls::MlsError::InvalidSigner(
+                    scp_mls::SignerDefect::LeafKeyMismatch
+                ))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(owned.mls_group.epoch().unwrap(), epoch);
+        assert!(owned.mls_group.inner().unwrap().pending_commit().is_some());
+        assert_eq!(stored_signer(&owned.mls_group), (old_key, 0));
+    }
+
+    /// A native snapshot without the `pending_signer_bytes` field does not
+    /// restore: the field is required, so no stored form drops it silently.
+    #[test]
+    fn native_snapshot_without_the_pending_signer_field_does_not_decode() {
+        let provider = make_provider();
+        let ctx_id = make_context_id();
+        let exported = actor_export(&provider, &ctx_id, Vec::new(), Vec::new()).unwrap();
+        let mut value: rmpv::Value = rmp_serde::from_slice(&exported).unwrap();
+        let rmpv::Value::Map(fields) = &mut value else {
+            panic!("the snapshot encodes as a map");
+        };
+        let before = fields.len();
+        fields.retain(|(key, _)| key.as_str() != Some("pending_signer_bytes"));
+        assert_eq!(fields.len(), before - 1);
+        let bytes = rmp_serde::to_vec_named(&value).unwrap();
+        let Err(ContextError::CryptoFailed(message)) =
+            NodeMlsFactory::build_restored_owned(&ctx_id, &bytes)
+        else {
+            panic!("a snapshot without pending_signer_bytes must not restore");
+        };
+        assert!(message.contains("pending_signer_bytes"), "{message}");
+    }
 }

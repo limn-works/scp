@@ -109,9 +109,13 @@ pub struct LeafAttestation {
     pub active_key: [u8; 33],
     /// Field 8: the algorithm of `active_key`; only `0x01` decodes.
     pub active_key_algorithm: KeyAlgorithm,
-    /// Field 9: Unix seconds, the leaf's `Lifetime.not_before`.
+    /// Field 9: Unix seconds, the leaf's `Lifetime.not_before`; on an
+    /// Update or Commit leaf, which has no `Lifetime`, the `not_before` the
+    /// minting device's clock gave.
     pub issued_at: u64,
-    /// Field 10: Unix seconds, the leaf's `Lifetime.not_after`.
+    /// Field 10: Unix seconds, the leaf's `Lifetime.not_after`; on an
+    /// Update or Commit leaf, the `not_after` the minting device's clock
+    /// gave.
     pub expires_at: u64,
     /// The raw low-`s` `r ‖ s` P-256 signature over
     /// [`signing_hash`](Self::signing_hash).

@@ -547,8 +547,12 @@ impl StagedGovernanceCommit {
     ///
     /// [`MlsError::GroupDestroyed`]; [`MlsError::StagedCommitMismatch`] when
     /// `group` is not the group, or not in the epoch, the Commit was staged
-    /// for (another Commit merged first); or
-    /// [`MlsError::CommitProcessingFailed`] when openmls cannot merge.
+    /// for (another Commit merged first);
+    /// [`MlsError::InvalidSigner`] with
+    /// [`crate::error::SignerDefect::LeafKeyMismatch`], before the merge, when
+    /// the Commit carries an own Update proposal whose key the group holds no
+    /// key pair for; or [`MlsError::CommitProcessingFailed`] when openmls
+    /// cannot merge.
     pub fn merge(self, group: &mut ScpMlsGroup) -> Result<MemberLeaves, MlsError> {
         let g = group.group.as_mut().ok_or(MlsError::GroupDestroyed)?;
         let group_epoch = g.epoch().as_u64();
@@ -559,8 +563,10 @@ impl StagedGovernanceCommit {
                 group_epoch,
             });
         }
-        g.merge_staged_commit(&group.provider, *self.staged)
-            .map_err(|e| MlsError::CommitProcessingFailed(format!("merging staged commit: {e}")))?;
+        // The one merge that selects the group's signer (§9.7.1 check 4a): a
+        // Commit carrying this member's own Update leaves the group signing
+        // with that Update's key.
+        crate::leaf_signer::merge_staged(group, *self.staged)?;
         Ok(self.members)
     }
 
@@ -1763,5 +1769,95 @@ mod tests {
                 group_epoch: 3
             })
         ));
+    }
+
+    /// Bob proposes an Update of his own leaf under a new signature key and
+    /// holds its signer, as a replacement mint does; Alice stores the
+    /// proposal and commits it. Bob receives that governance Commit through
+    /// `receive_commit` and `StagedGovernanceCommit::merge`.
+    fn bob_update_committed_by_alice(
+        f: &mut Fixture,
+    ) -> (Vec<u8>, Vec<u8>, StagedGovernanceCommit) {
+        use crate::group::SCP_CIPHERSUITE;
+        use openmls::prelude::{BasicCredential, CredentialWithKey, NewSignerBundle};
+
+        let new_signer = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm()).unwrap();
+        let new_key = new_signer.public().to_vec();
+        let old_key = f.bob.signer.as_ref().unwrap().public().to_vec();
+        let bundle = NewSignerBundle {
+            signer: &new_signer,
+            credential_with_key: CredentialWithKey {
+                credential: BasicCredential::new(cred("bob").to_bytes().unwrap()).into(),
+                signature_key: new_signer.public().into(),
+            },
+        };
+        let g = f.bob.group.as_mut().unwrap();
+        let (proposal, _) = g
+            .propose_self_update_with_new_signer(
+                &f.bob.provider,
+                f.bob.signer.as_ref().unwrap(),
+                bundle,
+                LeafNodeParameters::default(),
+            )
+            .unwrap();
+        f.bob.pending_signers.hold(new_signer);
+
+        let bytes = proposal.tls_serialize_detached().unwrap();
+        let message = crate::wire::parse_mls_message_in(&bytes)
+            .unwrap()
+            .try_into_protocol_message()
+            .unwrap();
+        let a = f.alice.group.as_mut().unwrap();
+        let processed = crate::encrypt::process_inbound(a, &f.alice.provider, message).unwrap();
+        let ProcessedMessageContent::ProposalMessage(queued) = processed.into_content() else {
+            panic!("not a proposal");
+        };
+        a.store_pending_proposal(f.alice.provider.storage(), *queued)
+            .unwrap();
+        let update = propose_update(&mut f.alice, &empty(), &SystemClock).unwrap();
+        let staged = receive_commit(&mut f.bob, CTX, &update.commit_bytes).unwrap();
+        (old_key, new_key, staged)
+    }
+
+    /// A governance Commit that carries a member's own Update leaves that
+    /// member signing with the Update's key after
+    /// `StagedGovernanceCommit::merge` (§9.7.1 check 4a): its next message
+    /// verifies at the committer, and it holds no pending signer.
+    #[test]
+    fn a_governance_commit_carrying_an_own_update_makes_its_key_the_signer() {
+        let mut f = fixture();
+        let (old_key, new_key, staged) = bob_update_committed_by_alice(&mut f);
+        assert_ne!(old_key, new_key);
+        staged.merge(&mut f.bob).unwrap();
+        assert_eq!(f.bob.epoch().unwrap(), 3);
+        assert_eq!(
+            f.bob.signer_key_pair().unwrap().public(),
+            new_key.as_slice()
+        );
+        assert!(f.bob.pending_signers.is_empty());
+        let message = encrypt(&mut f.bob, b"after the update").unwrap();
+        let bytes = serialize_ciphertext(&message).unwrap();
+        assert_eq!(decrypt(&mut f.alice, &bytes).unwrap(), b"after the update");
+    }
+
+    /// A governance Commit that carries an own Update whose signer the group
+    /// no longer holds is refused before it merges, and the group stays in
+    /// its epoch with its signer.
+    #[test]
+    fn a_governance_commit_carrying_an_own_update_with_no_held_signer_is_refused() {
+        let mut f = fixture();
+        let (old_key, _new_key, staged) = bob_update_committed_by_alice(&mut f);
+        f.bob.pending_signers.clear();
+        assert!(matches!(
+            staged.merge(&mut f.bob),
+            Err(MlsError::InvalidSigner(
+                crate::error::SignerDefect::LeafKeyMismatch
+            ))
+        ));
+        assert_eq!(f.bob.epoch().unwrap(), 2);
+        assert_eq!(
+            f.bob.signer_key_pair().unwrap().public(),
+            old_key.as_slice()
+        );
     }
 }

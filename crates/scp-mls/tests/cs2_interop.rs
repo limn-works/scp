@@ -60,7 +60,7 @@ fn assert_cs2(group: &ScpMlsGroup) -> TestResult {
         Ciphersuite::MLS_128_DHKEMP256_AES128GCM_SHA256_P256
     );
     assert_eq!(
-        group.signer_key_pair()?.signature_scheme(),
+        group.inner()?.ciphersuite().signature_algorithm(),
         SignatureScheme::ECDSA_SECP256R1_SHA256
     );
     for member in group.members()? {

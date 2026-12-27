@@ -46,13 +46,16 @@
 //! - [`admission`] — SCP leaf admission for added and replaced leaves.
 //! - [`capabilities`] — The one set of leaf capabilities every SCP leaf
 //!   declares (§5.13.3, §9.18.7).
+//! - [`capability_checks`] — The receiver capability checks on a leaf and a
+//!   group context (§5.13.3, §9.7.1 check 4b, §13.7.4).
 //! - [`attested_key_package`] — Mints a `KeyPackage` whose leaf carries a
 //!   `0xFF03` attestation over the keys the leaf holds (§9.7.1).
 //! - [`leaf_attestation`] — The ten-field leaf attestation and its `0xFF03`
 //!   body (§9.5.2, ADR-066 decision 40), beside the eight-field type.
-//! - [`attested_mint`] — Mints a `KeyPackage` and founds a group whose leaf
-//!   carries a ten-field attestation signed through a custody-signer port
-//!   (§9.7.1 sites 1 and 2).
+//! - [`attested_mint`] — Mints a `KeyPackage`, founds a group, and replaces
+//!   a group's own leaf by Update proposal or `UpdatePath`, each leaf carrying
+//!   a ten-field attestation signed through a custody-signer port (§9.7.1
+//!   sites 1 to 3).
 //!
 //! See ADR-001 in `.docs/adrs/phase-1.md` for the MLS wrapper design and
 //! ADR-057 for the `scp-mls` extraction.
@@ -65,6 +68,7 @@ pub mod admission;
 pub mod attested_key_package;
 pub mod attested_mint;
 pub mod capabilities;
+pub mod capability_checks;
 pub mod context_extension;
 pub mod convergent_timestamp;
 pub mod credential;
@@ -77,6 +81,7 @@ pub mod key_package;
 pub mod key_position_commit;
 pub mod keypackage_attestation;
 pub mod leaf_attestation;
+mod leaf_signer;
 pub mod lifetime;
 pub mod provider;
 pub mod ratchet;
@@ -87,10 +92,15 @@ pub mod wrapping_extension;
 // Re-export primary public API types for convenience.
 pub use admission::{AdmittedLeaf, LeafAdmissionRejection, MAX_LEAVES_PER_DID, MemberLeaves};
 pub use attested_mint::{
-    AttestationSigner, ContextLeafFounding, KeyPackageMint, MintedKeyPackage, found_attested_group,
-    mint_attested_key_package,
+    AttestationSigner, AttestedCommit, AttestedUpdate, ContextLeafFounding, KeyPackageMint,
+    MintedKeyPackage, ReplacementMint, commit_with_attested_path, found_attested_group,
+    merge_attested_commit, mint_attested_key_package, propose_attested_update,
 };
 pub use capabilities::scp_leaf_capabilities;
+pub use capability_checks::{
+    CapabilityError, RuleSet, check_group_context_extensions, check_leaf_capabilities,
+    check_rule_set,
+};
 pub use convergent_timestamp::{
     CONVERGENT_TIMESTAMP_AAD_LEN, CONVERGENT_TIMESTAMP_AAD_MAGIC, CONVERGENT_TIMESTAMP_AAD_VERSION,
     decode_convergent_timestamp_aad, encode_convergent_timestamp_aad,
@@ -120,7 +130,7 @@ pub use context_extension::{
     extract_context_params, group_context_extensions, make_context_params_extension,
 };
 pub use group::{
-    AddMemberResult, RemoveMemberResult, SCP_CIPHERSUITE, ScpMlsGroup, add_member,
+    AddMemberResult, PendingSigners, RemoveMemberResult, SCP_CIPHERSUITE, ScpMlsGroup, add_member,
     add_member_with_convergent_timestamp, check_p256_signer, create_group,
     create_group_with_context, destroy_group, generate_key_package,
     generate_key_package_with_context_params, join_group, key_package_in_did, remove_member,

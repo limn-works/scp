@@ -641,6 +641,7 @@ impl From<scp_core::crypto::mls::error::MlsError> for ScpPyError {
                 return Self::custody_failure(format!("attested leaf mint failed: {e}"), failure);
             }
             E::AttestationSign(_) => codes::CRYPTO_4070,
+            E::OwnLeafNotAttested => codes::CRYPTO_4071,
             _ => codes::CRYPTO_4001,
         };
         Self::CryptoError {
@@ -1682,5 +1683,18 @@ mod tests {
         let custody: ScpPyError = refused.into();
         assert_eq!(format!("{custody:?}"), format!("{expected:?}"));
         assert!(!format!("{custody:?}").contains("SCP-CRYPTO-4070"));
+    }
+
+    /// A replacement mint of a group whose own leaf carries no attestation
+    /// reports `SCP-CRYPTO-4071` (spec 09 §9.7.1), not the generic
+    /// `SCP-CRYPTO-4001`.
+    #[test]
+    fn own_leaf_not_attested_maps_to_crypto_4071() {
+        use scp_core::crypto::mls::error::MlsError;
+        let code = match ScpPyError::from(MlsError::OwnLeafNotAttested) {
+            ScpPyError::CryptoError { code, .. } => code,
+            other => panic!("expected CryptoError, got {other:?}"),
+        };
+        assert_eq!(code, "SCP-CRYPTO-4071");
     }
 }

@@ -59,6 +59,12 @@ pub enum MlsError {
     #[error("attestation signing failed: {0}")]
     AttestationSign(scp_crypto::SignError),
 
+    /// A replacement mint was asked of a group whose own leaf carries no
+    /// `0xFF03` attestation, so the mint has no identifier and role to copy
+    /// into the new leaf (`09-security-model.md` §9.7.1). Nothing is minted.
+    #[error("the own leaf carries no leaf attestation to replace")]
+    OwnLeafNotAttested,
+
     /// The signature handed to an attested `KeyPackage` build does not verify
     /// under the attesting key over the attestation's signing hash (§9.7.1,
     /// §9.5.1), so the build refuses it and mints nothing.

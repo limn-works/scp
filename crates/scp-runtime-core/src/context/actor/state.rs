@@ -3830,14 +3830,11 @@ impl PerContextState {
             return Ok(Zeroizing::default());
         };
 
-        // Extract the MLS group and signer, both required for restore.
+        // Extract the MLS group; its signers are captured below, both required
+        // for restore.
         let group = mls_group
             .inner()
             .map_err(|_| ContextError::CryptoFailed("MLS group destroyed".to_string()))?;
-
-        let signer = mls_group
-            .signer_key_pair()
-            .map_err(|_| ContextError::CryptoFailed("MLS signer destroyed".to_string()))?;
 
         let group_id = group.group_id().as_slice().to_vec();
 
@@ -3855,10 +3852,15 @@ impl PerContextState {
             ContextError::CryptoFailed("no sender key for this context".to_string())
         })?;
 
-        // Both come back in types that wipe on drop.
-        let (signer_bytes, mls_storage_entries) =
-            scp_mls::snapshot::capture_signer_and_storage(mls_group.provider(), signer)
-                .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
+        // The signer, the pending leaf signers (§17.9.1) and the storage entries
+        // come back together, in types that wipe on drop.
+        let scp_mls::snapshot::CapturedGroupSigners {
+            signer_bytes,
+            pending_signer_bytes,
+            mls_storage_entries,
+        } = mls_group
+            .capture_signers_and_storage()
+            .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
 
         let snapshot = MlsCryptoSnapshot {
             mls_storage_entries,
@@ -3883,6 +3885,7 @@ impl PerContextState {
                 .map(|(did, rf)| (did, rf.epoch, rf.sequence))
                 .collect(),
             signer_bytes,
+            pending_signer_bytes,
             group_id,
             // Persisted with the rotation or Add that queued them (spec 05
             // §5.15.3, spec 09 §9.16.9).

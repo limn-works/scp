@@ -114,12 +114,9 @@ pub(crate) fn build_own_commit<T>(
         Ok(()) => outcome,
         Err(restore) => match outcome {
             Ok(_) => {
-                g.clear_pending_commit(group.provider.storage())
-                    .map_err(|e| {
-                        MlsError::CommitPadding(format!(
-                            "{restore}; clearing the built commit: {e}"
-                        ))
-                    })?;
+                crate::leaf_signer::clear_own_pending(group).map_err(|e| {
+                    MlsError::CommitPadding(format!("{restore}; clearing the built commit: {e}"))
+                })?;
                 Err(restore)
             }
             Err(build_error) => Err(MlsError::CommitPadding(format!(
@@ -263,6 +260,52 @@ fn check_extracted(
     Ok(scalar)
 }
 
+/// The leaf signers a replacement mint drew that the group does not sign
+/// with yet.
+///
+/// A pending own Commit or a pending own Update proposal carries each one's
+/// leaf (`09-security-model.md` §9.7.1 check 4a,
+/// `17-persistence-and-storage.md` §17.9.1, "Pending leaf signers").
+///
+/// A caller outside this crate builds only an empty set, for a group that
+/// holds none, or receives one from [`crate::snapshot::decode_signers`], which
+/// decodes the set a snapshot stored. Each holds a private key, so the type
+/// has no `Debug` and no `Clone`, and each key zeroizes when it drops.
+pub struct PendingSigners(pub(crate) Vec<SignatureKeyPair>);
+
+impl PendingSigners {
+    /// No pending signer.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self(Vec::new())
+    }
+
+    /// The pending signers a snapshot stored.
+    pub(crate) const fn from_restored(signers: Vec<SignatureKeyPair>) -> Self {
+        Self(signers)
+    }
+
+    /// The pending signers, for the snapshot.
+    pub(crate) fn as_slice(&self) -> &[SignatureKeyPair] {
+        &self.0
+    }
+
+    /// Whether the set holds no signer.
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Holds `signer` until a merge selects or drops it.
+    pub(crate) fn hold(&mut self, signer: SignatureKeyPair) {
+        self.0.push(signer);
+    }
+
+    /// Drops every pending signer, zeroizing its key.
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// Wrapper around an `OpenMLS` `MlsGroup` that enforces SCP conventions.
 ///
 /// `ScpMlsGroup` holds the MLS group state, the provider (crypto + storage),
@@ -290,6 +333,10 @@ pub struct ScpMlsGroup {
     /// signer out wipes the key material at destruction rather than when the
     /// wrapper is dropped.
     pub(crate) signer: Option<SignatureKeyPair>,
+    /// The leaf signers a replacement mint drew for a leaf that a pending own
+    /// Commit or Update proposal carries (`crate::leaf_signer`). Every merge
+    /// selects the signer from `signer` and these, and drops the rest.
+    pub(crate) pending_signers: PendingSigners,
     /// Whether the group has been destroyed.
     pub(crate) destroyed: bool,
 }
@@ -315,17 +362,16 @@ impl ScpMlsGroup {
 
     /// Returns a reference to the local member's `SignatureKeyPair`.
     ///
-    /// Exposed for the native runtime's persistent provider, which serializes
-    /// the signer into the durable MLS crypto snapshot (ADR-057). The signing
-    /// key never leaves the device; this is an in-process read for the snapshot
-    /// path only.
+    /// Crate-internal: a snapshot reads the signer only beside the pending
+    /// leaf signers, through
+    /// [`capture_signers_and_storage`](Self::capture_signers_and_storage).
     ///
     /// # Errors
     ///
     /// Returns [`MlsError::GroupDestroyed`] if the group has been destroyed
     /// (destruction takes and drops the signer, and the signer zeroizes its
     /// private key on drop).
-    pub fn signer_key_pair(&self) -> Result<&SignatureKeyPair, MlsError> {
+    pub(crate) fn signer_key_pair(&self) -> Result<&SignatureKeyPair, MlsError> {
         self.signer.as_ref().ok_or(MlsError::GroupDestroyed)
     }
 
@@ -382,9 +428,13 @@ impl ScpMlsGroup {
     ///
     /// Used by the snapshot restore, the native runtime's persistent provider
     /// (ADR-057) and the Welcome join. The checks, in order: the group runs
-    /// [`SCP_CIPHERSUITE`], the signer passes [`check_p256_signer`], and the
-    /// signer's public key is the group's own leaf signature key (spec 09
-    /// §9.5). The group's MLS padding is then set to 0, so a group persisted
+    /// [`SCP_CIPHERSUITE`], the signer and each of `pending` pass
+    /// [`check_p256_signer`], and the signer's public key is the group's own
+    /// leaf signature key (spec 09 §9.5). `pending` is required: it holds the
+    /// leaf signers of the group's pending own Commit and Update proposals
+    /// (`17-persistence-and-storage.md` §17.9.1), [`PendingSigners::none`]
+    /// for a group that has none, and the group drops each one no pending
+    /// own Commit or Update proposal carries. The group's MLS padding is then set to 0, so a group persisted
     /// while a Commit was padded sends unpadded application messages
     /// (`09-security-model.md` §9.10.3 "Commits"). The signer stays beside the
     /// group and is never written to the provider's key store (every openmls
@@ -402,9 +452,13 @@ impl ScpMlsGroup {
         mut group: MlsGroup,
         provider: InMemoryMlsProvider,
         signer: SignatureKeyPair,
+        pending: PendingSigners,
     ) -> Result<Self, MlsError> {
         require_scp_ciphersuite(group.ciphersuite())?;
         check_p256_signer(&signer)?;
+        for pending_signer in pending.as_slice() {
+            check_p256_signer(pending_signer)?;
+        }
         let own_leaf = group
             .own_leaf_node()
             .ok_or(MlsError::InvalidSigner(SignerDefect::NoOwnLeaf))?;
@@ -412,7 +466,13 @@ impl ScpMlsGroup {
             return Err(MlsError::InvalidSigner(SignerDefect::LeafKeyMismatch));
         }
         set_padding(&mut group, &provider, 0)?;
-        Ok(Self::assemble(group, provider, signer))
+        let mut assembled = Self::assemble(group, provider, signer);
+        assembled.pending_signers = pending;
+        // Drops every pending signer no pending own Commit or Update proposal
+        // of the loaded group carries; the signer stays, since it is the own
+        // leaf's key.
+        crate::leaf_signer::select_signer(&mut assembled)?;
+        Ok(assembled)
     }
 
     /// Builds an `ScpMlsGroup` without the [`from_parts`](Self::from_parts)
@@ -437,6 +497,7 @@ impl ScpMlsGroup {
             group: Some(group),
             provider,
             signer: Some(signer),
+            pending_signers: PendingSigners::none(),
             destroyed: false,
         }
     }
@@ -747,6 +808,7 @@ fn create_group_inner(
         group: Some(group),
         provider,
         signer: Some(signer),
+        pending_signers: PendingSigners::none(),
         destroyed: false,
     })
 }
@@ -927,13 +989,15 @@ pub(crate) fn add_member_with_aad(
 ///
 /// Any admission or `before_merge` error (after the pending Commit is cleared),
 /// [`MlsError::CommitProcessingFailed`] if openmls holds no pending Commit or
-/// cannot clear a refused one, or [`MlsError::MergePendingCommitFailed`].
+/// cannot clear a refused one, [`MlsError::InvalidSigner`] if the Commit's
+/// `UpdatePath` leaf carries a key the group holds no key pair for
+/// (`crate::leaf_signer`), or [`MlsError::MergePendingCommitFailed`].
 pub(crate) fn admit_and_merge_own_commit<T>(
     group: &mut ScpMlsGroup,
     clock: &dyn Clock,
     before_merge: impl FnOnce() -> Result<T, MlsError>,
 ) -> Result<(crate::admission::CommitAdmission, T), MlsError> {
-    let g = group.group.as_mut().ok_or(MlsError::GroupDestroyed)?;
+    let g = group.group.as_ref().ok_or(MlsError::GroupDestroyed)?;
     let admission = {
         let staged = g.pending_commit().ok_or_else(|| {
             MlsError::CommitProcessingFailed("openmls staged no pending commit".to_owned())
@@ -947,15 +1011,13 @@ pub(crate) fn admit_and_merge_own_commit<T>(
     };
     match admission.and_then(|a| before_merge().map(|t| (a, t))) {
         Ok(admitted) => {
-            g.merge_pending_commit(&group.provider)
-                .map_err(|e| MlsError::MergePendingCommitFailed(e.to_string()))?;
+            crate::leaf_signer::merge_own_pending(group)?;
             Ok(admitted)
         }
         Err(refusal) => {
-            g.clear_pending_commit(group.provider.storage())
-                .map_err(|e| {
-                    MlsError::CommitProcessingFailed(format!("clearing a refused commit: {e}"))
-                })?;
+            crate::leaf_signer::clear_own_pending(group).map_err(|e| {
+                MlsError::CommitProcessingFailed(format!("clearing a refused commit: {e}"))
+            })?;
             Err(refusal)
         }
     }
@@ -1328,6 +1390,7 @@ pub fn destroy_group(group: &mut ScpMlsGroup) -> Result<(), MlsError> {
     //   - SignatureKeyPair: P-256 private scalar, zeroized on drop by `SecretVLBytes`
     drop(group.group.take());
     drop(group.signer.take());
+    group.pending_signers.clear();
 
     // The provider's storage holds HPKE key pairs, epoch and message secrets,
     // and key packages. Replacing the provider with a fresh empty one drops the
@@ -1682,7 +1745,7 @@ pub fn join_group_from_bytes(
     // are dropped here and the caller never receives a group.
     validate_tree_leaf_lifetime_ranges(&group)?;
 
-    ScpMlsGroup::from_parts(group, provider, signer)
+    ScpMlsGroup::from_parts(group, provider, signer, PendingSigners::none())
 }
 
 /// Test-fixture credential for `name`, with a fixture-specific DID suffix.
@@ -2141,7 +2204,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (group, provider, _own) = created_parts()?;
         let foreign = SignatureKeyPair::new(SCP_CIPHERSUITE.signature_algorithm())?;
-        let result = ScpMlsGroup::from_parts(group, provider, foreign);
+        let result = ScpMlsGroup::from_parts(group, provider, foreign, PendingSigners::none());
         assert!(
             matches!(
                 result,
@@ -2152,7 +2215,7 @@ mod tests {
         );
 
         let (group, provider, own) = created_parts()?;
-        ScpMlsGroup::from_parts(group, provider, own)?;
+        ScpMlsGroup::from_parts(group, provider, own, PendingSigners::none())?;
         Ok(())
     }
 
@@ -3157,6 +3220,7 @@ mod tests {
             group: Some(group),
             provider,
             signer: Some(signer),
+            pending_signers: PendingSigners::none(),
             destroyed: false,
         };
         let (welcome, bob_signer, bob_provider) = welcome_without_update(&mut alice, "bob")?;
