@@ -308,17 +308,18 @@ def locate() -> dict[str, int]:
 
     `event=push` excludes a fork, whose runs reach this repository as pull_request events.
     `branch=main` also matches a tag named `main`, so the run's commit must be on the branch.
-    A leg that failed uploaded nothing, so its job compiles every crate.
+    A leg that failed uploaded nothing, so its job compiles every crate. A cancelled run is
+    one a newer push replaced before it started, and it uploaded nothing at all.
     """
 
     def get(path: str) -> dict:
         with urllib.request.urlopen(api_request(path), timeout=15) as response:
             return json.load(response)
 
-    runs = get("/actions/workflows/crate-snapshot.yml/runs?branch=main&event=push&status=completed&per_page=1")
-    if not runs["workflow_runs"]:
+    runs = get("/actions/workflows/crate-snapshot.yml/runs?branch=main&event=push&status=completed&per_page=20")
+    newest = next((run for run in runs["workflow_runs"] if run["conclusion"] != "cancelled"), None)
+    if newest is None:
         return {}
-    newest = runs["workflow_runs"][0]
     if get(f"/compare/{newest['head_sha']}...refs/heads/main?per_page=1")["status"] not in ("ahead", "identical"):
         raise ValueError(f"run {newest['id']} built {newest['head_sha']}, which is not on main")
     listing = get(f"/actions/runs/{newest['id']}/artifacts?per_page=100")

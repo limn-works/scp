@@ -170,7 +170,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path == "/repos/o/r/actions/artifacts/5/zip":
             self.answer(302, Location=f"{self.server.url}/storage")
         elif self.path.startswith("/repos/o/r/actions/workflows/crate-snapshot.yml/runs?"):
-            self.answer(200, json.dumps({"workflow_runs": [{"id": 3, "head_sha": "abc"}]}).encode())
+            runs = [
+                {"id": 4, "head_sha": "def", "conclusion": "cancelled"},
+                {"id": 3, "head_sha": "abc", "conclusion": "failure"},
+            ]
+            self.answer(200, json.dumps({"workflow_runs": runs}).encode())
         elif self.path.startswith("/repos/o/r/compare/abc...refs/heads/main?"):
             self.answer(200, json.dumps({"status": self.server.position}).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/3/artifacts?"):
@@ -192,7 +196,7 @@ def run_script(server: GitHub, root: pathlib.Path, *arguments: str) -> subproces
 
 
 class Locate(unittest.TestCase):
-    def test_it_maps_each_live_snapshot_of_a_push_to_main(self):
+    def test_it_maps_each_live_snapshot_of_the_newest_run_not_cancelled(self):
         server = GitHub(None)
         answer = run_script(server, ROOT, "locate")
         self.assertEqual(json.loads(answer.stdout), {"test-app": 5})
