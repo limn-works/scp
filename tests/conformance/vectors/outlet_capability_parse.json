@@ -4,103 +4,227 @@
     "SCP-OUT-014",
     "SCP-OUT-008"
   ],
-  "description": "Each case is one capability string. `verdict` is what every parse path returns for it: `accept` when `Capability::new` parses it and every bridge's scoped-capability check (PyO3 `py_check_scoped_capability`, napi `checkScopedCapability`, UniFFI `sandbox_check_capability`) grants it to a holder of exactly that string, `reject` when the parse fails and each check denies. `canonical` is the parsed capability's display form, and is null for a rejected case.",
+  "description": "Each case is one capability string and what the §5.4.2.1 stem parser makes of it. `parse` is `outlet` when `Capability::new` yields an outlet capability, with `family` (`query` or `call`), `outlet_id` (one id, or `*` for the family wildcard) and `canonical` (its display form); `none` when `Capability::new` fails; and `not_outlet` when the string is admitted as neither stem (step 1), whatever else it parses as. The crate unit test holds every case to `Capability::new`, and the bridge parity op `outlet_capability_parse` holds every bridge's scoped-capability check to the grants each case implies.",
   "cases": [
     {
       "name": "query-stem-outlet-id",
       "input": "outlet_query:x",
-      "verdict": "accept",
+      "parse": "outlet",
+      "family": "query",
+      "outlet_id": "x",
       "canonical": "outlet:query:x"
-    },
-    {
-      "name": "call-stem-wildcard",
-      "input": "outlet_call:*",
-      "verdict": "accept",
-      "canonical": "outlet:call:*"
     },
     {
       "name": "query-stem-wildcard",
       "input": "outlet_query:*",
-      "verdict": "accept",
+      "parse": "outlet",
+      "family": "query",
+      "outlet_id": "*",
+      "canonical": "outlet:query:*"
+    },
+    {
+      "name": "query-stem-128-byte-id",
+      "input": "outlet_query:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "parse": "outlet",
+      "family": "query",
+      "outlet_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "canonical": "outlet:query:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "query-display-form-outlet-id",
+      "input": "outlet:query:x",
+      "parse": "outlet",
+      "family": "query",
+      "outlet_id": "x",
+      "canonical": "outlet:query:x"
+    },
+    {
+      "name": "query-display-form-wildcard",
+      "input": "outlet:query:*",
+      "parse": "outlet",
+      "family": "query",
+      "outlet_id": "*",
       "canonical": "outlet:query:*"
     },
     {
       "name": "call-stem-outlet-id-every-character-class",
       "input": "outlet_call:a-b_0",
-      "verdict": "accept",
+      "parse": "outlet",
+      "family": "call",
+      "outlet_id": "a-b_0",
       "canonical": "outlet:call:a-b_0"
     },
     {
-      "name": "query-display-form",
-      "input": "outlet:query:x",
-      "verdict": "accept",
-      "canonical": "outlet:query:x"
+      "name": "call-stem-wildcard",
+      "input": "outlet_call:*",
+      "parse": "outlet",
+      "family": "call",
+      "outlet_id": "*",
+      "canonical": "outlet:call:*"
+    },
+    {
+      "name": "call-stem-128-byte-id",
+      "input": "outlet_call:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "parse": "outlet",
+      "family": "call",
+      "outlet_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "canonical": "outlet:call:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "call-display-form-outlet-id",
+      "input": "outlet:call:x",
+      "parse": "outlet",
+      "family": "call",
+      "outlet_id": "x",
+      "canonical": "outlet:call:x"
     },
     {
       "name": "call-display-form-wildcard",
       "input": "outlet:call:*",
-      "verdict": "accept",
+      "parse": "outlet",
+      "family": "call",
+      "outlet_id": "*",
       "canonical": "outlet:call:*"
-    },
-    {
-      "name": "query-stem-128-byte-suffix",
-      "input": "outlet_query:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verdict": "accept",
-      "canonical": "outlet:query:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     },
     {
       "name": "query-stem-colon-in-suffix",
       "input": "outlet_query:call:foo",
-      "verdict": "reject",
-      "canonical": null
+      "parse": "none"
     },
     {
       "name": "query-stem-empty-suffix",
       "input": "outlet_query:",
-      "verdict": "reject",
-      "canonical": null
+      "parse": "none"
     },
     {
       "name": "query-stem-uppercase-suffix",
       "input": "outlet_query:FOO",
-      "verdict": "reject",
-      "canonical": null
+      "parse": "none"
     },
     {
       "name": "query-stem-129-byte-suffix",
       "input": "outlet_query:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "verdict": "reject",
-      "canonical": null
+      "parse": "none"
+    },
+    {
+      "name": "query-stem-doubled-colon",
+      "input": "outlet_query::x",
+      "parse": "none"
+    },
+    {
+      "name": "query-stem-wildcard-then-id",
+      "input": "outlet_query:*x",
+      "parse": "none"
+    },
+    {
+      "name": "query-stem-id-then-wildcard",
+      "input": "outlet_query:x*",
+      "parse": "none"
+    },
+    {
+      "name": "query-stem-non-ascii-suffix",
+      "input": "outlet_query:é",
+      "parse": "none"
+    },
+    {
+      "name": "call-stem-colon-in-suffix",
+      "input": "outlet_call:do:something",
+      "parse": "none"
+    },
+    {
+      "name": "call-stem-empty-suffix",
+      "input": "outlet_call:",
+      "parse": "none"
+    },
+    {
+      "name": "call-stem-129-byte-suffix",
+      "input": "outlet_call:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "parse": "none"
     },
     {
       "name": "call-stem-dot-in-suffix",
       "input": "outlet_call:a.b",
-      "verdict": "reject",
-      "canonical": null
+      "parse": "none"
     },
     {
       "name": "call-stem-double-wildcard",
       "input": "outlet_call:**",
-      "verdict": "reject",
-      "canonical": null
+      "parse": "none"
+    },
+    {
+      "name": "query-display-form-colon-in-suffix",
+      "input": "outlet:query:call:foo",
+      "parse": "none"
+    },
+    {
+      "name": "query-display-form-uppercase-suffix",
+      "input": "outlet:query:FOO",
+      "parse": "none"
+    },
+    {
+      "name": "call-display-form-empty-suffix",
+      "input": "outlet:call:",
+      "parse": "none"
+    },
+    {
+      "name": "call-display-form-129-byte-suffix",
+      "input": "outlet:call:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "parse": "none"
     },
     {
       "name": "deleted-invoke-display-form",
       "input": "outlet:invoke:x",
-      "verdict": "reject",
-      "canonical": null
+      "parse": "none"
     },
     {
       "name": "deleted-invoke-stem",
       "input": "outlet_invoke:x",
-      "verdict": "reject",
-      "canonical": null
+      "parse": "none"
     },
     {
       "name": "pre-rename-tool-stem",
       "input": "tool_invoke:x",
-      "verdict": "reject",
-      "canonical": null
+      "parse": "none"
+    },
+    {
+      "name": "pre-rename-tool-display-form",
+      "input": "tool:invoke:x",
+      "parse": "none"
+    },
+    {
+      "name": "pre-rename-tool-register",
+      "input": "tool:register",
+      "parse": "none"
+    },
+    {
+      "name": "pre-rename-tool-interface",
+      "input": "tool:interface",
+      "parse": "none"
+    },
+    {
+      "name": "uppercase-query-stem",
+      "input": "OUTLET_QUERY:x",
+      "parse": "not_outlet"
+    },
+    {
+      "name": "mixed-case-call-stem",
+      "input": "Outlet_call:x",
+      "parse": "not_outlet"
+    },
+    {
+      "name": "query-stem-without-colon",
+      "input": "outlet_query",
+      "parse": "not_outlet"
+    },
+    {
+      "name": "abbreviated-query-stem",
+      "input": "outlet_q:x",
+      "parse": "not_outlet"
+    },
+    {
+      "name": "cyrillic-o-in-query-stem",
+      "input": "оutlet_query:x",
+      "parse": "not_outlet"
     }
   ]
 }

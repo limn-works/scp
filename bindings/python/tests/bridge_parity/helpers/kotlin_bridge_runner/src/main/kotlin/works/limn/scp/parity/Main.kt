@@ -656,23 +656,29 @@ private suspend fun opSignMessage(args: JsonObject): JsonObject =
     }
 
 /**
- * Replays the §5.4.2.1 parse fixture through the UniFFI scoped-capability
- * check (`uniffi.scp.sandboxCheckCapability`): each input is both the one
- * granted capability and the required one, so the check grants exactly when
- * `Capability::new` parses the input. Mirrors
- * `seed_operations.py::_py_outlet_capability_parse`.
+ * Answers the §5.4.2.1 parse-fixture probes through the UniFFI
+ * scoped-capability check (`uniffi.scp.sandboxCheckCapability`): each probe is
+ * a granted list and a required string, and the answer is "grant" or "deny".
+ * Mirrors `seed_operations.py::_py_outlet_capability_parse`, which builds the
+ * probes and the verdicts they must yield.
  */
 private fun opOutletCapabilityParse(args: JsonObject): JsonObject {
-    val inputs = args["inputs"] as? kotlinx.serialization.json.JsonArray
-        ?: throw IllegalArgumentException("outlet_capability_parse: args.inputs must be an array")
-    val verdicts = inputs.map { element ->
-        val value = (element as? JsonPrimitive)?.takeIf { it.isString }?.content
-            ?: throw IllegalArgumentException("outlet_capability_parse: every input must be a string")
-        val granted = uniffi.scp.sandboxCheckCapability(
-            grantedCapabilities = listOf(value),
-            requiredCapability = value
+    val probes = args["probes"] as? kotlinx.serialization.json.JsonArray
+        ?: throw IllegalArgumentException("outlet_capability_parse: args.probes must be an array")
+    val verdicts = probes.map { element ->
+        val probe = element as? JsonObject
+            ?: throw IllegalArgumentException("outlet_capability_parse: every probe must be an object")
+        val granted = (probe["granted"] as? kotlinx.serialization.json.JsonArray)?.map { value ->
+            (value as? JsonPrimitive)?.takeIf { it.isString }?.content
+                ?: throw IllegalArgumentException("outlet_capability_parse: granted holds strings only")
+        } ?: throw IllegalArgumentException("outlet_capability_parse: probe.granted must be an array")
+        val required = (probe["required"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?: throw IllegalArgumentException("outlet_capability_parse: probe.required must be a string")
+        val allowed = uniffi.scp.sandboxCheckCapability(
+            grantedCapabilities = granted,
+            requiredCapability = required
         )
-        JsonPrimitive(if (granted) "accept" else "reject")
+        JsonPrimitive(if (allowed) "grant" else "deny")
     }
     return buildJsonObject {
         put("verdicts", kotlinx.serialization.json.JsonArray(verdicts))

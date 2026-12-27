@@ -717,24 +717,35 @@ async function opUcanEvaluateStructured(
   };
 }
 
-// Replays the §5.4.2.1 parse fixture through the NAPI scoped-capability check
-// (`checkScopedCapability`, a free function on the addon): each input is both
-// the one granted capability and the required one, so the check grants exactly
-// when `Capability::new` parses the input. Mirrors
-// `seed_operations.py::_py_outlet_capability_parse`.
+// Answers the §5.4.2.1 parse-fixture probes through the NAPI scoped-capability
+// check (`checkScopedCapability`, a free function on the addon): each probe is
+// a granted list and a required string, and the answer is "grant" or "deny".
+// Mirrors `seed_operations.py::_py_outlet_capability_parse`, which builds the
+// probes and the verdicts they must yield.
 async function opOutletCapabilityParse(
   req: BridgeRequest,
 ): Promise<Record<string, unknown>> {
   requireNapi(req.bridgeMode);
-  const inputs = req.args.inputs;
-  if (!Array.isArray(inputs) || !inputs.every((value) => typeof value === "string")) {
-    throw new Error("outlet_capability_parse: args.inputs must be an array of strings");
+  const probes = req.args.probes;
+  if (!Array.isArray(probes)) {
+    throw new Error("outlet_capability_parse: args.probes must be an array");
   }
   const addon = await loadNapiAddon();
   const check = addon.checkScopedCapability as (granted: string[], required: string) => boolean;
-  return {
-    verdicts: inputs.map((value: string) => (check([value], value) ? "accept" : "reject")),
-  };
+  const verdicts = probes.map((probe: unknown) => {
+    const { granted, required } = (probe ?? {}) as { granted?: unknown; required?: unknown };
+    if (
+      !Array.isArray(granted) ||
+      !granted.every((value) => typeof value === "string") ||
+      typeof required !== "string"
+    ) {
+      throw new Error(
+        "outlet_capability_parse: every probe needs a string array `granted` and a string `required`",
+      );
+    }
+    return check(granted as string[], required) ? "grant" : "deny";
+  });
+  return { verdicts };
 }
 
 async function opTransportStatus(

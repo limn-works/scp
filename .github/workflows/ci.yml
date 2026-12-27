@@ -584,6 +584,9 @@ jobs:
               # tests/test_conftest_extension_guard.py and tests/test_extension_loading.py
               # read the conftest loader in tests/integration/phase3_integration_test.py.
               - 'tests/integration/**'
+              # The bridge parity op outlet_capability_parse reads this fixture,
+              # and every parity job, the Swift one included, starts on this filter.
+              - 'tests/conformance/vectors/outlet_capability_parse.json'
             typescript:
               - 'bindings/typescript/**'
               - 'crates/scp-ffi/napi/**'

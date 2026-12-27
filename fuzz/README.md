@@ -132,7 +132,7 @@ Highest priority. Raw bytes + dictionary. Any of these panicking is a P0 securit
 | `fuzz_parse_ucan` | B3 | Raw UTF-8 | `ucan_jwt.dict` | 32 KiB |
 | `fuzz_scp_uri` | B3 | Raw UTF-8 | `scp_uri.dict` | 8 KiB |
 | `fuzz_capability_uri` | B3 | Raw UTF-8 | `capability_uri.dict` | 4 KiB |
-| `fuzz_ucan_capability_parse_ffi` | B3 | Raw UTF-8, differential against the §5.4.2.1 stem grammar, the bridges' scoped-capability verdict, and both stem spellings | `ucan_capability_parse_ffi.dict` | 4 KiB |
+| `fuzz_ucan_capability_parse_ffi` | B3 | Raw UTF-8; compares `Capability::new` on every input with a reference reading of §5.4.2.1 written in the target (accept or reject, family, outlet id), and checks the parse, display, parse round trip. Calls no bridge: bridge parity rests on the bridge parity harness | `ucan_capability_parse_ffi.dict` | 4 KiB |
 | `fuzz_broadcast_content` | B2 | Raw bytes | `msgpack_broadcast.dict` | 512 KiB |
 | `fuzz_deserialize_export` | B2 | Raw bytes | `msgpack_export.dict` | 1 MiB |
 | `fuzz_stored_value` | B2 | Raw bytes | `msgpack_stored_value.dict` | 1 MiB |

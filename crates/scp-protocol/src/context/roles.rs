@@ -7365,35 +7365,68 @@ mod tests {
         let cases = fixture["cases"]
             .as_array()
             .expect("fixture has a cases array");
-        assert!(
-            cases.iter().any(|c| c["verdict"] == "accept")
-                && cases.iter().any(|c| c["verdict"] == "reject"),
-            "the fixture holds both positive and negative cases"
-        );
+        for kind in ["outlet", "none", "not_outlet"] {
+            assert!(
+                cases.iter().any(|c| c["parse"] == kind),
+                "the fixture holds a {kind} case"
+            );
+        }
+        let query_all = CapabilityCeiling::new([Capability::OutletQueryAll]);
+        let call_all = CapabilityCeiling::new([Capability::OutletCallAll]);
         for case in cases {
             let name = case["name"].as_str().expect("case name");
             let input = case["input"].as_str().expect("case input");
             let parsed = Capability::new(input);
-            match case["verdict"].as_str().expect("case verdict") {
-                "accept" => {
-                    let parsed = parsed.unwrap_or_else(|| panic!("{name}: {input:?} must parse"));
+            match case["parse"].as_str().expect("case parse") {
+                "outlet" => {
+                    let id = case["outlet_id"].as_str().expect("case outlet_id");
+                    let (expected, own_family, other_family) =
+                        match (case["family"].as_str().expect("case family"), id) {
+                            ("query", "*") => (Capability::OutletQueryAll, &query_all, &call_all),
+                            ("query", _) => (
+                                Capability::OutletQuery(id.to_owned()),
+                                &query_all,
+                                &call_all,
+                            ),
+                            ("call", "*") => (Capability::OutletCallAll, &call_all, &query_all),
+                            ("call", _) => {
+                                (Capability::OutletCall(id.to_owned()), &call_all, &query_all)
+                            }
+                            (family, _) => panic!("{name}: unknown family {family:?}"),
+                        };
+                    assert_eq!(parsed.as_ref(), Some(&expected), "{name}: {input:?}");
                     assert_eq!(
-                        Some(parsed.to_string().as_str()),
+                        Some(expected.to_string().as_str()),
                         case["canonical"].as_str(),
                         "{name}: canonical form"
                     );
-                    // The bridges' scoped-capability check grants a holder of
-                    // exactly this string; the ceiling must admit its own entry.
+                    // Query and call are disjoint families (§5.4.2): a ceiling
+                    // of one family's wildcard admits the row and a ceiling of
+                    // the other's does not.
+                    assert!(own_family.contains(&expected), "{name}: own family");
+                    assert!(!other_family.contains(&expected), "{name}: other family");
+                }
+                "none" => assert_eq!(parsed, None, "{name}: {input:?} must not parse"),
+                "not_outlet" => {
+                    // §5.4.2.1 step 1: admitted as neither stem.
                     assert!(
-                        CapabilityCeiling::new([parsed.clone()]).contains(&parsed),
-                        "{name}: a ceiling of the parsed capability admits it"
+                        !matches!(
+                            parsed,
+                            Some(
+                                Capability::OutletQuery(_)
+                                    | Capability::OutletQueryAll
+                                    | Capability::OutletCall(_)
+                                    | Capability::OutletCallAll
+                            )
+                        ),
+                        "{name}: {input:?} parsed as an outlet capability"
                     );
+                    if let Some(parsed) = &parsed {
+                        assert!(!query_all.contains(parsed), "{name}: query family");
+                        assert!(!call_all.contains(parsed), "{name}: call family");
+                    }
                 }
-                "reject" => {
-                    assert_eq!(parsed, None, "{name}: {input:?} must not parse");
-                    assert!(case["canonical"].is_null(), "{name}: no canonical form");
-                }
-                other => panic!("{name}: unknown verdict {other:?}"),
+                other => panic!("{name}: unknown parse {other:?}"),
             }
         }
     }
