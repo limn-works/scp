@@ -190,22 +190,42 @@ public func checkProposalResponse(_ raw: String) throws -> String {
 /// The text every printed form of a key-bearing value shows.
 private let redacted = "<redacted>"
 
-/// A child's `child_params` (spec 05 section 5.13.3), opaque: only a child
-/// proposal's response produces one, and
+/// A child's `child_params` (spec 05 section 5.13.3). A child proposal's
+/// response produces one, and so does ``init(fromHex:)`` on the hexadecimal
+/// another parent's proposer sent;
 /// ``SCP/governanceCoProposeChild(handle:proposerDid:childParams:)`` takes it.
 ///
 /// The bytes hold the child's `context_metadata_key`, so its text, debug and
-/// reflected forms are redacted; read the lowercase hexadecimal through
-/// ``hex`` only to hand it to another parent's proposer (section 5.13.3 step
-/// 1). A `matchHash` string is not a `ChildParams`, so passing one where a
+/// reflected forms are redacted; ``toHex()`` returns the serialized form, the
+/// lowercase hexadecimal one parent's proposer sends another's inside an
+/// MLS-encrypted context both are members of (section 5.13.3 step 1). A
+/// `matchHash` string is not a `ChildParams`, so passing one where a
 /// co-propose wants it does not compile.
 public struct ChildParams: Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible,
     CustomReflectable {
-    /// The `child_params` bytes in lowercase hexadecimal; they hold a key.
-    public let hex: String
+    private let hex: String
 
-    fileprivate init(hex: String) {
+    /// The `ChildParams` whose serialized form is `hex`, the lowercase
+    /// hexadecimal another parent's proposer sent. The co-propose call's
+    /// bridge checks the bytes themselves.
+    ///
+    /// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-CTX-2040` when
+    ///   `hex` is not lowercase hexadecimal of a whole number of bytes, the
+    ///   code the bridge gives that text. The error does not carry `hex`.
+    public init(fromHex hex: String) throws {
+        guard isLowerHex(hex) else {
+            throw ScpError.Validation(
+                msg: "ChildParams(fromHex:) takes the lowercase hexadecimal of child_params",
+                code: "SCP-CTX-2040"
+            )
+        }
         self.hex = hex
+    }
+
+    /// The serialized form: the `child_params` bytes in lowercase
+    /// hexadecimal; they hold a key.
+    public func toHex() -> String {
+        hex
     }
 
     public var description: String {
@@ -276,8 +296,7 @@ private func unreadableChildResponse(_ why: String) -> ScpError {
 /// Reads a child proposal's response: takes `child_params` out of it, checks
 /// the rest as ``checkProposalResponse(_:)`` does, and reads `proposal_id`,
 /// `child_params` and `match_hash`. Only the two child calls of ``SCP`` call
-/// it, so only a child proposal's response produces a ``ChildParams``; no
-/// error it throws carries the `child_params` bytes.
+/// it; no error it throws carries the `child_params` bytes.
 ///
 /// - Throws: ``ScpError/Context(msg:code:)`` with code `SCP-GOV-11040` when
 ///   `raw` is not a JSON object, ``checkProposalResponse(_:)`` refuses it, or
@@ -301,7 +320,7 @@ func checkChildProposalResponse(_ raw: String) throws -> ChildProposalResponse {
         return text
     }
     let proposalId = try hexMember("proposal_id", body["proposal_id"])
-    let childParams = try ChildParams(hex: hexMember("child_params", childParamsHex))
+    let childParams = try ChildParams(fromHex: hexMember("child_params", childParamsHex))
     let matchHash = try hexMember("match_hash", body["match_hash"])
     guard matchHash.utf8.count == 64 else {
         throw unreadableChildResponse("carries a match_hash that is not 32 bytes")

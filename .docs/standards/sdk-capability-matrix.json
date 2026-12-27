@@ -930,7 +930,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "A co-parent proposes the child another parent's proposer handed over (spec 05 §5.13.3 step 1): Python governance_co_propose_child, TypeScript contextGovernanceCoProposeChild, Kotlin SCP.governanceCoProposeChild and Swift SCP.governanceCoProposeChild each take the ChildParams of a propose-child response and pass its hex to the bridge's governance_co_propose_child export (PyO3 governance_co_propose_child, NAPI context_governance_co_propose_child, UniFFI governance_co_propose_child)."
+          "notes": "A co-parent proposes the child another parent's proposer handed over (spec 05 §5.13.3 step 1): Python governance_co_propose_child, TypeScript contextGovernanceCoProposeChild, Kotlin SCP.governanceCoProposeChild and Swift SCP.governanceCoProposeChild each take the ChildParams of a propose-child response, or the ChildParams that ChildParams.fromHex (Python ChildParams.from_hex, Swift ChildParams(fromHex:)) builds from the hexadecimal another parent's proposer sent, and pass its toHex() (Python to_hex()) to the bridge's governance_co_propose_child export (PyO3 governance_co_propose_child, NAPI context_governance_co_propose_child, UniFFI governance_co_propose_child)."
         },
         {
           "name": "approve_proposal",

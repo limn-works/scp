@@ -795,8 +795,9 @@ public extension SCP {
     /// `handle`'s context one more of its parents.
     ///
     /// - Parameter childParams: The `childParams` of the other parent's
-    ///   ``governanceProposeChild(handle:proposerDid:proposal:)`` response. It
-    ///   holds the child's `context_metadata_key`.
+    ///   ``governanceProposeChild(handle:proposerDid:proposal:)`` response, or
+    ///   ``ChildParams/init(fromHex:)`` of the hexadecimal that parent's
+    ///   proposer sent. It holds the child's `context_metadata_key`.
     /// - Returns: The response's `proposalId`, `childParams` and `matchHash`;
     ///   the `matchHash` equals the first proposer's.
     /// - Throws: ``ScpError/Validation(msg:code:)`` with `SCP-CTX-2048` when the
@@ -812,7 +813,7 @@ public extension SCP {
     ) async throws -> ChildProposalResponse {
         try await checkChildProposalResponse(
             inner.governanceCoProposeChild(
-                handle: handle, proposerDid: proposerDid, childParamsHex: childParams.hex
+                handle: handle, proposerDid: proposerDid, childParamsHex: childParams.toHex()
             )
         )
     }

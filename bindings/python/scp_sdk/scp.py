@@ -2480,7 +2480,9 @@ class SCP:
         Delegates to ``_scp_core.SCP.governance_co_propose_child``. ``handle``
         is one more of the child's parents (spec 05 §5.13.3 step 1).
         ``child_params`` is the ``child_params`` of the other parent's
-        :meth:`governance_propose_child` response; it holds the child's
+        :meth:`governance_propose_child` response, or
+        :meth:`~scp_sdk.governance.ChildParams.from_hex` of the hexadecimal
+        that parent's proposer sent; it holds the child's
         ``context_metadata_key``.
 
         Returns:
@@ -2502,8 +2504,9 @@ class SCP:
         native_handle = _unwrap_handle(handle, Context, "governance_co_propose_child", "handle")
         if not isinstance(child_params, ChildParams):
             msg = (
-                "governance_co_propose_child child_params must be the ChildParams of a "
-                f"child proposal's response, got {type(child_params).__name__}"
+                "governance_co_propose_child child_params must be a ChildParams, from a "
+                "child proposal's response or ChildParams.from_hex(), "
+                f"got {type(child_params).__name__}"
             )
             raise ValidationError(msg, "SCP-CTX-2040")
         try:
@@ -2511,7 +2514,7 @@ class SCP:
                 self._native.governance_co_propose_child,
                 native_handle,
                 identity_did,
-                child_params.hex,
+                child_params.to_hex(),
             )
         except Exception as exc:
             raise _coded_bridge_error(exc) from exc

@@ -105,22 +105,29 @@ final class GovernanceProposeChildTests: XCTestCase {
         XCTAssertEqual(body["execution_result"] as? String, "ChildContextCreated")
         XCTAssertNil(body["child_params"])
         XCTAssertEqual(proposed.matchHash.utf8.count, 64)
+        // The second parent's proposer starts from the serialized form the
+        // first parent's proposer sent, and rebuilds the ChildParams from it.
+        let sent = proposed.childParams.toHex()
         var dumped = ""
         dump(proposed, to: &dumped)
         for printed in [
             proposed.description, proposed.debugDescription, "\(proposed.childParams)",
             String(reflecting: proposed.childParams), dumped, proposed.response
         ] {
-            XCTAssertFalse(printed.contains(proposed.childParams.hex))
+            XCTAssertFalse(printed.contains(sent))
         }
 
         let coProposed = try await scp.governanceCoProposeChild(
             handle: second,
             proposerDid: admin.did(),
-            childParams: proposed.childParams
+            childParams: ChildParams(fromHex: sent)
         )
         XCTAssertEqual(coProposed.matchHash, proposed.matchHash)
         XCTAssertEqual(coProposed.childParams, proposed.childParams)
+        for malformed in [sent.uppercased(), sent + "0", "", "not hex"] {
+            let refused = await refusalCode { try ChildParams(fromHex: malformed) }
+            XCTAssertEqual(refused, "SCP-CTX-2040")
+        }
     }
 
     /// A parent refuses a child whose parents omit it (`SCP-CTX-2047`), one
@@ -169,7 +176,7 @@ final class GovernanceProposeChildTests: XCTestCase {
             handle: context, proposerDid: did, proposal: child(parents: [contextId])
         )
         for action in [
-            "{\"CreateChildContext\":{\"child_params\":\"\(proposed.childParams.hex)\"}}",
+            "{\"CreateChildContext\":{\"child_params\":\"\(proposed.childParams.toHex())\"}}",
             "{\"CreateChildContext\":{\"match_hash\":\"\(String(repeating: "00", count: 32))\"}}"
         ] {
             let generic = await refusalCode {

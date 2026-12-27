@@ -2867,8 +2867,9 @@ export class SCP {
    * its parents, through the bridge's `contextGovernanceCoProposeChild`.
    *
    * @param childParams The `childParams` of the other parent's
-   *   {@link contextGovernanceProposeChild} response. It holds the child's
-   *   `context_metadata_key`.
+   *   {@link contextGovernanceProposeChild} response, or
+   *   {@link ChildParams.fromHex} of the hexadecimal that parent's proposer
+   *   sent. It holds the child's `context_metadata_key`.
    * @returns The response's `proposalId`, `childParams` and `matchHash`; the
    *   `matchHash` equals the first proposer's.
    * @throws ValidationError `SCP-CTX-2040` when `childParams` is not a
@@ -2889,14 +2890,14 @@ export class SCP {
     const handle = contextHandle(method, "context", context);
     if (!(childParams instanceof ChildParams)) {
       throw new ValidationError(
-        `${method}() childParams must be the ChildParams of a child proposal's response, got ${describeArgument(childParams)}`,
+        `${method}() childParams must be a ChildParams, from a child proposal's response or ChildParams.fromHex(), got ${describeArgument(childParams)}`,
         "SCP-CTX-2040",
       );
     }
     const bridge = await getBridge(this);
     let raw: string;
     try {
-      raw = await bridge.contextGovernanceCoProposeChild(handle, childParams.hex, proposerDid);
+      raw = await bridge.contextGovernanceCoProposeChild(handle, childParams.toHex(), proposerDid);
     } catch (err) {
       throw mapBridgeError(err);
     }

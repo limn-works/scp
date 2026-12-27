@@ -105,7 +105,7 @@ def test_child_params_are_opaque_and_every_printed_form_is_redacted() -> None:
     assert response.proposal_id == "01" * 32
     assert response.match_hash == "cd" * 32
     assert isinstance(response.child_params, ChildParams)
-    assert response.child_params.hex == "a1b2"
+    assert response.child_params.to_hex() == "a1b2"
     assert "child_params" not in json.loads(response.response)
     assert json.loads(response.response)["execution_result"] == "ChildContextCreated"
     for printed in (repr(response), str(response), repr(response.child_params), response.response):
@@ -113,6 +113,18 @@ def test_child_params_are_opaque_and_every_printed_form_is_redacted() -> None:
     assert response.child_params == _check_child_proposal_response(_response()).child_params
     with pytest.raises(TypeError):
         ChildParams("a1b2", _mint=object())
+
+
+def test_child_params_round_trip_through_their_serialized_form() -> None:
+    sent = _check_child_proposal_response(_response()).child_params
+    rebuilt = ChildParams.from_hex(sent.to_hex())
+    assert rebuilt == sent
+    assert "a1b2" not in repr(rebuilt)
+    for malformed in ("A1B2", "a1b", "", "not hex"):
+        with pytest.raises(ValidationError) as refused:
+            ChildParams.from_hex(malformed)
+        assert refused.value.code == "SCP-CTX-2040"
+        assert "a1b2" not in str(refused.value)
 
 
 @pytest.mark.parametrize(

@@ -135,13 +135,19 @@ class GovernanceProposeChildFfiTest {
             assertEquals("ChildContextCreated", body["execution_result"]?.jsonPrimitive?.content)
             assertNull(body["child_params"])
             assertEquals(64, proposed.matchHash.length)
+            // The second parent's proposer starts from the serialized form the
+            // first parent's proposer sent, and rebuilds the ChildParams from it.
+            val sent = proposed.childParams.toHex()
             for (printed in listOf(proposed.toString(), proposed.childParams.toString(), proposed.response)) {
-                assertFalse(printed.contains(proposed.childParams.hex))
+                assertFalse(printed.contains(sent))
             }
 
-            val coProposed = scp.governanceCoProposeChild(second, admin.did(), proposed.childParams)
+            val coProposed = scp.governanceCoProposeChild(second, admin.did(), ChildParams.fromHex(sent))
             assertEquals(proposed.matchHash, coProposed.matchHash)
             assertEquals(proposed.childParams, coProposed.childParams)
+            for (malformed in listOf(sent.uppercase(), sent + "0", "", "not hex")) {
+                assertEquals("SCP-CTX-2040", refusalCode { ChildParams.fromHex(malformed) })
+            }
         }
     }
 
@@ -189,7 +195,7 @@ class GovernanceProposeChildFfiTest {
 
             val proposed = scp.governanceProposeChild(context, did, child(listOf(contextId)))
             for (action in listOf(
-                """{"CreateChildContext":{"child_params":"${proposed.childParams.hex}"}}""",
+                """{"CreateChildContext":{"child_params":"${proposed.childParams.toHex()}"}}""",
                 """{"CreateChildContext":{"match_hash":"${"00".repeat(32)}"}}""",
             )) {
                 assertEquals("SCP-CTX-2040", refusalCode { scp.governancePropose(context, did, action) })

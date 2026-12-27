@@ -1222,7 +1222,8 @@ class SCP internal constructor(
      * parents.
      *
      * @param childParams The [ChildProposalResponse.childParams] of the other
-     *   parent's [governanceProposeChild] response. It holds the child's
+     *   parent's [governanceProposeChild] response, or [ChildParams.fromHex] of
+     *   the hexadecimal that parent's proposer sent. It holds the child's
      *   `context_metadata_key`.
      * @return The response's `proposalId`, `childParams` and `matchHash`; the
      *   `matchHash` equals the first proposer's.
@@ -1242,7 +1243,7 @@ class SCP internal constructor(
             inner.governanceCoProposeChild(
                 handle = handle,
                 proposerDid = proposerDid,
-                childParamsHex = childParams.hex,
+                childParamsHex = childParams.toHex(),
             ),
         )
 

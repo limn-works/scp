@@ -33,6 +33,7 @@ import type {
 } from "../src/types";
 import {
   allValid,
+  ChildParams,
   encodeCapabilityRequirements,
   encodeOutletRegistrationPolicy,
   NON_CANONICAL_IDENTIFIER_CODE,
@@ -1558,7 +1559,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       expect(childBody.execution_result).toBe("ChildContextCreated");
       expect(childBody.child_params).toBeUndefined();
       expect(child.matchHash).toMatch(/^[0-9a-f]{64}$/);
-      expect(child.childParams.hex).toMatch(/^(?:[0-9a-f]{2})+$/);
+      expect(child.childParams.toHex()).toMatch(/^(?:[0-9a-f]{2})+$/);
 
       const adminRecord = await scpInstance.participationRecord(realContextId, admin.did);
       const memberRecord = await scpInstance.participationRecord(realContextId, member.did);
@@ -1754,6 +1755,22 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       expect(noThreshold).toBeInstanceOf(ContextError);
       expect((noThreshold as ContextError).code).toBe("SCP-CTX-2048");
 
+      // The bridge reads operatorThreshold as the number the caller wrote: a
+      // fraction, a negative number and one past 2^32 - 1 are each refused,
+      // never truncated or wrapped into a threshold of 1.
+      for (const narrowed of [1.9, -1, 2 ** 32 + 1]) {
+        const refused = await refusal(
+          scpInstance.contextGovernanceProposeChild(
+            context,
+            childProposal([parentId], ["messages:read"], narrowed),
+            admin.did,
+          ),
+        );
+        expect(refused).toBeInstanceOf(ValidationError);
+        expect((refused as ValidationError).code).toBe("SCP-VALID-7000");
+        expect((refused as ValidationError).message).toContain("operator_threshold");
+      }
+
       const stray = { ...childProposal([parentId]), contextMetadataKey: "5c".repeat(32) };
       const strayError = await refusal(
         scpInstance.contextGovernanceProposeChild(
@@ -1772,9 +1789,10 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         "SCP-CTX-2048",
       );
 
-      // A second parent re-proposes the ChildParams the first parent's
-      // response carried: the same child, so the same match_hash. Bytes whose
-      // parents omit that second parent are SCP-CTX-2047 there.
+      // A second parent re-proposes the child from the serialized form the
+      // first parent's proposer sent: toHex(), then ChildParams.fromHex(). It
+      // is the same child, so the same match_hash. Bytes whose parents omit
+      // that second parent are SCP-CTX-2047 there.
       const otherCtx = await napi.contextCreate(admin, parentParams);
       const otherId = (otherCtx as { readonly contextId: string }).contextId;
       const other = Context._fromHandle(scpInstance, otherCtx, admin.did);
@@ -1783,9 +1801,10 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         childProposal([parentId, otherId]),
         admin.did,
       );
+      const sent: string = first.childParams.toHex();
       const second = await scpInstance.contextGovernanceCoProposeChild(
         other,
-        first.childParams,
+        ChildParams.fromHex(sent),
         admin.did,
       );
       expect(second.matchHash).toBe(first.matchHash);
@@ -1796,7 +1815,18 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         Bun.inspect(first),
         first.response,
       ]) {
-        expect(printed).not.toContain(first.childParams.hex);
+        expect(printed).not.toContain(sent);
+      }
+      for (const malformed of [sent.toUpperCase(), `${sent}0`, "", "not hex"]) {
+        let thrown: unknown;
+        try {
+          ChildParams.fromHex(malformed);
+        } catch (err) {
+          thrown = err;
+        }
+        expect(thrown).toBeInstanceOf(ValidationError);
+        expect((thrown as ValidationError).code).toBe("SCP-CTX-2040");
+        expect(String(thrown)).not.toContain(sent);
       }
 
       // The generic propose proposes no child, the valid bytes of one
@@ -1804,7 +1834,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       const generic = await refusal(
         scpInstance.contextGovernancePropose(
           context,
-          JSON.stringify({ CreateChildContext: { child_params: first.childParams.hex } }),
+          JSON.stringify({ CreateChildContext: { child_params: sent } }),
           admin.did,
         ),
       );

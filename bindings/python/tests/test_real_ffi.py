@@ -43,7 +43,7 @@ from scp_sdk.errors import (
     UcanPermissionError,
     ValidationError,
 )
-from scp_sdk.governance import ChildContextOperator, ChildContextProposal
+from scp_sdk.governance import ChildContextOperator, ChildContextProposal, ChildParams
 from scp_sdk.outlets import OutletRegistrationPolicy
 from tests.harness_custody import (
     create_in_memory_identity,
@@ -1599,10 +1599,11 @@ class TestTrust:
         0 fails §5.9.1 check 3 (``SCP-CTX-2048``). The bridge's co-propose
         refuses text that is not hexadecimal (``SCP-CTX-2040``) and bytes that
         fail check 3 (``SCP-CTX-2048``). A second parent re-proposes the
-        ``ChildParams`` the first parent's response carried and gets the same
-        ``match_hash``. The generic propose refuses a ``CreateChildContext``
-        in any form (``SCP-CTX-2040``), and the co-propose call refuses a
-        ``str`` where it wants ``ChildParams``.
+        child from the hexadecimal the first parent's proposer sent, through
+        ``ChildParams.from_hex``, and gets the same ``match_hash``. The
+        generic propose refuses a ``CreateChildContext`` in any form
+        (``SCP-CTX-2040``), and the co-propose call refuses a ``str`` where
+        it wants ``ChildParams``.
         """
         admin = await create_in_memory_identity(scp)
 
@@ -1657,16 +1658,19 @@ class TestTrust:
         first = await scp.governance_propose_child(
             context, admin.did, _child_proposal([context_id, other_id])
         )
-        second = await scp.governance_co_propose_child(other, admin.did, first.child_params)
+        # The second parent's proposer starts from the serialized form the
+        # first parent's proposer sent, and rebuilds the ChildParams from it.
+        sent = first.child_params.to_hex()
+        second = await scp.governance_co_propose_child(other, admin.did, ChildParams.from_hex(sent))
         assert second.match_hash == first.match_hash
         assert second.child_params == first.child_params
         for printed in (repr(first), str(first.child_params), first.response):
-            assert first.child_params.hex not in printed
+            assert sent not in printed
 
         # The generic propose proposes no child, the valid bytes of one
         # included.
         for action in (
-            {"CreateChildContext": {"child_params": first.child_params.hex}},
+            {"CreateChildContext": {"child_params": sent}},
             {"CreateChildContext": {"match_hash": "00" * 32}},
         ):
             with pytest.raises(ContextError) as generic:

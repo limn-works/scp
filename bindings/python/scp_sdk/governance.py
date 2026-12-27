@@ -23,7 +23,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from scp_sdk.errors import UnknownGovernanceOutcomeError
+from scp_sdk.errors import UnknownGovernanceOutcomeError, ValidationError
 
 
 def _unknown(kind: str, raw: str, known: type[enum.Enum]) -> UnknownGovernanceOutcomeError:
@@ -263,19 +263,22 @@ class ChildContextProposal:
 #: The text every printed form of a key-bearing value shows.
 _REDACTED = "<redacted>"
 
-#: The token only this module holds, so only it builds a :class:`ChildParams`.
+#: The token only this module holds, so a :class:`ChildParams` is built only
+#: through :meth:`ChildParams.from_hex`.
 _CHILD_PARAMS_MINT = object()
 
 
 class ChildParams:
-    """A child's ``child_params`` (spec 05 §5.13.3), opaque.
+    """A child's ``child_params`` (spec 05 §5.13.3).
 
-    Only a child proposal's response produces one, and
+    A child proposal's response produces one, and so does :meth:`from_hex` on
+    the hexadecimal another parent's proposer sent;
     :meth:`scp_sdk.SCP.governance_co_propose_child` takes it. The bytes hold
     the child's ``context_metadata_key``, so its ``repr`` and ``str`` are
-    redacted; read the lowercase hexadecimal through :attr:`hex` only to hand
-    it to another parent's proposer (§5.13.3 step 1). A ``match_hash`` string
-    is not a ``ChildParams``, so passing one where a co-propose wants it fails
+    redacted; :meth:`to_hex` returns the serialized form, the lowercase
+    hexadecimal one parent's proposer sends another's inside an MLS-encrypted
+    context both are members of (§5.13.3 step 1). A ``match_hash`` string is
+    not a ``ChildParams``, so passing one where a co-propose wants it fails
     the type check.
     """
 
@@ -283,13 +286,29 @@ class ChildParams:
 
     def __init__(self, hex_text: str, *, _mint: object) -> None:
         if _mint is not _CHILD_PARAMS_MINT:
-            msg = "ChildParams comes only from a child proposal's response"
+            msg = "ChildParams is built with ChildParams.from_hex()"
             raise TypeError(msg)
         self._hex = hex_text
 
-    @property
-    def hex(self) -> str:
-        """The ``child_params`` bytes in lowercase hexadecimal; they hold a key."""
+    @classmethod
+    def from_hex(cls, hex_text: str) -> ChildParams:
+        """The ``ChildParams`` whose serialized form is ``hex_text``.
+
+        ``hex_text`` is the lowercase hexadecimal another parent's proposer
+        sent; the co-propose call's bridge checks the bytes themselves.
+
+        Raises:
+            ValidationError: ``hex_text`` is not lowercase hexadecimal of a
+                whole number of bytes (``SCP-CTX-2040``, the code the bridge
+                gives that text). The error does not carry ``hex_text``.
+        """
+        if not isinstance(hex_text, str) or _LOWER_HEX.fullmatch(hex_text) is None:
+            msg = "ChildParams.from_hex() takes the lowercase hexadecimal of child_params"
+            raise ValidationError(msg, "SCP-CTX-2040")
+        return cls(hex_text, _mint=_CHILD_PARAMS_MINT)
+
+    def to_hex(self) -> str:
+        """The serialized form: ``child_params`` in lowercase hexadecimal; it holds a key."""
         return self._hex
 
     def __eq__(self, other: object) -> bool:
@@ -337,8 +356,7 @@ def _check_child_proposal_response(raw: Any) -> ChildProposalResponse:
     Takes ``child_params`` out of ``raw``, checks the rest with
     :func:`check_proposal_response`, then reads ``proposal_id``,
     ``child_params`` and ``match_hash``. Only the two child calls of
-    :class:`scp_sdk.SCP` call it, so only a child proposal's response
-    produces a :class:`ChildParams`. No error it raises carries the
+    :class:`scp_sdk.SCP` call it. No error it raises carries the
     ``child_params`` bytes.
 
     Raises:
@@ -369,9 +387,7 @@ def _check_child_proposal_response(raw: Any) -> ChildProposalResponse:
         return value
 
     proposal_id = hex_member("proposal_id", body.get("proposal_id"))
-    child_params = ChildParams(
-        hex_member("child_params", child_params_hex), _mint=_CHILD_PARAMS_MINT
-    )
+    child_params = ChildParams.from_hex(hex_member("child_params", child_params_hex))
     match_hash = hex_member("match_hash", body.get("match_hash"))
     if len(match_hash) != 64:
         raise UnknownGovernanceOutcomeError(

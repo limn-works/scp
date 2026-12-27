@@ -20,27 +20,53 @@ import uniffi.scp.ScpException
 /** The text every printed form of a key-bearing value shows. */
 private const val REDACTED = "<redacted>"
 
+/** The code [ChildParams.fromHex] gives text the bridge's co-propose refuses as not lowercase hexadecimal. */
+private const val MALFORMED_CHILD_PARAMS_CODE = "SCP-CTX-2040"
+
 /**
- * A child's `child_params` (spec 05 §5.13.3), opaque: only a child proposal's
- * response produces one, and [SCP.governanceCoProposeChild] takes it.
+ * A child's `child_params` (spec 05 §5.13.3). A child proposal's response
+ * produces one, and so does [fromHex] on the hexadecimal another parent's
+ * proposer sent; [SCP.governanceCoProposeChild] takes it.
  *
  * The bytes hold the child's `context_metadata_key`, so [toString] is
- * redacted; read the lowercase hexadecimal through [hex] only to hand it to
- * another parent's proposer (§5.13.3 step 1). A `matchHash` string is not a
+ * redacted; [toHex] returns the serialized form, the lowercase hexadecimal
+ * one parent's proposer sends another's inside an MLS-encrypted context both
+ * are members of (§5.13.3 step 1). A `matchHash` string is not a
  * `ChildParams`, so passing one where a co-propose wants it does not compile.
- *
- * @property hex The `child_params` bytes in lowercase hexadecimal; they hold a
- *   key.
  */
-class ChildParams internal constructor(
-    val hex: String,
+class ChildParams private constructor(
+    private val hex: String,
 ) {
+    /** The serialized form: the `child_params` bytes in lowercase hexadecimal; they hold a key. */
+    fun toHex(): String = hex
+
     override fun equals(other: Any?): Boolean = other is ChildParams && other.hex == hex
 
     override fun hashCode(): Int = hex.hashCode()
 
     /** Redacted: the bytes hold a key. */
     override fun toString(): String = "ChildParams($REDACTED)"
+
+    companion object {
+        /**
+         * The [ChildParams] whose serialized form is [hex], the lowercase
+         * hexadecimal another parent's proposer sent. The co-propose call's
+         * bridge checks the bytes themselves.
+         *
+         * @throws ScpException.Validation with `SCP-CTX-2040` when [hex] is not
+         *   lowercase hexadecimal of a whole number of bytes, the code the
+         *   bridge gives that text. The error does not carry [hex].
+         */
+        fun fromHex(hex: String): ChildParams {
+            if (!LOWER_HEX.matches(hex)) {
+                throw ScpException.Validation(
+                    msg = "ChildParams.fromHex() takes the lowercase hexadecimal of child_params",
+                    code = MALFORMED_CHILD_PARAMS_CODE,
+                )
+            }
+            return ChildParams(hex)
+        }
+    }
 }
 
 /**
@@ -80,9 +106,8 @@ private fun unreadableChildResponse(why: String): ScpException =
 /**
  * Reads a child proposal's response: takes `child_params` out of it, checks
  * the rest as [checkProposalResponse] does, and reads `proposal_id`,
- * `child_params` and `match_hash`. Only the two child calls of [SCP] call it,
- * so only a child proposal's response produces a [ChildParams]; no error it
- * throws carries the `child_params` bytes.
+ * `child_params` and `match_hash`. Only the two child calls of [SCP] call it;
+ * no error it throws carries the `child_params` bytes.
  *
  * @throws ScpException.Context with code `SCP-GOV-11040` when [raw] is not a
  *   JSON object, [checkProposalResponse] refuses it, or `proposal_id`,
@@ -110,7 +135,7 @@ internal fun checkChildProposalResponse(raw: String): ChildProposalResponse {
             ?: throw unreadableChildResponse("carries no lowercase hexadecimal $name")
 
     val proposalId = hexMember("proposal_id", rest["proposal_id"])
-    val childParams = ChildParams(hexMember("child_params", body["child_params"]))
+    val childParams = ChildParams.fromHex(hexMember("child_params", body["child_params"]))
     val matchHash = hexMember("match_hash", rest["match_hash"])
     if (matchHash.length != MATCH_HASH_HEX_LENGTH) {
         throw unreadableChildResponse("carries a match_hash that is not 32 bytes")

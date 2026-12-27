@@ -870,35 +870,47 @@ export interface ChildContextProposal {
 /** The text every printed or serialized form of a key-bearing value shows. */
 const REDACTED = "<redacted>";
 
-/** The token only this module holds, so only it builds a {@link ChildParams}. */
-const CHILD_PARAMS_MINT: unique symbol = Symbol("ChildParams");
+const LOWER_HEX = /^(?:[0-9a-f]{2})+$/;
 
 /**
- * A child's `child_params` (spec 05 §5.13.3), opaque: only a child proposal's
- * response produces one, and {@link SCP.contextGovernanceCoProposeChild} takes
- * it. The bytes hold the child's `context_metadata_key`, so its text,
- * `JSON.stringify` and inspected forms are redacted; read the lowercase
- * hexadecimal through {@link ChildParams.hex} only to hand it to another
- * parent's proposer (§5.13.3 step 1). A `matchHash` string is not a
- * `ChildParams`, so passing one where a co-propose wants it does not
- * type-check.
+ * A child's `child_params` (spec 05 §5.13.3). A child proposal's response
+ * produces one, and so does {@link ChildParams.fromHex} on the hexadecimal
+ * another parent's proposer sent; {@link SCP.contextGovernanceCoProposeChild}
+ * takes it. The bytes hold the child's `context_metadata_key`, so its text,
+ * `JSON.stringify` and inspected forms are redacted; {@link ChildParams.toHex}
+ * returns the serialized form, the lowercase hexadecimal one parent's proposer
+ * sends another's inside an MLS-encrypted context both are members of
+ * (§5.13.3 step 1). A `matchHash` string is not a `ChildParams`, so passing
+ * one where a co-propose wants it does not type-check.
  */
 export class ChildParams {
   readonly #hex: string;
 
-  /** @internal Called only by {@link checkChildProposalResponse}. */
-  constructor(mint: typeof CHILD_PARAMS_MINT, hex: string) {
-    if (mint !== CHILD_PARAMS_MINT) {
-      throw new ValidationError(
-        "ChildParams comes only from a child proposal's response",
-        "SCP-CTX-2040",
-      );
-    }
+  private constructor(hex: string) {
     this.#hex = hex;
   }
 
-  /** The `child_params` bytes in lowercase hexadecimal; they hold a key. */
-  get hex(): string {
+  /**
+   * The `ChildParams` whose serialized form is `hex`, the lowercase
+   * hexadecimal another parent's proposer sent. The co-propose call's bridge
+   * checks the bytes themselves.
+   *
+   * @throws ValidationError `SCP-CTX-2040` when `hex` is not lowercase
+   *   hexadecimal of a whole number of bytes, the code the bridge gives that
+   *   text. The error does not carry `hex`.
+   */
+  static fromHex(hex: string): ChildParams {
+    if (typeof hex !== "string" || !LOWER_HEX.test(hex)) {
+      throw new ValidationError(
+        "ChildParams.fromHex() takes the lowercase hexadecimal of child_params",
+        "SCP-CTX-2040",
+      );
+    }
+    return new ChildParams(hex);
+  }
+
+  /** The serialized form: the `child_params` bytes in lowercase hexadecimal; they hold a key. */
+  toHex(): string {
     return this.#hex;
   }
 
@@ -945,16 +957,13 @@ export interface ChildProposalResponse {
   readonly response: string;
 }
 
-const LOWER_HEX = /^(?:[0-9a-f]{2})+$/;
-
 /**
  * Reads a child proposal's response: takes `child_params` out of it, checks
  * the rest as {@link checkProposalResponse} does, and reads `proposal_id`,
  * `child_params` and `match_hash`. No error this function throws carries the
  * `child_params` bytes.
  *
- * @internal Only the two child calls of {@link SCP} call it, so only a child
- *   proposal's response produces a {@link ChildParams}.
+ * @internal Only the two child calls of {@link SCP} call it.
  * @throws {UnknownGovernanceOutcomeError} `SCP-GOV-11040` when `raw` is not a
  *   JSON object, {@link checkProposalResponse} refuses it, or `proposal_id`,
  *   `child_params` or `match_hash` is absent or not lowercase hexadecimal, or
@@ -986,7 +995,7 @@ export function checkChildProposalResponse(raw: string): ChildProposalResponse {
     return value;
   };
   const proposalId = hexField("proposal_id", rest.proposal_id);
-  const childParams = new ChildParams(CHILD_PARAMS_MINT, hexField("child_params", childParamsHex));
+  const childParams = ChildParams.fromHex(hexField("child_params", childParamsHex));
   const matchHash = hexField("match_hash", rest.match_hash);
   if (matchHash.length !== 64) {
     throw new UnknownGovernanceOutcomeError(
