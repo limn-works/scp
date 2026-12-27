@@ -1817,6 +1817,7 @@ mod tests {
             approvals: vec![],
             rejections: vec![],
             created_at_epoch: Some(0),
+            child_params: None,
         };
 
         // ONE base snapshot — production signs a single snapshot value, so the

@@ -1272,8 +1272,10 @@ pub struct ProposeGovernanceActionPayload {
     pub context_id: String,
     /// Proposer DID.
     pub proposer_did: scp_did::DID,
-    /// Typed governance action — one of the 28 variants from ADR-031.
-    pub action: scp_protocol::context::governance::GovernanceAction,
+    /// The proposed action and, for a `CreateChildContext`, the
+    /// `child_params` its `match_hash` hashes (`05-contexts.md` §5.9.1
+    /// item 7).
+    pub input: scp_protocol::context::governance::ProposalInput,
     /// The proposer's signer (ADR-049 Decision 7a). The handler signs the
     /// proposer's approval digest through it once the prechecks pass; the
     /// command carries no key material.

@@ -189,7 +189,7 @@ fn all_governance_actions_for_test() -> Vec<GovernanceAction> {
         },
         GovernanceAction::TransferAdmin { new_admin: bob() },
         GovernanceAction::CreateChildContext {
-            params: Box::new(ContextParams::for_test()),
+            match_hash: [0x5c; 32],
         },
         GovernanceAction::RevokeAccess {
             did: bob(),

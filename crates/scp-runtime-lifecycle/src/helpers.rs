@@ -5726,7 +5726,8 @@ mod restore_reconcile_tests {
             .propose_governance_action_checked(
                 ctx_id,
                 &outsider,
-                modify(Some(policy)),
+                scp_protocol::context::governance::ProposalInput::from_action(modify(Some(policy)))
+                    .expect("not a CreateChildContext"),
                 &scp_runtime_core::context::actor::signer::CommandSigner::local_ed25519(
                     outsider_key.clone(),
                 ),
@@ -5744,10 +5745,13 @@ mod restore_reconcile_tests {
             .propose_governance_action_checked(
                 ctx_id,
                 &admin,
-                modify(Some(PseudonymRotationPolicy {
-                    interval_secs: None,
-                    on_membership_change: false,
-                })),
+                scp_protocol::context::governance::ProposalInput::from_action(modify(Some(
+                    PseudonymRotationPolicy {
+                        interval_secs: None,
+                        on_membership_change: false,
+                    },
+                )))
+                .expect("not a CreateChildContext"),
                 &scp_runtime_core::context::actor::signer::CommandSigner::local_ed25519(
                     admin_key.clone(),
                 ),
@@ -5765,7 +5769,8 @@ mod restore_reconcile_tests {
             .propose_governance_action_checked(
                 ctx_id,
                 &admin,
-                modify(Some(policy)),
+                scp_protocol::context::governance::ProposalInput::from_action(modify(Some(policy)))
+                    .expect("not a CreateChildContext"),
                 &scp_runtime_core::context::actor::signer::CommandSigner::local_ed25519(
                     admin_key.clone(),
                 ),
@@ -5889,10 +5894,13 @@ mod restore_reconcile_tests {
                 .propose_governance_action_checked(
                     ctx_id,
                     &admin,
-                    GovernanceAction::AddMember {
-                        did: bob.clone(),
-                        role: "member".to_owned(),
-                    },
+                    scp_protocol::context::governance::ProposalInput::from_action(
+                        GovernanceAction::AddMember {
+                            did: bob.clone(),
+                            role: "member".to_owned(),
+                        },
+                    )
+                    .expect("not a CreateChildContext"),
                     &scp_runtime_core::context::actor::signer::CommandSigner::local_ed25519(
                         admin_key.clone(),
                     ),
@@ -5911,12 +5919,15 @@ mod restore_reconcile_tests {
                 .propose_governance_action_checked(
                     ctx_id,
                     &admin,
-                    GovernanceAction::ModifyPseudonymRotationPolicy {
-                        new_policy: Some(scp_protocol::context::PseudonymRotationPolicy {
-                            interval_secs: None,
-                            on_membership_change: true,
-                        }),
-                    },
+                    scp_protocol::context::governance::ProposalInput::from_action(
+                        GovernanceAction::ModifyPseudonymRotationPolicy {
+                            new_policy: Some(scp_protocol::context::PseudonymRotationPolicy {
+                                interval_secs: None,
+                                on_membership_change: true,
+                            }),
+                        },
+                    )
+                    .expect("not a CreateChildContext"),
                     &scp_runtime_core::context::actor::signer::CommandSigner::local_ed25519(
                         admin_key.clone(),
                     ),
@@ -5940,10 +5951,13 @@ mod restore_reconcile_tests {
                     .propose_governance_action_checked(
                         ctx_id,
                         &admin,
-                        GovernanceAction::RemoveMember {
-                            did: bob.clone(),
-                            reason: None,
-                        },
+                        scp_protocol::context::governance::ProposalInput::from_action(
+                            GovernanceAction::RemoveMember {
+                                did: bob.clone(),
+                                reason: None,
+                            },
+                        )
+                        .expect("not a CreateChildContext"),
                         &scp_runtime_core::context::actor::signer::CommandSigner::local_ed25519(
                             admin_key.clone(),
                         ),

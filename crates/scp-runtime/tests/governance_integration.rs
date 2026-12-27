@@ -386,7 +386,8 @@ async fn ac2_single_admin_checked_returns_execution_result() {
         .propose_governance_action_checked(
             ctx_id,
             &alice(),
-            action,
+            scp_protocol::context::governance::ProposalInput::from_action(action)
+                .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk.clone()),
         )
         .await
@@ -872,33 +873,28 @@ async fn governance_out_of_ceiling_create_child_context_rejected_native() {
         .await
         .unwrap();
 
-    // Built via serde to mirror the convergence KAT fixture exactly.
-    let action: GovernanceAction = serde_json::from_value(serde_json::json!({
-        "CreateChildContext": {"params": {
-            "mode": "Encrypted", "ceiling": [], "ceiling_policy": "Immutable",
-            "promotion_policy": "NoPromotion", "roles": [], "outlets": [],
-            "ttl": null, "memory_scope": "Ephemeral", "governance": {"SingleAdmin": {"admin_did": "did:dht:z6MkAlice"}},
-            "outlet_registration_policy": {"rules": []}, "extensions": [],
-            "stream_seal_idle_secs": 45, "stream_max_duration_secs": 900, "epoch_retention": 8,
-            "context_metadata_key": "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c",
-            "predecessor_root": null, "parents": [],
-            "template_id": null
-        }}
-    }))
-    .expect("CreateChildContext action deserializes");
-
+    // The child lists this context and passes the propose-time params check,
+    // so only the `ChildContextCreate` ceiling gate refuses it.
+    let child = scp_protocol::context::ChildParams::for_test_child_of(
+        ctx_id,
+        vec![Capability::new("messages:read").expect("known capability")],
+    )
+    .expect("child params");
     let sk_alice = signing_key_for_did(&alice());
     let result = manager
-        .propose_governance_action(
+        .propose_governance_action_checked(
             ctx_id,
             &alice(),
-            action,
+            scp_protocol::context::governance::ProposalInput::create_child_context(child),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await;
     assert!(
-        result.is_err(),
-        "an out-of-ceiling CreateChildContext (context:child:create not in ceiling) MUST be \
+        matches!(
+            result,
+            Err(scp_protocol::context::ContextError::PermissionDenied(_))
+        ),
+        "{result:?}: an out-of-ceiling CreateChildContext (context:child:create not in ceiling) MUST be \
          rejected by native — the convergent reject all honest members must produce (§9.9.3; ADR-031 §8)"
     );
 
@@ -916,6 +912,66 @@ async fn governance_out_of_ceiling_create_child_context_rejected_native() {
         "a rejected out-of-ceiling CreateChildContext MUST mint ZERO GovernanceActionExecuted \
          leaves on native"
     );
+}
+
+// =========================================================================
+// Spec 05 §5.13.2 item 2 (a): a checked propose of a child creation input
+// reaches `execute_create_child_context` through the governance handler and
+// the top-level dispatcher, which hands it the proposal's `child_params`.
+// =========================================================================
+#[tokio::test]
+async fn create_child_context_executes_through_the_supervisor() {
+    let manager = new_manager_with_real_event_log();
+    let ctx_id = "ctx-single-admin-child-executes";
+    let ceiling = vec![
+        Capability::new("messages:read").expect("known capability"),
+        Capability::new("governance:propose").expect("known capability"),
+        Capability::new("governance:vote").expect("known capability"),
+        Capability::ChildContextCreate,
+    ];
+    let params = ContextParams {
+        ceiling,
+        governance: GovernanceModelConfig::SingleAdmin { admin_did: alice() },
+        ..ContextParams::for_test_by(&alice())
+    };
+    manager
+        .create_context(ctx_id.into(), params, alice(), None, Vec::new())
+        .await
+        .unwrap();
+    let child = scp_protocol::context::ChildParams::for_test_child_of(
+        ctx_id,
+        vec![Capability::new("messages:read").expect("known capability")],
+    )
+    .expect("child params");
+    let outcome = manager
+        .propose_governance_action_checked(
+            ctx_id,
+            &alice(),
+            scp_protocol::context::governance::ProposalInput::create_child_context(child.clone()),
+            &scp_runtime_core::context::actor::CommandSigner::local_ed25519(signing_key_for_did(
+                &alice(),
+            )),
+        )
+        .await
+        .expect("the child creation executes");
+    assert_eq!(outcome.proposal.child_params, Some(child));
+    assert!(
+        matches!(
+            outcome.execution_result,
+            Some(scp_runtime_core::context::state::GovernanceActionResult::ChildContextCreated)
+        ),
+        "{:?}",
+        outcome.execution_result
+    );
+    let entries = manager
+        .event_log_entries(&scp_protocol::context::context_id_bytes(ctx_id))
+        .unwrap()
+        .expect("event log must exist for an active context");
+    let created = entries
+        .iter()
+        .filter(|e| e.event_type == scp_event_log::EventType::ChildContextCreated)
+        .count();
+    assert_eq!(created, 1, "one ChildContextCreated leaf");
 }
 
 // =========================================================================
@@ -1438,7 +1494,10 @@ async fn ac9_checked_propose_requires_capability() {
         .propose_governance_action_checked(
             ctx_id,
             &alice(),
-            GovernanceAction::CloseContext { reason: None },
+            scp_protocol::context::governance::ProposalInput::from_action(
+                GovernanceAction::CloseContext { reason: None },
+            )
+            .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await;
@@ -6037,7 +6096,13 @@ impl EveryMember {
         action: GovernanceAction,
     ) -> Result<scp_protocol::context::governance::GovernanceProposal, ContextError> {
         self.sup
-            .propose_governance_action_checked(ctx_id, proposer, action, &signer(proposer))
+            .propose_governance_action_checked(
+                ctx_id,
+                proposer,
+                scp_protocol::context::governance::ProposalInput::from_action(action)
+                    .expect("not a CreateChildContext"),
+                &signer(proposer),
+            )
             .await
             .map(|outcome| outcome.proposal)
     }

@@ -2720,6 +2720,10 @@ export class SCP {
   /**
    * Proposes a governance action.
    *
+   * @param actionJson A `GovernanceAction`'s JSON, or for a child context
+   *   `{"CreateChildContext": {params, creator, operator_threshold, operators,
+   *   leaf_operator}}`, the child's parameters and founding operators, from
+   *   which the core derives the action's `match_hash` (spec 05 §5.9.1 item 7).
    * @returns The bridge's JSON `{proposal_id, status, reason?, rejector?,
    *   execution_result}` after {@link checkProposalResponse} checks every name
    *   in it. `execution_result` names the action a `single_admin` context

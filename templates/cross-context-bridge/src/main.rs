@@ -51,8 +51,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use scp_core::context::actor::CommandSigner;
 use scp_core::context::builder::{ContextEventLogProvider, ContextTransportProvider};
-use scp_core::context::governance::GovernanceAction;
-use scp_core::context::governance::GovernanceModelConfig;
+use scp_core::context::governance::{GovernanceAction, GovernanceError, GovernanceModelConfig, ProposalInput};
 use scp_core::context::outlets::interface::OutletInterface;
 use scp_core::context::outlets::{OutletKind, OutletRegistrationTerms, OutletSchema};
 use scp_core::context::persistence::ContextPersistence;
@@ -136,6 +135,11 @@ enum BridgeError {
     Pseudonym(PlatformError),
     /// A context could not be created.
     CreateContext(ContextCreationError),
+    /// A governance action could not become a proposal input.
+    Input {
+        action: &'static str,
+        error: GovernanceError,
+    },
     /// A governance action was refused.
     Governance {
         action: &'static str,
@@ -181,6 +185,7 @@ impl fmt::Display for BridgeError {
             Self::Signer(e) => write!(f, "the #active key cannot sign: {e}"),
             Self::Pseudonym(e) => write!(f, "deriving the routing pseudonym: {e}"),
             Self::CreateContext(e) => write!(f, "creating a context: {e}"),
+            Self::Input { action, error } => write!(f, "{action}: {error}"),
             Self::Governance { action, error } => write!(f, "{action}: {error}"),
             Self::NotExecuted { action } => {
                 write!(f, "{action}: the proposal was not executed")
@@ -475,8 +480,12 @@ async fn govern(
     name: &'static str,
     action: GovernanceAction,
 ) -> Result<(), BridgeError> {
+    let input = ProposalInput::from_action(action).map_err(|error| BridgeError::Input {
+        action: name,
+        error,
+    })?;
     let outcome = supervisor
-        .propose_governance_action_checked(context.context_id(), operator, action, signer)
+        .propose_governance_action_checked(context.context_id(), operator, input, signer)
         .await
         .map_err(|error| BridgeError::Governance {
             action: name,

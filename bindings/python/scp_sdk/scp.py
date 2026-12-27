@@ -2359,6 +2359,12 @@ class SCP:
     async def governance_propose(self, handle: Context, identity_did: str, action_json: str) -> Any:
         """Delegate to ``_scp_core.SCP.governance_propose``.
 
+        ``action_json`` is a ``GovernanceAction``'s JSON, or for a child
+        context ``{"CreateChildContext": {params, creator, operator_threshold,
+        operators, leaf_operator}}``, the child's parameters and founding
+        operators, from which the core derives the action's ``match_hash``
+        (spec 05 §5.9.1 item 7).
+
         Returns the bridge's JSON ``{proposal_id, status, reason?, rejector?,
         execution_result}`` after
         :func:`~scp_sdk.governance.check_proposal_response` checks every name

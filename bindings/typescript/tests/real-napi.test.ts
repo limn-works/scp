@@ -49,6 +49,55 @@ const FIXTURES = "crates/scp-ffi/common/tests/fixtures";
 const OUTLET_POLICY_FIXTURE = "outlet_registration_policy.json";
 
 /**
+ * The child creation input `contextGovernancePropose` takes (spec 05 §5.9.1
+ * item 7): the child's parameters and its founding operator, from which the
+ * core derives the action's `match_hash`. The child's creator, admin and one
+ * operator is one `scp:` identifier, and its parents list `parentContextId`,
+ * as the parent checks before it executes (§5.13.2 item 2 (a)).
+ */
+function childCreationInput(parentContextId: string): Record<string, unknown> {
+  const childAdmin = "scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq";
+  return {
+    params: {
+      mode: "Encrypted",
+      // The governance arm refuses an empty ceiling, as creation does.
+      ceiling: ["MessagesRead"],
+      ceiling_policy: "Immutable",
+      promotion_policy: "NoPromotion",
+      roles: [],
+      outlets: [],
+      ttl: null,
+      memory_scope: "Ephemeral",
+      governance: { SingleAdmin: { admin_did: childAdmin } },
+      outlet_registration_policy: { rules: [] },
+      extensions: [],
+      stream_seal_idle_secs: 45,
+      stream_max_duration_secs: 900,
+      epoch_retention: 8,
+      context_metadata_key: "5c".repeat(32),
+      predecessor_root: null,
+      parents: [
+        {
+          config: {
+            can_close_child: false,
+            can_evict_members: false,
+            can_restrict_ceiling: false,
+            requires_approval_for: [],
+            on_sever: "PreserveMembership",
+          },
+          context_id: parentContextId,
+        },
+      ],
+      template_id: null,
+    },
+    creator: childAdmin,
+    operator_threshold: 1,
+    operators: [{ operator: childAdmin, role: "admin" }],
+    leaf_operator: childAdmin,
+  };
+}
+
+/**
  * Generates a DHKEM(P-256) wrapping keypair (32-byte secret scalar + 65-byte
  * uncompressed public point, spec §9.5) for broadcast key-distribution tests.
  * Uses WebCrypto ECDH P-256: the public key is exported raw (65 bytes) and the
@@ -1508,36 +1557,22 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       );
       // 3. CreateChildContext: a ChildContextCreated leaf actored by the admin →
       //    the admin's context_creation_count increments by one.
-      await napi.contextGovernancePropose(
-        ctx,
-        JSON.stringify({
-          CreateChildContext: {
-            params: {
-              mode: "Encrypted",
-              // The governance arm refuses an empty ceiling, as creation does.
-              ceiling: ["MessagesRead"],
-              ceiling_policy: "Immutable",
-              promotion_policy: "NoPromotion",
-              roles: [],
-              outlets: [],
-              ttl: null,
-              memory_scope: "Ephemeral",
-              // A core `ContextParams`: the child's admin is the creating admin.
-              governance: { SingleAdmin: { admin_did: admin.did } },
-              outlet_registration_policy: { rules: [] },
-              extensions: [],
-              stream_seal_idle_secs: 45,
-              stream_max_duration_secs: 900,
-              epoch_retention: 8,
-              context_metadata_key: "5c".repeat(32),
-              predecessor_root: null,
-              parents: [],
-              template_id: null,
-            },
-          },
-        }),
-        admin.did,
-      );
+      const child = JSON.parse(
+        await napi.contextGovernancePropose(
+          ctx,
+          JSON.stringify({ CreateChildContext: childCreationInput(realContextId) }),
+          admin.did,
+        ),
+      ) as { execution_result: unknown };
+      expect(child.execution_result).not.toBeNull();
+      // The action names no match_hash: a caller's is refused.
+      await expect(
+        napi.contextGovernancePropose(
+          ctx,
+          JSON.stringify({ CreateChildContext: { match_hash: "00".repeat(32) } }),
+          admin.did,
+        ),
+      ).rejects.toThrow();
 
       const adminRecord = await scpInstance.participationRecord(realContextId, admin.did);
       const memberRecord = await scpInstance.participationRecord(realContextId, member.did);
@@ -1627,32 +1662,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       );
       await napi.contextGovernancePropose(
         ctx,
-        JSON.stringify({
-          CreateChildContext: {
-            params: {
-              mode: "Encrypted",
-              // The governance arm refuses an empty ceiling, as creation does.
-              ceiling: ["MessagesRead"],
-              ceiling_policy: "Immutable",
-              promotion_policy: "NoPromotion",
-              roles: [],
-              outlets: [],
-              ttl: null,
-              memory_scope: "Ephemeral",
-              // A core `ContextParams`: the child's admin is the creating admin.
-              governance: { SingleAdmin: { admin_did: admin.did } },
-              outlet_registration_policy: { rules: [] },
-              extensions: [],
-              stream_seal_idle_secs: 45,
-              stream_max_duration_secs: 900,
-              epoch_retention: 8,
-              context_metadata_key: "5c".repeat(32),
-              predecessor_root: null,
-              parents: [],
-              template_id: null,
-            },
-          },
-        }),
+        JSON.stringify({ CreateChildContext: childCreationInput(realContextId) }),
         admin.did,
       );
       const afterSecs = Math.floor(Date.now() / 1000);

@@ -234,7 +234,8 @@ fn propose_and_approve_threshold<'a>(
             .propose_governance_action_checked(
                 ctx_id,
                 &alice(),
-                action,
+                scp_protocol::context::governance::ProposalInput::from_action(action)
+                    .expect("not a CreateChildContext"),
                 &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
             )
             .await

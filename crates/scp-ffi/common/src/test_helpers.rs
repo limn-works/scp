@@ -35,6 +35,7 @@ pub fn approved_proposal(
         }],
         rejections: Vec::new(),
         created_at_epoch: None,
+        child_params: None,
     }
 }
 

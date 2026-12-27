@@ -311,7 +311,7 @@ async fn handle_propose_governance_action_actor(
     let context_id = p.context_id.clone();
     let signer = p.signer;
     let proposer_did = p.proposer_did.clone();
-    let action = p.action;
+    let input = p.input;
     let key_package = p.key_package;
 
     // Actor-shape twin of the legacy unchecked
@@ -328,7 +328,7 @@ async fn handle_propose_governance_action_actor(
             deps,
             &p.context_id,
             &proposer_did,
-            action,
+            input,
             &signer,
             false,
             key_package.as_deref(),
@@ -370,7 +370,7 @@ async fn handle_propose_governance_action_checked_actor(
     let context_id = p.context_id.clone();
     let signer = p.signer;
     let proposer_did = p.proposer_did.clone();
-    let action = p.action;
+    let input = p.input;
     let key_package = p.key_package;
 
     let propose_fut = async move {
@@ -379,7 +379,7 @@ async fn handle_propose_governance_action_checked_actor(
             deps,
             &p.context_id,
             &proposer_did,
-            action,
+            input,
             &signer,
             key_package.as_deref(),
         ))

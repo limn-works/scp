@@ -503,7 +503,11 @@ public extension Context {
     /// the proposal enters `Pending` status and must accumulate votes.
     ///
     /// - Parameters:
-    ///   - actionJson: JSON-serialized ``GovernanceAction``.
+    ///   - actionJson: JSON-serialized ``GovernanceAction``, or for a child
+    ///     context `{"CreateChildContext": {params, creator,
+    ///     operator_threshold, operators, leaf_operator}}`, the child's
+    ///     parameters and founding operators, from which the core derives the
+    ///     action's `match_hash` (spec 05 §5.9.1 item 7).
     ///   - proposerDid: DID of the proposer.
     ///   - proposeFn: Bridge function override for testing.
     /// - Returns: JSON string with `proposal_id`, `status`, and `execution_result`.

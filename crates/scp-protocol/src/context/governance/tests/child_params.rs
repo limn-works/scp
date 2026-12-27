@@ -762,6 +762,17 @@ fn child_params_refuse_threshold_signer_not_voting_operator() -> TestResult {
     both_accept(&raw, "admin signer")
 }
 
+/// `for_test_child_of` lists its parent and holds its ceiling.
+#[test]
+fn child_params_for_test_child_of_lists_its_parent() -> TestResult {
+    let child = ChildParams::for_test_child_of("ctx-parent", vec![Capability::MessagesRead])?;
+    let params = child.c_child().params();
+    assert_eq!(params.parents.len(), 1);
+    assert_eq!(params.parents[0].context_id, "ctx-parent");
+    assert_eq!(params.ceiling, vec![Capability::MessagesRead]);
+    Ok(())
+}
+
 /// `for_test_of`'s operator is `ContextParams::TEST_ADMIN`, so its
 /// `c_child` of `for_test` passes check 3.
 #[test]

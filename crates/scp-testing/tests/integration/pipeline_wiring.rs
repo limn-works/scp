@@ -10167,6 +10167,57 @@ fn reached_only_by_tests<'a>(name: &str, others: impl Iterator<Item = &'a String
     true
 }
 
+/// Spec 05 §5.9.1 item 7, §5.13.2 item 2 (a): `dispatch_governance_action`,
+/// the dispatcher that holds the proposal, hands `execute_create_child_context`
+/// the proposal's `child_params`, and `execute_create_child_context` checks the
+/// child's ceiling with `.uncovered(` before it appends the
+/// `ChildContextCreated` leaf.
+#[test]
+fn dispatch_governance_action_hands_create_child_context_its_child_params() {
+    let dispatch: String = extract_fn_body(MANAGER_SRC, "dispatch_governance_action")
+        .expect("dispatch_governance_action not found")
+        .split_whitespace()
+        .collect();
+    let arm = dispatch
+        .find("GovernanceAction::CreateChildContext{match_hash}=>{execute_create_child_context(")
+        .expect("dispatch_governance_action must route CreateChildContext to its executor");
+    let rest = dispatch.get(arm..).unwrap_or_default();
+    let next_arm = rest
+        .get(1..)
+        .and_then(|r| r.find("GovernanceAction::"))
+        .unwrap_or(rest.len());
+    assert!(
+        rest.get(..next_arm)
+            .is_some_and(|call| call.contains("proposal.child_params.as_ref()")),
+        "the CreateChildContext arm must pass proposal.child_params"
+    );
+    let context: String = extract_fn_body(MANAGER_SRC, "dispatch_context_governance_action")
+        .expect("dispatch_context_governance_action not found")
+        .split_whitespace()
+        .collect();
+    assert!(
+        !context.contains("execute_create_child_context("),
+        "dispatch_context_governance_action holds no proposal and must not execute a child"
+    );
+    let execute: String = extract_fn_body(MANAGER_SRC, "execute_create_child_context")
+        .expect("execute_create_child_context not found")
+        .split_whitespace()
+        .collect();
+    let parents = execute
+        .find(".parents")
+        .expect("execute_create_child_context must read c_child's parents");
+    let uncovered = execute
+        .find(".uncovered(")
+        .expect("execute_create_child_context must check the child ceiling");
+    let append = execute
+        .find("append_context_event(")
+        .expect("execute_create_child_context must append its leaf");
+    assert!(
+        parents < uncovered && uncovered < append,
+        "the parents check, then the ceiling check, must come before the append"
+    );
+}
+
 /// Spec 07 §7.3.1.1 "The action, once"; ADR-031 acceptance criterion 7, as
 /// ADR-066 amends it: `execute_governance_action` checks the proposal's action
 /// bytes against its id (`ExecutedProposal::new`) before it records the replay

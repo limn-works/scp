@@ -10750,7 +10750,7 @@ impl Scp {
         &self,
         handle: Arc<ContextHandle>,
         proposer_did: String,
-        action: scp_core::context::governance::GovernanceAction,
+        action: scp_core::context::governance::ProposalInput,
     ) -> Result<scp_core::context::state::ProposalOutcome, ScpError> {
         let signer = resolve_uniffi_signer(&handle).await?;
         let bi = Arc::clone(&self.inner);
@@ -10760,7 +10760,7 @@ impl Scp {
             .spawn(async move {
                 // Defense-in-depth: validate user-controlled string fields at the
                 // FFI boundary before the action reaches the ContextManager.
-                scp_ffi_common::validate::validate_governance_action_strings(&action).map_err(
+                scp_ffi_common::validate::validate_proposal_input_strings(&action).map_err(
                     |e| ScpError::Validation {
                         msg: e.message,
                         code: codes::CTX_2041.to_owned(),
@@ -12559,8 +12559,13 @@ impl Scp {
             .core
             .check_handle(handle.instance_id())
             .map_err(ScpError::from)?;
-        let action: scp_core::context::governance::GovernanceAction =
-            serde_json::from_str(&action_json)?;
+        // The JSON form of a `GovernanceAction`, or of a child creation's
+        // parameters, from which the input derives `match_hash`.
+        let action = scp_core::context::governance::ProposalInput::from_json(&action_json)
+            .map_err(|e| ScpError::Validation {
+                msg: format!("invalid governance proposal input: {e}"),
+                code: codes::VALID_7006.to_owned(),
+            })?;
         let outcome = self
             .propose_governance_action(handle, proposer_did, action)
             .await?;
@@ -31276,6 +31281,35 @@ mod tests {
         }
         .into();
         assert_eq!(context_code_of(err), codes::CTX_2009);
+    }
+
+    /// Spec 05 §5.13.2 item 2 (a): a parent's refusals of a child creation
+    /// surface SCP-CTX-2010, 2047 and 2029, not the catch-all SCP-CTX-2001.
+    #[test]
+    fn child_creation_refusals_surface_their_codes() {
+        for (err, expected) in [
+            (
+                scp_core::context::ContextError::ChildParamsMissing {
+                    proposal_id: "07".repeat(32),
+                },
+                codes::CTX_2010,
+            ),
+            (
+                scp_core::context::ContextError::ChildParentNotListed {
+                    context_id: "ctx-parent".to_owned(),
+                },
+                codes::CTX_2047,
+            ),
+            (
+                scp_core::context::ContextError::ChildCeilingExceedsParent {
+                    capabilities: vec!["messages:write".to_owned()],
+                },
+                codes::CTX_2029,
+            ),
+        ] {
+            let err: ScpError = err.into();
+            assert_eq!(context_code_of(err), expected);
+        }
     }
 
     /// construction.md M2: a create that declared no usable ceiling surfaces

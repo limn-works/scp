@@ -1501,7 +1501,12 @@ class TestTrust:
             json.dumps({"RemoveMember": {"did": member.did, "reason": "participation-test"}}),
         )
         # 3. CreateChildContext: a ChildContextCreated leaf actored by the admin ->
-        #    the admin's context_creation_count increments by one.
+        #    the admin's context_creation_count increments by one. The input names
+        #    the child's parameters and its founding operator; the core derives
+        #    the action's match_hash from them (spec 05 §5.9.1 item 7). The child's
+        #    creator, admin and one operator is one scp: identifier, and its
+        #    parents list this context, as the parent checks before it executes.
+        child_admin = "scp:iqoocmyai5lj7z2gbm2iqifappoubkw5s72uhrnjtmaot5s5eoiq"
         child_params = {
             "mode": "Encrypted",
             # The governance arm refuses an empty ceiling, as creation does.
@@ -1512,8 +1517,7 @@ class TestTrust:
             "outlets": [],
             "ttl": None,
             "memory_scope": "Ephemeral",
-            # A core `ContextParams`: the child's admin is the creating admin.
-            "governance": {"SingleAdmin": {"admin_did": admin.did}},
+            "governance": {"SingleAdmin": {"admin_did": child_admin}},
             "outlet_registration_policy": {"rules": []},
             "extensions": [],
             "stream_seal_idle_secs": 45,
@@ -1521,14 +1525,42 @@ class TestTrust:
             "epoch_retention": 8,
             "context_metadata_key": "5c" * 32,
             "predecessor_root": None,
-            "parents": [],
+            "parents": [
+                {
+                    "config": {
+                        "can_close_child": False,
+                        "can_evict_members": False,
+                        "can_restrict_ceiling": False,
+                        "requires_approval_for": [],
+                        "on_sever": "PreserveMembership",
+                    },
+                    "context_id": context_id,
+                }
+            ],
             "template_id": None,
         }
-        scp._native.governance_propose(
-            handle,
-            admin.did,
-            json.dumps({"CreateChildContext": {"params": child_params}}),
+        child_input = {
+            "params": child_params,
+            "creator": child_admin,
+            "operator_threshold": 1,
+            "operators": [{"operator": child_admin, "role": "admin"}],
+            "leaf_operator": child_admin,
+        }
+        child = json.loads(
+            scp._native.governance_propose(
+                handle,
+                admin.did,
+                json.dumps({"CreateChildContext": child_input}),
+            )
         )
+        assert child["execution_result"] is not None
+        # The action names no match_hash: a caller's is refused.
+        with pytest.raises(ValueError, match="SCP-CTX-2040"):
+            scp._native.governance_propose(
+                handle,
+                admin.did,
+                json.dumps({"CreateChildContext": {"match_hash": "00" * 32}}),
+            )
         after_secs = int(time.time())
 
         admin_record = await participation_record(scp, context_id, admin.did)

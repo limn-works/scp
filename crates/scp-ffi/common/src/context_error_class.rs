@@ -90,6 +90,9 @@ pub fn classify_context_error(e: &ContextError) -> ContextErrorClass<'_> {
         ContextError::RoleStateRejected(_) => K::Context(codes::CTX_2145),
         ContextError::MajorityFloorNotMet { .. } => K::Context(codes::CTX_2146),
         ContextError::ProposalNotRecorded { .. } => K::Context(codes::CTX_2009),
+        ContextError::ChildParamsMissing { .. } => K::Context(codes::CTX_2010),
+        ContextError::ChildCeilingExceedsParent { .. } => K::Context(codes::CTX_2029),
+        ContextError::ChildParentNotListed { .. } => K::Context(codes::CTX_2047),
         ContextError::GenesisOutletsUnsupported { .. } => K::Context(codes::CTX_2148),
         ContextError::OutletRegistrationUnavailable => K::Outlet(codes::OUTLET_6036),
         ContextError::GenesisParamsRefused(_) => K::Context(codes::CTX_2149),
@@ -259,6 +262,32 @@ mod tests {
             classify_context_error(&unavailable),
             ContextErrorClass::Outlet(code) if code == codes::OUTLET_6036
         ));
+        for (child, expected) in [
+            (
+                ContextError::ChildParamsMissing {
+                    proposal_id: "07".repeat(32),
+                },
+                codes::CTX_2010,
+            ),
+            (
+                ContextError::ChildCeilingExceedsParent {
+                    capabilities: vec!["messages:write".to_owned()],
+                },
+                codes::CTX_2029,
+            ),
+            (
+                ContextError::ChildParentNotListed {
+                    context_id: "ctx-parent".to_owned(),
+                },
+                codes::CTX_2047,
+            ),
+        ] {
+            assert!(matches!(
+                classify_context_error(&child),
+                ContextErrorClass::Context(code) if code == expected
+            ));
+            assert!(has_dedicated_code(&child));
+        }
         let outlets = ContextError::GenesisOutletsUnsupported { count: 1 };
         assert!(matches!(
             classify_context_error(&outlets),

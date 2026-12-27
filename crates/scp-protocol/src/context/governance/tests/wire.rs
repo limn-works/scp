@@ -1042,7 +1042,9 @@ fn proposal_record_encode_refuses_match_hash_mismatch() -> TestResult {
 }
 
 /// Item 7 bytes that `ChildParams::decode` refuses fail the record with its
-/// error: a trailing byte, and a creator not listed among the operators.
+/// error (`05-contexts.md` §5.9.1 check 3): a trailing byte, a `c_child`
+/// that is not `c`'s one RFC 8785 form (§5.12.3.5), and a creator not listed
+/// among the operators (§5.16.6 check 3).
 #[test]
 fn proposal_record_rejects_child_params_that_fail_check_3() -> TestResult {
     let f = fx()?;
@@ -1053,8 +1055,21 @@ fn proposal_record_rejects_child_params_that_fail_check_3() -> TestResult {
     let mut stranger = good.as_bytes().to_vec();
     let creator_at = 4 + good.c_child().c().len();
     stranger[creator_at..creator_at + 32].copy_from_slice(f.new_member.as_bytes());
+    // A space after `c_child`'s opening brace, with its length prefix
+    // raised by one.
+    let c = good.c_child().c();
+    let mut spaced = u32::try_from(c.len() + 1)?.to_be_bytes().to_vec();
+    spaced.push(b'{');
+    spaced.push(b' ');
+    spaced.extend_from_slice(c.get(1..).ok_or("empty c")?);
+    spaced.extend_from_slice(good.as_bytes().get(4 + c.len()..).ok_or("short")?);
+    assert!(matches!(
+        ChildParams::decode(&spaced),
+        Err(crate::context::governance::child_params::ChildParamsError::Params(_))
+    ));
     for (bytes, case) in [
         (trailing, "trailing byte"),
+        (spaced, "non-canonical c_child"),
         (stranger, "creator not listed"),
     ] {
         let mut items = proposal_items(&record);

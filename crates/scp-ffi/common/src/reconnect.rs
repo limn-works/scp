@@ -1554,6 +1554,9 @@ pub const fn delivery_reached_verdict(error: &ContextError) -> bool {
         | ContextError::GovernanceModelForbidsAction { .. }
         | ContextError::MajorityFloorNotMet { .. }
         | ContextError::ProposalNotRecorded { .. }
+        | ContextError::ChildParamsMissing { .. }
+        | ContextError::ChildCeilingExceedsParent { .. }
+        | ContextError::ChildParentNotListed { .. }
         | ContextError::RoleStateRejected(_)
         | ContextError::CreationFailed(_)
         | ContextError::VersionIncompatible { .. }

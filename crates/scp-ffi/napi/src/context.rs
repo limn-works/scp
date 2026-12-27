@@ -14,7 +14,7 @@ use std::sync::Arc;
 use napi::Error as NapiError;
 use napi_derive::napi;
 use scp_clock::Clock;
-use scp_core::context::governance::GovernanceAction;
+use scp_core::context::governance::ProposalInput;
 use scp_core::context::state::GovernanceActionResult;
 use scp_core::context::{ContextHandle, ContextState};
 use scp_did::DID;
@@ -4075,13 +4075,15 @@ pub(crate) async fn context_governance_propose_on(
     proposer_did: String,
 ) -> napi::Result<String> {
     crate::napi_check_handle!(&bi.core, handle);
-    let action: GovernanceAction = serde_json::from_str(&action_json).map_err(|e| {
+    // The JSON form of a `GovernanceAction`, or of a child creation's
+    // parameters, from which the input derives `match_hash`.
+    let input = ProposalInput::from_json(&action_json).map_err(|e| {
         NapiError::from(ScpNapiError::Validation {
-            message: format!("invalid governance action JSON: {e}"),
+            message: format!("invalid governance proposal input: {e}"),
             code: codes::CTX_2040.to_owned(),
         })
     })?;
-    let outcome = propose_governance_action_on(bi, handle, action, proposer_did).await?;
+    let outcome = propose_governance_action_on(bi, handle, input, proposer_did).await?;
     Ok(
         scp_ffi_common::governance_result::governance_propose_response(
             &outcome.proposal.proposal_id,
@@ -4097,12 +4099,12 @@ pub(crate) async fn context_governance_propose_on(
 async fn propose_governance_action_on(
     bi: &NapiBridgeInstance,
     handle: &NapiContextHandle,
-    action: GovernanceAction,
+    input: ProposalInput,
     proposer_did: String,
 ) -> napi::Result<scp_core::context::state::ProposalOutcome> {
     // Defense-in-depth: validate user-controlled string fields at the FFI
     // boundary before the action reaches the ContextManager (#1601).
-    scp_ffi_common::validate::validate_governance_action_strings(&action).map_err(|e| {
+    scp_ffi_common::validate::validate_proposal_input_strings(&input).map_err(|e| {
         NapiError::from(ScpNapiError::Validation {
             message: e.message,
             code: codes::CTX_2040.to_owned(),
@@ -4126,7 +4128,7 @@ async fn propose_governance_action_on(
         payload: Box::new(ProposeGovernanceActionPayload {
             context_id: context_id.clone(),
             proposer_did: did,
-            action,
+            input,
             signer,
             // The generic FFI governance path never carries an invitee
             // KeyPackage (that rides only Supervisor::invite_member).

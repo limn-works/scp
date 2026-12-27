@@ -19,20 +19,21 @@
 
 use scp_clock::Clock;
 use scp_did::DID;
+use scp_protocol::context::ChildParams;
 use scp_protocol::context::broadcast::AuthorKeyRotation;
 use scp_protocol::context::governance::mls_integration::{
     MlsImpact, classify_action, generate_mls_operations,
 };
 use scp_protocol::context::governance::{
     AccessScope, ApprovalEligibility, GovernanceAction, GovernanceContext, GovernanceEngine as _,
-    GovernanceEvent, GovernanceProposal, ProposalId, ProposalStatus, ProposeIntent, PruningPolicy,
-    VoteIntent, VoteType, signed_vote,
+    GovernanceEvent, GovernanceProposal, ProposalId, ProposalInput, ProposalStatus, ProposeIntent,
+    PruningPolicy, VoteIntent, VoteType, signed_vote,
 };
 use scp_protocol::context::membership::ContextEvent;
 use scp_protocol::context::outlets::interface::OutletInterface;
 use scp_protocol::context::params::OutletRegistrationTerms;
 use scp_protocol::context::roles::{self, Capability};
-use scp_protocol::context::{ContextError, ContextParams, ContextState};
+use scp_protocol::context::{ContextError, ContextState};
 use scp_protocol::economy::types::EconomicPolicy;
 use scp_runtime_core::context::actor::class_s::CommitBroadcastBorrows;
 use scp_runtime_core::context::shared::governance::conflicting_approved;
@@ -1990,15 +1991,31 @@ pub async fn execute_transfer_admin(
 // execute_create_child_context (per-action leaf helper)
 // ---------------------------------------------------------------------------
 
+/// Executes an approved `CreateChildContext` (`05-contexts.md` §5.13.2
+/// item 2 (a)): the parent checks the child its proposal carries before it
+/// records anything.
+///
+/// # Errors
+///
+/// In order: the error of [`require_active`];
+/// [`ContextError::PermissionDenied`] when this context's ceiling lacks
+/// `ChildContextCreate`; [`ContextError::ChildParamsMissing`] when the
+/// proposal carries no `child_params` or ones whose `match_hash` is not the
+/// action's; [`ContextError::ChildParentNotListed`] when `c_child`'s
+/// `parents` do not list this context; and
+/// [`ContextError::ChildCeilingExceedsParent`] naming each `c_child` ceiling
+/// capability this context's ceiling does not cover (§5.3.1). Each refusal
+/// comes before the `ChildContextCreated` leaf.
 pub async fn execute_create_child_context(
     cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
     deps: &ActorDeps,
     context_id: &str,
-    _params: &ContextParams,
+    match_hash: &[u8; 32],
+    child_params: Option<&ChildParams>,
     meta: CommitMeta<'_>,
 ) -> Result<(), ContextError> {
     let CommitMeta {
-        pid: _,
+        pid,
         actor_did,
         timestamp_secs,
     } = meta;
@@ -2017,6 +2034,30 @@ pub async fn execute_create_child_context(
         return Err(ContextError::PermissionDenied(
             "context ceiling does not include child context creation capability".into(),
         ));
+    }
+
+    // The proposal record carries the child_params its match_hash hashes
+    // (§5.9.1 item 7); the parent reads the child from them.
+    let child = child_params
+        .filter(|child| child.match_hash() == *match_hash)
+        .ok_or_else(|| ContextError::ChildParamsMissing {
+            proposal_id: hex::encode(pid),
+        })?;
+    let child_params = child.c_child().params();
+    if !child_params
+        .parents
+        .iter()
+        .any(|parent| parent.context_id == context_id)
+    {
+        return Err(ContextError::ChildParentNotListed {
+            context_id: context_id.to_owned(),
+        });
+    }
+    let uncovered = cell.role_state.ceiling().uncovered(&child_params.ceiling);
+    if !uncovered.is_empty() {
+        return Err(ContextError::ChildCeilingExceedsParent {
+            capabilities: uncovered.iter().map(ToString::to_string).collect(),
+        });
     }
 
     deps.event_log
@@ -3727,7 +3768,7 @@ pub async fn propose_governance_action_inner(
     deps: &ActorDeps,
     context_id: &str,
     proposer_did: &DID,
-    action: GovernanceAction,
+    input: ProposalInput,
     signer: &CommandSigner,
     check_propose_capability: bool,
     // The invitee's MLS `KeyPackage` for an `AddMember` auto-execute, carried on
@@ -3749,6 +3790,7 @@ pub async fn propose_governance_action_inner(
     // from the legacy `state_mut` body). The cell is handed to the auto-execute
     // path once these reads/mutations complete.
     //
+    let action = input.action();
     // CancelContextMigration is allowed during MigratingOut (§5.11A);
     // all other actions require Active state.
     if matches!(action, GovernanceAction::CancelContextMigration) {
@@ -3815,7 +3857,10 @@ pub async fn propose_governance_action_inner(
         GovernanceAction::ProposeContextMigration {
             new_context_params, ..
         } => Some(new_context_params.as_ref()),
-        GovernanceAction::CreateChildContext { params } => Some(params.as_ref()),
+        // A child's params are its `c_child`, which the input carries.
+        GovernanceAction::CreateChildContext { .. } => {
+            input.child_params().map(|child| child.c_child().params())
+        }
         _ => None,
     };
     // ADR-049 Decision 7a: precheck, sign once, apply, all on this one
@@ -3846,7 +3891,7 @@ pub async fn propose_governance_action_inner(
     let intent = cell
         .governance()
         .engine
-        .precheck_propose(proposer_did, &action, &gov_ctx)
+        .precheck_propose(proposer_did, action, &gov_ctx)
         .map_err(|e| ContextError::GovernanceFailed(e.to_string()))?;
     // A member installs an outlet only once it holds a body whose operator
     // signature verifies (`05-contexts.md` §5.4 "Registration and its
@@ -3883,12 +3928,7 @@ pub async fn propose_governance_action_inner(
             .governance()
             .engine
             .boxed_clone()
-            .propose_signed(
-                proposer_did,
-                action.clone(),
-                &gov_ctx,
-                proposer_vote.clone(),
-            )
+            .propose_signed(proposer_did, input.clone(), &gov_ctx, proposer_vote.clone())
             .map_err(|e| ContextError::GovernanceFailed(e.to_string()))?;
         MigrationBootstrap::if_executed(cell, deps, context_id, &previewed, freeze_expires)?
     } else {
@@ -3929,7 +3969,7 @@ pub async fn propose_governance_action_inner(
         .class_c_view()
         .governance_class_c_mut()
         .engine_mut()
-        .propose_signed(proposer_did, action, &gov_ctx, proposer_vote)
+        .propose_signed(proposer_did, input, &gov_ctx, proposer_vote)
         .map_err(|e| ContextError::GovernanceFailed(e.to_string()))?;
 
     cell.class_c_view()
@@ -4153,7 +4193,7 @@ pub async fn propose_governance_action_checked(
     deps: &ActorDeps,
     context_id: &str,
     proposer_did: &DID,
-    action: GovernanceAction,
+    input: ProposalInput,
     signer: &CommandSigner,
     // The invitee's MLS `KeyPackage` for an `AddMember` auto-execute, carried on
     // the actor command envelope by `Supervisor::invite_member`. `None` for the
@@ -4165,7 +4205,7 @@ pub async fn propose_governance_action_checked(
         deps,
         context_id,
         proposer_did,
-        action,
+        input,
         signer,
         true,
         key_package,
@@ -4933,21 +4973,6 @@ pub async fn dispatch_context_governance_action(
             .await?;
             Ok(GovernanceActionResult::AdminTransferred)
         }
-        GovernanceAction::CreateChildContext { params } => {
-            execute_create_child_context(
-                cell,
-                deps,
-                context_id,
-                params,
-                CommitMeta {
-                    pid,
-                    actor_did,
-                    timestamp_secs,
-                },
-            )
-            .await?;
-            Ok(GovernanceActionResult::ChildContextCreated)
-        }
         GovernanceAction::ModifyPruningPolicy { new_policy } => {
             execute_modify_pruning_policy(
                 cell,
@@ -5036,6 +5061,7 @@ pub async fn dispatch_context_governance_action(
         }
         GovernanceAction::PromoteContext
         | GovernanceAction::ExtendTtl { .. }
+        | GovernanceAction::CreateChildContext { .. }
         | GovernanceAction::SuspendCapability { .. }
         | GovernanceAction::SuspendAccess { .. }
         | GovernanceAction::RevokeAccess { .. }
@@ -5315,6 +5341,24 @@ async fn dispatch_governance_action(
             .await?;
             Ok(GovernanceActionResult::Executed)
         }
+        // The child is read from the proposal's child_params, which only
+        // this dispatcher holds (§5.9.1 item 7, §5.13.2 item 2 (a)).
+        GovernanceAction::CreateChildContext { match_hash } => {
+            execute_create_child_context(
+                cell,
+                deps,
+                context_id,
+                match_hash,
+                proposal.child_params.as_ref(),
+                CommitMeta {
+                    pid,
+                    actor_did: actor,
+                    timestamp_secs: ts,
+                },
+            )
+            .await?;
+            Ok(GovernanceActionResult::ChildContextCreated)
+        }
         // Remaining actions dispatched to context-level handler.
         GovernanceAction::AddMember { .. }
         | GovernanceAction::RemoveMember { .. }
@@ -5324,7 +5368,6 @@ async fn dispatch_governance_action(
         | GovernanceAction::ModifyCeiling { .. }
         | GovernanceAction::CloseContext { .. }
         | GovernanceAction::TransferAdmin { .. }
-        | GovernanceAction::CreateChildContext { .. }
         | GovernanceAction::ModifyPruningPolicy { .. }
         | GovernanceAction::AddSigner { .. }
         | GovernanceAction::RemoveSigner { .. }
@@ -8120,7 +8163,8 @@ mod commit_broadcast_retry_tests {
                 deps,
                 &ctx_hex(),
                 &did(proposer),
-                change_role(),
+                scp_protocol::context::governance::ProposalInput::from_action(change_role())
+                    .expect("not a CreateChildContext"),
                 signer,
                 false,
                 None,
@@ -8394,7 +8438,8 @@ mod commit_broadcast_retry_tests {
                 deps,
                 &ctx_hex(),
                 &did(A),
-                migrate,
+                scp_protocol::context::governance::ProposalInput::from_action(migrate)
+                    .expect("not a CreateChildContext"),
                 &local(A),
                 false,
                 None,

@@ -1210,7 +1210,13 @@ mod operations {
     async fn govern(node: &Node, action: GovernanceAction) {
         let outcome = node
             .sup
-            .propose_governance_action_checked(&node.ctx, &DID::from(ALICE), action, &signer(ALICE))
+            .propose_governance_action_checked(
+                &node.ctx,
+                &DID::from(ALICE),
+                scp_protocol::context::governance::ProposalInput::from_action(action)
+                    .expect("not a CreateChildContext"),
+                &signer(ALICE),
+            )
             .await
             .expect("the proposal executes");
         assert!(outcome.execution_result.is_some(), "auto-executed");
@@ -1298,10 +1304,13 @@ mod operations {
                         scp_runtime_core::context::actor::commands::ProposeGovernanceActionPayload {
                             context_id: node.ctx.clone(),
                             proposer_did: DID::from(ALICE),
-                            action: GovernanceAction::ResetMember {
-                                did: DID::from(BOB),
-                                reason: "test".to_owned(),
-                            },
+                            input: scp_protocol::context::governance::ProposalInput::from_action(
+                                GovernanceAction::ResetMember {
+                                    did: DID::from(BOB),
+                                    reason: "test".to_owned(),
+                                },
+                            )
+                            .expect("not a CreateChildContext"),
                             signer: signer(ALICE),
                             key_package: Some(kp),
                         },

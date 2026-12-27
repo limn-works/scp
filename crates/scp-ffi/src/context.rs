@@ -1948,7 +1948,7 @@ fn propose_governance_action(
     bi: &crate::runtime::PyBridgeInstance,
     handle: &PyContextHandle,
     identity_did: &str,
-    action: scp_core::context::governance::GovernanceAction,
+    input: scp_core::context::governance::ProposalInput,
 ) -> PyResult<scp_core::context::state::ProposalOutcome> {
     let sup = crate::runtime::supervisor(bi)
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
@@ -1958,11 +1958,11 @@ fn propose_governance_action(
     let proposer_did = scp_did::DID(identity_did.to_owned());
 
     crate::actor_wait::block_on_released(py, async move {
-        scp_ffi_common::validate::validate_governance_action_strings(&action)
+        scp_ffi_common::validate::validate_proposal_input_strings(&input)
             .map_err(|e| PyValueError::new_err(format!("SCP-CTX-2040: {}", e.message)))?;
 
         let outcome = sup
-            .propose_governance_action_checked(&context_id, &proposer_did, action, &signer)
+            .propose_governance_action_checked(&context_id, &proposer_did, input, &signer)
             .await
             .map_err(|e| typed_supervisor_failure("SCP-CTX-2041: governance proposal", &e))?;
 
@@ -4306,7 +4306,10 @@ impl crate::scp::PyScp {
     ///
     /// * `handle` -- The context handle.
     /// * `identity_did` -- DID of the proposer.
-    /// * `action_json` -- JSON-serialized `GovernanceAction`.
+    /// * `action_json` -- JSON-serialized `GovernanceAction`, or for a child
+    ///   context `{"CreateChildContext": {params, creator, operator_threshold,
+    ///   operators, leaf_operator}}`, from which the core derives the action's
+    ///   `match_hash` (spec 05 §5.9.1 item 7; `ProposalInput::from_json`).
     ///
     /// # Returns
     ///
@@ -4327,11 +4330,15 @@ impl crate::scp::PyScp {
     ) -> PyResult<String> {
         let bi = &*self.inner;
         crate::pyscp_check_handle!(&bi.core, handle);
-        let action: scp_core::context::governance::GovernanceAction =
-            serde_json::from_str(action_json).map_err(|e| {
-                PyValueError::new_err(format!("SCP-CTX-2040: invalid governance action JSON: {e}"))
+        // The JSON form of a `GovernanceAction`, or of a child creation's
+        // parameters, from which the input derives `match_hash`.
+        let input =
+            scp_core::context::governance::ProposalInput::from_json(action_json).map_err(|e| {
+                PyValueError::new_err(format!(
+                    "SCP-CTX-2040: invalid governance proposal input: {e}"
+                ))
             })?;
-        let outcome = propose_governance_action(py, bi, handle, identity_did, action)?;
+        let outcome = propose_governance_action(py, bi, handle, identity_did, input)?;
         Ok(
             scp_ffi_common::governance_result::governance_propose_response(
                 &outcome.proposal.proposal_id,

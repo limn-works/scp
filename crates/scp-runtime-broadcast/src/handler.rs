@@ -2556,7 +2556,7 @@ mod tests {
         fn propose_signed(
             &mut self,
             proposer: &DID,
-            action: scp_protocol::context::governance::GovernanceAction,
+            input: scp_protocol::context::governance::ProposalInput,
             context: &scp_protocol::context::governance::GovernanceContext,
             proposer_vote: Option<scp_protocol::context::governance::SignedVote>,
         ) -> Result<
@@ -2567,7 +2567,7 @@ mod tests {
             scp_protocol::context::governance::GovernanceError,
         > {
             self.inner
-                .propose_signed(proposer, action, context, proposer_vote)
+                .propose_signed(proposer, input, context, proposer_vote)
         }
 
         fn check_proposer(
@@ -3037,10 +3037,39 @@ mod tests {
                 grace_period_secs: 60,
                 auto_invite: false,
             },
-            ProposedArm::Child => GovernanceAction::CreateChildContext {
-                params: Box::new(params),
-            },
+            ProposedArm::Child => {
+                // A child's params ride its child_params; check 3 refuses
+                // some fixtures before any proposal exists.
+                match scp_protocol::context::ChildParams::for_test_of(&params) {
+                    Ok(child) => {
+                        return Box::pin(propose_destination_input(
+                            scp_protocol::context::governance::ProposalInput::create_child_context(
+                                child,
+                            ),
+                        ))
+                        .await;
+                    }
+                    Err(e) => {
+                        return (
+                            Err(ContextError::GovernanceFailed(format!("child_params: {e}"))),
+                            false,
+                        );
+                    }
+                }
+            }
         };
+        Box::pin(propose_destination_input(
+            scp_protocol::context::governance::ProposalInput::from_action(action)
+                .expect("not a CreateChildContext"),
+        ))
+        .await
+    }
+
+    /// Proposes `input` on a fresh context, as the admin, and returns the
+    /// outcome with whether a proposal was recorded.
+    async fn propose_destination_input(
+        input: scp_protocol::context::governance::ProposalInput,
+    ) -> (Result<(), ContextError>, bool) {
         let (deps, _appends) = build_deps().await;
         let (state, ctx_hex) =
             build_broadcast_state_with_authors(BroadcastAdmission::Open, &[CREATOR_DID]);
@@ -3050,7 +3079,7 @@ mod tests {
             &deps,
             &ctx_hex,
             &DID(CREATOR_DID.to_owned()),
-            action,
+            input,
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(creator_key().clone()),
             false,
             None,
@@ -3087,6 +3116,18 @@ mod tests {
         move |e| matches!(e, ContextError::CreationFailed(m) if m.contains(field))
     }
 
+    /// A child whose params `c`'s encoder refuses has no `child_params`, so
+    /// the refusal names `c`'s member before any proposal exists, as
+    /// `ProposalInput::from_json` refuses it at a bridge (`05-contexts.md`
+    /// §5.9.1 item 7, §5.12.3.5).
+    fn c_refuses(member: &'static str) -> impl Fn(&ContextError) -> bool {
+        move |e| {
+            matches!(e, ContextError::GovernanceFailed(m)
+                if m.starts_with("child_params: c_child: c member")
+                    && m.contains(&format!("\"{member}\"")))
+        }
+    }
+
     proposal_refuses!(
         child_refuses_an_empty_ceiling,
         ProposedArm::Child,
@@ -3106,7 +3147,7 @@ mod tests {
         child_refuses_a_malformed_ceiling_entry,
         ProposedArm::Child,
         scp_runtime_core::context::params_validation::failing::malformed_ceiling_entry,
-        |e| names("ceiling entry invalid")(e)
+        |e| c_refuses("ceiling")(e)
     );
     proposal_refuses!(
         migration_refuses_an_unsupported_version,
@@ -3130,7 +3171,7 @@ mod tests {
         child_refuses_repeated_signer_governance,
         ProposedArm::Child,
         scp_runtime_core::context::params_validation::failing::repeated_signer_governance,
-        |e| names("governance invalid")(e)
+        |e| c_refuses("governance")(e)
     );
     proposal_refuses!(
         migration_refuses_a_consequence_rule,
@@ -3142,7 +3183,7 @@ mod tests {
         child_refuses_a_consequence_rule,
         ProposedArm::Child,
         scp_runtime_core::context::params_validation::failing::consequence_rule,
-        |e| names("consequence_rules")(e)
+        |e| c_refuses("consequence_rules")(e)
     );
     proposal_refuses!(
         migration_refuses_an_unavailable_pricing_metric,
@@ -3166,7 +3207,7 @@ mod tests {
         child_refuses_a_triggerless_rotation,
         ProposedArm::Child,
         scp_runtime_core::context::params_validation::failing::triggerless_rotation,
-        |e| names("pseudonym_rotation")(e)
+        |e| c_refuses("pseudonym_rotation")(e)
     );
     proposal_refuses!(
         migration_refuses_a_genesis_outlet,
@@ -3220,7 +3261,8 @@ mod tests {
     #[tokio::test]
     async fn valid_destination_params_pass_the_proposal_check() {
         for arm in [ProposedArm::Migration, ProposedArm::Child] {
-            let (outcome, _recorded) = propose_destination(arm, destination_params()).await;
+            let (outcome, _recorded) =
+                Box::pin(propose_destination(arm, destination_params())).await;
             assert!(
                 !matches!(
                     outcome,
@@ -3265,7 +3307,8 @@ mod tests {
             &deps,
             &ctx_hex,
             &DID(LURKER_DID.to_owned()),
-            migrate(Vec::new()),
+            scp_protocol::context::governance::ProposalInput::from_action(migrate(Vec::new()))
+                .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(creator_key().clone()),
             true,
             None,
@@ -3282,7 +3325,8 @@ mod tests {
             &deps,
             &ctx_hex,
             &proposer,
-            migrate(Vec::new()),
+            scp_protocol::context::governance::ProposalInput::from_action(migrate(Vec::new()))
+                .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(creator_key().clone()),
             false,
             None,
@@ -3307,7 +3351,10 @@ mod tests {
             &deps,
             &ctx_hex,
             &proposer,
-            migrate(vec![Capability::MessagesRead]),
+            scp_protocol::context::governance::ProposalInput::from_action(migrate(vec![
+                Capability::MessagesRead,
+            ]))
+            .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(creator_key().clone()),
             false,
             None,
@@ -3354,6 +3401,7 @@ mod tests {
             approvals: Vec::new(),
             rejections: Vec::new(),
             created_at_epoch: None,
+            child_params: None,
         };
         cell.class_c_view()
             .governance_class_c_mut()
@@ -3365,15 +3413,18 @@ mod tests {
             &deps,
             &ctx_hex,
             &proposer,
-            GovernanceAction::ProposeContextMigration {
-                new_context_params: Box::new(scp_protocol::context::params::ContextParams {
-                    ceiling: Vec::new(),
-                    ..undeliverable_destination_params()
-                }),
-                reason: "fixture".to_owned(),
-                grace_period_secs: 60,
-                auto_invite: false,
-            },
+            scp_protocol::context::governance::ProposalInput::from_action(
+                GovernanceAction::ProposeContextMigration {
+                    new_context_params: Box::new(scp_protocol::context::params::ContextParams {
+                        ceiling: Vec::new(),
+                        ..undeliverable_destination_params()
+                    }),
+                    reason: "fixture".to_owned(),
+                    grace_period_secs: 60,
+                    auto_invite: false,
+                },
+            )
+            .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(creator_key().clone()),
             false,
             None,
@@ -3423,7 +3474,8 @@ mod tests {
             &deps,
             &ctx_hex,
             &DID(LURKER_DID.to_owned()),
-            empty_migration(),
+            scp_protocol::context::governance::ProposalInput::from_action(empty_migration())
+                .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(creator_key().clone()),
             false,
             None,
@@ -3442,7 +3494,8 @@ mod tests {
             &deps,
             &ctx_hex,
             &DID(CREATOR_DID.to_owned()),
-            empty_migration(),
+            scp_protocol::context::governance::ProposalInput::from_action(empty_migration())
+                .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(creator_key().clone()),
             false,
             None,
@@ -3700,7 +3753,8 @@ mod tests {
                 &deps,
                 &ctx_hex,
                 &creator,
-                migrate(),
+                scp_protocol::context::governance::ProposalInput::from_action(migrate())
+                    .expect("not a CreateChildContext"),
                 &signer,
                 false,
                 None,
@@ -3728,7 +3782,8 @@ mod tests {
             &deps,
             &ctx_hex,
             &creator,
-            migrate(),
+            scp_protocol::context::governance::ProposalInput::from_action(migrate())
+                .expect("not a CreateChildContext"),
             &signer,
             false,
             None,
@@ -4101,7 +4156,12 @@ mod tests {
                 deps,
                 ctx_hex,
                 &DID(CREATOR_DID.to_owned()),
-                scp_protocol::context::governance::GovernanceAction::ExtendTtl { additional_secs },
+                scp_protocol::context::governance::ProposalInput::from_action(
+                    scp_protocol::context::governance::GovernanceAction::ExtendTtl {
+                        additional_secs,
+                    },
+                )
+                .expect("not a CreateChildContext"),
                 &scp_runtime_core::context::actor::CommandSigner::local_ed25519(creator_key()),
                 false,
                 None,
@@ -4671,6 +4731,7 @@ mod tests {
                         .collect(),
                     rejections: Vec::new(),
                     created_at_epoch: Some(0),
+                    child_params: None,
                 },
             );
             let mut cell = ClassSCell::new_for_test(state);

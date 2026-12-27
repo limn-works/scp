@@ -446,6 +446,37 @@ impl ChildParams {
             leaf_operator: admin,
         })
     }
+
+    /// [`ChildParams::for_test_of`] over [`ContextParams::for_test`] with
+    /// `ceiling` and one parent, `parent_context_id`, in the one parent
+    /// configuration `c` admits at creation (no power, membership preserved
+    /// on sever; `05-contexts.md` §5.12.3.5). Compiled
+    /// only under `test` or the `testing` feature.
+    ///
+    /// # Errors
+    ///
+    /// Every [`ChildParams::for_test_of`] error.
+    pub fn for_test_child_of(
+        parent_context_id: &str,
+        ceiling: Vec<crate::context::roles::Capability>,
+    ) -> Result<Self, ChildParamsError> {
+        use crate::context::nesting::{OnSeverPolicy, ParentGovernanceConfig};
+        let params = ContextParams {
+            ceiling,
+            parents: vec![crate::context::params::GenesisParent {
+                config: ParentGovernanceConfig {
+                    can_close_child: false,
+                    can_evict_members: false,
+                    can_restrict_ceiling: false,
+                    requires_approval_for: std::collections::BTreeSet::new(),
+                    on_sever: OnSeverPolicy::PreserveMembership,
+                },
+                context_id: parent_context_id.to_owned(),
+            }],
+            ..ContextParams::for_test()
+        };
+        Self::for_test_of(&params)
+    }
 }
 
 // ---------------------------------------------------------------------------

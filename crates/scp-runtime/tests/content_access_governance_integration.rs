@@ -313,7 +313,8 @@ fn propose_and_approve_threshold<'a>(
             .propose_governance_action_checked(
                 ctx_id,
                 &alice(),
-                action,
+                scp_protocol::context::governance::ProposalInput::from_action(action)
+                    .expect("not a CreateChildContext"),
                 &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
             )
             .await
@@ -962,10 +963,13 @@ async fn single_admin_auto_executes_revoke_read_access() {
         .propose_governance_action_checked(
             ctx_id,
             &alice(),
-            GovernanceAction::RevokeAccess {
-                did: dave(),
-                access: AccessScope::Read,
-            },
+            scp_protocol::context::governance::ProposalInput::from_action(
+                GovernanceAction::RevokeAccess {
+                    did: dave(),
+                    access: AccessScope::Read,
+                },
+            )
+            .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1030,10 +1034,13 @@ async fn single_admin_auto_executes_revoke_write_access() {
         .propose_governance_action_checked(
             ctx_id,
             &alice(),
-            GovernanceAction::RevokeAccess {
-                did: dave(),
-                access: AccessScope::Write,
-            },
+            scp_protocol::context::governance::ProposalInput::from_action(
+                GovernanceAction::RevokeAccess {
+                    did: dave(),
+                    access: AccessScope::Write,
+                },
+            )
+            .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1101,10 +1108,13 @@ async fn single_admin_auto_executes_restore_read_access() {
         .propose_governance_action_checked(
             ctx_id,
             &alice(),
-            GovernanceAction::RestoreAccess {
-                did: dave(),
-                capabilities: vec![Capability::MessagesRead],
-            },
+            scp_protocol::context::governance::ProposalInput::from_action(
+                GovernanceAction::RestoreAccess {
+                    did: dave(),
+                    capabilities: vec![Capability::MessagesRead],
+                },
+            )
+            .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1143,9 +1153,12 @@ async fn single_admin_auto_executes_rotate_content_keys() {
         .propose_governance_action_checked(
             ctx_id,
             &alice(),
-            GovernanceAction::RotateContentKeys {
-                reason: Some("compromise detected".into()),
-            },
+            scp_protocol::context::governance::ProposalInput::from_action(
+                GovernanceAction::RotateContentKeys {
+                    reason: Some("compromise detected".into()),
+                },
+            )
+            .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
