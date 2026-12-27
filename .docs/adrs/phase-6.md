@@ -2067,7 +2067,7 @@ pub struct ContextStateSnapshot {
     /// kind, the recorded proposal ID and the `sequence` of the
     /// `GovernanceProposalRecorded` leaf that recorded it.
     pub recorded_proposals: Vec<(DID, RecordedProposalKind, [u8; 32], u64)>,
-    /// ADR-066 decision 40: every recorded key position (identifier, heads, contested_since); none is removed.
+    /// ADR-066 decision 40: every recorded key position, the eight-element positions of `05-contexts.md` §5.13.3 rule 17; none is removed.
     pub key_positions: Vec<KeyPosition>,
     /// ADR-066 decision 22: the economic policy in effect (spec 19
     /// §19.3), None when the context has none.

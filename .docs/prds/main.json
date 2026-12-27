@@ -11971,21 +11971,27 @@
       "severity": "critical",
       "status": "pending",
       "files": [
-        "crates/scp-mls/src/group.rs",
-        "crates/scp-protocol/src/context/invitation_bundle.rs",
-        "crates/scp-runtime/src/context/lifecycle_helpers.rs",
+        "crates/scp-protocol/src/context/key_positions/install.rs",
+        "crates/scp-protocol/src/node/chain_fetch.rs",
+        "crates/scp-protocol/src/context/join_bundle.rs",
+        "crates/scp-identity/src/network/chain_fetch.rs",
+        "crates/scp-mls/src/tree_install.rs",
+        "crates/scp-mls/src/error.rs",
         "crates/scp-ffi/src/error.rs",
         "crates/scp-ffi/napi/src/error.rs",
-        "crates/scp-ffi/uniffi/src/error.rs"
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "crates/scp-client-wasm/src/error.rs",
+        "crates/scp-ffi/common/src/error_codes.rs",
+        "crates/scp-testing/tests/integration/tree_install.rs"
       ],
-      "description": "Row K3 of the key-position split of SCP-315, the ff03 attested-key design (ADR-066 decision 40, `09-security-model.md` §9.7.1). Each criterion names its test, the test fails when the check it names is deleted, and the PR records the mutant run for each mutant listed. A member that installs a tree it did not build fetches each held chain by its recorded digest from nodes through SCP-368's `NodeClient`, with SCP-367's fixture nodes in tests, on a first-time Add's Welcome. For every leaf it installs other than its own, the installer runs the key-state-free checks of `09-security-model.md` §9.7.1 through SCP-405's `check_leaf_key_state_free`, which reads no key state and no clock, before it computes the leaf's standing. File locations and function names are indicators.",
+      "description": "Row K3 of the key-position split of SCP-315, the ff03 attested-key design (ADR-066 decision 40, `09-security-model.md` §9.7.1). Each criterion names its test, the test fails when the check it names is deleted, and the PR records, for each mutant listed, the test that kills it (the project runs no mutant locally). A member that installs a tree it did not build fetches each held chain by its recorded digest from nodes through the `NodeListSource` port (SCP-368's `NodeClient` behind `NodeReader`), with SCP-367's fixture nodes in tests, on a first-time Add's Welcome. For every leaf it installs other than its own, the installer runs the key-state-free checks of `09-security-model.md` §9.7.1 through SCP-405's `check_leaf_key_state_free`, which reads no key state and no clock, before it computes the leaf's standing. File locations and function names are indicators.",
       "acceptanceCriteria": [
-        "Tree installer (`09-security-model.md` §9.7.1 'Verification (MUST): a member that installs a tree it did not build'): every test runs with the chains served by fixture nodes. Joins that must succeed: a valid tree whose chains the joiner fetches by recorded digest, including pending positions of identities that hold no leaf, and unheld positions that need no bytes; a node that serves events beyond a recorded `seq`, where the joiner installs the recorded position only and commits nothing from those events; a node that serves a forged event under a recorded digest, where the joiner ignores it, fetches from a second node, and joins; a real Contested position, whose branch frames arrive with the group state and verify, then a later advance that resolves it, after which the losing branch's frames are gone from every member's state; a Contested position whose branches no node serves, where the joiner verifies them from the group-state frames, installs, holds that identity's leaves unverified, and reaches every existing member's position; a stale leaf held as stale, a contested leaf as unverified, a leaf cut off by a recovery as stale, and a leaf current under the recovery rule as current, matching the existing members. Joins that must be refused, each with the typed error naming the identifier: a GroupInfo whose `key_positions_hash` mismatches; a held Linear chain that no node serves by the Welcome's TTL end, refused at the TTL end and not before; a forged genesis Linear position, whose head digest names no fetchable chain (an attacker-created context with an invented key for X); a Contested position with a fabricated branch, whose events carry no valid signature under the identity's keys at the fork point, recorded by a sole creator at epoch 1 with Y joining later; a Contested position whose group-state frames are missing; a Contested position whose two branches name different fork points; a Contested position whose branch ends at no recorded head; a Contested position whose fetched heads do not tie under R6, or whose `contested_since` is absent; a tree holding one leaf, other than the joiner's own, whose `0xFF03` signature does not verify under its `active_key` (a key-state-free check), refused with the typed install refusal. Recording: an advance that makes a position Contested with a fabricated branch is rejected at two receivers, including when the committer is the only other identity's creator; one carrying a real branch by value is accepted; a branch longer than one Commit's advance bytes is recorded across two Commits, and both receivers hold the same frames. Refusal paths: the first-time joiner's refusal sends exactly one self-Remove proposal. Mutants: skip the hash check; keep an event beyond a recorded `seq`; accept a fetched event whose digest does not match; fetch a Contested branch from nodes; require bytes for an unheld position; refuse on the first node that fails; accept a Contested position whose branch frames are not verified; skip the key-state-free checks",
-        "Fetch and import (`09-security-model.md` §9.7.1 installer, `05-contexts.md` §5.12.3.1, §5.16.2 \"Move\"): Add: an `InvitationBundle` round-trips with no key-history bytes beside it, the joiner installs by fetching, and its signature verifies under the `active_key` of `creator_did`'s delivered leaf, which the installer found current. Held set: after X leaves, a new joiner fetches no bytes for X. Mutants: omit unheld positions from the hash; fetch past a recorded `seq`; read chain bytes from any message a member sends",
+        "Tree installer (`09-security-model.md` §9.7.1 'Verification (MUST): a member that installs a tree it did not build'): every test runs with the chains served by fixture nodes. Joins that must succeed: a valid tree whose chains the joiner fetches by recorded digest, where the joiner compares, against the positions it rebuilds from the checkpoint snapshot and the leaves after it, the six fields a `KeyPositionRecorded` leaf records and the set of identifiers present, and takes `recovered_at` and `reseat` from the baseline, which the `0xFF02` extension's `key_positions_hash` binds (`05-contexts.md` §5.13.3 rule 17), including pending positions of identities that hold no leaf, and unheld positions that need no bytes; a node that serves events beyond a recorded `seq`, where the joiner installs the recorded position only and commits nothing from those events; a node that serves a forged event under a recorded digest, where the joiner ignores it, fetches from a second node, and joins; a real Contested position, whose branch frames arrive with the group state and verify, then a later advance that resolves it, after which the losing branch's frames are gone from every member's state; a Contested position whose branches no node serves, where the joiner verifies them from the group-state frames, installs, holds that identity's leaves unverified, and reaches every existing member's position; a stale leaf held as stale, a contested leaf as unverified, a leaf cut off by a recovery as stale, and a leaf current under the recovery rule as current, matching the existing members. Joins that must be refused, each with the typed error naming the identifier: a GroupInfo whose `key_positions_hash` mismatches; a held Linear chain that no node serves by the Welcome's TTL end, refused at the TTL end and not before; a forged genesis Linear position, whose head digest names no fetchable chain (an attacker-created context with an invented key for X); a Contested position with a fabricated branch, whose events carry no valid signature under the identity's keys at the fork point, recorded by a sole creator at epoch 1 with Y joining later; a Contested position whose group-state frames are missing; a Contested position whose two branches name different fork points; a Contested position whose branch ends at no recorded head; a Contested position whose fetched heads do not tie under R6, or whose `contested_since` is absent; a tree holding one leaf, other than the joiner's own, whose `0xFF03` signature does not verify under its `active_key` (a key-state-free check), refused with the typed install refusal. Recording: an advance that makes a position Contested with a fabricated branch is rejected at two receivers, including when the committer is the only other identity's creator; one carrying a real branch by value is accepted; a branch longer than one Commit's advance bytes is recorded across two Commits, and both receivers hold the same frames. Refusal paths: the first-time joiner's refusal sends exactly one self-Remove proposal. Mutants: skip the hash check; keep an event beyond a recorded `seq`; accept a fetched event whose digest does not match; fetch a Contested branch from nodes; require bytes for an unheld position; refuse on the first node that fails; accept a Contested position whose branch frames are not verified; skip the key-state-free checks",
+        "Fetch and import (`09-security-model.md` §9.7.1 installer, `05-contexts.md` §5.12.3.1, §5.16.2 \"Move\"): Add: an `InvitationBundle` round-trips with no key-history bytes beside it, the joiner installs by fetching, and the leaf of `creator_did` that the Welcome delivers is current in the installed leaf map. Held set: after X leaves, a new joiner fetches no bytes for X. Mutants: omit unheld positions from the hash; fetch past a recorded `seq`; read chain bytes from any message a member sends",
         "The typed install refusal maps to one error code in every binding: a test per binding, and `bash scripts/check-error-codes.sh` exits 0."
       ],
       "actionItems": [
-        "Implement the tree installer and its fetch by recorded digest, with each listed mutant run recorded in the PR."
+        "Implement the tree installer and its fetch by recorded digest, and record in the PR the test that kills each listed mutant."
       ],
       "blockedBy": [
         "SCP-405",
@@ -11999,6 +12005,22 @@
         {
           "file": ".docs/specs/05-contexts.md",
           "section": "### 5.16.7 Member Client"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "#### 5.12.3.1 InvitationBundle Wire Format"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.13.3 Creation"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.6 Genesis Record"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.10.12 Node Record Frames"
         }
       ],
       "details": {}
