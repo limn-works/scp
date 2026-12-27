@@ -7,14 +7,18 @@
 //! 0x04): `operator_set ‖ genesis_rest ‖ n × signature ‖ [key_state_head ‖
 //! consent]`, parsed under spec 25 Vector 111's `c`.
 //!
-//! The seed is spec 25 Vector 101's 446-byte record, whose `params_hash`
+//! The seeds are spec 25 Vector 101's 446-byte record, whose `params_hash`
 //! is SHA-256 of Vector 111's `c`, so mutations reach every field after
-//! the field checks.
+//! the field checks, and that record with `has_predecessor` set to 2,
+//! which the parser refuses.
 //!
 //! I1: no input panics the parser or the digests of an accepted record.
-//! Every input the parser accepts re-encodes to exactly its bytes, because
-//! the form is canonical: fixed-width fields, `n` entries and signatures,
-//! and no byte after the last field but a 96-byte consent tail. An accepted
+//! Every input the parser accepts is rebuilt from its fields through
+//! `UnsignedGenesis::new` and `into_record`, which write every byte anew,
+//! and the rebuilt bytes equal the input, because the form is canonical:
+//! fixed-width fields, `n` entries and signatures, and no byte after the
+//! last field but a 96-byte consent tail. (`encode` returns the bytes
+//! `decode` kept, so comparing it with the input checks nothing.) An accepted
 //! record lists one entry and one signature per operator, its `creator` is
 //! an operator, its `params_hash` is SHA-256 of the `c` it was parsed
 //! under, a consent tail appears only on a one-operator standing pair, its
@@ -23,7 +27,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use scp_protocol::context::genesis::{
-    GenesisRecord, VerifiedGenesis, genesis_hash_from_commitment,
+    GenesisRecord, UnsignedGenesis, UnsignedGenesisFields, VerifiedGenesis,
+    genesis_hash_from_commitment,
 };
 use scp_protocol::context::outlets::HeldGenesisOutletTerm;
 use scp_protocol::context::params::{GenesisParams, VECTOR_111_C};
@@ -32,7 +37,21 @@ fuzz_target!(|data: &[u8]| {
     let params = GenesisParams::from_wire(VECTOR_111_C.as_bytes().to_vec()).unwrap();
     let params_hash = params.params_hash();
     if let Ok(record) = GenesisRecord::decode(data, params) {
-        assert_eq!(record.encode(), data);
+        let rebuilt = UnsignedGenesis::new(UnsignedGenesisFields {
+            operator_set: *record.operator_set(),
+            params: record.params().clone(),
+            operators: record.operators().to_vec(),
+            creator: record.creator(),
+            pair_digest: record.pair_digest(),
+            predecessor: record.predecessor().copied(),
+            created_at_secs: record.created_at_secs(),
+            nonce: record.nonce(),
+        })
+        .unwrap()
+        .into_record(record.signatures().to_vec(), record.consent().copied())
+        .unwrap();
+        assert_eq!(rebuilt.encode(), data);
+        assert_eq!(rebuilt, record);
         let count = record.operator_set().operators().len();
         assert!((1..=16).contains(&count));
         assert_eq!(record.operators().len(), count);

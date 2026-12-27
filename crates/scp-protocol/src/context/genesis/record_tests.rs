@@ -167,6 +167,24 @@ pub(super) fn vector_101_record() -> Result<GenesisRecord, Box<dyn std::error::E
     Ok(unsigned.into_record(signatures, None)?)
 }
 
+/// `record` built again from its accessors through `UnsignedGenesis::new`
+/// and `into_record`, which write every field anew. A round trip compares
+/// with these bytes, not with `encode`, which returns the bytes `decode`
+/// kept.
+pub(super) fn rebuilt(record: &GenesisRecord) -> Result<GenesisRecord, GenesisRecordError> {
+    UnsignedGenesis::new(UnsignedGenesisFields {
+        operator_set: *record.operator_set(),
+        params: record.params().clone(),
+        operators: record.operators().to_vec(),
+        creator: record.creator(),
+        pair_digest: record.pair_digest(),
+        predecessor: record.predecessor().copied(),
+        created_at_secs: record.created_at_secs(),
+        nonce: record.nonce(),
+    })?
+    .into_record(record.signatures().to_vec(), record.consent().copied())
+}
+
 /// `ContextParams::for_test` with `edit` applied, as `c`.
 fn params_with(
     edit: impl FnOnce(&mut ContextParams),
@@ -232,7 +250,9 @@ fn vector_101_record_decodes_and_re_encodes() -> TestResult {
     let bytes = raw.bytes();
     assert_eq!(bytes, built.encode());
     let decoded = GenesisRecord::decode(&bytes, vector_111_params()?)?;
-    assert_eq!(decoded.encode(), bytes.as_slice());
+    let again = rebuilt(&decoded)?;
+    assert_eq!(again.encode(), bytes.as_slice());
+    assert_eq!(again, decoded);
     assert_eq!(decoded, built);
     assert_eq!(decoded.operator_set(), &vector_101_set()?);
     assert_eq!(decoded.params().c(), VECTOR_111_C.as_bytes());
@@ -491,7 +511,9 @@ fn decode_accepts_a_consent_tail_on_a_one_operator_pair() -> TestResult {
             consent: [0x66; 64],
         })
     );
-    assert_eq!(record.encode(), bytes.as_slice());
+    let again = rebuilt(&record)?;
+    assert_eq!(again.encode(), bytes.as_slice());
+    assert_eq!(again, record);
     Ok(())
 }
 
@@ -590,7 +612,9 @@ fn decode_accepts_a_predecessor() -> TestResult {
     let bytes = raw.bytes();
     let decoded = GenesisRecord::decode(&bytes, vector_111_params()?)?;
     assert_eq!(decoded.predecessor(), Some(&predecessor));
-    assert_eq!(decoded.encode(), bytes.as_slice());
+    let again = rebuilt(&decoded)?;
+    assert_eq!(again.encode(), bytes.as_slice());
+    assert_eq!(again, decoded);
     assert_eq!(decoded.genesis_rest().len(), 214 + PREDECESSOR_LEN);
     let mut fields = vector_101_fields()?;
     fields.predecessor = Some(predecessor);

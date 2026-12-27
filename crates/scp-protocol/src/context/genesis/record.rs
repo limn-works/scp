@@ -655,6 +655,12 @@ impl GenesisRecord {
         self.unsigned.rest.created_at_secs
     }
 
+    /// The 32 bytes the creator drew from a CSPRNG for this record.
+    #[must_use]
+    pub const fn nonce(&self) -> [u8; 32] {
+        self.unsigned.rest.nonce
+    }
+
     /// One signature per operator, in operator order.
     #[must_use]
     pub fn signatures(&self) -> &[[u8; SIGNATURE_LEN]] {

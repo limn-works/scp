@@ -11,7 +11,7 @@
 
 use std::num::NonZeroU32;
 
-use scp_crypto::p256::{sign_prehash_rfc6979, verify_prehash_strict};
+use scp_crypto::p256::{sign_prehash_rfc6979, verify_prehash_lenient, verify_prehash_strict};
 use scp_did::{DID, Identifier, KeyCondition};
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
@@ -25,7 +25,7 @@ use crate::context::submission::{
     SubmissionKind,
 };
 use crate::context::test_fixtures::{
-    REFERENCE_SCALAR, SECONDARY_SCALAR, TestOperator, scalar_key, two_operators,
+    REFERENCE_SCALAR, SECONDARY_SCALAR, TestOperator, high_s, scalar_key, two_operators,
 };
 use crate::crypto::anchored_key::AnchoredKeyError;
 use crate::test_kel;
@@ -227,6 +227,27 @@ fn signature_by_unnamed_key_is_rejected() -> TestResult {
     let forged = sign(third.active, &hash)?;
     verify_prehash_strict(&test_kel::key(third.active).public_key(), &hash, &forged)?;
     let record = unsigned.into_record(vec![sign(a.active, &hash)?, forged], None)?;
+    let states = [a.state()?, b.state()?];
+    assert_eq!(
+        record.verify(not_a_pair(&states)),
+        Err(GenesisRecordError::OperatorSignature { index: 1 })
+    );
+    Ok(())
+}
+
+/// Operator 1's signature replaced by its high-`s` twin `(r, n − s)`, which
+/// a lenient check accepts, is refused (`09-security-model.md` §9.5), so a
+/// third party cannot re-sign a verified record into other bytes.
+///
+/// Mutant killed: `verify_prehash_lenient` for the operator signatures.
+#[test]
+fn high_s_operator_signature_is_rejected() -> TestResult {
+    let ([a, b], _) = three()?;
+    let unsigned = unsigned(&[&a, &b], a.operator(), [0; 32])?;
+    let hash = unsigned.genesis_hash();
+    let twin = high_s(&sign(b.active, &hash)?);
+    verify_prehash_lenient(&test_kel::key(b.active).public_key(), &hash, &twin)?;
+    let record = unsigned.into_record(vec![sign(a.active, &hash)?, twin], None)?;
     let states = [a.state()?, b.state()?];
     assert_eq!(
         record.verify(not_a_pair(&states)),
@@ -498,6 +519,34 @@ fn consent_by_other_key_is_rejected() -> TestResult {
         )?,
     };
     let record = signed(unsigned_hi, &[&hi], Some(wrong))?;
+    assert_eq!(
+        record.verify(as_pair(&states, &lo, &hi, &lo_state)),
+        Err(GenesisRecordError::ConsentSignature)
+    );
+    Ok(())
+}
+
+/// `id_lo`'s consent replaced by its high-`s` twin, which a lenient check
+/// accepts, is refused (`09-security-model.md` §9.5).
+///
+/// Mutant killed: `verify_prehash_lenient` for the consent.
+#[test]
+fn high_s_consent_is_rejected() -> TestResult {
+    let ([lo, hi], _) = three()?;
+    let (states, lo_state) = ([hi.state()?], lo.state()?);
+    let unsigned_hi = unsigned(&[&hi], hi.operator(), pair_digest_of(&lo, &hi))?;
+    let digest = consent_digest_of(&unsigned_hi.genesis_hash(), &lo.operator(), &lo.id.head);
+    let tail = consent_by(&lo, &lo, &unsigned_hi)?;
+    let twin = ConsentTail {
+        consent: high_s(&tail.consent),
+        ..tail
+    };
+    verify_prehash_lenient(
+        &test_kel::key(lo.active).public_key(),
+        &digest,
+        &twin.consent,
+    )?;
+    let record = signed(unsigned_hi, &[&hi], Some(twin))?;
     assert_eq!(
         record.verify(as_pair(&states, &lo, &hi, &lo_state)),
         Err(GenesisRecordError::ConsentSignature)
