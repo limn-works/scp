@@ -13,12 +13,10 @@ use super::record::rest_digest;
 use super::*;
 use crate::context::governance::GovernanceModelConfig;
 use crate::context::params::{
-    Capability, ContextMetadataKey, ContextMode, ContextParams, GenesisParams,
+    Capability, ContextMetadataKey, ContextMode, ContextParams, GenesisParams, VECTOR_111_C,
 };
 use crate::context::roles::RoleDefinition;
-use crate::context::test_fixtures::{
-    REFERENCE_SCALAR, SECONDARY_SCALAR, VECTOR_111_C, fixture, scalar_key,
-};
+use crate::context::test_fixtures::{REFERENCE_SCALAR, SECONDARY_SCALAR, fixture, scalar_key};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 

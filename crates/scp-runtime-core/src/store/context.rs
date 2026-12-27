@@ -1421,20 +1421,6 @@ mod tests {
         assert_eq!(loaded.relay_urls, snapshot.relay_urls);
     }
 
-    /// Spec 25 Vector 111's `c`, read from the spec's block under
-    /// `c (2253 bytes):`, each line's two-space indent removed.
-    fn vector_111_c() -> Vec<u8> {
-        const SPEC_25: &str = include_str!("../../../../.docs/specs/25-test-vectors.md");
-        let mut lines = SPEC_25
-            .lines()
-            .skip_while(|line| *line != "c (2253 bytes):");
-        assert!(lines.next().is_some(), "spec 25 prints Vector 111's c");
-        lines
-            .map_while(|line| line.strip_prefix("  "))
-            .collect::<String>()
-            .into_bytes()
-    }
-
     /// The stored snapshot holds `c` as the bytes it was read from (spec 05
     /// §5.12.3.5 "Readers"): the stored record's `context_params` field,
     /// read as raw bytes without `GenesisParams`' own reader, equals Vector
@@ -1451,7 +1437,9 @@ mod tests {
             context_params: Vec<u8>,
         }
 
-        let c = vector_111_c();
+        let c = scp_protocol::context::params::VECTOR_111_C
+            .as_bytes()
+            .to_vec();
         assert_eq!(c.len(), 2253);
         let mut snapshot = make_context_snapshot();
         snapshot.context_params =

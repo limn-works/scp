@@ -8,8 +8,9 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::context::params::ContextMetadataKey;
+use crate::context::params::VECTOR_111_C;
 use crate::context::templates::template_params;
-use crate::context::test_fixtures::{VECTOR_111_C, VECTOR_111_PARAMS_HASH};
+use crate::context::test_fixtures::VECTOR_111_PARAMS_HASH;
 use crate::economy::EconomicPolicy;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
