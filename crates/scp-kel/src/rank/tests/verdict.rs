@@ -722,6 +722,46 @@ fn is_fresh_bounds() -> TestResult {
     Ok(())
 }
 
+/// §3.10.4's cached return: over an accepted chain it is `Confirmed` with
+/// the state the chain replays to, fresh from the cached instant and not
+/// from any later one; a contested prefix and an accepted chain beside a
+/// recorded tie return nothing.
+///
+/// Mutants (each run, then restored): `ResolvedState::of(chain, now)` in
+/// place of the cached instant; dropping the `tie_prefix` guard.
+#[test]
+fn cached_return_keeps_the_cached_instant_and_refuses_a_contest() -> TestResult {
+    let mut keys = Keys::new()?;
+    let a = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
+    let cached_at = now()?;
+    let cached = crate::classify_cached(&accepted(&a), cached_at).ok_or("a cached return")?;
+    assert_eq!(cached.verdict, ResolutionVerdict::Confirmed);
+    assert_eq!(cached.retention.as_ref(), Some(&accepted(&a)));
+    let state = key_state(&cached)?;
+    assert_eq!(state.head_digest(), a.head());
+    assert!(state.is_fresh(cached_at));
+    let later = cached_at
+        .checked_add(Duration::from_secs(300))
+        .ok_or("a representable instant")?;
+    assert!(!state.is_fresh(later));
+
+    let t1 = Branch::of(&mut keys, &[Kind::KeyState], 1)?;
+    let t2 = Branch::of(&mut keys, &[Kind::KeyState], 2)?;
+    let contest = run(None, &floor_sources(&[&t1, &t2])?)?;
+    assert!(crate::classify_cached(retention(&contest)?, cached_at).is_none());
+
+    let base = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
+    let mut r1 = base.clone();
+    r1.push(&mut keys, Kind::Reveal, 1)?;
+    let mut r2 = base.clone();
+    r2.push(&mut keys, Kind::CoSigns, 2)?;
+    let baselined = run(Some(&accepted(&base)), &[exhausted("a", &[&r1, &r2])?])?;
+    let set = retention(&baselined)?;
+    assert!(set.tie_prefix().is_some());
+    assert!(crate::classify_cached(set, cached_at).is_none());
+    Ok(())
+}
+
 /// R9: a verdict rests on exhausted sources; a complete chain read from a
 /// source stopped at the fetch bound is `MissingEvents` with no range,
 /// because the verifier holds every sequence of the chain it assembled.

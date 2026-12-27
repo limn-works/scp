@@ -31,6 +31,9 @@ scp-protocol = { path = "../scp-protocol", version = "=0.1.0-beta.2" }
 # (`kel/create.rs`).
 scp-platform = { path = "../scp-platform", version = "=0.1.0-beta.2", features = ["software_platform", "file"] }
 tokio = { workspace = true }
+# `resolve` and `observe` walk every source at once (`03-identity.md` §3.10.4
+# step 2: the sets go out together) through `futures::future::join_all`.
+futures = { workspace = true }
 serde = { workspace = true }
 # The push signature verifier seam (`push_verify.rs`, PUSH-005): an async trait
 # object the relay holds as `Arc<dyn PushSignatureVerifier>` (ADR-062), so it

@@ -361,6 +361,10 @@ name = "node_reader"
 path = "tests/integration/node_reader.rs"
 
 [[test]]
+name = "identity_resolve"
+path = "tests/integration/identity_resolve.rs"
+
+[[test]]
 name = "test_double_gating"
 path = "tests/integration/test_double_gating.rs"
 

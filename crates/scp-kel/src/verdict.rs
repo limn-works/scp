@@ -510,6 +510,31 @@ pub fn classify_node_list_operator(
     classify_under(input.identifier, None, input.reads, None, input.now)
 }
 
+/// The cached return of a resolution every node failed (`03-identity.md`
+/// §3.10.4, "Where every node fails").
+///
+/// `Confirmed` over the accepted chain `held` holds, carrying the key state
+/// that chain replays to at `resolved_at`, the instant of the resolution
+/// that cached it, so [`ResolvedState::is_fresh`] counts from that instant and never from the
+/// cached return. The set is returned unchanged.
+///
+/// `None` where `held` holds no adopted key state: its basis is a
+/// contested prefix, or a `Contested` verdict recorded a tie prefix beside
+/// its accepted chain, because a contested identity has no adopted key
+/// state (R7). The caller's own bound on the cache's age is its own.
+#[must_use]
+pub fn classify_cached(held: &RetentionSet, resolved_at: SystemTime) -> Option<Classification> {
+    match held.basis() {
+        RetentionBasis::Accepted(chain) if held.tie_prefix().is_none() => Some(Classification {
+            verdict: ResolutionVerdict::Confirmed,
+            key_state: Some(ResolvedState::of(chain, resolved_at)),
+            retention: Some(held.clone()),
+            residue: 0,
+        }),
+        RetentionBasis::Accepted(_) | RetentionBasis::ContestedPrefix(_) => None,
+    }
+}
+
 /// [`classify`]'s steps, with R11's floor applied over `floor`'s listed and
 /// own-node sets where `floor` is `Some`.
 fn classify_under(
