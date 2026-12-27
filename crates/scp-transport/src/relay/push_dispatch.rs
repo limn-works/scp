@@ -1501,7 +1501,7 @@ mod enabled {
         use super::super::super::push_gate::{PushPublishGate, gate_publish, test_relay_url};
         use super::super::super::push_store::MAX_REGISTRATIONS_PER_REGISTRANT;
         use super::super::super::push_test_server::hung_host;
-        use super::super::super::push_test_server::{Reply, TestServer, TlsTestServer};
+        use super::super::super::push_test_server::{CLOSED_ORIGIN, Reply, TlsTestServer};
         use super::super::super::push_webpush::tests::{
             held, requests_reach, sender_for as webpush_sender_for,
             sender_with_deadline as webpush_sender_with_deadline, subscribe,
@@ -1559,10 +1559,9 @@ mod enabled {
         /// A shipped APNs sender aimed at a port nothing listens on; it is
         /// never asked to send.
         fn closed_apns() -> Result<PushSender, Box<dyn std::error::Error>> {
-            let closed = TestServer::closed_origin();
             Ok(PushSender::Apns(ApnsSender::build(
                 super::super::super::push_apns::tests::config(),
-                closed.origin().to_owned(),
+                CLOSED_ORIGIN.to_owned(),
                 Arc::new(scp_clock::SystemClock),
             )?))
         }

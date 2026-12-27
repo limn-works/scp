@@ -1463,13 +1463,14 @@ fn max_node_list_records_per_source_is_576() {
 /// Unsigned records at sequences `1..=count` that copy `ctx`'s commitment:
 /// each passes step 1 and fails step 2.
 fn copied_records(ctx: &Ctx, a: &Op, url: &NodeUrl, count: u64) -> TestResult<Vec<Vec<u8>>> {
+    let assignment = ctx.assignment(a)?;
     (1..=count)
         .map(|sequence| {
             Ok(NodeListRecord::new(NodeListConfig {
                 operator_set: ctx.set,
                 rest_digest: ctx.rest,
                 sequence,
-                assignments: vec![ctx.assignment(a)?],
+                assignments: vec![assignment],
                 urls: vec![url.clone()],
             })?
             .encode_frame())

@@ -15,9 +15,14 @@ fail-fast = false
 # Process Exit).
 sqlite-exit = { max-threads = 1 }
 
+# `priority` starts the group before every other test of its run. Nextest
+# otherwise starts tests in the order it lists them, which puts this group near
+# the end, where its tests, one at a time, kept the rest of the runner idle for
+# about 25 s.
 [[profile.default.overrides]]
 filter = 'package(scp-sqlite-pools) & (binary(exit_fence) | binary(exit_on_main_thread) | binary(exit_windows))'
 test-group = 'sqlite-exit'
+priority = 100
 
 # A test of scp-sqlite-pools that a broken fence leaves waiting, such as a read
 # nothing interrupts or a child whose exit never returns, fails after two minutes
@@ -27,3 +32,16 @@ test-group = 'sqlite-exit'
 [[profile.default.overrides]]
 filter = 'package(scp-sqlite-pools)'
 slow-timeout = { period = "30s", terminate-after = 4 }
+
+# The longest single tests start right after the group above, so none of them is
+# left running alone once the short tests are done. The order changes nothing
+# else: a filter here that matches no test costs only that head start.
+[[profile.default.overrides]]
+filter = '''
+(package(scp-protocol) & test(=context::key_positions::tests::advance::a_two_thousand_event_history_is_staged_over_successive_commits))
+| (package(scp-mls) & test(=key_position_commit::tests::advances_that_do_not_fit_wait_for_the_next_commit))
+| (package(scp-platform) & test(=headless_backup::encrypted::tests::encrypted_refuses_a_flipped_byte))
+| (package(scp-client) & test(=receive_buffer_evicts_oldest_at_capacity_without_corrupting_state))
+| (package(scp-testing) & test(=void_cause_is_the_one_reader))
+'''
+priority = 50

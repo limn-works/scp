@@ -538,7 +538,9 @@ pub(crate) mod tests {
 
     use super::super::log_capture::LogCapture;
     use super::super::push::PushSender;
-    use super::super::push_test_server::{CapturedRequest, Reply, TestServer, json_reply};
+    use super::super::push_test_server::{
+        CLOSED_ORIGIN, CapturedRequest, Reply, TestServer, json_reply,
+    };
     use super::*;
 
     const DEVICE_TOKEN: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
@@ -838,8 +840,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn unreachable_gateway_is_transient() {
         let clock = Arc::new(TestClock::new(START));
-        let closed = TestServer::closed_origin();
-        let sender = ApnsSender::build(config(), closed.origin().to_owned(), clock)
+        let sender = ApnsSender::build(config(), CLOSED_ORIGIN.to_owned(), clock)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(sender.send(&token()).await, PushSendOutcome::Transient);
     }
@@ -872,10 +873,9 @@ pub(crate) mod tests {
         for _ in 0..5 {
             sender.send(&token()).await;
         }
-        let closed = TestServer::closed_origin();
         let unreachable = ApnsSender::build(
             config(),
-            closed.origin().to_owned(),
+            CLOSED_ORIGIN.to_owned(),
             Arc::new(TestClock::new(START)),
         )
         .unwrap_or_else(|e| panic!("{e}"));

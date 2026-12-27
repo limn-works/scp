@@ -594,7 +594,9 @@ pub(crate) mod tests {
 
     use super::super::log_capture::LogCapture;
     use super::super::push::PushSender;
-    use super::super::push_test_server::{CapturedRequest, Reply, TestServer, json_reply};
+    use super::super::push_test_server::{
+        CLOSED_ORIGIN, CapturedRequest, Reply, TestServer, json_reply,
+    };
     use super::*;
 
     /// A fresh RSA-2048 service-account key as PKCS#8 PEM, generated once per
@@ -1002,8 +1004,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn unreachable_endpoints_are_transient() {
-        let closed = TestServer::closed_origin();
-        let origin = closed.origin();
+        let origin = CLOSED_ORIGIN;
         let sender = FcmSender::build(
             config(),
             origin,
@@ -1049,8 +1050,7 @@ pub(crate) mod tests {
         for _ in 0..4 {
             sender.send(&reg_token()).await;
         }
-        let closed = TestServer::closed_origin();
-        let origin = closed.origin();
+        let origin = CLOSED_ORIGIN;
         FcmSender::build(
             config(),
             origin,

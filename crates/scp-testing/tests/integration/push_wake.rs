@@ -376,31 +376,50 @@ async fn an_unreachable_relay_fails_the_wake() {
 }
 
 /// A WebSocket server that completes the upgrade, then reads and discards
-/// every frame and never answers.
-async fn start_silent_relay() -> String {
+/// every frame and never answers. The returned [`Notify`](tokio::sync::Notify)
+/// fires on each binary frame it reads.
+async fn start_silent_relay() -> (String, Arc<tokio::sync::Notify>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let frame_read = Arc::clone(&asked);
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            let frame_read = Arc::clone(&frame_read);
             tokio::spawn(async move {
                 use futures::StreamExt;
                 if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
-                    while ws.next().await.is_some() {}
+                    while let Some(Ok(frame)) = ws.next().await {
+                        if frame.is_binary() {
+                            frame_read.notify_one();
+                        }
+                    }
                 }
             });
         }
     });
-    format!("ws://{addr}/scp/v1")
+    (format!("ws://{addr}/scp/v1"), asked)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// The clock runs until the relay holds a request it will never answer, and is
+/// paused from then on, so the test waits out none of the 25 seconds. Pausing
+/// needs the current-thread runtime.
+#[tokio::test]
 async fn a_relay_that_never_answers_query_fails_the_wake_within_the_deadline() {
-    let url = start_silent_relay().await;
+    let (url, asked) = start_silent_relay().await;
     let m = members("push-wake-silent", vec![url]).await;
     let (core, contacts) = bob_core(&m.bob.manager);
     let old = backdate(&contacts, &m.ctx_id).await;
-    let started = Instant::now();
-    let outcome = wake(&core).await;
+    let started = tokio::time::Instant::now();
+    // A wake that ends before it asks still ends the test, with its outcome.
+    let outcome = tokio::select! {
+        outcome = wake(&core) => outcome,
+        () = async {
+            asked.notified().await;
+            tokio::time::pause();
+            std::future::pending::<()>().await;
+        } => unreachable!("the pausing arm never completes"),
+    };
     let elapsed = started.elapsed();
     assert!(
         matches!(*outcome, WakeOutcome::Failed(WakeFailure::DeadlineExpired)),

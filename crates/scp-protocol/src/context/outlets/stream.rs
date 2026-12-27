@@ -1145,9 +1145,9 @@ pub fn compute_chunk_manifest_root(chunks: &[OutletStreamChunk]) -> Result<[u8; 
 /// root.
 ///
 /// [`compute_chunk_manifest_root`] hashes each chunk and calls this fold.
-/// The frontier property test calls it directly over every prefix of one
-/// precomputed leaf list, so the test hashes each chunk once per case
-/// instead of once per prefix.
+/// The test of the frontier's root at every prefix calls it directly over one
+/// precomputed leaf list, so the test hashes each chunk once instead of once
+/// per prefix.
 fn fold_chunk_leaf_hashes(leaves: Vec<[u8; 32]>) -> [u8; 32] {
     let mut current = leaves;
     while current.len() > 1 {
@@ -3080,26 +3080,31 @@ mod tests {
                 "billed_count diverged from batch reference"
             );
 
-            // The running root must also match the oracle at EVERY prefix,
-            // not just at the end — the pump reads the root at close but the
-            // frontier must be correct incrementally. The prefix oracle folds
-            // a prefix of leaf hashes computed once per case. The full-length
-            // assertion above still checks `compute_chunk_manifest_root` itself.
-            let leaves: Vec<[u8; 32]> = chunks
-                .iter()
-                .map(|c| compute_chunk_leaf_hash(c).unwrap())
-                .collect();
-            let mut f = MerkleFrontier::with_ceiling(ceiling);
-            for (i, c) in chunks.iter().enumerate() {
-                f.push(c).unwrap();
-                let prefix_oracle = fold_chunk_leaf_hashes(leaves[..=i].to_vec());
-                proptest::prop_assert_eq!(
-                    f.root(),
-                    prefix_oracle,
-                    "prefix root diverged at len {}",
-                    i + 1
-                );
-            }
+        }
+    }
+
+    /// The running root matches the oracle at EVERY prefix of a 257-chunk
+    /// stream, not just at the end: the pump reads the root at close, but the
+    /// frontier must be correct incrementally. The tree's shape depends only
+    /// on the length, so one stream visits every non-empty shape the proptest
+    /// above can draw, and the proptest varies the content.
+    #[test]
+    fn frontier_root_matches_oracle_at_every_prefix() {
+        let chunks: Vec<OutletStreamChunk> =
+            (0..257).map(|i| chunk_of_kind(i, (i % 4) as u8)).collect();
+        let leaves: Vec<[u8; 32]> = chunks
+            .iter()
+            .map(|c| compute_chunk_leaf_hash(c).unwrap())
+            .collect();
+        let mut f = MerkleFrontier::with_ceiling(u64::MAX);
+        for (i, c) in chunks.iter().enumerate() {
+            f.push(c).unwrap();
+            assert_eq!(
+                f.root(),
+                fold_chunk_leaf_hashes(leaves[..=i].to_vec()),
+                "prefix root diverged at len {}",
+                i + 1
+            );
         }
     }
 

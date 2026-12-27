@@ -803,7 +803,7 @@ pub(crate) mod tests {
     use super::super::log_capture::LogCapture;
     use super::super::push::{PushSender, admits_log_event};
     use super::super::push_test_server::{
-        CapturedRequest, HUNG_HOSTS, Reply, TLS_TEST_HOSTS, TestServer, TlsTestServer, hung_host,
+        CLOSED_ORIGIN, CapturedRequest, HUNG_HOSTS, Reply, TLS_TEST_HOSTS, TlsTestServer, hung_host,
     };
     use super::*;
 
@@ -1458,8 +1458,7 @@ pub(crate) mod tests {
         }
 
         // A refused connection is Unreachable (spec 10 §10.7.1).
-        let closed = TestServer::closed_origin();
-        let port = port_of(closed.origin())?;
+        let port = port_of(CLOSED_ORIGIN)?;
         let server = TlsTestServer::start_routed(vec![]).await;
         let sender = sender_for(&server, true, clock())?;
         let (_, subscription) = subscribe(format!("https://push.example.net:{port}{PATH}"))?;
