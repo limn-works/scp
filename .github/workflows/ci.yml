@@ -146,7 +146,7 @@ env:
 #   apple-transport-platform
 #                     `target/debug` on macOS under the feature resolutions of
 #                     rust-test-macos's `-p scp-transport` and `-p scp-platform`
-#                     selections, which no other macOS job compiles; its four legs
+#                     selections, which no other macOS job compiles; its legs
 #                     restore it.
 #   wasm32            the wasm32 and host `target` directories under the release
 #                     profile `wasm-pack build` uses and the dev profile `cargo check`
@@ -181,8 +181,7 @@ env:
 #                     `target/x86_64-linux-android/debug` under `--features testing`, and
 #                     `tools/uniffi-bindgen/target/debug`, the uniffi-bindgen tool
 #                     scripts/uniffi-bindgen.sh builds from its own workspace —
-#                     kotlin-android-instrumented, whose API 30 and API 33 legs restore
-#                     it.
+#                     uniffi-cdylib-android.
 #
 # A rename abandons the entry `main` holds under the old name, so a group keeps its name
 # unless that entry holds a directory its members no longer read.
@@ -319,6 +318,10 @@ jobs:
     timeout-minutes: 10
     outputs:
       rust: ${{ steps.filter.outputs.rust == 'true' || steps.filter.outputs.toolchain == 'true' }}
+      # True when a file that decides how every lane compiles changed, this workflow
+      # among them. Job rust-test-prose reads it: a Rust change skips that job, and a
+      # change to its own commands must not.
+      toolchain: ${{ steps.filter.outputs.toolchain }}
       rust-prose: ${{ steps.filter.outputs.rust-prose == 'true' || steps.filter.outputs.toolchain == 'true' }}
       python: ${{ steps.filter.outputs.python == 'true' || steps.filter.outputs.toolchain == 'true' }}
       typescript: ${{ steps.filter.outputs.typescript == 'true' || steps.filter.outputs.toolchain == 'true' }}
@@ -587,6 +590,8 @@ jobs:
               - 'crates/scp-alloc/**'
               - 'crates/scp-ffi/common/**'
             typescript-wasm:
+              # Job typescript-wasm-check waits for the release build with this script.
+              - 'scripts/ci-await-artifact.py'
               # The full path-dep closure of scp-client-wasm (verified via
               # `cargo tree -p scp-client-wasm -e no-dev`) — a change to any of
               # these can break the wasm32 compile / real-wasm e2e / guards, so
@@ -634,8 +639,8 @@ jobs:
               - 'crates/scp-alloc/**'
               - 'crates/scp-ffi/common/**'
               - 'scripts/generate-uniffi-kotlin.sh'
-              # Jobs kotlin-test and bridge-parity-kotlin wait for their bridge
-              # artifact with this script.
+              # Every Kotlin job that needs a bridge artifact waits for it with this
+              # script.
               - 'scripts/ci-await-artifact.py'
               # Both Kotlin binding generators build and run this tool, and
               # scripts/uniffi-bindgen.sh checks the tool's lock against the root
@@ -2083,7 +2088,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: ["bridge-pyo3", "bridge-napi", "bridge-uniffi", "runtime", "testing", "platform", "protocol", "network"]
+        leg: ["bridge-pyo3", "bridge-napi", "bridge-uniffi", "runtime", "testing", "platform", "protocol", "identity", "network"]
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -2168,10 +2173,14 @@ jobs:
         if: matrix.leg == 'platform'
         run: |
           cargo nextest run --no-tests=fail -p scp-platform --features scp-platform/filesystem,scp-platform/sqlite
-      - name: Run the tests of the protocol, cryptography and client crates
+      - name: Run scp-protocol's tests
         if: matrix.leg == 'protocol'
         run: |
-          cargo nextest run --no-tests=fail -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-kel -p scp-dht -p scp-identity -p scp-event-log -p scp-protocol -p scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,scp-sqlite-pools/testing
+          cargo nextest run --no-tests=fail -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth
+      - name: Run the tests of the identity, cryptography and client crates
+        if: matrix.leg == 'identity'
+        run: |
+          cargo nextest run --no-tests=fail -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p scp-kel -p scp-dht -p scp-identity -p scp-event-log -p scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,scp-sqlite-pools/testing
       - name: Run the tests of the transport, node and relay crates
         if: matrix.leg == 'network'
         run: |
@@ -2183,7 +2192,10 @@ jobs:
   # nothing else. rust-test runs the same targets on every change `rust` selects;
   # this job runs them when the change edits only that prose, which a pull request
   # editing an ADR, a story or one of three specs does. Without it such a pull
-  # request would run every job `rust` guards to exercise five test targets.
+  # request would run every job `rust` guards to exercise five test targets. A change
+  # that `rust` selects too skips this job, which then ran each of these tests a second
+  # time in 252 s (run 52151847166), unless it edits this workflow or another file that
+  # decides how every lane compiles.
   #
   # Each command keeps the `-p` and `--features` arguments under which
   # scripts/check-test-shard-features.py proves every selected package resolves to
@@ -2197,7 +2209,9 @@ jobs:
   # them before the change merged.
   rust-test-prose:
     needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.rust-prose == 'true'
+    if: >-
+      github.event_name != 'push' && needs.changes.outputs.rust-prose == 'true' &&
+      (needs.changes.outputs.rust != 'true' || needs.changes.outputs.toolchain == 'true')
     name: Rust / test (prose readers)
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -2269,10 +2283,10 @@ jobs:
   # writes on a push to `main` because it is the only job that builds them.
   #
   # Builds and tests the code that sits behind features `--workspace` never
-  # activates. One job id, nine legs, one per group of commands, so the `ci`
+  # activates. One job id, one leg per group of commands, so the `ci`
   # aggregate's `needs` names every leg through this one id. Each
   # command runs in exactly one group. The job first had three groups, transport,
-  # node-relay and platform-testing, which later became the nine below. Those three
+  # node-relay and platform-testing, which later became the groups below. Those three
   # were balanced on the macOS leg
   # of the single-step job this replaced, which took 12 min 11 s, 10 min 46 s of
   # it in its one test step (run 2026-10-03, job 111299315917): transport about
@@ -2293,7 +2307,10 @@ jobs:
   # The other two groups later split in two for the same reason: their feature sets share
   # no compiled SCP crate, and one leg spent 215 s and the other 229 s on them in a row.
   # `node-transport` runs the quic and http3 sets, `node-relay` both binaries'
-  # `cloud-blobs` sets, `platform` the scp-platform runs and `testing` the scp-testing ones.
+  # `cloud-blobs` sets and `platform` the scp-platform runs. The scp-testing commands
+  # have three groups, because one leg compiled for 61, 42 and 71 s in a row:
+  # `testing-sync` the `sync,combined` runs, `testing-sqlite` the `sqlite` runs and
+  # `testing-lib` the two library checks.
   #
   # Every leg restores the `optional-features` entry, which cache-warm.yml
   # writes by compiling every leg's selections.
@@ -2321,7 +2338,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: ["transport-local", "transport-network", "transport-push", "transport-wake", "transport-blob", "node-transport", "node-relay", "platform", "testing"]
+        group: ["transport-local", "transport-network", "transport-push", "transport-wake", "transport-blob", "node-transport", "node-relay", "platform", "testing-sync", "testing-sqlite", "testing-lib"]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -2536,8 +2553,8 @@ jobs:
           cargo nextest run --no-tests=fail -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing --lib -E 'test(/^apple::/)'
           cargo nextest run --no-tests=fail -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing --lib -E 'test(/^syncable::tests::storage_conformance::/)'
           cargo nextest run --no-tests=fail -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing --lib -E 'test(/^syncable::tests::/) - test(/^syncable::tests::storage_conformance::/)'
-      - name: Run the scp-testing tests
-        if: matrix.group == 'testing'
+      - name: Run the scp-testing tests its sync and combined features gate
+        if: matrix.group == 'testing-sync'
         run: |
           LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
           export LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -2547,6 +2564,11 @@ jobs:
           # naming it exactly, with `--no-tests=fail`.
           cargo nextest run --no-tests=fail -p scp-testing --features sync,combined --test persistence_advanced -E 'test(=syncable_storage_export_apply_roundtrip)'
           cargo nextest run --no-tests=fail -p scp-testing --features sync,combined --test persistence_advanced -E 'test(=combined_node_storage_both_traits_roundtrip)'
+      - name: Run the scp-testing tests its sqlite feature gates
+        if: matrix.group == 'testing-sqlite'
+        run: |
+          LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # --workspace does NOT activate scp-testing's optional `sqlite`
           # feature. Three targets hold the tests it gates, and the other
           # targets already run under --workspace. Each run below selects only
@@ -2557,6 +2579,11 @@ jobs:
           cargo nextest run --no-tests=fail -p scp-testing --features sqlite --test persistence -E 'test(/^sqlite::/)'
           cargo nextest run --no-tests=fail -p scp-testing --features sqlite --test persistence_sdk
           cargo nextest run --no-tests=fail -p scp-testing --features sqlite --test saga_bridge_journal_swap -E 'test(=journal_swap_sqlite_durable_crash_recovery_round_trips_on_disk)'
+      - name: Check scp-testing's library with and without its testing feature
+        if: matrix.group == 'testing-lib'
+        run: |
+          LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           # crates/scp-testing/src/lib.rs compiles `pub mod helpers` only under
           # this crate's `testing` feature, and that feature's list must name
           # every feature helpers.rs needs, because the one build that turns it
@@ -2591,7 +2618,7 @@ jobs:
   # fourth over the crate's remaining tests under the same features, which
   # rust-test's macOS leg used to run under the workspace feature set.
   #
-  # ── Why this job runs on four legs ──────────────────────────────────────────
+  # ── Why this job runs on five legs ──────────────────────────────────────────
   #
   # Run 37961866885 put this job at 416 s, the last job of that run to finish:
   # 57 s in the rust-cache step, 242 s testing scp-transport and 101 s testing
@@ -2600,7 +2627,8 @@ jobs:
   # finished. A pull request and a merge-queue run give each set its own leg:
   # `transport-local` (the `combined,local-cache` run), `transport-backends` (the
   # `sqlite-blob,redb-blob,startup` run), `transport-network` (the five
-  # optional-transport runs) and `platform` (the four scp-platform runs). Every
+  # optional-transport runs) and `platform` (the four scp-platform runs). A fifth leg,
+  # `sqlite-pools`, holds the scp-sqlite-pools tests, which take 43 s to run. Every
   # leg pays its own checkout, toolchain install and cache restore, about 45 s.
   #
   # cache-warm.yml writes the `apple-transport-platform` entry with every feature
@@ -2617,7 +2645,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: ["transport-local", "transport-backends", "transport-network", "platform"]
+        leg: ["transport-local", "transport-backends", "transport-network", "platform", "sqlite-pools"]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -2672,6 +2700,11 @@ jobs:
           # Every other scp-platform test, unit and integration, under the same
           # features, so the build above serves this run too.
           cargo nextest run --no-tests=fail -p scp-platform --features apple,sync,sqlite,filesystem,file,encrypting,testing -E 'not (test(/^apple::/) | test(/^syncable::tests::/))'
+      - name: Run scp-sqlite-pools tests
+        if: matrix.leg == 'sqlite-pools'
+        run: |
+          LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export DYLD_LIBRARY_PATH="${LIBDIR}${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
           # The exit-fence tests (spec §17.6, Connections at Process Exit). Three of
           # their failures show only on Apple: the exit handler's thread token, a
           # handler on a main thread whose thread-locals were destroyed, and the order
@@ -3608,11 +3641,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # The lint and the test build share no compiled unit, so one job compiled every
-    # dependency twice in a row: 117 s, then 176 s.
+    # dependency twice in a row: 117 s, then 176 s. The test build of every root took 200 s
+    # on one runner (run 52154818541), so two legs share the roots.
     strategy:
       fail-fast: false
       matrix:
-        half: [lint, test]
+        half: [lint, "test 1/2", "test 2/2"]
     env:
       RUSTFLAGS: -D warnings
     steps:
@@ -3628,9 +3662,12 @@ jobs:
       - name: Lint every standalone template and scaffold crate
         if: matrix.half == 'lint'
         run: bash scripts/check-standalone-crates.sh --only lint
-      - name: Test every standalone template and scaffold crate
-        if: matrix.half == 'test'
-        run: bash scripts/check-standalone-crates.sh --only test
+      - name: Test the first part of the standalone template and scaffold crates
+        if: matrix.half == 'test 1/2'
+        run: bash scripts/check-standalone-crates.sh --only test --part 1/2
+      - name: Test the standalone template and scaffold crates the first part leaves out
+        if: matrix.half == 'test 2/2'
+        run: bash scripts/check-standalone-crates.sh --only test --part 2/2
 
   # ── Container image ─────────────────────────────────────────────────
   # Builds the `Dockerfile` that ships `scp-relay` and `scp-node`, and that
@@ -3680,9 +3717,25 @@ jobs:
   docker-image:
     needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
-    name: Docker / relay and node image
+    name: Docker / relay and node image (${{ matrix.binary }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # One runner per binary: the two builds took 53 s and 61 s in a row, and the
+    # `Dockerfile` states why running them at once on one runner is slower still. Each leg
+    # builds the whole runtime image with a placeholder file in place of the other leg's
+    # binary, so between them every line of the `Dockerfile` runs.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - binary: scp-relay
+            replaced: node-builder
+            placeholder: scp-node
+            node-builder-base: relay-builder
+          - binary: scp-node
+            replaced: relay-builder
+            placeholder: scp-relay
+            node-builder-base: cooked
     permissions:
       contents: read
       packages: read
@@ -3734,16 +3787,24 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Write the placeholder for the binary the other leg builds
+        run: |
+          mkdir -p "$RUNNER_TEMP/placeholder/app/target/release"
+          echo placeholder > "$RUNNER_TEMP/placeholder/app/target/release/${{ matrix.placeholder }}"
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           push: false
+          # A named context replaces the `Dockerfile` stage of the same name.
+          build-contexts: |
+            ${{ matrix.replaced }}=${{ runner.temp }}/placeholder
           # Code generation at the release level took 440 to 480 s of this job's 720. The
           # Dockerfile's comment on this argument says why level 0 proves the same thing;
           # build-matrix.yml compiles both binaries at the release level. Job
           # `docker-image-cache` passes the same value, or no layer it exports would match.
           build-args: |
             CARGO_PROFILE_RELEASE_OPT_LEVEL=0
+            NODE_BUILDER_BASE=${{ matrix.node-builder-base }}
           # A missing or unreadable cache only makes buildkit warn and build every layer.
           cache-from: type=registry,ref=ghcr.io/${{ github.repository }}/buildcache:docker-image
 
@@ -3851,14 +3912,9 @@ jobs:
   #     here carries `scp-platform/testing`, which compiles the in-memory custody and
   #     attestation nullifiers, so handing one to those jobs would delete the property
   #     they exist to prove. They keep building their own.
-  #   * typescript-wasm-check and scaffold-typescript-web-check both run
-  #     `bun run build` in bindings/typescript-wasm, which runs one `wasm-pack build`,
-  #     on one runner OS. A producer would not pay for itself: that build took 1.8 min
-  #     and 1.7 min in run 34805871209 against job totals of 4.1 min and 2.5 min, so a
-  #     producer job's own checkout, toolchain and cache steps cost about what the
-  #     second build costs, and both consumers would then start after it instead of at
-  #     the top of the run. The measurement, not the shape, is what decides: a wasm
-  #     build that grew past a few minutes would be worth splitting out.
+  # scaffold-typescript-web-check builds the release wasm package, and typescript-wasm-check
+  # waits for its glue: the scaffold job needs the whole package and runs on every change
+  # that selects the other, so sharing added no producer job.
   #
   # Each upload names `if-no-files-found: error`. An upload over an empty set succeeds
   # and publishes an empty artifact, which reaches a consumer as a missing file rather
@@ -4742,11 +4798,18 @@ jobs:
 
   # ── TypeScript (wasm tier) ──────────────────────────────────────────
   typescript-wasm-check:
+    # The suite and the type check read `src/wasm`, the glue of the release build, which
+    # job scaffold-typescript-web-check builds on every change that selects this job. This
+    # job builds the test wasm meanwhile; it built both in a row, about 75 s each.
     needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.typescript-wasm == 'true'
-    name: TypeScript-wasm / build + check + lint + guards + test
+    name: TypeScript-wasm / check + lint + test
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
+      actions: read
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -4792,14 +4855,6 @@ jobs:
       - name: Install dependencies
         working-directory: bindings/typescript-wasm
         run: bun install --frozen-lockfile
-      - name: Build (wasm-pack release + tsup + wasm asset copy)
-        working-directory: bindings/typescript-wasm
-        run: bun run build
-      - name: Guards (--release-only + node-free bundle isolation)
-        working-directory: bindings/typescript-wasm
-        run: |
-          bun run guard:release-only
-          bun run guard:node-free
       # The real-wasm suite loads tests/.wasm-test, a `--features testing` build. It
       # is built here, bounded only by the job's timeout, and not from a test hook:
       # bun kills a hook's child at the hook's time limit, and a build that ran
@@ -4809,6 +4864,17 @@ jobs:
       - name: Build the test wasm (--features testing)
         working-directory: bindings/typescript-wasm
         run: bun run build:wasm:test
+      - name: Wait for the release build's wasm glue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/ci-await-artifact.py --name scp-ts-wasm-release
+          --producer "TypeScript-web scaffold / build wasm dep + guards + check + lint + build"
+          --into bindings/typescript-wasm/src/wasm
+      # examples/ imports the package by its own name, which resolves to dist/.
+      - name: Bundle dist/ around the release build's glue
+        working-directory: bindings/typescript-wasm
+        run: bun run build:bundle
       - name: Check + lint + test (real wasm)
         working-directory: bindings/typescript-wasm
         run: |
@@ -4837,7 +4903,7 @@ jobs:
       github.event_name != 'push' &&
       (needs.changes.outputs.scaffold-typescript-web == 'true' ||
       needs.changes.outputs.typescript-wasm == 'true')
-    name: TypeScript-web scaffold / build wasm dep + check + lint + build
+    name: TypeScript-web scaffold / build wasm dep + guards + check + lint + build
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -4889,6 +4955,19 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun run build
+      # typescript-wasm-check type-checks and tests against this build's glue.
+      - name: Upload the release build's wasm glue
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: scp-ts-wasm-release
+          path: bindings/typescript-wasm/src/wasm
+          retention-days: 30
+          if-no-files-found: error
+      - name: Guards (--release-only + node-free bundle isolation)
+        working-directory: bindings/typescript-wasm
+        run: |
+          bun run guard:release-only
+          bun run guard:node-free
       - name: Install scaffold dependencies
         working-directory: scaffolds/typescript-web
         run: bun install --frozen-lockfile
@@ -5431,7 +5510,9 @@ jobs:
   # The jars a release publishes and the attributes the scp-kt jar records. No test
   # reads either, so they run beside kotlin-test and not after it.
   kotlin-release-jars:
-    needs: [changes, uniffi-cdylib-linux]
+    # Starts together with uniffi-cdylib-linux and compiles against the last run's
+    # bindings until that job ends, as kotlin-test does.
+    needs: changes
     if: >-
       github.event_name != 'push' &&
       (needs.changes.outputs.python == 'true' ||
@@ -5440,6 +5521,10 @@ jobs:
     name: Kotlin / release jars
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
+      actions: read
     # cache-warm.yml's `gradle` job writes the Gradle home this job restores; its
     # comment says why every Kotlin job shares this key.
     env:
@@ -5470,14 +5555,44 @@ jobs:
       - uses: ./.github/actions/android-sdk
         with:
           packages: platforms;android-35
-      # The artifact root is the workspace (see the upload in uniffi-cdylib-linux), so `.`
-      # restores `target/debug/libscp_ffi_uniffi.so` and the generated `scp.kt` to the
-      # paths the producer wrote them at. A missing artifact fails this step.
-      - name: Download UniFFI cdylib and Kotlin bindings
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      # No entry has the key `none`, so this restores the newest entry job
+      # uniffi-cdylib-linux saved on `main`, whatever its inputs were.
+      - name: Restore the Kotlin bindings of the last run on main
+        id: previous
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          name: uniffi-kotlin-linux
-          path: .
+          path: |
+            target/debug/libscp_ffi_uniffi.so
+            bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal/uniffi/scp/scp.kt
+          key: bridge-artifact-v1-uniffi-cdylib-linux-${{ runner.os }}-${{ runner.arch }}-none
+          restore-keys: bridge-artifact-v1-uniffi-cdylib-linux-${{ runner.os }}-${{ runner.arch }}-
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+        with:
+          cache-read-only: true
+      # A failure here says nothing about this change: the bindings are another
+      # commit's. The next Gradle step builds the jars again, from this run's.
+      - name: Build the jars from the last run's bindings while this run's are built
+        if: steps.previous.outputs.cache-matched-key != ''
+        working-directory: bindings/kotlin
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: >-
+          ./gradlew :scp-kt:javadocJar :scp-kt:sourcesJar
+          :scp-kt-android:javaDocReleaseJar :scp-kt-android:releaseSourcesJar
+          -Pscp.uniffi.prebuiltBindings=true
+          || echo "::notice::this change does not compile against the bindings main last built"
+      # The artifact root is the workspace (see the upload in uniffi-cdylib-linux), so `.`
+      # writes `target/debug/libscp_ffi_uniffi.so` and the generated `scp.kt` to the
+      # paths the producer wrote them at. A missing artifact fails this step.
+      - name: Wait for this run's UniFFI cdylib and Kotlin bindings
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Without this a cdylib the producer left out would load as main's.
+          rm -f target/debug/libscp_ffi_uniffi.so
+          python3 scripts/ci-await-artifact.py --name uniffi-kotlin-linux \
+            --producer "Bridge artifact / UniFFI cdylib + Kotlin bindings (linux)" --into . \
+            --exact bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal/uniffi/scp
       # A download that left either file out or empty fails here, naming the file,
       # rather than as a Gradle compile error or a JNA load error in a later step.
       - name: Assert the downloaded cdylib and bindings are present
@@ -5491,9 +5606,6 @@ jobs:
               exit 1
             fi
           done
-      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
-        with:
-          cache-read-only: true
       # release.yml's publish-maven step builds these four jars, and the Android javadoc
       # jar resolves Dokka 1.4.32 through AGP, which no other task here resolves. Gradle
       # checks every dependency they resolve against gradle/verification-metadata.xml,
@@ -5526,6 +5638,123 @@ jobs:
             exit 1
           fi
 
+  # The library and bindings the two legs of kotlin-android-instrumented test, built once.
+  # Each leg compiled the library itself, on a runner whose emulator and Gradle daemon
+  # took the same four processors: 106 s in run 52153370737.
+  #
+  # The cdylib is built for x86_64-linux-android with `--features testing`, and the
+  # `scp.kt` bindings are generated from that same library, the one the emulator loads,
+  # so UniFFI's contract checksums match by construction; a mismatch fails every test at
+  # load time. The library goes under src/androidTest/jniLibs only, never src/main, so
+  # no published artifact can carry the testing build.
+  #
+  # scripts/uniffi-bindgen.sh builds uniffi-bindgen from tools/uniffi-bindgen, which
+  # compiles the `uniffi` crate alone, not scp-ffi-uniffi for the host.
+  uniffi-cdylib-android:
+    needs: changes
+    if: github.event_name != 'push' && needs.changes.outputs.kotlin == 'true'
+    name: Bridge artifact / UniFFI cdylib + Kotlin bindings (android x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Free disk space when the runner is short of it
+        run: |
+          # Conditional for the reason job rust-test's copy of this step states in full.
+          AVAILABLE_GB=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "available: ${AVAILABLE_GB}G"
+          if [ "$AVAILABLE_GB" -lt 40 ]; then
+            echo "under 40G — reclaiming the preinstalled SDK trees"
+            sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+            df -h /
+          fi
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      # A package the runner image already holds at its pinned revision is kept from the
+      # image; every other package is downloaded and checked against a pinned SHA-256
+      # before it is unpacked. .github/actions/android-sdk/install.py states why.
+      - uses: ./.github/actions/android-sdk
+        with:
+          packages: ndk;27.3.13750724
+      - name: Mark the start of the build
+        run: touch "$RUNNER_TEMP/uniffi-kotlin-android-build-start"
+      - name: Point cargo at the NDK linker
+        run: |
+          # The same linker build-matrix.yml's Android job names for this triple.
+          # ring's build script and the vendored OpenSSL below compile C through cc-rs,
+          # which otherwise looks for unversioned `x86_64-linux-android-clang` and
+          # `x86_64-linux-android-ranlib` tools that NDK 27 does not ship, so the C
+          # compiler, archiver and ranlib are named too.
+          ndk_bin="$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            echo "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$ndk_bin/x86_64-linux-android21-clang"
+            echo "CC_x86_64_linux_android=$ndk_bin/x86_64-linux-android21-clang"
+            echo "AR_x86_64_linux_android=$ndk_bin/llvm-ar"
+            echo "RANLIB_x86_64_linux_android=$ndk_bin/llvm-ranlib"
+          } >> "$GITHUB_ENV"
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: x86_64-linux-android
+      # The group's one writer is job android-x86_64-testing of cache-warm.yml, which
+      # names the same two workspaces: the root one, and tools/uniffi-bindgen, whose
+      # target directory holds the tool the bindings step below builds.
+      - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: android-x86_64-testing
+          save-if: false
+          workspaces: |
+            . -> target
+            tools/uniffi-bindgen -> target
+      - uses: ./.github/actions/cargo-fetch
+      - name: Build the UniFFI cdylib for the emulator
+        run: |
+          set -euo pipefail
+          # SQLCipher needs libcrypto, which the NDK sysroot does not hold and Android
+          # does not expose to apps, so this test library compiles OpenSSL in through
+          # scp-platform's `vendored-openssl`. The library ships nowhere; the feature's
+          # scope gate covers shipped configurations only.
+          cargo build -p scp-ffi-uniffi --features testing,scp-platform/vendored-openssl --target x86_64-linux-android
+          jni=bindings/kotlin/scp-kt-android/src/androidTest/jniLibs/x86_64
+          mkdir -p "$jni"
+          cp target/x86_64-linux-android/debug/libscp_ffi_uniffi.so "$jni/"
+      # The same generator scripts/generate-uniffi-kotlin.sh runs for uniffi-cdylib-linux,
+      # pointed at the library the step above built, so the bindings and the library the
+      # emulator loads come from one compile. The script fails unless the tool wrote a
+      # non-empty `scp.kt`, and prints that file's SHA-256 as a `::notice` annotation, as
+      # it does in uniffi-cdylib-linux, so the two jobs' files compare byte for byte.
+      - name: Generate the Kotlin bindings from the emulator's cdylib
+        run: |
+          ./scripts/uniffi-bindgen.sh generate \
+            --library target/x86_64-linux-android/debug/libscp_ffi_uniffi.so \
+            --language kotlin \
+            --out-dir bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal
+      # `if-no-files-found: error` on the upload below fires only when both paths
+      # together match nothing; this step fails when either is absent, empty or older
+      # than this build.
+      - name: Verify the build wrote every uploaded output
+        run: |
+          set -euo pipefail
+          marker="$RUNNER_TEMP/uniffi-kotlin-android-build-start"
+          for output in \
+            bindings/kotlin/scp-kt-android/src/androidTest/jniLibs/x86_64/libscp_ffi_uniffi.so \
+            bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal/uniffi/scp/scp.kt; do
+            if [ ! -s "$output" ]; then
+              echo "::error::the build exited 0 without writing $output"
+              exit 1
+            fi
+            if [ -z "$(find "$output" -newer "$marker" -print -quit)" ]; then
+              echo "::error::$output holds nothing written by this build"
+              exit 1
+            fi
+          done
+      - name: Upload the emulator cdylib and Kotlin bindings
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: uniffi-kotlin-android
+          path: |
+            bindings/kotlin/scp-kt-android/src/androidTest/jniLibs/x86_64/libscp_ffi_uniffi.so
+            bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal/uniffi/scp/scp.kt
+          retention-days: 30
+          if-no-files-found: error
+
   # Runs scp-kt-android's src/androidTest suite on an x86_64 emulator against the real
   # Android Keystore and EncryptedSharedPreferences (ADR-027, SCP-307). The JVM suite in
   # kotlin-test runs the same adapter against a fake Keystore, which cannot show that
@@ -5534,23 +5763,20 @@ jobs:
   # API 30 is the last level without Keystore ECDH, so its leg runs the software HPKE
   # store; API 33 runs the Keystore agreement store.
   #
-  # The cdylib is built here for x86_64-linux-android with `--features testing`, and
-  # the `scp.kt` bindings are generated from that same library, the one the emulator
-  # loads, so UniFFI's contract checksums match by construction; a mismatch fails every
-  # test at load time. The library goes under src/androidTest/jniLibs only, never
-  # src/main, so no published artifact can carry the testing build.
-  #
-  # The job needs no other build job. It took `scp.kt` from uniffi-cdylib-linux's
-  # artifact before, and that `needs:` edge put the whole Linux build ahead of this
-  # job's own: in run 41991735658 the API 30 leg started at 5.9 minutes and ended at
-  # 15.4. scripts/uniffi-bindgen.sh builds uniffi-bindgen from tools/uniffi-bindgen,
-  # which compiles the `uniffi` crate alone, not scp-ffi-uniffi for the host.
+  # Job uniffi-cdylib-android builds the library and the bindings both legs test. This job
+  # names only `changes` in `needs`: while that one compiles, it boots the emulator and
+  # builds the APKs against the bindings the last run on `main` saved. Job
+  # swift-build-test's comment describes the arrangement.
   kotlin-android-instrumented:
     needs: changes
     if: github.event_name != 'push' && needs.changes.outputs.kotlin == 'true'
     name: Kotlin / instrumented (API ${{ matrix.api-level }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
+      actions: read
     # cache-warm.yml's `gradle` job writes the Gradle home this job restores; its
     # comment says why every Kotlin job shares this key.
     env:
@@ -5585,30 +5811,15 @@ jobs:
         with:
           packages: >-
             platforms;android-35
-            ndk;27.3.13750724
             platform-tools
             emulator
             system-images;android-${{ matrix.api-level }};default;x86_64
-      - name: Point cargo at the NDK linker
-        run: |
-          # The same linker build-matrix.yml's Android job names for this triple.
-          # ring's build script and the vendored OpenSSL below compile C through cc-rs,
-          # which otherwise looks for unversioned `x86_64-linux-android-clang` and
-          # `x86_64-linux-android-ranlib` tools that NDK 27 does not ship, so the C
-          # compiler, archiver and ranlib are named too.
-          ndk_bin="$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          {
-            echo "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$ndk_bin/x86_64-linux-android21-clang"
-            echo "CC_x86_64_linux_android=$ndk_bin/x86_64-linux-android21-clang"
-            echo "AR_x86_64_linux_android=$ndk_bin/llvm-ar"
-            echo "RANLIB_x86_64_linux_android=$ndk_bin/llvm-ranlib"
-          } >> "$GITHUB_ENV"
       - name: Enable KVM for the emulator
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      # The emulator boots while the steps below compile, because the boot took about
+      # The emulator boots while the steps below build the APKs, because the boot took about
       # 40 s of the instrumented step when it started there. "Run the instrumented tests"
       # waits for it.
       #
@@ -5644,61 +5855,54 @@ jobs:
             -no-boot-anim -camera-back none -no-snapshot \
             > "$RUNNER_TEMP/emulator.log" 2>&1 < /dev/null &
           echo "$!" > "$RUNNER_TEMP/emulator.pid"
-      - uses: ./.github/actions/rust-toolchain
-        with:
-          targets: x86_64-linux-android
-      # The group's one writer is job android-x86_64-testing of cache-warm.yml, which
-      # names the same two workspaces: the root one, and tools/uniffi-bindgen, whose
-      # target directory holds the tool the bindings step below builds.
-      - uses: ./.github/actions/rust-cache
-        with:
-          shared-key: android-x86_64-testing
-          save-if: false
-          workspaces: |
-            . -> target
-            tools/uniffi-bindgen -> target
-      - uses: ./.github/actions/cargo-fetch
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
         with:
           cache-read-only: true
-      # Dexing the external test dependencies reads neither the bindings nor the library
-      # the steps below produce, so it starts here, and with it the Gradle daemon the
-      # instrumented step reuses. `-x` keeps this build from generating bindings with
-      # cargo, and the command leaves `scp.uniffi.prebuiltBindings` unset because Gradle
-      # refuses to configure with it until `scp.kt` exists. The instrumented step builds
-      # everything it needs itself, so a failure here costs time and no test; that step
-      # prints the end of this log.
-      - name: Start Gradle on the test dependencies
+      # No entry has the key `none`, so this restores the newest entry job
+      # uniffi-cdylib-linux saved on `main`, whatever its inputs were.
+      - name: Restore the Kotlin bindings of the last run on main
+        id: previous
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            target/debug/libscp_ffi_uniffi.so
+            bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal/uniffi/scp/scp.kt
+          key: bridge-artifact-v1-uniffi-cdylib-linux-${{ runner.os }}-${{ runner.arch }}-none
+          restore-keys: bridge-artifact-v1-uniffi-cdylib-linux-${{ runner.os }}-${{ runner.arch }}-
+      # A failure here says nothing about this change: the bindings are another
+      # commit's. The step that runs the tests builds the APKs again, from this run's.
+      - name: Build the test APKs against the last run's bindings while this run's are built
+        if: steps.previous.outputs.cache-matched-key != ''
         working-directory: bindings/kotlin
-        run: |
-          nohup ./gradlew :scp-kt-android:mergeExtDexDebugAndroidTest -x :scp-kt:generateUniffiBindings \
-            > "$RUNNER_TEMP/gradle-warm.log" 2>&1 < /dev/null &
-      - name: Build the UniFFI cdylib for the emulator
+        run: >-
+          ./gradlew :scp-kt-android:assembleDebugAndroidTest -Pscp.uniffi.prebuiltBindings=true
+          || echo "::notice::this change does not compile against the bindings main last built"
+      # The producer's two paths share the directory `bindings/kotlin`, so upload-artifact
+      # takes that one as the artifact root. A missing artifact fails this step.
+      - name: Wait for this run's emulator cdylib and Kotlin bindings
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/ci-await-artifact.py --name uniffi-kotlin-android
+          --producer "Bridge artifact / UniFFI cdylib + Kotlin bindings (android x86_64)"
+          --into bindings/kotlin
+          --exact scp-kt/src/main/kotlin/works/limn/scp/internal/uniffi/scp
+          --exact scp-kt-android/src/androidTest/jniLibs
+      - name: Assert the downloaded cdylib and bindings are present
         run: |
           set -euo pipefail
-          # SQLCipher needs libcrypto, which the NDK sysroot does not hold and Android
-          # does not expose to apps, so this test library compiles OpenSSL in through
-          # scp-platform's `vendored-openssl`. The library ships nowhere; the feature's
-          # scope gate covers shipped configurations only.
-          cargo build -p scp-ffi-uniffi --features testing,scp-platform/vendored-openssl --target x86_64-linux-android
-          jni=bindings/kotlin/scp-kt-android/src/androidTest/jniLibs/x86_64
-          mkdir -p "$jni"
-          cp target/x86_64-linux-android/debug/libscp_ffi_uniffi.so "$jni/"
+          for output in \
+            bindings/kotlin/scp-kt-android/src/androidTest/jniLibs/x86_64/libscp_ffi_uniffi.so \
+            bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal/uniffi/scp/scp.kt; do
+            if [ ! -s "$output" ]; then
+              echo "::error::artifact uniffi-kotlin-android placed nothing at $output"
+              exit 1
+            fi
+          done
           if [ -e bindings/kotlin/scp-kt-android/src/main/jniLibs ]; then
             echo "::error::src/main/jniLibs exists; the testing cdylib must reach no main source set"
             exit 1
           fi
-      # The same generator scripts/generate-uniffi-kotlin.sh runs for uniffi-cdylib-linux,
-      # pointed at the library the step above built, so the bindings and the library the
-      # emulator loads come from one compile. The script fails unless the tool wrote a
-      # non-empty `scp.kt`, and prints that file's SHA-256 as a `::notice` annotation, as
-      # it does in uniffi-cdylib-linux, so the two jobs' files compare byte for byte.
-      - name: Generate the Kotlin bindings from the emulator's cdylib
-        run: |
-          ./scripts/uniffi-bindgen.sh generate \
-            --library target/x86_64-linux-android/debug/libscp_ffi_uniffi.so \
-            --language kotlin \
-            --out-dir bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal
       # An AOSP emulator's KeyMint runs in software, so
       # `expectSoftwareKeyInfo=true` makes custodyMatchesKeyInfo also assert that KeyInfo
       # reported a non-secure level: a comparison that only ever saw "hardware" would pass
@@ -5732,8 +5936,6 @@ jobs:
           adb -s emulator-5554 shell settings put global window_animation_scale 0.0
           adb -s emulator-5554 shell settings put global transition_animation_scale 0.0
           adb -s emulator-5554 shell settings put global animator_duration_scale 0.0
-          echo "The end of the log of step 'Start Gradle on the test dependencies':"
-          tail -n 15 "$RUNNER_TEMP/gradle-warm.log"
           ./gradlew :scp-kt-android:connectedDebugAndroidTest -Pscp.uniffi.prebuiltBindings=true -Pandroid.testInstrumentationRunnerArguments.expectSoftwareKeyInfo=true
       # `BUILD SUCCESSFUL` proves nothing about what ran. This step fails unless every
       # expected test ran on this leg, none was skipped, and none failed.
@@ -5918,10 +6120,18 @@ jobs:
       - uses: ./.github/actions/cargo-fetch
       # pwsh for the reason build-matrix.yml's Build wheel step states: under Git
       # Bash, MSYS perl comes first on PATH and openssl-src's Configure exits 2.
+      # native-c-manylinux-aarch64's comment on its own build says why the C sources
+      # compile at level 1 and Rust code at level 0; at the release level this job took
+      # 24 minutes.
       - name: Build wheel
         working-directory: bindings/python
         shell: pwsh
-        run: maturin build --release --out dist --target x86_64-pc-windows-msvc -i python3.12
+        run: >-
+          maturin build --release --out dist --target x86_64-pc-windows-msvc -i python3.12
+          --config profile.release.opt-level=0
+          --config profile.release.package.libsqlite3-sys.opt-level=1
+          --config profile.release.package.openssl-sys.opt-level=1
+          --config profile.release.package.ring.opt-level=1
 
   native-c-universal2:
     needs: changes
@@ -5945,11 +6155,17 @@ jobs:
         with:
           targets: x86_64-apple-darwin,aarch64-apple-darwin
       - uses: ./.github/actions/cargo-fetch
+      # The optimization levels are native-c-windows's, for the same reason.
       - name: Build wheel
         working-directory: bindings/python
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: maturin build --release --out dist --target universal2-apple-darwin -i python3.12
+        run: >-
+          maturin build --release --out dist --target universal2-apple-darwin -i python3.12
+          --config profile.release.opt-level=0
+          --config profile.release.package.libsqlite3-sys.opt-level=1
+          --config profile.release.package.openssl-sys.opt-level=1
+          --config profile.release.package.ring.opt-level=1
 
   # Builds in the pypa manylinux_2_28 aarch64 image build-matrix.yml's
   # python-wheels-linux job names, with the same mounts; that job's comment states
@@ -6756,6 +6972,7 @@ jobs:
       - uniffi-cdylib-linux
       - kotlin-test
       - kotlin-release-jars
+      - uniffi-cdylib-android
       - kotlin-android-instrumented
       - swift-lint
       - swift-build-test

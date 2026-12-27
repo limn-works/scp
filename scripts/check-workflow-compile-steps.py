@@ -1649,8 +1649,8 @@ UNCACHED_TARGET_DIRS = {
         "artifacts (449 MB in a local macOS debug build) to an entry every "
         "workspace-debug reader downloads on every run, rust-test's legs among them, "
         "and lift the Actions cache over the 9 GB steady state its budget holds. The "
-        "android-x86_64-testing group holds the directory, because both emulator legs "
-        "build the tool on every run"
+        "android-x86_64-testing group holds the directory, because uniffi-cdylib-android "
+        "builds the tool on every run"
     ),
 }
 CARGO_TEMPLATE = re.compile(
