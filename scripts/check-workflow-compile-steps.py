@@ -418,7 +418,8 @@ def expand_matrix_key(where: str, key: str, job: dict) -> tuple[list[str], list[
             for axis in axes
         )
     ):
-        return list(dict.fromkeys(substitute_matrix(key, leg) for leg in legs)), []
+        # Repeats stay, so two writing legs of one group count as its two writers.
+        return [substitute_matrix(key, leg) for leg in legs], []
     for axis in dict.fromkeys(MATRIX_REFERENCE.findall(key)):
         expanders = [
             k

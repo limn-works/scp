@@ -46,11 +46,12 @@ SOURCES = {
     "Cargo.toml": '[workspace]\nresolver = "2"\nmembers = ["base", "middle", "app", "scripted"]\n',
     ".gitignore": "/target\n",
     "notes.txt": "one",
+    "extra.txt": "one",
     "base/Cargo.toml": '[package]\nname = "base"\nversion = "0.1.0"\nedition = "2021"\n',
-    "base/src/lib.rs": "pub fn value() -> u32 { 1 }\n",
+    "base/src/lib.rs": 'pub const LINK: &str = include_str!("../../link.txt");\npub fn value() -> u32 { 1 }\n',
     "middle/Cargo.toml": '[package]\nname = "middle"\nversion = "0.1.0"\nedition = "2021"\n'
     '[dependencies]\nbase = { path = "../base" }\n',
-    "middle/src/lib.rs": 'pub const NOTES: &str = include_str!("../../notes.txt");\npub fn value() -> u32 { base::value() }\n',
+    "middle/src/lib.rs": 'pub const NOTES: &str = include_str!("../../extra.txt");\npub fn value() -> u32 { base::value() }\n',
     "scripted/Cargo.toml": '[package]\nname = "scripted"\nversion = "0.1.0"\nedition = "2021"\n',
     "scripted/build.rs": "fn main() {}\n",
     "scripted/src/lib.rs": "",
@@ -131,6 +132,7 @@ class GitHub(http.server.ThreadingHTTPServer):
         self.zip = b""
         self.tokens_at_storage = []
         self.requests = []
+        self.position = "ahead"
         if archive:
             buffer = io.BytesIO()
             with zipfile.ZipFile(buffer, "w") as out:
@@ -160,7 +162,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path == "/repos/o/r/actions/artifacts/5/zip":
             self.answer(302, Location=f"{self.server.url}/storage")
         elif self.path.startswith("/repos/o/r/actions/workflows/crate-snapshot.yml/runs?"):
-            self.answer(200, json.dumps({"workflow_runs": [{"id": 3}]}).encode())
+            self.answer(200, json.dumps({"workflow_runs": [{"id": 3, "head_sha": "abc"}]}).encode())
+        elif self.path.startswith("/repos/o/r/compare/abc...refs/heads/main?"):
+            self.answer(200, json.dumps({"status": self.server.position}).encode())
         elif self.path.startswith("/repos/o/r/actions/runs/3/artifacts?"):
             artifacts = [
                 {"name": "crate-snapshot-test-app", "id": 5, "expired": False},
@@ -184,8 +188,15 @@ class Locate(unittest.TestCase):
         server = GitHub(None)
         answer = run_script(server, ROOT, "locate")
         self.assertEqual(json.loads(answer.stdout), {"test-app": 5})
-        for filter_ in ("branch=main", "event=push", "status=success"):
+        for filter_ in ("branch=main", "event=push", "status=completed"):
             self.assertIn(filter_, server.requests[0])
+
+    def test_a_run_of_a_commit_outside_main_is_refused(self):
+        server = GitHub(None)
+        server.position = "diverged"
+        answer = run_script(server, ROOT, "locate")
+        self.assertEqual(json.loads(answer.stdout), {})
+        self.assertIn("which is not on main", answer.stderr)
 
     def test_a_failed_lookup_prints_an_empty_map(self):
         server = GitHub(None)
@@ -209,6 +220,7 @@ class SaveAndRestore(unittest.TestCase):
             path = cls.origin / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
+        (cls.origin / "link.txt").symlink_to("notes.txt")
         subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=cls.origin, check=True, capture_output=True)
         git(cls.origin, "init", "-q")
         git(cls.origin, "add", "-A")
@@ -216,7 +228,7 @@ class SaveAndRestore(unittest.TestCase):
         cls.archive = base / "test-app.tar.zst"
         # Each case checks out at this path, because a cargo unit names its absolute path.
         cls.checkout = base / "checkout"
-        shutil.copytree(cls.origin, cls.checkout)
+        shutil.copytree(cls.origin, cls.checkout, symlinks=True)
         saved = subprocess.run(
             [sys.executable, SCRIPT, "save", "--workflow", "ci.yml", "--name", "test-app", "--archive", cls.archive],
             cwd=cls.checkout,
@@ -269,9 +281,21 @@ class SaveAndRestore(unittest.TestCase):
         self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"base", "middle"})
 
     def test_an_edited_file_a_crate_includes_compiles_that_crate(self):
-        (self.checkout / "notes.txt").write_text("two")
+        (self.checkout / "extra.txt").write_text("two")
         self.restore()
         self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"middle"})
+
+    def test_an_added_clippy_configuration_compiles_everything(self):
+        (self.checkout / "clippy.toml").write_text("")
+        git(self.checkout, "add", "clippy.toml")
+        self.assertIn("every crate compiles", self.restore())
+        self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"base", "middle"})
+
+    def test_a_retargeted_link_a_crate_includes_compiles_that_crate(self):
+        (self.checkout / "link.txt").unlink()
+        (self.checkout / "link.txt").symlink_to("Cargo.toml")
+        self.assertIn("every crate compiles", self.restore())
+        self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"base", "middle"})
 
     def test_an_absent_snapshot_compiles_everything(self):
         self.assertIn("main holds no snapshot", self.restore("{}"))

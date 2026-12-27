@@ -777,11 +777,15 @@ jobs:
     outputs:
       # The artifact id of each snapshot, as JSON by snapshot name.
       found: ${{ steps.locate.outputs.found }}
+    # Both steps may fail without failing the job, because GitHub would then skip every job
+    # that needs it, and those compile every crate when they are given no snapshot.
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        continue-on-error: true
       # `locate` warns and prints `{}` when the lookup fails, and each job then compiles
       # every crate.
       - id: locate
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: echo "found=$(scripts/ci-crate-snapshot.py locate)" >> "$GITHUB_OUTPUT"

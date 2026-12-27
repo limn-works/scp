@@ -9,7 +9,7 @@ four cores took 93 s that way and 21 s with the other crates' libraries already 
            It compiles that leg's own cargo commands and writes the library units they use,
            with the git blob of every tracked file those were built from, to an archive.
   locate   ci.yml's crate-snapshots job runs it once per run. It prints the artifact id of every
-           archive the newest successful crate-snapshot.yml run on `main` uploaded, as JSON.
+           archive the newest finished crate-snapshot.yml run on `main` uploaded, as JSON.
   restore  ./.github/actions/crate-snapshot runs it. It unpacks the leg's archive into the
            target directory and dates the checkout's files so that cargo rebuilds what
            changed. Any failure prints a warning and leaves the job to compile everything.
@@ -20,6 +20,9 @@ file cannot have changed:
   - a file of a package moves only when every tracked file of that package has the blob
     the archive records, and none was added or removed;
   - any other tracked file moves when its own blob is the recorded one.
+Two changes move nothing, because cargo would not notice them: a clippy configuration file
+added or removed anywhere, which clippy finds by searching upward from each crate, and a
+symbolic link that names another target, whose own date cargo never reads.
 Every other file keeps a date later than the archive's build, so its crate and each crate
 above it compile again. Cargo itself still compares features, profile, compiler, flags and
 dependency versions, and rebuilds a unit whose inputs differ in any of them.
@@ -55,6 +58,7 @@ ARTIFACT_PREFIX = "crate-snapshot-"
 MANIFEST = "ci-crate-snapshot.json"
 # Any date before the archive's build serves; this one is recognizable in a listing.
 PAST = 978307200
+CLIPPY_CONFIGURATIONS = {"clippy.toml", ".clippy.toml"}
 # Cargo 1.98 writes a library to `<profile>/deps/` and its fingerprint to
 # `<profile>/.fingerprint/<package>-<hash>/`; 1.100 writes both under one directory,
 # `<profile>/build/<package>/<hash>/`.
@@ -236,20 +240,24 @@ def api_request(path: str) -> urllib.request.Request:
 
 
 def locate() -> dict[str, int]:
-    """Each archive's artifact from the newest successful push run of crate-snapshot.yml.
+    """Each archive's artifact from the newest finished push run of crate-snapshot.yml.
 
-    `event=push` with `branch=main` admits only a run on this repository's own `main`: a
-    fork's branch of that name reaches this repository as a pull_request event.
+    `event=push` excludes a fork, whose runs reach this repository as pull_request events.
+    `branch=main` also matches a tag named `main`, so the run's commit must be on the branch.
+    A leg that failed uploaded nothing, so its job compiles every crate.
     """
 
     def get(path: str) -> dict:
         with urllib.request.urlopen(api_request(path), timeout=15) as response:
             return json.load(response)
 
-    runs = get("/actions/workflows/crate-snapshot.yml/runs?branch=main&event=push&status=success&per_page=1")
+    runs = get("/actions/workflows/crate-snapshot.yml/runs?branch=main&event=push&status=completed&per_page=1")
     if not runs["workflow_runs"]:
         return {}
-    listing = get(f"/actions/runs/{runs['workflow_runs'][0]['id']}/artifacts?per_page=100")
+    newest = runs["workflow_runs"][0]
+    if get(f"/compare/{newest['head_sha']}...refs/heads/main?per_page=1")["status"] not in ("ahead", "identical"):
+        raise ValueError(f"run {newest['id']} built {newest['head_sha']}, which is not on main")
+    listing = get(f"/actions/runs/{newest['id']}/artifacts?per_page=100")
     return {
         artifact["name"].removeprefix(ARTIFACT_PREFIX): artifact["id"]
         for artifact in listing["artifacts"]
@@ -325,6 +333,17 @@ def date_files(root: Path, recorded: dict[str, str]) -> set[str]:
     """Date the checkout's files against the recorded blobs; the package directories that differ."""
     current = tracked_blobs(root)
     same, changed = unchanged_files(recorded, current, package_directories(root))
+    moved_configurations = [
+        path for path in recorded.keys() ^ current.keys() if PurePosixPath(path).name in CLIPPY_CONFIGURATIONS
+    ]
+    moved_links = [
+        path
+        for path, blob in current.items()
+        if (root / path).is_symlink() and (not blob or recorded.get(path) != blob)
+    ]
+    if moved_configurations or moved_links:
+        print(f"every crate compiles, because these changed: {', '.join(moved_configurations + moved_links)}")
+        same = []
     now = time.time()
     dates = dict.fromkeys(current, now) | dict.fromkeys(same, PAST)
     for path, date in dates.items():
