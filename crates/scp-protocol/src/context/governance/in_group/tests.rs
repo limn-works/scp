@@ -10,6 +10,7 @@ use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979};
 use scp_did::{Identifier, SigningKeyId};
 
 use super::*;
+use crate::context::governance::ProposalInput;
 use crate::context::governance::every_member::GovernanceEngines;
 use crate::context::governance::majority::MajorityVoteEngine;
 use crate::context::governance::multisig::ThresholdEngine;
@@ -374,7 +375,12 @@ fn tally(
     last: LeafStatus,
 ) -> TestResult<ProposalStatus> {
     let ctx = context();
-    let (proposal, _) = engine.propose(&did(1), action, &ctx, &proposer_key())?;
+    let (proposal, _) = engine.propose(
+        &did(1),
+        ProposalInput::try_from(action)?,
+        &ctx,
+        &proposer_key(),
+    )?;
     let pid = proposal.proposal_id;
     for (i, voter) in approvers.iter().enumerate() {
         let status = if i + 1 == approvers.len() {
@@ -479,7 +485,12 @@ fn a_vote_verified_for_another_proposal_is_not_counted() -> TestResult {
     let mut engine: Box<dyn GovernanceEngine> =
         Box::new(MajorityVoteEngine::new(WINDOW, 5000, resolver())?);
     let ctx = context();
-    let (proposal, _) = engine.propose(&did(1), add_member(), &ctx, &proposer_key())?;
+    let (proposal, _) = engine.propose(
+        &did(1),
+        ProposalInput::try_from(add_member())?,
+        &ctx,
+        &proposer_key(),
+    )?;
     let vote = verified_approval(2, &[0x77; 32], LeafStatus::Current)??;
     assert!(matches!(
         engine.approve_verified(&proposal.proposal_id, &ctx, vote),

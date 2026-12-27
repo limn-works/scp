@@ -6,6 +6,7 @@
 //! this crate. A receiver verifies the record with
 //! `scp_protocol::context::governance::in_group`.
 
+use scp_protocol::context::ChildParams;
 use scp_protocol::context::governance::wire::{
     ProposalPreimage, ProposalRecord, VotePreimage, VoteRecord,
 };
@@ -46,7 +47,7 @@ pub fn sign_vote(group: &ScpMlsGroup, preimage: &VotePreimage<'_>) -> Result<Vot
 pub fn sign_proposal(
     group: &ScpMlsGroup,
     preimage: &ProposalPreimage<'_>,
-    child_params: Option<Vec<u8>>,
+    child_params: Option<ChildParams>,
 ) -> Result<ProposalRecord, MlsError> {
     require_own_leaf(group, preimage.leaf_key_hash)?;
     let digest = preimage
