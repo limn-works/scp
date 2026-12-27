@@ -1616,11 +1616,13 @@ mod tests {
         Ok(())
     }
 
-    /// Only a URL byte-equal to a configured one skips the refusal: the same
-    /// host with a trailing dot, or on another port, is judged.
+    /// Only a URL whose canonical form equals a configured one skips the
+    /// refusal: the host with one trailing dot is that URL (§9.18.2 step 5),
+    /// and the same host on another port is judged.
     #[tokio::test]
     async fn configured_exemption_is_exact_canonical_equality() -> TestResult {
         let configured = url("wss://node.example/scp/v1")?;
+        assert_eq!(url("wss://node.example./scp/v1")?, configured);
         let resolver = ScriptedResolver::new(vec![vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]]);
         let (client, connector) = recording(vec![configured.clone()], resolver);
         assert_eq!(
@@ -1631,16 +1633,10 @@ mod tests {
             connector.seen(),
             vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 443))]
         );
-        for other in [
-            "wss://node.example./scp/v1",
-            "wss://node.example:8443/scp/v1",
-        ] {
-            assert_eq!(
-                refusal(&client, other).await?,
-                DialError::Refused(AddressRefusal::NotGloballyReachable),
-                "{other}"
-            );
-        }
+        assert_eq!(
+            refusal(&client, "wss://node.example:8443/scp/v1").await?,
+            DialError::Refused(AddressRefusal::NotGloballyReachable)
+        );
         assert_eq!(connector.seen().len(), 1);
         Ok(())
     }

@@ -31,7 +31,8 @@ pub enum NodeUrlError {
     #[error("node URL has no host")]
     MissingHost,
     /// The host holds a character no DNS name or bracketed IPv6 literal
-    /// holds, or a bracketed host that is not an IPv6 address.
+    /// holds, is a bracketed host that is not an IPv6 address, or is a name
+    /// that still ends with `.` after §9.18.2 removes one trailing `.`.
     #[error("node URL host is malformed")]
     InvalidHost,
     /// The host is a bracketed IPv4-mapped IPv6 literal (`::ffff:0:0/96`),
@@ -45,6 +46,14 @@ pub enum NodeUrlError {
     /// so canonicalizing the result again would change it.
     #[error("node URL path ends with an empty segment")]
     TrailingEmptySegment,
+    /// The path holds a `%`, which would give a byte a second, percent-
+    /// encoded spelling (§9.18.2 step 7, RFC 3986 §6.2.2.2).
+    #[error("node URL path holds a percent sign")]
+    PercentInPath,
+    /// A path segment is `.` or `..`, which a URL parser removes before it
+    /// dials (§9.18.2 step 7, RFC 3986 §5.2.4).
+    #[error("node URL path holds a dot segment")]
+    DotSegment,
 }
 
 /// Why `18-addressability-and-deployment.md` §18.2.1 rejects a node entry's
@@ -341,6 +350,15 @@ pub fn canonical_node_url(url: &str) -> Result<String, NodeUrlError> {
     if path.ends_with('/') {
         return Err(NodeUrlError::TrailingEmptySegment);
     }
+    if path.contains('%') {
+        return Err(NodeUrlError::PercentInPath);
+    }
+    if path
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+    {
+        return Err(NodeUrlError::DotSegment);
+    }
 
     let mut out = String::with_capacity(url.len());
     out.push_str(&scheme);
@@ -410,7 +428,17 @@ fn split_host_port(authority: &str) -> Result<(Host<'_>, Option<&str>), NodeUrlE
     if host.is_empty() {
         return Err(NodeUrlError::MissingHost);
     }
-    Ok((Host::Name(host), port))
+    // One DNS name with or without its trailing root `.` (RFC 1034 §3.1)
+    // has one canonical URL; a second trailing `.` would be removed again
+    // by the next canonicalization, so it is refused.
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.is_empty() {
+        return Err(NodeUrlError::MissingHost);
+    }
+    if name.ends_with('.') {
+        return Err(NodeUrlError::InvalidHost);
+    }
+    Ok((Host::Name(name), port))
 }
 
 /// Whether a browser reads the name `host` as an IPv4 address that is not
@@ -590,6 +618,9 @@ mod tests {
                 "wss://[2001:db8:0:1:1:1:1:1]",
             ),
             ("wss://[::1.2.3.4]", "wss://[::102:304]"),
+            // One DNS name with and without its trailing root `.`.
+            ("wss://N.Example./scp/v1", "wss://n.example/scp/v1"),
+            ("ws://relay.example.:8080", "ws://relay.example:8080"),
         ];
         for (input, want) in cases {
             let got = canonical_node_url(input).unwrap();
@@ -602,7 +633,7 @@ mod tests {
     /// each rejected row maps to the error of the step that rejects it.
     #[test]
     fn canonical_node_url_reproduces_section_9_18_2_vectors() {
-        let cases: [(&str, Result<&str, NodeUrlError>); 18] = [
+        let cases: [(&str, Result<&str, NodeUrlError>); 22] = [
             ("WSS://Relay.Example:443/", Ok("wss://relay.example")),
             ("ws://Relay.Example:80", Ok("ws://relay.example")),
             ("ws://relay.example:443", Ok("ws://relay.example:443")),
@@ -617,6 +648,7 @@ mod tests {
                 "wss://[2001:4860:4860:0:0:0:0:8888]",
                 Ok("wss://[2001:4860:4860::8888]"),
             ),
+            ("wss://Relay.Example./", Ok("wss://relay.example")),
             (
                 "https://relay.example",
                 Err(NodeUrlError::UnsupportedScheme),
@@ -631,10 +663,19 @@ mod tests {
             ("wss://127.1", Err(NodeUrlError::InvalidHost)),
             ("wss://[1:2]", Err(NodeUrlError::InvalidHost)),
             ("wss://[::ffff:8.8.8.8]", Err(NodeUrlError::Ipv4MappedHost)),
+            ("wss://relay.example..", Err(NodeUrlError::InvalidHost)),
             ("wss://relay.example:0", Err(NodeUrlError::InvalidPort)),
             (
                 "wss://relay.example//",
                 Err(NodeUrlError::TrailingEmptySegment),
+            ),
+            (
+                "wss://relay.example/%73cp/v1",
+                Err(NodeUrlError::PercentInPath),
+            ),
+            (
+                "wss://relay.example/a/../scp/v1",
+                Err(NodeUrlError::DotSegment),
             ),
         ];
         for (input, want) in cases {
@@ -670,6 +711,14 @@ mod tests {
             ("wss://[::1]x", NodeUrlError::InvalidHost),
             ("wss://re*lay", NodeUrlError::InvalidHost),
             ("wss://relay.example//", NodeUrlError::TrailingEmptySegment),
+            ("wss://relay.example../scp/v1", NodeUrlError::InvalidHost),
+            ("wss://./scp/v1", NodeUrlError::MissingHost),
+            ("wss://relay.example/%73cp/v1", NodeUrlError::PercentInPath),
+            ("wss://relay.example/scp%2Fv1", NodeUrlError::PercentInPath),
+            ("wss://relay.example/a/../scp/v1", NodeUrlError::DotSegment),
+            ("wss://relay.example/./scp/v1", NodeUrlError::DotSegment),
+            ("wss://relay.example/scp/v1/.", NodeUrlError::DotSegment),
+            ("wss://relay.example/..", NodeUrlError::DotSegment),
         ];
         for (input, want) in cases {
             assert_eq!(canonical_node_url(input), Err(want), "{input}");

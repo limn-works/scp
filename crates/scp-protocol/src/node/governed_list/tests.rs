@@ -410,7 +410,14 @@ fn ranges_named(source: &str) -> Result<Vec<String>, syn::Error> {
 /// what it takes and returns, so none can write an address or a prefix.
 /// The check reads parsed syntax, every `use` tree and every path, and the
 /// planted sources below each name one way past it and must be refused.
-/// Macro bodies carry no parsed path and are not read.
+///
+/// It decides by names alone: the items a file imports and the paths it
+/// writes. It does not decide what a file does with an `IpAddr` it holds,
+/// such as a method call (`ip.is_loopback()`) or a `V4` pattern, because
+/// telling those apart needs types a syntax tree lacks, and it does not
+/// read macro bodies, which carry no parsed path. `node/address.rs` is not
+/// parsed, because it is the judgement, nor is `scp-did`'s `node_url.rs`,
+/// which parses address literals and judges none.
 #[test]
 fn no_file_of_this_change_defines_an_address_range() -> TestResult {
     for (name, text) in PRODUCTION {
@@ -568,5 +575,61 @@ fn an_ipv6_literal_has_one_spelling() -> TestResult {
             index: 0,
         })
     );
+    Ok(())
+}
+
+/// A host name with its trailing root `.`, a path with a dot segment and a
+/// percent-encoded path each have no second spelling of a node URL
+/// (`09-security-model.md` §9.18.2 steps 5 and 7), so no list names one
+/// node twice through them: the dotted name is the same `NodeUrl` and is
+/// not canonical as written, and the two paths are refused.
+#[test]
+fn a_node_has_one_spelling_in_a_list() -> TestResult {
+    assert_eq!(
+        scp_did::NodeUrl::new("wss://n.example./scp/v1")?,
+        scp_did::NodeUrl::new("wss://n.example/scp/v1")?
+    );
+    assert_eq!(
+        NodeList::new(
+            &[
+                "wss://n.example./scp/v1",
+                "wss://n.example/scp/v1",
+                "wss://z.example/scp/v1",
+            ],
+            &["ws://8.8.8.8/scp/v1"],
+        ),
+        Err(NodeListRuleError::NotCanonical {
+            part: NodeListPart::Entries,
+            index: 0,
+        })
+    );
+    for (url, refusal) in [
+        (
+            "wss://8.8.8.8/a/../scp/v1",
+            scp_did::NodeUrlError::DotSegment,
+        ),
+        (
+            "wss://8.8.8.8/%73cp/v1",
+            scp_did::NodeUrlError::PercentInPath,
+        ),
+    ] {
+        assert!(
+            matches!(
+                NodeList::new(
+                    &[url, "wss://8.8.8.8/scp/v1", "wss://z.example/scp/v1"],
+                    &["ws://8.8.8.8/scp/v1"],
+                ),
+                Err(NodeListRuleError::NotNodeUrl {
+                    part: NodeListPart::Entries,
+                    index: 0,
+                    source: DidError::InvalidNodeUrl {
+                        reason: scp_did::NodeEntryUrlError::Canonical(found),
+                        ..
+                    },
+                }) if found == refusal
+            ),
+            "{url}"
+        );
+    }
     Ok(())
 }
