@@ -4611,10 +4611,18 @@ def emit_context_leaf_commits() -> None:
         emit_hex(f"vector_109.entry_digest_{i}", digest)
         emit(f"vector_109.chain_entry_{i}_len", len(entry))
         emit_hex(f"vector_109.chain_entry_{i}_sha256", sha256(entry))
-    evidence = b"\x01" + b"".join(u32(len(e)) + e for _, e in entries)
+    core = b"\x01" + b"".join(u32(len(e)) + e for _, e in entries)
+    # The assignment tail (`09-security-model.md` §9.9.3): Vector 111's two
+    # host assignments, in ascending operator order, which name these host
+    # keys. `evidence_hash` is over `evidence_core` alone.
+    _hosts, _wraps, assignments = vector_111_assignments()
+    assert all(assignments[op][1][32 + 8 : 32 + 8 + 33] == hosts[op].compressed for op in order)
+    evidence = core + u32(len(order)) + b"".join(assignments[op][1] for op in order)
     emit("vector_109.evidence_len", len(evidence))
     emit_hex("vector_109.evidence_sha256", sha256(evidence))
-    emit_hex("vector_109.evidence_hash", sha256(b"SCP-CONTEXT-EVIDENCE-V1:", evidence))
+    emit("vector_109.evidence_core_len", len(core))
+    emit_hex("vector_109.evidence_core_sha256", sha256(core))
+    emit_hex("vector_109.evidence_hash", sha256(b"SCP-CONTEXT-EVIDENCE-V1:", core))
 
     # --- Vector 110: context_update_run.
     for name, items in (("with_move", ["K5", "move", "K5"]), ("without", ["K5", "K5"])):
@@ -5734,6 +5742,88 @@ def answer_sigs(record_digest: bytes) -> bytes:
     )
 
 
+def emit_reattestation_and_drop_proof() -> None:
+    """Vector 123: a head re-attestation of a host-change entry at position 3
+    (`05-contexts.md` §5.16.5 "Head re-attestation") and a drop proof built
+    from Vector 117's first receipt and Vector 115's submission
+    (`09-security-model.md` §9.9.3)."""
+    section("§25.37 Vector 123 a head re-attestation and a drop proof")
+    genesis_hash = vector_101_genesis()["genesis_hash"]
+    ops = vector_101_operators()
+    order = sorted(ops)
+    admin = identifier_bytes(CTX_ADMIN)
+    admin_key, admin_head = ops[admin][1], ops[admin][2]
+
+    # (a) The admin's assignment of a new host pair at `assign_seq` 1.
+    host = keypair_from_seed(REF_SEED_3, b"SCP test vector host key admin 2", "host")
+    wrap = keypair_from_seed(REF_SEED_3, b"SCP test vector host wrap key admin 2", "wrap")
+    assignment_digest = sha256(
+        b"SCP-CONTEXT-HOST-ASSIGN-V1:",
+        genesis_hash,
+        admin,
+        u64(1),
+        host.compressed,
+        wrap.compressed,
+        admin_head,
+    )
+    assignment_signature = ecdsa_sign(admin_key.d, assignment_digest)
+    assert ecdsa_verify(admin_key.point, assignment_digest, assignment_signature)
+    assignment = (
+        admin + u64(1) + host.compressed + wrap.compressed + admin_head + assignment_signature
+    )
+    assert len(assignment) == 202
+    host_change = b"\x02" + assignment
+    entry_digest_2 = fixture_digest("founding entry digest 2")
+    entry_digest_3 = chain_entry_digest(genesis_hash, 3, host_change, entry_digest_2)
+    emit_hex("vector_123.host_key_admin_2", host.compressed)
+    emit_hex("vector_123.host_wrap_key_admin_2", wrap.compressed)
+    emit_hex("vector_123.assignment_digest", assignment_digest)
+    emit_hex("vector_123.host_change_item", host_change)
+    emit_hex("vector_123.entry_digest_3", entry_digest_3)
+    entries = b""
+    for op in order:
+        digest = sha256(
+            b"SCP-CONTEXT-HEAD-REATTEST-V1:", genesis_hash, u64(3), entry_digest_3, op, ops[op][2]
+        )
+        signature = ecdsa_sign(ops[op][1].d, digest)
+        assert ecdsa_verify(ops[op][1].point, digest, signature)
+        emit_hex(f"vector_123.reattest_digest_{ops[op][0]}", digest)
+        emit_hex(f"vector_123.reattest_signature_{ops[op][0]}", signature)
+        entries += op + ops[op][2] + signature
+    reattestation = u64(3) + entry_digest_3 + u32(len(order)) + entries
+    assert len(reattestation) == 300
+    emit_hex("vector_123.head_reattestation", reattestation)
+
+    # (b) A drop proof: Vector 117's first receipt names Vector 115's
+    # message at position 10; the entry at position 10 orders another item.
+    submissions = vector_115_submissions()
+    s = submissions["message"]
+    submission_hash = sha256(s)
+    receipt_digest = sha256(b"SCP-CONTEXT-RECEIPT-V2:", genesis_hash, u64(10), submission_hash)
+    r = u64(10) + submission_hash + answer_sigs(receipt_digest)
+    hosts, _wraps, assignments = vector_111_assignments()
+    item_hash = fixture_digest("drop item")
+    previous = fixture_digest("drop previous entry")
+    digest = sha256(b"SCP-CONTEXT-CHAIN-V2:", genesis_hash, u64(10), item_hash, previous)
+    e = (
+        genesis_hash
+        + u64(10)
+        + item_hash
+        + previous
+        + u32(len(order))
+        + b"".join(record_sig(digest, op, hosts[op], ops[op][2]) for op in order)
+    )
+    core = b"\x02" + u32(len(r)) + r + u32(len(e)) + e + u32(len(s)) + s
+    evidence = core + u32(len(order)) + b"".join(assignments[op][1] for op in order)
+    emit_hex("vector_123.drop_entry_digest", digest)
+    emit("vector_123.drop_entry_len", len(e))
+    emit_hex("vector_123.drop_entry_sha256", sha256(e))
+    emit("vector_123.drop_evidence_len", len(evidence))
+    emit_hex("vector_123.drop_evidence_sha256", sha256(evidence))
+    emit("vector_123.drop_evidence_core_len", len(core))
+    emit_hex("vector_123.drop_evidence_hash", sha256(b"SCP-CONTEXT-EVIDENCE-V1:", core))
+
+
 def emit_answers_and_address_records() -> None:
     """Vector 117, receipts and refusals of Vector 115's submissions, and
     Vector 118, address records under Vector 111's assignments
@@ -6433,6 +6523,7 @@ def main() -> int:
     emit_join_bundle_parts(close)
     emit_submissions()
     emit_answers_and_address_records()
+    emit_reattestation_and_drop_proof()
     emit_headless_backups()
     emit_broadcast_and_key_destruction()
     print("\n".join(_LINES))

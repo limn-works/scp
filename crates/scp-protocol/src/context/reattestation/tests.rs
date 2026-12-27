@@ -980,3 +980,73 @@ fn reattestation_counts_again_after_active_compromise_repost() -> TestResult {
     );
     Ok(())
 }
+
+/// Spec 25 Vector 123 (a): the host-change entry at position 3, each
+/// operator's `reattest_digest` at its genesis key-state head, and the
+/// 300-byte `head_reattestation`, whose signatures verify under the
+/// operators' `#active` keys.
+#[test]
+fn head_reattest_digest_matches_vector_123() -> TestResult {
+    use crate::context::chain::{ChainItem, item_hash};
+    use crate::context::submission::{ItemBytes, ItemKind};
+    use crate::context::test_fixtures::{
+        REFERENCE_SCALAR, SECONDARY_SCALAR, spec_bytes, vector_101_genesis_hash, vector_111_signers,
+    };
+    let genesis_hash = vector_101_genesis_hash()?;
+    let host_change = spec_bytes("host-change item (203 bytes):")?;
+    let entry_digest_3 = ChainEntry::new(ChainEntryFields {
+        genesis_hash,
+        position: 3,
+        item_hash: item_hash(
+            &genesis_hash,
+            ChainItem::Context {
+                kind: ItemKind::ContextRecord,
+                item: ItemBytes::new(&host_change)?,
+            },
+        )?,
+        previous_hash: fixture("founding entry digest 2"),
+    })?
+    .entry_digest();
+    assert_eq!(
+        hex::encode(entry_digest_3),
+        "dea04bda9724ec48de8d3f66baf27c34cd06293d9bb535dd48b6d631aa37302d"
+    );
+    let bytes = spec_bytes("head_reattestation (300 bytes):")?;
+    let reattestation = HeadReattestation::decode(&bytes)?;
+    assert_eq!(reattestation.encode(), bytes);
+    assert_eq!(reattestation.position(), 3);
+    assert_eq!(reattestation.entry_digest(), &entry_digest_3);
+    let [(member, _), (admin, _)] = vector_111_signers()?;
+    let expected = [
+        (
+            member,
+            SECONDARY_SCALAR,
+            "05a5f5b30a2348308dfd7383d32594e7c239b0a249e6c2733bc54bc331a2c3c8",
+        ),
+        (
+            admin,
+            REFERENCE_SCALAR,
+            "8941c903af191c604729a4370880085b44461a8678ead311e6f7003398929b5c",
+        ),
+    ];
+    assert_eq!(reattestation.sigs().len(), 2);
+    for (sig, (assignment, scalar, digest)) in reattestation.sigs().iter().zip(expected) {
+        assert_eq!(sig.operator, assignment.operator);
+        assert_eq!(sig.key_state_head, assignment.key_state_head);
+        let computed = head_reattest_digest(
+            &genesis_hash,
+            3,
+            &entry_digest_3,
+            &sig.operator,
+            &sig.key_state_head,
+        );
+        assert_eq!(hex::encode(computed), digest);
+        let active = scp_crypto::p256::P256SecretKey::from_scalar_bytes(
+            &hex::decode(scalar)?
+                .try_into()
+                .map_err(|_| "a scalar is 32 bytes")?,
+        )?;
+        verify_prehash_strict(&active.public_key(), &computed, &sig.signature)?;
+    }
+    Ok(())
+}

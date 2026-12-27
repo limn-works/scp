@@ -3181,7 +3181,9 @@ entry_digest e2:
   0xb60d900643ec77bd96a45021f457065787d9797d8d8aceb83fd8c70a07716a2e
 chain_entry e2: 430 bytes, SHA-256
   0x48b3bce8fb3277c9c8bd786081a6f800f6ee9f055f053a753b7b0f88798919de
-evidence (tag 0x01): 869 bytes, SHA-256
+evidence (tag 0x01): 1277 bytes, SHA-256
+  0xba59a1ac3d679f9b79f8260c931242d39ab0ef02a10537405f0b8f83e4e3c955
+evidence_core: 869 bytes, SHA-256
   0xd6793c488a94053820e894aae7f27f4494ade5d3d6cd29dc0a1cb4be7d3abf68
 evidence_hash:
   0x0b0af48a1e16cfc7ce8d377b1ed6f272b73e26c9d67cd3f20501ae084379ee3f
@@ -3189,7 +3191,7 @@ evidence_hash:
 
 The proof names both operators, because each signed both entries.
 
-Pending re-derivation: an equivocation proof's `evidence` ends with the assignments of `09-security-model.md` §9.9.3, which this vector's `evidence` bytes predate; `evidence_hash` excludes that tail and is computed over `evidence_core`.
+`evidence` ends with `BE32(2)` and Vector 111's two host assignments; `evidence_hash` is computed over `evidence_core`, the first 869 bytes.
 
 ### Vector 110: `context_update_run`
 
@@ -3779,6 +3781,56 @@ checkpoint leaf (356 bytes):
   000000000000000000000000a423637478c420000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
   00000201583aebd711de898ae01d98571de3fcf1aa11987737bd53b0531e860f9b007887
 ```
+
+### Vector 123: a head re-attestation and a drop proof
+
+(a) A head re-attestation (`05-contexts.md` §5.16.5, "Head re-attestation") of a host-change entry of Vector 101's context. The item is `0x02 ‖` the admin's host assignment at `assign_seq` 1, whose host key and host wrapping key HKDF derives from the §25.2 tertiary seed under the labels `SCP test vector host key admin 2` and `SCP test vector host wrap key admin 2`, at the admin's genesis key-state head, signed by the admin's `#active` key. Its chain entry is at position 3, with `previous_hash` Vector 113's `entry_digest_2`, the fixture "founding entry digest 2". Each genesis operator signs `reattest_digest` at its genesis key-state head with its `#active` key, and the `head_reattestation` lists both, in ascending byte order of operators.
+
+```
+host key, admin 2:
+  0x025e8bbe95768b0ded98723d81bb3ace36eee698c10cf595cabed6d9c9d333da50
+host wrapping key, admin 2:
+  0x02fd5cb68fafa195ca78abd7e3a26b080d2b9fa71e9c7133931c1298ce3bb6de3d
+assignment_digest:
+  0xf1584242c9fa53f24fe4d2603583e20081a46d928aabdb4e92f62ccf488ef4f5
+host-change item (203 bytes):
+  02441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d23910000000000000001025e8bbe95768b0ded98723d81bb3ace36eee698c10cf5
+  95cabed6d9c9d333da5002fd5cb68fafa195ca78abd7e3a26b080d2b9fa71e9c7133931c1298ce3bb6de3d9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd
+  3bb550d50418c4012d6db16d12e255b5dabd95ae49f3f43b87105746a7a1d5b675661602fc7ee84b0abb1456dbdedf430f4476b018497dba78afa25016c9e528
+  560155ec81550e2ae31592
+entry_digest_3:
+  0xdea04bda9724ec48de8d3f66baf27c34cd06293d9bb535dd48b6d631aa37302d
+reattest_digest, member:
+  0x05a5f5b30a2348308dfd7383d32594e7c239b0a249e6c2733bc54bc331a2c3c8
+signature, member:
+  0x802fab345d0a4b69755ba0fc727487aa2645165b82814853efa27be483b289676f2a4401e3b1a3132baae1b0a4cff376cdbdab7ec89f901831ff98712cb80cb3
+reattest_digest, admin:
+  0x8941c903af191c604729a4370880085b44461a8678ead311e6f7003398929b5c
+signature, admin:
+  0x76ce79c5b091a791f796c565346802038f113818da97647276961e6411a59b5b438779a45f2dba6e8e58c91a0065549abef4477eda78a612d68430c97b37a52a
+head_reattestation (300 bytes):
+  0000000000000003dea04bda9724ec48de8d3f66baf27c34cd06293d9bb535dd48b6d631aa37302d00000002142516f4db11b332ec8b26c5c241726e66993f9e
+  473589bcd0bfff073143cd407baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc08802fab345d0a4b69755ba0fc727487aa2645165b
+  82814853efa27be483b289676f2a4401e3b1a3132baae1b0a4cff376cdbdab7ec89f901831ff98712cb80cb3441ce1330047569fe7460b348820a07bdd40aadd
+  97f543c5a99b00e9f65d23919ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db176ce79c5b091a791f796c565346802038f113818
+  da97647276961e6411a59b5b438779a45f2dba6e8e58c91a0065549abef4477eda78a612d68430c97b37a52a
+```
+
+(b) A drop proof (`09-security-model.md` §9.9.3, tag 0x02). `r` is Vector 117's receipt at position 10 of Vector 115's application message, which both operators signed; `s` is that submission. `e` is a chain entry at position 10 with `item_hash` the fixture "drop item" and `previous_hash` the fixture "drop previous entry", signed by both operators under Vector 109's host keys at their genesis key-state heads. The tail is `BE32(2)` and Vector 111's two host assignments.
+
+```
+entry_digest of e:
+  0x9ad18ee9f19d3c32816520dc65fea181a68d3daa0c67c7bc08572f3238201b3c
+e: 430 bytes, SHA-256
+  0xebf443d7232da5b1f5e85186922875aad8e6e4d8797ff3da79f131f908385eab
+evidence (tag 0x02): 1550 bytes, SHA-256
+  0xa1e2cb426db34400511631bd90f9bdc387cc5578914e19a97c7c107da8eb57da
+evidence_core: the first 1142 bytes
+evidence_hash:
+  0xc7666879a78d6a2e486adf8742c25889a6dbe1317787570cb25f8e56c6d53970
+```
+
+The proof names both operators.
 
 ## 25.38 Submissions, Record Signatures, Answers and Address Records (`05-contexts.md` §5.16.5, §5.16.7)
 

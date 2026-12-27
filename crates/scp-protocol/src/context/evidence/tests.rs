@@ -866,3 +866,137 @@ fn equivocation_at_max_operators_is_11845_bytes_and_posts_single() -> TestResult
     );
     Ok(())
 }
+
+/// Vector 109's or Vector 123's chain entry at `position` with the fixture
+/// item and previous hashes, signed by both Vector 101 operators under
+/// their Vector 109 host keys at their genesis key-state heads.
+fn signed_vector_entry(position: u64, item: &str, previous: &str) -> TestResult<Vec<u8>> {
+    use crate::context::chain::{ChainEntry, ChainEntryFields, RecordSig};
+    let mut entry = ChainEntry::new(ChainEntryFields {
+        genesis_hash: crate::context::test_fixtures::vector_101_genesis_hash()?,
+        position,
+        item_hash: fixture(item),
+        previous_hash: fixture(previous),
+    })?;
+    for (assignment, host) in crate::context::test_fixtures::vector_111_signers()? {
+        let sig = RecordSig::sign_for_testing(
+            &entry,
+            assignment.operator,
+            &host,
+            assignment.key_state_head,
+        )?;
+        entry.push_signature(sig)?;
+    }
+    Ok(entry.encode())
+}
+
+/// Vector 111's two host assignments, member first.
+fn vector_111_tail() -> TestResult<Vec<HostAssignment>> {
+    Ok(crate::context::test_fixtures::vector_111_signers()?
+        .into_iter()
+        .map(|(assignment, _)| assignment)
+        .collect())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Spec 25 Vector 109: the equivocation built from its signed entries and
+/// Vector 111's two assignments is 1,277 bytes, and its `evidence_hash` is
+/// over the first 869, `evidence_core`.
+#[test]
+fn vector_109_evidence_hash_over_core() -> TestResult {
+    let evidence = Evidence::equivocation(
+        signed_vector_entry(7, "equivocation item a", "equivocation previous entry")?,
+        signed_vector_entry(7, "equivocation item b", "equivocation previous entry")?,
+        vector_111_tail()?,
+    )?;
+    let bytes = evidence.encode()?;
+    assert_eq!(bytes.len(), 1277);
+    assert_eq!(
+        sha256_hex(&bytes),
+        "ba59a1ac3d679f9b79f8260c931242d39ab0ef02a10537405f0b8f83e4e3c955"
+    );
+    let core = evidence.encode_core()?;
+    assert_eq!(core.len(), 869);
+    assert_eq!(core.as_slice(), &bytes[..869]);
+    assert_eq!(
+        sha256_hex(&core),
+        "d6793c488a94053820e894aae7f27f4494ade5d3d6cd29dc0a1cb4be7d3abf68"
+    );
+    assert_eq!(
+        hex::encode(evidence.hash()?),
+        "0b0af48a1e16cfc7ce8d377b1ed6f272b73e26c9d67cd3f20501ae084379ee3f"
+    );
+    assert_eq!(Evidence::decode(&bytes)?, evidence);
+    Ok(())
+}
+
+/// Two proofs of one act that carry different assignments for one pair
+/// differ in bytes and share one `evidence_hash`.
+#[test]
+fn two_proofs_one_act_different_assignments_one_evidence_hash() -> TestResult {
+    let genesis_hash = crate::context::test_fixtures::vector_101_genesis_hash()?;
+    let (e1, e2) = (
+        signed_vector_entry(7, "equivocation item a", "equivocation previous entry")?,
+        signed_vector_entry(7, "equivocation item b", "equivocation previous entry")?,
+    );
+    let tail = vector_111_tail()?;
+    let mut resigned = tail.clone();
+    let admin = resigned
+        .get_mut(1)
+        .ok_or("Vector 111 has two assignments")?;
+    admin.assign_seq = 1;
+    let active = scp_crypto::p256::P256SecretKey::from_scalar_bytes(
+        &hex::decode(crate::context::test_fixtures::REFERENCE_SCALAR)?
+            .try_into()
+            .map_err(|_| "a scalar is 32 bytes")?,
+    )?;
+    admin.signature =
+        scp_crypto::p256::sign_prehash_rfc6979(&active, &admin.assignment_digest(&genesis_hash))?;
+    let first = Evidence::equivocation(e1.clone(), e2.clone(), tail)?;
+    let second = Evidence::equivocation(e1, e2, resigned)?;
+    assert_ne!(first.encode()?, second.encode()?);
+    assert_eq!(first.encode_core()?, second.encode_core()?);
+    assert_eq!(first.hash()?, second.hash()?);
+    Ok(())
+}
+
+/// Spec 25 Vector 123 (b): the drop proof of Vector 117's receipt, Vector
+/// 115's application message and an entry at position 10 ordering another
+/// item.
+#[test]
+fn vector_123_drop_proof_bytes_and_evidence_hash() -> TestResult {
+    use crate::context::test_fixtures::{VECTOR_117_MESSAGE_RECEIPT_BODY, spec_bytes};
+    let s = spec_bytes("application message submission (333 bytes):")?;
+    let e = signed_vector_entry(10, "drop item", "drop previous entry")?;
+    assert_eq!(e.len(), 430);
+    assert_eq!(
+        sha256_hex(&e),
+        "ebf443d7232da5b1f5e85186922875aad8e6e4d8797ff3da79f131f908385eab"
+    );
+    assert_eq!(
+        hex::encode(ReceivedChainEntry::decode(&e)?.entry_digest()),
+        "9ad18ee9f19d3c32816520dc65fea181a68d3daa0c67c7bc08572f3238201b3c"
+    );
+    let evidence = Evidence::Drop(DropEvidence::new(
+        hex::decode(VECTOR_117_MESSAGE_RECEIPT_BODY)?,
+        e,
+        s,
+        vector_111_tail()?,
+    )?);
+    let bytes = evidence.encode()?;
+    assert_eq!(bytes.len(), 1550);
+    assert_eq!(
+        sha256_hex(&bytes),
+        "a1e2cb426db34400511631bd90f9bdc387cc5578914e19a97c7c107da8eb57da"
+    );
+    assert_eq!(evidence.encode_core()?.len(), 1142);
+    assert_eq!(
+        hex::encode(evidence.hash()?),
+        "c7666879a78d6a2e486adf8742c25889a6dbe1317787570cb25f8e56c6d53970"
+    );
+    assert_eq!(Evidence::decode(&bytes)?, evidence);
+    Ok(())
+}
