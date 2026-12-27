@@ -1547,11 +1547,21 @@ class TestTrust:
         assert admin_record.event_log_root != "0" * 64
 
         # evaluate_trust RECEIVES the SAME record the direct op returns — no
-        # client-side recomputation, no divergence.
+        # client-side recomputation, no divergence. The two calls compute the
+        # record twice, so ``computed_at`` (the Unix second of each
+        # computation) may advance between them; every other field must be
+        # equal.
+        import dataclasses
+
         from scp_sdk.trust import evaluate_trust
 
         evaluation = await evaluate_trust(scp=scp, subject_did=admin.did, context_id=context_id)
-        assert evaluation.behavioral_record == admin_record
+        evaluated_record = evaluation.behavioral_record
+        assert (
+            dataclasses.replace(evaluated_record, computed_at=admin_record.computed_at)
+            == admin_record
+        )
+        assert evaluated_record.computed_at >= admin_record.computed_at
 
     async def test_evaluate_trust_no_attestations_zero_count_real_ffi(self, scp: SCP):
         """``evaluate_trust`` passes no cached attestations -> attestation_count 0.
