@@ -35,7 +35,7 @@ private const val MALFORMED_BRIDGE_VALUE_CODE = "SCP-OUTLET-6100"
 private const val EMPTY_IDENTIFIER_CODE = "SCP-VALID-7001"
 
 /** What a token field prints in a `toString` (design: no SDK type prints a UCAN or proof token). */
-internal const val REDACTED: String = "<redacted>"
+internal const val TOKEN_REDACTED: String = "<redacted>"
 
 /** `registered_at` as the bridge renders it: a decimal string with no sign and no leading zero. */
 private val DECIMAL_U64 = Regex("0|[1-9][0-9]*")
@@ -144,7 +144,7 @@ public data class InvokeCrossContextOptions(
 ) {
     override fun toString(): String =
         "InvokeCrossContextOptions(target=$target, outletId=$outletId, inputJson=$inputJson, " +
-            "ucanToken=$REDACTED, chainDepth=$chainDepth, proofTokens=${proofTokens?.let { REDACTED }})"
+            "ucanToken=$TOKEN_REDACTED, chainDepth=$chainDepth, proofTokens=${proofTokens?.let { TOKEN_REDACTED }})"
 }
 
 /**

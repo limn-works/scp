@@ -943,7 +943,7 @@ async function opEventLogVerify(req: BridgeRequest): Promise<Record<string, unkn
 async function opOutletRegistryRead(req: BridgeRequest): Promise<Record<string, unknown>> {
   requireNapi(req.bridgeMode);
   const outletId = String(req.args.outlet_id);
-  const params = { governance: { model: "single_admin" }, epochRetention: 8, outletRegistrationPolicy: { rules: [] }, mode: "encrypted", ceiling: PARITY_CEILING };
+  const params = { governance: { model: "single_admin" }, epochRetention: 8, outletRegistrationPolicy: { rules: [] }, mode: "encrypted", ceiling: [...PARITY_CEILING, "context:close"] };
   const scp = await newNapiScp();
   const identity = await scp.identityCreate("in_memory");
   const handle = await scp.contextCreate(identity, JSON.stringify(params));

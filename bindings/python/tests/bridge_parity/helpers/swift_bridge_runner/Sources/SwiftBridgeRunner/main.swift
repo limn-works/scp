@@ -853,7 +853,7 @@ func opOutletRegistryRead(_ req: BridgeRequest) async throws -> [String: JSONVal
     let scp = try Scp.withStorage(config: .inMemory)
     let identity = try await scp.identityCreate(custody: "in_memory", testingSeed: nil)
     let handle = try await scp.contextCreate(
-        identity: identity, params: buildContextParams()
+        identity: identity, params: buildContextParams(ceiling: ["messages:read", "messages:write", "context:close"])
     )
     let outlets = try await scp.outletList(handle: handle)
     let interfaces = try await scp.outletInterfaceList(handle: handle)

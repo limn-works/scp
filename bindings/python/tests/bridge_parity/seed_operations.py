@@ -1529,7 +1529,7 @@ def _py_outlet_registry_read(ctx: OpContext) -> dict[str, Any]:
             "epoch_retention": 8,
             "outlet_registration_policy": {"rules": []},
             "mode": "encrypted",
-            "ceiling": _PARITY_CEILING,
+            "ceiling": [*_PARITY_CEILING, "context:close"],
         },
     )
     context_id = handle.context_id

@@ -720,7 +720,7 @@ private suspend fun opOutletRegistryRead(args: JsonObject): JsonObject =
     uniffi.scp.Scp.withStorage(uniffi.scp.StorageConfig.InMemory).use { scp ->
         val outletId = args.getValue("outlet_id").jsonPrimitive.content
         val identity = scp.identityCreate("in_memory", null)
-        val handle = scp.contextCreate(identity, buildContextParams())
+        val handle = scp.contextCreate(identity, buildContextParams(ceiling = listOf("messages:read", "messages:write", "context:close")))
         val outlets = scp.outletList(handle)
         val interfaces = scp.outletInterfaceList(handle)
         val absent = refusalOf { scp.outletGet(handle, outletId) }

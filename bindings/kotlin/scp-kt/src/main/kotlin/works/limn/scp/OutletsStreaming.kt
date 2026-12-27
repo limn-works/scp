@@ -343,8 +343,8 @@ internal data class StreamOpenParams(
     /** Prints [ucanToken], [proofTokens] and [spendingUcan] as `<redacted>`. */
     override fun toString(): String =
         "StreamOpenParams(outletId=$outletId, inputJson=$inputJson, callerDid=$callerDid, " +
-            "ucanToken=$REDACTED, proofTokens=${proofTokens?.let { REDACTED }}, " +
-            "spendingUcan=${spendingUcan?.let { REDACTED }}, timeoutMs=$timeoutMs, " +
+            "ucanToken=$TOKEN_REDACTED, proofTokens=${proofTokens?.let { TOKEN_REDACTED }}, " +
+            "spendingUcan=${spendingUcan?.let { TOKEN_REDACTED }}, timeoutMs=$timeoutMs, " +
             "estimatedChunkCount=$estimatedChunkCount)"
 }
 
@@ -732,7 +732,7 @@ internal data class StreamingSagaOpenParams(
     override fun toString(): String =
         "StreamingSagaOpenParams(callerDid=$callerDid, outletRegistrationId=$outletRegistrationId, " +
             "inputJson=$inputJson, assertedNonceHex=$assertedNonceHex, timestampMs=$timestampMs, " +
-            "chainDepth=$chainDepth, ucanToken=$REDACTED, proofTokens=${proofTokens?.let { REDACTED }}, " +
+            "chainDepth=$chainDepth, ucanToken=$TOKEN_REDACTED, proofTokens=${proofTokens?.let { TOKEN_REDACTED }}, " +
             "ucanProofId=$ucanProofId, timeoutMs=$timeoutMs, estimatedChunkCount=$estimatedChunkCount)"
 }
 
