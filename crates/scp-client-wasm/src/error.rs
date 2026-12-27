@@ -448,17 +448,44 @@ mod tests {
         );
     }
 
-    /// A leaf map store failure is `SCP-CRYPTO-4073`, the code the native
-    /// bridges report, and does not fall through to the generic
-    /// `SCP-CRYPTO-4041`.
+    /// Every leaf map store failure, one value of each `LeafMapError`
+    /// variant, is `SCP-CRYPTO-4073`, the code the native bridges report,
+    /// and does not fall through to the generic `SCP-CRYPTO-4041`.
     #[test]
     fn leaf_map_error_maps_to_crypto_4073() {
-        assert_eq!(
-            error_code(&ClientError::Mls(MlsError::LeafMap(
-                scp_mls::leaf_map_store::LeafMapError::Storage("storage lock poisoned".to_owned())
-            ))),
-            "SCP-CRYPTO-4073"
-        );
+        use scp_mls::leaf_map_store::LeafMapError;
+        use scp_protocol::context::tree_key::{EpochAlreadyMapped, LeafMapDecodeError};
+        let variants = [
+            LeafMapError::Decode(LeafMapDecodeError::Truncated),
+            LeafMapError::EpochAlreadyMapped(EpochAlreadyMapped(1)),
+            LeafMapError::LeafNotAttested { leaf_index: 0 },
+            LeafMapError::LeafAttestation {
+                leaf_index: 0,
+                error: scp_mls::LeafAttestationDecodeError::RoleUnknown,
+            },
+            LeafMapError::LeafKeyNotP256 { leaf_index: 0 },
+            LeafMapError::Storage("storage lock poisoned".to_owned()),
+            LeafMapError::Group(Box::new(MlsError::GroupDestroyed)),
+        ];
+        for error in variants {
+            // A variant added to `LeafMapError` fails this match, so the
+            // list above names every one.
+            match &error {
+                LeafMapError::Decode(_)
+                | LeafMapError::EpochAlreadyMapped(_)
+                | LeafMapError::LeafNotAttested { .. }
+                | LeafMapError::LeafAttestation { .. }
+                | LeafMapError::LeafKeyNotP256 { .. }
+                | LeafMapError::Storage(_)
+                | LeafMapError::Group(_) => {}
+            }
+            let shown = error.to_string();
+            assert_eq!(
+                error_code(&ClientError::Mls(MlsError::LeafMap(error))),
+                "SCP-CRYPTO-4073",
+                "{shown}"
+            );
+        }
     }
 
     /// A replacement mint of a group whose own leaf carries no attestation

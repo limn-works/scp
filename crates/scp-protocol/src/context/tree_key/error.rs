@@ -56,15 +56,6 @@ pub enum TreeKeyError {
     /// recomputed digest.
     #[error("the signature does not verify under the leaf's active_key")]
     SignatureInvalid,
-    /// An inner envelope's `epoch` field differs from the MLS epoch that
-    /// decrypted it (`09-security-model.md` §9.5, inner check 1).
-    #[error("inner envelope names epoch {envelope}, decrypted under epoch {decrypted}")]
-    EpochMismatch {
-        /// The envelope's `epoch` field.
-        envelope: u64,
-        /// The epoch whose secrets decrypted the carrying message.
-        decrypted: u64,
-    },
 }
 
 /// Why bytes are not one epoch's encoded [`LeafMap`](super::LeafMap).

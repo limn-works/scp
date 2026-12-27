@@ -184,7 +184,7 @@ fn tree_key_rejects_contested_after_recording_commit() -> TestResult {
     maps.merge(
         7,
         LeafMap::new(BTreeMap::from([(3, x.entry(LeafStatus::Contested))])),
-        &[3],
+        |_| LeafStanding::Contested,
     )?;
     assert_eq!(
         verify(&maps, AT),
@@ -292,21 +292,42 @@ fn leaf_status_follows_standing() {
 fn entry_from_attested_copies_the_attested_key() -> TestResult {
     let x = Signer::x()?;
     let active_key = x.key.public_key().to_compressed();
-    let entry = LeafMapEntry::from_attested(
-        AttestedKey {
-            identifier: &x.identifier,
-            active_key: &active_key,
-            active_key_algorithm: 0x01,
-        },
-        LeafStanding::Stale(StaleCause::Presented),
-    );
-    assert_eq!(entry, x.entry(LeafStatus::Stale));
+    let key = |active_key_algorithm| AttestedKey {
+        identifier: &x.identifier,
+        active_key: &active_key,
+        active_key_algorithm,
+    };
+    let entry =
+        LeafMapEntry::from_attested(key(0x01), |_| LeafStanding::Stale(StaleCause::Presented));
+    assert_eq!(entry, Some(x.entry(LeafStatus::Stale)));
+    assert_eq!(entry.map(|e| e.attested_key() == key(0x01)), Some(true));
     Ok(())
 }
 
-/// `merge` closes each closing index in every earlier epoch, skips an
-/// index an earlier map lacks, leaves the new epoch's entries open, and
-/// refuses an epoch already mapped.
+/// A key under any algorithm but ECDSA P-256 with SHA-256 gets no entry,
+/// whatever standing the caller's function gives it.
+#[test]
+fn entry_from_attested_refuses_another_algorithm() -> TestResult {
+    let x = Signer::x()?;
+    let active_key = x.key.public_key().to_compressed();
+    for algorithm in [0x00, 0x02, 0xFF] {
+        let key = AttestedKey {
+            identifier: &x.identifier,
+            active_key: &active_key,
+            active_key_algorithm: algorithm,
+        };
+        assert_eq!(
+            LeafMapEntry::from_attested(key, |_| LeafStanding::Current),
+            None,
+            "{algorithm}"
+        );
+    }
+    Ok(())
+}
+
+/// `merge` closes, in every earlier epoch, each entry whose key the merged
+/// Commit's standing makes stale or contested, leaves every other entry and
+/// the new epoch's entries open, and refuses an epoch already mapped.
 #[test]
 fn merge_closes_every_earlier_epoch() -> TestResult {
     let x = Signer::x()?;
@@ -317,18 +338,32 @@ fn merge_closes_every_earlier_epoch() -> TestResult {
             (4, y.entry(LeafStatus::Current)),
         ]))
     };
+    let x_stale = |key: AttestedKey<'_>| {
+        if *key.identifier == x.identifier {
+            LeafStanding::Stale(StaleCause::NotCurrentInRole)
+        } else {
+            LeafStanding::Current
+        }
+    };
     let mut maps = LeafMaps::default();
     maps.install(5, both())?;
-    maps.merge(6, both(), &[])?;
-    maps.merge(7, both(), &[3, 9])?;
+    maps.merge(6, both(), |_| LeafStanding::Current)?;
+    // Epoch 7's Commit retires X's key and seats Y's leaf at index 3.
+    let reseated = LeafMap::new(BTreeMap::from([
+        (3, y.entry(LeafStatus::Current)),
+        (4, y.entry(LeafStatus::Current)),
+    ]));
+    maps.merge(7, reseated, x_stale)?;
     for epoch in [5, 6] {
         let at = |leaf_index| HeldRef { epoch, leaf_index };
         assert_eq!(maps.lookup(at(3)).map(|e| e.closed), Some(true));
         assert_eq!(maps.lookup(at(4)).map(|e| e.closed), Some(false));
-        assert_eq!(maps.lookup(at(9)), None);
     }
     assert_eq!(maps.lookup(AT).map(|e| e.closed), Some(false));
-    assert_eq!(maps.merge(7, both(), &[]), Err(EpochAlreadyMapped(7)));
+    assert_eq!(
+        maps.merge(7, both(), |_| LeafStanding::Current),
+        Err(EpochAlreadyMapped(7))
+    );
     assert_eq!(maps.install(5, both()), Err(EpochAlreadyMapped(5)));
     maps.prune(6);
     assert_eq!(maps.epochs().collect::<Vec<_>>(), [6, 7]);
@@ -388,51 +423,103 @@ fn leaf_map_from_bytes_rejects_each_defect() -> TestResult {
     Ok(())
 }
 
-/// Exactly the four separators of §9.7.1 "Sent directly" take the tree-key
-/// arm.
+/// The direct route takes the tree-key arm for exactly the four separators
+/// of §9.7.1 "Sent directly", and the class-table row for every other one.
 #[test]
 fn direct_separators_take_tree_key_arm() {
-    for separator in [
-        "SCP-INNER-ENVELOPE-V1:",
-        "SCP-EPOCH-ADVANCE-V1:",
-        "SCP-BLOCK-NOTIFICATION-V1:",
-        "SCP-KEY-REQUEST-V1:",
-    ] {
-        assert_eq!(in_group_arm(separator), InGroupArm::TreeKey, "{separator}");
+    for separator in DIRECT_SEPARATORS {
+        assert_eq!(
+            in_group_arm(InGroupRoute::Direct, separator),
+            InGroupArm::TreeKey,
+            "{separator}"
+        );
     }
-    for separator in [
+    for separator in COMMIT_SEPARATORS.into_iter().chain([
         "SCP-ACCESS-KEY-REQUEST-V1:",
         "SCP-BROADCAST-ENVELOPE-V1:",
         "SCP-INNER-ENVELOPE-V2:",
-    ] {
-        assert_ne!(in_group_arm(separator), InGroupArm::TreeKey, "{separator}");
-    }
-}
-
-/// A UCAN carries no registered separator, so it takes the table's default,
-/// the attestation class.
-#[test]
-fn forwarded_ucan_takes_attestation_arm() {
-    for separator in ["", "eyJhbGciOiJFUzI1NiJ9"] {
+    ]) {
         assert_eq!(
-            in_group_arm(separator),
-            InGroupArm::Class(SignatureClass::Attestation)
+            in_group_arm(InGroupRoute::Direct, separator),
+            InGroupArm::Class(class_table_row(separator)),
+            "{separator}"
         );
     }
 }
 
+/// The Commit route takes the tree-key arm for exactly the three
+/// separators of §9.7.1 "Carried in a Commit", and the class-table row for
+/// every other one, the direct separators included.
+#[test]
+fn commit_separators_take_tree_key_arm() {
+    for separator in COMMIT_SEPARATORS {
+        assert_eq!(
+            in_group_arm(InGroupRoute::CarriedInCommit, separator),
+            InGroupArm::TreeKey,
+            "{separator}"
+        );
+    }
+    for separator in DIRECT_SEPARATORS
+        .into_iter()
+        .chain(["SCP-RECEIPT-V1:", "SCP-EVENT-V1:"])
+    {
+        assert_eq!(
+            in_group_arm(InGroupRoute::CarriedInCommit, separator),
+            InGroupArm::Class(class_table_row(separator)),
+            "{separator}"
+        );
+    }
+}
+
+const DIRECT_SEPARATORS: [&str; 4] = [
+    "SCP-INNER-ENVELOPE-V1:",
+    "SCP-EPOCH-ADVANCE-V1:",
+    "SCP-BLOCK-NOTIFICATION-V1:",
+    "SCP-KEY-REQUEST-V1:",
+];
+
+const COMMIT_SEPARATORS: [&str; 3] = [
+    "SCP-EVENT-V2:",
+    "SCP-STATE-CHECKPOINT-V1:",
+    "SCP-RESET-REQUEST-V2:",
+];
+
+/// A UCAN carries no registered separator, so it takes the table's default,
+/// the attestation row, on either route.
+#[test]
+fn forwarded_ucan_takes_attestation_arm() {
+    for separator in ["", "eyJhbGciOiJFUzI1NiJ9"] {
+        for route in [InGroupRoute::Direct, InGroupRoute::CarriedInCommit] {
+            assert_eq!(
+                in_group_arm(route, separator),
+                InGroupArm::Class(SignatureClass::Attestation)
+            );
+        }
+    }
+}
+
+/// A forwarded receipt takes the content row on either route, and the
+/// class table puts each of the direct and Commit-carried separators in
+/// the row §9.7.1 lists it in.
 #[test]
 fn forwarded_receipt_takes_content_arm() {
-    assert_eq!(
-        in_group_arm("SCP-RECEIPT-V1:"),
-        InGroupArm::Class(SignatureClass::Content)
-    );
-    assert_eq!(
-        in_group_arm("SCP-EVENT-V2:"),
-        InGroupArm::Class(SignatureClass::LogAnchored)
-    );
-    assert_eq!(
-        in_group_arm("SCP-KEL-EVENT-V1:"),
-        InGroupArm::Class(SignatureClass::KeyEvent)
-    );
+    for route in [InGroupRoute::Direct, InGroupRoute::CarriedInCommit] {
+        assert_eq!(
+            in_group_arm(route, "SCP-RECEIPT-V1:"),
+            InGroupArm::Class(SignatureClass::Content)
+        );
+    }
+    let rows = [
+        ("SCP-INNER-ENVELOPE-V1:", SignatureClass::Content),
+        ("SCP-EPOCH-ADVANCE-V1:", SignatureClass::Attestation),
+        ("SCP-BLOCK-NOTIFICATION-V1:", SignatureClass::Attestation),
+        ("SCP-KEY-REQUEST-V1:", SignatureClass::Attestation),
+        ("SCP-EVENT-V2:", SignatureClass::LogAnchored),
+        ("SCP-STATE-CHECKPOINT-V1:", SignatureClass::LogAnchored),
+        ("SCP-RESET-REQUEST-V2:", SignatureClass::Content),
+        ("SCP-KEL-EVENT-V1:", SignatureClass::KeyEvent),
+    ];
+    for (separator, row) in rows {
+        assert_eq!(class_table_row(separator), row, "{separator}");
+    }
 }

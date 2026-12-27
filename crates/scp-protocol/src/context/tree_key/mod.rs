@@ -79,17 +79,39 @@ pub struct LeafMapEntry {
     pub closed: bool,
 }
 
+/// The `active_key_algorithm` byte of ECDSA P-256 with SHA-256, the only
+/// algorithm a leaf-map entry holds (§9.18.17).
+const P256_ALGORITHM: u8 = 0x01;
+
 impl LeafMapEntry {
     /// The entry of a leaf whose verified attestation names `key`, at the
-    /// standing the epoch's recorded position gives it. The entry starts
+    /// standing `standing` gives that key in the epoch. The entry starts
     /// open.
+    ///
+    /// `None` when `key`'s `active_key_algorithm` is not ECDSA P-256 with
+    /// SHA-256 (`0x01`): such a leaf gets no entry, so the tree-key arm
+    /// rejects its signatures as [`TreeKeyError::NoEntry`].
     #[must_use]
-    pub fn from_attested(key: AttestedKey<'_>, standing: LeafStanding) -> Self {
-        Self {
+    pub fn from_attested(
+        key: AttestedKey<'_>,
+        standing: impl FnOnce(AttestedKey<'_>) -> LeafStanding,
+    ) -> Option<Self> {
+        (key.active_key_algorithm == P256_ALGORITHM).then(|| Self {
             identifier: *key.identifier,
             active_key: *key.active_key,
-            status: standing.into(),
+            status: standing(key).into(),
             closed: false,
+        })
+    }
+
+    /// The attested key the entry holds, under ECDSA P-256 with SHA-256,
+    /// the only algorithm an entry is built for.
+    #[must_use]
+    pub const fn attested_key(&self) -> AttestedKey<'_> {
+        AttestedKey {
+            identifier: &self.identifier,
+            active_key: &self.active_key,
+            active_key_algorithm: P256_ALGORITHM,
         }
     }
 }
@@ -115,12 +137,9 @@ impl LeafMap {
         self.0.get(&leaf_index)
     }
 
-    /// Sets `closed` on the entry at `leaf_index`. An absent index is left
-    /// absent.
-    pub fn close(&mut self, leaf_index: u32) {
-        if let Some(entry) = self.0.get_mut(&leaf_index) {
-            entry.closed = true;
-        }
+    /// Each leaf index and its entry, ascending by index.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &LeafMapEntry)> + '_ {
+        self.0.iter().map(|(index, entry)| (*index, entry))
     }
 
     /// The map's bytes: `BE32(count)`, then each entry in ascending
@@ -235,17 +254,21 @@ impl LeafMaps {
     /// [`EpochAlreadyMapped`] when `epoch` already has a map; nothing
     /// changes.
     pub fn install(&mut self, epoch: u64, map: LeafMap) -> Result<(), EpochAlreadyMapped> {
-        if self.0.contains_key(&epoch) {
-            return Err(EpochAlreadyMapped(epoch));
-        }
+        self.require_unmapped(epoch)?;
         self.0.insert(epoch, map);
         Ok(())
     }
 
     /// Writes the map of `new_epoch`, which the merged Commit F starts, and
-    /// sets `closed` on each index of `closing`, the leaves F made stale or
-    /// contested, in every held epoch before `new_epoch` (§9.7.1,
-    /// "Closing"). An index an earlier map lacks is skipped.
+    /// closes every entry F made stale or contested in each held epoch
+    /// before `new_epoch` (§9.7.1, "Closing").
+    ///
+    /// `standing` gives a key's standing at F's merged positions, the same
+    /// function `map`'s entries were built under. An earlier entry is closed
+    /// when its attested key's standing there is not
+    /// [`LeafStanding::Current`]. That covers a leaf F leaves in place under
+    /// a key F makes stale or contested, and a leaf F replaces whose old key
+    /// F retires, whichever leaf now holds the index.
     ///
     /// # Errors
     ///
@@ -255,17 +278,29 @@ impl LeafMaps {
         &mut self,
         new_epoch: u64,
         map: LeafMap,
-        closing: &[u32],
+        standing: impl Fn(AttestedKey<'_>) -> LeafStanding,
     ) -> Result<(), EpochAlreadyMapped> {
-        if self.0.contains_key(&new_epoch) {
-            return Err(EpochAlreadyMapped(new_epoch));
-        }
+        self.require_unmapped(new_epoch)?;
         for earlier in self.0.range_mut(..new_epoch).map(|(_, map)| map) {
-            for &index in closing {
-                earlier.close(index);
+            for entry in earlier.0.values_mut() {
+                if standing(entry.attested_key()) != LeafStanding::Current {
+                    entry.closed = true;
+                }
             }
         }
         self.0.insert(new_epoch, map);
+        Ok(())
+    }
+
+    /// Refuses an epoch that already has a map.
+    ///
+    /// # Errors
+    ///
+    /// [`EpochAlreadyMapped`] when `epoch` already has a map.
+    pub fn require_unmapped(&self, epoch: u64) -> Result<(), EpochAlreadyMapped> {
+        if self.0.contains_key(&epoch) {
+            return Err(EpochAlreadyMapped(epoch));
+        }
         Ok(())
     }
 
@@ -309,14 +344,26 @@ pub enum SignatureClass {
 /// The arm an in-group signature takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InGroupArm {
-    /// The tree-key arm: the separator is on the direct route.
+    /// The tree-key arm: the separator is on the route's tree-key list.
     TreeKey,
-    /// The arm of the separator's class, whatever message carries it.
+    /// The arm of the separator's class-table row.
     Class(SignatureClass),
 }
 
-/// The separators the direct route covers, exactly (§9.7.1, "Sent
-/// directly").
+/// How an MLS message of the context carries a signature to its verifier
+/// (§9.7.1, "A signature is in-group when it reaches the verifier inside an
+/// MLS message of the context by one of two routes").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InGroupRoute {
+    /// The payload of an application message ("Sent directly").
+    Direct,
+    /// A signature inside a Commit's governance leaf block, checkpoint or
+    /// reset re-add ("Carried in a Commit").
+    CarriedInCommit,
+}
+
+/// The separators the direct route verifies under the tree-key arm,
+/// exactly (§9.7.1, "Sent directly").
 const DIRECT: [&str; 4] = [
     "SCP-INNER-ENVELOPE-V1:",
     "SCP-EPOCH-ADVANCE-V1:",
@@ -324,8 +371,18 @@ const DIRECT: [&str; 4] = [
     "SCP-KEY-REQUEST-V1:",
 ];
 
-/// The content row of the class table, outside the direct route.
-const CONTENT: [&str; 6] = [
+/// The separators a Commit carries under the tree-key arm (§9.7.1,
+/// "Carried in a Commit"): a governance leaf signature, a checkpoint
+/// creator signature or cosignature, and a reset request.
+const CARRIED_IN_COMMIT: [&str; 3] = [
+    "SCP-EVENT-V2:",
+    "SCP-STATE-CHECKPOINT-V1:",
+    "SCP-RESET-REQUEST-V2:",
+];
+
+/// The content row of the class table.
+const CONTENT: [&str; 7] = [
+    "SCP-INNER-ENVELOPE-V1:",
     "SCP-BROADCAST-ENVELOPE-V1:",
     "SCP-RECEIPT-V1:",
     "SCP-OUTLET-CHUNK-SIG-V1:",
@@ -351,23 +408,40 @@ const LOG_ANCHORED: [&str; 12] = [
 ];
 
 /// The arm a signature under `separator` takes when an MLS message of the
-/// context carries it (§9.7.1, "Sent directly").
+/// context carries it by `route` (§9.7.1, "Sent directly" and "Carried in a
+/// Commit").
 ///
-/// The four direct-route separators take the tree-key arm. Every other
-/// separator takes the arm its class assigns, and the attestation class
-/// when the table lists it nowhere.
+/// The four direct separators take the tree-key arm on the direct route,
+/// and the three Commit-carried separators on the Commit route. Every
+/// other pairing takes the arm of [`class_table_row`]. Which leaf a
+/// Commit-carried signature verifies under (the committer's, the
+/// `UpdatePath` leaf, a cosigner's or the re-added leaf) is the caller's.
 #[must_use]
-pub fn in_group_arm(separator: &str) -> InGroupArm {
-    if DIRECT.contains(&separator) {
+pub fn in_group_arm(route: InGroupRoute, separator: &str) -> InGroupArm {
+    let tree_key = match route {
+        InGroupRoute::Direct => DIRECT.as_slice(),
+        InGroupRoute::CarriedInCommit => CARRIED_IN_COMMIT.as_slice(),
+    };
+    if tree_key.contains(&separator) {
         InGroupArm::TreeKey
-    } else if CONTENT.contains(&separator) {
-        InGroupArm::Class(SignatureClass::Content)
-    } else if LOG_ANCHORED.contains(&separator) {
-        InGroupArm::Class(SignatureClass::LogAnchored)
-    } else if separator == "SCP-KEL-EVENT-V1:" {
-        InGroupArm::Class(SignatureClass::KeyEvent)
     } else {
-        InGroupArm::Class(SignatureClass::Attestation)
+        InGroupArm::Class(class_table_row(separator))
+    }
+}
+
+/// The row of §9.7.1's classification table that lists `separator`, and
+/// the attestation row for a separator the table does not list. A
+/// signature outside both in-group routes takes this row's arm.
+#[must_use]
+pub fn class_table_row(separator: &str) -> SignatureClass {
+    if CONTENT.contains(&separator) {
+        SignatureClass::Content
+    } else if LOG_ANCHORED.contains(&separator) {
+        SignatureClass::LogAnchored
+    } else if separator == "SCP-KEL-EVENT-V1:" {
+        SignatureClass::KeyEvent
+    } else {
+        SignatureClass::Attestation
     }
 }
 

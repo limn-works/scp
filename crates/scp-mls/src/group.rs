@@ -446,8 +446,10 @@ impl ScpMlsGroup {
     /// [`MlsError::UnsupportedCiphersuite`] for another ciphersuite,
     /// [`MlsError::InvalidSigner`] with the [`SignerDefect`] that failed,
     /// [`MlsError::UnexpectedGroupConfiguration`] when the group's
-    /// configuration is not SCP's, or [`MlsError::CommitPadding`] when the
-    /// padding cannot be written.
+    /// configuration is not SCP's, [`MlsError::CommitPadding`] when the
+    /// padding cannot be written, or [`MlsError::LeafMap`] when a stored leaf
+    /// map's key or bytes do not read
+    /// ([`crate::leaf_map_store::read_leaf_maps`]).
     pub fn from_parts(
         mut group: MlsGroup,
         provider: InMemoryMlsProvider,
@@ -472,6 +474,9 @@ impl ScpMlsGroup {
         // of the loaded group carries; the signer stays, since it is the own
         // leaf's key.
         crate::leaf_signer::select_signer(&mut assembled)?;
+        // A live group never holds a stored leaf map that does not read, so
+        // no merge meets one (§9.7.1, "The leaf map").
+        crate::leaf_map_store::read_leaf_maps(&assembled).map_err(MlsError::LeafMap)?;
         Ok(assembled)
     }
 

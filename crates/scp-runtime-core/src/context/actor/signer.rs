@@ -105,10 +105,11 @@ impl CommandSigner {
     /// most [`SIGN_TIMEOUT`].
     ///
     /// The key-type check and the bounded wait are one call, so no site can
-    /// ask custody for a signature that the artifact's format cannot carry:
-    /// every SCP artifact a [`CommandSigner`] signs (a vote, a checkpoint, a
-    /// broadcast or inner envelope, a saga receipt, a divergence marker, a
-    /// challenge record) fixes Ed25519.
+    /// ask custody for a signature that the artifact's format cannot carry.
+    /// The artifacts signed here (a vote, a checkpoint, a broadcast or inner
+    /// envelope, a saga receipt, a divergence marker, a challenge record)
+    /// fix Ed25519; an in-group artifact under the tree-key arm is signed
+    /// with P-256 through [`CommandSigner::sign_bounded_p256`].
     ///
     /// # Errors
     ///

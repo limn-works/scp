@@ -984,20 +984,26 @@ pub fn compute_epoch_advance_hash(
     .map_err(|e| SenderKeyError::VerificationFailed(format!("canonical hash failed: {e}")))
 }
 
-/// The two `u64` fields of the `SenderKeyRequest` signature preimage (spec 09
-/// §9.5.2), named so a caller cannot pass them in the wrong order.
+/// The two `u64` fields of the `SenderKeyRequest` signature preimage as it
+/// was before spec 09 §9.5.2 added `context_id` to it, named so a caller
+/// cannot pass them in the wrong order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestHashInput {
-    /// The sender-key epoch requested (preimage field 3).
+    /// The sender-key epoch requested (field 3 of the preimage before
+    /// `context_id` joined it).
     pub epoch: u64,
     /// The request's Unix timestamp in seconds, `SenderKeyRequest::timestamp`
-    /// (preimage field 6).
+    /// (field 6 of the preimage before `context_id` joined it).
     pub requested_at: u64,
 }
 
 /// Computes `SHA-256("SCP-KEY-REQUEST-V1:" || len(requester_did) || requester_did
 ///   || len(sender_did) || sender_did || epoch_BE || len(wrapping_pubkey)
 ///   || wrapping_pubkey || nonce || timestamp_BE)`.
+///
+/// This is the six-field preimage as it was before spec 09 §9.5.2 added
+/// `context_id` as its field 1; the function does not yet compute the
+/// current seven-field preimage.
 ///
 /// Variable-length fields are prefixed with their length as a 4-byte
 /// big-endian u32 to prevent field-boundary ambiguity. The domain separator
@@ -1018,7 +1024,8 @@ pub fn compute_request_hash(
 ) -> Result<Vec<u8>, SenderKeyError> {
     use crate::crypto::canonical::{CanonicalField, canonical_hash};
 
-    // Field order per §9.5.2: requester_did, sender_did, epoch, wrapping_pubkey, nonce, timestamp.
+    // The field order of the preimage before §9.5.2 added `context_id`:
+    // requester_did, sender_did, epoch, wrapping_pubkey, nonce, timestamp.
     canonical_hash(
         "SCP-KEY-REQUEST-V1:",
         &[
@@ -1654,8 +1661,8 @@ mod tests {
         );
     }
 
-    /// The `SenderKeyRequest` preimage, built by hand from the spec 09 §9.5.2
-    /// field table: domain, `requester_did` (4-byte BE length + bytes),
+    /// The `SenderKeyRequest` preimage as it was before spec 09 §9.5.2 added
+    /// `context_id`, built by hand: domain, `requester_did` (4-byte BE length + bytes),
     /// `sender_did` (same), `epoch` (8-byte BE), `wrapping_pubkey` (4-byte BE
     /// length + 65 bytes), `nonce` (16 bytes), `timestamp` (8-byte BE).
     #[test]

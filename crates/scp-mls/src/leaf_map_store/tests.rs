@@ -1,145 +1,239 @@
 //! Tests of the leaf map store (SCP-407 criterion 3). Each test drives a
-//! real two-member group over its in-memory storage, through the store's
-//! functions, with failures injected through the transaction's hook.
+//! real attested group, founded under a context leaf with members minted
+//! under P-256 attestations, over its in-memory storage and through the
+//! store's functions, with failures injected through the transaction's
+//! hooks.
 
 use std::collections::BTreeMap;
 
 use openmls::prelude::*;
 use scp_clock::SystemClock;
-use scp_crypto::p256::{P256SecretKey, sign_prehash_rfc6979};
-use scp_did::{Identifier, SigningKeyId};
+use scp_crypto::SignError;
+use scp_crypto::p256::{P256SecretKey, SeedLabel, sign_prehash_rfc6979};
+use scp_did::{DID, Identifier, SigningKeyId};
+use scp_protocol::context::key_positions::{KeyPositions, StaleCause};
+use scp_protocol::context::params::{CeilingPolicy, ContextMode};
+use scp_protocol::context::roles::{Capability, CapabilityCeiling};
 use scp_protocol::context::tree_key::{
     HeldRef, LeafMapEntry, LeafStatus, TreeKeyError, verify_in_group,
 };
+use scp_protocol::context::{GovernanceModelConfig, ScpContextExtension, ScpContextGenesis};
 use tls_codec::Serialize as _;
 
 use super::*;
-use crate::credential::ScpCredential;
+use crate::attested_mint::{
+    AttestationSigner, AttestedCommit, ContextLeafFounding, KeyPackageMint, ReplacementMint,
+    commit_with_attested_path, found_attested_group, mint_attested_key_package,
+};
 use crate::encrypt::{encrypt, serialize_ciphertext};
-use crate::group::{add_member, create_group, generate_key_package, join_group};
+use crate::governance_leaf_block::GovernanceLeafBlockInput;
+use crate::group::join_group_from_bytes;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-/// `scalar_1` of spec 25 §25.2 (`scripts/gen-test-vectors-p256.py`), Bob's
-/// `#active` key.
-const BOB_SCALAR: [u8; 32] = [
-    0x6f, 0x07, 0x12, 0x10, 0x4c, 0x3f, 0x61, 0xba, 0x04, 0x52, 0x6a, 0x82, 0x28, 0x36, 0xd3, 0xf4,
-    0xa1, 0x3b, 0xe1, 0x2e, 0x09, 0xa8, 0xc3, 0xc7, 0x58, 0x6b, 0x2d, 0xa0, 0xc7, 0x95, 0x99, 0x8b,
-];
-const BOB: Identifier = Identifier::from_bytes([0x11; 32]);
-const ALICE: Identifier = Identifier::from_bytes([0x22; 32]);
-/// The digest Bob signs and sends.
+const BLOCK: GovernanceLeafBlockInput<'static> = GovernanceLeafBlockInput::empty("ctx:leaf-map");
+/// The digest a member signs and sends.
 const DIGEST: [u8; 32] = [0x5C; 32];
 
-/// Alice, Bob, and their leaf indices, both at epoch 1 with a map installed.
-struct Pair {
-    alice: ScpMlsGroup,
-    bob: ScpMlsGroup,
-    alice_leaf: u32,
-    bob_leaf: u32,
-    bob_key: P256SecretKey,
+/// An identity's `#active` P-256 key, the port its leaf attestation is
+/// signed through.
+struct Port {
+    key: P256SecretKey,
 }
 
-fn credential(name: &str) -> TestResult<ScpCredential> {
-    Ok(ScpCredential::new(
-        format!("did:dht:z6Mk{name}"),
-        None,
-        SigningKeyId::Active,
-    )?)
+impl Port {
+    fn new() -> Self {
+        Self {
+            key: P256SecretKey::from_seed(SeedLabel::TestVectorKey, &rand::random()),
+        }
+    }
+}
+
+impl AttestationSigner for Port {
+    fn attesting_key(&self) -> Option<[u8; 33]> {
+        Some(self.key.public_key().to_compressed())
+    }
+
+    async fn sign(&self, digest: &[u8; 32]) -> Result<[u8; 64], SignError> {
+        sign_prehash_rfc6979(&self.key, digest).map_err(|e| SignError::Backend(e.to_string()))
+    }
+}
+
+/// A member: its group, its identifier and its `#active` port.
+struct Member {
+    group: ScpMlsGroup,
+    identifier: Identifier,
+    port: Port,
+}
+
+impl Member {
+    fn leaf(&self) -> TestResult<u32> {
+        Ok(self.group.own_leaf_index()?.u32())
+    }
+
+    /// The member's signature over [`DIGEST`], sent in its current epoch.
+    fn sends(&mut self) -> TestResult<Vec<u8>> {
+        let signature = sign_prehash_rfc6979(&self.port.key, &DIGEST)?;
+        Ok(serialize_ciphertext(&encrypt(
+            &mut self.group,
+            &signature,
+        )?)?)
+    }
+}
+
+fn wrapping_key() -> [u8; 65] {
+    P256SecretKey::from_seed(SeedLabel::TestVectorKey, &rand::random())
+        .public_key()
+        .to_uncompressed()
+}
+
+fn context_extension() -> TestResult<ScpContextExtension> {
+    let governance = GovernanceModelConfig::Threshold {
+        signers: vec![DID::from("did:dht:z6MkHost".to_owned())],
+        threshold: 1,
+        voting_window_secs: 86_400,
+    };
+    let ceiling = CapabilityCeiling::new([Capability::MessagesRead]);
+    Ok(ScpContextExtension::for_root(ScpContextGenesis {
+        context_id: "ctx:leaf-map".to_owned(),
+        creator_did: DID::from("did:dht:z6MkHost".to_owned()),
+        creation_timestamp_secs: 1_700_000_000,
+        mode: ContextMode::Encrypted,
+        governance: &governance,
+        ceiling_policy: CeilingPolicy::Immutable,
+        ceiling: &ceiling,
+        key_positions: &KeyPositions::default(),
+    })?)
+}
+
+/// Every attested key is current.
+const fn current(_: AttestedKey<'_>) -> LeafStanding {
+    LeafStanding::Current
+}
+
+/// `identifier`'s attested key is stale; every other key is current.
+fn stale(identifier: Identifier) -> impl Fn(AttestedKey<'_>) -> LeafStanding + Copy {
+    move |key| {
+        if *key.identifier == identifier {
+            LeafStanding::Stale(StaleCause::NotCurrentInRole)
+        } else {
+            LeafStanding::Current
+        }
+    }
+}
+
+/// The host, which founded the group and holds its context leaf, and Bob,
+/// whom the host added. Both hold a map for each epoch since they joined.
+struct Pair {
+    host: Member,
+    bob: Member,
 }
 
 impl Pair {
-    fn new() -> TestResult<Self> {
-        let alice_credential = credential("alice")?;
-        let mut alice = create_group(
-            &alice_credential,
-            &scp_crypto::p256::testing::uncompressed_point_for("alice"),
-            &SystemClock,
-        )?;
-        let bob_credential = credential("bob")?;
-        let (bundle, signer, provider) = generate_key_package(
-            &bob_credential,
-            &scp_crypto::p256::testing::uncompressed_point_for("bob"),
-            &SystemClock,
-        )?;
-        let added = add_member(
-            &mut alice,
-            bundle.key_package().clone().into(),
-            &crate::GovernanceLeafBlockInput::empty("test-context"),
-            &SystemClock,
-        )?;
-        let bob = join_group(&added.welcome, provider, signer, &SystemClock)?;
-        let mut pair = Self {
-            alice_leaf: alice.own_leaf_index()?.u32(),
-            bob_leaf: bob.own_leaf_index()?.u32(),
-            alice,
-            bob,
-            bob_key: P256SecretKey::from_scalar_bytes(&BOB_SCALAR)?,
+    async fn new() -> TestResult<Self> {
+        let host_port = Port::new();
+        let host_identifier = Identifier::from_bytes(rand::random());
+        let ext = context_extension()?;
+        let mut group = found_attested_group(ContextLeafFounding {
+            leaf_operator: &host_identifier,
+            wrapping_key: &wrapping_key(),
+            context_extension: &ext,
+            clock: &SystemClock,
+            host_signer: &host_port,
+        })
+        .await?;
+        install_leaf_map(&mut group, current)?;
+        let mut host = Member {
+            group,
+            identifier: host_identifier,
+            port: host_port,
         };
-        let map = pair.map(LeafStatus::Current);
-        install_leaf_map(&mut pair.alice, map.clone())?;
-        install_leaf_map(&mut pair.bob, map)?;
-        Ok(pair)
+        let bob = add(&mut host, &[], current).await?;
+        Ok(Self { host, bob })
     }
 
-    /// The map of one epoch, Bob's leaf at `bob`.
-    fn map(&self, bob: LeafStatus) -> LeafMap {
-        let entry = |identifier, active_key, status| LeafMapEntry {
-            identifier,
-            active_key,
-            status,
-            closed: false,
-        };
-        LeafMap::new(BTreeMap::from([
-            (
-                self.alice_leaf,
-                entry(ALICE, [0x02; 33], LeafStatus::Current),
-            ),
-            (
-                self.bob_leaf,
-                entry(BOB, self.bob_key.public_key().to_compressed(), bob),
-            ),
-        ]))
-    }
-
-    /// The update of a Commit that leaves Bob at `bob`, closing his entries
-    /// when it makes him stale.
-    fn update(&self, bob: LeafStatus) -> LeafMapUpdate {
-        LeafMapUpdate {
-            map: self.map(bob),
-            closing: if bob == LeafStatus::Current {
-                Vec::new()
-            } else {
-                vec![self.bob_leaf]
-            },
-        }
-    }
-
-    /// Bob sends his signature over [`DIGEST`] in his current epoch.
-    fn bob_sends(&mut self) -> TestResult<Vec<u8>> {
-        let signature = sign_prehash_rfc6979(&self.bob_key, &DIGEST)?;
-        Ok(serialize_ciphertext(&encrypt(&mut self.bob, &signature)?)?)
-    }
-
-    /// Alice stages a self-update Commit and returns its bytes.
-    fn alice_commits(&mut self) -> TestResult<Vec<u8>> {
-        let signer = self.alice.signer.as_ref().ok_or("no signer")?;
-        let g = self.alice.group.as_mut().ok_or("no group")?;
-        let bundle = g.self_update(&self.alice.provider, signer, LeafNodeParameters::default())?;
-        Ok(bundle.into_commit().tls_serialize_detached()?)
-    }
-
-    /// Alice commits and both members merge, each through the store, with
-    /// Bob's leaf at `bob` in the new epoch.
-    fn advance(&mut self, bob: LeafStatus) -> TestResult {
-        let commit = self.alice_commits()?;
-        let update = self.update(bob);
-        merge_own_pending_with_leaf_map(&mut self.alice, update)?;
-        let staged = staged(&mut self.bob, &commit)?;
-        let update = self.update(bob);
-        merge_staged_with_leaf_map(&mut self.bob, staged, update)?;
+    /// The host commits a path-only Commit; the host merges its own pending
+    /// Commit and Bob merges the staged Commit, each through the store under
+    /// `standing`.
+    async fn advance(
+        &mut self,
+        standing: impl Fn(AttestedKey<'_>) -> LeafStanding + Copy,
+    ) -> TestResult {
+        let commit = host_commits(&mut self.host, |builder| builder).await?;
+        merge_own_pending_with_leaf_map(&mut self.host.group, standing)?;
+        let staged = staged(&mut self.bob.group, &commit)?;
+        merge_staged_with_leaf_map(&mut self.bob.group, staged, standing)?;
         Ok(())
     }
+}
+
+/// The host's pending Commit with an attested path, carrying what `stage`
+/// adds.
+async fn host_commits(
+    host: &mut Member,
+    stage: impl Fn(CommitBuilder<'_, Initial>) -> CommitBuilder<'_, Initial> + Send,
+) -> TestResult<Vec<u8>> {
+    let AttestedCommit { commit, .. } = commit_with_attested_path(
+        &mut host.group,
+        &BLOCK,
+        ReplacementMint {
+            wrapping_key: None,
+            clock: &SystemClock,
+            signer: &host.port,
+        },
+        stage,
+    )
+    .await?;
+    Ok(commit)
+}
+
+/// Mints a member under a fresh port, has the host add it in a Commit that
+/// also removes `removed`, merges it on the host through the store, and
+/// joins the member from the Welcome with a map installed.
+async fn add(
+    host: &mut Member,
+    removed: &[u32],
+    standing: impl Fn(AttestedKey<'_>) -> LeafStanding + Copy,
+) -> TestResult<Member> {
+    let port = Port::new();
+    let identifier = Identifier::from_bytes(rand::random());
+    let minted = mint_attested_key_package(KeyPackageMint {
+        identifier: &identifier,
+        wrapping_key: &wrapping_key(),
+        clock: &SystemClock,
+        signer: &port,
+    })
+    .await?;
+    let key_package = minted.bundle.key_package().clone();
+    let removed: Vec<LeafNodeIndex> = removed.iter().copied().map(LeafNodeIndex::new).collect();
+    let AttestedCommit { welcome, .. } = commit_with_attested_path(
+        &mut host.group,
+        &BLOCK,
+        ReplacementMint {
+            wrapping_key: None,
+            clock: &SystemClock,
+            signer: &host.port,
+        },
+        |builder| {
+            builder
+                .propose_removals(removed.clone())
+                .propose_adds([key_package.clone()])
+        },
+    )
+    .await?;
+    merge_own_pending_with_leaf_map(&mut host.group, standing)?;
+    let mut group = join_group_from_bytes(
+        &welcome.ok_or("the Add made no Welcome")?,
+        minted.provider,
+        minted.leaf_signer,
+        &SystemClock,
+    )?;
+    install_leaf_map(&mut group, standing)?;
+    Ok(Member {
+        group,
+        identifier,
+        port,
+    })
 }
 
 /// Processes `bytes` on `group` through openmls, so a test reads the epoch
@@ -158,8 +252,8 @@ fn staged(group: &mut ScpMlsGroup, bytes: &[u8]) -> TestResult<StagedCommit> {
     }
 }
 
-/// Decrypts Bob's message on `group` and keeps only its `HeldRef` and the
-/// signature it carries.
+/// Decrypts a member's message on `group` and keeps only its `HeldRef` and
+/// the signature it carries.
 fn hold(group: &mut ScpMlsGroup, bytes: &[u8]) -> TestResult<(HeldRef, [u8; 64])> {
     let processed = process(group, bytes)?;
     let Sender::Member(leaf) = processed.sender() else {
@@ -177,16 +271,17 @@ fn hold(group: &mut ScpMlsGroup, bytes: &[u8]) -> TestResult<(HeldRef, [u8; 64])
     }
 }
 
-/// Verifies Bob's held message under `group`'s stored maps.
+/// Verifies a held message, naming `signer`, under `group`'s stored maps.
 fn verify(
     group: &ScpMlsGroup,
+    signer: &Identifier,
     at: HeldRef,
     signature: &[u8; 64],
 ) -> TestResult<Result<(), TreeKeyError>> {
     Ok(verify_in_group(
         &read_leaf_maps(group)?,
         at,
-        &BOB.to_string(),
+        &signer.to_string(),
         SigningKeyId::Active,
         &DIGEST,
         signature,
@@ -204,40 +299,113 @@ fn epochs(group: &ScpMlsGroup) -> TestResult<Vec<u64>> {
     Ok(read_leaf_maps(group)?.epochs().collect())
 }
 
-/// Whether Bob's entry in `epoch` is closed in `group`'s stored maps.
-fn closed(group: &ScpMlsGroup, bob_leaf: u32, epoch: u64) -> TestResult<Option<bool>> {
+/// Whether the entry at `leaf_index` in `epoch` is closed in `group`'s
+/// stored maps.
+fn closed(group: &ScpMlsGroup, leaf_index: u32, epoch: u64) -> TestResult<Option<bool>> {
     Ok(read_leaf_maps(group)?
-        .lookup(HeldRef {
-            epoch,
-            leaf_index: bob_leaf,
-        })
+        .lookup(HeldRef { epoch, leaf_index })
         .map(|entry| entry.closed))
 }
 
-/// Criterion 3, "a late message": Bob's epoch-1 message, decrypted by Alice
-/// after she merged epoch 2, verifies under her retained epoch-1 map.
-#[test]
-fn late_message_verifies_under_retained_epoch() -> TestResult {
-    let mut pair = Pair::new()?;
-    let message = pair.bob_sends()?;
-    pair.advance(LeafStatus::Current)?;
-    let (at, signature) = hold(&mut pair.alice, &message)?;
+/// The map `group`'s current tree attests, read leaf by leaf from each
+/// occupied leaf's `0xFF03`, every entry at `status` and open.
+fn attested_map(
+    group: &ScpMlsGroup,
+    status: impl Fn(&Identifier) -> LeafStatus,
+) -> TestResult<LeafMap> {
+    let inner = group.inner()?;
+    let mut entries = BTreeMap::new();
+    for member in inner.members() {
+        let leaf = inner.public_group().leaf(member.index).ok_or("no leaf")?;
+        let attestation = LeafAttestation::extract(leaf.extensions())?.ok_or("no 0xFF03")?;
+        let key = attestation.attested_key();
+        entries.insert(
+            member.index.u32(),
+            LeafMapEntry {
+                identifier: *key.identifier,
+                active_key: *key.active_key,
+                status: status(key.identifier),
+                closed: false,
+            },
+        );
+    }
+    Ok(LeafMap::new(entries))
+}
+
+/// The stored map of `epoch` in `group`.
+fn stored(group: &ScpMlsGroup, epoch: u64) -> TestResult<Vec<(u32, LeafMapEntry)>> {
+    let maps = read_leaf_maps(group)?;
+    let map = maps
+        .iter()
+        .find(|(e, _)| *e == epoch)
+        .map(|(_, map)| map.iter().map(|(i, e)| (i, *e)).collect())
+        .ok_or("no map")?;
+    Ok(map)
+}
+
+/// The entries of `map`.
+fn entries_of(map: &LeafMap) -> Vec<(u32, LeafMapEntry)> {
+    map.iter().map(|(i, e)| (i, *e)).collect()
+}
+
+/// The storage key of `group`'s map of `epoch`.
+fn map_key(group: &ScpMlsGroup, epoch: u64) -> TestResult<Vec<u8>> {
+    let mut key = prefix(group.group_id()?)?;
+    key.extend_from_slice(&epoch.to_be_bytes());
+    Ok(key)
+}
+
+/// Writes `value` under `key` in `group`'s storage, past the store.
+fn poke(group: &ScpMlsGroup, key: Vec<u8>, value: Vec<u8>) -> TestResult {
+    group
+        .provider()
+        .storage()
+        .values()
+        .write()
+        .map_err(|e| e.to_string())?
+        .insert(key, value);
+    Ok(())
+}
+
+/// Removes `key` from `group`'s storage, past the store.
+fn unpoke(group: &ScpMlsGroup, key: &[u8]) -> TestResult {
+    group
+        .provider()
+        .storage()
+        .values()
+        .write()
+        .map_err(|e| e.to_string())?
+        .remove(key);
+    Ok(())
+}
+
+/// Criterion 3, "a late message": Bob's epoch-1 message, decrypted by the
+/// host after it merged epoch 2, verifies under its retained epoch-1 map.
+#[tokio::test]
+async fn late_message_verifies_under_retained_epoch() -> TestResult {
+    let mut pair = Pair::new().await?;
+    let message = pair.bob.sends()?;
+    pair.advance(current).await?;
+    let (at, signature) = hold(&mut pair.host.group, &message)?;
     assert_eq!(at.epoch, 1);
-    assert_eq!(verify(&pair.alice, at, &signature)?, Ok(()));
+    assert_eq!(
+        verify(&pair.host.group, &pair.bob.identifier, at, &signature)?,
+        Ok(())
+    );
     Ok(())
 }
 
 /// Criterion 3, "after a restart": after three merges past epoch 1, a
-/// restored Alice holds maps for exactly the epochs openmls retained, and
+/// restored host holds maps for exactly the epochs openmls retained, and
 /// Bob's epoch-1 message fails openmls's decrypt.
-#[test]
-fn restart_keeps_maps_for_retained_epochs() -> TestResult {
-    let mut pair = Pair::new()?;
-    let message = pair.bob_sends()?;
+#[tokio::test]
+async fn restart_keeps_maps_for_retained_epochs() -> TestResult {
+    let mut pair = Pair::new().await?;
+    let message = pair.bob.sends()?;
     for _ in 0..3 {
-        pair.advance(LeafStatus::Current)?;
+        pair.advance(current).await?;
     }
-    let mut restored = ScpMlsGroup::deserialize_state(&pair.alice.serialize_state()?)?;
+    let mut restored = ScpMlsGroup::deserialize_state(&pair.host.group.serialize_state()?)?;
     assert_eq!(restored.epoch()?, 4);
     assert_eq!(epochs(&restored)?, [2, 3, 4]);
     let protocol = crate::wire::parse_mls_message_in(&message)?.try_into_protocol_message()?;
@@ -261,18 +429,22 @@ fn restart_keeps_maps_for_retained_epochs() -> TestResult {
 
 /// Criterion 3, "pruning with the epoch's secrets": after each of four
 /// merges the maps cover exactly the epochs a message still decrypts under.
-#[test]
-fn maps_pruned_with_secrets() -> TestResult {
-    let mut pair = Pair::new()?;
+#[tokio::test]
+async fn maps_pruned_with_secrets() -> TestResult {
+    let mut pair = Pair::new().await?;
     let mut sent = BTreeMap::new();
     for epoch in 2..=5_u64 {
-        sent.insert(epoch - 1, pair.bob_sends()?);
-        pair.advance(LeafStatus::Current)?;
-        let retained: Vec<u64> = (epoch.saturating_sub(2).max(1)..=epoch).collect();
-        assert_eq!(epochs(&pair.alice)?, retained, "after the merge to {epoch}");
+        sent.insert(epoch - 1, pair.bob.sends()?);
+        pair.advance(current).await?;
+        let retained: Vec<u64> = (epoch - 2..=epoch).collect();
+        assert_eq!(
+            epochs(&pair.host.group)?,
+            retained,
+            "after the merge to {epoch}"
+        );
         if let Some(evicted) = epoch.checked_sub(3).and_then(|e| sent.get(&e)) {
             assert!(
-                process(&mut pair.alice, evicted).is_err(),
+                process(&mut pair.host.group, evicted).is_err(),
                 "epoch {}",
                 epoch - 3
             );
@@ -280,9 +452,9 @@ fn maps_pruned_with_secrets() -> TestResult {
     }
     for epoch in [3, 4] {
         let message = sent.get(&epoch).ok_or("no message")?.clone();
-        let (at, signature) = hold(&mut pair.alice, &message)?;
+        let (at, signature) = hold(&mut pair.host.group, &message)?;
         assert_eq!(
-            verify(&pair.alice, at, &signature)?,
+            verify(&pair.host.group, &pair.bob.identifier, at, &signature)?,
             Ok(()),
             "epoch {epoch}"
         );
@@ -290,64 +462,115 @@ fn maps_pruned_with_secrets() -> TestResult {
     Ok(())
 }
 
+/// A Commit that removes Bob and adds Carol seats Carol at Bob's freed
+/// index. The map of the new epoch, which the store built from the merged
+/// tree with no caller-supplied index or key, holds exactly the tree's
+/// attested keys: Carol at that index, so a payload naming Bob there is
+/// refused and Carol's verifies.
+#[tokio::test]
+async fn a_reused_index_holds_the_new_leaf() -> TestResult {
+    let mut pair = Pair::new().await?;
+    let bob_leaf = pair.bob.leaf()?;
+    let mut carol = add(&mut pair.host, &[bob_leaf], current).await?;
+    assert_eq!(carol.leaf()?, bob_leaf);
+    assert_eq!(pair.host.group.epoch()?, 2);
+    let attested = attested_map(&pair.host.group, |_| LeafStatus::Current)?;
+    assert_eq!(stored(&pair.host.group, 2)?, entries_of(&attested));
+    assert_eq!(
+        attested.entry(bob_leaf).map(|entry| entry.identifier),
+        Some(carol.identifier)
+    );
+    let at = HeldRef {
+        epoch: 2,
+        leaf_index: bob_leaf,
+    };
+    let bob_signature = sign_prehash_rfc6979(&pair.bob.port.key, &DIGEST)?;
+    assert_eq!(
+        verify(&pair.host.group, &pair.bob.identifier, at, &bob_signature)?,
+        Err(TreeKeyError::SignerMismatch)
+    );
+    let message = carol.sends()?;
+    let (held, signature) = hold(&mut pair.host.group, &message)?;
+    assert_eq!(held, at);
+    assert_eq!(
+        verify(&pair.host.group, &carol.identifier, held, &signature)?,
+        Ok(())
+    );
+    assert_eq!(stored(&carol.group, 2)?, entries_of(&attested));
+    Ok(())
+}
+
+/// The value of a storage entry as the comparison reads it: JSON, the form
+/// openmls writes, with openmls's `added_at`, the wall-clock time a merge
+/// stored the epoch's secrets at, removed because the two merges ran at two
+/// instants; and the raw bytes of a value that is not JSON.
+#[derive(PartialEq)]
+enum Compared {
+    Json(serde_json::Value),
+    Raw(Vec<u8>),
+}
+
+fn compared(value: &[u8]) -> Compared {
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(value) else {
+        return Compared::Raw(value.to_vec());
+    };
+    if let serde_json::Value::Object(fields) = &mut value {
+        if let Some(serde_json::Value::Object(secrets)) = fields.get_mut("message_secrets") {
+            secrets.remove("added_at");
+        }
+        if let Some(serde_json::Value::Array(past)) = fields.get_mut("past_epoch_trees") {
+            for tree in past {
+                if let Some(serde_json::Value::Object(secrets)) = tree.get_mut("message_secrets") {
+                    secrets.remove("added_at");
+                }
+            }
+        }
+    }
+    Compared::Json(value)
+}
+
 /// Call 4's first condition: a merge through the store changes the group's
-/// state exactly as openmls's plain merge does, except for the leaf-map
-/// entries, and leaves every field outside the snapshot equal.
-#[test]
-fn merge_with_leaf_map_matches_plain_merge() -> TestResult {
-    let mut pair = Pair::new()?;
-    let mut twin_group = ScpMlsGroup::deserialize_state(&pair.bob.serialize_state()?)?;
-    let commit = pair.alice_commits()?;
-    let plain = staged(&mut pair.bob, &commit)?;
-    crate::leaf_signer::merge_staged(&mut pair.bob, plain)?;
+/// state exactly as openmls's plain merge does, plus one storage entry, the
+/// new epoch's map, which holds the merged tree's attested keys; and it
+/// leaves every field outside the snapshot equal.
+#[tokio::test]
+async fn merge_with_leaf_map_matches_plain_merge() -> TestResult {
+    let mut pair = Pair::new().await?;
+    let mut twin_group = ScpMlsGroup::deserialize_state(&pair.bob.group.serialize_state()?)?;
+    let commit = host_commits(&mut pair.host, |builder| builder).await?;
+    let plain = staged(&mut pair.bob.group, &commit)?;
+    crate::leaf_signer::merge_staged(&mut pair.bob.group, plain)?;
     let staged = staged(&mut twin_group, &commit)?;
-    merge_staged_with_leaf_map(&mut twin_group, staged, pair.update(LeafStatus::Current))?;
+    merge_staged_with_leaf_map(&mut twin_group, staged, current)?;
 
     let (twin, bob) = (
         twin_group.capture_signers_and_storage()?,
-        pair.bob.capture_signers_and_storage()?,
+        pair.bob.group.capture_signers_and_storage()?,
     );
     let entries = |captured: &crate::snapshot::CapturedGroupSigners| {
         captured
             .mls_storage_entries
             .iter()
-            .filter(|(key, _)| !key.starts_with(LABEL))
-            .map(|(key, value)| {
-                // Values compare as JSON, the form openmls writes, with
-                // openmls's `added_at`, the wall-clock time a merge stored
-                // the epoch's secrets at, removed: the two merges ran at two
-                // instants.
-                let mut value = serde_json::from_slice::<serde_json::Value>(value).ok();
-                if let Some(serde_json::Value::Object(fields)) = value.as_mut() {
-                    if let Some(serde_json::Value::Object(secrets)) =
-                        fields.get_mut("message_secrets")
-                    {
-                        secrets.remove("added_at");
-                    }
-                    if let Some(serde_json::Value::Array(past)) = fields.get_mut("past_epoch_trees")
-                    {
-                        for tree in past {
-                            if let Some(serde_json::Value::Object(secrets)) =
-                                tree.get_mut("message_secrets")
-                            {
-                                secrets.remove("added_at");
-                            }
-                        }
-                    }
-                }
-                (key.clone(), value)
-            })
+            .map(|(key, value)| (key.clone(), compared(value)))
             .collect::<BTreeMap<_, _>>()
     };
     let (twin_entries, bob_entries) = (entries(&twin), entries(&bob));
     // The assertion prints storage keys only: the values hold epoch secrets.
-    let differing: Vec<String> = twin_entries
+    let differing: Vec<Vec<u8>> = twin_entries
         .keys()
-        .chain(bob_entries.keys())
+        .chain(
+            bob_entries
+                .keys()
+                .filter(|key| !twin_entries.contains_key(*key)),
+        )
         .filter(|key| twin_entries.get(*key) != bob_entries.get(*key))
-        .map(|key| String::from_utf8_lossy(key).into_owned())
+        .cloned()
         .collect();
-    assert!(differing.is_empty(), "{differing:?}");
+    assert_eq!(differing, [map_key(&twin_group, 2)?]);
+    assert_eq!(
+        stored(&twin_group, 2)?,
+        entries_of(&attested_map(&twin_group, |_| LeafStatus::Current)?)
+    );
     assert_eq!(
         fingerprint(&twin.signer_bytes),
         fingerprint(&bob.signer_bytes)
@@ -365,7 +588,7 @@ fn merge_with_leaf_map_matches_plain_merge() -> TestResult {
     // The fields outside the storage: the live `MlsGroup` and `destroyed`.
     let (t, b) = (
         twin_group.group.as_ref().ok_or("no group")?,
-        pair.bob.group.as_ref().ok_or("no group")?,
+        pair.bob.group.group.as_ref().ok_or("no group")?,
     );
     assert_eq!(t.epoch(), b.epoch());
     assert_eq!(t.own_leaf_index(), b.own_leaf_index());
@@ -385,170 +608,172 @@ fn merge_with_leaf_map_matches_plain_merge() -> TestResult {
         t.members().map(|m| m.index).collect::<Vec<_>>(),
         b.members().map(|m| m.index).collect::<Vec<_>>()
     );
-    assert_eq!(twin_group.destroyed, pair.bob.destroyed);
+    assert_eq!(twin_group.destroyed, pair.bob.group.destroyed);
     assert_eq!(epochs(&twin_group)?, [1, 2]);
-    assert_eq!(epochs(&pair.bob)?, [1]);
+    assert_eq!(epochs(&pair.bob.group)?, [1]);
     Ok(())
 }
 
 /// Criterion 3, "an injected failure between them leaves neither": a
 /// failure after the merge and before the map write leaves the group's
 /// epoch, its snapshot bytes and its maps as they were.
-#[test]
-fn injected_failure_leaves_neither() -> TestResult {
-    let mut pair = Pair::new()?;
-    let commit = pair.alice_commits()?;
-    let staged = staged(&mut pair.bob, &commit)?;
-    let before = pair.bob.serialize_state()?;
-    let update = pair.update(LeafStatus::Current);
-    let result = merge_with_leaf_map_inner(
-        &mut pair.bob,
-        |copy| crate::leaf_signer::merge_staged(copy, staged),
-        update,
-        |copy| {
-            assert_eq!(copy.epoch().ok(), Some(2));
-            Err(LeafMapError::Storage("injected".to_owned()))
-        },
-    );
+#[tokio::test]
+async fn injected_failure_leaves_neither() -> TestResult {
+    let mut pair = Pair::new().await?;
+    let commit = host_commits(&mut pair.host, |builder| builder).await?;
+    let staged = staged(&mut pair.bob.group, &commit)?;
+    let before = pair.bob.group.serialize_state()?;
+    let result = merge_staged_inner(&mut pair.bob.group, staged, current, |copy| {
+        assert_eq!(copy.epoch().ok(), Some(2));
+        Err(LeafMapError::Storage("injected".to_owned()))
+    });
     assert!(
-        matches!(&result, Err(LeafMapError::Storage(m)) if m == "injected"),
+        matches!(&result, Err(StagedMergeError::Consumed(LeafMapError::Storage(m))) if m == "injected"),
         "{result:?}"
     );
-    assert_eq!(pair.bob.epoch()?, 1);
+    assert_eq!(pair.bob.group.epoch()?, 1);
     assert_eq!(
-        fingerprint(&pair.bob.serialize_state()?),
+        fingerprint(&pair.bob.group.serialize_state()?),
         fingerprint(&before)
     );
-    assert_eq!(epochs(&pair.bob)?, [1]);
+    assert_eq!(epochs(&pair.bob.group)?, [1]);
     Ok(())
 }
 
 /// Criterion 3, "with a crash injected after F's merge transaction commits,
-/// the restarted member holds every closing mark F caused".
-#[test]
-fn crash_after_f_keeps_every_mark() -> TestResult {
-    let mut pair = Pair::new()?;
-    pair.advance(LeafStatus::Current)?;
-    pair.advance(LeafStatus::Stale)?;
-    let restored = ScpMlsGroup::deserialize_state(&pair.alice.serialize_state()?)?;
-    assert_eq!(restored.epoch()?, 3);
-    for (epoch, mark) in [(1, Some(true)), (2, Some(true)), (3, Some(false))] {
-        assert_eq!(
-            closed(&restored, pair.bob_leaf, epoch)?,
-            mark,
-            "epoch {epoch}"
-        );
+/// the restarted member holds every closing mark F caused": F makes Bob's
+/// key stale, and closes his entries, and only his, in every earlier epoch.
+#[tokio::test]
+async fn crash_after_f_keeps_every_mark() -> TestResult {
+    let mut pair = Pair::new().await?;
+    pair.advance(current).await?;
+    pair.advance(stale(pair.bob.identifier)).await?;
+    let (bob_leaf, host_leaf) = (pair.bob.leaf()?, pair.host.leaf()?);
+    for group in [&pair.host.group, &pair.bob.group] {
+        let restored = ScpMlsGroup::deserialize_state(&group.serialize_state()?)?;
+        assert_eq!(restored.epoch()?, 3);
+        for (epoch, mark) in [(1, Some(true)), (2, Some(true)), (3, Some(false))] {
+            assert_eq!(closed(&restored, bob_leaf, epoch)?, mark, "epoch {epoch}");
+            assert_eq!(
+                closed(&restored, host_leaf, epoch)?,
+                Some(false),
+                "epoch {epoch}"
+            );
+        }
     }
     Ok(())
 }
 
 /// Criterion 3, "with one injected before, it holds F unmerged and no
 /// mark": the crash lands inside F's transaction, after openmls merged F
-/// into the working copy.
-#[test]
-fn crash_before_f_keeps_no_mark() -> TestResult {
-    let mut pair = Pair::new()?;
-    pair.advance(LeafStatus::Current)?;
-    pair.alice_commits()?;
-    let update = pair.update(LeafStatus::Stale);
-    let crashed = merge_with_leaf_map_inner(
-        &mut pair.alice,
-        crate::leaf_signer::merge_own_pending,
-        update,
-        |_| Err(LeafMapError::Storage("crash".to_owned())),
-    );
+/// into the working copy. The pending Commit survives, and a second call
+/// merges it.
+#[tokio::test]
+async fn crash_before_f_keeps_no_mark() -> TestResult {
+    let mut pair = Pair::new().await?;
+    pair.advance(current).await?;
+    host_commits(&mut pair.host, |builder| builder).await?;
+    let bob = pair.bob.identifier;
+    let crashed = merge_own_pending_inner(&mut pair.host.group, stale(bob), |_| {
+        Err(LeafMapError::Storage("crash".to_owned()))
+    });
     assert!(crashed.is_err());
-    let restored = ScpMlsGroup::deserialize_state(&pair.alice.serialize_state()?)?;
+    let restored = ScpMlsGroup::deserialize_state(&pair.host.group.serialize_state()?)?;
     assert_eq!(restored.epoch()?, 2);
+    let bob_leaf = pair.bob.leaf()?;
     for epoch in [1, 2] {
         assert_eq!(
-            closed(&restored, pair.bob_leaf, epoch)?,
+            closed(&restored, bob_leaf, epoch)?,
             Some(false),
             "epoch {epoch}"
         );
     }
+    merge_own_pending_with_leaf_map(&mut pair.host.group, stale(bob))?;
+    assert_eq!(pair.host.group.epoch()?, 3);
+    assert_eq!(closed(&pair.host.group, bob_leaf, 2)?, Some(true));
     Ok(())
 }
 
 /// Criterion 3, "a message decrypted before F and verified after F's merge
 /// is rejected", and "a closed entry rejects": the held message keeps only
 /// its `HeldRef`, so it reads the entry F closed.
-#[test]
-fn held_message_reads_live_entry() -> TestResult {
-    let mut pair = Pair::new()?;
-    let message = pair.bob_sends()?;
-    let (at, signature) = hold(&mut pair.alice, &message)?;
-    assert_eq!(verify(&pair.alice, at, &signature)?, Ok(()));
-    pair.advance(LeafStatus::Stale)?;
+#[tokio::test]
+async fn held_message_reads_live_entry() -> TestResult {
+    let mut pair = Pair::new().await?;
+    let message = pair.bob.sends()?;
+    let (at, signature) = hold(&mut pair.host.group, &message)?;
+    let bob = pair.bob.identifier;
+    assert_eq!(verify(&pair.host.group, &bob, at, &signature)?, Ok(()));
+    pair.advance(stale(bob)).await?;
     assert_eq!(
-        verify(&pair.alice, at, &signature)?,
+        verify(&pair.host.group, &bob, at, &signature)?,
         Err(TreeKeyError::Closed {
             epoch: 1,
-            leaf_index: pair.bob_leaf
+            leaf_index: at.leaf_index
         })
     );
     Ok(())
 }
 
-/// Criterion 3, "a closed entry rejects": Bob's epoch-1 message, which
-/// Alice first decrypts after merging the Commit that made Bob stale, reads
+/// Criterion 3, "a closed entry rejects": Bob's epoch-1 message, which the
+/// host first decrypts after merging the Commit that made Bob stale, reads
 /// the entry that Commit closed.
-#[test]
-fn closed_entry_rejects() -> TestResult {
-    let mut pair = Pair::new()?;
-    let message = pair.bob_sends()?;
-    pair.advance(LeafStatus::Stale)?;
-    let (at, signature) = hold(&mut pair.alice, &message)?;
+#[tokio::test]
+async fn closed_entry_rejects() -> TestResult {
+    let mut pair = Pair::new().await?;
+    let message = pair.bob.sends()?;
+    let bob = pair.bob.identifier;
+    pair.advance(stale(bob)).await?;
+    let (at, signature) = hold(&mut pair.host.group, &message)?;
     assert_eq!(at.epoch, 1);
     assert_eq!(
-        verify(&pair.alice, at, &signature)?,
+        verify(&pair.host.group, &bob, at, &signature)?,
         Err(TreeKeyError::Closed {
             epoch: 1,
-            leaf_index: pair.bob_leaf
+            leaf_index: pair.bob.leaf()?
         })
     );
     Ok(())
 }
 
-/// Criterion 3, "a lookup with no entry rejects": Alice holds no map for
-/// epoch 0, which no installer or merge wrote.
-#[test]
-fn lookup_without_entry_rejects() -> TestResult {
-    let mut pair = Pair::new()?;
-    let message = pair.bob_sends()?;
-    let (at, signature) = hold(&mut pair.alice, &message)?;
+/// Criterion 3, "a lookup with no entry rejects": the host's epoch-0 map,
+/// written before Bob joined, has no entry at Bob's leaf.
+#[tokio::test]
+async fn lookup_without_entry_rejects() -> TestResult {
+    let mut pair = Pair::new().await?;
+    let message = pair.bob.sends()?;
+    let (at, signature) = hold(&mut pair.host.group, &message)?;
     let unmapped = HeldRef { epoch: 0, ..at };
     assert_eq!(
-        verify(&pair.alice, unmapped, &signature)?,
+        verify(&pair.host.group, &pair.bob.identifier, unmapped, &signature)?,
         Err(TreeKeyError::NoEntry {
             epoch: 0,
-            leaf_index: pair.bob_leaf
+            leaf_index: at.leaf_index
         })
     );
     Ok(())
 }
 
-/// A second map for one epoch, and a stored map that does not decode, are
-/// refused with typed errors and change nothing.
-#[test]
-fn store_refuses_a_second_map_and_a_corrupt_map() -> TestResult {
-    let mut pair = Pair::new()?;
-    let map = pair.map(LeafStatus::Current);
-    let again = install_leaf_map(&mut pair.alice, map);
+/// A second map for one epoch is refused with a typed error; a stored map
+/// that does not decode is refused by the read and by the load of any
+/// state that carries it.
+#[tokio::test]
+async fn store_refuses_a_second_map_and_a_corrupt_map() -> TestResult {
+    let mut pair = Pair::new().await?;
+    let again = install_leaf_map(&mut pair.host.group, current);
     assert!(
-        matches!(&again, Err(LeafMapError::Storage(m)) if m == "a leaf map for epoch 1 is already written"),
+        matches!(
+            &again,
+            Err(LeafMapError::EpochAlreadyMapped(EpochAlreadyMapped(1)))
+        ),
         "{again:?}"
     );
-    let mut key = prefix(pair.alice.group_id()?)?;
-    key.extend_from_slice(&1_u64.to_be_bytes());
-    pair.alice
-        .provider()
-        .storage()
-        .values()
-        .write()
-        .map_err(|e| e.to_string())?
-        .insert(key, vec![0, 0, 0, 1]);
-    let corrupt = read_leaf_maps(&pair.alice);
+    poke(
+        &pair.host.group,
+        map_key(&pair.host.group, 1)?,
+        vec![0, 0, 0, 1],
+    )?;
+    let corrupt = read_leaf_maps(&pair.host.group);
     assert!(
         matches!(
             corrupt,
@@ -556,5 +781,104 @@ fn store_refuses_a_second_map_and_a_corrupt_map() -> TestResult {
         ),
         "{corrupt:?}"
     );
+    let loaded = ScpMlsGroup::deserialize_state(&pair.host.group.serialize_state()?).map(|_| ());
+    assert!(
+        matches!(
+            loaded,
+            Err(MlsError::LeafMap(LeafMapError::Decode(
+                LeafMapDecodeError::Truncated
+            )))
+        ),
+        "{loaded:?}"
+    );
     Ok(())
+}
+
+/// Each failure before the Commit is consumed (the Commit's epoch already
+/// mapped, a stored map that does not decode and fails the working copy's
+/// restore, a malformed stored key) returns the caller's Commit, leaves the
+/// group as it was, and a second call with that Commit merges it.
+#[tokio::test]
+async fn a_refused_merge_returns_the_commit() -> TestResult {
+    let mut pair = Pair::new().await?;
+    for case in 0..3 {
+        let epoch = pair.bob.group.epoch()?;
+        let commit = host_commits(&mut pair.host, |builder| builder).await?;
+        merge_own_pending_with_leaf_map(&mut pair.host.group, current)?;
+        let staged = staged(&mut pair.bob.group, &commit)?;
+        let mut malformed = prefix(pair.bob.group.group_id()?)?;
+        malformed.extend_from_slice(&[0; 3]);
+        let (key, value) = match case {
+            0 => (
+                map_key(&pair.bob.group, epoch + 1)?,
+                LeafMap::default().to_bytes(),
+            ),
+            1 => (map_key(&pair.bob.group, epoch + 9)?, vec![0, 0, 0, 1]),
+            _ => (malformed, LeafMap::default().to_bytes()),
+        };
+        poke(&pair.bob.group, key.clone(), value)?;
+        let before = pair.bob.group.serialize_state()?;
+        let refused = merge_staged_with_leaf_map(&mut pair.bob.group, staged, current);
+        let shown = format!("{refused:?}");
+        let Err(StagedMergeError::Unmerged { error, staged }) = refused else {
+            return Err(format!("case {case} did not return the commit").into());
+        };
+        // The Debug form prints the error and elides the Commit, whose state
+        // holds the next epoch's secrets.
+        assert_eq!(shown, format!("Err(Unmerged {{ error: {error:?}, .. }})"));
+        let expected = match case {
+            0 => {
+                matches!(error, LeafMapError::EpochAlreadyMapped(EpochAlreadyMapped(e)) if e == epoch + 1)
+            }
+            1 => matches!(
+                &error,
+                LeafMapError::Group(inner) if matches!(**inner, MlsError::LeafMap(LeafMapError::Decode(LeafMapDecodeError::Truncated)))
+            ),
+            _ => matches!(
+                &error,
+                LeafMapError::Group(inner) if matches!(**inner, MlsError::LeafMap(LeafMapError::Storage(_)))
+            ),
+        };
+        assert!(expected, "case {case}: {error:?}");
+        assert_eq!(pair.bob.group.epoch()?, epoch);
+        assert_eq!(
+            fingerprint(&pair.bob.group.serialize_state()?),
+            fingerprint(&before)
+        );
+        unpoke(&pair.bob.group, &key)?;
+        merge_staged_with_leaf_map(&mut pair.bob.group, *staged, current)?;
+        assert_eq!(pair.bob.group.epoch()?, epoch + 1);
+        assert_eq!(
+            stored(&pair.bob.group, epoch + 1)?,
+            entries_of(&attested_map(&pair.bob.group, |_| LeafStatus::Current)?)
+        );
+    }
+    Ok(())
+}
+
+/// The own-pending merge refuses a group with no pending Commit with a
+/// typed error and writes nothing.
+#[tokio::test]
+async fn own_merge_without_pending_commit_refuses() -> TestResult {
+    let mut pair = Pair::new().await?;
+    let refused = merge_own_pending_with_leaf_map(&mut pair.host.group, current);
+    assert!(
+        matches!(&refused, Err(LeafMapError::Group(inner)) if matches!(**inner, MlsError::CommitProcessingFailed(_))),
+        "{refused:?}"
+    );
+    assert_eq!(epochs(&pair.host.group)?, [0, 1]);
+    Ok(())
+}
+
+/// A failed staged merge reaches the bridges as `MlsError::LeafMap`, the
+/// error SCP-CRYPTO-4073 maps from, whether or not it returned the Commit.
+#[test]
+fn staged_merge_error_converts_to_leaf_map_error() {
+    let converted = MlsError::from(StagedMergeError::Consumed(LeafMapError::Storage(
+        "storage lock poisoned".to_owned(),
+    )));
+    assert!(
+        matches!(&converted, MlsError::LeafMap(LeafMapError::Storage(m)) if m == "storage lock poisoned"),
+        "{converted:?}"
+    );
 }
