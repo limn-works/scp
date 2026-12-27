@@ -417,7 +417,7 @@ pub const IDENT_1116: &str = "SCP-IDENT-1116";
 /// `UniFFI`) through [`crate::release_pointer::judge_build_release_pointer`],
 /// with the meaning `scp_identity::IdentityError::ReleasePointerRefused` and
 /// the browser client give it.
-pub const IDENT_1137: &str = "SCP-IDENT-1137";
+pub const IDENT_1138: &str = "SCP-IDENT-1138";
 
 // -------------------------------------------------------------------------
 // Context (SCP-CTX- 2000--2999)
@@ -2463,6 +2463,6 @@ mod identity_error_code_tests {
         use scp_identity::IdentityError as I;
         assert_eq!(IDENT_1100, I::NoIndependentSubstrate.code());
         assert_eq!(IDENT_1116, I::CustodyRequired.code());
-        assert_eq!(IDENT_1137, I::ReleasePointerRefused.code());
+        assert_eq!(IDENT_1138, I::ReleasePointerRefused.code());
     }
 }

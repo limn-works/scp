@@ -178,7 +178,7 @@ pub const fn error_code(err: &ClientError) -> &'static str {
         // The build's `NODE_LIST_POINTER` breaks a bootstrap rule
         // (09-security-model.md §9.6.4). The native identity network refuses
         // the same build with the same code and meaning (sdk-common.md).
-        ClientError::ReleasePointerRefused(_) => "SCP-IDENT-1137",
+        ClientError::ReleasePointerRefused(_) => "SCP-IDENT-1138",
         // A node-list refresh over this client's node inbox is already
         // running. Browser-owned, free across all five surfaces.
         ClientError::NodeListRefreshInFlight => "SCP-CTX-2157",
@@ -271,7 +271,7 @@ mod tests {
             ClientError::StorageCorrupt(_) => "SCP-STORAGE-8011",
             ClientError::StorageIdentityMismatch(_) => "SCP-STORAGE-8012",
             ClientError::ContextPoisoned { .. } => "SCP-STORAGE-8013",
-            ClientError::ReleasePointerRefused(_) => "SCP-IDENT-1137",
+            ClientError::ReleasePointerRefused(_) => "SCP-IDENT-1138",
             ClientError::NodeListRefreshInFlight => "SCP-CTX-2157",
             ClientError::ClientClosed => "SCP-CTX-2158",
         }
@@ -382,9 +382,9 @@ mod tests {
         // native + Swift + Kotlin + ts-native. Every OTHER browser code is
         // browser-owned and cross-surface-free (verified by manual union review;
         // see the module doc). This pins the ruling.
-        // `SCP-IDENT-1137` (the build's pointer refused) is the second: the
+        // `SCP-IDENT-1138` (the build's pointer refused) is the second: the
         // native identity network refuses the same build with the same code.
-        const INTENTIONAL_CROSS_SURFACE_REUSES: [&str; 2] = ["SCP-CTX-2095", "SCP-IDENT-1137"];
+        const INTENTIONAL_CROSS_SURFACE_REUSES: [&str; 2] = ["SCP-CTX-2095", "SCP-IDENT-1138"];
 
         assert_eq!(
             error_code(&ClientError::PseudonymRegistryEmpty {

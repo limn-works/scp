@@ -242,7 +242,7 @@ pub fn check_release(
 ///
 /// The [`NodeListPointerError`] of a literal the constructor refuses; such
 /// a build builds no reader, and its SDK refuses to start with
-/// `SCP-IDENT-1137` (§9.6.4).
+/// `SCP-IDENT-1138` (§9.6.4).
 pub fn release_pointer() -> Result<Option<NodeListPointer>, NodeListPointerError> {
     release_pointer_of(NODE_LIST_POINTER.as_ref())
 }

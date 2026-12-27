@@ -181,7 +181,7 @@ pub enum StorageInitError {
     },
     /// The build's `NODE_LIST_POINTER` breaks a rule its constructor
     /// applies, so the SDK does not start (`09-security-model.md` §9.6.4):
-    /// `SCP-IDENT-1137`. Judged before any store opens.
+    /// `SCP-IDENT-1138`. Judged before any store opens.
     ReleasePointerRefused(scp_ffi_common::release_pointer::ReleasePointerRefused),
 }
 
@@ -245,7 +245,7 @@ impl From<StorageInitError> for crate::ScpError {
             StorageInitError::SqliteOpen { .. } | StorageInitError::LockHeld { .. } => {
                 Self::storage(err.code(), err.to_string())
             }
-            // An identity-layer refusal (spec 09 §9.6.4), `SCP-IDENT-1137`.
+            // An identity-layer refusal (spec 09 §9.6.4), `SCP-IDENT-1138`.
             StorageInitError::ReleasePointerRefused(_) => Self::Identity {
                 msg: err.to_string(),
                 code: err.code().to_owned(),
@@ -2595,7 +2595,7 @@ mod tests {
     /// The client construction judges the build's release pointer before
     /// any store opens (spec 09 §9.6.4): it starts exactly where the
     /// judgement passes, and otherwise refuses with that refusal and
-    /// `SCP-IDENT-1137`. The refused literal itself is covered in
+    /// `SCP-IDENT-1138`. The refused literal itself is covered in
     /// `scp_ffi_common::release_pointer`.
     ///
     /// Mutant: the construction skips the judgement, so a refused build
@@ -2612,7 +2612,7 @@ mod tests {
                 assert_eq!(got, want);
                 assert_eq!(
                     StorageInitError::ReleasePointerRefused(got).code(),
-                    scp_ffi_common::error_codes::IDENT_1137
+                    scp_ffi_common::error_codes::IDENT_1138
                 );
             }
             (built, judged) => {

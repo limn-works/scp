@@ -3,10 +3,11 @@
 //!
 //! The type carries twenty-seven variants and no others. Their codes take
 //! `SCP-IDENT-1100` through `SCP-IDENT-1122`, where `SCP-IDENT-1105` is
-//! reserved and names no variant, and `SCP-IDENT-1133` through
-//! `SCP-IDENT-1137`. `SCP-IDENT-1123` through `SCP-IDENT-1126` are retired
-//! and never reused, and `SCP-IDENT-1127` through `SCP-IDENT-1132` belong to
-//! variants other stories add. The superseded `did:dht` model's error is
+//! reserved and names no variant, `SCP-IDENT-1133` through
+//! `SCP-IDENT-1136`, and `SCP-IDENT-1138`. `SCP-IDENT-1123` through
+//! `SCP-IDENT-1126` are retired and never reused, and `SCP-IDENT-1127`
+//! through `SCP-IDENT-1132` and `SCP-IDENT-1138` belong to variants other
+//! stories add. The superseded `did:dht` model's error is
 //! [`crate::dht::IdentityError`], whose codes sit in `SCP-IDENT-1000` through
 //! `SCP-IDENT-1099` (`.docs/standards/sdk-common.md` §Error code format).
 
@@ -269,7 +270,7 @@ pub enum IdentityError {
     #[error("the node answered nothing: the dial failed, timed out or closed")]
     NodeUnreachable,
 
-    /// SCP-IDENT-1137. The build's `NODE_LIST_POINTER` breaks a bootstrap
+    /// SCP-IDENT-1138. The build's `NODE_LIST_POINTER` breaks a bootstrap
     /// rule of `09-security-model.md` §9.6.3 "The record", or its
     /// `min_list_sequence` is 0, so `NodeNetwork::new` builds no network and
     /// the SDK does not start (`09-security-model.md` §9.6.4).
@@ -404,7 +405,7 @@ impl IdentityError {
             Self::BackupNotConfirmed { .. } => "SCP-IDENT-1134",
             Self::NextSetConfigMismatch { .. } => "SCP-IDENT-1135",
             Self::NodeUnreachable => "SCP-IDENT-1136",
-            Self::ReleasePointerRefused => "SCP-IDENT-1137",
+            Self::ReleasePointerRefused => "SCP-IDENT-1138",
         }
     }
 }
@@ -492,8 +493,8 @@ mod tests {
         }
     }
 
-    /// The codes are 1100 to 1122 without the reserved 1105, and 1133 to 1137; the
-    /// codes between belong to variants other stories add.
+    /// The codes are 1100 to 1122 without the reserved 1105, 1133 to 1136,
+    /// and 1138; the codes between belong to variants other stories add.
     #[test]
     fn codes_are_the_registered_set() {
         let variants = every_variant();
@@ -502,7 +503,8 @@ mod tests {
         codes.sort_unstable();
         let expected: Vec<String> = (1100..=1122)
             .filter(|n| *n != 1105)
-            .chain(1133..=1137)
+            .chain(1133..=1136)
+            .chain(std::iter::once(1138))
             .map(|n| format!("SCP-IDENT-{n}"))
             .collect();
         assert_eq!(codes, expected);

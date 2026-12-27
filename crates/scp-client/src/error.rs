@@ -200,7 +200,7 @@ pub enum ClientError {
     /// `09-security-model.md` §9.6.3 "The record", or its
     /// `min_list_sequence` is 0, so the client does not start (§9.6.4).
     ///
-    /// Surfaced as `SCP-IDENT-1137`.
+    /// Surfaced as `SCP-IDENT-1138`.
     #[error("the build's NODE_LIST_POINTER is refused: {0}")]
     ReleasePointerRefused(NodeListPointerError),
 

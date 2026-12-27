@@ -3,7 +3,7 @@
 //!
 //! A build whose `NODE_LIST_POINTER` breaks a bootstrap rule of §9.6.3 "The
 //! record", or carries a `min_list_sequence` of 0, does not start, and its
-//! SDK refuses with `SCP-IDENT-1137`.
+//! SDK refuses with `SCP-IDENT-1138`.
 //!
 //! Every bridge's client construction (`PyBridgeInstance::with_storage_py`,
 //! `NapiBridgeInstance::with_storage_napi`,
@@ -15,7 +15,7 @@
 
 use scp_protocol::node::{NodeListPointerError, release_pointer};
 
-use crate::error_codes::IDENT_1137;
+use crate::error_codes::IDENT_1138;
 
 /// The build's pointer breaks a rule its constructor applies.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,10 +30,10 @@ impl std::fmt::Display for ReleasePointerRefused {
 impl std::error::Error for ReleasePointerRefused {}
 
 impl ReleasePointerRefused {
-    /// `SCP-IDENT-1137`.
+    /// `SCP-IDENT-1138`.
     #[must_use]
     pub const fn code(&self) -> &'static str {
-        IDENT_1137
+        IDENT_1138
     }
 }
 
@@ -58,13 +58,13 @@ mod tests {
 
     use super::*;
 
-    /// A literal the constructor refuses is refused with `SCP-IDENT-1137`,
+    /// A literal the constructor refuses is refused with `SCP-IDENT-1138`,
     /// never read as absence; an absent literal and an accepted one pass.
     ///
     /// Mutant: `refusal_of` maps every refusal to `Ok`, as a build with no
     /// pointer reads.
     #[test]
-    fn a_refused_literal_is_refused_with_ident_1137() {
+    fn a_refused_literal_is_refused_with_ident_1138() {
         let local = ReleasePointer {
             genesis_hash: [7; 32],
             bootstrap: &["ws://127.0.0.1/scp/v1"],
@@ -75,7 +75,7 @@ mod tests {
             &refusal,
             Err(ReleasePointerRefused(NodeListPointerError::Bootstrap(_)))
         ));
-        assert_eq!(refusal.err().map(|r| r.code()), Some("SCP-IDENT-1137"));
+        assert_eq!(refusal.err().map(|r| r.code()), Some("SCP-IDENT-1138"));
         let zero = ReleasePointer {
             min_list_sequence: 0,
             bootstrap: &["ws://8.8.8.8/scp/v1"],
