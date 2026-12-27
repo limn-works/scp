@@ -472,7 +472,7 @@
       "gate": "gate-rename",
       "priority": "P0",
       "severity": "major",
-      "status": "in-progress",
+      "status": "done",
       "files": [
         "bindings/python/scp_sdk/tools.py",
         "bindings/python/scp_sdk/__init__.py",
