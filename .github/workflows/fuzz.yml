@@ -61,8 +61,9 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - id: read
         run: |
-          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' \
-            fuzz/rust-toolchain.toml | sed -n 1p)
+          channels=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' \
+            fuzz/rust-toolchain.toml)
+          channel=${channels%%$'\n'*}
           if [ -z "$channel" ]; then
             echo "fuzz/rust-toolchain.toml names no [toolchain] channel" >&2
             exit 1

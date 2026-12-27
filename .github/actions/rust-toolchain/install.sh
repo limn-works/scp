@@ -86,7 +86,8 @@ fi
 
 # The same expression `scripts/check-resolved-rustc.sh` reads the channel with: the first
 # `channel = "..."` line of the file.
-channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$toolchain_file" | sed -n 1p)
+channels=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$toolchain_file")
+channel=${channels%%$'\n'*}
 if [[ -z $channel ]]; then
     error "$toolchain_file names no [toolchain] channel, so this step installed nothing."
     exit 1
