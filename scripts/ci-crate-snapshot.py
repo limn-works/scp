@@ -771,16 +771,16 @@ def fetch(source: str, artifact: int, root: Path, into: Path) -> tuple[Path, dic
         return None
 
 
-def date_above(root: Path, ours: list[str]) -> None:
-    """Date our units as the newest file here, because cargo rebuilds a unit older than one it depends on.
+def date_units(root: Path, ours: list[str]) -> None:
+    """Date our units now, because cargo rebuilds a unit older than one it depends on.
 
-    Main may have compiled a third-party crate after the pull request's run compiled ours.
-    Cargo compares the two crates' fingerprints as well, so a different build still counts.
+    A third-party crate from main's archive, or from the rust-cache group a job restores
+    after this, may have been compiled later than ours were. Cargo compares the two crates'
+    fingerprints as well, so a different build of one still counts.
     """
-    targets = (root / "target", root / TOOL_TARGET)
-    newest = max(path.stat().st_mtime_ns for target in targets for path in target.rglob("*") if path.is_file())
+    now = time.time()
     for member in ours:
-        os.utime(destination(root, member), ns=(newest, newest))
+        os.utime(destination(root, member), (now, now))
 
 
 def restore(root: Path, artifacts: str, name: str) -> bool:
@@ -816,8 +816,8 @@ def restore(root: Path, artifacts: str, name: str) -> bool:
                 # An archive that does not list our units could bring back one built from other sources.
                 if below.get("complete") and "ours" in below:
                     unpack(archive, root, without=frozenset(below["ours"]))
-                    date_above(root, manifest["ours"])
                     complete = True
+            date_units(root, manifest.get("ours", []))
             changed = date_files(root, manifest["files"])
     # Every file keeps its checkout date until `date_files`, so a failure at any point
     # before it leaves cargo to rebuild each crate, and the job is only slower.

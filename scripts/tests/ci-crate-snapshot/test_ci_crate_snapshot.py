@@ -397,6 +397,14 @@ class SaveAndRestore(unittest.TestCase):
         self.assertIn("every crate compiles", self.restore())
         self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"base", "middle"})
 
+    def test_a_third_party_unit_from_an_older_cache_leaves_ours_compiled(self):
+        # A cache group restored after the archive, whose entry is newer than the archive.
+        written = self.archive.stat().st_mtime + 0.01
+        self.restore()
+        units = [path for path in (self.checkout / "target").rglob("*base*") if path.is_file()]
+        self.assertTrue(units)
+        self.assertEqual([path for path in units if path.stat().st_mtime <= written], [])
+
     def test_a_retargeted_link_a_crate_includes_compiles_that_crate(self):
         (self.checkout / "link.txt").unlink()
         (self.checkout / "link.txt").symlink_to("Cargo.toml")
