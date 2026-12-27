@@ -491,7 +491,7 @@ async fn publish_to_resolver_dht_for<C: KeyCustody + Send + Sync>(
 /// Failures carry the cross-bridge contract codes: missing key material →
 /// `IDENT_1054`, custody unavailable in this build → `IDENT_1056`, and a
 /// custody derivation failure → the code
-/// [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code)
+/// [`custody_failure_code`](scp_core::error_codes::custody_failure_code)
 /// assigns ([`ScpError::custody_failure`]); a key destroyed mid-derivation
 /// fails as key-not-found (§9.10.4.A). A host pseudonym that is not a valid
 /// 33-byte compressed P-256 point → `IDENT_1055`.
@@ -1927,7 +1927,7 @@ impl From<scp_transport::TransportError> for ScpError {
 impl ScpError {
     /// A custody failure the runtime carried as a typed
     /// [`CustodyFailure`](scp_crypto::CustodyFailure), coded by
-    /// [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code).
+    /// [`custody_failure_code`](scp_core::error_codes::custody_failure_code).
     pub(crate) fn custody_failure(msg: String, e: &scp_crypto::CustodyFailure) -> Self {
         use scp_ffi_common::error_codes::{self as ec, CustodyFailureClass as Class};
         let class = match ec::custody_failure_class(e.kind) {
@@ -1936,7 +1936,7 @@ impl ScpError {
             Class::Crypto => ErrorClass::Crypto,
             Class::Transport => ErrorClass::Transport,
         };
-        Self::coded(class, ec::custody_failure_code(e), msg)
+        Self::coded(class, scp_core::error_codes::custody_failure_code(e), msg)
     }
 }
 
@@ -1948,10 +1948,10 @@ impl ScpError {
     }
 
     /// A failed event-log call: the class and code
-    /// `scp_ffi_common::event_log::classify_event_log_error` gives `e`, and a
+    /// `scp_core::error_codes::classify_event_log_error` gives `e`, and a
     /// custody failure keeps its custody class ([`Self::custody_failure`]).
     pub(crate) fn event_log_failure(msg: String, e: &scp_event_log::EventLogError) -> Self {
-        use scp_ffi_common::event_log::{EventLogErrorClass as K, classify_event_log_error};
+        use scp_core::error_codes::{EventLogErrorClass as K, classify_event_log_error};
         match classify_event_log_error(e) {
             K::Custody(failure) => Self::custody_failure(msg, failure),
             K::Context(code) => Self::Context {

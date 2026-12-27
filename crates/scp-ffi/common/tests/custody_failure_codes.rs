@@ -13,8 +13,9 @@
 use scp_crypto::{CustodyFailure, CustodyFailureKind};
 use scp_ffi_common::error_codes::{
     ATTEST_9001, CRYPTO_4006, CRYPTO_4060, CRYPTO_4061, CRYPTO_4062, IDENT_1055, STORAGE_8005,
-    STORAGE_8006, TRANS_5080, TRANS_5081, TRANS_5082, TRANS_5083, TRANS_5084, custody_failure_code,
+    STORAGE_8006, TRANS_5080, TRANS_5081, TRANS_5082, TRANS_5083, TRANS_5084,
 };
+use scp_protocol::error_codes::custody_failure_code;
 
 /// One list of `kind => registered code` rows generates both the exhaustive
 /// `registered` match and `ALL_KINDS`, the kinds the test compares. A kind

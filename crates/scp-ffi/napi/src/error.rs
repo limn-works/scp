@@ -548,10 +548,10 @@ impl From<scp_core::discovery::DiscoveryError> for ScpNapiError {
 impl ScpNapiError {
     /// A custody failure the runtime carried as a typed
     /// [`CustodyFailure`](scp_crypto::CustodyFailure), coded by
-    /// [`custody_failure_code`](scp_ffi_common::error_codes::custody_failure_code).
+    /// [`custody_failure_code`](scp_core::error_codes::custody_failure_code).
     pub(crate) fn custody_failure(message: String, e: &scp_crypto::CustodyFailure) -> Self {
         use scp_ffi_common::error_codes::{self as ec, CustodyFailureClass as Class};
-        let code = ec::custody_failure_code(e).to_owned();
+        let code = scp_core::error_codes::custody_failure_code(e).to_owned();
         match ec::custody_failure_class(e.kind) {
             Class::Identity => Self::Identity { message, code },
             Class::Validation => Self::Validation { message, code },
@@ -569,10 +569,10 @@ impl ScpNapiError {
     }
 
     /// A failed event-log call: the class and code
-    /// `scp_ffi_common::event_log::classify_event_log_error` gives `e`, and a
+    /// `scp_core::error_codes::classify_event_log_error` gives `e`, and a
     /// custody failure keeps its custody class ([`Self::custody_failure`]).
     pub(crate) fn event_log_failure(message: String, e: &scp_event_log::EventLogError) -> Self {
-        use scp_ffi_common::event_log::{EventLogErrorClass as K, classify_event_log_error};
+        use scp_core::error_codes::{EventLogErrorClass as K, classify_event_log_error};
         match classify_event_log_error(e) {
             K::Custody(failure) => Self::custody_failure(message, failure),
             K::Context(code) => Self::Context {

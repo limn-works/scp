@@ -132,7 +132,7 @@ mod tests {
     }
 
     /// Every [`PlatformError`] variant reaches a bridge with the one code
-    /// [`custody_failure_code`](crate::error_codes::custody_failure_code)
+    /// [`custody_failure_code`](scp_protocol::error_codes::custody_failure_code)
     /// assigns (ADR-021 2026-09-29 amendment, spec §17.6). Attestation, push
     /// and unsupported failures carry their own codes, never the key custody
     /// code `SCP-CRYPTO-4060`, and each push kind has a distinct code (ADR-006
@@ -197,7 +197,9 @@ mod tests {
         ];
         for (error, expected) in table {
             assert_eq!(
-                codes::custody_failure_code(&scp_crypto::CustodyFailure::from(&error)),
+                scp_protocol::error_codes::custody_failure_code(&scp_crypto::CustodyFailure::from(
+                    &error
+                )),
                 expected,
                 "{error:?}"
             );

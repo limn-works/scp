@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod discovery;
 pub mod economy;
 pub mod envelope;
+pub mod error_codes;
 pub mod identity;
 pub mod jcs;
 pub mod node;

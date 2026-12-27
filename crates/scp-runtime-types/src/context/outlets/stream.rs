@@ -186,7 +186,7 @@ pub enum CancelError {
 impl CancelError {
     /// The custody failure behind a [`Self::Signing`] error, or `None`. A
     /// bridge reports it to the local caller with the code
-    /// `scp_ffi_common::error_codes::custody_failure_code` assigns; the wire slug stays
+    /// `scp_protocol::error_codes::custody_failure_code` assigns; the wire slug stays
     /// [`cancel_error_to_slug`]'s.
     #[must_use]
     pub fn custody_failure(&self) -> Option<scp_crypto::CustodyFailure> {

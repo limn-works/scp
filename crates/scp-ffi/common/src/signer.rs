@@ -36,12 +36,13 @@ pub async fn identity_command_signer<C: KeyCustody + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error_codes::{self, custody_failure_code};
+    use crate::error_codes;
     use scp_core::context::ContextError;
     use scp_core::context::actor::signer::SIGN_TIMEOUT;
     use scp_crypto::{CustodyFailure, CustodyFailureKind, DynScpSigner, SignFuture};
     use scp_platform::testing::InMemoryKeyCustody;
     use scp_platform::traits::KeyType;
+    use scp_protocol::error_codes::custody_failure_code;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
