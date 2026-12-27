@@ -2244,17 +2244,6 @@ class SCP:
             signature_hex,
         )
 
-    async def apply_pending_ceiling_modification(
-        self, handle: Context, current_timestamp: int
-    ) -> Any:
-        """Delegate to ``_scp_core.SCP.apply_pending_ceiling_modification``."""
-        native_handle = _unwrap_handle(
-            handle, Context, "apply_pending_ceiling_modification", "handle"
-        )
-        return await asyncio.to_thread(
-            self._native.apply_pending_ceiling_modification, native_handle, current_timestamp
-        )
-
     async def create_governance_checkpoint(
         self,
         handle: Context,

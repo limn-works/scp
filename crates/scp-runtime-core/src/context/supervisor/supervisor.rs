@@ -19300,8 +19300,6 @@ impl Supervisor {
         match cmd {
             GovernanceCommand::GetProposal { context_id, .. }
             | GovernanceCommand::ListProposals { context_id, .. }
-            | GovernanceCommand::ApplyPendingCeilingModification { context_id, .. }
-            | GovernanceCommand::ApplyPendingEconomicPolicyChange { context_id, .. }
             | GovernanceCommand::TombstoneMigratedContext { context_id, .. }
             | GovernanceCommand::MigrationState { context_id, .. }
             | GovernanceCommand::AcknowledgeCommitFault { context_id, .. }

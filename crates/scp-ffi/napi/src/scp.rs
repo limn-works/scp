@@ -2237,24 +2237,6 @@ impl Scp {
         })
     }
 
-    /// The JS entry point of [`Self::run_context_apply_pending_ceiling_modification`].
-    #[napi(js_name = "contextApplyPendingCeilingModification")]
-    pub fn context_apply_pending_ceiling_modification<'env>(
-        &self,
-        env: &'env napi::Env,
-        handle: &NapiContextHandle,
-        current_timestamp: f64,
-    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, bool>> {
-        let this = self.clone();
-        let handle = handle.clone();
-        env.spawn_future(async move {
-            crate::napi_check_handle!(&this.inner.core, &handle);
-
-            this.run_context_apply_pending_ceiling_modification(&handle, current_timestamp)
-                .await
-        })
-    }
-
     /// The JS entry point of [`Self::run_context_finalize_close`].
     #[napi(js_name = "contextFinalizeClose")]
     pub fn context_finalize_close<'env>(
@@ -5223,20 +5205,6 @@ impl Scp {
         handle: &NapiContextHandle,
     ) -> napi::Result<String> {
         crate::context::context_governance_list_proposals_on(&self.inner, handle).await
-    }
-
-    /// Per-instance equivalent of the free-function `context_apply_pending_ceiling_modification`.
-    pub async fn run_context_apply_pending_ceiling_modification(
-        &self,
-        handle: &NapiContextHandle,
-        current_timestamp: f64,
-    ) -> napi::Result<bool> {
-        crate::context::context_apply_pending_ceiling_modification_on(
-            &self.inner,
-            handle,
-            current_timestamp,
-        )
-        .await
     }
 
     /// Per-instance equivalent of the free-function `context_finalize_close`.

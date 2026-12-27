@@ -626,6 +626,16 @@ pub enum ContextError {
         eligible: usize,
     },
 
+    /// A running context refused to execute a `ModifyCeiling` or a
+    /// `SetEconomicPolicy` whose proposal no earlier Commit recorded, and sent
+    /// no Commit (`05-contexts.md` §5.3.2 item 4,
+    /// `19-economic-governance.md` §19.3).
+    #[error("proposal {proposal_id} was not recorded by an earlier Commit")]
+    ProposalNotRecorded {
+        /// Hex-encoded proposal ID.
+        proposal_id: String,
+    },
+
     /// A snapshot's role state breaks a rule its genesis params and its
     /// governance model set, so import or restore refused it before any
     /// state was built from it (`05-contexts.md` §5.3.2 step 8,

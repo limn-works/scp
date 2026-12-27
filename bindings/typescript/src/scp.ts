@@ -2848,23 +2848,6 @@ export class SCP {
     }
   }
 
-  async contextApplyPendingCeilingModification(
-    context: Context,
-    currentTimestamp: number,
-  ): Promise<boolean> {
-    const handle = contextHandle("contextApplyPendingCeilingModification", "context", context);
-    try {
-      return await (
-        this.#native.contextApplyPendingCeilingModification as (
-          h: unknown,
-          t: number,
-        ) => Promise<boolean>
-      )(handle, currentTimestamp);
-    } catch (err) {
-      throw mapBridgeError(err);
-    }
-  }
-
   async contextFinalizeClose(context: Context): Promise<void> {
     const handle = contextHandle("contextFinalizeClose", "context", context);
     try {

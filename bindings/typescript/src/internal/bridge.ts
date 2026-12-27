@@ -199,10 +199,6 @@ export interface Bridge {
   ): Promise<string>;
 
   // Governance lifecycle (#559)
-  contextApplyPendingCeilingModification(
-    handle: BridgeContextHandle,
-    currentTimestamp: number,
-  ): Promise<boolean>;
   contextFinalizeClose(handle: BridgeContextHandle): Promise<void>;
   contextCreateGovernanceCheckpoint(
     handle: BridgeContextHandle,

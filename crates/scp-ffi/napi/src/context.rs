@@ -4426,50 +4426,8 @@ pub(crate) async fn context_governance_list_proposals_on(
 }
 
 // ---------------------------------------------------------------------------
-// Bridge functions — ceiling modification, close, checkpoint, restore (#559)
+// Bridge functions — close, checkpoint, restore (#559)
 // ---------------------------------------------------------------------------
-
-/// Per-bridge-instance implementation of [`Scp::context_apply_pending_ceiling_modification`](crate::scp::Scp::context_apply_pending_ceiling_modification).
-pub(crate) async fn context_apply_pending_ceiling_modification_on(
-    bi: &NapiBridgeInstance,
-    handle: &NapiContextHandle,
-    current_timestamp: f64,
-) -> napi::Result<bool> {
-    use scp_core::context::actor::commands::GovernanceCommand;
-    crate::napi_check_handle!(&bi.core, handle);
-    let context_id = handle.context_id.clone();
-    let sup = crate::runtime::supervisor(bi)?;
-
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let ts = current_timestamp as u64;
-
-    // Route through the ADR-049 governance dispatch surface.
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let cmd = GovernanceCommand::ApplyPendingCeilingModification {
-        context_id,
-        current_timestamp: ts,
-        reply: tx,
-    };
-    sup.dispatch_governance_command(cmd).await.map_err(|e| {
-        NapiError::from(ScpNapiError::Context {
-            message: format!("supervisor dispatch_governance_command failed: {e}"),
-            code: codes::CTX_2060.to_owned(),
-        })
-    })?;
-    rx.await
-        .map_err(|e| {
-            NapiError::from(ScpNapiError::Context {
-                message: format!("apply_pending_ceiling_modification shim reply dropped: {e}"),
-                code: codes::CTX_2060.to_owned(),
-            })
-        })?
-        .map_err(|e| {
-            NapiError::from(ScpNapiError::Context {
-                message: format!("apply_pending_ceiling_modification failed: {e}"),
-                code: codes::CTX_2060.to_owned(),
-            })
-        })
-}
 
 /// Per-bridge-instance implementation of [`Scp::context_finalize_close`](crate::scp::Scp::context_finalize_close).
 ///

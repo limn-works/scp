@@ -492,18 +492,6 @@ interface GovernanceBindings {
     fun governanceListProposals(contextHandle: Long): String
 
     /**
-     * Applies a pending ceiling modification if the notification period has elapsed (#559).
-     *
-     * @param contextHandle Opaque handle from context create.
-     * @param currentTimestamp Current Unix timestamp in seconds.
-     * @return `true` if the modification was applied, `false` otherwise.
-     */
-    fun applyPendingCeilingModification(
-        contextHandle: Long,
-        currentTimestamp: Long,
-    ): Boolean
-
-    /**
      * Finalizes the cooperative close flow for a context in Closing state (#559).
      *
      * @param contextHandle Opaque handle from context create.
@@ -2303,21 +2291,6 @@ class GovernanceBridgeOps internal constructor(
     suspend fun listProposals(contextHandle: Long): String =
         bridge.ffiCall {
             bindings.governanceListProposals(contextHandle)
-        }
-
-    /**
-     * Apply a pending ceiling modification (#559).
-     *
-     * @param contextHandle Handle from context create.
-     * @param currentTimestamp Current Unix timestamp in seconds.
-     * @return `true` if applied, `false` otherwise.
-     */
-    suspend fun applyPendingCeilingModification(
-        contextHandle: Long,
-        currentTimestamp: Long,
-    ): Boolean =
-        bridge.ffiCall {
-            bindings.applyPendingCeilingModification(contextHandle, currentTimestamp)
         }
 
     /**

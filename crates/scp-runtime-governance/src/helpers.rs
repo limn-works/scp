@@ -31,7 +31,7 @@ use scp_protocol::context::governance::{
 use scp_protocol::context::membership::ContextEvent;
 use scp_protocol::context::outlets::interface::OutletInterface;
 use scp_protocol::context::params::OutletRegistrationTerms;
-use scp_protocol::context::roles::{self, Capability, CapabilityCeiling};
+use scp_protocol::context::roles::{self, Capability};
 use scp_protocol::context::{ContextError, ContextParams, ContextState};
 use scp_protocol::economy::types::EconomicPolicy;
 use scp_runtime_core::context::actor::class_s::CommitBroadcastBorrows;
@@ -52,13 +52,12 @@ use scp_runtime_core::context::actor::signer::CommandSigner;
 use scp_runtime_core::context::actor::state::PerContextState;
 use scp_runtime_core::context::shared::governance::EnforceConsequencesCtx;
 use scp_runtime_core::context::state::{
-    CEILING_CHANGE_NOTIFICATION_PERIOD_SECS, CommitFaultMarker, CommitOperation,
-    ContentKeysRotatedResult, ECONOMIC_POLICY_NOTIFICATION_PERIOD_SECS,
-    EXECUTED_PROPOSALS_TTL_SECS, GovernanceActionResult, GovernanceReconfiguredResult,
-    MAX_OUTLET_INTERFACES, MAX_PENDING_COMMITS, MAX_REGISTERED_OUTLETS, MigrationProposedResult,
-    MigrationState, PendingCeilingModification, PendingCommit, PendingEconomicPolicyChange,
-    ProposalOutcome, RestoreAccessResult, RevokeResult, SuspendMemberResult, commit_retry_backoff,
-    context_id_to_bytes, require_active, require_migrating_out, strip_event_payload,
+    CommitFaultMarker, CommitOperation, ContentKeysRotatedResult, EXECUTED_PROPOSALS_TTL_SECS,
+    GovernanceActionResult, GovernanceReconfiguredResult, MAX_OUTLET_INTERFACES,
+    MAX_PENDING_COMMITS, MAX_REGISTERED_OUTLETS, MigrationProposedResult, MigrationState,
+    PendingCommit, ProposalOutcome, RestoreAccessResult, RevokeResult, SuspendMemberResult,
+    commit_retry_backoff, context_id_to_bytes, require_active, require_migrating_out,
+    strip_event_payload,
 };
 
 // ---------------------------------------------------------------------------
@@ -392,144 +391,6 @@ pub async fn withdraw_governance_vote(
 }
 
 // ---------------------------------------------------------------------------
-// apply_pending_ceiling_modification (entry point — conditional mutation)
-// ---------------------------------------------------------------------------
-
-/// Apply a pending ceiling modification when its notification period
-/// has elapsed (M7, §5.3.2).
-///
-/// # Errors
-///
-/// - [`ContextError::ContextNotActive`] if the context is not `Active`.
-/// - [`ContextError::NotInitialized`] if no event-log provider is
-///   attached.
-#[instrument(skip_all, fields(context_id))]
-pub async fn apply_pending_ceiling_modification(
-    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
-    deps: &ActorDeps,
-    context_id: &str,
-    current_timestamp: u64,
-) -> Result<bool, ContextError> {
-    require_active(&cell.handle)?;
-
-    let pending = match &cell.governance().pending_ceiling_modification {
-        Some(p) if p.is_effective(current_timestamp) => p.clone(),
-        _ => return Ok(false),
-    };
-
-    // ADR-049 §9 Class S: applying a ceiling modification is a downward-
-    // authorization transition (the effective capability ceiling lowers) — route
-    // the ceiling-lower + pending-clear through `commit_class_s_keep` so it
-    // persists fail-closed (keep-direction: on persist failure the lowered
-    // ceiling STAYS — restoring the prior, broader ceiling is the unsafe
-    // direction). The not-yet-effective early return above ran before any
-    // mutation. The `ceiling` set + pending clear (Class-C) ride the fail-closed
-    // persist via `view.rest_mut()`.
-    cell.commit_class_s_keep(deps, context_id, |mut view| {
-        let state = view.rest_mut();
-        // ADR-049 §9: downward-auth ceiling WRITE via the named `set_ceiling`
-        // mutator, inside this fail-closed-persisting `commit_class_s_keep`.
-        // `set_ceiling` re-validates the whole replacement against the
-        // ceiling-entry grammar (spec §5.3.1.1) before storing: the
-        // construction invariant holds even if a malformed pending modification
-        // somehow reached this apply step (it cannot — `execute_modify_ceiling`
-        // rejects malformed entries at propose/stage time — but the invariant is
-        // enforced by construction at the write, not assumed). On a rejected
-        // write the prior ceiling stays and the pending record is NOT cleared.
-        state
-            .role_state
-            .set_ceiling(CapabilityCeiling::new(
-                pending.new_capabilities.iter().cloned(),
-            ))
-            .map_err(|e| match e {
-                // A ceiling the signer-ceiling rule refuses keeps its typed
-                // error (ADR-031 §6).
-                scp_protocol::context::roles::RoleError::Context(err) => err,
-                other => ContextError::InvalidState(format!(
-                    "pending ceiling modification has a malformed entry: {other}"
-                )),
-            })?;
-        state.governance_mut().pending_ceiling_modification = None;
-        Ok(())
-    })
-    .await?;
-
-    let context_id_bytes = context_id_to_bytes(context_id);
-    deps.event_log
-        .append_context_event(
-            scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
-            &context_id_bytes,
-            scp_event_log::EventType::CeilingModified,
-            "",
-            // Timer-triggered deferred application: the convergent leaf timestamp is
-            // the pre-computed effective deadline (deterministic across members),
-            // never local `now()` (§7.3.1, §9.9.3).
-            pending.effective_at,
-        )
-        .await?;
-    *cell.class_c_view().checkpoint_events_since_mut() += 1;
-
-    Ok(true)
-}
-
-// ---------------------------------------------------------------------------
-// apply_pending_economic_policy_change (entry point — conditional mutation)
-// ---------------------------------------------------------------------------
-
-/// Apply a pending economic-policy change when its notification
-/// period has elapsed.
-///
-/// # Errors
-///
-/// - [`ContextError::ContextNotActive`] if the context is not `Active`.
-/// - [`ContextError::NotInitialized`] if no event-log provider is
-///   attached.
-#[instrument(skip_all, fields(context_id))]
-pub async fn apply_pending_economic_policy_change(
-    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
-    deps: &ActorDeps,
-    context_id: &str,
-    current_timestamp: u64,
-) -> Result<bool, ContextError> {
-    // Applying a matured pending economic-policy change is Class-C governance
-    // config. The active-state gate + effective-window read go through the
-    // cell's `Deref`; the `economic_policy` set + `pending` clear (Class-C) ride
-    // `commit_class_c_best_effort`, preserving the prior best-effort persist
-    // exactly. The not-yet-effective early return runs before any mutation.
-    require_active(&cell.handle)?;
-
-    let pending = match &cell.governance().pending_economic_policy_change {
-        Some(p) if p.is_effective(current_timestamp) => p.clone(),
-        _ => return Ok(false),
-    };
-
-    let effective_at = pending.effective_at;
-    cell.commit_class_c_best_effort(deps, context_id, |mut view| {
-        let gov = view.governance_class_c_mut();
-        *gov.economic_policy_mut() = Some(pending.new_policy);
-        *gov.pending_economic_policy_change_mut() = None;
-    })
-    .await;
-
-    let context_id_bytes = context_id_to_bytes(context_id);
-    deps.event_log
-        .append_context_event(
-            scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
-            &context_id_bytes,
-            scp_event_log::EventType::EconomicPolicyApplied,
-            "",
-            // Timer-triggered deferred application: the convergent leaf timestamp is
-            // the pre-computed effective deadline (deterministic across members),
-            // never local `now()` (§7.3.1, §9.9.3).
-            effective_at,
-        )
-        .await?;
-    *cell.class_c_view().checkpoint_events_since_mut() += 1;
-
-    Ok(true)
-}
-
-// ---------------------------------------------------------------------------
 // detect_and_handle_conflicts (transitive helper, actor-shape)
 // ---------------------------------------------------------------------------
 
@@ -589,16 +450,14 @@ pub fn detect_and_handle_conflicts(
                 // SECURITY (residual, accepted): `created_at` is proposer-chosen
                 // and backdatable (signature-bound only against third parties), so
                 // `freeze_start` — and thus the auto-resolution deadline — can be
-                // pulled earlier than honest wall-clock. Unlike the deferred
-                // ceiling / economic-policy windows (whose apply gate is pinned to
-                // a local non-backdatable `observed_at + PERIOD` floor in
-                // `is_effective`), the freeze is NOT an authorization control: it
-                // is a liveness safety valve that auto-resolves a stuck two-proposal
-                // deadlock. Backdating only ENDS a deadlock earlier (benign for
-                // safety, and never grants capability), and it requires TWO
+                // pulled earlier than honest wall-clock. The freeze is NOT an
+                // authorization control: it is a liveness safety valve that
+                // auto-resolves a stuck two-proposal deadlock. Backdating only ENDS
+                // a deadlock earlier (benign for safety, and never grants
+                // capability), and it requires TWO
                 // conflicting SIGNED proposals at the same sequence — i.e. two
-                // colluding signers, not a unilateral proposer. The
-                // local-floor treatment is therefore intentionally not applied
+                // colluding signers, not a unilateral proposer. A local
+                // non-backdatable floor is therefore intentionally not applied
                 // here: it would force widening the `governance.freeze` tuple and
                 // its expiry/leaf-deadline consumers for no authorization gain.
                 let freeze_start = new_proposal.created_at.max(conflicting_proposal.created_at);
@@ -1898,118 +1757,45 @@ pub async fn execute_remove_outlet(
 // execute_modify_ceiling (per-action leaf helper)
 // ---------------------------------------------------------------------------
 
-pub async fn execute_modify_ceiling(
-    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
-    deps: &ActorDeps,
-    context_id: &str,
+/// Refuses a `ModifyCeiling` whose proposal no earlier Commit recorded
+/// (`05-contexts.md` §5.3.2 item 4), after the checks that refuse it whatever
+/// was recorded: an active context, a well-formed ceiling entry for each
+/// proposed capability (§5.3.1.1), and a `Governed` ceiling policy. It reads
+/// no clock, holds no pending change, appends no leaf and changes no state; the
+/// ceiling takes effect at the executing Commit (ADR-066 decision 18).
+///
+/// # Errors
+///
+/// [`ContextError::ContextNotActive`] for a context that is not active,
+/// [`ContextError::InvalidState`] for a malformed entry,
+/// [`ContextError::PermissionDenied`] for a ceiling policy that is not
+/// `Governed`, and otherwise [`ContextError::ProposalNotRecorded`].
+pub fn execute_modify_ceiling(
+    cell: &scp_runtime_core::context::actor::class_s::ClassSCell,
     new_ceiling: &[Capability],
-    meta: CommitMeta<'_>,
+    proposal_id: &[u8; 32],
 ) -> Result<(), ContextError> {
-    let CommitMeta {
-        pid: proposal_id,
-        actor_did,
-        timestamp_secs,
-    } = meta;
-    let context_id_bytes = context_id_to_bytes(context_id);
-
-    // ADR-049 §9 Class S: staging a pending ceiling modification is part of a
-    // ceiling-lowering decision chain (downward authorization) — route it
-    // through `commit_class_s_keep` so the pending record persists fail-closed
-    // (keep-direction: on persist failure the staged modification STAYS — losing
-    // a pending downward-authorization record is the unsafe direction). The
-    // reject-before-mutate guards return `Err` from inside the closure (no
-    // persist runs); the `pending_ceiling_modification` set + emit (Class-C) ride
-    // the SAME fail-closed persist via `view.rest_mut()`.
-    cell.commit_class_s_keep(deps, context_id, |mut view| {
-        let state = view.rest_mut();
-        require_active(&state.handle)?;
-
-        // Ceiling-entry grammar enforcement at PROPOSE/STAGE time (spec §5.3.1.1).
-        // Validate every proposed ceiling entry BEFORE staging it into
-        // `pending_ceiling_modification`, so a malformed proposal fails fast —
-        // rather than only at apply time, after the §5.3.2 notification window has
-        // elapsed. This is a reject-before-mutate guard: it returns `Err` from
-        // inside the `commit_class_s_keep` closure before any state is written, so
-        // no persist runs and the prior ceiling/pending state is untouched
-        // (fail-closed). The `set_ceiling` invariant at apply time
-        // (`apply_pending_ceiling_modification`) is the construction backstop; this
-        // is the fast-fail front door.
-        for cap in new_ceiling {
-            cap.validate_as_ceiling_entry().map_err(|e| {
-                ContextError::InvalidState(format!(
-                    "proposed ceiling entry is malformed (spec §5.3.1.1): {e}"
-                ))
-            })?;
-        }
-
-        if !matches!(
-            state.handle.params().ceiling_policy,
-            scp_protocol::context::params::CeilingPolicy::Governed
-        ) {
-            return Err(ContextError::PermissionDenied(
-                "ceiling_policy is not Governed".to_owned(),
-            ));
-        }
-
-        if state.governance().pending_ceiling_modification.is_some() {
-            return Err(ContextError::PermissionDenied(
-                "a ceiling modification is already pending notification period".to_owned(),
-            ));
-        }
-
-        // Convergent notification/activation window: anchor on the committer-
-        // assigned proposal timestamp (`CommitMeta::timestamp_secs`, every member
-        // copies the same value), never local `now()`. `effective_at =
-        // proposal.created_at + NOTIFICATION_PERIOD` is therefore identical across
-        // members, so the deferred ceiling change activates at the same instant
-        // everywhere (§7.3.1, §9.9.3). This convergent value is also what lands on
-        // the `CeilingModified` leaf when the change applies.
-        //
-        // SECURITY: `proposal.created_at` is proposer-chosen and signature-bound
-        // only against third parties — the proposer can backdate it freely. Used
-        // alone as the apply gate, a proposer could set `created_at` far in the
-        // past so `effective_at <= commit time` and collapse the mandatory
-        // notification window to zero. To keep activation convergent yet
-        // non-backdatable, also record `observed_at` — THIS member's local clock at
-        // commit-processing time (not proposer-controlled). `is_effective` requires
-        // `current >= max(effective_at, observed_at + PERIOD)`, so the window can
-        // never be shorter than `PERIOD` of locally observed time (§5.3.2).
-        let notified_at = timestamp_secs;
-        let effective_at = notified_at + CEILING_CHANGE_NOTIFICATION_PERIOD_SECS;
-        let observed_at = deps.clock.now_secs();
-        state.governance_mut().pending_ceiling_modification = Some(PendingCeilingModification {
-            new_capabilities: new_ceiling.to_vec(),
-            notified_at,
-            effective_at,
-            observed_at,
-            proposal_id,
-        });
-
-        emit(
-            state,
-            ContextEvent::CeilingChangeNotification {
-                new_capabilities: new_ceiling.to_vec(),
-                notified_at,
-                effective_at,
-                proposal_id,
-            },
-            context_id,
-            deps,
-        );
-        Ok(())
+    require_active(&cell.handle)?;
+    for cap in new_ceiling {
+        cap.validate_as_ceiling_entry().map_err(|e| {
+            ContextError::InvalidState(format!(
+                "proposed ceiling entry is malformed (spec §5.3.1.1): {e}"
+            ))
+        })?;
+    }
+    if !matches!(
+        cell.handle.params().ceiling_policy,
+        scp_protocol::context::params::CeilingPolicy::Governed
+    ) {
+        return Err(ContextError::PermissionDenied(
+            "ceiling_policy is not Governed".to_owned(),
+        ));
+    }
+    // Stub — see SCP-329: no code records a proposal yet, so no
+    // `recorded_proposals` entry can match and every execution is refused.
+    Err(ContextError::ProposalNotRecorded {
+        proposal_id: hex::encode(proposal_id),
     })
-    .await?;
-    deps.event_log
-        .append_context_event(
-            scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
-            &context_id_bytes,
-            scp_event_log::EventType::CeilingModificationPending,
-            actor_did,
-            timestamp_secs,
-        )
-        .await?;
-    *cell.class_c_view().checkpoint_events_since_mut() += 1;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -3345,32 +3131,27 @@ pub async fn execute_reconfigure_governance(
 // execute_set_economic_policy (per-action leaf helper)
 // ---------------------------------------------------------------------------
 
-pub async fn execute_set_economic_policy(
-    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
-    deps: &ActorDeps,
-    context_id: &str,
+/// Refuses a `SetEconomicPolicy` whose proposal no earlier Commit recorded
+/// (`19-economic-governance.md` §19.3), after the checks that refuse it
+/// whatever was recorded: a policy whose formula reads only observable
+/// metrics, an active context, and an unlocked policy in effect. It reads no
+/// clock, holds no pending change, appends no leaf and changes no state; the
+/// policy takes effect at the executing Commit (ADR-066 decision 19).
+///
+/// # Errors
+///
+/// [`ContextError::PermissionDenied`] for a policy that reads an unavailable
+/// metric or a locked policy in effect, [`ContextError::ContextNotActive`] for
+/// a context that is not active, and otherwise
+/// [`ContextError::ProposalNotRecorded`].
+pub fn execute_set_economic_policy(
+    cell: &scp_runtime_core::context::actor::class_s::ClassSCell,
     policy: &EconomicPolicy,
-    meta: CommitMeta<'_>,
+    proposal_id: &[u8; 32],
 ) -> Result<(), ContextError> {
-    let CommitMeta {
-        pid: proposal_id,
-        actor_did,
-        timestamp_secs,
-    } = meta;
     scp_protocol::economy::policy::validate_economic_policy_metrics(Some(policy))
         .map_err(|e| ContextError::PermissionDenied(format!("invalid economic policy: {e}")))?;
-
-    let context_id_bytes = context_id_to_bytes(context_id);
-
-    // Staging a pending economic-policy change is Class-C governance config. The
-    // validation + active-state + locked/already-pending guards read through
-    // the cell's `Deref`; the pending-change set + notification emit (Class-C)
-    // ride `commit_class_c_best_effort`, preserving the prior best-effort
-    // persist exactly. The notification `emit` is inlined as `emit_event_into`
-    // over the view's `receive_buffer_mut()` (identical to the free `emit`
-    // helper, which the airtight Class-C view cannot be handed whole-state to).
     require_active(&cell.handle)?;
-
     if let Some(existing) = &cell.governance().economic_policy
         && existing.locked
     {
@@ -3378,68 +3159,11 @@ pub async fn execute_set_economic_policy(
             "economic policy is locked and cannot be changed".to_owned(),
         ));
     }
-
-    if cell.governance().pending_economic_policy_change.is_some() {
-        return Err(ContextError::PermissionDenied(
-            "an economic policy change is already pending notification period".to_owned(),
-        ));
-    }
-
-    // Convergent notification/activation window: anchor on the committer-
-    // assigned proposal timestamp (`CommitMeta::timestamp_secs`, every member
-    // copies the same value), never local `now()`. `effective_at =
-    // proposal.created_at + NOTIFICATION_PERIOD` is therefore identical across
-    // members, so the deferred economic-policy change activates at the same
-    // instant everywhere (§7.3.1, §9.9.3). This convergent value is also what
-    // lands on the `EconomicPolicyApplied` leaf when the change applies.
-    //
-    // SECURITY: `proposal.created_at` is proposer-chosen and signature-bound
-    // only against third parties — the proposer can backdate it freely. Used
-    // alone as the apply gate, a proposer could set `created_at` far in the
-    // past so `effective_at <= commit time` and collapse the mandatory 24-hour
-    // notification window to zero, violating §19.3 ("MUST NOT take effect
-    // sooner than 24 hours after the `EconomicPolicyChanged` event is committed
-    // to the event log"). To keep activation convergent yet non-backdatable,
-    // also record `observed_at` — THIS member's local clock at commit-
-    // processing time (not proposer-controlled). `is_effective` requires
-    // `current >= max(effective_at, observed_at + PERIOD)`, so the window can
-    // never be shorter than `PERIOD` of locally observed time.
-    let notified_at = timestamp_secs;
-    let effective_at = notified_at + ECONOMIC_POLICY_NOTIFICATION_PERIOD_SECS;
-    let observed_at = deps.clock.now_secs();
-    cell.commit_class_c_best_effort(deps, context_id, |mut view| {
-        *view
-            .governance_class_c_mut()
-            .pending_economic_policy_change_mut() = Some(PendingEconomicPolicyChange {
-            new_policy: policy.clone(),
-            notified_at,
-            effective_at,
-            observed_at,
-            proposal_id,
-        });
-
-        deps.emit_event_into(
-            view.receive_buffer_mut(),
-            ContextEvent::EconomicPolicyChangeNotification {
-                notified_at,
-                effective_at,
-                proposal_id,
-            },
-            context_id,
-        );
+    // Stub — see SCP-329: no code records a proposal yet, so no
+    // `recorded_proposals` entry can match and every execution is refused.
+    Err(ContextError::ProposalNotRecorded {
+        proposal_id: hex::encode(proposal_id),
     })
-    .await;
-    deps.event_log
-        .append_context_event(
-            scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
-            &context_id_bytes,
-            scp_event_log::EventType::EconomicPolicyChanged,
-            actor_did,
-            timestamp_secs,
-        )
-        .await?;
-    *cell.class_c_view().checkpoint_events_since_mut() += 1;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -5222,18 +4946,7 @@ pub async fn dispatch_context_governance_action(
             Ok(GovernanceActionResult::OutletRemoved)
         }
         GovernanceAction::ModifyCeiling { new_ceiling } => {
-            execute_modify_ceiling(
-                cell,
-                deps,
-                context_id,
-                new_ceiling,
-                CommitMeta {
-                    pid,
-                    actor_did,
-                    timestamp_secs,
-                },
-            )
-            .await?;
+            execute_modify_ceiling(cell, new_ceiling, &pid)?;
             Ok(GovernanceActionResult::CeilingModified)
         }
         GovernanceAction::CloseContext { reason } => {
@@ -5580,18 +5293,7 @@ async fn dispatch_governance_action(
             Ok(GovernanceActionResult::TtlExtended)
         }
         GovernanceAction::SetEconomicPolicy { policy } => {
-            execute_set_economic_policy(
-                cell,
-                deps,
-                context_id,
-                policy,
-                CommitMeta {
-                    pid,
-                    actor_did: actor,
-                    timestamp_secs: ts,
-                },
-            )
-            .await?;
+            execute_set_economic_policy(cell, policy, &pid)?;
             Ok(GovernanceActionResult::Executed)
         }
         GovernanceAction::ApproveSpend {
@@ -7859,38 +7561,22 @@ mod commit_broadcast_retry_tests {
 
         const NEWCOMER: &str = "did:dht:z6MkNamedSignerNewcomer";
 
-        /// A pending `ModifyCeiling` to `capabilities`, applied once its
-        /// notification period has passed.
+        /// The ceiling in effect replaced by `capabilities`, written as the
+        /// executing Commit of a `ModifyCeiling` will write it: through
+        /// `set_ceiling` inside the fail-closed combinator.
         async fn apply_ceiling(
             cell: &mut ClassSCell,
             deps: &ActorDeps,
             capabilities: Vec<Capability>,
         ) {
-            let pending = scp_runtime_core::context::state::PendingCeilingModification {
-                new_capabilities: capabilities,
-                notified_at: 1_700_000_000,
-                effective_at: 1_700_000_000,
-                observed_at: 1_700_000_000,
-                proposal_id: [0x5c; 32],
-            };
             cell.commit_class_s_keep(deps, &ctx_hex(), |mut view| {
                 view.rest_mut()
-                    .governance_mut()
-                    .pending_ceiling_modification = Some(pending);
-                Ok(())
+                    .role_state
+                    .set_ceiling(CapabilityCeiling::new(capabilities))
+                    .map_err(|e| ContextError::InvalidState(e.to_string()))
             })
             .await
-            .expect("stage the pending ceiling modification");
-            let applied = super::super::apply_pending_ceiling_modification(
-                cell,
-                deps,
-                &ctx_hex(),
-                1_700_000_000
-                    + scp_runtime_core::context::state::CEILING_CHANGE_NOTIFICATION_PERIOD_SECS,
-            )
-            .await
-            .expect("apply");
-            assert!(applied);
+            .expect("set the ceiling in effect");
         }
 
         /// ADR-031 §6: admission writes nothing for a signer and cannot fail
@@ -8089,54 +7775,6 @@ mod commit_broadcast_retry_tests {
                 cell.role_state
                     .member_has_capability(TARGET, &Capability::GovernanceVote),
                 "a role change keeps the member's place in the signer set"
-            );
-        }
-
-        /// Spec 05 §5.3.2 step 8: applying a pending `ModifyCeiling` that drops
-        /// `messages:write` denies it to a member whose role gives it, from that
-        /// moment.
-        #[tokio::test]
-        async fn apply_pending_ceiling_modification_denies_out_of_ceiling_capability() {
-            let deps = deps().await;
-            let mut state = state(threshold(), full_ceiling(), "member");
-            assert!(
-                state
-                    .role_state
-                    .member_has_capability(TARGET, &Capability::MessagesWrite)
-            );
-            let lowered: Vec<Capability> = full_ceiling()
-                .into_iter()
-                .filter(|c| *c != Capability::MessagesWrite)
-                .collect();
-            state.governance_mut().pending_ceiling_modification = Some(
-                scp_runtime_core::context::state::PendingCeilingModification {
-                    new_capabilities: lowered,
-                    notified_at: 1_700_000_000,
-                    effective_at: 1_700_000_000,
-                    observed_at: 1_700_000_000,
-                    proposal_id: [0x5b; 32],
-                },
-            );
-            let mut cell = ClassSCell::new_for_test(state);
-            let applied = super::super::apply_pending_ceiling_modification(
-                &mut cell,
-                &deps,
-                &ctx_hex(),
-                1_700_000_000
-                    + scp_runtime_core::context::state::CEILING_CHANGE_NOTIFICATION_PERIOD_SECS,
-            )
-            .await
-            .expect("apply");
-            assert!(applied);
-            assert!(
-                !cell
-                    .role_state
-                    .member_has_capability(TARGET, &Capability::MessagesWrite),
-                "the member's role still lists messages:write, but the ceiling in effect masks it"
-            );
-            assert!(
-                cell.role_state
-                    .member_has_capability(TARGET, &Capability::MessagesRead)
             );
         }
 

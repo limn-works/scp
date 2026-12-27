@@ -422,16 +422,6 @@ class SCP internal constructor(
                 ),
         )
 
-    /** Forwards to [NativeScp.applyPendingCeilingModification] on [inner]. */
-    suspend fun applyPendingCeilingModification(
-        handle: ContextHandle,
-        currentTimestamp: ULong,
-    ): Boolean =
-        inner.applyPendingCeilingModification(
-            handle = handle,
-            currentTimestamp = currentTimestamp,
-        )
-
     /** Forwards to [NativeScp.broadcastAdmission] on [inner]. */
     suspend fun broadcastAdmission(handle: ContextHandle): String? = inner.broadcastAdmission(handle = handle)
 

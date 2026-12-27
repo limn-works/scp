@@ -165,12 +165,12 @@ pub enum EventType {
     /// A payment was received and captured (spec section 19.6.1).
     PaymentReceived,
     /// The context's economic policy was changed through governance
-    /// (spec section 19.6.1). This event marks the START of the 24-hour
-    /// notification period (§19.3). The policy is not yet in effect.
+    /// (spec section 19.6.1). The tag stays assigned (spec 25 Vector 32); no
+    /// code appends it since ADR-066 decision 19 removed the 24-hour delay.
     EconomicPolicyChanged,
-    /// A pending economic policy change was applied after the 24-hour
-    /// notification period expired (spec section 19.3). The new policy
-    /// is now in effect.
+    /// A delayed economic policy change took effect. The tag stays assigned
+    /// (spec 25 Vector 32); no code appends it since ADR-066 decision 19
+    /// removed the delay.
     EconomicPolicyApplied,
     /// A spending UCAN was granted to an agent (spec section 19.6.1).
     SpendingUcanGranted,
@@ -258,8 +258,9 @@ pub enum EventType {
     AdminTransferred,
     /// A spending ceiling modification was applied (`ModifyCeiling`).
     CeilingModified,
-    /// A spending ceiling modification entered its delay window
-    /// (`ModifyCeiling` delay-window start).
+    /// A ceiling modification entered its delay window. The tag stays
+    /// assigned (spec 25 Vector 32); no code appends it since ADR-066
+    /// decision 18 removed the delay.
     CeilingModificationPending,
     /// A governance threshold was modified (`ModifyThreshold` §4b).
     ThresholdModified,

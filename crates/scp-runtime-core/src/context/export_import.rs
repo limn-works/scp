@@ -751,8 +751,6 @@ fn strip_snapshot_for_public(snapshot: &ContextSnapshot) -> Result<ContextSnapsh
         // meaning to a public observer — always 0 in public scope.
         next_proposal_seq: 0,
         governance_freeze: None,
-        pending_ceiling_modification: None,
-        pending_economic_policy_change: None,
         mls_epoch: 0,
         // Epoch coordination records are stripped in public scope —
         // they are auditable but internal governance state.
@@ -1113,8 +1111,6 @@ mod tests {
             approved_proposals: HashMap::new(),
             next_proposal_seq: 0,
             governance_freeze: None,
-            pending_ceiling_modification: None,
-            pending_economic_policy_change: None,
             mls_epoch: 0,
             epoch_coordination_records: Vec::new(),
             grace_entries: Vec::new(),

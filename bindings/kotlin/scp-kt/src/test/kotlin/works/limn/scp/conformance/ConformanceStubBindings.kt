@@ -222,11 +222,6 @@ class ConformanceStubBindings : NativeBindings {
 
     override fun governanceListProposals(contextHandle: Long): String = "[]"
 
-    override fun applyPendingCeilingModification(
-        contextHandle: Long,
-        currentTimestamp: Long,
-    ): Boolean = false
-
     override fun finalizeClose(contextHandle: Long) = Unit
 
     @Suppress("LongParameterList")

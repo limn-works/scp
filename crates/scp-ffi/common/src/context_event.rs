@@ -237,10 +237,6 @@ pub fn context_event_wire_string(event: &ContextEvent) -> String {
             proposal_id: hex, action_summary: text, executor_did: text,
             resulting_epoch: opt_num, target_did: opt_text,
         }
-        CeilingChangeNotification {
-            new_capabilities: list, notified_at: num, effective_at: num, proposal_id: hex,
-        }
-        EconomicPolicyChangeNotification { notified_at: num, effective_at: num, proposal_id: hex }
         ExpiryFailed {
             reason: text, state_transitioned: num, mls_destroyed: num,
             sender_key_destroyed: num, event_logged: num,

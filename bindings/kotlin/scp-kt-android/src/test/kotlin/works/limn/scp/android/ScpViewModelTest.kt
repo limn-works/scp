@@ -662,7 +662,6 @@ internal class TestNativeBindings : NativeBindings {
     override fun governanceGetProposal(contextHandle: Long, proposalIdHex: String): String =
         """{"proposal_id":"0000","status":"Pending","action":"{}","proposer_did":"did:dht:stub","votes":{}}"""
     override fun governanceListProposals(contextHandle: Long): String = "[]"
-    override fun applyPendingCeilingModification(contextHandle: Long, currentTimestamp: Long): Boolean = false
     override fun finalizeClose(contextHandle: Long) { /* no-op */ }
     @Suppress("LongParameterList")
     override fun createGovernanceCheckpoint(

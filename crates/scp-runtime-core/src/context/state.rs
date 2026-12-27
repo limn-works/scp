@@ -127,15 +127,6 @@ impl ContextSnapshot {
     }
 }
 
-/// Default ceiling change notification period in seconds (M7, §5.3.2).
-///
-/// When a governed context's ceiling is modified, the change is pending
-/// for this duration before taking effect. Members joined under the previous
-/// ceiling are notified and may leave before the expansion applies.
-///
-/// Spec §5.3.2: "A mandatory notification period of 72 hours begins."
-pub const CEILING_CHANGE_NOTIFICATION_PERIOD_SECS: u64 = 259_200; // 72 hours
-
 /// TTL for `executed_proposals` entries in seconds (14 days).
 ///
 /// Entries older than this are evicted on each insert to prevent unbounded
@@ -325,138 +316,6 @@ pub struct CommitFaultMarker {
 }
 
 // ---------------------------------------------------------------------------
-// PendingCeilingModification (M7)
-// ---------------------------------------------------------------------------
-
-/// A pending ceiling modification awaiting notification period expiry (M7, §5.3.2).
-///
-/// When a `ModifyCeiling` governance action is approved, the new ceiling
-/// is not applied immediately. Instead, it enters a notification period
-/// during which members may leave before the expansion takes effect.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PendingCeilingModification {
-    /// The capabilities in the proposed new ceiling.
-    pub new_capabilities: Vec<Capability>,
-    /// Unix timestamp (seconds) when the notification period started.
-    pub notified_at: u64,
-    /// Convergent Unix timestamp (seconds) when the notification period
-    /// expires and the new ceiling can be applied. Anchored on the
-    /// committer-assigned proposal timestamp (`proposal.created_at`), so it
-    /// is identical across members — and is recorded as the convergent
-    /// `CeilingModified` leaf timestamp when the change is applied.
-    pub effective_at: u64,
-    /// Local Unix timestamp (seconds) at which THIS member observed/processed
-    /// the originating governance commit. Unlike `effective_at` (which is
-    /// anchored on the proposer-chosen, hence backdatable, `proposal.created_at`),
-    /// this is the applying member's own clock at commit-processing time. It is
-    /// the non-backdatable floor of the notification window (see
-    /// [`Self::is_effective`]).
-    ///
-    /// SECURITY: this field is serialized into the signed export snapshot. The
-    /// non-backdatable invariant holds IN-PROCESS (it is set from the local
-    /// clock when the commit is processed) AND is RE-ESTABLISHED on the
-    /// untrusted import path: `import_context` re-pins `observed_at` to the
-    /// importing member's local clock, so a malicious exporter who backdates it
-    /// in a signed export cannot collapse the notification window on import. The
-    /// trusted RESTORE path (self-respawn) keeps it verbatim.
-    pub observed_at: u64,
-    /// The governance proposal ID that approved this modification.
-    pub proposal_id: ProposalId,
-}
-
-impl PendingCeilingModification {
-    /// Returns `true` if the notification period has expired and the
-    /// modification can be applied.
-    ///
-    /// The gate is non-backdatable: it requires BOTH the convergent
-    /// `effective_at` (so all members activate at the same convergent instant)
-    /// AND `observed_at + NOTIFICATION_PERIOD` (so a proposer who backdates
-    /// `proposal.created_at` cannot collapse the mandatory notification window
-    /// below `NOTIFICATION_PERIOD` of locally observed wall-clock time). The
-    /// max of the two preserves convergence in the honest case while pinning a
-    /// proposer-independent lower bound in the malicious case (§5.3.2, §19.3).
-    #[must_use]
-    pub fn is_effective(&self, current_timestamp: u64) -> bool {
-        let floor = self
-            .observed_at
-            .saturating_add(CEILING_CHANGE_NOTIFICATION_PERIOD_SECS);
-        current_timestamp >= self.effective_at.max(floor)
-    }
-}
-
-/// Default economic policy change notification period in seconds (§19.3).
-///
-/// When a governed context's economic policy is changed, the new policy is
-/// pending for this duration before taking effect. Members are notified and
-/// may leave before the new pricing applies.
-///
-/// Spec §19.3: "economic policy changes MUST NOT take effect sooner than
-/// 24 hours after the `EconomicPolicyChanged` event."
-pub const ECONOMIC_POLICY_NOTIFICATION_PERIOD_SECS: u64 = 86_400; // 24 hours
-
-// ---------------------------------------------------------------------------
-// PendingEconomicPolicyChange (§19.3)
-// ---------------------------------------------------------------------------
-
-/// A pending economic policy change awaiting notification period expiry (§19.3).
-///
-/// When a `SetEconomicPolicy` governance action is approved, the new policy
-/// is not applied immediately. Instead, it enters a 24-hour notification
-/// period during which the previous policy remains in effect. Members may
-/// leave before the new pricing applies.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PendingEconomicPolicyChange {
-    /// The proposed new economic policy.
-    pub new_policy: EconomicPolicy,
-    /// Unix timestamp (seconds) when the notification period started.
-    pub notified_at: u64,
-    /// Convergent Unix timestamp (seconds) when the notification period
-    /// expires and the new policy can be applied. Anchored on the
-    /// committer-assigned proposal timestamp (`proposal.created_at`), so it
-    /// is identical across members — and is recorded as the convergent
-    /// `EconomicPolicyApplied` leaf timestamp when the change is applied.
-    pub effective_at: u64,
-    /// Local Unix timestamp (seconds) at which THIS member observed/processed
-    /// the originating governance commit. Unlike `effective_at` (which is
-    /// anchored on the proposer-chosen, hence backdatable, `proposal.created_at`),
-    /// this is the applying member's own clock at commit-processing time. It is
-    /// the non-backdatable floor of the 24-hour notification window (see
-    /// [`Self::is_effective`]).
-    ///
-    /// SECURITY: this field is serialized into the signed export snapshot. The
-    /// non-backdatable invariant holds IN-PROCESS (it is set from the local
-    /// clock when the commit is processed) AND is RE-ESTABLISHED on the
-    /// untrusted import path: `import_context` re-pins `observed_at` to the
-    /// importing member's local clock, so a malicious exporter who backdates it
-    /// in a signed export cannot collapse the 24-hour window on import. The
-    /// trusted RESTORE path (self-respawn) keeps it verbatim.
-    pub observed_at: u64,
-    /// The governance proposal ID that approved this change.
-    pub proposal_id: ProposalId,
-}
-
-impl PendingEconomicPolicyChange {
-    /// Returns `true` if the notification period has expired and the
-    /// new policy can be applied.
-    ///
-    /// The gate is non-backdatable: it requires BOTH the convergent
-    /// `effective_at` (so all members activate at the same convergent instant)
-    /// AND `observed_at + NOTIFICATION_PERIOD` (so a proposer who backdates
-    /// `proposal.created_at` cannot collapse the mandatory 24-hour notification
-    /// window below `NOTIFICATION_PERIOD` of locally observed wall-clock time).
-    /// Spec §19.3: economic-policy changes "MUST NOT take effect sooner than 24
-    /// hours after the `EconomicPolicyChanged` event is committed to the event
-    /// log" — the floor anchors that 24 hours on local commit-processing time,
-    /// which a proposer cannot move.
-    #[must_use]
-    pub fn is_effective(&self, current_timestamp: u64) -> bool {
-        let floor = self
-            .observed_at
-            .saturating_add(ECONOMIC_POLICY_NOTIFICATION_PERIOD_SECS);
-        current_timestamp >= self.effective_at.max(floor)
-    }
-}
-
 // GovernanceActionResult
 // ---------------------------------------------------------------------------
 
@@ -702,10 +561,8 @@ pub struct ContextSnapshot {
     /// (`creation.saturating_add(ttl)`): backdating only SHORTENS the window
     /// (fail-safe — the context expires no later than a member with an honest
     /// clock would compute), and future-dating is bounded by `ttl`. No consumer
-    /// uses it as a window LOWER bound or to extend any grace/notification
-    /// period, so — unlike `pending_*` `observed_at` timestamps, which gate the
-    /// §5.3.2 / §19.3 notification windows and ARE re-pinned to local import time
-    /// — this field is moved through verbatim. Re-pinning it to importer-local
+    /// uses it as a window LOWER bound or to extend any grace period, so this
+    /// field is moved through verbatim. Re-pinning it to importer-local
     /// `now()` would re-introduce the very divergence this field exists to close.
     ///
     /// # Bound to the committed `T0`
@@ -887,24 +744,6 @@ pub struct ContextSnapshot {
     /// Contains the conflicting proposal IDs and freeze start timestamp.
     #[serde(default)]
     pub governance_freeze: Option<(ProposalId, ProposalId, u64)>,
-    /// Pending ceiling modification (M7, §5.3.2 notification period).
-    ///
-    /// When a `ModifyCeiling` governance action is approved, the new ceiling
-    /// is stored here with the notification timestamp. Members are notified
-    /// and may leave before the ceiling expansion takes effect. The pending
-    /// ceiling is applied after the notification period expires.
-    ///
-    /// Format: `(new_ceiling_capabilities, notification_timestamp, proposal_id)`.
-    #[serde(default)]
-    pub pending_ceiling_modification: Option<PendingCeilingModification>,
-    /// Pending economic policy change (§19.3 notification period).
-    ///
-    /// When a `SetEconomicPolicy` governance action is approved, the new
-    /// policy is stored here with the notification timestamp. Members are
-    /// notified and the previous policy remains in effect until the 24-hour
-    /// notification period expires.
-    #[serde(default)]
-    pub pending_economic_policy_change: Option<PendingEconomicPolicyChange>,
     /// Monotonic MLS epoch counter. Tracks epoch advances from membership-
     /// mutating governance actions (`AddMember`, `RemoveMember`,
     /// `Revoke`, `ResetMember`).
@@ -1475,10 +1314,6 @@ pub struct GovernanceState {
     pub freeze: Option<(ProposalId, ProposalId, u64)>,
     /// Per-context deadlock detection tracking (ADR-031 §10).
     pub deadlock: DeadlockDetectionState,
-    /// Pending ceiling modification awaiting notification period (M7, §5.3.2).
-    pub pending_ceiling_modification: Option<PendingCeilingModification>,
-    /// Pending economic policy change awaiting notification period (§19.3).
-    pub pending_economic_policy_change: Option<PendingEconomicPolicyChange>,
     /// Dynamically registered outlets (beyond initial `ContextParams.outlets`).
     pub registered_outlets: Vec<OutletRegistrationTerms>,
     /// Established cross-context outlet interfaces (§6.2).
@@ -1826,8 +1661,6 @@ impl GovernanceState {
             next_proposal_seq: 0,
             freeze: None,
             deadlock: DeadlockDetectionState::default(),
-            pending_ceiling_modification: None,
-            pending_economic_policy_change: None,
             registered_outlets: Vec::new(),
             outlet_interfaces: Vec::new(),
             pruning_policy: None,
@@ -1984,8 +1817,6 @@ pub fn strip_event_payload(event: &ContextEvent) -> ContextEvent {
         | ContextEvent::AccessKeyRestored { .. }
         | ContextEvent::ContentKeysRotated { .. }
         | ContextEvent::GovernanceActionExecuted { .. }
-        | ContextEvent::CeilingChangeNotification { .. }
-        | ContextEvent::EconomicPolicyChangeNotification { .. }
         | ContextEvent::Expired
         | ContextEvent::ExpiryFailed { .. }
         | ContextEvent::VoteWithdrawn { .. }
@@ -2190,8 +2021,6 @@ pub fn fresh_governance_state(
         next_proposal_seq: 0,
         freeze: None,
         deadlock: DeadlockDetectionState::default(),
-        pending_ceiling_modification: None,
-        pending_economic_policy_change: None,
         // Every genesis starts with an empty registry: creation refuses
         // genesis outlets, and a header carries no body to seed one from.
         // Stub — see SCP-342: the creator and each member seed a genesis
@@ -2559,175 +2388,6 @@ pub fn derive_message_pricing(
     _economic_policy: Option<&scp_protocol::economy::types::EconomicPolicy>,
 ) -> Option<scp_protocol::economy::antispam::ContextMessagePricingConfig> {
     Some(scp_protocol::economy::antispam::ContextMessagePricingConfig::spec_default())
-}
-
-#[cfg(test)]
-mod notification_window_backdating_tests {
-    //! Regression: a proposer who backdates `proposal.created_at` MUST NOT be
-    //! able to collapse the mandatory notification window for deferred
-    //! economic-policy (§19.3) or ceiling (§5.3.2) changes.
-    //!
-    //! The convergent activation deadline `effective_at = proposal.created_at +
-    //! PERIOD` is proposer-controlled (`created_at` is signature-bound only
-    //! against third parties, freely chosen by the proposer themselves). If the
-    //! apply gate were a bare `current >= effective_at`, a malicious admin could
-    //! backdate `created_at` by `>= PERIOD` so `effective_at <= commit time` and
-    //! the change would become effective on the first apply tick — zero
-    //! notification. `is_effective` therefore also enforces a non-backdatable
-    //! floor `observed_at + PERIOD`, where `observed_at` is the applying
-    //! member's local clock at commit-processing time.
-
-    use super::{
-        CEILING_CHANGE_NOTIFICATION_PERIOD_SECS, ECONOMIC_POLICY_NOTIFICATION_PERIOD_SECS,
-        PendingCeilingModification, PendingEconomicPolicyChange,
-    };
-    use scp_protocol::economy::types::{
-        Amount, CostSchedule, CurrencyCode, CurrencyCodeError, EconomicPolicy,
-    };
-
-    /// The policy's currency, checked when this crate compiles.
-    const USD: CurrencyCode = match CurrencyCode::from_code("USD") {
-        Ok(code) => code,
-        Err(CurrencyCodeError::Length(_) | CurrencyCodeError::Character) => unreachable!(),
-    };
-
-    /// Minimal valid economic policy for gate tests (values are irrelevant to
-    /// the timing gate under test).
-    fn sample_policy() -> EconomicPolicy {
-        EconomicPolicy {
-            locked: false,
-            cost_schedule: CostSchedule {
-                currency: USD,
-                per_message: Some(Amount(1)),
-                per_outlet_call: None,
-                per_join: None,
-                per_period: None,
-                per_byte_stored: None,
-            },
-            payment_adapters: vec!["test".to_owned()],
-            pricing_formula: None,
-            payee: scp_did::DID::from("did:dht:z6MkPayee".to_owned()),
-        }
-    }
-
-    /// Builds a pending economic-policy change exactly as
-    /// `execute_set_economic_policy` does: `effective_at = proposal_created_at +
-    /// PERIOD` (convergent, proposer-controlled) and `observed_at = local now`
-    /// (non-backdatable). `proposal_created_at` is what the attacker controls.
-    fn pending_economic(
-        proposal_created_at: u64,
-        local_observed_at: u64,
-    ) -> PendingEconomicPolicyChange {
-        PendingEconomicPolicyChange {
-            new_policy: sample_policy(),
-            notified_at: proposal_created_at,
-            effective_at: proposal_created_at + ECONOMIC_POLICY_NOTIFICATION_PERIOD_SECS,
-            observed_at: local_observed_at,
-            proposal_id: [0u8; 32],
-        }
-    }
-
-    /// Builds a pending ceiling modification exactly as
-    /// `execute_modify_ceiling` does.
-    fn pending_ceiling(
-        proposal_created_at: u64,
-        local_observed_at: u64,
-    ) -> PendingCeilingModification {
-        PendingCeilingModification {
-            new_capabilities: Vec::new(),
-            notified_at: proposal_created_at,
-            effective_at: proposal_created_at + CEILING_CHANGE_NOTIFICATION_PERIOD_SECS,
-            observed_at: local_observed_at,
-            proposal_id: [0u8; 32],
-        }
-    }
-
-    #[test]
-    fn economic_policy_backdated_proposal_cannot_collapse_window() {
-        // Honest local commit-processing time.
-        let observed = 1_000_000_000u64;
-        // Attacker backdates `created_at` by a full PERIOD so the naive
-        // `effective_at` already lies at/below `observed` (commit time).
-        let backdated_created_at = observed - ECONOMIC_POLICY_NOTIFICATION_PERIOD_SECS;
-        let pending = pending_economic(backdated_created_at, observed);
-
-        // Sanity: the proposer-controlled `effective_at` is <= commit time, so a
-        // bare `current >= effective_at` gate would fire immediately.
-        assert!(
-            pending.effective_at <= observed,
-            "test setup: backdated effective_at must be at or before commit time"
-        );
-
-        // The hardened gate must REFUSE to apply at commit time and for every
-        // instant up to (but not including) `observed + PERIOD`.
-        assert!(
-            !pending.is_effective(observed),
-            "backdated proposal must NOT be effective at commit time"
-        );
-        assert!(
-            !pending.is_effective(observed + ECONOMIC_POLICY_NOTIFICATION_PERIOD_SECS - 1),
-            "backdated proposal must NOT be effective one second before the local floor"
-        );
-        // Exactly at the local non-backdatable floor it becomes effective — the
-        // full notification window measured from local commit-processing time.
-        assert!(
-            pending.is_effective(observed + ECONOMIC_POLICY_NOTIFICATION_PERIOD_SECS),
-            "the window must elapse exactly PERIOD after local commit-processing time"
-        );
-    }
-
-    #[test]
-    fn economic_policy_honest_proposal_still_converges_on_effective_at() {
-        // Honest proposer: `created_at` ~ commit time, so `effective_at`
-        // (convergent leaf base) is the binding deadline and the local floor is
-        // never the controlling bound. Activation tracks the convergent
-        // `effective_at` exactly — no regression to cross-member convergence.
-        let created_at = 2_000_000_000u64;
-        // A member processing the commit slightly later than `created_at`.
-        let observed = created_at + 5;
-        let pending = pending_economic(created_at, observed);
-
-        let effective_at = created_at + ECONOMIC_POLICY_NOTIFICATION_PERIOD_SECS;
-        // The local floor (`observed + PERIOD`) is only 5s past `effective_at`,
-        // so honest members converge to within their clock skew of the
-        // convergent deadline — and never activate BEFORE `effective_at`.
-        assert!(!pending.is_effective(effective_at - 1));
-        assert!(pending.is_effective(observed + ECONOMIC_POLICY_NOTIFICATION_PERIOD_SECS));
-    }
-
-    #[test]
-    fn ceiling_backdated_proposal_cannot_collapse_window() {
-        let observed = 1_500_000_000u64;
-        let backdated_created_at = observed - CEILING_CHANGE_NOTIFICATION_PERIOD_SECS;
-        let pending = pending_ceiling(backdated_created_at, observed);
-
-        assert!(
-            pending.effective_at <= observed,
-            "test setup: backdated effective_at must be at or before commit time"
-        );
-        assert!(
-            !pending.is_effective(observed),
-            "backdated ceiling proposal must NOT be effective at commit time"
-        );
-        assert!(
-            !pending.is_effective(observed + CEILING_CHANGE_NOTIFICATION_PERIOD_SECS - 1),
-            "backdated ceiling proposal must NOT be effective before the local floor"
-        );
-        assert!(
-            pending.is_effective(observed + CEILING_CHANGE_NOTIFICATION_PERIOD_SECS),
-            "ceiling window must elapse exactly PERIOD after local commit-processing time"
-        );
-    }
-
-    #[test]
-    fn ceiling_honest_proposal_tracks_effective_at() {
-        let created_at = 3_000_000_000u64;
-        let observed = created_at + 5;
-        let pending = pending_ceiling(created_at, observed);
-        let effective_at = created_at + CEILING_CHANGE_NOTIFICATION_PERIOD_SECS;
-        assert!(!pending.is_effective(effective_at - 1));
-        assert!(pending.is_effective(observed + CEILING_CHANGE_NOTIFICATION_PERIOD_SECS));
-    }
 }
 
 #[cfg(test)]

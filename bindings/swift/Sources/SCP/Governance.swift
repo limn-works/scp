@@ -1045,27 +1045,6 @@ public extension Context {
 // MARK: - Ceiling Modification, Close, Checkpoint (#559)
 
 public extension Context {
-    /// Applies a pending ceiling modification if the notification period has elapsed.
-    ///
-    /// - Parameters:
-    ///   - currentTimestamp: Current Unix timestamp in seconds.
-    ///   - applyFn: Bridge function override for testing.
-    /// - Returns: `true` if the modification was applied, `false` otherwise.
-    /// - Throws: ``ScpError/Context(msg:code:)`` if the operation fails.
-    func applyPendingCeilingModification(
-        currentTimestamp: UInt64
-    ) async throws -> Bool {
-        guard state == .active else {
-            throw ScpError.Context(
-                msg: "Context is not active",
-                code: "SCP-CTX-2060"
-            )
-        }
-        return try await scp.applyPendingCeilingModification(
-            handle: handle, currentTimestamp: currentTimestamp
-        )
-    }
-
     /// Finalizes the cooperative close flow for a context in ``Closing`` state.
     ///
     /// - Parameters:

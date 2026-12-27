@@ -249,12 +249,6 @@ ALIASES: dict[tuple[str, str], dict[str, list[str]]] = {
         "python": ["list_governance_proposals"],
         "typescript": ["contextGovernanceListProposals"],
     },
-    ("Governance", "apply_pending_ceiling_modification"): {
-        "python": ["apply_pending_ceiling_modification"],
-        "typescript": ["contextApplyPendingCeilingModification"],
-        "kotlin": ["applyPendingCeilingModification"],
-        "swift": ["applyPendingCeilingModification"],
-    },
     ("Governance", "finalize_close"): {
         "python": ["finalize_close"],
         "typescript": ["contextFinalizeClose"],
