@@ -1134,7 +1134,7 @@
         "crates/scp-runtime/tests/agent_binding_integration.rs",
         "crates/scp-runtime/src/context/agent_binding_pipeline_tests.rs"
       ],
-      "description": "End-to-end integration test exercising the full shared-DID agent binding lifecycle per ADR-039 acceptance criterion 20. The test proves: identity with agent key works, scoped UCAN minting works, MLS group operations with agent credentials work, message sending and verification works, agent key rotation works, Category A enforcement works, custody attestation works. This is the ultimate acceptance criterion for the agent binding feature: create identity with agent key, mint scoped UCAN, join MLS group with agent credential, send message, verify at recipient (correct key resolved), rotate agent key, verify credential update propagates, attempt Category A action with #agent (rejected), verify violation logged.",
+      "description": "End-to-end integration test exercising the full shared-DID agent binding lifecycle per ADR-039 acceptance criterion 20. The test proves: identity with agent key works, scoped UCAN minting works, MLS group operations with agent credentials work, message sending and verification works, agent key rotation works, Category A enforcement works, custody attestation works. This is the ultimate acceptance criterion for the agent binding feature: create identity with agent key, mint scoped UCAN, join MLS group with agent credential, send message, verify at recipient (correct key resolved), rotate agent key, verify credential update propagates, attempt Category A action with #agent (rejected), verify violation logged. The criterion that checked a custody-violation record for the Category A attempt is removed: the 2026-08-25 ruling `09-security-model.md` §9.5.2 records cut that record from the protocol.",
       "acceptanceCriteria": [
         "Test creates identity with agent key via DidDht::create() with agent key parameter",
         "Test mints UCAN with scp_key_scope: '#agent' via self-delegation",
@@ -1145,7 +1145,6 @@
         "Test verifies MLS credential update propagates (Update proposal with new credential)",
         "Test verifies post-rotation messages use new agent key",
         "Test attempts Category A action (DID doc mod) with #agent — rejected",
-        "Test verifies ScpCustodyViolationAttestation logged for the Category A attempt",
         "Test verifies key continuity fingerprint includes all three VMs",
         "Test verifies one-DID-one-vote (agent and human key on same proposal counts as one vote)"
       ],

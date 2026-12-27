@@ -29,9 +29,9 @@ The `InnerEnvelope` MessagePack serialization includes `version` as the first ma
 
 ### 13.2.2 BroadcastEnvelope
 
-Same pattern. The `version` field takes order 1 in the signed structure, and `09-security-model.md` §9.5.2 states every other field and its encoding.
+Same pattern. The `version` field takes order 1 in the signed structure, and `09-security-model.md` §9.5.2 states every other field and its encoding, `signing_key_id` and the ciphertext's `content_hash` included.
 
-Domain separator increments to `"SCP-BROADCAST-ENVELOPE-V2:"`.
+The domain separator stays `"SCP-BROADCAST-ENVELOPE-V1:"`. No broadcast envelope has been signed and persisted under an earlier field list, so the field list §9.5.2 states completes the V1 structure; it is no V2 increment.
 
 ### 13.2.3 OuterEnvelope
 

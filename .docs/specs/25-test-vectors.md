@@ -1646,9 +1646,9 @@ cargo test -p scp-ffi-napi --features testing outlet_catalog_hash
 cargo test -p scp-ffi-uniffi --features testing outlet_catalog_hash
 ```
 
-## 25.25 Custody Violation and Counter-Attestation Signing Vectors — deleted 2026-09-10
+## 25.25 Vectors of two deleted records — deleted 2026-09-10
 
-**These vectors are gone and this heading records why.** The identity-substrate plan of record marks the custody-violation record and the counter-attestation CUT, on Alec's ruling of 2026-08-25 reconfirmed on 2026-08-31, and its Track U4 owns the teardown of their §9.5.2 preimage tables and of the code that still carries them. Re-signing those preimages onto P-256 would widen a teardown already scoped, so the vectors were deleted rather than carried forward and the generator builds neither.
+**These vectors are gone and this heading records why.** The two records cut on Alec's ruling of 2026-08-25 (`09-security-model.md` §9.5.2) were deleted with their preimage tables and their code, so no vector pins them and the generator builds neither. The vector numbers 39 and 40 stay unassigned.
 
 ## 25.26 Key-Event Preimage and Indexed-Signature Vectors (§9.7.4.2 definitions, §9.5)
 

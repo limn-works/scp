@@ -551,7 +551,7 @@ Changing any field's encoding, adding a field, or removing a field requires incr
 
 ### 9.5.2 Signed Structure Definitions
 
-**A preimage that takes an identifier as UTF-8 bytes takes the identifier's text form**, which `03-identity.md` §3.1 fixes. Every derivation the protocol performs consumes the identifier's 32 raw digest bytes instead: the routing derivations, the continuity fingerprint of §9.11, and a standing pair's `pair_digest` (`05-contexts.md` §5.16.6). The preimages that take it sit below in this section: `InnerEnvelope`, `BroadcastEnvelope`, `SenderKeyRequest`, `SenderKeyEpochAdvance`, `AccessKeyRequest`, `Attestation`, `KeyPackageAttestation`, `KeyDestructionAttestation`, `BlockNotification`, the governance-proposal id, `GovernanceProposal`, `SignedVote`, `ParticipationProfile`, `ScpCustodyViolationAttestation`, `CounterAttestation`, `PushRegistration` and `PushDeregistration`. The two push preimages take their `registrant` field as the 56-byte `scp:` text form under §9.5.1's length-prefixed rule, so the field is `BE32(56)` followed by those 56 bytes. Four further preimages sit outside this section: the `"SCP-DID-AUTH-V1:"` challenge of `03-identity.md` §3.11.3, the challenge request and the challenge verification record of `07-trust-validation-and-capabilities.md` §7.3.4, whose `verifier` and `subject`, and the definer inside an identifier-scoped `capability_uri`, take the text form, and the payment receipt's signed payload of `19-economic-governance.md` §19.15.5, whose payer signs `payer_did` and `payee` as UTF-8 bytes.
+**A preimage that takes an identifier as UTF-8 bytes takes the identifier's text form**, which `03-identity.md` §3.1 fixes. Every derivation the protocol performs consumes the identifier's 32 raw digest bytes instead: the routing derivations, the continuity fingerprint of §9.11, and a standing pair's `pair_digest` (`05-contexts.md` §5.16.6). The preimages that take it sit below in this section: `InnerEnvelope`, `BroadcastEnvelope`, `SenderKeyRequest`, `SenderKeyEpochAdvance`, `AccessKeyRequest`, `Attestation`, `KeyPackageAttestation`, `KeyDestructionAttestation`, `BlockNotification`, the governance-proposal id, `GovernanceProposal`, `SignedVote`, `ParticipationProfile`, `PushRegistration` and `PushDeregistration`. The two push preimages take their `registrant` field as the 56-byte `scp:` text form under §9.5.1's length-prefixed rule, so the field is `BE32(56)` followed by those 56 bytes. Four further preimages sit outside this section: the `"SCP-DID-AUTH-V1:"` challenge of `03-identity.md` §3.11.3, the challenge request and the challenge verification record of `07-trust-validation-and-capabilities.md` §7.3.4, whose `verifier` and `subject`, and the definer inside an identifier-scoped `capability_uri`, take the text form, and the payment receipt's signed payload of `19-economic-governance.md` §19.15.5, whose payer signs `payer_did` and `payee` as UTF-8 bytes.
 
 **InnerEnvelope** — domain: `"SCP-INNER-ENVELOPE-V1:"`
 
@@ -577,18 +577,18 @@ The outer envelope is unsigned — it contains only the routing pseudonym, recip
 
 | Order | Field | Encoding |
 |-------|-------|----------|
-| 1 | `context_id` | 4-byte BE length + UTF-8 bytes |
-| 2 | `sender_did` | 4-byte BE length + UTF-8 bytes |
-| 3 | `signing_key_id` | 4-byte BE length + UTF-8 bytes |
-| 4 | `sequence` | 8-byte BE u64 |
-| 5 | `key_epoch` | 8-byte BE u64 |
-| 6 | `timestamp` | 8-byte BE u64 |
-| 7 | `content_hash` | 32 bytes (SHA-256 of original plaintext) |
-| 8 | `provenance_hash` | 32 bytes, no length prefix (SHA-256 of serialized provenance); absent = the 32 bytes `SHA-256(0x00)` bare |
+| 1 | `version` | 2-byte BE u16 |
+| 2 | `context_id` | 4-byte BE length + UTF-8 bytes |
+| 3 | `author_did` | 4-byte BE length + UTF-8 bytes |
+| 4 | `signing_key_id` | 4-byte BE length + UTF-8 bytes; in the preimage only, never on the wire |
+| 5 | `sequence` | 8-byte BE u64 |
+| 6 | `key_epoch` | 8-byte BE u64 |
+| 7 | `timestamp` | 8-byte BE u64 |
+| 8 | `nonce` | 12 bytes raw |
+| 9 | `content_hash` | 32 bytes, `SHA-256(encrypted_content)`: the hash of the carried ciphertext and tag, never of the plaintext (ADR-038) |
+| 10 | `provenance_hash` | 32 bytes, no length prefix (SHA-256 of serialized provenance); absent = the 32 bytes `SHA-256(0x00)` bare |
 
-Note: the current implementation uses AEAD authentication only; the full signed structure above is the target format. The `BroadcastEnvelope` struct will be expanded to include all fields per #352.
-
-The AEAD nonce is intentionally excluded from the canonical hash. The AEAD authentication tag already authenticates the nonce as part of the encryption — including it in the signed hash would be redundant and would create a second binding that must be kept consistent without providing additional security.
+`signing_key_id` is `#active`. Under ADR-063 an identity has no agent key, so a verifier recomputes the preimage with `#active` alone (`05-contexts.md` §5.14.5). `content_hash` binds the signature to the content: a holder of the symmetric broadcast key who keeps every other field, the nonce included, and re-encrypts chosen plaintext produces an envelope the author's signature does not cover.
 
 A subscriber resolves the `#active` fragment under the arm §9.7.1's classification table selects for this separator, which is R8's content arm of §9.7.4.2, and verifies the signature against the key that arm selects.
 
@@ -783,53 +783,11 @@ Note: The actor's identity key in the role `signing_key_id` names signs, and the
 | 3 | `destroyed_at` | 8-byte BE u64 |
 | 4 | `key_state_head` | 32 bytes, no length prefix; First-seen is the sole acceptance condition against a key the state lists `Compromised` (§9.7.1) |
 | 5 | `method` | 1-byte U8 discriminator (0x00=SoftwareOnly, 0x01=HardwareBacked) |
-| 6 | `platform_attestation` | 4-byte BE length + raw platform bytes if present; absent = `00 00 00 20` followed by the 32 bytes `SHA-256(0x00)` |
+| 6 | `platform_attestation` | 4-byte BE length + raw platform bytes if present, where the raw platform bytes are `len(platform) ‖ platform ‖ attestation_data` (`platform` UTF-8 under a 4-byte BE length, `attestation_data` raw to the end); absent = `00 00 00 20` followed by the 32 bytes `SHA-256(0x00)` |
 
 Note: the preimage binds `key_state_head`, which is what makes this structure the log-anchored evidence class of §9.7.1 rather than the attestation class. A verifier that read an unsigned `key_state_head` would take the anchoring position from the signer, so the field is inside the signed preimage. §9.15 states the structure's field semantics and the limit the class carries for a key the state lists retired with a compromise position.
 
-**Ruling (2026-08-25): Alec cut the custody-violation record and `CounterAttestation` from the protocol.** `27-attestations.md` §27.1.3 states the ruling and lists every artifact that still specifies either record. The two preimage tables below, the `violation_reference` derivation between them, and the two domain-separator rows §9.18.2 registers describe what the `scp-protocol` crate still carries. A new implementation builds neither record, and the removal that carries out the ruling deletes these tables (`25-test-vectors.md` §25.25).
-
-**ScpCustodyViolationAttestation** — domain: `"SCP-CUSTODY-VIOLATION-V1:"`
-
-ADR-039, the shared human-agent identity model ADR-063 supersedes, defines a custody violation at enforcement-stack layer 4 as a permanent record that one verifier writes about a subject who never consented to it. A reader must be able to establish which verifier wrote a given record, and must be able to detect a record that any other party altered after that verifier signed it. Fields 1 through 7 below feed one P-256 ECDSA signature that carries both properties.
-
-| Order | Field | Encoding |
-|-------|-------|----------|
-| 1 | `subject_did` | 4-byte BE length + UTF-8 bytes |
-| 2 | `timestamp` | 8-byte BE u64 |
-| 3 | `violation_tag` | 1-byte U8 discriminator (`0x00` = `CategoryAViolation`, `0x01` = `AttestationMismatch`) |
-| 4 | `violation_field_1` | 4-byte BE length + bytes — `action` (UTF-8) when `violation_tag` is `0x00`, `claimed_custody` (UTF-8) when `violation_tag` is `0x01` |
-| 5 | `violation_field_2` | 4-byte BE length + bytes — `signer_key_id` (UTF-8, whichever verification method the shipped `SigningKeyId` type names) when `violation_tag` is `0x00`, `observed_behavior` (UTF-8) when `violation_tag` is `0x01` |
-| 6 | `violation_field_3` | 4-byte BE length + raw bytes — `signature_evidence` when `violation_tag` is `0x00`, `attestation_evidence` when `violation_tag` is `0x01` |
-| 7 | `verifier_did` | 4-byte BE length + UTF-8 bytes |
-
-Note: `verifier_signature` is one field this preimage omits, and it is the only such field, so a party who alters `subject_did`, `timestamp`, any component of `violation`, or `verifier_did` moves this hash away from whatever value a stored `verifier_signature` covers, and a verifier then rejects that altered record. `violation_tag` at position 3 separates both variants: without `violation_tag`, a `CategoryAViolation` whose three variable-length fields carry the same bytes as an `AttestationMismatch` hashes identically, so a verifier's signature over one variant transfers to another. A verifier resolves `verifier_did` to that identity's `#active` verification method and checks `verifier_signature` against `SHA-256("SCP-CUSTODY-VIOLATION-V1:" || fields)`. `verifier_signature` establishes who wrote a record. It does not establish that a recorded violation occurred, because that verifier alone chose what to write. A `CounterAttestation` carries this same 32-byte hash in its `violation_reference` field, specified below. **No test vector pins this preimage**: §25.25 records that Vectors 39 and 40 were deleted on 2026-09-10 rather than carried onto P-256, because the plan's §1 table marks both constructs CUT and Track U4 owns the teardown.
-
-**`signer_key_id` names a verification method the identity model superseded.** The shipped `SigningKeyId` type renders a second role beside `"#active"`, the shared agent key ADR-039 defined, and §9.7.4.2 gives a human identity no such key, because an agent holds its own key-event log and its own `#active`. Which key a `CategoryAViolation` names once the offending signature comes from a delegated agent identity is undecided, and this section decides nothing about it.
-
-**CounterAttestation** — domain: `"SCP-COUNTER-ATTESTATION-V1:"`
-
-| Order | Field | Encoding |
-|-------|-------|----------|
-| 1 | `subject_did` | 4-byte BE length + UTF-8 bytes |
-| 2 | `violation_reference` | 32 bytes (fixed-size, no length prefix) — derivation stated below |
-| 3 | `explanation` | 4-byte BE length + UTF-8 bytes |
-| 4 | `timestamp` | 8-byte BE u64 |
-
-**`violation_reference` derivation (normative).** `violation_reference` MUST equal a `ScpCustodyViolationAttestation` signing hash, defined immediately above, computed over whichever record this counter-claim contests: `SHA-256("SCP-CUSTODY-VIOLATION-V1:" || fields 1..7)`. Any other 32-byte value names no record.
-
-A verifier that holds both records MUST reject a counter-attestation when either check fails:
-
-1. `counter.violation_reference != SHA-256("SCP-CUSTODY-VIOLATION-V1:" || violation fields 1..7)`.
-2. `counter.subject_did != violation.subject_did`.
-
-Check 1 gives two independent verifiers one answer to "does this counter-claim answer this violation record", which a free-form identifier could not give. Check 2 stops one subject from contesting a record naming a different subject.
-
-This derivation omits a violation record's `verifier_signature`, and that omission is deliberate. A verifier who signs one record's identical facts under a rotated key produces that identical reference, so a counter-claim a subject already published keeps pointing at that record instead of becoming orphaned. Two verifiers who record different facts — different `timestamp`, different `action`, different evidence bytes — produce different references, because fields 1 through 7 cover every recorded fact. This specification rejected one alternative, hashing a serialized record that includes `verifier_signature`: such a value separates two records only when one verifier signs identical facts under two keys, which is one claim, not two, and it would require a third domain separator plus a record serialization §9.5.1 does not define.
-
-An author computes `violation_reference` from a violation record it holds. An author that holds no violation record has nothing to contest and MUST NOT publish a counter-attestation.
-
-Note: ADR-039 assigns a counter-attestation signature to `#active` rather than to the shared agent key it defined, so that publishing a counter-attestation demonstrates human involvement. A human identity carries no such agent key, because an agent is a separate delegated identity holding its own `#active` (§9.7.4.2), so a verifier reads that assignment as naming the subject identity's own `#active`. This preimage carries no `signing_key_id` field, because a party that names its own fragment inside a record it also signs can name one key while signing with another. A verifier instead resolves `#active` from the key state the subject's latest state-carrying key event carries (§9.7.4.2 R8) and checks `signature` against that key alone. A signature that a delegated agent identity produced then fails, which enforces ADR-039's assignment. A verifier that resolves a delegated agent identity's `#active` establishes agent authorization and establishes nothing about human involvement. **No test vector pins this preimage either**, for the reason §25.25 records.
+**Ruling (2026-08-25): Alec cut the custody-violation record and `CounterAttestation` from the protocol, and no implementation builds, signs or verifies either** (`27-attestations.md` §27.1.3).
 
 **NodeAddress.** A `NodeAddress` names where the members of a context reach its running context: an address record carries one as its route (`05-contexts.md` §5.16.5, "Address record"). It holds `url`, the canonical URL a member dials (§9.18.2 **Canonical node URL**), and `bridge`, which is present only for a node that peers reach through a bridge node (`10-infrastructure-and-self-hosting.md` §10.12.4). Without `bridge`, `url` is the node's own URL. With `bridge`, `url` is the URL of the bridge node that forwards session frames to the node, which the bridge node and every node behind it share. `bridge` holds two fields:
 - `bridge_target`, the 32-byte identity routing ID the node registered at that bridge node (`10-infrastructure-and-self-hosting.md` §10.12.4.1). It is a SHA-256 output over a preimage that starts with `scp:did:`, so it is never the sentinel `SHA-256(0x00)`;
@@ -1373,6 +1331,8 @@ On key rotation (§9.7.3, §9.12), it is the **attestation** that is re-issued u
 **"No boundary here" is a fact about the context, not a gap in the evidence.** This paragraph governs an MLS context; the broadcast arm above governs a broadcast context, and a member applies exactly one of the two. The boundary for key K in context C **exists iff C's Commit history records a retirement Commit from that identity for K**. A member reading C's Commit history, live or through a snapshot that carries that history, and finding no such Commit accepts K's content in C **on one further condition: C's Commit history records at least one Commit from that identity whose leaf attestation verified under K**. That condition is what makes the absence informative — a context that watched the identity sign under K would have watched it retire K, so the absence of a retirement Commit there says K was not retired. **A member that finds no such Commit reports `Invalid{NoBoundary}` for K in C** and accepts nothing under K there: C never saw K, so C's silence about K's retirement is silence about a key C knows nothing of, and reading it as acceptance would admit content signed under a key retired before the identity ever joined C. The same condition governs an abandoned identity's keys that the final state does not list `Current`. `Invalid{NoBoundary}` is also the outcome when **the member holds no Commit history covering the span it must judge**, so it can neither find a retirement Commit nor establish that none exists. Both are the fail-closed direction, because a member that accepted content over a span it cannot see, or under a key its context never watched sign, would accept everything an attacker signed after a boundary it never read.
 
 **Observation sets the boundary.** A member learns a key's boundary in a context only by merging that context's boundary Commit, and no other member's assertion sets or moves that boundary. A member that joined after the boundary Commit holds no boundary for that key, so the paragraph above makes it report `Invalid{NoBoundary}` for that key in that context. This rule covers content that reached the member under an epoch of its context's MLS group. How a member verifies content from before its join that a pre-join grant opens is `00-open-questions.md`, "Key boundaries for pre-join history".
+
+**Content outside the group.** A verifier holding a context's Commit history judges content outside the group under the identity's current `#active` key first; content that key does not verify is judged under each key the history shows the identity attesting a leaf under, with that key's boundary there, and content no such key verifies is `Invalid{NoBoundary}`. Content under a retired key that reached the party at or after the boundary is rejected; `ContentInvalidCause` has no value for it, because the rejection is about the signature and not about the context's evidence.
 
 **The relying party's obligation, stated over evidence it holds.** For a retired key, a relying party accepts a signature **iff** the content reached it under an epoch **before that context's boundary** for that key. One test decides it, and the test reads two inputs the party holds: the epoch the content came in under, and the boundary value. The epoch is the MLS epoch under which the party decrypted the content, with a valid `membership_tag` (§9.8.1 check 2). The boundary value is the one the party observed at the boundary Commit.
 
@@ -2993,7 +2953,7 @@ A software-only destruction claim therefore stays at Moderate confidence in the 
 
 **Ruling (2026-08-25): a hardware-backed declaration rates as software-only until a verified platform proof accompanies it.** Alec ruled that a hardware-backed declaration reads as software-backed unless a verified platform attestation proof accompanies it. §27.4.6 of the attestations spec quotes the statements he wrote and names the binary an agent posed to him; the sentence before this one states what those statements decided and is not his wording. Answering that binary is also what keeps the High-versus-Moderate split above: the arm he rejected removed the rating and left `method` describing a setup. The three levels above carry his answer: a record's `method` field is the publisher's declaration and is not the input to the rating, and a consumer reaches High confidence only through a verification of the `platform_attestation` the same record carries. A record declaring `.softwareOnly` needs no proof and rates as Moderate. §27.4.6 of the attestations spec (`.docs/specs/27-attestations.md`) states the clauses the ruling sets and gives the reasoning Alec used to reach it.
 
-No SCP implementation verifies a destruction `platform_attestation` today, and open questions OQ-2 and OQ-29 of the attestations spec own that procedure. The §9.5.2 preimage table above places `platform_attestation` inside the signed bytes, and the shipped signing payload leaves it outside, so a holder of a shipped record detaches the proof from the signature that binds `method`; contradiction C34 and open question OQ-8 of the attestations spec carry that divergence, and against a shipped record a verification of the proof establishes nothing about the declaration beside it. Every published `.hardwareBacked` record therefore rates as Moderate confidence today.
+No SCP implementation verifies a destruction `platform_attestation` today, and open questions OQ-2 and OQ-29 of the attestations spec own that procedure. The §9.5.2 preimage table above places `platform_attestation` inside the signed bytes, so a holder who detaches or replaces the proof invalidates the signature that binds `method`. Every published `.hardwareBacked` record still rates as Moderate confidence today, because no implementation verifies the proof.
 
 The protocol provides the strongest guarantees the hardware supports and is explicit about where those guarantees end. This is consistent with the honest limitations acknowledged in §5.11.
 
@@ -3426,8 +3386,6 @@ All domain separators are UTF-8 strings used as prefixes (or, where a row says s
 | `"SCP-EPOCH-ADVANCE-V1:"` | SenderKeyEpochAdvance signing | §9.5.2 |
 | `"SCP-KEY-REQUEST-V1:"` | SenderKeyRequest signing | §9.5.2 |
 | `"SCP-ATTESTATION-V1:"` | Attestation signing | §9.5.2 |
-| `"SCP-CUSTODY-VIOLATION-V1:"` | `ScpCustodyViolationAttestation` signing — ADR-039 layer-4 custody-violation record, signed by its detecting verifier | §9.5.2 |
-| `"SCP-COUNTER-ATTESTATION-V1:"` | `CounterAttestation` signing — a subject's counter-claim against a custody-violation record, signed by that subject's `#active` key | §9.5.2 |
 | `"SCP-KEYPACKAGE-ATTESTATION-V1:"` | KeyPackage attestation (ephemeral MLS leaf key ↔ identity binding) signing, by the identity's `#active`, or on a context leaf by its leaf operator's host key under `signing_key_id` `#host` (attestation class; a context leaf is checked as §9.7.1 "The context leaf" states) | §9.5.2, §9.7.1 |
 | `"SCP-KEY-PACKAGE-SET-V1:"` | Signature preimage of a device's KeyPackage set — `SHA-256("SCP-KEY-PACKAGE-SET-V1:" \|\| subject \|\| device \|\| BE64(sequence) \|\| packages)`, signed by the subject's `#active` under the attestation class (§9.7.1); the set travels in a frame of version `0x07` (§9.10.12) | §9.7.4 |
 | `"SCP-PARTICIPATION-V1:"` | ParticipationProfile signing | §9.5.2 |
