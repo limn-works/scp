@@ -16456,37 +16456,46 @@
       "status": "pending",
       "files": [
         "crates/scp-identity/src/network/mod.rs",
-        "crates/scp-identity/src/network/pointer.rs",
+        "crates/scp-protocol/src/node/pointer.rs",
         "crates/scp-protocol/src/node/accept.rs",
+        "crates/scp-protocol/src/node/list.rs",
+        "crates/scp-protocol/tests/release_pointer.rs",
+        "crates/scp-kel/src/constants.rs",
+        "crates/scp-identity/src/kel/error.rs",
         "crates/scp-client/src/node_list.rs",
         "crates/scp-client/src/client.rs",
+        "crates/scp-client/src/error.rs",
         "crates/scp-client-wasm/src/lib.rs",
         "crates/scp-client-wasm/src/socket.rs",
+        "crates/scp-client-wasm/src/error.rs",
+        "crates/scp-client-wasm/Cargo.toml",
         "bindings/typescript-wasm/",
         ".docs/standards/sdk-capability-matrix.json",
-        "crates/scp-identity/src/resolution.rs",
+        "scripts/check-sdk-coverage.py",
+        "crates/scp-identity/src/network/resolve.rs",
+        "crates/scp-testing/src/bin/release_pointer_gate.rs",
         "scripts/check-release-pointer.sh",
         "scripts/fixtures/release-pointer/",
         ".github/workflows/release.yml"
       ],
       "description": "`09-security-model.md` §9.6.4 and `03-identity.md` §3.10.10. `NODE_LIST_POINTER` admits absence: a build with no pointer fetches no list and holds none, and a release gate refuses an SDK release without a pointer or whose `bootstrap` differs from the genesis bootstrap set (ADR-072, founding the node-list context and changing its list, decisions 4 and 7). The `NodeNetwork::new` clause moved here word for word from SCP-368 criterion 2. This story also wires the browser reader through the four integration-checklist pieces: the reader's production constructor, the wasm exports, the TypeScript wrappers and the capability-matrix row. The pointer's value is SCP-413. File locations are indicators.",
       "acceptanceCriteria": [
-        "`NODE_LIST_POINTER` is an `Option<NodeListPointer>` declared once in Rust, and no bridge declares its own copy: a test and a `git grep` assertion.",
+        "`NODE_LIST_POINTER` is declared once in Rust, in `scp-protocol`, as an `Option` of the release pointer's literal form, and one function converts it to an `Option<NodeListPointer>` under `NodeListPointer`'s constructor; no bridge declares its own copy: a test and a `git grep` assertion.",
         "`NodeNetwork::new(storage, client)` is `pub` and takes no URL and no list",
-        "`NodeListPointer`'s constructor refuses a bootstrap URL whose host is not an address literal or is one that `check_global` refuses, and a set larger than `MAX_BOOTSTRAP_NODES`: a test per refusal (`09-security-model.md` §9.6.3, §9.6.4).",
+        "`NodeListPointer`'s constructor refuses an empty bootstrap set or one larger than `MAX_BOOTSTRAP_NODES`, URLs out of strictly ascending order, a URL longer than `MAX_NODE_URL_BYTES`, a bootstrap URL whose host is not an address literal or is one that `check_global` refuses, and a `min_list_sequence` of 0: a test per refusal (`09-security-model.md` §9.6.3, §9.6.4).",
         "With the pointer absent, the network fetches nothing, `node_list()` returns `None` across restarts, and the type offers no fetch or acceptance method: a test and a `compile_fail` doctest calling one.",
-        "A resolution of an identity the held record's `operator_set` lists also queries every bootstrap URL of the pointer and of the held record, and those nodes count toward no floor and no fallback set (`03-identity.md` §3.10.1): a test.",
-        "`scripts/check-release-pointer.sh` fails on a release build whose pointer is absent, or whose `bootstrap` does not equal the genesis bootstrap set that the record-1 fixture of the pointer's context carries (a URL missing, and a URL added, each proved by a fixture); the gate also fails on a bootstrap host that `check_global` refuses, proved by a fixture.",
-        "The browser reader's production constructor (integration checklist item 1, member-client branch): `NodeListReader` in `crates/scp-client/src/node_list.rs` gains a production constructor that reads `NODE_LIST_POINTER` and takes no pointer from its caller; with the pointer absent it builds the absent-pointer reader, which has no refresh method; `ScpClient` runs the reader's refresh at each launch and at least once per `SELF_OBSERVATION_INTERVAL` while the tab runs (`09-security-model.md` §9.6.3, \"The fetch\"): a test of each, and a `compile_fail` doctest that calls refresh on the absent-pointer reader.",
+        "A resolution of an identity the held record's `operator_set` lists also queries every bootstrap URL of the pointer, and those nodes count toward no floor and no fallback set (`03-identity.md` §3.10.2): a test.",
+        "`scripts/check-release-pointer.sh` fails on a release build whose pointer is absent, and on a pointer whose bootstrap host `check_global` refuses, each proved by a fixture.",
+        "The browser reader's production path (integration checklist item 1: the browser client has no Supervisor, so its path is `WasmScpClient::from_js` → `ScpClient::new` → the reader's production constructor): `NodeListReader` in `crates/scp-client/src/node_list.rs` gains a production constructor that reads `NODE_LIST_POINTER` and takes no pointer from its caller; with the pointer absent it builds the absent-pointer reader, which has no refresh method; `ScpClient` runs the reader's refresh at each launch and at least once per `SELF_OBSERVATION_INTERVAL` while the tab runs (`09-security-model.md` §9.6.3, \"The fetch\"): a test of each, and a `compile_fail` doctest that calls refresh on the absent-pointer reader.",
         "The wasm exports (integration checklist item 2): `crates/scp-client-wasm` exports the refresh, the read of the held list, `ScpClient::handle_node_frame` and `ScpClient::node_socket_ended`, together with the socket port the TypeScript side implements: a wasm-bindgen test calls each export.",
         "The TypeScript wrappers (integration checklist item 3): the browser entry point of `bindings/typescript-wasm` wraps each export of the wasm-exports criterion and implements the socket port over the browser `WebSocket`: a `bun test` per wrapper.",
-        "The capability-matrix row (integration checklist item 5): `.docs/standards/sdk-capability-matrix.json` gains a `BrowserParticipant` row for the node-list refresh and the read, with the `typescript-wasm` cell true and each other cell carrying its reason, and `scripts/check-sdk-coverage.py` passes. Checklist item 4 has no site here, because `pipeline_wiring.rs` asserts Supervisor and bridge-instance paths and the browser client has neither; the wasm-bindgen test of the wasm-exports criterion asserts the path instead.",
+        "The capability-matrix row (integration checklist item 5): `.docs/standards/sdk-capability-matrix.json` gains `BrowserParticipant` rows for the node-list refresh, the read, `handle_node_frame` and `node_socket_ended`, with the `typescript-wasm` cell true and each other cell carrying its reason, and `scripts/check-sdk-coverage.py` passes. Checklist item 4 has no site here, because `pipeline_wiring.rs` asserts Supervisor and bridge-instance paths and the browser client has neither; the wasm-bindgen test of the wasm-exports criterion asserts the path instead.",
         "No `unwrap()` or `expect()` in library code; CI-feature `cargo clippy` over the touched crates passes."
       ],
       "actionItems": [
-        "Declare `NODE_LIST_POINTER: Option<NodeListPointer>` once in Rust with no value, and give `NodeListPointer` a constructor that applies the bootstrap URL rules of `09-security-model.md` §9.6.3.",
+        "Declare `NODE_LIST_POINTER` once in Rust with no value, as an `Option` of the pointer's literal form with one conversion to `Option<NodeListPointer>`, and give `NodeListPointer` a constructor that applies the bootstrap URL rules of `09-security-model.md` §9.6.3.",
         "Make `NodeNetwork::new(storage, client)` the production constructor, with no fetch or acceptance method in the absent-pointer state.",
-        "Query the bootstrap URLs when resolving an operator of the held record (`03-identity.md` §3.10.1).",
+        "Query the pointer's bootstrap URLs when resolving an operator of the held record (`03-identity.md` §3.10.2).",
         "Write `scripts/check-release-pointer.sh` with its fixtures and call it from `.github/workflows/release.yml`.",
         "Wire the browser reader: production constructor, wasm exports, TypeScript wrappers, capability-matrix row."
       ],
@@ -16508,7 +16517,7 @@
         },
         {
           "file": ".docs/specs/03-identity.md",
-          "section": "### 3.10.1 Which Nodes a Resolution Queries"
+          "section": "### 3.10.2 Node-Based Resolution"
         },
         {
           "file": ".docs/adrs/ADR-072-node-list-founding.md",
@@ -16718,9 +16727,9 @@
       "severity": "critical",
       "status": "pending",
       "files": [
-        "crates/scp-identity/src/network/pointer.rs",
-        "crates/scp-identity/tests/fixtures/node_list_record_1.bin",
-        "crates/scp-identity/tests/pointer.rs",
+        "crates/scp-protocol/src/node/pointer.rs",
+        "crates/scp-protocol/tests/fixtures/node_list_record_1.bin",
+        "crates/scp-protocol/tests/release_pointer.rs",
         "scripts/check-release-pointer.sh",
         ".docs/runbooks/node-list-founding.md"
       ],
@@ -16729,6 +16738,7 @@
         "`NODE_LIST_POINTER` is `Some { genesis_hash, bootstrap, min_list_sequence: 1 }` with the ceremony's values.",
         "A fixture of record 1's bytes recomputes the pointer's `genesis_hash` from its `operator_set` and `rest_digest`, its `operator_set` lists exactly the founder identifiers the runbook records, and its `sequence` equals `min_list_sequence`: a test each.",
         "`scripts/check-release-pointer.sh` fails on a later change to `genesis_hash` that adds no re-founding entry to the runbook, proved by a fixture.",
+        "`scripts/check-release-pointer.sh` fails on a pointer whose `bootstrap` does not equal the genesis bootstrap set that the record-1 fixture carries (a URL missing, and a URL added, each proved by a fixture).",
         "The pull request body records that the founder compared the `genesis_hash` the founding device displayed with the constant."
       ],
       "actionItems": [
@@ -16771,6 +16781,7 @@
         "crates/scp-protocol/src/node/accept/tests.rs",
         "crates/scp-identity/src/network/mod.rs",
         "crates/scp-identity/src/network/tests.rs",
+        "crates/scp-identity/src/network/resolve.rs",
         "crates/scp-transport/src/native/node_client.rs",
         "crates/scp-client/src/node_list.rs",
         "crates/scp-client/tests/node_list_refresh.rs",
@@ -16781,7 +16792,7 @@
         "Step 2 approvals and host signatures, one test each: a record carrying fewer than `operator_threshold` valid `list_approval`s by distinct operators is refused; one whose approvals verify only under an `#active` key not `Current` at the reader's adopted state is refused; one whose approvals cover a different `sequence`, entries or bootstrap set is refused; and a record carrying valid approvals and fewer than `operator_threshold` valid `record_sig`s is refused.",
         "Step 3 URL rules, one test each: a record whose entry host is an address literal `check_global` refuses is refused, and so is one whose bootstrap URL's host is a name or an address literal `check_global` refuses, with `[64:ff9b::7f00:1]`, `[2002:7f00:1::1]` and `198.18.0.1` among the refused hosts; a record whose bootstrap set omits a URL of the pointer's bootstrap set is refused; and a record that drops a bootstrap URL the held record carries and the pointer lacks is accepted.",
         "A record at a high sequence whose only approval is under an `#active` key the operator later marks `Compromised` is dropped with its floor once the reader adopts the mark, and the reader adopts the highest record that passes: a test.",
-        "The fetch reads every bootstrap URL of the pointer, every bootstrap URL of the held record and every held entry (`09-security-model.md` §9.6.3, \"The fetch\"): a test with a bootstrap URL present only in the held record.",
+        "The fetch reads every bootstrap URL of the pointer, every bootstrap URL of the held record and every held entry (`09-security-model.md` §9.6.3, \"The fetch\"): a test with a bootstrap URL present only in the held record; and a resolution of an operator of the held record also queries every bootstrap URL of the held record (`03-identity.md` §3.10.2): a test.",
         "A `ws://` URL from the pointer's bootstrap set or from an accepted record is dialed without TLS, and a `ws://` URL from a record that failed acceptance is not (`09-security-model.md` §9.13): a test each.",
         "Node admission refuses a frame whose approvals fall below `operator_threshold`, through the one step-2 function: a node test.",
         "No `unwrap()` or `expect()` in library code; CI-feature `cargo clippy` over the touched crates passes."
