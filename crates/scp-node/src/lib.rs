@@ -247,6 +247,16 @@ pub enum PublicSurface {
     SelfHost,
 }
 
+/// What a background listener serves: a surface in plaintext, or the
+/// `--self-host` website surface over its own TLS (§10.12.11). The variants
+/// pair each TLS config with the one surface it may serve.
+enum BackgroundServe {
+    /// `surface` over plaintext HTTP.
+    Plain(PublicSurface),
+    /// [`PublicSurface::SelfHost`] over the website surface's TLS.
+    WebsiteTls(tls::WebsiteTls),
+}
+
 // ---------------------------------------------------------------------------
 // Error types
 // ---------------------------------------------------------------------------
@@ -918,46 +928,13 @@ impl<S: Storage> ApplicationNode<S> {
         bind_addr: Option<SocketAddr>,
         surface: PublicSurface,
     ) -> Result<SocketAddr, NodeError> {
-        self.serve_background_with_surface_tls(bind_addr, surface, None)
-            .await
-    }
-
-    /// Like [`serve_background_with_surface`](Self::serve_background_with_surface)
-    /// but optionally terminates TLS with a caller-supplied
-    /// `rustls::ServerConfig`.
-    ///
-    /// When `tls_config` is `Some`, the background listener speaks HTTPS/WSS
-    /// using [`tls::serve_tls`] (TLS 1.3, HTTP/1.1+HTTP/2 auto-detect, and
-    /// per-connection `ConnectInfo` for rate limiting). When `None`, it serves
-    /// plaintext HTTP exactly as
-    /// [`serve_background_with_surface`](Self::serve_background_with_surface).
-    ///
-    /// This is the seam the `--self-host` binary uses to serve a self-signed
-    /// certificate (the "be your own CA" no-DNS model, §10.12.11): the cert's
-    /// SANs depend on the node's external/LAN IP, which is only known after
-    /// `build()`, so the config is constructed at serve time and injected here
-    /// rather than baked into [`NodeState`](crate::http::NodeState)'s `tls_config` (which stays `None`
-    /// in no-domain mode). TLS is purely what is spoken on the bound TCP port;
-    /// the NAT/port-mapping behavior is unchanged.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`NodeError::Serve`] under the same conditions as
-    /// [`serve_background_with_surface`](Self::serve_background_with_surface).
-    pub async fn serve_background_with_surface_tls(
-        &self,
-        bind_addr: Option<SocketAddr>,
-        surface: PublicSurface,
-        tls_config: Option<Arc<rustls::ServerConfig>>,
-    ) -> Result<SocketAddr, NodeError> {
         self.claim_background_serve()?;
 
         let addr = background_bind_addr(bind_addr, self.state.http_bind_addr);
 
-        // Security: warn when binding a *plaintext* listener to a non-loopback
-        // address. When a TLS config is present (self-host self-signed cert),
-        // traffic is encrypted, so the "unencrypted" warning would be wrong.
-        if !addr.ip().is_loopback() && tls_config.is_none() {
+        // Security: warn when binding a plaintext listener to a non-loopback
+        // address.
+        if !addr.ip().is_loopback() {
             tracing::warn!(
                 bind_addr = %addr,
                 "serve_background binding to non-loopback address — \
@@ -980,33 +957,45 @@ impl<S: Storage> ApplicationNode<S> {
                     // Reset serving flag on bind failure.
                     self.serving.store(false, Ordering::SeqCst);
                 })?;
-        self.spawn_background_server(listener, local_addr, surface, tls_config)
+        self.spawn_background_server(listener, local_addr, BackgroundServe::Plain(surface))
             .await
     }
 
-    /// Serves the public surface in the background on a listener the caller
-    /// already bound, returning the listener's local address.
+    /// Serves the `--self-host` website surface ([`PublicSurface::SelfHost`])
+    /// in the background on a listener the caller already bound, returning
+    /// the listener's local address.
     ///
     /// [`crate::self_host::host_site_until`] binds its public listener before it
     /// builds the node, so a `port` of 0 resolves to the OS-assigned port that
     /// the node's configuration, NAT mapping, and ready signal all report.
     ///
+    /// With `website_tls`, the listener speaks HTTPS over the website
+    /// surface's own TLS config (the "be your own CA" no-DNS model,
+    /// §10.12.11): the cert's SANs depend on the node's external/LAN IP, which
+    /// is only known after `build()`, so the config is built at serve time.
+    /// Without it, the listener serves plaintext HTTP. The type pairs the
+    /// surface with its TLS: no call serves [`PublicSurface::Full`] over a
+    /// [`tls::WebsiteTls`].
+    ///
     /// # Errors
     ///
-    /// The same as [`Self::serve_background_with_surface_tls`], except that no
+    /// The same as [`Self::serve_background_with_surface`], except that no
     /// bind happens here.
-    pub(crate) async fn serve_background_on_listener(
+    pub(crate) async fn serve_self_host_on_listener(
         &self,
         listener: tokio::net::TcpListener,
-        surface: PublicSurface,
-        tls_config: Option<Arc<rustls::ServerConfig>>,
+        website_tls: Option<tls::WebsiteTls>,
     ) -> Result<SocketAddr, NodeError> {
         self.claim_background_serve()?;
         let local_addr = listener.local_addr().map_err(|e| {
             self.serving.store(false, Ordering::SeqCst);
             NodeError::Serve(format!("failed to get local address: {e}"))
         })?;
-        self.spawn_background_server(listener, local_addr, surface, tls_config)
+        let serve = website_tls.map_or(
+            BackgroundServe::Plain(PublicSurface::SelfHost),
+            BackgroundServe::WebsiteTls,
+        );
+        self.spawn_background_server(listener, local_addr, serve)
             .await
     }
 
@@ -1041,10 +1030,13 @@ impl<S: Storage> ApplicationNode<S> {
         &self,
         listener: tokio::net::TcpListener,
         local_addr: SocketAddr,
-        surface: PublicSurface,
-        tls_config: Option<Arc<rustls::ServerConfig>>,
+        serve: BackgroundServe,
     ) -> Result<SocketAddr, NodeError> {
         let shutdown_token = self.state.shutdown_token.clone();
+        let (surface, website_tls) = match serve {
+            BackgroundServe::Plain(surface) => (surface, None),
+            BackgroundServe::WebsiteTls(tls) => (PublicSurface::SelfHost, Some(tls)),
+        };
 
         // Build the merged router for the requested public surface.
         let merged = self.build_scp_router_with_surface(axum::Router::new(), surface);
@@ -1072,12 +1064,12 @@ impl<S: Storage> ApplicationNode<S> {
         let serving_flag = Arc::clone(&self.serving);
         let serving_addr_ref = Arc::clone(&self.serving_addr);
 
-        // Spawn the background server task. When a TLS config is supplied
-        // (self-host self-signed cert), terminate TLS via `tls::serve_tls`;
-        // otherwise serve plaintext HTTP. Both honor the graceful-shutdown
+        // Spawn the background server task. With the website surface's TLS
+        // (self-host self-signed cert), terminate TLS via
+        // `tls::serve_website_tls`; otherwise serve plaintext HTTP. Both honor the graceful-shutdown
         // token and clear the serving flag/address on exit.
         tokio::spawn(async move {
-            let scheme = if tls_config.is_some() {
+            let scheme = if website_tls.is_some() {
                 "HTTPS"
             } else {
                 "HTTP"
@@ -1088,8 +1080,8 @@ impl<S: Storage> ApplicationNode<S> {
                 "background HTTP server started"
             );
 
-            let result = if let Some(tls_cfg) = tls_config {
-                tls::serve_tls(listener, tls_cfg, merged, shutdown_token.clone())
+            let result = if let Some(tls) = website_tls {
+                tls::serve_website_tls(listener, tls, merged, shutdown_token.clone())
                     .await
                     .map_err(|e| match e {
                         NodeError::Serve(msg) => std::io::Error::other(msg),
@@ -3556,7 +3548,8 @@ pub(crate) async fn build_domain_inner<D: DidMethod + 'static, S: Storage + 'sta
     )
     .await?;
 
-    // Build the rustls ServerConfig from the provisioned certificate.
+    // Build the node listener's TLS config (TLS 1.3, X25519MLKEM768 only,
+    // spec section 9.13) from the provisioned certificate.
     // Uses the reloadable config so that ACME renewal can hot-swap certs
     // without restarting the server (spec section 18.6.3).
     let (tls_server_config, cert_resolver) =
@@ -3618,7 +3611,7 @@ pub(crate) async fn build_domain_inner<D: DidMethod + 'static, S: Storage + 'sta
             projection_rate_limit,
         ),
         projection_ucan_cache: std::sync::RwLock::new(projection::ProjectionUcanCache::new()),
-        tls_config: Some(Arc::new(tls_server_config)),
+        tls_config: Some(tls_server_config),
         cert_resolver: Some(cert_resolver),
         connection_tracker,
         subscription_registry,

@@ -352,7 +352,8 @@ async fn load_manual_certificate(
         certificate_chain_pem,
         private_key_pem,
     };
-    scp_node::tls::build_tls_server_config(&certificate).map_err(|e| unusable(e.to_string()))?;
+    scp_node::tls::build_reloadable_tls_config(&certificate)
+        .map_err(|e| unusable(e.to_string()))?;
     Ok(certificate)
 }
 

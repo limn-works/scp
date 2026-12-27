@@ -190,6 +190,12 @@ pub enum TlsMode {
     Plaintext,
     /// TLS is terminated upstream (a tunnel or reverse proxy). The node does no
     /// TLS provisioning of its own.
+    ///
+    /// A node whose TLS a tunnel or reverse proxy terminates takes no part in
+    /// the handshake and cannot refuse one, so the operator of that terminator
+    /// configures it to require X25519MLKEM768 (`09-security-model.md` §9.13).
+    /// A client that controls its own TLS stack still offers no other group,
+    /// so it completes no classical handshake with a terminator either.
     Terminated,
     /// Use a caller-supplied [`TlsProvider`] (the open capability slot).
     ///
