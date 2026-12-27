@@ -2347,6 +2347,64 @@ pub struct ContextParams {
     /// `interval_secs` must be at least 600; otherwise the create fails with
     /// `SCP-VALID-7000`.
     pub pseudonym_rotation: Option<PseudonymRotationPolicy>,
+    /// The genesis member `node_list` (spec 05 §5.12.3.5). `None` founds a
+    /// context whose member is `null`; a list that breaks a rule of spec 09
+    /// §9.6.3 "The record" fails the create with the rule's code,
+    /// `SCP-VALID-7160` to `SCP-VALID-7169`, before any key is generated.
+    #[uniffi(default = None)]
+    pub node_list: Option<NodeList>,
+}
+
+/// A node list: its entries and bootstrap URLs (spec 05 §5.12.3.5), each a
+/// node URL string, in ascending byte order.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NodeList {
+    /// The entries, 3 to 16 node URLs.
+    pub entries: Vec<String>,
+    /// The bootstrap URLs, 1 to 15 node URLs whose host is a global address
+    /// literal.
+    pub bootstrap: Vec<String>,
+}
+
+impl From<scp_ffi_common::context_params::NodeListInput> for NodeList {
+    fn from(list: scp_ffi_common::context_params::NodeListInput) -> Self {
+        Self {
+            entries: list.entries,
+            bootstrap: list.bootstrap,
+        }
+    }
+}
+
+impl From<NodeList> for scp_ffi_common::context_params::NodeListInput {
+    fn from(list: NodeList) -> Self {
+        Self {
+            entries: list.entries,
+            bootstrap: list.bootstrap,
+        }
+    }
+}
+
+/// What `context_node_list` reads (`.docs/standards/sdk-common.md` §A node
+/// list in the create params).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ContextNodeLists {
+    /// The genesis member `node_list` decoded from the context's `c`, or
+    /// `None` when it is `null`.
+    pub genesis: Option<NodeList>,
+    /// The governance state's `node_list`, the list in force, or `None`.
+    pub in_force: Option<NodeList>,
+    /// `params_hash`, SHA-256 of `c`, as lowercase hexadecimal.
+    pub params_hash: String,
+}
+
+impl From<scp_ffi_common::node_list::ContextNodeLists> for ContextNodeLists {
+    fn from(read: scp_ffi_common::node_list::ContextNodeLists) -> Self {
+        Self {
+            params_hash: read.params_hash_hex(),
+            genesis: read.genesis.map(NodeList::from),
+            in_force: read.in_force.map(NodeList::from),
+        }
+    }
 }
 
 /// A kind of outlet change (spec 05 §5.4).
@@ -7951,6 +8009,7 @@ fn bridge_params_to_core(
                 &params.outlet_registration_policy.to_wire(),
             ))
             .map_err(refused)?,
+        node_list: params.node_list.clone().map(Into::into),
         // Named so a new common field does not compile until this bridge
         // reads it.
         roles: Vec::new(),
@@ -14271,6 +14330,32 @@ impl Scp {
             return Vec::new();
         };
         manager.member_dids(&handle.context_id).await
+    }
+
+    /// Returns what the context committed of its genesis member `node_list`
+    /// (spec 05 §5.12.3.5), the governance state's `node_list` in force, and
+    /// `params_hash`, read through
+    /// [`read_context_node_lists`](scp_ffi_common::node_list::read_context_node_lists).
+    ///
+    /// # Errors
+    ///
+    /// `ScpError` for a handle of another instance, a bridge with no
+    /// supervisor or a suspended one, and the `ContextError` the read
+    /// returns: a context this instance does not serve is
+    /// `ContextError::ContextNotRegistered`.
+    pub async fn context_node_list(
+        &self,
+        handle: Arc<ContextHandle>,
+    ) -> Result<ContextNodeLists, ScpError> {
+        self.inner
+            .core
+            .check_handle(handle.instance_id())
+            .map_err(ScpError::from)?;
+        let supervisor = self.inner.context_manager_or_error()?;
+        scp_ffi_common::node_list::read_context_node_lists(supervisor, &handle.context_id)
+            .await
+            .map(ContextNodeLists::from)
+            .map_err(ScpError::from)
     }
 
     /// Per-instance equivalent of the free-function `context_member_role`.
@@ -20843,6 +20928,118 @@ mod tests {
             pseudonym_rotation: None,
             epoch_retention: 1,
             outlet_registration_policy: OutletRegistrationPolicy { rules: Vec::new() },
+            node_list: None,
+        }
+    }
+
+    /// A node list three entries and one bootstrap URL long.
+    #[cfg(feature = "testing")]
+    fn valid_node_list() -> NodeList {
+        NodeList {
+            entries: vec![
+                "wss://node00.example.com/scp/v1".to_owned(),
+                "wss://node01.example.com/scp/v1".to_owned(),
+                "wss://node02.example.com/scp/v1".to_owned(),
+            ],
+            bootstrap: vec!["ws://8.8.8.1/scp/v1".to_owned()],
+        }
+    }
+
+    /// A create that supplies `node_list` founds a context whose genesis
+    /// member, decoded from the stored `c`, and governance-state field hold
+    /// the list, and whose `params_hash` is SHA-256 of that `c`; a create
+    /// with no list holds `None` in both.
+    #[test]
+    #[cfg(feature = "testing")]
+    fn context_create_commits_a_supplied_node_list() {
+        use sha2::Digest as _;
+        let rt = runtime();
+        let scp = scp_test();
+        let identity = rt
+            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .expect("identity_create failed");
+        let supplied = valid_node_list();
+        let handle = rt
+            .block_on(scp.context_create(
+                Arc::clone(&identity),
+                ContextParams {
+                    node_list: Some(supplied.clone()),
+                    ..encrypted_join_test_params()
+                },
+            ))
+            .expect("a valid node list creates the context");
+        let read = rt
+            .block_on(scp.context_node_list(Arc::clone(&handle)))
+            .expect("the created context answers the read");
+        assert_eq!(read.genesis, Some(supplied.clone()));
+        assert_eq!(read.in_force, Some(supplied.clone()));
+        let sup = Arc::clone(scp.inner.context_manager_or_error().unwrap());
+        let genesis = rt
+            .block_on(sup.genesis_params(&handle.context_id))
+            .expect("the supervisor serves the created context");
+        assert_eq!(
+            read.params_hash,
+            hex::encode(sha2::Sha256::digest(genesis.c()))
+        );
+        let from_c = scp_core::context::GenesisParams::from_wire(genesis.c().to_vec()).unwrap();
+        assert_eq!(
+            from_c.params().node_list.as_ref().map(|l| NodeList::from(
+                scp_ffi_common::context_params::NodeListInput::from_list(l)
+            )),
+            Some(supplied)
+        );
+
+        let none = rt
+            .block_on(scp.context_create(Arc::clone(&identity), encrypted_join_test_params()))
+            .expect("a create with no node list creates the context");
+        let read = rt.block_on(scp.context_node_list(none)).unwrap();
+        assert!(read.genesis.is_none() && read.in_force.is_none());
+    }
+
+    /// A node list that breaks a rule of spec 09 §9.6.3 is refused with the
+    /// rule's code before the create attaches a supervisor, derives a
+    /// pseudonym or spawns an actor.
+    #[test]
+    #[cfg(feature = "testing")]
+    fn context_create_refuses_a_node_list_before_writing_state() {
+        let rt = runtime();
+        let scp = scp_test();
+        let identity = rt
+            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .expect("identity_create failed");
+        let had_supervisor = scp.inner.core.has_supervisor();
+        let mut two_entries = valid_node_list();
+        two_entries.entries.truncate(2);
+        let mut named_bootstrap = valid_node_list();
+        named_bootstrap.bootstrap = vec!["wss://boot.example.com/scp/v1".to_owned()];
+        for (list, code) in [
+            (two_entries, codes::VALID_7160),
+            (named_bootstrap, codes::VALID_7165),
+        ] {
+            let Err(err) = rt.block_on(scp.context_create(
+                Arc::clone(&identity),
+                ContextParams {
+                    node_list: Some(list),
+                    ..encrypted_join_test_params()
+                },
+            )) else {
+                panic!("the node list must be refused with {code}");
+            };
+            assert!(
+                matches!(err, ScpError::Validation { .. }) && err.code() == code,
+                "expected Validation {code}, got: {err:?}"
+            );
+        }
+        assert_eq!(
+            scp.inner.core.has_supervisor(),
+            had_supervisor,
+            "a refused node list attaches no supervisor"
+        );
+        if let Some(sup) = scp.inner.core.try_supervisor() {
+            assert!(
+                sup.actor_ids_for_test().is_empty(),
+                "a refused node list spawns no actor"
+            );
         }
     }
 
@@ -35571,6 +35768,7 @@ mod tests {
                 pseudonym_rotation: None,
                 epoch_retention: 1,
                 outlet_registration_policy: OutletRegistrationPolicy { rules: Vec::new() },
+                node_list: None,
             }
         }
 

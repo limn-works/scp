@@ -197,7 +197,8 @@ private fun extractScpCode(message: String): String =
 // ---------------------------------------------------------------------------
 
 private fun buildContextParams(
-    ceiling: List<String> = listOf("messages:read", "messages:write")
+    ceiling: List<String> = listOf("messages:read", "messages:write"),
+    nodeList: uniffi.scp.NodeList? = null
 ): uniffi.scp.ContextParams =
     uniffi.scp.ContextParams(
         mode = uniffi.scp.ContextMode.ENCRYPTED,
@@ -217,8 +218,64 @@ private fun buildContextParams(
         consequenceRulesJson = null,
         allowAutomaticAccessRevocation = false,
         capabilityRequirementsJson = null,
-        pseudonymRotation = null
+        pseudonymRotation = null,
+        nodeList = nodeList
     )
+
+/** The `nodeList` a node-list op carries (spec 05 §5.12.3.5). */
+private fun nodeListFromArgs(args: JsonObject): uniffi.scp.NodeList {
+    val list = args["nodeList"]?.jsonObject ?: buildJsonObject { }
+    fun urls(key: String): List<String> =
+        (list[key] as? kotlinx.serialization.json.JsonArray)?.map { it.jsonPrimitive.content } ?: emptyList()
+    return uniffi.scp.NodeList(entries = urls("entries"), bootstrap = urls("bootstrap"))
+}
+
+private fun listForm(list: uniffi.scp.NodeList?): JsonElement =
+    if (list == null) {
+        kotlinx.serialization.json.JsonNull
+    } else {
+        buildJsonObject {
+            put("entries", kotlinx.serialization.json.JsonArray(list.entries.map { JsonPrimitive(it) }))
+            put("bootstrap", kotlinx.serialization.json.JsonArray(list.bootstrap.map { JsonPrimitive(it) }))
+        }
+    }
+
+private suspend fun opContextCreateWithNodeList(args: JsonObject): JsonObject =
+    uniffi.scp.Scp.withStorage(uniffi.scp.StorageConfig.InMemory).use { scp ->
+        val identity = scp.identityCreate("in_memory", null)
+        val handle = scp.contextCreate(identity, buildContextParams(nodeList = nodeListFromArgs(args)))
+        val read = scp.contextNodeList(handle)
+        buildJsonObject {
+            put("genesis", listForm(read.genesis))
+            put("in_force", listForm(read.inForce))
+            put("params_hash", JsonPrimitive(read.paramsHash))
+        }
+    }
+
+private suspend fun opContextCreateNodeListRefused(args: JsonObject): JsonObject =
+    uniffi.scp.Scp.withStorage(uniffi.scp.StorageConfig.InMemory).use { scp ->
+        val identity = scp.identityCreate("in_memory", null)
+        val (type, code, message) =
+            try {
+                scp.contextCreate(identity, buildContextParams(nodeList = nodeListFromArgs(args)))
+                Triple("none", "NONE", "no error raised")
+            } catch (e: uniffi.scp.ScpException.Validation) {
+                Triple("Validation", e.code, e.msg)
+            } catch (e: Throwable) {
+                val text = e.message ?: e.toString()
+                Triple(e::class.simpleName ?: "Exception", extractScpCode(text), text)
+            }
+        buildJsonObject {
+            put(
+                "error",
+                buildJsonObject {
+                    put("type", JsonPrimitive(type))
+                    put("code", JsonPrimitive(code))
+                    put("message", JsonPrimitive(message))
+                }
+            )
+        }
+    }
 
 private fun ceilingFromArgs(
     args: JsonObject,
@@ -764,6 +821,8 @@ private suspend fun dispatch(req: RawRequest): String {
         val result = when (req.op) {
             "identity_create" -> opIdentityCreate(req.args)
             "context_create" -> opContextCreate(req.args)
+            "context_create_with_node_list" -> opContextCreateWithNodeList(req.args)
+            "context_create_node_list_refused" -> opContextCreateNodeListRefused(req.args)
             "invalid_capability_rejected" -> opInvalidCapability(req.args)
             "event_log_append" -> opEventLogAppend(req.args)
             "sign_message" -> opSignMessage(req.args)

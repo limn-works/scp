@@ -81,7 +81,7 @@ from scp_sdk.governance import (
 from scp_sdk.identity import Identity
 from scp_sdk.mcp import McpClient, McpServer
 from scp_sdk.server import Node, NodeStartConfig, Relay
-from scp_sdk.types import CustodyType, CustomRole, MemberRole
+from scp_sdk.types import ContextNodeLists, CustodyType, CustomRole, MemberRole, NodeList
 
 if TYPE_CHECKING:
     from scp_sdk.outlets import OutletDefinition, SagaResult, StreamingSagaHandle
@@ -681,14 +681,17 @@ def _requires_custody(
 def _encode_context_params(params: dict[str, Any], method: str) -> dict[str, Any]:
     """Return ``params`` with its typed members in the bridge's wire form.
 
-    ``outlet_registration_policy`` becomes its wire dict and
-    ``capability_requirements`` its JSON array; every other key stays as
-    written.
+    ``outlet_registration_policy`` becomes its wire dict,
+    ``capability_requirements`` its JSON array and a
+    :class:`~scp_sdk.types.NodeList` ``node_list`` its wire dict; every other
+    key stays as written.
 
     Raises:
-        ValidationError: ``SCP-VALID-7000`` when ``params`` is not a dict or
+        ValidationError: ``SCP-VALID-7000`` when ``params`` is not a dict,
             ``outlet_registration_policy`` is absent or not an
-            :class:`~scp_sdk.outlets.OutletRegistrationPolicy`;
+            :class:`~scp_sdk.outlets.OutletRegistrationPolicy`, or
+            ``node_list`` is neither ``None`` nor a
+            :class:`~scp_sdk.types.NodeList`;
             :data:`scp_sdk.trust.INVALID_REQUIREMENT_CODE` when
             ``capability_requirements`` is not a list of requirements.
     """
@@ -715,7 +718,20 @@ def _encode_context_params(params: dict[str, Any], method: str) -> dict[str, Any
                 requirements, f'{method} params["capability_requirements"]'
             ),
         }
+    node_list = params.get("node_list")
+    if node_list is not None:
+        if not isinstance(node_list, NodeList):
+            msg = f'{method} params["node_list"] must be None or a NodeList, got {node_list!r}'
+            raise ValidationError(msg, "SCP-VALID-7000")
+        params = {**params, "node_list": node_list.to_wire()}
     return params
+
+
+def _node_list_from_bridge(raw: Any) -> NodeList | None:
+    """Return the :class:`NodeList` a bridge ``PyNodeList`` carries, or ``None``."""
+    if raw is None:
+        return None
+    return NodeList(entries=list(raw.entries), bootstrap=list(raw.bootstrap))
 
 
 def _child_proposal_dict(proposal: ChildContextProposal) -> dict[str, Any]:
@@ -1604,6 +1620,14 @@ class SCP:
         ``OutletRegistrationPolicy(rules=[])`` for none. An absent or
         malformed value raises ``ValidationError`` with ``SCP-VALID-7000``.
 
+        ``params["node_list"]`` (spec 05 §5.12.3.5) is ``None`` (the default:
+        the genesis member is ``null``) or a :class:`~scp_sdk.types.NodeList`.
+        A list that breaks a rule of spec 09 §9.6.3 raises ``ValidationError``
+        with the rule's code, ``SCP-VALID-7160`` to ``SCP-VALID-7169``, before
+        any key is generated or any state is written. A create with a
+        ``template_id`` refuses a list, because every template fixes the
+        member to ``null``; a founder passes explicit params.
+
         ``params["capability_requirements"]`` is optional and defaults to no
         requirement. When present, it is a list of
         :class:`~scp_sdk.trust.SelfAttested` and
@@ -1885,6 +1909,27 @@ class SCP:
         """Delegate to ``_scp_core.SCP.context_member_dids``."""
         native_handle = _unwrap_handle(handle, Context, "context_member_dids", "handle")
         return await asyncio.to_thread(self._native.context_member_dids, native_handle)
+
+    async def context_node_list(self, handle: Context) -> ContextNodeLists:
+        """Return the node list the context committed and the list in force.
+
+        Reads the genesis member ``node_list`` decoded from the context's
+        ``c`` (spec 05 §5.12.3.5), the governance state's ``node_list``
+        (§5.13.3) and ``params_hash``.
+
+        Raises:
+            ContextError: the instance does not serve the context.
+        """
+        native_handle = _unwrap_handle(handle, Context, "context_node_list", "handle")
+        try:
+            raw = await asyncio.to_thread(self._native.context_node_list, native_handle)
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from exc
+        return ContextNodeLists(
+            genesis=_node_list_from_bridge(raw.genesis),
+            in_force=_node_list_from_bridge(raw.in_force),
+            params_hash=raw.params_hash,
+        )
 
     async def context_member_role(
         self, handle: Context, did: str

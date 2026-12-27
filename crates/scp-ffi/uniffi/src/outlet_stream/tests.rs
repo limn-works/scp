@@ -290,6 +290,7 @@ fn streaming_context_params(ceiling: &[&str]) -> crate::bridge::ContextParams {
         pseudonym_rotation: None,
         epoch_retention: 1,
         outlet_registration_policy: crate::bridge::OutletRegistrationPolicy { rules: Vec::new() },
+        node_list: None,
     }
 }
 

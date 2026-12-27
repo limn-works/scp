@@ -309,6 +309,18 @@ async function dispatch(req: BridgeRequest): Promise<OkResponse | ErrResponse> {
         };
       case "event_log_append":
         return { id: req.id, ok: true, result: await opEventLogAppend(req) };
+      case "context_create_with_node_list":
+        return {
+          id: req.id,
+          ok: true,
+          result: await opContextCreateWithNodeList(req),
+        };
+      case "context_create_node_list_refused":
+        return {
+          id: req.id,
+          ok: true,
+          result: await opContextCreateNodeListRefused(req),
+        };
       case "sign_message":
         return { id: req.id, ok: true, result: await opSignMessage(req) };
       case "outlet_register":
@@ -443,6 +455,68 @@ async function opContextCreate(
     context_id: handle.contextId,
     creator_did: identity.did,
     mode: String(params.mode),
+  };
+}
+
+// The params of the node-list ops: `opContextCreate`'s, plus the
+// `nodeList` the request carries (spec 05 §5.12.3.5).
+function nodeListParams(req: BridgeRequest): Record<string, unknown> {
+  return {
+    governance: { model: "single_admin" },
+    epochRetention: 8,
+    outletRegistrationPolicy: { rules: [] },
+    mode: "encrypted",
+    ceiling: PARITY_CEILING,
+    nodeList: req.args.nodeList,
+  };
+}
+
+type NapiNodeList = { entries: string[]; bootstrap: string[] };
+
+function listForm(raw: NapiNodeList | null | undefined): NapiNodeList | null {
+  if (raw === null || raw === undefined) return null;
+  return { entries: [...raw.entries], bootstrap: [...raw.bootstrap] };
+}
+
+async function opContextCreateWithNodeList(
+  req: BridgeRequest,
+): Promise<Record<string, unknown>> {
+  requireNapi(req.bridgeMode);
+  const scp = await newNapiScp();
+  const identity = await scp.identityCreate("in_memory");
+  const handle = await scp.contextCreate(
+    identity,
+    JSON.stringify(nodeListParams(req)),
+  );
+  const read = await scp.contextNodeList(handle);
+  return {
+    genesis: listForm(read.genesis),
+    in_force: listForm(read.inForce),
+    params_hash: read.paramsHash,
+  };
+}
+
+async function opContextCreateNodeListRefused(
+  req: BridgeRequest,
+): Promise<Record<string, unknown>> {
+  requireNapi(req.bridgeMode);
+  const scp = await newNapiScp();
+  const identity = await scp.identityCreate("in_memory");
+  try {
+    await scp.contextCreate(identity, JSON.stringify(nodeListParams(req)));
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    const codeMatch = message.match(/SCP-[A-Z]+-\d+/);
+    return {
+      error: {
+        type: err instanceof Error ? err.constructor.name : "unknown",
+        code: codeMatch ? codeMatch[0] : "UNKNOWN",
+        message,
+      },
+    };
+  }
+  return {
+    error: { type: "none", code: "NONE", message: "no error raised" },
   };
 }
 

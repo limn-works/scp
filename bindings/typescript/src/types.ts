@@ -219,6 +219,35 @@ export interface ContextParams {
    * with `SCP-VALID-7000`.
    */
   readonly pseudonymRotation?: PseudonymRotationPolicy | null;
+  /**
+   * The genesis member `node_list` (spec 05 §5.12.3.5). Omit or pass `null`
+   * for a context whose member is `null`. A list that breaks a rule of spec
+   * 09 §9.6.3 "The record" fails `contextCreate` with the rule's code,
+   * `SCP-VALID-7160` to `SCP-VALID-7169`, before any key is generated; a
+   * value of another shape fails it with `SCP-VALID-7000`.
+   */
+  readonly nodeList?: NodeList | null;
+}
+
+/**
+ * A node list: its entries and bootstrap URLs (spec 05 §5.12.3.5), each a
+ * node URL string, in ascending byte order.
+ */
+export interface NodeList {
+  /** The entries, 3 to 16 node URLs. */
+  readonly entries: readonly string[];
+  /** The bootstrap URLs, 1 to 15 node URLs whose host is a global address literal. */
+  readonly bootstrap: readonly string[];
+}
+
+/** What {@link SCP.contextNodeList} reads for one context. */
+export interface ContextNodeLists {
+  /** The genesis member `node_list` decoded from the context's `c`, or `null`. */
+  readonly genesis: NodeList | null;
+  /** The governance state's `node_list`, the list in force, or `null`. */
+  readonly inForce: NodeList | null;
+  /** `params_hash`, SHA-256 of `c`, as lowercase hexadecimal. */
+  readonly paramsHash: string;
 }
 
 /**

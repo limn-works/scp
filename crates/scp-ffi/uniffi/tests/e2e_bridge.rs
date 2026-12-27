@@ -78,6 +78,7 @@ fn full_capability_params() -> ContextParams {
         pseudonym_rotation: None,
         epoch_retention: 1,
         outlet_registration_policy: scp_ffi_uniffi::OutletRegistrationPolicy { rules: Vec::new() },
+        node_list: None,
     }
 }
 
@@ -105,6 +106,7 @@ fn default_encrypted_params() -> ContextParams {
         pseudonym_rotation: None,
         epoch_retention: 1,
         outlet_registration_policy: scp_ffi_uniffi::OutletRegistrationPolicy { rules: Vec::new() },
+        node_list: None,
     }
 }
 
@@ -1269,6 +1271,7 @@ async fn context_create_with_all_governance_models() {
         pseudonym_rotation: None,
         epoch_retention: 1,
         outlet_registration_policy: scp_ffi_uniffi::OutletRegistrationPolicy { rules: Vec::new() },
+        node_list: None,
     };
 
     for policy in [
@@ -1345,6 +1348,7 @@ async fn context_create_with_all_memory_scopes() {
             outlet_registration_policy: scp_ffi_uniffi::OutletRegistrationPolicy {
                 rules: Vec::new(),
             },
+            node_list: None,
         };
         let handle = scp.context_create(identity.clone(), params).await.unwrap();
         assert_eq!(handle.state().unwrap(), "active");

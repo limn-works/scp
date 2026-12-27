@@ -1826,6 +1826,22 @@ impl Scp {
         })
     }
 
+    /// The JS entry point of [`Self::run_context_node_list`].
+    #[napi(js_name = "contextNodeList")]
+    pub fn context_node_list<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, crate::context::NapiContextNodeLists>>
+    {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.run_context_node_list(&handle).await
+        })
+    }
+
     /// The JS entry point of [`Self::run_context_member_role`].
     #[napi(js_name = "contextMemberRole")]
     pub fn context_member_role<'env>(
@@ -4945,6 +4961,15 @@ impl Scp {
         handle: &NapiContextHandle,
     ) -> napi::Result<Vec<String>> {
         crate::context::context_member_dids_on(&self.inner, handle).await
+    }
+
+    /// Reads what the context committed of its genesis member `node_list`,
+    /// the governance state's `node_list` in force, and `params_hash`.
+    pub async fn run_context_node_list(
+        &self,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<crate::context::NapiContextNodeLists> {
+        crate::context::context_node_list_on(&self.inner, handle).await
     }
 
     /// Per-instance equivalent of the free-function `context_member_role`.

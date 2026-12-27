@@ -196,6 +196,44 @@ class CustomRole:
     name: str
 
 
+@dataclass(frozen=True)
+class NodeList:
+    """A node list: its entries and bootstrap URLs (spec 05 §5.12.3.5).
+
+    The value of the create params member ``node_list``. The bridge checks it
+    against spec 09 §9.6.3 "The record" before it reads any other member.
+
+    Attributes:
+        entries: 3 to 16 node URL strings, in ascending byte order.
+        bootstrap: 1 to 15 node URL strings whose host is a global address
+            literal, in ascending byte order.
+    """
+
+    entries: list[str]
+    bootstrap: list[str]
+
+    def to_wire(self) -> dict[str, list[str]]:
+        """Return the dict the bridge's ``node_list`` member takes."""
+        return {"entries": list(self.entries), "bootstrap": list(self.bootstrap)}
+
+
+@dataclass(frozen=True)
+class ContextNodeLists:
+    """What :meth:`scp_sdk.SCP.context_node_list` reads for one context.
+
+    Attributes:
+        genesis: The genesis member ``node_list`` decoded from the context's
+            ``c``, or ``None`` when it is ``null``.
+        in_force: The governance state's ``node_list``, the list in force,
+            or ``None``.
+        params_hash: ``params_hash``, SHA-256 of ``c``, as lowercase hex.
+    """
+
+    genesis: NodeList | None
+    in_force: NodeList | None
+    params_hash: str
+
+
 class MemberRole(enum.Enum):
     """A protocol-defined role a member holds within a context (spec section 5.5).
 
@@ -383,12 +421,14 @@ __all__ = [
     "Capability",
     "CeilingPolicy",
     "ContextMode",
+    "ContextNodeLists",
     "CustodyType",
     "CustomRole",
     "DiscoveryMethod",
     "MemberRole",
     "MemoryScope",
     "Message",
+    "NodeList",
     "PromotionPolicy",
     "Provenance",
     "ProvenanceQuality",

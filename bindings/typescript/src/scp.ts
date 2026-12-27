@@ -87,6 +87,7 @@ import type {
   ChildContextProposal,
   ChildProposalResponse,
   ConsequenceRule,
+  ContextNodeLists,
   ContextParams,
   CreateChallengeConfig,
   EventLogEntry,
@@ -94,6 +95,7 @@ import type {
   GradedChallenge,
   InviteMemberOutcome,
   MemberRole,
+  NodeList,
   OutletDefinition,
   ParticipationProfile,
   RequireParticipation,
@@ -2324,6 +2326,33 @@ export class SCP {
     } catch (err) {
       throw mapBridgeError(err);
     }
+  }
+
+  /**
+   * Returns what the context committed of its genesis member `node_list`
+   * (spec 05 §5.12.3.5), the governance state's `node_list` in force
+   * (§5.13.3), and `params_hash`.
+   *
+   * @throws ContextError when this instance does not serve the context.
+   */
+  async contextNodeList(context: Context): Promise<ContextNodeLists> {
+    const handle = contextHandle("contextNodeList", "context", context);
+    type Raw = {
+      readonly genesis?: NodeList | null;
+      readonly inForce?: NodeList | null;
+      readonly paramsHash: string;
+    };
+    let raw: Raw;
+    try {
+      raw = await (this.#native.contextNodeList as (h: unknown) => Promise<Raw>)(handle);
+    } catch (err) {
+      throw mapBridgeError(err);
+    }
+    return {
+      genesis: raw.genesis ?? null,
+      inForce: raw.inForce ?? null,
+      paramsHash: raw.paramsHash,
+    };
   }
 
   async contextMemberDids(context: Context): Promise<readonly string[]> {

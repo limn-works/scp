@@ -257,7 +257,8 @@ func toErrResponse(_ id: Int, _ error: Error) -> ErrResponse {
 }
 
 func buildContextParams(
-    ceiling: [String] = ["messages:read", "messages:write"]
+    ceiling: [String] = ["messages:read", "messages:write"],
+    nodeList: NodeList? = nil
 ) -> ContextParams {
     return ContextParams(
         mode: .encrypted,
@@ -277,8 +278,77 @@ func buildContextParams(
         consequenceRulesJson: nil,
         allowAutomaticAccessRevocation: false,
         capabilityRequirementsJson: nil,
-        pseudonymRotation: nil
+        pseudonymRotation: nil,
+        nodeList: nodeList
     )
+}
+
+/// The `nodeList` a node-list op carries (spec 05 §5.12.3.5).
+func nodeListFromArgs(_ args: [String: JSONValue]) -> NodeList {
+    let list = args["nodeList"]?.objectValue ?? [:]
+    func urls(_ key: String) -> [String] {
+        guard case let .array(arr)? = list[key] else { return [] }
+        return arr.compactMap { $0.stringValue }
+    }
+    return NodeList(entries: urls("entries"), bootstrap: urls("bootstrap"))
+}
+
+func listForm(_ list: NodeList?) -> JSONValue {
+    guard let list else { return .null }
+    return .object([
+        "entries": .array(list.entries.map { .string($0) }),
+        "bootstrap": .array(list.bootstrap.map { .string($0) })
+    ])
+}
+
+func opContextCreateWithNodeList(_ req: BridgeRequest) async throws -> [String: JSONValue] {
+    let scp = try Scp.withStorage(config: .inMemory)
+    let identity = try await scp.identityCreate(custody: "in_memory", testingSeed: nil)
+    let handle = try await scp.contextCreate(
+        identity: identity,
+        params: buildContextParams(nodeList: nodeListFromArgs(req.args))
+    )
+    let read = try await scp.contextNodeList(handle: handle)
+    return [
+        "genesis": listForm(read.genesis),
+        "in_force": listForm(read.inForce),
+        "params_hash": .string(read.paramsHash)
+    ]
+}
+
+func opContextCreateNodeListRefused(_ req: BridgeRequest) async throws -> [String: JSONValue] {
+    let scp = try Scp.withStorage(config: .inMemory)
+    let identity = try await scp.identityCreate(custody: "in_memory", testingSeed: nil)
+    do {
+        _ = try await scp.contextCreate(
+            identity: identity,
+            params: buildContextParams(nodeList: nodeListFromArgs(req.args))
+        )
+        return [
+            "error": .object([
+                "type": .string("none"),
+                "code": .string("NONE"),
+                "message": .string("no error raised")
+            ])
+        ]
+    } catch let ScpError.Validation(msg, code) {
+        return [
+            "error": .object([
+                "type": .string("Validation"),
+                "code": .string(code),
+                "message": .string(msg)
+            ])
+        ]
+    } catch {
+        let message = String(describing: error)
+        return [
+            "error": .object([
+                "type": .string(String(describing: type(of: error))),
+                "code": .string(extractScpCode(message)),
+                "message": .string(message)
+            ])
+        ]
+    }
 }
 
 func ceilingFromArgs(
@@ -858,6 +928,10 @@ func dispatch(_ req: BridgeRequest) async -> Any {
             result = try await opInvalidCapability(req)
         case "event_log_append":
             result = try await opEventLogAppend(req)
+        case "context_create_with_node_list":
+            result = try await opContextCreateWithNodeList(req)
+        case "context_create_node_list_refused":
+            result = try await opContextCreateNodeListRefused(req)
         case "sign_message":
             result = try await opSignMessage(req)
         case "outlet_register":

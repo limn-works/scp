@@ -313,6 +313,9 @@ const FFI_CONTEXT_PARAMS_SRC: &str =
     include_str!("../../../../crates/scp-ffi/common/src/context_params.rs");
 const FFI_CONTEXT_PARAMS_JSON_SRC: &str =
     include_str!("../../../../crates/scp-ffi/common/src/context_params_json.rs");
+// The read every bridge's `context_node_list` export calls (spec 05
+// §5.12.3.5, §5.13.3).
+const FFI_NODE_LIST_SRC: &str = include_str!("../../../../crates/scp-ffi/common/src/node_list.rs");
 const NAPI_SCP_SRC: &str = include_str!("../../../../crates/scp-ffi/napi/src/scp.rs");
 // Each bridge's `node_start` (construction.md §"Node start — `NodeStartConfig`"):
 // PyO3's and napi-rs's bodies live in `node_start_on` in their `server.rs`,
@@ -7532,6 +7535,106 @@ fn ffi_context_create_reads_capability_requirements() {
         ),
         "each bridge must pass its capability requirements to the common builder, \
          which must parse them"
+    );
+}
+
+/// Every bridge lowers its node-list member into the common context params,
+/// and the common builder checks it with `NodeList::new` before it reads any
+/// other member, so the list a caller supplies is the list the genesis
+/// commits (spec 05 §5.12.3.5) and a refused list leaves no state. PyO3
+/// builds the params before it registers any bridge state.
+#[test]
+fn ffi_context_create_reads_the_node_list() {
+    let build = extract_fn_body(FFI_CONTEXT_PARAMS_SRC, "build_context_params")
+        .expect("build_context_params exists");
+    let check = build
+        .find("NodeList::new(&list.entries, &list.bootstrap)")
+        .expect("build_context_params checks the node list with NodeList::new");
+    let first_other = build
+        .find("parse_choices(params)")
+        .expect("build_context_params reads the mode and policies");
+    assert!(
+        check < first_other,
+        "build_context_params must check the node list before any other member"
+    );
+    let create = extract_fn_body(PYO3_CONTEXT_SRC, "context_create").expect("PyO3 context_create");
+    let params_at = create
+        .find("build_core_context_params(")
+        .expect("PyO3 context_create builds the core params");
+    let registered = create
+        .find("crate::runtime::register_context(")
+        .expect("PyO3 context_create registers bridge state");
+    assert!(
+        params_at < registered,
+        "PyO3 context_create must build (and so check) the params before it registers state"
+    );
+    assert!(
+        build.contains("node_list,")
+            && fn_body_contains(
+                PYO3_CONTEXT_SRC,
+                "build_core_context_params",
+                "node_list: py_params.node_list.clone()"
+            )
+            && fn_body_contains(PYO3_CONTEXT_SRC, "from_py_dict", "node_list_from_py(dict)")
+            && fn_body_contains(
+                PYO3_CONTEXT_SRC,
+                "node_list_from_py",
+                "NodeListInput::from_json(&json, \"node_list\")"
+            )
+            && fn_body_contains(
+                FFI_CONTEXT_PARAMS_JSON_SRC,
+                "parse_context_params_value",
+                "NodeListInput::from_json(&params[\"nodeList\"], \"nodeList\")"
+            )
+            && fn_body_contains(
+                UNIFFI_BRIDGE_SRC,
+                "bridge_params_to_core",
+                "node_list: params.node_list.clone().map(Into::into)"
+            ),
+        "each bridge must pass its node list to the common builder, which must commit it"
+    );
+}
+
+/// Each bridge's `context_node_list` export reaches the shared read, which
+/// reads the genesis member from the stored `c` and the list in force from
+/// the current params through the supervisor's query dispatch.
+#[test]
+fn ffi_context_node_list_reaches_the_shared_read() {
+    const SHARED: &str = "scp_ffi_common::node_list::read_context_node_lists(";
+    assert!(
+        fn_body_contains(PYO3_CONTEXT_SRC, "context_node_list", SHARED)
+            && fn_body_contains(NAPI_SCP_SRC, "context_node_list", "run_context_node_list(")
+            && fn_body_contains(
+                NAPI_SCP_SRC,
+                "run_context_node_list",
+                "context_node_list_on("
+            )
+            && fn_body_contains(NAPI_CONTEXT_SRC, "context_node_list_on", SHARED)
+            && fn_body_contains(UNIFFI_BRIDGE_SRC, "context_node_list", SHARED),
+        "every bridge's context_node_list must reach read_context_node_lists"
+    );
+    assert!(
+        fn_body_contains(
+            FFI_NODE_LIST_SRC,
+            "read_context_node_lists",
+            "QueriesCommand::GenesisParams"
+        ) && fn_body_contains(
+            FFI_NODE_LIST_SRC,
+            "read_context_node_lists",
+            "QueriesCommand::ContextParams"
+        ) && fn_body_contains(FFI_NODE_LIST_SRC, "read_context_node_lists", ".params()")
+            && fn_body_contains(
+                FFI_NODE_LIST_SRC,
+                "read_context_node_lists",
+                "genesis.params_hash()"
+            )
+            && fn_body_contains(
+                FFI_NODE_LIST_SRC,
+                "read_context_node_lists",
+                "ContextError::ContextNotRegistered("
+            ),
+        "read_context_node_lists must read the genesis member, the list in force and \
+         params_hash from the context's actor, and refuse a context it does not serve"
     );
 }
 

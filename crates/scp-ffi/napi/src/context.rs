@@ -2345,6 +2345,68 @@ pub(crate) async fn context_member_dids_on(
         .map_err(|e| napi::Error::from_reason(e.to_string()))
 }
 
+/// A node list: its entries and bootstrap URLs (spec 05 §5.12.3.5). The
+/// TypeScript SDK's `NodeList`.
+#[napi(object)]
+pub struct NapiNodeList {
+    /// The entries, node URL strings in ascending byte order.
+    pub entries: Vec<String>,
+    /// The bootstrap URLs, node URL strings in ascending byte order.
+    pub bootstrap: Vec<String>,
+}
+
+impl From<scp_ffi_common::context_params::NodeListInput> for NapiNodeList {
+    fn from(list: scp_ffi_common::context_params::NodeListInput) -> Self {
+        Self {
+            entries: list.entries,
+            bootstrap: list.bootstrap,
+        }
+    }
+}
+
+/// What `contextNodeList` reads (`.docs/standards/sdk-common.md` §A node
+/// list in the create params).
+#[napi(object)]
+pub struct NapiContextNodeLists {
+    /// The genesis member `node_list` decoded from the context's `c`, or
+    /// `null` when it is `null`.
+    pub genesis: Option<NapiNodeList>,
+    /// The governance state's `node_list`, the list in force, or `null`.
+    pub in_force: Option<NapiNodeList>,
+    /// `params_hash`, SHA-256 of `c`, as lowercase hexadecimal.
+    pub params_hash: String,
+}
+
+impl From<scp_ffi_common::node_list::ContextNodeLists> for NapiContextNodeLists {
+    fn from(read: scp_ffi_common::node_list::ContextNodeLists) -> Self {
+        Self {
+            params_hash: read.params_hash_hex(),
+            genesis: read.genesis.map(NapiNodeList::from),
+            in_force: read.in_force.map(NapiNodeList::from),
+        }
+    }
+}
+
+/// Per-bridge-instance implementation of [`Scp::context_node_list`](crate::scp::Scp::context_node_list):
+/// the shared read
+/// [`read_context_node_lists`](scp_ffi_common::node_list::read_context_node_lists).
+///
+/// # Errors
+///
+/// The typed error of the `ContextError` the read returns: a context this
+/// instance does not serve is `ContextError::ContextNotRegistered`.
+pub(crate) async fn context_node_list_on(
+    bi: &NapiBridgeInstance,
+    handle: &NapiContextHandle,
+) -> napi::Result<NapiContextNodeLists> {
+    crate::napi_check_handle!(&bi.core, handle);
+    let supervisor = crate::runtime::supervisor(bi)?;
+    scp_ffi_common::node_list::read_context_node_lists(supervisor, &handle.context_id)
+        .await
+        .map(NapiContextNodeLists::from)
+        .map_err(|e| napi::Error::from(ScpNapiError::from(e)))
+}
+
 /// Per-bridge-instance implementation of [`Scp::context_member_role`](crate::scp::Scp::context_member_role).
 ///
 /// Routed through the ADR-049 query dispatch surface. Returns the role name
@@ -7917,6 +7979,144 @@ mod tests {
             role_state.member_has_capability(&handle.creator_did, &Capability::MessagesWrite),
             "the actor grants the creator the declared messages:write"
         );
+    }
+
+    /// The create params of every node-list test, with `nodeList` set to
+    /// `node_list`.
+    #[cfg(feature = "testing")]
+    fn node_list_params(node_list: &serde_json::Value) -> String {
+        serde_json::json!({
+            "memoryScope": "ephemeral",
+            "governance": {"model": "single_admin"},
+            "epochRetention": 8,
+            "outletRegistrationPolicy": {"rules": []},
+            "ceiling": ["messages:read"],
+            "nodeList": node_list,
+        })
+        .to_string()
+    }
+
+    /// A node list three entries and one bootstrap URL long.
+    #[cfg(feature = "testing")]
+    fn valid_node_list() -> scp_ffi_common::context_params::NodeListInput {
+        scp_ffi_common::context_params::NodeListInput {
+            entries: vec![
+                "wss://node00.example.com/scp/v1".to_owned(),
+                "wss://node01.example.com/scp/v1".to_owned(),
+                "wss://node02.example.com/scp/v1".to_owned(),
+            ],
+            bootstrap: vec!["ws://8.8.8.1/scp/v1".to_owned()],
+        }
+    }
+
+    /// The list a bridge read returned, in the common input form.
+    #[cfg(feature = "testing")]
+    fn read_back(list: &super::NapiNodeList) -> scp_ffi_common::context_params::NodeListInput {
+        scp_ffi_common::context_params::NodeListInput {
+            entries: list.entries.clone(),
+            bootstrap: list.bootstrap.clone(),
+        }
+    }
+
+    /// A create that supplies `nodeList` founds a context whose genesis
+    /// member, decoded from the stored `c`, and governance-state field hold
+    /// the list, and whose `params_hash` is SHA-256 of that `c`; a create
+    /// with `nodeList: null` holds `null` in both.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn context_create_commits_a_supplied_node_list() {
+        use sha2::Digest as _;
+        let scp = crate::scp::Scp::new_in_memory_for_test();
+        let bi = std::sync::Arc::clone(&scp.inner);
+        let owner = scp
+            .run_identity_create("in_memory".to_owned(), None)
+            .await
+            .expect("identity_create should succeed");
+        let supplied = valid_node_list();
+        let handle = super::context_create_on(&bi, &owner, node_list_params(&supplied.to_json()))
+            .await
+            .expect("a valid node list creates the context");
+        let read = super::context_node_list_on(&bi, &handle)
+            .await
+            .expect("the created context answers the read");
+        assert_eq!(read.genesis.as_ref().map(read_back), Some(supplied.clone()));
+        assert_eq!(
+            read.in_force.as_ref().map(read_back),
+            Some(supplied.clone())
+        );
+        let sup = std::sync::Arc::clone(crate::runtime::supervisor(&bi).unwrap());
+        let genesis = sup
+            .genesis_params(&handle.context_id)
+            .await
+            .expect("the supervisor serves the created context");
+        assert_eq!(
+            read.params_hash,
+            hex::encode(sha2::Sha256::digest(genesis.c()))
+        );
+        let from_c = scp_core::context::GenesisParams::from_wire(genesis.c().to_vec()).unwrap();
+        assert_eq!(
+            from_c
+                .params()
+                .node_list
+                .as_ref()
+                .map(scp_ffi_common::context_params::NodeListInput::from_list),
+            Some(supplied)
+        );
+
+        let none =
+            super::context_create_on(&bi, &owner, node_list_params(&serde_json::Value::Null))
+                .await
+                .expect("a create with no node list creates the context");
+        let read = super::context_node_list_on(&bi, &none).await.unwrap();
+        assert!(read.genesis.is_none() && read.in_force.is_none());
+    }
+
+    /// A node list that breaks a rule of spec 09 §9.6.3 is refused with the
+    /// rule's code before the create attaches a supervisor or spawns an
+    /// actor; a value of another shape is refused with `SCP-VALID-7000`.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn context_create_refuses_a_node_list_before_writing_state() {
+        let scp = crate::scp::Scp::new_in_memory_for_test();
+        let bi = std::sync::Arc::clone(&scp.inner);
+        let owner = scp
+            .run_identity_create("in_memory".to_owned(), None)
+            .await
+            .expect("identity_create should succeed");
+        let had_supervisor = bi.core.has_supervisor();
+        let mut two_entries = valid_node_list();
+        two_entries.entries.truncate(2);
+        let mut named_bootstrap = valid_node_list();
+        named_bootstrap.bootstrap = vec!["wss://boot.example.com/scp/v1".to_owned()];
+        for (list, code) in [
+            (two_entries.to_json(), codes::VALID_7160),
+            (named_bootstrap.to_json(), codes::VALID_7165),
+            (
+                serde_json::json!(["wss://node00.example.com/scp/v1"]),
+                codes::VALID_7000,
+            ),
+        ] {
+            let err = super::context_create_on(&bi, &owner, node_list_params(&list))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{list}: the node list must be refused"));
+            assert!(
+                err.reason.starts_with(&format!("[{code}] ")),
+                "{list}: expected {code}, got: {}",
+                err.reason
+            );
+        }
+        assert_eq!(
+            bi.core.has_supervisor(),
+            had_supervisor,
+            "a refused node list attaches no supervisor"
+        );
+        if let Ok(sup) = crate::runtime::supervisor(&bi) {
+            assert!(
+                sup.actor_ids_for_test().is_empty(),
+                "a refused node list spawns no actor"
+            );
+        }
     }
 
     // -------------------------------------------------------------------

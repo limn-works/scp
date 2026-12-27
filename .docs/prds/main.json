@@ -16823,7 +16823,7 @@
       "gate": "gate-kel",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-ffi/common/src/context_params.rs",
         "crates/scp-ffi/common/src/context_params_json.rs",
@@ -16831,7 +16831,7 @@
         "crates/scp-ffi/common/src/error_codes.rs",
         "crates/scp-ffi/common/src/lib.rs",
         "crates/scp-ffi/src/context.rs",
-        "crates/scp-ffi/src/scp.rs",
+        "scripts/bridge-aliases.json",
         "crates/scp-ffi/napi/src/context.rs",
         "crates/scp-ffi/napi/src/scp.rs",
         "crates/scp-ffi/uniffi/src/bridge.rs",
@@ -16847,7 +16847,8 @@
         "bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/",
         "bindings/kotlin/scp-kt/src/test/kotlin/works/limn/scp/ContextNodeListFfiTest.kt",
         ".docs/standards/sdk-capability-matrix.json",
-        ".docs/standards/sdk-common.md"
+        ".docs/standards/sdk-common.md",
+        "bindings/swift/Sources/SCP/Internal/ScpBindings.swift"
       ],
       "description": "`05-contexts.md` §5.12.3.5 (the `node_list` member) and §5.13.3; `09-security-model.md` §9.6.3 \"The record\"; `.docs/standards/sdk-common.md` §A node list in the create params; ADR-072, founding the node-list context and changing its list, decision 2. The founding runbook (`.docs/runbooks/node-list-founding.md`, step 3) has the founder build a genesis whose `ContextParams` member `node_list` holds the entries and bootstrap URLs with a computer SDK build. After SCP-410 no creation path an SDK reaches takes a list: `build_context_params` passes `node_list: None`. This story adds the member to every SDK's create params, carries it to the genesis, and adds the read that shows what the context committed. The founder uses `context_create` (`contextCreate` in TypeScript, Swift and Kotlin) with explicit params and no `template_id`. The browser client founds no context (ADR-057, as ADR-071 amends it), so its `createContext` takes no `ContextParams` and gains no member. `SetNodeList`, which changes the governance-state field, is SCP-411. File locations and test names are indicators.",
       "acceptanceCriteria": [

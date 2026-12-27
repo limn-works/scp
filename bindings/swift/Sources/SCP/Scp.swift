@@ -572,6 +572,15 @@ public extension SCP {
         await inner.contextMemberRole(handle: handle, did: did)
     }
 
+    /// Forwards to ``Scp/contextNodeList`` on ``inner``: the genesis member
+    /// `node_list` the context committed (spec 05 §5.12.3.5), the governance
+    /// state's `node_list` in force (§5.13.3), and `params_hash`.
+    ///
+    /// - Throws: ``ScpError`` when this instance does not serve the context.
+    func contextNodeList(handle: ContextHandle) async throws -> ContextNodeLists {
+        try await inner.contextNodeList(handle: handle)
+    }
+
     /// Forwards to ``Scp/contextSend`` on ``inner``.
     func contextSend(handle: ContextHandle, identity: Identity, payload: Data, spendingUcanJwt: String?) async throws {
         try await inner.contextSend(handle: handle, identity: identity, payload: payload, spendingUcanJwt: spendingUcanJwt)

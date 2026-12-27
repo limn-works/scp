@@ -230,6 +230,11 @@ pub mod context_params;
 #[cfg(feature = "resolvers")]
 pub mod context_params_json;
 
+// The read every bridge's `context_node_list` export calls (spec 05
+// §5.12.3.5, §5.13.3).
+#[cfg(feature = "resolvers")]
+pub mod node_list;
+
 // The JSON input of a governance proposal, parsed once for every bridge,
 // with the one error code each refusal carries.
 #[cfg(feature = "resolvers")]

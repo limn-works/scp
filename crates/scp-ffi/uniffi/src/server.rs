@@ -1736,6 +1736,7 @@ mod tests {
             outlet_registration_policy: crate::bridge::OutletRegistrationPolicy {
                 rules: Vec::new(),
             },
+            node_list: None,
         };
         rt().block_on(scp.context_create(Arc::clone(&identity), params))
             .expect("context_create must succeed");
