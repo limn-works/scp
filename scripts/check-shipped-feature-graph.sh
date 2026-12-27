@@ -696,7 +696,6 @@ Dockerfile	apt-get install -y --no-install-recommends ca-certificates libssl3
 .github/workflows/release.yml	cd xcframework-signed
 .github/workflows/release.yml	cd ..
 .github/workflows/release.yml	cd release-artifacts
-.github/workflows/build-matrix.yml	docker pull "$IMAGE"
 .github/workflows/build-matrix.yml	docker run --rm -v "$GITHUB_WORKSPACE:/io" -w /io/bindings/python -v "$sysroot:/opt/rust:ro" -v "$maturin:/usr/local/bin/maturin:ro" -v "$CARGO_HOME_ON_RUNNER/registry:/root/.cargo/registry:ro" -v "$CARGO_HOME_ON_RUNNER/git:/root/.cargo/git:ro" --env-file "$RUNNER_TEMP/cargo.env" -e IN_CONTAINER "$IMAGE" bash -euo pipefail -c "$IN_CONTAINER"
 .github/workflows/build-matrix.yml	docker run --rm -v "$GITHUB_WORKSPACE:/io:ro" -w /io/bindings/python -e IN_CONTAINER "$IMAGE" bash -euo pipefail -c "$IN_CONTAINER"
 .github/workflows/build-matrix.yml	maturin sdist --out dist

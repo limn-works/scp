@@ -2120,6 +2120,7 @@ PUSH_ACTIONS = (
     "./.github/actions/android-sdk",
     "./.github/actions/toolcache-setup",
     "./.github/actions/pinned-tool",
+    "./.github/actions/pull-image",
 )
 # Programs a push step may run with any arguments: shell builtins, and utilities that
 # read, hash, print, copy or delete files or install packages. None of them runs a
