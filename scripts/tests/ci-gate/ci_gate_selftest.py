@@ -1018,6 +1018,7 @@ NOT_ON_PUSH_FILTER_JOBS = (
     "toolchain-wiring-cases",
     "typescript-check",
     "typescript-wasm-check",
+    "uniffi-cdylib-android",
     "vendored-openssl-scope",
     "wasm-protocol",
     "wasm-test",
@@ -1082,6 +1083,7 @@ RUST_ONLY_RUNS = {
     "swift-lint": False,
     "typescript-check": True,
     "typescript-wasm-check": False,
+    "uniffi-cdylib-android": False,
     "uniffi-cdylib-linux": True,
     "xcframework": True,
 } | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys(NATIVE_C_JOBS, False) | dict.fromkeys(
@@ -8437,7 +8439,46 @@ def step_paths(step: dict) -> list[str]:
     return str((step.get("with") or {}).get("path") or "").split()
 
 
+# Producers that build on every run and restore no earlier artifact, so no key of theirs
+# can omit an input. check_always_building_producers fails one that gains an
+# `actions/cache` step, which must then leave this set and satisfy artifact_cache_key_gaps.
+ALWAYS_BUILDING_PRODUCERS = frozenset({"scaffold-typescript-web-check", "uniffi-cdylib-android"})
+
+
 def bridge_producers(doc: dict) -> list[str]:
+    """Return every ci.yml job outside ALWAYS_BUILDING_PRODUCERS that uploads an artifact another job downloads."""
+    return [job_id for job_id in artifact_producers(doc) if job_id not in ALWAYS_BUILDING_PRODUCERS]
+
+
+def always_building_producer_gaps(doc: dict) -> list[str]:
+    """Name each ALWAYS_BUILDING_PRODUCERS job that uploads nothing a job downloads or restores a cache."""
+    producers = artifact_producers(doc)
+    gaps = [
+        f"{job_id}: uploads no artifact another job downloads"
+        for job_id in sorted(ALWAYS_BUILDING_PRODUCERS)
+        if job_id not in producers
+    ]
+    return gaps + [
+        f"{job_id}: step {index} uses {step['uses']}"
+        for job_id in sorted(ALWAYS_BUILDING_PRODUCERS & set(producers))
+        for index, step in enumerate(doc["jobs"][job_id]["steps"])
+        if str(step.get("uses") or "").startswith("actions/cache")
+    ]
+
+
+def check_always_building_producers(doc: dict) -> None:
+    gaps = always_building_producer_gaps(doc)
+    check("every ALWAYS_BUILDING_PRODUCERS job uploads an artifact and restores none", not gaps, f"{gaps}")
+    mutant = copy.deepcopy(doc)
+    mutant["jobs"]["uniffi-cdylib-android"]["steps"].insert(0, {"uses": "actions/cache/restore@0"})
+    check(
+        "an ALWAYS_BUILDING_PRODUCERS job that restores a cache is reported",
+        always_building_producer_gaps(mutant)
+        == gaps + ["uniffi-cdylib-android: step 0 uses actions/cache/restore@0"],
+    )
+
+
+def artifact_producers(doc: dict) -> list[str]:
     """Return every ci.yml job that uploads an artifact another job downloads."""
     return sorted(
         job_id
@@ -8453,8 +8494,8 @@ def bridge_producers(doc: dict) -> list[str]:
 def artifact_cache_key_gaps(doc: dict) -> list[str]:
     """Return one line per input a bridge producer's artifact cache key omits.
 
-    CRITERION: every ci.yml job that uploads an artifact another ci.yml job downloads
-    restores that artifact with `actions/cache/restore` under a key that names the
+    CRITERION: every ci.yml job that uploads an artifact another ci.yml job downloads,
+    other than an ALWAYS_BUILDING_PRODUCERS job, restores that artifact with `actions/cache/restore` under a key that names the
     version literal, each file pattern in ARTIFACT_KEY_FILE_INPUTS and the job's
     entries in ARTIFACT_KEY_JOB_FILE_INPUTS inside a `hashFiles` call, and each context in ARTIFACT_KEY_EXPRESSION_INPUTS; computes the
     digest that key reads in a step before the restore that hashes the job's own
@@ -8583,6 +8624,7 @@ def check_artifact_cache_keys(doc: dict) -> None:
         f"{gaps}; a key missing an input restores a stale artifact after that input "
         f"changes",
     )
+    check_always_building_producers(doc)
     producers = bridge_producers(doc)
     check(
         "ci.yml: the artifact cache check reads all five bridge producers",
@@ -8951,6 +8993,13 @@ MULTI_PATH_PRODUCERS = (
         False,
     ),
     ("uniffi-cdylib-linux", "uniffi-kotlin-linux", "uniffi-kotlin-build-start", (), True),
+    (
+        "uniffi-cdylib-android",
+        "uniffi-kotlin-android",
+        "uniffi-kotlin-android-build-start",
+        (),
+        True,
+    ),
 )
 # Uploaded paths that name a file rather than a directory.
 UPLOADED_FILE_SUFFIXES = (".swift", ".so", ".kt")
@@ -9118,6 +9167,15 @@ def check_multi_path_outputs_are_verified(
             run_with(None, path) != 0,
             f"the verify step before the upload passes over a stale {path}",
         )
+    if rejects_empty:
+        for path in paths:
+            check(
+                f"{job_id}: a zero-byte {path} written by the build fails the producer",
+                run_with(None, None, empty=path) != 0,
+                f"the verify step before the upload passes over an empty {path}",
+            )
+    if job_id in ALWAYS_BUILDING_PRODUCERS:
+        return
     check(
         f"{job_id}: on a cache hit the verify step passes when the restore wrote "
         "every output",
@@ -9133,11 +9191,6 @@ def check_multi_path_outputs_are_verified(
         )
     if rejects_empty:
         for path in paths:
-            check(
-                f"{job_id}: a zero-byte {path} written by the build fails the producer",
-                run_with(None, None, empty=path) != 0,
-                f"the verify step before the upload passes over an empty {path}",
-            )
             check(
                 f"{job_id}: on a cache hit a zero-byte {path} fails the producer",
                 run_with(None, None, hit=True, empty=path) != 0,

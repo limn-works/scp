@@ -427,7 +427,7 @@ jobs:
       - uses: ./.github/actions/android-sdk
         with:
           packages: ndk;27.3.13750724
-      # The same linker and C toolchain variables kotlin-android-instrumented writes, before
+      # The same linker and C toolchain variables uniffi-cdylib-android writes, before
       # rust-cache, which hashes every CARGO* variable into the key.
       - name: Point cargo at the NDK linker
         run: |
@@ -453,11 +453,11 @@ jobs:
             tools/uniffi-bindgen -> target
       - if: steps.cache.outputs.cache-hit != 'true'
         uses: ./.github/actions/cargo-fetch
-      # kotlin-android-instrumented.
+      # uniffi-cdylib-android.
       - name: Build the UniFFI cdylib for the emulator
         if: steps.cache.outputs.cache-hit != 'true'
         run: cargo build -p scp-ffi-uniffi --features testing,scp-platform/vendored-openssl --target x86_64-linux-android
-      # kotlin-android-instrumented's bindings step, word for word: it builds the tool
+      # uniffi-cdylib-android's bindings step, word for word: it builds the tool
       # into tools/uniffi-bindgen/target, and generating from the library just built is
       # the only way to run that build through the script the reader runs.
       - name: Build uniffi-bindgen and generate the Kotlin bindings
