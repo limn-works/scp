@@ -1594,7 +1594,7 @@ pub async fn execute_change_role(
 /// [`ContextError::LimitExceeded`] at the bound,
 /// [`ContextError::InvalidState`] for unregistrable terms or a registered
 /// `outlet_id`, and otherwise [`ContextError::OutletRegistrationUnavailable`].
-pub fn execute_register_outlet(
+fn execute_register_outlet(
     cell: &scp_runtime_core::context::actor::class_s::ClassSCell,
     registration: &OutletRegistrationTerms,
 ) -> Result<(), ContextError> {

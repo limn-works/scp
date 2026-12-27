@@ -1389,14 +1389,16 @@ mod tests {
         });
     }
 
-    /// `ucan_mint`, `ucan_delegate` and `ucan_revoke` refuse a context the
-    /// supervisor serves as `Active` when this bridge holds no `FfiBridgeState`
-    /// for it, the state an import or a restore leaves on this bridge, with
-    /// `ContextError` `SCP-CTX-2001`. That state holds the revocation list
-    /// `ucan_validate` reads, and `ucan_revoke` runs this check before its
-    /// `SCP-PERM-3031` refusal.
+    /// `ucan_mint` and `ucan_delegate` refuse a context the supervisor serves
+    /// as `Active` when this bridge holds no `FfiBridgeState` for it, the state
+    /// an import or a restore leaves on this bridge, with `ContextError`
+    /// `SCP-CTX-2001`; that state holds the revocation list `ucan_validate`
+    /// reads. `ucan_revoke` reads no bridge state and refuses the same context
+    /// with `UcanError` `SCP-PERM-3031`, the code the napi and `UniFFI` bridges
+    /// return for the same input.
     #[test]
-    fn ucan_mint_delegate_and_revoke_refuse_a_context_this_bridge_holds_no_state_for() {
+    fn a_context_this_bridge_holds_no_state_for_refuses_mint_and_delegate_and_revoke_reaches_perm_3031()
+     {
         pyo3::Python::with_gil(|py| {
             let creator = "did:dht:z6MkUcanNoBridgeState";
             crate::init_runtime().ok();
@@ -1419,7 +1421,7 @@ mod tests {
                 "the fixture must leave the actor Active, so only the state check refuses"
             );
 
-            let refusals: [(&str, PyResult<()>); 3] = [
+            let refusals: [(&str, PyResult<()>); 2] = [
                 (
                     "mint",
                     scp.ucan_mint(
@@ -1443,10 +1445,6 @@ mod tests {
                     )
                     .map(drop),
                 ),
-                (
-                    "revoke",
-                    scp.ucan_revoke(py, &ctx_id, "aaa.bbb.ccc", creator),
-                ),
             ];
             for (entry_point, result) in refusals {
                 let message = format!(
@@ -1459,6 +1457,17 @@ mod tests {
                     "{entry_point} must refuse at the bridge-state check: {message}"
                 );
             }
+
+            let err = scp
+                .ucan_revoke(py, &ctx_id, "aaa.bbb.ccc", creator)
+                .expect_err("ucan_revoke must refuse");
+            assert!(
+                err.is_instance_of::<crate::error::UcanError>(py)
+                    && err
+                        .to_string()
+                        .contains(scp_ffi_common::error_codes::PERM_3031),
+                "revoke must refuse with UcanError SCP-PERM-3031, got: {err}"
+            );
         });
     }
 
@@ -1957,54 +1966,6 @@ mod tests {
                 "the refusal must come from the lifecycle gate: {message}"
             );
             crate::runtime::remove_context(&scp.inner, &ctx_id);
-        });
-    }
-
-    /// A context the supervisor reports `Active` but this bridge holds no
-    /// state for refuses with `UcanError` `SCP-PERM-3031`, the code the napi
-    /// and `UniFFI` bridges return for the same input.
-    #[test]
-    fn ucan_revoke_without_bridge_state_refuses_with_perm_3031() {
-        pyo3::prepare_freethreaded_python();
-        crate::init_runtime().ok();
-        Python::with_gil(|py| {
-            let scp = crate::scp::PyScp::new_in_memory_for_test();
-            let creator = scp
-                .identity_create(py, "in_memory", None)
-                .expect("identity_create should succeed")
-                .did()
-                .to_owned();
-            let params = pyo3::types::PyDict::new(py);
-            params.set_item("ceiling", vec!["messages:read"]).unwrap();
-            params
-                .set_item(
-                    "governance",
-                    crate::runtime::single_admin_governance_for_test(py),
-                )
-                .unwrap();
-            crate::runtime::set_creation_members_for_test(&params).unwrap();
-            params.set_item("memory_scope", "full").unwrap();
-            let context_id = scp
-                .context_create(py, &creator, &params)
-                .expect("context_create should succeed")
-                .context_id()
-                .to_owned();
-            crate::runtime::remove_context(&scp.inner, &context_id);
-            assert!(
-                crate::runtime::with_context(&scp.inner, &context_id, |_| Ok(())).is_err(),
-                "the bridge must hold no state for the context"
-            );
-
-            let err = scp
-                .ucan_revoke(py, &context_id, "aaa.bbb.ccc", &creator)
-                .expect_err("ucan_revoke must refuse");
-            assert!(
-                err.is_instance_of::<crate::error::UcanError>(py)
-                    && err
-                        .to_string()
-                        .contains(scp_ffi_common::error_codes::PERM_3031),
-                "the refusal must be UcanError SCP-PERM-3031, got: {err}"
-            );
         });
     }
 

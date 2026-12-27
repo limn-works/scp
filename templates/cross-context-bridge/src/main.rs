@@ -8,7 +8,11 @@
 //!   1. Creates Context A, the caller, and Context B, the provider, each
 //!      hosted on one server.
 //!   2. Registers the translator outlet in Context B with a `RegisterOutlet`
-//!      governance action.
+//!      governance action. Until SCP-342 the runtime refuses that action with
+//!      `ContextError::OutletRegistrationUnavailable` (`SCP-OUTLET-6036`),
+//!      because no member can verify the operator's signature over the
+//!      outlet (`05-contexts.md` §5.4 "Registration and its policy"), so the
+//!      bridge stops here with that error and runs step 6.
 //!   3. Establishes the interface from A to B for that outlet with an
 //!      `EstablishOutletInterface` governance action in A, approved for both
 //!      sides (§6.2.0.1).
@@ -25,7 +29,7 @@
 //! 3a, and none ships, so [`create_operator_identity`] fails closed with
 //! `SCP-IDENT-1100` (`03-identity.md` §3.10.10) and the bridge exits 1. A test
 //! runs [`run_bridge`] as an identity it creates, against a server started in
-//! the test process.
+//! the test process, and checks that it stops at step 2 and tears down.
 //!
 //! Storage layout under `SCP_BRIDGE_STORAGE_PATH`, the one `scp-node` uses
 //! (`17-persistence-and-storage.md` §17.3, §17.6):
@@ -48,9 +52,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use scp_core::context::actor::CommandSigner;
 use scp_core::context::builder::{ContextEventLogProvider, ContextTransportProvider};
 use scp_core::context::governance::GovernanceAction;
+use scp_core::context::governance::GovernanceModelConfig;
 use scp_core::context::outlets::interface::OutletInterface;
 use scp_core::context::outlets::{OutletKind, OutletRegistrationTerms, OutletSchema};
-use scp_core::context::governance::GovernanceModelConfig;
 use scp_core::context::persistence::ContextPersistence;
 use scp_core::context::providers::MerkleEventLogProvider;
 use scp_core::context::state::context_id_to_bytes;
@@ -331,9 +335,8 @@ async fn build_supervisor(
 }
 
 /// The translator outlet's registration terms, operated by `operator_did`.
-// Stub — see SCP-342: the template registers terms in its local registry and
-// `RegisterOutlet` reads no signature; members verify a signed body once
-// SCP-342 replaces this path.
+// Stub — see SCP-342: the runtime refuses a `RegisterOutlet` action until
+// members verify the operator's signed body beside its Commit.
 fn translator_registration(operator_did: &DID, registered_at: u64) -> OutletRegistrationTerms {
     OutletRegistrationTerms {
         outlet_id: OUTLET_ID.to_owned(),
@@ -433,9 +436,12 @@ async fn create_context(
         stream_credit_stall_secs: scp_core::context::params::default_stream_credit_stall_secs(),
         stream_cancel_ack_secs: scp_core::context::params::default_stream_cancel_ack_secs(),
         stream_ucan_recheck_secs: scp_core::context::params::default_stream_ucan_recheck_secs(),
-        max_concurrent_inbound_streams_per_invoker: scp_core::context::params::default_max_concurrent_inbound_streams_per_invoker(),
-        max_concurrent_inbound_streams_per_origin_invoker: scp_core::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
-        max_concurrent_inbound_streams_per_outlet: scp_core::context::params::default_max_concurrent_inbound_streams_per_outlet(),
+        max_concurrent_inbound_streams_per_invoker:
+            scp_core::context::params::default_max_concurrent_inbound_streams_per_invoker(),
+        max_concurrent_inbound_streams_per_origin_invoker:
+            scp_core::context::params::default_max_concurrent_inbound_streams_per_origin_invoker(),
+        max_concurrent_inbound_streams_per_outlet:
+            scp_core::context::params::default_max_concurrent_inbound_streams_per_outlet(),
         pseudonym_rotation: None,
         outlet_registration_policy: scp_core::context::outlets::OutletRegistrationPolicy::empty(),
         extensions: Vec::new(),
@@ -775,11 +781,12 @@ fn report(outcome: Result<Invocation, BridgeError>) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use super::BridgeError;
     use super::{
         create_operator_identity, open_storage, run_bridge, translator_registration, BridgeConfig,
         BridgeStorage,
     };
-    use scp_core::context::supervisor::SagaError;
+    use scp_core::context::ContextError;
     use scp_identity::dht::ScpIdentity;
     use scp_identity::{DidCache, DidMethod, IdentityError, SequenceStore};
     use scp_node::self_host::{build_production_did_method, StorageSequenceStore};
@@ -791,7 +798,6 @@ mod tests {
     use scp_transport::relay::push_gate::{LiveRelayUrl, PushReservation};
     use sha2::{Digest, Sha256};
     use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     /// Starts a relay on a loopback port in this process and returns its URL.
     async fn start_relay() -> (ShutdownHandle, String) {
@@ -862,16 +868,6 @@ mod tests {
         }
     }
 
-    fn now_ms() -> u64 {
-        u64::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("clock after the epoch")
-                .as_millis(),
-        )
-        .expect("milliseconds fit in u64")
-    }
-
     #[tokio::test]
     async fn operator_identity_creation_fails_closed() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -902,35 +898,24 @@ mod tests {
         assert_eq!(registration.outlet_id, "outlet-translator");
     }
 
+    /// The runtime refuses the `RegisterOutlet` action until SCP-342, so the
+    /// bridge stops at step 2 with `OutletRegistrationUnavailable`, invokes
+    /// nothing, and still tears down and closes its MLS store.
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_bridge_commits_one_call_across_the_interface_and_refuses_depth_8() {
+    async fn the_bridge_stops_at_the_refused_outlet_registration_and_tears_down() {
         let f = fixture().await;
-        let before = now_ms();
-        let invocation = run_bridge(&f.operator, &f.url, &f.storage, Arc::clone(&f.did_cache))
+        let refusal = run_bridge(&f.operator, &f.url, &f.storage, Arc::clone(&f.did_cache))
             .await
-            .expect("the bridge runs");
-        let after = now_ms();
-        assert_eq!(
-            invocation.output,
-            serde_json::json!({
-                "translated": "Hola, mundo! (translated from: Hello, world!)",
-                "source_language": "en"
-            })
-        );
-        assert!(!invocation.saga_id.is_empty(), "a committed saga has an id");
-        assert!(invocation.receipt_len > 0, "a committed saga has a receipt");
-        assert!(
-            (before..=after).contains(&invocation.registered_at),
-            "registered_at {} lies outside {before}..={after}",
-            invocation.registered_at
-        );
+            .expect_err("the runtime refuses the outlet registration");
         assert!(
             matches!(
-                invocation.chain_depth_refusal,
-                SagaError::Aborted { code: 13020, .. }
+                refusal,
+                BridgeError::Governance {
+                    action: "registering the outlet in Context B",
+                    error: ContextError::OutletRegistrationUnavailable,
+                }
             ),
-            "expected SCP-SAGA-13020, got {:?}",
-            invocation.chain_depth_refusal
+            "expected the RegisterOutlet refusal, got: {refusal}"
         );
         assert!(
             f.storage.mls.retrieve("any key").await.is_err(),

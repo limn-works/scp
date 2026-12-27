@@ -18681,6 +18681,22 @@ async fn xctx_saga_committing_self_heals_to_committed_on_reopen() {
         pre_reopen[0]
     );
 
+    // Supervisor #1's target holds the saga outlet because the fixture pushed it
+    // into state directly; no production path adds a registered outlet, and
+    // restore refuses a snapshot that carries one (SCP-342). A snapshot a
+    // shipped build writes holds none, so the reopen restores the captured
+    // snapshots without it. The Commit re-drive reads no outlet registry; only
+    // Prepare-B does.
+    let mut carried_outlets = 0;
+    for mut entry in persistence.snapshots.iter_mut() {
+        carried_outlets += entry.value().registered_outlets.len();
+        entry.value_mut().registered_outlets.clear();
+    }
+    assert!(
+        carried_outlets > 0,
+        "precondition: supervisor #1 persisted the target with the saga outlet"
+    );
+
     let supervisor2 = xctx_supervisor_with_journal(
         creator_did,
         creator_key,
