@@ -30,11 +30,15 @@ use super::host_assignment::{AssignmentInForce, CompressedPoint};
 use super::nesting::ContextId;
 use super::refusal_reason::RefusalReason;
 
-/// The key a context leaf's attestation names (§5.16.3 "Group context
-/// fields").
+/// The `context_leaf_key` member: what names the context leaf's attesting
+/// host key (§5.16.3 "Group context fields").
 ///
-/// It is the leaf operator's attesting host key, a compressed P-256 point.
-/// One alias, so a change of the key's algorithm changes one type.
+/// §5.16.3 makes it the 32-byte `key_id` of that host key
+/// (`09-security-model.md` §9.5). The code still holds host keys in their
+/// P-256 form, as spec 25 prints them until the code changes, so the member
+/// is the 33-byte compressed point. One alias, so the change to the key id
+/// changes one type.
+// Stub — see PQ-015
 pub type ContextLeafKey = CompressedPoint;
 
 /// The largest `binding_epoch` or `governance_epoch` an extension may carry.
@@ -61,8 +65,9 @@ pub struct ScpContextExtension {
     pub genesis_hash: [u8; 32],
     /// The context leaf's leaf index (§5.16.3).
     pub context_leaf_index: u32,
-    /// The context leaf's attesting host key (§5.16.3), written as 66
-    /// lowercase hexadecimal characters.
+    /// The context leaf's attesting host key (§5.16.3) in its P-256 form,
+    /// written as 66 lowercase hexadecimal characters; PQ-015 makes it the
+    /// key's 32-byte `key_id`.
     #[serde(with = "context_leaf_key_hex")]
     pub context_leaf_key: ContextLeafKey,
     /// The join-time key's hash (§5.16.7, "Join-time key").
