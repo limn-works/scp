@@ -64,6 +64,9 @@ permissions:
   contents: read
 
 env:
+  # ci.yml's copy of these two says why.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "15"
   CARGO_TERM_COLOR: always
   # ci.yml sets this key in its workflow-level `env:`, so its dev-profile builds carry
   # no debug info. The same key here makes this job time those builds rather than the

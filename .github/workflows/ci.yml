@@ -12,6 +12,11 @@ permissions:
   pull-requests: read
 
 env:
+  # git gives up on a transfer that moves under 1000 bytes a second for 15 s, and
+  # actions/checkout then fetches again. Without a limit a stalled fetch waits for the
+  # server: on 2026-12-27, 63 checkouts in 602 runs sat 57 to 142 s on one.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "15"
   CARGO_TERM_COLOR: always
   # CARGO_INCREMENTAL=0 turns off incremental compilation, which a CI job that compiles
   # a tree once gains nothing from. `Swatinem/rust-cache` hashes every CARGO_* variable
@@ -4011,6 +4016,10 @@ jobs:
     name: Docker / relay and node image (${{ matrix.binary }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      # The action otherwise uploads a build record when the job ends. In run 52175346480
+      # GitHub's artifact service refused it and the retries held the finished job 10 minutes.
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
     # One runner per binary: the two builds took 53 s and 61 s in a row, and the
     # `Dockerfile` states why running them at once on one runner is slower still. Each leg
     # builds the whole runtime image with a placeholder file in place of the other leg's
@@ -4110,6 +4119,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: docker-cache
+    env:
+      # Job `docker-image`'s copy of this says why.
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
     permissions:
       contents: read
       packages: read

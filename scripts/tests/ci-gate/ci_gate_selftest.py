@@ -16750,6 +16750,17 @@ def run_timeout(inputs: Inputs) -> None:
     documents = inputs.documents
     print("timeout — every job in every workflow bounds its own runtime")
     for path, doc in documents:
+        if "actions/checkout@" in json.dumps(doc["jobs"]):
+            environment = doc.get("env") or {}
+            check(
+                f"{path.name} ends a stalled git fetch",
+                all(
+                    str(environment.get(name, "")).isdigit()
+                    for name in ("GIT_HTTP_LOW_SPEED_LIMIT", "GIT_HTTP_LOW_SPEED_TIME")
+                ),
+                "its top-level env sets no GIT_HTTP_LOW_SPEED_LIMIT and "
+                "GIT_HTTP_LOW_SPEED_TIME, so a checkout can wait minutes on a dead transfer",
+            )
         ceiling = (
             MAX_TIMEOUT_MINUTES
             if path == WORKFLOW

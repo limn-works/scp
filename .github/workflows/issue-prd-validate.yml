@@ -4,6 +4,11 @@ on:
   issues:
     types: [opened, edited]
 
+env:
+  # ci.yml's copy of these two says why.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+  GIT_HTTP_LOW_SPEED_TIME: "15"
+
 jobs:
   validate:
     if: contains(github.event.issue.labels.*.name, 'prd-story')
