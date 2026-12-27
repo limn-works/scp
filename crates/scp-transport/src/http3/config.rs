@@ -14,7 +14,6 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::error::TransportError;
@@ -355,7 +354,7 @@ impl Http3Config {
     ///
     /// Returns [`TransportError::ConnectionFailed`] if the TLS configuration
     /// is invalid (e.g., certificate/key mismatch).
-    pub fn build_rustls_config(&self) -> Result<rustls::ServerConfig, TransportError> {
+    pub(crate) fn build_rustls_config(&self) -> Result<rustls::ServerConfig, TransportError> {
         let mut tls_config = crate::tls::node_server_builder()
             .map_err(|e| TransportError::ConnectionFailed(format!("TLS config error: {e}")))?
             .with_no_client_auth()
@@ -387,11 +386,10 @@ impl Http3Config {
     ///
     /// Returns [`TransportError::ConnectionFailed`] if the QUIC server
     /// configuration cannot be built (e.g., invalid TLS credentials).
-    pub fn build_quinn_server_config(&self) -> Result<quinn::ServerConfig, TransportError> {
+    pub(crate) fn build_quinn_server_config(&self) -> Result<quinn::ServerConfig, TransportError> {
         let tls_config = self.build_rustls_config()?;
-        let quic_server_config = QuicServerConfig::try_from(tls_config)
+        let mut server_config = crate::tls::quinn_server_config(tls_config)
             .map_err(|e| TransportError::ConnectionFailed(format!("QUIC TLS config error: {e}")))?;
-        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_server_config));
 
         let mut transport_config = quinn::TransportConfig::default();
         transport_config.max_concurrent_bidi_streams(

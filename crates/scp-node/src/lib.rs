@@ -254,7 +254,7 @@ enum BackgroundServe {
     /// `surface` over plaintext HTTP.
     Plain(PublicSurface),
     /// [`PublicSurface::SelfHost`] over the website surface's TLS.
-    WebsiteTls(tls::WebsiteTls),
+    WebsiteTls(scp_transport::tls::WebsiteTls),
 }
 
 // ---------------------------------------------------------------------------
@@ -975,7 +975,7 @@ impl<S: Storage> ApplicationNode<S> {
     /// is only known after `build()`, so the config is built at serve time.
     /// Without it, the listener serves plaintext HTTP. The type pairs the
     /// surface with its TLS: no call serves [`PublicSurface::Full`] over a
-    /// [`tls::WebsiteTls`].
+    /// [`scp_transport::tls::WebsiteTls`].
     ///
     /// # Errors
     ///
@@ -984,7 +984,7 @@ impl<S: Storage> ApplicationNode<S> {
     pub(crate) async fn serve_self_host_on_listener(
         &self,
         listener: tokio::net::TcpListener,
-        website_tls: Option<tls::WebsiteTls>,
+        website_tls: Option<scp_transport::tls::WebsiteTls>,
     ) -> Result<SocketAddr, NodeError> {
         self.claim_background_serve()?;
         let local_addr = listener.local_addr().map_err(|e| {

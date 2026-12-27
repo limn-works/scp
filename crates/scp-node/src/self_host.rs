@@ -3183,7 +3183,7 @@ pub fn build_self_host_tls_config(
     relay_url: &str,
     bind_ip: std::net::IpAddr,
     plaintext: bool,
-) -> Result<Option<crate::tls::WebsiteTls>, HostSiteError> {
+) -> Result<Option<scp_transport::tls::WebsiteTls>, HostSiteError> {
     if plaintext {
         tracing::warn!(
             "plaintext requested — serving plain HTTP (HTTPS-Only browsers will refuse \

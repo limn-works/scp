@@ -1,10 +1,12 @@
-//! TLS for node connections: the X25519MLKEM768 key exchange and the config
-//! builders every node listener and node client starts from.
+//! TLS for node connections: the X25519MLKEM768 key exchange, the config
+//! builders every node listener and node client starts from, and the
+//! listener configs that wrap them.
 //!
 //! `09-security-model.md` §9.13 and ADR-073 decision 9: a node connection
 //! uses TLS 1.3 and the key exchange X25519MLKEM768 (RFC 10024), and no party
-//! falls back to TLS 1.2. A node refuses a handshake that does not offer the
-//! group; a client that controls its own TLS stack offers no other.
+//! falls back to TLS 1.2. Under its listener half, every listener that serves
+//! the node protocol refuses a handshake that does not offer the group; under
+//! its client half, a client that controls its own TLS stack offers no other.
 //!
 //! - [`X25519MLKEM768`] is the group, built from ring's X25519 and
 //!   [`scp_crypto::mlkem768`]. rustls implements the group only on its
@@ -15,11 +17,24 @@
 //!   client's groups in the client's order and keeps the first one it
 //!   supports, so a node selects X25519MLKEM768 whatever classical groups a
 //!   browser lists beside it, and refuses a client that lists none.
-//! - [`website_server_builder`] starts the `--self-host` website surface's
-//!   config (`10-infrastructure-and-self-hosting.md` §10.12.11): TLS 1.3
-//!   only, X25519MLKEM768 first, then X25519, secp256r1 and secp384r1. That
-//!   surface serves browsers and mounts no `/scp/v1`, so §9.13 does not bind
-//!   it.
+//! - [`NodeTls`] is the node listener's TCP TLS config and [`WebsiteTls`]
+//!   the `--self-host` website surface's
+//!   (`10-infrastructure-and-self-hosting.md` §10.12.11): TLS 1.3 only,
+//!   X25519MLKEM768 first, then X25519, secp256r1 and secp384r1. That
+//!   surface is the one listener outside §9.13's listener half. Each type
+//!   holds its rustls config privately and serves through
+//!   [`NodeTls::accept`] or [`WebsiteTls::accept`], so no code outside this
+//!   module can take the config out of one, and the website builder is
+//!   private to this module.
+//! - The quinn server and client configs of every node QUIC and HTTP/3
+//!   endpoint are built here too, from a rustls config the caller built on a
+//!   node builder.
+//!
+//! These types and private builders are the control. The workspace clippy
+//! configurations' `disallowed-methods` list, which refuses the rustls and
+//! quinn constructors outside this module, is an indicator that points at a
+//! new construction site; it does not enumerate every constructor rustls
+//! and quinn will ever export.
 //!
 //! The group's contract (RFC 10024 §3 and §4):
 //! - A client share is the ML-KEM-768 encapsulation key (1,184 bytes)
@@ -39,12 +54,15 @@
 use std::sync::Arc;
 
 use scp_crypto::mlkem768::{self, MlKemError};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::crypto::ring::kx_group;
 use tokio_rustls::rustls::crypto::{
     ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup,
 };
 use tokio_rustls::rustls::ffdhe_groups::FfdheGroup;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::rustls::server::ResolvesServerCert;
 use tokio_rustls::rustls::{
     ClientConfig, ConfigBuilder, NamedGroup, PeerMisbehaved, ProtocolVersion, ServerConfig,
     SupportedProtocolVersion, WantsVerifier,
@@ -238,7 +256,8 @@ fn client_builder(
 ///
 /// The rustls error when the provider cannot serve TLS 1.3, which ring's
 /// cipher suites always can.
-pub fn node_server_builder() -> Result<ConfigBuilder<ServerConfig, WantsVerifier>, rustls::Error> {
+pub(crate) fn node_server_builder()
+-> Result<ConfigBuilder<ServerConfig, WantsVerifier>, rustls::Error> {
     server_builder(provider_with(vec![X25519MLKEM768]), TLS13_ONLY)
 }
 
@@ -258,14 +277,193 @@ pub fn node_client_builder() -> Result<ConfigBuilder<ClientConfig, WantsVerifier
 
 /// Starts the `ServerConfig` of the `--self-host` website surface
 /// (§10.12.11): TLS 1.3 only, with X25519MLKEM768, X25519, secp256r1 and
-/// secp384r1. It serves no node connection.
+/// secp384r1. Only [`WebsiteTls::new`] finishes one.
+fn website_server_builder() -> Result<ConfigBuilder<ServerConfig, WantsVerifier>, rustls::Error> {
+    server_builder(provider_with(website_groups()), TLS13_ONLY)
+}
+
+/// The group names of `config`'s provider, in its order.
+fn group_names(config: &ServerConfig) -> Vec<NamedGroup> {
+    config
+        .crypto_provider()
+        .kx_groups
+        .iter()
+        .map(|group| group.name())
+        .collect()
+}
+
+/// The ALPN the node listener's TCP TLS offers: HTTP/2, then HTTP/1.1.
+const NODE_TCP_ALPN: [&[u8]; 2] = [b"h2", b"http/1.1"];
+
+/// The node listener's TCP TLS config (§9.13's listener half).
+///
+/// TLS 1.3 only, [`X25519MLKEM768`] the only group, ALPN `h2` and
+/// `http/1.1`, and the certificate a resolver supplies, so a certificate can
+/// change while the listener runs.
+///
+/// Only [`NodeTls::new`] makes one, and it holds its rustls config
+/// privately, so no code outside this module can take the config out:
+///
+/// ```compile_fail,E0451
+/// fn wrap(config: std::sync::Arc<rustls::ServerConfig>) -> scp_transport::tls::NodeTls {
+///     scp_transport::tls::NodeTls { config }
+/// }
+/// ```
+#[derive(Clone)]
+pub struct NodeTls {
+    config: Arc<ServerConfig>,
+}
+
+impl std::fmt::Debug for NodeTls {
+    /// Prints the type name only: the config holds the listener's private
+    /// key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NodeTls")
+    }
+}
+
+impl NodeTls {
+    /// Builds the config on [`node_server_builder`], taking each handshake's
+    /// certificate from `certificate`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`node_server_builder`].
+    pub fn new(certificate: Arc<dyn ResolvesServerCert>) -> Result<Self, rustls::Error> {
+        let mut config = node_server_builder()?
+            .with_no_client_auth()
+            .with_cert_resolver(certificate);
+        config.alpn_protocols = NODE_TCP_ALPN.iter().map(|alpn| alpn.to_vec()).collect();
+        Ok(Self {
+            config: Arc::new(config),
+        })
+    }
+
+    /// Runs the server side of a handshake over `io`.
+    pub fn accept<IO: AsyncRead + AsyncWrite + Unpin>(&self, io: IO) -> tokio_rustls::Accept<IO> {
+        tokio_rustls::TlsAcceptor::from(Arc::clone(&self.config)).accept(io)
+    }
+
+    /// The key-exchange groups the listener accepts, in its order.
+    #[must_use]
+    pub fn group_names(&self) -> Vec<NamedGroup> {
+        group_names(&self.config)
+    }
+
+    /// The ALPN protocols the listener offers, in its order.
+    #[must_use]
+    pub fn alpn_protocols(&self) -> &[Vec<u8>] {
+        &self.config.alpn_protocols
+    }
+}
+
+/// The `--self-host` website surface's TLS config (§10.12.11).
+///
+/// TLS 1.3 only, X25519MLKEM768 first, then X25519, secp256r1 and
+/// secp384r1, and no ALPN. It is the one listener outside §9.13's listener
+/// half, and it serves only that surface.
+///
+/// Only [`WebsiteTls::new`] makes one:
+///
+/// ```compile_fail,E0451
+/// fn wrap(config: std::sync::Arc<rustls::ServerConfig>) -> scp_transport::tls::WebsiteTls {
+///     scp_transport::tls::WebsiteTls { config }
+/// }
+/// ```
+///
+/// Its rustls config stays inside, so it yields no acceptor that a node
+/// listener could serve with:
+///
+/// ```compile_fail,E0616
+/// fn acceptor(website: &scp_transport::tls::WebsiteTls) -> tokio_rustls::TlsAcceptor {
+///     tokio_rustls::TlsAcceptor::from(std::sync::Arc::clone(&website.config))
+/// }
+/// ```
+#[derive(Clone)]
+pub struct WebsiteTls {
+    config: Arc<ServerConfig>,
+}
+
+impl std::fmt::Debug for WebsiteTls {
+    /// Prints the type name only: the config holds the surface's private
+    /// key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WebsiteTls")
+    }
+}
+
+impl WebsiteTls {
+    /// Builds the config on the website builder from the certificate chain
+    /// `certs` and its private key `key`.
+    ///
+    /// # Errors
+    ///
+    /// The rustls error when the builder fails or `key` does not match the
+    /// chain's first certificate.
+    pub fn new(
+        certs: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<Self, rustls::Error> {
+        let config = website_server_builder()?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)?;
+        Ok(Self {
+            config: Arc::new(config),
+        })
+    }
+
+    /// Runs the server side of a handshake over `io`.
+    pub fn accept<IO: AsyncRead + AsyncWrite + Unpin>(&self, io: IO) -> tokio_rustls::Accept<IO> {
+        tokio_rustls::TlsAcceptor::from(Arc::clone(&self.config)).accept(io)
+    }
+
+    /// The key-exchange groups the surface accepts, in its order.
+    #[must_use]
+    pub fn group_names(&self) -> Vec<NamedGroup> {
+        group_names(&self.config)
+    }
+
+    /// The ALPN protocols the surface offers, in its order.
+    #[must_use]
+    pub fn alpn_protocols(&self) -> &[Vec<u8>] {
+        &self.config.alpn_protocols
+    }
+}
+
+/// The quinn server config of a node QUIC or HTTP/3 listener, from `tls`,
+/// which the caller built on [`node_server_builder`].
 ///
 /// # Errors
 ///
-/// As for [`node_server_builder`].
-pub fn website_server_builder() -> Result<ConfigBuilder<ServerConfig, WantsVerifier>, rustls::Error>
-{
-    server_builder(provider_with(website_groups()), TLS13_ONLY)
+/// quinn's error when `tls` offers no cipher suite QUIC can start with.
+#[cfg(any(feature = "quic", feature = "http3"))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one place a node QUIC server config is built (security model spec §9.13)"
+)]
+pub(crate) fn quinn_server_config(
+    tls: ServerConfig,
+) -> Result<quinn::ServerConfig, quinn::crypto::rustls::NoInitialCipherSuite> {
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
+    Ok(quinn::ServerConfig::with_crypto(Arc::new(crypto)))
+}
+
+/// The quinn client config of a node QUIC client, from `tls`, which the
+/// caller built on [`node_client_builder`].
+///
+/// # Errors
+///
+/// As for [`quinn_server_config`].
+#[cfg(feature = "quic")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one place a node QUIC client config is built (security model spec §9.13)"
+)]
+pub(crate) fn quinn_client_config(
+    tls: ClientConfig,
+) -> Result<quinn::ClientConfig, quinn::crypto::rustls::NoInitialCipherSuite> {
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
+    Ok(quinn::ClientConfig::new(Arc::new(crypto)))
 }
 
 /// Peers that a node connection must refuse, for tests only: a TLS 1.2 or
@@ -307,6 +505,19 @@ pub mod testing {
         versions: &[&'static SupportedProtocolVersion],
     ) -> Result<ConfigBuilder<ClientConfig, WantsVerifier>, rustls::Error> {
         super::client_builder(provider_with(groups), versions)
+    }
+
+    /// The quinn client config of a test peer, from `tls`, which may carry
+    /// any groups.
+    ///
+    /// # Errors
+    ///
+    /// quinn's error when `tls` offers no cipher suite QUIC can start with.
+    #[cfg(feature = "quic")]
+    pub fn quinn_client_config(
+        tls: ClientConfig,
+    ) -> Result<quinn::ClientConfig, quinn::crypto::rustls::NoInitialCipherSuite> {
+        super::quinn_client_config(tls)
     }
 
     /// A group that a server lists as X25519MLKEM768 and that answers with
@@ -589,9 +800,51 @@ mod tests {
             names(&client.crypto_provider().kx_groups),
             [NamedGroup::X25519MLKEM768]
         );
-        let (website, _) = self_signed(NAME, website_server_builder()?)?;
+        Ok(())
+    }
+
+    /// A fresh self-signed certificate chain for `name` and its key.
+    fn chain_and_key(
+        name: &str,
+    ) -> Result<
+        (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>),
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let cert = rcgen::generate_simple_self_signed(vec![name.to_owned()])?;
+        Ok((
+            vec![cert.cert.der().clone()],
+            PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into()),
+        ))
+    }
+
+    /// A [`NodeTls`] serving a fresh self-signed certificate for `name`.
+    fn node_tls(name: &str) -> Result<NodeTls, Box<dyn std::error::Error + Send + Sync>> {
+        let (certs, key) = chain_and_key(name)?;
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)?;
+        let resolver = rustls::sign::SingleCertAndKey::from(rustls::sign::CertifiedKey::new(
+            certs,
+            signing_key,
+        ));
+        Ok(NodeTls::new(Arc::new(resolver))?)
+    }
+
+    #[test]
+    fn node_tls_names_only_x25519mlkem768_and_offers_h2_then_http11() -> TestResult {
+        let node = node_tls(NAME)?;
+        assert_eq!(node.group_names(), [NamedGroup::X25519MLKEM768]);
         assert_eq!(
-            names(&website.crypto_provider().kx_groups),
+            node.alpn_protocols(),
+            [b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn website_tls_lists_x25519mlkem768_first_and_offers_no_alpn() -> TestResult {
+        let (certs, key) = chain_and_key(NAME)?;
+        let website = WebsiteTls::new(certs, key)?;
+        assert_eq!(
+            website.group_names(),
             [
                 NamedGroup::X25519MLKEM768,
                 NamedGroup::X25519,
@@ -599,6 +852,60 @@ mod tests {
                 NamedGroup::secp384r1
             ]
         );
+        assert!(website.alpn_protocols().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn node_tls_debug_prints_no_key_byte() -> TestResult {
+        assert_eq!(format!("{:?}", node_tls(NAME)?), "NodeTls");
+        Ok(())
+    }
+
+    #[test]
+    fn website_tls_debug_prints_no_key_byte() -> TestResult {
+        let (certs, key) = chain_and_key(NAME)?;
+        assert_eq!(format!("{:?}", WebsiteTls::new(certs, key)?), "WebsiteTls");
+        Ok(())
+    }
+
+    /// A handshake through [`NodeTls::accept`] negotiates X25519MLKEM768 in
+    /// TLS 1.3 with a node client.
+    #[tokio::test]
+    async fn node_tls_accept_negotiates_x25519mlkem768_in_tls13() -> TestResult {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (certs, key) = chain_and_key(NAME)?;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certs[0].clone())?;
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)?;
+        let node = NodeTls::new(Arc::new(rustls::sign::SingleCertAndKey::from(
+            rustls::sign::CertifiedKey::new(certs, signing_key),
+        )))?;
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_trusting(
+            node_client_builder()?,
+            roots,
+        )));
+        let name = rustls::pki_types::ServerName::try_from(NAME)?;
+        let (client_io, server_io) = tokio::io::duplex(1 << 16);
+        let (server, client) = tokio::join!(
+            async move {
+                let mut stream = node.accept(server_io).await?;
+                let state = negotiated(stream.get_ref().1)?;
+                let mut byte = [0u8; 1];
+                stream.read_exact(&mut byte).await?;
+                Ok::<_, std::io::Error>((state, stream))
+            },
+            async move {
+                let mut stream = connector.connect(name, client_io).await?;
+                let state = negotiated(stream.get_ref().1)?;
+                stream.write_all(b"x").await?;
+                stream.flush().await?;
+                Ok::<_, std::io::Error>((state, stream))
+            }
+        );
+        let expected = (NamedGroup::X25519MLKEM768, ProtocolVersion::TLSv1_3);
+        assert_eq!(server?.0, expected);
+        assert_eq!(client?.0, expected);
         Ok(())
     }
 

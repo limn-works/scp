@@ -393,39 +393,22 @@ impl RelayTransportDiscovery {
     /// This client controls its own TLS stack, so under the client half of
     /// `09-security-model.md` §9.13 the fetch offers X25519MLKEM768 and no
     /// other group, whichever listener serves `.well-known/scp`, the
-    /// `--self-host` website surface included (§10.12.11): reqwest runs the
-    /// config [`node_tls`] builds, TLS 1.3 only, under the Web PKI roots. It
-    /// is NEVER permissive.
+    /// `--self-host` website surface included (§10.12.11): it is the client
+    /// [`discovery_client`] builds, under the Web PKI roots. It is NEVER
+    /// permissive.
     /// Returns `None` if the client cannot be built (treated as a fail-open
     /// discovery failure → WebSocket baseline).
     #[cfg(feature = "quic")]
     fn http_client(&self) -> Option<&reqwest::Client> {
         self.client
             .get_or_init(|| {
-                let tls = node_tls(rustls::RootCertStore {
-                    roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-                })
-                .ok()?;
-                reqwest::Client::builder()
-                    .use_preconfigured_tls(tls)
-                    .timeout(DISCOVERY_FETCH_TIMEOUT)
-                    // SSRF: the `.well-known/scp` document is served directly at
-                    // the authority root (RFC 8615), so a redirect is never a
-                    // legitimate part of discovery. Following one would let a
-                    // hostile relay 30x-bounce the fetch to an internal service
-                    // (SSRF) or to a cleartext `http://` target. Refuse all
-                    // redirects; a 3xx then hits the `!is_success()` branch and
-                    // falls open to the WebSocket baseline. Matches the hardened
-                    // precedent in scp-node's webhook dispatcher.
-                    .redirect(reqwest::redirect::Policy::none())
-                    // Never downgrade the discovery fetch to `http://`: QUIC
-                    // mandates TLS 1.3, and a cleartext fetch is exactly the
-                    // downgrade a hostile relay would force. `well_known_url`
-                    // only ever yields an `https://` URL, so this is also a
-                    // defense-in-depth guard against any future caller.
-                    .https_only(true)
-                    .build()
-                    .ok()
+                discovery_client(
+                    rustls::RootCertStore {
+                        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+                    },
+                    DISCOVERY_FETCH_TIMEOUT,
+                )
+                .ok()
             })
             .as_ref()
     }
@@ -632,10 +615,91 @@ pub(crate) fn node_tls(
     Ok(tls)
 }
 
+/// Why [`discovery_client`] built no client.
+#[cfg(feature = "quic")]
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DiscoveryClientError {
+    /// The node client TLS config failed.
+    #[error("discovery TLS config: {0}")]
+    Tls(#[from] rustls::Error),
+    /// reqwest refused the client.
+    #[error("discovery HTTP client: {0}")]
+    Http(#[from] reqwest::Error),
+}
+
+/// The HTTPS client of the `.well-known/scp` fetch: [`node_tls`] trusting
+/// `roots` (TLS 1.3, X25519MLKEM768 the only group offered), the request
+/// `timeout`, no redirects and HTTPS only. Production passes the Web PKI
+/// roots; the tests pass a local root, so they run this same client.
+///
+/// # Errors
+///
+/// [`DiscoveryClientError`] when the TLS config or the client fails.
+#[cfg(feature = "quic")]
+pub(crate) fn discovery_client(
+    roots: rustls::RootCertStore,
+    timeout: std::time::Duration,
+) -> Result<reqwest::Client, DiscoveryClientError> {
+    Ok(reqwest::Client::builder()
+        .use_preconfigured_tls(node_tls(roots)?)
+        .timeout(timeout)
+        // SSRF: the `.well-known/scp` document is served directly at the
+        // authority root (RFC 8615), so a redirect is never a legitimate part
+        // of discovery. Following one would let a hostile relay 30x-bounce the
+        // fetch to an internal service (SSRF) or to a cleartext `http://`
+        // target. Refuse all redirects; a 3xx then hits the `!is_success()`
+        // branch and falls open to the WebSocket baseline. Matches the
+        // hardened precedent in scp-node's webhook dispatcher.
+        .redirect(reqwest::redirect::Policy::none())
+        // Never downgrade the discovery fetch to `http://`: QUIC mandates
+        // TLS 1.3, and a cleartext fetch is exactly the downgrade a hostile
+        // relay would force. `well_known_url` only ever yields an `https://`
+        // URL, so this is also a defense-in-depth guard against any future
+        // caller.
+        .https_only(true)
+        .build()?)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// §9.13's client half: the `ClientHello` of the client
+    /// [`discovery_client`] builds, which production's `http_client` runs,
+    /// lists X25519MLKEM768 and no other group.
+    #[cfg(feature = "quic")]
+    #[tokio::test]
+    async fn discovery_client_hello_offers_only_x25519mlkem768() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (groups_tx, groups_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            if let Ok((tcp, _)) = listener.accept().await
+                && let Ok(start) =
+                    tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp)
+                        .await
+            {
+                let groups = start.client_hello().named_groups().map(<[_]>::to_vec);
+                let _ = groups_tx.send(groups);
+            }
+        });
+        let client = discovery_client(
+            rustls::RootCertStore::empty(),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let fetched = client
+            .get(format!("https://127.0.0.1:{port}/.well-known/scp"))
+            .send()
+            .await;
+        assert!(fetched.is_err(), "no handshake completed");
+        assert_eq!(
+            groups_rx.await.unwrap(),
+            Some(vec![rustls::NamedGroup::X25519MLKEM768])
+        );
+        server.abort();
+    }
 
     /// §9.13's client half: the `.well-known/scp` fetch offers
     /// X25519MLKEM768 and no other group, and reqwest gets the ALPN it would
@@ -860,12 +924,12 @@ mod tests {
     #[cfg(feature = "quic")]
     #[tokio::test]
     async fn redirect_is_refused_and_issues_no_second_request() {
-        use crate::discovery_test_support::{hardened_trusting_client, start_redirect_server};
+        use crate::discovery_test_support::{start_redirect_server, trusting_client};
 
         // A hostile relay tries to bounce the fetch to an internal cleartext
         // service. With redirects refused this is never followed.
         let server = start_redirect_server("http://169.254.169.254/latest/meta-data").await;
-        let client = hardened_trusting_client(&server.cert_pem, Duration::from_secs(2));
+        let client = trusting_client(&server.cert_pem, Duration::from_secs(2));
         let discovery =
             RelayTransportDiscovery::with_client_for_test(client, DEFAULT_DISCOVERY_TTL);
 
@@ -887,13 +951,13 @@ mod tests {
     #[cfg(feature = "quic")]
     #[tokio::test]
     async fn https_only_rejects_cleartext_target() {
-        use crate::discovery_test_support::hardened_trusting_client;
+        use crate::discovery_test_support::trusting_client;
 
         let dummy_cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])
             .unwrap()
             .cert
             .pem();
-        let client = hardened_trusting_client(&dummy_cert, Duration::from_millis(500));
+        let client = trusting_client(&dummy_cert, Duration::from_millis(500));
 
         // A direct GET of an http:// URL must error before any connection: the
         // client is https_only. This asserts the flag the production builder

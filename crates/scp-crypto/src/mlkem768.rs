@@ -104,7 +104,6 @@ impl DecapsulationKey {
 
 /// A fresh key pair: the decapsulation key and the encapsulation key a peer
 /// encapsulates to.
-#[derive(Debug)]
 pub struct KeyPair {
     /// The secret half.
     pub decapsulation_key: DecapsulationKey,
@@ -112,13 +111,34 @@ pub struct KeyPair {
     pub encapsulation_key: [u8; ENCAPSULATION_KEY_LEN],
 }
 
+impl std::fmt::Debug for KeyPair {
+    /// Prints the redacted decapsulation key and the encapsulation key's
+    /// length, not its bytes.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "KeyPair {{ decapsulation_key: {:?}, encapsulation_key: <{ENCAPSULATION_KEY_LEN} bytes> }}",
+            self.decapsulation_key
+        )
+    }
+}
+
 /// The result of [`encapsulate`].
-#[derive(Debug)]
 pub struct Encapsulated {
     /// The ciphertext for the holder of the decapsulation key.
     pub ciphertext: [u8; CIPHERTEXT_LEN],
     /// The shared secret.
     pub shared_secret: Zeroizing<[u8; SHARED_SECRET_LEN]>,
+}
+
+impl std::fmt::Debug for Encapsulated {
+    /// Prints the ciphertext's length and no byte of the shared secret.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Encapsulated {{ ciphertext: <{CIPHERTEXT_LEN} bytes>, shared_secret: <redacted> }}"
+        )
+    }
 }
 
 /// Generates a key pair from the operating-system random source (FIPS 203
@@ -258,6 +278,28 @@ mod tests {
         assert_eq!(
             format!("{:?}", pair.decapsulation_key),
             "DecapsulationKey(<redacted>)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn key_pair_debug_prints_no_key_byte() -> Result<(), MlKemError> {
+        let pair = generate()?;
+        assert_eq!(
+            format!("{pair:?}"),
+            "KeyPair { decapsulation_key: DecapsulationKey(<redacted>), \
+             encapsulation_key: <1184 bytes> }"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn encapsulated_debug_prints_no_secret_byte() -> Result<(), MlKemError> {
+        let pair = generate()?;
+        let encapsulated = encapsulate(&pair.encapsulation_key)?;
+        assert_eq!(
+            format!("{encapsulated:?}"),
+            "Encapsulated { ciphertext: <1088 bytes>, shared_secret: <redacted> }"
         );
         Ok(())
     }

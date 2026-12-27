@@ -334,6 +334,8 @@ impl<S: BlobStorage + 'static> QuicListener<S> {
 pub struct NodeQuicServerConfig(ServerConfig);
 
 impl std::fmt::Debug for NodeQuicServerConfig {
+    /// Prints the type name only: the config holds the listener's private
+    /// key.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("NodeQuicServerConfig")
     }
@@ -362,7 +364,7 @@ pub fn build_server_config(
 
     tls_config.alpn_protocols = vec![SCP_ALPN.to_vec()];
 
-    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
+    let mut server_config = crate::tls::quinn_server_config(tls_config)
         .map_err(|e| QuicListenerError::TlsError(e.to_string()))?;
 
     let mut transport_config = quinn::TransportConfig::default();
@@ -376,7 +378,6 @@ pub fn build_server_config(
     // Allow enough concurrent bidirectional streams for heavy usage.
     transport_config.max_concurrent_bidi_streams(256u32.into());
 
-    let mut server_config = ServerConfig::with_crypto(Arc::new(quic_crypto));
     server_config.transport_config(Arc::new(transport_config));
 
     Ok(NodeQuicServerConfig(server_config))
@@ -1227,9 +1228,7 @@ mod tests {
             .with_no_client_auth();
         tls_config.alpn_protocols = vec![SCP_ALPN.to_vec()];
 
-        let quic_client_config =
-            quinn::crypto::rustls::QuicClientConfig::try_from(tls_config).unwrap();
-        ClientConfig::new(Arc::new(quic_client_config))
+        crate::tls::testing::quinn_client_config(tls_config).unwrap()
     }
 
     /// Helper: start a test QUIC listener and return the address and certs.
@@ -1407,6 +1406,12 @@ mod tests {
     fn build_self_signed_server_config_succeeds() {
         let result = build_self_signed_server_config();
         assert!(result.is_ok(), "self-signed config should succeed");
+    }
+
+    #[test]
+    fn node_quic_server_config_debug_prints_no_key_byte() {
+        let config = build_self_signed_server_config().unwrap();
+        assert_eq!(format!("{config:?}"), "NodeQuicServerConfig");
     }
 
     // -----------------------------------------------------------------------

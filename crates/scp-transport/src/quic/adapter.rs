@@ -134,7 +134,7 @@ impl QuicAdapter {
         };
         let mut endpoint = quinn::Endpoint::client(bind_addr)
             .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
-        endpoint.set_default_client_config(client_config.0);
+        endpoint.set_default_client_config(client_config.config);
 
         let connection = endpoint
             .connect(relay_addr, server_name)
@@ -781,14 +781,19 @@ fn build_quic_client_config(
 /// Only [`NodeQuicClientConfig::new`] makes one, so [`QuicAdapter::connect`]
 /// cannot dial under a TLS policy of the caller's own:
 ///
-/// ```compile_fail,E0423
+/// ```compile_fail,E0451
 /// fn wrap(config: quinn::ClientConfig) -> scp_transport::quic::adapter::NodeQuicClientConfig {
-///     scp_transport::quic::adapter::NodeQuicClientConfig(config)
+///     scp_transport::quic::adapter::NodeQuicClientConfig { config, groups: Vec::new() }
 /// }
 /// ```
-pub struct NodeQuicClientConfig(quinn::ClientConfig);
+pub struct NodeQuicClientConfig {
+    config: quinn::ClientConfig,
+    groups: Vec<rustls::NamedGroup>,
+}
 
 impl std::fmt::Debug for NodeQuicClientConfig {
+    /// Prints the type name only: the config holds the session-ticket store,
+    /// whose tickets carry resumption secrets.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("NodeQuicClientConfig")
     }
@@ -812,7 +817,7 @@ impl NodeQuicClientConfig {
 
     /// The quinn config, for the test harness that drives its own endpoint.
     pub(crate) fn into_quinn(self) -> quinn::ClientConfig {
-        self.0
+        self.config
     }
 
     fn with_ticket_store(
@@ -838,18 +843,32 @@ impl NodeQuicClientConfig {
         tls_config.resumption =
             rustls::client::Resumption::store(Arc::new(ticket_store.clone()) as Arc<_>);
 
-        let quic_client_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
-            .map_err(|e| {
-                TransportError::ProtocolError(format!("failed to build QUIC client config: {e}"))
-            })?;
-        let mut client_config = quinn::ClientConfig::new(Arc::new(quic_client_config));
+        // The groups the config offers, read from the provider quinn gets.
+        let groups = tls_config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        let mut client_config = crate::tls::quinn_client_config(tls_config).map_err(|e| {
+            TransportError::ProtocolError(format!("failed to build QUIC client config: {e}"))
+        })?;
 
         // Apply lifecycle keepalive (QUIC-native PING frames replace WS PING/PONG).
         let mut transport_config = quinn::TransportConfig::default();
         lifecycle.configure_transport(&mut transport_config);
         client_config.transport_config(Arc::new(transport_config));
 
-        Ok(Self(client_config))
+        Ok(Self {
+            config: client_config,
+            groups,
+        })
+    }
+
+    /// The key-exchange groups the config offers, in its order.
+    #[must_use]
+    pub fn group_names(&self) -> &[rustls::NamedGroup] {
+        &self.groups
     }
 }
 
@@ -982,6 +1001,22 @@ mod tests {
     // out-of-crate conformance/migration integration tests; see
     // `crate::quic::test_support` for why it lives in `src/`.
     use crate::quic::test_support::{connect_adapter, start_test_listener, test_lifecycle};
+
+    /// §9.13's client half: a node QUIC client offers X25519MLKEM768 and no
+    /// other group.
+    #[test]
+    fn node_quic_client_config_offers_only_x25519mlkem768() {
+        let config =
+            NodeQuicClientConfig::new(rustls::RootCertStore::empty(), &test_lifecycle()).unwrap();
+        assert_eq!(config.group_names(), [rustls::NamedGroup::X25519MLKEM768]);
+    }
+
+    #[test]
+    fn node_quic_client_config_debug_prints_no_ticket_byte() {
+        let config =
+            NodeQuicClientConfig::new(rustls::RootCertStore::empty(), &test_lifecycle()).unwrap();
+        assert_eq!(format!("{config:?}"), "NodeQuicClientConfig");
+    }
 
     fn test_envelope() -> OuterEnvelope {
         create_outer_envelope(&[0xAA; 32], None, 3600, vec![0x01, 0x02, 0x03]).unwrap()

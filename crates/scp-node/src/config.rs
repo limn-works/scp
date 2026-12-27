@@ -188,14 +188,21 @@ pub enum TlsMode {
     /// Serve plaintext (no node-side TLS). Only valid on a non-`Domain` reach;
     /// `Reach::Domain` + `TlsMode::Plaintext` is a loud configuration error.
     Plaintext,
-    /// TLS is terminated upstream (a tunnel or reverse proxy). The node does no
-    /// TLS provisioning of its own.
+    /// TLS from clients is terminated upstream, at a tunnel or reverse proxy.
+    /// The node provisions no publicly trusted certificate.
     ///
-    /// A node whose TLS a tunnel or reverse proxy terminates takes no part in
-    /// the handshake and cannot refuse one, so the operator of that terminator
-    /// configures it to require X25519MLKEM768 (`09-security-model.md` §9.13).
-    /// A client that controls its own TLS stack still offers no other group,
-    /// so it completes no classical handshake with a terminator either.
+    /// The node takes no part in the client's handshake with the terminator
+    /// and cannot refuse one, so the operator of that terminator configures
+    /// it to require X25519MLKEM768 (`09-security-model.md` §9.13). A client
+    /// that controls its own TLS stack still offers no other group, so it
+    /// completes no classical handshake with a terminator either.
+    ///
+    /// On a [`Reach::Domain`] the node still serves the hop from the
+    /// terminator to the node itself, with a self-signed certificate under
+    /// the node listener's policy (`scp_transport::tls::NodeTls`: TLS 1.3,
+    /// X25519MLKEM768 only), so the terminator's origin connection must offer
+    /// X25519MLKEM768 too, or it reaches no node. On any other reach the node
+    /// serves that hop in plaintext on its loopback listener.
     Terminated,
     /// Use a caller-supplied [`TlsProvider`] (the open capability slot).
     ///

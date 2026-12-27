@@ -13,11 +13,12 @@
 //!   platform `Storage`, encrypted at rest by the storage backend.
 //! - **Auto-renewal**: background task renews 30 days before expiry.
 //! - **TLS 1.3 and X25519MLKEM768 required**: per section 9.13 and ADR-073
-//!   decision 9, every node connection uses TLS 1.3 with the key exchange
-//!   X25519MLKEM768 and no other group. [`NodeTls`] is the node listener's
-//!   config and [`WebsiteTls`] the `--self-host` website surface's
-//!   (§10.12.11); each comes from one builder here, over the builders of
-//!   `scp_transport::tls`, and each surface serves only its own type.
+//!   decision 9, every listener that serves the node protocol accepts only
+//!   TLS 1.3 with the key exchange X25519MLKEM768. [`NodeTls`] is the node
+//!   listener's config and [`WebsiteTls`] the `--self-host` website
+//!   surface's (§10.12.11). Both are types of `scp_transport::tls` that keep
+//!   their rustls configs there; this module builds them from a certificate,
+//!   and each surface serves only its own type.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +28,7 @@ use rustls::sign::CertifiedKey;
 use scp_clock::Clock;
 use scp_core::store::ProtocolRepository;
 use scp_platform::traits::Storage;
+use scp_transport::tls::{NodeTls, WebsiteTls};
 use tokio::sync::RwLock;
 use zeroize::Zeroizing;
 
@@ -175,83 +177,9 @@ impl CertificateData {
 // TLS configuration
 // ---------------------------------------------------------------------------
 
-/// The node listener's TLS config: TLS 1.3 only, X25519MLKEM768 the only
-/// key-exchange group (spec section 9.13), ALPN `h2` and `http/1.1`, and a
-/// [`CertResolver`] for hot reload.
-///
-/// Only [`build_reloadable_tls_config`] makes one, and [`serve_tls`], the
-/// one way to serve the node surface over TLS, takes nothing else:
-///
-/// ```compile_fail,E0451
-/// fn wrap(config: std::sync::Arc<rustls::ServerConfig>) -> scp_node::tls::NodeTls {
-///     scp_node::tls::NodeTls { config }
-/// }
-/// ```
-///
-/// ```compile_fail,E0308
-/// async fn serve(listener: tokio::net::TcpListener, website: scp_node::tls::WebsiteTls) {
-///     let _ = scp_node::tls::serve_tls(
-///         listener,
-///         website,
-///         axum::Router::new(),
-///         tokio_util::sync::CancellationToken::new(),
-///     )
-///     .await;
-/// }
-/// ```
-#[derive(Clone)]
-pub struct NodeTls {
-    config: Arc<rustls::ServerConfig>,
-}
-
-impl std::fmt::Debug for NodeTls {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("NodeTls")
-    }
-}
-
-impl NodeTls {
-    /// The rustls config, which a caller may read but not change.
-    #[must_use]
-    pub fn config(&self) -> &rustls::ServerConfig {
-        &self.config
-    }
-}
-
-/// The `--self-host` website surface's TLS config (spec section 10.12.11).
-///
-/// TLS 1.3 only, X25519MLKEM768 first and then X25519, secp256r1 and
-/// secp384r1. That surface mounts no `/scp/v1`, so this config never serves
-/// a node connection.
-///
-/// Only [`build_website_tls_config`] makes one:
-///
-/// ```compile_fail,E0451
-/// fn wrap(config: std::sync::Arc<rustls::ServerConfig>) -> scp_node::tls::WebsiteTls {
-///     scp_node::tls::WebsiteTls { config }
-/// }
-/// ```
-#[derive(Clone)]
-pub struct WebsiteTls {
-    config: Arc<rustls::ServerConfig>,
-}
-
-impl std::fmt::Debug for WebsiteTls {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("WebsiteTls")
-    }
-}
-
-impl WebsiteTls {
-    /// The rustls config, which a caller may read but not change.
-    #[must_use]
-    pub fn config(&self) -> &rustls::ServerConfig {
-        &self.config
-    }
-}
-
 /// Builds the `--self-host` website surface's TLS config from `cert_data`
-/// (spec section 10.12.11), on `scp_transport::tls::website_server_builder`.
+/// (spec section 10.12.11): `scp_transport::tls::WebsiteTls`, TLS 1.3 only
+/// with X25519MLKEM768 first and then the classical groups.
 ///
 /// # Errors
 ///
@@ -260,25 +188,18 @@ impl WebsiteTls {
 pub fn build_website_tls_config(cert_data: &CertificateData) -> Result<WebsiteTls, TlsError> {
     let certs = cert_data.certificate_chain_der()?;
     let key = cert_data.private_key_der()?;
-
-    let config = scp_transport::tls::website_server_builder()
-        .map_err(|e| TlsError::Config(format!("failed to set TLS versions: {e}")))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| TlsError::Config(format!("failed to set certificate: {e}")))?;
-
-    Ok(WebsiteTls {
-        config: Arc::new(config),
-    })
+    WebsiteTls::new(certs, key)
+        .map_err(|e| TlsError::Config(format!("failed to build the website TLS config: {e}")))
 }
 
 /// Build the node listener's reloadable TLS configuration, with a
 /// [`CertResolver`] that supports hot-swapping certificates without
 /// restarting the server.
 ///
-/// The config comes from `scp_transport::tls::node_server_builder`: TLS 1.3
-/// only, X25519MLKEM768 the only group (spec section 9.13). Returns the
-/// [`NodeTls`] and a shared `CertResolver` handle. To update the
+/// The config is `scp_transport::tls::NodeTls`: TLS 1.3 only,
+/// X25519MLKEM768 the only group (spec section 9.13's listener half), ALPN
+/// `h2` and `http/1.1`. Returns the `NodeTls` and a shared `CertResolver`
+/// handle. To update the
 /// certificate, call [`CertResolver::update`] on the returned resolver.
 ///
 /// # Errors
@@ -306,20 +227,9 @@ pub fn build_reloadable_tls_config(
         }
     }
     let resolver = Arc::new(CertResolver::new(certified_key));
-
-    let mut config = scp_transport::tls::node_server_builder()
-        .map_err(|e| TlsError::Config(format!("failed to set TLS versions: {e}")))?
-        .with_no_client_auth()
-        .with_cert_resolver(resolver.clone() as Arc<dyn ResolvesServerCert>);
-
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-
-    Ok((
-        NodeTls {
-            config: Arc::new(config),
-        },
-        resolver,
-    ))
+    let node = NodeTls::new(resolver.clone() as Arc<dyn ResolvesServerCert>)
+        .map_err(|e| TlsError::Config(format!("failed to build the node TLS config: {e}")))?;
+    Ok((node, resolver))
 }
 
 // ---------------------------------------------------------------------------
@@ -781,11 +691,24 @@ pub fn acme_challenge_router(
 // TLS accept loop for ApplicationNode::serve()
 // ---------------------------------------------------------------------------
 
-/// Serves the node's axum router over the node listener's TLS, [`NodeTls`]:
-/// TLS 1.3 with X25519MLKEM768 only (spec section 9.13).
+/// Serves the node's axum router over the node listener's TLS,
+/// `scp_transport::tls::NodeTls`: TLS 1.3 with X25519MLKEM768 only (spec
+/// section 9.13's listener half). It takes no other config:
 ///
-/// Accepts TCP connections from `listener`, performs the TLS handshake via
-/// [`tokio_rustls::TlsAcceptor`], then hands each connection to hyper for
+/// ```compile_fail,E0308
+/// async fn serve(listener: tokio::net::TcpListener, website: scp_transport::tls::WebsiteTls) {
+///     let _ = scp_node::tls::serve_tls(
+///         listener,
+///         website,
+///         axum::Router::new(),
+///         tokio_util::sync::CancellationToken::new(),
+///     )
+///     .await;
+/// }
+/// ```
+///
+/// Accepts TCP connections from `listener`, performs the TLS handshake
+/// through `NodeTls::accept`, then hands each connection to hyper for
 /// HTTP/1.1 or HTTP/2 serving (auto-detected via ALPN). WebSocket upgrades
 /// (`/scp/v1`) work transparently through hyper's `serve_connection_with_upgrades`.
 ///
@@ -807,10 +730,10 @@ pub async fn serve_tls(
     app: axum::Router,
     shutdown_token: tokio_util::sync::CancellationToken,
 ) -> Result<(), crate::NodeError> {
-    serve_over(listener, tls.config, app, shutdown_token).await
+    serve_over(listener, ListenerTls::Node(tls), app, shutdown_token).await
 }
 
-/// Serves the `--self-host` website router over [`WebsiteTls`] (spec
+/// Serves the `--self-host` website router over `WebsiteTls` (spec
 /// section 10.12.11), with the accept loop of [`serve_tls`].
 ///
 /// # Errors
@@ -822,13 +745,34 @@ pub(crate) async fn serve_website_tls(
     app: axum::Router,
     shutdown_token: tokio_util::sync::CancellationToken,
 ) -> Result<(), crate::NodeError> {
-    serve_over(listener, tls.config, app, shutdown_token).await
+    serve_over(listener, ListenerTls::Website(tls), app, shutdown_token).await
+}
+
+/// The TLS a listener serves with: the node listener's or the website
+/// surface's. Each wrapper runs its own handshake, so this loop never holds
+/// a rustls config.
+#[derive(Clone)]
+enum ListenerTls {
+    Node(NodeTls),
+    Website(WebsiteTls),
+}
+
+impl ListenerTls {
+    fn accept<IO>(&self, io: IO) -> tokio_rustls::Accept<IO>
+    where
+        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        match self {
+            Self::Node(tls) => tls.accept(io),
+            Self::Website(tls) => tls.accept(io),
+        }
+    }
 }
 
 /// The TLS accept loop behind [`serve_tls`] and [`serve_website_tls`].
 async fn serve_over(
     listener: tokio::net::TcpListener,
-    tls_config: Arc<rustls::ServerConfig>,
+    tls_acceptor: ListenerTls,
     app: axum::Router,
     shutdown_token: tokio_util::sync::CancellationToken,
 ) -> Result<(), crate::NodeError> {
@@ -836,8 +780,6 @@ async fn serve_over(
     use hyper::body::Incoming;
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use tower_service::Service;
-
-    let tls_acceptor = tokio_rustls::TlsAcceptor::from(tls_config);
 
     // Track in-flight connections for graceful draining. Wrapped in Arc
     // so spawned tasks can hold permits across the `'static` boundary.
@@ -1223,32 +1165,19 @@ mod tests {
         let cert = generate_self_signed("test.example.com").unwrap();
         let website = build_website_tls_config(&cert).unwrap();
         assert!(
-            website.config().alpn_protocols.is_empty(),
+            website.alpn_protocols().is_empty(),
             "the website config should not set ALPN"
         );
-    }
-
-    /// The group names a config's provider holds, in order.
-    fn group_names(config: &rustls::ServerConfig) -> Vec<rustls::NamedGroup> {
-        config
-            .crypto_provider()
-            .kx_groups
-            .iter()
-            .map(|group| group.name())
-            .collect()
     }
 
     #[test]
     fn node_config_names_only_x25519mlkem768_and_website_lists_it_first() {
         let cert = generate_self_signed("test.example.com").unwrap();
         let (node, _resolver) = build_reloadable_tls_config(&cert).unwrap();
-        assert_eq!(
-            group_names(node.config()),
-            [rustls::NamedGroup::X25519MLKEM768]
-        );
+        assert_eq!(node.group_names(), [rustls::NamedGroup::X25519MLKEM768]);
         let website = build_website_tls_config(&cert).unwrap();
         assert_eq!(
-            group_names(website.config()),
+            website.group_names(),
             [
                 rustls::NamedGroup::X25519MLKEM768,
                 rustls::NamedGroup::X25519,
@@ -1311,10 +1240,9 @@ mod tests {
     /// One handshake between `server` and `client` over an in-memory duplex
     /// stream, then a one-byte write so a refusal on either side reaches the
     /// other.
-    async fn handshake(server: &rustls::ServerConfig, client: rustls::ClientConfig) -> Outcome {
+    async fn handshake(acceptor: ListenerTls, client: rustls::ClientConfig) -> Outcome {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (client_io, server_io) = tokio::io::duplex(1 << 16);
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server.clone()));
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
         let name = rustls::pki_types::ServerName::try_from("test.example.com").unwrap();
         let (server, client) = tokio::join!(
@@ -1356,7 +1284,7 @@ mod tests {
             .unwrap(),
             &cert,
         );
-        let outcome = handshake(node.config(), client).await;
+        let outcome = handshake(ListenerTls::Node(node), client).await;
         let server_error = outcome.server.expect_err("the node accepted TLS 1.2");
         assert!(
             matches!(
@@ -1388,7 +1316,7 @@ mod tests {
             .unwrap(),
             &cert,
         );
-        let outcome = handshake(node.config(), client).await;
+        let outcome = handshake(ListenerTls::Node(node), client).await;
         let server_error = outcome
             .server
             .expect_err("the node accepted a classical group");
@@ -1424,7 +1352,7 @@ mod tests {
             .unwrap(),
             &cert,
         );
-        let outcome = handshake(node.config(), client).await;
+        let outcome = handshake(ListenerTls::Node(node), client).await;
         let expected = (
             rustls::NamedGroup::X25519MLKEM768,
             rustls::ProtocolVersion::TLSv1_3,
@@ -1441,7 +1369,7 @@ mod tests {
         let cert = generate_self_signed("test.example.com").unwrap();
         let website = build_website_tls_config(&cert).unwrap();
         let hybrid = handshake(
-            website.config(),
+            ListenerTls::Website(website.clone()),
             trusting(scp_transport::tls::node_client_builder().unwrap(), &cert),
         )
         .await;
@@ -1453,7 +1381,7 @@ mod tests {
             )
         );
         let classical = handshake(
-            website.config(),
+            ListenerTls::Website(website.clone()),
             trusting(
                 scp_transport::tls::testing::client_builder(
                     scp_transport::tls::testing::classical_groups(),
@@ -1469,7 +1397,7 @@ mod tests {
             (rustls::NamedGroup::X25519, rustls::ProtocolVersion::TLSv1_3)
         );
         let tls12 = handshake(
-            website.config(),
+            ListenerTls::Website(website.clone()),
             trusting(
                 scp_transport::tls::testing::client_builder(
                     scp_transport::tls::testing::classical_groups(),
@@ -1493,7 +1421,7 @@ mod tests {
 
         // Verify ALPN is set for the reloadable config.
         assert!(
-            !config.config().alpn_protocols.is_empty(),
+            !config.alpn_protocols().is_empty(),
             "reloadable config should set ALPN"
         );
 

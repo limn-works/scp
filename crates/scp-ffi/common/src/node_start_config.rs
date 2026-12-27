@@ -72,7 +72,10 @@ pub enum FfiTlsMode {
     },
     /// Serve plaintext. `Reach::Domain` with `Plaintext` is rejected.
     Plaintext {},
-    /// TLS terminates upstream, at a tunnel or reverse proxy.
+    /// TLS terminates upstream, at a tunnel or reverse proxy. The
+    /// terminator's operator configures it to require X25519MLKEM768
+    /// (`09-security-model.md` §9.13), because the node takes no part in the
+    /// client's handshake.
     Terminated {},
 }
 

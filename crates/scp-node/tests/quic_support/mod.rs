@@ -98,8 +98,7 @@ pub fn insecure_rustls_client_config(alpn_protocols: Vec<Vec<u8>>) -> rustls::Cl
 /// negotiates the SCP ALPN.
 fn insecure_quic_client_config() -> ClientConfig {
     let tls_config = insecure_rustls_client_config(vec![SCP_ALPN.to_vec()]);
-    let quic_client_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config).unwrap();
-    ClientConfig::new(Arc::new(quic_client_config))
+    scp_transport::tls::testing::quinn_client_config(tls_config).unwrap()
 }
 
 /// Builds a domain-mode node with a self-signed certificate (so a QUIC server
