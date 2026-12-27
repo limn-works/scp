@@ -25,7 +25,7 @@ pub use accept::{
     MAX_REPORTED_REFUSALS_PER_SOURCE, NoPendingPage, NodeListPointer, NodeListRejection,
     NodeListSource, NodeListState, OperatorFloor, OperatorUnresolved, PageBlob, PageQuery,
     PageRequest, PageWalk, PendingOperator, PersistedListError, Refresh, RefreshOutcome,
-    RefreshRun, ShortRead, SignerCheck, SourceWalk, accept_adopted, check_own_signatures,
+    RefreshRun, ShortRead, SignerCheck, SourceWalk, StepTwo, accept_adopted, check_own_signatures,
 };
 pub use frame::{
     FramePrefixError, MAX_RECORD_FRAME_VALUE_LEN, RECORD_FRAME_PREFIX_LEN, join_frame, split_frame,

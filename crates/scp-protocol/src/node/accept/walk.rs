@@ -78,10 +78,11 @@ const CURSOR_COST: u64 = 40;
 /// A page whose cursor does not sort after the walk's cursor ends the walk
 /// as [`SourceExhaustion::Failed`], because a node that serves a cursor
 /// twice would hold the walk forever; reading more than
-/// [`MAX_RETAINED_BYTES`], or more blobs than the walk's record bound, ends
-/// it as [`SourceExhaustion::StoppedAtFetchBound`] and keeps the blobs read
-/// before the bound; a port error ends it as [`SourceExhaustion::Failed`] and is kept in
-/// [`SourceWalk::failure`].
+/// [`MAX_RETAINED_BYTES`], every blob counted, or, through
+/// [`Self::feed_records`], more records than the walk's record bound, ends
+/// it as [`SourceExhaustion::StoppedAtFetchBound`] and keeps what it read
+/// before the bound; a port error ends it as [`SourceExhaustion::Failed`]
+/// and is kept in [`SourceWalk::failure`].
 #[derive(Debug)]
 pub struct PageWalk<E> {
     walk: SourceWalk<E>,
@@ -89,7 +90,8 @@ pub struct PageWalk<E> {
     after: Option<(u64, [u8; 32])>,
     spent: u64,
     bound: u64,
-    max_blobs: usize,
+    max_records: usize,
+    records: usize,
     ended: bool,
 }
 
@@ -101,22 +103,24 @@ impl<E> PageWalk<E> {
         Self::within(url, routing_id, u64::from(MAX_RETAINED_BYTES), usize::MAX)
     }
 
-    /// A walk that reads at most `max_blobs` blobs under the fetch bound
-    /// [`MAX_RETAINED_BYTES`]: the `scp:nls:` read bounds its records by
+    /// A walk whose [`Self::feed_records`] keeps at most `max_records`
+    /// records that pass the caller's step 1, under the fetch bound
+    /// [`MAX_RETAINED_BYTES`] that every blob counts against: the `scp:nls:`
+    /// read bounds its records by
     /// [`crate::node::list::MAX_NODE_LIST_RECORDS_PER_SOURCE`]
     /// (`09-security-model.md` §9.6.3 "The fetch").
     #[must_use]
-    pub fn records(url: NodeUrl, routing_id: [u8; 32], max_blobs: usize) -> Self {
-        Self::within(url, routing_id, u64::from(MAX_RETAINED_BYTES), max_blobs)
+    pub fn records(url: NodeUrl, routing_id: [u8; 32], max_records: usize) -> Self {
+        Self::within(url, routing_id, u64::from(MAX_RETAINED_BYTES), max_records)
     }
 
     /// A walk under the fetch bound `bound` and the record bound
-    /// `max_blobs`.
+    /// `max_records`.
     pub(super) const fn within(
         url: NodeUrl,
         routing_id: [u8; 32],
         bound: u64,
-        max_blobs: usize,
+        max_records: usize,
     ) -> Self {
         Self {
             walk: SourceWalk {
@@ -130,7 +134,8 @@ impl<E> PageWalk<E> {
             after: None,
             spent: 0,
             bound,
-            max_blobs,
+            max_records,
+            records: 0,
             ended: false,
         }
     }
@@ -154,9 +159,53 @@ impl<E> PageWalk<E> {
         }
     }
 
-    /// Takes the source's answer to [`Self::next_query`]. An answer after
-    /// the walk ended changes nothing.
+    /// Takes the source's answer to [`Self::next_query`], keeping every
+    /// blob. An answer after the walk ended changes nothing.
     pub fn feed(&mut self, page: Result<Vec<PageBlob>, E>) {
+        self.take_page(page, |walk, blob| {
+            walk.walk.blobs.push(blob);
+            true
+        });
+    }
+
+    /// Takes the source's answer to [`Self::next_query`], running
+    /// `step_one` on each blob as the page is read, and returns what it
+    /// passed. A blob `step_one` refuses counts against the byte bound only
+    /// and is dropped here; a blob it passes counts against the record
+    /// bound too, and the record past that bound ends the walk as
+    /// [`SourceExhaustion::StoppedAtFetchBound`] (`09-security-model.md`
+    /// §9.6.3 "The fetch"). The walk keeps no blob in
+    /// [`SourceWalk::blobs`].
+    pub fn feed_records<T>(
+        &mut self,
+        page: Result<Vec<PageBlob>, E>,
+        mut step_one: impl FnMut(&[u8]) -> Option<T>,
+    ) -> Vec<T> {
+        let mut passed = Vec::new();
+        self.take_page(page, |walk, blob| {
+            let Some(record) = step_one(&blob) else {
+                return true;
+            };
+            if walk.records >= walk.max_records {
+                walk.end(SourceExhaustion::StoppedAtFetchBound);
+                return false;
+            }
+            walk.records += 1;
+            passed.push(record);
+            true
+        });
+        passed
+    }
+
+    /// Reads one page: a port error or an empty page ends the walk, each
+    /// blob advances the cursor and counts its bytes against the fetch
+    /// bound, and `take` gets each blob within the bound and returns
+    /// whether the walk goes on.
+    fn take_page(
+        &mut self,
+        page: Result<Vec<PageBlob>, E>,
+        mut take: impl FnMut(&mut Self, Vec<u8>) -> bool,
+    ) {
         if self.ended {
             return;
         }
@@ -186,11 +235,13 @@ impl<E> PageWalk<E> {
                 .spent
                 .saturating_add(u64::try_from(blob.blob.len()).unwrap_or(u64::MAX))
                 .saturating_add(CURSOR_COST);
-            if self.spent > self.bound || self.walk.blobs.len() >= self.max_blobs {
+            if self.spent > self.bound {
                 self.end(SourceExhaustion::StoppedAtFetchBound);
                 return;
             }
-            self.walk.blobs.push(blob.blob);
+            if !take(self, blob.blob) {
+                return;
+            }
         }
     }
 

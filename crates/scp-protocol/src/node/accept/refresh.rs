@@ -15,7 +15,7 @@ use scp_kel::{
 use super::walk::{PageBlob, PageQuery, PageWalk};
 use super::{
     AcceptedNodeList, AdoptedStates, NodeListPointer, NodeListRejection, NodeListState,
-    OperatorFloor, accept_adopted, accepted_under,
+    OperatorFloor, StepTwo, accept_adopted,
 };
 use sha2::{Digest, Sha256};
 
@@ -409,7 +409,39 @@ impl<E> RefreshRun<E> {
         if walk.next_query().is_none() {
             return Err(NoPendingPage);
         }
-        walk.feed(page);
+        if self.phase == Phase::List {
+            // Step 1 runs as the page is read, so a blob that fails it is
+            // dropped here and only records count toward the record bound
+            // (`09-security-model.md` §9.6.3 "The fetch").
+            let url = walk.url().clone();
+            let (seen, pointer, refusals, report) = (
+                &mut self.seen,
+                &self.pointer,
+                &mut self.refusals,
+                &mut self.report,
+            );
+            let passed = walk.feed_records(page, |blob| {
+                if !seen.insert(Sha256::digest(blob).into()) {
+                    return None;
+                }
+                match step_one(blob, pointer) {
+                    Ok(passed) => Some(passed),
+                    Err(rejection) => {
+                        refusals.push(report, Some(url.clone()), rejection);
+                        None
+                    }
+                }
+            });
+            self.candidates
+                .extend(passed.into_iter().map(|(record, genesis)| Candidate {
+                    record,
+                    genesis,
+                    source: Some(url.clone()),
+                }));
+        } else {
+            walk.feed(page);
+        }
+        let walk = self.walk.as_mut().ok_or(NoPendingPage)?;
         if walk.next_query().is_none() {
             self.close_walk();
             self.at += 1;
@@ -545,22 +577,6 @@ impl<E> RefreshRun<E> {
             Phase::Done => {}
             Phase::List => {
                 let list_routing_id = node_list_routing_id(&self.pointer.genesis_hash);
-                for blob in &walk.blobs {
-                    if !self.seen.insert(Sha256::digest(blob).into()) {
-                        continue;
-                    }
-                    match step_one(blob, &self.pointer) {
-                        Ok((record, genesis)) => self.candidates.push(Candidate {
-                            record,
-                            genesis,
-                            source: Some(walk.url.clone()),
-                        }),
-                        Err(rejection) => {
-                            self.refusals
-                                .push(&mut self.report, Some(walk.url.clone()), rejection);
-                        }
-                    }
-                }
                 self.report.unexhausted.extend(short_read(
                     walk.url,
                     list_routing_id,
@@ -724,8 +740,9 @@ fn assignment_pool<'c>(
 
 /// Step 2 over each candidate: where the held record (the one with no
 /// source) stands, and every passing candidate with the assignments it was
-/// accepted under. A held record refused because an operator resolved to no
-/// state is undecided, not refused.
+/// accepted under. The held record's standing is step 2's own three-valued
+/// verdict at the states resolved ([`accept_adopted`]); a served record
+/// step 2 leaves undecided is refused as `OperatorUnresolved`.
 fn step_two<E>(
     candidates: impl IntoIterator<Item = Candidate>,
     pool: &[HostAssignment],
@@ -738,7 +755,7 @@ fn step_two<E>(
     for candidate in candidates {
         let held = candidate.source.is_none();
         match accept_adopted(&candidate.record, &candidate.genesis, pool, adopted_states) {
-            Ok(accepted) => {
+            StepTwo::Passes(accepted) => {
                 if held {
                     standing = Standing::Passes;
                 }
@@ -749,20 +766,17 @@ fn step_two<E>(
                     .collect();
                 passing.push((candidate, assignments));
             }
-            Err(NodeListRejection::OperatorUnresolved { .. }) if held => {
-                // Step 2 stops at the first operator it cannot read, so a
-                // resolved operator later in its order that refuses its
-                // assignment is read here: a refusal at a resolved state
-                // drops the record whichever operator is withheld.
-                match refused_at_resolved(&candidate, pool, adopted_states) {
-                    Some(rejection) => {
-                        standing = Standing::Refused;
-                        refusals.push(report, None, rejection);
-                    }
-                    None => standing = Standing::Undecided,
+            StepTwo::Undecided { .. } if held => standing = Standing::Undecided,
+            StepTwo::Undecided { unresolved } => {
+                if let Some(operator) = unresolved.first().copied() {
+                    refusals.push(
+                        report,
+                        candidate.source,
+                        NodeListRejection::OperatorUnresolved { operator },
+                    );
                 }
             }
-            Err(rejection) => {
+            StepTwo::Refused(rejection) => {
                 if held {
                     standing = Standing::Refused;
                 }
@@ -771,25 +785,6 @@ fn step_two<E>(
         }
     }
     (standing, passing)
-}
-
-/// The refusal of the first carried assignment whose operator resolved and
-/// whose state refuses it, or `None` where every resolved operator accepts
-/// its assignment.
-fn refused_at_resolved(
-    candidate: &Candidate,
-    pool: &[HostAssignment],
-    adopted_states: &AdoptedStates,
-) -> Option<NodeListRejection> {
-    let genesis_hash = candidate.genesis.genesis_hash();
-    candidate
-        .record
-        .assignments()
-        .iter()
-        .find_map(|assignment| {
-            let state = adopted_states.get(&assignment.operator)?;
-            accepted_under(assignment, genesis_hash, pool, state).err()
-        })
 }
 
 /// Step 3's order of adoption over the passing candidates: each below

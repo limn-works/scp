@@ -315,6 +315,30 @@ pub struct SignerCheck<'r, C> {
     /// Per operator, the chains that pass its assignment, by index.
     passing: BTreeMap<Identifier, Vec<usize>>,
     verified: BTreeMap<Identifier, VerifiedAssignment>,
+    /// The operators the caller resolved to no state, in the order named.
+    withheld: Vec<Identifier>,
+}
+
+/// Step 2's verdict on a record at the states a party resolved
+/// (`09-security-model.md` §9.6.3 step 3).
+#[derive(Debug, Clone)]
+pub enum StepTwo<C> {
+    /// Every carried assignment's operator resolved, each assignment passes,
+    /// and at least `operator_threshold` signatures count.
+    Passes(AcceptedSigners<C>),
+    /// A resolved state refuses a carried assignment, or the signatures
+    /// that count at resolved states plus those whose operators are
+    /// unresolved number fewer than `operator_threshold`, so the record
+    /// fails whatever the unresolved operators resolve to.
+    Refused(NodeListRejection),
+    /// Every resolved state passes its assignment and the unresolved
+    /// operators could still bring the count to the threshold: the states
+    /// resolved decide nothing.
+    Undecided {
+        /// The operators resolved to no state, in the order step 2 named
+        /// them.
+        unresolved: Vec<Identifier>,
+    },
 }
 
 impl<'r, C: ChainView> SignerCheck<'r, C> {
@@ -381,6 +405,7 @@ impl<'r, C: ChainView> SignerCheck<'r, C> {
             read: BTreeMap::new(),
             passing: BTreeMap::new(),
             verified: BTreeMap::new(),
+            withheld: Vec::new(),
         })
     }
 
@@ -443,21 +468,77 @@ impl<'r, C: ChainView> SignerCheck<'r, C> {
         Ok(())
     }
 
-    /// Counts the named signatures once every operator was fed.
+    /// Records that the caller resolved `pending`'s operator to no state,
+    /// and moves to the next operator; [`Self::decide`] then reads that
+    /// operator's signatures as ones that might count.
     ///
     /// # Errors
     ///
-    /// [`NodeListRejection::OperatorUnresolved`] naming the next operator
-    /// when one was not fed, and [`NodeListRejection::BelowThreshold`] when
-    /// fewer than `operator_threshold` signatures count.
-    pub fn finish(self) -> Result<AcceptedSigners<C>, NodeListRejection> {
-        if let Some(pending) = self.next_operator() {
-            return Err(NodeListRejection::OperatorUnresolved {
-                operator: pending.operator,
+    /// [`NodeListRejection::OperatorUnresolved`] for a `pending` that is not
+    /// the operator [`Self::next_operator`] names now.
+    pub fn withhold(&mut self, pending: &PendingOperator) -> Result<(), NodeListRejection> {
+        let operator = pending.operator;
+        let named_now = self.order.get(self.next).is_some_and(|assignment| {
+            pending.index == self.next && assignment.operator == operator
+        });
+        if !named_now {
+            return Err(NodeListRejection::OperatorUnresolved { operator });
+        }
+        self.withheld.push(operator);
+        self.next += 1;
+        Ok(())
+    }
+
+    /// Step 2's verdict at the operators fed so far: an operator neither
+    /// offered nor withheld reads as unresolved. The count runs over the
+    /// chains that passed their assignments, and the signatures whose
+    /// operators are unresolved are what could still count.
+    #[must_use]
+    pub fn decide(mut self) -> StepTwo<C> {
+        while let Some(pending) = self.next_operator() {
+            self.withheld.push(pending.operator);
+            self.next += 1;
+        }
+        let (counted, threshold) = self.count();
+        let counted_len = u32::try_from(counted.len()).unwrap_or(u32::MAX);
+        let open = self
+            .named
+            .iter()
+            .filter(|(_, assignment)| self.withheld.contains(&assignment.operator))
+            .count();
+        let reachable = counted_len.saturating_add(u32::try_from(open).unwrap_or(u32::MAX));
+        if reachable < threshold {
+            return StepTwo::Refused(NodeListRejection::BelowThreshold {
+                counted: counted_len,
+                threshold,
             });
         }
-        let threshold = self.record.operator_set().operator_threshold();
-        let counted = count_signatures(self.record, &self.named, &self.read, &self.passing);
+        if self.withheld.is_empty() {
+            StepTwo::Passes(self.accepted(counted))
+        } else {
+            StepTwo::Undecided {
+                unresolved: self.withheld,
+            }
+        }
+    }
+
+    /// Counts the named signatures once every operator was fed: step 2 with
+    /// no operator unresolved, as node admission runs it.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeListRejection::OperatorUnresolved`] naming the first operator
+    /// not fed or withheld, and [`NodeListRejection::BelowThreshold`] when
+    /// fewer than `operator_threshold` signatures count.
+    pub fn finish(self) -> Result<AcceptedSigners<C>, NodeListRejection> {
+        let unresolved = self
+            .next_operator()
+            .map(|pending| pending.operator)
+            .or_else(|| self.withheld.first().copied());
+        if let Some(operator) = unresolved {
+            return Err(NodeListRejection::OperatorUnresolved { operator });
+        }
+        let (counted, threshold) = self.count();
         let counted_len = u32::try_from(counted.len()).unwrap_or(u32::MAX);
         if counted_len < threshold {
             return Err(NodeListRejection::BelowThreshold {
@@ -465,7 +546,19 @@ impl<'r, C: ChainView> SignerCheck<'r, C> {
                 threshold,
             });
         }
-        Ok(AcceptedSigners {
+        Ok(self.accepted(counted))
+    }
+
+    /// The signatures that count at the chains fed, and the threshold.
+    fn count(&self) -> (Vec<(Identifier, [u8; 33])>, u32) {
+        (
+            count_signatures(self.record, &self.named, &self.read, &self.passing),
+            self.record.operator_set().operator_threshold(),
+        )
+    }
+
+    fn accepted(self, counted: Vec<(Identifier, [u8; 33])>) -> AcceptedSigners<C> {
+        AcceptedSigners {
             assignments: self
                 .record
                 .assignments()
@@ -474,34 +567,37 @@ impl<'r, C: ChainView> SignerCheck<'r, C> {
                 .collect(),
             counted,
             chains: self.read,
-        })
+        }
     }
 }
 
-/// Step 2 over the one state a reader adopted for each operator: a
-/// [`SignerCheck`] fed from `states`, an operator with no adopted state fed
-/// no chain.
+/// Step 2 over the one state a reader adopted for each operator.
 ///
-/// # Errors
-///
-/// As [`SignerCheck::begin`], [`SignerCheck::offer`] and
-/// [`SignerCheck::finish`].
+/// It is a [`SignerCheck`] fed from `states`, an operator with no adopted
+/// state withheld, and its [`SignerCheck::decide`] verdict. A refusal by
+/// [`SignerCheck::begin`] or by a resolved state's [`SignerCheck::offer`]
+/// is [`StepTwo::Refused`].
+#[must_use]
 pub fn accept_adopted(
     record: &ReceivedNodeListRecord,
     genesis: &CommittedGenesis,
     held: &[HostAssignment],
     states: &AdoptedStates,
-) -> Result<AcceptedSigners<ResolvedState>, NodeListRejection> {
-    let mut check = SignerCheck::begin(record, genesis, held)?;
+) -> StepTwo<ResolvedState> {
+    let mut check = match SignerCheck::begin(record, genesis, held) {
+        Ok(check) => check,
+        Err(rejection) => return StepTwo::Refused(rejection),
+    };
     while let Some(pending) = check.next_operator() {
-        let chains = states
-            .get(pending.operator())
-            .cloned()
-            .into_iter()
-            .collect();
-        check.offer(&pending, chains)?;
+        let fed = match states.get(pending.operator()) {
+            Some(state) => check.offer(&pending, vec![state.clone()]),
+            None => check.withhold(&pending),
+        };
+        if let Err(rejection) = fed {
+            return StepTwo::Refused(rejection);
+        }
     }
-    check.finish()
+    check.decide()
 }
 
 /// The operator a [`SignerCheck`] takes chains for next. Only

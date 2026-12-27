@@ -1460,12 +1460,30 @@ fn max_node_list_records_per_source_is_576() {
     assert_eq!(MAX_NODE_LIST_RECORDS_PER_SOURCE, 576);
 }
 
-/// "The fetch": a source that serves one record past the per-source bound
-/// ends that read as a short read, its refusals past the report bound are
-/// counted, not kept, and the refresh still adopts from another source.
+/// Unsigned records at sequences `1..=count` that copy `ctx`'s commitment:
+/// each passes step 1 and fails step 2.
+fn copied_records(ctx: &Ctx, a: &Op, url: &NodeUrl, count: u64) -> TestResult<Vec<Vec<u8>>> {
+    (1..=count)
+        .map(|sequence| {
+            Ok(NodeListRecord::new(NodeListConfig {
+                operator_set: ctx.set,
+                rest_digest: ctx.rest,
+                sequence,
+                assignments: vec![ctx.assignment(a)?],
+                urls: vec![url.clone()],
+            })?
+            .encode_frame())
+        })
+        .collect()
+}
+
+/// "The fetch": a source that serves one record that passes step 1 past
+/// the per-source bound ends that read as a short read, its refusals past
+/// the report bound are counted, not kept, and the refresh still adopts
+/// from another source.
 ///
-/// Mutant (run, then restored): the `scp:nls:` walk opened without the
-/// record bound, so the source's read ends `Exhausted`.
+/// Mutant (run, then restored): the record bound never ends the walk, so
+/// the source's read ends `Exhausted`.
 #[test]
 fn refresh_stops_a_source_at_the_record_bound() -> TestResult {
     let a = op(0x10)?;
@@ -1476,8 +1494,9 @@ fn refresh_stops_a_source_at_the_record_bound() -> TestResult {
     };
     let flood = NodeUrl::new(NODE)?;
     let list_id = node_list_routing_id(&ctx.genesis_hash());
-    for at in 0..=MAX_NODE_LIST_RECORDS_PER_SOURCE {
-        source.serve(&flood, list_id, u32::try_from(at)?.to_be_bytes().to_vec())?;
+    let bound = u64::try_from(MAX_NODE_LIST_RECORDS_PER_SOURCE)?;
+    for frame in copied_records(&ctx, &a, &flood, bound + 1)? {
+        source.serve(&flood, list_id, frame)?;
     }
     serve_logs(&source, OTHER_NODE, &[&a])?;
     serve_record(
@@ -1510,6 +1529,77 @@ fn refresh_stops_a_source_at_the_record_bound() -> TestResult {
     Ok(())
 }
 
+/// "The fetch": an honest node serves blobs of no retained kind at the
+/// `scp:nls:` routing id under the shared TTL. Six hundred of them ahead of
+/// a passing record count only against the byte bound, so the party reads
+/// on and adopts the record.
+///
+/// Mutant (run, then restored): a blob that fails step 1 counts toward the
+/// record bound, so the walk stops before the record.
+#[test]
+fn refresh_reads_past_blobs_that_fail_step_one() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let source = Served {
+        page: 64,
+        ..Served::default()
+    };
+    let url = NodeUrl::new(NODE)?;
+    let list_id = node_list_routing_id(&ctx.genesis_hash());
+    for at in 0u32..600 {
+        source.serve(&url, list_id, at.to_be_bytes().to_vec())?;
+    }
+    serve_logs(&source, NODE, &[&a])?;
+    serve_record(&source, NODE, &ctx.signed_by_all(1, OTHER_NODE, &[&a])?)?;
+    let mut state = NodeListState::default();
+    let report = refresh(
+        &source,
+        &pointer(&ctx, &[NODE], 1)?,
+        &mut state,
+        SystemTime::now(),
+    );
+    assert_eq!(
+        report.outcome,
+        RefreshOutcome::Adopted {
+            sequence: 1,
+            dropped: None
+        }
+    );
+    assert!(
+        !report
+            .unexhausted
+            .iter()
+            .any(|read| read.url == url && read.routing_id == list_id)
+    );
+    Ok(())
+}
+
+/// "The fetch": blobs that fail step 1 still count every byte against R9's
+/// byte bound, so a source whose non-record bytes reach it ends as a short
+/// read; the walk keeps none of them.
+///
+/// Mutant (run, then restored): the byte bound skipped, so the walk ends
+/// `Exhausted`.
+#[test]
+fn record_walk_stops_at_the_byte_bound_on_blobs_that_fail_step_one() -> TestResult {
+    let source = Served::default();
+    let url = NodeUrl::new(NODE)?;
+    for at in 0u8..3 {
+        source.serve(&url, [7; 32], vec![at; 100])?;
+    }
+    let mut walk = PageWalk::within(url.clone(), [7; 32], 300, MAX_NODE_LIST_RECORDS_PER_SOURCE);
+    let mut passed: Vec<()> = Vec::new();
+    while let Some(query) = walk.next_query() {
+        let page = block_on(source.query_page(&url, query));
+        passed.extend(walk.feed_records(page, |_| None::<()>));
+    }
+    let walk = walk.finish();
+    assert_eq!(walk.exhaustion, SourceExhaustion::StoppedAtFetchBound);
+    assert!(walk.blobs.is_empty());
+    assert!(passed.is_empty());
+    Ok(())
+}
+
 /// Ten thousand records that copy the context's commitment, from one
 /// source, finish: the read stops at the per-source bound, each read frame
 /// is decided once through a set keyed by its digest, and the report keeps
@@ -1530,15 +1620,8 @@ fn refresh_bounds_ten_thousand_copied_commitment_records() -> TestResult {
     };
     let flood = NodeUrl::new(NODE)?;
     let list_id = node_list_routing_id(&ctx.genesis_hash());
-    for sequence in 1..=10_000u64 {
-        let copy = NodeListRecord::new(NodeListConfig {
-            operator_set: ctx.set,
-            rest_digest: ctx.rest,
-            sequence,
-            assignments: vec![ctx.assignment(&a)?],
-            urls: vec![flood.clone()],
-        })?;
-        source.serve(&flood, list_id, copy.encode_frame())?;
+    for frame in copied_records(&ctx, &a, &flood, 10_000)? {
+        source.serve(&flood, list_id, frame)?;
     }
     serve_logs(&source, OTHER_NODE, &[&a])?;
     serve_record(
@@ -1693,5 +1776,89 @@ fn refresh_asks_a_dead_source_once() -> TestResult {
     let report = refresh(&answered, &pointer, &mut state, SystemTime::now());
     assert_eq!(answered.queries.load(Ordering::SeqCst), 17);
     assert_eq!(report.unexhausted.len(), 0);
+    Ok(())
+}
+
+/// Step 3 with step 2's own count: a held record signed only under a host
+/// key its operator has since dropped, carrying a second operator's honest
+/// assignment, is refused at the states resolved while that second
+/// operator is unresolved, because no signature can count whatever it
+/// resolves to; the record is dropped. With the signing host key still
+/// `Current` the same refresh leaves it undecided and kept.
+///
+/// Mutant (run, then restored): the reachable count never refuses, so the
+/// first record stays held.
+#[test]
+fn a_held_record_no_signature_can_count_for_is_dropped() -> TestResult {
+    let (a, b) = (op(0x10)?, op(0x30)?);
+    let ctx = Ctx::new(1, &[&a, &b])?;
+    let held = ctx.record(
+        5,
+        OTHER_NODE,
+        &[ctx.assignment(&a)?, ctx.assignment(&b)?],
+        &[&a],
+    )?;
+    let pointer = pointer(&ctx, &[NODE], 1)?;
+    let dropped_key = Op {
+        log: a.log.clone().rotate_host(a.host.0, 0x7D, 0x7E)?,
+        ..a
+    };
+    for (served, expected) in [
+        (
+            &dropped_key,
+            RefreshOutcome::NoneAccepted { dropped: Some(5) },
+        ),
+        (&a, RefreshOutcome::Unchanged),
+    ] {
+        let source = Served::default();
+        serve_logs(&source, NODE, &[&a, &b])?;
+        serve_record(&source, NODE, &held)?;
+        let mut state = NodeListState::default();
+        refresh(&source, &pointer, &mut state, SystemTime::now());
+        assert_eq!(state.adopted().map(AcceptedNodeList::sequence), Some(5));
+        let source = Served::default();
+        serve_logs(&source, NODE, &[served])?;
+        let report = refresh(&source, &pointer, &mut state, SystemTime::now());
+        assert!(report.unresolved.iter().any(|(id, _)| *id == b.id()));
+        assert_eq!(report.outcome, expected);
+        assert_eq!(
+            state.adopted().map(AcceptedNodeList::sequence),
+            (expected == RefreshOutcome::Unchanged).then_some(5)
+        );
+    }
+    Ok(())
+}
+
+/// Step 3: where the only signature that could still count is an
+/// unresolved operator's, the held record is undecided, not refused.
+///
+/// Mutant (run, then restored): the unresolved operators' signatures left
+/// out of the reachable count, so the record is dropped.
+#[test]
+fn an_unresolved_signer_keeps_a_held_record_undecided() -> TestResult {
+    let (a, b) = (op(0x10)?, op(0x30)?);
+    let ctx = Ctx::new(1, &[&a, &b])?;
+    let held = ctx.record(
+        5,
+        OTHER_NODE,
+        &[ctx.assignment(&a)?, ctx.assignment(&b)?],
+        &[&a, &b],
+    )?;
+    let pointer = pointer(&ctx, &[NODE], 1)?;
+    let source = Served::default();
+    serve_logs(&source, NODE, &[&a, &b])?;
+    serve_record(&source, NODE, &held)?;
+    let mut state = NodeListState::default();
+    refresh(&source, &pointer, &mut state, SystemTime::now());
+    let dropped_key = Op {
+        log: a.log.clone().rotate_host(a.host.0, 0x7D, 0x7E)?,
+        ..a
+    };
+    let source = Served::default();
+    serve_logs(&source, NODE, &[&dropped_key])?;
+    let report = refresh(&source, &pointer, &mut state, SystemTime::now());
+    assert!(report.unresolved.iter().any(|(id, _)| *id == b.id()));
+    assert_eq!(report.outcome, RefreshOutcome::Unchanged);
+    assert_eq!(state.adopted().map(AcceptedNodeList::sequence), Some(5));
     Ok(())
 }
