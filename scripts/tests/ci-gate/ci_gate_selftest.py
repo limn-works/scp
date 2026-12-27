@@ -880,6 +880,7 @@ RUST_ONLY = {
     "rust-prose": "false",
     "native-c": "false",
     "sqlite-exit": "false",
+    "toolchain": "false",
 }
 DOCS_ONLY = dict.fromkeys(RUST_ONLY, "false")
 
@@ -1068,8 +1069,8 @@ RUST_ONLY_RUNS = {
     "rust-doctest": True,
     "rust-fmt": True,
     "rust-test": True,
-    # rust-test runs its targets on every change `rust` selects; it runs on
-    # `rust-prose` alone, which a Rust-only change leaves false.
+    # rust-test runs its targets on every change `rust` selects, so it runs on a
+    # `rust-prose` change `rust` leaves out, and on a `toolchain` change.
     "rust-test-prose": False,
     "rust-test-optional-features": True,
     "rust-test-macos": True,
@@ -1164,6 +1165,15 @@ FUZZ_ONLY_RUNS = DOCS_ONLY_RUNS | dict.fromkeys(CODE_JOBS, True) | dict.fromkeys
 # no filter but `rust-prose` lists it, and it is prose, so `code` is false too.
 RUST_PROSE_ONLY = DOCS_ONLY | {"rust-prose": "true"}
 RUST_PROSE_ONLY_RUNS = DOCS_ONLY_RUNS | {"rust-test-prose": True}
+# A change to Rust code and to prose its tests read: rust-test runs every target
+# rust-test-prose would, so dropping the `rust` clause from that job's `if:` changes
+# this scenario's answer.
+RUST_AND_PROSE = RUST_ONLY | {"rust-prose": "true"}
+# A change to a file that decides how every lane compiles, such as ci.yml: `changes`
+# ORs the `toolchain` filter into every output, so every job runs, rust-test-prose
+# included, and dropping that job's `toolchain` clause changes this scenario's answer.
+TOOLCHAIN = dict.fromkeys(RUST_ONLY, "true")
+TOOLCHAIN_RUNS = dict.fromkeys(RUST_ONLY_RUNS, True)
 # A change whose only effect on the filters is the `native-c` output, so dropping
 # that clause from a native-c job's `if:` changes this scenario's answer, and the
 # merge_group and push events show the event clause skipping the three jobs.
@@ -1246,6 +1256,22 @@ SCENARIOS = {
         filters=RUST_PROSE_ONLY,
         event=event,
         runs=on_event(RUST_PROSE_ONLY_RUNS, event),
+    )
+    for event in ("pull_request", "merge_group", "push")
+} | {
+    f"rust-and-prose, {event}": Scenario(
+        name=f"rust-and-prose, {event}",
+        filters=RUST_AND_PROSE,
+        event=event,
+        runs=on_event(RUST_ONLY_PR_RUNS if event == "pull_request" else RUST_ONLY_RUNS, event),
+    )
+    for event in ("pull_request", "merge_group", "push")
+} | {
+    f"toolchain, {event}": Scenario(
+        name=f"toolchain, {event}",
+        filters=TOOLCHAIN,
+        event=event,
+        runs=on_event(TOOLCHAIN_RUNS, event),
     )
     for event in ("pull_request", "merge_group", "push")
 } | {
@@ -9812,7 +9838,7 @@ CLIPPY_WORKSPACE_FEATURES = (
     "scp-ffi-uniffi/outlet-capability-test-grant"
 )
 NEXTEST = "cargo nextest run --no-tests=fail"
-# rust-test's eight package shards. scripts/check-test-shard-features.py holds each
+# rust-test's package shards. scripts/check-test-shard-features.py holds each
 # shard's packages and features to the workspace resolution; this table pins the
 # commands so a leg cannot drop or repeat one.
 RUST_TEST_SHARDS = (
@@ -9856,8 +9882,11 @@ RUST_TEST_SHARDS = (
         f"{NEXTEST} -p scp-platform --features scp-platform/filesystem,scp-platform/sqlite"
     ),
     (
+        f"{NEXTEST} -p scp-protocol --features scp-protocol/testing,serde_json/unbounded_depth"
+    ),
+    (
         f"{NEXTEST} -p scp-alloc -p scp-sqlite-pools -p scp-clock -p scp-crypto -p scp-did -p "
-        "scp-kel -p scp-dht -p scp-identity -p scp-event-log -p scp-protocol -p "
+        "scp-kel -p scp-dht -p scp-identity -p scp-event-log -p "
         "scp-relay-client -p scp-mls -p scp-client -p scp-client-wasm -p "
         "scp-relay-mock --features serde_json/unbounded_depth,scp-crypto/testing,"
         "scp-identity/testing,scp-dht/production-dht,scp-identity/production-dht,"
