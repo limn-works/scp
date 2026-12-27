@@ -59,6 +59,9 @@
 //! - [`leaf_checks`] — The receiver's check-set for an attested leaf at each
 //!   leaf-entry site, its key-state-free checks, and the sender's freshness
 //!   check (§9.7.1).
+//! - [`leaf_map_store`] — Each epoch's leaf map, stored beside the epoch's
+//!   message secrets and written in the transaction that merges a Commit
+//!   (§9.7.1, "The leaf map").
 //!
 //! See ADR-001 in `.docs/adrs/phase-1.md` for the MLS wrapper design and
 //! ADR-057 for the `scp-mls` extraction.
@@ -85,6 +88,7 @@ pub mod key_position_commit;
 pub mod keypackage_attestation;
 pub mod leaf_attestation;
 pub mod leaf_checks;
+pub mod leaf_map_store;
 mod leaf_signer;
 pub mod lifetime;
 pub mod provider;
