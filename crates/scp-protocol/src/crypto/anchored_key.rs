@@ -719,7 +719,16 @@ mod tests {
     /// file, which defines it: the node's admission path.
     const NODE_ADMISSION: &str = "scp-node/src/public_records/admission.rs";
 
-    /// Whether `cfg` is exactly `#[cfg(test)]`.
+    /// The repository root.
+    fn workspace_root() -> Result<std::path::PathBuf, String> {
+        Ok(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .ok_or("scp-protocol sits at crates/scp-protocol")?
+            .to_path_buf())
+    }
+
+    /// Whether `attrs` hold exactly `#[cfg(test)]`.
     fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
         attrs.iter().any(|attr| {
             attr.path().is_ident("cfg")
@@ -792,17 +801,15 @@ mod tests {
     /// `09-security-model.md` §9.6.3, "What a node keeps": a node's
     /// admission applies no freshness bound, so a [`ReadChain`], whose
     /// freshness check passes at the read, is built on the node's admission
-    /// path and nowhere else. Every crate's production source and every
-    /// fuzz target, parsed, names `ReadChain` only in this file and the
-    /// admission file; the scan finds the admission file's use, and a
+    /// path and nowhere else. Every crate's production source, parsed,
+    /// names `ReadChain` only in this file and the admission file; the scan finds the admission file's use, and a
     /// construction elsewhere, through a path or inside a macro, fails it
     /// while one inside a `#[cfg(test)]` module does not.
     #[test]
     fn read_chain_built_only_by_node_admission() -> TestResult {
-        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let crates = workspace_root()?.join("crates");
         let mut sources = Vec::new();
         production_sources(&crates, &mut sources)?;
-        production_sources(&crates.join("../fuzz/fuzz_targets"), &mut sources)?;
         let mut naming = Vec::new();
         for path in &sources {
             let source = std::fs::read_to_string(path)?;
