@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
@@ -143,18 +144,22 @@ class GitHub(http.server.ThreadingHTTPServer):
 
     def __init__(self, archive: pathlib.Path | None) -> None:
         super().__init__(("127.0.0.1", 0), Handler)
-        self.zip = b""
+        self.zips = {}
+        self.head = {"ref": "topic/x", "repo": {"full_name": "o/r"}}
         self.tokens_at_storage = []
         self.requests = []
         self.position = "ahead"
         self.unreadable = "/none"
         if archive:
-            buffer = io.BytesIO()
-            with zipfile.ZipFile(buffer, "w") as out:
-                out.write(archive, archive.name)
-            self.zip = buffer.getvalue()
+            self.hold(5, archive)
         threading.Thread(target=self.serve_forever, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.server_address[1]}"
+
+    def hold(self, artifact: int, archive: pathlib.Path) -> None:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as out:
+            out.write(archive, archive.name)
+        self.zips[artifact] = buffer.getvalue()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -173,16 +178,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.server.requests.append(self.path)
         if self.path.startswith(self.server.unreadable):
             self.answer(500)
-        elif self.path == "/storage":
+        elif self.path.startswith("/storage/"):
             self.server.tokens_at_storage.append(self.headers.get("Authorization"))
-            self.answer(200, self.server.zip)
-        elif self.path == "/repos/o/r/actions/artifacts/5/zip":
-            self.answer(302, Location=f"{self.server.url}/storage")
+            self.answer(200, self.server.zips[int(self.path.removeprefix("/storage/"))])
+        elif match := re.fullmatch(r"/repos/o/r/actions/artifacts/(\d+)/zip", self.path):
+            self.answer(302, Location=f"{self.server.url}/storage/{match[1]}")
+        elif self.path == "/repos/o/r/pulls/12":
+            self.answer(200, json.dumps({"head": self.server.head}).encode())
+        elif self.path.startswith("/repos/o/r/actions/workflows/ci.yml/runs?branch=topic%2Fx&event=pull_request&"):
+            runs = [
+                {"id": run, "head_sha": "abc", "conclusion": conclusion, "head_repository": {"full_name": owner}}
+                for run, conclusion, owner in ((23, None, "fork/r"), (22, "success", "o/r"), (21, "failure", "o/r"))
+            ]
+            self.answer(200, json.dumps({"workflow_runs": runs}).encode())
+        elif match := re.match(r"/repos/o/r/actions/runs/(2[123])/artifacts\?", self.path):
+            legs = {"21": {"test-app": 211, "slow": 212}, "22": {"test-app": 221}, "23": {"test-app": 231}}[match[1]]
+            uploaded = [{"name": f"crate-snapshot-{leg}", "id": id_, "expired": False} for leg, id_ in legs.items()]
+            self.answer(200, json.dumps({"artifacts": uploaded}).encode())
         elif self.path.startswith("/repos/o/r/actions/workflows/crate-snapshot.yml/runs?"):
             runs = [
                 {"id": 5, "head_sha": "def", "conclusion": "cancelled"},
                 {"id": 4, "head_sha": "abc", "conclusion": None},
-                {"id": 3, "head_sha": "abc", "conclusion": "success"},
+                {"id": 3, "head_sha": "abc", "conclusion": "success", "event": "push"},
                 {"id": 2, "head_sha": "old", "conclusion": "success"},
             ]
             self.answer(200, json.dumps({"workflow_runs": runs}).encode())
@@ -205,18 +222,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(404)
 
 
-def run_script(server: GitHub, root: pathlib.Path, *arguments: str) -> subprocess.CompletedProcess:
-    environment = os.environ | {"GITHUB_API_URL": server.url, "GITHUB_REPOSITORY": "o/r", "GH_TOKEN": "secret", "GITHUB_JOB": "test"}
+def run_script(server: GitHub, root: pathlib.Path, *arguments: str, ref: str = "refs/heads/main") -> subprocess.CompletedProcess:
+    environment = os.environ | {"GITHUB_API_URL": server.url, "GITHUB_REPOSITORY": "o/r", "GH_TOKEN": "secret", "GITHUB_JOB": "test", "GITHUB_REF": ref}
     return subprocess.run(
         [sys.executable, SCRIPT, *arguments], cwd=root, env=environment, capture_output=True, text=True, check=False
     )
+
+
+EMPTY_MAP = {"main": {}, "pull request": {}}
 
 
 class Locate(unittest.TestCase):
     def test_it_maps_each_leg_to_its_newest_live_archive(self):
         server = GitHub(None)
         answer = run_script(server, ROOT, "locate")
-        self.assertEqual(json.loads(answer.stdout), {"test-app": 5, "slow": 9})
+        self.assertEqual(json.loads(answer.stdout), {"main": {"test-app": 5, "slow": 9}, "pull request": {}})
         self.assertFalse([path for path in server.requests if "/runs/2/" in path])
         for filter_ in ("branch=main", "event=push"):
             self.assertIn(filter_, server.requests[0])
@@ -225,22 +245,36 @@ class Locate(unittest.TestCase):
         server = GitHub(None)
         server.position = "diverged"
         answer = run_script(server, ROOT, "locate")
-        self.assertEqual(json.loads(answer.stdout), {})
-        self.assertIn("which is not on main", answer.stderr)
+        self.assertEqual(json.loads(answer.stdout), EMPTY_MAP)
+        self.assertIn("which this run may not reuse", answer.stderr)
 
     def test_a_failed_lookup_prints_an_empty_map(self):
         server = GitHub(None)
         server.shutdown()
         server.server_close()
         answer = run_script(server, ROOT, "locate")
-        self.assertEqual((answer.returncode, json.loads(answer.stdout)), (0, {}))
+        self.assertEqual((answer.returncode, json.loads(answer.stdout)), (0, EMPTY_MAP))
         self.assertIn("::warning::", answer.stderr)
 
     def test_a_run_that_cannot_be_read_costs_only_its_own_legs(self):
         server = GitHub(None)
         server.unreadable = "/repos/o/r/actions/runs/3/artifacts?"
         answer = run_script(server, ROOT, "locate")
-        self.assertEqual(json.loads(answer.stdout), {"test-app": 5})
+        self.assertEqual(json.loads(answer.stdout), EMPTY_MAP | {"main": {"test-app": 5}})
+
+    def test_a_pull_request_and_its_queue_run_find_its_own_runs_archives(self):
+        for ref in ("refs/pull/12/merge", "refs/heads/gh-readonly-queue/main/pr-12-0123abcd"):
+            with self.subTest(ref=ref):
+                answer = run_script(GitHub(None), ROOT, "locate", ref=ref)
+                self.assertEqual(json.loads(answer.stdout)["pull request"], {"test-app": 221, "slow": 212})
+                self.assertIn("skipped workflow run 23", answer.stderr)
+
+    def test_a_forks_pull_request_finds_only_mains(self):
+        for repository in ({"full_name": "fork/r"}, None):
+            server = GitHub(None)
+            server.head = {"ref": "topic/x", "repo": repository}
+            answer = run_script(server, ROOT, "locate", ref="refs/pull/12/merge")
+            self.assertEqual(json.loads(answer.stdout), {"main": {"test-app": 5, "slow": 9}, "pull request": {}})
 
 
 class SaveAndRestore(unittest.TestCase):
@@ -285,7 +319,7 @@ class SaveAndRestore(unittest.TestCase):
         shutil.rmtree(self.checkout)
         subprocess.run(["git", "clone", "-q", self.origin, self.checkout], check=True)
 
-    def restore(self, artifacts='{"test-app": 5}', server=None):
+    def restore(self, artifacts='{"main": {"test-app": 5}}', server=None):
         answer = run_script(server or self.server, self.checkout, "restore", "--name", "test-app", "--artifacts", artifacts)
         self.assertEqual(answer.returncode, 0, answer.stderr)
         return answer.stdout
@@ -322,7 +356,7 @@ class SaveAndRestore(unittest.TestCase):
     def test_a_whole_target_directory_stays_packed_under_another_job_definition(self):
         workflow = self.checkout / "ci.yml"
         workflow.write_text(workflow.read_text().replace("echo ready", "echo changed"))
-        self.assertIn("main's build had another job", self.restore(server=self.tree_server))
+        self.assertIn("the archive of main stays packed, because its build had another job", self.restore(server=self.tree_server))
         self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"base", "middle"})
 
     def test_an_edit_to_another_job_leaves_a_whole_target_directory_usable(self):
@@ -333,7 +367,7 @@ class SaveAndRestore(unittest.TestCase):
 
     def test_an_edited_crate_and_the_crates_above_it_compile(self):
         (self.checkout / "middle/src/lib.rs").write_text("pub fn value() -> u32 { base::value() + 0 }\n")
-        self.assertIn("1 package(s) differ from main's build: middle", self.restore())
+        self.assertIn("1 package(s) differ from the build of main: middle", self.restore())
         self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"middle"})
 
     def test_an_edit_at_the_bottom_compiles_everything(self):
@@ -359,15 +393,16 @@ class SaveAndRestore(unittest.TestCase):
         self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"base", "middle"})
 
     def test_an_absent_snapshot_compiles_everything(self):
-        self.assertIn("main holds no snapshot", self.restore("{}"))
-        self.assertIn("main holds no snapshot", self.restore(""))
+        self.assertIn("no archive named test-app exists", self.restore("{}"))
+        self.assertIn("no archive named test-app exists", self.restore(""))
         self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"base", "middle"})
 
     def test_a_damaged_artifact_only_warns(self):
         server = GitHub(self.archive)
-        middle = len(server.zip) // 2
-        server.zip = server.zip[:middle] + bytes([server.zip[middle] ^ 255]) + server.zip[middle + 1 :]
-        self.assertIn("::warning::no compiled crates restored", self.restore(server=server))
+        whole = server.zips[5]
+        middle = len(whole) // 2
+        server.zips[5] = whole[:middle] + bytes([whole[middle] ^ 255]) + whole[middle + 1 :]
+        self.assertIn("::warning::cannot read the archive of main", self.restore(server=server))
         self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"base", "middle"})
 
     def test_the_token_stays_with_github(self):
@@ -385,6 +420,12 @@ class SaveAndRestore(unittest.TestCase):
         for name in ("test-missing", "test-none"):
             with self.subTest(name=name), self.assertRaises(SystemExit):
                 snapshot.leg_commands(self.checkout / "ci.yml", name)
+
+
+EDITED = 'pub const EDITED: &str = "edited text";\n#[test]\nfn two() { assert_ne!(outside::text(), "2"); }\n'
+# With it set, crate-snapshot-save uploads nothing.
+MAIN_HAS_ALL = "CRATE_SNAPSHOT_CURRENT=true\n"
+FRESH = {"app", "outside", "build-script-build"}
 
 
 class CompleteArchive(unittest.TestCase):
@@ -431,6 +472,25 @@ class CompleteArchive(unittest.TestCase):
         subprocess.run(command, cwd=cls.checkout, env=environment, check=True, capture_output=True)
         cls.listing = subprocess.run(["tar", "--zstd", "-tf", archive], check=True, capture_output=True, text=True).stdout
         cls.server = GitHub(archive)
+        # The same leg after an edit, as a pull request's own run leaves it: main's units, and
+        # one of an earlier build that cargo no longer uses.
+        (cls.checkout / "app/src/lib.rs").write_text(EDITED)
+        git(cls.checkout, "commit", "-qam", "two")
+        cls.cargo("test", "-p", "app", cwd=cls.checkout)
+        stale = cls.checkout / "target/debug/.fingerprint/app-0123456789abcdef/lib"
+        stale.parent.mkdir(parents=True)
+        for path in (stale, cls.checkout / "target/debug/deps/libapp-0123456789abcdef.rmeta"):
+            path.touch()
+        archive = base / "own.tar.zst"
+        subprocess.run([*command[:-1], archive, "--ours-only"], cwd=cls.checkout, env=environment, check=True, capture_output=True)
+        cls.own_listing = subprocess.run(["tar", "--zstd", "-tf", archive], check=True, capture_output=True, text=True).stdout
+        cls.server.hold(6, archive)
+        # Main's leg again, with its third-party crate compiled after the pull request's units.
+        git(cls.checkout, "checkout", "-q", "HEAD~1")
+        shutil.rmtree(cls.checkout / "target")
+        archive = base / "later.tar.zst"
+        subprocess.run([*command[:-1], archive], cwd=cls.checkout, env=environment, check=True, capture_output=True)
+        cls.server.hold(7, archive)
         # Only the archive can supply `outside` from here on.
         shutil.rmtree(base / "outside")
 
@@ -461,9 +521,9 @@ class CompleteArchive(unittest.TestCase):
         return answer.stdout
 
     def test_a_background_restore_leaves_no_third_party_crate_to_compile(self):
-        self.script("restore", "--background", "--name", "test-app", "--artifacts", '{"test-app": 5}')
+        self.script("restore", "--background", "--name", "test-app", "--artifacts", '{"main": {"test-app": 5}}')
         self.assertIn("0 package(s) differ", self.script("finish"))
-        self.assertEqual(self.variables.read_text(), "CRATE_SNAPSHOT_COMPLETE=true\n")
+        self.assertEqual(self.variables.read_text(), f"CRATE_SNAPSHOT_COMPLETE=true\n{MAIN_HAS_ALL}")
         messages = self.cargo("test", "--offline", "-p", "app", "--message-format=json", cwd=self.checkout).stdout
         artifacts = [json.loads(line) for line in messages.splitlines() if '"compiler-artifact"' in line]
         self.assertEqual({a["target"]["name"] for a in artifacts if not a["fresh"]}, {"app"})
@@ -473,9 +533,46 @@ class CompleteArchive(unittest.TestCase):
         self.assertIn("liboutside-", self.listing)
         self.assertNotIn("stray", self.listing)
 
+    def test_a_pull_requests_archive_holds_only_our_units_its_leg_used(self):
+        self.assertIn("libapp-", self.own_listing)
+        self.assertNotIn("outside", self.own_listing)
+        self.assertNotIn("0123456789abcdef", self.own_listing)
+        self.assertNotIn("cargo-home", self.own_listing)
+
+    def fresh_after(self, text: str, expected: str, main: int = 5) -> set[str]:
+        """The libraries that stay compiled when `app` reads `text` and both archives exist."""
+        (self.checkout / "app/src/lib.rs").write_text(text)
+        git(self.checkout, "commit", "-qam", "two", "--allow-empty")
+        both = json.dumps({"main": {"test-app": main}, "pull request": {"test-app": 6}})
+        self.script("restore", "--background", "--name", "test-app", "--artifacts", both)
+        self.assertIn(expected, self.script("finish"))
+        self.assertIn("CRATE_SNAPSHOT_COMPLETE=true\n", self.variables.read_text())
+        messages = self.cargo("test", "--offline", "-p", "app", "--message-format=json", cwd=self.checkout).stdout
+        artifacts = [json.loads(line) for line in messages.splitlines() if '"compiler-artifact"' in line]
+        return {a["target"]["name"] for a in artifacts if a["fresh"] and not a["profile"]["test"]}
+
+    def test_the_pull_requests_units_join_mains_third_party_ones(self):
+        self.assertEqual(self.fresh_after(EDITED, "0 package(s) differ from the build of pull request"), FRESH)
+        self.assertNotIn(MAIN_HAS_ALL, self.variables.read_text())
+        self.assertEqual(self.edited_library(), [True])
+
+    def test_the_pull_requests_units_serve_over_newer_third_party_ones(self):
+        self.assertEqual(self.fresh_after(EDITED, "of pull request", main=7), FRESH)
+        self.assertEqual(self.edited_library(), [True])
+
+    def test_mains_units_serve_when_they_are_nearer(self):
+        original = (self.checkout / "app/src/lib.rs").read_text()
+        self.assertEqual(self.fresh_after(original, "0 package(s) differ from the build of main"), FRESH)
+        self.assertIn(MAIN_HAS_ALL, self.variables.read_text())
+        self.assertEqual(self.edited_library(), [False])
+
+    def edited_library(self) -> list[bool]:
+        """Whether each compiled library of `app` holds the text only the edit has."""
+        return [b"edited text" in path.read_bytes() for path in (self.checkout / "target").rglob("libapp-*.rlib")]
+
     def test_an_absent_snapshot_is_not_complete(self):
         self.script("restore", "--background", "--name", "test-app", "--artifacts", "{}")
-        self.assertIn("main holds no snapshot", self.script("finish"))
+        self.assertIn("no archive named test-app exists", self.script("finish"))
         self.assertFalse(self.variables.exists())
 
     def test_a_restore_that_never_ends_is_stopped(self):
@@ -545,6 +642,8 @@ class Workflows(unittest.TestCase):
                 before = order.index(snapshot.ACTION) < order.index("./.github/actions/cargo-fetch")
                 self.assertEqual(before, restorer["with"].get("background") == "true")
                 self.assertEqual(before, f"{snapshot.ACTION}-finish" in order)
+                # Last, because a unit it archives must come from commands that all passed.
+                self.assertEqual(before, uses[-1] == f"{snapshot.ACTION}-save")
 
     def test_every_restoring_job_may_download_and_gets_the_map(self):
         for job_id, job in self.ci["jobs"].items():

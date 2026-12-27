@@ -8,8 +8,11 @@ four cores took 93 s that way and 21 s with the other crates' libraries already 
   save     Each job of .github/workflows/crate-snapshot.yml runs it for one ci.yml job leg.
            It compiles that leg's own cargo commands and writes the units of our crates,
            with the git blob of every tracked file those were built from, to an archive.
+           ./.github/actions/crate-snapshot-save runs it at the end of a pull request's own
+           leg, so that the next push and the merge queue start from what that leg compiled.
   locate   ci.yml's crate-snapshots job runs it once per run. It prints the artifact id of each
-           leg's newest archive from crate-snapshot.yml on `main`, as JSON.
+           leg's newest archive from crate-snapshot.yml on `main`, and from ci.yml on the pull
+           request being tested, as JSON.
   restore  ./.github/actions/crate-snapshot runs it. It unpacks the leg's archive into the
            target directory and dates the checkout's files so that cargo rebuilds what
            changed. Any failure prints a warning and leaves the job to compile everything.
@@ -54,6 +57,7 @@ native-c jobs exist to run those build scripts.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import importlib.util
 import io
@@ -69,21 +73,32 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
+from collections.abc import Callable, Iterator
 from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
+
+import tomllib
 
 ACTION = "./.github/actions/crate-snapshot"
 ARTIFACT_PREFIX = "crate-snapshot-"
 MANIFEST = "ci-crate-snapshot.json"
 # How many runs `locate` reads before it settles for what it found.
 RUNS_SEARCHED = 10
+PULL_REQUEST_RUNS_SEARCHED = 4
+# The two sources of an archive, as `locate` names them.
+MAIN = "main"
+PULL_REQUEST = "pull request"
 # Archive members under this name belong in cargo's home, and every other in the target directory.
 CARGO_HOME = "cargo-home"
 # Starts the last line a restore prints; what follows says whether the archive was complete.
 RESTORED = "restored-complete="
+# A restore prints this line when no package differs from main's build, so a pull request's job
+# compiles nothing that is worth keeping for its next run.
+CURRENT = "main compiled every crate of this checkout"
 # Any date before the archive's build serves; this one is recognizable in a listing.
 PAST = 978307200
 CLIPPY_CONFIGURATIONS = {"clippy.toml", ".clippy.toml"}
@@ -278,23 +293,22 @@ def cargo_home() -> Path:
     return Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo").resolve()
 
 
-def dependency_hashes(messages: str) -> set[str]:
-    """The hash cargo gave each third-party unit that its JSON messages name."""
-    found = set()
+def unit_hashes(messages: str) -> tuple[set[str], set[str]]:
+    """The hash cargo gave each unit its JSON messages name: the workspace's, and third parties'."""
+    ours, theirs = set(), set()
     for line in messages.splitlines():
         if not line.startswith("{"):
             continue
         message = json.loads(line)
         # A workspace member's id is a path, and a dependency's names a registry or a repository.
-        if str(message.get("package_id", "path+")).startswith("path+"):
-            continue
+        found = ours if str(message.get("package_id", "path+")).startswith("path+") else theirs
         for path in [*message.get("filenames", ()), message.get("out_dir", "")]:
             # `libserde-<hash>.rlib` and `build/ring-<hash>/out`, or `build/ring/<hash>/out`.
             found |= set(re.findall(r"(?<![0-9a-f])[0-9a-f]{16}(?![0-9a-f])", path))
-    return found
+    return ours, theirs
 
 
-def dependency_files(target: Path, hashes: set[str]) -> list[Path]:
+def files_of(target: Path, hashes: set[str]) -> list[Path]:
     """Each file under a target directory whose own name or a directory above it holds one of `hashes`."""
     kept = []
     for path in sorted(target.rglob("*")):
@@ -343,7 +357,13 @@ def tree_files(tree: Path, scripted: set[str]) -> list[Path]:
     return kept
 
 
-def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None) -> int:
+def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None, *, ours_only: bool = False) -> int:
+    """Run a leg's compiles and archive what they use.
+
+    With `ours_only` the job has just run the leg itself, so cargo compiles nothing but
+    doctests and names the units the leg used. The target directory can also hold a unit of `main` that this
+    change made cargo stop using, built from other sources, and only the names tell.
+    """
     job, background, commands = leg_commands(workflow, name)
     target = root.resolve() / "target"
     metadata = json.loads(run("cargo", "metadata", "--no-deps", "--format-version", "1", cwd=root))
@@ -360,9 +380,11 @@ def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None
     # Only a leg that restores before `cargo fetch` may take the registry index from an
     # archive: afterwards, main's index would replace the one that lists a new version.
     complete = background and not tree and all(command.argv[0] == "cargo" for command in commands)
-    recorded["complete"] = complete
-    manifest = json.dumps(recorded).encode()
-    hashes = set()
+    if ours_only and not complete:
+        print(f"{name} compiles through a script, so cargo cannot name the units it used, and nothing is archived")
+        return 0
+    recorded["complete"] = complete and not ours_only
+    ours, theirs = set(), set()
     for command in commands:
         argv = list(command.argv)
         if complete:
@@ -376,7 +398,8 @@ def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None
             stdout=subprocess.PIPE if complete else None,
             text=True,
         )
-        hashes |= dependency_hashes(built.stdout or "")
+        for found, more in zip((ours, theirs), unit_hashes(built.stdout or ""), strict=True):
+            found |= more
         if built.returncode:
             print(f"::error::{command.argv[0]} exited {built.returncode}")
             return 1
@@ -384,12 +407,19 @@ def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None
         files = tree_files((root / tree).resolve(), scripted)
     else:
         files = [path for member in members for path in unit_files(target, member)]
+        if ours_only:
+            used = set(files_of(target, ours))
+            files = [path for path in files if path in used]
+        # `restore` leaves these packed when a newer archive holds the workspace's units.
+        recorded["ours"] = [path.relative_to(target).as_posix() for path in files]
     if not files:
         print(f"::error::the commands of {name} build no library `save` keeps")
         return 1
-    if complete:
-        files += dependency_files(target, hashes)
-    write_archive(archive, manifest, target, files, registry_files(cargo_home()) if complete else [])
+    home_files = []
+    if recorded["complete"]:
+        files += files_of(target, theirs)
+        home_files = registry_files(cargo_home())
+    write_archive(archive, json.dumps(recorded).encode(), target, files, home_files)
     print(f"{name}: {len(files)} files, {archive.stat().st_size / 1e6:.0f} MB")
     return 0
 
@@ -402,28 +432,22 @@ def api_request(path: str) -> urllib.request.Request:
     )
 
 
-def locate() -> dict[str, int]:
-    """Each leg's newest archive among the recent push runs of crate-snapshot.yml.
+def get(path: str) -> dict:
+    with urllib.request.urlopen(api_request(path), timeout=15) as response:
+        remaining = response.headers.get("X-RateLimit-Remaining")
+        # Every job of every run shares these, and each restored archive takes one.
+        print(f"{path.partition('?')[0]}: {remaining} API requests left this hour", file=sys.stderr)
+        return json.load(response)
 
-    One leg takes over ten minutes and the rest about two, so a run counts while it is still
-    going, and a leg it has not uploaded yet comes from an older run. The search ends at a
-    run whose every leg succeeded, or after RUNS_SEARCHED runs. An archive records the
-    commit's files itself, so legs may come from different commits.
-    `event=push` excludes a fork, whose runs reach this repository as pull_request events.
-    `branch=main` also matches a tag named `main`, so each run's commit must be on the branch.
+
+def newest_archives(runs: list[dict], accept: Callable[[dict], bool]) -> dict[str, int]:
+    """Each leg's newest archive among some workflow runs, which are listed newest first.
+
+    The search ends at a run whose every leg uploaded, which a crate-snapshot.yml run did
+    when it succeeded; a ci.yml run uploads for the legs its change reached.
     """
-
-    left = None
-
-    def get(path: str) -> dict:
-        nonlocal left
-        with urllib.request.urlopen(api_request(path), timeout=15) as response:
-            left = response.headers.get("X-RateLimit-Remaining")
-            return json.load(response)
-
-    listing = get(f"/actions/workflows/crate-snapshot.yml/runs?branch=main&event=push&per_page={RUNS_SEARCHED}")
     found = {}
-    for run in listing["workflow_runs"]:
+    for run in runs:
         # One failed request costs the legs of one run and not those already found.
         try:
             artifacts = {
@@ -431,18 +455,64 @@ def locate() -> dict[str, int]:
                 for artifact in get(f"/actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
                 if artifact["name"].startswith(ARTIFACT_PREFIX) and not artifact["expired"]
             }
-            if artifacts:
-                compared = get(f"/compare/{run['head_sha']}...refs/heads/main?per_page=1")["status"]
-                if compared not in ("ahead", "identical"):
-                    raise ValueError(f"it built {run['head_sha']}, which is not on main")
+            if artifacts and not accept(run):
+                raise ValueError(f"it built {run['head_sha']}, which this run may not reuse")
         except (OSError, ValueError, KeyError) as error:
-            print(f"::warning::skipped crate-snapshot.yml run {run['id']}: {error}", file=sys.stderr)
+            print(f"::warning::skipped workflow run {run['id']}: {error}", file=sys.stderr)
             continue
         found = artifacts | found
-        if run["conclusion"] == "success":
+        if run["conclusion"] == "success" and run.get("event") == "push":
             break
-    # Every job of every run shares these, and each restore takes one.
-    print(f"{left} API requests left this hour for this repository's workflows", file=sys.stderr)
+    return found
+
+
+def main_archives() -> dict[str, int]:
+    """Each leg's newest archive among the recent push runs of crate-snapshot.yml.
+
+    One leg takes over ten minutes and the rest about two, so a run counts while it is still
+    going, and a leg it has not uploaded yet comes from an older run. An archive records the
+    commit's files itself, so legs may come from different commits.
+    `event=push` excludes a fork, whose runs reach this repository as pull_request events.
+    `branch=main` also matches a tag named `main`, so each run's commit must be on the branch.
+    """
+
+    def on_main(run: dict) -> bool:
+        compared = get(f"/compare/{run['head_sha']}...refs/heads/main?per_page=1")
+        return compared["status"] in ("ahead", "identical")
+
+    path = f"/actions/workflows/crate-snapshot.yml/runs?branch=main&event=push&per_page={RUNS_SEARCHED}"
+    return newest_archives(get(path)["workflow_runs"], on_main)
+
+
+def pull_request_archives() -> dict[str, int]:
+    """Each leg's newest archive among the ci.yml runs of the pull request this run tests.
+
+    A merge queue run's ref names the last pull request of its group. A run counts only when
+    its commit came from a branch of this repository, never from a fork.
+    """
+    repository, ref = os.environ["GITHUB_REPOSITORY"], os.environ.get("GITHUB_REF", "")
+    if match := re.match(r"refs/pull/(\d+)/merge$|refs/heads/gh-readonly-queue/main/pr-(\d+)-[0-9a-f]+$", ref):
+        head = get(f"/pulls/{match[1] or match[2]}")["head"]
+    else:
+        return {}
+    if (head["repo"] or {}).get("full_name") != repository:
+        return {}
+    branch = urllib.parse.quote(head["ref"], safe="")
+    path = f"/actions/workflows/ci.yml/runs?branch={branch}&event=pull_request&per_page={PULL_REQUEST_RUNS_SEARCHED}"
+    return newest_archives(
+        get(path)["workflow_runs"], lambda run: (run["head_repository"] or {}).get("full_name") == repository
+    )
+
+
+def locate() -> dict[str, dict[str, int]]:
+    """The artifact id of each leg's archive from `main`, and from the pull request being tested."""
+    found = {}
+    for source, search in {MAIN: main_archives, PULL_REQUEST: pull_request_archives}.items():
+        try:
+            found[source] = search()
+        except (OSError, ValueError, KeyError) as error:
+            print(f"::warning::cannot list the compiled crates of {source}: {error}", file=sys.stderr)
+            found[source] = {}
     return found
 
 
@@ -489,38 +559,48 @@ def download(artifact: int, into: Path) -> Path:
         return Path(listing.extract(entry, into))
 
 
-def unpack(archive: Path, root: Path) -> dict | None:
-    """Extract an archive into the target directory and cargo's home, and return its manifest.
+@contextlib.contextmanager
+def opened(archive: Path, *, whole: bool) -> Iterator[tuple[dict, tarfile.TarFile]]:
+    """An archive's manifest, and the tar stream of the files after it, which `whole` says the caller reads.
 
-    None when the archive was built in other surroundings and stays packed. The files are
-    moved into place only once all of them are extracted, because cargo would take a
+    A caller that leaves files unread closes the pipe under zstd, whose failure then means nothing.
+    """
+    command = ["zstd", "-q", "-d", "-c", str(archive)]
+    with (
+        subprocess.Popen(command, stdout=subprocess.PIPE) as unpacker,
+        tarfile.open(fileobj=unpacker.stdout, mode="r|") as source,
+    ):
+        first = source.next()
+        reader = source.extractfile(first) if first is not None and first.name == MANIFEST else None
+        if reader is None:
+            raise ValueError(f"{archive.name} does not start with {MANIFEST}")
+        yield json.load(reader), source
+    if whole and unpacker.returncode:
+        raise OSError(f"zstd exited {unpacker.returncode} reading {archive.name}")
+
+
+def built_elsewhere(root: Path, manifest: dict) -> list[str]:
+    """What an archive records of the surroundings its third-party C code compiled in that differs here."""
+    if "surroundings" not in manifest:
+        return []
+    here = surroundings(root / manifest["workflow"], os.environ["GITHUB_JOB"], tracked_blobs(root))
+    return [key for key, value in here.items() if manifest["surroundings"].get(key) != value]
+
+
+def unpack(archive: Path, root: Path, *, without: frozenset[str] = frozenset()) -> None:
+    """Extract an archive's files, but those named in `without`, into the target directory and cargo's home.
+
+    They are moved into place only once all of them are extracted, because cargo would take a
     third-party library cut short by a full disk for a finished one.
     """
     target = root / "target"
     target.mkdir(parents=True, exist_ok=True)
-    unpack_command = ["zstd", "-q", "-d", "-c", str(archive)]
     with tempfile.TemporaryDirectory(dir=target) as staging:
-        with (
-            subprocess.Popen(unpack_command, stdout=subprocess.PIPE) as unpacker,
-            tarfile.open(fileobj=unpacker.stdout, mode="r|") as source,
-        ):
-            first = source.next()
-            reader = source.extractfile(first) if first is not None and first.name == MANIFEST else None
-            if reader is None:
-                raise ValueError(f"{archive.name} does not start with {MANIFEST}")
-            manifest = json.load(reader)
-            if "surroundings" in manifest:
-                here = surroundings(root / manifest["workflow"], os.environ["GITHUB_JOB"], tracked_blobs(root))
-                differing = [key for key, value in here.items() if manifest["surroundings"].get(key) != value]
-                if differing:
-                    print(f"every crate compiles, because main's build had another {', '.join(differing)}")
-                    unpacker.terminate()
-                    return None
-            # `data` refuses a member that would land outside the staging directory.
+        # `data` refuses a member that would land outside the staging directory.
+        with opened(archive, whole=True) as (_, source):
             while member := source.next():
-                source.extract(member, staging, filter="data")
-        if unpacker.returncode:
-            raise OSError(f"zstd exited {unpacker.returncode} reading {archive.name}")
+                if member.name not in without:
+                    source.extract(member, staging, filter="data")
         # A unit without its fingerprint compiles again, so fingerprints go last: a move cut
         # short leaves no unit that cargo takes for finished.
         unpacked = [path for path in Path(staging).rglob("*") if path.is_file()]
@@ -530,7 +610,6 @@ def unpack(archive: Path, root: Path) -> dict | None:
             destination = cargo_home() / Path(*member.parts[1:]) if at_home else target / member
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(path, destination)
-    return manifest
 
 
 def date_files(root: Path, recorded: dict[str, str]) -> set[str]:
@@ -556,20 +635,104 @@ def date_files(root: Path, recorded: dict[str, str]) -> set[str]:
     return changed
 
 
+def dependents(root: Path, changed: set[str]) -> set[str]:
+    """The package directories in `changed`, and each whose library or binary builds on one of them."""
+    tables = ("dependencies", "build-dependencies")
+    names, needs = {}, {}
+    for directory in package_directories(root):
+        manifest = tomllib.loads((root / directory / "Cargo.toml").read_text(encoding="utf-8"))
+        if "package" not in manifest:
+            continue
+        names[manifest["package"]["name"]] = directory
+        parts = [manifest, *manifest.get("target", {}).values()]
+        needs[directory] = {name for part in parts for table in tables for name in part.get(table, {})}
+    reached, waiting = set(changed), list(changed)
+    while waiting:
+        lower = waiting.pop()
+        for directory, wanted in needs.items():
+            if directory not in reached and any(names.get(name) == lower for name in wanted):
+                reached.add(directory)
+                waiting.append(directory)
+    return reached
+
+
+def nearest(root: Path, manifests: dict[str, dict]) -> str:
+    """The archive whose units leave the fewest packages to compile; the pull request's when equal.
+
+    Main's is nearer when a change that merged after the pull request's run reached more
+    packages than the pull request does.
+    """
+    current, directories = tracked_blobs(root), package_directories(root)
+    stale = {
+        source: len(dependents(root, unchanged_files(manifest["files"], current, directories)[1]))
+        for source, manifest in manifests.items()
+    }
+    print("packages to compile again, by archive: " + ", ".join(f"{key} {count}" for key, count in stale.items()))
+    return min(stale, key=lambda source: (stale[source], source != PULL_REQUEST))
+
+
+def fetch(source: str, artifact: int, root: Path, into: Path) -> tuple[Path, dict] | None:
+    """One archive and its manifest; None, with the reason printed, when it cannot serve here."""
+    try:
+        into.mkdir()
+        archive = download(artifact, into)
+        with opened(archive, whole=False) as (manifest, _):
+            pass
+        if differing := built_elsewhere(root, manifest):
+            print(f"the archive of {source} stays packed, because its build had another {', '.join(differing)}")
+            return None
+        return archive, manifest
+    except Exception as error:  # noqa: BLE001
+        print(f"::warning::cannot read the archive of {source}: {type(error).__name__}: {error}")
+        return None
+
+
+def date_above(target: Path, ours: list[str]) -> None:
+    """Date our units as the newest file here, because cargo rebuilds a unit older than one it depends on.
+
+    Main may have compiled a third-party crate after the pull request's run compiled ours.
+    Cargo compares the two crates' fingerprints as well, so a different build still counts.
+    """
+    newest = max(path.stat().st_mtime_ns for path in target.rglob("*") if path.is_file())
+    for path in ours:
+        os.utime(target / path, ns=(newest, newest))
+
+
 def restore(root: Path, artifacts: str, name: str) -> bool:
-    """Restore one archive, and whether it holds the leg's third-party units too."""
+    """Restore a leg's units, and whether that includes the third-party ones.
+
+    Our crates come from one archive, whose manifest then dates the checkout: the pull
+    request's own last run's when that is nearest, and main's otherwise. Third-party units
+    are main's either way.
+    """
     started = time.monotonic()
     try:
-        artifact = json.loads(artifacts or "{}").get(name)
-        if artifact is None:
-            print(f"main holds no snapshot named {name}")
+        located = json.loads(artifacts or "{}")
+        wanted = {source: int(ids[name]) for source, ids in located.items() if name in ids}
+        if not wanted:
+            print(f"no archive named {name} exists")
             return False
         with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as scratch:
-            archive = download(int(artifact), Path(scratch))
+            with concurrent.futures.ThreadPoolExecutor() as pool:
+                loads = {
+                    source: pool.submit(fetch, source, artifact, root, Path(scratch, str(artifact)))
+                    for source, artifact in wanted.items()
+                }
+            fetched = {source: load.result() for source, load in loads.items() if load.result()}
             downloaded = time.monotonic()
-            manifest = unpack(archive, root)
-            if manifest is None:
+            if not fetched:
                 return False
+            chosen = nearest(root, {source: manifest for source, (_, manifest) in fetched.items()})
+            archive, manifest = fetched[chosen]
+            complete = manifest.get("complete")
+            unpack(archive, root)
+            if chosen == PULL_REQUEST and MAIN in fetched:
+                archive, below = fetched[MAIN]
+                # An archive that does not list our units could bring back one built from other sources.
+                if below.get("complete") and "ours" in below:
+                    unpack(archive, root, without=frozenset(below["ours"]))
+                    date_above(root / "target", manifest["ours"])
+                    complete = True
             changed = date_files(root, manifest["files"])
     # Every file keeps its checkout date until `date_files`, so a failure at any point
     # before it leaves cargo to rebuild each crate, and the job is only slower.
@@ -578,9 +741,11 @@ def restore(root: Path, artifacts: str, name: str) -> bool:
         return False
     print(
         f"downloaded in {downloaded - started:.1f} s, unpacked in {time.monotonic() - downloaded:.1f} s; "
-        f"{len(changed)} package(s) differ from main's build: {', '.join(sorted(changed)) or 'none'}"
+        f"{len(changed)} package(s) differ from the build of {chosen}: {', '.join(sorted(changed)) or 'none'}"
     )
-    return bool(manifest.get("complete"))
+    if chosen == MAIN and not changed:
+        print(CURRENT)
+    return bool(complete)
 
 
 def background_log() -> Path:
@@ -619,9 +784,10 @@ def finish(limit: float) -> int:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(pid, signal.SIGKILL)
     print(text.replace(RESTORED, "complete archive: "), end="")
-    if f"{RESTORED}True" in text:
-        with Path(os.environ["GITHUB_ENV"]).open("a") as variables:
-            variables.write("CRATE_SNAPSHOT_COMPLETE=true\n")
+    for name, holds in {"COMPLETE": f"{RESTORED}True" in text, "CURRENT": ended and CURRENT in text}.items():
+        if holds:
+            with Path(os.environ["GITHUB_ENV"]).open("a") as variables:
+                variables.write(f"CRATE_SNAPSHOT_{name}=true\n")
     return 0
 
 
@@ -633,6 +799,9 @@ def main() -> int:
     saver.add_argument("--name", required=True)
     saver.add_argument("--archive", type=Path, required=True)
     saver.add_argument("--tree", type=Path, help="keep every library under this directory")
+    saver.add_argument(
+        "--ours-only", action="store_true", help="after the leg itself ran: archive only our crates' units it used"
+    )
     saver.add_argument("--workflow", type=Path, default=Path(".github/workflows/ci.yml"))
     commands.add_parser("locate")
     restorer = commands.add_parser("restore")
@@ -643,7 +812,7 @@ def main() -> int:
     finisher.add_argument("--limit", type=float, default=90, help="seconds to wait for a background restore")
     args = parser.parse_args()
     if args.command == "save":
-        return save(args.root, args.workflow, args.name, args.archive, args.tree)
+        return save(args.root, args.workflow, args.name, args.archive, args.tree, ours_only=args.ours_only)
     if args.command == "restore":
         if args.background:
             return start(args.root, args.artifacts, args.name)
@@ -651,12 +820,7 @@ def main() -> int:
         return 0
     if args.command == "finish":
         return finish(args.limit)
-    try:
-        found = locate()
-    except (OSError, ValueError, KeyError) as error:
-        print(f"::warning::cannot list main's compiled crates: {error}", file=sys.stderr)
-        found = {}
-    print(json.dumps(found))
+    print(json.dumps(locate()))
     return 0
 
 

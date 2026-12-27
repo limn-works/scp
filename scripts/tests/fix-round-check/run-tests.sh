@@ -1869,9 +1869,25 @@ run_unit() {
     done
 }
 
-for unit in "${UNITS[@]}"; do
-    # shellcheck disable=SC2086
-    run_unit $unit &
+# `--shard K/N` runs every Nth unit from the Kth, so CI can spread them over N runners.
+SHARD=1
+SHARDS=1
+if [[ $# -gt 0 ]]; then
+    if [[ $# -ne 2 || $1 != --shard || ! $2 =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] ||
+        ((BASH_REMATCH[1] > BASH_REMATCH[2] || BASH_REMATCH[2] > ${#UNITS[@]})); then
+        printf 'run-tests: takes no argument, or --shard K/N with K from 1 to N and N at most %d.\n' "${#UNITS[@]}" >&2
+        exit 2
+    fi
+    SHARD=${BASH_REMATCH[1]}
+    SHARDS=${BASH_REMATCH[2]}
+fi
+SHARD_CASES=" "
+for index in "${!UNITS[@]}"; do
+    if ((index % SHARDS == SHARD - 1)); then
+        SHARD_CASES+="${UNITS[index]} "
+        # shellcheck disable=SC2086
+        run_unit ${UNITS[index]} &
+    fi
 done
 wait
 
@@ -1879,6 +1895,7 @@ wait
 # counts as one failure, so a crash cannot read as a pass.
 FAILURES=0
 for id in "${CASES[@]}"; do
+    [[ $SHARD_CASES == *" $id "* ]] || continue
     cat "$WORK/case-$id.log" 2>/dev/null
     if [[ -f "$WORK/case-$id.failures" ]]; then
         FAILURES=$((FAILURES + $(cat "$WORK/case-$id.failures")))
@@ -1890,7 +1907,7 @@ done
 
 printf '\n'
 if [[ $FAILURES -eq 0 ]]; then
-    printf 'fix-round-check tests: every case passed.\n'
+    printf 'fix-round-check tests: every case of shard %d/%d passed.\n' "$SHARD" "$SHARDS"
     exit 0
 fi
 printf 'fix-round-check tests: %d assertion(s) failed.\n' "$FAILURES" >&2
