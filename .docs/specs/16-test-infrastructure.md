@@ -1198,8 +1198,8 @@ macro_rules! key_custody_conformance {
             }
 
             #[tokio::test]
-            async fn key_event_refuses_dh_agree() {
-                // `dh_agree` returns `WrongKeyType`.
+            async fn key_event_refuses_decapsulate() {
+                // `decapsulate` returns `WrongKeyType`.
             }
 
             #[tokio::test]

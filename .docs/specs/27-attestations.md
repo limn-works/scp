@@ -338,10 +338,10 @@ The enclosing record's signature therefore proves that the identity's designated
 | Order | Field | Encoding |
 |-------|-------|----------|
 | 1 | `did` | 4-byte BE length + UTF-8 bytes (the attested identifier; MUST equal the leaf's `ScpCredential.did`) |
-| 2 | `leaf_signature_key` | 65 bytes (uncompressed SEC1 P-256 public key, RFC 9420 §5.1.2 — the MLS leaf `signature_key`) |
-| 3 | `leaf_encryption_key` | 65 bytes (DHKEM(P-256) public key, RFC 9180 §7.1 — the LeafNode ratchet-tree `encryption_key`) |
-| 4 | `init_key` | 65 bytes (DHKEM(P-256) public key, RFC 9180 §7.1 — the KeyPackage `init_key`). §9.5.2 fixes the value on a leaf that has no KeyPackage: "a bare LeafNode created without a KeyPackage — a context leaf and every PCS-Update leaf (§9.7.1) — has exactly one HPKE key, its `encryption_key`, and no separate `init_key`; on such a leaf this field therefore carries `leaf_encryption_key`" |
-| 5 | `wrapping_key` | 65 bytes (DHKEM(P-256) public key, RFC 9180 §7.1 — the `scp_wrapping_key` (`0xFF01`) LeafNode extension value) |
+| 2 | `leaf_signature_key` | 97 bytes (uncompressed SEC1 P-384 public key, RFC 9420 §5.1.2 — the MLS leaf `signature_key`) |
+| 3 | `leaf_encryption_key` | 1,665 bytes (MLKEM1024-P384 public key, `09-security-model.md` §9.5 — the LeafNode ratchet-tree `encryption_key`) |
+| 4 | `init_key` | 1,665 bytes (MLKEM1024-P384 public key, `09-security-model.md` §9.5 — the KeyPackage `init_key`). §9.5.2 fixes the value on a leaf that has no KeyPackage: "a bare LeafNode created without a KeyPackage — a context leaf and every PCS-Update leaf (§9.7.1) — has exactly one HPKE key, its `encryption_key`, and no separate `init_key`; on such a leaf this field therefore carries `leaf_encryption_key`" |
+| 5 | `wrapping_key` | 1,665 bytes (MLKEM1024-P384 public key, `09-security-model.md` §9.5 — the `scp_wrapping_key` (`0xFF01`) LeafNode extension value) |
 | 6 | `signing_key_id` | 4-byte BE length + UTF-8 bytes. `#active`, or `#host` on a context leaf, whose attestation its leaf operator's host key signs (`09-security-model.md` §9.5.2 field 6) |
 | 7 | `active_key` | 33 bytes (compressed SEC1 P-256 public key: the key that signs the attestation, the attesting identity's `#active` key, or on a context leaf its leaf operator's attesting host key) |
 | 8 | `active_key_algorithm` | 1 byte (`0x01`, `KEY_ALGORITHM_ECDSA_P256_SHA256`; any other value is rejected) |
