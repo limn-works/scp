@@ -71,7 +71,7 @@ const INVALID_KEY_SHARE: rustls::Error =
 
 /// The key exchange X25519MLKEM768 (RFC 10024, codepoint `0x11EC`), the only
 /// group a node connection uses (`09-security-model.md` §9.13).
-pub static X25519MLKEM768: &dyn SupportedKxGroup = &X25519MlKem768;
+pub const X25519MLKEM768: &dyn SupportedKxGroup = &X25519MlKem768;
 
 /// [`X25519MLKEM768`]'s implementation.
 #[derive(Debug)]
