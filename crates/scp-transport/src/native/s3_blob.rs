@@ -30,12 +30,14 @@
 //! `SeaweedFS`, Garage, Cloudflare R2, Backblaze B2 — and no store on that list
 //! other than AWS implements `SigV4A`.
 //!
-//! TLS runs on rustls over ring, matching every other TLS path this crate owns.
-//! rustls offers the X25519MLKEM768 hybrid key exchange only through its aws-lc
-//! backend, so an HTTPS session to the object store negotiates X25519. Blob
-//! contents are MLS-encrypted before they reach this adapter, and §17.7 places
-//! no confidentiality requirement on the transport to the store, so no protocol
-//! guarantee rests on that session.
+//! TLS runs on rustls over ring, with the AWS SDK's own rustls config, which
+//! offers ring's classical groups, so an HTTPS session to the object store
+//! negotiates a classical key exchange such as X25519. The X25519MLKEM768 group
+//! that node connections use (`crate::tls`, `09-security-model.md` §9.13) is
+//! not offered here: an object store is not a node, so §9.13 does not bind this
+//! session. Blob contents are MLS-encrypted before they reach this adapter, and
+//! §17.7 places no confidentiality requirement on the transport to the store,
+//! so no protocol guarantee rests on that session.
 //!
 //! # Feature flag
 //!

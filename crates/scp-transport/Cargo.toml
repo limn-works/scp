@@ -82,7 +82,9 @@ scp-clock = { path = "../scp-clock", version = "=0.1.0-beta.2" }
 # ES256 signing of the APNs provider JWT (PUSH-010). deny.toml confines the
 # P-256 curve crates to scp-crypto, so the APNs sender signs through
 # `scp_crypto::p256::jose::es256_sign`.
-scp-crypto = { path = "../scp-crypto", version = "=0.1.0-beta.2" }
+# `mlkem768`: the ML-KEM half of the X25519MLKEM768 TLS group in `tls`
+# (09-security-model.md §9.13).
+scp-crypto = { path = "../scp-crypto", version = "=0.1.0-beta.2", features = ["mlkem768"] }
 # The relay wire types (ClientMessage/RelayMessage + constants + code) live in
 # the wasm-safe scp-relay-client leaf, shared with the in-browser client
 # (ADR-057 Slice 3, Decision D5). The native relay/adapters import them directly.

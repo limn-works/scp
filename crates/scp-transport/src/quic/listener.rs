@@ -259,9 +259,10 @@ impl<S: BlobStorage + 'static> QuicListener<S> {
     ///
     /// # Arguments
     ///
-    /// * `server_config` -- A pre-configured [`quinn::ServerConfig`] with TLS
-    ///   certificates and ALPN set. Use [`build_server_config`] to create one
-    ///   from DER-encoded certificates and keys.
+    /// * `server_config` -- The node QUIC config [`build_server_config`]
+    ///   builds from DER-encoded certificates and keys. It is the only way to
+    ///   make one, so the listener runs TLS 1.3 with X25519MLKEM768 only
+    ///   (`09-security-model.md` §9.13).
     ///
     /// # Errors
     ///
@@ -269,9 +270,9 @@ impl<S: BlobStorage + 'static> QuicListener<S> {
     /// to the configured UDP address.
     pub fn start(
         &self,
-        server_config: ServerConfig,
+        server_config: NodeQuicServerConfig,
     ) -> Result<(QuicShutdownHandle, SocketAddr), QuicListenerError> {
-        let endpoint = Endpoint::server(server_config, self.config.bind_addr)
+        let endpoint = Endpoint::server(server_config.0, self.config.bind_addr)
             .map_err(|e| QuicListenerError::BindFailed(e.to_string()))?;
 
         let local_addr = endpoint
@@ -317,10 +318,34 @@ impl<S: BlobStorage + 'static> QuicListener<S> {
     }
 }
 
-/// Builds a [`quinn::ServerConfig`] from DER-encoded certificates and private key.
+/// A node QUIC listener's config: TLS 1.3 with the key exchange
+/// X25519MLKEM768 and no other group (`09-security-model.md` §9.13), the
+/// SCP ALPN, and the relay's transport parameters.
 ///
-/// Configures ALPN with [`SCP_ALPN`] and sets transport parameters suitable
-/// for SCP relay usage (keepalive, idle timeout, stream limits).
+/// Only [`build_server_config`] makes one, so [`QuicListener::start`]
+/// cannot run on a TLS policy of the caller's own:
+///
+/// ```compile_fail,E0423
+/// fn wrap(config: quinn::ServerConfig) -> scp_transport::quic::listener::NodeQuicServerConfig {
+///     scp_transport::quic::listener::NodeQuicServerConfig(config)
+/// }
+/// ```
+#[derive(Clone)]
+pub struct NodeQuicServerConfig(ServerConfig);
+
+impl std::fmt::Debug for NodeQuicServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NodeQuicServerConfig")
+    }
+}
+
+/// Builds a node QUIC listener's config from DER-encoded certificates and
+/// private key.
+///
+/// The TLS config comes from [`crate::tls::node_server_builder`]: TLS 1.3
+/// only, X25519MLKEM768 the only group. Configures ALPN with [`SCP_ALPN`]
+/// and sets transport parameters suitable for SCP relay usage (keepalive,
+/// idle timeout, stream limits).
 ///
 /// # Errors
 ///
@@ -328,14 +353,8 @@ impl<S: BlobStorage + 'static> QuicListener<S> {
 pub fn build_server_config(
     cert_chain: Vec<CertificateDer<'static>>,
     private_key: PrivateKeyDer<'static>,
-) -> Result<ServerConfig, QuicListenerError> {
-    // Name the ring crypto provider rather than taking the process default, for the reason
-    // given at the same call in http3::config::TlsConfig::build_rustls_config: no feature
-    // combination of this workspace links a second rustls provider any more, and naming
-    // ring keeps that true whatever a future dependency links.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+) -> Result<NodeQuicServerConfig, QuicListenerError> {
+    let mut tls_config = crate::tls::node_server_builder()
         .map_err(|e| QuicListenerError::TlsError(e.to_string()))?
         .with_no_client_auth()
         .with_single_cert(cert_chain, private_key)
@@ -360,10 +379,11 @@ pub fn build_server_config(
     let mut server_config = ServerConfig::with_crypto(Arc::new(quic_crypto));
     server_config.transport_config(Arc::new(transport_config));
 
-    Ok(server_config)
+    Ok(NodeQuicServerConfig(server_config))
 }
 
-/// Generates a self-signed certificate and builds a [`quinn::ServerConfig`].
+/// Generates a self-signed certificate and builds a node QUIC listener's
+/// config from it.
 ///
 /// Intended for development and testing. Production deployments should use
 /// properly issued certificates via [`build_server_config`].
@@ -371,7 +391,7 @@ pub fn build_server_config(
 /// # Errors
 ///
 /// Returns [`QuicListenerError::TlsError`] if certificate generation fails.
-pub fn build_self_signed_server_config() -> Result<ServerConfig, QuicListenerError> {
+pub fn build_self_signed_server_config() -> Result<NodeQuicServerConfig, QuicListenerError> {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
         .map_err(|e| QuicListenerError::TlsError(e.to_string()))?;
 
@@ -1177,8 +1197,7 @@ mod tests {
     use std::sync::Arc;
 
     /// Helper: build a self-signed server config for testing.
-    fn test_server_config() -> (ServerConfig, Vec<CertificateDer<'static>>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+    fn test_server_config() -> (NodeQuicServerConfig, Vec<CertificateDer<'static>>) {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert_der = CertificateDer::from(cert.cert);
         let key_der = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
@@ -1187,14 +1206,23 @@ mod tests {
         (server_config, vec![cert_der])
     }
 
-    /// Helper: build a quinn client config that trusts the test server cert.
+    /// Helper: build a quinn client config that trusts the test server cert,
+    /// from the node client builder (TLS 1.3, X25519MLKEM768 only).
     fn test_client_config(server_certs: &[CertificateDer<'static>]) -> ClientConfig {
+        client_config_from(crate::tls::node_client_builder().unwrap(), server_certs)
+    }
+
+    /// A quinn client config from `builder`, trusting `server_certs`, with
+    /// the SCP ALPN.
+    fn client_config_from(
+        builder: rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>,
+        server_certs: &[CertificateDer<'static>],
+    ) -> ClientConfig {
         let mut root_store = rustls::RootCertStore::empty();
         for cert in server_certs {
             root_store.add(cert.clone()).unwrap();
         }
-
-        let mut tls_config = rustls::ClientConfig::builder()
+        let mut tls_config = builder
             .with_root_certificates(root_store)
             .with_no_client_auth();
         tls_config.alpn_protocols = vec![SCP_ALPN.to_vec()];
@@ -1346,6 +1374,33 @@ mod tests {
         assert!(!handle.is_shutdown());
         handle.shutdown();
         assert!(handle.is_shutdown());
+    }
+
+    /// §9.13 over QUIC: the listener refuses a TLS 1.3 client that offers
+    /// only classical groups, and accepts the node client. quinn exposes the
+    /// negotiated group only under a private feature, so this asserts the
+    /// refusal and the success, not the group.
+    #[tokio::test]
+    async fn quic_listener_refuses_a_classical_client() {
+        let (handle, addr, certs, _storage, _subscriptions) = start_test_listener();
+        let classical = client_config_from(
+            crate::tls::testing::client_builder(
+                crate::tls::testing::classical_groups(),
+                &[&rustls::version::TLS13],
+            )
+            .unwrap(),
+            &certs,
+        );
+        let mut endpoint = Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        endpoint.set_default_client_config(classical);
+        let refused = endpoint.connect(addr, "localhost").unwrap().await;
+        assert!(
+            refused.is_err(),
+            "a classical client reached the node over QUIC"
+        );
+        let connection = connect_client(addr, &certs).await;
+        connection.close(0u32.into(), b"done");
+        handle.shutdown();
     }
 
     #[test]

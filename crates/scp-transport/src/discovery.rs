@@ -390,15 +390,22 @@ impl RelayTransportDiscovery {
     /// Returns the HTTPS client for the discovery fetch, building it on first
     /// use.
     ///
-    /// The client uses `reqwest`'s `rustls-tls` (the crate's ring-backed rustls
-    /// provider): a non-permissive, WebPKI-roots TLS client. It is NEVER
-    /// permissive. Returns `None` if the client cannot be built (treated as a
-    /// fail-open discovery failure → WebSocket baseline).
+    /// The relay's own host serves `.well-known/scp` on the node listener, so
+    /// the fetch is a node connection (`09-security-model.md` §9.13): reqwest
+    /// runs the config [`node_tls`] builds, TLS 1.3 with X25519MLKEM768 the
+    /// only group offered, under the Web PKI roots. It is NEVER permissive.
+    /// Returns `None` if the client cannot be built (treated as a fail-open
+    /// discovery failure → WebSocket baseline).
     #[cfg(feature = "quic")]
     fn http_client(&self) -> Option<&reqwest::Client> {
         self.client
             .get_or_init(|| {
+                let tls = node_tls(rustls::RootCertStore {
+                    roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+                })
+                .ok()?;
                 reqwest::Client::builder()
+                    .use_preconfigured_tls(tls)
                     .timeout(DISCOVERY_FETCH_TIMEOUT)
                     // SSRF: the `.well-known/scp` document is served directly at
                     // the authority root (RFC 8615), so a redirect is never a
@@ -604,10 +611,46 @@ pub fn well_known_url(relay_url: &str) -> Option<String> {
     Some(format!("https://{authority}/.well-known/scp"))
 }
 
+/// The rustls config of the `.well-known/scp` fetch: the node client builder
+/// [`crate::tls::node_client_builder`] (TLS 1.3, X25519MLKEM768 only,
+/// `09-security-model.md` §9.13) trusting `roots`, with the ALPN reqwest
+/// would set itself, because reqwest adds none to a preconfigured config.
+///
+/// # Errors
+///
+/// The rustls error when the builder fails.
+#[cfg(feature = "quic")]
+pub(crate) fn node_tls(
+    roots: rustls::RootCertStore,
+) -> Result<rustls::ClientConfig, rustls::Error> {
+    let mut tls = crate::tls::node_client_builder()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(tls)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// §9.13: the `.well-known/scp` fetch is a node connection, so its TLS
+    /// offers X25519MLKEM768 and no other group, and reqwest gets the ALPN
+    /// it would have set itself.
+    #[cfg(feature = "quic")]
+    #[test]
+    fn discovery_tls_offers_only_x25519mlkem768() {
+        let tls = node_tls(rustls::RootCertStore::empty()).unwrap();
+        let groups: Vec<_> = tls
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(groups, [rustls::NamedGroup::X25519MLKEM768]);
+        assert_eq!(tls.alpn_protocols, [b"h2".to_vec(), b"http/1.1".to_vec()]);
+    }
 
     // -- well_known_url ----------------------------------------------------
 

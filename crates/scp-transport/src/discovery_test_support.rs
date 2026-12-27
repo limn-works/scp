@@ -107,14 +107,13 @@ async fn start_raw_response_server(raw_response: String) -> WellKnownServer {
     let key_der = PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
     let cert_der = CertificateDer::from(cert.cert.der().to_vec());
 
-    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(rustls::DEFAULT_VERSIONS)
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert_der], key_der)
-    .unwrap();
+    // The relay's own host serves `.well-known/scp` on the node listener, so
+    // the test server is a node listener (§9.13).
+    let server_config = crate::tls::node_server_builder()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
 
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -169,9 +168,8 @@ async fn start_raw_response_server(raw_response: String) -> WellKnownServer {
 /// the explicitly-added root), it just trusts a local test root instead of the
 /// `WebPKI` bundle. It never sets `danger_accept_invalid_certs`.
 pub fn trusting_client(cert_pem: &str, timeout: Duration) -> reqwest::Client {
-    let cert = reqwest::Certificate::from_pem(cert_pem.as_bytes()).unwrap();
     reqwest::Client::builder()
-        .add_root_certificate(cert)
+        .use_preconfigured_tls(trusting_tls(cert_pem))
         .timeout(timeout)
         .build()
         .unwrap()
@@ -183,12 +181,22 @@ pub fn trusting_client(cert_pem: &str, timeout: Duration) -> reqwest::Client {
 /// hardening flags production's `http_client()` sets, differing only in the
 /// trusted root (a local self-signed cert instead of the `WebPKI` bundle).
 pub fn hardened_trusting_client(cert_pem: &str, timeout: Duration) -> reqwest::Client {
-    let cert = reqwest::Certificate::from_pem(cert_pem.as_bytes()).unwrap();
     reqwest::Client::builder()
-        .add_root_certificate(cert)
+        .use_preconfigured_tls(trusting_tls(cert_pem))
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
         .build()
         .unwrap()
+}
+
+/// The production discovery TLS config ([`crate::discovery::node_tls`]),
+/// trusting the PEM certificate `cert_pem` in place of the Web PKI roots.
+fn trusting_tls(cert_pem: &str) -> rustls::ClientConfig {
+    use rustls::pki_types::pem::PemObject;
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(cert_pem.as_bytes()).unwrap())
+        .unwrap();
+    crate::discovery::node_tls(roots).unwrap()
 }
