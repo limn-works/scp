@@ -1883,6 +1883,101 @@ fn welcome_import_and_restore_run_the_committed_t0_binding_check() {
     );
 }
 
+// Spec 05 §5.13.3 "TTL and promotion policy", "Context mode", rules 1, 10 and
+// 11: the creator commits `ttl_secs` and `promotion_policy` from the genesis
+// `ttl` and promotion policy; every Welcome join, import and restore passes
+// the bundle's or snapshot's governed `ttl` to the binding check, which
+// compares it and the genesis parameters with the committed extension; and
+// every Commit, sent or received, passes the genesis-field check before any
+// leaf rule.
+#[test]
+fn ttl_promotion_and_genesis_fields_are_written_and_checked() {
+    const BUILDER_SRC: &str =
+        include_str!("../../../../crates/scp-runtime-core/src/context/builder.rs");
+    const RESTORED_CRYPTO_SRC: &str =
+        include_str!("../../../../crates/scp-runtime-core/src/context/restored_crypto.rs");
+    const EXTENSION_SRC: &str =
+        include_str!("../../../../crates/scp-protocol/src/context/group_context_extension.rs");
+    const ADMISSION_SRC: &str = include_str!("../../../../crates/scp-mls/src/admission.rs");
+
+    let create = compact_body(BUILDER_SRC, "create_context");
+    assert!(
+        create.contains("ttl:params.ttl,promotion_policy:params.promotion_policy,"),
+        "create_context must commit the genesis ttl and promotion policy into 0xFF02"
+    );
+
+    let inner_at = RESTORED_CRYPTO_SRC
+        .find("pub(in crate::context) fn verify_scp_context_binding")
+        .expect("the shared binding check");
+    let binding = compact_body(
+        &RESTORED_CRYPTO_SRC[inner_at..],
+        "verify_scp_context_binding",
+    );
+    assert!(
+        binding.contains(".verify_against(")
+            && binding.contains(".verify_governed_ttl(presented.governed_ttl)"),
+        "the shared binding check must run rules 2-6, 8 and 10 and the governed ttl check"
+    );
+    let welcome = compact_body(SUPERVISOR_SRC, "spawn_actor_from_welcome");
+    assert!(
+        call_args(
+            &welcome,
+            "crate::context::restored_crypto::verify_scp_context_binding"
+        )
+        .is_some_and(|args| args.contains("params:genesis.params(),")
+            && args.contains("governed_ttl:governed.ttl,")),
+        "spawn_actor_from_welcome must check c and the bundle's governed ttl"
+    );
+    for (entry, snapshot) in [
+        ("import_context", "export.snapshot"),
+        ("restore_context", "ctx_snapshot"),
+    ] {
+        let body = compact_body(MANAGER_SRC, entry);
+        assert!(
+            call_args(&body, "VerifiedRestoredCrypto::verify_scp_context_binding")
+                .is_some_and(|args| args
+                    .contains(&format!("params:{snapshot}.context_params.params(),"))
+                    && args.contains(&format!("governed_ttl:{snapshot}.governed_params.ttl,"))),
+            "lifecycle_helpers::{entry} must check the snapshot's c and governed ttl"
+        );
+    }
+
+    let facts = compact_body(EXTENSION_SRC, "verify_genesis_facts");
+    assert!(
+        facts.contains("ScpContextBindingError::TtlMismatch")
+            && facts.contains("ScpContextBindingError::PromotionPolicyMismatch"),
+        "verify_genesis_facts must compare ttl_secs and promotion_policy (rule 10)"
+    );
+    for check in ["verify_against", "verify_state"] {
+        assert!(
+            fn_body_contains(EXTENSION_SRC, check, "verify_genesis_facts("),
+            "{check} must run the genesis-fact rules"
+        );
+    }
+    assert!(
+        fn_body_contains(
+            EXTENSION_SRC,
+            "from_canonical_bytes",
+            "check_value_ranges()"
+        ),
+        "decoding the extension must bound ttl_secs, promotion_policy and context_mode"
+    );
+
+    let admit = compact_body(ADMISSION_SRC, "admit_staged_commit");
+    assert!(
+        admit.starts_with("{check_genesis_extension(group.extensions(),staged_commit.group_context().extensions())?;"),
+        "admit_staged_commit must check the genesis fields before any leaf rule"
+    );
+    assert!(
+        fn_body_contains(
+            ADMISSION_SRC,
+            "check_genesis_extension",
+            ".verify_genesis_fields_unchanged("
+        ),
+        "check_genesis_extension must compare every genesis field"
+    );
+}
+
 // Spec 17 §17.3 "Merkle event log entries": `restore_context` returns the
 // event-log restore's error; a failed load never continues over an empty log.
 #[test]

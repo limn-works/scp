@@ -799,3 +799,198 @@ async fn the_removed_member_discards_its_rotation_state_and_records_no_rotation(
         "a member's own removal records no rotation"
     );
 }
+
+/// Spec 05 §5.13.3 rule 11, genesis half: Alice commits a `GroupContextExtensions`
+/// proposal whose `0xFF02` is `change` applied to the committed extension, or
+/// that omits `0xFF02` when `change` is `None`, through the test-only hostile
+/// builder (SCP's committer API builds no such proposal). Bob, delivering it
+/// through the production `DeliverIncoming` handler, refuses it naming
+/// `refusal`, and keeps his epoch, his event log, his governance state and
+/// his group context's extension.
+async fn assert_bob_refuses_genesis_change(
+    ctx: &str,
+    change: Option<fn(&mut scp_protocol::context::ScpContextExtension)>,
+    refusal: &str,
+) {
+    let scp_runtime_core::crypto::mls::two_party_test_support::TwoPartyPair {
+        mut alice_state,
+        bob_provider,
+        mut bob_state,
+        ..
+    } = scp_runtime_core::crypto::mls::two_party_test_support::stand_up_two_party(
+        ctx,
+        ALICE,
+        BOB,
+        crate::test_support::test_domain_handlers(),
+    );
+    let (mut bob_deps, bob_sup, bob_store, bob_sent) = member_deps(BOB, bob_provider).await;
+    let leaves: Leaves = Arc::new(std::sync::RwLock::new(Vec::new()));
+    bob_deps.event_log = Arc::new(RecordingEventLog(Arc::clone(&leaves)));
+    activate(&mut bob_state, &[ALICE, BOB]);
+    let committed = bob_state
+        .group_context_extension_for_test()
+        .expect("the extension reads")
+        .expect("the pair's group carries 0xFF02");
+    let data = change.map(|change| {
+        let mut proposed = committed.clone();
+        change(&mut proposed);
+        assert_ne!(proposed, committed, "the proposal changes the extension");
+        proposed.to_canonical_bytes().expect("JCS")
+    });
+    let alice_group = alice_state
+        .mode
+        .crypto_mut()
+        .and_then(|c| c.mls_group.as_mut())
+        .expect("Alice's group");
+    let commit = scp_mls::group::hostile_group_context_extensions_commit(
+        alice_group,
+        data,
+        &scp_mls::GovernanceLeafBlockInput::empty(ctx),
+    )
+    .expect("the hostile committer builds the Commit");
+
+    let mut bob = Member {
+        cell: ClassSCell::new_for_test(bob_state),
+        deps: bob_deps,
+        sup: bob_sup,
+        store: bob_store,
+        sent: bob_sent,
+    };
+    let epoch_before = epoch(&bob.cell);
+    let mutation_before = bob.cell.mutation_epoch();
+    let roles_before = bob.cell.role_state.clone();
+    let params_before = bob.cell.handle.params().clone();
+
+    let refused = deliver(&mut bob, ctx, commit).await;
+    assert!(
+        matches!(&refused, Err(ContextError::CryptoFailed(reason)) if reason.contains(refusal)),
+        "expected a refusal naming {refusal:?}, got {refused:?}"
+    );
+    assert_eq!(epoch(&bob.cell), epoch_before, "Bob's epoch is unchanged");
+    assert!(
+        leaves.read().expect("recorded leaves lock").is_empty(),
+        "Bob's event log is unchanged"
+    );
+    assert_eq!(
+        bob.cell.mutation_epoch(),
+        mutation_before,
+        "no Class-S mutation"
+    );
+    assert_eq!(
+        bob.cell.role_state, roles_before,
+        "roles, ceiling and admin unchanged"
+    );
+    assert_eq!(
+        *bob.cell.handle.params(),
+        params_before,
+        "the governance policy and parameters are unchanged"
+    );
+    assert!(bob.store.snapshot(ctx).is_none(), "nothing persisted");
+    assert_eq!(
+        bob.cell
+            .group_context_extension_for_test()
+            .expect("the extension reads"),
+        Some(committed),
+        "Bob's group context keeps the committed extension"
+    );
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_changes_ttl_secs() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-ttl-secs",
+        Some(|e| e.ttl_secs = Some(7200)),
+        "genesis field ttl_secs",
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_changes_promotion_policy_from_0_to_1() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-promotion-policy",
+        Some(|e| e.promotion_policy = 1),
+        "genesis field promotion_policy",
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_changes_creation_timestamp_secs() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-creation-timestamp",
+        Some(|e| e.creation_timestamp_secs += 1),
+        "genesis field creation_timestamp_secs",
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_changes_creator_did() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-creator-did",
+        Some(|e| e.creator_did = DID::from(DAVE)),
+        "genesis field creator_did",
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_changes_context_id() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-context-id",
+        Some(|e| e.context_id = "another-context".to_owned()),
+        "genesis field context_id",
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_changes_ceiling_policy_from_0_to_1() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-ceiling-policy",
+        Some(|e| e.ceiling_policy = 1),
+        "genesis field ceiling_policy",
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_changes_context_mode_from_0_to_1() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-context-mode",
+        Some(|e| e.context_mode = 1),
+        "genesis field context_mode",
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_adds_a_parent_context_id() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-parent-ids",
+        Some(|e| e.parent_context_ids.push("parent-context".to_owned())),
+        "genesis field parent_context_ids",
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_changes_parent_governance_hash() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-parent-governance-hash",
+        Some(|e| e.parent_governance_hash = Some([0x5a; 32])),
+        "genesis field parent_governance_hash",
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_omits_the_context_extension() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-omitted",
+        None,
+        "removes the 0xFF02 extension",
+    ))
+    .await;
+}

@@ -1753,6 +1753,65 @@ pub fn join_group_from_bytes(
     ScpMlsGroup::from_parts(group, provider, signer, PendingSigners::none())
 }
 
+/// Test fixture: a hostile committer's `GroupContextExtensions` Commit.
+///
+/// The proposal sets the `0xFF02` extension data to
+/// `context_extension_data`, or drops the `0xFF02` extension when it is
+/// `None`, and keeps every other extension of the group context.
+/// The Commit carries `block` as its governance leaf block and skips SCP admission, as a
+/// member running other code would; the committer merges it, and the
+/// Commit's bytes are returned for a receiver. SCP's committer API builds no
+/// such proposal (`05-contexts.md` §5.13.3 rule 11), so a receiver test needs
+/// this one.
+///
+/// # Errors
+///
+/// [`MlsError::GroupDestroyed`], [`MlsError::ExtensionError`] when the
+/// extension set cannot hold the data, [`MlsError::CommitProcessingFailed`]
+/// when openmls refuses the Commit, or any error of sealing the block or
+/// merging.
+#[cfg(any(test, feature = "testing"))]
+pub fn hostile_group_context_extensions_commit(
+    group: &mut ScpMlsGroup,
+    context_extension_data: Option<Vec<u8>>,
+    block: &GovernanceLeafBlockInput<'_>,
+) -> Result<Vec<u8>, MlsError> {
+    use scp_protocol::context::SCP_CONTEXT_EXTENSION_TYPE_ID;
+
+    let mut extensions = group.inner()?.extensions().clone();
+    match context_extension_data {
+        Some(data) => {
+            extensions
+                .add_or_replace(Extension::Unknown(
+                    SCP_CONTEXT_EXTENSION_TYPE_ID,
+                    UnknownExtension(data),
+                ))
+                .map_err(|e| MlsError::ExtensionError(e.to_string()))?;
+        }
+        None => {
+            extensions
+                .remove(ExtensionType::Unknown(SCP_CONTEXT_EXTENSION_TYPE_ID))
+                .ok_or_else(|| MlsError::ExtensionError("the group holds no 0xFF02".to_owned()))?;
+        }
+    }
+    let aad = seal_block(group, block)?;
+    let failed = |e: String| MlsError::CommitProcessingFailed(e);
+    let bundle = build_own_commit(group, aad, |g, provider, signer| {
+        g.commit_builder()
+            .propose_group_context_extensions(extensions)
+            .map_err(|e| failed(e.to_string()))?
+            .load_psks(provider.storage())
+            .map_err(|e| failed(e.to_string()))?
+            .build(provider.rand(), provider.crypto(), signer, |_| true)
+            .map_err(|e| failed(e.to_string()))?
+            .stage_commit(provider)
+            .map_err(|e| failed(e.to_string()))
+    })?;
+    let (commit, _welcome, _info) = bundle.into_messages();
+    crate::leaf_signer::merge_own_pending(group)?;
+    serialize_out(&commit, "commit")
+}
+
 /// Test-fixture credential for `name`, with a fixture-specific DID suffix.
 #[cfg(any(test, feature = "testing"))]
 fn fixture_credential(name: &str, suffix: &str) -> Result<ScpCredential, MlsError> {

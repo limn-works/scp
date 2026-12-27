@@ -145,6 +145,18 @@ pub enum MlsError {
         reason: crate::admission::LeafAdmissionRejection,
     },
 
+    /// A Commit's `GroupContextExtensions` proposal changes a genesis field of
+    /// the `0xFF02` extension, so the receiver does not merge it
+    /// (`05-contexts.md` §5.13.3 rule 11).
+    #[error("the Commit changes the 0xFF02 genesis facts: {0}")]
+    GenesisExtensionChanged(scp_protocol::context::ScpContextBindingError),
+
+    /// A Commit's `GroupContextExtensions` proposal drops the `0xFF02`
+    /// extension the group context carries (`05-contexts.md` §5.13.3 rule
+    /// 11).
+    #[error("the Commit removes the 0xFF02 extension from the group context")]
+    ContextExtensionRemoved,
+
     /// A member with the given leaf index was not found in the group.
     #[error("member not found at leaf index {0}")]
     MemberNotFound(u32),

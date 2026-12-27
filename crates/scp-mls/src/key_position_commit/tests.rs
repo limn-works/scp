@@ -117,6 +117,8 @@ fn genesis<'a>(
         creator_did: scp_did::DID::from("did:dht:z6Mkalice".to_owned()),
         creation_timestamp_secs: 1_700_000_000,
         mode: ContextMode::Encrypted,
+        ttl: None,
+        promotion_policy: scp_protocol::context::params::PromotionPolicy::NoPromotion,
         governance,
         ceiling_policy: CeilingPolicy::Immutable,
         ceiling,

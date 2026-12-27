@@ -115,8 +115,9 @@ pub use governance::{
 #[cfg(any(test, feature = "testing"))]
 pub use governance::{GovernanceEngineRawKey, sign_vote};
 pub use group_context_extension::{
-    CREATION_TIMESTAMP_FUTURE_BOUND_SECS, MAX_CREATION_TIMESTAMP_SECS,
-    SCP_CONTEXT_EXTENSION_TYPE_ID, ScpContextBindingError, ScpContextExtension, ScpContextGenesis,
+    CREATION_TIMESTAMP_FUTURE_BOUND_SECS, LoadedContextState, MAX_CREATION_TIMESTAMP_SECS,
+    MAX_TTL_SECS, SCP_CONTEXT_EXTENSION_TYPE_ID, ScpContextBindingError, ScpContextExtension,
+    ScpContextGenesis, verify_state,
 };
 pub use host_assignment::{
     AnchoredAssignment, AssignmentInForce, AssignmentKeyField, AssignmentList, AssignmentListError,

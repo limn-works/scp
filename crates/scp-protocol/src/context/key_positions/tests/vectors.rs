@@ -544,6 +544,8 @@ fn extension_carries_vector_80_key_positions_hash() -> TestResult {
         creator_did: scp_did::DID::from("did:dht:z6MkVector80".to_owned()),
         creation_timestamp_secs: 1_700_000_000,
         mode: ContextMode::Encrypted,
+        ttl: None,
+        promotion_policy: crate::context::params::PromotionPolicy::NoPromotion,
         governance: &GovernanceModelConfig::SingleAdmin {
             admin_did: scp_did::DID::from("did:dht:z6MkVector80".to_owned()),
         },

@@ -17425,12 +17425,18 @@ impl Supervisor {
                         joined_group
                             .group_context_extension()
                             .map_err(|e| e.to_string()),
-                        &context_id,
-                        creator_did.as_ref(),
-                        // The binding reads the mode, ceiling, ceiling policy,
-                        // governance and parents, none a governed value, so
-                        // the genesis parameters answer it.
-                        genesis.params(),
+                        crate::context::restored_crypto::PresentedContext {
+                            context_id: &context_id,
+                            creator_did: creator_did.as_ref(),
+                            // The binding reads the mode, ceiling, ceiling
+                            // policy, governance, parents, TTL and promotion
+                            // policy from the genesis parameters (rule 10
+                            // compares `c`, never a governed value), and the
+                            // bundle's governed `ttl` against the committed
+                            // `ttl_secs`.
+                            params: genesis.params(),
+                            governed_ttl: governed.ttl,
+                        },
                         deps.clock.now_secs(),
                         None,
                         "spawn-from-Welcome",

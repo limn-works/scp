@@ -1201,12 +1201,21 @@ pub(crate) async fn create_context(
             // key-event identities, so the founding holds no position.
             // Stub — see SCP-406
             let key_positions = scp_protocol::context::key_positions::KeyPositions::default();
+            // The extension commits `ttl_secs` and `promotion_policy`, the
+            // genesis `ttl` and promotion policy `c` holds (spec §5.13.3 "TTL
+            // and promotion policy"), through `ScpContextExtension::ttl_secs_of`
+            // and `promotion_policy_code`. `c` refuses a fractional `ttl` and
+            // one above 2^53 − 1 first, so no extension commits either. The
+            // running context writes them at founding instead (RCTX-017).
+            // Stub — see RCTX-043
             let context_extension =
                 ScpContextExtension::for_root(scp_protocol::context::ScpContextGenesis {
                     context_id,
                     creator_did: scp_did::DID::from(creator_did.to_owned()),
                     creation_timestamp_secs,
                     mode: params.mode,
+                    ttl: params.ttl,
+                    promotion_policy: params.promotion_policy,
                     governance: &params.governance,
                     ceiling_policy: params.ceiling_policy,
                     ceiling: &CapabilityCeiling::new(params.ceiling.clone()),
@@ -1696,6 +1705,19 @@ mod tests {
         crate::context::providers::MerkleEventLogProvider,
         [u8; 32],
     ) {
+        create_with(seed, ceilinged_params(), creation_ts).await
+    }
+
+    /// [`create_at`] with `params`.
+    async fn create_with(
+        seed: u8,
+        params: ContextParams,
+        creation_ts: u64,
+    ) -> (
+        Result<Option<crate::crypto::mls::provider::OwnedMlsCryptoState>, ContextCreationError>,
+        crate::context::providers::MerkleEventLogProvider,
+        [u8; 32],
+    ) {
         let id = hex::encode([seed; 32]);
         let id_bytes = context_id_bytes(&id);
         let crypto = NodeMlsFactory::new(
@@ -1705,7 +1727,7 @@ mod tests {
         let provider = crate::context::providers::MerkleEventLogProvider::new();
         let result = create_context(
             id,
-            ceilinged_params(),
+            params,
             &crypto,
             &TestTransport,
             &provider,
@@ -1720,6 +1742,138 @@ mod tests {
         .await
         .map(|(_, owned)| owned);
         (result, provider, id_bytes)
+    }
+
+    /// A fresh TLS-serialized `KeyPackage` for `did`.
+    fn key_package(did: &str) -> Vec<u8> {
+        use openmls::prelude::tls_codec::Serialize as _;
+        let credential =
+            scp_mls::ScpCredential::new(did.to_owned(), None, scp_did::SigningKeyId::Active)
+                .expect("credential");
+        let (bundle, _signer, _provider) =
+            scp_mls::group::generate_key_package_with_context_params(
+                &credential,
+                &scp_crypto::p256::testing::uncompressed_point_for(did),
+                &scp_clock::SystemClock,
+            )
+            .expect("key package");
+        bundle
+            .key_package()
+            .tls_serialize_detached()
+            .expect("serialize key package")
+    }
+
+    /// Spec §5.13.3 "TTL and promotion policy" and "Context mode": the
+    /// creator's `0xFF02` extension commits the `ttl` in whole seconds, or
+    /// null, the promotion policy as 1 or 0, and `context_mode` 0 for an
+    /// encrypted context, and an `AddMember` Commit leaves the TTL and the
+    /// promotion policy as they were.
+    #[tokio::test]
+    async fn created_context_commits_ttl_and_promotion() {
+        use scp_protocol::context::PromotionPolicy;
+        const JOINER: &str = "did:dht:z6MkTtlPromotionJoiner";
+        let cases = [
+            (
+                0x3e,
+                Some(std::time::Duration::from_secs(3600)),
+                PromotionPolicy::Promotable,
+                "\"ttl_secs\":3600",
+                "\"promotion_policy\":1",
+            ),
+            (
+                0x3f,
+                None,
+                PromotionPolicy::NoPromotion,
+                "\"ttl_secs\":null",
+                "\"promotion_policy\":0",
+            ),
+        ];
+        for (seed, ttl, promotion_policy, ttl_member, policy_member) in cases {
+            let params = ContextParams {
+                ttl,
+                promotion_policy,
+                ..ceilinged_params()
+            };
+            let (result, _provider, id_bytes) = create_with(seed, params, 1_700_000_123).await;
+            let owned = result
+                .expect("create_context succeeds")
+                .expect("an encrypted context births an MLS group");
+            let before = owned
+                .mls_group
+                .group_context_extension()
+                .expect("the extension reads")
+                .expect("the group carries the 0xFF02 extension");
+            let json =
+                String::from_utf8(before.to_canonical_bytes().expect("JCS")).expect("JCS is UTF-8");
+            assert!(json.contains(ttl_member), "{json}");
+            assert!(json.contains(policy_member), "{json}");
+            assert!(json.contains("\"context_mode\":0"), "{json}");
+
+            let mut state = crate::context::actor::state::PerContextState::new_for_test_encrypted(
+                id_bytes,
+                0,
+                scp_did::DID::from(TEST_DID),
+            );
+            state.seed_encrypted_crypto_from_owned(owned);
+            state
+                .add_member_for_test(JOINER, Some(&key_package(JOINER)), &scp_clock::SystemClock)
+                .expect("the creator adds a member");
+            let after = state
+                .group_context_extension()
+                .expect("the extension reads")
+                .expect("the group still carries the 0xFF02 extension");
+            let epoch = state
+                .mode
+                .crypto_for_test()
+                .and_then(|c| c.mls_group.as_ref())
+                .expect("an encrypted group")
+                .epoch()
+                .expect("epoch");
+            assert_eq!(epoch, 1, "the AddMember Commit merged");
+            assert_eq!(after.ttl_secs, before.ttl_secs);
+            assert_eq!(after.promotion_policy, before.promotion_policy);
+        }
+    }
+
+    /// Spec §5.13.3 "TTL and promotion policy" and "Serialization": creation
+    /// refuses a `ttl` of 3,600.5 s and one above 2^53 − 1 s with a typed
+    /// error, before it writes any event log.
+    #[tokio::test]
+    async fn creation_rejects_fractional_ttl_and_ttl_above_2_pow_53_minus_1() {
+        use scp_protocol::context::ContextParamsWireError;
+        let over = std::time::Duration::from_secs(scp_protocol::context::MAX_TTL_SECS + 1);
+        let cases = [
+            (0x40, std::time::Duration::from_millis(3_600_500)),
+            (0x41, over),
+        ];
+        for (seed, ttl) in cases {
+            let params = ContextParams {
+                ttl: Some(ttl),
+                ..ceilinged_params()
+            };
+            let (result, provider, id_bytes) = create_with(seed, params, 1_700_000_123).await;
+            let Err(ContextCreationError::StateTransition(ContextError::GenesisParamsRefused(
+                refused,
+            ))) = result
+            else {
+                panic!("expected a GenesisParamsRefused refusal for {ttl:?}");
+            };
+            assert!(
+                matches!(
+                    refused,
+                    ContextParamsWireError::InvalidMember { name: "ttl", .. }
+                        | ContextParamsWireError::IntegerOutOfRange
+                ),
+                "{refused:?}"
+            );
+            assert!(
+                provider
+                    .event_log_entries(&id_bytes)
+                    .expect("entries readable")
+                    .is_none(),
+                "a refused creation leaves no event log"
+            );
+        }
     }
 
     /// Spec 05 §5.13.3 "Creation timestamp": the creator's `0xFF02` extension

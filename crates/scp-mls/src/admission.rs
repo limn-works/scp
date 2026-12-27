@@ -22,6 +22,10 @@
 //!   replaces. A changed key is reported in [`MemberLeaves::rotated`] so
 //!   the member directory can follow a rotation.
 //!
+//! - **Genesis facts** (`check_genesis_extension`, spec 05 §5.13.3 rule 11):
+//!   the group context the Commit produces keeps the `0xFF02` extension and
+//!   every genesis field of it, checked before any leaf rule.
+//!
 //! An Add never overwrites a recorded key: a second leaf for a DID must carry
 //! the key the DID already published. A key changes only through that DID's
 //! own Update.
@@ -31,6 +35,7 @@
 //! `tree_leaves` reads them from the exported ratchet tree, whose node list
 //! is a public serde type.
 
+use openmls::group::GroupContext;
 use openmls::prelude::*;
 use scp_clock::Clock;
 
@@ -372,9 +377,14 @@ fn replace_leaf(
 /// adder of every Add, including one openmls folded in from an earlier
 /// proposal), and [`LifetimeCheck::Receiver`] for a received Commit.
 ///
+/// Before any leaf rule it runs [`check_genesis_extension`] on the group
+/// context the Commit produces, so a Commit whose `GroupContextExtensions`
+/// proposal changes a genesis field of `0xFF02`, or drops it, is refused.
+///
 /// # Errors
 ///
-/// Any error of [`admit_added_leaf`]; for a replacing leaf the same credential
+/// Any error of [`check_genesis_extension`]; any error of
+/// [`admit_added_leaf`]; for a replacing leaf the same credential
 /// and `0xFF01` errors or [`LeafAdmissionRejection::IdentityChanged`];
 /// [`LeafAdmissionRejection::WrappingKeyMismatch`] or
 /// [`LeafAdmissionRejection::TooManyLeaves`] from the post-commit rules; or
@@ -386,6 +396,10 @@ pub(crate) fn admit_staged_commit(
     committer: LeafNodeIndex,
     lifetime: LifetimeCheck<'_>,
 ) -> Result<CommitAdmission, MlsError> {
+    check_genesis_extension(
+        group.extensions(),
+        staged_commit.group_context().extensions(),
+    )?;
     let tree = tree_leaves(group)?;
     let mut after = tree.clone();
     let mut admission = CommitAdmission::default();
@@ -468,6 +482,33 @@ pub(crate) fn admit_staged_commit(
         rotated: admission.wrapping_key_updates.clone(),
     };
     Ok(admission)
+}
+
+/// Rule 11, genesis half (`05-contexts.md` §5.13.3): the group context a
+/// Commit produces, `proposed`, keeps the `0xFF02` extension of `current`
+/// and every genesis field of it, which
+/// [`ScpContextExtension::verify_genesis_fields_unchanged`](scp_protocol::context::ScpContextExtension::verify_genesis_fields_unchanged)
+/// names. A Commit with no `GroupContextExtensions` proposal produces the
+/// group context it started from, so it passes. A group whose context carries
+/// no `0xFF02` is not an SCP context and has no genesis facts to keep.
+///
+/// # Errors
+///
+/// [`MlsError::ContextExtensionRemoved`] when `proposed` drops the extension,
+/// [`MlsError::ExtensionError`] when either extension fails to decode, or
+/// [`MlsError::GenesisExtensionChanged`] naming the first changed field.
+pub(crate) fn check_genesis_extension(
+    current: &Extensions<GroupContext>,
+    proposed: &Extensions<GroupContext>,
+) -> Result<(), MlsError> {
+    let Some(current) = crate::context_extension::extract_context_params(current)? else {
+        return Ok(());
+    };
+    let proposed = crate::context_extension::extract_context_params(proposed)?
+        .ok_or(MlsError::ContextExtensionRemoved)?;
+    current
+        .verify_genesis_fields_unchanged(&proposed)
+        .map_err(MlsError::GenesisExtensionChanged)
 }
 
 #[cfg(test)]

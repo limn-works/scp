@@ -203,6 +203,8 @@ mod tests {
             creator_did: DID::from("did:dht:z6MkAlice".to_owned()),
             creation_timestamp_secs: 1_700_000_000,
             mode: ContextMode::Encrypted,
+            ttl: None,
+            promotion_policy: scp_protocol::context::params::PromotionPolicy::NoPromotion,
             governance: &governance,
             ceiling_policy: CeilingPolicy::Immutable,
             ceiling: &ceiling,
@@ -576,5 +578,187 @@ mod tests {
             matches!(&read, Err(MlsError::ExtensionError(reason)) if reason.contains("exceeds 2^53 - 1")),
             "{read:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Rule 11, genesis half: a receiver refuses, before merge, a Commit whose
+    // GroupContextExtensions proposal changes a genesis field or omits 0xFF02
+    // -----------------------------------------------------------------------
+
+    /// Alice's group, which commits `sample_context_extension`, and Bob, who
+    /// joined it from Alice's Welcome; both sit at epoch 1.
+    fn rule_11_pair(context_id: &str) -> (ScpMlsGroup, ScpMlsGroup) {
+        let mut alice = crate::group::create_group_with_context(
+            &test_credential("alice"),
+            &scp_crypto::p256::testing::valid_uncompressed_point(0xAA),
+            &sample_context_extension(context_id),
+            &SystemClock,
+        )
+        .unwrap();
+        let (bob_kp, bob_signer, bob_provider) =
+            crate::group::generate_key_package_with_context_params(
+                &test_credential("bob"),
+                &scp_crypto::p256::testing::valid_uncompressed_point(0xBB),
+                &SystemClock,
+            )
+            .unwrap();
+        let add = crate::group::add_member(
+            &mut alice,
+            bob_kp.key_package().clone().into(),
+            &EMPTY_BLOCK,
+            &SystemClock,
+        )
+        .unwrap();
+        let bob =
+            crate::group::join_group(&add.welcome, bob_provider, bob_signer, &SystemClock).unwrap();
+        assert_eq!(bob.epoch().unwrap(), 1);
+        (alice, bob)
+    }
+
+    /// Alice commits a `GroupContextExtensions` proposal whose `0xFF02` is
+    /// `change` applied to the committed extension, or that omits `0xFF02`
+    /// when `change` is `None`. Bob refuses the Commit with `expected` and
+    /// keeps his epoch and his group context's extension.
+    fn assert_bob_refuses(
+        context_id: &str,
+        change: Option<fn(&mut ScpContextExtension)>,
+        expected: &str,
+    ) {
+        let (mut alice, mut bob) = rule_11_pair(context_id);
+        let committed = bob.group_context_extension().unwrap().unwrap();
+        let data = change.map(|change| {
+            let mut proposed = committed.clone();
+            change(&mut proposed);
+            assert_ne!(proposed, committed, "the proposal changes the extension");
+            proposed.to_canonical_bytes().unwrap()
+        });
+        let commit =
+            crate::group::hostile_group_context_extensions_commit(&mut alice, data, &EMPTY_BLOCK)
+                .unwrap();
+        let refused = crate::encrypt::decrypt_with_sender_did(&mut bob, &commit)
+            .expect_err("Bob refuses the Commit");
+        assert_eq!(refused.to_string(), expected);
+        assert_eq!(bob.epoch().unwrap(), 1, "Bob's epoch is unchanged");
+        assert_eq!(
+            bob.group_context_extension().unwrap(),
+            Some(committed),
+            "Bob's group context keeps the committed extension"
+        );
+    }
+
+    /// The refusal text for a change of `field`.
+    fn changed(field: &'static str) -> String {
+        MlsError::GenesisExtensionChanged(
+            scp_protocol::context::ScpContextBindingError::GenesisFieldChanged { field },
+        )
+        .to_string()
+    }
+
+    #[test]
+    fn a_receiver_refuses_a_commit_that_changes_ttl_secs() {
+        assert_bob_refuses(
+            "ctx:r11-ttl",
+            Some(|e| e.ttl_secs = Some(7200)),
+            &changed("ttl_secs"),
+        );
+    }
+
+    #[test]
+    fn a_receiver_refuses_a_commit_that_changes_promotion_policy_from_0_to_1() {
+        assert_bob_refuses(
+            "ctx:r11-promotion",
+            Some(|e| e.promotion_policy = 1),
+            &changed("promotion_policy"),
+        );
+    }
+
+    #[test]
+    fn a_receiver_refuses_a_commit_that_changes_creation_timestamp_secs() {
+        assert_bob_refuses(
+            "ctx:r11-t0",
+            Some(|e| e.creation_timestamp_secs += 1),
+            &changed("creation_timestamp_secs"),
+        );
+    }
+
+    #[test]
+    fn a_receiver_refuses_a_commit_that_changes_creator_did() {
+        assert_bob_refuses(
+            "ctx:r11-creator",
+            Some(|e| e.creator_did = DID::from("did:dht:z6MkMallory".to_owned())),
+            &changed("creator_did"),
+        );
+    }
+
+    #[test]
+    fn a_receiver_refuses_a_commit_that_changes_context_id() {
+        assert_bob_refuses(
+            "ctx:r11-id",
+            Some(|e| e.context_id = "ctx:another".to_owned()),
+            &changed("context_id"),
+        );
+    }
+
+    #[test]
+    fn a_receiver_refuses_a_commit_that_changes_ceiling_policy_from_0_to_1() {
+        assert_bob_refuses(
+            "ctx:r11-ceiling-policy",
+            Some(|e| e.ceiling_policy = 1),
+            &changed("ceiling_policy"),
+        );
+    }
+
+    #[test]
+    fn a_receiver_refuses_a_commit_that_changes_context_mode_from_0_to_1() {
+        assert_bob_refuses(
+            "ctx:r11-mode",
+            Some(|e| e.context_mode = 1),
+            &changed("context_mode"),
+        );
+    }
+
+    #[test]
+    fn a_receiver_refuses_a_commit_that_adds_a_parent_context_id() {
+        assert_bob_refuses(
+            "ctx:r11-parents",
+            Some(|e| e.parent_context_ids.push("ctx:parent".to_owned())),
+            &changed("parent_context_ids"),
+        );
+    }
+
+    #[test]
+    fn a_receiver_refuses_a_commit_that_changes_parent_governance_hash() {
+        assert_bob_refuses(
+            "ctx:r11-parent-hash",
+            Some(|e| e.parent_governance_hash = Some([0x5a; 32])),
+            &changed("parent_governance_hash"),
+        );
+    }
+
+    #[test]
+    fn a_receiver_refuses_a_commit_that_omits_the_context_extension() {
+        assert_bob_refuses(
+            "ctx:r11-omitted",
+            None,
+            &MlsError::ContextExtensionRemoved.to_string(),
+        );
+    }
+
+    /// Positive control: a `GroupContextExtensions` proposal that changes only
+    /// `key_positions_hash`, a field Commits update, merges at the receiver.
+    #[test]
+    fn a_receiver_merges_a_commit_that_changes_only_an_updatable_hash() {
+        let (mut alice, mut bob) = rule_11_pair("ctx:r11-control");
+        let mut proposed = bob.group_context_extension().unwrap().unwrap();
+        proposed.key_positions_hash = [0x42; 32];
+        let commit = crate::group::hostile_group_context_extensions_commit(
+            &mut alice,
+            Some(proposed.to_canonical_bytes().unwrap()),
+            &EMPTY_BLOCK,
+        )
+        .unwrap();
+        crate::encrypt::decrypt_with_sender_did(&mut bob, &commit).unwrap();
+        assert_eq!(bob.epoch().unwrap(), 2);
+        assert_eq!(bob.group_context_extension().unwrap(), Some(proposed));
     }
 }
