@@ -46,6 +46,8 @@ use crate::bytes::Reader;
 
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod vector_tests;
 
 /// The domain separator of `baseline_digest`.
 pub const BASELINE_TAG: &[u8; 24] = b"SCP-CONTEXT-BASELINE-V2:";
