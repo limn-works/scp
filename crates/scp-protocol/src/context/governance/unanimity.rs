@@ -317,6 +317,21 @@ impl UnanimityEngine {
         )?;
         self.push_and_resolve(proposal_id, voter, vote, expected, context)
     }
+
+    /// Re-run the guards for `vote`'s voter, then record `vote`, which the
+    /// tree-key arm verified, as `voter`'s `expected` vote at `context.now`.
+    fn cast_verified(
+        &mut self,
+        proposal_id: &ProposalId,
+        context: &GovernanceContext,
+        vote: super::in_group::VerifiedVote,
+        expected: VoteType,
+    ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
+        let voter = vote.voter().clone();
+        self.guard_vote(proposal_id, &voter, context)?;
+        let signed = vote.into_signed(proposal_id, &expected, context)?;
+        self.push_and_resolve(proposal_id, &voter, signed, expected, context)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -474,6 +489,24 @@ impl GovernanceEngine for UnanimityEngine {
         vote: SignedVote,
     ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
         self.cast_signed(proposal_id, voter, context, vote, VoteType::Reject)
+    }
+
+    fn approve_verified(
+        &mut self,
+        proposal_id: &ProposalId,
+        context: &GovernanceContext,
+        vote: super::in_group::VerifiedVote,
+    ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
+        self.cast_verified(proposal_id, context, vote, VoteType::Approve)
+    }
+
+    fn reject_verified(
+        &mut self,
+        proposal_id: &ProposalId,
+        context: &GovernanceContext,
+        vote: super::in_group::VerifiedVote,
+    ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
+        self.cast_verified(proposal_id, context, vote, VoteType::Reject)
     }
 
     fn withdraw_vote(

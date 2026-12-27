@@ -486,6 +486,36 @@ pub fn verify_in_group(
     digest: &[u8; 32],
     signature: &[u8; 64],
 ) -> Result<(), TreeKeyError> {
+    let entry = current_leaf_in_group(maps, at, signer)?;
+    if signing_key_id != SigningKeyId::Active {
+        return Err(TreeKeyError::NotActive);
+    }
+    let key =
+        P256PublicKey::from_sec1(&entry.active_key).map_err(|_| TreeKeyError::ActiveKeyInvalid)?;
+    verify_prehash_strict(&key, digest, signature).map_err(|_| TreeKeyError::SignatureInvalid)
+}
+
+/// The sender leaf's entry, when the tree-key arm's standing checks pass.
+///
+/// The leaf map holds an entry for `at`, the entry is open, its leaf is
+/// `Current`, and `signer` is the identifier the leaf's attestation binds
+/// (§9.7.1, "Tree-key arm", checks one to five).
+///
+/// [`verify_in_group`] runs these checks before it verifies under the
+/// entry's `active_key`; a governance proposal or vote runs them before it
+/// verifies under the sender leaf's `signature_key` (`05-contexts.md`
+/// §5.9.1 checks 1 and 2).
+///
+/// # Errors
+///
+/// In this order: [`TreeKeyError::NoEntry`], [`TreeKeyError::Closed`],
+/// [`TreeKeyError::Stale`], [`TreeKeyError::Contested`],
+/// [`TreeKeyError::SignerMismatch`].
+pub fn current_leaf_in_group<'a>(
+    maps: &'a LeafMaps,
+    at: HeldRef,
+    signer: &str,
+) -> Result<&'a LeafMapEntry, TreeKeyError> {
     let HeldRef { epoch, leaf_index } = at;
     let entry = maps
         .lookup(at)
@@ -501,12 +531,7 @@ pub fn verify_in_group(
     if signer.parse::<Identifier>().ok() != Some(entry.identifier) {
         return Err(TreeKeyError::SignerMismatch);
     }
-    if signing_key_id != SigningKeyId::Active {
-        return Err(TreeKeyError::NotActive);
-    }
-    let key =
-        P256PublicKey::from_sec1(&entry.active_key).map_err(|_| TreeKeyError::ActiveKeyInvalid)?;
-    verify_prehash_strict(&key, digest, signature).map_err(|_| TreeKeyError::SignatureInvalid)
+    Ok(entry)
 }
 
 #[cfg(test)]

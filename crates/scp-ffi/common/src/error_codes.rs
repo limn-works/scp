@@ -980,7 +980,9 @@ pub const CRYPTO_4071: &str = "SCP-CRYPTO-4071";
 ///
 /// The cause is one `TreeKeyError` variant: no leaf-map entry (`NoEntry`),
 /// a closed, stale or contested entry (`Closed`, `Stale`, `Contested`), a
-/// signer the leaf does not bind (`SignerMismatch`), a key id other than
+/// signer the leaf does not bind (`SignerMismatch`), a governance record
+/// whose `leaf_key_hash` does not name the sender leaf's `signature_key`
+/// (`LeafKeyHashMismatch`, spec 05 §5.9.1), a key id other than
 /// `#active` (`NotActive`), an attested `active_key` that is not a P-256
 /// point (`ActiveKeyInvalid`), a signature that does not verify
 /// (`SignatureInvalid`), an inner envelope whose `epoch` field is not the

@@ -46,6 +46,10 @@ pub enum TreeKeyError {
     /// form.
     #[error("the payload's signer is not the identifier the sender leaf binds")]
     SignerMismatch,
+    /// A governance record's `leaf_key_hash` is not SHA-256 of the sender
+    /// leaf's `signature_key` (`05-contexts.md` §5.9.1 check 2).
+    #[error("the record's leaf_key_hash does not name the sender leaf's signature_key")]
+    LeafKeyHashMismatch,
     /// The payload's `signing_key_id` is not `#active`.
     #[error("signing_key_id is not #active")]
     NotActive,

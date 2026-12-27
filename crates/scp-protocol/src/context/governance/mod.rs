@@ -47,6 +47,7 @@
 pub mod child_params;
 pub use child_params::{ProposalInput, ProposalInputError};
 pub mod every_member;
+pub mod in_group;
 pub mod majority;
 pub mod mls_integration;
 pub mod multisig;
@@ -2512,6 +2513,41 @@ pub trait GovernanceEngine: Send + Sync {
         vote: SignedVote,
     ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError>;
 
+    /// Record `vote`, an approval the tree-key arm verified
+    /// ([`in_group::verify_vote_in_group`]), on a pending proposal.
+    ///
+    /// Re-runs the vote guards for the vote's voter and records the vote
+    /// without the key-resolver check: a [`in_group::VerifiedVote`] exists
+    /// only after a verdict of valid under the voter's sender leaf
+    /// (`05-contexts.md` §5.9.1 checks 1 and 2).
+    ///
+    /// # Errors
+    ///
+    /// Every [`precheck_vote`](Self::precheck_vote) guard error, and
+    /// `InvalidSignature` when the vote was verified for another proposal or
+    /// is not an approval.
+    fn approve_verified(
+        &mut self,
+        proposal_id: &ProposalId,
+        context: &GovernanceContext,
+        vote: in_group::VerifiedVote,
+    ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError>;
+
+    /// Record `vote`, a rejection the tree-key arm verified, on a pending
+    /// proposal, as [`approve_verified`](Self::approve_verified) records an
+    /// approval.
+    ///
+    /// # Errors
+    ///
+    /// As [`approve_verified`](Self::approve_verified), with
+    /// `InvalidSignature` when the vote is not a rejection.
+    fn reject_verified(
+        &mut self,
+        proposal_id: &ProposalId,
+        context: &GovernanceContext,
+        vote: in_group::VerifiedVote,
+    ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError>;
+
     /// Withdraw a previously cast vote on a pending proposal.
     ///
     /// The voter must have already voted on this proposal. The vote is removed,
@@ -3029,6 +3065,24 @@ impl GovernanceEngine for SingleAdminEngine {
         _vote: SignedVote,
     ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
         self.refuse_signed_vote(proposal_id, voter, context)
+    }
+
+    fn approve_verified(
+        &mut self,
+        proposal_id: &ProposalId,
+        context: &GovernanceContext,
+        vote: in_group::VerifiedVote,
+    ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
+        self.refuse_signed_vote(proposal_id, vote.voter(), context)
+    }
+
+    fn reject_verified(
+        &mut self,
+        proposal_id: &ProposalId,
+        context: &GovernanceContext,
+        vote: in_group::VerifiedVote,
+    ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
+        self.refuse_signed_vote(proposal_id, vote.voter(), context)
     }
     fn boxed_clone(&self) -> Box<dyn GovernanceEngine> {
         Box::new(self.clone())

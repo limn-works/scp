@@ -2629,6 +2629,36 @@ mod tests {
             self.inner.reject_signed(proposal_id, voter, context, vote)
         }
 
+        fn approve_verified(
+            &mut self,
+            proposal_id: &scp_protocol::context::governance::ProposalId,
+            context: &scp_protocol::context::governance::GovernanceContext,
+            vote: scp_protocol::context::governance::in_group::VerifiedVote,
+        ) -> Result<
+            (
+                scp_protocol::context::governance::ProposalStatus,
+                Vec<scp_protocol::context::governance::GovernanceEvent>,
+            ),
+            scp_protocol::context::governance::GovernanceError,
+        > {
+            self.inner.approve_verified(proposal_id, context, vote)
+        }
+
+        fn reject_verified(
+            &mut self,
+            proposal_id: &scp_protocol::context::governance::ProposalId,
+            context: &scp_protocol::context::governance::GovernanceContext,
+            vote: scp_protocol::context::governance::in_group::VerifiedVote,
+        ) -> Result<
+            (
+                scp_protocol::context::governance::ProposalStatus,
+                Vec<scp_protocol::context::governance::GovernanceEvent>,
+            ),
+            scp_protocol::context::governance::GovernanceError,
+        > {
+            self.inner.reject_verified(proposal_id, context, vote)
+        }
+
         fn boxed_clone(&self) -> Box<dyn scp_protocol::context::governance::GovernanceEngine> {
             Box::new(Self {
                 inner: self.inner.boxed_clone(),

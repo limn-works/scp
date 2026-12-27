@@ -82,6 +82,7 @@ pub mod encrypt;
 pub mod epoch_grace;
 pub mod error;
 pub mod governance_leaf_block;
+pub mod governance_sign;
 pub mod group;
 pub mod key_package;
 pub mod key_position_commit;

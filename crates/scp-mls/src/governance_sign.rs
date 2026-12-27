@@ -1,0 +1,75 @@
+//! Governance proposals and votes signed by the member's own MLS leaf key
+//! (`05-contexts.md` §5.9.1; `09-security-model.md` §9.5.2; SCP-407
+//! criterion 5).
+//!
+//! The leaf key is the group's own `signature_key`; its scalar never leaves
+//! this crate. A receiver verifies the record with
+//! `scp_protocol::context::governance::in_group`.
+
+use scp_protocol::context::governance::wire::{
+    ProposalPreimage, ProposalRecord, VotePreimage, VoteRecord,
+};
+use scp_protocol::context::tree_key::TreeKeyError;
+
+use crate::error::MlsError;
+use crate::group::ScpMlsGroup;
+
+/// Signs `preimage` under the group's own leaf key and returns the vote
+/// record.
+///
+/// # Errors
+///
+/// [`MlsError::TreeKey`] with [`TreeKeyError::LeafKeyHashMismatch`] when
+/// `preimage.leaf_key_hash` does not name the group's own leaf key, or with
+/// [`TreeKeyError::PreimageUnencodable`] when the preimage cannot be built;
+/// the [`ScpMlsGroup::sign_leaf_digest`] errors.
+pub fn sign_vote(group: &ScpMlsGroup, preimage: &VotePreimage<'_>) -> Result<VoteRecord, MlsError> {
+    require_own_leaf(group, preimage.leaf_key_hash)?;
+    let digest = preimage
+        .digest()
+        .map_err(|_| MlsError::TreeKey(TreeKeyError::PreimageUnencodable))?;
+    Ok(VoteRecord {
+        voter_did: *preimage.voter_did,
+        vote: preimage.vote,
+        leaf_key_hash: *preimage.leaf_key_hash,
+        expires_epoch: preimage.expires_epoch,
+        signature: group.sign_leaf_digest(&digest)?,
+    })
+}
+
+/// Signs `preimage` under the group's own leaf key and returns the proposal
+/// record, carrying `child_params` for a `CreateChildContext` action.
+///
+/// # Errors
+///
+/// As [`sign_vote`].
+pub fn sign_proposal(
+    group: &ScpMlsGroup,
+    preimage: &ProposalPreimage<'_>,
+    child_params: Option<Vec<u8>>,
+) -> Result<ProposalRecord, MlsError> {
+    require_own_leaf(group, preimage.leaf_key_hash)?;
+    let digest = preimage
+        .digest()
+        .map_err(|_| MlsError::TreeKey(TreeKeyError::PreimageUnencodable))?;
+    Ok(ProposalRecord {
+        proposer_did: *preimage.proposer_did,
+        action: preimage.action.clone(),
+        anchor_seq: preimage.anchor_seq,
+        expires_epoch: preimage.expires_epoch,
+        leaf_key_hash: *preimage.leaf_key_hash,
+        signature: group.sign_leaf_digest(&digest)?,
+        child_params,
+    })
+}
+
+fn require_own_leaf(group: &ScpMlsGroup, named: &[u8; 32]) -> Result<(), MlsError> {
+    if group.own_leaf_key_hash()? == *named {
+        Ok(())
+    } else {
+        Err(MlsError::TreeKey(TreeKeyError::LeafKeyHashMismatch))
+    }
+}
+
+#[cfg(test)]
+mod tests;
