@@ -643,6 +643,7 @@ const TRAITS_WITHOUT_PRODUCTION_IMPLS: &[&str] = &[
     "PreRotationCustody",
     "Push",
     "PushProvider",
+    "StorageProvider",
 ];
 
 /// The registry with every accepting answer parsed.
