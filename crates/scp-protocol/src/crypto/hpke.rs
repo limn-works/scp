@@ -72,12 +72,6 @@ pub mod p256;
 // Suite constants
 // ---------------------------------------------------------------------------
 
-/// KDF id for `HKDF-SHA256` — RFC 9180 §7.2.
-pub const HPKE_KDF_ID: u16 = 0x0001;
-
-/// AEAD id for `AES-128-GCM` — RFC 9180 §7.3.
-pub const HPKE_AEAD_ID: u16 = 0x0001;
-
 /// AEAD tag length: `ct.len() == pt.len() + HPKE_TAG_LEN`.
 pub const HPKE_TAG_LEN: usize = 16;
 

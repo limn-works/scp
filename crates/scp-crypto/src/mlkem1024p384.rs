@@ -23,16 +23,21 @@
 //! length and the P-384 part. [`encapsulate`] and [`decapsulate`] take only
 //! those types, so no unvalidated key or `enc` reaches the KEM.
 //!
-//! Every secret (the seed, its expansion, the ML-KEM-1024 decapsulation key,
-//! the P-384 scalars, both component shared secrets and the combined one) sits
-//! in a type that wipes it on drop. The shared-secret type implements neither
-//! `Debug` nor `Clone`.
+//! Every secret this module holds (the seed, its expansion, the ML-KEM-1024
+//! decapsulation key, the P-384 scalars, both component shared secrets and the
+//! combined one) sits in a type whose `Drop` wipes it, and a private key keeps
+//! its seed, decapsulation key and scalar behind `Box`es, so moving a key
+//! copies pointers. Building a key still leaves copies this module cannot
+//! wipe: libcrux returns the ML-KEM-1024 key pair by value, and `p384` builds
+//! the scalar on the stack before it is boxed, so a stack slot those values
+//! passed through may keep its bytes until it is overwritten. The shared-secret
+//! type implements neither `Debug` nor `Clone`.
 
 use libcrux_ml_kem::mlkem1024::{
     self, MlKem1024Ciphertext, MlKem1024PrivateKey, MlKem1024PublicKey,
 };
 use rand_core::{OsRng, RngCore};
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::p384::{
     P384Error, P384PublicKey, P384Scalar, SCALAR_LEN, UNCOMPRESSED_POINT_LEN, ecdh_p384,
@@ -58,6 +63,13 @@ pub const SEED_LEN: usize = 32;
 
 /// Length of the KEM's shared secret (§9.5).
 pub const SHARED_SECRET_LEN: usize = 32;
+
+// §9.5 fixes these sizes; the types (`[u8; PUBLIC_KEY_LEN]` and the rest)
+// carry them, so a changed constant fails the build here.
+const _: () = assert!(PUBLIC_KEY_LEN == 1665);
+const _: () = assert!(ENC_LEN == 1665);
+const _: () = assert!(SEED_LEN == 32);
+const _: () = assert!(SHARED_SECRET_LEN == 32);
 
 /// Length of the ML-KEM-1024 `KeyGen_internal` input `d ‖ z`.
 const MLKEM_KEYGEN_LEN: usize = 64;
@@ -258,20 +270,40 @@ impl MlKem1024P384Enc {
     }
 }
 
+/// The ML-KEM-1024 decapsulation key, wiped by this crate's own `Drop`.
+///
+/// libcrux-ml-kem 0.0.13 wipes `MlKem1024PrivateKey` in a `Drop` of its own,
+/// gated `cfg(not(eurydice))`, and implements no `ZeroizeOnDrop`, so the
+/// wipe SCP relies on is this one, which holds whatever libcrux does.
+struct MlKemDecapsulationKey(MlKem1024PrivateKey);
+
+impl MlKemDecapsulationKey {
+    /// Overwrites every byte of the key with zero.
+    fn wipe(&mut self) {
+        self.0[0..].zeroize();
+    }
+}
+
+impl Drop for MlKemDecapsulationKey {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 /// An MLKEM1024-P384 private key: the 32-byte seed, the ML-KEM-1024
 /// decapsulation key and the P-384 scalar it expands to, and the public key.
 ///
-/// Every secret field wipes itself on drop. The type implements neither
-/// `Debug`, `Clone` nor `Serialize`; [`MlKem1024P384PrivateKey::seed`] is the
-/// one way its secret leaves it, for custody storage.
+/// Each secret field is boxed in a type whose `Drop` wipes it: `Zeroizing`,
+/// [`MlKemDecapsulationKey`], and `p384`'s signing key under `P384Scalar`. The
+/// type implements neither `Debug`, `Clone` nor `Serialize`;
+/// [`MlKem1024P384PrivateKey::seed`] is the one way its secret leaves it, for
+/// custody storage.
 pub struct MlKem1024P384PrivateKey {
-    seed: Zeroizing<[u8; SEED_LEN]>,
-    mlkem: Box<MlKem1024PrivateKey>,
-    p384: P384Scalar,
+    seed: Box<Zeroizing<[u8; SEED_LEN]>>,
+    mlkem: Box<MlKemDecapsulationKey>,
+    p384: Box<P384Scalar>,
     public: MlKem1024P384PublicKey,
 }
-
-impl ZeroizeOnDrop for MlKem1024P384PrivateKey {}
 
 impl MlKem1024P384PrivateKey {
     /// Generates a key from a seed drawn from the operating system, drawing
@@ -287,7 +319,7 @@ impl MlKem1024P384PrivateKey {
             OsRng
                 .try_fill_bytes(seed.as_mut())
                 .map_err(|_| KemError::Randomness)?;
-            match Self::from_seed(seed) {
+            match Self::from_seed(&seed) {
                 Err(KemError::SeedRejected) => {}
                 other => return other,
             }
@@ -301,12 +333,12 @@ impl MlKem1024P384PrivateKey {
     ///
     /// [`KemError::SeedRejected`] when the seed's P-384 `RandomScalar` input is
     /// zero or not below `n` (concrete-04 §3.1.1 "Rejection sampling failed").
-    pub fn from_seed(seed: Zeroizing<[u8; SEED_LEN]>) -> Result<Self, KemError> {
+    pub fn from_seed(seed: &Zeroizing<[u8; SEED_LEN]>) -> Result<Self, KemError> {
         let mut expanded = Zeroizing::new([0u8; EXPANDED_SEED_LEN]);
         libcrux_sha3::shake256_ema(expanded.as_mut(), seed.as_ref());
         let mut scalar = Zeroizing::new([0u8; SCALAR_LEN]);
         scalar.copy_from_slice(&expanded[MLKEM_KEYGEN_LEN..]);
-        let p384 = P384Scalar::from_bytes(&scalar).map_err(|_| KemError::SeedRejected)?;
+        let p384 = Box::new(P384Scalar::from_bytes(&scalar).map_err(|_| KemError::SeedRejected)?);
         let mut keygen = Zeroizing::new([0u8; MLKEM_KEYGEN_LEN]);
         keygen.copy_from_slice(&expanded[..MLKEM_KEYGEN_LEN]);
         // libcrux takes the input by value and wipes its own copy; `keygen`
@@ -316,9 +348,11 @@ impl MlKem1024P384PrivateKey {
         bytes[..MLKEM1024_ENCAPSULATION_KEY_LEN].copy_from_slice(mlkem_public.as_slice());
         let p384_public = p384.public_key();
         bytes[MLKEM1024_ENCAPSULATION_KEY_LEN..].copy_from_slice(&p384_public.to_uncompressed());
+        let mut boxed_seed = Box::new(Zeroizing::new([0u8; SEED_LEN]));
+        boxed_seed.copy_from_slice(seed.as_ref());
         Ok(Self {
-            seed,
-            mlkem: Box::new(mlkem),
+            seed: boxed_seed,
+            mlkem: Box::new(MlKemDecapsulationKey(mlkem)),
             p384,
             public: MlKem1024P384PublicKey {
                 bytes,
@@ -341,13 +375,22 @@ impl MlKem1024P384PrivateKey {
     }
 }
 
-/// The KEM's 32-byte shared secret, wiped on drop. It implements neither
-/// `Debug` nor `Clone`.
+/// The KEM's 32-byte shared secret, wiped on drop by its `Zeroizing` field.
+/// It implements neither `Debug` nor `Clone`.
 pub struct KemSharedSecret(Zeroizing<[u8; SHARED_SECRET_LEN]>);
 
-impl ZeroizeOnDrop for KemSharedSecret {}
-
 impl KemSharedSecret {
+    /// The shared secret of a decapsulation a custody performed outside this
+    /// crate (a host keystore or hardware module that returns the KEM's
+    /// `Decaps` output), for the HPKE custody open path (ADR-073 decision 7).
+    ///
+    /// The bytes are taken as given: a wrong secret fails later as an AEAD tag
+    /// mismatch, never as an open that succeeds.
+    #[must_use]
+    pub const fn from_bytes(bytes: Zeroizing<[u8; SHARED_SECRET_LEN]>) -> Self {
+        Self(bytes)
+    }
+
     /// The 32 secret bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8; SHARED_SECRET_LEN] {
@@ -373,7 +416,7 @@ pub fn derive_key_pair(ikm: &[u8]) -> Result<MlKem1024P384PrivateKey, KemError> 
     input.extend_from_slice(DERIVE_KEY_PAIR_SUFFIX);
     let mut seed = Zeroizing::new([0u8; SEED_LEN]);
     libcrux_sha3::shake256_ema(seed.as_mut(), &input);
-    MlKem1024P384PrivateKey::from_seed(seed)
+    MlKem1024P384PrivateKey::from_seed(&seed)
 }
 
 /// `Encap(pk)`: draws 80 bytes from the operating system and encapsulates a
@@ -460,7 +503,7 @@ pub fn decapsulate(
     enc: &MlKem1024P384Enc,
 ) -> KemSharedSecret {
     let mlkem_secret = Zeroizing::new(mlkem1024::decapsulate(
-        &private_key.mlkem,
+        &private_key.mlkem.0,
         &enc.ciphertext(),
     ));
     let group_secret = ecdh_p384(&private_key.p384, &enc.p384);
@@ -611,7 +654,7 @@ mod tests {
     /// A.6.1: the seed `skRm` expands to the published `pkRm`.
     #[test]
     fn a61_public_key() -> TestResult {
-        let key = MlKem1024P384PrivateKey::from_seed(Zeroizing::new(hex_array(a61::SK_RM)?))?;
+        let key = MlKem1024P384PrivateKey::from_seed(&Zeroizing::new(hex_array(a61::SK_RM)?))?;
         assert_eq!(
             key.public_key().as_bytes().as_slice(),
             hex_bytes(a61::PK_RM)?
@@ -641,7 +684,7 @@ mod tests {
     /// published `shared_secret`.
     #[test]
     fn a61_decap() -> TestResult {
-        let key = MlKem1024P384PrivateKey::from_seed(Zeroizing::new(hex_array(a61::SK_RM)?))?;
+        let key = MlKem1024P384PrivateKey::from_seed(&Zeroizing::new(hex_array(a61::SK_RM)?))?;
         let enc = MlKem1024P384Enc::from_bytes(&hex_bytes(a61::ENC)?)?;
         assert!(
             same(
@@ -653,19 +696,16 @@ mod tests {
         Ok(())
     }
 
-    /// PQ-004 criterion 1: a public key and an `enc` are 1,665 bytes each, a
-    /// private key is a 32-byte seed, the shared secret is 32 bytes, and
-    /// decapsulation recovers what encapsulation produced.
+    /// PQ-004 criterion 1: decapsulation recovers what encapsulation produced,
+    /// and another key does not. The types fix the sizes (`[u8; 1665]`,
+    /// `[u8; 32]`), the constants below assert them at compile time, and the
+    /// A.6.1 tests compare the 1,665-byte `pkRm` and `enc` byte for byte.
     #[test]
     fn sizes_match_section_9_5() -> TestResult {
         let key = MlKem1024P384PrivateKey::generate()?;
         let public = key.public_key();
         let (enc, sent) = encapsulate(&public)?;
         let received = decapsulate(&key, &enc);
-        assert_eq!(public.as_bytes().len(), 1665);
-        assert_eq!(enc.as_bytes().len(), 1665);
-        assert_eq!(key.seed().len(), 32);
-        assert_eq!(sent.as_bytes().len(), 32);
         assert!(
             same(sent.as_bytes(), received.as_bytes()),
             "shared secrets differ"
@@ -791,15 +831,42 @@ mod tests {
         Ok(())
     }
 
-    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
 
-    /// Every secret field of the private key and the shared secret wipes
-    /// itself on drop.
+    /// Every secret field's own type wipes it on drop. No local type claims
+    /// the marker: each line names a library type, so it fails when the field
+    /// changes to a type that does not wipe.
     #[test]
-    fn secrets_zeroize_on_drop() {
+    fn secret_field_types_zeroize_on_drop() {
+        // The seed field and `KemSharedSecret`'s field: fails if either
+        // becomes a plain `[u8; 32]`.
         assert_zeroize_on_drop::<Zeroizing<[u8; SEED_LEN]>>();
-        assert_zeroize_on_drop::<P384Scalar>();
-        assert_zeroize_on_drop::<MlKem1024P384PrivateKey>();
-        assert_zeroize_on_drop::<KemSharedSecret>();
+        assert_zeroize_on_drop::<Zeroizing<[u8; SHARED_SECRET_LEN]>>();
+        // `P384Scalar`'s one field: fails if p384 drops `ZeroizeOnDrop` from
+        // its signing key or the scalar moves to a type without it.
+        assert_zeroize_on_drop::<::p384::ecdsa::SigningKey>();
+    }
+
+    /// `MlKemDecapsulationKey`'s `Drop` wipes every byte of the ML-KEM-1024
+    /// key: fails if `wipe` skips a byte or `Drop` stops calling it.
+    #[test]
+    fn decapsulation_key_wipe_clears_every_byte() {
+        // A fixed non-secret fill, so the test holds no real key.
+        let mut key = MlKemDecapsulationKey(MlKem1024PrivateKey::from([0x5a; 3168]));
+        key.wipe();
+        assert!(
+            key.0.as_slice().iter().all(|b| *b == 0),
+            "wipe left a nonzero byte"
+        );
+    }
+
+    /// `KemSharedSecret::from_bytes` keeps the bytes it is given, as a custody
+    /// decapsulation outside this crate hands them over.
+    #[test]
+    fn shared_secret_from_bytes_keeps_its_bytes() -> TestResult {
+        let bytes = hex_array::<SHARED_SECRET_LEN>(a61::SHARED_SECRET)?;
+        let secret = KemSharedSecret::from_bytes(Zeroizing::new(bytes));
+        assert!(same(secret.as_bytes(), &bytes), "bytes differ");
+        Ok(())
     }
 }

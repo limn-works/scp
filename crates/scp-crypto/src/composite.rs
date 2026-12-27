@@ -41,8 +41,9 @@
 //! # }
 //! ```
 //!
-//! A public key does both, so the two failures above come from the private key
-//! type and nothing else:
+//! A public key implements `Debug`, so the first failure comes from the
+//! private key type and nothing else; the second fails because no type here
+//! implements `Serialize`:
 //!
 //! ```
 //! # fn f(key: &scp_crypto::composite::CompositeSigningKey) {
@@ -50,10 +51,10 @@
 //! # }
 //! ```
 
-use ml_dsa::{B32, EncodedVerifyingKey, ExpandedSigningKey, MlDsa87, VerifyingKey};
+use ml_dsa::{B32, EncodedVerifyingKey, MlDsa87, SigningKey, VerifyingKey};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha384, Sha512};
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::p384::{
     P384Error, P384PublicKey, P384Scalar, SCALAR_LEN, UNCOMPRESSED_POINT_LEN, sign_low_s_der,
@@ -81,6 +82,11 @@ pub const MLDSA87_SEED_LEN: usize = 32;
 
 /// Length of the P-384 scalar a private key is built from.
 pub const P384_SCALAR_LEN: usize = SCALAR_LEN;
+
+// §9.5 fixes these sizes; the types carry them, so a changed constant fails
+// the build here.
+const _: () = assert!(PUBLIC_KEY_LEN == 2689);
+const _: () = assert!(MAX_SIGNATURE_LEN == 4730);
 
 /// The longest context string: FIPS 204 and RFC 10073 encode its length in
 /// one byte.
@@ -230,19 +236,22 @@ impl CompositePublicKey {
     }
 }
 
-/// A composite private key: the expanded ML-DSA-87 signing key, the P-384
-/// scalar, and the public key.
+/// A composite private key: the ML-DSA-87 signing key, the P-384 scalar, and
+/// the public key.
 ///
-/// Every secret field wipes itself on drop (`ml-dsa`'s `zeroize` feature,
-/// `p384`), so the key does too. It implements neither `Debug`, `Clone` nor
-/// `Serialize`, and no method returns its secret bytes.
+/// Each secret field's type wipes it in its own `Drop`: `ml_dsa::SigningKey`
+/// (its `zeroize` feature) keeps its seed and expanded key in boxes, and the
+/// P-384 scalar, `p384`'s signing key, is boxed here, so moving the key copies
+/// pointers and public bytes. Building a key can still leave copies on the
+/// stack that no `Drop` reaches: `ml-dsa` assembles the expanded key there
+/// before boxing it, and `p384` builds the scalar there. The type implements
+/// neither `Debug`, `Clone` nor `Serialize`, and no method returns its secret
+/// bytes.
 pub struct CompositeSigningKey {
-    mldsa: Box<ExpandedSigningKey<MlDsa87>>,
-    p384: P384Scalar,
+    mldsa: SigningKey<MlDsa87>,
+    p384: Box<P384Scalar>,
     public: CompositePublicKey,
 }
-
-impl ZeroizeOnDrop for CompositeSigningKey {}
 
 impl CompositeSigningKey {
     /// Generates a key from the operating system's random source: a 32-byte
@@ -282,11 +291,12 @@ impl CompositeSigningKey {
         mldsa_seed: &Zeroizing<[u8; MLDSA87_SEED_LEN]>,
         p384_scalar: &Zeroizing<[u8; P384_SCALAR_LEN]>,
     ) -> Result<Self, CompositeError> {
-        let p384 = P384Scalar::from_bytes(p384_scalar).map_err(CompositeError::P384)?;
+        let p384 = Box::new(P384Scalar::from_bytes(p384_scalar).map_err(CompositeError::P384)?);
         let mut xi = Zeroizing::new(B32::default());
         xi.copy_from_slice(mldsa_seed.as_ref());
-        let mldsa = Box::new(ExpandedSigningKey::<MlDsa87>::from_seed(&xi));
-        let public = CompositePublicKey::from_parts(mldsa.verifying_key(), p384.public_key());
+        let mldsa = SigningKey::<MlDsa87>::from_seed(&xi);
+        let verifying: &VerifyingKey<MlDsa87> = mldsa.as_ref();
+        let public = CompositePublicKey::from_parts(verifying.clone(), p384.public_key());
         Ok(Self {
             mldsa,
             p384,
@@ -315,8 +325,11 @@ impl CompositeSigningKey {
         context: &[u8],
     ) -> Result<CompositeSignature, CompositeError> {
         let m_prime = message_representative(message, context)?;
+        // `expanded_key` is the boxed FIPS 204 key `SigningKey` signs with;
+        // only it takes a context string and a caller's random source.
         let mldsa = self
             .mldsa
+            .expanded_key()
             .sign_randomized(&m_prime, LABEL, &mut getrandom_04::SysRng)
             .map_err(|_| CompositeError::SigningFailed)?;
         let der = sign_low_s_der(&self.p384, &sha384(&m_prime))
@@ -487,7 +500,8 @@ mod tests {
     }
 
     /// PQ-003 criteria 1 and 4: over 1,000 signatures from ten keys, every
-    /// public key is 2,689 bytes, every signature is between 4,635 and 4,730
+    /// public key is 2,689 bytes (its type and the compile-time check above
+    /// fix that), every signature is between 4,635 and 4,730
     /// bytes, and every P-384 part carries the low `s`. One signature per key
     /// verifies, so the lengths belong to working signatures.
     #[test]
@@ -495,8 +509,6 @@ mod tests {
         for key_index in 0..10u8 {
             let key = CompositeSigningKey::generate()?;
             let public = key.public_key();
-            assert_eq!(public.as_bytes().len(), PUBLIC_KEY_LEN);
-            assert_eq!(PUBLIC_KEY_LEN, 2689);
             for message_index in 0..100u8 {
                 let message = [key_index, message_index, 0x5a];
                 let signature = key.sign(&message, LEAF_CONTEXT)?;
@@ -791,17 +803,21 @@ mod tests {
         Ok(())
     }
 
-    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
 
-    /// PQ-003 criterion 6: every secret field of the private key wipes itself
-    /// on drop, and so does the key. The compile-time bound fails when a field
-    /// becomes a plain array or loses its `zeroize` feature; the crate docs
-    /// hold the `compile_fail` tests for `Debug` and `Serialize`.
+    /// PQ-003 criterion 6: each secret field's own type wipes it on drop. No
+    /// local type claims the marker, so each line names the library type a
+    /// field holds; the crate docs hold the `compile_fail` tests for `Debug`
+    /// and `Serialize`.
     #[test]
-    fn signing_key_fields_zeroize_on_drop() {
-        assert_zeroize_on_drop::<ExpandedSigningKey<MlDsa87>>();
-        assert_zeroize_on_drop::<P384Scalar>();
+    fn signing_key_field_types_zeroize_on_drop() {
+        // The `mldsa` field: fails if `ml-dsa`'s `zeroize` feature is dropped
+        // from the workspace manifest or the field changes to a type without
+        // the wipe.
+        assert_zeroize_on_drop::<SigningKey<MlDsa87>>();
+        // `P384Scalar`'s one field, under the boxed `p384` field: fails if
+        // `p384` drops `ZeroizeOnDrop` from its signing key or the scalar
+        // moves to a type without it.
         assert_zeroize_on_drop::<::p384::ecdsa::SigningKey>();
-        assert_zeroize_on_drop::<CompositeSigningKey>();
     }
 }

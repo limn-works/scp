@@ -270,7 +270,7 @@ mod tests {
     }
 
     fn recipient() -> Result<MlKem1024P384PrivateKey, BoxError> {
-        Ok(MlKem1024P384PrivateKey::from_seed(Zeroizing::new(
+        Ok(MlKem1024P384PrivateKey::from_seed(&Zeroizing::new(
             hex_array(a61::SK_RM)?,
         ))?)
     }
@@ -358,6 +358,33 @@ mod tests {
         ] {
             assert!(matches!(result, Err(HpkeError::OpenFailed(_))), "{what}");
         }
+        Ok(())
+    }
+
+    /// A host custody that decapsulates outside `scp-crypto` hands its shared
+    /// secret over through `KemSharedSecret::from_bytes`, and the custody open
+    /// path opens the A.6.1 encryption 0 with it; a different secret fails
+    /// the AEAD.
+    #[test]
+    fn custody_open_with_host_shared_secret() -> TestResult {
+        let shared = KemSharedSecret::from_bytes(Zeroizing::new(hex_array(a61::SHARED_SECRET)?));
+        let pt = custody::open_with_shared_secret(
+            &shared,
+            &hex_bytes(a61::INFO)?,
+            &hex_bytes(a61::AAD_0)?,
+            &hex_bytes(a61::CT_0)?,
+        )?;
+        assert_eq!(pt.as_slice(), hex_bytes(a61::PT_0)?);
+        let wrong = KemSharedSecret::from_bytes(Zeroizing::new([0x11; 32]));
+        assert!(matches!(
+            custody::open_with_shared_secret(
+                &wrong,
+                &hex_bytes(a61::INFO)?,
+                &hex_bytes(a61::AAD_0)?,
+                &hex_bytes(a61::CT_0)?,
+            ),
+            Err(HpkeError::OpenFailed(_))
+        ));
         Ok(())
     }
 

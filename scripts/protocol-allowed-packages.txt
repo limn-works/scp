@@ -20,6 +20,10 @@ base64
 bindgen
 bit-set
 bit-vec
+# bitflags, cc, find-msvc-tools, glob, log, pkg-config, rustc-hash, shlex and
+# windows-link: build tools of crabgrind and of bindgen and clang-sys under it,
+# reached only through the cfg(valgrind_ct_test) edge described at crabgrind
+# below. Only a build script would run them, and SCP never sets that cfg.
 bitflags
 block-buffer
 borrow-or-share
@@ -34,6 +38,12 @@ cipher
 clang-sys
 cmov
 const-oid
+# core-models 0.0.7, and hax-lib, hax-lib-macros, hax-lib-macros-types,
+# pastey, proc-macro-error2 and proc-macro-error-attr2 under it: reached only
+# through libcrux-intrinsics 0.0.11's [target."cfg(hax)"] dependency table,
+# which applies only when the hax verification toolchain sets cfg(hax). No
+# SCP build sets it; the gate lists them because `--target all` takes every
+# cfg table. They are proof annotations and macros and do no I/O.
 core-models
 cpubits
 cpufeatures

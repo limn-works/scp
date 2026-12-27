@@ -154,8 +154,9 @@ impl P384PublicKey {
 }
 
 /// A P-384 private scalar in `[1, n − 1]`, for the composite signature's ECDSA
-/// part and the KEM's group part. `p384` zeroizes the scalar on drop, and the
-/// type implements neither `Debug` nor `Clone`.
+/// part and the KEM's group part. Its one field, `p384`'s signing key, wipes
+/// the scalar in its own `Drop`; the type implements neither `Debug` nor
+/// `Clone`.
 pub(crate) struct P384Scalar(::p384::ecdsa::SigningKey);
 
 impl P384Scalar {
@@ -176,8 +177,6 @@ impl P384Scalar {
         P384PublicKey(PublicKey::from(self.0.verifying_key()))
     }
 }
-
-impl zeroize::ZeroizeOnDrop for P384Scalar {}
 
 /// `ECDH(scalar, peer)`: the 48-byte x-coordinate of `scalar · peer`
 /// (`ElementToSharedSecret` of draft-irtf-cfrg-concrete-hybrid-kems-04 §3.1.1).

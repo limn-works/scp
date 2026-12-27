@@ -218,7 +218,9 @@ ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "ze
 # `simd256`, so every target runs the portable, formally verified code.
 libcrux-ml-kem = { version = "0.0.13", default-features = false, features = ["mlkem1024"] }
 # SHA3-256 (the MLKEM1024-P384 combiner) and SHAKE256 (its seed expansion and
-# HPKE `DeriveKeyPair`), the one Keccak copy hpke-rs 0.8.3 also compiles.
+# HPKE `DeriveKeyPair`). hpke-rs 0.8.3 already compiles this crate, so the KEM
+# adds no Keccak of its own; ml-dsa compiles RustCrypto's `keccak` for its own
+# hashing, a second Keccak in the graph.
 libcrux-sha3 = "0.0.13"
 uuid = { version = "1", features = ["v4", "v7"] }
 # No `libcrux-provider`. That feature does one thing — add the optional dependency
