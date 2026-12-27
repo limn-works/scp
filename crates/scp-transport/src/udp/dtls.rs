@@ -478,9 +478,9 @@ mod tests {
         assert_eq!(&buf[..n], reply);
     }
 
-    /// Dropping one side ends the other side's blocked `recv` with an error at once.
-    /// Before `DtlsStream` sent `close_notify` on drop, the peer's `recv` held its
-    /// blocking thread until the socket's 10 s read timeout.
+    /// Dropping one side ends the other side's `recv` with an error at once. Without the
+    /// `close_notify` that `DtlsStream` sends on drop, `recv` holds its blocking thread
+    /// until the socket's 10 s read timeout.
     #[tokio::test]
     async fn dropping_a_session_ends_the_peers_recv() {
         let (sock_a, sock_b) = connected_socket_pair();
@@ -504,10 +504,10 @@ mod tests {
             })),
         };
 
-        let blocked = tokio::spawn(async move { server.recv().await });
+        let receiving = tokio::spawn(async move { server.recv().await });
         drop(client);
 
-        let result = tokio::time::timeout(Duration::from_secs(5), blocked)
+        let result = tokio::time::timeout(Duration::from_secs(5), receiving)
             .await
             .expect("recv must end before the socket's 10 s read timeout")
             .unwrap();

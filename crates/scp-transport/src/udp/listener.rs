@@ -398,6 +398,10 @@ async fn datagram_recv_loop<S: BlobStorage + 'static>(
     }
 }
 
+/// The content type of a DTLS handshake record (RFC 5246 §6.2.1), the first byte of
+/// a record and sent in the clear.
+const DTLS_CONTENT_TYPE_HANDSHAKE: u8 = 22;
+
 /// Processes a single received datagram: rate-limiting, DTLS session
 /// management, decryption, deserialization, validation, and handler dispatch.
 async fn dispatch_datagram<S: BlobStorage + 'static>(
@@ -415,6 +419,14 @@ async fn dispatch_datagram<S: BlobStorage + 'static>(
     let has_session = ctx.sessions.read().await.contains_key(&remote_addr);
 
     if !has_session {
+        // A new client's first record is a handshake record. Anything else is left
+        // over from a session this listener already removed, such as the client's
+        // `close_notify`, and `handle_new_client` would hold this receive loop until
+        // the handshake's 10 s read timeout waiting for a `ClientHello`.
+        if datagram.first() != Some(&DTLS_CONTENT_TYPE_HANDSHAKE) {
+            debug!(remote = %remote_addr, "non-handshake datagram without a session, dropping");
+            return;
+        }
         // New client -- attempt DTLS accept. `handle_new_client` checks the
         // session limit and inserts the session under a single write lock,
         // preventing TOCTOU on the limit check.
@@ -1662,6 +1674,28 @@ mod tests {
             other => panic!("expected query_complete Event for empty query, got: {other:?}"),
         }
 
+        handle.shutdown();
+    }
+
+    /// An alert from an address with no session, such as the `close_notify` of a client
+    /// whose idle session the listener removed, does not hold up the next client.
+    #[tokio::test]
+    async fn an_alert_without_a_session_does_not_block_new_clients() {
+        let (handle, addr, _storage) = start_test_listener().await;
+        let stale = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        // A DTLS 1.2 alert record header: type 21, version, epoch, sequence, length.
+        stale
+            .send_to(&[21, 254, 253, 0, 1, 0, 0, 0, 0, 0, 1, 0, 2, 1, 0], addr)
+            .unwrap();
+
+        let client = tokio::time::timeout(Duration::from_secs(8), create_dtls_client(addr))
+            .await
+            .expect("the alert must not hold the listener for its 10 s handshake timeout");
+        let resp = send_and_recv(&client, &ClientMessage::Ping { ts: 1 }).await;
+        assert!(
+            matches!(resp, RelayMessage::Pong { .. }),
+            "unexpected: {resp:?}"
+        );
         handle.shutdown();
     }
 
