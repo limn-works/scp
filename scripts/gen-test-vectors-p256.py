@@ -5403,7 +5403,15 @@ def emit_join_key_and_carrier() -> None:
     # The second condition allows an empty `se` (09-security-model.md
     # §9.9.3), and a non-empty `se` is a chain entry a reader decodes.
     se = b""
-    bh = fixture_digest("carrier baseline hash form")
+    # `bh` is a baseline hash form (09-security-model.md §9.9.3 step 1) at
+    # `p_add` 2 with fixture hashes and no record signature: a reader parses
+    # it, and its signature count belongs to the verifier.
+    bh = (
+        u64(2) + fixture_digest("carrier baseline entry") + u32(9)
+        + b"".join(fixture_digest(f"carrier baseline field {i}") for i in range(9))
+        + u32(0)
+    )
+    assert len(bh) == 336
     head = length_prefixed(genesis_record, c, si, se, bh)
     # The first blob's `A` is `tag`, `g`, `c`, `si`, `se`, `bh` (05-contexts.md
     # §5.16.7, "Records larger than one blob"); `R` carries `tag` as its first

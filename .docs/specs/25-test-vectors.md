@@ -3523,7 +3523,7 @@ join_key_seal (113 bytes):
 
 ### Vector 120: founding evidence one byte past one chunk
 
-The record `R` is founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) of 261121 bytes, `MAX_RECORD_CHUNK_BYTES` + 1. Its `g` is Vector 101's genesis record and its `c` is the `c` Vector 111 prints. `si` and `bh` are the fixtures "carrier start item" and "carrier baseline hash form", and `se` is empty, which the second condition allows; a non-empty `se` is a `chain_entry` that a reader decodes. `v` holds field 1, the fixture "carrier governance state", field 7, the fixture "carrier host assignments", and field 8, 258241 bytes of 0x6f. `A` is BE32-length-prefixed `tag` (the one byte 0x04), `g`, `c`, `si`, `se` and `bh`, 2788 bytes (`05-contexts.md` §5.16.7, "Records larger than one blob"). `R` is longer than `MAX_RECORD_CHUNK_BYTES`, so it travels as a first blob and splits into two chunks of 261,120 bytes and 1 byte. Each chunk is sealed under the EVIDENCE-CHUNK seal (`SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1`) and the first blob under the EVIDENCE seal, each with a fixed salt: the fixtures "carrier chunk 0 salt", "carrier chunk 1 salt" and "carrier first blob salt".
+The record `R` is founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) of 261121 bytes, `MAX_RECORD_CHUNK_BYTES` + 1. Its `g` is Vector 101's genesis record and its `c` is the `c` Vector 111 prints. `si` is the fixture "carrier start item", and `bh` is a baseline hash form (`09-security-model.md` §9.9.3 step 1) at `p_add` 2 whose entry digest is the fixture "carrier baseline entry", whose nine field hashes are the fixtures "carrier baseline field 0" to "carrier baseline field 8", and which carries no record signature, 336 bytes: a reader parses `bh`, and counting its signatures against a threshold is the verifier's. `se` is empty, which the second condition allows; a non-empty `se` is a `chain_entry` that a reader decodes. `v` holds field 1, the fixture "carrier governance state", field 7, the fixture "carrier host assignments", and field 8, 257937 bytes of 0x6f. `A` is BE32-length-prefixed `tag` (the one byte 0x04), `g`, `c`, `si`, `se` and `bh`, 3092 bytes (`05-contexts.md` §5.16.7, "Records larger than one blob"). `R` is longer than `MAX_RECORD_CHUNK_BYTES`, so it travels as a first blob and splits into two chunks of 261,120 bytes and 1 byte. Each chunk is sealed under the EVIDENCE-CHUNK seal (`SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1`) and the first blob under the EVIDENCE seal, each with a fixed salt: the fixtures "carrier chunk 0 salt", "carrier chunk 1 salt" and "carrier first blob salt".
 
 ```
 genesis record (g, 446 bytes):
@@ -3535,24 +3535,24 @@ genesis record (g, 446 bytes):
   7035ee32def5f8cb32cd705dfc55c1fbc60343748df011711a98625e4abb45c4c1427eb72768c916d37f64eb0bfb11795fddb42ac96752aca89974637f095d7a
   af81083b42a84cdd6cd67e313964bdff3d5f0d3b2d25f0ee097e83471b6d4980f0f2f46b78530ff00d0b732ed78938d331f3e1a820332a03d6143a5e6af5
 evidence_hash of R:
-  0x37b919aefb7d26cb5aa90d803d0a8a67ff17bb5fa623134e1afce7d02a9fb2f4
+  0x3f79c339299475f8222f1e19b088eeed0fe5ca99a157849f185dac88418b97d1
 manifest (76 bytes):
-  000000000003fc0100000002a3725f533e826ae474b25ea2eb857d62c5e1cf64882be93a1056c0eb62b9ac1120578162ed575b928071a0600de4a91220d2df42
+  000000000003fc0100000002cd415c501939964f01f0ac8ee3a7aac1fddaef3974a517acad754fde2bee6b5d20578162ed575b928071a0600de4a91220d2df42
   058d97bffb1e91a865e4ef34
 manifest_hash:
-  0xb5d9e3cd6b87f66e0091365aea0a3141f1b3e2121916a334c90083727556d55f
+  0x30139e1e4f6640aaceb0f298980603df14f1f3be3fce0e121f3c82e02b28154b
 chunk_route_0:
-  0x46bf3fe154737e93ae0eff2aec187c809fb1629ada4993faeea2fe26dd0d5baf
+  0x92b6aff49679f58d5c7d7c3538393f5a36fc7f9d1a29785f440756d13f8f6dc3
 chunk_route_1:
-  0xdeab8cdae151d2e2f65886fb780bdad604858223a5953983c036223ad19db378
+  0xd4bb913576a6d7bae7e96e61eb0972eacd35700841856800cccb41e714679714
 sealed chunk 0: 261168 bytes, SHA-256
-  0xa3725f533e826ae474b25ea2eb857d62c5e1cf64882be93a1056c0eb62b9ac11
+  0xcd415c501939964f01f0ac8ee3a7aac1fddaef3974a517acad754fde2bee6b5d
 sealed chunk 1: 49 bytes, SHA-256
   0x20578162ed575b928071a0600de4a91220d2df42058d97bffb1e91a865e4ef34
-first blob 0x01 ‖ BE32(len A) ‖ A ‖ manifest: 2869 bytes, SHA-256
-  0x8077cfb48b4f5c7dd31b4f698d7f06223f8007de11411642fe42b7b713aebf40
-sealed first blob: 2917 bytes, SHA-256
-  0x43011c96daa9b581a7ca73922ccc777cbaf7ddd54d8a74d70e03dc286ec88ffd
+first blob 0x01 ‖ BE32(len A) ‖ A ‖ manifest: 3173 bytes, SHA-256
+  0xa9d072ea442268bffbf45b2f087c6ccd551c8825b5929a3b6d2e3237e1f78207
+sealed first blob: 3221 bytes, SHA-256
+  0x9999e0ac68fba5d1c6f64cbc48152ea1c18b752d5a47b77ae485d48c8ee5161e
 ```
 
 ### Vector 121: a head record and a divergence post

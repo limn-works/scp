@@ -78,8 +78,9 @@ pub use answer::{
     ReceivedRefusal, Refusal, RefusalDetail, RefusalFields,
 };
 pub use baseline::{
-    BASELINE_FIELD_COUNT, BASELINE_TAG, BaselineBody, BaselineBodyConfig, BaselineError,
-    BaselineField, BaselineFields, BaselineFrame, ReceivedBaselineFrame, baseline_digest,
+    BASELINE_FIELD_COUNT, BASELINE_HASH_FORM_HEAD_LEN, BASELINE_TAG, BaselineBody,
+    BaselineBodyConfig, BaselineError, BaselineField, BaselineFields, BaselineFrame,
+    BaselineHashForm, ReceivedBaselineFrame, baseline_digest,
 };
 pub use broadcast::{
     AuthorState, BroadcastAdmission, BroadcastContext, BroadcastContextSnapshot, KeyRequestDecision,

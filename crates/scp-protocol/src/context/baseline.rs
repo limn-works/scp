@@ -561,18 +561,7 @@ impl ReceivedBaselineFrame {
     pub fn decode(genesis_hash: [u8; 32], bytes: &[u8]) -> Result<Self, BaselineError> {
         let mut reader = Reader::new(bytes);
         let body = BaselineBody::read(&mut reader)?;
-        let signatures = read_record_sigs(&mut reader).map_err(|error| match error {
-            RecordSigListError::TruncatedCount => {
-                BaselineError::Truncated(BaselineField::SignatureCount)
-            }
-            RecordSigListError::TooMany(count) => BaselineError::TooManySignatures(count),
-            RecordSigListError::TruncatedSignature => {
-                BaselineError::Truncated(BaselineField::RecordSignature)
-            }
-            RecordSigListError::RecordSig(error) => BaselineError::RecordSig(error),
-            RecordSigListError::Order => BaselineError::SignatureOrder,
-            RecordSigListError::DuplicateOperator => BaselineError::DuplicateOperator,
-        })?;
+        let signatures = read_record_sigs(&mut reader).map_err(sig_list_error)?;
         finish(&reader)?;
         let digest = body.baseline_digest(&genesis_hash);
         Ok(Self {
@@ -652,6 +641,200 @@ const fn finish(reader: &Reader<'_>) -> Result<(), BaselineError> {
         n => Err(BaselineError::TrailingBytes(n)),
     }
 }
+
+/// A record-signature list error as the baseline part it ended in or the
+/// rule it broke.
+const fn sig_list_error(error: RecordSigListError) -> BaselineError {
+    match error {
+        RecordSigListError::TruncatedCount => {
+            BaselineError::Truncated(BaselineField::SignatureCount)
+        }
+        RecordSigListError::TooMany(count) => BaselineError::TooManySignatures(count),
+        RecordSigListError::TruncatedSignature => {
+            BaselineError::Truncated(BaselineField::RecordSignature)
+        }
+        RecordSigListError::RecordSig(error) => BaselineError::RecordSig(error),
+        RecordSigListError::Order => BaselineError::SignatureOrder,
+        RecordSigListError::DuplicateOperator => BaselineError::DuplicateOperator,
+    }
+}
+
+/// The bytes of a baseline's hash form before its record signatures:
+/// `BE64(p_add) ‖ entry_digest ‖ BE32(9) ‖ 9 × 32`.
+pub const BASELINE_HASH_FORM_HEAD_LEN: usize = 8 + 32 + 4 + 9 * 32;
+
+const _: () = assert!(BASELINE_HASH_FORM_HEAD_LEN == 332);
+
+/// A baseline's hash form `bh` (`09-security-model.md` §9.9.3 step 1).
+///
+/// It is `BE64(p_add) ‖ entry_digest(p_add) ‖ BE32(9) ‖ 9 × SHA-256(f) ‖
+/// BE32(k) ‖ k × record_sig`: the parts of `baseline_digest`'s preimage
+/// after `genesis_hash`, then the baseline's record signatures.
+///
+/// [`Self::decode`] bounds `k` by `MAX_OPERATORS` before any signature byte
+/// is read and takes the signatures in strictly ascending operator order;
+/// their count against a threshold, and their verification, belong to the
+/// verifier, which holds the operator set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineHashForm {
+    p_add: u64,
+    entry_digest: [u8; 32],
+    field_hashes: [[u8; 32]; 9],
+    signatures: Vec<ReceivedRecordSig>,
+}
+
+impl BaselineHashForm {
+    /// Reads a hash form.
+    ///
+    /// # Errors
+    ///
+    /// [`BaselineError::Truncated`] naming the part the bytes end in;
+    /// [`BaselineError::FieldCount`] when the count is not 9; the
+    /// record-signature errors of [`ReceivedBaselineFrame::decode`]; and
+    /// [`BaselineError::TrailingBytes`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, BaselineError> {
+        let mut reader = Reader::new(bytes);
+        let p_add = reader
+            .be64()
+            .ok_or(BaselineError::Truncated(BaselineField::PAdd))?;
+        let entry_digest: [u8; 32] = reader
+            .array()
+            .ok_or(BaselineError::Truncated(BaselineField::EntryDigest))?;
+        let count = reader
+            .be32()
+            .ok_or(BaselineError::Truncated(BaselineField::FieldCount))?;
+        if count != BASELINE_FIELD_COUNT {
+            return Err(BaselineError::FieldCount(count));
+        }
+        let mut field_hashes = [[0u8; 32]; 9];
+        for (hash, field) in field_hashes.iter_mut().zip(FIELD_ORDER) {
+            *hash = reader.array().ok_or(BaselineError::Truncated(field))?;
+        }
+        let signatures = read_record_sigs(&mut reader).map_err(sig_list_error)?;
+        finish(&reader)?;
+        Ok(Self {
+            p_add,
+            entry_digest,
+            field_hashes,
+            signatures,
+        })
+    }
+
+    /// The hash form of `body` with the record signatures `signatures`,
+    /// which must stand in strictly ascending operator order and number at
+    /// most `MAX_OPERATORS`.
+    ///
+    /// # Errors
+    ///
+    /// [`BaselineError::TooManySignatures`],
+    /// [`BaselineError::SignatureOrder`] and
+    /// [`BaselineError::DuplicateOperator`].
+    pub fn new(
+        body: &BaselineBody,
+        signatures: Vec<ReceivedRecordSig>,
+    ) -> Result<Self, BaselineError> {
+        Self::from_parts(
+            body.p_add(),
+            *body.entry_digest(),
+            body.field_hashes(),
+            signatures,
+        )
+    }
+
+    /// The hash form of its parts, under [`Self::new`]'s signature rules.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::new`].
+    pub fn from_parts(
+        p_add: u64,
+        entry_digest: [u8; 32],
+        field_hashes: [[u8; 32]; 9],
+        signatures: Vec<ReceivedRecordSig>,
+    ) -> Result<Self, BaselineError> {
+        let form = Self {
+            p_add,
+            entry_digest,
+            field_hashes,
+            signatures,
+        };
+        Self::decode(&form.encode())?;
+        Ok(form)
+    }
+
+    /// The hash form's bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            BASELINE_HASH_FORM_HEAD_LEN + 4 + self.signatures.len() * super::chain::RECORD_SIG_LEN,
+        );
+        out.extend_from_slice(&self.p_add.to_be_bytes());
+        out.extend_from_slice(&self.entry_digest);
+        out.extend_from_slice(&BASELINE_FIELD_COUNT.to_be_bytes());
+        for hash in &self.field_hashes {
+            out.extend_from_slice(hash);
+        }
+        // At most `MAX_OPERATORS` signatures: `decode` and `from_parts`
+        // bound them.
+        out.extend_from_slice(
+            &u32::try_from(self.signatures.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        for sig in &self.signatures {
+            out.extend_from_slice(&sig.encode());
+        }
+        out
+    }
+
+    /// `p_add`.
+    #[must_use]
+    pub const fn p_add(&self) -> u64 {
+        self.p_add
+    }
+
+    /// `entry_digest(p_add)`.
+    #[must_use]
+    pub const fn entry_digest(&self) -> &[u8; 32] {
+        &self.entry_digest
+    }
+
+    /// The nine field hashes, in §5.16.6 order.
+    #[must_use]
+    pub const fn field_hashes(&self) -> &[[u8; 32]; 9] {
+        &self.field_hashes
+    }
+
+    /// The record signatures, ascending by operator.
+    #[must_use]
+    pub fn signatures(&self) -> &[ReceivedRecordSig] {
+        &self.signatures
+    }
+
+    /// `baseline_digest` in the context `genesis_hash`.
+    #[must_use]
+    pub fn baseline_digest(&self, genesis_hash: &[u8; 32]) -> [u8; 32] {
+        baseline_digest(
+            genesis_hash,
+            self.p_add,
+            &self.entry_digest,
+            &self.field_hashes,
+        )
+    }
+}
+
+/// The nine fields, in §5.16.6 order, as the part a read ends in.
+const FIELD_ORDER: [BaselineField; 9] = [
+    BaselineField::GenesisRecord,
+    BaselineField::GovernanceState,
+    BaselineField::GovernancePolicy,
+    BaselineField::CapabilityCeiling,
+    BaselineField::EconomicPolicy,
+    BaselineField::KeyPositions,
+    BaselineField::OpenProposals,
+    BaselineField::HostAssignments,
+    BaselineField::OperatorSet,
+];
 
 /// The part of a baseline that ended early or whose length is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
