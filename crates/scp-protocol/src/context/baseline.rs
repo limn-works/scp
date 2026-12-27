@@ -128,6 +128,12 @@ pub struct BaselineFields {
 }
 
 impl BaselineFields {
+    /// `SHA-256(f)` of each field, in §5.16.6 order.
+    #[must_use]
+    pub fn field_hashes(&self) -> [[u8; 32]; 9] {
+        self.bytes().map(|field| Sha256::digest(&field).into())
+    }
+
     /// Each field's bytes `f`, in §5.16.6 order.
     fn bytes(&self) -> [Cow<'_, [u8]>; 9] {
         [
@@ -345,9 +351,7 @@ impl BaselineBody {
     /// (`09-security-model.md` §9.9.3) carries in place of the fields.
     #[must_use]
     pub fn field_hashes(&self) -> [[u8; 32]; 9] {
-        self.fields
-            .bytes()
-            .map(|field| Sha256::digest(&field).into())
+        self.fields.field_hashes()
     }
 
     /// `baseline_digest` in the context `genesis_hash`.
@@ -820,6 +824,44 @@ impl BaselineHashForm {
             &self.entry_digest,
             &self.field_hashes,
         )
+    }
+
+    /// The baseline this hash form commits, in the context `genesis_hash`,
+    /// as the record its signatures sign: `baseline_digest`, recomputed
+    /// from the hash form, under the rule of the operators in force at
+    /// `p_add` (`09-security-model.md` §9.9.3 step 1).
+    #[must_use]
+    pub fn record(&self, genesis_hash: [u8; 32]) -> HashFormRecord {
+        HashFormRecord {
+            genesis_hash,
+            p_add: self.p_add,
+            digest: self.baseline_digest(&genesis_hash),
+        }
+    }
+}
+
+/// The signed record of a [`BaselineHashForm`] in one context, built by
+/// [`BaselineHashForm::record`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HashFormRecord {
+    genesis_hash: [u8; 32],
+    p_add: u64,
+    digest: [u8; 32],
+}
+
+impl sealed::Sealed for HashFormRecord {}
+
+impl SignedRecord for HashFormRecord {
+    fn genesis_hash(&self) -> &[u8; 32] {
+        &self.genesis_hash
+    }
+
+    fn signer_rule(&self) -> SignerRule<'_> {
+        SignerRule::InForceAt(self.p_add)
+    }
+
+    fn record_digest(&self) -> [u8; 32] {
+        self.digest
     }
 }
 

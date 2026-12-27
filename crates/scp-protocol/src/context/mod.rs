@@ -41,6 +41,7 @@ pub mod baseline;
 pub mod chain;
 pub mod context_record;
 pub mod evidence;
+pub mod founding_region;
 pub mod head_route;
 pub mod host_assignment;
 pub mod inclusion_path;
@@ -80,7 +81,7 @@ pub use answer::{
 pub use baseline::{
     BASELINE_FIELD_COUNT, BASELINE_HASH_FORM_HEAD_LEN, BASELINE_TAG, BaselineBody,
     BaselineBodyConfig, BaselineError, BaselineField, BaselineFields, BaselineFrame,
-    BaselineHashForm, ReceivedBaselineFrame, baseline_digest,
+    BaselineHashForm, HashFormRecord, ReceivedBaselineFrame, baseline_digest,
 };
 pub use broadcast::{
     AuthorState, BroadcastAdmission, BroadcastContext, BroadcastContextSnapshot, KeyRequestDecision,
@@ -97,6 +98,7 @@ pub use context_record::{
     PhaseBody, PhasePayload, RecordType, SAGA_PHASE_TAG, SagaPhase, move_record_digest,
 };
 pub use export::{EXPORT_SCOPE_TAG_FULL, EXPORT_SCOPE_TAG_PUBLIC};
+pub use founding_region::{FoundingRegionError, FoundingRegionInput, founding_region_fields};
 pub use governance::child_params::{
     CHILD_MATCH_TAG, ChildOperator, ChildParams, ChildParamsConfig, ChildParamsError,
     ChildParamsField,
