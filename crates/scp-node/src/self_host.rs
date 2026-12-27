@@ -3701,7 +3701,8 @@ mod tests {
     /// continues, the clone still reads and writes, the fence still opens
     /// stores, and the drop of the last clone runs `sqlite3_close`, which
     /// checkpoints and deletes the store's write-ahead log (spec §17.6,
-    /// Connections at Process Exit). A fence that fenced when the function
+    /// Connections at Process Exit) and then releases the store's advisory
+    /// lock, so the directory reopens. A fence that fenced when the function
     /// returned would make the clone report `StorageClosed` and leak the
     /// connection, which leaves the log in place.
     #[cfg(feature = "testing")]
@@ -3798,11 +3799,25 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        // The log's absence shows the connection closed, not that the lock is
+        // free: `SqliteStorage` drops its connection before its lock file, and
+        // the drop runs on the tracked task's thread, so the lock can still be
+        // held here. The reopen itself is the evidence: it retries only while
+        // the lock is held, and any other error fails at once.
         let key = resolve_storage_key(&storage_dir)
             .await
             .expect("the storage key");
-        SqliteStorage::new(&fence, &storage_dir.join("mls"), &key)
-            .expect("the closed store released its lock, so it reopens");
+        let reopened = loop {
+            match SqliteStorage::new(&fence, &storage_dir.join("mls"), &key) {
+                Err(PlatformError::StorageLockHeld { .. })
+                    if tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                other => break other,
+            }
+        };
+        reopened.expect("the last clone's drop releases the store's lock, so it reopens");
     }
 
     /// On a build without `testing`, `host_site_until` over an empty storage
