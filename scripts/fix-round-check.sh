@@ -206,6 +206,12 @@
 #      standalone Cargo workspace under `templates/` and `scaffolds/`, crates no `-p`
 #      compile above reaches, so no run starts it, and a branch that edits it gets the
 #      line item 8 describes for an edited GATES_NOT_RUN entry.
+#  11. `scripts/check-release-pointer.sh`, which GATES_NOT_RUN below lists. The
+#      `error-codes` job runs it with `--self-test` over its fixtures, and the
+#      `conformance` job of `.github/workflows/release.yml` runs it over the build's
+#      NODE_LIST_POINTER. Both forms build the `release_pointer_gate` binary of
+#      scp-testing with `cargo build`, so no run starts it, and a branch that edits it
+#      gets the line item 8 describes for an edited GATES_NOT_RUN entry.
 #
 # USAGE
 #   bash scripts/fix-round-check.sh [crate ...]
@@ -1038,6 +1044,11 @@ GATES_NOT_RUN=(
     # python-wheels-linux job of .github/workflows/build-matrix.yml run it inside the
     # manylinux_2_28 image on each wheel they build.
     scripts/check-wheel-loads.py
+    # Builds the release_pointer_gate binary of scp-testing with `cargo build`, so it
+    # compiles, which the criterion above GATES excludes. The error-codes job of
+    # .github/workflows/ci.yml runs its --self-test, and the conformance job of
+    # .github/workflows/release.yml runs it over the build's NODE_LIST_POINTER.
+    scripts/check-release-pointer.sh
 )
 
 # Every GATES_NOT_RUN entry but `scripts/check-resolved-rustc.sh`, which the toolchain
