@@ -13094,7 +13094,8 @@
       "files": [
         "crates/scp-runtime-governance/src/handler.rs",
         "crates/scp-runtime-governance/src/helpers.rs",
-        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs",
+        "crates/scp-runtime/tests/governance_integration.rs"
       ],
       "description": "`05-contexts.md` §5.16.2 item 5: a running context evaluates each governance proposal and vote that members submit and executes each approved action; \"An executed action that changes MLS state becomes a Commit that its context leaf authors.\" `07-trust-validation-and-capabilities.md` §7.3.1.1 step 1.6 \"With a proposal\" fixes the leaves the executing Commit carries, and \"Author fields of a context leaf's leaves\" gives every leaf `\"#ctx\"` author fields with `actor_did` the block proposal record's `proposer_did`. §5.16.3 \"What it authors\" lists the context leaf's Commits. No member executes an action, so the earlier criterion in which two nodes each send a Commit for one epoch and the loser re-sends goes. The deletions of the TTL-extension consent path and the ceiling and economic-policy timers move unchanged to RCTX-002. RCTX-002 leaves `execute_modify_ceiling` and `execute_set_economic_policy` refusing every proposal with `ContextError::ProposalNotRecorded` (`05-contexts.md` §5.3.2 item 4, `19-economic-governance.md` §19.3), each marked `// Stub — see SCP-329`; this story executes a recorded proposal of either action, and the two end-to-end criteria below moved here from RCTX-002 criteria 4 and 5. SCP-328 builds the block, SCP-331 the records, SCP-332 executability, SCP-335 the pure check, RCTX-017 the context leaf and RCTX-021 the running context's Commit order. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
@@ -13105,6 +13106,7 @@
         "Under `Threshold` 2 of 3 the executing Commit carries 2 approvals, and a 96-member `Unanimity` execution fits in the block.",
         "`pipeline_wiring.rs` asserts that `execute_add_member` and `execute_change_role` reach the context-leaf commit entry point.",
         "Only a recording Commit carries a `GovernanceProposalRecorded` leaf; a test records and then executes a `ModifyCeiling` and finds the new ceiling in effect at every member after the executing Commit merges, with no further call.",
+        "A test records a child proposal whose ceiling the parent's ceiling covers, executes through the Supervisor a recorded `ModifyCeiling` that narrows the parent's ceiling below the child's, and then executes the child's approved proposal: it is refused with `ContextError::ChildCeilingExceedsParent` (`SCP-CTX-2029`), marked `Expired`, absent from the approved and executed sets, and appends no leaf (`05-contexts.md` §5.13.2 item 2 (a)).",
         "A test records and then executes a `SetEconomicPolicy` and finds the new policy in effect at every member after the executing Commit merges, with no further call.",
         "A test records and then executes a `ModifyCeiling` that lowers the ceiling and finds, at every member after the executing Commit merges, `member_has_capability` false through the actor for each removed capability that the member's assigned role's genesis definition gives or that its place in the signer set gives (`governance:vote` or `governance:propose`), with no role definition and no signer set rewritten (`05-contexts.md` §5.3.2 item 8, \"Capabilities after a change\")"
       ],
