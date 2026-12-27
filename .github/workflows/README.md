@@ -6,7 +6,7 @@ Overview of all GitHub Actions workflows in this repository.
 
 GitHub Actions runs a file under `.github/workflows/` whose extension is `.yml`
 or `.yaml`. Ten files here end in `.disabled` instead, so GitHub reads none of
-them. The first table lists the seven workflows that run; the second lists the
+them. The first table lists the ten workflows that run; the second lists the
 ten that do not, because a reader who meets one of those names in a comment or a
 runbook otherwise cannot tell that its triggers never fire.
 
@@ -16,10 +16,13 @@ runbook otherwise cannot tell that its triggers never fire.
 |----------|---------|---------|
 | [`ci.yml`](ci.yml) | Pushes to `main`, PRs to `main`, merge-queue entries | Lint, build, and test the Rust workspace. Its `ci` job aggregates every other job in the file, and the Default ruleset requires that one status check. Job `changes` publishes one output per lane and a `code` output that is false on a pull request changing only prose (`.docs/**`, `.claude/**`, a root-level `*.md`, `docs/guides/**/*.md`), so the jobs that output guards skip on such a pull request. The CI-gate self-test runs in two jobs: ci-workflow-selftest-docs runs the checks that read prose (`--group docs`) on every pull request, and ci-workflow-selftest runs the rest (`--group rest`) under `code` |
 | [`docs.yml`](docs.yml) | Release tags (`scp-core@*`), pushes to `main`, PRs to `main`, merge-queue entries. Its `changes` job then skips every doc job unless the diff touches `crates/`, `bindings/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` or `.cargo/` | Generate and publish SDK API reference docs |
+| [`cache-warm.yml`](cache-warm.yml) | Pushes to `main`, manual dispatch | Write every cache entry that `ci.yml` jobs restore, apart from the bridge artifacts and the Docker layer cache |
+| [`cache-prune.yml`](cache-prune.yml) | After each `cache-warm.yml` run on `main`, manual dispatch | Delete the cache entries on `main` that a newer entry replaced, so the current ones stay under GitHub's 10 GB cap |
 | [`codeql.yml`](codeql.yml) | Pushes to `main`, PRs to `main`, Sundays at 00:00 UTC | CodeQL analysis of the JavaScript/TypeScript, Python and Rust sources |
 | [`build-matrix.yml`](build-matrix.yml) | Release tags (`scp-*@*`), called by `release.yml` | Build platform-specific release artifacts for all SDKs |
 | [`release.yml`](release.yml) | Manual dispatch | 7-step release pipeline: conformance, changelog, build, sign, publish |
 | [`fuzz.yml`](fuzz.yml) | Daily at 03:00 UTC, Saturdays at 00:00 UTC, manual dispatch | Run the cargo-fuzz targets in `fuzz/` on the nightly `fuzz/rust-toolchain.toml` names |
+| [`compile-timings.yml`](compile-timings.yml) | Manual dispatch | Time `cargo build` of the workspace test target or of one shard and upload the timing reports |
 | [`issue-prd-validate.yml`](issue-prd-validate.yml) | Issues opened or edited | Validate a story issue against `.docs/standards/prd.md` |
 
 ### Workflows a `.disabled` suffix stops GitHub from reading
