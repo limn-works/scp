@@ -16,7 +16,7 @@ use scp_protocol::node::{
     HeadProvenance, ResolutionOutcome, ResolutionSources, ServiceRecordMark, ServiceRecordVerdict,
 };
 
-use super::super::observe::{EntryReach, decode_log, encode_log, log_key};
+use super::super::observe::{EntryReach, decode_log, encode_log, log_key, merged_within};
 use super::super::resolve::{Resolution, cached_return};
 use super::super::verifier_store::{self, ContactTier, HeldMark, VerifierRecord};
 use super::*;
@@ -1217,6 +1217,107 @@ async fn read_refuses_held_basis_past_tier_bound() -> TestResult {
     Ok(())
 }
 
+/// A resolution with `verdict` that reached every listed URL, carries no
+/// key state and served no chain above the held basis.
+fn reached_listed(verdict: ResolutionVerdict) -> TestResult<Resolution> {
+    let reached = LISTED
+        .iter()
+        .map(|url| NodeUrl::new(url))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Resolution {
+        outcome: ResolutionOutcome {
+            verdict,
+            key_state: None,
+            sources: ResolutionSources {
+                nodes_reached: reached,
+                exhausted: Vec::new(),
+                unexhausted: Vec::new(),
+                head_provenance: HeadProvenance::SingleNode,
+            },
+            residue: 0,
+            unadopted_heads: Vec::new(),
+        },
+        served_above_basis: false,
+    })
+}
+
+/// An `Inconclusive` verdict for events no source served.
+const fn missing_events() -> ResolutionVerdict {
+    ResolutionVerdict::Inconclusive {
+        cause: InconclusiveCause::MissingEvents {
+            range: SequenceRange {
+                from: None,
+                to: None,
+            },
+            failed_sources: Vec::new(),
+        },
+    }
+}
+
+/// §3.10.13: the read settles only where the verifier record it loads
+/// under the record lock still holds the key state's head as its basis.
+/// On a paused clock, while the held-basis read walks the record's
+/// address, another call stores, under the lock, a resolution that adopted
+/// a rotation; the read then settles nothing and returns `Inconclusive`
+/// over the listed URLs the resolution reached, and the record stays as
+/// that call stored it, its mark included.
+///
+/// Mutant: settle under the key state whatever basis the locked record
+/// holds.
+#[tokio::test(start_paused = true)]
+async fn read_settles_nothing_after_basis_moves_mid_walk() -> TestResult {
+    let source = Source::default();
+    let log = subject()?;
+    let net = with_record(&source, &log).await?;
+    let rotated = log.clone().rotate(0x5b)?;
+    let rotating = Source::default();
+    for url in LISTED {
+        serve_log(&rotating, url, &rotated, 0)?;
+    }
+    let other = listed_network(&rotating, store()).await?;
+    other.resolve(&log.identifier).await?;
+    let moved = record_of(&other, &log.identifier).await?;
+    assert_eq!(
+        moved.held.as_ref().map(|held| held.adopted),
+        Some(scp_kel::AdoptedBasis::Accepted { head: rotated.head })
+    );
+    for url in LISTED {
+        source.delay(url, Duration::from_secs(10));
+    }
+    let first = reached_listed(missing_events())?;
+    let (verdict, stored) = tokio::join!(net.settle_record(&log.identifier, &first), async {
+        tokio::time::sleep(SECOND).await;
+        let _one = net.records.lock(&log.identifier).await;
+        verifier_store::store(&net.storage, &log.identifier, &moved).await
+    });
+    stored?;
+    assert_eq!(
+        verdict?,
+        ServiceRecordVerdict::Inconclusive {
+            exhausted: 0,
+            reached: 3
+        }
+    );
+    assert_eq!(record_of(&net, &log.identifier).await?, moved);
+    Ok(())
+}
+
+/// §17.3 of the persistence spec: `observe`'s merges hold to the retained
+/// log's byte bound, so a union past it is `PersistFailed` before the pass
+/// validates or writes anything, and a union at it keeps each distinct
+/// unit once, the first slice's units first.
+///
+/// Mutant: merge without the bound.
+#[test]
+fn retained_log_merge_holds_to_byte_bound() {
+    let (a, b): (&[u8], &[u8]) = (&[0x01; 4], &[0x02; 4]);
+    assert_eq!(merged_within(&[a], &[a, b], 8), Ok(vec![a, b]));
+    assert_eq!(
+        merged_within(&[a], &[b], 7),
+        Err(IdentityError::PersistFailed)
+    );
+}
+
 /// §3.10.13: an `Invalid` resolution reads no record, though the verifier
 /// holds an accepted basis within its bound: `Inconclusive` with the listed
 /// URLs reached, and no `scp:svc:` QUERY. The same resolution read as
@@ -1229,25 +1330,7 @@ async fn invalid_resolution_reads_no_record() -> TestResult {
     let source = Source::default();
     let log = subject()?;
     let net = with_record(&source, &log).await?;
-    let reached = LISTED
-        .iter()
-        .map(|url| NodeUrl::new(url))
-        .collect::<Result<Vec<_>, _>>()?;
-    let invalid = Resolution {
-        outcome: ResolutionOutcome {
-            verdict: ResolutionVerdict::Invalid,
-            key_state: None,
-            sources: ResolutionSources {
-                nodes_reached: reached,
-                exhausted: Vec::new(),
-                unexhausted: Vec::new(),
-                head_provenance: HeadProvenance::SingleNode,
-            },
-            residue: 0,
-            unadopted_heads: Vec::new(),
-        },
-        served_above_basis: false,
-    };
+    let invalid = reached_listed(ResolutionVerdict::Invalid)?;
     let before = source.queries_at(service_routing(&log));
     assert_eq!(
         net.settle_record(&log.identifier, &invalid).await?,
@@ -1257,16 +1340,7 @@ async fn invalid_resolution_reads_no_record() -> TestResult {
         }
     );
     assert_eq!(source.queries_at(service_routing(&log)), before);
-    let mut inconclusive = invalid;
-    inconclusive.outcome.verdict = ResolutionVerdict::Inconclusive {
-        cause: InconclusiveCause::MissingEvents {
-            range: SequenceRange {
-                from: None,
-                to: None,
-            },
-            failed_sources: Vec::new(),
-        },
-    };
+    let inconclusive = reached_listed(missing_events())?;
     let ServiceRecordVerdict::Adopted { record } =
         net.settle_record(&log.identifier, &inconclusive).await?
     else {

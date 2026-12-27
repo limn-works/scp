@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::time::SystemTime;
 
 use scp_did::{Identifier, NodeUrl};
-use scp_kel::{ResolutionVerdict, ResolvedState, classify_cached};
+use scp_kel::{AdoptedBasis, ResolutionVerdict, ResolvedState, classify_cached};
 use scp_platform::EncryptedStorage;
 use scp_protocol::node::{
     KeyStateBasis, NodeListSource, ResolutionOutcome, ServiceRecordMark, ServiceRecordRead,
@@ -183,7 +183,7 @@ where
         let Some(state) = state else {
             return Ok(self.unverifiable(outcome));
         };
-        self.read_under(identifier, state).await
+        self.read_under(identifier, state, outcome).await
     }
 
     /// The key state the held accepted, uncontested basis replays to, at the
@@ -230,8 +230,9 @@ where
         ))
     }
 
-    /// The read's verdict where no key state verifies a record: no query,
-    /// `exhausted` 0 and `reached` the listed URLs `outcome` reached.
+    /// The read's verdict where no key state verifies a record, or the
+    /// basis it would verify under changed during the walk: `exhausted` 0
+    /// and `reached` the listed URLs `outcome` reached.
     fn unverifiable(&self, outcome: &ResolutionOutcome) -> ServiceRecordVerdict {
         let listed = self.listed();
         let reached = outcome
@@ -247,11 +248,18 @@ where
     }
 
     /// The record read under `state`, its mark written before the verdict
-    /// returns.
+    /// returns. The read settles under the record lock, against the record
+    /// loaded under it, and only where that record still holds `state`'s
+    /// head as its accepted, uncontested basis (§3.10.13): where another
+    /// call stored a resolution during the walk, the read settles nothing,
+    /// moves no mark and returns [`Self::unverifiable`] over `outcome`, the
+    /// resolution `state` came from, because a record accepted under a
+    /// replaced basis can be signed by a key the replacing head retired.
     async fn read_under(
         &self,
         identifier: &Identifier,
         state: &ResolvedState,
+        outcome: &ResolutionOutcome,
     ) -> Result<ServiceRecordVerdict, IdentityError> {
         let record = verifier_store::load(&self.storage, identifier)
             .await?
@@ -277,6 +285,19 @@ where
         let mut current = verifier_store::load(&self.storage, identifier)
             .await?
             .unwrap_or_default();
+        let basis = AdoptedBasis::Accepted {
+            head: state.head_digest(),
+        };
+        if !current
+            .held
+            .as_ref()
+            .is_some_and(|held| !held.contested() && held.adopted == basis)
+        {
+            tracing::warn!(
+                "the held basis changed while the service record was read; the read settles nothing"
+            );
+            return Ok(self.unverifiable(outcome));
+        }
         let held_mark = current.mark.as_ref().map(|held| &held.mark);
         let (verdict, mark) = read.settle(
             walks,

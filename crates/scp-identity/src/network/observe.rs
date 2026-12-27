@@ -339,6 +339,35 @@ fn merged<'a>(first: &[&'a [u8]], then: &[&'a [u8]]) -> Vec<&'a [u8]> {
         .collect()
 }
 
+/// [`merged`] where the merge's units sum to at most `bound` bytes, the
+/// bound the retained log holds to (§17.3 of the persistence spec), so a
+/// pass refuses a union it could not retain before it validates or writes
+/// anything, and the stored log stays as the last pass that wrote it left
+/// it.
+///
+/// # Errors
+///
+/// [`IdentityError::PersistFailed`] where the merge sums past `bound`.
+pub(super) fn merged_within<'a>(
+    first: &[&'a [u8]],
+    then: &[&'a [u8]],
+    bound: u64,
+) -> Result<Vec<&'a [u8]>, IdentityError> {
+    let units = merged(first, then);
+    let total = units.iter().fold(0u64, |total, unit| {
+        total.saturating_add(u64::try_from(unit.len()).unwrap_or(u64::MAX))
+    });
+    if total > bound {
+        tracing::error!(
+            total,
+            bound,
+            "the retained log's merge is past the fetch bound; nothing written"
+        );
+        return Err(IdentityError::PersistFailed);
+    }
+    Ok(units)
+}
+
 /// A chain's units, inception first.
 fn units_of_chain(chain: &ValidatedChain) -> Vec<Vec<u8>> {
     chain.units().map(|(_, unit)| unit.to_vec()).collect()
@@ -457,15 +486,20 @@ fn observe_entry<E>(
 /// and whether it is the stored marker kept unchanged (§17.3 of the
 /// persistence spec; `09-security-model.md` §9.7.4.2 R10). The stored
 /// marker moves along `own` where `own` holds the marked event, and to
-/// `own`'s head where an entry of the pass adopted `own` (R10's extending
-/// arm, or the R6 case); otherwise it holds, because "The marker moves only
-/// to a head the device adopts" and the move R10's third exit makes belongs
-/// to a resolution, which a pass is not. Every move keeps the stored mode.
-/// With no marker stored, a marker with mode `Any` at `own`'s head.
+/// `own`'s head where an entry of the pass adopted `own` and the own chain
+/// the pass started from held the marked event (`adopted_from_marked`:
+/// R10's extending arm, or the R6 case, each ranked against the chain
+/// ending at the marked head); otherwise it holds, because "The marker
+/// moves only to a head the device adopts" and the move R10's third exit
+/// makes belongs to a resolution, which a pass is not. An adoption from an
+/// own chain that lacked the marked event therefore moves nothing: R6
+/// never ranked the adopted chain against the marked one. Every move keeps
+/// the stored mode. With no marker stored, a marker with mode `Any` at
+/// `own`'s head.
 fn next_marker(
     stored: Option<HeldHeadMarker>,
     own: &ValidatedChain,
-    adopted: bool,
+    adopted_from_marked: bool,
 ) -> (HeldHeadMarker, bool) {
     let Some(stored) = stored else {
         return (HeldHeadMarker::adopt(own, MarkerMode::Any), false);
@@ -473,7 +507,7 @@ fn next_marker(
     if let Some(moved) = stored.advance(own) {
         return (moved, false);
     }
-    if adopted {
+    if adopted_from_marked {
         return (HeldHeadMarker::adopt(own, stored.mode()), false);
     }
     tracing::warn!(
@@ -576,18 +610,22 @@ where
     /// The pass then writes the own chain's units and the marker in one
     /// store write: the stored marker moved along the own chain where that
     /// chain holds the marked head ([`HeldHeadMarker::advance`]), or to the
-    /// own chain's head where an entry adopted it, with its mode kept in
-    /// both; a marker with mode `Any` at that head where none was stored;
-    /// and otherwise the stored marker unchanged, with every stored unit the
+    /// own chain's head where an entry adopted it and the own chain the
+    /// pass started from held the marked head, with its mode kept in both;
+    /// a marker with mode `Any` at that head where none was stored; and
+    /// otherwise the stored marker unchanged, with every stored unit the
     /// own chain does not hold written back after the chain's units, so
-    /// R10's third exit can run from them.
+    /// R10's third exit can run from them. Both unions, the stored units
+    /// with `retained`'s and the own chain's units with the kept ones, are
+    /// held to [`MAX_LOG_BYTES`] before anything is written.
     ///
     /// # Errors
     ///
     /// [`IdentityError::IllegalKeyEvent`] where the stored and the
     /// caller's units hold no valid inception of `identifier`, and
     /// [`IdentityError::PersistFailed`] where the verifier record or the
-    /// retained log cannot be read or written.
+    /// retained log cannot be read or written, or a union sums past
+    /// [`MAX_LOG_BYTES`].
     pub(super) async fn observe_pass(
         &self,
         identifier: &Identifier,
@@ -612,9 +650,14 @@ where
             .map_or((None, Vec::new()), |(marker, units)| (Some(marker), units));
         let stored_refs: Vec<&[u8]> = stored_units.iter().map(Vec::as_slice).collect();
         let retained_refs: Vec<&[u8]> = retained.iter().map(Vec::as_slice).collect();
-        let units = merged(&stored_refs, &retained_refs);
+        let units = merged_within(&stored_refs, &retained_refs, MAX_LOG_BYTES)?;
         let (mut own, discarded_own) = own_chain(identifier, &units, stored_marker.as_ref())?;
         let authored: Vec<[u8; 32]> = own.event_digests().collect();
+        // R6 ranks an adoption against this chain, so an adoption moves the
+        // marker to the adopted head only where this chain held it.
+        let started_marked = stored_marker
+            .as_ref()
+            .is_some_and(|marker| authored.contains(&marker.event_digest()));
         let mut entries = Vec::with_capacity(walks.len());
         let mut adopted = false;
         for walk in walks {
@@ -631,12 +674,12 @@ where
         }
         let own_held: Vec<_> = own.units().map(|(_, unit)| unit).collect();
         let own_units: Vec<&[u8]> = own_held.iter().map(AsRef::as_ref).collect();
-        let (marker, kept) = next_marker(stored_marker, &own, adopted);
+        let (marker, kept) = next_marker(stored_marker, &own, adopted && started_marked);
         // A kept marker names an event its own chain lacks, and R10's third
         // exit runs from the marked chain's units, so the stored units the
         // chain does not hold stay in the log.
         let log_units = if kept {
-            merged(&own_units, &stored_refs)
+            merged_within(&own_units, &stored_refs, MAX_LOG_BYTES)?
         } else {
             own_units
         };
