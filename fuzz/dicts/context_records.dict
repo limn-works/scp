@@ -1,0 +1,22 @@
+# Context records (kind 0x11) and their phase bodies (05-contexts.md §5.16.3).
+# Selector 0, then record_type 0x01 start, 0x02 host-change, 0x03 move, 0x05 phase.
+"\x00\x01"
+"\x00\x02"
+"\x00\x03"
+"\x00\x05"
+# BE32(m): 1, 2, 16 and 17 assignments.
+"\x00\x00\x00\x01"
+"\x00\x00\x00\x02"
+"\x00\x00\x00\x10"
+"\x00\x00\x00\x11"
+# Phase bytes 0x01 Prepare to 0x05 Abort.
+"\x01"
+"\x02"
+"\x03"
+"\x04"
+"\x05"
+# BE32(len(payload)): empty, an Abort's two bytes, a 32-byte envelope.
+"\x00\x00\x00\x00"
+"\x00\x00\x00\x20"
+# An Abort's BE16(reason).
+"\x00\x01"
