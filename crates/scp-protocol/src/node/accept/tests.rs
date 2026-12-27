@@ -1574,6 +1574,35 @@ fn refresh_reads_past_blobs_that_fail_step_one() -> TestResult {
     Ok(())
 }
 
+/// "The fetch": the run's `seen` set holds a digest only for a blob that
+/// passed step 1, so ten thousand distinct blobs that fail it leave the set
+/// empty.
+///
+/// Mutant (run, then restored): every served blob's digest inserted before
+/// step 1, so the set holds ten thousand digests.
+#[test]
+fn seen_holds_no_blob_that_fails_step_one() -> TestResult {
+    let a = op(0x10)?;
+    let ctx = Ctx::new(1, &[&a])?;
+    let source = Served {
+        page: 256,
+        ..Served::default()
+    };
+    let url = NodeUrl::new(NODE)?;
+    let list_id = node_list_routing_id(&ctx.genesis_hash());
+    for at in 0u32..10_000 {
+        source.serve(&url, list_id, at.to_be_bytes().to_vec())?;
+    }
+    let state = NodeListState::default();
+    let mut run = RefreshRun::new(&pointer(&ctx, &[NODE], 1)?, &state);
+    while let Some(request) = run.next_request() {
+        run.feed(block_on(source.query_page(&request.url, request.query)))?;
+    }
+    assert_eq!(run.seen().len(), 0);
+    assert!(source.queries.load(Ordering::SeqCst) > 39);
+    Ok(())
+}
+
 /// "The fetch": blobs that fail step 1 still count every byte against R9's
 /// byte bound, so a source whose non-record bytes reach it ends as a short
 /// read; the walk keeps none of them.

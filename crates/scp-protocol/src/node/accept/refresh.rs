@@ -421,11 +421,17 @@ impl<E> RefreshRun<E> {
                 &mut self.report,
             );
             let passed = walk.feed_records(page, |blob| {
-                if !seen.insert(Sha256::digest(blob).into()) {
+                // Only a blob that passes step 1 enters `seen`, so the set
+                // holds at most the record bound per source.
+                let digest: [u8; 32] = Sha256::digest(blob).into();
+                if seen.contains(&digest) {
                     return None;
                 }
                 match step_one(blob, pointer) {
-                    Ok(passed) => Some(passed),
+                    Ok(passed) => {
+                        seen.insert(digest);
+                        Some(passed)
+                    }
                     Err(rejection) => {
                         refusals.push(report, Some(url.clone()), rejection);
                         None
