@@ -787,6 +787,30 @@ pub const CTX_2150: &str = scp_protocol::error_codes::CTX_2150;
 /// Defined once in [`scp_protocol::error_codes`], which the browser client
 /// also reads.
 pub const CTX_2151: &str = scp_protocol::error_codes::CTX_2151;
+/// The `0xFF02` binding check refused the MLS group a Welcome join, an
+/// import or a restore would install (spec 05 §5.13.3 rules 1-10).
+///
+/// Maps from `ContextError::ContextBindingRefused`.
+pub const CTX_2152: &str = "SCP-CTX-2152";
+/// A received Commit changes a genesis field of the `0xFF02` extension
+/// (spec 05 §5.13.3 rule 11).
+///
+/// Maps from `ContextError::GenesisExtensionChanged`.
+pub const CTX_2153: &str = "SCP-CTX-2153";
+/// A received Commit drops the `0xFF02` extension (spec 05 §5.13.3 rule 11).
+///
+/// Maps from `ContextError::ContextExtensionRemoved`.
+pub const CTX_2154: &str = "SCP-CTX-2154";
+/// A received Commit's `0xFF02` extension does not decode (spec 05 §5.13.3
+/// rules 1 and 11).
+///
+/// Maps from `ContextError::CommitContextExtensionUndecodable`.
+pub const CTX_2155: &str = "SCP-CTX-2155";
+/// A received Commit changes the group's `RequiredCapabilities` or leaves no
+/// context extension type of a known rule set (spec 05 §5.13.3 rule 11).
+///
+/// Maps from `ContextError::GroupContextExtensionsRefused`.
+pub const CTX_2156: &str = "SCP-CTX-2156";
 /// Media context error.
 pub const CTX_2500: &str = "SCP-CTX-2500";
 /// Media context key export error.
@@ -980,7 +1004,9 @@ pub const CRYPTO_4071: &str = "SCP-CRYPTO-4071";
 ///
 /// The cause is one `TreeKeyError` variant: no leaf-map entry (`NoEntry`),
 /// a closed, stale or contested entry (`Closed`, `Stale`, `Contested`), a
-/// signer the leaf does not bind (`SignerMismatch`), a key id other than
+/// signer the leaf does not bind (`SignerMismatch`), a governance record
+/// whose `leaf_key_hash` does not name the sender leaf's `signature_key`
+/// (`LeafKeyHashMismatch`, spec 05 §5.9.1), a key id other than
 /// `#active` (`NotActive`), an attested `active_key` that is not a P-256
 /// point (`ActiveKeyInvalid`), a signature that does not verify
 /// (`SignatureInvalid`), an inner envelope whose `epoch` field is not the
@@ -1016,7 +1042,8 @@ pub const CRYPTO_4073: &str = "SCP-CRYPTO-4073";
 /// (`AfterBoundary`), or the preimage cannot be built
 /// (`PreimageUnencodable`).
 ///
-/// Maps from `ContextError::ClassArm`.
+/// Maps from `ContextError::ClassArm` and from
+/// `TrustError::ChallengeRequestClassArm`.
 pub const CRYPTO_4074: &str = "SCP-CRYPTO-4074";
 
 // -------------------------------------------------------------------------
@@ -2097,6 +2124,7 @@ pub const fn trust_error_code(e: &scp_protocol::trust::TrustError) -> &'static s
         E::GradingLeaseLost { .. } => VALID_7149,
         E::ChallengeWindowOpen { .. } => VALID_7151,
         E::ChallengeNotYetGradable { .. } => VALID_7153,
+        E::ChallengeRequestClassArm(_) => CRYPTO_4074,
         E::NoEventsForSubject { .. }
         | E::EmptyEventLog
         | E::InvalidEventData { .. }

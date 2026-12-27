@@ -13,19 +13,35 @@ use std::hash::{Hash, Hasher};
 
 use super::TrustError;
 
-/// An identifier that decodes to a 32-byte key and is that key's only
+/// An identifier that decodes to 32 bytes and is those bytes' only
 /// accepted spelling.
 ///
-/// `PartialEq` and `Hash` compare the key, never the text.
+/// `PartialEq` and `Hash` compare the form and the bytes, never the text, so
+/// a `did:dht` key and a §3.1 identifier with equal bytes are two parties.
 #[derive(Debug, Clone)]
 pub struct CanonicalIdentifier {
     text: String,
+    form: Form,
     key: [u8; 32],
+}
+
+/// Which text form a [`CanonicalIdentifier`] was parsed from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Form {
+    /// The `03-identity.md` §3.1 text form, `scp:` and 52 base32
+    /// characters.
+    Scp,
+    /// A `did:dht` or test-fixture `did:key` DID, whose bytes are an Ed25519
+    /// public key.
+    Did,
 }
 
 impl CanonicalIdentifier {
     /// Parses `identifier`.
     ///
+    /// - `scp:…` must be the canonical §3.1 text form (`03-identity.md`
+    ///   §3.1; spec 07 §7.3.4 "Identifiers"), which [`scp_did::Identifier`]
+    ///   parses with no alias. Its bytes are the identifier's, not a key.
     /// - `did:dht:z…` must decode under
     ///   [`scp_did::extract_public_key_from_did`], which refuses every padding
     ///   alias by re-encoding.
@@ -41,10 +57,23 @@ impl CanonicalIdentifier {
             identifier: identifier.to_owned(),
             reason,
         };
+        if identifier.starts_with("scp:") {
+            let parsed = <scp_did::Identifier as std::str::FromStr>::from_str(identifier)
+                .map_err(|e| refuse(e.to_string()))?;
+            return Ok(Self {
+                text: identifier.to_owned(),
+                form: Form::Scp,
+                key: *parsed.as_bytes(),
+            });
+        }
+        // Stub — see SCP-315: spec 07 §7.3.4 "Identifiers" accepts only the
+        // §3.1 `scp:` form, and the runtime still presents `did:dht`
+        // identities; SCP-315 deletes this branch with `CanonicalIdentifier`.
         if identifier.starts_with("did:dht:") {
             let key = scp_did::extract_public_key_from_did(identifier).map_err(refuse)?;
             return Ok(Self {
                 text: identifier.to_owned(),
+                form: Form::Did,
                 key,
             });
         }
@@ -56,10 +85,13 @@ impl CanonicalIdentifier {
             }
             return Ok(Self {
                 text: identifier.to_owned(),
+                form: Form::Did,
                 key,
             });
         }
-        Err(refuse("only did:dht identifiers are accepted".to_owned()))
+        Err(refuse(
+            "only scp: and did:dht identifiers are accepted".to_owned(),
+        ))
     }
 
     /// The identifier exactly as parsed.
@@ -68,7 +100,7 @@ impl CanonicalIdentifier {
         &self.text
     }
 
-    /// The decoded 32-byte key.
+    /// The decoded 32 bytes: a `did:dht` key, or a §3.1 identifier's bytes.
     #[must_use]
     pub const fn key(&self) -> &[u8; 32] {
         &self.key
@@ -77,7 +109,7 @@ impl CanonicalIdentifier {
 
 impl PartialEq for CanonicalIdentifier {
     fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
+        self.form == other.form && self.key == other.key
     }
 }
 
@@ -85,6 +117,7 @@ impl Eq for CanonicalIdentifier {}
 
 impl Hash for CanonicalIdentifier {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        self.form.hash(state);
         self.key.hash(state);
     }
 }
@@ -139,7 +172,9 @@ mod tests {
         for bad in [
             "",
             "did:dht:verifier",
-            "scp:tfgiiao36zlseo2tzfoi32knfx6topped3qloxcsube5gdvfrqgq",
+            "scp:TFGIIAO36ZLSEO2TZFOI32KNFX6TOPPED3QLOXCSUBE5GDVFRQGQ",
+            "scp:tfgiiao36zlseo2tzfoi32knfx6topped3qloxcsube5gdvfrqgr",
+            "scp:tfgiiao36zlseo2tzfoi32knfx6topped3qloxcsube5gdvfrqg",
             &format!("did:key:{}", hex::encode_upper([0xabu8; 32])),
             "did:web:example.com",
         ] {
@@ -151,5 +186,23 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// Spec 07 §7.3.4 "Identifiers": the `03-identity.md` §3.1 text form
+    /// parses, to the identifier's own bytes, and equals only itself; a
+    /// `did:dht` key with the same 32 bytes is another party.
+    #[test]
+    fn the_scp_text_form_parses() {
+        let text = "scp:tfgiiao36zlseo2tzfoi32knfx6topped3qloxcsube5gdvfrqgq";
+        let parsed = CanonicalIdentifier::parse(text).unwrap();
+        let identifier: scp_did::Identifier = text.parse().unwrap();
+        assert_eq!(parsed.as_str(), text);
+        assert_eq!(parsed.key(), identifier.as_bytes());
+        assert_eq!(parsed, CanonicalIdentifier::parse(text).unwrap());
+        let same_bytes =
+            CanonicalIdentifier::parse(&scp_did::did_dht_from_public_key(identifier.as_bytes()).0)
+                .unwrap();
+        assert_eq!(same_bytes.key(), parsed.key());
+        assert_ne!(same_bytes, parsed);
     }
 }

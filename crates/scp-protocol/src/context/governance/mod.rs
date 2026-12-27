@@ -46,7 +46,9 @@
 
 pub mod child_params;
 pub use child_params::{ProposalInput, ProposalInputError};
+pub mod event_leaf;
 pub mod every_member;
+pub mod in_group;
 pub mod majority;
 pub mod mls_integration;
 pub mod multisig;
@@ -245,6 +247,7 @@ pub fn signed_vote(
         vote: vote.clone(),
         timestamp,
         signature: signature.to_vec(),
+        rule: VoteRule::Ed25519,
     }
 }
 
@@ -474,11 +477,18 @@ pub(super) fn proposal_id_for(
 /// - The signature bytes are not exactly 64 bytes.
 /// - The signature does not match the recomputed hash.
 /// - The vote type cannot be serialized for hash recomputation.
+/// - The vote's rule is not [`VoteRule::Ed25519`], so an engine never
+///   records a vote it verified under Ed25519 as a tree-key vote.
 pub fn verify_vote(
     proposal_id: &ProposalId,
     vote: &SignedVote,
     voter_public_key: &ed25519_dalek::VerifyingKey,
 ) -> Result<(), GovernanceError> {
+    if vote.rule != VoteRule::Ed25519 {
+        return Err(GovernanceError::VerificationFailed(
+            "the vote names the tree-key rule, not Ed25519".to_owned(),
+        ));
+    }
     let hash = vote_signing_digest(
         proposal_id,
         vote.voter_did.as_ref(),
@@ -503,47 +513,201 @@ pub fn verify_vote(
 /// Verifies all vote signatures in a governance proposal.
 ///
 /// Checks every vote in the proposal's `approvals` and `rejections` lists
-/// against the corresponding voter's public key. This function should be
-/// called after deserializing a proposal from untrusted input (persistence
-/// or network sync) to ensure that no vote signatures have been tampered
-/// with.
+/// under the rule it was recorded on. This function should be called after
+/// deserializing a proposal from untrusted input (persistence or network
+/// sync) to ensure that no vote signatures have been tampered with.
 ///
-/// The `key_resolver` closure maps a voter's DID to their Ed25519 verifying
-/// key. If a voter's key cannot be resolved, that vote is treated as
-/// unverifiable and an error is returned.
+/// A [`VoteRule::Ed25519`] vote verifies under the key `key_resolver` maps
+/// the voter's DID to. A [`VoteRule::InGroup`] vote verifies as
+/// [`in_group::verify_vote_in_group`] verified it, in `context_id` under
+/// the sender leaf's `signature_key` in `maps`, the verifier's own leaf
+/// maps, at the MLS epoch, sender leaf and governance epoch of its
+/// acceptance record in `acceptances`. `acceptances` holds the
+/// [`in_group::VerifiedVote`] verdicts the caller kept when it accepted
+/// each vote from the MLS message that carried it; only
+/// [`in_group::verify_vote_in_group`] builds one. No epoch, leaf or key the
+/// stored vote carries is read.
+///
+/// A tree-key vote therefore re-verifies only in the process that still
+/// holds its acceptance record. A restarted process, or a member that
+/// received the proposal by sync, holds no record for it and refuses it
+/// with [`GovernanceError::VoteAcceptanceMissing`].
 ///
 /// # Errors
 ///
 /// Returns [`GovernanceError::VerificationFailed`] if any vote signature is
-/// invalid, or if a voter's public key cannot be resolved.
+/// invalid, if a voter's public key cannot be resolved, or if an in-group
+/// vote's leaf is not in `maps`;
+/// [`GovernanceError::VoteAcceptanceMissing`] if a tree-key vote has no
+/// acceptance record in `acceptances`;
+/// [`GovernanceError::VotingWindowExpired`] if a tree-key vote's
+/// `expires_epoch` lies below the governance epoch its record names
+/// (`05-contexts.md` §5.9.1 check 4).
 pub fn verify_proposal_votes<F>(
     proposal: &GovernanceProposal,
+    context_id: &str,
+    maps: &crate::context::tree_key::LeafMaps,
+    acceptances: &[in_group::VerifiedVote],
     key_resolver: F,
 ) -> Result<(), GovernanceError>
 where
     F: Fn(&DID) -> Option<ed25519_dalek::VerifyingKey>,
 {
-    for vote in &proposal.approvals {
-        let vk = key_resolver(&vote.voter_did).ok_or_else(|| {
-            GovernanceError::VerificationFailed(format!(
-                "cannot resolve public key for voter {}",
-                vote.voter_did
-            ))
-        })?;
-        verify_vote(&proposal.proposal_id, vote, &vk)?;
+    for vote in proposal.approvals.iter().chain(&proposal.rejections) {
+        match vote.rule {
+            VoteRule::Ed25519 => {
+                let vk = key_resolver(&vote.voter_did).ok_or_else(|| {
+                    GovernanceError::VerificationFailed(format!(
+                        "cannot resolve public key for voter {}",
+                        vote.voter_did
+                    ))
+                })?;
+                verify_vote(&proposal.proposal_id, vote, &vk)?;
+            }
+            VoteRule::InGroup { .. } => {
+                verify_stored_in_group(&proposal.proposal_id, context_id, maps, acceptances, vote)?;
+            }
+        }
     }
-
-    for vote in &proposal.rejections {
-        let vk = key_resolver(&vote.voter_did).ok_or_else(|| {
-            GovernanceError::VerificationFailed(format!(
-                "cannot resolve public key for voter {}",
-                vote.voter_did
-            ))
-        })?;
-        verify_vote(&proposal.proposal_id, vote, &vk)?;
-    }
-
     Ok(())
+}
+
+/// Verifies `vote`, a stored vote on `proposal_id` that a tally recorded
+/// under [`VoteRule::InGroup`], against the verifier's own leaf maps at the
+/// MLS epoch, sender leaf and governance epoch of its acceptance record in
+/// `acceptances`, as [`in_group::verify_vote_in_group`] verified it when it
+/// was recorded.
+///
+/// # Errors
+///
+/// [`GovernanceError::VoteAcceptanceMissing`] when no record in
+/// `acceptances` names this vote;
+/// [`GovernanceError::VotingWindowExpired`] when its `expires_epoch` lies
+/// below the record's governance epoch;
+/// [`GovernanceError::VerificationFailed`] when the stored voter is not an
+/// identifier, the signature is not 64 bytes, or
+/// [`in_group::verify_vote_in_group`] refuses it.
+fn verify_stored_in_group(
+    proposal_id: &ProposalId,
+    context_id: &str,
+    maps: &crate::context::tree_key::LeafMaps,
+    acceptances: &[in_group::VerifiedVote],
+    vote: &SignedVote,
+) -> Result<(), GovernanceError> {
+    let VoteRule::InGroup {
+        leaf_key_hash,
+        expires_epoch,
+    } = vote.rule
+    else {
+        return Err(GovernanceError::VerificationFailed(
+            "the vote was not recorded under the tree-key rule".to_owned(),
+        ));
+    };
+    let failed = |reason: &str| {
+        GovernanceError::VerificationFailed(format!(
+            "tree-key vote of {}: {reason}",
+            vote.voter_did
+        ))
+    };
+    let choice = choice_of(&vote.vote);
+    let accepted = acceptances
+        .iter()
+        .find(|accepted| {
+            accepted.proposal_id() == proposal_id
+                && accepted.context_id() == context_id
+                && *accepted.voter() == vote.voter_did
+                && accepted.choice() == choice
+                && accepted.signature().as_slice() == vote.signature.as_slice()
+                && *accepted.leaf_key_hash() == leaf_key_hash
+                && accepted.expires_epoch() == expires_epoch
+        })
+        .ok_or_else(|| GovernanceError::VoteAcceptanceMissing {
+            voter_did: vote.voter_did.to_string(),
+            proposal_id: hex::encode(proposal_id),
+        })?;
+    if expires_epoch < accepted.governance_epoch() {
+        return Err(GovernanceError::VotingWindowExpired {
+            id: hex::encode(proposal_id),
+        });
+    }
+    let record = wire::VoteRecord {
+        voter_did: <scp_did::Identifier as std::str::FromStr>::from_str(vote.voter_did.as_ref())
+            .map_err(|_| failed("the voter is not an identifier"))?,
+        vote: choice,
+        leaf_key_hash,
+        expires_epoch,
+        signature: vote
+            .signature
+            .as_slice()
+            .try_into()
+            .map_err(|_| failed("the signature is not 64 bytes"))?,
+    };
+    in_group::verify_vote_in_group(
+        &record,
+        proposal_id,
+        context_id,
+        maps,
+        accepted.at(),
+        accepted.governance_epoch(),
+    )
+    .map(|_| ())
+    .map_err(|e| failed(&e.to_string()))
+}
+
+/// The `"SCP-VOTE-V2:"` choice of an approve or reject vote.
+const fn choice_of(vote: &VoteType) -> wire::VoteChoice {
+    match vote {
+        VoteType::Approve => wire::VoteChoice::Approve,
+        VoteType::Reject => wire::VoteChoice::Reject,
+    }
+}
+
+impl in_group::VerifiedVote {
+    /// The signed vote a tally records, when this is an `expected` vote on
+    /// `proposal_id` in `context`, cast at `context.now`. The stored vote
+    /// records the tree-key rule it was accepted on
+    /// ([`VoteRule::InGroup`]) and only the fields its signature covers;
+    /// [`verify_proposal_votes`] checks it under that rule at the epoch,
+    /// leaf and governance epoch this verdict, its acceptance record, holds.
+    ///
+    /// # Errors
+    ///
+    /// [`GovernanceError::InvalidSignature`] when the vote was verified for
+    /// another proposal or another context, or carries another choice;
+    /// [`GovernanceError::VotingWindowExpired`] when its `expires_epoch`
+    /// lies below the `governance_epoch` of the message that carried it
+    /// (`05-contexts.md` §5.9.1 check 4).
+    pub(crate) fn into_signed(
+        self,
+        proposal_id: &ProposalId,
+        expected: &VoteType,
+        context: &GovernanceContext,
+    ) -> Result<SignedVote, GovernanceError> {
+        if self.proposal_id() != proposal_id
+            || self.choice() != choice_of(expected)
+            || self.context_id() != context.context_id
+        {
+            return Err(GovernanceError::InvalidSignature {
+                voter_did: self.voter().to_string(),
+                proposal_id: hex::encode(proposal_id),
+            });
+        }
+        if self.expires_epoch() < self.governance_epoch() {
+            return Err(GovernanceError::VotingWindowExpired {
+                id: hex::encode(proposal_id),
+            });
+        }
+        Ok(SignedVote {
+            voter_did: self.voter().clone(),
+            vote: expected.clone(),
+            timestamp: context.now,
+            signature: self.signature().to_vec(),
+            rule: VoteRule::InGroup {
+                leaf_key_hash: *self.leaf_key_hash(),
+                expires_epoch: self.expires_epoch(),
+            },
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1359,10 +1523,32 @@ pub enum VoteType {
     Reject,
 }
 
+/// The rule a stored vote was accepted on, which
+/// [`verify_proposal_votes`] checks it under again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoteRule {
+    /// An Ed25519 signature under the voter's identity key over
+    /// [`vote_signing_digest`] of the vote's fields.
+    Ed25519,
+    /// A P-256 signature under the voter's MLS leaf `signature_key` over the
+    /// `"SCP-VOTE-V2:"` preimage (`05-contexts.md` §5.9.1;
+    /// [`in_group::verify_vote_in_group`]). It holds only the vote record's
+    /// fields the signature covers; the MLS epoch, sender leaf and
+    /// governance epoch a verifier checks it at come from the verifier's own
+    /// acceptance record ([`in_group::VerifiedVote`]), never from the stored
+    /// vote.
+    InGroup {
+        /// The record's `leaf_key_hash`.
+        leaf_key_hash: [u8; 32],
+        /// The record's `expires_epoch`.
+        expires_epoch: u64,
+    },
+}
+
 /// A signed vote on a governance proposal.
 ///
-/// Each vote records who voted, what they voted, when, and their Ed25519
-/// signature over the vote content for verifiability.
+/// Each vote records who voted, what they voted, when, the signature over
+/// the vote content, and the rule the signature was accepted on.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedVote {
     /// The DID of the voter.
@@ -1371,8 +1557,11 @@ pub struct SignedVote {
     pub vote: VoteType,
     /// Unix timestamp (seconds) when the vote was cast.
     pub timestamp: u64,
-    /// Ed25519 signature over the vote content.
+    /// The signature over the vote content: Ed25519 under
+    /// [`VoteRule::Ed25519`], P-256 `r ‖ s` under [`VoteRule::InGroup`].
     pub signature: Ed25519Signature,
+    /// The rule the signature was accepted on.
+    pub rule: VoteRule,
 }
 
 /// Outcome of an engine's pre-vote guard checks (`guard_vote`).
@@ -2246,6 +2435,21 @@ pub enum GovernanceError {
         expected_signed: bool,
     },
 
+    /// A stored tree-key vote ([`VoteRule::InGroup`]) has no acceptance
+    /// record among those the caller holds: no
+    /// [`in_group::verify_vote_in_group`] verdict of valid names this voter,
+    /// proposal, context, choice, signature, `leaf_key_hash` and
+    /// `expires_epoch`. The MLS epoch, sender leaf and governance epoch a
+    /// tree-key vote verifies at come only from that record, never from
+    /// the stored vote, which no signature binds them to.
+    #[error("no acceptance record for the tree-key vote of {voter_did} on proposal {proposal_id}")]
+    VoteAcceptanceMissing {
+        /// The voter the stored vote names.
+        voter_did: String,
+        /// Hex-encoded proposal ID.
+        proposal_id: String,
+    },
+
     /// The voter's DID could not be resolved to a public key.
     ///
     /// The key resolver returned `None` for this DID, meaning the voter's
@@ -2510,6 +2714,41 @@ pub trait GovernanceEngine: Send + Sync {
         voter: &DID,
         context: &GovernanceContext,
         vote: SignedVote,
+    ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError>;
+
+    /// Record `vote`, an approval the tree-key arm verified
+    /// ([`in_group::verify_vote_in_group`]), on a pending proposal.
+    ///
+    /// Re-runs the vote guards for the vote's voter and records the vote
+    /// without the key-resolver check: a [`in_group::VerifiedVote`] exists
+    /// only after a verdict of valid under the voter's sender leaf
+    /// (`05-contexts.md` §5.9.1 checks 1 and 2).
+    ///
+    /// # Errors
+    ///
+    /// Every [`precheck_vote`](Self::precheck_vote) guard error, and
+    /// `InvalidSignature` when the vote was verified for another proposal or
+    /// is not an approval.
+    fn approve_verified(
+        &mut self,
+        proposal_id: &ProposalId,
+        context: &GovernanceContext,
+        vote: in_group::VerifiedVote,
+    ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError>;
+
+    /// Record `vote`, a rejection the tree-key arm verified, on a pending
+    /// proposal, as [`approve_verified`](Self::approve_verified) records an
+    /// approval.
+    ///
+    /// # Errors
+    ///
+    /// As [`approve_verified`](Self::approve_verified), with
+    /// `InvalidSignature` when the vote is not a rejection.
+    fn reject_verified(
+        &mut self,
+        proposal_id: &ProposalId,
+        context: &GovernanceContext,
+        vote: in_group::VerifiedVote,
     ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError>;
 
     /// Withdraw a previously cast vote on a pending proposal.
@@ -3029,6 +3268,24 @@ impl GovernanceEngine for SingleAdminEngine {
         _vote: SignedVote,
     ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
         self.refuse_signed_vote(proposal_id, voter, context)
+    }
+
+    fn approve_verified(
+        &mut self,
+        proposal_id: &ProposalId,
+        context: &GovernanceContext,
+        vote: in_group::VerifiedVote,
+    ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
+        self.refuse_signed_vote(proposal_id, vote.voter(), context)
+    }
+
+    fn reject_verified(
+        &mut self,
+        proposal_id: &ProposalId,
+        context: &GovernanceContext,
+        vote: in_group::VerifiedVote,
+    ) -> Result<(ProposalStatus, Vec<GovernanceEvent>), GovernanceError> {
+        self.refuse_signed_vote(proposal_id, vote.voter(), context)
     }
     fn boxed_clone(&self) -> Box<dyn GovernanceEngine> {
         Box::new(self.clone())
@@ -4706,8 +4963,14 @@ mod tests {
             .expect("propose");
 
         // All votes should verify successfully.
-        verify_proposal_votes(&proposal, |did| if *did == admin { Some(vk) } else { None })
-            .expect("valid proposal should pass vote verification");
+        verify_proposal_votes(
+            &proposal,
+            "ctx",
+            &crate::context::tree_key::LeafMaps::default(),
+            &[],
+            |did| if *did == admin { Some(vk) } else { None },
+        )
+        .expect("valid proposal should pass vote verification");
     }
 
     #[test]
@@ -4731,8 +4994,13 @@ mod tests {
         proposal.approvals[0].signature[0] ^= 0xff;
 
         let vk = sk.verifying_key();
-        let result =
-            verify_proposal_votes(&proposal, |did| if *did == admin { Some(vk) } else { None });
+        let result = verify_proposal_votes(
+            &proposal,
+            "ctx",
+            &crate::context::tree_key::LeafMaps::default(),
+            &[],
+            |did| if *did == admin { Some(vk) } else { None },
+        );
 
         assert!(result.is_err());
         assert!(matches!(
@@ -4759,7 +5027,13 @@ mod tests {
             .expect("propose");
 
         // Key resolver returns None for all DIDs -- simulates unresolvable key.
-        let result = verify_proposal_votes(&proposal, |_did| None);
+        let result = verify_proposal_votes(
+            &proposal,
+            "ctx",
+            &crate::context::tree_key::LeafMaps::default(),
+            &[],
+            |_did| None,
+        );
 
         assert!(result.is_err());
         assert!(matches!(
@@ -4787,7 +5061,13 @@ mod tests {
             .expect("propose");
 
         // Resolve all voters to the wrong key.
-        let result = verify_proposal_votes(&proposal, |_did| Some(wrong_vk));
+        let result = verify_proposal_votes(
+            &proposal,
+            "ctx",
+            &crate::context::tree_key::LeafMaps::default(),
+            &[],
+            |_did| Some(wrong_vk),
+        );
 
         assert!(result.is_err());
         assert!(matches!(
@@ -4822,13 +5102,15 @@ mod tests {
         // Tamper with the vote type after deserialization.
         deserialized.approvals[0].vote = VoteType::Reject;
 
-        let result =
-            verify_proposal_votes(
-                &deserialized,
-                |did| {
-                    if *did == admin { Some(vk) } else { None }
-                },
-            );
+        let result = verify_proposal_votes(
+            &deserialized,
+            "ctx",
+            &crate::context::tree_key::LeafMaps::default(),
+            &[],
+            |did| {
+                if *did == admin { Some(vk) } else { None }
+            },
+        );
 
         assert!(result.is_err());
         assert!(matches!(

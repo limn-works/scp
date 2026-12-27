@@ -55,7 +55,19 @@ enforces two inclusions:
    the six-field `"SCP-KEY-DESTRUCTION-V1:"` preimage, both forms
    (`09-security-model.md` §9.5.2). Inclusions 1 and 2 pass a generator run
    that dropped a vector together with the spec text that printed it; this
-   check names the preimages that must stay pinned.
+   check names the preimages that must stay pinned. Vectors 151 and 152, the
+   `"SCP-BROADCAST-EPOCH-ADVANCE-V1:"` preimage with and without
+   `drop_event` (`05-contexts.md` §5.14.8), are pinned the same way.
+
+7. The absent-field forms of `09-security-model.md` §9.5.1 are recomputed
+   here, from `hashlib.sha256(b"\x00")`, never read from the generator:
+   Vector 4's bare sentinel and its prefixed form `BE32(32) || SHA-256(0x00)`;
+   Vector 34's absent `evidence`, the prefixed form, followed by the
+   `issued_at` 1700000000 and the bare absent `expires_at`; and Vectors 151
+   and 152, one preimage up to its last 32 bytes, which are the emitted
+   `drop_event` in 151 and the bare sentinel in 152. Inclusions 1 to 3 pass
+   a generator whose absent form is wrong, because the spec and the Rust
+   tests copy its output.
 
 The check fails when either inclusion finds no candidate at all, so an empty
 generator run or a renamed test file cannot pass it.
@@ -126,7 +138,7 @@ FOREIGN: dict[str, tuple[str, frozenset[str]]] = {
     ),
     "crates/scp-protocol/src/context/group_context_extension.rs": (
         "the root 0xFF02 canonical-bytes test value, whose form differs from spec 25 Vector 111",
-        frozenset({"3fddafd76d002c9d"}),
+        frozenset({"e6ff617068293ec4"}),
     ),
     "crates/scp-protocol/src/context/params.rs": (
         "ContextParams::TEST_METADATA_KEY, the for_test fixture's context metadata key",
@@ -500,7 +512,13 @@ def node_list_problems(generated: str) -> list[str]:
 # no other vector fixes.
 REQUIRED_LABELS = tuple(
     f"{vector}.{field}"
-    for vector in ("vector_148", "vector_149", "vector_149.absent")
+    for vector in (
+        "vector_148",
+        "vector_149",
+        "vector_149.absent",
+        "vector_151",
+        "vector_152",
+    )
     for field in ("canonical_hash", "signature")
 )
 
@@ -513,6 +531,61 @@ def required_label_problems(generated: str) -> list[str]:
         for label in REQUIRED_LABELS
         if label not in emitted
     ]
+
+
+# Every `name = 0x...` line the generator emits.
+ANY_EMITTED_HEX_RE = re.compile(r"^([\w.]+) = 0x([0-9a-fA-F]+)$", re.MULTILINE)
+ABSENT_SENTINEL = hashlib.sha256(b"\x00").digest()
+ABSENT_VAR = (32).to_bytes(4, "big") + ABSENT_SENTINEL
+
+
+def absent_form_problems(generated: str) -> list[str]:
+    """Recomputes the §9.5.1 absent forms check 7 names, independently of
+    the generator."""
+    emitted = {name: value.lower() for name, value in ANY_EMITTED_HEX_RE.findall(generated)}
+    found = []
+    for name, want in (
+        ("vector_4.absent_sentinel", ABSENT_SENTINEL),
+        ("vector_4.absent_var", ABSENT_VAR),
+    ):
+        got = emitted.get(name)
+        if got is None:
+            found.append(f"the generator emits no {name}")
+        elif got != want.hex():
+            found.append(f"{name} = 0x{got}, not the §9.5.1 form 0x{want.hex()}")
+    v34 = emitted.get("vector_34.preimage")
+    tail = ABSENT_VAR + (1_700_000_000).to_bytes(8, "big") + ABSENT_SENTINEL
+    if v34 is None:
+        found.append("the generator emits no vector_34.preimage")
+    elif bytes.fromhex(v34).count(tail) != 1:
+        found.append(
+            "vector_34.preimage does not carry the prefixed absent evidence, "
+            "issued_at 1700000000 and the bare absent expires_at once"
+        )
+    v151 = emitted.get("vector_151.preimage")
+    v152 = emitted.get("vector_152.preimage")
+    drop_event = emitted.get("vector_151.drop_event")
+    if v151 is None or v152 is None or drop_event is None:
+        found.append("the generator emits no vector_151 or vector_152 preimage")
+    else:
+        with_drop, without = bytes.fromhex(v151), bytes.fromhex(v152)
+        if with_drop[:-32] != without[:-32]:
+            found.append("vector_151 and vector_152 differ before their last 32 bytes")
+        if with_drop[-32:].hex() != drop_event:
+            found.append("vector_151.preimage does not end with vector_151.drop_event")
+        if without[-32:] != ABSENT_SENTINEL:
+            found.append("vector_152.preimage does not end with the bare absent sentinel")
+    return found
+
+
+def replace_emitted(generated: str, name: str, value: bytes) -> str:
+    """Replaces the value the generator emitted for `name` with `value`."""
+    prefix = f"{name} = 0x"
+    lines = generated.splitlines()
+    hits = [i for i, line in enumerate(lines) if line.startswith(prefix)]
+    assert len(hits) == 1, f"one generated line starts with {prefix}"
+    lines[hits[0]] = prefix + value.hex()
+    return "\n".join(lines)
 
 
 def plant_node_binding(generated: str) -> str:
@@ -605,6 +678,8 @@ def self_test(generated: str) -> int:
         problems(generated, spec, rust_tests)
         or bridge_target_problems(generated)
         or node_list_problems(generated)
+        or required_label_problems(generated)
+        or absent_form_problems(generated)
     ):
         print("self-test: the unmodified tree must pass first", file=sys.stderr)
         return 1
@@ -750,6 +825,41 @@ def self_test(generated: str) -> int:
             ),
             "emits no vector_149.absent.canonical_hash",
         ),
+        "a generator run that emits no Vector 152 signature": (
+            required_label_problems(without_lines(generated, "vector_152.signature")),
+            "emits no vector_152.signature",
+        ),
+        "a Vector 4 prefixed absent form without its length prefix": (
+            absent_form_problems(
+                replace_emitted(generated, "vector_4.absent_var", ABSENT_SENTINEL)
+            ),
+            "vector_4.absent_var = 0x",
+        ),
+        "a Vector 34 preimage whose absent evidence lost its prefix": (
+            absent_form_problems(
+                replace_emitted(
+                    generated,
+                    "vector_34.preimage",
+                    bytes.fromhex(
+                        dict(ANY_EMITTED_HEX_RE.findall(generated))["vector_34.preimage"]
+                    ).replace(ABSENT_VAR, ABSENT_SENTINEL, 1),
+                )
+            ),
+            "prefixed absent evidence",
+        ),
+        "a Vector 152 preimage whose absent drop_event is prefixed": (
+            absent_form_problems(
+                replace_emitted(
+                    generated,
+                    "vector_152.preimage",
+                    bytes.fromhex(
+                        dict(ANY_EMITTED_HEX_RE.findall(generated))["vector_152.preimage"]
+                    )[:-32]
+                    + ABSENT_VAR,
+                )
+            ),
+            "vector_152",
+        ),
     }
     missed = [
         name
@@ -774,6 +884,7 @@ def main(argv: list[str]) -> int:
     found += bridge_target_problems(generated)
     found += node_list_problems(generated)
     found += required_label_problems(generated)
+    found += absent_form_problems(generated)
     for line in found:
         print(line, file=sys.stderr)
     if found:

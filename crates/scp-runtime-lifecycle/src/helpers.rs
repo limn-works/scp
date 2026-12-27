@@ -2204,14 +2204,17 @@ pub async fn import_context(
     let imported_crypto =
         scp_runtime_core::context::restored_crypto::VerifiedRestoredCrypto::verify_scp_context_binding(
             imported_crypto,
-            &context_id,
-            export.snapshot.role_state.creator_did.as_str(),
-            export.snapshot.context_params.params(),
+            scp_runtime_core::context::restored_crypto::PresentedContext {
+                context_id: &context_id,
+                creator_did: export.snapshot.role_state.creator_did.as_str(),
+                params: export.snapshot.context_params.params(),
+                governed_ttl: export.snapshot.governed_params.ttl,
+                origin: scp_protocol::context::StateOrigin::Received,
+            },
             deps.clock.now_secs(),
             export.snapshot.creation_timestamp_secs,
             "context import",
-        )
-        .map_err(|reason| ContextError::ImportRejected { reason })?;
+        )?;
     let committed_t0 = match imported_crypto.binding() {
         scp_runtime_core::context::restored_crypto::RestoredBinding::Committed { t0 } => Some(t0),
         scp_runtime_core::context::restored_crypto::RestoredBinding::Keyless => None,
@@ -2951,14 +2954,17 @@ pub async fn restore_context(
     let restored_crypto =
         scp_runtime_core::context::restored_crypto::VerifiedRestoredCrypto::verify_scp_context_binding(
             restored_crypto,
-            context_id,
-            ctx_snapshot.role_state.creator_did.as_str(),
-            ctx_snapshot.context_params.params(),
+            scp_runtime_core::context::restored_crypto::PresentedContext {
+                context_id,
+                creator_did: ctx_snapshot.role_state.creator_did.as_str(),
+                params: ctx_snapshot.context_params.params(),
+                governed_ttl: ctx_snapshot.governed_params.ttl,
+                origin: scp_protocol::context::StateOrigin::OwnSealedStore,
+            },
             deps.clock.now_secs(),
             ctx_snapshot.creation_timestamp_secs,
             "context restore",
-        )
-        .map_err(ContextError::PersistenceFailed)?;
+        )?;
     let restore_committed_t0 = match restored_crypto.binding() {
         scp_runtime_core::context::restored_crypto::RestoredBinding::Committed { t0 } => Some(t0),
         scp_runtime_core::context::restored_crypto::RestoredBinding::Keyless => None,

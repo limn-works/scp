@@ -207,12 +207,9 @@ fn make_signed_attestation(
             CanonicalField::VarBytes(att.issuer.as_bytes()),
             CanonicalField::VarBytes(att.subject.as_bytes()),
             CanonicalField::VarBytes(&claim_bytes),
-            evidence_bytes
-                .as_deref()
-                .map_or(CanonicalField::Absent, CanonicalField::VarBytes),
+            CanonicalField::optional_var(evidence_bytes.as_deref()),
             CanonicalField::U64(att.issued_at),
-            att.expires_at
-                .map_or(CanonicalField::Absent, CanonicalField::U64),
+            CanonicalField::optional_u64(att.expires_at),
             CanonicalField::VarBytes(&revocation_bytes),
         ],
     )

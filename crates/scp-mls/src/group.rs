@@ -32,6 +32,7 @@ use openmls_basic_credential::SignatureKeyPair;
 use openmls_traits::OpenMlsProvider;
 use scp_clock::Clock;
 use scp_protocol::context::ScpContextExtension;
+use scp_protocol::crypto::canonical::PreimageDigest;
 use tls_codec::Serialize as TlsSerializeTrait;
 
 /// The single ciphersuite used by all SCP MLS groups.
@@ -549,6 +550,47 @@ impl ScpMlsGroup {
     pub fn own_leaf_index(&self) -> Result<LeafNodeIndex, MlsError> {
         let g = self.group.as_ref().ok_or(MlsError::GroupDestroyed)?;
         Ok(g.own_leaf_index())
+    }
+
+    /// The `leaf_key_hash` of the group's own leaf: SHA-256 of the signer's
+    /// 65-byte uncompressed `signature_key` (`05-contexts.md` §5.9.1).
+    ///
+    /// # Errors
+    ///
+    /// [`MlsError::GroupDestroyed`] after destruction, and
+    /// [`MlsError::InvalidSigner`] when the signer's public key is not 65
+    /// bytes.
+    pub fn own_leaf_key_hash(&self) -> Result<[u8; 32], MlsError> {
+        let public: &[u8; 65] = self.signer_key_pair()?.public().try_into().map_err(|_| {
+            MlsError::InvalidSigner(SignerDefect::PublicKeyLength(
+                self.signer_key_pair().map_or(0, |s| s.public().len()),
+            ))
+        })?;
+        Ok(scp_protocol::context::governance::wire::leaf_key_hash(
+            public,
+        ))
+    }
+
+    /// Signs `digest`, a §9.5.1 canonical hash, under the group's own leaf
+    /// key: the low-`s` RFC 6979 P-256 signature of a governance proposal
+    /// or vote (`05-contexts.md` §5.9.1).
+    ///
+    /// The leaf key also signs MLS content, whose `SignContent` begins with
+    /// `MLS 1.0 `; a [`PreimageDigest`] is only ever an SCP canonical hash
+    /// under an `SCP-` separator, so this signs no MLS structure. It is
+    /// private to this crate, and only [`crate::governance_sign`] calls it.
+    ///
+    /// # Errors
+    ///
+    /// [`MlsError::GroupDestroyed`] after destruction, and
+    /// [`MlsError::InvalidSigner`] when the signer is not a P-256 pair SCP
+    /// can sign with.
+    pub(crate) fn sign_leaf_digest(&self, digest: &PreimageDigest) -> Result<[u8; 64], MlsError> {
+        let scalar = extract_p256_scalar(self.signer_key_pair()?)?;
+        let key = scp_crypto::p256::P256SecretKey::from_scalar_bytes(&scalar)
+            .map_err(|e| MlsError::InvalidSigner(SignerDefect::KeyPair(e)))?;
+        scp_crypto::p256::sign_prehash_rfc6979(&key, digest.as_bytes())
+            .map_err(|e| MlsError::InvalidSigner(SignerDefect::KeyPair(e)))
     }
 }
 
@@ -1751,6 +1793,82 @@ pub fn join_group_from_bytes(
     validate_tree_leaf_lifetime_ranges(&group)?;
 
     ScpMlsGroup::from_parts(group, provider, signer, PendingSigners::none())
+}
+
+/// Test fixture: a hostile committer's `GroupContextExtensions` Commit.
+///
+/// The proposal sets the `0xFF02` extension data to
+/// `context_extension_data`, or drops the `0xFF02` extension when it is
+/// `None`, and keeps every other extension of the group context.
+/// The Commit carries `block` as its governance leaf block and skips SCP admission, as a
+/// member running other code would; the committer merges it, and the
+/// Commit's bytes are returned for a receiver. SCP's committer API builds no
+/// such proposal (`05-contexts.md` §5.13.3 rule 11), so a receiver test needs
+/// this one.
+///
+/// # Errors
+///
+/// [`MlsError::GroupDestroyed`], [`MlsError::ExtensionError`] when the
+/// extension set cannot hold the data, [`MlsError::CommitProcessingFailed`]
+/// when openmls refuses the Commit, or any error of sealing the block or
+/// merging.
+#[cfg(any(test, feature = "testing"))]
+pub fn hostile_group_context_extensions_commit(
+    group: &mut ScpMlsGroup,
+    context_extension_data: Option<Vec<u8>>,
+    block: &GovernanceLeafBlockInput<'_>,
+) -> Result<Vec<u8>, MlsError> {
+    use scp_protocol::context::SCP_CONTEXT_EXTENSION_TYPE_ID;
+
+    let mut extensions = group.inner()?.extensions().clone();
+    match context_extension_data {
+        Some(data) => {
+            extensions
+                .add_or_replace(Extension::Unknown(
+                    SCP_CONTEXT_EXTENSION_TYPE_ID,
+                    UnknownExtension(data),
+                ))
+                .map_err(|e| MlsError::ExtensionError(e.to_string()))?;
+        }
+        None => {
+            extensions
+                .remove(ExtensionType::Unknown(SCP_CONTEXT_EXTENSION_TYPE_ID))
+                .ok_or_else(|| MlsError::ExtensionError("the group holds no 0xFF02".to_owned()))?;
+        }
+    }
+    hostile_extensions_commit(group, extensions, block)
+}
+
+/// Test fixture: a hostile committer's `GroupContextExtensions` Commit whose
+/// proposal is `extensions` whole, built, merged and returned as
+/// [`hostile_group_context_extensions_commit`] does.
+///
+/// # Errors
+///
+/// [`MlsError::GroupDestroyed`], [`MlsError::CommitProcessingFailed`] when
+/// openmls refuses the Commit, or any error of sealing the block or merging.
+#[cfg(any(test, feature = "testing"))]
+pub fn hostile_extensions_commit(
+    group: &mut ScpMlsGroup,
+    extensions: Extensions<GroupContext>,
+    block: &GovernanceLeafBlockInput<'_>,
+) -> Result<Vec<u8>, MlsError> {
+    let aad = seal_block(group, block)?;
+    let failed = |e: String| MlsError::CommitProcessingFailed(e);
+    let bundle = build_own_commit(group, aad, |g, provider, signer| {
+        g.commit_builder()
+            .propose_group_context_extensions(extensions)
+            .map_err(|e| failed(e.to_string()))?
+            .load_psks(provider.storage())
+            .map_err(|e| failed(e.to_string()))?
+            .build(provider.rand(), provider.crypto(), signer, |_| true)
+            .map_err(|e| failed(e.to_string()))?
+            .stage_commit(provider)
+            .map_err(|e| failed(e.to_string()))
+    })?;
+    let (commit, _welcome, _info) = bundle.into_messages();
+    crate::leaf_signer::merge_own_pending(group)?;
+    serialize_out(&commit, "commit")
 }
 
 /// Test-fixture credential for `name`, with a fixture-specific DID suffix.

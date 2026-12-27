@@ -289,6 +289,8 @@ fn honest_ext(context_id: &str, params: &ContextParams) -> ScpContextExtension {
         creator_did: DID::from(ALICE_DID),
         creation_timestamp_secs: FIXTURE_T0,
         mode: params.mode,
+        ttl: params.ttl,
+        promotion_policy: params.promotion_policy,
         governance: &params.governance,
         ceiling_policy: params.ceiling_policy,
         ceiling: &CapabilityCeiling::new(params.ceiling.iter().cloned()),
@@ -2225,8 +2227,7 @@ async fn spawn_under_a_different_did_is_rejected() {
 // ---------------------------------------------------------------------------
 
 /// Asserts a spawn `result` was refused by the FFI-02 binding check (a
-/// `CryptoFailed` whose message names the greppable refusal + the `0xFF02`
-/// extension) and that the rejection had NO side effects: no group installed in
+/// `ContextBindingRefused` naming the Welcome site) and that the rejection had NO side effects: no group installed in
 /// the provider (empty crypto export for the request slot), no live actor
 /// registered, and — via the shared `RecordingPersistence` — no snapshot
 /// persisted. Mirrors the 2J rollback-assertion pattern (Test C / H).
@@ -2239,10 +2240,12 @@ async fn assert_binding_refused_no_side_effects(
     assert!(
         matches!(
             &err,
-            scp_protocol::context::ContextError::CryptoFailed(msg)
-                if msg.contains("spawn-from-Welcome refused") && msg.contains("0xFF02")
+            scp_protocol::context::ContextError::ContextBindingRefused {
+                site: "spawn-from-Welcome",
+                ..
+            }
         ),
-        "expected the FFI-02 binding refusal naming the 0xFF02 extension, got: {err:?}"
+        "expected the FFI-02 binding refusal at the Welcome site, got: {err:?}"
     );
 
     // No crypto installed under the slot Bob tried to install into (an absent
@@ -2471,9 +2474,10 @@ async fn join_group_without_scp_context_extension_is_refused() {
     assert!(
         matches!(
             &err,
-            scp_protocol::context::ContextError::CryptoFailed(msg)
-                if msg.contains("spawn-from-Welcome refused")
-                    && msg.contains("no scp_context_params (0xFF02)")
+            scp_protocol::context::ContextError::ContextBindingRefused {
+                site: "spawn-from-Welcome",
+                reason: scp_protocol::context::ScpContextBindingError::ExtensionAbsent,
+            }
         ),
         "expected the rule-1 refusal (no 0xFF02 extension), got: {err:?}"
     );
@@ -2492,10 +2496,14 @@ async fn join_group_without_scp_context_extension_is_refused() {
 }
 
 /// Runs the join ladder over a group whose `0xFF02` extension is `raw`, under
-/// the group id `ctx_hex(seed)`, and asserts the join is refused with a reason
-/// naming `reason_part`, with no group installed, no actor registered, and no
-/// snapshot persisted (spec 05 §5.13.3 rule 9).
-async fn assert_join_refuses_creator_extension(seed: u8, raw: Vec<u8>, reason_part: &str) {
+/// the group id `ctx_hex(seed)`, and asserts the join is refused with a
+/// binding error `refusal` accepts, with no group installed, no actor
+/// registered, and no snapshot persisted (spec 05 §5.13.3 rule 9).
+async fn assert_join_refuses_creator_extension(
+    seed: u8,
+    raw: Vec<u8>,
+    refusal: impl Fn(&scp_protocol::context::ScpContextBindingError) -> bool,
+) {
     let rec = RecordingPersistence::default();
     let (result, j) = run_join_with_wrapping_key_loss(
         seed,
@@ -2507,8 +2515,12 @@ async fn assert_join_refuses_creator_extension(seed: u8, raw: Vec<u8>, reason_pa
     )
     .await;
     assert!(
-        matches!(&result, Err(scp_protocol::context::ContextError::CryptoFailed(msg)) if msg.contains(reason_part)),
-        "expected a CryptoFailed refusal naming {reason_part:?}, got {:?}",
+        matches!(
+            &result,
+            Err(scp_protocol::context::ContextError::ContextBindingRefused { reason, .. })
+                if refusal(reason)
+        ),
+        "expected the binding refusal, got {:?}",
         result.as_ref().err()
     );
     assert_binding_refused_no_side_effects(result, &j, &rec).await;
@@ -2540,7 +2552,14 @@ async fn join_refuses_an_extension_without_a_creation_timestamp() {
         .expect("the honest extension carries the field");
     let raw = scp_protocol::jcs::to_vec(&json, scp_protocol::jcs::IntegerBound::Exact)
         .expect("JCS bytes");
-    assert_join_refuses_creator_extension(seed, raw, "creation_timestamp_secs").await;
+    assert_join_refuses_creator_extension(seed, raw, |reason| {
+        matches!(
+            reason,
+            scp_protocol::context::ScpContextBindingError::DeserializationFailed(msg)
+                if msg.contains("creation_timestamp_secs")
+        )
+    })
+    .await;
 }
 
 /// §5.13.3 "Serialization": a committed `creation_timestamp_secs` above
@@ -2549,11 +2568,12 @@ async fn join_refuses_an_extension_without_a_creation_timestamp() {
 async fn join_refuses_a_creation_timestamp_above_two_to_the_53_minus_one() {
     let seed = 0xd2;
     let over = scp_protocol::context::MAX_CREATION_TIMESTAMP_SECS + 1;
-    assert_join_refuses_creator_extension(
-        seed,
-        extension_bytes_with_t0(seed, over),
-        "exceeds 2^53 - 1",
-    )
+    assert_join_refuses_creator_extension(seed, extension_bytes_with_t0(seed, over), |reason| {
+        *reason
+            == scp_protocol::context::ScpContextBindingError::CreationTimestampOutOfRange {
+                value: over,
+            }
+    })
     .await;
 }
 
@@ -2566,8 +2586,476 @@ async fn join_refuses_a_creation_timestamp_beyond_the_future_bound() {
     let future = scp_clock::Clock::now_secs(&scp_clock::SystemClock)
         + scp_protocol::context::CREATION_TIMESTAMP_FUTURE_BOUND_SECS
         + 3_600;
-    assert_join_refuses_creator_extension(seed, extension_bytes_with_t0(seed, future), "rule 9")
-        .await;
+    assert_join_refuses_creator_extension(seed, extension_bytes_with_t0(seed, future), |reason| {
+        matches!(
+            reason,
+            scp_protocol::context::ScpContextBindingError::CreationTimestampInFuture { value, .. }
+                if *value == future
+        )
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// §5.13.3 "TTL and promotion policy", "Context mode", rules 1 and 10: the
+// joiner reads `ttl_secs`, `promotion_policy` and `context_mode` from the
+// committed `0xFF02` extension and refuses a bundle or group that disagrees.
+// ---------------------------------------------------------------------------
+
+/// `joiner_params()` with a TTL of `ttl_secs` (none for `None`) and
+/// `promotion`.
+fn ttl_params(
+    ttl_secs: Option<u64>,
+    promotion: scp_protocol::context::PromotionPolicy,
+) -> ContextParams {
+    ContextParams {
+        ttl: ttl_secs.map(std::time::Duration::from_secs),
+        promotion_policy: promotion,
+        ..joiner_params()
+    }
+}
+
+/// Runs the join ladder over a group that commits `committed` while the
+/// creator-signed bundle's `c` carries `bundle`, and asserts the binding
+/// check refuses it with `refusal` before install, leaving no actor
+/// (so no governance engine, admin set or TTL timer), no group and no
+/// snapshot.
+async fn assert_join_refuses_bundle_params(
+    seed: u8,
+    committed: ContextParams,
+    bundle: ContextParams,
+    refusal: scp_protocol::context::ScpContextBindingError,
+) {
+    let rec = RecordingPersistence::default();
+    let (result, j) = run_join_with(
+        seed,
+        Some(Box::new(rec.clone())),
+        Some(committed),
+        bundle,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(
+            &result,
+            Err(scp_protocol::context::ContextError::ContextBindingRefused { reason, .. })
+                if *reason == refusal
+        ),
+        "expected the binding refusal {refusal:?}, got {:?}",
+        result.as_ref().err()
+    );
+    assert_binding_refused_no_side_effects(result, &j, &rec).await;
+}
+
+/// Rule 10: a bundle whose `c` carries a TTL of 7,200 s, joining a group
+/// that commits 3,600 s, is refused with `TtlMismatch`.
+#[tokio::test]
+async fn join_refuses_a_bundle_ttl_other_than_the_committed_ttl_secs() {
+    use scp_protocol::context::PromotionPolicy;
+    assert_join_refuses_bundle_params(
+        0x80,
+        ttl_params(Some(3_600), PromotionPolicy::NoPromotion),
+        ttl_params(Some(7_200), PromotionPolicy::NoPromotion),
+        scp_protocol::context::ScpContextBindingError::TtlMismatch {
+            extension: Some(3_600),
+            params: Some(7_200),
+        },
+    )
+    .await;
+}
+
+/// Rule 10: a bundle whose `c` carries `Promotable`, joining a group that
+/// commits `promotion_policy` 0, is refused with `PromotionPolicyMismatch`.
+#[tokio::test]
+async fn join_refuses_a_bundle_promotion_policy_other_than_the_committed_one() {
+    use scp_protocol::context::PromotionPolicy;
+    assert_join_refuses_bundle_params(
+        0x81,
+        ttl_params(Some(3_600), PromotionPolicy::NoPromotion),
+        ttl_params(Some(3_600), PromotionPolicy::Promotable),
+        scp_protocol::context::ScpContextBindingError::PromotionPolicyMismatch {
+            extension: 0,
+            params: 1,
+        },
+    )
+    .await;
+}
+
+/// Rule 10: a bundle whose `c` carries a TTL, joining a group whose
+/// `ttl_secs` is null, is refused with `TtlMismatch`.
+#[tokio::test]
+async fn join_refuses_a_bundle_ttl_when_the_committed_ttl_secs_is_null() {
+    use scp_protocol::context::PromotionPolicy;
+    assert_join_refuses_bundle_params(
+        0x82,
+        ttl_params(None, PromotionPolicy::NoPromotion),
+        ttl_params(Some(3_600), PromotionPolicy::NoPromotion),
+        scp_protocol::context::ScpContextBindingError::TtlMismatch {
+            extension: None,
+            params: Some(3_600),
+        },
+    )
+    .await;
+}
+
+/// Bob's join of `ctx_hex(seed)`, whose group commits `committed`, through
+/// the honest creator-signed bundle for `committed` after `edit` changes it
+/// and Alice signs it again. Returns the join result, Bob's supervisor, his
+/// store and the context id.
+async fn join_with_edited_bundle(
+    seed: u8,
+    committed: &ContextParams,
+    edit: impl FnOnce(&mut ActorInvitationBundle),
+) -> (
+    Result<scp_runtime_core::context::ContextHandle, scp_protocol::context::ContextError>,
+    Arc<Supervisor>,
+    RecordingPersistence,
+    String,
+) {
+    let bob = DID::from(BOB_DID);
+    let ctx_id = ctx_hex(seed);
+    let rec = RecordingPersistence::default();
+    let (sup, _bob_crypto) = bob_supervisor(Some(Box::new(rec.clone())));
+    let (reservation_id, kp_public_bytes) = reserve_bob_kp(&sup, &bob).await;
+    let alice_crypto = NodeMlsFactory::new(
+        ALICE_DID.to_owned(),
+        std::sync::Arc::new(scp_clock::SystemClock),
+    );
+    let alice_owned = alice_crypto
+        .create_mls_group_with_context(
+            &honest_ext(&ctx_id, committed),
+            scp_protocol::crypto::sender_keys::generate_wrapping_keypair()
+                .0
+                .as_bytes(),
+        )
+        .expect("alice creates the SCP context group (0xFF02)");
+    let welcome =
+        alice_welcome_for_bob(&context_id_to_bytes(&ctx_id), alice_owned, &kp_public_bytes)
+            .welcome_bytes;
+    let recipient = wrapping_point(&sup, &bob).await;
+    let mut bundle = signed_bundle(
+        &alice_signing_key(),
+        &DID::from(ALICE_DID),
+        &ctx_id,
+        committed,
+        welcome,
+    );
+    edit(&mut bundle);
+    let hash = bundle
+        .invitation_bundle_signing_hash()
+        .expect("signing hash");
+    bundle.signature = alice_signing_key().sign(&hash).to_bytes().to_vec();
+    let req = seal_bundle(
+        &bundle,
+        &recipient,
+        &ctx_id,
+        &DID::from(ALICE_DID),
+        reservation_id,
+        some_pseudonym(),
+    );
+    let result = sup.spawn_actor_from_welcome(bob, req).await;
+    (result, sup, rec, ctx_id)
+}
+
+/// A TTL whose deadline from `FIXTURE_T0` lies years ahead, so the joined
+/// context does not expire while a test reads it.
+const FAR_TTL_SECS: u64 = 400_000_000;
+
+/// Waits for `rec` to persist a TTL deadline for `ctx_id` (the actor's
+/// coalesced Class-C persist writes it) and returns it.
+async fn persisted_ttl_deadline(rec: &RecordingPersistence, ctx_id: &str) -> u64 {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(d) = rec
+                .store
+                .get(ctx_id)
+                .and_then(|s| s.value().ttl_deadline_secs)
+            {
+                return d;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the joiner persists a TTL deadline")
+}
+
+/// §5.10 and rule 10: after a join whose bundle passes every bundle check,
+/// the joiner's TTL deadline is the committed `creation_timestamp_secs` plus
+/// `ttl_secs`, and its TTL and promotion policy are the committed ones. The
+/// bundle's `metadata_snapshot` disagrees with the extension in
+/// `context_age_secs`, which no bundle check reads and which names a
+/// creation at the joiner's clock, 0 s ago, in place of the committed
+/// `FIXTURE_T0`; the deadline does not move with it.
+#[tokio::test]
+async fn welcome_joiner_installs_ttl_and_promotion_from_the_extension() {
+    use scp_protocol::context::PromotionPolicy;
+    let committed = ttl_params(Some(FAR_TTL_SECS), PromotionPolicy::Promotable);
+    let (result, sup, rec, ctx_id) = join_with_edited_bundle(0x83, &committed, |bundle| {
+        bundle.metadata_snapshot.operational.context_age_secs = Some(0);
+        bundle
+            .verify_structural_consistency()
+            .expect("the edited bundle passes the snapshot check");
+    })
+    .await;
+    result.expect("a bundle matching the group joins");
+    assert_eq!(
+        persisted_ttl_deadline(&rec, &ctx_id).await,
+        FIXTURE_T0 + FAR_TTL_SECS,
+        "the TTL deadline is the committed T0 plus ttl_secs"
+    );
+    let installed = sup.context_params(&ctx_id).await.expect("bob's params");
+    assert_eq!(
+        installed.ttl,
+        Some(std::time::Duration::from_secs(FAR_TTL_SECS))
+    );
+    assert_eq!(installed.promotion_policy, PromotionPolicy::Promotable);
+}
+
+/// §5.12.3.1 step 2: a bundle whose `metadata_snapshot` alone names a TTL of
+/// 7,200 s and no promotion, while `c` and the group commit a far TTL and
+/// `Promotable`, fails the snapshot check before the binding check runs, so
+/// no actor and no snapshot is left. The test of an install that ignores a
+/// snapshot value is `welcome_joiner_installs_ttl_and_promotion_from_the_extension`.
+#[tokio::test]
+async fn welcome_join_refuses_a_metadata_snapshot_whose_ttl_and_promotion_disagree_with_c() {
+    use scp_protocol::context::PromotionPolicy;
+    let committed = ttl_params(Some(FAR_TTL_SECS), PromotionPolicy::Promotable);
+    let (result, sup, rec, ctx_id) = join_with_edited_bundle(0x84, &committed, |bundle| {
+        bundle.metadata_snapshot.structural.ttl = Some(7_200);
+        bundle.metadata_snapshot.structural.promotion_policy = PromotionPolicy::NoPromotion;
+    })
+    .await;
+    let err = result.expect_err("a snapshot that disagrees with c is refused");
+    assert!(err.to_string().contains("metadata inconsistent"), "{err:?}");
+    assert!(sup.lookup_for_test(&ctx_id).is_none(), "no actor");
+    assert!(rec.store.get(&ctx_id).is_none(), "no snapshot");
+}
+
+/// Rule 10: a bundle whose `c` matches the group but whose governed `ttl`
+/// (with a snapshot that agrees with it) names 7,200 s against a committed
+/// `ttl_secs` of 3,600 is refused with `TtlMismatch`, so the TTL deadline a
+/// joiner installs is always `T0` plus `ttl_secs`.
+#[tokio::test]
+async fn welcome_join_refuses_a_governed_ttl_other_than_the_committed_ttl_secs() {
+    use scp_protocol::context::PromotionPolicy;
+    let committed = ttl_params(Some(3_600), PromotionPolicy::NoPromotion);
+    let (result, sup, rec, ctx_id) = join_with_edited_bundle(0x85, &committed, |bundle| {
+        let governed = ttl_params(Some(7_200), PromotionPolicy::NoPromotion);
+        bundle.governed = scp_protocol::context::GovernedParams::of(&governed);
+        bundle.metadata_snapshot = build_metadata_snapshot(
+            &governed,
+            SnapshotRuntimeFacts {
+                member_count: Some(1),
+                creator_did: Some(DID::from(ALICE_DID)),
+                ..SnapshotRuntimeFacts::default()
+            },
+        );
+    })
+    .await;
+    assert_welcome_governed_ttl_refused(
+        &result,
+        &sup,
+        &rec,
+        &ctx_id,
+        &scp_protocol::context::ScpContextBindingError::TtlMismatch {
+            extension: Some(3_600),
+            params: Some(7_200),
+        },
+    );
+}
+
+/// Asserts a Welcome join `result` was refused by rule 10's governed `ttl`
+/// check with `refusal`, leaving no actor and no snapshot.
+fn assert_welcome_governed_ttl_refused(
+    result: &Result<scp_runtime_core::context::ContextHandle, scp_protocol::context::ContextError>,
+    sup: &Supervisor,
+    rec: &RecordingPersistence,
+    ctx_id: &str,
+    refusal: &scp_protocol::context::ScpContextBindingError,
+) {
+    assert!(
+        matches!(
+            result,
+            Err(scp_protocol::context::ContextError::ContextBindingRefused {
+                site: "spawn-from-Welcome",
+                reason,
+            }) if reason == refusal
+        ),
+        "expected {refusal:?}, got {:?}",
+        result.as_ref().err()
+    );
+    assert!(sup.lookup_for_test(ctx_id).is_none(), "no actor");
+    assert!(rec.store.get(ctx_id).is_none(), "no snapshot");
+}
+
+/// Bob's join of a group that commits a TTL of 3,600 s under `policy`,
+/// through a re-signed bundle whose governed `ttl` is absent and whose
+/// snapshot agrees with it, so every bundle check passes.
+async fn join_with_absent_governed_ttl(
+    seed: u8,
+    policy: scp_protocol::context::PromotionPolicy,
+) -> (
+    Result<scp_runtime_core::context::ContextHandle, scp_protocol::context::ContextError>,
+    Arc<Supervisor>,
+    RecordingPersistence,
+    String,
+) {
+    let committed = ttl_params(Some(3_600), policy);
+    join_with_edited_bundle(seed, &committed, |bundle| {
+        let governed = ttl_params(None, policy);
+        bundle.governed = scp_protocol::context::GovernedParams::of(&governed);
+        bundle.metadata_snapshot = build_metadata_snapshot(
+            &governed,
+            SnapshotRuntimeFacts {
+                member_count: Some(1),
+                creator_did: Some(DID::from(ALICE_DID)),
+                ..SnapshotRuntimeFacts::default()
+            },
+        );
+    })
+    .await
+}
+
+/// Rule 10: in a context whose `promotion_policy` is 0, a bundle whose
+/// governed `ttl` is absent while the group commits `ttl_secs` 3,600 is
+/// refused with `TtlMismatch`, so the joiner never runs without the
+/// committed deadline.
+#[tokio::test]
+async fn welcome_join_refuses_an_absent_governed_ttl_under_no_promotion() {
+    let (result, sup, rec, ctx_id) =
+        join_with_absent_governed_ttl(0x8c, scp_protocol::context::PromotionPolicy::NoPromotion)
+            .await;
+    assert_welcome_governed_ttl_refused(
+        &result,
+        &sup,
+        &rec,
+        &ctx_id,
+        &scp_protocol::context::ScpContextBindingError::TtlMismatch {
+            extension: Some(3_600),
+            params: None,
+        },
+    );
+}
+
+/// Rule 10 and rule 13: in a context whose `promotion_policy` is 1, a bundle
+/// whose governed `ttl` is absent while the group commits `ttl_secs` 3,600
+/// is refused with `PromotionUnverified`, because no member checks the
+/// committed promotion record yet (RCTX-017).
+#[tokio::test]
+async fn welcome_join_refuses_an_absent_governed_ttl_under_promotable() {
+    let (result, sup, rec, ctx_id) =
+        join_with_absent_governed_ttl(0x8d, scp_protocol::context::PromotionPolicy::Promotable)
+            .await;
+    assert_welcome_governed_ttl_refused(
+        &result,
+        &sup,
+        &rec,
+        &ctx_id,
+        &scp_protocol::context::ScpContextBindingError::PromotionUnverified { ttl_secs: 3_600 },
+    );
+}
+
+/// The honest extension of `ctx_hex(seed)` as a JSON object, for a test to
+/// change one member of before writing its RFC 8785 bytes.
+fn honest_extension_json(seed: u8) -> serde_json::Map<String, serde_json::Value> {
+    match serde_json::to_value(honest_ext(&ctx_hex(seed), &joiner_params()))
+        .expect("extension to JSON")
+    {
+        serde_json::Value::Object(map) => map,
+        other => panic!("the extension is a JSON object, got {other}"),
+    }
+}
+
+/// The RFC 8785 bytes of `json`, written with `IntegerBound::Exact` so a
+/// member above 2^53 − 1 can be presented.
+fn jcs_bytes(json: serde_json::Map<String, serde_json::Value>) -> Vec<u8> {
+    scp_protocol::jcs::to_vec(
+        &serde_json::Value::Object(json),
+        scp_protocol::jcs::IntegerBound::Exact,
+    )
+    .expect("JCS bytes")
+}
+
+/// Rule 1: a group whose extension omits `member` is refused before install,
+/// naming the member.
+async fn assert_join_refuses_extension_without(seed: u8, member: &str) {
+    let mut json = honest_extension_json(seed);
+    json.remove(member)
+        .expect("the honest extension carries the member");
+    assert_join_refuses_creator_extension(seed, jcs_bytes(json), |reason| {
+        matches!(
+            reason,
+            scp_protocol::context::ScpContextBindingError::DeserializationFailed(msg)
+                if msg.contains(member)
+        )
+    })
+    .await;
+}
+
+/// Rule 1 and "Serialization": a group whose extension sets `member` to
+/// `value` is refused before install with `refusal`.
+async fn assert_join_refuses_extension_value(
+    seed: u8,
+    member: &str,
+    value: serde_json::Value,
+    refusal: scp_protocol::context::ScpContextBindingError,
+) {
+    let mut json = honest_extension_json(seed);
+    assert!(json.insert(member.to_owned(), value).is_some());
+    assert_join_refuses_creator_extension(seed, jcs_bytes(json), |reason| *reason == refusal).await;
+}
+
+#[tokio::test]
+async fn join_refuses_an_extension_without_ttl_secs() {
+    assert_join_refuses_extension_without(0x86, "ttl_secs").await;
+}
+
+#[tokio::test]
+async fn join_refuses_an_extension_without_promotion_policy() {
+    assert_join_refuses_extension_without(0x87, "promotion_policy").await;
+}
+
+#[tokio::test]
+async fn join_refuses_a_promotion_policy_of_2() {
+    assert_join_refuses_extension_value(
+        0x88,
+        "promotion_policy",
+        serde_json::json!(2),
+        scp_protocol::context::ScpContextBindingError::PromotionPolicyOutOfRange { value: 2 },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn join_refuses_a_ttl_secs_above_two_to_the_53_minus_one() {
+    let over = scp_protocol::context::MAX_TTL_SECS + 1;
+    assert_join_refuses_extension_value(
+        0x89,
+        "ttl_secs",
+        serde_json::json!(over),
+        scp_protocol::context::ScpContextBindingError::TtlOutOfRange { value: over },
+    )
+    .await;
+}
+
+/// "Context mode": a group whose extension omits `context_mode` is refused.
+#[tokio::test]
+async fn join_refuses_an_extension_without_context_mode() {
+    assert_join_refuses_extension_without(0x8a, "context_mode").await;
+}
+
+/// "Context mode": a group whose extension carries `context_mode` 2 is
+/// refused.
+#[tokio::test]
+async fn join_refuses_a_context_mode_of_2() {
+    assert_join_refuses_extension_value(
+        0x8b,
+        "context_mode",
+        serde_json::json!(2),
+        scp_protocol::context::ScpContextBindingError::ContextModeOutOfRange { value: 2 },
+    )
+    .await;
 }
 
 // ===========================================================================
@@ -2986,6 +3474,20 @@ async fn invite_member_round_trip_stands_up_a_bidirectional_joiner() {
 /// `invite_member` path, and Bob joins from that invitation on his own
 /// supervisor, which this returns.
 async fn invite_bob_and_join(alice_sup: &Arc<Supervisor>, ctx_id: &str) -> Arc<Supervisor> {
+    let (bob_sup, joined) = invite_bob(alice_sup, ctx_id).await;
+    joined.expect("bob joins from alice's invitation");
+    bob_sup
+}
+
+/// Alice invites Bob into `ctx_id` through `invite_member`; returns Bob's
+/// supervisor and the result of his join from that invitation.
+async fn invite_bob(
+    alice_sup: &Arc<Supervisor>,
+    ctx_id: &str,
+) -> (
+    Arc<Supervisor>,
+    Result<scp_runtime_core::context::ContextHandle, scp_protocol::context::ContextError>,
+) {
     let alice = DID::from(ALICE_DID);
     let bob = DID::from(BOB_DID);
     let (bob_sup, _bob_crypto) = bob_supervisor(None);
@@ -3001,7 +3503,7 @@ async fn invite_bob_and_join(alice_sup: &Arc<Supervisor>, ctx_id: &str) -> Arc<S
         .await
         .expect("alice seals an invitation for bob");
     let _ = wrapping_point(&bob_sup, &bob).await;
-    bob_sup
+    let joined = bob_sup
         .spawn_actor_from_welcome(
             bob,
             WelcomeJoinRequest {
@@ -3013,17 +3515,18 @@ async fn invite_bob_and_join(alice_sup: &Arc<Supervisor>, ctx_id: &str) -> Arc<S
                 local_pseudonym: some_pseudonym(),
             },
         )
-        .await
-        .expect("bob joins from alice's invitation");
-    bob_sup
+        .await;
+    (bob_sup, joined)
 }
 
-/// A context promoted before the invite (spec 05 §5.10) reaches the joiner
-/// promoted: the invitation carries the governed values beside `c`, which
-/// never changes, so the joiner holds no TTL and full memory, as the
-/// inviter does, and not the TTL and ephemeral memory `c` records.
+/// A context promoted before the invite (spec 05 §5.10): the invitation
+/// carries the governed values beside `c`, which never changes, so its
+/// governed `ttl` is absent while the group commits `ttl_secs` 3,600. No
+/// member checks the committed promotion record of rule 13 yet, so the
+/// joiner refuses the join with `PromotionUnverified` (§5.13.3 rule 10) and
+/// installs nothing; RCTX-017 makes it hold the promotion.
 #[tokio::test]
-async fn welcome_joiner_holds_a_promotion_executed_before_the_invite() {
+async fn welcome_join_of_a_context_promoted_before_the_invite_is_refused() {
     use scp_protocol::context::governance::GovernanceAction;
     use scp_protocol::context::{MemoryScope, PromotionPolicy};
 
@@ -3074,10 +3577,21 @@ async fn welcome_joiner_holds_a_promotion_executed_before_the_invite() {
         "c keeps the genesis TTL"
     );
 
-    let bob_sup = invite_bob_and_join(&alice_sup, &ctx_id).await;
-    let joined = bob_sup.context_params(&ctx_id).await.expect("bob's params");
-    assert_eq!(joined.ttl, None);
-    assert_eq!(joined.memory_scope, MemoryScope::Full);
+    let (bob_sup, joined) = invite_bob(&alice_sup, &ctx_id).await;
+    assert!(
+        matches!(
+            &joined,
+            Err(scp_protocol::context::ContextError::ContextBindingRefused {
+                site: "spawn-from-Welcome",
+                reason: scp_protocol::context::ScpContextBindingError::PromotionUnverified {
+                    ttl_secs: 3_600
+                },
+            })
+        ),
+        "{:?}",
+        joined.as_ref().err()
+    );
+    assert!(bob_sup.lookup_for_test(&ctx_id).is_none(), "no actor");
 }
 
 /// A pseudonym rotation policy governance replaced before the invite reaches
@@ -3723,16 +4237,16 @@ async fn spawn_from_welcome_rejects_creator_substitution_before_admin_install() 
         .await
         .expect_err("a creator-substituted bundle must be rejected");
 
-    // The rejection is the §5.13.3 rule-8 creator-DID binding (surfaced as a
-    // CryptoFailed carrying the `0xFF02` binding-mismatch reason).
+    // The rejection is the §5.13.3 rule-8 creator-DID binding.
     assert!(
-        matches!(err, scp_protocol::context::ContextError::CryptoFailed(_)),
-        "expected CryptoFailed for the creator-binding rejection, got {err:?}"
-    );
-    let msg = format!("{err}");
-    assert!(
-        msg.contains("creator DID mismatch") && msg.contains("0xFF02"),
-        "expected a §5.13.3 rule-8 creator-binding rejection naming 0xFF02, got: {msg}"
+        matches!(
+            err,
+            scp_protocol::context::ContextError::ContextBindingRefused {
+                site: "spawn-from-Welcome",
+                reason: scp_protocol::context::ScpContextBindingError::CreatorMismatch { .. },
+            }
+        ),
+        "expected the rule-8 creator-binding rejection, got {err:?}"
     );
 
     // No `SingleAdminEngine(Mallory)`: the binding check fires BEFORE

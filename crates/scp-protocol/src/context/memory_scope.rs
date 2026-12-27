@@ -346,14 +346,15 @@ impl PublishableKeyDestructionAttestation {
     ) -> Result<crate::crypto::canonical::PreimageDigest, crate::crypto::canonical::CanonicalError>
     {
         use crate::crypto::canonical::{CanonicalField, PreimageDigest};
-        use sha2::{Digest, Sha256};
 
         let method = match self.method {
             DestructionMethod::SoftwareOnly => 0x00,
             DestructionMethod::HardwareBacked => 0x01,
         };
-        let platform = match &self.platform_attestation {
-            Some(proof) => {
+        let platform = self
+            .platform_attestation
+            .as_ref()
+            .map(|proof| {
                 let name = proof.platform.as_bytes();
                 let length = u32::try_from(name.len()).map_err(|_| {
                     crate::crypto::canonical::CanonicalError::FieldTooLarge {
@@ -365,10 +366,9 @@ impl PublishableKeyDestructionAttestation {
                 raw.extend_from_slice(&length.to_be_bytes());
                 raw.extend_from_slice(name);
                 raw.extend_from_slice(&proof.attestation_data);
-                raw
-            }
-            None => Sha256::digest([0x00]).to_vec(),
-        };
+                Ok::<_, crate::crypto::canonical::CanonicalError>(raw)
+            })
+            .transpose()?;
         PreimageDigest::canonical(
             "SCP-KEY-DESTRUCTION-V1:",
             &[
@@ -377,7 +377,7 @@ impl PublishableKeyDestructionAttestation {
                 CanonicalField::U64(self.destroyed_at),
                 CanonicalField::Fixed32(&self.key_state_head),
                 CanonicalField::U8(method),
-                CanonicalField::VarBytes(&platform),
+                CanonicalField::optional_var(platform.as_deref()),
             ],
         )
     }

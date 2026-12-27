@@ -465,9 +465,7 @@ pub fn build_broadcast_signing_payload(
         .map_err(|e| {
             super::SenderKeyError::VerificationFailed(format!("provenance hash failed: {e}"))
         })?;
-    let provenance_field = provenance_hash
-        .as_ref()
-        .map_or(CanonicalField::Absent, CanonicalField::Fixed32);
+    let provenance_field = CanonicalField::optional_fixed32(provenance_hash.as_ref());
     canonical_hash(
         "SCP-BROADCAST-ENVELOPE-V1:",
         &[

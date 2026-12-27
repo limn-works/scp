@@ -370,5 +370,52 @@ pub fn verify_content_arm(
     }
 }
 
+/// What the content arm reads for one signer.
+///
+/// The signer, its resolved key state, the verification instant, the keys
+/// the context's Commit history watches for it, and the epoch under which
+/// the content reached the party.
+///
+/// A family verifier for content outside the group takes one, so each such
+/// verifier passes the same five inputs to [`verify_content_arm`].
+#[derive(Clone, Copy)]
+pub struct ContentKeyState<'a> {
+    /// The identity the content names as its signer.
+    pub signer: &'a Identifier,
+    /// The signer's resolved key state.
+    pub state: &'a ResolvedState,
+    /// The verification instant, against which `state`'s freshness is read.
+    pub now: SystemTime,
+    /// The keys the context's Commit history shows `signer` attesting a leaf
+    /// under, with their boundaries.
+    pub watched: &'a [WatchedKey],
+    /// The epoch under which the content reached the party, read from the
+    /// party's own evidence.
+    pub reached_epoch: u64,
+}
+
+impl ContentKeyState<'_> {
+    /// [`verify_content_arm`] over these inputs.
+    ///
+    /// # Errors
+    ///
+    /// As [`verify_content_arm`].
+    pub fn verify(
+        &self,
+        digest: &PreimageDigest,
+        signature: &[u8; 64],
+    ) -> Result<ContentVerdict, ClassArmError> {
+        verify_content_arm(
+            self.signer,
+            self.state,
+            self.now,
+            self.watched,
+            self.reached_epoch,
+            digest,
+            signature,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests;

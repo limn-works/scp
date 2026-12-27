@@ -146,6 +146,8 @@ fn context_extension() -> TestResult<ScpContextExtension> {
         creator_did: DID::from("did:dht:z6MkHost".to_owned()),
         creation_timestamp_secs: 1_700_000_000,
         mode: ContextMode::Encrypted,
+        ttl: None,
+        promotion_policy: scp_protocol::context::params::PromotionPolicy::NoPromotion,
         governance: &governance,
         ceiling_policy: CeilingPolicy::Immutable,
         ceiling: &ceiling,
@@ -428,6 +430,7 @@ fn attested_map(
             LeafMapEntry {
                 identifier: *key.identifier,
                 active_key: *key.active_key,
+                signature_key: leaf.signature_key().as_slice().try_into()?,
                 status: status(key.identifier),
                 closed: false,
             },

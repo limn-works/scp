@@ -7,3 +7,4 @@ pub mod adapter;
 pub mod credentials;
 pub mod integration;
 pub mod receipt;
+pub mod receipt_signature;

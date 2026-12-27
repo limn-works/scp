@@ -64,6 +64,9 @@ pub mod sealed {
 ///     fn first_non_current_after(&self, _: &[u8; 33], _: u64) -> Option<u64> {
 ///         None
 ///     }
+///     fn drops_at(&self, _: &[u8; 32], _: &[u8; 33]) -> bool {
+///         false
+///     }
 /// }
 /// ```
 ///
@@ -117,4 +120,12 @@ pub trait ChainView: sealed::Sealed {
     /// does. A key list names a dropped key only in the event that drops it
     /// (§9.7.4.2 R8), and a key's drop is final in every role.
     fn first_non_current_after(&self, key: &[u8; 33], after: u64) -> Option<u64>;
+
+    /// Whether the chain's event whose preimage digest is `digest` is the
+    /// event that drops `key`, a SEC1 compressed point, from `Current`: a
+    /// state-carrying event whose key list first names `key` in another
+    /// condition (§9.7.4.2 R8). `false` for a digest off the chain and for
+    /// an event that carries no key list, such as a `CommitmentRollover`,
+    /// whose position's snapshot is an earlier event's.
+    fn drops_at(&self, digest: &[u8; 32], key: &[u8; 33]) -> bool;
 }

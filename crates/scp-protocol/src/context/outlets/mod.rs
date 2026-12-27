@@ -60,6 +60,7 @@ pub mod registration;
 pub mod registry;
 pub mod schema;
 pub mod stream;
+pub mod stream_content;
 pub mod summary;
 
 use crate::context::roles;

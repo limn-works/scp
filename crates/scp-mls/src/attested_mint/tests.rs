@@ -62,6 +62,8 @@ pub(super) fn context_extension() -> Result<ScpContextExtension, Box<dyn std::er
         creator_did: DID::from("did:dht:z6MkAlice".to_owned()),
         creation_timestamp_secs: NOW,
         mode: ContextMode::Encrypted,
+        ttl: None,
+        promotion_policy: scp_protocol::context::params::PromotionPolicy::NoPromotion,
         governance: &governance,
         ceiling_policy: CeilingPolicy::Immutable,
         ceiling: &ceiling,

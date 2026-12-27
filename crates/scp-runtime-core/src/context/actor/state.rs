@@ -2189,6 +2189,25 @@ pub struct RotationPreimage {
     pending_distributions: Vec<PendingDistribution>,
 }
 
+/// A received MLS message's refusal as a [`ContextError`]: every rule 11
+/// refusal of a Commit's `GroupContextExtensions` proposal (spec 05
+/// §5.13.3) keeps its type through an exhaustive match, and every other MLS
+/// failure is [`ContextError::CryptoFailed`].
+fn received_mls_refusal(e: scp_mls::MlsError) -> ContextError {
+    use scp_mls::ContextExtensionRefusal as Refusal;
+    match e {
+        scp_mls::MlsError::ContextExtensionRefused(refusal) => match refusal {
+            Refusal::Undecodable(reason) => ContextError::CommitContextExtensionUndecodable(reason),
+            Refusal::GenesisChanged(reason) => ContextError::GenesisExtensionChanged(reason),
+            Refusal::Removed => ContextError::ContextExtensionRemoved,
+            Refusal::GroupContextExtensions(reason) => {
+                ContextError::GroupContextExtensionsRefused(reason)
+            }
+        },
+        other => ContextError::CryptoFailed(other.to_string()),
+    }
+}
+
 impl ContextCryptoState {
     /// Test-only reach into [`Self::enqueue_distribution`] for tests outside this crate.
     /// Compiled only under `testing`, so no production or bridge build
@@ -2411,8 +2430,13 @@ impl ContextCryptoState {
     ///
     /// # Errors
     ///
-    /// [`ContextError::CryptoFailed`] on a `context_id_str` resolution mismatch,
-    /// or any MLS / sender-key / decode failure.
+    /// [`ContextError::GenesisExtensionChanged`],
+    /// [`ContextError::ContextExtensionRemoved`],
+    /// [`ContextError::CommitContextExtensionUndecodable`] or
+    /// [`ContextError::GroupContextExtensionsRefused`] for a Commit whose
+    /// `GroupContextExtensions` proposal breaks spec 05 §5.13.3 rule 11;
+    /// [`ContextError::CryptoFailed`] on a `context_id_str` resolution
+    /// mismatch, or any other MLS / sender-key / decode failure.
     pub fn open(
         &mut self,
         context_id: &[u8; 32],
@@ -2435,7 +2459,7 @@ impl ContextCryptoState {
             ContextError::CryptoFailed("no MLS group for this context".to_string())
         })?;
         let content = scp_mls::encrypt::decrypt_with_sender_did(mls_group, mls_message)
-            .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
+            .map_err(received_mls_refusal)?;
 
         match content {
             scp_mls::encrypt::DecryptedContent::Application {

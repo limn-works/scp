@@ -109,14 +109,15 @@ pub use governance::{
     GovernanceAction, GovernanceContext, GovernanceEngine, GovernanceError, GovernanceEvent,
     GovernanceModelConfig, GovernancePolicyError, GovernanceProposal, GovernanceReconfigAction,
     KeyResolver, ProposalId, ProposalStatus, ProposeIntent, RejectionReason, SignedVote,
-    VoteIntent, VoteType, actions_conflict, compute_proposal_id, signed_vote,
+    VoteIntent, VoteRule, VoteType, actions_conflict, compute_proposal_id, signed_vote,
     verify_proposal_votes, verify_vote, vote_signing_digest,
 };
 #[cfg(any(test, feature = "testing"))]
 pub use governance::{GovernanceEngineRawKey, sign_vote};
 pub use group_context_extension::{
-    CREATION_TIMESTAMP_FUTURE_BOUND_SECS, MAX_CREATION_TIMESTAMP_SECS,
-    SCP_CONTEXT_EXTENSION_TYPE_ID, ScpContextBindingError, ScpContextExtension, ScpContextGenesis,
+    CREATION_TIMESTAMP_FUTURE_BOUND_SECS, GroupContextRefusal, LoadedContextState,
+    MAX_CREATION_TIMESTAMP_SECS, MAX_TTL_SECS, SCP_CONTEXT_EXTENSION_TYPE_ID,
+    ScpContextBindingError, ScpContextExtension, ScpContextGenesis, StateOrigin, verify_state,
 };
 pub use host_assignment::{
     AnchoredAssignment, AssignmentInForce, AssignmentKeyField, AssignmentList, AssignmentListError,
@@ -474,6 +475,43 @@ pub enum ContextError {
     /// offered as `c` fail its acceptance checks (spec 05 §5.12.3.5).
     #[error("genesis parameters are refused: {0}")]
     GenesisParamsRefused(#[from] params::ContextParamsWireError),
+
+    /// The MLS group a Welcome join, an import or a restore would install
+    /// fails the `0xFF02` binding check against the context the caller
+    /// presents (spec 05 §5.13.3 rules 1-10), so nothing is installed.
+    #[error("{site} refused: the scp_context_params (0xFF02) binding check fails: {reason}")]
+    ContextBindingRefused {
+        /// The entry point that refused: `"spawn-from-Welcome"`,
+        /// `"context import"` or `"context restore"`.
+        site: &'static str,
+        /// The binding rule the group breaks.
+        reason: group_context_extension::ScpContextBindingError,
+    },
+
+    /// A Commit's `GroupContextExtensions` proposal changes a genesis field
+    /// of the `0xFF02` extension, so the member does not merge it (spec 05
+    /// §5.13.3 rule 11).
+    #[error("the Commit changes the 0xFF02 genesis facts: {0}")]
+    GenesisExtensionChanged(group_context_extension::ScpContextBindingError),
+
+    /// A Commit's `GroupContextExtensions` proposal drops the `0xFF02`
+    /// extension, so the member does not merge it (spec 05 §5.13.3 rule
+    /// 11).
+    #[error("the Commit removes the 0xFF02 extension from the group context")]
+    ContextExtensionRemoved,
+
+    /// A received Commit's `GroupContextExtensions` proposal carries, or
+    /// replaces, a `0xFF02` extension that does not decode, so the member
+    /// does not merge it (spec 05 §5.13.3 rules 1 and 11).
+    #[error("the Commit's 0xFF02 extension does not decode: {0}")]
+    CommitContextExtensionUndecodable(group_context_extension::ScpContextBindingError),
+
+    /// A received Commit's `GroupContextExtensions` proposal changes the
+    /// group's `RequiredCapabilities` or leaves no context extension type of
+    /// a known rule set, so the member does not merge it (spec 05 §5.13.3
+    /// rule 11).
+    #[error("the Commit's group context extensions are refused: {0}")]
+    GroupContextExtensionsRefused(group_context_extension::GroupContextRefusal),
 
     /// An operation was attempted that requires the context to be in the
     /// `Active` state, but the context is in a different state.

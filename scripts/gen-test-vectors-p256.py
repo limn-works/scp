@@ -785,6 +785,7 @@ def emit_canonical_encoding() -> None:
     emit_hex("vector_2.var_field", var_field("#active"))
     emit_hex("vector_3.u64", u64(1_700_000_000))
     emit_hex("vector_4.absent_sentinel", ABSENT_SENTINEL)
+    emit_hex("vector_4.absent_var", absent_var())
 
 
 # ---------------------------------------------------------------------------
@@ -1343,7 +1344,7 @@ def emit_trust_attestation() -> None:
             var_field(ID_ISSUER),
             var_field(ID_SUBJECT),
             var_field(jcs_claim),
-            absent_fixed(),
+            absent_var(),
             u64(1_700_000_000),
             absent_fixed(),
             var_field(revocation),
@@ -6479,6 +6480,30 @@ def emit_broadcast_and_key_destruction() -> None:
     )
 
 
+VECTOR_151_CONTEXT = "ctx:broadcast-vector"
+VECTOR_151_DROP_EVENT = sha256(b"SCP test vector drop_event")
+
+
+def emit_broadcast_epoch_advance() -> None:
+    """Vectors 151 and 152: the six-field `"SCP-BROADCAST-EPOCH-ADVANCE-V1:"`
+    preimage (`05-contexts.md` §5.14.8), with a `drop_event` (the advance at
+    an identity-key rotation) and without one, whose absent form is the bare
+    sentinel, the present form being a fixed 32 bytes (§9.5.1)."""
+    section("§25.42 Vector 151 BroadcastEpochAdvance at a rotation")
+    head = canonical_preimage(
+        "SCP-BROADCAST-EPOCH-ADVANCE-V1:",
+        var_field(VECTOR_151_CONTEXT),
+        var_field(ID_ISSUER),
+        u64(3),
+        u64(5),
+        u64(41),
+    )
+    emit_hex("vector_151.drop_event", VECTOR_151_DROP_EVENT)
+    sign_and_emit("vector_151", head + fixed_field(VECTOR_151_DROP_EVENT))
+    section("§25.42 Vector 152 BroadcastEpochAdvance without a drop event")
+    sign_and_emit("vector_152", head + absent_fixed())
+
+
 def main() -> int:
     self_test()
     _LINES.append("SCP §25 test vectors — ECDSA on NIST P-256, RFC 6979, SHA-256")
@@ -6528,6 +6553,7 @@ def main() -> int:
     emit_reattestation_and_drop_proof()
     emit_headless_backups()
     emit_broadcast_and_key_destruction()
+    emit_broadcast_epoch_advance()
     print("\n".join(_LINES))
     return 0
 

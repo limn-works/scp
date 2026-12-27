@@ -67,13 +67,27 @@ async fn broadcast_envelope_p256_signer_round_trips() -> TestResult {
     )?;
     let state = alice.resolved()?;
     assert_eq!(
-        verify_broadcast_envelope(&envelope, &alice.identifier, &state, SystemTime::now(), &[]),
+        verify_broadcast_envelope(
+            &envelope,
+            &alice.identifier,
+            &state,
+            SystemTime::now(),
+            &[],
+            &[]
+        ),
         Ok(ContentVerdict::Valid)
     );
 
     envelope.encrypted_content = encrypt_broadcast(&broadcast, b"swapped", &nonce, CONTEXT, 1)?;
     assert_eq!(
-        verify_broadcast_envelope(&envelope, &alice.identifier, &state, SystemTime::now(), &[]),
+        verify_broadcast_envelope(
+            &envelope,
+            &alice.identifier,
+            &state,
+            SystemTime::now(),
+            &[],
+            &[]
+        ),
         Ok(ContentVerdict::Invalid {
             cause: ContentInvalidCause::NoBoundary
         })

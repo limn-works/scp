@@ -159,6 +159,8 @@ fn honest_ext(context_id: &str, creator_did: &str, params: &ContextParams) -> Sc
         creator_did: DID::from(creator_did),
         creation_timestamp_secs: 1_700_000_000,
         mode: params.mode,
+        ttl: params.ttl,
+        promotion_policy: params.promotion_policy,
         governance: &params.governance,
         ceiling_policy: params.ceiling_policy,
         ceiling: &CapabilityCeiling::new(params.ceiling.iter().cloned()),

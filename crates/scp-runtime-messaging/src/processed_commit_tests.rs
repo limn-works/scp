@@ -799,3 +799,295 @@ async fn the_removed_member_discards_its_rotation_state_and_records_no_rotation(
         "a member's own removal records no rotation"
     );
 }
+
+/// A genesis field's name and the change of it a hostile proposal makes.
+type GenesisChange = (
+    &'static str,
+    fn(&mut scp_protocol::context::ScpContextExtension),
+);
+
+/// Spec 05 §5.13.3 rule 11, genesis half: Alice commits a `GroupContextExtensions`
+/// proposal whose `0xFF02` is `change` applied to the committed extension, or
+/// that omits `0xFF02` when `change` is `None`, through the test-only hostile
+/// builder (SCP's committer API builds no such proposal). Bob refuses it with
+/// `GenesisExtensionChanged` naming the changed field, or with
+/// `ContextExtensionRemoved` when `change` is `None`, as
+/// [`assert_bob_refuses_hostile_commit`] checks.
+async fn assert_bob_refuses_genesis_change(ctx: &str, change: Option<GenesisChange>) {
+    let field = change.map(|(field, _)| field);
+    Box::pin(assert_bob_refuses_hostile_commit(
+        ctx,
+        |committed, alice_group, block| {
+            let data = change.map(|(_, change)| {
+                let mut proposed = committed.clone();
+                change(&mut proposed);
+                assert_ne!(&proposed, committed, "the proposal changes the extension");
+                proposed.to_canonical_bytes().expect("JCS")
+            });
+            scp_mls::group::hostile_group_context_extensions_commit(alice_group, data, block)
+        },
+        |refused| {
+            field.map_or_else(
+                || matches!(refused, ContextError::ContextExtensionRemoved),
+                |field| {
+                    matches!(
+                        refused,
+                        ContextError::GenesisExtensionChanged(
+                            scp_protocol::context::ScpContextBindingError::GenesisFieldChanged {
+                                field: changed
+                            }
+                        ) if *changed == field
+                    )
+                },
+            )
+        },
+    ))
+    .await;
+}
+
+/// Spec 05 §5.13.3 rule 11: Alice builds a Commit with `build` from the
+/// committed `0xFF02` extension through a test-only hostile builder. Bob,
+/// delivering it through the production `DeliverIncoming` handler, refuses
+/// it with an error `refusal` accepts, and keeps his epoch, his event log,
+/// his governance state and his group context's extension.
+async fn assert_bob_refuses_hostile_commit(
+    ctx: &str,
+    build: impl FnOnce(
+        &scp_protocol::context::ScpContextExtension,
+        &mut scp_mls::ScpMlsGroup,
+        &scp_mls::GovernanceLeafBlockInput<'_>,
+    ) -> Result<Vec<u8>, scp_mls::MlsError>,
+    refusal: impl Fn(&ContextError) -> bool,
+) {
+    let scp_runtime_core::crypto::mls::two_party_test_support::TwoPartyPair {
+        mut alice_state,
+        bob_provider,
+        mut bob_state,
+        ..
+    } = scp_runtime_core::crypto::mls::two_party_test_support::stand_up_two_party(
+        ctx,
+        ALICE,
+        BOB,
+        crate::test_support::test_domain_handlers(),
+    );
+    let (mut bob_deps, bob_sup, bob_store, bob_sent) = member_deps(BOB, bob_provider).await;
+    let leaves: Leaves = Arc::new(std::sync::RwLock::new(Vec::new()));
+    bob_deps.event_log = Arc::new(RecordingEventLog(Arc::clone(&leaves)));
+    activate(&mut bob_state, &[ALICE, BOB]);
+    let committed = bob_state
+        .group_context_extension_for_test()
+        .expect("the extension reads")
+        .expect("the pair's group carries 0xFF02");
+    let alice_group = alice_state
+        .mode
+        .crypto_mut()
+        .and_then(|c| c.mls_group.as_mut())
+        .expect("Alice's group");
+    let commit = build(
+        &committed,
+        alice_group,
+        &scp_mls::GovernanceLeafBlockInput::empty(ctx),
+    )
+    .expect("the hostile committer builds the Commit");
+
+    let mut bob = Member {
+        cell: ClassSCell::new_for_test(bob_state),
+        deps: bob_deps,
+        sup: bob_sup,
+        store: bob_store,
+        sent: bob_sent,
+    };
+    let epoch_before = epoch(&bob.cell);
+    let roles_before = bob.cell.role_state.clone();
+    let params_before = bob.cell.handle.params().clone();
+
+    let refused = deliver(&mut bob, ctx, commit).await;
+    assert!(
+        refused.as_ref().err().is_some_and(&refusal),
+        "expected the rule 11 refusal, got {refused:?}"
+    );
+    assert_eq!(epoch(&bob.cell), epoch_before, "Bob's epoch is unchanged");
+    assert!(
+        leaves.read().expect("recorded leaves lock").is_empty(),
+        "Bob's event log is unchanged"
+    );
+    assert_eq!(
+        bob.cell.role_state, roles_before,
+        "roles, ceiling and admin unchanged"
+    );
+    assert_eq!(
+        *bob.cell.handle.params(),
+        params_before,
+        "the governance policy and parameters are unchanged"
+    );
+    assert!(bob.store.snapshot(ctx).is_none(), "nothing persisted");
+    assert_eq!(
+        bob.cell
+            .group_context_extension_for_test()
+            .expect("the extension reads"),
+        Some(committed),
+        "Bob's group context keeps the committed extension"
+    );
+}
+
+/// Rule 11: a Commit whose `GroupContextExtensions` proposal carries a
+/// `0xFF02` that does not decode reaches the SDK as
+/// `CommitContextExtensionUndecodable`, not as `CryptoFailed` text.
+#[tokio::test]
+async fn a_member_refuses_a_commit_whose_context_extension_does_not_decode() {
+    Box::pin(assert_bob_refuses_hostile_commit(
+        "r11-undecodable",
+        |_, alice_group, block| {
+            scp_mls::group::hostile_group_context_extensions_commit(
+                alice_group,
+                Some(b"not canonical json".to_vec()),
+                block,
+            )
+        },
+        |refused| {
+            matches!(
+                refused,
+                ContextError::CommitContextExtensionUndecodable(
+                    scp_protocol::context::ScpContextBindingError::DeserializationFailed(_)
+                )
+            )
+        },
+    ))
+    .await;
+}
+
+/// Rule 11's `RequiredCapabilities` sentence: a Commit whose
+/// `GroupContextExtensions` proposal keeps `0xFF02` and adds `0xFF03`, a type
+/// every leaf supports, to `RequiredCapabilities` reaches the SDK as
+/// `GroupContextExtensionsRefused(RequiredCapabilitiesChanged)`.
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_changes_required_capabilities() {
+    use openmls::prelude::{Extension, ExtensionType, RequiredCapabilitiesExtension};
+    Box::pin(assert_bob_refuses_hostile_commit(
+        "r11-required-capabilities",
+        |_, alice_group, block| {
+            let mut extensions = alice_group.inner()?.extensions().clone();
+            let required = extensions
+                .required_capabilities()
+                .expect("the founding group requires capabilities")
+                .clone();
+            let mut types = required.extension_types().to_vec();
+            types.push(ExtensionType::Unknown(
+                scp_mls::SCP_KEYPACKAGE_ATTESTATION_EXTENSION_TYPE,
+            ));
+            extensions
+                .add_or_replace(Extension::RequiredCapabilities(
+                    RequiredCapabilitiesExtension::new(
+                        &types,
+                        required.proposal_types(),
+                        required.credential_types(),
+                    ),
+                ))
+                .expect("replace RequiredCapabilities");
+            scp_mls::group::hostile_extensions_commit(alice_group, extensions, block)
+        },
+        |refused| {
+            matches!(
+                refused,
+                ContextError::GroupContextExtensionsRefused(
+                    scp_protocol::context::GroupContextRefusal::RequiredCapabilitiesChanged
+                )
+            )
+        },
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_changes_ttl_secs() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-ttl-secs",
+        Some(("ttl_secs", |e| e.ttl_secs = Some(7200))),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_changes_promotion_policy_from_0_to_1() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-promotion-policy",
+        Some(("promotion_policy", |e| e.promotion_policy = 1)),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_changes_creation_timestamp_secs() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-creation-timestamp",
+        Some(("creation_timestamp_secs", |e| {
+            e.creation_timestamp_secs += 1;
+        })),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_changes_creator_did() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-creator-did",
+        Some(("creator_did", |e| e.creator_did = DID::from(DAVE))),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_changes_context_id() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-context-id",
+        Some(("context_id", |e| {
+            e.context_id = "another-context".to_owned();
+        })),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_changes_ceiling_policy_from_0_to_1() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-ceiling-policy",
+        Some(("ceiling_policy", |e| e.ceiling_policy = 1)),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_changes_context_mode_from_0_to_1() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-context-mode",
+        Some(("context_mode", |e| e.context_mode = 1)),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_adds_a_parent_context_id() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-parent-ids",
+        Some(("parent_context_ids", |e| {
+            e.parent_context_ids.push("parent-context".to_owned());
+        })),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_changes_parent_governance_hash() {
+    Box::pin(assert_bob_refuses_genesis_change(
+        "r11-parent-governance-hash",
+        Some(("parent_governance_hash", |e| {
+            e.parent_governance_hash = Some([0x5a; 32]);
+        })),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn a_member_refuses_a_commit_that_omits_the_context_extension() {
+    Box::pin(assert_bob_refuses_genesis_change("r11-omitted", None)).await;
+}

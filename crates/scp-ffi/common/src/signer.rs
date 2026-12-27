@@ -33,6 +33,25 @@ pub async fn identity_command_signer<C: KeyCustody + 'static>(
     Ok(CommandSigner::from_custody(signer))
 }
 
+/// Builds the P-256 [`CommandSigner`] for the identity key `handle` in
+/// `custody` (SCP-407 criterion 6).
+///
+/// The key is the `#active` signing key of `09-security-model.md` §9.5. The
+/// signer's `sign_bounded_p256` signs a §9.5.1 preimage digest under it.
+///
+/// # Errors
+///
+/// The custody's [`PlatformError`] when it cannot read the key's public key
+/// (`KeyNotFound` for a destroyed key), or `WrongKeyType` when the key is not
+/// a P-256 signing key.
+pub async fn identity_command_signer_p256<C: KeyCustody + 'static>(
+    custody: Arc<C>,
+    handle: KeyHandle,
+) -> Result<CommandSigner, PlatformError> {
+    let signer = CustodySigner::new(custody, handle, SigAlg::EcdsaP256Sha256).await?;
+    Ok(CommandSigner::from_custody(signer))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,6 +79,40 @@ mod tests {
         fn sign_boxed<'a>(&'a self, _digest: &'a [u8; 32]) -> SignFuture<'a> {
             Box::pin(std::future::pending())
         }
+    }
+
+    /// The P-256 signer signs a preimage digest under the custody key, and
+    /// the signature verifies under the public key custody reports.
+    #[tokio::test]
+    async fn identity_command_signer_p256_signs_with_the_custody_key() -> TestResult {
+        use scp_protocol::crypto::family_digests::{ScpIdResponseFields, scpid_response_digest};
+        let custody = Arc::new(InMemoryKeyCustody::new());
+        let handle = custody.generate_keypair(KeyType::P256Signing).await?;
+        let public_key = custody.public_key(&handle).await?;
+        let signer = identity_command_signer_p256(Arc::clone(&custody), handle).await?;
+        let digest = scpid_response_digest(&ScpIdResponseFields {
+            did: "scp:signer",
+            signing_key_id: scp_did::SigningKeyId::Active,
+            nonce: &[0x5A; 32],
+            audience: "https://rp.example",
+            signed_at: 1,
+        })?;
+        let signature = signer.sign_bounded_p256(&digest).await?;
+        let key = scp_crypto::p256::P256PublicKey::from_sec1(public_key.as_bytes())?;
+        scp_crypto::p256::verify_prehash_strict(&key, digest.as_bytes(), &signature)?;
+        Ok(())
+    }
+
+    /// An Ed25519 key is refused as a P-256 identity signer.
+    #[tokio::test]
+    async fn identity_command_signer_p256_refuses_an_ed25519_key() -> TestResult {
+        let custody = Arc::new(InMemoryKeyCustody::new());
+        let handle = custody.generate_keypair(KeyType::Ed25519).await?;
+        assert!(matches!(
+            identity_command_signer_p256(custody, handle).await,
+            Err(PlatformError::WrongKeyType { .. })
+        ));
+        Ok(())
     }
 
     /// The signer signs with the identity key, and its signature verifies

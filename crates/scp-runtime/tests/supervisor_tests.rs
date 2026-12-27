@@ -2332,6 +2332,8 @@ fn test_ctx_ext(ctx: &[u8; 32]) -> scp_protocol::context::ScpContextExtension {
         creator_did: DID(String::new()),
         creation_timestamp_secs: 1_700_000_000,
         mode: params.mode,
+        ttl: params.ttl,
+        promotion_policy: params.promotion_policy,
         governance: &params.governance,
         ceiling_policy: params.ceiling_policy,
         ceiling: &scp_protocol::context::roles::CapabilityCeiling::new(params.ceiling.clone()),
@@ -2352,9 +2354,13 @@ fn verified_test_floors(
             .expect("the blob rebuilds");
     scp_runtime_core::context::restored_crypto::VerifiedRestoredCrypto::verify_scp_context_binding(
         restored,
-        &hex::encode(ctx),
-        "",
-        &scp_protocol::context::ContextParams::for_test(),
+        scp_runtime_core::context::restored_crypto::PresentedContext {
+            context_id: &hex::encode(ctx),
+            creator_did: "",
+            params: &scp_protocol::context::ContextParams::for_test(),
+            governed_ttl: None,
+            origin: scp_protocol::context::StateOrigin::OwnSealedStore,
+        },
         1_700_000_000,
         1_700_000_000,
         "test",
@@ -3139,7 +3145,8 @@ async fn restore_active_with_no_ttl_remaining() {
 }
 
 /// H1/E2 (promote→re-expiry, REGRESSION GATE — prune-safe rewrite): restoring
-/// a PROMOTED context (`params.ttl == None`, the prune-immune promotion
+/// a PROMOTED context (genesis `ttl` present, governed `params.ttl == None`,
+/// the prune-immune promotion
 /// authority set by `execute_promote_context` per §5.10) must NOT re-arm a TTL
 /// timer — a promoted context is permanent. Crucially this must hold even with
 /// an EMPTY event log: the promotion signal lives in the snapshot params, not
@@ -3174,22 +3181,26 @@ async fn restore_promoted_context_does_not_re_expire() {
 
     let mut state = PerContextState::new_for_test_encrypted(ctx_id_bytes, T0, admin.clone());
     // Model a PROMOTED context exactly as `execute_promote_context` leaves it:
-    // `params.ttl == None` (TTL removed, §5.10) and scope `Full`. Deliberately
-    // leave a STALE non-`None` recorded deadline scalar (`T0 + STALE_TTL`) —
-    // the STRONGER case: even with a live-looking cached deadline, restore must
-    // derive `None` from the prune-immune `params.ttl == None` and NOT re-arm.
+    // a genesis `ttl` of `STALE_TTL` in a `Promotable` context, then
+    // `promote_params`, so the governed `ttl` is `None` (TTL removed, §5.10)
+    // and the scope `Full`. Deliberately leave a STALE non-`None` recorded
+    // deadline scalar (`T0 + STALE_TTL`) — the STRONGER case: even with a
+    // live-looking cached deadline and a genesis `ttl`, restore must derive
+    // `None` from the prune-immune governed `ttl == None` and NOT re-arm.
     state.handle = scp_runtime_core::context::ContextHandle::new(
         ctx_key.clone(),
         scp_protocol::context::GenesisParams::encode(
             &scp_protocol::context::params::ContextParams {
                 ceiling: vec![scp_protocol::context::roles::Capability::MessagesRead],
-                ttl: None,
-                memory_scope: scp_protocol::context::params::MemoryScope::Full,
+                ttl: Some(std::time::Duration::from_secs(STALE_TTL)),
+                promotion_policy: scp_protocol::context::PromotionPolicy::Promotable,
+                memory_scope: scp_protocol::context::params::MemoryScope::Ephemeral,
                 ..scp_protocol::context::params::ContextParams::for_test()
             },
         )
         .expect("genesis c"),
     );
+    state.handle.promote_params();
     align_role_state_with_genesis(&mut state);
     state.ttl_mut().timer.deadline_unix_secs = Some(T0 + STALE_TTL);
     state
@@ -7367,6 +7378,8 @@ fn rule9_snapshot(
             creator_did: DID(creator.to_owned()),
             creation_timestamp_secs: RULE9_T0,
             mode: params.mode,
+            ttl: params.ttl,
+            promotion_policy: params.promotion_policy,
             governance: &params.governance,
             ceiling_policy: params.ceiling_policy,
             ceiling: &scp_protocol::context::roles::CapabilityCeiling::new(params.ceiling.clone()),
@@ -7460,9 +7473,27 @@ fn rule9_params() -> scp_protocol::context::ContextParams {
 const RULE9_TTL_SECS: u64 = 18_000;
 
 /// Imports a rule-9 export whose group commits `committed`, and asserts the
-/// import is refused with a reason naming `reason_part`, leaving no actor
+/// import is refused with a binding error `refusal` accepts, leaving no actor
 /// and no persisted snapshot.
-async fn assert_import_refuses_committed_t0(seed: u8, committed: CommittedT0, reason_part: &str) {
+async fn assert_import_refuses_committed_t0(
+    seed: u8,
+    committed: CommittedT0,
+    refusal: impl Fn(&scp_protocol::context::ScpContextBindingError) -> bool,
+) {
+    assert_import_refuses_snapshot(seed, &rule9_params(), Some(committed), |_| {}, refusal).await;
+}
+
+/// Imports a rule-9 export of a group that commits `committed` under
+/// `params`, its snapshot changed by `edit`, and asserts the import is
+/// refused at the binding check with an error `refusal` accepts, leaving no
+/// actor, no persisted snapshot and no replay floor.
+async fn assert_import_refuses_snapshot(
+    seed: u8,
+    params: &scp_protocol::context::ContextParams,
+    committed: Option<CommittedT0>,
+    edit: impl FnOnce(&mut scp_runtime_core::context::state::ContextSnapshot),
+    refusal: impl Fn(&scp_protocol::context::ScpContextBindingError) -> bool,
+) {
     let persistence = MapPersistence::default();
     let contexts = Arc::clone(&persistence.contexts);
     let sup = supervisor_with_clock_persistence_and_merkle_log(
@@ -7470,24 +7501,25 @@ async fn assert_import_refuses_committed_t0(seed: u8, committed: CommittedT0, re
         Box::new(persistence),
     );
     let context_id = hex::encode([seed; 32]);
-    let snapshot = rule9_snapshot(
+    let mut snapshot = rule9_snapshot(
         &sup,
         &context_id,
         "did:key:rule9-import-creator",
-        &rule9_params(),
-        Some(committed),
+        params,
+        committed,
     );
+    edit(&mut snapshot);
     let (export, verifying_key) = rule9_export(snapshot).await;
     let err = sup
         .import_context(export, &verifying_key, None)
         .await
         .expect_err("the import must be refused");
-    let ContextError::ImportRejected { reason } = &err else {
-        panic!("expected ImportRejected, got {err:?}");
-    };
     assert!(
-        reason.contains("context import refused") && reason.contains(reason_part),
-        "{reason}"
+        matches!(
+            &err,
+            ContextError::ContextBindingRefused { site: "context import", reason } if refusal(reason)
+        ),
+        "{err:?}"
     );
     assert!(
         sup.lookup_for_test(&context_id).is_none(),
@@ -7505,37 +7537,93 @@ async fn assert_import_refuses_committed_t0(seed: u8, committed: CommittedT0, re
 
 #[tokio::test]
 async fn import_refuses_an_extension_without_a_creation_timestamp() {
-    assert_import_refuses_committed_t0(0x91, CommittedT0::Omitted, "creation_timestamp_secs").await;
+    assert_import_refuses_committed_t0(0x91, CommittedT0::Omitted, |reason| {
+        matches!(reason, scp_protocol::context::ScpContextBindingError::DeserializationFailed(msg) if msg.contains("creation_timestamp_secs"))
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn import_refuses_a_committed_creation_timestamp_above_two_to_the_53_minus_one() {
-    assert_import_refuses_committed_t0(
-        0x92,
-        CommittedT0::Value(scp_protocol::context::MAX_CREATION_TIMESTAMP_SECS + 1),
-        "exceeds 2^53 - 1",
-    )
+    let over = scp_protocol::context::MAX_CREATION_TIMESTAMP_SECS + 1;
+    assert_import_refuses_committed_t0(0x92, CommittedT0::Value(over), |reason| {
+        *reason
+            == scp_protocol::context::ScpContextBindingError::CreationTimestampOutOfRange {
+                value: over,
+            }
+    })
     .await;
 }
 
 #[tokio::test]
 async fn import_refuses_a_committed_creation_timestamp_beyond_the_future_bound() {
-    assert_import_refuses_committed_t0(
-        0x93,
-        CommittedT0::Value(
-            RULE9_T0 + scp_protocol::context::CREATION_TIMESTAMP_FUTURE_BOUND_SECS + 1,
-        ),
-        "lies more than 300 s",
-    )
+    let future = RULE9_T0 + scp_protocol::context::CREATION_TIMESTAMP_FUTURE_BOUND_SECS + 1;
+    assert_import_refuses_committed_t0(0x93, CommittedT0::Value(future), |reason| {
+        matches!(reason, scp_protocol::context::ScpContextBindingError::CreationTimestampInFuture { value, .. } if *value == future)
+    })
     .await;
 }
 
 #[tokio::test]
 async fn import_refuses_a_snapshot_whose_creation_timestamp_differs_from_the_committed_one() {
-    assert_import_refuses_committed_t0(
-        0x94,
-        CommittedT0::Value(RULE9_T0 - 60),
-        "the snapshot records creation timestamp",
+    assert_import_refuses_committed_t0(0x94, CommittedT0::Value(RULE9_T0 - 60), |reason| {
+        *reason
+            == scp_protocol::context::ScpContextBindingError::RecordedCreationTimestampMismatch {
+                recorded: RULE9_T0,
+                committed: RULE9_T0 - 60,
+            }
+    })
+    .await;
+}
+
+/// `rule9_params` under `policy`.
+fn rule9_params_with(
+    policy: scp_protocol::context::PromotionPolicy,
+) -> scp_protocol::context::ContextParams {
+    scp_protocol::context::ContextParams {
+        promotion_policy: policy,
+        ..rule9_params()
+    }
+}
+
+/// Rule 10: in a context whose `promotion_policy` is 0, an import whose
+/// snapshot's governed `ttl` is absent while the group commits `ttl_secs` is
+/// refused with `TtlMismatch`.
+#[tokio::test]
+async fn import_refuses_an_absent_governed_ttl_under_no_promotion() {
+    assert_import_refuses_snapshot(
+        0x9a,
+        &rule9_params_with(scp_protocol::context::PromotionPolicy::NoPromotion),
+        Some(CommittedT0::Value(RULE9_T0)),
+        |snapshot| snapshot.governed_params.ttl = None,
+        |reason| {
+            *reason
+                == scp_protocol::context::ScpContextBindingError::TtlMismatch {
+                    extension: Some(RULE9_TTL_SECS),
+                    params: None,
+                }
+        },
+    )
+    .await;
+}
+
+/// Rule 10 and rule 13: in a context whose `promotion_policy` is 1, an import
+/// whose snapshot's governed `ttl` is absent while the group commits
+/// `ttl_secs` is refused with `PromotionUnverified` (RCTX-017 checks the
+/// committed promotion record).
+#[tokio::test]
+async fn import_refuses_an_absent_governed_ttl_under_promotable() {
+    assert_import_refuses_snapshot(
+        0x9b,
+        &rule9_params_with(scp_protocol::context::PromotionPolicy::Promotable),
+        Some(CommittedT0::Value(RULE9_T0)),
+        |snapshot| snapshot.governed_params.ttl = None,
+        |reason| {
+            *reason
+                == scp_protocol::context::ScpContextBindingError::PromotionUnverified {
+                    ttl_secs: RULE9_TTL_SECS,
+                }
+        },
     )
     .await;
 }
@@ -7565,8 +7653,13 @@ async fn a_refused_import_merges_no_replay_floor() {
         .await
         .expect_err("a T0 mismatch must be refused");
     assert!(
-        matches!(&err, ContextError::ImportRejected { reason }
-                if reason.contains("the snapshot records creation timestamp")),
+        matches!(
+            &err,
+            ContextError::ContextBindingRefused {
+                site: "context import",
+                reason: scp_protocol::context::ScpContextBindingError::RecordedCreationTimestampMismatch { .. },
+            }
+        ),
         "expected the rule-9 refusal, got {err:?}"
     );
     assert_eq!(
@@ -7620,8 +7713,13 @@ async fn a_refused_import_leaves_a_replaceable_prior_actor_live() {
         .await
         .expect_err("a T0 mismatch must be refused");
     assert!(
-        matches!(&err, ContextError::ImportRejected { reason }
-                if reason.contains("the snapshot records creation timestamp")),
+        matches!(
+            &err,
+            ContextError::ContextBindingRefused {
+                site: "context import",
+                reason: scp_protocol::context::ScpContextBindingError::RecordedCreationTimestampMismatch { .. },
+            }
+        ),
         "expected the rule-9 refusal, got {err:?}"
     );
     assert!(
@@ -7755,6 +7853,27 @@ async fn rule9_restore(
     String,
     serde_json::Value,
 ) {
+    rule9_restore_edited(seed, &rule9_params(), committed, clock_secs, |snapshot| {
+        snapshot.creation_timestamp_secs = snapshot_t0;
+    })
+    .await
+}
+
+/// [`rule9_restore`] of a group that commits `committed` under `params`,
+/// with `edit` applied to the snapshot before it is stored.
+async fn rule9_restore_edited(
+    seed: u8,
+    params: &scp_protocol::context::ContextParams,
+    committed: Option<CommittedT0>,
+    clock_secs: u64,
+    edit: impl FnOnce(&mut scp_runtime_core::context::state::ContextSnapshot),
+) -> (
+    Result<(), ContextError>,
+    Arc<Supervisor>,
+    Arc<DashMap<String, scp_runtime_core::context::state::ContextSnapshot>>,
+    String,
+    serde_json::Value,
+) {
     let persistence = MapPersistence::default();
     let contexts = Arc::clone(&persistence.contexts);
     let sup = supervisor_with_clock_and_persistence(
@@ -7766,10 +7885,10 @@ async fn rule9_restore(
         &sup,
         &context_id,
         "did:key:rule9-restore-creator",
-        &rule9_params(),
+        params,
         committed,
     );
-    snapshot.creation_timestamp_secs = snapshot_t0;
+    edit(&mut snapshot);
     let stored = serde_json::to_value(&snapshot).expect("snapshot to JSON");
     contexts.insert(context_id.clone(), snapshot);
     let result = sup.restore_context(&context_id).await;
@@ -7777,31 +7896,45 @@ async fn rule9_restore(
 }
 
 /// Restores a rule-9 snapshot whose group commits `committed`, and asserts
-/// the restore is refused with a reason naming `reason_part`, leaving no
+/// the restore is refused with a binding error `refusal` accepts, leaving no
 /// actor and the stored snapshot unchanged.
 async fn assert_restore_refuses_committed_t0(
     seed: u8,
     committed: CommittedT0,
     snapshot_t0: u64,
-    reason_part: &str,
+    refusal: impl Fn(&scp_protocol::context::ScpContextBindingError) -> bool,
 ) {
     let (result, sup, contexts, context_id, stored) =
         rule9_restore(seed, Some(committed), snapshot_t0, RULE9_T0).await;
+    assert_restore_refused(result, &sup, &contexts, &context_id, &stored, refusal);
+}
+
+/// Asserts a restore `result` was refused at the binding check with an
+/// error `refusal` accepts, leaving no actor and the stored snapshot
+/// unchanged.
+fn assert_restore_refused(
+    result: Result<(), ContextError>,
+    sup: &Supervisor,
+    contexts: &DashMap<String, scp_runtime_core::context::state::ContextSnapshot>,
+    context_id: &str,
+    stored: &serde_json::Value,
+    refusal: impl Fn(&scp_protocol::context::ScpContextBindingError) -> bool,
+) {
     let err = result.expect_err("the restore must be refused");
-    let ContextError::PersistenceFailed(reason) = &err else {
-        panic!("expected PersistenceFailed, got {err:?}");
-    };
     assert!(
-        reason.contains("context restore refused") && reason.contains(reason_part),
-        "{reason}"
+        matches!(
+            &err,
+            ContextError::ContextBindingRefused { site: "context restore", reason } if refusal(reason)
+        ),
+        "{err:?}"
     );
     assert!(
-        sup.lookup_for_test(&context_id).is_none(),
+        sup.lookup_for_test(context_id).is_none(),
         "no actor may be registered"
     );
     assert_eq!(contexts.len(), 1, "no other snapshot may be persisted");
     assert_eq!(
-        serde_json::to_value(contexts.get(&context_id).expect("stored snapshot").value())
+        &serde_json::to_value(contexts.get(context_id).expect("stored snapshot").value())
             .expect("snapshot to JSON"),
         stored,
         "the refused restore must not rewrite the stored snapshot"
@@ -7810,35 +7943,30 @@ async fn assert_restore_refuses_committed_t0(
 
 #[tokio::test]
 async fn restore_refuses_an_extension_without_a_creation_timestamp() {
-    assert_restore_refuses_committed_t0(
-        0xA1,
-        CommittedT0::Omitted,
-        RULE9_T0,
-        "creation_timestamp_secs",
-    )
+    assert_restore_refuses_committed_t0(0xA1, CommittedT0::Omitted, RULE9_T0, |reason| {
+        matches!(reason, scp_protocol::context::ScpContextBindingError::DeserializationFailed(msg) if msg.contains("creation_timestamp_secs"))
+    })
     .await;
 }
 
 #[tokio::test]
 async fn restore_refuses_a_committed_creation_timestamp_above_two_to_the_53_minus_one() {
-    assert_restore_refuses_committed_t0(
-        0xA2,
-        CommittedT0::Value(scp_protocol::context::MAX_CREATION_TIMESTAMP_SECS + 1),
-        RULE9_T0,
-        "exceeds 2^53 - 1",
-    )
+    let over = scp_protocol::context::MAX_CREATION_TIMESTAMP_SECS + 1;
+    assert_restore_refuses_committed_t0(0xA2, CommittedT0::Value(over), RULE9_T0, |reason| {
+        *reason
+            == scp_protocol::context::ScpContextBindingError::CreationTimestampOutOfRange {
+                value: over,
+            }
+    })
     .await;
 }
 
 #[tokio::test]
 async fn restore_refuses_a_committed_creation_timestamp_beyond_the_future_bound() {
     let future = RULE9_T0 + scp_protocol::context::CREATION_TIMESTAMP_FUTURE_BOUND_SECS + 1;
-    assert_restore_refuses_committed_t0(
-        0xA3,
-        CommittedT0::Value(future),
-        future,
-        "lies more than 300 s",
-    )
+    assert_restore_refuses_committed_t0(0xA3, CommittedT0::Value(future), future, |reason| {
+        matches!(reason, scp_protocol::context::ScpContextBindingError::CreationTimestampInFuture { value, .. } if *value == future)
+    })
     .await;
 }
 
@@ -7848,9 +7976,96 @@ async fn restore_refuses_a_snapshot_whose_creation_timestamp_differs_from_the_co
         0xA4,
         CommittedT0::Value(RULE9_T0),
         RULE9_T0 + 60,
-        "the snapshot records creation timestamp",
+        |reason| {
+            *reason
+                == scp_protocol::context::ScpContextBindingError::RecordedCreationTimestampMismatch {
+                    recorded: RULE9_T0 + 60,
+                    committed: RULE9_T0,
+                }
+        },
     )
     .await;
+}
+
+/// Restores a rule-9 snapshot of a group that commits a TTL under `policy`
+/// whose governed `ttl` is absent, and asserts the binding check refuses it
+/// with `refusal`.
+async fn assert_restore_refuses_an_absent_governed_ttl(
+    seed: u8,
+    policy: scp_protocol::context::PromotionPolicy,
+    refusal: &scp_protocol::context::ScpContextBindingError,
+) {
+    let (result, sup, contexts, context_id, stored) = rule9_restore_edited(
+        seed,
+        &rule9_params_with(policy),
+        Some(CommittedT0::Value(RULE9_T0)),
+        RULE9_T0,
+        |snapshot| snapshot.governed_params.ttl = None,
+    )
+    .await;
+    assert_restore_refused(result, &sup, &contexts, &context_id, &stored, |reason| {
+        reason == refusal
+    });
+}
+
+/// Rule 10: in a context whose `promotion_policy` is 0, a restore whose
+/// snapshot's governed `ttl` is absent while the group commits `ttl_secs` is
+/// refused with `TtlMismatch`.
+#[tokio::test]
+async fn restore_refuses_an_absent_governed_ttl_under_no_promotion() {
+    assert_restore_refuses_an_absent_governed_ttl(
+        0xA9,
+        scp_protocol::context::PromotionPolicy::NoPromotion,
+        &scp_protocol::context::ScpContextBindingError::TtlMismatch {
+            extension: Some(RULE9_TTL_SECS),
+            params: None,
+        },
+    )
+    .await;
+}
+
+/// Rule 10: in a context whose `promotion_policy` is 1, a member's own
+/// restore of the state a `PromoteContext` leaves (governed `ttl` absent,
+/// scope `Full`) while the group commits `ttl_secs` is accepted: the actor
+/// runs, the context is `Active`, and no TTL deadline is armed. State
+/// received in that condition is refused (`import_refuses_an_absent_governed_
+/// ttl_under_promotable`, `welcome_join_refuses_an_absent_governed_ttl_under_
+/// promotable`).
+#[tokio::test]
+async fn restore_accepts_its_own_promoted_state_under_promotable() {
+    let (result, sup, contexts, context_id, _stored) = rule9_restore_edited(
+        0xAB,
+        &rule9_params_with(scp_protocol::context::PromotionPolicy::Promotable),
+        Some(CommittedT0::Value(RULE9_T0)),
+        RULE9_T0,
+        |snapshot| {
+            snapshot.governed_params.ttl = None;
+            snapshot.governed_params.memory_scope =
+                scp_protocol::context::params::MemoryScope::Full;
+            snapshot.ttl_deadline_secs = None;
+        },
+    )
+    .await;
+    result.expect("the member restores its own promoted context");
+    assert!(
+        sup.lookup_for_test(&context_id).is_some(),
+        "the restored actor is registered"
+    );
+    assert_eq!(
+        sup.read_context_state(&context_id).await,
+        Some(scp_protocol::context::ContextState::Active)
+    );
+    sup.flush_all_contexts().await.expect("flush");
+    let persisted = contexts
+        .get(&context_id)
+        .expect("the restored context stays persisted")
+        .value()
+        .clone();
+    assert_eq!(persisted.governed_params.ttl, None, "the promotion stays");
+    assert_eq!(
+        persisted.ttl_deadline_secs, None,
+        "no deadline is armed for a promoted context"
+    );
 }
 
 /// Counts `restore_event_log` and `init_event_log` calls; every call is a
@@ -8036,8 +8251,13 @@ async fn a_refused_restore_hydrates_no_event_log_and_merges_no_replay_floor() {
         .await
         .expect_err("a T0 mismatch must be refused");
     assert!(
-        matches!(&err, ContextError::PersistenceFailed(reason)
-                if reason.contains("the snapshot records creation timestamp")),
+        matches!(
+            &err,
+            ContextError::ContextBindingRefused {
+                site: "context restore",
+                reason: scp_protocol::context::ScpContextBindingError::RecordedCreationTimestampMismatch { .. },
+            }
+        ),
         "expected the rule-9 refusal, got {err:?}"
     );
     assert_eq!(
@@ -9874,6 +10094,8 @@ async fn respawn_from_coalesce_lagged_snapshot_max_merges_floor() {
             creator_did: DID(String::new()),
             creation_timestamp_secs: 1_700_000_000,
             mode: ctx_params.mode,
+            ttl: ctx_params.ttl,
+            promotion_policy: ctx_params.promotion_policy,
             governance: &ctx_params.governance,
             ceiling_policy: ctx_params.ceiling_policy,
             ceiling: &ctx_ceiling,

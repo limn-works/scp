@@ -18,7 +18,7 @@ use scp_crypto::verify_ed25519_signature;
 use scp_did::{SigningKeyId, decode_multibase_key};
 use scp_identity::resolver::DidResolver;
 use scp_platform::traits::{KeyCustody, KeyHandle};
-use scp_protocol::crypto::canonical::{CanonicalField, canonical_hash};
+use scp_protocol::crypto::canonical::PreimageDigest;
 
 // Re-export pure types from scp-protocol for backward compatibility.
 pub use scp_protocol::identity::scpid::{
@@ -133,32 +133,10 @@ pub async fn scpid_sign(
     challenge: &ScpIdChallenge,
     signed_at_override: Option<u64>,
 ) -> Result<ScpIdResponse, ScpIdError> {
-    // Reject empty DID (consistent with audience validation in scpid_challenge).
-    if did.is_empty() {
-        return Err(ScpIdError::InvalidInput("DID must not be empty".to_owned()));
-    }
-
-    // Reject expired challenges (fail fast). Real wall-clock is used even
-    // when `signed_at_override` is supplied — we never allow the override
-    // to bypass the challenge-expiry check for wall-clock time.
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| ScpIdError::InvalidInput(format!("system clock error: {e}")))?
-        .as_millis();
-    let now_ms = u64::try_from(now_ms)
-        .map_err(|_| ScpIdError::InvalidInput("system clock overflow".to_owned()))?;
-
-    if now_ms > challenge.expires_at {
-        return Err(ScpIdError::ChallengeExpired);
-    }
-
-    // Validate protocol.
-    if challenge.protocol != SCPID_PROTOCOL_VERSION {
-        return Err(ScpIdError::InvalidInput(format!(
-            "unsupported protocol: {}, expected {SCPID_PROTOCOL_VERSION}",
-            challenge.protocol
-        )));
-    }
+    // Real wall-clock is used even when `signed_at_override` is supplied —
+    // we never allow the override to bypass the challenge-expiry check for
+    // wall-clock time.
+    let now_ms = scpid_signing_time(did, challenge)?;
 
     // Resolve `signed_at`: use the override if supplied, otherwise the
     // current wall-clock time. The override must still fall within the
@@ -203,21 +181,17 @@ pub async fn scpid_sign(
     //       || BE32(len(audience))       || audience
     //       || signed_at as u64 BE
     //   )
-    let hash = canonical_hash(
-        SCPID_DOMAIN_SEPARATOR,
-        &[
-            CanonicalField::VarBytes(did.as_bytes()),
-            CanonicalField::VarBytes(signing_key_id.as_fragment().as_bytes()),
-            CanonicalField::Fixed32(&challenge.nonce),
-            CanonicalField::VarBytes(challenge.audience.as_bytes()),
-            CanonicalField::U64(signed_at),
-        ],
-    )
-    .map_err(|e| ScpIdError::SigningFailed(format!("canonical hash failed: {e}")))?;
+    let hash = scpid_response_digest(
+        did,
+        signing_key_id,
+        &challenge.nonce,
+        &challenge.audience,
+        signed_at,
+    )?;
 
     // Sign via KeyCustody.
     let signature = custody
-        .sign(signing_key, &hash)
+        .sign(signing_key, hash.as_bytes())
         .await
         .map_err(|e| ScpIdError::SigningFailed(e.to_string()))?;
 
@@ -278,46 +252,7 @@ pub async fn scpid_verify(
     response: &ScpIdResponse,
     challenge: &ScpIdChallenge,
 ) -> Result<ScpIdAuthentication, ScpIdError> {
-    // Step 0: Validate protocol version.
-    if response.protocol != SCPID_PROTOCOL_VERSION {
-        return Err(ScpIdError::InvalidInput(format!(
-            "unsupported protocol: {}, expected {SCPID_PROTOCOL_VERSION}",
-            response.protocol
-        )));
-    }
-
-    // Step 2: Constant-time nonce comparison (replay prevention).
-    if !bool::from(response.nonce.ct_eq(&challenge.nonce)) {
-        return Err(ScpIdError::ChallengeExpired);
-    }
-
-    // Step 3: Constant-time audience comparison (defense in depth).
-    if !bool::from(
-        response
-            .audience
-            .as_bytes()
-            .ct_eq(challenge.audience.as_bytes()),
-    ) {
-        return Err(ScpIdError::AudienceMismatch);
-    }
-
-    // Step 4: Timestamp window validation.
-    //   - signed_at must be within [issued_at, expires_at]
-    //   - current time must be <= expires_at
-    if response.signed_at < challenge.issued_at || response.signed_at > challenge.expires_at {
-        return Err(ScpIdError::TimestampInvalid);
-    }
-
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| ScpIdError::InvalidInput(format!("system clock error: {e}")))?
-        .as_millis();
-    let now_ms = u64::try_from(now_ms)
-        .map_err(|_| ScpIdError::InvalidInput("system clock overflow".to_owned()))?;
-
-    if now_ms > challenge.expires_at {
-        return Err(ScpIdError::TimestampInvalid);
-    }
+    check_response_binding(response, challenge)?;
 
     // Step 5: Resolve the DID document.
     let did_result = resolver
@@ -327,9 +262,14 @@ pub async fn scpid_verify(
         .ok_or_else(|| {
             ScpIdError::DidResolutionFailed(format!("DID not found: {}", response.did))
         })?;
+    verify_resolved_document(&did_result.document, response)
+}
 
-    let doc = &did_result.document;
-
+/// Steps 6 to 11 of [`scpid_verify`] over the resolved document.
+fn verify_resolved_document(
+    doc: &scp_did::DidDocument,
+    response: &ScpIdResponse,
+) -> Result<ScpIdAuthentication, ScpIdError> {
     // Step 6: Extract public key from verification methods.
     // The fragment in `signing_key_id` includes the `#` prefix (e.g., "#active").
     // DID document verification method IDs are full URIs: "did:dht:z...#active".
@@ -360,20 +300,16 @@ pub async fn scpid_verify(
     }
 
     // Step 9: Reconstruct the canonical hash (same construction as scpid_sign).
-    let hash = canonical_hash(
-        SCPID_DOMAIN_SEPARATOR,
-        &[
-            CanonicalField::VarBytes(response.did.as_bytes()),
-            CanonicalField::VarBytes(response.signing_key_id.as_fragment().as_bytes()),
-            CanonicalField::Fixed32(&response.nonce),
-            CanonicalField::VarBytes(response.audience.as_bytes()),
-            CanonicalField::U64(response.signed_at),
-        ],
-    )
-    .map_err(|e| ScpIdError::SigningFailed(format!("canonical hash failed: {e}")))?;
+    let hash = scpid_response_digest(
+        &response.did,
+        response.signing_key_id,
+        &response.nonce,
+        &response.audience,
+        response.signed_at,
+    )?;
 
     // Step 10: Verify Ed25519 signature (strict mode — rejects small-order points).
-    verify_ed25519_signature(&public_key_bytes, &hash, &response.signature)
+    verify_ed25519_signature(&public_key_bytes, hash.as_bytes(), &response.signature)
         .map_err(|_| ScpIdError::SignatureInvalid)?;
 
     // Step 11: All checks pass — return authenticated identity.
@@ -382,6 +318,120 @@ pub async fn scpid_verify(
         signing_key_id: response.signing_key_id,
         signed_at: response.signed_at,
     })
+}
+
+/// The current time in milliseconds, after the checks a signer runs on the
+/// challenge it answers (§3.11.3): `did` is not empty, the challenge has not
+/// expired, and it names [`SCPID_PROTOCOL_VERSION`].
+///
+/// # Errors
+///
+/// [`ScpIdError::InvalidInput`] for an empty `did`, an unsupported protocol
+/// or a clock before the epoch; [`ScpIdError::ChallengeExpired`] for an
+/// expired challenge.
+pub fn scpid_signing_time(did: &str, challenge: &ScpIdChallenge) -> Result<u64, ScpIdError> {
+    // Reject empty DID (consistent with audience validation in scpid_challenge).
+    if did.is_empty() {
+        return Err(ScpIdError::InvalidInput("DID must not be empty".to_owned()));
+    }
+    let now_ms = now_ms()?;
+    if now_ms > challenge.expires_at {
+        return Err(ScpIdError::ChallengeExpired);
+    }
+    if challenge.protocol != SCPID_PROTOCOL_VERSION {
+        return Err(ScpIdError::InvalidInput(format!(
+            "unsupported protocol: {}, expected {SCPID_PROTOCOL_VERSION}",
+            challenge.protocol
+        )));
+    }
+    Ok(now_ms)
+}
+
+fn now_ms() -> Result<u64, ScpIdError> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| ScpIdError::InvalidInput(format!("system clock error: {e}")))?
+        .as_millis();
+    u64::try_from(now_ms).map_err(|_| ScpIdError::InvalidInput("system clock overflow".to_owned()))
+}
+
+/// The `"SCP-DID-AUTH-V1:"` preimage digest of a response (§3.11.3), the
+/// one function every signer and verifier of a response builds it with:
+///
+/// ```text
+/// SHA-256("SCP-DID-AUTH-V1:" || BE32(len(did)) || did
+///     || BE32(len(signing_key_id)) || signing_key_id || nonce (32)
+///     || BE32(len(audience)) || audience || BE64(signed_at))
+/// ```
+///
+/// # Errors
+///
+/// [`ScpIdError::SigningFailed`] when a field exceeds the canonical length
+/// bound.
+pub fn scpid_response_digest(
+    did: &str,
+    signing_key_id: SigningKeyId,
+    nonce: &[u8; 32],
+    audience: &str,
+    signed_at: u64,
+) -> Result<PreimageDigest, ScpIdError> {
+    scp_protocol::crypto::family_digests::scpid_response_digest(
+        &scp_protocol::crypto::family_digests::ScpIdResponseFields {
+            did,
+            signing_key_id,
+            nonce,
+            audience,
+            signed_at,
+        },
+    )
+    .map_err(|e| ScpIdError::SigningFailed(format!("canonical hash failed: {e}")))
+}
+
+/// Steps 0 to 4 of [`scpid_verify`]: the protocol, the constant-time nonce
+/// and audience matches, and the timestamp window.
+///
+/// # Errors
+///
+/// [`ScpIdError::InvalidInput`], [`ScpIdError::ChallengeExpired`],
+/// [`ScpIdError::AudienceMismatch`] or [`ScpIdError::TimestampInvalid`].
+pub(crate) fn check_response_binding(
+    response: &ScpIdResponse,
+    challenge: &ScpIdChallenge,
+) -> Result<(), ScpIdError> {
+    // Step 0: Validate protocol version.
+    if response.protocol != SCPID_PROTOCOL_VERSION {
+        return Err(ScpIdError::InvalidInput(format!(
+            "unsupported protocol: {}, expected {SCPID_PROTOCOL_VERSION}",
+            response.protocol
+        )));
+    }
+
+    // Step 2: Constant-time nonce comparison (replay prevention).
+    if !bool::from(response.nonce.ct_eq(&challenge.nonce)) {
+        return Err(ScpIdError::ChallengeExpired);
+    }
+
+    // Step 3: Constant-time audience comparison (defense in depth).
+    if !bool::from(
+        response
+            .audience
+            .as_bytes()
+            .ct_eq(challenge.audience.as_bytes()),
+    ) {
+        return Err(ScpIdError::AudienceMismatch);
+    }
+
+    // Step 4: Timestamp window validation.
+    //   - signed_at must be within [issued_at, expires_at]
+    //   - current time must be <= expires_at
+    if response.signed_at < challenge.issued_at || response.signed_at > challenge.expires_at {
+        return Err(ScpIdError::TimestampInvalid);
+    }
+
+    if now_ms()? > challenge.expires_at {
+        return Err(ScpIdError::TimestampInvalid);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

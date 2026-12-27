@@ -31,6 +31,10 @@ pub mod store;
 pub mod sync;
 pub mod trust;
 
+#[cfg(test)]
+#[path = "tests/custody_signer.rs"]
+mod test_signer;
+
 // Re-export the MLS module's primary types at the crate level for convenience.
 pub use crypto::mls;
 

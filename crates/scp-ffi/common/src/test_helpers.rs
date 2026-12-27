@@ -32,6 +32,7 @@ pub fn approved_proposal(
             vote: VoteType::Approve,
             timestamp: 1000,
             signature: vec![0u8; 64],
+            rule: scp_protocol::context::governance::VoteRule::Ed25519,
         }],
         rejections: Vec::new(),
         created_at_epoch: None,

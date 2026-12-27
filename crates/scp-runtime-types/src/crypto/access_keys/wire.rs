@@ -27,6 +27,7 @@ use scp_platform::traits::{KeyCustody, KeyHandle, KeyType};
 use scp_did::{DID, SigningKeyId};
 use scp_protocol::context::governance::KeyResolver;
 use scp_protocol::crypto::access_keys::{AccessKey, AccessKeyError};
+use scp_protocol::crypto::canonical::PreimageDigest;
 use scp_protocol::crypto::hpke::p256::{self as hpke, P256Point};
 
 // ---------------------------------------------------------------------------
@@ -190,7 +191,7 @@ pub async fn request_access_key(
     )?;
 
     let signature = key_custody
-        .sign(signing_key, &hash)
+        .sign(signing_key, hash.as_bytes())
         .await
         .map_err(|e| AccessKeyError::Custody(e.into()))?;
 
@@ -234,7 +235,7 @@ pub fn verify_access_key_request(
         &request.wrapping_pubkey,
         &request.nonce,
     )?;
-    verify_ed25519_signature(requester_public_key, &hash, &request.signature)
+    verify_ed25519_signature(requester_public_key, hash.as_bytes(), &request.signature)
 }
 
 /// Validates that an [`AccessKeyRequest`] timestamp is within the
@@ -534,26 +535,25 @@ fn build_hpke_aad(context_id: &str, member_did: &str, epoch: u64) -> Vec<u8> {
 /// `wrapping_pubkey` (65 bytes, a validated DHKEM(P-256) point) and the nonce
 /// (`ACCESS_KEY_NONCE_SIZE` = 16 bytes) are fixed-width and carry no length
 /// prefix; their types make that width a compile-time fact.
-fn compute_request_hash(
+///
+/// The Ed25519 path and the P-256 path of `wire_p256` both sign and verify
+/// this one digest.
+pub(crate) fn compute_request_hash(
     context_id: &str,
     requester_did: &str,
     timestamp: u64,
     wrapping_pubkey: &P256Point,
     nonce: &[u8; ACCESS_KEY_NONCE_SIZE],
-) -> Result<Vec<u8>, AccessKeyError> {
-    use scp_protocol::crypto::canonical::{CanonicalField, canonical_hash};
+) -> Result<PreimageDigest, AccessKeyError> {
+    use scp_protocol::crypto::family_digests::{AccessKeyRequestFields, access_key_request_digest};
 
-    canonical_hash(
-        "SCP-ACCESS-KEY-REQUEST-V1:",
-        &[
-            CanonicalField::VarBytes(context_id.as_bytes()),
-            CanonicalField::VarBytes(requester_did.as_bytes()),
-            CanonicalField::U64(timestamp),
-            CanonicalField::RawBytes(wrapping_pubkey.as_bytes()),
-            CanonicalField::RawBytes(nonce),
-        ],
-    )
-    .map(|h| h.to_vec())
+    access_key_request_digest(&AccessKeyRequestFields {
+        context_id,
+        requester_did,
+        timestamp,
+        wrapping_pubkey,
+        nonce,
+    })
     .map_err(|e| AccessKeyError::VerificationFailed(format!("canonical hash failed: {e}")))
 }
 
@@ -641,7 +641,7 @@ mod tests {
             wrapping_pubkey,
             nonce,
             timestamp,
-            signature: signer.sign(&hash).to_bytes().to_vec(),
+            signature: signer.sign(hash.as_bytes()).to_bytes().to_vec(),
         }
     }
 
@@ -1358,7 +1358,7 @@ mod tests {
             &nonce,
         )
         .unwrap();
-        let sig = signing_key.sign(&hash);
+        let sig = signing_key.sign(hash.as_bytes());
 
         let request = AccessKeyRequest {
             requester_did: "did:dht:bob".to_owned(),
@@ -1448,7 +1448,7 @@ mod tests {
             &nonce,
         )
         .unwrap();
-        let sig = signing_key.sign(&hash);
+        let sig = signing_key.sign(hash.as_bytes());
 
         let request = AccessKeyRequest {
             requester_did: "did:dht:bob".to_owned(),
@@ -1531,7 +1531,11 @@ mod tests {
             &nonce,
         )
         .unwrap();
-        assert_eq!(actual, expected, "§9.5.2 AccessKeyRequest preimage drift");
+        assert_eq!(
+            actual.as_bytes().to_vec(),
+            expected,
+            "§9.5.2 AccessKeyRequest preimage drift"
+        );
     }
 
     /// A request built by `request_access_key` (custody-held `HpkeP256`

@@ -197,6 +197,11 @@ impl ChainView for RetainedChain {
     fn first_non_current_after(&self, key: &[u8; 33], after: u64) -> Option<u64> {
         self.chain.first_drop_after(key, after)
     }
+
+    fn drops_at(&self, digest: &[u8; 32], key: &[u8; 33]) -> bool {
+        self.sequence_of(digest)
+            .is_ok_and(|position| self.chain.drops_at(key, position))
+    }
 }
 
 /// Why [`RetainedLog::admit`] held nothing. The log is then unchanged.

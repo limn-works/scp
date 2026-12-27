@@ -1201,12 +1201,21 @@ pub(crate) async fn create_context(
             // key-event identities, so the founding holds no position.
             // Stub — see SCP-406
             let key_positions = scp_protocol::context::key_positions::KeyPositions::default();
+            // The extension commits `ttl_secs` and `promotion_policy`, the
+            // genesis `ttl` and promotion policy `c` holds (spec §5.13.3 "TTL
+            // and promotion policy"), through `ScpContextExtension::ttl_secs_of`
+            // and `promotion_policy_code`. `c` refuses a fractional `ttl` and
+            // one above 2^53 − 1 first, so no extension commits either. The
+            // running context writes them at founding instead (RCTX-017).
+            // Stub — see RCTX-043
             let context_extension =
                 ScpContextExtension::for_root(scp_protocol::context::ScpContextGenesis {
                     context_id,
                     creator_did: scp_did::DID::from(creator_did.to_owned()),
                     creation_timestamp_secs,
                     mode: params.mode,
+                    ttl: params.ttl,
+                    promotion_policy: params.promotion_policy,
                     governance: &params.governance,
                     ceiling_policy: params.ceiling_policy,
                     ceiling: &CapabilityCeiling::new(params.ceiling.clone()),
@@ -1696,6 +1705,19 @@ mod tests {
         crate::context::providers::MerkleEventLogProvider,
         [u8; 32],
     ) {
+        create_with(seed, ceilinged_params(), creation_ts).await
+    }
+
+    /// [`create_at`] with `params`.
+    async fn create_with(
+        seed: u8,
+        params: ContextParams,
+        creation_ts: u64,
+    ) -> (
+        Result<Option<crate::crypto::mls::provider::OwnedMlsCryptoState>, ContextCreationError>,
+        crate::context::providers::MerkleEventLogProvider,
+        [u8; 32],
+    ) {
         let id = hex::encode([seed; 32]);
         let id_bytes = context_id_bytes(&id);
         let crypto = NodeMlsFactory::new(
@@ -1705,7 +1727,7 @@ mod tests {
         let provider = crate::context::providers::MerkleEventLogProvider::new();
         let result = create_context(
             id,
-            ceilinged_params(),
+            params,
             &crypto,
             &TestTransport,
             &provider,
@@ -1720,6 +1742,95 @@ mod tests {
         .await
         .map(|(_, owned)| owned);
         (result, provider, id_bytes)
+    }
+
+    /// Spec §5.13.3 "TTL and promotion policy" and "Context mode": the
+    /// creator's `0xFF02` extension commits the `ttl` in whole seconds, or
+    /// null, the promotion policy as 1 or 0, and `context_mode` 0 for an
+    /// encrypted context. The shipped committer's Commit that moves
+    /// `key_positions_hash` keeps both (`scp-mls`
+    /// `a_key_position_commit_keeps_ttl_secs_and_promotion_policy`).
+    #[tokio::test]
+    async fn created_context_commits_ttl_and_promotion() {
+        use scp_protocol::context::PromotionPolicy;
+        let cases = [
+            (
+                0x3e,
+                Some(std::time::Duration::from_secs(3600)),
+                PromotionPolicy::Promotable,
+                "\"ttl_secs\":3600",
+                "\"promotion_policy\":1",
+            ),
+            (
+                0x3f,
+                None,
+                PromotionPolicy::NoPromotion,
+                "\"ttl_secs\":null",
+                "\"promotion_policy\":0",
+            ),
+        ];
+        for (seed, ttl, promotion_policy, ttl_member, policy_member) in cases {
+            let params = ContextParams {
+                ttl,
+                promotion_policy,
+                ..ceilinged_params()
+            };
+            let (result, _provider, _id_bytes) = create_with(seed, params, 1_700_000_123).await;
+            let owned = result
+                .expect("create_context succeeds")
+                .expect("an encrypted context births an MLS group");
+            let committed = owned
+                .mls_group
+                .group_context_extension()
+                .expect("the extension reads")
+                .expect("the group carries the 0xFF02 extension");
+            let json = String::from_utf8(committed.to_canonical_bytes().expect("JCS"))
+                .expect("JCS is UTF-8");
+            assert!(json.contains(ttl_member), "{json}");
+            assert!(json.contains(policy_member), "{json}");
+            assert!(json.contains("\"context_mode\":0"), "{json}");
+        }
+    }
+
+    /// Spec §5.13.3 "TTL and promotion policy" and "Serialization": creation
+    /// refuses a `ttl` of 3,600.5 s and one above 2^53 − 1 s with a typed
+    /// error, before it writes any event log.
+    #[tokio::test]
+    async fn creation_rejects_fractional_ttl_and_ttl_above_2_pow_53_minus_1() {
+        use scp_protocol::context::ContextParamsWireError;
+        let over = std::time::Duration::from_secs(scp_protocol::context::MAX_TTL_SECS + 1);
+        let cases = [
+            (0x40, std::time::Duration::from_millis(3_600_500)),
+            (0x41, over),
+        ];
+        for (seed, ttl) in cases {
+            let params = ContextParams {
+                ttl: Some(ttl),
+                ..ceilinged_params()
+            };
+            let (result, provider, id_bytes) = create_with(seed, params, 1_700_000_123).await;
+            let Err(ContextCreationError::StateTransition(ContextError::GenesisParamsRefused(
+                refused,
+            ))) = result
+            else {
+                panic!("expected a GenesisParamsRefused refusal for {ttl:?}");
+            };
+            assert!(
+                matches!(
+                    refused,
+                    ContextParamsWireError::InvalidMember { name: "ttl", .. }
+                        | ContextParamsWireError::IntegerOutOfRange
+                ),
+                "{refused:?}"
+            );
+            assert!(
+                provider
+                    .event_log_entries(&id_bytes)
+                    .expect("entries readable")
+                    .is_none(),
+                "a refused creation leaves no event log"
+            );
+        }
     }
 
     /// Spec 05 §5.13.3 "Creation timestamp": the creator's `0xFF02` extension

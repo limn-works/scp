@@ -1101,3 +1101,72 @@ pub(crate) mod lower_hex_32 {
         }
     }
 }
+
+/// An `Option<[u8; 32]>` as JSON `null`, or as a string of 64 lowercase
+/// hexadecimal characters.
+///
+/// Decoding reads `null` as `None` and refuses every other value that is
+/// not that string (`05-contexts.md` §5.13.3, "Serialization": "an absent
+/// `Option` member as `null`"). Public like `identifier_text_list_option`,
+/// the other `Option` form here, because serde hands it `&Option<_>`.
+pub mod option_lower_hex_32 {
+    use std::fmt;
+
+    use serde::de::{self, Visitor};
+    use serde::{Deserializer, Serializer};
+
+    /// Writes `null` for `None`, or the 64 lowercase hexadecimal characters
+    /// of the bytes.
+    ///
+    /// # Errors
+    ///
+    /// The serializer's error.
+    pub fn serialize<S>(bytes: &Option<[u8; 32]>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match bytes {
+            Some(bytes) => super::lower_hex_32::serialize(bytes, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    /// Reads `null` as `None`, or 64 lowercase hexadecimal characters into
+    /// 32 bytes.
+    ///
+    /// # Errors
+    ///
+    /// A value that is neither `null` nor a string of exactly 64 characters
+    /// of `0-9a-f`.
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<[u8; 32]>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_option(OptionLowerHex32)
+    }
+
+    struct OptionLowerHex32;
+
+    impl<'de> Visitor<'de> for OptionLowerHex32 {
+        type Value = Option<[u8; 32]>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("null or a string of 64 lowercase hexadecimal characters")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Self::Value, D::Error> {
+            super::lower_hex_32::deserialize(deserializer).map(Some)
+        }
+    }
+}
