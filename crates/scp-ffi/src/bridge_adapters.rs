@@ -4,8 +4,7 @@
 //! `crate::bridge_adapters` continue to work.
 
 pub use scp_ffi_common::{
-    BridgeDidResolver, BridgeNonceTracker, BridgeProofResolver, BridgeRevocationAuthorizer,
-    BridgeRevocationChecker, BridgeRevocationDistributor, BridgeRevocationEventLogger,
+    BridgeDidResolver, BridgeNonceTracker, BridgeProofResolver, BridgeRevocationChecker,
     DidRotatedEvent, DispatchDidResolver, IdentityBackedDidResolver, OutletGrantNonceTracker,
     ResolutionError,
 };

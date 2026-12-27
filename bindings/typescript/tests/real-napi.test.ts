@@ -572,7 +572,12 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
   // ---------------------------------------------------------------------------
 
   describe("Outlets (real NAPI)", () => {
-    test("registers an outlet and returns an outlet ID", async () => {
+    // No bridge builds the outlet Commit yet (SCP-342), so a registration
+    // that passes every check refuses with SCP-OUTLET-6036 and installs
+    // nothing. Invocation and verification of an installed outlet stay
+    // covered by the Rust bridge tests, which install through a test-only
+    // registration.
+    test("outletRegister refuses with SCP-OUTLET-6036", async () => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
@@ -580,34 +585,46 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
           governance: { model: "single_admin" },
           epochRetention: 8,
           outletRegistrationPolicy: { rules: [] },
-          ceiling: ["outlet:register"],
+          ceiling: ["outlet:register", "outlet:call:*"],
         }),
       );
-      const outletId = await napi.outletRegister(ctx, {
-        name: "echo",
-        description: "Echoes input",
-        kind: "Action",
-        readsContext: new Set(),
-        declaredCapabilities: [],
-        messageCatalog: [],
-        implementationHash: new Uint8Array(32).fill(0xab),
-        inputSchema: {
-          type: "object",
-          properties: { input: { type: "string" }, mode: { type: "string" } },
-          required: ["input", "mode"],
-        },
-        outputSchema: {
-          type: "object",
-          properties: { result: { type: "string" }, status: { type: "string" } },
-          required: ["result", "status"],
-        },
-        operator: identity.did,
-      });
-      expect(typeof outletId).toBe("string");
-      expect(outletId.length).toBeGreaterThan(0);
+      await expect(
+        napi.outletRegister(ctx, {
+          name: "echo",
+          description: "Echoes input",
+          kind: "Action",
+          readsContext: new Set(),
+          declaredCapabilities: [],
+          messageCatalog: [],
+          implementationHash: new Uint8Array(32).fill(0xab),
+          inputSchema: {
+            type: "object",
+            properties: { input: { type: "string" }, mode: { type: "string" } },
+            required: ["input", "mode"],
+          },
+          outputSchema: {
+            type: "object",
+            properties: { result: { type: "string" }, status: { type: "string" } },
+            required: ["result", "status"],
+          },
+          operator: identity.did,
+        }),
+      ).rejects.toThrow(/SCP-OUTLET-6036/);
+      // Invocation looks the outlet up before it reads the token, so a
+      // JWT-shaped placeholder reaches the not-registered refusal.
+      await expect(
+        napi.outletInvoke(
+          ctx,
+          "outlet-echo",
+          JSON.stringify({ input: "x", mode: "y" }),
+          identity.did,
+          "aaa.bbb.ccc",
+        ),
+      ).rejects.toThrow(/not registered/);
+      await expect(napi.outletVerify(ctx, "outlet-echo")).rejects.toThrow(/SCP-OUTLET-6002/);
     });
 
-    test("registers an outlet with read areas, a capability and a two-entry catalog", async () => {
+    test("a definition with read areas, a capability and a two-entry catalog passes validation and refuses with SCP-OUTLET-6036", async () => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
@@ -619,73 +636,32 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         }),
       );
       // The bridge refuses a definition missing any signed term, and refuses an
-      // unknown read-area name, so the registration succeeds only when the SDK
-      // carries every term in the bridge's form.
-      const outletId = await napi.outletRegister(ctx, {
-        name: "summarizer",
-        description: "Summarizes recent messages",
-        kind: "Query",
-        readsContext: new Set(["membership", "messages"]),
-        declaredCapabilities: ["messages:read"],
-        messageCatalog: [
-          { key: "summary.ready", template: "The summary is ready." },
-          { key: "summary.empty", template: "No message matched." },
-        ],
-        implementationHash: new Uint8Array(32).fill(0xcd),
-        inputSchema: {
-          type: "object",
-          properties: { query: { type: "string" }, limit: { type: "integer" } },
-        },
-        outputSchema: { type: "object", properties: { summary: { type: "string" } } },
-        operator: identity.did,
-      });
-      expect(outletId).toBe("outlet-summarizer");
-    });
-
-    test("invokes a registered outlet", async () => {
-      const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(
-        admin,
-        JSON.stringify({
-          governance: { model: "single_admin" },
-          epochRetention: 8,
-          outletRegistrationPolicy: { rules: [] },
-          ceiling: ["outlet:register", "outlet:call:*"],
+      // unknown read-area name, with a validation code before its
+      // SCP-OUTLET-6036 refusal, so the refusal code shows the SDK carried
+      // every term in the bridge's form.
+      await expect(
+        napi.outletRegister(ctx, {
+          name: "summarizer",
+          description: "Summarizes recent messages",
+          kind: "Query",
+          readsContext: new Set(["membership", "messages"]),
+          declaredCapabilities: ["messages:read"],
+          messageCatalog: [
+            { key: "summary.ready", template: "The summary is ready." },
+            { key: "summary.empty", template: "No message matched." },
+          ],
+          implementationHash: new Uint8Array(32).fill(0xcd),
+          inputSchema: {
+            type: "object",
+            properties: { query: { type: "string" }, limit: { type: "integer" } },
+          },
+          outputSchema: { type: "object", properties: { summary: { type: "string" } } },
+          operator: identity.did,
         }),
-      );
-      // Join member to context so they have role-based capabilities.
-      await napi.contextJoin(ctx, member.did);
-      const outletId = await napi.outletRegister(ctx, {
-        name: "test-outlet",
-        description: "A test outlet",
-        kind: "Action",
-        readsContext: new Set(),
-        declaredCapabilities: [],
-        messageCatalog: [],
-        implementationHash: new Uint8Array(32).fill(0xab),
-        inputSchema: {
-          type: "object",
-          properties: { x: { type: "number" }, y: { type: "number" } },
-        },
-        outputSchema: { type: "object" },
-        operator: admin.did,
-      });
-      // Mint UCAN for the member (cross-delegation, not self).
-      const ucan = await napi.ucanMint(ctx, member.did, ["outlet:call:*"]);
-      const resultJson = await napi.outletInvoke(
-        ctx,
-        outletId,
-        JSON.stringify({ x: 42, y: 7 }),
-        member.did,
-        ucan.encoded,
-      );
-      expect(typeof resultJson).toBe("string");
-      const parsed = JSON.parse(resultJson);
-      expect(parsed).toBeTruthy();
+      ).rejects.toThrow(/SCP-OUTLET-6036/);
     });
 
-    test("registers an outlet whose cost.amount exceeds 2^53 (bigint boundary, ADR-060)", async () => {
+    test("an outlet whose cost.amount exceeds 2^53 crosses the boundary and refuses with SCP-OUTLET-6036 (bigint boundary, ADR-060)", async () => {
       const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
         identity,
@@ -699,8 +675,11 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       // 2^53 + 1 — the first integer a JS `number` cannot hold exactly — and
       // u64::MAX. Both cross the FFI boundary as a JS `bigint`; a `number`-typed
       // cost field would have narrowed and either lost precision or thrown.
+      // The bridge converts the cost before its SCP-OUTLET-6036 refusal
+      // (SCP-342), so a narrowed or refused amount would surface as a
+      // validation code instead.
       for (const amount of [9_007_199_254_740_993n, 18_446_744_073_709_551_615n]) {
-        const outletId = await napi.outletRegister(ctx, {
+        const registration = napi.outletRegister(ctx, {
           name: `priced-outlet-${amount}`,
           description: "A outlet with a large per-invocation cost",
           kind: "Action",
@@ -725,8 +704,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
             payee: identity.did,
           },
         });
-        expect(typeof outletId).toBe("string");
-        expect(outletId.length).toBeGreaterThan(0);
+        await expect(registration).rejects.toThrow(/SCP-OUTLET-6036/);
       }
     });
 
@@ -764,42 +742,6 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
           cost: { amount: -1n, currency: "SAT", payee: identity.did },
         }),
       ).rejects.toThrow(/SCP-VALID-7001/);
-    });
-
-    test("verifies an outlet and returns a verification result", async () => {
-      const identity = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(
-        identity,
-        JSON.stringify({
-          governance: { model: "single_admin" },
-          epochRetention: 8,
-          outletRegistrationPolicy: { rules: [] },
-          ceiling: ["outlet:register"],
-        }),
-      );
-      const outletId = await napi.outletRegister(ctx, {
-        name: "verify-me",
-        description: "Outlet for verification",
-        kind: "Action",
-        readsContext: new Set(),
-        declaredCapabilities: [],
-        messageCatalog: [],
-        implementationHash: new Uint8Array(32).fill(0xab),
-        inputSchema: {
-          type: "object",
-          properties: { query: { type: "string" }, limit: { type: "number" } },
-          required: ["query", "limit"],
-        },
-        outputSchema: {
-          type: "object",
-          properties: { data: { type: "string" }, count: { type: "number" } },
-          required: ["data", "count"],
-        },
-        operator: identity.did,
-      });
-      const result = await napi.outletVerify(ctx, outletId);
-      expect(typeof result.passed).toBe("boolean");
-      expect(Array.isArray(result.failures)).toBe(true);
     });
   });
 
@@ -1152,7 +1094,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       await napi.ucanValidate(ctx, token.encoded, fullUri, member.did);
     });
 
-    test("revokes a token", async () => {
+    test("ucanRevoke refuses with SCP-PERM-3031", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
@@ -1166,8 +1108,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       );
 
       const token = await napi.ucanMint(ctx, member.did, ["messages:read"]);
-      // Revocation by the context creator should not throw.
-      await napi.ucanRevoke(ctx, token.encoded, admin.did);
+      // No revocation Commit can be built until SCP-055, so even the context
+      // creator's revocation is refused.
+      await expect(napi.ucanRevoke(ctx, token.encoded, admin.did)).rejects.toThrow(/SCP-PERM-3031/);
     });
 
     // C3c (ADR-059, §7.2.4): structured read-only diagnostic.
@@ -2398,82 +2341,14 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       await napi.ucanValidate(ctx, readToken.encoded, readCap, member.did);
       await napi.ucanValidate(ctx, writeToken.encoded, writeCap, member.did);
 
-      // Revoke the read token (revoker is the admin/context creator).
-      await napi.ucanRevoke(ctx, readToken.encoded, admin.did);
-
-      // Verify the revoked token is rejected.
-      await expect(
-        napi.ucanValidate(ctx, readToken.encoded, readCap, member.did),
-      ).rejects.toThrow();
-
-      // Mint a fresh write token to verify non-revoked capabilities still work.
-      // The original writeToken's nonce was already consumed at line 927, so
-      // re-validating it would fail on nonce replay (ADR-016 step 9) before
-      // the revocation check is reached.
-      const freshWriteToken = await napi.ucanMint(ctx, member.did, ["messages:write"]);
-      const freshWriteCap = freshWriteToken.capabilities[0] as string;
-      await napi.ucanValidate(ctx, freshWriteToken.encoded, freshWriteCap, member.did);
-    });
-  });
-
-  // ---------------------------------------------------------------------------
-  // 14. E2E: Outlets register + invoke + verify
-  // ---------------------------------------------------------------------------
-
-  describe("E2E outlet lifecycle (real NAPI)", () => {
-    test("register -> invoke -> verify", async () => {
-      const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
-      const ctx = await napi.contextCreate(
-        admin,
-        JSON.stringify({
-          governance: { model: "single_admin" },
-          epochRetention: 8,
-          outletRegistrationPolicy: { rules: [] },
-          ceiling: ["outlet:register", "outlet:call:*"],
-        }),
+      // The revoke refuses with SCP-PERM-3031 until SCP-055 builds the
+      // revocation Commit, and revokes nothing: a fresh read token, which
+      // no earlier validation consumed, still validates after it.
+      const freshReadToken = await napi.ucanMint(ctx, member.did, ["messages:read"]);
+      await expect(napi.ucanRevoke(ctx, freshReadToken.encoded, admin.did)).rejects.toThrow(
+        /SCP-PERM-3031/,
       );
-      // Join member so they have role-based capabilities.
-      await napi.contextJoin(ctx, member.did);
-
-      // Register.
-      const outletId = await napi.outletRegister(ctx, {
-        name: "e2e-outlet",
-        description: "End-to-end test outlet",
-        kind: "Action",
-        readsContext: new Set(),
-        declaredCapabilities: [],
-        messageCatalog: [],
-        implementationHash: new Uint8Array(32).fill(0xab),
-        inputSchema: {
-          type: "object",
-          properties: { value: { type: "number" }, mode: { type: "string" } },
-        },
-        outputSchema: {
-          type: "object",
-          properties: { doubled: { type: "number" }, ok: { type: "boolean" } },
-        },
-        operator: admin.did,
-      });
-      expect(outletId).toBeTruthy();
-
-      // Invoke (mint for member, cross-delegation).
-      const ucan = await napi.ucanMint(ctx, member.did, ["outlet:call:*"]);
-      const resultJson = await napi.outletInvoke(
-        ctx,
-        outletId,
-        JSON.stringify({ value: 21 }),
-        member.did,
-        ucan.encoded,
-      );
-      expect(typeof resultJson).toBe("string");
-      const result = JSON.parse(resultJson);
-      expect(result).toBeTruthy();
-
-      // Verify.
-      const verification = await napi.outletVerify(ctx, outletId);
-      expect(typeof verification.passed).toBe("boolean");
-      expect(Array.isArray(verification.failures)).toBe(true);
+      await napi.ucanValidate(ctx, freshReadToken.encoded, readCap, member.did);
     });
   });
 
@@ -3383,9 +3258,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     }
 
     // Creates a target (executing) context B owned by `ownerDid`. B's ceiling
-    // carries `governance:propose` + `outlet:register` so the saga outlet can be
-    // registered into B's ACTOR governance state (the saga's Prepare-B reads
-    // the outlet from there).
+    // carries `governance:propose` + `outlet:register`, so a `RegisterOutlet`
+    // proposal passes every check before the runtime's SCP-OUTLET-6036 refusal
+    // (the saga's Prepare-B reads B's registered outlets).
     async function createTargetContext(owner: IdentityHandle): Promise<ContextHandle> {
       return napi.contextCreate(
         owner,
@@ -3404,8 +3279,8 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     // two output properties clear the §9.2.1 specificity floor of 2.
     // `implementation_hash` is a 32-element JSON number array (serde expects a
     // fixed `[u8; 32]`); `reads_context` is the read-area bit set; an absent
-    // aggregate schema is `null`. Registering this into B's actor state via
-    // governance is what the saga's Prepare-B requires.
+    // aggregate schema is `null`. The runtime refuses this proposal with
+    // SCP-OUTLET-6036 until SCP-342.
     function registerOutletActionJson(operatorDid: string): string {
       return JSON.stringify({
         RegisterOutlet: {
@@ -3552,30 +3427,24 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
     });
 
     // -----------------------------------------------------------------------
-    // 3. Committed terminal through the addon — result-object marshaling.
+    // 3. No outlet reaches B through the addon.
     //
-    // Establishes the full saga precondition entirely through the addon's
-    // governance surface (no Rust-internal handler hook is reachable from JS):
-    //
-    //   - RegisterOutlet into B's ACTOR governance state (Prepare-B reads it).
-    //   - EstablishOutletInterface (bidirectionally approved) into A (gate 2).
-    //
-    // No outlet handler is registered (the only handler-attach path is
-    // Rust-internal `register_outlet_handler`, not a napi export), so the
-    // supervisor-side executor runs the schema-echo fallback the FFI bridge
-    // builds — the producer captures whatever the executor returns as the
-    // signed `output_jcs`. The committed result object therefore marshals to a
-    // non-empty `sagaId`, a `receipt` Buffer, and an `output` Buffer that
-    // decodes to the echoed JSON.
+    // The only way an SDK could register the saga outlet into B's ACTOR
+    // governance state is a `RegisterOutlet` governance action, and the runtime
+    // refuses that proposal with SCP-OUTLET-6036 until a member can verify the
+    // operator's signature over the outlet (spec 05 §5.4 "Registration and its
+    // policy", SCP-342). With the interface established in A, the saga then
+    // passes the producer's gates and aborts at B's Prepare-B, which finds no
+    // outlet in B's registry (SCP-SAGA-13016).
     // -----------------------------------------------------------------------
-    test("commits via governance-established interface and marshals the result object", async () => {
+    test("a RegisterOutlet proposal refuses with SCP-OUTLET-6036 and the saga aborts at Prepare-B with SCP-SAGA-13016", async () => {
       const owner = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctxA = await createCallerContext(owner);
       const ctxB = await createTargetContext(owner);
 
-      // Register the saga outlet into B's actor governance state (auto-executes
-      // under single_admin). The outlet's operator is the owner DID.
-      await napi.contextGovernancePropose(ctxB, registerOutletActionJson(owner.did), owner.did);
+      await expect(
+        napi.contextGovernancePropose(ctxB, registerOutletActionJson(owner.did), owner.did),
+      ).rejects.toThrow(/SCP-OUTLET-6036/);
 
       // Establish the bidirectionally-approved interface in A (auto-executes
       // under single_admin). The id-form fields compare on the raw 64-hex
@@ -3586,32 +3455,19 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
         owner.did,
       );
 
-      const result = await nativeSaga()(
-        ctxA,
-        ctxB,
-        owner.did,
-        OUTLET_ID,
-        JSON.stringify({ a: "x", b: "y" }),
-        NONCE_HEX,
-        nowMsBigInt(),
-        1,
-        undefined,
-      );
-
-      // The `#[napi(object)] NapiSagaResult` round-trips: a non-empty
-      // supervisor-minted saga id and the receipt/output buffers.
-      expect(typeof result.sagaId).toBe("string");
-      expect(result.sagaId.length).toBeGreaterThan(0);
-      expect(result.receipt).toBeInstanceOf(Uint8Array);
-      expect((result.receipt as Uint8Array).length).toBeGreaterThan(0);
-      expect(result.output).toBeInstanceOf(Uint8Array);
-
-      // The committed output decodes to the executor's (echo-fallback) JSON.
-      // Assert the parsed structure, not raw bytes, so a JCS-canonical
-      // encoding still passes: the echo carries the validated input back.
-      const decoded = JSON.parse(new TextDecoder().decode(result.output as Uint8Array));
-      expect(decoded).toBeTruthy();
-      expect(decoded.validated_input).toEqual({ a: "x", b: "y" });
+      await expect(
+        nativeSaga()(
+          ctxA,
+          ctxB,
+          owner.did,
+          OUTLET_ID,
+          JSON.stringify({ a: "x", b: "y" }),
+          NONCE_HEX,
+          nowMsBigInt(),
+          1,
+          undefined,
+        ),
+      ).rejects.toThrow(/SCP-SAGA-13016/);
     });
   });
 

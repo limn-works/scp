@@ -483,7 +483,7 @@ class OutletDefinition:
         """Serialize to the registration dict the PyO3 bridge expects.
 
         Produces the exact key shape consumed by
-        ``scp-ffi/src/outlets.rs::outlet_register_impl`` and its
+        ``scp-ffi/src/outlets.rs::registration_terms`` and its
         ``extract_*`` helpers:
 
         - ``name`` / ``description`` — strings.

@@ -412,25 +412,44 @@ func opOutletRegister(_ req: BridgeRequest) async throws -> [String: JSONValue] 
     )
     let inputSchema = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"integer\"},\"label\":{\"type\":\"string\"}}}"
     let outputSchema = "{\"type\":\"object\",\"properties\":{\"y\":{\"type\":\"integer\"},\"status\":{\"type\":\"string\"}}}"
-    let outletId = try await scp.outletRegister(
-        handle: handle,
-        definition: OutletDefinition(
-            name: parityOutletName,
-            description: "parity harness probe outlet",
-            kind: .action,
-            readsContext: [],
-            declaredCapabilities: [],
-            inputSchemaJson: inputSchema,
-            outputSchemaJson: outputSchema,
-            aggregateSchemaJson: nil,
-            operatorDid: identity.did(),
-            testVectorsJson: nil,
-            implementationHash: Data(repeating: 0xAB, count: 32),
-            cost: nil,
-            messageCatalog: []
+    // No bridge builds the outlet Commit yet (SCP-342), so a valid
+    // registration refuses with SCP-OUTLET-6036; the op reports that error.
+    do {
+        _ = try await scp.outletRegister(
+            handle: handle,
+            definition: OutletDefinition(
+                name: parityOutletName,
+                description: "parity harness probe outlet",
+                kind: .action,
+                readsContext: [],
+                declaredCapabilities: [],
+                inputSchemaJson: inputSchema,
+                outputSchemaJson: outputSchema,
+                aggregateSchemaJson: nil,
+                operatorDid: identity.did(),
+                testVectorsJson: nil,
+                implementationHash: Data(repeating: 0xAB, count: 32),
+                cost: nil,
+                messageCatalog: []
+            )
         )
-    )
-    return ["outlet_id": .string(outletId)]
+        return [
+            "error": .object([
+                "type": .string("none"),
+                "code": .string("NONE")
+            ])
+        ]
+    } catch {
+        let message = String(describing: error)
+        let code = extractScpCode(message)
+        let errType = String(describing: type(of: error))
+        return [
+            "error": .object([
+                "type": .string(errType),
+                "code": .string(code)
+            ])
+        ]
+    }
 }
 
 func opUcanMint(_ req: BridgeRequest) async throws -> [String: JSONValue] {

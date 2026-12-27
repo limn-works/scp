@@ -837,7 +837,7 @@ async fn broadcast_lifecycle() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn outlet_register_and_verify() {
+async fn outlet_register_refuses_and_installs_nothing() {
     let scp = Scp::new_in_memory_for_test();
     let alice = scp
         .identity_create("in_memory".to_owned(), None)
@@ -869,15 +869,24 @@ async fn outlet_register_and_verify() {
         cost: None,
     };
 
-    let outlet_id = scp
+    // No code builds the outlet Commit yet (SCP-342), so a valid
+    // registration refuses with SCP-OUTLET-6036 and installs nothing.
+    let err = scp
         .outlet_register(handle.clone(), definition)
         .await
-        .unwrap();
-    assert!(!outlet_id.is_empty(), "Outlet ID should be non-empty");
-
-    // Verify the registered outlet
-    let verification = scp.outlet_verify(handle, outlet_id).await.unwrap();
-    assert!(verification.passed, "Outlet verification should pass");
+        .expect_err("outlet_register must refuse until SCP-342");
+    assert!(
+        matches!(&err, ScpError::Outlet { code, .. } if code == "SCP-OUTLET-6036"),
+        "the refusal must be ScpError::Outlet SCP-OUTLET-6036, got: {err:?}"
+    );
+    let absent = scp
+        .outlet_verify(handle, "outlet-calculator".to_owned())
+        .await
+        .expect_err("a refused registration leaves no outlet to verify");
+    assert!(
+        matches!(&absent, ScpError::Outlet { code, .. } if code == "SCP-OUTLET-6002"),
+        "verify must refuse the unregistered id with SCP-OUTLET-6002, got: {absent:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -885,7 +894,7 @@ async fn outlet_register_and_verify() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn ucan_mint_and_revoke() {
+async fn ucan_mint_then_revoke_refuses() {
     let scp = Scp::new_in_memory_for_test();
     let alice = scp
         .identity_create("in_memory".to_owned(), None)
@@ -919,12 +928,16 @@ async fn ucan_mint_and_revoke() {
     let caps = token.capabilities();
     assert!(!caps.is_empty(), "Capabilities should be non-empty");
 
-    // Alice is both issuer of this token and creator of this context, so
-    // `BridgeRevocationAuthorizer` accepts her. An earlier version bound that
-    // result to `_`, which passed whether revocation ran or failed.
-    scp.ucan_revoke(handle, token.encoded(), alice.did())
+    // No revocation Commit can be built until SCP-055, so the revoke refuses
+    // with `SCP-PERM-3031` even for the token's issuer and context creator.
+    let err = scp
+        .ucan_revoke(handle, token.encoded(), alice.did())
         .await
-        .expect("a context creator may revoke a token she issued");
+        .expect_err("ucan_revoke must refuse while no revocation Commit can be built");
+    assert!(
+        matches!(&err, ScpError::Permission { code, .. } if code == "SCP-PERM-3031"),
+        "the refusal must be Permission SCP-PERM-3031, got: {err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

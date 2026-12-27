@@ -2,7 +2,8 @@
 //!
 //! Exposes SCP outlet operations to Python as methods on the `SCP` class:
 //!
-//! - `PyScp::outlet_register` — Register an outlet in a context (returns outlet ID).
+//! - `PyScp::outlet_register` — Refuses with `SCP-OUTLET-6036` after validating
+//!   the registration, until SCP-342 builds the outlet Commit.
 //! - `PyScp::outlet_invoke` — Invoke an outlet (returns JSON-compatible output).
 //! - `PyScp::outlet_verify` — Verify an outlet against its test vectors.
 //! - `PyScp::outlet_invoke_cross_context` — Invoke an outlet across context
@@ -216,9 +217,16 @@ pub(crate) fn active_outlet_role_state(
     .map_err(Into::into)
 }
 
-/// Registers an outlet in an SCP context on the given bridge instance.
+/// Refuses to register an outlet in an SCP context on the given bridge
+/// instance, after validating the registration.
 ///
-/// See ADR-013 §4.
+/// An outlet is registered only by a Commit that carries its
+/// `OutletRegistered` leaf, and a member invokes it only once it holds a body
+/// whose operator signature verifies (`05-contexts.md` §5.4 "Registration and
+/// its policy"). No code builds that Commit or verifies that signature yet
+/// (SCP-342), so this converts and validates the registration, runs the
+/// lifecycle gate, and then refuses with `SCP-OUTLET-6036`, installing
+/// nothing. See ADR-013 §4.
 fn outlet_register_impl(
     py: Python<'_>,
     bi: &PyBridgeInstance,
@@ -226,9 +234,80 @@ fn outlet_register_impl(
     registration: &Bound<'_, PyDict>,
 ) -> PyResult<String> {
     validate::validate_context_id(context_id)?;
+    let core_registration = registration_terms(registration)?;
 
-    // Every term is required from the caller; the conversion all three
-    // bridges share checks each one (`scp_ffi_common::outlet_terms`).
+    // The gate runs after the input validation above.
+    let role_state = active_outlet_role_state(
+        py,
+        bi,
+        context_id,
+        "register outlet in context",
+        codes::OUTLET_6003,
+    )?;
+    // The registrant's `outlet:register` capability and every check that
+    // reads the registration alone, with the error registration reports for
+    // each. The registrant is the context creator: this entry point receives
+    // no caller identity.
+    core_registration
+        .validate_registration(&role_state, &role_state.creator_did)
+        .map_err(|e| ScpPyError::context(format!("outlet registration failed: {e}")))?;
+
+    // Stub — see SCP-342
+    Err(ScpPyError::ContextError {
+        message: format!(
+            "outlet registration unavailable: no outlet Commit can be built and no operator signature verified in context '{context_id}'"
+        ),
+        code: codes::OUTLET_6036.to_owned(),
+    }
+    .into())
+}
+
+/// Test harness only: installs terms no operator signature covers.
+///
+/// Converts `registration` as `outlet_register` does and installs the terms
+/// in `context_id`'s bridge-local registry through the test-harness
+/// `register_outlet`, with the context creator as registrant, so a test can
+/// invoke an outlet while `outlet_register` refuses. No SDK path reaches it.
+///
+/// # Errors
+///
+/// Returns the conversion, lifecycle-gate or `register_outlet` error.
+#[cfg(any(test, feature = "testing"))]
+pub fn outlet_register_for_test(
+    py: Python<'_>,
+    bi: &PyBridgeInstance,
+    context_id: &str,
+    registration: &Bound<'_, PyDict>,
+) -> PyResult<String> {
+    let terms = registration_terms(registration)?;
+    let role_state = active_outlet_role_state(
+        py,
+        bi,
+        context_id,
+        "register outlet in context",
+        codes::OUTLET_6003,
+    )?;
+    let creator_did = role_state.creator_did.clone();
+    let registered_id = crate::runtime::with_context(bi, context_id, |rt| {
+        let (registered_id, _event) = scp_core::context::outlets::register_outlet(
+            &mut rt.outlet_registry,
+            &role_state,
+            terms,
+            &creator_did,
+        )
+        .map_err(|e| ScpPyError::context(format!("outlet registration failed: {e}")))?;
+        Ok(registered_id)
+    })?;
+    Ok(registered_id)
+}
+
+/// Converts a Python registration dict into `OutletRegistrationTerms`.
+///
+/// Every term is required from the caller; the conversion all three bridges
+/// share checks each one (`scp_ffi_common::outlet_terms`).
+fn registration_terms(
+    registration: &Bound<'_, PyDict>,
+) -> PyResult<scp_core::context::outlets::OutletRegistrationTerms> {
     let (input_schema, output_schema, aggregate_schema) = extract_schema(registration)?;
     let input = scp_ffi_common::outlet_terms::OutletTermsInput {
         name: extract_required_string(registration, "name")?,
@@ -245,45 +324,17 @@ fn outlet_register_impl(
         cost: extract_cost(registration)?,
         message_catalog: extract_message_catalog(registration)?,
     };
-    let core_registration = scp_ffi_common::outlet_terms::outlet_terms(
+    scp_ffi_common::outlet_terms::outlet_terms(
         input,
         scp_clock::Clock::now_secs(&scp_clock::SystemClock),
     )
-    .map_err(|e| ScpPyError::ValidationError {
-        message: e.message,
-        code: e.code.to_owned(),
-    })?;
-
-    // The gate runs after the input validation above and before the FFI shard
-    // lock is taken.
-    //
-    // `register_outlet` checks whether the registrant it receives holds
-    // `outlet:register`, and this entry point passes the context creator
-    // (`role_state.creator_did`) as that registrant: it receives no caller
-    // identity, so the check does not ask whether the caller holds the
-    // capability.
-    let role_state = active_outlet_role_state(
-        py,
-        bi,
-        context_id,
-        "register outlet in context",
-        codes::OUTLET_6003,
-    )?;
-    let creator_did = role_state.creator_did.clone();
-
-    // Look up the context runtime and register the outlet.
-    let registered_id = crate::runtime::with_context(bi, context_id, |rt| {
-        let (registered_id, _event) = scp_core::context::outlets::register_outlet(
-            &mut rt.outlet_registry,
-            &role_state,
-            core_registration,
-            &creator_did,
-        )
-        .map_err(|e| ScpPyError::context(format!("outlet registration failed: {e}")))?;
-        Ok(registered_id)
-    })?;
-
-    Ok(registered_id)
+    .map_err(|e| {
+        ScpPyError::ValidationError {
+            message: e.message,
+            code: e.code.to_owned(),
+        }
+        .into()
+    })
 }
 
 /// Validates a UCAN token for outlet invocation authorization.
@@ -622,22 +673,25 @@ fn outlet_invoke_impl(
     json_to_py_dict(py, &outcome.output)
 }
 
-/// Verifies an outlet against its registered test vectors.
+/// Refuses to verify an outlet: no executor runs an outlet's test vectors yet.
+///
+/// The call checks its input and the context's lifecycle, refuses an
+/// `outlet_id` the context's registry does not hold, and refuses a registered
+/// one, because a verdict needs an executor that invokes the outlet with each
+/// vector's input and this bridge holds none (SCP-026).
 ///
 /// # Arguments
 ///
 /// * `context_id` — The ID of the context containing the outlet.
 /// * `outlet_id` — The ID of the outlet to verify.
 ///
-/// # Returns
-///
-/// A [`PyOutletVerificationResult`] with the outlet ID, overall pass/fail
-/// status, and any failure messages.
-///
 /// # Errors
 ///
-/// Raises `ContextError` if the context is not connected or the outlet
-/// is not found.
+/// Raises `ValidationError` for a malformed `context_id` or `outlet_id`,
+/// `ContextError` with `SCP-OUTLET-6007` when the supervisor does not report
+/// the context `Active`, `ContextError` with `SCP-OUTLET-6002` for an outlet
+/// the registry does not hold, and otherwise `ContextError` with
+/// `SCP-OUTLET-6037`.
 ///
 /// See ADR-013 §4.
 fn outlet_verify_impl(
@@ -655,48 +709,26 @@ fn outlet_verify_impl(
         "verify outlet in context",
         codes::OUTLET_6007,
     )?;
-    // Look up the context and verify the outlet against its test vectors.
-    // The executor returns the expected output (identity function) since the
-    // bridge layer has no external outlet executor. This verifies the test
-    // vector structure is intact.
-    let result = crate::runtime::with_context(bi, context_id, |rt| {
-        let (verification_result, _event) = scp_core::context::outlets::verify_outlet(
-            &rt.outlet_registry,
-            outlet_id,
-            // Identity executor: returns the expected output for each vector.
-            // This validates the test vector structure; real execution verification
-            // happens when a full executor is connected.
-            |input| {
-                // Look up the outlet to find the matching test vector.
-                if let Some(registration) = rt.outlet_registry.get(outlet_id) {
-                    for vector in &registration.test_vectors {
-                        if vector.input == *input {
-                            return vector.expected_output.clone();
-                        }
-                    }
-                }
-                // If no matching vector found, return null (will fail comparison).
-                serde_json::Value::Null
-            },
-        )
-        .map_err(|e| ScpPyError::context(format!("outlet verification failed: {e}")))?;
-
-        Ok(verification_result)
+    let registered = crate::runtime::with_context(bi, context_id, |rt| {
+        Ok(rt.outlet_registry.get(outlet_id).is_some())
     })?;
-
-    // Convert to PyOutletVerificationResult.
-    let failures: Vec<String> = result
-        .vector_results
-        .iter()
-        .filter(|r| !r.passed)
-        .map(|r| r.description.clone())
-        .collect();
-
-    Ok(PyOutletVerificationResult {
-        outlet_id: result.outlet_id,
-        passed: result.integrity_ok,
-        failures,
-    })
+    if !registered {
+        return Err(ScpPyError::ContextError {
+            message: format!(
+                "outlet verification failed: outlet '{outlet_id}' not found in context '{context_id}'"
+            ),
+            code: codes::OUTLET_6002.to_owned(),
+        }
+        .into());
+    }
+    // Stub — see SCP-026
+    Err(ScpPyError::ContextError {
+        message: format!(
+            "outlet verification unavailable: no executor runs the test vectors of outlet '{outlet_id}'"
+        ),
+        code: codes::OUTLET_6037.to_owned(),
+    }
+    .into())
 }
 
 // ---------------------------------------------------------------------------
@@ -2029,7 +2061,12 @@ fn outlet_interface_revoke_impl(
 
 #[pymethods]
 impl crate::scp::PyScp {
-    /// Registers an outlet in an SCP context.
+    /// Refuses to register an outlet in an SCP context, after validating the
+    /// registration.
+    ///
+    /// No code builds the outlet Commit or verifies the operator signature
+    /// that `05-contexts.md` §5.4 "Registration and its policy" requires
+    /// (SCP-342), so this call installs nothing.
     ///
     /// # Arguments
     ///
@@ -2037,15 +2074,13 @@ impl crate::scp::PyScp {
     /// * `registration` — A Python dict containing outlet registration data
     ///   (name, description, schema, `test_vectors`, `operator_did`).
     ///
-    /// # Returns
-    ///
-    /// The outlet ID (string) assigned to the registered outlet.
-    ///
     /// # Errors
     ///
-    /// Raises `ContextError` if the context is not connected to the runtime
-    /// or if registration fails.
+    /// Raises `ValidationError` for a malformed registration.
     /// Raises `ContextError` (`SCP-OUTLET-6003`) if the context is not `Active`.
+    /// Raises `ContextError` if the registration fails a schema or operator
+    /// check.
+    /// Otherwise raises `ContextError` (`SCP-OUTLET-6036`).
     ///
     /// See ADR-013 §4.
     #[pyo3(name = "outlet_register")]
@@ -2962,9 +2997,10 @@ mod tests {
         Python::with_gil(|py| {
             let dict = registration_dict(py, "timestamp-probe", creator_did);
 
-            let outlet_id = scp
-                .outlet_register(py, &ctx_id, &dict.as_borrowed())
-                .expect("outlet_register should succeed");
+            // `outlet_register` refuses until SCP-342, so the test installs
+            // the converted terms through the test-harness installer.
+            let outlet_id = outlet_register_for_test(py, bi, &ctx_id, &dict.as_borrowed())
+                .expect("the test-harness registration should succeed");
 
             // Read the stored registration back from the runtime registry.
             let registered_at = crate::runtime::with_ffi_state(bi, &ctx_id, |state| {
@@ -3172,11 +3208,13 @@ mod tests {
         crate::runtime::remove_context(&scp.inner, &ctx_id);
     }
 
-    /// `outlet_register` accepts the creator when the SUPERVISOR ceiling carries
-    /// `outlet:register`, so the narrow-ceiling refusal above is the ceiling
-    /// talking and not a broken fixture.
+    /// `outlet_register` passes the capability check when the SUPERVISOR
+    /// ceiling carries `outlet:register` and reaches the `SCP-OUTLET-6036`
+    /// refusal, so the narrow-ceiling refusal above is the ceiling talking and
+    /// not a broken fixture.
     #[test]
-    fn outlet_register_accepts_when_the_supervisor_ceiling_carries_outlet_register() {
+    fn outlet_register_passes_the_capability_check_when_the_supervisor_ceiling_carries_outlet_register()
+     {
         let creator = "did:dht:z6MkRegisterCeilingWide";
         let (scp, ctx_id) = live_scp(
             "outlet-reg-wide",
@@ -3187,8 +3225,70 @@ mod tests {
         pyo3::prepare_freethreaded_python();
         Python::with_gil(|py| {
             let dict = registration_dict(py, "wide-ceiling-probe", creator);
-            scp.outlet_register(py, &ctx_id, &dict.as_borrowed())
-                .expect("a ceiling carrying outlet:register must admit registration");
+            let err = scp
+                .outlet_register(py, &ctx_id, &dict.as_borrowed())
+                .expect_err("registration refuses until the outlet Commit exists");
+            let message = err.to_string();
+            assert!(
+                message.contains(codes::OUTLET_6036) && !message.contains("OutletRegister"),
+                "a ceiling carrying outlet:register must pass the capability check: {message}"
+            );
+        });
+        crate::runtime::remove_context(&scp.inner, &ctx_id);
+    }
+
+    /// `outlet_register` on an `Active` context whose ceiling holds
+    /// `outlet:register`, with a valid registration, refuses with
+    /// `ContextError` `SCP-OUTLET-6036` and installs nothing: the bridge's
+    /// registry stays empty, and an invocation of the outlet the registration
+    /// names fails as not registered.
+    #[test]
+    fn outlet_register_refuses_with_outlet_6036_and_installs_nothing() {
+        let creator = "did:dht:z6MkRegisterRefused";
+        let (scp, ctx_id) = live_scp(
+            "outlet-reg-refused",
+            creator,
+            &["messages:write", "outlet:register", "outlet:call:*"],
+        );
+
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let dict = registration_dict(py, "refused-probe", creator);
+            let outlet_id = registration_terms(&dict.as_borrowed())
+                .expect("the fixture registration converts")
+                .outlet_id;
+            let err = scp
+                .outlet_register(py, &ctx_id, &dict.as_borrowed())
+                .expect_err("outlet_register must refuse while no outlet Commit can be built");
+            assert!(
+                err.is_instance_of::<crate::error::ContextError>(py)
+                    && err.to_string().contains(codes::OUTLET_6036),
+                "the refusal must be ContextError SCP-OUTLET-6036, got: {err}"
+            );
+            assert!(
+                crate::runtime::with_ffi_state(&scp.inner, &ctx_id, |state| Ok(state
+                    .outlet_registry
+                    .is_empty()))
+                .expect("the context holds FFI state"),
+                "a refused registration must install nothing"
+            );
+
+            let invoke_err = scp
+                .outlet_invoke(
+                    py,
+                    &ctx_id,
+                    &outlet_id,
+                    &PyDict::new(py),
+                    creator,
+                    "aaa.bbb.ccc",
+                    None,
+                    None,
+                )
+                .expect_err("an outlet the refusal did not install cannot be invoked");
+            assert!(
+                invoke_err.to_string().contains("not registered"),
+                "the invocation must fail as not registered, got: {invoke_err}"
+            );
         });
         crate::runtime::remove_context(&scp.inner, &ctx_id);
     }
@@ -3352,8 +3452,8 @@ mod tests {
             pyo3::prepare_freethreaded_python();
             let outlet_id = Python::with_gil(|py| {
                 let dict = registration_dict(py, "no-role-assign-probe", creator);
-                scp.outlet_register(py, &ctx_id, &dict.as_borrowed())
-                    .expect("a ceiling carrying outlet:register must admit registration")
+                outlet_register_for_test(py, &scp.inner, &ctx_id, &dict.as_borrowed())
+                    .expect("the test-harness registration must succeed")
             });
 
             let expose_err = scp
@@ -3403,8 +3503,8 @@ mod tests {
             pyo3::prepare_freethreaded_python();
             let outlet_id = Python::with_gil(|py| {
                 let dict = registration_dict(py, "supervisor-creator-probe", supervisor_creator);
-                scp.outlet_register(py, &ctx_id, &dict.as_borrowed())
-                    .expect("a ceiling carrying outlet:register must admit registration")
+                outlet_register_for_test(py, bi, &ctx_id, &dict.as_borrowed())
+                    .expect("the test-harness registration must succeed")
             });
 
             let exposed = scp

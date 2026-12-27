@@ -35,6 +35,8 @@ struct OutletInvocation {
 
         let handle = try await scp.contextCreate(identity: identity, params: contextParams())
 
+        // Today this throws ScpError.Outlet with SCP-OUTLET-6036: no outlet
+        // Commit can be built and no operator signature verified until SCP-342.
         let outletId = try await scp.outletRegister(handle: handle, definition: weatherOutlet)
         print("Registered outlet: \(outletId)")
 

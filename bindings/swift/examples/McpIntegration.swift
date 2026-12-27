@@ -55,6 +55,8 @@ struct McpIntegration {
             cost: nil,
             messageCatalog: []
         )
+        // Today this throws ScpError.Outlet with SCP-OUTLET-6036: no outlet
+        // Commit can be built and no operator signature verified until SCP-342.
         _ = try await scp.outletRegister(handle: handle, definition: outlet)
 
         // MCP server/client methods on SCP:

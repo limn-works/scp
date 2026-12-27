@@ -3123,6 +3123,11 @@ export class SCP {
   // Domain: Outlet
   // ───────────────────────────────────────────────────────────────────────
 
+  /**
+   * Validates `definition`, runs the lifecycle gate and the `outlet:register`
+   * check, then rejects with `SCP-OUTLET-6036` and installs nothing: no outlet
+   * Commit can be built and no operator signature verified until SCP-342.
+   */
   async outletRegister(context: Context, definition: OutletDefinition): Promise<string> {
     const handle = contextHandle("outletRegister", "context", context);
     try {
@@ -3159,12 +3164,21 @@ export class SCP {
     );
   }
 
+  /**
+   * Runs the lifecycle gate, then rejects: with `SCP-OUTLET-6002` for an outlet
+   * the context does not hold, and with `SCP-OUTLET-6037` for a registered one,
+   * because no executor runs an outlet's test vectors until SCP-026.
+   */
   async outletVerify(context: Context, outletId: string): Promise<unknown> {
     const handle = contextHandle("outletVerify", "context", context);
-    return await (this.#native.outletVerify as (h: unknown, t: string) => Promise<unknown>)(
-      handle,
-      outletId,
-    );
+    try {
+      return await (this.#native.outletVerify as (h: unknown, t: string) => Promise<unknown>)(
+        handle,
+        outletId,
+      );
+    } catch (err) {
+      throw mapBridgeError(err);
+    }
   }
 
   async outletInvokeCrossContext(
@@ -3662,8 +3676,10 @@ export class SCP {
   }
 
   /**
-   * Revokes `token` in the context, as its issuer or the context creator.
-   * Throws {@link "./errors".ContextError} carrying `SCP-CTX-2023` when the context is not active.
+   * Refuses to revoke `token`: a revocation travels as a Commit carrying a
+   * `TokenRevoked` leaf, and no code builds that Commit until SCP-055.
+   * Throws {@link "./errors".ContextError} carrying `SCP-CTX-2023` when the context is not active,
+   * and otherwise {@link "./errors".UcanPermissionError} carrying `SCP-PERM-3031`; nothing is revoked.
    */
   async ucanRevoke(context: Context, token: string, revokerDid: string): Promise<void> {
     const handle = contextHandle("ucanRevoke", "context", context);

@@ -577,21 +577,24 @@
           "python": true,
           "typescript": true,
           "kotlin": true,
-          "swift": true
+          "swift": true,
+          "notes": "Until SCP-342 every bridge's outlet_register validates the definition and then refuses with SCP-OUTLET-6036, installing nothing, and the runtime refuses a RegisterOutlet governance action and an imported or restored outlet registry the same way."
         },
         {
           "name": "invoke",
           "python": true,
           "typescript": true,
           "kotlin": true,
-          "swift": true
+          "swift": true,
+          "notes": "No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
         },
         {
           "name": "verify",
           "python": true,
           "typescript": true,
           "kotlin": true,
-          "swift": true
+          "swift": true,
+          "notes": "Until SCP-026 no bridge holds an executor that runs an outlet's test vectors, so every bridge's outlet_verify refuses an outlet the context does not hold with SCP-OUTLET-6002 and a registered one with SCP-OUTLET-6037, reporting no pass and no fail; no outlet can be registered until SCP-342 (SCP-OUTLET-6036)."
         },
         {
           "name": "invoke_cross_context",
@@ -629,21 +632,24 @@
           "python": true,
           "typescript": true,
           "kotlin": true,
-          "swift": true
+          "swift": true,
+          "notes": "No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
         },
         {
           "name": "session_invoke",
           "python": true,
           "typescript": true,
           "kotlin": true,
-          "swift": true
+          "swift": true,
+          "notes": "No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
         },
         {
           "name": "session_close",
           "python": true,
           "typescript": true,
           "kotlin": true,
-          "swift": true
+          "swift": true,
+          "notes": "No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
         },
         {
           "name": "interface_expose",
@@ -672,7 +678,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "InvocationHandle control-plane method that extends the executor's billable credit window (§5.4.5, SCP-OUT-038). Wrapped BEHIND the single public invoke() verb in all four SDKs, consuming a validated Credit newtype (non-zero u32; Credit(0)/negative/>=2**32 raise InvalidGrant), never a raw int: Python InvocationHandle.grant_credit(Credit) (bindings/python/scp_sdk/outlets.py, C11a reference), TypeScript InvocationHandle.grantCredit(Credit) (bindings/typescript/src/outlets.ts, wraps NAPI outlet_stream_grant_credit), Swift InvocationHandle.grantCredit(Credit) (bindings/swift/Sources/SCP/Outlets+Streaming.swift, wraps UniFFI outlet_stream_grant_credit), Kotlin InvocationHandle.grantCredit(Credit) (bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/OutletsStreaming.kt, wraps UniFFI outlet_stream_grant_credit). All dispatch to the outlet_stream_grant_credit bridge export (crates/scp-ffi/**/outlet_stream.rs)."
+          "notes": "InvocationHandle control-plane method that extends the executor's billable credit window (§5.4.5, SCP-OUT-038). Wrapped BEHIND the single public invoke() verb in all four SDKs, consuming a validated Credit newtype (non-zero u32; Credit(0)/negative/>=2**32 raise InvalidGrant), never a raw int: Python InvocationHandle.grant_credit(Credit) (bindings/python/scp_sdk/outlets.py, C11a reference), TypeScript InvocationHandle.grantCredit(Credit) (bindings/typescript/src/outlets.ts, wraps NAPI outlet_stream_grant_credit), Swift InvocationHandle.grantCredit(Credit) (bindings/swift/Sources/SCP/Outlets+Streaming.swift, wraps UniFFI outlet_stream_grant_credit), Kotlin InvocationHandle.grantCredit(Credit) (bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/OutletsStreaming.kt, wraps UniFFI outlet_stream_grant_credit). All dispatch to the outlet_stream_grant_credit bridge export (crates/scp-ffi/**/outlet_stream.rs). No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
         },
         {
           "name": "stream_cancel",
@@ -680,7 +686,7 @@
           "typescript": true,
           "kotlin": true,
           "swift": true,
-          "notes": "InvocationHandle control-plane method that requests stream cancellation (§5.4.5, SCP-OUT-038). Wrapped BEHIND the single public invoke() verb in all four SDKs; the bridge signs the OutletCancel internally at the runtime-derived cursor, and cancel() on a never-opened handle is a local no-op close: Python InvocationHandle.cancel() (bindings/python/scp_sdk/outlets.py, C11a reference), TypeScript InvocationHandle.cancel() (bindings/typescript/src/outlets.ts, wraps NAPI outlet_stream_cancel), Swift InvocationHandle.cancel() (bindings/swift/Sources/SCP/Outlets+Streaming.swift, wraps UniFFI outlet_stream_cancel), Kotlin InvocationHandle.cancel() (bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/OutletsStreaming.kt, wraps UniFFI outlet_stream_cancel). All dispatch to the outlet_stream_cancel bridge export (crates/scp-ffi/**/outlet_stream.rs)."
+          "notes": "InvocationHandle control-plane method that requests stream cancellation (§5.4.5, SCP-OUT-038). Wrapped BEHIND the single public invoke() verb in all four SDKs; the bridge signs the OutletCancel internally at the runtime-derived cursor, and cancel() on a never-opened handle is a local no-op close: Python InvocationHandle.cancel() (bindings/python/scp_sdk/outlets.py, C11a reference), TypeScript InvocationHandle.cancel() (bindings/typescript/src/outlets.ts, wraps NAPI outlet_stream_cancel), Swift InvocationHandle.cancel() (bindings/swift/Sources/SCP/Outlets+Streaming.swift, wraps UniFFI outlet_stream_cancel), Kotlin InvocationHandle.cancel() (bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/OutletsStreaming.kt, wraps UniFFI outlet_stream_cancel). All dispatch to the outlet_stream_cancel bridge export (crates/scp-ffi/**/outlet_stream.rs). No outlet can be registered until SCP-342 (outlet_register refuses with SCP-OUTLET-6036), so this call reaches only its refusal for an outlet the context does not hold."
         }
       ]
     },
@@ -1424,7 +1430,8 @@
           "python": true,
           "typescript": true,
           "kotlin": true,
-          "swift": true
+          "swift": true,
+          "notes": "Until SCP-055 builds the revocation Commit, every bridge's ucan_revoke checks the handle, the input and the context's lifecycle (SCP-CTX-2023), in that order, and then refuses with SCP-PERM-3031, changing no state."
         },
         {
           "name": "delegate",

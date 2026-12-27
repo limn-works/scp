@@ -482,7 +482,13 @@ mod live {
         };
 
         let reg = build_outlet_reg(py, outlet_name, &creator);
-        let outlet_id = scp.outlet_register(py, &ctx, &reg.as_borrowed()).unwrap();
+        let outlet_id = _scp_core::outlets::outlet_register_for_test(
+            py,
+            scp.bridge_instance(),
+            &ctx,
+            &reg.as_borrowed(),
+        )
+        .unwrap();
 
         let handler: PyObject = py.eval(handler_src, None, None).unwrap().unbind();
         scp.py_register_outlet_handler(py, &ctx, &outlet_id, handler)

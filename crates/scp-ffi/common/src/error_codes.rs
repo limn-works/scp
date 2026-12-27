@@ -823,6 +823,13 @@ pub const PERM_3022: &str = "SCP-PERM-3022";
 pub const PERM_3023: &str = "SCP-PERM-3023";
 /// Handle affinity violation — handle from a different SCP instance.
 pub const PERM_3030: &str = "SCP-PERM-3030";
+/// UCAN revocation unavailable.
+///
+/// This build cannot build the revocation Commit that
+/// `07-trust-validation-and-capabilities.md` §7.3.1.1 "With a revocation"
+/// requires (SCP-055). Nothing changes: no revocation-list entry, no
+/// event-log leaf.
+pub const PERM_3031: &str = "SCP-PERM-3031";
 
 // -------------------------------------------------------------------------
 // Crypto (SCP-CRYPTO- 4000--4999)
@@ -1206,6 +1213,18 @@ pub const OUTLET_6032: &str = "SCP-OUTLET-6032";
 pub const OUTLET_6033: &str = "SCP-OUTLET-6033";
 /// Outlet verify output schema error.
 pub const OUTLET_6035: &str = "SCP-OUTLET-6035";
+/// Outlet registration unavailable.
+///
+/// This build cannot build the outlet Commit or verify the operator signature
+/// that `05-contexts.md` §5.4 "Registration and its policy" requires
+/// (SCP-342). Nothing is installed.
+pub const OUTLET_6036: &str = "SCP-OUTLET-6036";
+/// Outlet verification unavailable.
+///
+/// No bridge holds an executor that invokes an outlet with each test vector's
+/// input (SCP-026), so `outlet_verify` reports no pass and no fail for a
+/// registered outlet.
+pub const OUTLET_6037: &str = "SCP-OUTLET-6037";
 
 // -------------------------------------------------------------------------
 // Validation (SCP-VALID- 7000--7999)

@@ -1578,24 +1578,26 @@ pub async fn execute_change_role(
 // execute_register_outlet (per-action leaf helper)
 // ---------------------------------------------------------------------------
 
-pub async fn execute_register_outlet(
-    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
-    deps: &ActorDeps,
-    context_id: &str,
+/// Refuses a `RegisterOutlet` after the checks that refuse it whatever a
+/// signature would show: an active context, a ceiling that holds
+/// `outlet:register`, the [`MAX_REGISTERED_OUTLETS`] bound, a registrable
+/// `OutletRegistrationTerms`, and an `outlet_id` the context has not
+/// registered. A member installs an outlet only once it holds a body whose
+/// operator signature verifies (`05-contexts.md` §5.4 "Registration and its
+/// policy"), and no code verifies that signature yet, so this appends no leaf
+/// and changes no state.
+///
+/// # Errors
+///
+/// [`ContextError::ContextNotActive`] for a context that is not active,
+/// [`ContextError::PermissionDenied`] for a ceiling without `outlet:register`,
+/// [`ContextError::LimitExceeded`] at the bound,
+/// [`ContextError::InvalidState`] for unregistrable terms or a registered
+/// `outlet_id`, and otherwise [`ContextError::OutletRegistrationUnavailable`].
+fn execute_register_outlet(
+    cell: &scp_runtime_core::context::actor::class_s::ClassSCell,
     registration: &OutletRegistrationTerms,
-    meta: CommitMeta<'_>,
 ) -> Result<(), ContextError> {
-    let CommitMeta {
-        pid: _,
-        actor_did,
-        timestamp_secs,
-    } = meta;
-    let context_id_bytes = context_id_to_bytes(context_id);
-
-    // Outlet registration is an UPWARD grant (Class-C governance config). The
-    // fallible guards read through the cell's `Deref` (no mutation); the
-    // `registered_outlets` push (Class-C) rides `commit_class_c_best_effort`,
-    // preserving the prior best-effort persist exactly.
     require_active(&cell.handle)?;
 
     if !cell
@@ -1614,15 +1616,9 @@ pub async fn execute_register_outlet(
         )));
     }
 
-    // This helper pushes onto `registered_outlets` directly rather than calling
-    // `registry::register_outlet`, so it must run that function's registration
-    // checks itself or it installs into the live authorization registry a
-    // registration `register_outlet` would have refused: a Query outlet
-    // declaring a cost (§5.4.2), a malformed JSON Schema, a pair of schemas
-    // under the §6.2/§9.2.1 specificity floor, or an operator DID that is not a
-    // DID. `state::validate_outlet_registry_set` calls the same protocol
-    // function on imported and restored sets, so every install path admits
-    // exactly the same registrations (GitHub #2250).
+    // `state::validate_outlet_registry_set` calls the same protocol function on
+    // imported and restored sets, so every path that reads a registration
+    // refuses the same malformed terms (GitHub #2250).
     registration.validate_registrable().map_err(|e| {
         ContextError::InvalidState(format!(
             "outlet {:?} is not a registrable OutletRegistrationTerms: {e}",
@@ -1630,11 +1626,6 @@ pub async fn execute_register_outlet(
         ))
     })?;
 
-    // `registered_outlets` is a `Vec`, so a duplicate id would install a second
-    // entry under an id the context already granted, and a later
-    // `execute_remove_outlet` would delete one of the two and leave the other
-    // answering invocations the context revoked. `registry::register_outlet`
-    // rejects a duplicate against its map; reject it against the vec here.
     if cell
         .governance()
         .registered_outlets
@@ -1647,45 +1638,9 @@ pub async fn execute_register_outlet(
         )));
     }
 
-    cell.commit_class_c_best_effort(deps, context_id, |mut view| {
-        view.governance_class_c_mut()
-            .registered_outlets_mut()
-            .push(registration.clone());
-    })
-    .await;
-
-    // The leaf names the outlet it registered. `EventPayload::default()` would
-    // name none, leaving a reader able to count registrations without learning
-    // which outlets they registered, and leaving the genesis path (which writes
-    // the same payload) and this path emitting indistinguishable leaves for
-    // different outlets (GitHub #2250).
-    let event = scp_protocol::context::outlets::OutletRegisteredEvent {
-        outlet_id: registration.outlet_id.clone(),
-        name: registration.name.clone(),
-        description: registration.description.clone(),
-        implementation_hash: registration.implementation_hash,
-        operator_did: registration.operator_did.clone(),
-        registrant_did: scp_did::DID(actor_did.to_owned()),
-        test_vector_count: registration.test_vectors.len(),
-    };
-    let payload = scp_event_log::payload::encode_payload(&event).map_err(|e| {
-        ContextError::EventLogFailed(format!(
-            "failed to encode the OutletRegistered payload for outlet {:?}: {e}",
-            registration.outlet_id,
-        ))
-    })?;
-    deps.event_log
-        .append_context_event_with_payload(
-            scp_runtime_core::context::builder::AppendMode::AfterSideEffect,
-            &context_id_bytes,
-            scp_event_log::EventType::OutletRegistered,
-            actor_did,
-            payload,
-            timestamp_secs,
-        )
-        .await?;
-    *cell.class_c_view().checkpoint_events_since_mut() += 1;
-    Ok(())
+    // Stub — see SCP-342: the executing Commit installs the outlet once the
+    // registry takes a `VerifiedOutletRegistration`.
+    Err(ContextError::OutletRegistrationUnavailable)
 }
 
 // ---------------------------------------------------------------------------
@@ -3893,6 +3848,16 @@ pub async fn propose_governance_action_inner(
         .engine
         .precheck_propose(proposer_did, &action, &gov_ctx)
         .map_err(|e| ContextError::GovernanceFailed(e.to_string()))?;
+    // A member installs an outlet only once it holds a body whose operator
+    // signature verifies (`05-contexts.md` §5.4 "Registration and its
+    // policy"), and no code verifies it yet, so a `RegisterOutlet` is refused
+    // here, after every check that refuses the proposer and before any
+    // proposal, vote or rate-limit timestamp is recorded.
+    // Stub — see SCP-342: the proposal is recorded once the registry takes a
+    // `VerifiedOutletRegistration`.
+    if matches!(action, GovernanceAction::RegisterOutlet { .. }) {
+        return Err(ContextError::OutletRegistrationUnavailable);
+    }
     let proposer_vote = match intent {
         ProposeIntent::SignApproval {
             timestamp, digest, ..
@@ -4916,18 +4881,7 @@ pub async fn dispatch_context_governance_action(
             Ok(GovernanceActionResult::RoleChanged)
         }
         GovernanceAction::RegisterOutlet { registration } => {
-            execute_register_outlet(
-                cell,
-                deps,
-                context_id,
-                registration,
-                CommitMeta {
-                    pid,
-                    actor_did,
-                    timestamp_secs,
-                },
-            )
-            .await?;
+            execute_register_outlet(cell, registration)?;
             Ok(GovernanceActionResult::OutletRegistered)
         }
         GovernanceAction::RemoveOutlet { outlet_id } => {
@@ -8252,6 +8206,74 @@ mod commit_broadcast_retry_tests {
                 "{err:?}"
             );
             assert_eq!(signs.load(Ordering::SeqCst), 0, "custody is never asked");
+        }
+
+        /// A `RegisterOutlet` proposal from an eligible proposer is refused
+        /// with `OutletRegistrationUnavailable` (`SCP-OUTLET-6036`) before
+        /// anything is recorded: no vote is signed, nothing is persisted, and
+        /// `registered_outlets` stays empty (`05-contexts.md` §5.4
+        /// "Registration and its policy", stub SCP-342). The same proposer's
+        /// `ChangeRole` then proposes, so the refusal reads the action alone.
+        #[tokio::test]
+        async fn register_outlet_proposal_refuses_and_records_nothing() {
+            use scp_protocol::context::outlets::{
+                ContextReadAreas, OutletKind, OutletRegistrationTerms, OutletSchema,
+            };
+
+            let (deps, clock, persists) = deps_and_clock().await;
+            let mut cell = majority_cell(&clock);
+            let action = GovernanceAction::RegisterOutlet {
+                registration: Box::new(OutletRegistrationTerms {
+                    outlet_id: "search".into(),
+                    kind: OutletKind::Action,
+                    reads_context: ContextReadAreas::NONE,
+                    declared_capabilities: Vec::new(),
+                    name: "search".to_owned(),
+                    description: "Search outlet".to_owned(),
+                    schema: OutletSchema::new(
+                        serde_json::json!({
+                            "type": "object",
+                            "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}
+                        }),
+                        serde_json::json!({
+                            "type": "object",
+                            "properties": {"hits": {"type": "array"}, "total": {"type": "integer"}}
+                        }),
+                    ),
+                    implementation_hash: [0; 32],
+                    test_vectors: Vec::new(),
+                    message_catalog: Vec::new(),
+                    operator_did: did(A),
+                    cost: None,
+                    registered_at: 0,
+                }),
+            };
+            let (signer, signs) = probe(A, &clock, 0);
+
+            let err = crate::helpers::propose_governance_action_inner(
+                &mut cell,
+                &deps,
+                &ctx_hex(),
+                &did(A),
+                action,
+                &signer,
+                false,
+                None,
+            )
+            .await
+            .expect_err("a RegisterOutlet proposal is refused");
+
+            assert!(
+                matches!(
+                    err,
+                    scp_protocol::context::ContextError::OutletRegistrationUnavailable
+                ),
+                "{err:?}"
+            );
+            assert_eq!(signs.load(Ordering::SeqCst), 0, "no vote is signed");
+            assert_eq!(persists.load(Ordering::SeqCst), 0, "nothing is persisted");
+            assert!(cell.governance().registered_outlets.is_empty());
+            propose(&mut cell, &deps, A, &local(A)).await;
         }
 
         /// A vote the engine precheck refuses never reaches the signer: an

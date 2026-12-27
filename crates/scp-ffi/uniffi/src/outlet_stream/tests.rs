@@ -388,8 +388,7 @@ async fn live_poll_next_drains_to_terminal() {
         operator_did: creator.clone(),
         cost: None,
     };
-    let outlet_id = scp
-        .outlet_register(Arc::clone(&handle), definition)
+    let outlet_id = crate::bridge::outlet_register_for_test(&scp, Arc::clone(&handle), definition)
         .await
         .expect("outlet_register should succeed");
 
@@ -644,10 +643,10 @@ mod streaming_vectors_live {
             operator_did: creator.clone(),
             cost: None,
         };
-        let outlet_id = scp
-            .outlet_register(Arc::clone(&handle), definition)
-            .await
-            .expect("outlet_register");
+        let outlet_id =
+            crate::bridge::outlet_register_for_test(&scp, Arc::clone(&handle), definition)
+                .await
+                .expect("outlet_register");
 
         handle
             .outlet_handlers

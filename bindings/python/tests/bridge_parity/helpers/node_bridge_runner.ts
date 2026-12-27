@@ -577,22 +577,37 @@ async function opOutletRegister(
   // `null` — passing `null` hits the non-null `FromNapiValue<String>`
   // path and errors with "Failed to convert JavaScript value `Null`".
   // Omit optional fields entirely; napi-rs reads them as `None`.
-  const outletId = await scp.outletRegister(handle, {
-    name: PARITY_OUTLET_NAME,
-    description: "parity harness probe outlet",
-    // Action = the historical default; keeps the deterministic outlet_id and
-    // UCAN-stem preimage identical to pre-`kind` parity fixtures. Override via
-    // the op payload to exercise Query outlets.
-    kind: (req.args.kind as "Query" | "Action") ?? "Action",
-    readsContext: [],
-    declaredCapabilities: [],
-    messageCatalog: [],
-    inputSchemaJson: JSON.stringify(PARITY_OUTLET_SCHEMA.input),
-    outputSchemaJson: JSON.stringify(PARITY_OUTLET_SCHEMA.output),
-    implementationHash: new Array<number>(32).fill(0xab),
-    operatorDid: identity.did,
-  });
-  return { outlet_id: outletId };
+  // No bridge builds the outlet Commit yet (SCP-342), so a valid
+  // registration refuses with SCP-OUTLET-6036; the op reports that error.
+  try {
+    await scp.outletRegister(handle, {
+      name: PARITY_OUTLET_NAME,
+      description: "parity harness probe outlet",
+      // Action = the historical default; keeps the deterministic outlet_id and
+      // UCAN-stem preimage identical to pre-`kind` parity fixtures. Override via
+      // the op payload to exercise Query outlets.
+      kind: (req.args.kind as "Query" | "Action") ?? "Action",
+      readsContext: [],
+      declaredCapabilities: [],
+      messageCatalog: [],
+      inputSchemaJson: JSON.stringify(PARITY_OUTLET_SCHEMA.input),
+      outputSchemaJson: JSON.stringify(PARITY_OUTLET_SCHEMA.output),
+      implementationHash: new Array<number>(32).fill(0xab),
+      operatorDid: identity.did,
+    });
+  } catch (err) {
+    if (err instanceof Error) {
+      const codeMatch = err.message.match(/SCP-[A-Z]+-\d+/);
+      return {
+        error: {
+          type: err.constructor.name,
+          code: codeMatch ? codeMatch[0] : "UNKNOWN",
+        },
+      };
+    }
+    return { error: { type: "unknown", code: "UNKNOWN" } };
+  }
+  return { error: { type: "none", code: "NONE" } };
 }
 
 async function opUcanMint(req: BridgeRequest): Promise<Record<string, unknown>> {

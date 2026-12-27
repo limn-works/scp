@@ -3080,6 +3080,10 @@ impl Scp {
     }
 
     /// The JS entry point of [`Self::run_ucan_revoke`].
+    ///
+    /// Rejects with `SCP-PERM-3031` after its input and lifecycle checks:
+    /// no revocation Commit can be built until SCP-055, so nothing is
+    /// revoked.
     #[napi(js_name = "ucanRevoke")]
     pub fn ucan_revoke<'env>(
         &self,
@@ -5311,7 +5315,10 @@ impl Scp {
         crate::context::context_import_on(&self.inner, data, importer_did).await
     }
 
-    /// Per-instance equivalent of the free-function `outlet_register`.
+    /// Per-instance equivalent of the free-function `outlet_register`. It
+    /// validates the definition and runs the lifecycle gate, then refuses with
+    /// `SCP-OUTLET-6036` and installs nothing until SCP-342 builds the outlet
+    /// Commit (`crate::outlets::outlet_register_on`).
     pub async fn run_outlet_register(
         &self,
         handle: &NapiContextHandle,
@@ -5883,7 +5890,8 @@ impl Scp {
         .await
     }
 
-    /// Per-instance equivalent of the free-function `ucan_revoke`.
+    /// Per-instance equivalent of the free-function `ucan_revoke`; refuses
+    /// with `SCP-PERM-3031` as `ucan::ucan_revoke_on` states.
     pub async fn run_ucan_revoke(
         &self,
         handle: &NapiContextHandle,

@@ -1908,37 +1908,6 @@ fn run_storage_io<F: std::future::Future>(
     scp_ffi_common::ucan_durable_state::block_on_storage(fallback, fut)
 }
 
-/// Writes a context's UCAN revocation list to this instance's durable store.
-///
-/// `PyScp::ucan_revoke` calls this once the core revocation pipeline has
-/// succeeded, so the durable record agrees with the in-memory list before
-/// `ucan_revoke` returns to Python. The write runs while this call holds the
-/// context's registry entry, so two concurrent writers land in the order they
-/// read the list and the last write carries every revocation made before it.
-///
-/// # Errors
-///
-/// Returns `ScpPyError::ContextError` if the context holds no FFI state, no
-/// storage backend is selected, or the write fails. The caller propagates the
-/// failure instead of reporting a revocation that the next process start would
-/// forget.
-pub(crate) fn persist_ucan_revocation_blocking(
-    bi: &PyBridgeInstance,
-    context_id: &str,
-) -> Result<(), ScpPyError> {
-    let storage = durable_storage(bi, "persist the UCAN revocation", context_id)?;
-    let to_error = durable_state_error("persist UCAN revocation", context_id);
-    with_ffi_state(bi, context_id, |rt| {
-        run_storage_io(scp_ffi_common::ucan_durable_state::persist_revocation_list(
-            storage,
-            context_id,
-            &rt.revocation_list,
-        ))
-        .map_err(to_error)?
-        .map_err(to_error)
-    })
-}
-
 /// Writes the nonce a validation run recorded to this instance's durable store,
 /// through [`scp_ffi_common::ucan_durable_state::persist_recorded_nonce`].
 ///
@@ -2264,9 +2233,9 @@ pub fn release_context_unless_readmitted(
 /// the refusal.
 ///
 /// The UCAN entry points in `ucan.rs` (`ucan_validate`, `ucan_evaluate`,
-/// `ucan_mint`, `ucan_delegate`, `ucan_revoke`) take their ceiling and creator
-/// from this function, because each one calls it before it authorizes the
-/// caller. The outlet PRD's SCP-OUT-031 PR-2a note records the rule this
+/// `ucan_mint`, `ucan_delegate`) take their ceiling and creator from this
+/// function, because each one calls it before it authorizes the caller;
+/// `ucan_revoke` calls it as its lifecycle gate before it refuses. The outlet PRD's SCP-OUT-031 PR-2a note records the rule this
 /// function keeps: the raw lifecycle state never reaches an FFI caller before
 /// authorization. The function makes two mailbox round trips, the lifecycle
 /// state read and then the role-state read, and a fault can land between

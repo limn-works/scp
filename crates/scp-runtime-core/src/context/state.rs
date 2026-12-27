@@ -1929,14 +1929,14 @@ pub fn create_governance_engine(
 ///   build wrote, or a snapshot an attacker edited on disk, reaches the live
 ///   registry through this path on every process restart.
 ///
-/// `governance_helpers::execute_register_outlet` installs ONE registration
-/// rather than a set, and runs the same three checks against the live registry:
-/// the [`MAX_REGISTERED_OUTLETS`] bound, `OutletRegistrationTerms::validate_registrable`,
-/// and a duplicate-`outlet_id` rejection. Genesis seeds an empty registry
-/// (creation refuses genesis outlets), so those three paths are every writer of
-/// `GovernanceState::registered_outlets` the runtime has, so no path puts an
-/// `OutletRegistrationTerms` into a context's live registry without running the
-/// checks (GitHub #2250).
+/// `governance_helpers::execute_register_outlet` reads ONE registration rather
+/// than a set, and runs the same three checks against the live registry: the
+/// [`MAX_REGISTERED_OUTLETS`] bound, `OutletRegistrationTerms::validate_registrable`,
+/// and a duplicate-`outlet_id` rejection. Each of the three then refuses with
+/// `ContextError::OutletRegistrationUnavailable`, and genesis seeds an empty
+/// registry (creation refuses genesis outlets), so no production path writes
+/// `GovernanceState::registered_outlets` (SCP-342); only
+/// [`install_registered_outlet_for_test`] does, in test builds.
 ///
 /// Three checks run here, in this order:
 /// 1. The per-context registry cap, [`MAX_REGISTERED_OUTLETS`].
@@ -1982,6 +1982,34 @@ pub fn validate_outlet_registry_set(
             ));
         }
     }
+    Ok(())
+}
+
+/// Test harness only: installs `registration` into `outlets`, a context's
+/// `GovernanceState::registered_outlets`, after the three checks of
+/// [`validate_outlet_registry_set`] over the set it would make.
+///
+/// No production path adds a registered outlet: a member installs one only once
+/// it holds a body whose operator signature verifies (`05-contexts.md` §5.4
+/// "Registration and its policy"), and no code verifies that signature yet, so
+/// a `RegisterOutlet` proposal, its execution, an import and a restore that
+/// carry outlets refuse with `ContextError::OutletRegistrationUnavailable`
+/// (SCP-342). Every test that needs a registered outlet installs it through
+/// this one function, which no shipped feature set compiles.
+///
+/// # Errors
+///
+/// Returns the message of the check the enlarged set fails, and installs
+/// nothing.
+#[cfg(any(test, feature = "testing"))]
+pub fn install_registered_outlet_for_test(
+    outlets: &mut Vec<OutletRegistrationTerms>,
+    registration: OutletRegistrationTerms,
+) -> Result<(), String> {
+    let mut enlarged = outlets.clone();
+    enlarged.push(registration);
+    validate_outlet_registry_set(&enlarged, "installed")?;
+    *outlets = enlarged;
     Ok(())
 }
 

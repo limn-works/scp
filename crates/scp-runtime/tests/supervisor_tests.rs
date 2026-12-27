@@ -5888,11 +5888,14 @@ async fn import_rejects_duplicate_outlet_ids() {
     );
 }
 
-/// The control for the three rejections above: an imported registry of two
-/// registrable outlets imports successfully, so the new check refuses
-/// inadmissible registries rather than every registry.
+/// An imported registry of two registrable outlets passes the three checks
+/// above and is then refused with `ContextError::OutletRegistrationUnavailable`
+/// (`SCP-OUTLET-6036`): no operator signature over those outlets can be
+/// verified yet (`05-contexts.md` §5.4 "Registration and its policy", stub
+/// SCP-342). The import persists nothing, so no stored context carries the
+/// outlets.
 #[tokio::test]
-async fn import_accepts_a_registrable_outlet_registry() {
+async fn import_refuses_a_registrable_outlet_registry_and_persists_nothing() {
     let creator = "did:key:import-outlet-ok-creator";
     let context_id = "import-outlet-ok-ctx";
     let ctx_id_bytes = scp_runtime_core::context::state::context_id_to_bytes(context_id);
@@ -5901,16 +5904,30 @@ async fn import_accepts_a_registrable_outlet_registry() {
         importable_outlet_fixture("alpha"),
         importable_outlet_fixture("beta"),
     ];
+    let persistence = MapPersistence::default();
+    let contexts = Arc::clone(&persistence.contexts);
 
-    let _handle = import_snapshot_signed_by_creator(snapshot, creator, &ctx_id_bytes)
-        .await
-        .expect("an export carrying registrable outlets imports successfully");
+    let err = Box::pin(import_snapshot_into(
+        persistence,
+        snapshot,
+        creator,
+        &ctx_id_bytes,
+    ))
+    .await
+    .expect_err("an export carrying registered outlets must be refused");
+    assert!(
+        matches!(err, ContextError::OutletRegistrationUnavailable),
+        "expected OutletRegistrationUnavailable, got {err:?}"
+    );
+    assert!(
+        contexts.get(context_id).is_none(),
+        "a refused import persists no context, so no stored registry holds the outlets"
+    );
 }
 
-/// An import that `import_accepts_a_registrable_outlet_registry` shows
-/// succeeding is refused with the typed `ContextError::SupervisorShutDown`
-/// (`SCP-CTX-2138`, ADR-049 Decision 16 item 2) once
-/// `shutdown_all_contexts` has begun.
+/// An import that would otherwise succeed is refused with the typed
+/// `ContextError::SupervisorShutDown` (`SCP-CTX-2138`, ADR-049 Decision 16
+/// item 2) once `shutdown_all_contexts` has begun.
 #[tokio::test]
 async fn import_after_shutdown_keeps_supervisor_shut_down() {
     use ed25519_dalek::{Signer, SigningKey};
@@ -5918,11 +5935,7 @@ async fn import_after_shutdown_keeps_supervisor_shut_down() {
     let creator = "did:key:import-after-shutdown-creator";
     let context_id = "import-after-shutdown-ctx";
     let ctx_id_bytes = scp_runtime_core::context::state::context_id_to_bytes(context_id);
-    let mut snapshot = import_test_snapshot(context_id, creator);
-    snapshot.registered_outlets = vec![
-        importable_outlet_fixture("alpha"),
-        importable_outlet_fixture("beta"),
-    ];
+    let snapshot = import_test_snapshot(context_id, creator);
 
     let clock_dyn: Arc<dyn Clock> = Arc::new(TestClock::new(1_700_000_000));
     let sup = supervisor_with_clock_persistence_and_merkle_log(
@@ -18666,6 +18679,22 @@ async fn xctx_saga_committing_self_heals_to_committed_on_reopen() {
         scp_runtime_types::context::supervisor::saga_journal::SagaState::Committing,
         "pre-reopen: the single unresolved saga must be at Committing, got {:?}",
         pre_reopen[0]
+    );
+
+    // Supervisor #1's target holds the saga outlet because the fixture pushed it
+    // into state directly; no production path adds a registered outlet, and
+    // restore refuses a snapshot that carries one (SCP-342). A snapshot a
+    // shipped build writes holds none, so the reopen restores the captured
+    // snapshots without it. The Commit re-drive reads no outlet registry; only
+    // Prepare-B does.
+    let mut carried_outlets = 0;
+    for mut entry in persistence.snapshots.iter_mut() {
+        carried_outlets += entry.value().registered_outlets.len();
+        entry.value_mut().registered_outlets.clear();
+    }
+    assert!(
+        carried_outlets > 0,
+        "precondition: supervisor #1 persisted the target with the saga outlet"
     );
 
     let supervisor2 = xctx_supervisor_with_journal(

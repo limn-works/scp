@@ -1,7 +1,9 @@
 //! The catalog and schema hash fixture of spec 25 §25.24.5 through the `PyO3`
-//! bridge: each case is registered through `outlet_register` as a Python
-//! caller passes it (the JSON text read by Python's `json`), and the terms
-//! the bridge stored hash to the fixture's `hash`. A second test registers a
+//! bridge: each case is converted by the conversion `outlet_register` runs on
+//! a dict as a Python caller passes it (the JSON text read by Python's
+//! `json`) and installed through the test-harness `outlet_register_for_test`,
+//! since `outlet_register` refuses until SCP-342; the terms the bridge stored
+//! hash to the fixture's `hash`. A second test registers a
 //! dict with every term set and compares the whole stored terms.
 //!
 //! Run:
@@ -177,9 +179,13 @@ fn outlet_catalog_hash_fixture_crosses_the_pyo3_bridge() {
 
         for (index, case) in cases.iter().enumerate() {
             let reg = registration(py, index, case, &did);
-            let outlet_id = scp
-                .outlet_register(py, &ctx_id, &reg.as_borrowed())
-                .unwrap_or_else(|e| panic!("case {} must register: {e}", case.name));
+            let outlet_id = _scp_core::outlets::outlet_register_for_test(
+                py,
+                scp.bridge_instance(),
+                &ctx_id,
+                &reg.as_borrowed(),
+            )
+            .unwrap_or_else(|e| panic!("case {} must register: {e}", case.name));
             let terms = runtime::with_context(scp.bridge_instance(), &ctx_id, |rt| {
                 Ok(rt.outlet_registry.get(&outlet_id).expect("stored").clone())
             })
@@ -272,9 +278,13 @@ fn outlet_register_stores_every_term_of_the_dict() {
         .unwrap();
             reg.set_item("operator_did", &did).unwrap();
 
-            let outlet_id = scp
-                .outlet_register(py, &ctx_id, &reg.as_borrowed())
-                .expect("outlet_register should succeed");
+            let outlet_id = _scp_core::outlets::outlet_register_for_test(
+                py,
+                scp.bridge_instance(),
+                &ctx_id,
+                &reg.as_borrowed(),
+            )
+            .expect("the test-harness registration should succeed");
             let stored = runtime::with_context(scp.bridge_instance(), &ctx_id, |rt| {
                 Ok(rt.outlet_registry.get(&outlet_id).expect("stored").clone())
             })

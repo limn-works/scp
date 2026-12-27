@@ -50,13 +50,22 @@
 //! # Traits
 //!
 //! - [`RevocationDistributor`] -- Abstraction for distributing revocations via
-//!   MLS application messages.
+//!   MLS application messages, which ADR-016 as amended keeps only for a
+//!   Broadcast context.
 //! - [`RevocationEventLogger`] -- Abstraction for appending `TokenRevoked`
 //!   events to the context's event log.
 //! - [`RevocationAuthorizer`] -- Abstraction for verifying that a revoker is
 //!   authorized (must be the token's issuer or the context creator).
 //!
 //! See ADR-016 acceptance criterion 5 and 7.
+//!
+//! # No bridge calls `revoke_ucan`
+//!
+//! In a context with an MLS group a revocation travels as one Commit that
+//! carries a `TokenRevoked` leaf (`07-trust-validation-and-capabilities.md`
+//! §7.3.1.1 "With a revocation"; ADR-066 decision 28), and no code builds that
+//! Commit yet. Every FFI bridge's `ucan_revoke` therefore refuses with
+//! `SCP-PERM-3031` and calls nothing here until SCP-055 builds the Commit.
 
 use std::collections::{HashMap, HashSet};
 
@@ -585,59 +594,6 @@ pub trait RevocationEventLogger {
     ) -> Result<(), UcanError>;
 }
 
-/// Builds the durable `TokenRevoked` Merkle-leaf payload bytes.
-///
-/// # Why this is the single source
-///
-/// A `TokenRevoked` leaf is minted by the FFI bridge layer
-/// (`scp-ffi-common`'s `BridgeRevocationEventLogger`) on the PyO3/UniFFI/NAPI
-/// bridges. The leaf preimage is
-/// `SHA-256(0x00 ‖ rmp_serde(Event))` with `Event.payload = EventPayload { data }`
-/// — so the `data` bytes MUST be byte-identical across platforms, or §9.9.3
-/// equivocation detection produces false positives when two members revoke the
-/// same token. This function is the shared producer.
-///
-/// # Encoding — JSON
-///
-/// The payload is a JSON object. `serde_json::json!` builds a `BTreeMap` (the
-/// workspace does not enable `serde_json`'s `preserve_order` feature), so keys are
-/// emitted in SORTED order — `context_id`, `revoker_did`, `token_cid`:
-///
-/// ```json
-/// {"context_id":"…","revoker_did":"did:…","token_cid":"…"}
-/// ```
-///
-/// That sorted order is deterministic and identical across the PyO3/UniFFI/NAPI
-/// bridge path (same `serde_json`, same default features), which is what makes
-/// the leaf converge.
-///
-/// Exposed `pub` (not `pub(crate)`) as an internal cross-crate helper:
-/// `crates/scp-ffi/common` builds the token-revocation leaf via this shared
-/// function across the crate boundary. It is not part of the SDK surface (see
-/// the cross-layer exemption registry).
-///
-/// # Errors
-///
-/// Returns [`UcanError::RevocationFailed`] if the payload cannot be serialized.
-/// The error is surfaced rather than silently substituting empty bytes, so the
-/// `TokenRevoked` convergent leaf preimage is never computed over a
-/// defaulted-empty payload. Unreachable for the string-only JSON object built
-/// here (which always serializes).
-pub fn token_revoked_payload(
-    context_id: &str,
-    token_cid: &str,
-    revoker_did: &str,
-) -> Result<Vec<u8>, UcanError> {
-    let value = serde_json::json!({
-        "token_cid": token_cid,
-        "revoker_did": revoker_did,
-        "context_id": context_id,
-    });
-    serde_json::to_vec(&value).map_err(|e| {
-        UcanError::RevocationFailed(format!("TokenRevoked payload serialization failed: {e}"))
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Revocation CID computation
 // ---------------------------------------------------------------------------
@@ -709,6 +665,11 @@ pub fn compute_revocation_cid(encoded_token: &str) -> String {
 /// Returns [`UcanError::RevocationFailed`] if distribution or logging fails.
 ///
 /// See ADR-016 acceptance criterion 5.
+///
+/// No FFI bridge calls this function: each bridge's `ucan_revoke` refuses
+/// with `SCP-PERM-3031` until SCP-055 builds the revocation Commit that
+/// `07-trust-validation-and-capabilities.md` §7.3.1.1 "With a revocation"
+/// requires.
 pub fn revoke_ucan(
     revocation_list: &mut RevocationList,
     encoded_token: &str,

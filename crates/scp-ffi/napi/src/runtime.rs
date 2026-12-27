@@ -1923,35 +1923,6 @@ fn durable_state_error<'a>(
     }
 }
 
-/// Writes the context's UCAN revocation list to this instance's durable store.
-///
-/// Called by `ucan_revoke` once the core revocation pipeline has succeeded, so
-/// the durable record agrees with the in-memory list before `ucan_revoke`
-/// returns. The write runs while this call holds the context's registry entry,
-/// so two concurrent writers land in the order they read the list and the last
-/// write carries every revocation made before it.
-///
-/// # Errors
-///
-/// Returns `ScpNapiError::Context` if the context holds no UCAN state on this
-/// instance or the write fails. The caller propagates the failure instead of
-/// reporting a revocation that the next process start would forget.
-pub(crate) fn persist_ucan_revocation_blocking(
-    bi: &NapiBridgeInstance,
-    context_id: &str,
-) -> Result<(), ScpNapiError> {
-    let to_error = durable_state_error("persist UCAN revocation", context_id);
-    with_context(bi, context_id, |rt| {
-        scp_ffi_common::ucan_durable_state::block_on_storage(
-            Some(crate::runtime()),
-            protocol_repository(bi)
-                .persist_ucan_revocation_list(context_id, &rt.core.revocation_list),
-        )
-        .map_err(to_error)?
-        .map_err(to_error)
-    })
-}
-
 /// Writes the nonce a validation run recorded to this instance's durable
 /// store, through
 /// [`scp_ffi_common::ucan_durable_state::persist_recorded_nonce`].

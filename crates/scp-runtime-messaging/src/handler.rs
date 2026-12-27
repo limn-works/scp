@@ -188,6 +188,12 @@ pub async fn dispatch(
             role,
             reply,
         } => handle_test_insert_member(cell, deps, &member_did, &role, reply).await,
+        #[cfg(feature = "testing")]
+        MessagingCommand::TestInstallOutlet {
+            context_id: _,
+            registration,
+            reply,
+        } => handle_test_install_outlet(cell, *registration, reply),
         #[cfg(feature = "outlet-capability-test-grant")]
         MessagingCommand::TestGrantMemberCapability {
             context_id,
@@ -572,6 +578,36 @@ fn handle_seed_peer_pseudonym(
     // silently loses the seeded pseudonym. The reject arm
     // (`NotPseudonymousContext`, a broadcast context with no peer registry) never
     // touched the view, so it reports `err` (unmutated).
+    let outcome = match &result {
+        Ok(()) => Outcome::ok_mutated(()),
+        Err(e) => Outcome::err(outcome_error_sketch(e)),
+    };
+    let _ = reply.send(result);
+    outcome
+}
+
+/// Handle [`MessagingCommand::TestInstallOutlet`] (actor-shape, test-only).
+///
+/// Installs one registered outlet through the one test installer,
+/// `state::install_registered_outlet_for_test`. Rejects an inactive context
+/// before any write, so a mis-targeted test fails loudly.
+#[cfg(feature = "testing")]
+fn handle_test_install_outlet(
+    cell: &mut scp_runtime_core::context::actor::class_s::ClassSCell,
+    registration: scp_protocol::context::outlets::OutletRegistrationTerms,
+    reply: oneshot::Sender<Result<(), ContextError>>,
+) -> Outcome<()> {
+    if let Err(e) = scp_runtime_core::context::state::require_active(&cell.handle) {
+        let sketch = outcome_error_sketch(&e);
+        let _ = reply.send(Err(e));
+        return Outcome::err(sketch);
+    }
+    let mut view = cell.class_c_view();
+    let result = scp_runtime_core::context::state::install_registered_outlet_for_test(
+        view.governance_class_c_mut().registered_outlets_mut(),
+        registration,
+    )
+    .map_err(ContextError::InvalidState);
     let outcome = match &result {
         Ok(()) => Outcome::ok_mutated(()),
         Err(e) => Outcome::err(outcome_error_sketch(e)),

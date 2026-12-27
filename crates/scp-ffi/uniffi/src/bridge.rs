@@ -2990,6 +2990,51 @@ pub struct OutletCostDefinition {
     pub cost_formula: Option<String>,
 }
 
+/// Test harness only: installs terms no operator signature covers.
+///
+/// Converts `definition` as [`Scp::outlet_register`] does and installs the
+/// terms in `handle`'s bridge-local registry through the test-harness
+/// `register_outlet`, with the context creator as registrant, so a test can
+/// invoke an outlet while `outlet_register` refuses.
+#[cfg(test)]
+pub(crate) async fn outlet_register_for_test(
+    scp: &Scp,
+    handle: Arc<ContextHandle>,
+    definition: OutletDefinition,
+) -> Result<String, ScpError> {
+    scp.inner
+        .core
+        .check_handle(handle.instance_id())
+        .map_err(ScpError::from)?;
+    let core_registration = outlet_definition_terms(definition)?;
+    let role_state = scp
+        .inner
+        .require_active_context_before_authz(
+            &handle.context_id,
+            "register outlet in context",
+            |msg| ScpError::Outlet {
+                msg,
+                code: codes::OUTLET_6003.to_owned(),
+            },
+        )
+        .await?;
+    let mut registry = handle
+        .outlet_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (registered_id, _event) = scp_core::context::outlets::register_outlet(
+        &mut registry,
+        &role_state,
+        core_registration,
+        &role_state.creator_did,
+    )
+    .map_err(|e| ScpError::Outlet {
+        msg: format!("outlet registration failed: {e}"),
+        code: codes::OUTLET_6001.to_owned(),
+    })?;
+    Ok(registered_id)
+}
+
 /// The registration terms `definition` defines, registered now, through the
 /// conversion all three bridges share
 /// (`scp_ffi_common::outlet_terms::outlet_terms`).
@@ -14139,6 +14184,13 @@ impl Scp {
     ///
     /// Routes through `&*self.inner`. Rejects any `ContextHandle` whose
     /// `instance_id` does not match this `SCP`'s.
+    ///
+    /// An outlet enters the registry only through an outlet Commit whose
+    /// operator signature verifies (`05-contexts.md` §5.4 "Registration and
+    /// its policy"). No code builds that Commit or verifies that signature yet
+    /// (SCP-342), so this converts and validates the definition, runs the
+    /// lifecycle gate and the registrant's capability check, and then refuses
+    /// with `SCP-OUTLET-6036`, installing nothing.
     pub async fn outlet_register(
         &self,
         handle: Arc<ContextHandle>,
@@ -14168,27 +14220,26 @@ impl Scp {
                     )
                     .await?;
 
-                // The capability check reads the supervisor's role state:
-                // its membership, roles, and ceiling. It asks whether the
-                // context creator (`role_state.creator_did`) holds the
-                // capability, because this entry point receives no caller
-                // identity.
-                let mut registry = handle
-                    .outlet_registry
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let (registered_id, _event) = scp_core::context::outlets::register_outlet(
-                    &mut registry,
-                    &role_state,
-                    core_registration,
-                    &role_state.creator_did,
-                )
-                .map_err(|e| ScpError::Outlet {
-                    msg: format!("outlet registration failed: {e}"),
-                    code: codes::OUTLET_6001.to_owned(),
-                })?;
+                // The capability check reads the supervisor's role state: its
+                // membership, roles, and ceiling. It asks whether the context
+                // creator (`role_state.creator_did`) holds the capability,
+                // because this entry point receives no caller identity. The
+                // checks that read the definition alone follow it.
+                core_registration
+                    .validate_registration(&role_state, &role_state.creator_did)
+                    .map_err(|e| ScpError::Outlet {
+                        msg: format!("outlet registration failed: {e}"),
+                        code: codes::OUTLET_6001.to_owned(),
+                    })?;
 
-                Ok(registered_id)
+                // Stub — see SCP-342
+                Err(ScpError::Outlet {
+                    msg: format!(
+                        "outlet registration unavailable: no outlet Commit can be built and no operator signature verified in context '{}'",
+                        handle.context_id
+                    ),
+                    code: codes::OUTLET_6036.to_owned(),
+                })
             })
             .await
             .map_err(|e| ScpError::Outlet {
@@ -14439,7 +14490,16 @@ impl Scp {
     /// Per-instance equivalent of the free-function `outlet_verify`.
     ///
     /// Routes through `&*self.inner`. Rejects any `ContextHandle` whose
-    /// `instance_id` does not match this `SCP`'s.
+    /// `instance_id` does not match this `SCP`'s. Refuses every verification:
+    /// a verdict needs an executor that invokes the outlet with each test
+    /// vector's input, and this bridge holds none (SCP-026).
+    ///
+    /// # Errors
+    ///
+    /// `SCP-PERM-3030` for a handle from another instance, `SCP-OUTLET-6007`
+    /// when the supervisor does not report the context `Active`,
+    /// `SCP-OUTLET-6002` for an outlet the handle's registry does not hold,
+    /// and otherwise [`ScpError::Outlet`] with `SCP-OUTLET-6037`.
     pub async fn outlet_verify(
         &self,
         handle: Arc<ContextHandle>,
@@ -14465,10 +14525,27 @@ impl Scp {
                 )
                 .await?;
 
-                Ok(OutletVerificationResult {
-                    outlet_id,
-                    passed: true,
-                    failures: Vec::new(),
+                let registered = handle
+                    .outlet_registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&outlet_id)
+                    .is_some();
+                if !registered {
+                    return Err(ScpError::Outlet {
+                        msg: format!(
+                            "outlet verification failed: outlet '{outlet_id}' not found in context '{}'",
+                            handle.context_id
+                        ),
+                        code: codes::OUTLET_6002.to_owned(),
+                    });
+                }
+                // Stub — see SCP-026
+                Err(ScpError::Outlet {
+                    msg: format!(
+                        "outlet verification unavailable: no executor runs the test vectors of outlet '{outlet_id}'"
+                    ),
+                    code: codes::OUTLET_6037.to_owned(),
                 })
             })
             .await
@@ -16488,6 +16565,21 @@ impl Scp {
     ///
     /// Routes through `&*self.inner`. Rejects any `ContextHandle` whose
     /// `instance_id` does not match this `SCP`'s.
+    ///
+    /// Refuses every revocation. In a context with an MLS group a revocation
+    /// travels as one Commit that carries a `TokenRevoked` leaf, and the
+    /// revoker denies the token from the moment it builds that Commit
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1 "With a
+    /// revocation"; ADR-066 decision 28). No code builds that Commit yet
+    /// (SCP-055), so this checks the handle, the input and the context's
+    /// lifecycle and then refuses, changing no state.
+    ///
+    /// # Errors
+    ///
+    /// `SCP-PERM-3030` for a handle from another instance, `SCP-VALID-7010`
+    /// or `SCP-VALID-7011` for a malformed token or DID, `SCP-CTX-2023` when
+    /// the supervisor does not report the context `Active`, and otherwise
+    /// [`ScpError::Permission`] with `SCP-PERM-3031`.
     pub async fn ucan_revoke(
         &self,
         handle: Arc<ContextHandle>,
@@ -16510,67 +16602,39 @@ impl Scp {
         let bi = Arc::clone(&self.inner);
         runtime()
             .spawn(async move {
-                use scp_core::crypto::ucan::validate::parse_ucan;
-                use scp_ffi_common::{
-                    BridgeRevocationAuthorizer, BridgeRevocationDistributor,
-                    BridgeRevocationEventLogger,
-                };
-                use std::cell::RefCell;
+                // The supervisor must report `Active`, and the refusal
+                // withholds every answer about the context from a caller this
+                // call has not authorized. This gate builds no UCAN state and
+                // reads no role state: the PyO3 and napi bridges run this same
+                // lifecycle-only gate before the same refusal.
+                let state = bi
+                    .context_manager_or_error()?
+                    .read_context_state_checked(&handle.context_id)
+                    .await;
+                if !matches!(state, Ok(Some(scp_core::context::ContextState::Active))) {
+                    tracing::debug!(
+                        context_id = %handle.context_id,
+                        ?state,
+                        "pre-authorization lifecycle read did not report Active; withholding \
+                         the answer from the caller"
+                    );
+                    return Err(ScpError::Context {
+                        msg: format!(
+                            "cannot revoke a UCAN in context: {}",
+                            scp_ffi_common::CONTEXT_NOT_ACTIVE_WITHHELD
+                        ),
+                        code: codes::CTX_2023.to_owned(),
+                    });
+                }
 
-                // Parse the token to extract the issuer DID for authorization.
-                let parsed = parse_ucan(&token).map_err(ScpError::from)?;
-
-                // The supervisor must report `Active` before this bridge touches
-                // the context's revocation list or nonce tracker, and the refusal
-                // withholds every answer about the context from a caller this call
-                // has not yet authorized.
-                let role_state = bi
-                    .require_active_context_with_ucan_before_authz(
-                        &handle.context_id,
-                        "revoke a UCAN in context",
-                        |msg| ScpError::Context {
-                            msg,
-                            code: codes::CTX_2023.to_owned(),
-                        },
-                    )
-                    .await?;
-                // `revoke_ucan` admits a revoker who is either the token's issuer or
-                // the context creator, and that creator comes from the supervisor
-                // actor.
-                let creator_did = role_state.creator_did;
-
-                // Execute the full revocation pipeline within the UCAN state closure.
-                bi.with_ucan_state(&handle.context_id, |ucan_state| {
-                    let authorizer = BridgeRevocationAuthorizer {
-                        issuer_did: parsed.payload.iss.clone(),
-                        creator_did: creator_did.clone(),
-                    };
-                    let distributor = BridgeRevocationDistributor;
-                    let event_log_cell = RefCell::new(&mut ucan_state.event_log);
-                    let event_logger = BridgeRevocationEventLogger {
-                        event_log: &event_log_cell,
-                    };
-
-                    scp_core::crypto::ucan::revoke::revoke_ucan(
-                        &mut ucan_state.revocation_list,
-                        &token,
-                        &revoker_did,
-                        &authorizer,
-                        &distributor,
-                        &event_logger,
-                    )
-                    .map_err(ScpError::from)
+                // Stub — see SCP-055
+                Err(ScpError::Permission {
+                    msg: format!(
+                        "UCAN revocation unavailable: no revocation Commit can be built for context '{}'",
+                        handle.context_id
+                    ),
+                    code: codes::PERM_3031.to_owned(),
                 })
-                .ok_or_else(|| ScpError::Permission {
-                    msg: format!("context '{}' not found in UCAN registry", handle.context_id),
-                    code: codes::PERM_3006.to_owned(),
-                })??;
-
-                // The revocation reaches durable storage before `ucan_revoke`
-                // returns, so a token revoked now stays revoked after the bridge
-                // instance is rebuilt. A failed write fails the call instead of
-                // reporting a revocation the next process start would forget.
-                bi.persist_ucan_revocation_blocking(&handle.context_id)
             })
             .await
             .map_err(|e| ScpError::Permission {
@@ -22622,16 +22686,14 @@ mod tests {
         .expect("a messages:write token must validate");
     }
 
-    /// A token revoked before a close stays refused after the close released
-    /// the context's revocation list, and `ensure_ucan_registered` builds no
-    /// state for the released id until `readmit_context` clears the mark.
-    ///
-    /// `finalize_close` takes the context to `Closed`, and the actor stays
-    /// resident and still answers the role-state read, so the refusal comes
-    /// from the lifecycle gate, not from a missing role state.
+    /// The context's creator revokes a token it minted for a member in an
+    /// `Active` context. `ucan_revoke` refuses with `ScpError::Permission`
+    /// `SCP-PERM-3031`, because no revocation Commit can be built, and changes
+    /// nothing: the event log keeps its leaf count, the revocation list does
+    /// not name the token, and the token still validates for the member.
     #[test]
     #[cfg(feature = "testing")]
-    fn revoked_token_stays_refused_after_a_close_released_the_revocation_list() {
+    fn ucan_revoke_refuses_with_perm_3031_and_changes_nothing() {
         let rt = runtime();
         let scp = scp_test();
         let identity = rt
@@ -22641,7 +22703,145 @@ mod tests {
             .block_on(scp.context_create(Arc::clone(&identity), closable_test_params()))
             .expect("context_create should succeed");
         let context_id = handle.context_id();
-        let audience = "did:dht:z6MkUniffiRevokedAcrossClose".to_owned();
+        let member = "did:dht:z6MkUniffiRevokeRefusedMember".to_owned();
+        let minted = rt
+            .block_on(scp.ucan_mint(
+                Arc::clone(&handle),
+                member.clone(),
+                vec!["messages:write".to_owned()],
+                None,
+            ))
+            .expect("the creator's mint should succeed");
+        let token = minted.encoded.clone();
+        let capability = format!("scp:ctx:{context_id}/messages:write");
+        // Register the UCAN state before the baseline read, so the baseline
+        // predates the `ucan_revoke` call.
+        rt.block_on(scp.inner.ensure_ucan_registered_while_active(&context_id))
+            .expect("the read of an active context must succeed");
+        let event_count = || {
+            scp.inner
+                .with_ucan_state(&context_id, |state| {
+                    scp_event_log::tree::event_count(&state.event_log)
+                })
+                .expect("the context's UCAN state is registered")
+        };
+        let events_before = event_count();
+
+        let err = rt
+            .block_on(scp.ucan_revoke(Arc::clone(&handle), token.clone(), identity.did()))
+            .expect_err("ucan_revoke must refuse while no revocation Commit can be built");
+        assert!(
+            matches!(&err, ScpError::Permission { code, .. } if code == codes::PERM_3031),
+            "the refusal must be Permission SCP-PERM-3031, got: {err:?}"
+        );
+
+        assert_eq!(
+            event_count(),
+            events_before,
+            "a refused revocation must append no event-log leaf"
+        );
+        let token_cid = scp_core::crypto::ucan::revoke::compute_revocation_cid(&token);
+        assert_eq!(
+            scp.inner.with_ucan_state(&context_id, |state| state
+                .revocation_list
+                .is_revoked(&token_cid)),
+            Some(false),
+            "a refused revocation must leave the revocation list without the token"
+        );
+        rt.block_on(scp.ucan_validate(Arc::clone(&handle), token, capability, member, None))
+            .expect("a token whose revocation was refused still validates");
+    }
+
+    /// A context the supervisor reports `Active` but this bridge holds no UCAN
+    /// state for refuses with `SCP-PERM-3031`, the code the `PyO3` and napi
+    /// bridges return for the same input.
+    #[test]
+    #[cfg(feature = "testing")]
+    fn ucan_revoke_without_bridge_state_refuses_with_perm_3031() {
+        let rt = runtime();
+        let scp = scp_test();
+        let identity = rt
+            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .expect("identity_create failed");
+        let handle = rt
+            .block_on(scp.context_create(Arc::clone(&identity), closable_test_params()))
+            .expect("context_create should succeed");
+        let context_id = handle.context_id();
+        scp.inner.remove_ucan_state(&context_id);
+        assert!(
+            scp.inner.with_ucan_state(&context_id, |_| ()).is_none(),
+            "the bridge must hold no UCAN state for the context"
+        );
+
+        let err = rt
+            .block_on(scp.ucan_revoke(handle, "aaa.bbb.ccc".to_owned(), identity.did()))
+            .expect_err("ucan_revoke must refuse");
+        assert!(
+            matches!(&err, ScpError::Permission { code, .. } if code == codes::PERM_3031),
+            "the refusal must be Permission SCP-PERM-3031, got: {err:?}"
+        );
+    }
+
+    /// `ucan_revoke` on a context the creator closed refuses at the lifecycle
+    /// gate with `SCP-CTX-2023` and the withheld text, not with the
+    /// `SCP-PERM-3031` refusal, so the gate runs first.
+    #[test]
+    #[cfg(feature = "testing")]
+    fn ucan_revoke_on_a_closed_context_still_refuses_with_ctx_2023() {
+        let rt = runtime();
+        let scp = scp_test();
+        let identity = rt
+            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .expect("identity_create failed");
+        let handle = rt
+            .block_on(scp.context_create(Arc::clone(&identity), closable_test_params()))
+            .expect("context_create should succeed");
+        let token = rt
+            .block_on(scp.ucan_mint(
+                Arc::clone(&handle),
+                "did:dht:z6MkUniffiRevokeClosedMember".to_owned(),
+                vec!["messages:write".to_owned()],
+                None,
+            ))
+            .expect("the creator's mint should succeed")
+            .encoded
+            .clone();
+        rt.block_on(scp.context_close(Arc::clone(&handle), Arc::clone(&identity)))
+            .expect("the creator's close should succeed");
+        rt.block_on(scp.finalize_close(Arc::clone(&handle)))
+            .expect("finalize should take the context from closing to closed");
+
+        let err = rt
+            .block_on(scp.ucan_revoke(Arc::clone(&handle), token, identity.did()))
+            .expect_err("ucan_revoke must refuse a closed context");
+        assert!(
+            matches!(&err, ScpError::Context { code, msg }
+                if code == codes::CTX_2023
+                    && msg.contains(scp_ffi_common::CONTEXT_NOT_ACTIVE_WITHHELD)),
+            "the refusal must come from the lifecycle gate: {err:?}"
+        );
+    }
+
+    /// A token that validated before a close is refused after the close
+    /// released the context's UCAN state, and `ensure_ucan_registered` builds
+    /// no state for the released id until `readmit_context` clears the mark.
+    ///
+    /// `finalize_close` takes the context to `Closed`, and the actor stays
+    /// resident and still answers the role-state read, so the refusal comes
+    /// from the lifecycle gate, not from a missing role state.
+    #[test]
+    #[cfg(feature = "testing")]
+    fn a_token_is_refused_after_a_close_released_the_ucan_state() {
+        let rt = runtime();
+        let scp = scp_test();
+        let identity = rt
+            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .expect("identity_create failed");
+        let handle = rt
+            .block_on(scp.context_create(Arc::clone(&identity), closable_test_params()))
+            .expect("context_create should succeed");
+        let context_id = handle.context_id();
+        let audience = "did:dht:z6MkUniffiRefusedAcrossClose".to_owned();
 
         let minted = rt
             .block_on(scp.ucan_mint(
@@ -22666,9 +22866,7 @@ mod tests {
             audience.clone(),
             None,
         ))
-        .expect("an unrevoked token must validate while the context is active");
-        rt.block_on(scp.ucan_revoke(Arc::clone(&handle), token.clone(), identity.did()))
-            .expect("the creator may revoke a token the creator issued");
+        .expect("a token must validate while the context is active");
 
         rt.block_on(scp.context_close(Arc::clone(&handle), Arc::clone(&identity)))
             .expect("the creator's close should succeed");
@@ -22687,7 +22885,7 @@ mod tests {
 
         let err = rt
             .block_on(scp.ucan_validate(Arc::clone(&handle), token, capability, audience, None))
-            .expect_err("a token revoked before the close must not validate after it");
+            .expect_err("a token must not validate after the close");
         assert!(
             matches!(&err, ScpError::Context { code, msg }
                 if code == codes::CTX_2023
@@ -22902,8 +23100,11 @@ mod tests {
     /// A token revoked and a nonce recorded on one bridge instance stay
     /// revoked and recorded on a new instance opened over the same store.
     ///
-    /// Instance A creates a context, mints three tokens, revokes the first
-    /// without presenting it, and presents the second. Instance B reopens the
+    /// Instance A creates a context, mints three tokens, writes a durable
+    /// revocation record naming the first without presenting it, and presents
+    /// the second. No bridge call writes that record until SCP-055 builds the
+    /// revocation Commit, so the test writes it through
+    /// `ucan_durable_state::persist_revocation_list`. Instance B reopens the
     /// `SQLCipher` store, restores the context, and starts with no UCAN state, so
     /// the only source of B's revocation list and nonce tracker is the durable
     /// record A wrote. B must refuse the first token as revoked, the second as
@@ -22953,8 +23154,22 @@ mod tests {
         // A never presents the revoked token: step 9 records a nonce before
         // step 10 checks revocation, so a presentation here would make B refuse
         // it as a replay and hide whether the revocation survived.
-        rt.block_on(scp.ucan_revoke(Arc::clone(&handle), revoked.clone(), creator.clone()))
-            .expect("the creator may revoke a token the creator issued");
+        let mut revocations =
+            scp_core::crypto::ucan::revoke::RevocationList::new(context_id.clone());
+        revocations.revoke(scp_core::crypto::ucan::revoke::compute_revocation_cid(
+            &revoked,
+        ));
+        let scp_ffi_common::bridge_runtime::ProtocolRepoVariant::Sqlite(repo) =
+            &scp.inner.protocol_repository
+        else {
+            panic!("instance A opened a SQLCipher store");
+        };
+        rt.block_on(scp_ffi_common::ucan_durable_state::persist_revocation_list(
+            repo.storage(),
+            &context_id,
+            &revocations,
+        ))
+        .expect("the durable revocation record must land");
         rt.block_on(scp.ucan_validate(
             Arc::clone(&handle),
             used.clone(),
@@ -27395,8 +27610,7 @@ mod tests {
             cost: None,
         };
 
-        let outlet_id = scp
-            .outlet_register(handle.clone(), def)
+        let outlet_id = crate::bridge::outlet_register_for_test(&scp, handle.clone(), def)
             .await
             .expect("outlet_register should succeed");
 
@@ -27448,8 +27662,7 @@ mod tests {
             cost: None,
         };
 
-        let outlet_id = scp
-            .outlet_register(handle.clone(), def)
+        let outlet_id = crate::bridge::outlet_register_for_test(&scp, handle.clone(), def)
             .await
             .expect("outlet_register should succeed");
 
@@ -30721,8 +30934,7 @@ mod tests {
             operator_did: "did:dht:z6MkTestUser".to_owned(),
             cost: None,
         };
-        let outlet_id = scp
-            .outlet_register(Arc::clone(&handle), def)
+        let outlet_id = crate::bridge::outlet_register_for_test(&scp, Arc::clone(&handle), def)
             .await
             .expect("outlet_register must succeed");
 
@@ -33164,8 +33376,9 @@ mod tests {
     }
 
     /// `outlet_register` refuses the creator when the supervisor ceiling lacks
-    /// `outlet:register`, and admits the creator once the supervisor ceiling
-    /// carries it.
+    /// `outlet:register`, and passes that check once the supervisor ceiling
+    /// carries it, reaching the `SCP-OUTLET-6036` refusal that stands until
+    /// SCP-342.
     ///
     /// Before the live read existed, `outlet_register` graded the registrant
     /// against a `ContextRoleState` it built on the spot from the handle's
@@ -33207,10 +33420,113 @@ mod tests {
         let wide_scp = scp_test();
         let (wide, _key) =
             callback_context_handle(&wide_scp, &["messages:write", "outlet:register"]).await;
-        wide_scp
+        let err = wide_scp
             .outlet_register(wide, definition("uniffi-wide-ceiling-probe", &operator))
             .await
-            .expect("a supervisor ceiling carrying outlet:register must admit registration");
+            .expect_err("registration refuses until the outlet Commit exists");
+        assert!(
+            matches!(&err, ScpError::Outlet { code, .. } if code == codes::OUTLET_6036),
+            "a supervisor ceiling carrying outlet:register must pass the capability check: {err}"
+        );
+    }
+
+    /// `outlet_register` on an `Active` context whose supervisor ceiling holds
+    /// `outlet:register`, with a valid definition, refuses with
+    /// `ScpError::Outlet` `SCP-OUTLET-6036` and installs nothing: the handle's
+    /// registry stays empty, an invocation of the outlet the definition names
+    /// fails as not registered, and `outlet_verify` refuses that id with
+    /// `SCP-OUTLET-6002`. Once the test installer puts the outlet in,
+    /// `outlet_verify` refuses it with `SCP-OUTLET-6037`, because no executor
+    /// runs an outlet's vectors yet (SCP-026).
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outlet_register_refuses_with_outlet_6036_and_installs_nothing() {
+        let scp = scp_test();
+        let (handle, _key) = callback_context_handle(
+            &scp,
+            &["messages:write", "outlet:register", "outlet:call:*"],
+        )
+        .await;
+        let operator = handle.creator_did.clone();
+        let definition = OutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
+            name: "uniffi-refused-probe".to_owned(),
+            description: "probes the registration refusal".to_owned(),
+            kind: OutletKind::Action,
+            input_schema_json:
+                r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"number"}}}"#
+                    .to_owned(),
+            output_schema_json: r#"{"type":"object"}"#.to_owned(),
+            test_vectors_json: None,
+            implementation_hash: vec![0xAB; 32],
+            operator_did: operator,
+            cost: None,
+        };
+
+        let err = scp
+            .outlet_register(Arc::clone(&handle), definition.clone())
+            .await
+            .expect_err("registration must refuse while no outlet Commit can be built");
+        assert!(
+            matches!(&err, ScpError::Outlet { code, .. } if code == codes::OUTLET_6036),
+            "the refusal must be ScpError::Outlet SCP-OUTLET-6036, got: {err}"
+        );
+        assert!(
+            handle
+                .outlet_registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "a refused registration must install nothing"
+        );
+
+        let invoker = scp
+            .identity_create("in_memory".to_owned(), None)
+            .await
+            .expect("identity_create");
+        let invoke_err = scp
+            .outlet_invoke(
+                Arc::clone(&handle),
+                scp_ffi_common::outlet_id::generate_outlet_id("uniffi-refused-probe"),
+                r#"{"a":"x","b":1}"#.to_owned(),
+                invoker,
+                Some("aaa.bbb.ccc".to_owned()),
+                None,
+                None,
+            )
+            .await
+            .expect_err("an outlet the refusal did not install cannot be invoked");
+        assert!(
+            matches!(&invoke_err, ScpError::Outlet { code, msg }
+                if code == codes::OUTLET_6002 && msg.contains("not registered")),
+            "the invocation must fail as not registered, got: {invoke_err}"
+        );
+
+        let outlet_id = scp_ffi_common::outlet_id::generate_outlet_id("uniffi-refused-probe");
+        let absent = scp
+            .outlet_verify(Arc::clone(&handle), outlet_id.clone())
+            .await
+            .expect_err("a refused registration leaves no outlet to verify");
+        assert!(
+            matches!(&absent, ScpError::Outlet { code, .. } if code == codes::OUTLET_6002),
+            "verify must refuse the unregistered id with SCP-OUTLET-6002, got: {absent}"
+        );
+        let installed =
+            crate::bridge::outlet_register_for_test(&scp, Arc::clone(&handle), definition)
+                .await
+                .expect("the test installer installs the definition");
+        assert_eq!(installed, outlet_id);
+        let unavailable = scp
+            .outlet_verify(Arc::clone(&handle), outlet_id)
+            .await
+            .expect_err("no executor runs an installed outlet's vectors");
+        assert!(
+            matches!(&unavailable, ScpError::Outlet { code, .. } if code == codes::OUTLET_6037),
+            "verify must refuse an installed outlet with SCP-OUTLET-6037, got: {unavailable}"
+        );
     }
 
     /// The terms `outlet_register` stored under `outlet_id` on `handle`.
@@ -33294,10 +33610,10 @@ mod tests {
                 },
             ],
         };
-            let outlet_id = scp
-                .outlet_register(Arc::clone(&handle), definition)
-                .await
-                .expect("outlet_register should succeed");
+            let outlet_id =
+                crate::bridge::outlet_register_for_test(&scp, Arc::clone(&handle), definition)
+                    .await
+                    .expect("outlet_register should succeed");
             let stored = stored_outlet_terms(&handle, &outlet_id);
             let expected = OutletRegistrationTerms {
                 outlet_id: format!("outlet-{name}"),
@@ -33408,10 +33724,10 @@ mod tests {
                 implementation_hash: vec![0xAB; 32],
                 cost: None,
             };
-            let outlet_id = scp
-                .outlet_register(Arc::clone(&handle), definition)
-                .await
-                .unwrap_or_else(|e| panic!("case {} must register: {e:?}", case.name));
+            let outlet_id =
+                crate::bridge::outlet_register_for_test(&scp, Arc::clone(&handle), definition)
+                    .await
+                    .unwrap_or_else(|e| panic!("case {} must register: {e:?}", case.name));
             assert_eq!(
                 outlet_hash_fixture_stored_hash(case, &stored_outlet_terms(&handle, &outlet_id)),
                 case.hash,
@@ -34377,7 +34693,7 @@ mod tests {
             .expect("context_create should succeed");
         let context_id = handle.context_id();
         let outlet_id = rt
-            .block_on(scp.outlet_register(
+            .block_on(crate::bridge::outlet_register_for_test(&scp,
                 Arc::clone(&handle),
                 OutletDefinition {
                     reads_context: Vec::new(),
@@ -34547,16 +34863,14 @@ mod tests {
     }
 
     /// `ucan_validate` and `ucan_evaluate` anchor the chain on the creator the
-    /// supervisor holds (ADR-016 step 4), and `ucan_revoke` admits that
-    /// creator as a revoker, when the handle names another creator.
+    /// supervisor holds (ADR-016 step 4) when the handle names another
+    /// creator.
     ///
-    /// The owner's token validates under a handle naming `other`, and a
-    /// revoke of the holder's delegation by `other` is refused while the same
-    /// revoke by the owner succeeds. An edit that read the creator from the
-    /// handle fails each assertion.
+    /// The owner's token validates under a handle naming `other`. An edit that
+    /// read the creator from the handle fails each assertion.
     #[test]
     #[cfg(feature = "testing")]
-    fn ucan_validate_evaluate_and_revoke_use_the_supervisor_creator() {
+    fn ucan_validate_and_evaluate_use_the_supervisor_creator() {
         let rt = runtime();
         let scp = scp_test();
         let owner = rt
@@ -34585,16 +34899,14 @@ mod tests {
             .expect("a mint by the context creator must succeed")
             .encoded();
         let cap = format!("scp:ctx:{context_id}/messages:write");
-        let delegated = rt
-            .block_on(scp.ucan_delegate(
-                Arc::clone(&created),
-                holder.did(),
-                "did:dht:z6MkUniffiLiveCreatorDelegatee".to_owned(),
-                token.clone(),
-                vec![cap.clone()],
-            ))
-            .expect("the holder's delegation must succeed")
-            .encoded();
+        rt.block_on(scp.ucan_delegate(
+            Arc::clone(&created),
+            holder.did(),
+            "did:dht:z6MkUniffiLiveCreatorDelegatee".to_owned(),
+            token.clone(),
+            vec![cap.clone()],
+        ))
+        .expect("the holder's delegation must succeed");
 
         let other = "did:dht:z6MkUniffiHandleCreator";
         assert!(
@@ -34617,18 +34929,8 @@ mod tests {
             evaluation.signatures_valid,
             "evaluate must anchor the chain on the supervisor's creator: {evaluation:?}"
         );
-        rt.block_on(scp.ucan_validate(Arc::clone(&handle), token, cap, holder.did(), None))
+        rt.block_on(scp.ucan_validate(handle, token, cap, holder.did(), None))
             .expect("validate must anchor the chain on the supervisor's creator");
-
-        let refused = rt
-            .block_on(scp.ucan_revoke(Arc::clone(&handle), delegated.clone(), other.to_owned()))
-            .expect_err("a creator the supervisor does not hold must not revoke");
-        assert!(
-            refused.to_string().contains("neither the token issuer"),
-            "the refusal must be the revoker authorization: {refused}"
-        );
-        rt.block_on(scp.ucan_revoke(handle, delegated, owner.did()))
-            .expect("the supervisor's creator must revoke a token it did not issue");
     }
 
     /// Every UCAN entry point refuses once no actor serves the context, and the
@@ -35105,61 +35407,85 @@ mod tests {
             })
         }
 
-        /// Serializes a `RegisterOutlet` governance action for the saga outlet carrying
-        /// the given `output_schema`. The input schema mirrors the `PyO3` e2e (2
-        /// input properties — clears the §9.2.1 specificity floor of 2).
-        /// `implementation_hash` is a fixed 32-byte array (serde wants a 32-element
-        /// JSON number array — `json!` has no array-repeat sugar).
-        fn saga_register_outlet_action_json_with_output(
+        /// Installs the saga outlet, carrying the given `output_schema`, into
+        /// `handle`'s ACTOR governance state through the supervisor's test
+        /// installer, the one path that adds a registered outlet while a
+        /// `RegisterOutlet` governance action refuses (SCP-342). The input schema
+        /// mirrors the `PyO3` e2e (2 input properties — clears the §9.2.1
+        /// specificity floor of 2). `implementation_hash` is a fixed 32-byte array
+        /// (serde wants a 32-element JSON number array — `json!` has no
+        /// array-repeat sugar).
+        async fn install_saga_outlet_with_output(
+            scp: &Scp,
+            handle: &ContextHandle,
             outlet_id: &str,
             outlet_name: &str,
             owner: &str,
             output_schema: serde_json::Value,
-        ) -> String {
+        ) {
             let impl_hash = serde_json::Value::from(vec![0u8; 32]);
-            let register_action = serde_json::json!({
-                "RegisterOutlet": {
-                    "registration": {
-                        "outlet_id": outlet_id,
-                        "name": outlet_name,
-                        "description": format!("Outlet: {outlet_name}"),
-                        "schema": {
-                            "input_schema": {
-                                "type": "object",
-                                "properties": {
-                                    "a": {"type": "string"},
-                                    "b": {"type": "string"}
-                                }
-                            },
-                            "output_schema": output_schema
-                        },
-                        "implementation_hash": impl_hash,
-                        "test_vectors": [],
-                        "operator_did": owner,
-                        "reads_context": 0,
-                        "declared_capabilities": [],
-                        "cost": null,
-                        "message_catalog": [],
-                        "registered_at": 0
-                    }
-                }
+            let registration = serde_json::json!({
+                "outlet_id": outlet_id,
+                "name": outlet_name,
+                "description": format!("Outlet: {outlet_name}"),
+                "schema": {
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "a": {"type": "string"},
+                            "b": {"type": "string"}
+                        }
+                    },
+                    "output_schema": output_schema
+                },
+                "implementation_hash": impl_hash,
+                "test_vectors": [],
+                "operator_did": owner,
+                "reads_context": 0,
+                "declared_capabilities": [],
+                "cost": null,
+                "message_catalog": [],
+                "registered_at": 0
             });
-            serde_json::to_string(&register_action).unwrap()
+            scp.inner
+                .context_manager_expect()
+                .expect("the bridge holds a supervisor")
+                .test_install_outlet(
+                    &handle.context_id,
+                    serde_json::from_value(registration)
+                        .expect("the saga outlet terms deserialize"),
+                )
+                .await
+                .expect("the test installer installs the saga outlet");
         }
 
-        /// The handler-backed e2e's `RegisterOutlet` action (numeric `{sum, ok}`
-        /// output schema).
-        fn saga_register_outlet_action_json(
+        /// The handler-backed e2e's saga outlet (numeric `{sum, ok}` output
+        /// schema).
+        async fn install_saga_outlet(
+            scp: &Scp,
+            handle: &ContextHandle,
             outlet_id: &str,
             outlet_name: &str,
             owner: &str,
-        ) -> String {
-            saga_register_outlet_action_json_with_output(
+        ) {
+            install_saga_outlet_with_output(
+                scp,
+                handle,
                 outlet_id,
                 outlet_name,
                 owner,
                 saga_numeric_output_schema(),
             )
+            .await;
+        }
+
+        /// A `SuspendCapability` of `did`'s `MessagesWrite`, an action a
+        /// single-admin context executes on proposal.
+        fn suspend_own_write_action_json(did: &str) -> String {
+            serde_json::json!({
+                "SuspendCapability": { "did": did, "capabilities": ["MessagesWrite"] }
+            })
+            .to_string()
         }
 
         /// Serializes the bidirectionally-approved `EstablishOutletInterface`
@@ -35239,7 +35565,7 @@ mod tests {
         ///    ceiling carries `outlet:interface` + `governance:propose`).
         ///
         /// Context B holds the outlet in its ACTOR governance `registered_outlets` (via
-        /// a `RegisterOutlet` action; saga Prepare-B reads it there) plus the FFI-side
+        /// the supervisor's test installer; saga Prepare-B reads it there) plus the FFI-side
         /// handler the executor snapshots and runs once at Commit-B (returns
         /// `{sum:42, ok:1}`, validated against the registered numeric output schema).
         #[tokio::test]
@@ -35300,14 +35626,9 @@ mod tests {
             let outlet_name = "xctx_saga_commit_outlet";
             let outlet_id = format!("outlet-{outlet_name}");
 
-            // Register the saga outlet into B's ACTOR governance state (saga Prepare-B
+            // Install the saga outlet into B's ACTOR governance state (saga Prepare-B
             // reads the outlet from there).
-            let register_json = saga_register_outlet_action_json(&outlet_id, outlet_name, &owner);
-            let register_result = scp
-                .governance_propose(Arc::clone(&handle_b), owner.clone(), register_json)
-                .await
-                .expect("RegisterOutlet must auto-execute under single_admin");
-            assert_governance_executed(&register_result, "RegisterOutlet");
+            install_saga_outlet(&scp, &handle_b, &outlet_id, outlet_name, &owner).await;
 
             // Register the outlet in B's FFI-side registry too (so the FFI schema
             // matches the governance registration), then attach the deterministic
@@ -35341,10 +35662,10 @@ mod tests {
                 implementation_hash: vec![0xAB; 32],
                 cost: None,
             };
-            let ffi_outlet_id = scp
-                .outlet_register(Arc::clone(&handle_b), definition)
-                .await
-                .expect("FFI-side outlet registration must succeed");
+            let ffi_outlet_id =
+                crate::bridge::outlet_register_for_test(&scp, Arc::clone(&handle_b), definition)
+                    .await
+                    .expect("FFI-side outlet registration must succeed");
             assert_eq!(
                 ffi_outlet_id, outlet_id,
                 "FFI and governance outlet ids must agree (deterministic outlet-{{name}})"
@@ -35432,7 +35753,7 @@ mod tests {
         /// (`{outlet, target_context, caller_did, status, input_valid, validated_input}`).
         /// The outlet is registered with a PERMISSIVE output schema
         /// (`{status, input_valid}`, no `required`/`additionalProperties:false`) in
-        /// BOTH the `RegisterOutlet` governance action and the FFI `OutletDefinition`, so
+        /// BOTH the installed governance terms and the FFI `OutletDefinition`, so
         /// Commit-B's output-schema validation accepts the echo and the saga reaches
         /// a real `Committed`. Proves the no-handler echo path commits end-to-end.
         #[tokio::test]
@@ -35479,17 +35800,15 @@ mod tests {
             // Register the outlet into B's ACTOR governance state with the PERMISSIVE
             // output schema (so Prepare-B reads it AND Commit-B validates the echo
             // against it).
-            let register_json = saga_register_outlet_action_json_with_output(
+            install_saga_outlet_with_output(
+                &scp,
+                &handle_b,
                 &outlet_id,
                 outlet_name,
                 &owner,
                 saga_permissive_echo_output_schema(),
-            );
-            let register_result = scp
-                .governance_propose(Arc::clone(&handle_b), owner.clone(), register_json)
-                .await
-                .expect("RegisterOutlet must auto-execute under single_admin");
-            assert_governance_executed(&register_result, "RegisterOutlet (echo)");
+            )
+            .await;
 
             // Register the outlet in B's FFI-side registry with the SAME permissive
             // output schema — but DO NOT attach a handler. The absence of a handler
@@ -35516,10 +35835,10 @@ mod tests {
                 implementation_hash: vec![0xAB; 32],
                 cost: None,
             };
-            let ffi_outlet_id = scp
-                .outlet_register(Arc::clone(&handle_b), definition)
-                .await
-                .expect("FFI-side outlet registration must succeed");
+            let ffi_outlet_id =
+                crate::bridge::outlet_register_for_test(&scp, Arc::clone(&handle_b), definition)
+                    .await
+                    .expect("FFI-side outlet registration must succeed");
             assert_eq!(
                 ffi_outlet_id, outlet_id,
                 "FFI and governance outlet ids must agree (deterministic outlet-{{name}})"
@@ -35909,17 +36228,16 @@ mod tests {
             let handle = scp
                 .context_create(
                     Arc::clone(&owner_identity),
-                    saga_context_params(&["governance:propose", "outlet:register"]),
+                    saga_context_params(&["governance:propose", "member:ban", "messages:write"]),
                 )
                 .await
                 .expect("context_create");
-            let register_json =
-                saga_register_outlet_action_json("outlet-sign_only", "sign_only", &owner);
+            let action_json = suspend_own_write_action_json(&owner);
             let result = scp
-                .governance_propose(handle, owner, register_json)
+                .governance_propose(handle, owner, action_json)
                 .await
                 .expect("a sign-only custody proposes through CommandSigner");
-            assert_governance_executed(&result, "RegisterOutlet");
+            assert_governance_executed(&result, "SuspendCapability");
         }
 
         /// ADR-049 Decision 7a: a send builds its `CommandSigner` from
@@ -35962,7 +36280,7 @@ mod tests {
             let handle = scp
                 .context_create(
                     Arc::clone(&identity),
-                    saga_context_params(&["governance:propose", "outlet:register"]),
+                    saga_context_params(&["governance:propose", "member:ban", "messages:write"]),
                 )
                 .await
                 .expect("context_create");
@@ -35974,10 +36292,9 @@ mod tests {
                 .expect("the handle retains the signing key");
             custody.0.destroy_key(&key).await.expect("destroy_key");
 
-            let register_json =
-                saga_register_outlet_action_json("outlet-destroyed", "destroyed", &owner);
+            let action_json = suspend_own_write_action_json(&owner);
             let err = scp
-                .governance_propose(handle, owner, register_json)
+                .governance_propose(handle, owner, action_json)
                 .await
                 .expect_err("a destroyed signing key cannot propose");
             match err {

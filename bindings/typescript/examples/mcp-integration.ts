@@ -59,6 +59,8 @@ async function main(): Promise<void> {
       },
       operator: identity.did,
     });
+    // Today this rejects with SCP-OUTLET-6036: no outlet Commit can be built
+    // and no operator signature verified until SCP-342.
     await scp.outletRegister(ctx, outlet);
 
     // Start an MCP server exposing context outlets on stdio.

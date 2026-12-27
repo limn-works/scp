@@ -2130,6 +2130,13 @@ pub async fn import_context(
         "imported",
     )
     .map_err(|reason| ContextError::ImportRejected { reason })?;
+    // Stub — see SCP-342: an imported outlet enters the registry only through
+    // the installer that takes a `VerifiedOutletRegistration`, and none exists,
+    // so an export that carries outlets is refused before any state is built
+    // (`05-contexts.md` §5.4 "Registration and its policy").
+    if !export.snapshot.registered_outlets.is_empty() {
+        return Err(ContextError::OutletRegistrationUnavailable);
+    }
 
     // §9.10.4: the import path is encrypted-only. Every imported context is
     // re-homed with `broadcast_context: None`, `mode = Encrypted`, and a
@@ -3093,6 +3100,13 @@ pub async fn restore_context(
     .map_err(|reason| {
         ContextError::PersistenceFailed(format!("restore: outlet registry rejected: {reason}"))
     })?;
+    // Stub — see SCP-342: a restored outlet enters the registry only through
+    // the installer that takes a `VerifiedOutletRegistration`, and none exists,
+    // so a snapshot that carries outlets is refused before any state is built
+    // (`05-contexts.md` §5.4 "Registration and its policy").
+    if !ctx_snapshot.registered_outlets.is_empty() {
+        return Err(ContextError::OutletRegistrationUnavailable);
+    }
 
     // ADR-049 Phase 2A finalization keystone: restore path may rehydrate
     // either an encrypted or a broadcast context — branch on whether the
@@ -4697,21 +4711,33 @@ mod restore_reconcile_tests {
         );
     }
 
-    /// The control for the three rejections above: a snapshot carrying two
-    /// registrable outlets restores, so the new check refuses inadmissible
-    /// registries rather than every registry.
+    /// A snapshot carrying two registrable outlets passes the three checks
+    /// above and is then refused with `OutletRegistrationUnavailable`
+    /// (`SCP-OUTLET-6036`): no operator signature over those outlets can be
+    /// verified yet (`05-contexts.md` §5.4 "Registration and its policy",
+    /// stub SCP-342), so a restart re-installs no outlet. The same snapshot
+    /// with no outlets restores, so the refusal reads the outlets alone.
     #[tokio::test]
-    async fn restore_accepts_a_registrable_outlet_registry() {
+    async fn restore_refuses_a_registrable_outlet_registry() {
         let ctx_id = "restore-case-registrable-outlets";
         let (mut enc_snapshot, _) = harvest_snapshot(ctx_id, false).await;
         let routing = enc_snapshot.routing.clone();
+        let empty_snapshot = enc_snapshot.clone();
         enc_snapshot.registered_outlets = vec![
             restorable_outlet_fixture("alpha"),
             restorable_outlet_fixture("beta"),
         ];
-        restore_with(enc_snapshot, routing, None, ctx_id)
+        let err = restore_with(enc_snapshot, routing.clone(), None, ctx_id)
             .await
-            .expect("a snapshot carrying registrable outlets must restore Ok");
+            .expect_err("a snapshot carrying registered outlets must be refused");
+        assert!(
+            matches!(err, ContextError::OutletRegistrationUnavailable),
+            "expected OutletRegistrationUnavailable, got {err:?}"
+        );
+        assert!(empty_snapshot.registered_outlets.is_empty());
+        restore_with(empty_snapshot, routing, None, ctx_id)
+            .await
+            .expect("the same snapshot with no outlets restores Ok");
     }
 
     // -----------------------------------------------------------------------

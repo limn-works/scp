@@ -35,7 +35,13 @@ except Exception as _exc:
     pytest.skip(skip_reason_if_extension_absent(_exc), allow_module_level=True)
 
 from scp_sdk import SCP, Context
-from scp_sdk.errors import ContextError, ScpError, ValidationError
+from scp_sdk.errors import (
+    ContextError,
+    OutletError,
+    ScpError,
+    UcanPermissionError,
+    ValidationError,
+)
 from scp_sdk.outlets import OutletRegistrationPolicy
 from tests.harness_custody import (
     create_in_memory_identity,
@@ -747,7 +753,7 @@ class TestContext:
 class TestOutlets:
     """Outlet registration and verification through real FFI."""
 
-    async def test_register_and_verify(self, scp: SCP):
+    async def test_outlet_register_refuses_with_outlet_6036(self, scp: SCP):
         alice = await create_in_memory_identity(scp)
         handle = scp._native.context_create(
             alice.did,
@@ -759,42 +765,47 @@ class TestOutlets:
                 "outlet_registration_policy": {"rules": []},
             },
         )
-        outlet_id = scp._native.outlet_register(
-            handle.context_id,
-            {
-                "name": "test_outlet",
-                "description": "A test outlet",
-                "kind": "Action",
-                "reads_context": [],
-                "declared_capabilities": [],
-                "message_catalog": [],
-                "implementation_hash": "ab" * 32,
-                "operator_did": alice.did,
-                "schema": {
-                    "input_schema": {
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string"},
-                            "limit": {"type": "integer"},
+        # No bridge builds the outlet Commit yet (SCP-342), so a valid
+        # registration refuses with SCP-OUTLET-6036 and installs nothing.
+        with pytest.raises(OutletError) as refused:
+            await scp.outlet_register(
+                handle.context_id,
+                {
+                    "name": "test_outlet",
+                    "description": "A test outlet",
+                    "kind": "Action",
+                    "reads_context": [],
+                    "declared_capabilities": [],
+                    "message_catalog": [],
+                    "implementation_hash": "ab" * 32,
+                    "operator_did": alice.did,
+                    "schema": {
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {
+                                "query": {"type": "string"},
+                                "limit": {"type": "integer"},
+                            },
                         },
-                    },
-                    "output_schema": {
-                        "type": "object",
-                        "properties": {
-                            "results": {"type": "array"},
-                            "count": {"type": "integer"},
+                        "output_schema": {
+                            "type": "object",
+                            "properties": {
+                                "results": {"type": "array"},
+                                "count": {"type": "integer"},
+                            },
                         },
                     },
                 },
-            },
-        )
-        assert outlet_id
-        assert len(outlet_id) > 0
+            )
+        assert refused.value.code == "SCP-OUTLET-6036"
+        # The refusal installed nothing, so verification finds no outlet.
+        with pytest.raises(OutletError) as absent:
+            await scp.outlet_verify(handle.context_id, "outlet-test_outlet")
+        assert absent.value.code == "SCP-OUTLET-6002"
 
-        result = scp._native.outlet_verify(handle.context_id, outlet_id)
-        assert result.passed
-
-    async def test_register_a_typed_definition_with_its_signed_terms(self, scp: SCP):
+    async def test_a_typed_definition_passes_validation_and_refuses_with_outlet_6036(
+        self, scp: SCP
+    ):
         from scp_sdk.outlets import (
             OutletDefinition,
             OutletKind,
@@ -831,10 +842,12 @@ class TestOutlets:
             implementation_hash=bytes.fromhex("cd" * 32),
             operator=alice.did,
         )
-        # The bridge refuses a registration missing any signed term, so the
-        # registration succeeds only when the SDK carries every one.
-        outlet_id = await scp.outlet_register(handle.context_id, definition)
-        assert outlet_id == "outlet-typed_outlet"
+        # The bridge refuses a registration missing any signed term with a
+        # validation code before its SCP-OUTLET-6036 refusal (SCP-342), so the
+        # refusal code shows the SDK carried every term.
+        with pytest.raises(OutletError) as refused:
+            await scp.outlet_register(handle.context_id, definition)
+        assert refused.value.code == "SCP-OUTLET-6036"
 
 
 # ---------------------------------------------------------------------------
@@ -845,7 +858,7 @@ class TestOutlets:
 class TestUcan:
     """UCAN mint and revoke through real FFI."""
 
-    async def test_mint_and_revoke(self, scp: SCP):
+    async def test_mint_then_revoke_refuses_with_perm_3031(self, scp: SCP):
         alice = await create_in_memory_identity(scp)
         bob = await create_in_memory_identity(scp)
         handle = scp._native.context_create(
@@ -868,7 +881,9 @@ class TestUcan:
         assert token.audience == bob.did
 
         # Revoke — construct a minimal valid JWT since PyUcanToken doesn't
-        # expose the encoded JWT field. The revoker is the context creator.
+        # expose the encoded JWT field. The revoker is the context creator,
+        # and the revoke still refuses with SCP-PERM-3031: no revocation
+        # Commit can be built until SCP-055.
         import base64
         import json
 
@@ -897,10 +912,9 @@ class TestUcan:
         )
         sig = base64.urlsafe_b64encode(b"test-sig-bytes-0000000000000000").rstrip(b"=").decode()
         test_jwt = f"{header}.{payload}.{sig}"
-        try:
-            scp._native.ucan_revoke(handle.context_id, test_jwt, alice.did)
-        except Exception:
-            pass  # May fail depending on implementation state
+        with pytest.raises(UcanPermissionError) as refused:
+            await scp.ucan_revoke(handle.context_id, test_jwt, alice.did)
+        assert refused.value.code == "SCP-PERM-3031"
 
     async def test_ucan_validate_fails_closed_without_presenting_agent(self, scp: SCP):
         """The ENFORCING ucan_validate gate requires a presenting agent.

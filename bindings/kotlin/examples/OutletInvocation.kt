@@ -87,6 +87,8 @@ fun outletInvocationExample(
             messageCatalog = emptyList(),
         )
 
+    // Today this throws ScpException with SCP-OUTLET-6036: no outlet Commit
+    // can be built and no operator signature verified until SCP-342.
     val outletId = scp.outletRegister(handle = handle, definition = weatherOutlet)
     println("Registered outlet: $outletId")
 

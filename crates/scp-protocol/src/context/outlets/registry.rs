@@ -8,9 +8,19 @@
 //! # Event Log Integration
 //!
 //! Registration, update, and verification functions return event payloads
-//! ([`OutletRegisteredEvent`], [`OutletUpdatedEvent`], [`OutletVerifiedEvent`])
+//! ([`OutletRegisteredEvent`](super::OutletRegisteredEvent),
+//! [`OutletUpdatedEvent`](super::OutletUpdatedEvent), [`OutletVerifiedEvent`])
 //! alongside their primary results. The caller is responsible for appending
 //! these events to the context's event log.
+//!
+//! # Test-harness installers
+//!
+//! `register_outlet`, `update_outlet` and `OutletRegistry::insert` install
+//! terms no operator signature covers, so they compile only under
+//! `cfg(any(test, feature = "testing"))`. An outlet is registered only by a
+//! Commit whose body a member verifies under the operator's signature
+//! (`05-contexts.md` §5.4 "Registration and its policy"), and no production
+//! crate builds that Commit until SCP-342.
 //!
 //! See ADR-010 in `.docs/adrs/phase-2.md`.
 
@@ -20,9 +30,11 @@ use serde::{Deserialize, Serialize};
 
 use super::registration::OutletRegistrationTerms;
 use super::{
-    DID, OutletError, OutletId, OutletRegisteredEvent, OutletUpdatedEvent, OutletVerifiedEvent,
-    has_admin_role, has_outlet_register_capability, schema,
+    DID, OutletError, OutletId, OutletVerifiedEvent, has_outlet_register_capability, schema,
 };
+// The test-harness installers below are the only readers of these.
+#[cfg(any(test, feature = "testing"))]
+use super::{OutletRegisteredEvent, OutletUpdatedEvent, has_admin_role};
 // `OutletKind` is referenced only by the tests module below; gating the
 // import keeps the lib build warning-free while preserving the test-only
 // fixture helpers that exercise both Query and Action kinds.
@@ -221,6 +233,9 @@ impl OutletRegistry {
 
     /// Inserts a outlet registration. Returns the previous registration if one
     /// existed for this outlet ID.
+    ///
+    /// Test harness only: installs terms no operator signature covers.
+    #[cfg(any(test, feature = "testing"))]
     pub fn insert(
         &mut self,
         registration: OutletRegistrationTerms,
@@ -244,15 +259,15 @@ impl OutletRegistrationTerms {
     /// Validates every property of this registration that a reader can decide
     /// from the registration alone, with no registry and no role state.
     ///
-    /// [`register_outlet`] calls this, and so does every runtime path that
+    /// `register_outlet` calls this, and so does every runtime path that
     /// installs an `OutletRegistrationTerms` into a context's live registry without
-    /// going through [`register_outlet`]: the genesis declaration a creator
+    /// going through `register_outlet`: the genesis declaration a creator
     /// writes into `ContextParams.outlets`, and the governance action
     /// `GovernanceAction::RegisterOutlet`. One method holding the checks means
     /// those paths run the SAME checks rather than a re-spelled subset, so no
-    /// path can install a registration [`register_outlet`] would have refused.
+    /// path can install a registration `register_outlet` would have refused.
     ///
-    /// The checks, in the order [`register_outlet`] ran them before the
+    /// The checks, in the order `register_outlet` ran them before the
     /// extraction:
     /// 1. [`OutletRegistrationTerms::validate`] — every bound §5.4.1 and
     ///    §5.4.2 set on the terms ([`OutletRegistrationTerms::check`]).
@@ -262,9 +277,10 @@ impl OutletRegistrationTerms {
     ///    §9.2.1).
     /// 4. `operator_did` parses as a DID (§5.4.1).
     ///
-    /// Two checks stay in [`register_outlet`], because neither is a property of
-    /// the registration: the registrant's `OutletRegister` capability reads the
-    /// role state, and the duplicate-`outlet_id` check reads the registry. The
+    /// Two checks are not properties of the registration: the registrant's
+    /// `OutletRegister` capability reads the role state
+    /// ([`OutletRegistrationTerms::validate_registration`]), and the
+    /// duplicate-`outlet_id` check in `register_outlet` reads the registry. The
     /// `implementation_hash` needs no check — `[u8; 32]` bounds it at compile
     /// time.
     ///
@@ -294,6 +310,33 @@ impl OutletRegistrationTerms {
 
         Ok(())
     }
+
+    /// Runs every check registration makes that reads no registry: the
+    /// registrant's `OutletRegister` capability in `role_state` (ADR-009),
+    /// then [`OutletRegistrationTerms::validate_registrable`].
+    ///
+    /// `register_outlet` calls this, and so does each bridge's
+    /// `outlet_register`, which refuses after it until SCP-342 builds the
+    /// outlet Commit, so the refusal answers only a registration that every
+    /// check admits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OutletError::RegistrantNotAuthorized`] when the registrant
+    /// lacks `OutletRegister`, else the
+    /// [`OutletRegistrationTerms::validate_registrable`] error.
+    pub fn validate_registration(
+        &self,
+        role_state: &ContextRoleState,
+        registrant_did: &str,
+    ) -> Result<(), OutletError> {
+        if !has_outlet_register_capability(role_state, registrant_did) {
+            return Err(OutletError::RegistrantNotAuthorized {
+                did: registrant_did.to_owned(),
+            });
+        }
+        self.validate_registrable()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -318,29 +361,23 @@ impl OutletRegistrationTerms {
 /// Returns [`OutletError`] on validation failure, including
 /// [`OutletError::QueryCostViolation`] when a Query outlet declares a
 /// positive cost or a dynamic cost formula (§5.4.2 structural floor).
-// Stub — see SCP-342: this call installs terms in the caller's local
-// registry with no Commit and no operator signature; members verify a signed
-// body once SCP-342 replaces this path.
+///
+/// Test harness only: installs terms no operator signature covers.
+#[cfg(any(test, feature = "testing"))]
 pub fn register_outlet(
     registry: &mut OutletRegistry,
     role_state: &ContextRoleState,
     registration: OutletRegistrationTerms,
     registrant_did: &str,
 ) -> Result<(OutletId, OutletRegisteredEvent), OutletError> {
-    // 1. Validate registrant has OutletRegister capability.
-    if !has_outlet_register_capability(role_state, registrant_did) {
-        return Err(OutletError::RegistrantNotAuthorized {
-            did: registrant_did.to_owned(),
-        });
-    }
-
-    // 2. Every check that reads the registration alone: the §5.4.2 Query cost
-    //    floor, both schemas, the specificity floor, and the operator DID. The
-    //    genesis and governance install paths call the same function, so a
+    // 1. The registrant's OutletRegister capability, then every check that
+    //    reads the registration alone: the §5.4.2 Query cost floor, both
+    //    schemas, the specificity floor, and the operator DID. The genesis and
+    //    governance install paths call `validate_registrable`, so a
     //    registration this call would refuse is refused there too. The
     //    implementation hash needs no runtime check — `[u8; 32]` bounds it at
     //    compile time.
-    registration.validate_registrable()?;
+    registration.validate_registration(role_state, registrant_did)?;
 
     // 3. Check for duplicate outlet ID.
     if registry.contains(&registration.outlet_id) {
@@ -385,6 +422,9 @@ pub fn register_outlet(
 /// # Errors
 ///
 /// Returns [`OutletError`] on validation failure.
+///
+/// Test harness only: installs terms no operator signature covers.
+#[cfg(any(test, feature = "testing"))]
 pub fn update_outlet(
     registry: &mut OutletRegistry,
     role_state: &ContextRoleState,

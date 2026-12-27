@@ -82,6 +82,8 @@ async function main(): Promise<void> {
     console.log(`Context created: ${ctx.contextId}`);
 
     // 6. Register the outlet.
+    // Today this rejects with SCP-OUTLET-6036: no outlet Commit can be built
+    // and no operator signature verified until SCP-342.
     const outletId = await scp.outletRegister(ctx, weatherOutlet);
     console.log(`Registered outlet: ${outletId}`);
 

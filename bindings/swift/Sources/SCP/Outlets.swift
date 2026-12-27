@@ -137,13 +137,17 @@ public extension Context {
 
     /// Registers an outlet in this context.
     ///
-    /// Delegates to the UniFFI ``outletRegister`` bridge function.
+    /// Delegates to the UniFFI ``outletRegister`` bridge function, which
+    /// validates the definition, runs the lifecycle gate and the
+    /// `outlet:register` check, and then throws `SCP-OUTLET-6036`, installing
+    /// nothing: no outlet Commit can be built and no operator signature
+    /// verified until SCP-342.
     ///
     /// - Parameters:
     ///   - definition: The ``OutletDefinition`` describing the outlet.
-    ///   - registerFn: Bridge function override for testing.
-    /// - Returns: The assigned outlet identifier.
-    /// - Throws: ``ScpError/Outlet(msg:code:)`` if registration fails.
+    /// - Returns: The assigned outlet identifier, once SCP-342 lands.
+    /// - Throws: ``ScpError/Outlet(msg:code:)`` with `SCP-OUTLET-6036` for a
+    ///   registration every check admits, or with the failing check's code.
     ///   ``ScpError/Context(msg:code:)`` if the context is not active.
     ///
     /// ## Provenance
@@ -162,17 +166,18 @@ public extension Context {
         return try await scp.outletRegister(handle: handle, definition: definition)
     }
 
-    /// Verifies an outlet against its registered test vectors.
+    /// Refuses to verify an outlet: no executor runs an outlet's test
+    /// vectors until SCP-026.
     ///
     /// Delegates to the UniFFI ``outletVerify`` bridge function.
     ///
     /// - Parameters:
     ///   - outlet: The name of the outlet to verify.
-    ///   - verifyFn: Bridge function override for testing.
-    /// - Returns: A ``OutletVerificationResult`` describing the outcome.
-    /// - Throws: ``ScpError/Outlet(msg:code:)`` if the outlet is not found
-    ///   or verification fails. ``ScpError/Context(msg:code:)`` if the
-    ///   context is not active.
+    /// - Returns: Never, until SCP-026 gives the bridge an executor.
+    /// - Throws: ``ScpError/Outlet(msg:code:)`` with `SCP-OUTLET-6002` for an
+    ///   outlet the context does not hold and `SCP-OUTLET-6037` for a
+    ///   registered one. ``ScpError/Context(msg:code:)`` if the context is
+    ///   not active.
     ///
     /// ## Provenance
     ///

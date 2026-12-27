@@ -278,7 +278,7 @@ async fn live_poll_next_drains_to_terminal() {
         operator_did: creator.clone(),
         cost: None,
     };
-    let outlet_id = crate::outlets::outlet_register_on(&bi, &handle, definition)
+    let outlet_id = crate::outlets::outlet_register_for_test_on(&bi, &handle, definition)
         .await
         .expect("outlet_register should succeed");
 
@@ -967,7 +967,7 @@ mod streaming_vectors_live {
             operator_did: creator.clone(),
             cost: None,
         };
-        let outlet_id = crate::outlets::outlet_register_on(&bi, &handle, definition)
+        let outlet_id = crate::outlets::outlet_register_for_test_on(&bi, &handle, definition)
             .await
             .expect("outlet_register");
 
@@ -1584,7 +1584,7 @@ mod xctx_streaming_saga_tests {
         seed_owner_document_into_resolver(&owner_identity, &resolver_dht).await;
         let source = create_closeable_saga_context(&bi, &owner_identity).await;
         let target = create_closeable_saga_context(&bi, &owner_identity).await;
-        let outlet_id = crate::outlets::outlet_register_on(
+        let outlet_id = crate::outlets::outlet_register_for_test_on(
             &bi,
             &target,
             crate::outlets::NapiOutletDefinition {

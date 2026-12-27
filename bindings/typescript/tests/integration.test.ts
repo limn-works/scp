@@ -1384,7 +1384,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       expect(nonceReplayErr).toBeInstanceOf(Error);
     });
 
-    it("scp.ucanRevoke causes subsequent validation to fail", async () => {
+    it("scp.ucanRevoke refuses with SCP-PERM-3031 and the token still validates", async () => {
       const admin = await createInMemoryIdentity(scp);
       const member = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(admin, {
@@ -1398,14 +1398,15 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
         capabilities: string[];
       };
       const cap = token.capabilities[0] as string;
-      await scp.ucanRevoke(ctx, token.encoded, admin.did);
-      let revokedErr: unknown;
+      let refusal: unknown;
       try {
-        await scp.ucanValidate(ctx, token.encoded, cap, member.did);
+        await scp.ucanRevoke(ctx, token.encoded, admin.did);
       } catch (e) {
-        revokedErr = e;
+        refusal = e;
       }
-      expect(revokedErr).toBeInstanceOf(Error);
+      expect(refusal).toBeInstanceOf(UcanPermissionError);
+      expect((refusal as UcanPermissionError).code).toBe("SCP-PERM-3031");
+      await scp.ucanValidate(ctx, token.encoded, cap, member.did);
     });
 
     it("scp.ucanDelegate scopes a minted token down to a subset audience", async () => {
@@ -1495,103 +1496,46 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       };
     }
 
-    it("scp.outletRegister returns an outlet ID", async () => {
+    // No bridge builds the outlet Commit yet (SCP-342), so a registration
+    // that passes every check refuses with SCP-OUTLET-6036 and installs
+    // nothing. Invocation and verification of an installed outlet stay
+    // covered by the Rust bridge tests, which install through a test-only
+    // registration.
+    it("scp.outletRegister refuses with SCP-OUTLET-6036 and installs nothing", async () => {
       const identity = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(identity, {
-        governance: { model: "single_admin" },
-        epochRetention: 8,
-        outletRegistrationPolicy: { rules: [] },
-        ceiling: ["outlet:register"],
-      });
-      const outletId = await scp.outletRegister(
-        ctx,
-        makeOutletDef({
-          name: "scp-class-echo",
-          description: "Echoes via SCP class",
-          operator: identity.did,
-        }),
-      );
-      expect(typeof outletId).toBe("string");
-      expect(outletId.length).toBeGreaterThan(0);
-    });
-
-    it("scp.outletRegister carries test vectors the protocol type admits", async () => {
-      const identity = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(identity, {
-        governance: { model: "single_admin" },
-        epochRetention: 8,
-        outletRegistrationPolicy: { rules: [] },
-        ceiling: ["outlet:register"],
-      });
-      const outletId = await scp.outletRegister(ctx, {
-        ...makeOutletDef({
-          name: "scp-class-vectors",
-          description: "Carries a test vector",
-          operator: identity.did,
-        }),
-        testVectors: [
-          { input: { x: 1, mode: "double" }, expectedOutput: { y: 2 }, description: "doubles one" },
-        ],
-      });
-      expect(outletId.length).toBeGreaterThan(0);
-    });
-
-    it("scp.outletInvoke executes a registered outlet with a valid UCAN", async () => {
-      const admin = await createInMemoryIdentity(scp);
-      const member = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(admin, {
         governance: { model: "single_admin" },
         epochRetention: 8,
         outletRegistrationPolicy: { rules: [] },
         ceiling: ["outlet:register", "outlet:call:*"],
       });
-      await scp.contextJoin(ctx, member.did);
-      const outletId = await scp.outletRegister(
-        ctx,
-        makeOutletDef({ name: "scp-class-add", description: "Adds", operator: admin.did }),
-      );
-      const ucan = (await scp.ucanMint(ctx, member.did, ["outlet:call:*"])) as {
-        encoded: string;
-      };
-      const result = await scp.outletInvoke(
-        ctx,
-        outletId,
-        JSON.stringify({ x: 7, mode: "double" }),
-        member.did,
-        ucan.encoded,
-      );
-      expect(typeof result).toBe("string");
-      // Parseable as JSON — the executor returns a structured payload.
-      JSON.parse(result);
-    });
-
-    it("scp.outletInvoke fails without a UCAN for the matching capability", async () => {
-      const admin = await createInMemoryIdentity(scp);
-      const outsider = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(admin, {
-        governance: { model: "single_admin" },
-        epochRetention: 8,
-        outletRegistrationPolicy: { rules: [] },
-        ceiling: ["outlet:register", "outlet:call:*"],
+      await expect(
+        scp.outletRegister(
+          ctx,
+          makeOutletDef({
+            name: "scp-class-echo",
+            description: "Echoes via SCP class",
+            operator: identity.did,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: "SCP-OUTLET-6036" });
+      // Invocation looks the outlet up before it reads the token, so a
+      // JWT-shaped placeholder reaches the not-registered refusal.
+      await expect(
+        scp.outletInvoke(
+          ctx,
+          "outlet-scp-class-echo",
+          JSON.stringify({ x: 7, mode: "double" }),
+          identity.did,
+          "aaa.bbb.ccc",
+        ),
+      ).rejects.toThrow(/not registered/);
+      await expect(scp.outletVerify(ctx, "outlet-scp-class-echo")).rejects.toMatchObject({
+        code: "SCP-OUTLET-6002",
       });
-      const outletId = await scp.outletRegister(
-        ctx,
-        makeOutletDef({
-          name: "scp-class-denied",
-          description: "Unreachable",
-          operator: admin.did,
-        }),
-      );
-      let threw = false;
-      try {
-        await scp.outletInvoke(ctx, outletId, "{}", outsider.did, "");
-      } catch {
-        threw = true;
-      }
-      expect(threw).toBe(true);
     });
 
-    it("scp.outletVerify returns a verification summary", async () => {
+    it("a definition carrying test vectors passes validation and refuses with SCP-OUTLET-6036", async () => {
       const identity = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(identity, {
         governance: { model: "single_admin" },
@@ -1599,28 +1543,22 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
         outletRegistrationPolicy: { rules: [] },
         ceiling: ["outlet:register"],
       });
-      const outletId = await scp.outletRegister(
-        ctx,
-        makeOutletDef({
-          name: "scp-class-verify-me",
-          description: "Verifiable",
-          operator: identity.did,
-          // 2-field input keeps us over the specificity floor; the
-          // output stays permissive so outletVerify's default payload
-          // is accepted without a closed schema.
-          input: {
-            type: "object",
-            properties: { q: { type: "string" }, limit: { type: "number" } },
-            required: ["q", "limit"],
-          },
+      await expect(
+        scp.outletRegister(ctx, {
+          ...makeOutletDef({
+            name: "scp-class-vectors",
+            description: "Carries a test vector",
+            operator: identity.did,
+          }),
+          testVectors: [
+            {
+              input: { x: 1, mode: "double" },
+              expectedOutput: { y: 2 },
+              description: "doubles one",
+            },
+          ],
         }),
-      );
-      const verification = (await scp.outletVerify(ctx, outletId)) as {
-        passed: boolean;
-        failures: unknown[];
-      };
-      expect(typeof verification.passed).toBe("boolean");
-      expect(Array.isArray(verification.failures)).toBe(true);
+      ).rejects.toMatchObject({ code: "SCP-OUTLET-6036" });
     });
   });
 
@@ -2271,7 +2209,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       await scp.contextClose(ctx, alice.did);
     });
 
-    it("E2E UCAN lifecycle: mint -> validate -> revoke -> validation fails", async () => {
+    it("E2E UCAN lifecycle: mint -> validate -> revoke refuses with SCP-PERM-3031", async () => {
       const admin = await createInMemoryIdentity(scp);
       const member = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(admin, {
@@ -2286,14 +2224,9 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       };
       const cap = token.capabilities[0] as string;
       await scp.ucanValidate(ctx, token.encoded, cap, member.did);
-      await scp.ucanRevoke(ctx, token.encoded, admin.did);
-      let e2eRevokedErr: unknown;
-      try {
-        await scp.ucanValidate(ctx, token.encoded, cap, member.did);
-      } catch (e) {
-        e2eRevokedErr = e;
-      }
-      expect(e2eRevokedErr).toBeInstanceOf(Error);
+      await expect(scp.ucanRevoke(ctx, token.encoded, admin.did)).rejects.toMatchObject({
+        code: "SCP-PERM-3031",
+      });
     });
 
     it("E2E broadcast lifecycle: create -> subscribe -> publish -> unsubscribe", async () => {
