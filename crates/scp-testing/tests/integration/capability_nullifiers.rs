@@ -1,21 +1,24 @@
 //! Two gates over the implementations of SCP's production-capability traits,
-//! in every crate a shipped artifact links, and the boundary of what they
-//! prove.
+//! in every crate a shipped artifact links. They make different claims.
 //!
-//! - **The inventory** (G1 step 4) asserts that every impl of a registered
-//!   trait that a shipped build compiles is recorded with its trait, type,
-//!   gating, the methods it defines, and a classification with a reason; and
-//!   that no region of shipped source the walk cannot parse names a registered
-//!   trait. The record is `ratchet/capability-impl-inventory.json`.
-//! - **The detector** (G1 step 3) asserts that no method of a registered
-//!   trait, in a production impl or in the trait's own default, returns its
-//!   accepting answer without reading an input or `self`. Spec
-//!   `17-persistence-and-storage.md` §17.17.2 SCP-CAPSEL-8010 calls such an arm
-//!   a security nullifier ("it keeps answering, and its answer no longer
-//!   carries the guarantee"), and SCP-CAPSEL-8012 forbids one in a shipped
-//!   artifact.
-//! - Neither gate decides whether a body that reads its inputs is a real
-//!   implementation. Review decides that.
+//! - **The inventory is the control** (G1 step 4). Every implementation of a
+//!   registered trait that a shipped crate's source can produce is a record in
+//!   `ratchet/capability-impl-inventory.json` with its trait, type, gating and
+//!   the methods it defines, and a production record carries a classification
+//!   and a reason that a reviewer reads. The claim holds by construction: the
+//!   walk reaches every position where Rust source can hold or emit such an
+//!   implementation, and a position the walk cannot read is itself a frozen
+//!   record (see *Positions the walk cannot read*).
+//! - **The detector is an indicator** (G1 step 3). It flags the body forms an
+//!   honest stand-in takes: a method of a registered trait, in a production
+//!   impl or in the trait's own default, that returns its accepting answer
+//!   without reading an input or `self`. Spec `17-persistence-and-storage.md`
+//!   §17.17.2 SCP-CAPSEL-8010 calls such an arm a security nullifier ("it keeps
+//!   answering, and its answer no longer carries the guarantee"), and
+//!   SCP-CAPSEL-8012 forbids one in a shipped artifact. The detector cannot
+//!   decide whether a body does its work: a body that reads an input and
+//!   discards the result passes it. For that case the inventory review is the
+//!   control.
 //!
 //! # Which traits count
 //!
@@ -29,9 +32,11 @@
 //! gate never computes membership: deciding that a construction boundary
 //! accepts a trait is use-site name resolution, which
 //! `.docs/lessons/ast-gate-checks-definition-not-name-resolution.md` rule 3
-//! forbids a gate to attempt. An impl's trait is matched by the last segment of
-//! the path written in `impl Trait for Type`, so every same-named trait falls in
-//! and the set can only grow.
+//! forbids a gate to attempt. An impl's trait path is resolved against the
+//! file's `use` items, renames included. A path rooted in a crate outside the
+//! workspace is a foreign trait and is not filed under a registered name;
+//! every other path is matched by its last segment, so a same-named workspace
+//! trait falls in and the set can only grow.
 //!
 //! The registry also records, for every method each registered trait's
 //! definition declares, the answer that accepts ([`Accepts`]): `Ok(..)` for a
@@ -45,18 +50,24 @@
 //!
 //! # The detector's criterion
 //!
-//! A method body is a security nullifier when all four hold:
+//! The detector first removes from a copy of the body what a production build
+//! compiles out: every statement, expression, field and match arm whose `cfg`
+//! is not true under every production assignment ([`cfg_always`]), and every
+//! `debug_assert!`, `debug_assert_eq!` and `debug_assert_ne!`. It then flags the
+//! method when all four hold:
 //!
 //! 1. the method takes `self` and its body reads no input: neither `self`,
-//!    `Self`, nor a parameter whose name does not start with `_`. A value is
-//!    read when it reaches the returned value or a call other than a logging or
-//!    formatting macro. These spellings read nothing, and are indicators of
-//!    that criterion rather than its definition: `let _ = p`, a `let` binding
-//!    whose names all start with `_`, `_ = p`, `drop(p)`, and a use only inside
-//!    a logging macro (`tracing`, `log`, `println`, `eprintln`) or inside a
-//!    formatting macro (`format`, `format_args`, `dbg`) whose value is
-//!    discarded. A parameter is matched as a path expression or a macro token,
-//!    never as a field or method name;
+//!    `Self` in value position, nor a parameter whose name does not start with
+//!    `_`. A value is read when it reaches the returned value or a call other
+//!    than a logging or formatting macro. These spellings read nothing, and are
+//!    indicators of that criterion rather than its definition: `let _ = p`, a
+//!    `let` binding whose names all start with `_`, `_ = p`, `drop(p)`, a use
+//!    only inside a logging macro (a bare `trace`, `debug`, `info`, `warn`,
+//!    `error` or `event`, or one under `tracing::` or `log::`, and the `std`
+//!    macros `println`, `eprintln`, `print`, `eprint`) or inside a formatting
+//!    macro (`format`, `format_args`, `dbg`) whose value is discarded, and
+//!    `Self` in a type. A parameter is matched as a path expression or a macro
+//!    token, never as a field or method name;
 //! 2. its body is inert: every statement and expression comes from the closed
 //!    whitelist in [`expr_is_inert`] (literals, paths, aggregates of those, the
 //!    argument-transparent constructors `Ok`, `Err`, `Some`, `default`, `new`
@@ -76,11 +87,11 @@
 //! defined outside the scanned crates, takes `Ok(..)` when it returns a
 //! `Result` and is not judged otherwise.
 //!
-//! **The boundary the detector does not cross.** It reads one method body at a
-//! time. A method that delegates its fabrication to a helper, `Ok(fabricate())`,
-//! performs a call, so its body is not inert and it passes; so does a body that
-//! reads a parameter and then ignores what it read. The inventory records that
-//! impl and the methods it defines, and review decides whether it is real.
+//! The detector reads one method body at a time. A method that delegates its
+//! fabrication to a helper, `Ok(fabricate())`, performs a call and passes, and
+//! so does a body that reads a parameter and ignores what it read. The
+//! inventory records that impl and the methods it defines, and its review is
+//! the control.
 //!
 //! # Production build
 //!
@@ -93,8 +104,8 @@
 //! shipped-feature-graph gate proves absent from every shipped artifact, from
 //! impls only `cfg(test)` compiles, which no build outside a crate's own tests
 //! can contain and which neither gate records. Gating propagates from a `mod`
-//! declaration to its file and from an inline `mod`, `fn` or `const` to the
-//! items inside it.
+//! declaration to its file, and from every enclosing item, statement and
+//! expression to what it holds.
 //!
 //! # Scope
 //!
@@ -104,15 +115,32 @@
 //! follows `mod` declarations, honouring `#[path]`. That gate proves the list
 //! equals what shipped artifacts reach, so a crate added to a shipped graph
 //! widens both gates here with no edit. A `mod` declaration the walk cannot
-//! resolve fails the scan rather than dropping the subtree.
+//! resolve fails the scan rather than dropping the subtree. Within a file the
+//! walk is one `syn::visit::Visit` that reaches every impl, trait, module and
+//! macro at any depth: inside a block, a `let` initializer, a closure, an
+//! `async` block, a match arm, or the method body of an inherent impl.
 //!
-//! `syn` does not expand macros, so a macro is a region the walk cannot parse.
-//! The scan fails on a production macro definition or invocation whose tokens
-//! hold `impl`, then a registered trait name, then `for`. An `include!` of a
-//! literal path inside the repository is walked as part of the including
-//! module. Every other production `include!` (generated code under `OUT_DIR`,
-//! binding scaffolding) is recorded in the inventory by file and invocation, so
-//! a new one fails until a human records it with a reason.
+//! # Positions the walk cannot read
+//!
+//! `syn` does not expand macros, so the output of a macro is not read. Each
+//! such position is a frozen record, and the ratchet fails on a new one:
+//!
+//! - every production `include!` other than one of a literal path inside the
+//!   repository, which is walked as part of the including module (generated
+//!   code under `OUT_DIR`, binding scaffolding), by file and invocation, with a
+//!   reason;
+//! - every production `macro_rules!` whose transcriber holds `impl`, then a
+//!   path that is a registered trait or ends in a metavariable, then `for`, by
+//!   file and name, with a reason;
+//! - every production invocation of such a macro, by file and invocation, with
+//!   a classification and a reason, so each implementation it emits is
+//!   classified like a written one;
+//! - the list of workspace procedural-macro crates. A procedural macro's output
+//!   is not read, which is the remaining limit, so a new such crate fails the
+//!   ratchet.
+//!
+//! The scan also fails on a production macro invocation whose tokens hold a
+//! written `impl <registered trait> for`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -713,7 +741,7 @@ fn answer_table_differences(
 // Conjunct 1: does the body read an input?
 // ===========================================================================
 
-/// What a macro's expansion does with its tokens, by its last path segment.
+/// What a macro's expansion does with its tokens.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MacroKind {
     /// Writes a log line and evaluates to `()`.
@@ -724,19 +752,28 @@ enum MacroKind {
     Other,
 }
 
+/// Classifies a macro by its path. A `tracing` or `log` macro is recognised by
+/// a bare name or a path under `tracing` or `log`; a `std` macro by a bare name
+/// or a path under `std` or `core`. A crate's own `error!` or `event!` reached
+/// through any other path can do work, so it is `Other`.
 fn macro_kind(path: &syn::Path) -> MacroKind {
-    const LOGGING: &[&str] = &[
-        "trace", "debug", "info", "warn", "error", "event", "println", "eprintln", "print",
-        "eprint",
-    ];
+    const LOGGING: &[&str] = &["trace", "debug", "info", "warn", "error", "event"];
+    const STD_LOGGING: &[&str] = &["println", "eprintln", "print", "eprint"];
     const FORMATTING: &[&str] = &["format", "format_args", "dbg"];
-    let Some(last) = path.segments.last() else {
+    let segments: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+    let Some((name, prefix)) = segments.split_last() else {
         return MacroKind::Other;
     };
-    let name = last.ident.to_string();
-    if LOGGING.contains(&name.as_str()) {
+    let under = |roots: &[&str]| {
+        prefix
+            .first()
+            .is_none_or(|root| roots.contains(&root.as_str()))
+    };
+    if (LOGGING.contains(&name.as_str()) && under(&["tracing", "log"]))
+        || (STD_LOGGING.contains(&name.as_str()) && under(&["std", "core"]))
+    {
         MacroKind::Logging
-    } else if FORMATTING.contains(&name.as_str()) {
+    } else if FORMATTING.contains(&name.as_str()) && under(&["std", "core", "alloc"]) {
         MacroKind::Formatting
     } else {
         MacroKind::Other
@@ -806,10 +843,11 @@ fn is_drop_call(call: &syn::ExprCall) -> bool {
     })
 }
 
-/// Finds a read of `self`, `Self` or a target parameter in a method body. A
-/// read is a use whose value can reach the returned value or a call; the
-/// discarding forms the module docs list are skipped, and a `let` that only
-/// renames a target makes the new name a target.
+/// Finds a read of `self`, `Self` in value position, or a target parameter in
+/// a method body. A read is a use whose value can reach the returned value or a
+/// call; the discarding forms the module docs list are skipped, a `let` that
+/// only renames a target makes the new name a target, and a type (where `Self`
+/// names a type, not a value) is not searched.
 struct ReadScanner {
     targets: HashSet<String>,
     found: bool,
@@ -826,23 +864,36 @@ impl ReadScanner {
     }
 }
 
+/// Reports whether a path's first segment is `Self`.
+fn path_starts_with_self(path: &syn::Path) -> bool {
+    path.segments.first().is_some_and(|s| s.ident == "Self")
+}
+
 impl syn::visit::Visit<'_> for ReadScanner {
-    fn visit_ident(&mut self, ident: &syn::Ident) {
-        if ident == "Self" {
-            self.found = true;
-        }
-    }
+    fn visit_type(&mut self, _: &syn::Type) {}
 
     fn visit_expr_path(&mut self, node: &syn::ExprPath) {
-        if node.qself.is_none()
-            && node
-                .path
-                .get_ident()
-                .is_some_and(|ident| self.targets.contains(&ident.to_string()))
+        let self_qualified = node.qself.as_ref().is_some_and(
+            |q| matches!(q.ty.as_ref(), syn::Type::Path(t) if path_starts_with_self(&t.path)),
+        );
+        if self_qualified
+            || (node.qself.is_none() && path_starts_with_self(&node.path))
+            || (node.qself.is_none()
+                && node
+                    .path
+                    .get_ident()
+                    .is_some_and(|ident| self.targets.contains(&ident.to_string())))
         {
             self.found = true;
         }
         syn::visit::visit_expr_path(self, node);
+    }
+
+    fn visit_expr_struct(&mut self, node: &syn::ExprStruct) {
+        if node.qself.is_none() && path_starts_with_self(&node.path) {
+            self.found = true;
+        }
+        syn::visit::visit_expr_struct(self, node);
     }
 
     fn visit_local(&mut self, local: &syn::Local) {
@@ -906,9 +957,10 @@ impl syn::visit::Visit<'_> for ReadScanner {
     }
 }
 
-/// Conjunct 1: the body reads `self`, `Self`, or a parameter whose name does
-/// not start with `_`. Only the body is searched, so `Self::Error` in the
-/// signature reads nothing.
+/// Conjunct 1: the body reads `self`, `Self` in value position, or a parameter
+/// whose name does not start with `_`. Only the body is searched, so
+/// `Self::Error` in the signature reads nothing, and neither does
+/// `Ok::<(), Self::Error>(())` in the body.
 fn body_reads_an_input(sig: &syn::Signature, block: &syn::Block) -> bool {
     let mut targets = HashSet::from(["self".to_owned()]);
     for input in &sig.inputs {
@@ -1340,10 +1392,210 @@ fn method_is_security_nullifier(
     block: &syn::Block,
     answer: &syn::Expr,
 ) -> bool {
+    let mut body = block.clone();
+    syn::visit_mut::VisitMut::visit_block_mut(&mut CompiledOut, &mut body);
     matches!(sig.inputs.first(), Some(syn::FnArg::Receiver(_)))
-        && !body_reads_an_input(sig, block)
-        && block_is_inert(block)
-        && body_returns_only_the_answer(block, answer)
+        && !body_reads_an_input(sig, &body)
+        && block_is_inert(&body)
+        && body_returns_only_the_answer(&body, answer)
+}
+
+// ===========================================================================
+// What a production build compiles out of a body
+// ===========================================================================
+
+/// The attributes of an expression.
+fn expr_attrs(expr: &syn::Expr) -> &[syn::Attribute] {
+    match expr {
+        syn::Expr::Array(e) => &e.attrs,
+        syn::Expr::Assign(e) => &e.attrs,
+        syn::Expr::Async(e) => &e.attrs,
+        syn::Expr::Await(e) => &e.attrs,
+        syn::Expr::Binary(e) => &e.attrs,
+        syn::Expr::Block(e) => &e.attrs,
+        syn::Expr::Break(e) => &e.attrs,
+        syn::Expr::Call(e) => &e.attrs,
+        syn::Expr::Cast(e) => &e.attrs,
+        syn::Expr::Closure(e) => &e.attrs,
+        syn::Expr::Const(e) => &e.attrs,
+        syn::Expr::Continue(e) => &e.attrs,
+        syn::Expr::Field(e) => &e.attrs,
+        syn::Expr::ForLoop(e) => &e.attrs,
+        syn::Expr::Group(e) => &e.attrs,
+        syn::Expr::If(e) => &e.attrs,
+        syn::Expr::Index(e) => &e.attrs,
+        syn::Expr::Infer(e) => &e.attrs,
+        syn::Expr::Let(e) => &e.attrs,
+        syn::Expr::Lit(e) => &e.attrs,
+        syn::Expr::Loop(e) => &e.attrs,
+        syn::Expr::Macro(e) => &e.attrs,
+        syn::Expr::Match(e) => &e.attrs,
+        syn::Expr::MethodCall(e) => &e.attrs,
+        syn::Expr::Paren(e) => &e.attrs,
+        syn::Expr::Path(e) => &e.attrs,
+        syn::Expr::Range(e) => &e.attrs,
+        syn::Expr::RawAddr(e) => &e.attrs,
+        syn::Expr::Reference(e) => &e.attrs,
+        syn::Expr::Repeat(e) => &e.attrs,
+        syn::Expr::Return(e) => &e.attrs,
+        syn::Expr::Struct(e) => &e.attrs,
+        syn::Expr::Try(e) => &e.attrs,
+        syn::Expr::TryBlock(e) => &e.attrs,
+        syn::Expr::Tuple(e) => &e.attrs,
+        syn::Expr::Unary(e) => &e.attrs,
+        syn::Expr::Unsafe(e) => &e.attrs,
+        syn::Expr::While(e) => &e.attrs,
+        syn::Expr::Yield(e) => &e.attrs,
+        _ => &[],
+    }
+}
+
+/// The attributes of an item.
+fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
+    match item {
+        syn::Item::Const(i) => &i.attrs,
+        syn::Item::Enum(i) => &i.attrs,
+        syn::Item::ExternCrate(i) => &i.attrs,
+        syn::Item::Fn(i) => &i.attrs,
+        syn::Item::ForeignMod(i) => &i.attrs,
+        syn::Item::Impl(i) => &i.attrs,
+        syn::Item::Macro(i) => &i.attrs,
+        syn::Item::Mod(i) => &i.attrs,
+        syn::Item::Static(i) => &i.attrs,
+        syn::Item::Struct(i) => &i.attrs,
+        syn::Item::Trait(i) => &i.attrs,
+        syn::Item::TraitAlias(i) => &i.attrs,
+        syn::Item::Type(i) => &i.attrs,
+        syn::Item::Union(i) => &i.attrs,
+        syn::Item::Use(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+/// Reports whether a `cfg` predicate is true under every assignment of its
+/// free atoms, with `test` and `feature = "testing"` false: every production
+/// build compiles what it guards. A predicate that does not parse, or that has
+/// more than 16 free atoms, counts as possibly false, the direction that
+/// removes the guarded code from the body the detector judges.
+fn cfg_always(tokens: proc_macro2::TokenStream) -> bool {
+    const MAX_FREE_ATOMS: usize = 16;
+    let Ok(meta) = syn::parse2::<syn::Meta>(tokens) else {
+        return false;
+    };
+    let mut atoms = Vec::new();
+    collect_free_atoms(&meta, &mut atoms);
+    if atoms.len() > MAX_FREE_ATOMS {
+        return false;
+    }
+    (0u32..(1u32 << atoms.len())).all(|assignment| {
+        let bound: BTreeMap<String, bool> = atoms
+            .iter()
+            .enumerate()
+            .map(|(i, atom)| (atom.clone(), assignment & (1 << i) != 0))
+            .collect();
+        eval_cfg(&meta, false, &bound)
+    })
+}
+
+/// Reports whether every production build compiles code carrying these
+/// attributes.
+fn always_compiled(attrs: &[syn::Attribute]) -> bool {
+    attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("cfg"))
+        .all(|attr| match &attr.meta {
+            syn::Meta::List(list) => cfg_always(list.tokens.clone()),
+            _ => false,
+        })
+}
+
+/// Reports whether a macro is `debug_assert!`, `debug_assert_eq!` or
+/// `debug_assert_ne!`, which a build without `debug_assertions` compiles out.
+fn is_debug_assert(path: &syn::Path) -> bool {
+    let segments: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+    segments.split_last().is_some_and(|(name, prefix)| {
+        ["debug_assert", "debug_assert_eq", "debug_assert_ne"].contains(&name.as_str())
+            && prefix
+                .first()
+                .is_none_or(|root| ["std", "core"].contains(&root.as_str()))
+    })
+}
+
+/// Reports whether every production build compiles a statement.
+fn stmt_always_compiled(stmt: &syn::Stmt) -> bool {
+    match stmt {
+        syn::Stmt::Local(local) => always_compiled(&local.attrs),
+        syn::Stmt::Item(item) => always_compiled(item_attrs(item)),
+        syn::Stmt::Macro(m) => always_compiled(&m.attrs) && !is_debug_assert(&m.mac.path),
+        syn::Stmt::Expr(expr, _) => {
+            always_compiled(statement_attrs(expr))
+                && !matches!(expr, syn::Expr::Macro(m) if is_debug_assert(&m.mac.path))
+        }
+    }
+}
+
+/// The attributes of an expression statement. `syn` files a statement's outer
+/// attributes on the leftmost operand of an assignment, a binary operation or
+/// a cast, so the search descends the same way.
+fn statement_attrs(expr: &syn::Expr) -> &[syn::Attribute] {
+    match expr {
+        syn::Expr::Assign(e) => statement_attrs(&e.left),
+        syn::Expr::Binary(e) => statement_attrs(&e.left),
+        syn::Expr::Cast(e) => statement_attrs(&e.expr),
+        other => expr_attrs(other),
+    }
+}
+
+/// Keeps the elements of a list that every production build compiles.
+fn retain_compiled<T, P: Default>(
+    list: &mut syn::punctuated::Punctuated<T, P>,
+    keep: impl Fn(&T) -> bool,
+) {
+    *list = std::mem::take(list)
+        .into_iter()
+        .filter(|t| keep(t))
+        .collect();
+}
+
+/// Removes from a body every statement, expression, field and match arm that
+/// some production build compiles out, and every `debug_assert*!`.
+struct CompiledOut;
+
+impl syn::visit_mut::VisitMut for CompiledOut {
+    fn visit_block_mut(&mut self, block: &mut syn::Block) {
+        block.stmts.retain(stmt_always_compiled);
+        syn::visit_mut::visit_block_mut(self, block);
+    }
+
+    fn visit_expr_array_mut(&mut self, node: &mut syn::ExprArray) {
+        retain_compiled(&mut node.elems, |e| always_compiled(expr_attrs(e)));
+        syn::visit_mut::visit_expr_array_mut(self, node);
+    }
+
+    fn visit_expr_call_mut(&mut self, node: &mut syn::ExprCall) {
+        retain_compiled(&mut node.args, |e| always_compiled(expr_attrs(e)));
+        syn::visit_mut::visit_expr_call_mut(self, node);
+    }
+
+    fn visit_expr_method_call_mut(&mut self, node: &mut syn::ExprMethodCall) {
+        retain_compiled(&mut node.args, |e| always_compiled(expr_attrs(e)));
+        syn::visit_mut::visit_expr_method_call_mut(self, node);
+    }
+
+    fn visit_expr_tuple_mut(&mut self, node: &mut syn::ExprTuple) {
+        retain_compiled(&mut node.elems, |e| always_compiled(expr_attrs(e)));
+        syn::visit_mut::visit_expr_tuple_mut(self, node);
+    }
+
+    fn visit_expr_struct_mut(&mut self, node: &mut syn::ExprStruct) {
+        retain_compiled(&mut node.fields, |f| always_compiled(&f.attrs));
+        syn::visit_mut::visit_expr_struct_mut(self, node);
+    }
+
+    fn visit_expr_match_mut(&mut self, node: &mut syn::ExprMatch) {
+        node.arms.retain(|arm| always_compiled(&arm.attrs));
+        syn::visit_mut::visit_expr_match_mut(self, node);
+    }
 }
 
 // ===========================================================================
@@ -1606,12 +1858,14 @@ impl ImplRecord {
     }
 }
 
-/// A production `include!` the walk cannot read: generated code, or a path
-/// outside the repository.
+/// A production position the walk cannot read, by the file it is written in
+/// and its text: an `include!` invocation, the name of an impl-emitting
+/// `macro_rules!`, or an invocation of such a macro.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct UnparsedRegion {
     file: String,
-    /// The invocation, path and tokens, as `proc_macro2` prints them.
+    /// The invocation, path and tokens, as `proc_macro2` prints them, or the
+    /// macro's name for a definition.
     invocation: String,
 }
 
@@ -1646,6 +1900,23 @@ struct FileScan {
     /// Each registered trait defined here, with the methods it declares.
     traits_defined: BTreeMap<String, BTreeSet<String>>,
     unparsed: Vec<UnparsedRegion>,
+    /// Each production `macro_rules!` that can emit a registered impl, by name.
+    impl_macros: Vec<UnparsedRegion>,
+    /// Every production macro invocation, with the macro's last path segment;
+    /// those that name an impl-emitting macro become records.
+    invocations: Vec<(String, UnparsedRegion)>,
+}
+
+/// The production invocations whose macro is one of `impl_macros`, by name.
+fn impl_macro_invocations<'a>(
+    impl_macros: impl Iterator<Item = &'a UnparsedRegion>,
+    invocations: impl Iterator<Item = &'a (String, UnparsedRegion)>,
+) -> BTreeSet<UnparsedRegion> {
+    let names: BTreeSet<&str> = impl_macros.map(|m| m.invocation.as_str()).collect();
+    invocations
+        .filter(|(name, _)| names.contains(name.as_str()))
+        .map(|(_, region)| region.clone())
+        .collect()
 }
 
 /// The directories a module's declarations resolve against: `plain` for
@@ -1666,65 +1937,146 @@ struct PendingMod {
     gating: Gating,
 }
 
-/// The walk over one file's items.
-struct FileWalk<'a> {
-    /// The file the items being walked are written in, relative to `root`.
-    rel: String,
-    /// The canonical repository root: an `include!` outside it is unparsed.
-    root: &'a Path,
-    registry: &'a Registry,
-    scan: FileScan,
-    pending: Vec<PendingMod>,
-    /// The files an `include!` chain is inside, so a cycle fails.
-    including: Vec<PathBuf>,
+/// The crate names outside the workspace that a path can be rooted in: every
+/// dependency a workspace package names, less the workspace's own crates, plus
+/// `std`, `core` and `alloc`.
+struct ForeignCrates(BTreeSet<String>);
+
+/// Collects the name each `use` item binds and the path it binds, renames
+/// included. A glob binds nothing it can name.
+fn collect_uses(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<String>,
+    out: &mut BTreeMap<String, Vec<String>>,
+) {
+    match tree {
+        syn::UseTree::Path(p) => {
+            prefix.push(p.ident.unraw().to_string());
+            collect_uses(&p.tree, prefix, out);
+            prefix.pop();
+        }
+        syn::UseTree::Name(n) => {
+            let name = n.ident.unraw().to_string();
+            if name == "self" {
+                if let Some(last) = prefix.last() {
+                    out.insert(last.clone(), prefix.clone());
+                }
+            } else {
+                let mut full = prefix.clone();
+                full.push(name.clone());
+                out.insert(name, full);
+            }
+        }
+        syn::UseTree::Rename(r) => {
+            let mut full = prefix.clone();
+            let name = r.ident.unraw().to_string();
+            if name != "self" {
+                full.push(name);
+            }
+            out.insert(r.rename.unraw().to_string(), full);
+        }
+        syn::UseTree::Group(g) => {
+            for item in &g.items {
+                collect_uses(item, prefix, out);
+            }
+        }
+        syn::UseTree::Glob(_) => {}
+    }
 }
 
-/// The registered trait named between an `impl` token and the next `for`
-/// token at one nesting level, searched in every group. A brace group or a `;`
-/// before any `for` ends the candidate, so an inherent impl and an `impl
-/// Trait` return type match nothing.
-fn tokens_name_registered_impl(
+/// Every `use` binding in a file, at any depth.
+fn file_uses(items: &[syn::Item]) -> BTreeMap<String, Vec<String>> {
+    struct UseCollector(BTreeMap<String, Vec<String>>);
+    impl syn::visit::Visit<'_> for UseCollector {
+        fn visit_item_use(&mut self, node: &syn::ItemUse) {
+            let mut prefix = Vec::new();
+            if node.leading_colon.is_some() {
+                prefix.push("::".to_owned());
+            }
+            collect_uses(&node.tree, &mut prefix, &mut self.0);
+        }
+    }
+    let mut collector = UseCollector(BTreeMap::new());
+    for item in items {
+        syn::visit::Visit::visit_item(&mut collector, item);
+    }
+    collector.0
+}
+
+/// The trait-position path between an `impl` token and the next `for` token
+/// at one nesting level, as its last identifier and whether a `$` precedes
+/// it (a metavariable). Generic parameters and arguments in `<…>` are
+/// skipped. A brace group or a `;` before any `for` ends the candidate, so an
+/// inherent impl and an `impl Trait` return type yield nothing.
+fn impl_trait_tail(trees: &[proc_macro2::TokenTree]) -> Option<(String, bool)> {
+    let mut depth = 0usize;
+    let mut last = None;
+    let mut dollar = false;
+    for tree in trees {
+        match tree {
+            proc_macro2::TokenTree::Punct(p) if p.as_char() == '<' => depth += 1,
+            proc_macro2::TokenTree::Punct(p) if p.as_char() == '>' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ if depth > 0 => {}
+            proc_macro2::TokenTree::Ident(word) if word == "for" => return last,
+            proc_macro2::TokenTree::Ident(word) => {
+                last = Some((word.to_string(), dollar));
+                dollar = false;
+            }
+            proc_macro2::TokenTree::Punct(p) if p.as_char() == '$' => dollar = true,
+            proc_macro2::TokenTree::Punct(p) if p.as_char() == ';' => return None,
+            proc_macro2::TokenTree::Group(group)
+                if group.delimiter() == proc_macro2::Delimiter::Brace =>
+            {
+                return None;
+            }
+            _ => dollar = false,
+        }
+    }
+    None
+}
+
+/// Searches a token stream, in every group, for `impl … for` whose trait path
+/// satisfies `matches`, and returns that path's last identifier.
+fn tokens_find_impl(
     stream: proc_macro2::TokenStream,
-    registry: &Registry,
+    matches: &dyn Fn(&str, bool) -> bool,
 ) -> Option<String> {
     let trees: Vec<proc_macro2::TokenTree> = stream.into_iter().collect();
     for (i, tree) in trees.iter().enumerate() {
         match tree {
             proc_macro2::TokenTree::Group(group) => {
-                if let Some(name) = tokens_name_registered_impl(group.stream(), registry) {
+                if let Some(name) = tokens_find_impl(group.stream(), matches) {
                     return Some(name);
                 }
             }
             proc_macro2::TokenTree::Ident(ident) if ident == "impl" => {
-                let mut named = None;
-                for next in trees.iter().skip(i + 1) {
-                    match next {
-                        proc_macro2::TokenTree::Ident(word) if word == "for" => {
-                            if named.is_some() {
-                                return named;
-                            }
-                            break;
-                        }
-                        proc_macro2::TokenTree::Ident(word) => {
-                            let word = word.to_string();
-                            if named.is_none() && registry.contains(&word) {
-                                named = Some(word);
-                            }
-                        }
-                        proc_macro2::TokenTree::Group(group)
-                            if group.delimiter() == proc_macro2::Delimiter::Brace =>
-                        {
-                            break;
-                        }
-                        proc_macro2::TokenTree::Punct(punct) if punct.as_char() == ';' => break,
-                        _ => {}
-                    }
+                if let Some((name, dollar)) = impl_trait_tail(&trees[i + 1..])
+                    && matches(&name, dollar)
+                {
+                    return Some(name);
                 }
             }
             _ => {}
         }
     }
     None
+}
+
+/// The registered trait a written `impl <trait> for` in a token stream names.
+fn tokens_name_registered_impl(
+    stream: proc_macro2::TokenStream,
+    registry: &Registry,
+) -> Option<String> {
+    tokens_find_impl(stream, &|name, dollar| !dollar && registry.contains(name))
+}
+
+/// Reports whether a `macro_rules!` body can emit an impl of a registered
+/// trait: `impl`, then a path that is a registered trait or ends in a
+/// metavariable, then `for`.
+fn macro_rules_emits_impl(stream: proc_macro2::TokenStream, registry: &Registry) -> bool {
+    tokens_find_impl(stream, &|name, dollar| dollar || registry.contains(name)).is_some()
 }
 
 /// A macro's path and tokens, for a failure message or an unparsed record.
@@ -1747,142 +2099,188 @@ fn is_include_macro(path: &syn::Path) -> bool {
     })
 }
 
+/// The walk over one file: one `syn::visit::Visit` that reaches every impl,
+/// trait, module and macro at any depth, carrying the gating of every
+/// enclosing item, statement and expression.
+struct FileWalk<'a> {
+    /// The file the items being walked are written in, relative to `root`.
+    rel: String,
+    /// The canonical repository root: an `include!` outside it is unparsed.
+    root: &'a Path,
+    registry: &'a Registry,
+    foreign: &'a ForeignCrates,
+    /// The file's `use` bindings, name to bound path.
+    uses: BTreeMap<String, Vec<String>>,
+    /// The gating of the position being visited.
+    gating: Gating,
+    dirs: ModuleDirs,
+    scan: FileScan,
+    pending: Vec<PendingMod>,
+    /// The files an `include!` chain is inside, so a cycle fails.
+    including: Vec<PathBuf>,
+    /// The first error the walk met; the walk stops visiting once it is set.
+    error: Option<String>,
+}
+
 impl<'a> FileWalk<'a> {
-    fn new(rel: &str, root: &'a Path, registry: &'a Registry) -> Self {
+    fn new(
+        rel: &str,
+        root: &'a Path,
+        registry: &'a Registry,
+        foreign: &'a ForeignCrates,
+        dirs: ModuleDirs,
+    ) -> Self {
         Self {
             rel: rel.to_owned(),
             root,
             registry,
+            foreign,
+            uses: BTreeMap::new(),
+            gating: Gating::Production,
+            dirs,
             scan: FileScan::default(),
             pending: Vec::new(),
             including: Vec::new(),
+            error: None,
         }
     }
 
-    fn items(
-        &mut self,
-        items: &[syn::Item],
-        gating: Gating,
-        dirs: &ModuleDirs,
-    ) -> Result<(), String> {
+    /// Walks a file's items under `gating`.
+    fn walk(&mut self, items: &[syn::Item], gating: Gating) -> Result<(), String> {
+        self.uses.extend(file_uses(items));
+        let saved = std::mem::replace(&mut self.gating, gating);
         for item in items {
-            match item {
-                syn::Item::Mod(item_mod) => self.module(item_mod, gating, dirs)?,
-                // A trait impl written in a function body or a `const _`
-                // initializer applies crate-wide, so both are opened.
-                syn::Item::Fn(item_fn) => {
-                    let inner = gating.min(attrs_gating(&item_fn.attrs));
-                    if inner != Gating::TestOnly {
-                        self.block_items(&item_fn.block, inner, dirs)?;
-                    }
-                }
-                syn::Item::Const(item_const) => {
-                    let inner = gating.min(attrs_gating(&item_const.attrs));
-                    if let syn::Expr::Block(b) = item_const.expr.as_ref()
-                        && inner != Gating::TestOnly
-                    {
-                        self.block_items(&b.block, inner, dirs)?;
-                    }
-                }
-                syn::Item::Trait(item_trait) => self.trait_definition(item_trait, gating),
-                syn::Item::Impl(item_impl) => self.trait_impl(item_impl, gating),
-                syn::Item::Macro(item_macro) => {
-                    self.item_macro(&item_macro.mac, &item_macro.attrs, gating, dirs)?;
-                }
-                _ => {}
-            }
+            syn::visit::Visit::visit_item(self, item);
         }
-        Ok(())
+        self.gating = saved;
+        self.error.take().map_or(Ok(()), Err)
     }
 
-    fn block_items(
-        &mut self,
-        block: &syn::Block,
-        gating: Gating,
-        dirs: &ModuleDirs,
-    ) -> Result<(), String> {
-        for stmt in &block.stmts {
-            match stmt {
-                syn::Stmt::Item(item) => self.items(std::slice::from_ref(item), gating, dirs)?,
-                syn::Stmt::Macro(stmt_macro) => {
-                    self.item_macro(&stmt_macro.mac, &stmt_macro.attrs, gating, dirs)?;
-                }
-                _ => {}
-            }
+    fn fail(&mut self, message: &str) {
+        if self.error.is_none() {
+            self.error = Some(format!("{}: {message}", self.rel));
         }
-        Ok(())
     }
 
-    fn module(
-        &mut self,
-        item_mod: &syn::ItemMod,
-        gating: Gating,
-        dirs: &ModuleDirs,
-    ) -> Result<(), String> {
-        let inner = gating.min(attrs_gating(&item_mod.attrs));
+    /// Runs `visit` under the gating these attributes add, unless only a test
+    /// build compiles the position.
+    fn gated(&mut self, attrs: &[syn::Attribute], visit: impl FnOnce(&mut Self)) {
+        if self.error.is_some() {
+            return;
+        }
+        let inner = self.gating.min(attrs_gating(attrs));
         if inner == Gating::TestOnly {
-            return Ok(());
+            return;
         }
+        let saved = std::mem::replace(&mut self.gating, inner);
+        visit(self);
+        self.gating = saved;
+    }
+
+    /// The registered trait an impl's trait path names, resolved against the
+    /// file's `use` bindings. A path rooted in a crate outside the workspace
+    /// names a foreign trait and yields `None`.
+    fn resolve_trait(&self, path: &syn::Path) -> Option<String> {
+        let mut segments: Vec<String> = path
+            .segments
+            .iter()
+            .map(|s| s.ident.unraw().to_string())
+            .collect();
+        if path.leading_colon.is_some() {
+            segments.insert(0, "::".to_owned());
+        } else if let Some(bound) = segments.first().and_then(|first| self.uses.get(first)) {
+            segments.splice(0..1, bound.iter().cloned());
+        }
+        if segments.first().is_some_and(|s| s == "::") {
+            segments.remove(0);
+            if segments.len() > 1 && self.foreign.0.contains(&segments[0]) {
+                return None;
+            }
+        } else if segments.len() > 1 && self.foreign.0.contains(&segments[0]) {
+            return None;
+        }
+        segments
+            .last()
+            .filter(|name| self.registry.contains(name))
+            .cloned()
+    }
+
+    fn module(&mut self, item_mod: &syn::ItemMod) {
         let ident = item_mod.ident.unraw().to_string();
-        let path_attr = path_attribute(&item_mod.attrs)
-            .map_err(|err| format!("{}: `mod {ident}` carries {err}", self.rel))?;
+        let path_attr = match path_attribute(&item_mod.attrs) {
+            Ok(path_attr) => path_attr,
+            Err(err) => return self.fail(&format!("`mod {ident}` carries {err}")),
+        };
         if let Some((_, items)) = &item_mod.content {
-            let child = dirs.plain.join(&ident);
+            let child = self.dirs.plain.join(&ident);
             let child_dirs = ModuleDirs {
                 plain: child.clone(),
                 path_attr: child,
-                file_dir: dirs.file_dir.clone(),
+                file_dir: self.dirs.file_dir.clone(),
             };
-            return self.items(items, inner, &child_dirs);
+            let saved = std::mem::replace(&mut self.dirs, child_dirs);
+            for item in items {
+                syn::visit::Visit::visit_item(self, item);
+            }
+            self.dirs = saved;
+            return;
         }
         self.pending.push(PendingMod {
             ident,
             path_attr,
-            dirs: dirs.clone(),
-            gating: inner,
+            dirs: self.dirs.clone(),
+            gating: self.gating,
         });
-        Ok(())
     }
 
-    /// A macro in item or statement position: an `include!` is read or
-    /// recorded, and any other production macro whose tokens hold an impl of a
-    /// registered trait fails the scan.
-    fn item_macro(
-        &mut self,
-        mac: &syn::Macro,
-        attrs: &[syn::Attribute],
-        gating: Gating,
-        dirs: &ModuleDirs,
-    ) -> Result<(), String> {
-        let gating = gating.min(attrs_gating(attrs));
-        if gating == Gating::TestOnly {
-            return Ok(());
+    /// A macro at any position, under the current gating. An `include!` is
+    /// read or recorded; a `macro_rules!` that can emit a registered impl is
+    /// recorded; every other production invocation is collected so an
+    /// invocation of a recorded macro becomes a record, and one whose tokens
+    /// hold a written impl of a registered trait fails the scan.
+    fn visit_any_macro(&mut self, mac: &syn::Macro, definition: Option<&syn::Ident>) {
+        if self.error.is_some() {
+            return;
         }
         if is_include_macro(&mac.path) {
-            return self.include(mac, gating, dirs);
+            return self.include(mac);
         }
-        if gating == Gating::Production
-            && let Some(name) = tokens_name_registered_impl(mac.tokens.clone(), self.registry)
-        {
-            return Err(format!(
-                "{}: the production macro `{}` holds an impl of the registered trait `{name}`, \
+        if self.gating != Gating::Production {
+            return;
+        }
+        if mac.path.is_ident("macro_rules") {
+            if let Some(name) = definition
+                && macro_rules_emits_impl(mac.tokens.clone(), self.registry)
+            {
+                self.scan.impl_macros.push(UnparsedRegion {
+                    file: self.rel.clone(),
+                    invocation: name.unraw().to_string(),
+                });
+            }
+            return;
+        }
+        if let Some(name) = tokens_name_registered_impl(mac.tokens.clone(), self.registry) {
+            return self.fail(&format!(
+                "the production macro `{}` holds an impl of the registered trait `{name}`, \
                  which the walk cannot parse; write the impl outside the macro",
-                self.rel,
                 render_macro(mac)
             ));
         }
-        Ok(())
+        if let Some(last) = mac.path.segments.last() {
+            self.scan.invocations.push((
+                last.ident.unraw().to_string(),
+                UnparsedRegion {
+                    file: self.rel.clone(),
+                    invocation: render_macro(mac),
+                },
+            ));
+        }
     }
 
     /// Walks the file an `include!("literal")` names when it lies inside the
     /// repository, as part of the including module; records any other
     /// production include as an unparsed region.
-    fn include(
-        &mut self,
-        mac: &syn::Macro,
-        gating: Gating,
-        dirs: &ModuleDirs,
-    ) -> Result<(), String> {
+    fn include(&mut self, mac: &syn::Macro) {
         let literal = if mac
             .path
             .segments
@@ -1894,52 +2292,60 @@ impl<'a> FileWalk<'a> {
             None
         };
         let target = literal
-            .and_then(|lit| dirs.file_dir.join(lit.value()).canonicalize().ok())
+            .and_then(|lit| self.dirs.file_dir.join(lit.value()).canonicalize().ok())
             .filter(|path| path.starts_with(self.root) && path.is_file());
         let Some(target) = target else {
-            if gating == Gating::Production {
+            if self.gating == Gating::Production {
                 self.scan.unparsed.push(UnparsedRegion {
                     file: self.rel.clone(),
                     invocation: render_macro(mac),
                 });
             }
-            return Ok(());
+            return;
         };
         if self.including.contains(&target) {
-            return Err(format!(
-                "{}: `{}` includes a file already being included",
-                self.rel,
+            return self.fail(&format!(
+                "`{}` includes a file already being included",
                 render_macro(mac)
             ));
         }
-        let src = std::fs::read_to_string(&target)
-            .map_err(|err| format!("cannot read {}: {err}", target.display()))?;
-        let file = syn::parse_file(&src)
-            .map_err(|err| format!("syn cannot parse {}: {err}", target.display()))?;
+        let parsed = std::fs::read_to_string(&target)
+            .map_err(|err| format!("cannot read {}: {err}", target.display()))
+            .and_then(|src| {
+                syn::parse_file(&src)
+                    .map_err(|err| format!("syn cannot parse {}: {err}", target.display()))
+            });
+        let file = match parsed {
+            Ok(file) => file,
+            Err(err) => return self.fail(&err),
+        };
         let rel = target
             .strip_prefix(self.root)
             .unwrap_or(&target)
             .to_string_lossy()
             .replace('\\', "/");
         let inner_dirs = ModuleDirs {
-            plain: dirs.plain.clone(),
-            path_attr: dirs.path_attr.clone(),
+            plain: self.dirs.plain.clone(),
+            path_attr: self.dirs.path_attr.clone(),
             file_dir: target.parent().unwrap_or(self.root).to_path_buf(),
         };
+        let saved_dirs = std::mem::replace(&mut self.dirs, inner_dirs);
         let including_rel = std::mem::replace(&mut self.rel, rel);
         self.including.push(target);
-        let outcome = self.items(&file.items, gating, &inner_dirs);
+        self.uses.extend(file_uses(&file.items));
+        for item in &file.items {
+            syn::visit::Visit::visit_item(self, item);
+        }
         self.including.pop();
         self.rel = including_rel;
-        outcome
+        self.dirs = saved_dirs;
     }
 
     /// Records the methods a registered trait declares and runs the predicate
     /// on each default body.
-    fn trait_definition(&mut self, item_trait: &syn::ItemTrait, gating: Gating) {
+    fn trait_definition(&mut self, item_trait: &syn::ItemTrait) {
         let name = item_trait.ident.unraw().to_string();
-        let gating = gating.min(attrs_gating(&item_trait.attrs));
-        if !self.registry.contains(&name) || gating == Gating::TestOnly {
+        if !self.registry.contains(&name) {
             return;
         }
         let mut declared = BTreeSet::new();
@@ -1947,7 +2353,7 @@ impl<'a> FileWalk<'a> {
             let syn::TraitItem::Fn(method) = item else {
                 continue;
             };
-            let method_gating = gating.min(attrs_gating(&method.attrs));
+            let method_gating = self.gating.min(attrs_gating(&method.attrs));
             if method_gating == Gating::TestOnly {
                 continue;
             }
@@ -1973,28 +2379,20 @@ impl<'a> FileWalk<'a> {
             .extend(declared);
     }
 
-    fn trait_impl(&mut self, item_impl: &syn::ItemImpl, gating: Gating) {
+    fn trait_impl(&mut self, item_impl: &syn::ItemImpl) {
         let Some((None, trait_path, _)) = &item_impl.trait_ else {
             return;
         };
-        let Some(trait_name) = trait_path
-            .segments
-            .last()
-            .map(|s| s.ident.unraw().to_string())
-        else {
+        let Some(trait_name) = self.resolve_trait(trait_path) else {
             return;
         };
-        let impl_gating = gating.min(attrs_gating(&item_impl.attrs));
-        if !self.registry.contains(&trait_name) || impl_gating == Gating::TestOnly {
-            return;
-        }
         let type_name = render_type(&item_impl.self_ty);
         let mut methods = Vec::new();
         for impl_item in &item_impl.items {
             let syn::ImplItem::Fn(method) = impl_item else {
                 continue;
             };
-            let method_gating = impl_gating.min(attrs_gating(&method.attrs));
+            let method_gating = self.gating.min(attrs_gating(&method.attrs));
             if method_gating == Gating::TestOnly {
                 continue;
             }
@@ -2017,9 +2415,78 @@ impl<'a> FileWalk<'a> {
             file: self.rel.clone(),
             trait_name,
             type_name,
-            gating: impl_gating,
+            gating: self.gating,
             methods,
         });
+    }
+}
+
+impl syn::visit::Visit<'_> for FileWalk<'_> {
+    fn visit_item(&mut self, item: &syn::Item) {
+        self.gated(item_attrs(item), |walk| match item {
+            syn::Item::Mod(item_mod) => walk.module(item_mod),
+            syn::Item::Impl(item_impl) => {
+                walk.trait_impl(item_impl);
+                syn::visit::visit_item_impl(walk, item_impl);
+            }
+            syn::Item::Trait(item_trait) => {
+                walk.trait_definition(item_trait);
+                syn::visit::visit_item_trait(walk, item_trait);
+            }
+            syn::Item::Macro(item_macro) => {
+                walk.visit_any_macro(&item_macro.mac, item_macro.ident.as_ref());
+            }
+            other => syn::visit::visit_item(walk, other),
+        });
+    }
+
+    fn visit_local(&mut self, local: &syn::Local) {
+        self.gated(&local.attrs, |walk| syn::visit::visit_local(walk, local));
+    }
+
+    fn visit_stmt_macro(&mut self, node: &syn::StmtMacro) {
+        self.gated(&node.attrs, |walk| walk.visit_any_macro(&node.mac, None));
+    }
+
+    fn visit_expr(&mut self, expr: &syn::Expr) {
+        self.gated(expr_attrs(expr), |walk| match expr {
+            syn::Expr::Macro(m) => walk.visit_any_macro(&m.mac, None),
+            other => syn::visit::visit_expr(walk, other),
+        });
+    }
+
+    fn visit_arm(&mut self, arm: &syn::Arm) {
+        self.gated(&arm.attrs, |walk| syn::visit::visit_arm(walk, arm));
+    }
+
+    fn visit_field_value(&mut self, field: &syn::FieldValue) {
+        self.gated(&field.attrs, |walk| {
+            syn::visit::visit_field_value(walk, field);
+        });
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &syn::ImplItemFn) {
+        self.gated(&node.attrs, |walk| {
+            syn::visit::visit_impl_item_fn(walk, node);
+        });
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &syn::TraitItemFn) {
+        self.gated(&node.attrs, |walk| {
+            syn::visit::visit_trait_item_fn(walk, node);
+        });
+    }
+
+    fn visit_impl_item_macro(&mut self, node: &syn::ImplItemMacro) {
+        self.gated(&node.attrs, |walk| walk.visit_any_macro(&node.mac, None));
+    }
+
+    fn visit_trait_item_macro(&mut self, node: &syn::TraitItemMacro) {
+        self.gated(&node.attrs, |walk| walk.visit_any_macro(&node.mac, None));
+    }
+
+    fn visit_foreign_item_macro(&mut self, node: &syn::ForeignItemMacro) {
+        self.gated(&node.attrs, |walk| walk.visit_any_macro(&node.mac, None));
     }
 }
 
@@ -2044,19 +2511,30 @@ fn path_attribute(attrs: &[syn::Attribute]) -> Result<Option<String>, String> {
     Ok(None)
 }
 
+/// The crates fixtures treat as outside the workspace.
+fn fixture_foreign_crates() -> ForeignCrates {
+    ForeignCrates(
+        ["std", "core", "alloc", "openmls_traits"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect(),
+    )
+}
+
 /// Scans fixture source the way the workspace walk scans a file, as a
 /// production crate root written in `dir`, which is also the fixture's
 /// repository root. A fixture holds inline modules only.
 fn scan_fixture_in(src: &str, dir: &Path) -> Result<FileScan, String> {
     let file = syn::parse_file(src).map_err(|err| format!("fixture does not parse: {err}"))?;
     let registry = Registry::load()?;
-    let mut walk = FileWalk::new("fixture.rs", dir, &registry);
+    let foreign = fixture_foreign_crates();
     let dirs = ModuleDirs {
         plain: dir.to_path_buf(),
         path_attr: dir.to_path_buf(),
         file_dir: dir.to_path_buf(),
     };
-    walk.items(&file.items, attrs_gating(&file.attrs), &dirs)?;
+    let mut walk = FileWalk::new("fixture.rs", dir, &registry, &foreign, dirs);
+    walk.walk(&file.items, attrs_gating(&file.attrs))?;
     if !walk.pending.is_empty() {
         return Err("a fixture declares an out-of-line module".to_owned());
     }
@@ -2109,9 +2587,20 @@ fn feature_graph_list(mode: &str) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-/// The root file of every library and binary target of each named crate, read
-/// from `cargo metadata`. A name with no such target fails.
-fn crate_roots(crates: &[String]) -> Result<Vec<(String, PathBuf)>, String> {
+/// What the walk reads from `cargo metadata`.
+struct WorkspaceMetadata {
+    /// The root file of every library and binary target of each permitted
+    /// crate.
+    roots: Vec<(String, PathBuf)>,
+    foreign: ForeignCrates,
+    /// The sorted names of the workspace packages with a procedural-macro
+    /// target, whose output the walk does not read.
+    proc_macro_crates: Vec<String>,
+}
+
+/// Reads [`WorkspaceMetadata`] from `cargo metadata`. A permitted crate with
+/// no library or binary target fails.
+fn workspace_metadata(crates: &[String]) -> Result<WorkspaceMetadata, String> {
     const ROOT_KINDS: &[&str] = &[
         "lib",
         "rlib",
@@ -2143,6 +2632,44 @@ fn crate_roots(crates: &[String]) -> Result<Vec<(String, PathBuf)>, String> {
     let packages = metadata["packages"]
         .as_array()
         .ok_or("cargo metadata wrote no `packages` array")?;
+    let crate_ident = |name: &str| name.replace('-', "_");
+    let mut own = BTreeSet::new();
+    let mut proc_macro_crates = BTreeSet::new();
+    for package in packages {
+        if let Some(name) = package["name"].as_str() {
+            own.insert(crate_ident(name));
+        }
+        for target in package["targets"].as_array().into_iter().flatten() {
+            if let Some(name) = target["name"].as_str() {
+                own.insert(crate_ident(name));
+            }
+            let is_proc_macro = target["kind"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|kind| kind.as_str() == Some("proc-macro"));
+            if let (true, Some(name)) = (is_proc_macro, package["name"].as_str()) {
+                proc_macro_crates.insert(name.to_owned());
+            }
+        }
+    }
+    let mut foreign: BTreeSet<String> = ["std", "core", "alloc"]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+    for dependency in packages
+        .iter()
+        .flat_map(|p| p["dependencies"].as_array().into_iter().flatten())
+    {
+        let name = dependency["rename"]
+            .as_str()
+            .or_else(|| dependency["name"].as_str());
+        if let Some(name) = name.map(crate_ident)
+            && !own.contains(&name)
+        {
+            foreign.insert(name);
+        }
+    }
     let mut roots = Vec::new();
     for name in crates {
         let package = packages
@@ -2166,7 +2693,11 @@ fn crate_roots(crates: &[String]) -> Result<Vec<(String, PathBuf)>, String> {
             ));
         }
     }
-    Ok(roots)
+    Ok(WorkspaceMetadata {
+        roots,
+        foreign: ForeignCrates(foreign),
+        proc_macro_crates: proc_macro_crates.into_iter().collect(),
+    })
 }
 
 /// Resolves an out-of-line `mod` declaration to its file.
@@ -2206,6 +2737,7 @@ struct WorkspaceScan {
     files: BTreeMap<PathBuf, FileScan>,
     permitted_crates: Vec<String>,
     crates_walked: BTreeSet<String>,
+    proc_macro_crates: Vec<String>,
 }
 
 impl WorkspaceScan {
@@ -2219,6 +2751,19 @@ impl WorkspaceScan {
 
     fn unparsed(&self) -> impl Iterator<Item = &UnparsedRegion> {
         self.files.values().flat_map(|f| f.unparsed.iter())
+    }
+
+    fn impl_macros(&self) -> impl Iterator<Item = &UnparsedRegion> {
+        self.files.values().flat_map(|f| f.impl_macros.iter())
+    }
+
+    /// Every production invocation of an impl-emitting `macro_rules!` that a
+    /// scanned file defines.
+    fn impl_macro_invocations(&self) -> BTreeSet<UnparsedRegion> {
+        impl_macro_invocations(
+            self.impl_macros(),
+            self.files.values().flat_map(|f| f.invocations.iter()),
+        )
     }
 
     /// Each registered trait defined in a scanned file, with the union of the
@@ -2238,7 +2783,7 @@ impl WorkspaceScan {
 /// Walks the module tree of every crate the shipped-feature-graph gate permits.
 fn scan_workspace() -> Result<WorkspaceScan, String> {
     let permitted_crates = feature_graph_list("--print-permitted-crates")?;
-    let roots = crate_roots(&permitted_crates)?;
+    let metadata = workspace_metadata(&permitted_crates)?;
     let registry = Registry::load()?;
     let manifest = workspace_root()?.join("Cargo.toml");
     let canonical_manifest = manifest
@@ -2251,9 +2796,15 @@ fn scan_workspace() -> Result<WorkspaceScan, String> {
         files: BTreeMap::new(),
         permitted_crates,
         crates_walked: BTreeSet::new(),
+        proc_macro_crates: metadata.proc_macro_crates.clone(),
+    };
+    let context = WalkContext {
+        registry: &registry,
+        foreign: &metadata.foreign,
+        root,
     };
     let mut visited: BTreeMap<PathBuf, Gating> = BTreeMap::new();
-    for (crate_name, crate_root) in roots {
+    for (crate_name, crate_root) in metadata.roots {
         let mut stack = vec![(crate_root, Gating::Production, true)];
         while let Some((path, gating, owns_directory)) = stack.pop() {
             let file = FileToWalk {
@@ -2261,7 +2812,7 @@ fn scan_workspace() -> Result<WorkspaceScan, String> {
                 gating,
                 owns_directory,
             };
-            let pending = walk_file(&mut scan, &mut visited, &registry, root, &file)?;
+            let pending = walk_file(&mut scan, &mut visited, &context, &file)?;
             for module in pending {
                 let child =
                     resolve_module(&module).map_err(|err| format!("{}: {err}", path.display()))?;
@@ -2271,6 +2822,14 @@ fn scan_workspace() -> Result<WorkspaceScan, String> {
         scan.crates_walked.insert(crate_name);
     }
     Ok(scan)
+}
+
+/// What every file's walk shares.
+struct WalkContext<'a> {
+    registry: &'a Registry,
+    foreign: &'a ForeignCrates,
+    /// The canonical repository root.
+    root: &'a Path,
 }
 
 /// One module file the workspace walk reaches. `owns_directory` marks a crate
@@ -2286,8 +2845,7 @@ struct FileToWalk<'a> {
 fn walk_file(
     scan: &mut WorkspaceScan,
     visited: &mut BTreeMap<PathBuf, Gating>,
-    registry: &Registry,
-    root: &Path,
+    context: &WalkContext<'_>,
     file: &FileToWalk<'_>,
 ) -> Result<Vec<PendingMod>, String> {
     let path = file.path;
@@ -2327,8 +2885,8 @@ fn walk_file(
         path_attr: parent.to_path_buf(),
         file_dir: parent.to_path_buf(),
     };
-    let mut walk = FileWalk::new(&rel, root, registry);
-    walk.items(&parsed.items, file_gating, &dirs)
+    let mut walk = FileWalk::new(&rel, context.root, context.registry, context.foreign, dirs);
+    walk.walk(&parsed.items, file_gating)
         .map_err(|err| format!("{}: {err}", path.display()))?;
     scan.files.insert(canonical, walk.scan);
     Ok(walk.pending)
@@ -3016,15 +3574,62 @@ fn impl_record_lists_the_methods_the_impl_defines() -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn walk_fails_on_a_production_macro_definition_holding_a_registered_impl() {
+fn walk_records_a_production_macro_definition_holding_a_registered_impl() -> Result<(), String> {
     let src = "macro_rules! fake_store {
         () => {
             impl Storage for Fake {
                 fn store(&self, _k: &str, _v: &[u8]) -> Result<(), E> { Ok(()) }
             }
         };
-    }";
-    assert!(scan_fixture(src).is_err());
+    }
+    fake_store!();";
+    let scan = scan_fixture(src)?;
+    let names: Vec<&str> = scan
+        .impl_macros
+        .iter()
+        .map(|m| m.invocation.as_str())
+        .collect();
+    assert_eq!(names, vec!["fake_store"]);
+    let invocations = impl_macro_invocations(scan.impl_macros.iter(), scan.invocations.iter());
+    let texts: Vec<&str> = invocations.iter().map(|r| r.invocation.as_str()).collect();
+    assert_eq!(texts, vec!["fake_store!()"]);
+    Ok(())
+}
+
+/// A trait passed to a `macro_rules!` as a metavariable: the definition and
+/// the invocation are both records, so the emitted impl is classified.
+#[test]
+fn walk_records_a_macro_that_takes_the_trait_as_a_metavariable() -> Result<(), String> {
+    let src = "macro_rules! imp {
+        ($t:path) => {
+            impl $t for Fake {
+                fn store(&self, _k: &str, _v: &[u8]) -> Result<(), StorageError> { Ok(()) }
+            }
+        };
+    }
+    imp!(Storage);";
+    let scan = scan_fixture(src)?;
+    let names: Vec<&str> = scan
+        .impl_macros
+        .iter()
+        .map(|m| m.invocation.as_str())
+        .collect();
+    assert_eq!(names, vec!["imp"]);
+    let invocations = impl_macro_invocations(scan.impl_macros.iter(), scan.invocations.iter());
+    let texts: Vec<&str> = invocations.iter().map(|r| r.invocation.as_str()).collect();
+    assert_eq!(texts, vec!["imp!(Storage)"]);
+    Ok(())
+}
+
+#[test]
+fn walk_does_not_record_a_macro_emitting_only_an_unregistered_impl() -> Result<(), String> {
+    let src = "macro_rules! outcome {
+        ($ty:ty) => { impl HostOutcome for $ty { type Value = (); } };
+    }
+    outcome!(Reply);";
+    let scan = scan_fixture(src)?;
+    assert!(scan.impl_macros.is_empty());
+    Ok(())
 }
 
 #[test]
@@ -3035,10 +3640,11 @@ fn walk_fails_on_a_production_macro_invocation_holding_a_registered_impl() {
 
 #[test]
 fn walk_passes_a_test_only_macro_holding_a_registered_impl() -> Result<(), String> {
-    let src = "#[cfg(test)] mod tests {
-        macro_rules! fake_store { () => { impl Storage for Fake {} }; }
-    }";
-    scan_fixture(src).map(drop)
+    let scan = scan_fixture(
+        "#[cfg(test)] mod tests { macro_rules! fake_store { () => { impl Storage for Fake {} }; } }",
+    )?;
+    assert!(scan.impl_macros.is_empty());
+    Ok(())
 }
 
 #[test]
@@ -3050,7 +3656,9 @@ fn walk_passes_a_production_macro_holding_no_registered_impl() -> Result<(), Str
             impl Display for Fake {}
         };
     }";
-    scan_fixture(src).map(drop)
+    let scan = scan_fixture(src)?;
+    assert!(scan.impl_macros.is_empty());
+    Ok(())
 }
 
 #[test]
@@ -3119,6 +3727,193 @@ fn walk_fails_on_an_included_file_that_includes_itself() {
     assert!(outcome.is_err());
 }
 
+// ---------------------------------------------------------------------------
+// Walk fixtures: every position, at any depth
+// ---------------------------------------------------------------------------
+
+/// A constant-success `Storage` impl, for the depth fixtures to nest.
+const FAKE_STORE: &str = "impl Storage for Fake {
+    fn store(&self, _k: &str, _v: &[u8]) -> Result<(), StorageError> { Ok(()) }
+}";
+
+/// The production impl records and production findings a fixture yields.
+fn records_and_findings(src: &str) -> Result<(usize, usize), String> {
+    let scan = scan_fixture(src)?;
+    let records = scan
+        .impls
+        .iter()
+        .filter(|r| r.gating == Gating::Production)
+        .count();
+    let findings = scan
+        .findings
+        .iter()
+        .filter(|f| f.gating == Gating::Production)
+        .count();
+    Ok((records, findings))
+}
+
+#[test]
+fn walk_records_and_flags_an_impl_in_a_nested_block() -> Result<(), String> {
+    let src = format!("pub fn open() {{ {{ struct Fake; {FAKE_STORE} }} }}");
+    assert_eq!(records_and_findings(&src)?, (1, 1));
+    Ok(())
+}
+
+#[test]
+fn walk_records_and_flags_an_impl_in_a_let_initializer() -> Result<(), String> {
+    let src = format!("pub fn open() {{ let _store = {{ {FAKE_STORE} Fake }}; }}");
+    assert_eq!(records_and_findings(&src)?, (1, 1));
+    Ok(())
+}
+
+#[test]
+fn walk_records_and_flags_an_impl_in_a_closure() -> Result<(), String> {
+    let src = format!("pub fn open() {{ let make = || {{ {FAKE_STORE} }}; make(); }}");
+    assert_eq!(records_and_findings(&src)?, (1, 1));
+    Ok(())
+}
+
+#[test]
+fn walk_records_and_flags_an_impl_in_an_inherent_impl_method_body() -> Result<(), String> {
+    let src = format!("impl Helper {{ fn open(&self) {{ {FAKE_STORE} }} }}");
+    assert_eq!(records_and_findings(&src)?, (1, 1));
+    Ok(())
+}
+
+#[test]
+fn walk_skips_an_impl_under_a_test_only_statement() -> Result<(), String> {
+    let src = format!("pub fn open() {{ #[cfg(test)] {{ {FAKE_STORE} }} }}");
+    assert_eq!(records_and_findings(&src)?, (0, 0));
+    Ok(())
+}
+
+/// A foreign trait that shares a registered trait's last segment is not filed
+/// under it.
+#[test]
+fn walk_does_not_file_a_foreign_same_named_trait() -> Result<(), String> {
+    let src = "use openmls_traits::storage::StorageProvider;
+    impl StorageProvider<1> for MlsStore {
+        fn write_key(&self) -> Result<(), E> { Ok(()) }
+    }
+    impl openmls_traits::Storage for Other {
+        fn store(&self, _k: &str, _v: &[u8]) -> Result<(), E> { Ok(()) }
+    }";
+    assert_eq!(records_and_findings(src)?, (0, 0));
+    Ok(())
+}
+
+/// A registered trait imported under another name is still matched.
+#[test]
+fn walk_matches_a_registered_trait_imported_under_another_name() -> Result<(), String> {
+    let src = format!(
+        "use scp_platform::traits::Storage as Store;
+        {}",
+        FAKE_STORE.replacen("impl Storage", "impl Store", 1)
+    );
+    let scan = scan_fixture(&src)?;
+    let traits: Vec<&str> = scan.impls.iter().map(|r| r.trait_name.as_str()).collect();
+    assert_eq!(traits, vec!["Storage"]);
+    assert_eq!(scan.findings.len(), 1);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Detector fixtures: code a production build compiles out, and `Self`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn detector_flags_a_read_that_only_a_test_build_compiles() -> Result<(), String> {
+    let src = "impl Storage for SqliteStorage {
+        fn store(&self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+            #[cfg(test)]
+            self.backend.put(key, value)?;
+            Ok(())
+        }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+#[test]
+fn detector_flags_a_read_inside_a_debug_assertion() -> Result<(), String> {
+    let src = "impl Storage for SqliteStorage {
+        fn store(&self, key: &str, _v: &[u8]) -> Result<(), StorageError> {
+            debug_assert!(!key.is_empty());
+            Ok(())
+        }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+/// `syn` files the attribute of `#[cfg(test)] x = …;` on `x`, and the
+/// statement is still compiled out.
+#[test]
+fn detector_flags_an_assignment_that_only_a_test_build_compiles() -> Result<(), String> {
+    let src = "impl Storage for SqliteStorage {
+        fn store(&self, key: &str, _v: &[u8]) -> Result<(), StorageError> {
+            #[cfg(test)]
+            _ = self.backend.put(key);
+            Ok(())
+        }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+/// A read every production build compiles stays a read.
+#[test]
+fn detector_passes_a_read_under_a_cfg_every_production_build_sets() -> Result<(), String> {
+    let src = "impl Storage for SqliteStorage {
+        fn store(&self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+            #[cfg(not(test))]
+            self.backend.put(key, value)?;
+            Ok(())
+        }
+    }";
+    assert_eq!(fixture_findings(src)?, 0);
+    Ok(())
+}
+
+/// `Self` in a type is not a read of the value.
+#[test]
+fn detector_flags_constant_success_with_self_in_a_turbofish() -> Result<(), String> {
+    let src = "impl RecoveryHandleStore for Lenient {
+        fn write_entry(&self, _c: &CredentialId, _e: &StoreEntry)
+            -> impl Future<Output = Result<(), Self::WriteFailure>> + MaybeSend {
+            async { Ok::<(), Self::WriteFailure>(()) }
+        }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
+/// A crate's own `event!` reached through a crate path can do work, so its
+/// tokens are reads.
+#[test]
+fn detector_passes_a_crate_macro_that_shares_a_logging_name() -> Result<(), String> {
+    let src = "impl Storage for Metered {
+        fn store(&self, _k: &str, _v: &[u8]) -> Result<(), StorageError> {
+            crate::metrics::event!(self.counter);
+            Ok(())
+        }
+    }";
+    assert_eq!(fixture_findings(src)?, 0);
+    Ok(())
+}
+
+#[test]
+fn detector_flags_a_success_behind_a_log_crate_line() -> Result<(), String> {
+    let src = "impl Storage for SqliteStorage {
+        fn store(&self, key: &str, _v: &[u8]) -> Result<(), StorageError> {
+            log::warn!(\"{}\", key);
+            Ok(())
+        }
+    }";
+    assert_eq!(fixture_findings(src)?, 1);
+    Ok(())
+}
+
 #[test]
 fn cfg_evaluator_tries_every_assignment_of_the_free_atoms() -> Result<(), String> {
     let cases: &[(&str, Gating)] = &[
@@ -3184,11 +3979,13 @@ fn type_renderer_cuts_paths_and_keeps_generics() -> Result<(), String> {
 //
 // The ratchet freezes, by identity and never by count, every production and
 // `testing`-gated impl of a registered trait with the methods it defines, the
-// registry, every production `include!` the walk cannot read, and the three
-// lists that admit code to a shipped path: `scripts/pure-helpers-allowlist.txt`
+// registry, every production position the walk cannot read (an `include!`, an
+// impl-emitting `macro_rules!`, an invocation of one), and four lists: the
+// three that admit code to a shipped path (`scripts/pure-helpers-allowlist.txt`
 // and the shipped-feature-graph gate's permitted features and permitted
-// crates. An allowlist entry is where a camouflaging change would put itself,
-// so growth in any of them moves this baseline as a second visible
+// crates) and the workspace's procedural-macro crates, whose output the walk
+// does not read. An allowlist entry is where a camouflaging change would put
+// itself, so growth in any of them moves this baseline as a second visible
 // enforcement-file diff. Keying on identity is what makes deleting one impl and
 // adding another in the same commit fail, the reason
 // `ratchet/block-in-place-count.json` moved from per-crate counts to per-file
@@ -3199,19 +3996,27 @@ fn type_renderer_cuts_paths_and_keeps_generics() -> Result<(), String> {
 const BASELINE: &str = "ratchet/capability-impl-inventory.json";
 
 /// Set to any value, this variable makes the gate rewrite [`BASELINE`] from
-/// the scan instead of comparing with it. The rewrite carries every recorded
-/// classification and reason, writes `UNCLASSIFIED` and an empty reason where
-/// no record covers a production impl or an unparsed include, and then fails
-/// until a human replaces each with a decision. The command is
+/// the scan instead of comparing with it. The command is
 /// `SCP_UPDATE_CAPABILITY_INVENTORY=1 cargo test -p scp-testing --features
 /// testing --test capability_nullifiers --
 /// capability_impl_inventory_matches_the_baseline --exact`.
+///
+/// What the rewrite decides: it copies the scan's records, and it carries a
+/// classification and reason only to a record identical to a baseline record,
+/// methods and count included. What a human decides: every other production
+/// record is written `UNCLASSIFIED`, and every new unparsed include, impl
+/// macro or impl-macro invocation is written with an empty reason or as
+/// `UNCLASSIFIED`; the parser rejects both, so the rewrite fails until a human
+/// reads the code and records the decision. A difference in the registry or
+/// in a frozen list is a human decision too, so the rewrite writes nothing and
+/// fails, and the human edits that list in the baseline.
 const UPDATE_VARIABLE: &str = "SCP_UPDATE_CAPABILITY_INVENTORY";
 
 /// The frozen lists, by the key the baseline files them under.
-const FROZEN_LISTS: [&str; 3] = [
+const FROZEN_LISTS: [&str; 4] = [
     "permitted_crates",
     "permitted_features",
+    "proc_macro_crates",
     "pure_helpers_allowlist",
 ];
 
@@ -3289,15 +4094,56 @@ struct Inventory {
     frozen_lists: BTreeMap<String, Vec<String>>,
     /// Every production `include!` the walk cannot read.
     unparsed: BTreeSet<UnparsedRegion>,
+    /// Every production `macro_rules!` that can emit a registered impl.
+    impl_macros: BTreeSet<UnparsedRegion>,
+    /// Every production invocation of such a macro.
+    impl_macro_invocations: BTreeSet<UnparsedRegion>,
 }
 
-/// The parsed baseline: the inventory plus each production record's
-/// classification and reason, and each unparsed include's reason.
+/// A classification and the reason a human gave for it.
+type Decision = (Classification, String);
+
+/// The parsed baseline: the inventory plus each human decision it records.
 #[derive(Debug, Clone)]
 struct Baseline {
     inventory: Inventory,
-    classifications: BTreeMap<ImplKey, (Classification, String)>,
+    classifications: BTreeMap<ImplKey, Decision>,
     unparsed_reasons: BTreeMap<UnparsedRegion, String>,
+    impl_macro_reasons: BTreeMap<UnparsedRegion, String>,
+    invocation_classifications: BTreeMap<UnparsedRegion, Decision>,
+}
+
+/// The decisions a rendering writes: each keyed by what it covers. A record
+/// or region with no entry is written undecided.
+struct Decisions<'a> {
+    impls: BTreeMap<&'a ImplRecord, &'a Decision>,
+    unparsed: &'a BTreeMap<UnparsedRegion, String>,
+    impl_macros: &'a BTreeMap<UnparsedRegion, String>,
+    invocations: &'a BTreeMap<UnparsedRegion, Decision>,
+}
+
+impl Baseline {
+    /// The baseline's decisions as they apply to `inventory`: a production
+    /// record keeps its classification only when the baseline holds the same
+    /// record with the same count.
+    fn decisions_for<'a>(&'a self, inventory: &'a Inventory) -> Decisions<'a> {
+        let impls = inventory
+            .impls
+            .iter()
+            .filter(|(record, count)| self.inventory.impls.get(*record) == Some(*count))
+            .filter_map(|(record, _)| {
+                self.classifications
+                    .get(&record.key())
+                    .map(|decision| (record, decision))
+            })
+            .collect();
+        Decisions {
+            impls,
+            unparsed: &self.unparsed_reasons,
+            impl_macros: &self.impl_macro_reasons,
+            invocations: &self.invocation_classifications,
+        }
+    }
 }
 
 fn json_string(
@@ -3336,8 +4182,18 @@ fn json_reason(
     Ok(reason)
 }
 
+/// A classification and a non-empty reason.
+fn json_decision(
+    object: &serde_json::Map<String, serde_json::Value>,
+    what: &str,
+) -> Result<Decision, String> {
+    let label = json_string(object, "classification").map_err(|e| format!("{what}: {e}"))?;
+    let class = Classification::parse(&label).map_err(|e| format!("{what}: {e}"))?;
+    Ok((class, json_reason(object, what)?))
+}
+
 /// One baseline record: its identity, its count, and its classification.
-type ParsedRecord = (ImplRecord, u64, Option<(Classification, String)>);
+type ParsedRecord = (ImplRecord, u64, Option<Decision>);
 
 fn parse_record(value: &serde_json::Value) -> Result<ParsedRecord, String> {
     const KEYS: &[&str] = &[
@@ -3372,13 +4228,7 @@ fn parse_record(value: &serde_json::Value) -> Result<ParsedRecord, String> {
         .filter(|n| *n >= 1)
         .ok_or_else(|| format!("{record:?}: `impl_count` is not a positive integer"))?;
     let classification = match record.gating {
-        Gating::Production => {
-            let what = format!("{record:?}");
-            let label =
-                json_string(object, "classification").map_err(|e| format!("{what}: {e}"))?;
-            let class = Classification::parse(&label).map_err(|e| format!("{what}: {e}"))?;
-            Some((class, json_reason(object, &what)?))
-        }
+        Gating::Production => Some(json_decision(object, &format!("{record:?}"))?),
         _ if object.contains_key("classification") || object.contains_key("reason") => {
             return Err(format!(
                 "{record:?}: a `testing`-gated record carries no classification; the \
@@ -3390,45 +4240,60 @@ fn parse_record(value: &serde_json::Value) -> Result<ParsedRecord, String> {
     Ok((record, count, classification))
 }
 
-/// Parses the `unparsed_includes` entries, each with a non-empty reason.
-fn parse_unparsed(
+/// Parses one region list (`unparsed_includes`, `impl_macros` or
+/// `impl_macro_invocations`): each entry's `file`, its `text_key` text, and
+/// what `decide` reads from the rest of the entry.
+fn parse_regions<D>(
     value: Option<&serde_json::Value>,
-) -> Result<BTreeMap<UnparsedRegion, String>, String> {
-    const KEYS: &[&str] = &["file", "macro", "reason"];
+    list: &str,
+    text_key: &str,
+    extra_keys: &[&str],
+    decide: impl Fn(&serde_json::Map<String, serde_json::Value>, &str) -> Result<D, String>,
+) -> Result<BTreeMap<UnparsedRegion, D>, String> {
     let entries = value
         .and_then(serde_json::Value::as_array)
-        .ok_or("`unparsed_includes` is missing or not an array")?;
-    let mut reasons = BTreeMap::new();
+        .ok_or_else(|| format!("`{list}` is missing or not an array"))?;
+    let mut regions = BTreeMap::new();
     for entry in entries {
         let object = entry
             .as_object()
-            .ok_or("an `unparsed_includes` entry is not an object")?;
-        if let Some(key) = object.keys().find(|k| !KEYS.contains(&k.as_str())) {
-            return Err(format!("unknown unparsed-include key `{key}`"));
+            .ok_or_else(|| format!("a `{list}` entry is not an object"))?;
+        if let Some(key) = object.keys().find(|k| {
+            !["file", text_key].contains(&k.as_str()) && !extra_keys.contains(&k.as_str())
+        }) {
+            return Err(format!("unknown `{list}` key `{key}`"));
         }
         let region = UnparsedRegion {
             file: json_string(object, "file")?,
-            invocation: json_string(object, "macro")?,
+            invocation: json_string(object, text_key)?,
         };
-        let reason = json_reason(object, &format!("{region:?}"))?;
-        if reasons.insert(region.clone(), reason).is_some() {
-            return Err(format!("{region:?} appears twice"));
+        let decision = decide(object, &format!("{list} {region:?}"))?;
+        if regions.insert(region.clone(), decision).is_some() {
+            return Err(format!("{region:?} appears twice in `{list}`"));
         }
     }
-    Ok(reasons)
+    Ok(regions)
 }
 
 /// Parses the baseline, rejecting an unknown key, a duplicate identity, an
-/// unsorted registry, a missing or extra frozen list, an unparsed include with
-/// no reason, and any classification a production record may not carry.
+/// unsorted registry, a missing or extra frozen list, a region with no reason,
+/// and any classification a production record or invocation may not carry.
 fn parse_baseline(json: &str) -> Result<Baseline, String> {
+    const TOP_KEYS: &[&str] = &[
+        "frozen_lists",
+        "impl_macro_invocations",
+        "impl_macros",
+        "impls",
+        "registry",
+        "unparsed_includes",
+    ];
     let value: serde_json::Value =
         serde_json::from_str(json).map_err(|err| format!("{BASELINE} is not JSON: {err}"))?;
     let top = value.as_object().ok_or("the baseline is not an object")?;
-    if let Some(key) = top.keys().find(|k| {
-        !k.starts_with('_')
-            && !["impls", "registry", "frozen_lists", "unparsed_includes"].contains(&k.as_str())
-    }) {
+    if let Some(key) = top
+        .keys()
+        .find(|k| !k.starts_with('_') && !TOP_KEYS.contains(&k.as_str()))
+    {
         return Err(format!("unknown baseline key `{key}`"));
     }
     let mut impls = BTreeMap::new();
@@ -3470,16 +4335,40 @@ fn parse_baseline(json: &str) -> Result<Baseline, String> {
     for name in FROZEN_LISTS {
         frozen_lists.insert(name.to_owned(), json_string_array(lists.get(name), name)?);
     }
-    let unparsed_reasons = parse_unparsed(top.get("unparsed_includes"))?;
+    let unparsed_reasons = parse_regions(
+        top.get("unparsed_includes"),
+        "unparsed_includes",
+        "macro",
+        &["reason"],
+        json_reason,
+    )?;
+    let impl_macro_reasons = parse_regions(
+        top.get("impl_macros"),
+        "impl_macros",
+        "macro",
+        &["reason"],
+        json_reason,
+    )?;
+    let invocation_classifications = parse_regions(
+        top.get("impl_macro_invocations"),
+        "impl_macro_invocations",
+        "invocation",
+        &["classification", "reason"],
+        json_decision,
+    )?;
     Ok(Baseline {
         inventory: Inventory {
             impls,
             registry,
             frozen_lists,
             unparsed: unparsed_reasons.keys().cloned().collect(),
+            impl_macros: impl_macro_reasons.keys().cloned().collect(),
+            impl_macro_invocations: invocation_classifications.keys().cloned().collect(),
         },
         classifications,
         unparsed_reasons,
+        impl_macro_reasons,
+        invocation_classifications,
     })
 }
 
@@ -3510,6 +4399,10 @@ fn scanned_inventory(scan: &WorkspaceScan) -> Result<Inventory, String> {
         feature_graph_list("--print-permitted-features")?,
     );
     frozen_lists.insert(
+        "proc_macro_crates".to_owned(),
+        scan.proc_macro_crates.clone(),
+    );
+    frozen_lists.insert(
         "pure_helpers_allowlist".to_owned(),
         pure_helpers_allowlist()?,
     );
@@ -3518,26 +4411,32 @@ fn scanned_inventory(scan: &WorkspaceScan) -> Result<Inventory, String> {
         registry: Registry::load()?.names().into_iter().collect(),
         frozen_lists,
         unparsed: scan.unparsed().cloned().collect(),
+        impl_macros: scan.impl_macros().cloned().collect(),
+        impl_macro_invocations: scan.impl_macro_invocations(),
     })
 }
 
 /// What the baseline's `_` keys say, which a rewrite keeps.
-const BASELINE_COMMENT: &str = "G1 step 4, the capability-impl inventory. It asserts that every \
-    impl of a registered capability trait that a shipped build compiles is recorded with its \
-    trait, type, gating, the methods it defines, and a classification with a reason; and that no \
-    region of shipped source the walk cannot parse names a registered trait. It also freezes the \
-    trait registry and the three lists that admit code to a shipped path. The gate is \
+const BASELINE_COMMENT: &str = "G1 step 4, the capability-impl inventory, which is the control. \
+    Every implementation of a registered capability trait that a shipped crate's source can \
+    produce is a record with its trait, type, gating and the methods it defines, and a \
+    production record carries a classification and a reason that a reviewer reads. Every \
+    position the walk cannot read is a frozen record: each production include it cannot read, \
+    each production macro_rules! that can emit a registered impl, each invocation of one, and \
+    the workspace's procedural-macro crates. The file also freezes the trait registry and the \
+    three lists that admit code to a shipped path. The gate is \
     capability_impl_inventory_matches_the_baseline in \
-    crates/scp-testing/tests/integration/capability_nullifiers.rs. It does not decide whether a \
-    body that reads its inputs is a real implementation; review decides that. Impls that only \
-    cfg(test) compiles are not recorded.";
+    crates/scp-testing/tests/integration/capability_nullifiers.rs. Impls that only cfg(test) \
+    compiles are not recorded.";
 const BASELINE_HOW_TO_UPDATE: &str = "Run SCP_UPDATE_CAPABILITY_INVENTORY=1 cargo test -p \
     scp-testing --features testing --test capability_nullifiers -- \
-    capability_impl_inventory_matches_the_baseline --exact. It rewrites this file from the scan, \
-    carrying each recorded classification and reason, and writes UNCLASSIFIED and an empty \
-    reason for a production impl or an unparsed include that no record covers; the parser \
-    rejects both, so the rewrite fails until a human reads the code and records the decision. A \
-    nullifier has no representable classification.";
+    capability_impl_inventory_matches_the_baseline --exact. The rewrite copies the scan and \
+    carries a classification only to a record identical to a baseline record, methods and \
+    count included. Every other production record is written UNCLASSIFIED, and every new \
+    include, impl macro or invocation is written with an empty reason or UNCLASSIFIED; the \
+    parser rejects both, so the rewrite fails until a human reads the code and records the \
+    decision. A difference in the registry or a frozen list writes nothing and fails: a human \
+    edits that list here. A nullifier has no representable classification.";
 
 /// The baseline's field glossary, as `(field, meaning)` pairs.
 const BASELINE_FIELDS: &[(&str, &str)] = &[
@@ -3565,39 +4464,52 @@ const BASELINE_FIELDS: &[(&str, &str)] = &[
     ("impl_count", "identical impls carrying this identity"),
     (
         "classification",
-        "production records only: real-backend, durability-only or fail-closed",
+        "production records and impl-macro invocations only: real-backend, durability-only or \
+         fail-closed",
     ),
     (
         "reason",
-        "production records only: why the classification holds",
+        "why the classification holds, or why an unread position emits no unclassified impl",
     ),
     (
         "unparsed_includes",
         "each production include the walk cannot read, by file and macro invocation, with the \
          reason it implements no registered trait",
     ),
+    (
+        "impl_macros",
+        "each production macro_rules! whose transcriber holds impl, then a registered trait or a \
+         metavariable, then for, by file and macro name, with a reason",
+    ),
+    (
+        "impl_macro_invocations",
+        "each production invocation of an impl macro, by file and invocation, classified like a \
+         written impl",
+    ),
 ];
 
-/// Renders an inventory in the baseline's shape. A production record the
-/// baseline does not classify is written `UNCLASSIFIED`, and an unparsed
-/// include it gives no reason an empty reason; the parser rejects both, so the
-/// rendering cannot be committed without a human decision.
-fn render_inventory(
-    inventory: &Inventory,
-    classifications: &BTreeMap<ImplKey, (Classification, String)>,
-    unparsed_reasons: &BTreeMap<UnparsedRegion, String>,
-) -> Result<String, String> {
+/// Renders the decision of a record or invocation into its JSON object.
+fn insert_decision(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    decision: Option<&Decision>,
+) {
+    let (class, reason) = decision.map_or(("UNCLASSIFIED", ""), |(c, r)| (c.label(), r.as_str()));
+    object.insert("classification".to_owned(), class.into());
+    object.insert("reason".to_owned(), reason.into());
+}
+
+/// Renders an inventory in the baseline's shape, writing each decision
+/// `decisions` holds and an undecided entry for every other production record
+/// or region; the parser rejects an undecided entry, so the rendering cannot
+/// be committed without a human decision.
+fn render_inventory(inventory: &Inventory, decisions: &Decisions<'_>) -> Result<String, String> {
     let impls: Vec<serde_json::Value> = inventory
         .impls
         .iter()
         .map(|(record, count)| {
             let mut object = serde_json::Map::new();
             if record.gating == Gating::Production {
-                let (class, reason) = classifications
-                    .get(&record.key())
-                    .map_or(("UNCLASSIFIED", ""), |(c, r)| (c.label(), r.as_str()));
-                object.insert("classification".to_owned(), class.into());
-                object.insert("reason".to_owned(), reason.into());
+                insert_decision(&mut object, decisions.impls.get(record).copied());
             }
             object.insert("file".to_owned(), record.file.clone().into());
             object.insert("gating".to_owned(), record.gating.label().into());
@@ -3608,15 +4520,28 @@ fn render_inventory(
             serde_json::Value::Object(object)
         })
         .collect();
-    let unparsed: Vec<serde_json::Value> = inventory
-        .unparsed
+    let with_reason = |regions: &BTreeSet<UnparsedRegion>,
+                       reasons: &BTreeMap<UnparsedRegion, String>| {
+        regions
+            .iter()
+            .map(|region| {
+                serde_json::json!({
+                    "file": region.file,
+                    "macro": region.invocation,
+                    "reason": reasons.get(region).map_or("", String::as_str),
+                })
+            })
+            .collect::<Vec<serde_json::Value>>()
+    };
+    let invocations: Vec<serde_json::Value> = inventory
+        .impl_macro_invocations
         .iter()
         .map(|region| {
-            serde_json::json!({
-                "file": region.file,
-                "macro": region.invocation,
-                "reason": unparsed_reasons.get(region).map_or("", String::as_str),
-            })
+            let mut object = serde_json::Map::new();
+            insert_decision(&mut object, decisions.invocations.get(region));
+            object.insert("file".to_owned(), region.file.clone().into());
+            object.insert("invocation".to_owned(), region.invocation.clone().into());
+            serde_json::Value::Object(object)
         })
         .collect();
     let rendered = serde_json::json!({
@@ -3627,9 +4552,11 @@ fn render_inventory(
             .map(|(field, meaning)| ((*field).to_owned(), serde_json::Value::from(*meaning)))
             .collect::<serde_json::Map<String, serde_json::Value>>(),
         "frozen_lists": inventory.frozen_lists,
+        "impl_macro_invocations": invocations,
+        "impl_macros": with_reason(&inventory.impl_macros, decisions.impl_macros),
         "impls": impls,
         "registry": inventory.registry,
-        "unparsed_includes": unparsed,
+        "unparsed_includes": with_reason(&inventory.unparsed, decisions.unparsed),
     });
     serde_json::to_string_pretty(&rendered).map_err(|err| format!("cannot render JSON: {err}"))
 }
@@ -3649,6 +4576,33 @@ fn set_differences<'a>(
     for removed in baseline.difference(&scanned) {
         out.push(format!("  - {label}: {removed}"));
     }
+}
+
+/// The differences in the registry and the frozen lists, which only a human
+/// edit of the baseline settles.
+fn list_differences(baseline: &Inventory, scanned: &Inventory) -> Vec<String> {
+    let mut lines = Vec::new();
+    set_differences(
+        "registry",
+        baseline.registry.iter(),
+        scanned.registry.iter(),
+        &mut lines,
+    );
+    for name in FROZEN_LISTS {
+        let empty = Vec::new();
+        set_differences(
+            name,
+            baseline.frozen_lists.get(name).unwrap_or(&empty).iter(),
+            scanned.frozen_lists.get(name).unwrap_or(&empty).iter(),
+            &mut lines,
+        );
+    }
+    if lines.is_empty()
+        && (baseline.registry != scanned.registry || baseline.frozen_lists != scanned.frozen_lists)
+    {
+        lines.push("  a frozen list holds the same entries in a different order".to_owned());
+    }
+    lines
 }
 
 /// Compares a scanned inventory with the baseline by identity. The error names
@@ -3671,32 +4625,28 @@ fn compare(baseline: &Baseline, scanned: &Inventory) -> Result<(), String> {
     let base: Vec<String> = baseline.inventory.impls.iter().map(describe).collect();
     let scan: Vec<String> = scanned.impls.iter().map(describe).collect();
     set_differences("impl", base.iter(), scan.iter(), &mut lines);
-    set_differences(
-        "registry",
-        baseline.inventory.registry.iter(),
-        scanned.registry.iter(),
-        &mut lines,
-    );
-    for name in FROZEN_LISTS {
-        let empty = Vec::new();
-        set_differences(
-            name,
-            baseline
-                .inventory
-                .frozen_lists
-                .get(name)
-                .unwrap_or(&empty)
-                .iter(),
-            scanned.frozen_lists.get(name).unwrap_or(&empty).iter(),
-            &mut lines,
-        );
-    }
+    lines.extend(list_differences(&baseline.inventory, scanned));
     let region = |r: &UnparsedRegion| format!("{} in {}", r.invocation, r.file);
-    let base: Vec<String> = baseline.inventory.unparsed.iter().map(region).collect();
-    let scan: Vec<String> = scanned.unparsed.iter().map(region).collect();
-    set_differences("unparsed include", base.iter(), scan.iter(), &mut lines);
-    if lines.is_empty() {
-        lines.push("  a frozen list holds the same entries in a different order".to_owned());
+    for (label, base, scan) in [
+        (
+            "unparsed include",
+            &baseline.inventory.unparsed,
+            &scanned.unparsed,
+        ),
+        (
+            "impl macro",
+            &baseline.inventory.impl_macros,
+            &scanned.impl_macros,
+        ),
+        (
+            "impl-macro invocation",
+            &baseline.inventory.impl_macro_invocations,
+            &scanned.impl_macro_invocations,
+        ),
+    ] {
+        let base: Vec<String> = base.iter().map(region).collect();
+        let scan: Vec<String> = scan.iter().map(region).collect();
+        set_differences(label, base.iter(), scan.iter(), &mut lines);
     }
     Err(format!(
         "{BASELINE} differs from the workspace (+ is in the workspace only, - in the \
@@ -3705,21 +4655,30 @@ fn compare(baseline: &Baseline, scanned: &Inventory) -> Result<(), String> {
         lines.join("\n"),
         render_inventory(
             &baseline.inventory,
-            &baseline.classifications,
-            &baseline.unparsed_reasons
+            &baseline.decisions_for(&baseline.inventory)
         )?,
-        render_inventory(
-            scanned,
-            &baseline.classifications,
-            &baseline.unparsed_reasons
-        )?
+        render_inventory(scanned, &baseline.decisions_for(scanned))?
     ))
 }
 
+/// The update path: the baseline's text rewritten from the scan, or the
+/// registry and frozen-list differences that a human must settle first.
+fn rewrite(baseline: &Baseline, scanned: &Inventory) -> Result<String, String> {
+    let lists = list_differences(&baseline.inventory, scanned);
+    if !lists.is_empty() {
+        return Err(format!(
+            "the registry or a frozen list differs from {BASELINE}; the rewrite decides no \
+             list, so edit the baseline:\n{}",
+            lists.join("\n")
+        ));
+    }
+    render_inventory(scanned, &baseline.decisions_for(scanned)).map(|text| format!("{text}\n"))
+}
+
 /// G1 step 4: the workspace's capability-trait impls, the registry, the
-/// unparsed includes and the frozen lists equal the committed baseline. With
-/// [`UPDATE_VARIABLE`] set, it rewrites the baseline from the scan and then
-/// checks that the rewrite parses and equals the scan.
+/// positions the walk cannot read and the frozen lists equal the committed
+/// baseline. With [`UPDATE_VARIABLE`] set, it rewrites the baseline through
+/// [`rewrite`] and then checks that the rewrite parses and equals the scan.
 #[test]
 fn capability_impl_inventory_matches_the_baseline() -> Result<(), String> {
     let scan = scan_workspace()?;
@@ -3729,14 +4688,11 @@ fn capability_impl_inventory_matches_the_baseline() -> Result<(), String> {
     let baseline = parse_baseline(&text)?;
     let scanned = scanned_inventory(&scan)?;
     let outcome = if std::env::var_os(UPDATE_VARIABLE).is_some() {
-        let rendered = render_inventory(
-            &scanned,
-            &baseline.classifications,
-            &baseline.unparsed_reasons,
-        )?;
-        std::fs::write(&path, format!("{rendered}\n"))
-            .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
-        parse_baseline(&rendered).and_then(|written| compare(&written, &scanned))
+        rewrite(&baseline, &scanned).and_then(|rendered| {
+            std::fs::write(&path, &rendered)
+                .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
+            parse_baseline(&rendered).and_then(|written| compare(&written, &scanned))
+        })
     } else {
         compare(&baseline, &scanned)
     };
@@ -3765,11 +4721,19 @@ const FIXTURE_BASELINE: &str = r#"{
   "frozen_lists": {
     "permitted_crates": ["scp-core"],
     "permitted_features": ["scp-core/default"],
+    "proc_macro_crates": ["scp-derive"],
     "pure_helpers_allowlist": ["crates/scp-ffi/src/x.rs::f"]
   },
   "unparsed_includes": [
     {"file": "d.rs", "macro": "uniffi::include_scaffolding!(\"scp\")",
      "reason": "the UniFFI scaffolding generated from the bridge's interface"}
+  ],
+  "impl_macros": [
+    {"file": "e.rs", "macro": "store_impl", "reason": "emits the store impls listed below"}
+  ],
+  "impl_macro_invocations": [
+    {"classification": "real-backend", "file": "e.rs", "invocation": "store_impl!(Storage, Disk)",
+     "reason": "a disk store"}
   ]
 }"#;
 
@@ -3955,19 +4919,129 @@ fn ratchet_rendering_of_an_unclassified_impl_does_not_parse() -> Result<(), Stri
         ),
         1,
     );
-    let rendered = render_inventory(
-        &scanned,
-        &baseline.classifications,
-        &baseline.unparsed_reasons,
-    )?;
+    let rendered = rewrite(&baseline, &scanned)?;
     assert!(parse_baseline(&rendered).is_err());
-    let rendered = render_inventory(
-        &baseline.inventory,
-        &baseline.classifications,
-        &baseline.unparsed_reasons,
-    )?;
+    let rendered = rewrite(&baseline, &baseline.inventory)?;
     assert!(compare(&parse_baseline(&rendered)?, &baseline.inventory).is_ok());
     Ok(())
+}
+
+/// A record whose methods changed under an unchanged key is written
+/// unclassified, so deleting an override needs a human decision.
+#[test]
+fn ratchet_rewrite_unclassifies_a_record_whose_methods_changed() -> Result<(), String> {
+    let baseline = fixture_baseline()?;
+    let mut scanned = baseline.inventory.clone();
+    let full = fixture_record(
+        "a.rs",
+        "Storage",
+        "SqliteStorage",
+        Gating::Production,
+        &["retrieve", "store"],
+    );
+    scanned.impls.remove(&full);
+    scanned.impls.insert(
+        ImplRecord {
+            methods: vec!["store".to_owned()],
+            ..full
+        },
+        1,
+    );
+    let rendered = rewrite(&baseline, &scanned)?;
+    assert!(rendered.contains("UNCLASSIFIED"));
+    assert!(parse_baseline(&rendered).is_err());
+    Ok(())
+}
+
+#[test]
+fn ratchet_rewrite_unclassifies_a_record_whose_count_changed() -> Result<(), String> {
+    let baseline = fixture_baseline()?;
+    let mut scanned = baseline.inventory.clone();
+    scanned.impls.insert(
+        fixture_record(
+            "b.rs",
+            "DhtClient",
+            "DisabledDhtClient",
+            Gating::Production,
+            &["publish", "resolve"],
+        ),
+        3,
+    );
+    assert!(parse_baseline(&rewrite(&baseline, &scanned)?).is_err());
+    Ok(())
+}
+
+#[test]
+fn ratchet_rewrite_fails_on_a_registry_or_frozen_list_difference() -> Result<(), String> {
+    let baseline = fixture_baseline()?;
+    let mut scanned = baseline.inventory.clone();
+    scanned.registry.push("Teleporter".to_owned());
+    assert!(rewrite(&baseline, &scanned).is_err());
+    for name in FROZEN_LISTS {
+        let mut scanned = baseline.inventory.clone();
+        scanned
+            .frozen_lists
+            .entry(name.to_owned())
+            .or_default()
+            .push("an-added-entry".to_owned());
+        assert!(
+            rewrite(&baseline, &scanned).is_err(),
+            "{name} was rewritten"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ratchet_fails_a_new_impl_macro() -> Result<(), String> {
+    let baseline = fixture_baseline()?;
+    let mut scanned = baseline.inventory.clone();
+    scanned.impl_macros.insert(UnparsedRegion {
+        file: "f.rs".to_owned(),
+        invocation: "imp".to_owned(),
+    });
+    assert!(compare(&baseline, &scanned).is_err());
+    assert!(parse_baseline(&rewrite(&baseline, &scanned)?).is_err());
+    Ok(())
+}
+
+#[test]
+fn ratchet_fails_a_new_impl_macro_invocation() -> Result<(), String> {
+    let baseline = fixture_baseline()?;
+    let mut scanned = baseline.inventory.clone();
+    scanned.impl_macro_invocations.insert(UnparsedRegion {
+        file: "e.rs".to_owned(),
+        invocation: "store_impl!(Storage, Fake)".to_owned(),
+    });
+    assert!(compare(&baseline, &scanned).is_err());
+    assert!(parse_baseline(&rewrite(&baseline, &scanned)?).is_err());
+    Ok(())
+}
+
+/// A new workspace procedural-macro crate fails the ratchet, because the walk
+/// does not read a procedural macro's output.
+#[test]
+fn ratchet_fails_a_new_proc_macro_crate() -> Result<(), String> {
+    let baseline = fixture_baseline()?;
+    let mut scanned = baseline.inventory.clone();
+    scanned
+        .frozen_lists
+        .entry("proc_macro_crates".to_owned())
+        .or_default()
+        .push("scp-impl-derive".to_owned());
+    assert!(compare(&baseline, &scanned).is_err());
+    Ok(())
+}
+
+#[test]
+fn ratchet_rejects_an_impl_macro_invocation_without_a_classification() {
+    assert!(
+        fixture_variant(
+            "\"classification\": \"real-backend\", \"file\": \"e.rs\", ",
+            "\"file\": \"e.rs\", "
+        )
+        .is_err()
+    );
 }
 
 #[test]
