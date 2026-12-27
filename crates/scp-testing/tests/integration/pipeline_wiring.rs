@@ -1965,7 +1965,15 @@ fn ttl_promotion_and_genesis_fields_are_written_and_checked() {
 
     let admit = compact_body(ADMISSION_SRC, "admit_staged_commit");
     assert!(
-        admit.starts_with("{check_genesis_extension(group.extensions(),staged_commit.group_context().extensions())?;"),
+        admit.starts_with("{check_genesis_extension(")
+            && has_arg(
+                call_args(&admit, "check_genesis_extension"),
+                "group.extensions()"
+            )
+            && has_arg(
+                call_args(&admit, "check_genesis_extension"),
+                "staged_commit.group_context().extensions()"
+            ),
         "admit_staged_commit must check the genesis fields before any leaf rule"
     );
     assert!(

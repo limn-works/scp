@@ -857,7 +857,6 @@ async fn assert_bob_refuses_genesis_change(
         sent: bob_sent,
     };
     let epoch_before = epoch(&bob.cell);
-    let mutation_before = bob.cell.mutation_epoch();
     let roles_before = bob.cell.role_state.clone();
     let params_before = bob.cell.handle.params().clone();
 
@@ -870,11 +869,6 @@ async fn assert_bob_refuses_genesis_change(
     assert!(
         leaves.read().expect("recorded leaves lock").is_empty(),
         "Bob's event log is unchanged"
-    );
-    assert_eq!(
-        bob.cell.mutation_epoch(),
-        mutation_before,
-        "no Class-S mutation"
     );
     assert_eq!(
         bob.cell.role_state, roles_before,

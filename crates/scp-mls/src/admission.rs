@@ -489,8 +489,10 @@ pub(crate) fn admit_staged_commit(
 /// and every genesis field of it, which
 /// [`ScpContextExtension::verify_genesis_fields_unchanged`](scp_protocol::context::ScpContextExtension::verify_genesis_fields_unchanged)
 /// names. A Commit with no `GroupContextExtensions` proposal produces the
-/// group context it started from, so it passes. A group whose context carries
-/// no `0xFF02` is not an SCP context and has no genesis facts to keep.
+/// extensions it started from, so it passes without a decode: the joiner's
+/// binding check, not each later Commit, refuses a group whose `0xFF02` it
+/// cannot decode. A group whose context carries no `0xFF02` is not an SCP
+/// context and has no genesis facts to keep.
 ///
 /// # Errors
 ///
@@ -501,6 +503,9 @@ pub(crate) fn check_genesis_extension(
     current: &Extensions<GroupContext>,
     proposed: &Extensions<GroupContext>,
 ) -> Result<(), MlsError> {
+    if current == proposed {
+        return Ok(());
+    }
     let Some(current) = crate::context_extension::extract_context_params(current)? else {
         return Ok(());
     };
