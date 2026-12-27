@@ -18363,6 +18363,39 @@ impl Supervisor {
         })?
     }
 
+    /// Replaces the list in force of `context_id`, the `node_list` of its
+    /// current parameters, via the actor mailbox — test-only, while no
+    /// production path executes `SetNodeList` (spec 09 §9.6.3, "The list and
+    /// its change"). The genesis `c` keeps the list the context was founded
+    /// with.
+    ///
+    /// Gated behind the `testing` feature — never compiled into production
+    /// builds, never reachable from any FFI bridge.
+    ///
+    /// # Errors
+    ///
+    /// - [`ContextError::ContextNotActive`] if the context is inactive.
+    /// - [`ContextError::TransportFailed`] if the actor reply channel closes.
+    #[cfg(feature = "testing")]
+    pub async fn test_set_node_list(
+        &self,
+        context_id: &str,
+        node_list: Option<scp_protocol::node::governed_list::NodeList>,
+    ) -> Result<(), ContextError> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let cmd = MessagingCommand::TestSetNodeList {
+            context_id: context_id.to_owned(),
+            node_list: node_list.map(Box::new),
+            reply: tx,
+        };
+        self.dispatch_command(context_id, cmd).await?;
+        bounded_reply_await(rx).await.map_err(|_| {
+            ContextError::TransportFailed(
+                "Supervisor::test_set_node_list — actor reply channel closed".to_owned(),
+            )
+        })?
+    }
+
     /// Answers a §9.16.2 sender-key PULL request on the OWNED actor crypto state
     /// via the actor mailbox — test-only (ADR-049 PR-7 / SCP-CRYPTOMOVE-001).
     ///

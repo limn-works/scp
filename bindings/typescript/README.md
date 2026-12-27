@@ -44,6 +44,64 @@ await scp.shutdown(5);
 
 `tests/readme-quickstart.test.ts` reads the block above from this file and runs it.
 
+## Founding a Context with a Node List
+
+A context founded with the create params member `nodeList` publishes a node list (spec 09 §9.6.3). `ContextNodeList` names its two lists, `entries` and `bootstrap`, so they cannot change places. The bridge checks the list before any key is generated and refuses a list that breaks a rule with a `ValidationError` carrying the rule's code:
+
+| Rule | Code |
+|------|------|
+| `entries` holds 3 to 16 URLs, `bootstrap` 1 to 15 | `SCP-VALID-7160` |
+| A URL is at most 128 bytes long | `SCP-VALID-7161` |
+| A URL is a node URL: scheme `ws` or `wss`, a path that ends in `/scp/v1`, and for `ws` a host that is an address literal | `SCP-VALID-7162` |
+| A URL is in its canonical form (spec 09 §9.18.2): lowercase host, no default port | `SCP-VALID-7163` |
+| An entry's host is no local address literal, such as `127.0.0.1` | `SCP-VALID-7164` |
+| A bootstrap URL's host is a public address literal, not a host name | `SCP-VALID-7165` |
+| A bootstrap URL's host is not a local address literal | `SCP-VALID-7166` |
+| No URL repeats within a list | `SCP-VALID-7167` |
+| Each list is in strictly ascending byte order | `SCP-VALID-7168` |
+| No two URLs of one list name one node (equal port, path and host) | `SCP-VALID-7169` |
+
+A value of another shape, a URL holding a lone surrogate among them, is refused with `SCP-VALID-7000`, and so is a create params object that names a `templateId`, since every template fixes `node_list` to `null`. `scp.contextNodeList(context)` reads the genesis list, the list in force and `paramsHash`. The block runs under the quick start's conditions.
+
+```typescript
+import { SCP, ValidationError, type ContextNodeList, type ContextParams } from "@limn-works/scp-ts";
+
+const scp = new SCP({ storage: { type: "in_memory" } });
+const founder = await scp.identityCreate("encrypted_file");
+
+const params = (nodeList: ContextNodeList): ContextParams => ({
+  ceiling: ["messages:read", "messages:write"],
+  memoryScope: "ephemeral",
+  governance: { model: "single_admin" },
+  epochRetention: 8,
+  outletRegistrationPolicy: { rules: [] },
+  nodeList,
+});
+
+const nodeList: ContextNodeList = {
+  entries: [
+    "wss://node00.example.com/scp/v1",
+    "wss://node01.example.com/scp/v1",
+    "wss://node02.example.com/scp/v1",
+  ],
+  bootstrap: ["ws://8.8.8.1/scp/v1"],
+};
+const ctx = await scp.contextCreate(founder, params(nodeList));
+const read = await scp.contextNodeList(ctx);
+console.log(`Genesis entries: ${read.genesis?.entries.length}`);
+
+try {
+  await scp.contextCreate(founder, params({ ...nodeList, entries: nodeList.entries.slice(0, 2) }));
+} catch (err) {
+  if (!(err instanceof ValidationError)) throw err;
+  console.log(`Refused: ${err.code}`);
+}
+
+await scp.shutdown(5);
+```
+
+`tests/readme-quickstart.test.ts` runs the block above.
+
 ## Runtime Support
 
 | Target | FFI Bridge | Runtime |

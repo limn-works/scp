@@ -29,11 +29,12 @@ so every ``except ImportError: pytest.skip(...)`` guard in
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import os
 from typing import Any
 
-from scp_sdk.errors import ValidationError
+from scp_sdk.errors import ValidationError, _native_error_to_sdk
 
 #: Import path maturin installs the compiled extension at (see pyproject.toml
 #: ``module-name``).
@@ -135,8 +136,58 @@ class MissingExportError(ValidationError, AttributeError):
     """
 
 
+def _translating(value: Any, root: type[Exception]) -> Any:
+    """Return ``value``, with a function or method wrapped so its native errors translate.
+
+    A class, an exception class and a non-callable attribute come back as they
+    are, so ``isinstance`` checks, constructors and data reads see the native
+    object. A call through the wrapper that raises an instance of ``root``,
+    the extension's root exception, raises the SDK class
+    :func:`~scp_sdk.errors._native_error_to_sdk` selects, chained to the native
+    exception. Any other exception, such as a ``TypeError`` for a wrong
+    argument or an exception a Python callback raised, passes unchanged.
+    """
+    if isinstance(value, type) or not callable(value):
+        return value
+
+    @functools.wraps(value)
+    def call(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return value(*args, **kwargs)
+        except root as exc:
+            raise _native_error_to_sdk(exc) from exc
+
+    return call
+
+
+class MappedNative:
+    """A native object whose every method raises SDK exceptions, never native ones.
+
+    :class:`scp_sdk.SCP` holds its native instance only through this proxy, so
+    every SDK operation that calls the instance, in any module, reports a
+    bridge refusal as the exported :mod:`scp_sdk.errors` class with its code.
+    Attribute reads pass through :func:`_translating`.
+    """
+
+    __slots__ = ("_root", "_target")
+
+    def __init__(self, target: Any, root: type[Exception]) -> None:
+        self._target = target
+        self._root = root
+
+    def __getattr__(self, name: str) -> Any:
+        return _translating(getattr(self._target, name), self._root)
+
+    def __repr__(self) -> str:
+        return f"MappedNative({self._target!r})"
+
+
 class _NativeExports:
-    """Read attributes off the extension, raising :class:`MissingExportError` for an absent one."""
+    """Read attributes off the extension, raising :class:`MissingExportError` for an absent one.
+
+    A module-level function comes back wrapped by :func:`_translating`, so a
+    free-function SDK wrapper reports a bridge refusal as its SDK class.
+    """
 
     __slots__ = ("_module",)
 
@@ -145,13 +196,28 @@ class _NativeExports:
 
     def __getattr__(self, name: str) -> Any:
         try:
-            return getattr(self._module, name)
+            value = getattr(self._module, name)
         except AttributeError as exc:
             raise MissingExportError(
                 f"{EXTENSION_MODULE} loaded but does not export {name!r}. Rebuild "
                 "it with `maturin develop --release` from bindings/python.",
                 code=EXTENSION_LOAD_FAILED_CODE,
             ) from exc
+        root = getattr(self._module, "ScpError", None)
+        # A module with no root exception class raises no native SDK error,
+        # so there is nothing to translate and its exports come back as they are.
+        if not (isinstance(root, type) and issubclass(root, Exception)):
+            return value
+        return _translating(value, root)
+
+
+def mapped_native(target: Any) -> MappedNative:
+    """Return ``target``, a native class or instance, behind a :class:`MappedNative`.
+
+    Raises:
+        ValidationError: as :func:`native_module` raises.
+    """
+    return MappedNative(target, native_module().ScpError)
 
 
 def native_module() -> Any:

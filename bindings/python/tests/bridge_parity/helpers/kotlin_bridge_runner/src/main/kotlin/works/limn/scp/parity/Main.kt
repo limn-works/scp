@@ -197,7 +197,8 @@ private fun extractScpCode(message: String): String =
 // ---------------------------------------------------------------------------
 
 private fun buildContextParams(
-    ceiling: List<String> = listOf("messages:read", "messages:write")
+    ceiling: List<String> = listOf("messages:read", "messages:write"),
+    nodeListJson: String? = null
 ): uniffi.scp.ContextParams =
     uniffi.scp.ContextParams(
         mode = uniffi.scp.ContextMode.ENCRYPTED,
@@ -217,8 +218,48 @@ private fun buildContextParams(
         consequenceRulesJson = null,
         allowAutomaticAccessRevocation = false,
         capabilityRequirementsJson = null,
-        pseudonymRotation = null
+        pseudonymRotation = null,
+        nodeListJson = nodeListJson
     )
+
+/**
+ * The `nodeList` a node-list op carries (spec 05 §5.12.3.5), as the JSON text
+ * the UniFFI member `nodeListJson` takes.
+ */
+private fun nodeListJsonFromArgs(args: JsonObject): String =
+    (args["nodeList"] ?: kotlinx.serialization.json.JsonNull).toString()
+
+private suspend fun opContextCreateWithNodeList(args: JsonObject): JsonObject =
+    uniffi.scp.Scp.withStorage(uniffi.scp.StorageConfig.InMemory).use { scp ->
+        val identity = scp.identityCreate("in_memory", null)
+        val handle = scp.contextCreate(identity, buildContextParams(nodeListJson = nodeListJsonFromArgs(args)))
+        kotlinx.serialization.json.Json.parseToJsonElement(scp.contextNodeList(handle)).jsonObject
+    }
+
+private suspend fun opContextCreateNodeListRefused(args: JsonObject): JsonObject =
+    uniffi.scp.Scp.withStorage(uniffi.scp.StorageConfig.InMemory).use { scp ->
+        val identity = scp.identityCreate("in_memory", null)
+        val (type, code, message) =
+            try {
+                scp.contextCreate(identity, buildContextParams(nodeListJson = nodeListJsonFromArgs(args)))
+                Triple("none", "NONE", "no error raised")
+            } catch (e: uniffi.scp.ScpException.Validation) {
+                Triple("Validation", e.code, e.msg)
+            } catch (e: Throwable) {
+                val text = e.message ?: e.toString()
+                Triple(e::class.simpleName ?: "Exception", extractScpCode(text), text)
+            }
+        buildJsonObject {
+            put(
+                "error",
+                buildJsonObject {
+                    put("type", JsonPrimitive(type))
+                    put("code", JsonPrimitive(code))
+                    put("message", JsonPrimitive(message))
+                }
+            )
+        }
+    }
 
 private fun ceilingFromArgs(
     args: JsonObject,
@@ -764,6 +805,8 @@ private suspend fun dispatch(req: RawRequest): String {
         val result = when (req.op) {
             "identity_create" -> opIdentityCreate(req.args)
             "context_create" -> opContextCreate(req.args)
+            "context_create_with_node_list" -> opContextCreateWithNodeList(req.args)
+            "context_create_node_list_refused" -> opContextCreateNodeListRefused(req.args)
             "invalid_capability_rejected" -> opInvalidCapability(req.args)
             "event_log_append" -> opEventLogAppend(req.args)
             "sign_message" -> opSignMessage(req.args)

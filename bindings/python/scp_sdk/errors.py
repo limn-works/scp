@@ -359,8 +359,17 @@ def _saga_terminal_from_bridge(exc: BaseException) -> ScpError | None:
     datum is read STRUCTURALLY, never parsed from the message string.
 
     Returns the matching SDK exception, or ``None`` if ``exc`` is not one
-    of the three saga terminals (so the caller re-raises it unchanged).
+    of the three saga terminals (so the caller re-raises it unchanged). An
+    exception that is already an SDK :class:`ScpError` is returned as it is
+    when it is a saga terminal and gives ``None`` otherwise, because its
+    ``args`` hold only the message.
     """
+    if isinstance(exc, ScpError):
+        return (
+            exc
+            if isinstance(exc, SagaAbortedError | SagaNeedsRepairError | SagaBusyError)
+            else None
+        )
     args = exc.args
     raw_message = str(args[0]) if len(args) > 0 else str(exc)
     code = args[1] if len(args) > 1 and isinstance(args[1], str) else None
@@ -459,6 +468,32 @@ def _coded_bridge_error(exc: Exception) -> ScpError:
         # No code in message: fall back to bridge exception class name.
         sdk_cls = BRIDGE_ERROR_MAP.get(type(exc).__name__, ScpError)
     return sdk_cls(message, code=code)
+
+
+def _bridge_cause(exc: BaseException) -> BaseException:
+    """Return the exception a translated bridge error chains to.
+
+    ``exc`` is what a wrapper's ``except`` caught. An SDK :class:`ScpError`
+    that :mod:`scp_sdk._extension` translated already chains to the native
+    exception, so its ``__cause__`` is returned and a wrapper's
+    ``raise ... from _bridge_cause(exc)`` keeps that chain instead of making
+    the error its own cause; any other exception is returned as it is.
+    """
+    if isinstance(exc, ScpError) and exc.__cause__ is not None:
+        return exc.__cause__
+    return exc
+
+
+def _native_error_to_sdk(exc: Exception) -> ScpError:
+    """Translate any native ``_scp_core`` exception into its SDK class.
+
+    A saga terminal keeps its structured datum through
+    :func:`_saga_terminal_from_bridge`; every other native exception goes
+    through :func:`_coded_bridge_error`. :mod:`scp_sdk._extension` applies
+    this to every call it forwards to the extension.
+    """
+    saga = _saga_terminal_from_bridge(exc)
+    return saga if saga is not None else _coded_bridge_error(exc)
 
 
 __all__ = [

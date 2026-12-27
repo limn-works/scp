@@ -335,6 +335,19 @@
       ]
     },
     {
+      "canonical": "context_node_list",
+      "category": "context",
+      "pyo3": [
+        "context_node_list"
+      ],
+      "uniffi": [
+        "context_node_list"
+      ],
+      "napi": [
+        "context_node_list"
+      ]
+    },
+    {
       "canonical": "context_drain_events",
       "category": "events",
       "pyo3": [

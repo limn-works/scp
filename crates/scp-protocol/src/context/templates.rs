@@ -3171,4 +3171,40 @@ mod tests {
             }
         ));
     }
+
+    /// Spec 05 §5.12.3.5: every template fixes `node_list` to `null`, so a
+    /// template's params that carry a valid node list fail the template
+    /// check on `node_list`, and the same params without it pass.
+    #[test]
+    fn a_template_refuses_a_node_list() {
+        let list = crate::node::governed_list::NodeList::new(
+            &[
+                "wss://node00.example.com/scp/v1",
+                "wss://node01.example.com/scp/v1",
+                "wss://node02.example.com/scp/v1",
+            ],
+            &["ws://8.8.8.1/scp/v1"],
+        )
+        .unwrap();
+        for id in [
+            TemplateId::PublicBroadcast,
+            TemplateId::GatedBroadcast,
+            TemplateId::PaidBroadcast,
+        ] {
+            let mut params = broadcast_template_params(id);
+            validate_against_template(&params).unwrap();
+            params.node_list = Some(list.clone());
+            let err = validate_against_template(&params).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TemplateError::Mismatch {
+                        field: "node_list",
+                        ..
+                    }
+                ),
+                "{id:?}: got {err}"
+            );
+        }
+    }
 }

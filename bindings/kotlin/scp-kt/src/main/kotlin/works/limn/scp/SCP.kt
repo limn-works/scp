@@ -722,6 +722,17 @@ class SCP internal constructor(
     /** Forwards to [NativeScp.contextMemberDids] on [inner]. */
     suspend fun contextMemberDids(handle: ContextHandle): List<String> = inner.contextMemberDids(handle = handle)
 
+    /**
+     * Forwards to [NativeScp.contextNodeList] on [inner] and decodes its JSON
+     * text: the genesis member `node_list` the context committed (spec 05
+     * §5.12.3.5), the governance state's `node_list` in force (§5.13.3), and
+     * `params_hash`.
+     *
+     * Throws a `ContextError` when this instance does not serve the context.
+     */
+    suspend fun contextNodeList(handle: ContextHandle): ContextNodeLists =
+        ContextNodeLists.fromBridge(inner.contextNodeList(handle = handle))
+
     /** Forwards to [NativeScp.contextMemberRole] on [inner]. */
     suspend fun contextMemberRole(
         handle: ContextHandle,

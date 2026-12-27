@@ -314,6 +314,8 @@ export type {
   ChildContextOperator,
   ChildContextProposal,
   ChildProposalResponse,
+  ContextNodeList,
+  ContextNodeLists,
   ContextParams,
   CreateChallengeConfig,
   CrossContextInvocationResult,

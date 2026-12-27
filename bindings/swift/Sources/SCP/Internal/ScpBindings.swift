@@ -2334,6 +2334,24 @@ public protocol ScpProtocol: AnyObject, Sendable {
     func contextMemberRole(handle: ContextHandle, did: String) async  -> String?
     
     /**
+     * Returns what the context committed of its genesis member `node_list`
+     * (spec 05 §5.12.3.5), the governance state's `node_list` in force, and
+     * `params_hash`, read through
+     * [`read_context_node_lists`](scp_ffi_common::node_list::read_context_node_lists),
+     * as the JSON text of
+     * [`ContextNodeLists::to_json`](scp_ffi_common::node_list::ContextNodeLists::to_json),
+     * which the Swift and Kotlin SDKs decode into their `ContextNodeLists`.
+     *
+     * # Errors
+     *
+     * `ScpError` for a handle of another instance, a bridge with no
+     * supervisor or a suspended one, and the `ContextError` the read
+     * returns: a context this instance does not serve is
+     * `ContextError::ContextNotRegistered`.
+     */
+    func contextNodeList(handle: ContextHandle) async throws  -> String
+    
+    /**
      * Reconnects `identity`'s contexts after an offline period, running
      * the ADR-029 six-phase reconnection protocol for each of
      * `context_ids` flagged `needs_reconnect` (§23.11).
@@ -4980,6 +4998,39 @@ open func contextMemberRole(handle: ContextHandle, did: String)async  -> String?
             liftFunc: FfiConverterOptionString.lift,
             errorHandler: nil
             
+        )
+}
+    
+    /**
+     * Returns what the context committed of its genesis member `node_list`
+     * (spec 05 §5.12.3.5), the governance state's `node_list` in force, and
+     * `params_hash`, read through
+     * [`read_context_node_lists`](scp_ffi_common::node_list::read_context_node_lists),
+     * as the JSON text of
+     * [`ContextNodeLists::to_json`](scp_ffi_common::node_list::ContextNodeLists::to_json),
+     * which the Swift and Kotlin SDKs decode into their `ContextNodeLists`.
+     *
+     * # Errors
+     *
+     * `ScpError` for a handle of another instance, a bridge with no
+     * supervisor or a suspended one, and the `ContextError` the read
+     * returns: a context this instance does not serve is
+     * `ContextError::ContextNotRegistered`.
+     */
+open func contextNodeList(handle: ContextHandle)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_scp_ffi_uniffi_fn_method_scp_context_node_list(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeContextHandle_lower(handle)
+                )
+            },
+            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeScpError_lift
         )
 }
     
@@ -10510,6 +10561,17 @@ public struct ContextParams {
      * `SCP-VALID-7000`.
      */
     public var pseudonymRotation: PseudonymRotationPolicy?
+    /**
+     * The genesis member `node_list` (spec 05 §5.12.3.5) as the JSON text
+     * of `null` or of an object of exactly `entries` and `bootstrap`, each
+     * an array of node URL strings, as `consequence_rules_json` carries its
+     * rules. `None` founds a context whose member is `null`. Text that is
+     * not that JSON fails the create with `SCP-VALID-7000`, and a list that
+     * breaks a rule of spec 09 §9.6.3 "The record" with the rule's code,
+     * `SCP-VALID-7160` to `SCP-VALID-7169`, before any key is generated.
+     * The Swift and Kotlin SDKs encode their `ContextNodeList` here.
+     */
+    public var nodeListJson: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -10594,7 +10656,17 @@ public struct ContextParams {
          * set policy must name at least one trigger, and a set
          * `interval_secs` must be at least 600; otherwise the create fails with
          * `SCP-VALID-7000`.
-         */pseudonymRotation: PseudonymRotationPolicy?) {
+         */pseudonymRotation: PseudonymRotationPolicy?, 
+        /**
+         * The genesis member `node_list` (spec 05 §5.12.3.5) as the JSON text
+         * of `null` or of an object of exactly `entries` and `bootstrap`, each
+         * an array of node URL strings, as `consequence_rules_json` carries its
+         * rules. `None` founds a context whose member is `null`. Text that is
+         * not that JSON fails the create with `SCP-VALID-7000`, and a list that
+         * breaks a rule of spec 09 §9.6.3 "The record" with the rule's code,
+         * `SCP-VALID-7160` to `SCP-VALID-7169`, before any key is generated.
+         * The Swift and Kotlin SDKs encode their `ContextNodeList` here.
+         */nodeListJson: String? = nil) {
         self.mode = mode
         self.ceiling = ceiling
         self.ceilingPolicy = ceilingPolicy
@@ -10613,6 +10685,7 @@ public struct ContextParams {
         self.allowAutomaticAccessRevocation = allowAutomaticAccessRevocation
         self.capabilityRequirementsJson = capabilityRequirementsJson
         self.pseudonymRotation = pseudonymRotation
+        self.nodeListJson = nodeListJson
     }
 }
 
@@ -10677,6 +10750,9 @@ extension ContextParams: Equatable, Hashable {
         if lhs.pseudonymRotation != rhs.pseudonymRotation {
             return false
         }
+        if lhs.nodeListJson != rhs.nodeListJson {
+            return false
+        }
         return true
     }
 
@@ -10699,6 +10775,7 @@ extension ContextParams: Equatable, Hashable {
         hasher.combine(allowAutomaticAccessRevocation)
         hasher.combine(capabilityRequirementsJson)
         hasher.combine(pseudonymRotation)
+        hasher.combine(nodeListJson)
     }
 }
 
@@ -10728,7 +10805,8 @@ public struct FfiConverterTypeContextParams: FfiConverterRustBuffer {
                 consequenceRulesJson: FfiConverterOptionString.read(from: &buf), 
                 allowAutomaticAccessRevocation: FfiConverterBool.read(from: &buf), 
                 capabilityRequirementsJson: FfiConverterOptionString.read(from: &buf), 
-                pseudonymRotation: FfiConverterOptionTypePseudonymRotationPolicy.read(from: &buf)
+                pseudonymRotation: FfiConverterOptionTypePseudonymRotationPolicy.read(from: &buf), 
+                nodeListJson: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -10751,6 +10829,7 @@ public struct FfiConverterTypeContextParams: FfiConverterRustBuffer {
         FfiConverterBool.write(value.allowAutomaticAccessRevocation, into: &buf)
         FfiConverterOptionString.write(value.capabilityRequirementsJson, into: &buf)
         FfiConverterOptionTypePseudonymRotationPolicy.write(value.pseudonymRotation, into: &buf)
+        FfiConverterOptionString.write(value.nodeListJson, into: &buf)
     }
 }
 
@@ -23321,6 +23400,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_member_role() != 16382) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_node_list() != 53180) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_context_reconnect() != 16281) {
