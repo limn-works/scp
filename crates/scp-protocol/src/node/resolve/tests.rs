@@ -170,13 +170,14 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-/// Drives `walk` over `net` to its end.
-fn drive(net: &Net, mut walk: PageWalk<&'static str>) -> SourceWalk<&'static str> {
-    while let Some(query) = walk.next_query() {
-        let url = walk.url().clone();
-        walk.feed(block_on(net.query_page(&url, query)));
+/// Drives every walk of `walks` over `net` to its end.
+fn drive(net: &Net, walks: &mut Walks<&'static str>) {
+    for walk in walks.sources_mut() {
+        while let Some(query) = walk.next_query() {
+            let url = walk.url().clone();
+            walk.feed(block_on(net.query_page(&url, query)));
+        }
     }
-    walk.finish()
 }
 
 /// Drives every walk `query` names over `net` and settles them.
@@ -186,11 +187,8 @@ fn resolve(
     held: Option<&RetentionSet>,
     recorded: Option<HeadProvenance>,
 ) -> Result<Settled, ResolveCoreError> {
-    let walks = query
-        .walks()
-        .into_iter()
-        .map(|walk| drive(net, walk))
-        .collect();
+    let mut walks = query.walks();
+    drive(net, &mut walks);
     query.settle(walks, held, recorded, now())
 }
 
@@ -423,9 +421,9 @@ fn resolve_key_state_from_latest_state_event() -> TestResult {
     Ok(())
 }
 
-// --- R11's floor and the sources (criterion 10) ----------------------------
+// --- R11's floor and the sources (criterion 8) ----------------------------
 
-/// Criterion 10: three listed nodes read to exhaustion meet the floor, the
+/// Criterion 8: three listed nodes read to exhaustion meet the floor, the
 /// identity's unlisted own node is reached and counted in no floor, and the
 /// adopted head records `FloorRead`.
 ///
@@ -463,7 +461,7 @@ fn floor_met_three_listed_exhausted() -> TestResult {
     Ok(())
 }
 
-/// Criterion 10's boundary: two listed nodes read to exhaustion are below
+/// Criterion 8's boundary: two listed nodes read to exhaustion are below
 /// the floor, and three and four meet it with `FloorRead`.
 ///
 /// Mutant (run, then restored): `settle`'s `>= FIRST_CONTACT_FLOOR` read as
@@ -501,7 +499,7 @@ fn floor_boundary_two_three_four() -> TestResult {
     Ok(())
 }
 
-/// Criterion 10: the identity's own node, which the accepted list does not
+/// Criterion 8: the identity's own node, which the accepted list does not
 /// hold, serves the chain and is reached, and neither the floor nor
 /// `exhausted` counts it.
 ///
@@ -527,7 +525,7 @@ fn floor_ignores_unlisted_own_node() -> TestResult {
     Ok(())
 }
 
-/// Criterion 10: a listed node that answers its first page and fails the
+/// Criterion 8: a listed node that answers its first page and fails the
 /// next is reached and unexhausted, counts toward no floor, and counts in
 /// `BelowFloor.reached` as a listed URL that answered (§3.10.4 step 5).
 ///
@@ -561,7 +559,143 @@ fn floor_ignores_truncated_source() -> TestResult {
     Ok(())
 }
 
-/// Criterion 10: two spellings of one node's URL are one source, which the
+/// Criterion 8: a listed node whose walk stops at R9's fetch bound with
+/// frames unread is reached and unexhausted and counts toward no floor:
+/// beside three exhausted listed nodes the verdict adopts on the floor,
+/// and beside two it is `BelowFloor{2, 3}`, the stopped node counted as one
+/// that answered.
+///
+/// Mutant (run, then restored): `settle`'s `unexhausted` list takes only
+/// walks that failed, so the stopped node lands in no list but
+/// `nodes_reached`.
+#[test]
+fn floor_ignores_source_stopped_at_fetch_bound() -> TestResult {
+    let log = incept(0x85, 0x86, 0x87)?.rotate(0x88)?;
+    let (a, b, c, d) = (url("a")?, url("b")?, url("c")?, url("d")?);
+    let mut net = Net::default();
+    serve_log(&mut net, &[&a, &b, &c, &d], &log)?;
+    let stopped = |nodes: &[NodeUrl]| -> Result<Settled, ResolveCoreError> {
+        let query = first_contact(log.identifier, nodes);
+        let mut walks = query.walks();
+        for walk in &mut walks.walks {
+            if *walk.url() == d {
+                // A one-byte fetch bound: the first blob is past it.
+                *walk = PageWalk::within(
+                    d.clone(),
+                    routing_id(RoutingKind::KeyEvents, &log.identifier),
+                    1,
+                    usize::MAX,
+                );
+            }
+        }
+        drive(&net, &mut walks);
+        query.settle(walks, None, None, now())
+    };
+    let settled = stopped(&[a.clone(), b.clone(), c.clone(), d.clone()])?;
+    assert_eq!(
+        settled.outcome.verdict,
+        ResolutionVerdict::Adopted {
+            head: log.head,
+            baseline_decreased: false
+        }
+    );
+    assert_eq!(
+        settled.outcome.sources,
+        ResolutionSources {
+            nodes_reached: vec![a.clone(), b.clone(), c.clone(), d.clone()],
+            exhausted: vec![a.clone(), b.clone(), c],
+            unexhausted: vec![d.clone()],
+            head_provenance: HeadProvenance::FloorRead,
+        }
+    );
+    let settled = stopped(&[a.clone(), b.clone(), d.clone()])?;
+    assert_eq!(settled.outcome.verdict, below_floor(2, 3));
+    assert_eq!(settled.outcome.sources.exhausted, vec![a, b]);
+    assert_eq!(settled.outcome.sources.unexhausted, vec![d]);
+    Ok(())
+}
+
+/// Criterion 8 (§9.7.4.2 R11): a first contact whose listed nodes all
+/// answer empty, each read to exhaustion, is a degree below the floor,
+/// `BelowFloor{0, 3}`, and never `MissingEvents`, because no source was
+/// left unread.
+///
+/// Mutant (run, then restored): `classify_under` in
+/// `crates/scp-kel/src/verdict.rs` returns `MissingEvents` wherever no
+/// exhausted source served a chain and no baseline is held.
+#[test]
+fn first_contact_with_no_chain_anywhere_is_below_floor() -> TestResult {
+    let log = incept(0x8a, 0x8b, 0x8c)?;
+    let (a, b, c) = (url("a")?, url("b")?, url("c")?);
+    let net = Net::default();
+    let settled = resolve(
+        &first_contact(log.identifier, &[a.clone(), b.clone(), c.clone()]),
+        &net,
+        None,
+        None,
+    )?;
+    assert_eq!(settled.outcome.verdict, below_floor(0, 3));
+    assert_eq!(settled.outcome.key_state, None);
+    assert_eq!(
+        settled.outcome.sources,
+        ResolutionSources {
+            nodes_reached: vec![a, b, c],
+            exhausted: Vec::new(),
+            unexhausted: Vec::new(),
+            head_provenance: HeadProvenance::SingleNode,
+        }
+    );
+    Ok(())
+}
+
+/// Criterion 8 (§3.10.2): a bootstrap URL that is also an entry of the
+/// accepted list counts toward the floor as that entry, and a bootstrap URL
+/// off the list counts toward none.
+///
+/// Mutant (run, then restored): `ResolutionQuery::exhausted` refuses every
+/// `bootstrap` URL, so the listed bootstrap node is left out of
+/// `exhausted`.
+#[test]
+fn listed_bootstrap_url_counts_as_its_entry() -> TestResult {
+    let log = incept(0x8d, 0x8e, 0x8f)?;
+    let (a, b, boot) = (url("a")?, url("b")?, url("boot")?);
+    let mut net = Net::default();
+    serve_log(&mut net, &[&a, &b, &boot], &log)?;
+    let query = |listed: &[&NodeUrl]| ResolutionQuery {
+        identifier: log.identifier,
+        listed: listed.iter().map(|url| (*url).clone()).collect(),
+        fallback: vec![a.clone(), b.clone()],
+        own: Vec::new(),
+        bootstrap: vec![boot.clone()],
+        verifier_runs: HashSet::new(),
+    };
+    let settled = resolve(&query(&[&a, &b, &boot]), &net, None, None)?;
+    assert_eq!(
+        settled.outcome.verdict,
+        ResolutionVerdict::Adopted {
+            head: log.head,
+            baseline_decreased: false
+        }
+    );
+    assert_eq!(
+        settled.outcome.sources.exhausted,
+        vec![a.clone(), b.clone(), boot.clone()]
+    );
+    assert_eq!(
+        settled.outcome.sources.head_provenance,
+        HeadProvenance::FloorRead
+    );
+    let settled = resolve(&query(&[&a, &b]), &net, None, None)?;
+    assert_eq!(settled.outcome.verdict, below_floor(2, 2));
+    assert_eq!(
+        settled.outcome.sources.exhausted,
+        vec![a.clone(), b.clone()]
+    );
+    assert_eq!(settled.outcome.sources.nodes_reached, vec![a, b, boot]);
+    Ok(())
+}
+
+/// Criterion 8: two spellings of one node's URL are one source, which the
 /// query walks once and the outcome names once, so two nodes stay below
 /// the floor.
 ///
@@ -579,7 +713,7 @@ fn floor_counts_two_spellings_once() -> TestResult {
         own: vec![a_again],
         ..first_contact(log.identifier, &[a.clone(), b.clone()])
     };
-    assert_eq!(query.walks::<&'static str>().len(), 2);
+    assert_eq!(query.walks::<&'static str>().walks.len(), 2);
     let settled = resolve(&query, &net, None, None)?;
     assert_eq!(settled.outcome.verdict, below_floor(2, 2));
     assert_eq!(settled.outcome.sources.exhausted, vec![a.clone(), b]);
@@ -592,7 +726,7 @@ fn floor_counts_two_spellings_once() -> TestResult {
     Ok(())
 }
 
-/// Criterion 10 (§9.7.4.2 R11): a listed node this verifier runs serves the
+/// Criterion 8 (§9.7.4.2 R11): a listed node this verifier runs serves the
 /// chain and counts toward no floor.
 ///
 /// Mutant (run, then restored): `settle` hands the classifier an empty
@@ -617,7 +751,7 @@ fn floor_ignores_node_the_verifier_runs() -> TestResult {
     Ok(())
 }
 
-/// Criterion 10: a verifier holding an accepted baseline adopts an
+/// Criterion 8: a verifier holding an accepted baseline adopts an
 /// extension one listed node serves, and records `SingleNode` whatever the
 /// earlier resolution recorded.
 ///
@@ -705,7 +839,7 @@ fn unadopting_verdict_carries_recorded_provenance() -> TestResult {
     Ok(())
 }
 
-// --- Vector 41 (criteria 18 and 19) ----------------------------------------
+// --- Vector 41 (criteria 16 and 17) ----------------------------------------
 
 /// The P-256 key spec 25 derives from the hex `seed`.
 fn seed_key(seed: &str) -> TestResult<P256SecretKey> {
@@ -836,7 +970,7 @@ fn serve_on_v41(net: &mut Net, nodes: &[NodeUrl], v41: &Identity, at_one: &[&[u8
     Ok(())
 }
 
-/// Criterion 18 (§9.7.4.2 R3, R14): nodes that store frames without the
+/// Criterion 16 (§9.7.4.2 R3, R14): nodes that store frames without the
 /// §9.10.12 admission check serve [Vector 41, C16-on-V41, the legal
 /// `KeyState` that installs Vector 50's `#active` key]; the illegal
 /// `KeyState` is discarded and the legal one fills sequence 1.
@@ -872,7 +1006,7 @@ fn resolve_skips_illegal_c16() -> TestResult {
     Ok(())
 }
 
-/// Criterion 18: [Vector 41, C16-on-V41] alone returns Vector 41's key
+/// Criterion 16: [Vector 41, C16-on-V41] alone returns Vector 41's key
 /// state, and no `Invalid`.
 ///
 /// Mutant: as [`resolve_skips_illegal_c16`].
@@ -895,7 +1029,7 @@ fn resolve_v41_alone_after_c16() -> TestResult {
     Ok(())
 }
 
-/// Criterion 19 (§9.7.4.2 R6, R7): two legal `KeyState`s at sequence 1,
+/// Criterion 17 (§9.7.4.2 R6, R7): two legal `KeyState`s at sequence 1,
 /// each signed by Vector 41's root, tie, so the verdict is `Contested` with
 /// no key state, and both heads are unadopted.
 ///
@@ -931,9 +1065,9 @@ fn resolve_contested_two_keystates_at_one() -> TestResult {
     Ok(())
 }
 
-// --- The port (criterion 15) -----------------------------------------------
+// --- The port (criterion 13) -----------------------------------------------
 
-/// Criterion 15: every node query goes through the `NodeListSource` port,
+/// Criterion 13: every node query goes through the `NodeListSource` port,
 /// once per distinct node of the fallback set, the own nodes and the
 /// bootstrap nodes, each at `SHA-256("scp:did:" ‖ identifier)`, and the
 /// first page of each walk carries no cursor.
@@ -1010,5 +1144,36 @@ fn resolve_drops_undecodable_frames() -> TestResult {
     );
     assert_eq!(settled.outcome.sources.exhausted, nodes.to_vec());
     assert_eq!(settled.outcome.sources.unexhausted, Vec::<NodeUrl>::new());
+    Ok(())
+}
+
+/// A node that serves the resolved identity's own units in frames whose
+/// unsigned field names another identifier serves nothing at this routing
+/// id (§9.10.12), so it counts toward no floor and two honest nodes stay
+/// below it.
+///
+/// Mutant (run, then restored): `units_of` drops its identifier filter, so
+/// the relabelled frames count as a third exhausted source and the verdict
+/// is `Adopted`.
+#[test]
+fn resolve_drops_frames_labelled_for_another_identifier() -> TestResult {
+    let log = incept(0x91, 0x92, 0x93)?;
+    let other = incept(0x94, 0x95, 0x96)?;
+    let (a, b, c) = (url("a")?, url("b")?, url("c")?);
+    let mut net = Net::default();
+    serve_log(&mut net, &[&a, &b], &log)?;
+    net.serve(
+        &c,
+        &log.identifier,
+        &frames(&other.identifier, log.units())?,
+    );
+    let settled = resolve(
+        &first_contact(log.identifier, &[a.clone(), b.clone(), c.clone()]),
+        &net,
+        None,
+        None,
+    )?;
+    assert_eq!(settled.outcome.verdict, below_floor(2, 3));
+    assert_eq!(settled.outcome.sources.exhausted, vec![a, b]);
     Ok(())
 }

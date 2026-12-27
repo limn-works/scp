@@ -442,6 +442,56 @@ fn no_inception_anywhere_is_missing_events() -> TestResult {
     Ok(())
 }
 
+/// R11: at a first contact where every source was read to exhaustion and
+/// none served a valid chain (an empty answer, or events with no inception),
+/// the read is a degree below the floor, `BelowFloor{exhausted: 0, ..}`,
+/// with `reached` counting the listed URLs that answered; a read of no
+/// source is `BelowFloor{0, 0}`. One source stopped at the fetch bound
+/// keeps the read `MissingEvents`, because that source may hold the chain.
+///
+/// Mutant (run, then restored): `classify_under` returns `MissingEvents`
+/// wherever no exhausted source served a chain and no baseline is held.
+#[test]
+fn no_chain_from_sources_read_to_end_is_below_floor() -> TestResult {
+    let mut keys = Keys::new()?;
+    let o = Branch::of(&mut keys, &[Kind::KeyState], 0)?;
+    let headless = SourceRead {
+        url: url("a")?,
+        units: o.base.units.iter().skip(1).cloned().collect(),
+        exhaustion: SourceExhaustion::Exhausted,
+    };
+    let below = |reached| ResolutionVerdict::Inconclusive {
+        cause: InconclusiveCause::BelowFloor {
+            exhausted: 0,
+            reached,
+        },
+    };
+    let mut reads = vec![
+        headless,
+        source("b", &[], SourceExhaustion::Exhausted)?,
+        source("c", &[], SourceExhaustion::Exhausted)?,
+    ];
+    let result = run(None, &reads)?;
+    assert_eq!(result.verdict, below(3));
+    assert!(result.key_state.is_none());
+    assert!(result.retention.is_none());
+    assert_eq!(run(None, &[])?.verdict, below(0));
+    reads.push(source("d", &[], SourceExhaustion::StoppedAtFetchBound)?);
+    assert_eq!(
+        run(None, &reads)?.verdict,
+        ResolutionVerdict::Inconclusive {
+            cause: InconclusiveCause::MissingEvents {
+                range: SequenceRange {
+                    from: Some(0),
+                    to: None,
+                },
+                failed_sources: Vec::new(),
+            },
+        }
+    );
+    Ok(())
+}
+
 /// R12: every served chain a proper prefix of the accepted chain is
 /// `Discarded`, which changes no stored state.
 ///

@@ -116,7 +116,7 @@ impl<E> PageWalk<E> {
 
     /// A walk under the fetch bound `bound` and the record bound
     /// `max_records`.
-    pub(super) const fn within(
+    pub(in crate::node) const fn within(
         url: NodeUrl,
         routing_id: [u8; 32],
         bound: u64,

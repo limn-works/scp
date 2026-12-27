@@ -50,7 +50,7 @@ pub use list::{
 };
 pub use resolve::{
     HeadProvenance, ResolutionOutcome, ResolutionQuery, ResolutionSources, ResolveCoreError,
-    Settled,
+    Settled, Walks,
 };
 pub use service::{
     AdmittedServiceRecord, EncodedServiceRecord, IDENTITY_PRIVATE_STATE_TYPE, SCP_NODE_TYPE,

@@ -429,12 +429,14 @@ impl ChainView for ResolvedState {
 /// 1. Each source's units go through [`validate_entry`]. An inception that
 ///    recomputes to the identifier and fails R2 or R3 is `Invalid` from any
 ///    source, because the identifier fixes that inception's preimage.
-/// 2. With no accepted baseline, R11's floor binds first: where no exhausted
-///    source served a chain, `Inconclusive{MissingEvents}`, and where fewer
-///    than [`FIRST_CONTACT_FLOOR`] distinct listed URLs read to exhaustion
-///    served one, `Inconclusive{BelowFloor}`. R11: "A source the
-///    verifier did not read to exhaustion counts toward the floor at no
-///    degree", and "Every degree below the floor is fail-closed".
+/// 2. With no accepted baseline, R11's floor binds first. Where no exhausted
+///    source served a chain and some source was not read to exhaustion, the
+///    verdict is `Inconclusive{MissingEvents}`, because that source may hold
+///    the chain. Where every source was read to exhaustion, and wherever
+///    fewer than [`FIRST_CONTACT_FLOOR`] distinct listed URLs read to
+///    exhaustion served a chain, it is `Inconclusive{BelowFloor}`. R11: "A
+///    source the verifier did not read to exhaustion counts toward the floor
+///    at no degree", and "Every degree below the floor is fail-closed".
 /// 3. One ranking input: every chain the set holds (the basis and each
 ///    retained suffix) and every valid chain any source served, ranked
 ///    under R6 before and independent of what R9 then retains.
@@ -541,7 +543,20 @@ fn classify_under(
     });
     if baseline.is_none() {
         if exhausted.is_empty() {
-            return Ok(unchanged(held, served.missing_events(held)));
+            // R11: "reaching enough URLs of which fewer than
+            // `FIRST_CONTACT_FLOOR` served a valid chain" is a degree below
+            // the floor. Only a source not read to its end can still hold a
+            // chain, and only that source makes the read `MissingEvents`.
+            let cause = floor
+                .filter(|_| served.read_to_end())
+                .and_then(|(listed, own_nodes)| served.below_floor(listed, own_nodes));
+            return Ok(unchanged(
+                held,
+                cause.map_or_else(
+                    || served.missing_events(held),
+                    |cause| ResolutionVerdict::Inconclusive { cause },
+                ),
+            ));
         }
         if let Some(cause) =
             floor.and_then(|(listed, own_nodes)| served.below_floor(listed, own_nodes))
@@ -641,6 +656,13 @@ impl<'r> Served<'r> {
         self.sources()
             .filter(|(read, _)| read.exhaustion == SourceExhaustion::Exhausted)
             .flat_map(|(_, chains)| chains)
+    }
+
+    /// Whether the walk read every source to exhaustion.
+    fn read_to_end(&self) -> bool {
+        self.reads
+            .iter()
+            .all(|read| read.exhaustion == SourceExhaustion::Exhausted)
     }
 
     /// Whether the verifier stopped itself at R9's fetch bound on a source.
