@@ -2989,7 +2989,8 @@
         "Verify both SCP-OUTLET-IKM-COMMITMENT-V1: and SCP-OUTLET-IKM-ROTATE-V1: are registered in \u00a79.18.2 (the spec commit already did this \u2014 this story ensures the runtime uses the correct separators)"
       ],
       "blockedBy": [
-        "SCP-OUT-042a"
+        "SCP-OUT-042a",
+        "PQ-001"
       ],
       "sources": [
         {
@@ -3056,7 +3057,8 @@
       ],
       "blockedBy": [
         "SCP-OUT-042a",
-        "SCP-OUT-042b"
+        "SCP-OUT-042b",
+        "PQ-001"
       ],
       "sources": [
         {
