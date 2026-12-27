@@ -928,6 +928,12 @@ pub const CRYPTO_4069: &str = "SCP-CRYPTO-4069";
 /// Maps from `MlsError::AttestationSign` with a `SignError` other than
 /// `SignError::Custody`.
 pub const CRYPTO_4070: &str = "SCP-CRYPTO-4070";
+/// A replacement leaf mint was asked of a group whose own leaf carries no
+/// `0xFF03` attestation, so it has no identifier and role to copy (spec 09
+/// §9.7.1); nothing was minted.
+///
+/// Maps from `MlsError::OwnLeafNotAttested`.
+pub const CRYPTO_4071: &str = "SCP-CRYPTO-4071";
 
 // -------------------------------------------------------------------------
 // Transport (SCP-TRANS- 5000--5999)

@@ -85,6 +85,10 @@ pub const fn error_code(err: &ClientError) -> &'static str {
         // every sign failure, a custody refusal included, is 4070.
         ClientError::Mls(MlsError::AttestationSignerNotP256) => "SCP-CRYPTO-4069",
         ClientError::Mls(MlsError::AttestationSign(_)) => "SCP-CRYPTO-4070",
+        // A replacement leaf mint of a group whose own leaf carries no
+        // attestation (spec 09 §9.7.1); the native bridges report the same
+        // code.
+        ClientError::Mls(MlsError::OwnLeafNotAttested) => "SCP-CRYPTO-4071",
         // Generic MLS group operation catch-all (create/add/join/encrypt/decrypt/
         // commit). A browser-owned crypto code, distinct from the native registry's
         // CRYPTO-4010 ("MLS group create error"), whose narrower meaning this
@@ -216,6 +220,7 @@ mod tests {
             ClientError::Mls(MlsError::LeafAttestationDecode(_)) => "SCP-CRYPTO-4068",
             ClientError::Mls(MlsError::AttestationSignerNotP256) => "SCP-CRYPTO-4069",
             ClientError::Mls(MlsError::AttestationSign(_)) => "SCP-CRYPTO-4070",
+            ClientError::Mls(MlsError::OwnLeafNotAttested) => "SCP-CRYPTO-4071",
             ClientError::Mls(_) => "SCP-CRYPTO-4041",
             ClientError::SenderKey(_) => "SCP-CRYPTO-4020",
             ClientError::EventLog(_) => "SCP-CRYPTO-4030",
@@ -275,6 +280,7 @@ mod tests {
             ClientError::Mls(MlsError::AttestationSign(scp_crypto::SignError::Backend(
                 "enclave".to_owned(),
             ))),
+            ClientError::Mls(MlsError::OwnLeafNotAttested),
             ClientError::SenderKey(
                 scp_protocol::crypto::sender_keys::SenderKeyError::EpochOverflow,
             ),
@@ -420,6 +426,17 @@ mod tests {
                 "SCP-CRYPTO-4070"
             );
         }
+    }
+
+    /// A replacement mint of a group whose own leaf carries no attestation
+    /// is `SCP-CRYPTO-4071`, the code the native bridges report, and does
+    /// not fall through to the generic `SCP-CRYPTO-4041`.
+    #[test]
+    fn own_leaf_not_attested_maps_to_crypto_4071() {
+        assert_eq!(
+            error_code(&ClientError::Mls(MlsError::OwnLeafNotAttested)),
+            "SCP-CRYPTO-4071"
+        );
     }
 
     #[test]
