@@ -7,6 +7,13 @@
 [profile.default]
 fail-fast = false
 
+# `.github/workflows/toolchain-parity.yml` selects this profile through
+# NEXTEST_PROFILE. It runs what the default profile runs, inherits its settings and
+# overrides, and also writes each test's outcome to
+# `target/nextest/parity/junit.xml`, which scripts/compare-toolchain-results.py reads.
+[profile.parity.junit]
+path = "junit.xml"
+
 [test-groups]
 # The exit tests of scp-sqlite-pools each run up to eight child processes of
 # their test binary at once, and several children wait out the fence's grace

@@ -1,0 +1,10 @@
+# The nightly Rust that CI test jobs may compile on in place of the version
+# `rust-toolchain.toml` pins and releases ship.
+#
+# `.github/workflows/toolchain-parity.yml` runs every Rust test shard on both compilers
+# and compares the results test by test. It runs on a pull request that edits this
+# directory, so a new nightly is compared before it merges, and `release.yml` calls it, so
+# no release goes out on results only the nightly produced.
+[toolchain]
+channel = "nightly-2026-12-26"
+components = ["rustc-codegen-cranelift-preview"]

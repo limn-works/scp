@@ -1,0 +1,163 @@
+# Runs every Rust test shard on the shipping compiler and on the CI nightly, and fails
+# unless each test has the same outcome on both.
+#
+# WHY IT EXISTS. CI test jobs may compile on the nightly `.github/ci-nightly/` names, with
+# the Cranelift backend, because it builds faster. Releases ship what
+# `rust-toolchain.toml` pins. Without this comparison a release could go out on test
+# results its own compiler never produced.
+#
+# WHEN IT RUNS. `release.yml` calls it, and every job that tags or publishes needs it. It
+# also runs on a pull request that edits either compiler pin, the wrapper, the nextest
+# configuration or this comparison, so a new compiler is compared before it merges.
+#
+# WHAT IT COMPARES. For each `rust-test` shard of ci.yml, the full list of tests in the
+# build and the outcome of each one: a test that is missing, ignored, without an outcome or
+# failed on either side stops the release. It compares no captured output, which holds
+# timings, ports and random identifiers that differ between two runs on one compiler.
+name: Toolchain parity
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".config/nextest.toml"
+      - ".github/ci-nightly/**"
+      - ".github/workflows/toolchain-parity.yml"
+      - "rust-toolchain.toml"
+      - "scripts/compare-toolchain-results.py"
+      - "scripts/tests/toolchain-parity/**"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The build settings of ci.yml, whose test jobs this workflow compares.
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  PYO3_PYTHON: python3.12
+  RUST_BACKTRACE: 1
+  RUSTUP_AUTO_INSTALL: "0"
+
+jobs:
+  legs:
+    name: Parity / read the test shards
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      legs: ${{ steps.legs.outputs.legs }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      - run: bash scripts/tests/toolchain-parity/run-tests.sh
+      # The shards come out of ci.yml through the reader the shard check uses, so this
+      # workflow names no package and a shard added there is compared here.
+      - name: Read each rust-test leg out of ci.yml
+        id: legs
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --require-hashes -r .github/requirements/pyyaml.txt
+          python3 scripts/check-test-shard-features.py --legs > rust-test-legs.tsv
+          test -s rust-test-legs.tsv
+          cat rust-test-legs.tsv
+          echo "legs=$(cut -f1 rust-test-legs.tsv | jq -Rnc '[inputs]')" >> "$GITHUB_OUTPUT"
+
+  tests:
+    name: Parity / ${{ matrix.toolchain }} (${{ matrix.leg }})
+    needs: [legs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ["shipping", "nightly"]
+        leg: ${{ fromJSON(needs.legs.outputs.legs) }}
+    env:
+      LEG: ${{ matrix.leg }}
+      # .config/nextest.toml: the default profile, with a report of every outcome.
+      NEXTEST_PROFILE: parity
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      - name: Install the shipping compiler
+        if: matrix.toolchain == 'shipping'
+        uses: ./.github/actions/rust-toolchain
+      - name: Install the CI nightly
+        if: matrix.toolchain == 'nightly'
+        uses: ./.github/actions/rust-toolchain
+        with:
+          toolchain-file: .github/ci-nightly/rust-toolchain.toml
+          components: rustc-codegen-cranelift-preview
+      # The action sets the nightly for the directory its toolchain file sits in. The
+      # build runs from the root, which `rust-toolchain.toml` would give the shipping pin.
+      - name: Compile the workspace on the CI nightly
+        if: matrix.toolchain == 'nightly'
+        run: |
+          set -euo pipefail
+          channel=$(sed -nE 's/^channel = "([^"]+)"$/\1/p' .github/ci-nightly/rust-toolchain.toml)
+          rustup override set "$channel" --path "$GITHUB_WORKSPACE"
+          echo "RUSTC_WORKSPACE_WRAPPER=$GITHUB_WORKSPACE/.github/ci-nightly/rustc-wrapper.sh" >> "$GITHUB_ENV"
+      - name: Report the compiler
+        run: rustc -vV
+      - uses: ./.github/actions/cargo-fetch
+      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+        with:
+          tool: nextest
+          fallback: none
+      - name: Run the shard and keep every outcome
+        run: |
+          set -euo pipefail
+          LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="${LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          python3 -m pip install --quiet --require-hashes -r .github/requirements/pyyaml.txt
+          args=$(python3 scripts/check-test-shard-features.py --legs | awk -F'\t' -v leg="$LEG" '$1 == leg {print $2}')
+          test -n "$args"
+          mkdir -p parity
+          # Package names and feature lists hold no spaces, so word splitting yields each
+          # argument whole.
+          # shellcheck disable=SC2086
+          cargo nextest list $args --message-format json > parity/list.json
+          # nextest exits 100 when a test failed. The comparison reads that from the
+          # report and names the compiler it failed on, so only another status stops here.
+          status=0
+          # shellcheck disable=SC2086
+          cargo nextest run --no-tests=fail $args || status=$?
+          if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then
+            exit "$status"
+          fi
+          cp target/nextest/parity/junit.xml parity/junit.xml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: parity-${{ matrix.toolchain }}-${{ matrix.leg }}
+          path: parity/
+          if-no-files-found: error
+          retention-days: 14
+
+  compare:
+    name: Parity / same results on both compilers
+    needs: [legs, tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      LEGS: ${{ needs.legs.outputs.legs }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: parity-*
+          path: results/
+      - name: Compare the two runs test by test
+        run: |
+          set -euo pipefail
+          for directory in results/parity-*; do
+            mv "$directory" "results/${directory#results/parity-}"
+          done
+          mapfile -t legs < <(jq -r '.[]' <<< "$LEGS")
+          python3 scripts/compare-toolchain-results.py results "${legs[@]}"
