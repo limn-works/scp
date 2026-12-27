@@ -3112,11 +3112,15 @@ jobs:
   # the addon build and the test builds of rust-test-napi-production share only their
   # dependencies, which both restore, so one job ran the two compiles in a row.
   rust-shipped-napi-addon:
-    needs: changes
+    needs: [changes, crate-snapshots]
     if: github.event_name != 'push' && needs.changes.outputs.rust == 'true'
     name: Rust / shipped napi addon
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -3137,7 +3141,12 @@ jobs:
         with:
           tool: python
           version: "3.12"
+      - uses: ./.github/actions/crate-snapshot
+        with:
+          background: "true"
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/crate-snapshot-finish
       - uses: ./.github/actions/rust-cache
         with:
           shared-key: workspace-debug
@@ -3176,6 +3185,7 @@ jobs:
           # scp-ffi-napi-test-stubs is a dev-dependency of scp-ffi-napi, so the
           # `--lib` build above never runs its build script.
           python3 scripts/check-build-script-rerun.py build -p scp-ffi-napi-test-stubs
+      - uses: ./.github/actions/crate-snapshot-save
 
   # Builds the pyo3 bridge (`scp-ffi`) in its PRODUCTION configuration: default
   # features (`server` on) but WITHOUT `testing`. `build-matrix.yml` builds the
@@ -3190,11 +3200,9 @@ jobs:
   # through openssl-src for a Linux or Windows target and activates nothing for an
   # Apple target, whose SQLCipher keeps CommonCrypto when an Apple host builds it.
   # Job rust-build-pyo3-wheel-features checks that split with `cargo tree` for each wheel
-  # target and builds the library with exactly that list, read from the file, so a PR
-  # that breaks the OpenSSL or SQLCipher source build fails in that job instead of in the
-  # release run. That job's build covers the Linux x86_64 host only; the manylinux_2_28
-  # container, the universal2 macOS build, and the Windows NASM build still run
-  # only in `build-matrix.yml`.
+  # target. Job python-wheel-build, which runs on the same changes, builds the library with
+  # that list on Linux x86_64, so a PR that breaks the OpenSSL or SQLCipher source build
+  # fails there instead of in the release run.
   #
   # This job carried a "build-only" note claiming a pyo3 test suite assumes
   # in-memory custody and does not compile in prod config. Measured on this tree,
@@ -3404,36 +3412,18 @@ jobs:
   rust-build-pyo3-wheel-features:
     needs: changes
     # `python` too: the `python` filter covers `bindings/python/pyproject.toml`,
-    # whose `[tool.maturin] features` list the build step below reads.
+    # whose `[tool.maturin] features` list the step below reads.
     if: github.event_name != 'push' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true')
-    name: Rust / build (pyo3 wheel features)
+    name: Rust / resolve (pyo3 wheel features)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 10
     steps:
-      - name: Free disk space when the runner is short of it
-        run: |
-          # Conditional for the reason job rust-test's copy of this step states in
-          # full: the image these jobs run on reports `/dev/root 145G 40G 105G 28% /`
-          # AFTER the deletions, so about 85 GB was free before them, against the
-          # ~12 GB this workspace needs. The deletions reclaimed space nothing was
-          # short of and cost between 21 s and 2 min 12 s per job.
-          AVAILABLE_GB=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
-          echo "available: ${AVAILABLE_GB}G"
-          if [ "$AVAILABLE_GB" -lt 40 ]; then
-            echo "under 40G — reclaiming the preinstalled SDK trees"
-            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-            df -h /
-          fi
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
         with:
           tool: python
           version: "3.12"
       - uses: ./.github/actions/rust-toolchain
-      - uses: ./.github/actions/rust-cache
-        with:
-          shared-key: workspace-debug
-          save-if: false
       - uses: ./.github/actions/cargo-fetch
       - name: Check the PyPI wheel's features vendor OpenSSL on non-Apple targets only
         run: |
@@ -3458,21 +3448,6 @@ jobs:
             esac
             echo "${target}: OK"
           done
-      - name: Build pyo3 bridge with the PyPI wheel's features (vendored OpenSSL)
-        run: |
-          # The feature list comes from the file maturin reads, so this step builds
-          # what the wheel builds and follows any later edit to that list. `--lib`
-          # because `extension-module` leaves libpython unlinked, which a shared
-          # library tolerates and a test or bin target does not. A failing python3
-          # stops the step before cargo runs (assigned before use, shellcheck SC2155).
-          FEATURES="$(python3 -c 'import tomllib; print(",".join(tomllib.load(open("bindings/python/pyproject.toml", "rb"))["tool"]["maturin"]["features"]))')"
-          # Without `vendored-openssl` this step compiles no OpenSSL and proves
-          # nothing this step exists for, so it fails instead of passing quietly.
-          case ",${FEATURES}," in
-            *,vendored-openssl,*) ;;
-            *) echo "bindings/python/pyproject.toml [tool.maturin] features lacks vendored-openssl: ${FEATURES}"; exit 1 ;;
-          esac
-          cargo build -p scp-ffi --lib --features "${FEATURES}"
 
   # Builds the uniffi bridge (`scp-ffi-uniffi`) in its PRODUCTION configuration:
   # default features (`server` on) but WITHOUT `testing`. Same
@@ -3985,7 +3960,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        half: [lint, test-1-of-4, test-2-of-4, test-3-of-4, test-4-of-4]
+        half: [lint-1-of-2, lint-2-of-2, test-1-of-4, test-2-of-4, test-3-of-4, test-4-of-4]
     env:
       RUSTFLAGS: -D warnings
     steps:
@@ -3999,11 +3974,14 @@ jobs:
         with:
           artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - name: Self-test the standalone-crate gate
-        if: matrix.half == 'lint'
+        if: matrix.half == 'lint-1-of-2'
         run: bash scripts/tests/standalone-crates/run-tests.sh
-      - name: Lint every standalone template and scaffold crate
-        if: matrix.half == 'lint'
-        run: bash scripts/check-standalone-crates.sh --only lint
+      - name: Lint the standalone template and scaffold crates, part 1 of 2
+        if: matrix.half == 'lint-1-of-2'
+        run: bash scripts/check-standalone-crates.sh --only lint --part 1/2
+      - name: Lint the standalone template and scaffold crates, part 2 of 2
+        if: matrix.half == 'lint-2-of-2'
+        run: bash scripts/check-standalone-crates.sh --only lint --part 2/2
       - name: Test the standalone template and scaffold crates, part 1 of 4
         if: matrix.half == 'test-1-of-4'
         run: bash scripts/check-standalone-crates.sh --only test --part 1/4

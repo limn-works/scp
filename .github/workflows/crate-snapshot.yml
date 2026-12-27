@@ -128,6 +128,7 @@ jobs:
           - { name: rust-test-napi-production-bridge, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-test-napi-production-common, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-test-napi-production-common-server, group: workspace-debug, os: ubuntu-latest }
+          - { name: rust-shipped-napi-addon, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-build-pyo3-production, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-test-pyo3-production, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-build-uniffi-library, group: workspace-debug, os: ubuntu-latest }
@@ -297,7 +298,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: standalone-crates-lint }
+          - { name: standalone-crates-lint-1-of-2 }
+          - { name: standalone-crates-lint-2-of-2 }
           - { name: standalone-crates-test-1-of-4 }
           - { name: standalone-crates-test-2-of-4 }
           - { name: standalone-crates-test-3-of-4 }

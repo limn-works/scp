@@ -16836,7 +16836,7 @@ def run_matrix_axis(inputs: Inputs) -> None:
 
 STANDALONE_COMMANDS = {
     "bash scripts/tests/standalone-crates/run-tests.sh",
-    "bash scripts/check-standalone-crates.sh --only lint",
+    *(f"bash scripts/check-standalone-crates.sh --only lint --part {part}/2" for part in (1, 2)),
     *(f"bash scripts/check-standalone-crates.sh --only test --part {part}/4" for part in (1, 2, 3, 4)),
 }
 
