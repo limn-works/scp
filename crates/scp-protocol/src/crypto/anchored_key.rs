@@ -113,8 +113,14 @@ impl Resolution for ResolvedState {
 /// A chain a node retains, with the instant the node read it from its own
 /// store (`09-security-model.md` §9.6.3, "What a node keeps").
 ///
-/// The node's read of a log it holds is its resolution of that log, so
-/// freshness measures from that read.
+/// A node's admission applies no freshness bound: its store holds only the
+/// events published to that node and can lack a later key drop for any
+/// length of time, so its read is no resolution (§9.7.1), and a chain
+/// stamped at the read passes [`FreshState::check`] by construction. The
+/// bound is not needed there, because the admission decides no reader's
+/// acceptance and every reader checks freshness on its own resolution.
+/// Only the node's admission path builds one, which the structural test
+/// `read_chain_built_only_by_node_admission` checks over every crate.
 #[derive(Debug, Clone)]
 pub struct ReadChain {
     chain: RetainedChain,
@@ -706,6 +712,124 @@ mod tests {
             listed_host_wrap_key(&state, &id, &head, &point(0x54))?,
             point(0x55)
         );
+        Ok(())
+    }
+
+    /// The one production file that builds a [`ReadChain`], beside this
+    /// file, which defines it: the node's admission path.
+    const NODE_ADMISSION: &str = "scp-node/src/public_records/admission.rs";
+
+    /// Whether `cfg` is exactly `#[cfg(test)]`.
+    fn is_cfg_test(attrs: &[syn::Attribute]) -> bool {
+        attrs.iter().any(|attr| {
+            attr.path().is_ident("cfg")
+                && attr
+                    .meta
+                    .require_list()
+                    .is_ok_and(|list| list.tokens.to_string() == "test")
+        })
+    }
+
+    /// Whether the code of `source` outside `#[cfg(test)]` items names
+    /// `ReadChain`: in any identifier syn parses (a `use` tree, a type or an
+    /// expression path) or in a macro invocation's tokens, which syn does
+    /// not parse.
+    fn names_read_chain(source: &str) -> TestResult<bool> {
+        struct Names(bool);
+        impl<'ast> syn::visit::Visit<'ast> for Names {
+            fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+                self.0 |= ident == "ReadChain";
+            }
+            fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+                self.0 |= mac
+                    .tokens
+                    .to_string()
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|token| token == "ReadChain");
+                syn::visit::visit_macro(self, mac);
+            }
+            fn visit_item(&mut self, item: &'ast syn::Item) {
+                let attrs = match item {
+                    syn::Item::Mod(item) => &item.attrs,
+                    syn::Item::Fn(item) => &item.attrs,
+                    syn::Item::Impl(item) => &item.attrs,
+                    syn::Item::Use(item) => &item.attrs,
+                    _ => return syn::visit::visit_item(self, item),
+                };
+                if !is_cfg_test(attrs) {
+                    syn::visit::visit_item(self, item);
+                }
+            }
+        }
+        let mut names = Names(false);
+        syn::visit::Visit::visit_file(&mut names, &syn::parse_file(source)?);
+        Ok(names.0)
+    }
+
+    /// Every `.rs` file under `dir`, test files and directories (`tests`,
+    /// `benches`, `tests.rs`, `*_tests.rs`) and build output left out.
+    fn production_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> TestResult {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if path.is_dir() {
+                if !matches!(name, "tests" | "benches" | "target") {
+                    production_sources(&path, out)?;
+                }
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && name != "tests.rs"
+                && !name.ends_with("_tests.rs")
+            {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+
+    /// `09-security-model.md` §9.6.3, "What a node keeps": a node's
+    /// admission applies no freshness bound, so a [`ReadChain`], whose
+    /// freshness check passes at the read, is built on the node's admission
+    /// path and nowhere else. Every crate's production source and every
+    /// fuzz target, parsed, names `ReadChain` only in this file and the
+    /// admission file; the scan finds the admission file's use, and a
+    /// construction elsewhere, through a path or inside a macro, fails it
+    /// while one inside a `#[cfg(test)]` module does not.
+    #[test]
+    fn read_chain_built_only_by_node_admission() -> TestResult {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut sources = Vec::new();
+        production_sources(&crates, &mut sources)?;
+        production_sources(&crates.join("../fuzz/fuzz_targets"), &mut sources)?;
+        let mut naming = Vec::new();
+        for path in &sources {
+            let source = std::fs::read_to_string(path)?;
+            if source.contains("ReadChain") && names_read_chain(&source)? {
+                naming.push(path.strip_prefix(&crates)?.to_string_lossy().into_owned());
+            }
+        }
+        naming.sort();
+        assert_eq!(
+            naming,
+            vec![
+                NODE_ADMISSION.to_owned(),
+                "scp-protocol/src/crypto/anchored_key.rs".to_owned()
+            ]
+        );
+        assert!(names_read_chain(
+            "fn f(c: RetainedChain, t: SystemTime) {\n    let _ = scp_protocol::crypto::anchored_key::ReadChain::new(c, t);\n}\n"
+        )?);
+        assert!(names_read_chain(
+            "use scp_protocol::crypto::anchored_key::ReadChain as Stamped;\n"
+        )?);
+        assert!(names_read_chain(
+            "fn f(c: RetainedChain, t: SystemTime) -> Vec<Stamped> { vec![ReadChain::new(c, t)] }\n"
+        )?);
+        assert!(!names_read_chain(
+            "#[cfg(test)]\nmod tests {\n    fn f(c: RetainedChain, t: SystemTime) { let _ = ReadChain::new(c, t); }\n}\n"
+        )?);
         Ok(())
     }
 }

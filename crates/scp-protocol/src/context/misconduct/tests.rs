@@ -452,8 +452,10 @@ fn malleated_evidence_keeps_its_act_identity_and_count_key() -> TestResult {
 }
 
 /// Every path in `source`, its segments joined by `::`: each path of every
-/// `use` tree, a glob as `*` and a rename as its original name, and every
-/// other path, of a type or an expression, through syn's `visit_path`.
+/// `use` tree, a glob as `*` and a rename as its original name, every
+/// other path, of a type or an expression, through syn's `visit_path`, and
+/// each macro invocation's token stream, whose paths syn does not parse,
+/// as its tokens joined with no space.
 fn paths(source: &str) -> TestResult<Vec<String>> {
     fn walk(tree: &syn::UseTree, prefix: &str, out: &mut Vec<String>) {
         let join = |name: String| {
@@ -489,6 +491,15 @@ fn paths(source: &str) -> TestResult<Vec<String>> {
             self.0.push(segments.join("::"));
             syn::visit::visit_path(self, path);
         }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            self.0.push(
+                mac.tokens
+                    .to_string()
+                    .split_whitespace()
+                    .collect::<String>(),
+            );
+            syn::visit::visit_macro(self, mac);
+        }
     }
     let mut paths = Paths(Vec::new());
     syn::visit::Visit::visit_file(&mut paths, &syn::parse_file(source)?);
@@ -504,9 +515,10 @@ fn names_trust(source: &str) -> TestResult<bool> {
 
 /// The module names nothing of the credential-layer attestation module and
 /// no Ed25519 type: no path of its source, parsed, holds a `trust` segment,
-/// whether in a `use` tree, a type or an expression. A nested import, a
-/// renamed import, a type path and an expression path naming `trust` are
-/// each caught, and a clean module passes.
+/// whether in a `use` tree, a type, an expression or a macro's tokens. A
+/// nested import, a renamed import, a type path, an expression path and a
+/// path inside a macro invocation naming `trust` are each caught, and a
+/// clean module passes.
 #[test]
 fn misconduct_module_uses_no_trust_attestation_path() -> TestResult {
     let source = include_str!("../misconduct.rs");
@@ -521,6 +533,9 @@ fn misconduct_module_uses_no_trust_attestation_path() -> TestResult {
     assert!(names_trust("fn f(_: crate::trust::Attestation) {}\n")?);
     assert!(names_trust(
         "fn f() -> Vec<u8> { super::super::trust::encode(&[]) }\n"
+    )?);
+    assert!(names_trust(
+        "fn f(x: u8) -> bool { matches!(x, crate::trust::LEVEL) }\n"
     )?);
     assert!(!names_trust(
         "use crate::context::first_seen::FirstSeenSet;\nfn f(_: FirstSeenSet) {}\n"

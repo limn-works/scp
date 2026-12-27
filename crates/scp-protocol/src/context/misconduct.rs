@@ -27,6 +27,9 @@ pub const MISCONDUCT_TAG: &[u8] = b"SCP-CONTEXT-MISCONDUCT-V1:";
 
 /// The attestation's length: five 32-byte fields, `BE64(issued_at)` and a
 /// 64-byte signature.
+// Stub — see PQ-014: spec 07 §7.4.2 states the 4,732-byte composite
+// signature field (4,900 bytes in all); this length keeps the P-256 form
+// main's signers have until PQ-014 moves the `#active` families.
 pub const MISCONDUCT_ATTESTATION_LEN: usize = 32 * 5 + 8 + 64;
 
 /// The signed fields of a context misconduct attestation, every field but
@@ -236,6 +239,9 @@ impl ContextMisconductAttestation {
                 (key, false)
             }
         };
+        // Stub — see PQ-014: spec 07 §7.4.2 states the composite signature
+        // under `SCP-ACTIVE-SIGNATURE-V1`; this verifies the P-256 form
+        // every `#active` signer in main has until PQ-014 moves them.
         verify_prehash_strict(&key, &digest, &self.signature)
             .map_err(|_| MisconductVerifyError::Signature)?;
         Ok(VerifiedMisconductAttestation {
