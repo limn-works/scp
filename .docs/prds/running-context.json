@@ -1140,7 +1140,7 @@
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "in-progress",
       "files": [
         ".docs/specs/05-contexts.md",
         ".docs/specs/09-security-model.md",

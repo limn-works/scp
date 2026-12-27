@@ -332,7 +332,7 @@ fn founding_start_record_may_be_empty_only_under_the_second_condition() -> TestR
     ] {
         let bytes = framed(0x04, &[b"g", b"c", si, se, &bh, &first_v])?;
         assert_eq!(Evidence::decode(&bytes), Err(expected));
-        assert_eq!(founding_head_fields(&bytes), Err(expected));
+        assert_eq!(evidence_head_fields(&bytes), Err(expected));
         assert_eq!(
             build(si, se, FoundingCondition::FoundingRegion),
             Err(expected)
@@ -340,7 +340,7 @@ fn founding_start_record_may_be_empty_only_under_the_second_condition() -> TestR
     }
     let bytes = framed(0x04, &[b"g", b"c", b"", b"", &bh, &second_v])?;
     assert!(Evidence::decode(&bytes).is_ok());
-    assert!(founding_head_fields(&bytes).is_ok());
+    assert!(evidence_head_fields(&bytes).is_ok());
     assert!(build(b"", b"", second).is_ok());
     Ok(())
 }
@@ -374,7 +374,7 @@ fn evidence_refuses_each_chain_entry_the_decoder_refuses() -> TestResult {
             );
         }
         assert_eq!(
-            founding_head_fields(&founding),
+            evidence_head_fields(&founding),
             Err(EvidenceError::MalformedChainEntry)
         );
         assert_eq!(
@@ -567,31 +567,70 @@ fn every_accepted_evidence_reencodes() -> TestResult {
     Ok(())
 }
 
-/// The carrier's borrowed read of founding evidence applies the rules
-/// `decode` applies and returns `A`; other tags give `None`.
+/// The carrier's borrowed read of evidence applies the rules `decode`
+/// applies and returns each carried row's `A`, `tag` first: drop's `tag`,
+/// `r`, `e`, observation's `tag`, `e`, founding's `tag`, `g`, `c`, `si`,
+/// `se`, `bh`; an equivocation's `A` is not read, and one byte past the last
+/// field, an unknown tag and no bytes are refused.
 #[test]
-fn founding_head_fields_borrows_a_and_applies_the_reader_rules() -> TestResult {
+fn evidence_head_fields_borrows_a_and_applies_the_reader_rules() -> TestResult {
     let [equivocation, drop, observation, founding] = one_of_each_tag()?;
-    let se = chain_entry("equivocation item b", 2)?;
-    let bh = bh();
+    let e2 = chain_entry("equivocation item b", 2)?;
+    let (r, bh) = (receipt_body(2), bh());
     assert_eq!(
-        founding_head_fields(&founding)?,
-        Some([&[FOUNDING_TAG][..], b"g", b"c", b"si", &se[..], &bh[..]])
+        evidence_head_fields(&founding)?,
+        EvidenceHead::Founding([&[FOUNDING_TAG][..], b"g", b"c", b"si", &e2[..], &bh[..]])
     );
-    for other in [equivocation, drop, observation] {
-        assert_eq!(founding_head_fields(&other)?, None);
+    assert_eq!(
+        evidence_head_fields(&drop)?,
+        EvidenceHead::Drop([&[DROP_TAG][..], &r[..], &e2[..]])
+    );
+    assert_eq!(
+        evidence_head_fields(&observation)?,
+        EvidenceHead::Observation([&[OBSERVATION_TAG][..], &e2[..]])
+    );
+    assert_eq!(
+        evidence_head_fields(&equivocation)?,
+        EvidenceHead::Equivocation
+    );
+    for valid in [drop, observation, founding] {
+        let mut trailing = valid;
+        trailing.push(0);
+        assert_eq!(
+            evidence_head_fields(&trailing),
+            Err(EvidenceError::TrailingBytes(1))
+        );
     }
-    let mut trailing = founding;
-    trailing.push(0);
     assert_eq!(
-        founding_head_fields(&trailing),
-        Err(EvidenceError::TrailingBytes(1))
-    );
-    assert_eq!(
-        founding_head_fields(&[0x05]),
+        evidence_head_fields(&[0x05]),
         Err(EvidenceError::UnknownTag(0x05))
     );
-    assert_eq!(founding_head_fields(&[]), Err(EvidenceError::Empty));
+    assert_eq!(evidence_head_fields(&[]), Err(EvidenceError::Empty));
+    Ok(())
+}
+
+/// The head fields and the encoding of drop and observation evidence are
+/// the ones `decode` reads: `encode` round-trips through `decode`, and
+/// `head_fields` equals the borrowed read of the encoding.
+#[test]
+fn drop_and_observation_encode_with_their_head_fields() -> TestResult {
+    let [_, drop, observation, _] = one_of_each_tag()?;
+    let Evidence::Drop(decoded_drop) = Evidence::decode(&drop)? else {
+        return Err("tag 0x02 decodes as drop evidence".into());
+    };
+    assert_eq!(decoded_drop.encode()?, drop);
+    assert_eq!(
+        evidence_head_fields(&drop)?,
+        EvidenceHead::Drop(decoded_drop.head_fields())
+    );
+    let Evidence::Observation(decoded_observation) = Evidence::decode(&observation)? else {
+        return Err("tag 0x03 decodes as observation evidence".into());
+    };
+    assert_eq!(decoded_observation.encode()?, observation);
+    assert_eq!(
+        evidence_head_fields(&observation)?,
+        EvidenceHead::Observation(decoded_observation.head_fields())
+    );
     Ok(())
 }
 
