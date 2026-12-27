@@ -112,7 +112,7 @@ def compile_only(line: str) -> list[str] | None:
     None for a line that is no compile. `cargo nextest run` compiles through
     `cargo test --no-run`, so that is what stands in for it here.
     """
-    if re.match(r"\s*(maturin build|bash scripts/(check-standalone-crates|check-examples-compile)\.sh)(\s|$)", line):
+    if re.match(r"\s*(maturin build|bash scripts/(check-standalone-crates|check-examples-compile)\.sh|bindings/swift/build-xcframework\.sh)(\s|$)", line):
         return shlex.split(line, comments=True)
     if not re.match(r"\s*cargo\s", line):
         return None

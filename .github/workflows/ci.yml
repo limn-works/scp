@@ -4288,7 +4288,7 @@ jobs:
   # bridge, or the PyO3 module on macOS, fails in the merge queue rather than on the
   # pull request.
   xcframework:
-    needs: changes
+    needs: [changes, crate-snapshots]
     if: >-
       needs.changes.outputs.python == 'true' ||
       needs.changes.outputs.swift == 'true' ||
@@ -4297,6 +4297,10 @@ jobs:
     name: Bridge artifact / Swift XCFramework (macOS)
     runs-on: macos-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      # ./.github/actions/crate-snapshot downloads an artifact of another workflow.
+      actions: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # `build-xcframework.sh` runs cargo, `xcodebuild -create-xcframework` and `lipo`,
@@ -4345,6 +4349,10 @@ jobs:
           save-if: false
       - uses: ./.github/actions/cargo-fetch
         if: steps.artifact-cache.outputs.cache-hit != 'true'
+      - uses: ./.github/actions/crate-snapshot
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
+        with:
+          artifacts: ${{ needs.crate-snapshots.outputs.found }}
       - name: Build XCFramework (dev mode — macOS arm64 only)
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         run: |

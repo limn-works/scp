@@ -50,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       # Leaves runners free for the merge queue.
-      max-parallel: 9
+      max-parallel: 12
       matrix:
         include:
           - { name: rust-test-testing, group: workspace-debug, os: ubuntu-latest }
@@ -64,6 +64,7 @@ jobs:
           - { name: rust-doctest, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-clippy-examples, group: clippy-examples, os: ubuntu-latest }
           - { name: rust-clippy-packages-network, group: clippy-packages, os: ubuntu-latest }
+          - { name: rust-clippy-packages-platform, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-clippy-packages-push, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-clippy-packages-node-lib, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-test-optional-features-node-transport, group: optional-features, os: ubuntu-latest }
@@ -74,6 +75,7 @@ jobs:
           - { name: rust-test-macos-transport-backends, group: apple-transport-platform, os: macos-latest }
           - { name: rust-test-macos-transport-network, group: apple-transport-platform, os: macos-latest }
           - { name: rust-test-macos-platform, group: apple-transport-platform, os: macos-latest }
+          - { name: xcframework, group: apple-uniffi-ci-bridge, os: macos-latest }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
