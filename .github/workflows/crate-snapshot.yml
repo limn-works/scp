@@ -87,12 +87,19 @@ jobs:
           - { name: rust-doctest, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-clippy-examples, group: clippy-examples, os: ubuntu-latest }
           - { name: rust-clippy-packages-network, group: clippy-packages, os: ubuntu-latest }
+          - { name: rust-clippy-packages-node-network, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-clippy-packages-platform, group: clippy-packages, os: ubuntu-latest }
+          - { name: rust-clippy-packages-testing, group: clippy-packages, os: ubuntu-latest }
+          - { name: rust-clippy-packages-runtime-core, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-clippy-packages-blob, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-clippy-packages-cloud, group: clippy-packages, os: ubuntu-latest }
+          - { name: rust-clippy-packages-relay-cloud, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-clippy-packages-push, group: clippy-packages, os: ubuntu-latest }
+          - { name: rust-clippy-packages-storage, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-clippy-packages-node-lib, group: clippy-packages, os: ubuntu-latest }
-          - { name: rust-test-optional-features-node-transport, group: optional-features, os: ubuntu-latest }
+          - { name: rust-clippy-packages-node-lib-tests, group: clippy-packages, os: ubuntu-latest }
+          - { name: rust-test-optional-features-node-quic, group: optional-features, os: ubuntu-latest }
+          - { name: rust-test-optional-features-node-http3, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-transport-network, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-transport-push, group: optional-features, os: ubuntu-latest }
           - { name: rust-test-optional-features-node-relay, group: optional-features, os: ubuntu-latest }
@@ -112,7 +119,8 @@ jobs:
           - { name: pyo3-module, group: workspace-ci-bridge, os: ubuntu-latest }
           - { name: typescript-wasm-check, group: wasm32, os: ubuntu-latest }
           - { name: scaffold-typescript-web-check, group: wasm32, os: ubuntu-latest }
-          - { name: fail-closed-pre-rotation, group: workspace-debug, os: ubuntu-latest }
+          - { name: fail-closed-pre-rotation-node, group: workspace-debug, os: ubuntu-latest }
+          - { name: fail-closed-pre-rotation-identity, group: workspace-debug, os: ubuntu-latest }
           - { name: wasm-protocol, group: wasm32, os: ubuntu-latest }
           - { name: rust-test-napi-production-bridge, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-test-napi-production-common, group: workspace-debug, os: ubuntu-latest }
