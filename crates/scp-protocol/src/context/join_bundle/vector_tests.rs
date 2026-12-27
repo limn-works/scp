@@ -56,11 +56,11 @@ fn vector_147_founding_confirmations_match() -> TestResult {
 fn vector_147_checkpoint_leaf_matches() -> TestResult {
     let bytes = spec_bytes("checkpoint leaf (356 bytes):")?;
     let leaf = CheckpointLeaf::decode(&bytes)?;
-    assert_eq!(leaf.leaf, spec_bytes("leaf (303 bytes):")?);
+    assert_eq!(leaf.leaf.encode(), spec_bytes("leaf (303 bytes):")?);
     assert_eq!(leaf.proof.leaf_index, 0);
     assert_eq!(leaf.proof.tree_size, 2);
     assert_eq!(leaf.proof.path, [spec_digest("sibling leaf hash:")?]);
-    let leaf_hash = sha256(&[&[0x00], &leaf.leaf]);
+    let leaf_hash = sha256(&[&[0x00], leaf.leaf.encode()]);
     assert_eq!(
         sha256(&[&[0x01], &leaf_hash, &leaf.proof.path[0]]),
         spec_digest("inclusion root:")?

@@ -834,7 +834,7 @@ export function checkProposalResponse(raw: string): string {
  * reference bridges. `enc` is the RFC 9180 HPKE encapsulated key, a 65-byte
  * uncompressed DHKEM(P-256) point (spec 05 §5.12.3.1), and
  * `ciphertext` is the HPKE ciphertext (`ct = ciphertext || tag`) of the
- * serialized, signed `InvitationBundle` carrying the authoritative genesis
+ * serialized, signed `ActorInvitationBundle` carrying the authoritative genesis
  * params + MLS Welcome. Both are opaque bytes — the joiner does not interpret
  * them; the native core opens the bundle and authenticates it.
  *

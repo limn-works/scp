@@ -2,15 +2,20 @@
 //! (`05-contexts.md` §5.12.3.1, §5.16.6).
 //!
 //! The bundles are built from Vector 101's genesis record and `c`, the
-//! Vector 111 baseline frame of Vector 122 and Vector 118's direct address
-//! record; the Add entry, the join-key seal, the founding confirmations and
-//! the checkpoint values are codec inputs only, since no check here reads
-//! a signature or a proof.
+//! Vector 111 baseline frame of Vector 122 at `p_add` 2, Vector 118's direct
+//! address record and Vector 124's leaf. A bundle at `p_add` 5 carries that
+//! baseline's fields in an unsigned frame at position 5, and an authors-group
+//! bundle carries Vector 101's record rebuilt over `c` with `mode`
+//! `Broadcast`. The Add entry, the join-key seal, the founding confirmations,
+//! the checkpoint and the proofs are codec inputs only, since no check here
+//! reads a signature or a proof.
 
 use scp_did::Identifier;
 
 use super::*;
+use crate::context::baseline::{BaselineBody, BaselineBodyConfig, BaselineFrame};
 use crate::context::chain::{ChainEntry, ChainEntryFields};
+use crate::context::genesis::{UnsignedGenesis, UnsignedGenesisFields};
 use crate::context::metadata::OperationalMetadata;
 use crate::context::metadata::tests::vector_111_structural;
 use crate::context::params::VECTOR_111_C;
@@ -76,21 +81,38 @@ fn confirmation(n: u8) -> FoundingConfirmation {
     }
 }
 
-/// A leaf of `n` repeated 30 times at `leaf_index` in a six-leaf tree, with
-/// a three-hash path.
-fn leaf(n: u8, leaf_index: u64) -> CheckpointLeaf {
-    CheckpointLeaf {
-        leaf: vec![n; 30],
+/// Vector 124's leaf, 303 bytes, as Vector 147 prints it.
+fn vector_124_leaf() -> TestResult<Vec<u8>> {
+    spec_bytes("leaf (303 bytes):")
+}
+
+/// Vector 124's leaf at `leaf_index` in a six-leaf tree, with a three-hash
+/// path whose first hash is `[n; 32]`.
+fn leaf(n: u8, leaf_index: u64) -> TestResult<CheckpointLeaf> {
+    Ok(CheckpointLeaf {
+        leaf: ReceivedLeaf::decode(&vector_124_leaf()?)?,
         proof: InclusionPath {
             leaf_index,
             tree_size: 6,
             path: vec![[n; 32], fixture("path 1"), fixture("path 2")],
         },
-    }
+    })
 }
 
-/// A bundle with `p_add` 5, two confirmations given in descending order, a
-/// 40-byte checkpoint, three leaves and no `read_bans`.
+/// The Vector 122 baseline's fields in an unsigned frame at `p_add` 5.
+fn baseline_at_p_add_5() -> TestResult<Vec<u8>> {
+    let genesis_hash = vector_101_genesis_hash()?;
+    let frame = ReceivedBaselineFrame::decode(genesis_hash, &baseline_frame()?)?;
+    let body = BaselineBody::new(BaselineBodyConfig {
+        p_add: 5,
+        entry_digest: fixture("entry digest 5"),
+        fields: frame.body().fields().clone(),
+    })?;
+    Ok(BaselineFrame::new(genesis_hash, body).encode())
+}
+
+/// A bundle with `p_add` 2, so no founding confirmations, a 40-byte
+/// checkpoint, three leaves and no `read_bans`.
 fn config() -> TestResult<InvitationBundleConfig> {
     let genesis = GenesisRecord::decode(&genesis_bytes()?, c()?)?;
     Ok(InvitationBundleConfig {
@@ -102,15 +124,61 @@ fn config() -> TestResult<InvitationBundleConfig> {
         add_entry: add_entry(5, b"add item 5")?,
         baseline: baseline_frame()?,
         join_key_seal: vec![0x5a; JOIN_KEY_GRANT_LEN],
-        founding_confirmations: FoundingConfirmations::new(vec![confirmation(2), confirmation(1)])?,
+        founding_confirmations: FoundingConfirmations::default(),
         checkpoint: vec![0xc0; 40],
-        checkpoint_leaves: vec![leaf(3, 3), leaf(4, 4), leaf(5, 5)],
+        checkpoint_leaves: vec![leaf(3, 3)?, leaf(4, 4)?, leaf(5, 5)?],
         checkpoint_read_bans: Vec::new(),
         metadata_snapshot: MetadataSnapshot {
             structural: vector_111_structural()?,
             operational: OperationalMetadata::default(),
         },
     })
+}
+
+/// `config()` at `p_add` 5, with two confirmations given in descending
+/// order.
+fn founding_config() -> TestResult<InvitationBundleConfig> {
+    let mut config = config()?;
+    config.baseline = baseline_at_p_add_5()?;
+    config.founding_confirmations =
+        FoundingConfirmations::new(vec![confirmation(2), confirmation(1)])?;
+    Ok(config)
+}
+
+/// `config()` in a broadcast context: Vector 101's record rebuilt over `c`
+/// with `mode` `Broadcast`, whose built-in roles keep the operators' roles
+/// (§5.5.1), signed as Vector 101 is, since no check here reads a
+/// signature.
+fn broadcast_config() -> TestResult<InvitationBundleConfig> {
+    let text = VECTOR_111_C.replace(r#""mode":"Encrypted""#, r#""mode":"Broadcast""#);
+    assert_ne!(text, VECTOR_111_C);
+    let params = GenesisParams::from_wire(text.into_bytes())?;
+    assert_eq!(params.params().mode, ContextMode::Broadcast);
+    let genesis = GenesisRecord::decode(&genesis_bytes()?, c()?)?;
+    let record = UnsignedGenesis::new(UnsignedGenesisFields {
+        operator_set: *genesis.operator_set(),
+        params: params.clone(),
+        operators: genesis.operators().to_vec(),
+        creator: genesis.creator(),
+        pair_digest: genesis.pair_digest(),
+        predecessor: genesis.predecessor().copied(),
+        created_at_secs: genesis.created_at_secs(),
+        nonce: genesis.nonce(),
+    })?
+    .into_record(genesis.signatures().to_vec(), genesis.consent().copied())?;
+    let mut config = config()?;
+    config.context_id = context_id(&record.genesis_hash());
+    config.genesis_record = record.encode().to_vec();
+    config.context_params = params;
+    config.metadata_snapshot.structural.mode = ContextMode::Broadcast;
+    Ok(config)
+}
+
+/// Three identifiers, ascending.
+fn bans() -> Vec<Identifier> {
+    [1u8, 2, 3]
+        .map(|n| Identifier::from_bytes([n; 32]))
+        .to_vec()
 }
 
 /// `config` decodes from its encoding to itself, and its decoding encodes
@@ -163,17 +231,118 @@ fn bundle_round_trips_with_snapshot() -> TestResult {
 fn bundle_round_trips_without_snapshot_leaves_from_zero() -> TestResult {
     let mut config = config()?;
     config.checkpoint = Vec::new();
-    config.checkpoint_leaves = (0u8..4).map(|n| leaf(n, u64::from(n))).collect();
+    config.checkpoint_leaves = (0u8..4)
+        .map(|n| leaf(n, u64::from(n)))
+        .collect::<TestResult<_>>()?;
+    assert_round_trips(config)
+}
+
+#[test]
+fn bundle_round_trips_with_founding_confirmations() -> TestResult {
+    let config = founding_config()?;
+    let bundle = InvitationBundle::new(config.clone())?;
+    assert_eq!(
+        bundle.founding_confirmations().as_slice(),
+        [confirmation(1), confirmation(2)]
+    );
     assert_round_trips(config)
 }
 
 #[test]
 fn authors_group_bundle_round_trips_with_read_bans() -> TestResult {
-    let mut config = config()?;
-    config.checkpoint_read_bans = [1u8, 2, 3]
-        .map(|n| Identifier::from_bytes([n; 32]))
-        .to_vec();
+    let mut config = broadcast_config()?;
+    config.checkpoint_read_bans = bans();
     assert_round_trips(config)
+}
+
+/// Every bundle `new` accepts, a leaf with a 255-hash proof included, reads
+/// back from its bytes to itself: the reader refuses no value `new` accepts.
+#[test]
+fn reader_accepts_every_bundle_new_accepts() -> TestResult {
+    let mut longest = config()?;
+    longest.checkpoint_leaves[0].proof.path = vec![[7; 32]; 255];
+    let mut bans_config = broadcast_config()?;
+    bans_config.checkpoint_read_bans = bans();
+    let mut no_snapshot = config()?;
+    no_snapshot.checkpoint = Vec::new();
+    for config in [
+        config()?,
+        founding_config()?,
+        broadcast_config()?,
+        bans_config,
+        longest,
+        no_snapshot,
+    ] {
+        assert_round_trips(config)?;
+    }
+    Ok(())
+}
+
+/// §5.12.3.1 has `founding_confirmations` `BE32(0)` when `p_add` is 2 or
+/// less. `new` refuses confirmations at Vector 122's `p_add` 2, and so does
+/// the reader, over a `p_add` 5 bundle's bytes with its baseline swapped for
+/// Vector 122's.
+#[test]
+fn founding_confirmations_rejected_at_p_add_2() -> TestResult {
+    let mut config = founding_config()?;
+    config.baseline = baseline_frame()?;
+    assert_eq!(
+        InvitationBundle::new(config),
+        Err(JoinBundleError::FoundingNotExpected { count: 2, p_add: 2 })
+    );
+    let bytes = InvitationBundle::new(founding_config()?)?.to_wire_bytes()?;
+    let mut map = top_map(&bytes)?;
+    let baseline = map
+        .iter_mut()
+        .find(|(key, _)| key.as_str() == Some("baseline"))
+        .ok_or("no baseline")?;
+    baseline.1 = rmpv::Value::Binary(baseline_frame()?);
+    assert_eq!(
+        InvitationBundle::from_wire_bytes(&encoded(map)?),
+        Err(JoinBundleError::FoundingNotExpected { count: 2, p_add: 2 })
+    );
+    Ok(())
+}
+
+/// §5.12.3.1 has `checkpoint_read_bans` empty outside a broadcast authors
+/// group, and a `read_bans` set comes with the snapshot that holds its root:
+/// `new` refuses bans in an encrypted context and in a broadcast bundle with
+/// no checkpoint, and the reader refuses an encrypted bundle's bytes with
+/// bans written in.
+#[test]
+fn read_bans_rejected_outside_an_authors_group_checkpoint() -> TestResult {
+    let mut encrypted = config()?;
+    encrypted.checkpoint_read_bans = bans();
+    assert_eq!(
+        InvitationBundle::new(encrypted),
+        Err(JoinBundleError::ReadBansNotExpected { count: 3 })
+    );
+    let mut no_checkpoint = broadcast_config()?;
+    no_checkpoint.checkpoint = Vec::new();
+    no_checkpoint.checkpoint_read_bans = bans();
+    assert_eq!(
+        InvitationBundle::new(no_checkpoint),
+        Err(JoinBundleError::ReadBansNotExpected { count: 3 })
+    );
+    let bytes = InvitationBundle::new(config()?)?.to_wire_bytes()?;
+    let mut map = top_map(&bytes)?;
+    let slot = map
+        .iter_mut()
+        .find(|(key, _)| key.as_str() == Some("checkpoint_read_bans"))
+        .ok_or("no checkpoint_read_bans")?;
+    let texts = bans()
+        .into_iter()
+        .map(|ban| {
+            let bytes = rmp_serde::to_vec_named(&IdentifierText(ban))?;
+            Ok(rmpv::decode::read_value(&mut &bytes[..])?)
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+    slot.1 = rmpv::Value::Array(texts);
+    assert_eq!(
+        InvitationBundle::from_wire_bytes(&encoded(map)?),
+        Err(JoinBundleError::ReadBansNotExpected { count: 3 })
+    );
+    Ok(())
 }
 
 /// §5.16.6 names the bundle's parts in an order that is a subsequence of
@@ -264,7 +433,7 @@ fn founding_confirmations_rejected_truncated_and_trailing() {
 #[test]
 fn read_bans_rejected_unsorted() -> TestResult {
     for bans in [[2u8, 1], [1, 1]] {
-        let mut config = config()?;
+        let mut config = broadcast_config()?;
         config.checkpoint_read_bans = bans.map(|n| Identifier::from_bytes([n; 32])).to_vec();
         assert_eq!(
             InvitationBundle::new(config),
@@ -296,23 +465,41 @@ fn invitation_bundle_has_spec_field_order() -> TestResult {
         .and_then(|leaves| leaves.first())
         .and_then(rmpv::Value::as_slice)
         .ok_or("checkpoint_leaves holds no bin")?;
-    assert_eq!(CheckpointLeaf::decode(first)?, leaf(3, 3));
+    assert_eq!(CheckpointLeaf::decode(first)?, leaf(3, 3)?);
     Ok(())
 }
 
 #[test]
 fn checkpoint_leaf_round_trips() -> TestResult {
-    let leaf = leaf(7, 2);
+    let leaf = leaf(7, 2)?;
     let bytes = leaf.encode()?;
-    assert_eq!(bytes.len(), 4 + 30 + 8 + 8 + 1 + 3 * 32);
-    assert_eq!(&bytes[..4], &30u32.to_be_bytes());
+    assert_eq!(bytes.len(), 4 + 303 + 8 + 8 + 1 + 3 * 32);
+    assert_eq!(&bytes[..4], &303u32.to_be_bytes());
+    assert_eq!(&bytes[4..307], vector_124_leaf()?);
     assert_eq!(CheckpointLeaf::decode(&bytes)?, leaf);
+    Ok(())
+}
+
+/// The reader runs the §9.5.2 leaf codec on each leaf: 30 bytes of 7, a
+/// `MessagePack` integer and no `Event` array, are refused as malformed.
+#[test]
+fn checkpoint_leaf_runs_leaf_codec() -> TestResult {
+    let mut bytes = 30u32.to_be_bytes().to_vec();
+    bytes.extend_from_slice(&[7; 30]);
+    leaf(7, 2)?
+        .proof
+        .write(&mut bytes)
+        .map_err(|_| "a three-hash path writes")?;
+    assert_eq!(
+        CheckpointLeaf::decode(&bytes),
+        Err(JoinBundleError::Leaf(LeafError::Malformed))
+    );
     Ok(())
 }
 
 #[test]
 fn checkpoint_leaf_rejects_short_proof() -> TestResult {
-    let mut bytes = leaf(7, 2).encode()?;
+    let mut bytes = leaf(7, 2)?.encode()?;
     bytes.truncate(bytes.len() - 32);
     assert_eq!(
         CheckpointLeaf::decode(&bytes),
@@ -323,7 +510,7 @@ fn checkpoint_leaf_rejects_short_proof() -> TestResult {
 
 #[test]
 fn checkpoint_leaf_rejects_trailing_bytes() -> TestResult {
-    let mut bytes = leaf(7, 2).encode()?;
+    let mut bytes = leaf(7, 2)?.encode()?;
     bytes.push(0);
     assert_eq!(
         CheckpointLeaf::decode(&bytes),
@@ -332,11 +519,20 @@ fn checkpoint_leaf_rejects_trailing_bytes() -> TestResult {
     Ok(())
 }
 
+/// A 256-hash proof is neither written nor accepted by `new`, which runs
+/// the writer's own check.
 #[test]
-fn checkpoint_leaf_with_256_hashes_is_not_written() {
-    let mut leaf = leaf(7, 2);
+fn checkpoint_leaf_with_256_hashes_is_not_written() -> TestResult {
+    let mut leaf = leaf(7, 2)?;
     leaf.proof.path = vec![[0; 32]; 256];
     assert_eq!(leaf.encode(), Err(JoinBundleError::LeafTooLong));
+    let mut config = config()?;
+    config.checkpoint_leaves[1] = leaf;
+    assert_eq!(
+        InvitationBundle::new(config),
+        Err(JoinBundleError::LeafTooLong)
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -405,13 +601,17 @@ fn add_entry_round_trips_and_refuses_trailing_bytes() -> TestResult {
 }
 
 /// A chain entry the bundle carries runs the chain codec, here its
-/// position-0 founding check.
+/// position-0 founding check. `ChainEntry::new` refuses a position-0 header
+/// whose item is not the genesis record, so the bytes are a position-1
+/// entry whose `BE64(position)`, bytes 32 to 40, is overwritten with 0.
 #[test]
 fn add_entry_runs_chain_entry_codec() -> TestResult {
-    assert!(matches!(
-        AddEntry::decode(&add_entry(0, b"item")?),
+    let mut bytes = add_entry(1, b"item")?;
+    bytes[32..40].copy_from_slice(&0u64.to_be_bytes());
+    assert_eq!(
+        AddEntry::decode(&bytes),
         Err(JoinBundleError::AddEntry(ChainError::FoundingEntry))
-    ));
+    );
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-//! Runtime assembly + delivery glue for the signed §5.12.3 `InvitationBundle`
+//! Runtime assembly + delivery glue for the signed §5.12.3 `ActorInvitationBundle`
 //! flow (ADR-049 Phase 2J, FFI-02 Option A).
 //!
 //! The pure protocol layer

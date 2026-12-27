@@ -3153,7 +3153,7 @@ pub struct ReservedKeyPackage {
 /// [`SealedInvitation`](scp_core::context::invitation_helpers::SealedInvitation):
 /// `enc` is the RFC 9180 DHKEM(P-256) encapsulated key (65 bytes) and `ciphertext` is
 /// the HPKE ciphertext (`ct = ciphertext || tag`) of the serialized, signed
-/// `InvitationBundle`. Both are opaque bytes — the joiner does not interpret
+/// `ActorInvitationBundle`. Both are opaque bytes — the joiner does not interpret
 /// them; the runtime opens the bundle and authenticates it.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct SealedInvitation {
@@ -11653,7 +11653,7 @@ impl Scp {
                 // longer supplies loose `params` / `welcome_bytes`: the
                 // authoritative context id, creator DID, and the encrypted genesis
                 // params + MLS Welcome all travel INSIDE the signed, sealed
-                // `InvitationBundle` (`enc` / `ciphertext`), which the runtime opens
+                // `ActorInvitationBundle` (`enc` / `ciphertext`), which the runtime opens
                 // and authenticates. `context_id` / `creator_did` here are UNTRUSTED
                 // binding hints used only to rebuild the HPKE `info`/`aad`; a
                 // successful AEAD open PROVES the sealer used identical values and

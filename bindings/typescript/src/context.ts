@@ -406,7 +406,7 @@ export interface InvitationEvaluationResult {
 // ---------------------------------------------------------------------------
 
 /** Structural metadata fields -- always visible before joining. */
-export interface StructuralMetadata {
+export interface ActorStructuralMetadata {
   template_id: string | null;
   ceiling: string[];
   ceiling_policy: string;
@@ -437,7 +437,7 @@ export interface MetadataRecord {
   sequence: number;
   signer_did: string;
   timestamp: number;
-  structural: StructuralMetadata;
+  structural: ActorStructuralMetadata;
   operational: OperationalMetadata;
   signature: number[];
 }

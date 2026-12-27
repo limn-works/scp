@@ -1553,7 +1553,7 @@ pub struct PerContextState {
     pub routing: ContextRouting,
 
     /// The relay endpoints that host this context (§5.12.3.1
-    /// `InvitationBundle.relay_urls`, "Relay endpoints where the context is
+    /// `ActorInvitationBundle.relay_urls`, "Relay endpoints where the context is
     /// hosted"). Set once per instance: the creator's relays at create, the
     /// invitation bundle's `relay_urls` at Welcome join, and the persisted set
     /// at import and restore (PUSH-025). Every write passes the set through

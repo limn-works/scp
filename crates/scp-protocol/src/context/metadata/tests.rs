@@ -212,9 +212,7 @@ fn structural_metadata_field_order() -> TestResult {
 fn structural_metadata_round_trips_with_operator_fields() -> TestResult {
     let [a, b, c] = [1u8, 2, 3].map(|n| Identifier::from_bytes([n; 32]));
     let mut value = vector_111_structural()?;
-    value.genesis_operators = vec![a, b, c];
-    value.operator_threshold = 2;
-    value.leaf_operator = b;
+    value.genesis_operator_set = OperatorSet::new(2, &[a, b, c], b)?;
     value.current_operator_set = OperatorSet::new(1, &[a, c], c)?;
     let bytes = rmp_serde::to_vec_named(&value)?;
     let decoded: StructuralMetadata = rmp_serde::from_slice(&bytes)?;
@@ -223,14 +221,80 @@ fn structural_metadata_round_trips_with_operator_fields() -> TestResult {
     Ok(())
 }
 
-/// The reader refuses a genesis triple that is no operator set: a leaf
-/// operator the operators do not list.
+/// One edit of the encoded metadata: the key path it replaces and the value.
+type OperatorEdit = (&'static [&'static str], rmpv::Value);
+
+/// `value` in `map` at `path`, replaced by `with`.
+fn replace_at(map: &mut rmpv::Value, path: &[&str], with: rmpv::Value) -> TestResult {
+    let (first, rest) = path.split_first().ok_or("empty path")?;
+    let rmpv::Value::Map(entries) = map else {
+        return Err("not a map".into());
+    };
+    let slot = entries
+        .iter_mut()
+        .find(|(key, _)| key.as_str() == Some(first))
+        .ok_or("no such key")?;
+    if rest.is_empty() {
+        slot.1 = with;
+        Ok(())
+    } else {
+        replace_at(&mut slot.1, rest, with)
+    }
+}
+
+/// An identifier's text form as the encoding writes it.
+fn text_value(identifier: Identifier) -> TestResult<rmpv::Value> {
+    let bytes = rmp_serde::to_vec_named(&IdentifierText(identifier))?;
+    Ok(rmpv::decode::read_value(&mut &bytes[..])?)
+}
+
+/// The reader refuses operator fields that are no operator set (§5.12.3.1,
+/// §5.16.4), on both halves: the genesis triple and `current_operator_set`.
+/// Each edit changes only operator fields of Vector 111's encoding, whose
+/// genesis and current sets are the member and admin operators, ascending,
+/// threshold 2, the admin the leaf operator; the unedited bytes decode.
 #[test]
-fn structural_metadata_rejects_unlisted_leaf_operator() -> TestResult {
-    let mut value = vector_111_structural()?;
-    value.leaf_operator = Identifier::from_bytes([0xee; 32]);
+fn structural_metadata_rejects_each_operator_set_rule() -> TestResult {
+    let value = vector_111_structural()?;
     let bytes = rmp_serde::to_vec_named(&value)?;
-    assert!(rmp_serde::from_slice::<StructuralMetadata>(&bytes).is_err());
+    assert_eq!(rmp_serde::from_slice::<StructuralMetadata>(&bytes)?, value);
+    let [member, admin] = <[Identifier; 2]>::try_from(value.genesis_operators())
+        .map_err(|_| "Vector 111 has two operators")?;
+    assert!(member.as_bytes() < admin.as_bytes());
+    let (m, a) = (text_value(member)?, text_value(admin)?);
+    let other = text_value(Identifier::from_bytes([0xee; 32]))?;
+    let list =
+        |items: &[&rmpv::Value]| rmpv::Value::Array(items.iter().map(|v| (*v).clone()).collect());
+    let edits: Vec<OperatorEdit> = vec![
+        (&["leaf_operator"], other.clone()),
+        (&["genesis_operators"], list(&[&a, &m])),
+        (&["genesis_operators"], list(&[&m, &m])),
+        (&["genesis_operators"], list(&[])),
+        (&["operator_threshold"], rmpv::Value::from(0u32)),
+        (&["operator_threshold"], rmpv::Value::from(3u32)),
+        (&["current_operator_set", "leaf_operator"], other),
+        (&["current_operator_set", "operators"], list(&[&a, &m])),
+        (&["current_operator_set", "operators"], list(&[&m, &m])),
+        (&["current_operator_set", "operators"], list(&[])),
+        (
+            &["current_operator_set", "operator_threshold"],
+            rmpv::Value::from(0u32),
+        ),
+        (
+            &["current_operator_set", "operator_threshold"],
+            rmpv::Value::from(3u32),
+        ),
+    ];
+    for (path, with) in edits {
+        let mut map = rmpv::decode::read_value(&mut &bytes[..])?;
+        replace_at(&mut map, path, with)?;
+        let mut edited = Vec::new();
+        rmpv::encode::write_value(&mut edited, &map)?;
+        assert!(
+            rmp_serde::from_slice::<StructuralMetadata>(&edited).is_err(),
+            "{path:?}"
+        );
+    }
     Ok(())
 }
 
@@ -252,11 +316,15 @@ fn derive_reads_current_set_from_baseline_and_genesis_set_from_record() -> TestR
         genesis: &genesis,
         baseline: &moved,
     })?;
-    assert_eq!(derived.current_operator_set, current);
+    assert_eq!(*derived.current_operator_set(), current);
     let genesis_set = genesis.operator_set();
-    assert_eq!(derived.genesis_operators, genesis_set.operators());
-    assert_eq!(derived.operator_threshold, genesis_set.operator_threshold());
-    assert_eq!(derived.leaf_operator, genesis_set.leaf_operator());
+    assert_eq!(derived.genesis_operator_set(), genesis_set);
+    assert_eq!(derived.genesis_operators(), genesis_set.operators());
+    assert_eq!(
+        derived.operator_threshold(),
+        genesis_set.operator_threshold()
+    );
+    assert_eq!(derived.leaf_operator(), genesis_set.leaf_operator());
     Ok(())
 }
 
@@ -313,36 +381,39 @@ fn derive_reads_governed_values_from_baseline() -> TestResult {
     Ok(())
 }
 
-/// A ceiling field that is no array, or whose entry names no capability,
-/// is refused.
+/// A ceiling field that is no array of strings is refused by its parse
+/// position; an entry that is no well-formed ceiling entry's colon form is
+/// refused by its index: a string with a space, which `Capability::new`
+/// reads as a custom capability that the §5.3.1.1 grammar refuses, and a
+/// custom with no colon.
 #[test]
 fn derive_refuses_unparsable_baseline_ceiling() -> TestResult {
     let baseline = vector_111_baseline()?;
     let genesis = vector_101_genesis(&baseline)?;
-    for (ceiling, refused) in [
-        (&b"{}"[..], "an object"),
-        (
-            &br#"["messages:read","no such capability"]"#[..],
-            "an unknown name",
-        ),
-    ] {
-        let body = rebuilt(&baseline, |fields| {
-            fields.capability_ceiling = ceiling.to_vec();
-            Ok(())
-        })?;
-        let result = StructuralMetadata::derive(StructuralSources {
-            genesis: &genesis,
-            baseline: &body,
-        });
-        assert!(
-            matches!(
-                result,
-                Err(StructuralMetadataError::CapabilityCeiling { .. }
-                    | StructuralMetadataError::CapabilityName { index: 1 })
-            ),
-            "{refused}: {result:?}"
-        );
-    }
+    let derive =
+        |ceiling: &[u8]| -> TestResult<Result<StructuralMetadata, StructuralMetadataError>> {
+            let body = rebuilt(&baseline, |fields| {
+                fields.capability_ceiling = ceiling.to_vec();
+                Ok(())
+            })?;
+            Ok(StructuralMetadata::derive(StructuralSources {
+                genesis: &genesis,
+                baseline: &body,
+            }))
+        };
+    assert!(matches!(
+        derive(b"{}")?,
+        Err(StructuralMetadataError::CapabilityCeiling { line: 1, .. })
+    ));
+    assert_eq!(
+        derive(br#"["messages:read","no such capability"]"#)?,
+        Err(StructuralMetadataError::CapabilityName { index: 1 })
+    );
+    assert_eq!(
+        derive(br#"["payments"]"#)?,
+        Err(StructuralMetadataError::CapabilityName { index: 0 })
+    );
+    assert!(derive(br#"["messages:read","payments:read"]"#)?.is_ok());
     Ok(())
 }
 

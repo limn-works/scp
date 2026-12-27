@@ -378,7 +378,7 @@ suite.describe("reserve → invite → join handshake", () => {
         expect(outcome.bundle.enc).toBeInstanceOf(Uint8Array);
         expect(outcome.bundle.enc.length).toBe(65);
         expect(outcome.bundle.enc[0]).toBe(0x04);
-        // Non-empty HPKE ciphertext of the signed InvitationBundle.
+        // Non-empty HPKE ciphertext of the signed ActorInvitationBundle.
         expect(outcome.bundle.ciphertext).toBeInstanceOf(Uint8Array);
         expect(outcome.bundle.ciphertext.length).toBeGreaterThan(0);
         expect(typeof outcome.delivered).toBe("boolean");

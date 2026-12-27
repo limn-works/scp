@@ -21,7 +21,7 @@ use super::params::{
     CeilingPolicy, ContextMode, MemoryScope, MetadataVisibilityPolicy, PromotionPolicy,
     PublicGovernanceModel, TemplateId,
 };
-use super::roles::{Capability, RoleDefinition};
+use super::roles::{Capability, RoleDefinition, read_ceiling};
 use crate::economy::EconomicPolicy;
 use crate::trust::consequence::ConsequenceRule;
 
@@ -204,9 +204,12 @@ pub struct ActorMetadataSnapshot {
 ///
 /// Its `MessagePack` form is a map of the fields in this order (§17.5), each
 /// `Identifier` its text form and `current_operator_set` the map
-/// `{operator_threshold, operators, leaf_operator}`. The reader refuses a
-/// genesis or current operator set that breaks a rule of
-/// [`OperatorSet::new`].
+/// `{operator_threshold, operators, leaf_operator}`. The genesis operators,
+/// threshold and leaf operator, and the current set, are held as
+/// [`OperatorSet`]s, which only [`OperatorSet::new`] and its readers build,
+/// so no value breaks a rule the reader enforces on them; the reader refuses
+/// bytes whose operator fields break one. Only [`Self::derive`] and the
+/// reader build a value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "StructuralMetadataWire", into = "StructuralMetadataWire")]
 pub struct StructuralMetadata {
@@ -234,15 +237,11 @@ pub struct StructuralMetadata {
     pub metadata_visibility: MetadataVisibilityPolicy,
     /// The baseline's `economic_policy` (§19.3), `None` for `null`.
     pub economic_policy: Option<EconomicPolicy>,
-    /// The genesis record's operators, in its order: ascending byte order
-    /// of identifiers.
-    pub genesis_operators: Vec<Identifier>,
-    /// The genesis record's `operator_threshold`.
-    pub operator_threshold: u32,
-    /// The genesis record's `leaf_operator`.
-    pub leaf_operator: Identifier,
+    /// The genesis record's operator set, written as the three fields
+    /// `genesis_operators`, `operator_threshold` and `leaf_operator`.
+    genesis_operator_set: OperatorSet,
     /// The baseline's `operator_set`.
-    pub current_operator_set: OperatorSet,
+    current_operator_set: OperatorSet,
     /// `c`'s `consequence_rules` (§7.3.7), fixed at genesis.
     pub consequence_rules: Vec<ConsequenceRule>,
     /// `c`'s `allow_automatic_access_revocation` (§7.3.7), fixed at genesis.
@@ -302,6 +301,37 @@ pub enum StructuralMetadataError {
 }
 
 impl StructuralMetadata {
+    /// The genesis record's operator set.
+    #[must_use]
+    pub const fn genesis_operator_set(&self) -> &OperatorSet {
+        &self.genesis_operator_set
+    }
+
+    /// `genesis_operators`: the genesis record's operators, in its order,
+    /// ascending byte order of identifiers.
+    #[must_use]
+    pub fn genesis_operators(&self) -> &[Identifier] {
+        self.genesis_operator_set.operators()
+    }
+
+    /// `operator_threshold`: the genesis record's threshold.
+    #[must_use]
+    pub const fn operator_threshold(&self) -> u32 {
+        self.genesis_operator_set.operator_threshold()
+    }
+
+    /// `leaf_operator`: the genesis record's leaf operator.
+    #[must_use]
+    pub const fn leaf_operator(&self) -> Identifier {
+        self.genesis_operator_set.leaf_operator()
+    }
+
+    /// `current_operator_set`: the baseline's operator set.
+    #[must_use]
+    pub const fn current_operator_set(&self) -> &OperatorSet {
+        &self.current_operator_set
+    }
+
     /// Computes every field from the records `sources` names
     /// (`05-contexts.md` §5.12.3.1 step 2): each field fixed at genesis from
     /// `c`, each governed field from the baseline field its §5.12.3.5 row
@@ -333,7 +363,6 @@ impl StructuralMetadata {
                     column: error.column(),
                 }
             })?;
-        let genesis_set = sources.genesis.operator_set();
         Ok(Self {
             template_id: c.template_id,
             ceiling: ceiling_of(&fields.capability_ceiling)?,
@@ -346,9 +375,7 @@ impl StructuralMetadata {
             mode: c.mode,
             metadata_visibility: c.metadata_visibility.clone(),
             economic_policy,
-            genesis_operators: genesis_set.operators().to_vec(),
-            operator_threshold: genesis_set.operator_threshold(),
-            leaf_operator: genesis_set.leaf_operator(),
+            genesis_operator_set: *sources.genesis.operator_set(),
             current_operator_set: fields.operator_set,
             consequence_rules: c.consequence_rules.clone(),
             allow_automatic_access_revocation: c.allow_automatic_access_revocation,
@@ -357,7 +384,7 @@ impl StructuralMetadata {
 }
 
 /// The capabilities of a `capability_ceiling` field, in its order: a JSON
-/// array whose every entry is a capability's colon form (§5.13.3 rule 4).
+/// array of strings that [`read_ceiling`] reads (§5.12.3.5 rule 4).
 fn ceiling_of(bytes: &[u8]) -> Result<Vec<Capability>, StructuralMetadataError> {
     let names: Vec<String> = serde_json::from_slice(bytes).map_err(|error| {
         StructuralMetadataError::CapabilityCeiling {
@@ -365,15 +392,8 @@ fn ceiling_of(bytes: &[u8]) -> Result<Vec<Capability>, StructuralMetadataError> 
             column: error.column(),
         }
     })?;
-    names
-        .iter()
-        .enumerate()
-        .map(|(index, name)| {
-            Capability::new(name)
-                .filter(|capability| capability.name() == name.as_str())
-                .ok_or(StructuralMetadataError::CapabilityName { index })
-        })
-        .collect()
+    read_ceiling(names.iter().map(String::as_str))
+        .map_err(|index| StructuralMetadataError::CapabilityName { index })
 }
 
 /// An [`Identifier`] in its text form (`03-identity.md` §3.1).
@@ -456,12 +476,14 @@ impl From<StructuralMetadata> for StructuralMetadataWire {
             metadata_visibility: value.metadata_visibility,
             economic_policy: value.economic_policy,
             genesis_operators: value
-                .genesis_operators
-                .into_iter()
+                .genesis_operator_set
+                .operators()
+                .iter()
+                .copied()
                 .map(IdentifierText)
                 .collect(),
-            operator_threshold: value.operator_threshold,
-            leaf_operator: IdentifierText(value.leaf_operator),
+            operator_threshold: value.genesis_operator_set.operator_threshold(),
+            leaf_operator: IdentifierText(value.genesis_operator_set.leaf_operator()),
             current_operator_set: OperatorSetWire::from(value.current_operator_set),
             consequence_rules: value.consequence_rules,
             allow_automatic_access_revocation: value.allow_automatic_access_revocation,
@@ -496,9 +518,7 @@ impl TryFrom<StructuralMetadataWire> for StructuralMetadata {
             mode: wire.mode,
             metadata_visibility: wire.metadata_visibility,
             economic_policy: wire.economic_policy,
-            genesis_operators: genesis_set.operators().to_vec(),
-            operator_threshold: genesis_set.operator_threshold(),
-            leaf_operator: genesis_set.leaf_operator(),
+            genesis_operator_set: genesis_set,
             current_operator_set: OperatorSet::try_from(wire.current_operator_set)?,
             consequence_rules: wire.consequence_rules,
             allow_automatic_access_revocation: wire.allow_automatic_access_revocation,

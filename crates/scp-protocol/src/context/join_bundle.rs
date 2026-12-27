@@ -13,15 +13,20 @@
 //! proof                  = BE64(leaf_index) ‖ BE64(tree_size) ‖ BE8(m) ‖ m × hash (32)
 //! ```
 //!
-//! Its reader runs every field's codec and the bundle's own wire checks
-//! (§5.12.3.1 "Wire checks"): `context_id` and `creator_did` name the
-//! carried genesis record's context and creator, the founding confirmations
-//! and `checkpoint_read_bans` ascend with no repeat, and the Add's item
-//! length passes `MAX_ITEM_BYTES` before any byte of the item is read. The
-//! checks of §5.16.6, "Checks before joining", read state, and the joiner
-//! runs them on what this type holds (RCTX-035).
+//! Its reader runs the codec of every field but `checkpoint`, each leaf of
+//! `checkpoint_leaves` through the `09-security-model.md` §9.5.2 leaf codec,
+//! and the bundle's own wire checks (§5.12.3.1 "Wire checks"): `context_id`
+//! and `creator_did` name the carried genesis record's context and creator,
+//! the founding confirmations and `checkpoint_read_bans` ascend with no
+//! repeat, a field the spec's field comments say is empty is empty, and the
+//! Add's item length passes `MAX_ITEM_BYTES` before any byte of the item is
+//! read. `checkpoint` passes unparsed until the `ContextStateSnapshot` codec
+//! reaches this crate (SCP-337). The checks of §5.16.6, "Checks before
+//! joining", read state, and the joiner runs them on what this type holds
+//! (RCTX-035).
 
 use scp_did::Identifier;
+use scp_event_log::leaf::{LeafError, ReceivedLeaf};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -33,7 +38,7 @@ use super::head_route::{FOUNDING_CONFIRMATION_LEN, FoundingConfirmation};
 use super::inclusion_path::{InclusionPath, InclusionPathError};
 use super::join_key::JOIN_KEY_GRANT_LEN;
 use super::metadata::{IdentifierText, MetadataSnapshot};
-use super::params::{ContextParamsWireError, GenesisParams};
+use super::params::{ContextMode, ContextParamsWireError, GenesisParams};
 use super::record_carrier::{MAX_BUNDLE_CHUNKS, MAX_RECORD_CHUNK_BYTES};
 use super::submission::check_item_len;
 use crate::bytes::{Reader, put_var};
@@ -120,6 +125,26 @@ pub enum JoinBundleError {
     /// more than 255 hashes.
     #[error("a checkpoint leaf or its proof is longer than its length prefix holds")]
     LeafTooLong,
+    /// A checkpoint leaf fails the `09-security-model.md` §9.5.2 leaf codec.
+    #[error("checkpoint leaf: {0}")]
+    Leaf(LeafError),
+    /// `founding_confirmations` holds confirmations while the baseline's
+    /// `p_add` is 2 or less, where §5.12.3.1 has it `BE32(0)`.
+    #[error("{count} founding confirmations at p_add {p_add}, which carries none")]
+    FoundingNotExpected {
+        /// The number of confirmations.
+        count: usize,
+        /// The baseline's `p_add`.
+        p_add: u64,
+    },
+    /// `checkpoint_read_bans` holds identifiers while `context_params`'
+    /// `mode` is not `Broadcast` or `checkpoint` is empty, where §5.12.3.1
+    /// has it empty.
+    #[error("{count} checkpoint_read_bans outside a broadcast authors group's checkpoint")]
+    ReadBansNotExpected {
+        /// The number of identifiers.
+        count: usize,
+    },
     /// An identifier of `checkpoint_read_bans` does not sort after the one
     /// before it.
     #[error("checkpoint_read_bans is not in ascending order with no repeat")]
@@ -303,13 +328,13 @@ impl FoundingConfirmations {
 
 /// One `checkpoint_leaves` element (`05-contexts.md` §5.12.3.1).
 ///
-/// It is a leaf and its RFC 6962 inclusion proof against the Merkle root of
-/// the Welcome's `scp_event_log_head` body, `BE32(len(leaf)) ‖ leaf ‖
-/// proof`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// It is a leaf, read by the `09-security-model.md` §9.5.2 leaf codec, and
+/// its RFC 6962 inclusion proof against the Merkle root of the Welcome's
+/// `scp_event_log_head` body, `BE32(len(leaf)) ‖ leaf ‖ proof`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointLeaf {
-    /// The leaf's bytes.
-    pub leaf: Vec<u8>,
+    /// The leaf.
+    pub leaf: ReceivedLeaf,
     /// The leaf's inclusion proof.
     pub proof: InclusionPath,
 }
@@ -319,11 +344,13 @@ impl CheckpointLeaf {
     ///
     /// # Errors
     ///
-    /// [`JoinBundleError::LeafTruncated`] and
+    /// [`JoinBundleError::LeafTruncated`],
+    /// [`JoinBundleError::Leaf`] for leaf bytes the leaf codec refuses, and
     /// [`JoinBundleError::LeafTrailingBytes`].
     pub fn decode(bytes: &[u8]) -> Result<Self, JoinBundleError> {
         let mut reader = Reader::new(bytes);
-        let leaf = reader.var().ok_or(JoinBundleError::LeafTruncated)?.to_vec();
+        let leaf_bytes = reader.var().ok_or(JoinBundleError::LeafTruncated)?;
+        let leaf = ReceivedLeaf::decode(leaf_bytes).map_err(JoinBundleError::Leaf)?;
         let proof = InclusionPath::read(&mut reader).map_err(|error| match error {
             InclusionPathError::Truncated
             | InclusionPathError::PathTruncated
@@ -335,6 +362,21 @@ impl CheckpointLeaf {
         Ok(Self { leaf, proof })
     }
 
+    /// The one check of what [`Self::encode`] can write: a leaf `BE32`
+    /// counts and a proof of at most 255 hashes.
+    ///
+    /// # Errors
+    ///
+    /// [`JoinBundleError::LeafTooLong`].
+    fn check(&self) -> Result<(), JoinBundleError> {
+        if u32::try_from(self.leaf.encode().len()).is_err()
+            || u8::try_from(self.proof.path.len()).is_err()
+        {
+            return Err(JoinBundleError::LeafTooLong);
+        }
+        Ok(())
+    }
+
     /// `BE32(len(leaf)) ‖ leaf ‖ proof`.
     ///
     /// # Errors
@@ -342,13 +384,14 @@ impl CheckpointLeaf {
     /// [`JoinBundleError::LeafTooLong`] when the leaf is longer than `BE32`
     /// counts or the proof holds more than 255 hashes.
     pub fn encode(&self) -> Result<Vec<u8>, JoinBundleError> {
+        self.check()?;
+        let leaf = self.leaf.encode();
         let mut out = Vec::with_capacity(
-            self.leaf
-                .len()
+            leaf.len()
                 .saturating_add(4)
                 .saturating_add(self.proof.encoded_len()),
         );
-        put_var(&mut out, &self.leaf).ok_or(JoinBundleError::LeafTooLong)?;
+        put_var(&mut out, leaf).ok_or(JoinBundleError::LeafTooLong)?;
         self.proof
             .write(&mut out)
             .map_err(|_| JoinBundleError::LeafTooLong)?;
@@ -385,6 +428,8 @@ pub struct InvitationBundleConfig {
     pub founding_confirmations: FoundingConfirmations,
     /// The `ContextStateSnapshot` of the latest `Checkpoint` leaf at or
     /// before `p_add`, or empty.
+    // Stub — see SCP-337: the bytes pass unparsed until the
+    // `ContextStateSnapshot` codec of SCP-337 reaches this crate.
     pub checkpoint: Vec<u8>,
     /// That `Checkpoint` leaf and every later leaf through `p_add`, or
     /// every leaf from 0, each with its inclusion proof.
@@ -395,8 +440,8 @@ pub struct InvitationBundleConfig {
     pub metadata_snapshot: MetadataSnapshot,
 }
 
-/// The `InvitationBundle` of `05-contexts.md` §5.12.3.1, each field parsed
-/// by its own codec.
+/// The `InvitationBundle` of `05-contexts.md` §5.12.3.1, each field but
+/// `checkpoint` parsed by its own codec.
 ///
 /// [`Self::new`] and [`Self::from_wire_bytes`] run one check of every field,
 /// so no value breaks a rule the reader enforces. The bundle carries no
@@ -627,6 +672,8 @@ const fn check_len(len: usize) -> Result<(), JoinBundleError> {
 
 /// Parses every field of `config` with its codec and runs the bundle's
 /// wire checks (§5.12.3.1 "Wire checks"), in field order.
+// Stub — see SCP-337: `checkpoint` is not parsed here until the
+// `ContextStateSnapshot` codec of SCP-337 reaches this crate.
 fn check_fields(config: InvitationBundleConfig) -> Result<InvitationBundle, JoinBundleError> {
     let genesis_record = GenesisRecord::decode(&config.genesis_record, config.context_params)
         .map_err(JoinBundleError::GenesisRecord)?;
@@ -644,6 +691,21 @@ fn check_fields(config: InvitationBundleConfig) -> Result<InvitationBundle, Join
         .map_err(JoinBundleError::Baseline)?;
     let join_key_seal = <[u8; JOIN_KEY_GRANT_LEN]>::try_from(config.join_key_seal.as_slice())
         .map_err(|_| JoinBundleError::JoinKeySealLength(config.join_key_seal.len()))?;
+    let p_add = baseline.body().p_add();
+    let count = config.founding_confirmations.as_slice().len();
+    if p_add <= 2 && count != 0 {
+        return Err(JoinBundleError::FoundingNotExpected { count, p_add });
+    }
+    for leaf in &config.checkpoint_leaves {
+        leaf.check()?;
+    }
+    let bans = config.checkpoint_read_bans.len();
+    if bans != 0
+        && (genesis_record.params().params().mode != ContextMode::Broadcast
+            || config.checkpoint.is_empty())
+    {
+        return Err(JoinBundleError::ReadBansNotExpected { count: bans });
+    }
     if config
         .checkpoint_read_bans
         .windows(2)
