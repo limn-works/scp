@@ -51,7 +51,7 @@ use scp_core::envelope::{
     InnerEnvelopeParams, MessageType, SCP_PROTOCOL_VERSION, SequenceTracker, create_inner_envelope,
     derive_pseudonym,
 };
-use scp_core::trust::custody_violation::{ActionCategory, enforce_category_a};
+use scp_core::trust::category_a::{ActionCategory, enforce_category_a};
 use scp_core::trust::{
     ParticipationFact, ParticipationInput, ParticipationThreshold, RequireParticipation,
     produce_participation_profile, verify_participation_requirements,
@@ -375,7 +375,6 @@ async fn category_a_rejects_agent_key() {
         ActionCategory::CategoryA,
         "did:dht:zViolator",
         "DID document modification",
-        &[0u8; 64],
     );
 
     assert!(
@@ -384,9 +383,8 @@ async fn category_a_rejects_agent_key() {
     );
     let violation = result.unwrap_err();
     assert!(
-        violation.error_message.contains("Category A"),
-        "error should mention Category A: {}",
-        violation.error_message
+        violation.to_string().contains("Category A"),
+        "error should mention Category A: {violation}"
     );
     assert_eq!(violation.signing_key_id, SigningKeyId::Agent);
 
@@ -396,7 +394,6 @@ async fn category_a_rejects_agent_key() {
         ActionCategory::CategoryA,
         "did:dht:zLegitimate",
         "DID document modification",
-        &[0u8; 64],
     );
     assert!(
         active_result.is_ok(),

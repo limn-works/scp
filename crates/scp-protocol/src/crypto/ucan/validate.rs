@@ -35,7 +35,7 @@ use scp_did::SigningKeyId;
 use super::capability::{CapabilityUri, check_capability_match, verify_ceiling_compliance};
 use super::revoke::compute_revocation_cid;
 use super::{UcanError, UcanHeader, UcanPayload, UcanToken};
-use crate::trust::custody_violation::{ActionCategory, classify_action};
+use crate::trust::category_a::{ActionCategory, classify_action};
 
 /// Maximum token lifetime: 24 hours in seconds (spec section 9.5).
 const MAX_EXPIRY_SECS: u64 = 24 * 60 * 60;

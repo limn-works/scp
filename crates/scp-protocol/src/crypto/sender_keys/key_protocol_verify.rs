@@ -24,7 +24,7 @@ use super::{SenderKey, SenderKeyError};
 use crate::crypto::hpke;
 use crate::crypto::hpke::p256::P256Point;
 use crate::serde_util::{serde_hpke_sealed_48, serde_signature_64};
-use crate::trust::custody_violation::CategoryARejection;
+use crate::trust::category_a::CategoryARejection;
 use scp_did::SigningKeyId;
 
 // ---------------------------------------------------------------------------
@@ -404,14 +404,6 @@ pub fn verify_epoch_advance(
 /// should only be called when the caller knows the sender key operation is
 /// part of a larger DID-modification flow.
 ///
-/// A rejection carries both halves ADR-039, shared-DID human-agent identity
-/// model (`.docs/adrs/phase-1.md`), enforcement-stack layer 3 requires: the
-/// rejection a caller surfaces, and the
-/// [`CategoryAViolation`](crate::trust::custody_violation::CustodyViolationType::CategoryAViolation)
-/// record a caller logs, holding `evidence_signature` as the observed evidence.
-/// A caller that only rejects the operation converts the rejection with
-/// `SenderKeyError::from`, which keeps the message and drops the record.
-///
 /// # Errors
 ///
 /// Returns [`CategoryARejection`] if an agent key attempted a DID document
@@ -420,31 +412,21 @@ pub fn enforce_sender_key_category_a(
     signer_key_ref: SigningKeyId,
     sender_did: &str,
     action_resource: &str,
-    evidence_signature: &[u8],
 ) -> Result<(), CategoryARejection> {
-    use crate::trust::custody_violation::{classify_action, enforce_category_a};
+    use crate::trust::category_a::{classify_action, enforce_category_a};
 
-    let category = classify_action(action_resource);
     enforce_category_a(
         signer_key_ref,
-        category,
+        classify_action(action_resource),
         sender_did,
         &format!("sender key operation: {action_resource}"),
-        evidence_signature,
     )
-    .map_err(CategoryARejection::from)
 }
 
 impl From<CategoryARejection> for SenderKeyError {
-    /// Keeps the rejection message and drops the violation record.
-    ///
-    /// A caller that logs the record matches on [`CategoryARejection`] before
-    /// converting, because [`SenderKeyError::CategoryAViolation`] carries a
-    /// string and cannot hold a
-    /// [`CategoryAViolation`](crate::trust::custody_violation::CustodyViolationType::CategoryAViolation)
-    /// record.
+    /// Keeps the rejection message.
     fn from(rejection: CategoryARejection) -> Self {
-        Self::CategoryAViolation(rejection.error_message().to_owned())
+        Self::CategoryAViolation(rejection.to_string())
     }
 }
 
@@ -1783,12 +1765,8 @@ mod tests {
 
     #[test]
     fn enforce_rejects_agent_key_category_a_did_document() {
-        let result = enforce_sender_key_category_a(
-            SigningKeyId::Agent,
-            "did:dht:alice",
-            "did_document",
-            &[0xAB; 64],
-        );
+        let result =
+            enforce_sender_key_category_a(SigningKeyId::Agent, "did:dht:alice", "did_document");
         let rejection = result.expect_err("agent key should be rejected for did_document");
         assert!(matches!(
             SenderKeyError::from(rejection),
@@ -1796,58 +1774,20 @@ mod tests {
         ));
     }
 
-    /// ADR-039, shared-DID human-agent identity model (`.docs/adrs/phase-1.md`),
-    /// enforcement-stack layer 3 requires a verification point to reject a
-    /// Category A action `#agent` signed and to record it. This test pins the
-    /// recording half: the signature bytes this caller passed reach the
-    /// `signature_evidence` field of the record the rejection carries.
+    /// The rejection names the sender, key and action.
     #[test]
-    fn enforce_rejection_carries_the_observed_signature_into_a_record() {
-        use crate::trust::custody_violation::CustodyViolationType;
-
-        let evidence = [0xAB; 64];
-        let rejection = enforce_sender_key_category_a(
-            SigningKeyId::Agent,
-            "did:dht:alice",
-            "did_document",
-            &evidence,
-        )
-        .expect_err("agent key should be rejected for did_document");
-
-        assert_eq!(rejection.violator_did(), "did:dht:alice");
-        let violation = rejection
-            .recorded_violation()
-            .expect("a rejection carrying 64 evidence bytes builds a conformant record");
-        match violation {
-            CustodyViolationType::CategoryAViolation {
-                action,
-                signer_key_id,
-                signature_evidence,
-            } => {
-                assert_eq!(action, "sender key operation: did_document");
-                assert_eq!(*signer_key_id, SigningKeyId::Agent);
-                assert_eq!(signature_evidence.as_slice(), evidence.as_slice());
+    fn enforce_rejection_names_the_sender_key_and_action() {
+        let rejection =
+            enforce_sender_key_category_a(SigningKeyId::Agent, "did:dht:alice", "did_document")
+                .expect_err("agent key should be rejected for did_document");
+        assert_eq!(
+            rejection,
+            CategoryARejection {
+                violator_did: "did:dht:alice".to_owned(),
+                signing_key_id: SigningKeyId::Agent,
+                action: "sender key operation: did_document".to_owned(),
             }
-            CustodyViolationType::AttestationMismatch { .. } => {
-                panic!("Category A enforcement must produce a CategoryAViolation")
-            }
-        }
-    }
-
-    /// A verification point that observed no signature bytes still rejects, and
-    /// reports that no conformant record accompanies that rejection rather than
-    /// inventing evidence.
-    #[test]
-    fn enforce_rejection_without_evidence_records_nothing() {
-        let rejection = enforce_sender_key_category_a(
-            SigningKeyId::Agent,
-            "did:dht:alice",
-            "did_document",
-            &[],
-        )
-        .expect_err("agent key should be rejected for did_document");
-
-        assert!(rejection.recorded_violation().is_none());
+        );
     }
 
     #[test]
@@ -1856,7 +1796,6 @@ mod tests {
             SigningKeyId::Agent,
             "did:dht:alice",
             "verification_method",
-            &[0xAB; 64],
         );
         assert!(
             result.is_err(),
@@ -1866,23 +1805,15 @@ mod tests {
 
     #[test]
     fn enforce_accepts_agent_key_category_b_messages() {
-        let result = enforce_sender_key_category_a(
-            SigningKeyId::Agent,
-            "did:dht:alice",
-            "messages",
-            &[0xAB; 64],
-        );
+        let result =
+            enforce_sender_key_category_a(SigningKeyId::Agent, "did:dht:alice", "messages");
         assert!(result.is_ok(), "agent key should be accepted for messages");
     }
 
     #[test]
     fn enforce_accepts_active_key_category_a() {
-        let result = enforce_sender_key_category_a(
-            SigningKeyId::Active,
-            "did:dht:alice",
-            "did_document",
-            &[0xAB; 64],
-        );
+        let result =
+            enforce_sender_key_category_a(SigningKeyId::Active, "did:dht:alice", "did_document");
         assert!(
             result.is_ok(),
             "active key should be accepted for did_document"
@@ -1891,12 +1822,8 @@ mod tests {
 
     #[test]
     fn enforce_accepts_active_key_category_b() {
-        let result = enforce_sender_key_category_a(
-            SigningKeyId::Active,
-            "did:dht:alice",
-            "messages",
-            &[0xAB; 64],
-        );
+        let result =
+            enforce_sender_key_category_a(SigningKeyId::Active, "did:dht:alice", "messages");
         assert!(result.is_ok(), "active key should be accepted for messages");
     }
 
@@ -1914,12 +1841,8 @@ mod tests {
         ];
 
         for resource in &category_a_resources {
-            let result = enforce_sender_key_category_a(
-                SigningKeyId::Agent,
-                "did:dht:alice",
-                resource,
-                &[0xAB; 64],
-            );
+            let result =
+                enforce_sender_key_category_a(SigningKeyId::Agent, "did:dht:alice", resource);
             assert!(
                 result.is_err(),
                 "agent key should be rejected for Category A resource: {resource}"

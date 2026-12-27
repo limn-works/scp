@@ -11672,7 +11672,7 @@
         "crates/scp-protocol/src/trust/aggregate.rs",
         "crates/scp-protocol/src/trust/sybil.rs",
         "crates/scp-protocol/src/trust/consequence.rs",
-        "crates/scp-protocol/src/trust/custody_violation.rs",
+        "crates/scp-protocol/src/trust/category_a.rs",
         "crates/scp-protocol/src/trust/renewal.rs",
         "crates/scp-protocol/src/trust/caveats.rs"
       ],

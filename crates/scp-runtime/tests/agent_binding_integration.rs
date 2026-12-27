@@ -23,26 +23,20 @@
 //! 5. Create and verify an inner envelope signed by the agent key.
 //! 6. Enforce Category A restriction (agent key rejected for DID doc mods).
 //! 7. Verify Category B actions succeed for agent keys.
-//! 8. Construct a counter-attestation for reputation restoration.
 //!
 //! Story: SCP-AB-021. See ADR-039 in `.docs/adrs/phase-1.md`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ed25519_dalek::Signer;
-
 use scp_did::attestation::{KeyCustodyModel, Platform, ScpKeyCustodyAttestation};
-use scp_did::{DID, DidDocument, SigningKeyId};
+use scp_did::{DidDocument, SigningKeyId};
 use scp_mls::credential::ScpCredential;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{KeyCustody, KeyType};
 use scp_protocol::envelope::inner::{
     InnerEnvelopeParams, MessageType, Provenance, verify_inner_signature,
 };
-use scp_protocol::trust::{
-    ActionCategory, CounterAttestation, CustodyViolationType, ScpCustodyViolationAttestation,
-    classify_action, enforce_category_a,
-};
+use scp_protocol::trust::{ActionCategory, classify_action, enforce_category_a};
 use scp_runtime_core::envelope::inner::sign::create_inner_envelope;
 use scp_runtime_types::crypto::ucan::mint::{MintParams, mint_ucan};
 
@@ -87,7 +81,7 @@ async fn test_agent_binding_full_flow() {
     // -----------------------------------------------------------------------
 
     let (identity_vk, _identity_sk) = test_keypair();
-    let (active_vk, active_sk) = test_keypair();
+    let (active_vk, _active_sk) = test_keypair();
     let (agent_vk, _agent_sk) = test_keypair();
 
     let did = did_from_pubkey(&identity_vk);
@@ -346,13 +340,7 @@ async fn test_agent_binding_full_flow() {
     let category = classify_action("did_document");
     assert_eq!(category, ActionCategory::CategoryA);
 
-    let result = enforce_category_a(
-        SigningKeyId::Agent,
-        category,
-        &did,
-        "did_document_update",
-        &[0u8; 64], // evidence signature placeholder
-    );
+    let result = enforce_category_a(SigningKeyId::Agent, category, &did, "did_document_update");
     assert!(
         result.is_err(),
         "agent key must be rejected for Category A action"
@@ -361,16 +349,11 @@ async fn test_agent_binding_full_flow() {
     let violation = result.unwrap_err();
     assert_eq!(violation.signing_key_id, SigningKeyId::Agent);
     assert_eq!(violation.violator_did, did);
-    assert!(violation.attempted_action.contains("did_document_update"));
+    assert!(violation.action.contains("did_document_update"));
 
     // Active key must succeed for Category A.
-    let active_result = enforce_category_a(
-        SigningKeyId::Active,
-        category,
-        &did,
-        "did_document_update",
-        &[0u8; 64],
-    );
+    let active_result =
+        enforce_category_a(SigningKeyId::Active, category, &did, "did_document_update");
     assert!(
         active_result.is_ok(),
         "active key must be permitted for Category A action"
@@ -383,59 +366,11 @@ async fn test_agent_binding_full_flow() {
     let category_b = classify_action("messages");
     assert_eq!(category_b, ActionCategory::CategoryB);
 
-    let agent_b_result = enforce_category_a(
-        SigningKeyId::Agent,
-        category_b,
-        &did,
-        "messages_write",
-        &[0u8; 64],
-    );
+    let agent_b_result =
+        enforce_category_a(SigningKeyId::Agent, category_b, &did, "messages_write");
     assert!(
         agent_b_result.is_ok(),
         "agent key must be permitted for Category B action"
-    );
-
-    // -----------------------------------------------------------------------
-    // Step 8: Counter-attestation for reputation restoration
-    // -----------------------------------------------------------------------
-
-    // Spec section §9.5.2 derives `violation_reference` from a contested
-    // record, so build that record and let `referencing` compute a reference
-    // rather than inventing an identifier no verifier can recompute.
-    let contested = ScpCustodyViolationAttestation::new(
-        DID(did.clone()),
-        1_700_000_500,
-        CustodyViolationType::CategoryAViolation {
-            action: "did_document_update".to_owned(),
-            signer_key_id: SigningKeyId::Agent,
-            signature_evidence: vec![9, 9, 9, 9],
-        },
-        vec![8, 8, 8, 8],
-        DID("did:dht:z6MkVerifier".to_owned()),
-    )
-    .expect("a well-formed violation record must build");
-
-    let counter = CounterAttestation::referencing(
-        &contested,
-        "Agent key was compromised; key has been rotated.".to_owned(),
-        1_700_001_000,
-        active_sk
-            .sign(b"counter-attestation-payload")
-            .to_bytes()
-            .to_vec(),
-    )
-    .expect("a counter-attestation with well-formed fields must build");
-
-    assert_eq!(
-        counter.violation_reference,
-        contested
-            .signing_hash()
-            .expect("a violation record must produce a signing hash"),
-        "a counter-claim's reference equals a contested record's signing hash"
-    );
-    assert!(
-        counter.validate_field_shape().is_ok(),
-        "counter-attestation with well-formed fields must pass a shape check"
     );
 }
 
@@ -471,7 +406,6 @@ fn test_category_a_rejection_all_resources() {
             category,
             did,
             &format!("{resource}_update"),
-            &[0u8; 64],
         );
         assert!(
             result.is_err(),
@@ -512,7 +446,6 @@ fn test_category_b_acceptance_both_keys() {
             category,
             did,
             &format!("{resource}_action"),
-            &[0u8; 64],
         );
         assert!(
             agent_result.is_ok(),
@@ -525,7 +458,6 @@ fn test_category_b_acceptance_both_keys() {
             category,
             did,
             &format!("{resource}_action"),
-            &[0u8; 64],
         );
         assert!(
             active_result.is_ok(),
@@ -545,7 +477,6 @@ fn test_active_key_permitted_everywhere() {
         ActionCategory::CategoryA,
         did,
         "did_document_update",
-        &[0u8; 64],
     );
     assert!(result_a.is_ok(), "active key must pass Category A");
 
@@ -555,12 +486,11 @@ fn test_active_key_permitted_everywhere() {
         ActionCategory::CategoryB,
         did,
         "messages_write",
-        &[0u8; 64],
     );
     assert!(result_b.is_ok(), "active key must pass Category B");
 }
 
-/// `CustodyViolationResult` contains all relevant information for violation logging.
+/// A `CategoryARejection` names the violator, the key and the action.
 #[test]
 fn test_violation_result_contains_all_fields() {
     let did = "did:dht:z6MkTestViolation";
@@ -569,113 +499,16 @@ fn test_violation_result_contains_all_fields() {
         ActionCategory::CategoryA,
         did,
         "identity_migration",
-        &[0u8; 64],
     );
     let violation = result.unwrap_err();
 
     assert!(
-        !violation.error_message.is_empty(),
-        "error_message must be non-empty"
+        !violation.to_string().is_empty(),
+        "the rejection message must be non-empty"
     );
     assert_eq!(violation.violator_did, did);
     assert_eq!(violation.signing_key_id, SigningKeyId::Agent);
-    assert_eq!(violation.attempted_action, "identity_migration");
-}
-
-/// `ScpCustodyViolationAttestation` can be constructed with violation evidence.
-#[test]
-fn test_custody_violation_attestation_construction() {
-    let subject_did = DID("did:dht:z6MkSubject".to_owned());
-    let verifier_did = DID("did:dht:z6MkVerifier".to_owned());
-
-    let (_, verifier_sk) = test_keypair();
-    let evidence_sig = verifier_sk.sign(b"violation-evidence").to_bytes().to_vec();
-    let verifier_sig = verifier_sk
-        .sign(b"violation-attestation-payload")
-        .to_bytes()
-        .to_vec();
-
-    let attestation = ScpCustodyViolationAttestation {
-        subject_did: subject_did.clone(),
-        timestamp: 1_700_000_500,
-        violation: CustodyViolationType::CategoryAViolation {
-            action: "did_document_update".to_owned(),
-            signer_key_id: SigningKeyId::Agent,
-            signature_evidence: evidence_sig.clone(),
-        },
-        verifier_signature: verifier_sig,
-        verifier_did: verifier_did.clone(),
-    };
-
-    assert_eq!(attestation.subject_did, subject_did);
-    assert_eq!(attestation.verifier_did, verifier_did);
-    assert_eq!(attestation.timestamp, 1_700_000_500);
-
-    // Verify the violation type carries the evidence.
-    match &attestation.violation {
-        CustodyViolationType::CategoryAViolation {
-            action,
-            signer_key_id,
-            signature_evidence,
-        } => {
-            assert_eq!(action, "did_document_update");
-            assert_eq!(*signer_key_id, SigningKeyId::Agent);
-            assert_eq!(*signature_evidence, evidence_sig);
-        }
-        other @ CustodyViolationType::AttestationMismatch { .. } => {
-            panic!("expected CategoryAViolation, got {other:?}")
-        }
-    }
-}
-
-/// `CounterAttestation` shape checking rejects empty fields, and a 32-byte
-/// `violation_reference` removes an empty-reference case a free-form string
-/// used to admit.
-#[test]
-fn test_counter_attestation_validation() {
-    let (_, sk) = test_keypair();
-    let sig = sk.sign(b"test").to_bytes().to_vec();
-
-    let contested = ScpCustodyViolationAttestation::new(
-        DID("did:dht:z6MkTest".to_owned()),
-        1_699_999_000,
-        CustodyViolationType::CategoryAViolation {
-            action: "did_document_update".to_owned(),
-            signer_key_id: SigningKeyId::Agent,
-            signature_evidence: vec![4, 4, 4, 4],
-        },
-        vec![3, 3, 3, 3],
-        DID("did:dht:z6MkVerifier".to_owned()),
-    )
-    .expect("a well-formed violation record must build");
-
-    // Well-formed counter-attestation.
-    let valid = CounterAttestation::referencing(
-        &contested,
-        "Key compromised and rotated.".to_owned(),
-        1_700_000_000,
-        sig.clone(),
-    )
-    .expect("well-formed fields must build");
-    assert!(valid.validate_field_shape().is_ok());
-
-    // An empty explanation must fail.
-    assert!(
-        CounterAttestation::referencing(&contested, String::new(), 1_700_000_000, sig).is_err(),
-        "an empty explanation must be rejected"
-    );
-
-    // An empty signature must fail.
-    assert!(
-        CounterAttestation::referencing(
-            &contested,
-            "Key compromised and rotated.".to_owned(),
-            1_700_000_000,
-            Vec::new(),
-        )
-        .is_err(),
-        "an empty signature must be rejected"
-    );
+    assert_eq!(violation.action, "identity_migration");
 }
 
 /// `SigningKeyId` serialization round-trip (JSON).

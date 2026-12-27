@@ -1486,8 +1486,8 @@ Agent key compromise (most common case — agent runtime is less secure than dev
 14. Verifiers reject DID documents with multiple `#agent` VMs.
 15. Verifiers reject Category A actions (DID document modifications) signed by `#agent`.
 16. `ScpKeyCustodyAttestation` type published in DID document service entries.
-17. `ScpCustodyViolationAttestation` type for permanently recording unambiguous violations.
-18. `CounterAttestation` type for reputation restoration.
+17. `ScpCustodyViolationAttestation` type for permanently recording unambiguous violations. Cut by the 2026-08-25 ruling `09-security-model.md` §9.5.2 records.
+18. `CounterAttestation` type for reputation restoration. Cut by the 2026-08-25 ruling `09-security-model.md` §9.5.2 records.
 19. All FFI bridges (PyO3, NAPI, UniFFI) expose agent key creation, rotation, and status.
 20. Integration test: create identity with agent key → mint scoped UCAN → join MLS group with agent credential → send message → verify at recipient → rotate agent key → verify credential update.
 
