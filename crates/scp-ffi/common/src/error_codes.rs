@@ -912,6 +912,10 @@ pub const CRYPTO_4066: &str = "SCP-CRYPTO-4066";
 ///
 /// Maps from `ContextError::InvalidKeyPackage`.
 pub const CRYPTO_4067: &str = "SCP-CRYPTO-4067";
+/// A leaf's `0xFF03` attestation body does not decode (spec 09 §9.5.2).
+///
+/// Maps from `MlsError::LeafAttestationDecode`.
+pub const CRYPTO_4068: &str = "SCP-CRYPTO-4068";
 
 // -------------------------------------------------------------------------
 // Transport (SCP-TRANS- 5000--5999)

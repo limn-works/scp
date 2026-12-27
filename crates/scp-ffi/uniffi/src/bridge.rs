@@ -1793,9 +1793,14 @@ impl From<scp_core::context::outlets::schema::SchemaValidationError> for ScpErro
 
 impl From<scp_core::crypto::mls::error::MlsError> for ScpError {
     fn from(e: scp_core::crypto::mls::error::MlsError) -> Self {
+        use scp_core::crypto::mls::error::MlsError as E;
+        let code = match &e {
+            E::LeafAttestationDecode(_) => codes::CRYPTO_4068,
+            _ => codes::CRYPTO_4001,
+        };
         Self::Crypto {
             msg: format!("MLS operation failed: {e} — check group state and member key packages"),
-            code: codes::CRYPTO_4001.to_owned(),
+            code: code.to_owned(),
         }
     }
 }
@@ -36318,5 +36323,28 @@ mod tests {
                 "shutdown",
             );
         }
+    }
+
+    /// A leaf attestation body that does not decode reports
+    /// `SCP-CRYPTO-4068` (spec 09 §9.5.2), and every other MLS error keeps
+    /// `SCP-CRYPTO-4001`.
+    #[test]
+    fn leaf_attestation_decode_maps_to_crypto_4068() {
+        use scp_core::crypto::mls::error::MlsError;
+        use scp_core::crypto::mls::leaf_attestation::LeafAttestationDecodeError;
+        let crypto_code = |e: ScpError| match e {
+            ScpError::Crypto { code, .. } => code,
+            other => panic!("expected ScpError::Crypto, got {other:?}"),
+        };
+        assert_eq!(
+            crypto_code(
+                MlsError::LeafAttestationDecode(LeafAttestationDecodeError::RoleUnknown).into()
+            ),
+            "SCP-CRYPTO-4068"
+        );
+        assert_eq!(
+            crypto_code(MlsError::GroupNotActive.into()),
+            "SCP-CRYPTO-4001"
+        );
     }
 }
