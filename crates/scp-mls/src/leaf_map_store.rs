@@ -27,9 +27,9 @@ use std::collections::BTreeMap;
 
 use openmls::prelude::{Extensions, GroupContext, LeafNodeIndex, StagedCommit};
 use openmls_traits::OpenMlsProvider;
+use scp_did::Identifier;
 use scp_protocol::context::key_positions::{
-    AttestedKey, EpochTree, EpochTreeError, EpochTreeFields, EpochTreeLeaf, KeyPositions, LeafRole,
-    LeafStanding, MergedPositions,
+    AttestedKey, EpochTree, KeyPositions, LeafRole, LeafStanding, MergedPositions,
 };
 use scp_protocol::context::tree_key::{
     EpochAlreadyMapped, LeafMap, LeafMapDecodeError, LeafMapEntry, LeafMaps,
@@ -91,9 +91,6 @@ pub enum LeafMapError {
         /// The `#host` leaves the tree holds.
         count: usize,
     },
-    /// The tree the standings are read against cannot be built.
-    #[error("the epoch tree cannot be built: {0}")]
-    EpochTree(#[from] EpochTreeError),
     /// The group's storage refused the read or the write, or a stored key is
     /// malformed.
     #[error("leaf map storage: {0}")]
@@ -248,10 +245,18 @@ fn attested_leaves(group: &ScpMlsGroup) -> Result<Vec<(u32, LeafAttestation)>, L
     Ok(leaves)
 }
 
-/// The tree `leaves` form as the key positions read it: every leaf with the
-/// identifier its attestation binds, and the context leaf at the index of
-/// the one leaf whose attestation names `#host` (§9.7.1, "The context
-/// leaf").
+/// The tree `leaves` form as the key positions read it: every leaf other
+/// than the context leaf, with the identifier its attestation binds, and
+/// the context leaf's index.
+///
+/// The context leaf is the single leaf whose attestation names `#host`.
+/// §9.7.1, "The context leaf", defines it as "the leaf at its group's
+/// `context_leaf_index` whose `0xFF03` attestation names `signing_key_id`
+/// `#host`", and every member "rejects a leaf whose attestation names
+/// `#host` at any other index" (`05-contexts.md` §5.16.3, "Placement"), so
+/// the two name one leaf. The `0xFF02` extension this crate decodes does not
+/// carry `context_leaf_index` yet (RCTX-012 adds it); until it does, the
+/// store finds the context leaf by its role.
 fn epoch_tree(leaves: &[(u32, LeafAttestation)]) -> Result<EpochTree, LeafMapError> {
     let hosts: Vec<u32> = leaves
         .iter()
@@ -261,17 +266,11 @@ fn epoch_tree(leaves: &[(u32, LeafAttestation)]) -> Result<EpochTree, LeafMapErr
     let [context_leaf_index] = hosts.as_slice() else {
         return Err(LeafMapError::ContextLeafCount { count: hosts.len() });
     };
-    let tree_leaves: Vec<EpochTreeLeaf> = leaves
+    let members: BTreeMap<u32, Identifier> = leaves
         .iter()
-        .map(|(leaf_index, attestation)| EpochTreeLeaf {
-            leaf_index: *leaf_index,
-            identifier: attestation.identifier,
-        })
+        .map(|(leaf_index, attestation)| (*leaf_index, attestation.identifier))
         .collect();
-    Ok(EpochTree::new(EpochTreeFields {
-        leaves: &tree_leaves,
-        context_leaf_index: *context_leaf_index,
-    })?)
+    Ok(EpochTree::from_context_leaf(*context_leaf_index, members))
 }
 
 /// The map of `group`'s current tree in its current epoch: for each
@@ -403,12 +402,12 @@ pub fn install_leaf_map(
 ///   [`crate::leaf_checks::check_leaf_key_state_free`] refuses at every
 ///   leaf-entry site;
 /// - [`LeafMapError::ContextLeafCount`] needs a merged tree that does not
-///   hold exactly one `#host` leaf. Only a Commit its context leaf authors
-///   replaces the context leaf, and the receiver's leaf checks refuse a
-///   `#host` leaf at any other index (§9.7.1, "The context leaf"). The
-///   check reads the merged tree, so it runs after F is consumed;
-/// - [`LeafMapError::EpochTree`] needs two leaves at one index, which no
-///   tree holds;
+///   hold exactly one `#host` leaf: a member Commit that removes the
+///   context leaf, which every member rejects (`05-contexts.md`
+///   §5.16.3, "Members cannot remove it") in checks that run before this merge, or
+///   a second `#host` leaf, which the receiver's leaf checks refuse
+///   (§9.7.1, "The context leaf"). The check reads the merged tree, so it
+///   runs after F is consumed;
 /// - [`LeafMapError::EpochAlreadyMapped`] was checked before F was
 ///   consumed, against F's epoch;
 /// - the write takes the lock of the working copy's own storage, which no

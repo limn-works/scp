@@ -86,6 +86,28 @@ impl EpochTree {
         })
     }
 
+    /// The tree whose context leaf sits at `context_leaf_index` and whose
+    /// other leaves are `leaves`, each leaf index with the identifier its
+    /// attestation binds.
+    ///
+    /// `context_leaf_index` is the index of a leaf of the tree, the one the
+    /// caller found the context leaf at; an entry of `leaves` at that index
+    /// is the context leaf and is left out of the holder set. A map holds
+    /// each index once, so neither error of [`Self::new`] can arise.
+    #[must_use]
+    pub fn from_context_leaf(
+        context_leaf_index: u32,
+        mut leaves: BTreeMap<u32, Identifier>,
+    ) -> Self {
+        leaves.remove(&context_leaf_index);
+        let holders = leaves.values().copied().collect();
+        Self {
+            members: leaves,
+            holders,
+            context_leaf_index,
+        }
+    }
+
     /// A tree whose context leaf sits at index 0 and whose `members` hold
     /// the leaves from index 1, in order.
     #[cfg(any(test, feature = "testing"))]

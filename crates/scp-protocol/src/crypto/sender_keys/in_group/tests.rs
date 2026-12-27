@@ -213,20 +213,20 @@ pub fn stale_leaf_accepted_before_recording_commit(sign: Sign) -> TestResult {
 }
 
 /// The payload is bound to the receiver's context: verified under another,
-/// it fails.
-pub fn other_context_rejected(sign: Sign) -> TestResult {
+/// it fails with `refused`, the family's error for it.
+pub fn other_context_rejected(sign: Sign, refused: TreeKeyError) -> TestResult {
     let s = Scenario::new();
     let verify = sign(&s.k, &s.x_name(), CONTEXT, E)?;
     assert_eq!(
         verify(&s.before()?, at(E, X_LEAF), "ctx:another"),
-        Err(TreeKeyError::SignatureInvalid)
+        Err(refused)
     );
     Ok(())
 }
 
 /// One `#[test]` per scenario step for the family `sign` signs.
 macro_rules! family_tests {
-    ($sign:expr) => {
+    ($sign:expr, $other_context:expr) => {
         #[test]
         fn k_prime_before_rotation_rejected() -> $crate::crypto::sender_keys::in_group::tests::TestResult {
             $crate::crypto::sender_keys::in_group::tests::k_prime_before_rotation_rejected($sign)
@@ -271,7 +271,10 @@ macro_rules! family_tests {
 
         #[test]
         fn other_context_rejected() -> $crate::crypto::sender_keys::in_group::tests::TestResult {
-            $crate::crypto::sender_keys::in_group::tests::other_context_rejected($sign)
+            $crate::crypto::sender_keys::in_group::tests::other_context_rejected(
+                $sign,
+                $other_context,
+            )
         }
     };
 }
@@ -363,15 +366,24 @@ fn sign_block_notification(
 }
 
 mod epoch_advance {
-    super::family_tests!(super::sign_epoch_advance);
+    super::family_tests!(
+        super::sign_epoch_advance,
+        crate::context::tree_key::TreeKeyError::SignatureInvalid
+    );
 }
 
 mod key_request {
-    super::family_tests!(super::sign_key_request);
+    super::family_tests!(
+        super::sign_key_request,
+        crate::context::tree_key::TreeKeyError::SignatureInvalid
+    );
 }
 
 mod block_notification {
-    super::family_tests!(super::sign_block_notification);
+    super::family_tests!(
+        super::sign_block_notification,
+        crate::context::tree_key::TreeKeyError::SignatureInvalid
+    );
 }
 
 /// The new key-request preimage binds `context_id` as its first field, so

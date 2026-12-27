@@ -468,6 +468,9 @@ mod tests {
                 epoch: 1,
             },
             TreeKeyError::PreimageUnencodable,
+            TreeKeyError::ContextMismatch,
+            TreeKeyError::ProvenanceHashMismatch,
+            TreeKeyError::VersionIncompatible { version: 0x0200 },
         ];
         for error in variants {
             // A variant added to `TreeKeyError` fails this match, so the
@@ -482,7 +485,10 @@ mod tests {
                 | TreeKeyError::ActiveKeyInvalid
                 | TreeKeyError::SignatureInvalid
                 | TreeKeyError::EpochMismatch { .. }
-                | TreeKeyError::PreimageUnencodable => {}
+                | TreeKeyError::PreimageUnencodable
+                | TreeKeyError::ContextMismatch
+                | TreeKeyError::ProvenanceHashMismatch
+                | TreeKeyError::VersionIncompatible { .. } => {}
             }
             assert_eq!(
                 error_code(&ClientError::Mls(MlsError::TreeKey(error))),
@@ -513,11 +519,6 @@ mod tests {
             LeafMapError::NoContextParams,
             LeafMapError::KeyPositionsMismatch,
             LeafMapError::ContextLeafCount { count: 0 },
-            LeafMapError::EpochTree(
-                scp_protocol::context::key_positions::EpochTreeError::NoContextLeaf {
-                    context_leaf_index: 0,
-                },
-            ),
         ];
         for error in variants {
             // A variant added to `LeafMapError` fails this match, so the
@@ -532,8 +533,7 @@ mod tests {
                 | LeafMapError::Group(_)
                 | LeafMapError::NoContextParams
                 | LeafMapError::KeyPositionsMismatch
-                | LeafMapError::ContextLeafCount { .. }
-                | LeafMapError::EpochTree(_) => {}
+                | LeafMapError::ContextLeafCount { .. } => {}
             }
             let shown = error.to_string();
             assert_eq!(

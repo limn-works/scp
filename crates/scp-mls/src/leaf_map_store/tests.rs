@@ -8,8 +8,10 @@
 //! whose `0xFF02` commits the `key_positions_hash` of the positions
 //! [`positions::merged`] builds from the members' key-event logs, and every
 //! merge passes those positions, so the store reads each leaf's standing
-//! from them and from the merged tree (`05-contexts.md` §5.13.3). A member
-//! goes stale when its log rotates the key its leaf is attested under.
+//! from them and from the merged tree (`05-contexts.md` §5.13.3). The
+//! positions seat every member, so a member goes stale when its log
+//! rotates the key its leaf is attested under, and goes unheld when the
+//! tree holds it no more.
 
 mod positions;
 
@@ -276,6 +278,18 @@ async fn add_as(
     identifier: Identifier,
     port: Port,
 ) -> TestResult<Member> {
+    Ok(add_commit(host, logs, removed, identifier, port).await?.0)
+}
+
+/// [`add_as`], returning the new member and the Add's Commit, which the
+/// other members stage.
+async fn add_commit(
+    host: &mut Member,
+    logs: &[Identity],
+    removed: &[u32],
+    identifier: Identifier,
+    port: Port,
+) -> TestResult<(Member, Vec<u8>)> {
     let minted = mint_attested_key_package(KeyPackageMint {
         identifier: &identifier,
         wrapping_key: &wrapping_key(),
@@ -286,7 +300,9 @@ async fn add_as(
     let key_package = minted.bundle.key_package().clone();
     let removed: Vec<LeafNodeIndex> = removed.iter().copied().map(LeafNodeIndex::new).collect();
     let proposal = positions_proposal(&host.group, merged(logs)?.hash())?;
-    let AttestedCommit { welcome, .. } = commit_with_attested_path(
+    let AttestedCommit {
+        commit, welcome, ..
+    } = commit_with_attested_path(
         &mut host.group,
         &BLOCK,
         ReplacementMint {
@@ -310,11 +326,14 @@ async fn add_as(
         &SystemClock,
     )?;
     install_leaf_map(&mut group, &merged(logs)?.install_epoch())?;
-    Ok(Member {
-        group,
-        identifier,
-        port,
-    })
+    Ok((
+        Member {
+            group,
+            identifier,
+            port,
+        },
+        commit,
+    ))
 }
 
 /// Processes `bytes` on `group` through openmls, so a test reads the epoch
@@ -1011,9 +1030,10 @@ async fn the_context_leaf_has_no_entry() -> TestResult {
 }
 
 /// A Remove alone closes no entry (§9.7.1, "Closing"). The removal of
-/// Bob's last leaf, under a log that still lists his key as current, leaves
-/// his epoch-1 entry open, and his epoch-1 message, decrypted after the
-/// removal, verifies.
+/// Bob's last leaf, under seated positions whose log still lists his key as
+/// current, leaves his position unheld (`Stale`, `NotHeld`, which closes
+/// nothing) and his epoch-1 entry open, and his epoch-1 message, decrypted
+/// after the removal, verifies.
 #[tokio::test]
 async fn last_leaf_removal_closes_no_entry() -> TestResult {
     let mut pair = Pair::new().await?;
@@ -1056,15 +1076,21 @@ async fn one_of_several_removal_closes_no_entry() -> TestResult {
     Ok(())
 }
 
-/// A Commit that records an advance making Bob's key stale and removes his
-/// leaf closes his earlier entries, and his epoch-1 message is refused.
+/// A Commit F1 that records an advance rotating Bob's key away while the
+/// tree still holds him closes his earlier entries (§9.7.1, "Closing"); a
+/// later Commit F2 that removes his leaf leaves them closed, and his
+/// epoch-1 message, decrypted after F2, is refused.
 #[tokio::test]
-async fn advance_and_removal_closes_the_entry() -> TestResult {
+async fn advance_then_removal_keeps_the_entry_closed() -> TestResult {
     let mut pair = Pair::new().await?;
     let message = pair.bob.sends()?;
     let bob_leaf = pair.bob.leaf()?;
     pair.rotate_bob()?;
+    host_commits(&mut pair.host, &pair.logs, |builder| builder).await?;
+    merge_own_pending_with_leaf_map(&mut pair.host.group, &merged(&pair.logs)?)?;
+    assert_eq!(closed(&pair.host.group, bob_leaf, 1)?, Some(true));
     host_removes(&mut pair.host, &pair.logs, &[bob_leaf]).await?;
+    assert_eq!(pair.host.group.epoch()?, 3);
     assert_eq!(closed(&pair.host.group, bob_leaf, 1)?, Some(true));
     let (at, signature) = hold(&mut pair.host.group, &message)?;
     assert_eq!(
@@ -1197,5 +1223,123 @@ async fn standings_come_from_the_positions() -> TestResult {
         closed(&pair.host.group, carol_leaf, epoch - 1)?,
         Some(false)
     );
+    Ok(())
+}
+
+/// The installer's map is refused with `NoContextParams` on a group whose
+/// context carries no `0xFF02`, so no `key_positions_hash` commits the
+/// positions, and nothing is written.
+#[tokio::test]
+async fn install_without_context_params_is_refused() -> TestResult {
+    let credential = crate::ScpCredential::new(
+        "did:dht:z6MkLeafMapNoParams".to_owned(),
+        None,
+        SigningKeyId::Active,
+    )?;
+    let mut group = crate::create_group(&credential, &wrapping_key(), &SystemClock)?;
+    let refused = install_leaf_map(&mut group, &KeyPositions::default());
+    assert!(
+        matches!(&refused, Err(LeafMapError::NoContextParams)),
+        "{refused:?}"
+    );
+    assert!(epochs(&group)?.is_empty());
+    Ok(())
+}
+
+/// A staged merge of a Commit whose merged group context drops the `0xFF02`
+/// extension is refused with `NoContextParams` before the Commit is
+/// consumed, returning it; the group stays in its epoch.
+#[tokio::test]
+async fn a_staged_merge_without_context_params_is_refused_unmerged() -> TestResult {
+    let mut pair = Pair::new().await?;
+    let mut copy = ScpMlsGroup::deserialize_state(&pair.host.group.serialize_state()?)?;
+    let mut extensions = copy.inner()?.extensions().clone();
+    extensions
+        .remove(ExtensionType::Unknown(
+            scp_protocol::context::SCP_CONTEXT_EXTENSION_TYPE_ID,
+        ))
+        .ok_or("no 0xFF02")?;
+    let signer = copy.signer.as_ref().ok_or("no signer")?;
+    let inner = copy.group.as_mut().ok_or("no group")?;
+    inner.propose_group_context_extensions(&copy.provider, extensions, signer)?;
+    let proposal = inner
+        .pending_proposals()
+        .next()
+        .ok_or("no proposal")?
+        .proposal()
+        .clone();
+    let AttestedCommit { commit, .. } = commit_with_attested_path(
+        &mut pair.host.group,
+        &BLOCK,
+        ReplacementMint {
+            wrapping_key: None,
+            clock: &SystemClock,
+            signer: &pair.host.port,
+        },
+        move |builder| builder.add_proposal(proposal.clone()),
+    )
+    .await?;
+    let staged = staged(&mut pair.bob.group, &commit)?;
+    let refused = merge_staged_with_leaf_map(&mut pair.bob.group, staged, &merged(&pair.logs)?);
+    assert!(
+        matches!(
+            &refused,
+            Err(StagedMergeError::Unmerged {
+                error: LeafMapError::NoContextParams,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(pair.bob.group.epoch()?, 1);
+    assert_eq!(epochs(&pair.bob.group)?, [1]);
+    Ok(())
+}
+
+/// A member's Commit that removes the context leaf leaves a merged tree with
+/// no `#host` leaf: the receiver's merge fails with `ContextLeafCount` after
+/// the Commit is consumed, and the group stays in its epoch with no map
+/// written for the next.
+#[tokio::test]
+async fn a_merge_into_a_tree_without_the_context_leaf_is_refused() -> TestResult {
+    let mut pair = Pair::new().await?;
+    let (log, port) = identity(2)?;
+    let identifier = log.identifier;
+    pair.logs.push(log);
+    let (mut carol, add) = add_commit(&mut pair.host, &pair.logs, &[], identifier, port).await?;
+    let staged_add = staged(&mut pair.bob.group, &add)?;
+    merge_staged_with_leaf_map(&mut pair.bob.group, staged_add, &merged(&pair.logs)?)?;
+    let epoch = pair.bob.group.epoch()?;
+    assert_eq!(carol.group.epoch()?, epoch);
+    let host_leaf = LeafNodeIndex::new(pair.host.leaf()?);
+    let proposal = positions_proposal(&carol.group, merged(&pair.logs)?.hash())?;
+    let AttestedCommit { commit, .. } = commit_with_attested_path(
+        &mut carol.group,
+        &BLOCK,
+        ReplacementMint {
+            wrapping_key: None,
+            clock: &SystemClock,
+            signer: &carol.port,
+        },
+        move |builder| {
+            builder
+                .propose_removals([host_leaf])
+                .add_proposal(proposal.clone())
+        },
+    )
+    .await?;
+    let staged = staged(&mut pair.bob.group, &commit)?;
+    let refused = merge_staged_with_leaf_map(&mut pair.bob.group, staged, &merged(&pair.logs)?);
+    assert!(
+        matches!(
+            &refused,
+            Err(StagedMergeError::Consumed(LeafMapError::ContextLeafCount {
+                count: 0
+            }))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(pair.bob.group.epoch()?, epoch);
+    assert!(!epochs(&pair.bob.group)?.contains(&(epoch + 1)));
     Ok(())
 }

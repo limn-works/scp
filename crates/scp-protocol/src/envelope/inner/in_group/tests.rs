@@ -20,10 +20,21 @@ fn envelope(
     context_id: &str,
     epoch: u64,
 ) -> TestResult<InnerEnvelope> {
+    envelope_at(key, signer, context_id, epoch, SCP_INNER_ENVELOPE_VERSION)
+}
+
+/// [`envelope`] signed and carried at `version`.
+fn envelope_at(
+    key: &P256SecretKey,
+    signer: &str,
+    context_id: &str,
+    epoch: u64,
+    version: u16,
+) -> TestResult<InnerEnvelope> {
     let payload_hash = [0xA5; 32];
     let provenance_hash = compute_provenance_hash(None)?;
     let params = InnerEnvelopeParams {
-        version: SCP_INNER_ENVELOPE_VERSION,
+        version,
         context_id,
         sender_did: signer,
         epoch,
@@ -37,7 +48,7 @@ fn envelope(
     };
     let digest = inner_envelope_digest(&params, &payload_hash, &provenance_hash)?;
     Ok(InnerEnvelope {
-        version: SCP_INNER_ENVELOPE_VERSION,
+        version,
         context_id: context_id.to_owned(),
         sender_did: signer.to_owned(),
         epoch,
@@ -68,11 +79,14 @@ fn sign_inner_envelope(
 }
 
 mod inner_envelope {
-    super::family_tests!(super::sign_inner_envelope);
+    super::family_tests!(
+        super::sign_inner_envelope,
+        crate::context::tree_key::TreeKeyError::ContextMismatch
+    );
 }
 
 /// 4e: an envelope whose `epoch` field is not the epoch that decrypted it
-/// is rejected before any map lookup (§9.5, inner check 1), even where the
+/// is rejected before any map lookup (§9.8.1, inner check 1), even where the
 /// signature verifies under the sender leaf's entry in the decrypting
 /// epoch.
 #[test]
@@ -118,5 +132,60 @@ fn inner_envelope_recomputed_over_receiver_context() -> TestResult {
         verify_inner_envelope_in_group(&inner, &maps, at, CONTEXT),
         Err(TreeKeyError::SignatureInvalid)
     );
+    Ok(())
+}
+
+/// X's envelope at epoch `E` in X's leaf, verified against the map of `E`.
+fn verify_x(inner: &InnerEnvelope) -> TestResult<Result<(), TreeKeyError>> {
+    let scenario = Scenario::new();
+    let at = HeldRef {
+        epoch: E,
+        leaf_index: 3,
+    };
+    Ok(verify_inner_envelope_in_group(
+        inner,
+        &scenario.before_for_tests()?,
+        at,
+        CONTEXT,
+    ))
+}
+
+/// An envelope whose carried `provenance_hash` is not the hash of its
+/// provenance is refused, though the signature covers the recomputed hash
+/// and verifies (§9.8.1, "verify `provenance_hash`").
+#[test]
+fn inner_envelope_carried_provenance_hash_mismatch_rejected() -> TestResult {
+    let scenario = Scenario::new();
+    let (key, name) = scenario.x_for_tests();
+    let mut inner = envelope(key, &name, CONTEXT, E)?;
+    assert_eq!(verify_x(&inner)?, Ok(()));
+    inner.provenance_hash = [0xEE; 32];
+    assert_eq!(verify_x(&inner)?, Err(TreeKeyError::ProvenanceHashMismatch));
+    Ok(())
+}
+
+/// The version gate of the class-arm verifier runs here too (§13.5): an
+/// envelope of another major version is refused although its signature
+/// verifies, and one of another minor version of the same major is
+/// accepted.
+#[test]
+fn inner_envelope_version_gate_matches_the_class_arm() -> TestResult {
+    let scenario = Scenario::new();
+    let (key, name) = scenario.x_for_tests();
+    let other_major = SCP_INNER_ENVELOPE_VERSION.wrapping_add(0x0100);
+    let inner = envelope_at(key, &name, CONTEXT, E, other_major)?;
+    assert_eq!(
+        verify_x(&inner)?,
+        Err(TreeKeyError::VersionIncompatible {
+            version: other_major
+        })
+    );
+    assert!(matches!(
+        crate::envelope::inner::verify_inner_signature(&inner, &[0; 32]),
+        Err(crate::envelope::EnvelopeError::UnsupportedVersion { version }) if version == other_major
+    ));
+    let other_minor = SCP_INNER_ENVELOPE_VERSION + 1;
+    let inner = envelope_at(key, &name, CONTEXT, E, other_minor)?;
+    assert_eq!(verify_x(&inner)?, Ok(()));
     Ok(())
 }

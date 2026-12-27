@@ -5,10 +5,14 @@
 //! `KeyHistoryAdvance` (`09-security-model.md` §9.7.1, "Where advances
 //! ride").
 //!
-//! C's tree holds C alone, so each member's position is pending from that
-//! Commit on, and a member stands at what the store's tree and its log
-//! give: `Current` while its tree holds it under the key its log lists as
-//! current, `NotCurrentInRole` once its log rotates that key away.
+//! A second Commit C sends seats every member: one `MemberJoined` leaf each,
+//! into a tree holding C and every member, which clears each position's
+//! staging (§9.7.1, "What an Add or reset re-add of X records"). A member
+//! then stands at what the store's tree and its log give: `Current` while
+//! its tree holds it under the key its log lists as current,
+//! `NotCurrentInRole` once its log rotates that key away, and `Stale`
+//! (`NotHeld`) once the store's tree holds it no more, as on a production
+//! removal.
 
 use scp_event_log::leaf::{Actor, ContextLeafInputs, Event};
 use scp_event_log::payload::{KeyPositionRecordedPayload, MembershipChangePayload, encode_payload};
@@ -33,34 +37,97 @@ use super::{Identifier, TestResult};
 /// groups.
 const COMMITTER: Identifier = Identifier::from_bytes([0xC0; 32]);
 
-/// The positions after C's Commit carrying the whole log of each of `logs`.
+/// The positions after C's Commit carrying the whole log of each of `logs`
+/// and C's Commit seating each of them.
 pub(super) fn merged(logs: &[Identity]) -> TestResult<MergedPositions> {
     let governance = governance()?;
     let tree = EpochTree::for_test(&[COMMITTER]);
-    let advances = logs.iter().map(advance).collect::<TestResult<Vec<_>>>()?;
-    let advances: Vec<&[u8]> = advances.iter().map(Vec::as_slice).collect();
-    let body = GovernanceBody::NoProposal {
-        leaves: Vec::new(),
-        reset_requests: Vec::new(),
-    };
-    let applied = KeyPositions::default().apply_commit(KeyPositionCommit {
-        sending_epoch: 1,
+    let advanced = advanced(logs, &governance, &tree)?.install_epoch();
+    let mut seated_members = vec![COMMITTER];
+    seated_members.extend(logs.iter().map(|identity| identity.identifier));
+    let seated_tree = EpochTree::for_test(&seated_members);
+    let body = no_proposal();
+    let applied = advanced.apply_commit(KeyPositionCommit {
+        sending_epoch: 2,
         governance: &governance,
         tree: &tree,
         sender_leaf_index: 1,
-        contents: CommitContents {
-            body: Some(&body),
-            adds: 0,
-            removes: 0,
-            group_context_extensions: 1,
+        contents: contents(&body),
+        advances: &[],
+    })?;
+    let seats = logs
+        .iter()
+        .zip(1..)
+        .map(|(identity, sequence)| seat(&identity.identifier, sequence))
+        .collect::<TestResult<Vec<_>>>()?;
+    let owners: Vec<LeafOwner<'_>> = seats.iter().map(classify_leaf).collect();
+    Ok(applied.merge(KeyPositionMerge {
+        leaves: &owners,
+        created_tree: &seated_tree,
+        leaf_changes: LeafChanges {
+            committer_leaf_index: 1,
+            removed: &[],
+            reseat: None,
         },
+    })?)
+}
+
+/// The `NoProposal` body both of C's Commits carry.
+const fn no_proposal() -> GovernanceBody {
+    GovernanceBody::NoProposal {
+        leaves: Vec::new(),
+        reset_requests: Vec::new(),
+    }
+}
+
+/// The contents of a Commit carrying `body` and one `GroupContextExtensions`
+/// proposal.
+const fn contents(body: &GovernanceBody) -> CommitContents<'_> {
+    CommitContents {
+        body: Some(body),
+        adds: 0,
+        removes: 0,
+        group_context_extensions: 1,
+    }
+}
+
+/// The `MemberJoined` leaf of an Add seating `identifier` as `admin`, which
+/// the context leaf authors.
+fn seat(identifier: &Identifier, sequence: u64) -> TestResult<Event> {
+    leaf(
+        EventType::MemberJoined,
+        sequence,
+        encode_payload(&MembershipChangePayload {
+            subject_did: identifier.to_string(),
+            role_name: "admin".to_owned(),
+        })?,
+        Actor::Context([0x11; 32]),
+    )
+}
+
+/// The positions after C's Commit, sent from `tree`, carrying the whole log
+/// of each of `logs`: each is pending, held by staging.
+fn advanced(
+    logs: &[Identity],
+    governance: &GovernanceState,
+    tree: &EpochTree,
+) -> TestResult<MergedPositions> {
+    let advances = logs.iter().map(advance).collect::<TestResult<Vec<_>>>()?;
+    let advances: Vec<&[u8]> = advances.iter().map(Vec::as_slice).collect();
+    let body = no_proposal();
+    let applied = KeyPositions::default().apply_commit(KeyPositionCommit {
+        sending_epoch: 1,
+        governance,
+        tree,
+        sender_leaf_index: 1,
+        contents: contents(&body),
         advances: &advances,
     })?;
     let events = recorded(applied.derived_leaves())?;
     let owners: Vec<LeafOwner<'_>> = events.iter().map(classify_leaf).collect();
     Ok(applied.merge(KeyPositionMerge {
         leaves: &owners,
-        created_tree: &tree,
+        created_tree: tree,
         leaf_changes: LeafChanges {
             committer_leaf_index: 1,
             removed: &[],

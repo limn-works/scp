@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use scp_platform::traits::{KeyCustody, KeyHandle};
 
-use super::{InnerEnvelope, InnerEnvelopeParams, SCP_INNER_ENVELOPE_VERSION};
+use super::{InnerEnvelope, InnerEnvelopeParams};
 use crate::context::actor::signer::CommandSigner;
 use scp_protocol::context::ContextError;
 use scp_protocol::envelope::EnvelopeError;
@@ -58,7 +58,9 @@ fn assemble_inner_envelope(
 ) -> Result<InnerEnvelope, EnvelopeError> {
     let padded_payload = pad_to_bucket(params.payload)?;
     Ok(InnerEnvelope {
-        version: SCP_INNER_ENVELOPE_VERSION,
+        // The version the canonical hash covers, so the envelope carries
+        // what was signed.
+        version: params.version,
         context_id: params.context_id.to_owned(),
         sender_did: params.sender_did.to_owned(),
         epoch: params.epoch,
@@ -209,8 +211,8 @@ mod tests {
 
     use super::*;
     use crate::envelope::inner::{
-        MessageType, Provenance, enforce_inner_envelope_category_a, validate_inner_version,
-        verify_inner_signature,
+        MessageType, Provenance, SCP_INNER_ENVELOPE_VERSION, enforce_inner_envelope_category_a,
+        validate_inner_version, verify_inner_signature,
     };
     use scp_did::SigningKeyId;
     use scp_protocol::envelope::padding::strip_padding;

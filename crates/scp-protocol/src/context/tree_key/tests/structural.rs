@@ -68,7 +68,7 @@ const IN_GROUP_FILES: [&str; 2] = [
 /// The items an in-group verifier file may name: the tree-key arm, the
 /// §9.5.1 digest type and canonical encoding, and each family's wire type
 /// and existing preimage function.
-const IN_GROUP_ITEMS: [&str; 22] = [
+const IN_GROUP_ITEMS: [&str; 23] = [
     "scp_did::SigningKeyId",
     "crate::context::tree_key::HeldRef",
     "crate::context::tree_key::LeafMaps",
@@ -87,6 +87,7 @@ const IN_GROUP_ITEMS: [&str; 22] = [
     "crate::envelope::EnvelopeError",
     "crate::envelope::inner::InnerEnvelope",
     "crate::envelope::inner::InnerEnvelopeParams",
+    "crate::envelope::inner::check_inner_version",
     "crate::envelope::inner::compute_canonical_hash",
     "crate::envelope::inner::compute_provenance_hash",
     "std::collections::BTreeMap",

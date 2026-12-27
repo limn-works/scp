@@ -884,6 +884,33 @@ fn an_epoch_tree_refuses_a_repeated_index_and_a_missing_context_leaf() {
     );
 }
 
+/// The tree built from a context leaf index and a map of leaves is the tree
+/// `EpochTree::new` builds from the same leaves: the context leaf is left
+/// out of the members, and every other leaf's identity holds a leaf.
+#[test]
+fn an_epoch_tree_from_its_context_leaf_matches_the_checked_constructor() -> TestResult {
+    let leaf = |leaf_index, byte| EpochTreeLeaf {
+        leaf_index,
+        identifier: member(byte),
+    };
+    let leaves = [leaf(0, 1), leaf(1, 2), leaf(4, 3)];
+    let checked = EpochTree::new(EpochTreeFields {
+        leaves: &leaves,
+        context_leaf_index: 0,
+    })?;
+    let built = EpochTree::from_context_leaf(
+        0,
+        leaves
+            .iter()
+            .map(|leaf| (leaf.leaf_index, leaf.identifier))
+            .collect(),
+    );
+    assert_eq!(built, checked);
+    assert!(!built.holds(&member(1)));
+    assert!(built.holds(&member(2)) && built.holds(&member(3)));
+    Ok(())
+}
+
 /// The epoch a Commit creates is at most 2^53 − 1: a Commit sent in
 /// 2^53 − 2 is accepted, and one sent in 2^53 − 1 or in the last `u64` is
 /// refused before any advance.

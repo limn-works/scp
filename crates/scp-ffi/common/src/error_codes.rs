@@ -948,8 +948,11 @@ pub const CRYPTO_4071: &str = "SCP-CRYPTO-4071";
 /// `#active` (`NotActive`), an attested `active_key` that is not a P-256
 /// point (`ActiveKeyInvalid`), a signature that does not verify
 /// (`SignatureInvalid`), an inner envelope whose `epoch` field is not the
-/// epoch that decrypted it (`EpochMismatch`, spec 09 §9.5), or a payload
-/// whose signed preimage cannot be encoded (`PreimageUnencodable`).
+/// epoch that decrypted it (`EpochMismatch`, spec 09 §9.8.1), a payload
+/// whose signed preimage cannot be encoded (`PreimageUnencodable`), or an
+/// inner envelope whose carried `context_id` or `provenance_hash` is not
+/// the signed value (`ContextMismatch`, `ProvenanceHashMismatch`) or whose
+/// major version is not this implementation's (`VersionIncompatible`).
 ///
 /// Maps from `MlsError::TreeKey`.
 pub const CRYPTO_4072: &str = "SCP-CRYPTO-4072";

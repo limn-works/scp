@@ -151,8 +151,16 @@ async fn block_notification_p256_signer_round_trips() -> TestResult {
 }
 
 fn envelope_params(sender_did: &str, signing_key_id: SigningKeyId) -> InnerEnvelopeParams<'_> {
+    envelope_params_at(sender_did, signing_key_id, SCP_INNER_ENVELOPE_VERSION)
+}
+
+fn envelope_params_at(
+    sender_did: &str,
+    signing_key_id: SigningKeyId,
+    version: u16,
+) -> InnerEnvelopeParams<'_> {
     InnerEnvelopeParams {
-        version: SCP_INNER_ENVELOPE_VERSION,
+        version,
         context_id: CONTEXT,
         sender_did,
         epoch: AT.epoch,
@@ -180,7 +188,7 @@ async fn inner_envelope_p256_signer_round_trips() -> TestResult {
     );
     assert_eq!(
         verify_inner_envelope_in_group(&inner, &sender.maps, AT, OTHER_CONTEXT),
-        Err(TreeKeyError::SignatureInvalid)
+        Err(TreeKeyError::ContextMismatch)
     );
     Ok(())
 }
@@ -198,6 +206,25 @@ async fn inner_envelope_p256_refuses_a_role_other_than_active() -> TestResult {
     assert!(
         matches!(&result, Err(ContextError::CryptoFailed(detail)) if detail.contains("#active")),
         "{result:?}"
+    );
+    Ok(())
+}
+
+/// The envelope carries the version its signature covers: signed at a minor
+/// version other than the default, it carries that version and verifies.
+#[tokio::test]
+async fn inner_envelope_p256_carries_the_signed_version() -> TestResult {
+    let sender = sender().await?;
+    let version = SCP_INNER_ENVELOPE_VERSION + 1;
+    let inner = create_inner_envelope_signed_p256(
+        &envelope_params_at(&sender.name, SigningKeyId::Active, version),
+        &sender.signer,
+    )
+    .await?;
+    assert_eq!(inner.version, version);
+    assert_eq!(
+        verify_inner_envelope_in_group(&inner, &sender.maps, AT, CONTEXT),
+        Ok(())
     );
     Ok(())
 }
