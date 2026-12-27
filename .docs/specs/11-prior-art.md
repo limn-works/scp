@@ -571,7 +571,7 @@ SCP's relay model applies the same provider-blind principle (see also §11.4.6 f
 
 | Property | Tahoe-LAFS Mechanism | SCP Mechanism |
 |----------|---------------------|---------------|
-| **Confidentiality** | AES-128-CTR, key in client-held capability | MLS group key (AES-128-GCM), distributed via MLS key schedule |
+| **Confidentiality** | AES-128-CTR, key in client-held capability | MLS group key (AES-256-GCM), distributed via MLS key schedule |
 | **Integrity** | Merkle hash trees + SHA-256d, roots embedded in caps | MLS authenticated encryption (AEAD) + event log Merkle trees |
 | **Unforgeability** | RSA-2048 signatures (mutable files), content-hash binding (immutable) | P-256 signatures on MLS messages + UCAN chain verification |
 | **Relay/server access** | Sees encrypted shares + storage index | Sees encrypted blobs + pseudonym-derived routing IDs |
@@ -741,7 +741,7 @@ Three ideas flow directly from Tahoe-LAFS into SCP's design:
 
 2. **Provider-independent security.** The principle that infrastructure operators should have zero access to the data they handle. Tahoe applied this to file storage (servers cannot read files). SCP applies it to message delivery (relays cannot read messages). Same principle, different scope. In both cases, the client/participant performs all encryption and the infrastructure handles only opaque ciphertext.
 
-3. **The math enforces access, not the infrastructure.** Tahoe's entire security model derives from the hardness of AES, SHA-256, and RSA — not from trusting servers to enforce permissions. SCP's security model derives from the hardness of AES-128-GCM (MLS AEAD), SHA-256 (Merkle trees, storage indices), and ECDSA on P-256 (signatures, identity binding) — not from trusting relays or governance servers. Both protocols are designed so that a fully adversarial infrastructure cannot compromise confidentiality or integrity. Only availability is at risk.
+3. **The math enforces access, not the infrastructure.** Tahoe's entire security model derives from the hardness of AES, SHA-256, and RSA — not from trusting servers to enforce permissions. SCP's security model derives from the hardness of AES-256-GCM (MLS AEAD), of ML-KEM-1024 and P-384 together (key agreement), of SHA-256 (Merkle trees, storage indices), and of ECDSA on P-256 (signatures, identity binding) — not from trusting relays or governance servers. Both protocols are designed so that a fully adversarial infrastructure cannot compromise confidentiality or integrity. Only availability is at risk.
 
 The intellectual lineage: object-capability theory (Dennis & Van Horn 1966) → E language (Mark Miller 1997) → Tahoe-LAFS (Wilcox-O'Hearn & Warner 2007) → UCAN (Fission/Brooklyn Zelenka 2021) → SCP. Each step adds structure: E added language-level enforcement; Tahoe added cryptographic enforcement for distributed storage; UCAN added delegation, attenuation, and identity binding; SCP added governance, group encryption, and context isolation.
 
