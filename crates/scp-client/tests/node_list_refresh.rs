@@ -9,6 +9,7 @@
 //! publisher echo, backfill) has nothing to model here.
 #![cfg(feature = "testing")]
 
+use scp_protocol::crypto::anchored_key::FreshState;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::pin;
@@ -306,13 +307,17 @@ impl Ctx {
         let state = op.log.resolved()?;
         let current = current_assignment(
             ReaderGenesis::Held(&held),
-            &[assignment.accept_current(ReaderGenesis::Held(&held), &state)?],
+            &[assignment.accept_current(
+                ReaderGenesis::Held(&held),
+                &FreshState::check(&state, SystemTime::now())?,
+            )?],
             &state,
         )?;
         let request = RecordSigRequest::new(RecordSigRequestConfig {
             record: &record,
             assignment: SigningAssignment::Current(&current),
             operator_state: &state,
+            now: SystemTime::now(),
         })?;
         let signature = sign_prehash_rfc6979(&key(op.host), &request.digest())?;
         record.push_signature(request.signed(signature)?)?;

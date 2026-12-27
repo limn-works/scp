@@ -5863,6 +5863,46 @@ def emit_reattestation_and_drop_proof() -> None:
     emit_hex("vector_123.drop_evidence_hash", sha256(b"SCP-CONTEXT-EVIDENCE-V1:", core))
 
 
+def emitted_hex(label: str) -> bytes:
+    """The bytes an earlier `emit_hex` wrote under `label`."""
+    prefix = f"{label} = 0x"
+    values = [line[len(prefix) :] for line in _LINES if line.startswith(prefix)]
+    assert len(values) == 1, label
+    return bytes.fromhex(values[0])
+
+
+def emit_misconduct_attestation() -> None:
+    """Vector 140: a context misconduct attestation
+    (`07-trust-validation-and-capabilities.md` §7.4.2) by Vector 101's
+    member operator, at its genesis key-state head, naming the admin
+    operator over Vector 109's equivocation."""
+    section("§25.39 Vector 140 a context misconduct attestation")
+    genesis_hash = vector_101_genesis()["genesis_hash"]
+    ops = vector_101_operators()
+    issuer = identifier_bytes(CTX_MEMBER)
+    operator = identifier_bytes(CTX_ADMIN)
+    issuer_key, issuer_head = ops[issuer][1], ops[issuer][2]
+    evidence_hash = emitted_hex("vector_109.evidence_hash")
+    issued_at = CONTEXT_CREATED_AT + 86_400
+    digest = sha256(
+        b"SCP-CONTEXT-MISCONDUCT-V1:",
+        issuer,
+        issuer_head,
+        genesis_hash,
+        operator,
+        evidence_hash,
+        u64(issued_at),
+    )
+    signature = ecdsa_sign(issuer_key.d, digest)
+    assert ecdsa_verify(issuer_key.point, digest, signature)
+    attestation = issuer + issuer_head + genesis_hash + operator + evidence_hash + u64(issued_at) + signature
+    assert len(attestation) == 232
+    emit("vector_140.issued_at", issued_at)
+    emit_hex("vector_140.misconduct_digest", digest)
+    emit_hex("vector_140.signature", signature)
+    emit_hex("vector_140.attestation", attestation)
+
+
 def emit_answers_and_address_records() -> None:
     """Vector 117, receipts and refusals of Vector 115's submissions, and
     Vector 118, address records under Vector 111's assignments
@@ -6588,6 +6628,7 @@ def main() -> int:
     emit_submissions()
     emit_answers_and_address_records()
     emit_reattestation_and_drop_proof()
+    emit_misconduct_attestation()
     emit_headless_backups()
     emit_broadcast_and_key_destruction()
     emit_broadcast_epoch_advance()

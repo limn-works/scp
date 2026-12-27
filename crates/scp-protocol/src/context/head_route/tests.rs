@@ -3,6 +3,7 @@
 
 use scp_crypto::p256::sign_prehash_rfc6979;
 use scp_did::KeyCondition;
+use std::time::SystemTime;
 
 use super::*;
 use crate::context::chain::{ChainEntry, ChainEntryFields, RECORD_SIG_LEN, RecordSig};
@@ -172,12 +173,12 @@ fn head_record_signature_verifies_log_anchored() -> TestResult {
     let alice = member(0x31)?;
     let record = signed_head(&alice, 0x32)?;
     assert_eq!(
-        record.verify_signature(&alice.resolved()?)?,
+        record.verify_signature(&alice.resolved()?, SystemTime::now())?,
         ActiveKeyStanding::Uncompromised
     );
     let rotated = alice.rotate(0x35)?;
     assert_eq!(
-        record.verify_signature(&rotated.resolved()?)?,
+        record.verify_signature(&rotated.resolved()?, SystemTime::now())?,
         ActiveKeyStanding::Uncompromised
     );
     Ok(())
@@ -189,7 +190,7 @@ fn head_record_signature_rejects_other_identitys_state() -> TestResult {
     let record = signed_head(&alice, 0x32)?;
     let bob = member(0x41)?;
     assert_eq!(
-        record.verify_signature(&bob.resolved()?),
+        record.verify_signature(&bob.resolved()?, SystemTime::now()),
         Err(HeadRouteError::Key(AnchoredKeyError::IdentityMismatch))
     );
     // A head off the member's own chain names no key.
@@ -198,7 +199,7 @@ fn head_record_signature_rejects_other_identitys_state() -> TestResult {
     let signature = sign_prehash_rfc6979(&key(0x32), &off_chain.head_digest())?;
     let off = HeadRecord::new(off_chain, signature, entry(genesis(), 3, 2)?);
     assert_eq!(
-        off.verify_signature(&alice.resolved()?),
+        off.verify_signature(&alice.resolved()?, SystemTime::now()),
         Err(HeadRouteError::Key(AnchoredKeyError::HeadNotOnChain))
     );
     Ok(())
@@ -212,11 +213,12 @@ fn head_record_signature_rejects_other_genesis() -> TestResult {
     let bytes = signed_head(&alice, 0x32)?.encode();
     let other = HeadRecord::decode(fixture("another genesis"), &bytes)?;
     assert_eq!(
-        other.verify_signature(&alice.resolved()?),
+        other.verify_signature(&alice.resolved()?, SystemTime::now()),
         Err(HeadRouteError::Signature(P256Error::VerificationFailed))
     );
     assert_eq!(
-        HeadRecord::decode(genesis(), &bytes)?.verify_signature(&alice.resolved()?),
+        HeadRecord::decode(genesis(), &bytes)?
+            .verify_signature(&alice.resolved()?, SystemTime::now()),
         Ok(ActiveKeyStanding::Uncompromised)
     );
     Ok(())
@@ -230,7 +232,7 @@ fn head_record_signature_names_later_compromise() -> TestResult {
     let record = signed_head(&alice, 0x32)?;
     let compromised = alice.rotate_dropping(0x35, KeyCondition::Compromised)?;
     assert_eq!(
-        record.verify_signature(&compromised.resolved()?)?,
+        record.verify_signature(&compromised.resolved()?, SystemTime::now())?,
         ActiveKeyStanding::Compromised { from: 1 }
     );
     Ok(())
@@ -351,7 +353,7 @@ fn confirmation_at(
 fn founding_confirmation_verifies_log_anchored() -> TestResult {
     let operator = member(0x61)?;
     let confirmation = confirmation(&operator, 0x62)?;
-    confirmation.verify_log_anchored(&genesis(), &operator.resolved()?)?;
+    confirmation.verify_log_anchored(&genesis(), &operator.resolved()?, SystemTime::now())?;
     let bytes = confirmation.encode();
     assert_eq!(FoundingConfirmation::decode(&bytes)?, confirmation);
     Ok(())
@@ -364,7 +366,7 @@ fn founding_confirmation_verifies_after_later_rotation() -> TestResult {
     let operator = member(0x61)?;
     let confirmation = confirmation(&operator, 0x62)?;
     let rotated = operator.rotate(0x65)?;
-    confirmation.verify_log_anchored(&genesis(), &rotated.resolved()?)?;
+    confirmation.verify_log_anchored(&genesis(), &rotated.resolved()?, SystemTime::now())?;
     Ok(())
 }
 
@@ -377,12 +379,15 @@ fn founding_confirmation_rejects_key_not_current_at_head() -> TestResult {
     let rotated = operator.rotate(0x65)?;
     let confirmation = confirmation_at(&rotated, first_head, 0x65)?;
     assert_eq!(
-        confirmation.verify_log_anchored(&genesis(), &rotated.resolved()?),
+        confirmation.verify_log_anchored(&genesis(), &rotated.resolved()?, SystemTime::now()),
         Err(HeadRouteError::Signature(P256Error::VerificationFailed))
     );
     // The same key at the head where it is `Current` verifies.
-    confirmation_at(&rotated, rotated.head, 0x65)?
-        .verify_log_anchored(&genesis(), &rotated.resolved()?)?;
+    confirmation_at(&rotated, rotated.head, 0x65)?.verify_log_anchored(
+        &genesis(),
+        &rotated.resolved()?,
+        SystemTime::now(),
+    )?;
     Ok(())
 }
 
@@ -394,11 +399,11 @@ fn founding_confirmation_rejects_compromised_active() -> TestResult {
     let confirmation = confirmation(&operator, 0x62)?;
     let compromised = operator.rotate_dropping(0x65, KeyCondition::Compromised)?;
     assert_eq!(
-        confirmation.verify_log_anchored(&genesis(), &compromised.resolved()?),
+        confirmation.verify_log_anchored(&genesis(), &compromised.resolved()?, SystemTime::now()),
         Err(HeadRouteError::CompromisedActive { from: 1 })
     );
     let superseded = member(0x61)?.rotate_dropping(0x65, KeyCondition::Superseded)?;
-    confirmation.verify_log_anchored(&genesis(), &superseded.resolved()?)?;
+    confirmation.verify_log_anchored(&genesis(), &superseded.resolved()?, SystemTime::now())?;
     Ok(())
 }
 
@@ -407,7 +412,11 @@ fn founding_confirmation_rejects_other_genesis() -> TestResult {
     let operator = member(0x61)?;
     let confirmation = confirmation(&operator, 0x62)?;
     assert_eq!(
-        confirmation.verify_log_anchored(&fixture("another genesis"), &operator.resolved()?),
+        confirmation.verify_log_anchored(
+            &fixture("another genesis"),
+            &operator.resolved()?,
+            SystemTime::now()
+        ),
         Err(HeadRouteError::Signature(P256Error::VerificationFailed))
     );
     assert_ne!(
@@ -423,7 +432,7 @@ fn founding_confirmation_rejects_other_identitys_state() -> TestResult {
     let confirmation = confirmation(&operator, 0x62)?;
     let other = member(0x71)?;
     assert_eq!(
-        confirmation.verify_log_anchored(&genesis(), &other.resolved()?),
+        confirmation.verify_log_anchored(&genesis(), &other.resolved()?, SystemTime::now()),
         Err(HeadRouteError::Key(AnchoredKeyError::IdentityMismatch))
     );
     Ok(())
@@ -764,6 +773,7 @@ fn close_set() -> TestResult<CloseSet> {
 impl CloseSet {
     fn check(&self) -> CloseNoticeCheck<'_> {
         CloseNoticeCheck {
+            now: SystemTime::now(),
             genesis_hash: genesis(),
             operator_set: &self.set,
             operator_states: &self.states,
@@ -1070,6 +1080,7 @@ fn close_notice_head_check_refuses_signer_outside_operator_set() -> TestResult {
     let set = OperatorSet::new(2, &[inside.operator(), other.operator()], inside.operator())?;
     let states = OperatorStates::new(vec![inside.state()?, other.state()?, outside.state()?])?;
     let check = CloseNoticeCheck {
+        now: SystemTime::now(),
         genesis_hash: genesis(),
         operator_set: &set,
         operator_states: &states,

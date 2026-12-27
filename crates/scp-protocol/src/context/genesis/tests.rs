@@ -8,6 +8,7 @@
 
 use scp_did::Identifier;
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 
 use super::*;
 
@@ -560,9 +561,11 @@ fn assignments_in_force(
         .iter()
         .map(
             |op| -> Result<AssignmentInForce, Box<dyn std::error::Error>> {
-                let anchored = op
-                    .assignment(&genesis_hash, 1)?
-                    .verify_anchored(&held, &op.state()?)?;
+                let anchored = op.assignment(&genesis_hash, 1)?.verify_anchored(
+                    &held,
+                    &op.state()?,
+                    SystemTime::now(),
+                )?;
                 Ok(AssignmentInForce::for_testing(anchored, position))
             },
         )

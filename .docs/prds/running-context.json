@@ -2923,7 +2923,8 @@
       "acceptanceCriteria": [
         "A member client that merges a closing Commit posts its `close_notice` at its head route, sealed under its join-time key with label `SCP-CONTEXT-CLOSE-SEAL-V1`, with a `blob_ttl` of `MAX_BLOB_TTL` (`close_notice_posted_after_closing_commit`).",
         "A member that re-founds posts its evidence once under `SCP-CONTEXT-EVIDENCE-SEAL-V1` and each context misconduct attestation under `SCP-CONTEXT-MISCONDUCT-SEAL-V1`, at the old context's head route with a `blob_ttl` of `MAX_BLOB_TTL`, and posts the evidence when it names no operator (`misconduct_evidence_and_attestations_posted_at_old_head_route`, `evidence_naming_no_operator_still_posted`).",
-        "One test captures every blob the member client posts at its head route and finds a head record with `blob_ttl` `HEAD_RECORD_BLOB_TTL_SECS` and each divergence post, resubmission, close notice, founding confirmation, evidence, context misconduct attestation and re-attestation post with `blob_ttl` `MAX_BLOB_TTL`, the re-attestation post's from `05-contexts.md` §5.16.5 \"Head re-attestation\" (`head_route_blob_ttls_match_table`)."
+        "One test captures every blob the member client posts at its head route and finds a head record with `blob_ttl` `HEAD_RECORD_BLOB_TTL_SECS` and each divergence post, resubmission, close notice, founding confirmation, evidence, context misconduct attestation and re-attestation post with `blob_ttl` `MAX_BLOB_TTL`, the re-attestation post's from `05-contexts.md` §5.16.5 \"Head re-attestation\" (`head_route_blob_ttls_match_table`).",
+        "A reader that holds the old context's membership at the evidence's position (an equivocation's `e1` position, a drop's receipt position, an observation's entry position, and for founding evidence the join position `p_add` of the baseline it carries, after the Commit at `p_add`) counts a context misconduct attestation only when its `issuer` held a leaf of that context there, and counts one per (`issuer`, `genesis_hash`, `operator`, `act_id`) (`07-trust-validation-and-capabilities.md` §7.4.2; `misconduct_attestation_from_non_member_not_counted`, `misconduct_attestations_of_one_act_counted_once`)."
       ],
       "actionItems": [
         "Add close-notice posting after a closing Commit merges.",
@@ -3455,9 +3456,11 @@
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "in-progress",
       "files": [
         "crates/scp-protocol/src/context/misconduct.rs",
+        "crates/scp-protocol/src/context/misconduct/tests.rs",
+        "crates/scp-protocol/tests/misconduct_attestation_surface.rs",
         "crates/scp-protocol/src/context/mod.rs",
         ".docs/specs/07-trust-validation-and-capabilities.md",
         ".docs/specs/09-security-model.md",
@@ -3466,6 +3469,8 @@
         "fuzz/Cargo.toml",
         "fuzz/README.md",
         "fuzz/fuzz_targets/fuzz_misconduct_attestation.rs",
+        "fuzz/dicts/misconduct_attestation.dict",
+        "fuzz/corpus/fuzz_misconduct_attestation/",
         ".github/workflows/fuzz.yml"
       ],
       "description": "`07-trust-validation-and-capabilities.md` §7.4.1 and §7.4.2 \"Context misconduct\" define the context misconduct attestation that a re-founding member posts at the old context's head route under `SCP-CONTEXT-MISCONDUCT-SEAL-V1` (`05-contexts.md` §5.16.7, \"Join-time key\"; `09-security-model.md` §9.9.3 step 1). The shipped `trust::Attestation` cannot carry it: its `AttestationType` has no context-misconduct member, its `subject` is a `DID` that cannot hold the 64 bytes `genesis_hash ‖ operator`, its signature is an `Ed25519Signature` where §7.4.1 names `ScpSignature`, and its signed preimage (§9.5.2, \"Attestation\", separator `SCP-ATTESTATION-V1:`) encodes `subject` as identifier text and `claim` as RFC 8785 JSON. This story fixes the attestation's bytes and signed digest in spec 07 §7.4.2, and defines, encodes and verifies the type in `scp-protocol`. RCTX-011 verifies the evidence and names its operators; RCTX-049 signs and posts the attestation through this story's digest; the head-route reader of RCTX-014 returns its raw bytes for this story's decoder. Module and file locations named here are indicators.",

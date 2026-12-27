@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::context::genesis::{CommittedGenesis, OperatorSet, ReaderGenesis};
 use crate::context::host_assignment::HostAssignment;
+use crate::crypto::anchored_key::FreshState;
 use crate::node::key_events::units_of;
 use crate::node::list::{MAX_NODE_LIST_RECORDS_PER_SOURCE, ReceivedNodeListRecord};
 
@@ -631,11 +632,13 @@ impl<E> RefreshRun<E> {
             state,
             self.held_record.iter().chain(&self.candidates),
             &adopted_states,
+            now,
         );
         let (standing, passing) = step_two(
             self.held_record.into_iter().chain(self.candidates),
             &pool,
             &adopted_states,
+            now,
             &mut report,
             &mut refusals,
         );
@@ -695,6 +698,7 @@ fn assignment_pool<'c>(
     state: &NodeListState,
     candidates: impl Iterator<Item = &'c Candidate>,
     adopted_states: &AdoptedStates,
+    now: SystemTime,
 ) -> Vec<HostAssignment> {
     let mut pool: BTreeMap<[u8; 32], HostAssignment> = BTreeMap::new();
     let mut tried: BTreeSet<[u8; 32]> = BTreeSet::new();
@@ -707,12 +711,10 @@ fn assignment_pool<'c>(
             }
             let verifies = adopted_states
                 .get(&assignment.operator)
-                .is_some_and(|operator_state| {
+                .and_then(|operator_state| FreshState::check(operator_state, now).ok())
+                .is_some_and(|fresh| {
                     assignment
-                        .accept_current(
-                            ReaderGenesis::Committed(&candidate.genesis),
-                            operator_state,
-                        )
+                        .accept_current(ReaderGenesis::Committed(&candidate.genesis), &fresh)
                         .is_ok()
                 });
             if verifies {
@@ -737,6 +739,7 @@ fn step_two<E>(
     candidates: impl IntoIterator<Item = Candidate>,
     pool: &[HostAssignment],
     adopted_states: &AdoptedStates,
+    now: SystemTime,
     report: &mut Refresh<E>,
     refusals: &mut Refusals,
 ) -> (Standing, Vec<(Candidate, Vec<HostAssignment>)>) {
@@ -744,7 +747,13 @@ fn step_two<E>(
     let mut passing = Vec::new();
     for candidate in candidates {
         let held = candidate.source.is_none();
-        match accept_adopted(&candidate.record, &candidate.genesis, pool, adopted_states) {
+        match accept_adopted(
+            &candidate.record,
+            &candidate.genesis,
+            pool,
+            adopted_states,
+            now,
+        ) {
             StepTwo::Passes(accepted) => {
                 if held {
                     standing = Standing::Passes;

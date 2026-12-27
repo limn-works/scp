@@ -26,6 +26,8 @@
 //! the operator's chain lists `Compromised`, and returns a
 //! [`VerifiedOutletRegistration`], the only proof that it holds.
 
+use std::time::SystemTime;
+
 use std::collections::HashSet;
 use std::io;
 
@@ -39,7 +41,7 @@ use scp_kel::ResolvedState;
 
 use super::hash::{OutletContext, outlet_registration_v3_digest, outlet_registration_v3_preimage};
 use crate::context::submission::FirstSeen;
-use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at};
+use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, FreshState, active_at};
 
 use super::message_catalog::{
     CATALOG_MAX_ENTRIES, MessageTemplate, MessageTemplateError, validate_key, validate_template,
@@ -871,6 +873,7 @@ pub fn verify_outlet_registration_signature(
     registration: OutletRegistration,
     context: &OutletContext,
     operator: &ResolvedState,
+    now: SystemTime,
     first_seen: FirstSeen,
 ) -> Result<VerifiedOutletRegistration, OutletSignatureError> {
     let operator_did = registration.terms.operator_did.0.as_str();
@@ -881,7 +884,8 @@ pub fn verify_outlet_registration_signature(
                 operator: operator_did.to_owned(),
             })?;
     let key = match (
-        active_at(operator, &identifier, &registration.key_state_head)?,
+        FreshState::check(operator, now)
+            .and_then(|fresh| active_at(&fresh, &identifier, &registration.key_state_head))?,
         first_seen,
     ) {
         (
@@ -1509,6 +1513,7 @@ mod signed_tests {
             registration.clone(),
             &CONTEXT,
             &operator.resolved().unwrap(),
+            SystemTime::now(),
             FirstSeen::Unrecorded,
         )
     }
@@ -1817,7 +1822,8 @@ mod signed_tests {
                 registration.clone(),
                 &CONTEXT,
                 &state,
-                FirstSeen::Unrecorded
+                SystemTime::now(),
+                FirstSeen::Unrecorded,
             ),
             Err(OutletSignatureError::CompromisedUnrecorded { from: 1 })
         );
@@ -1825,13 +1831,20 @@ mod signed_tests {
             registration.clone(),
             &CONTEXT,
             &state,
+            SystemTime::now(),
             FirstSeen::Recorded,
         )?;
         assert_eq!(verified.registration(), &registration);
         assert_eq!(verified.into_registration(), registration);
         let forged = UnsignedOutletRegistration::new(terms, &CONTEXT, head)?.sign(&key(9))?;
         assert_eq!(
-            verify_outlet_registration_signature(forged, &CONTEXT, &state, FirstSeen::Recorded),
+            verify_outlet_registration_signature(
+                forged,
+                &CONTEXT,
+                &state,
+                SystemTime::now(),
+                FirstSeen::Recorded
+            ),
             Err(OutletSignatureError::Signature(
                 P256Error::VerificationFailed
             ))
@@ -1858,7 +1871,8 @@ mod signed_tests {
                     registration.clone(),
                     &other,
                     &state,
-                    FirstSeen::Unrecorded
+                    SystemTime::now(),
+                    FirstSeen::Unrecorded,
                 ),
                 Err(OutletSignatureError::Signature(
                     P256Error::VerificationFailed
@@ -1886,6 +1900,7 @@ mod signed_tests {
             registration,
             &genesis,
             &state,
+            SystemTime::now(),
             FirstSeen::Unrecorded,
         )?;
         assert_eq!(verified.context_term(), &genesis.term());

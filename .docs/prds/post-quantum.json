@@ -778,6 +778,7 @@
         "The participation signer derives a composite key from the 32-byte `signer_seed` of `07-trust-validation-and-capabilities.md` §7.3.2.1, and a vector fixes it",
         "`BRIDGE_REGISTER` carries a 2,689-byte public key and a 4,732-byte signature over the 2,784-byte preimage of `10-infrastructure-and-self-hosting.md` §10.12.4",
         "P-256 signing remains only in the VAPID token: `grep -rn 'sign_bounded_p256\\|verify_prehash_strict' crates/` returns 0",
+        "The context misconduct attestation (`07-trust-validation-and-capabilities.md` §7.4.2) signs and verifies under the composite with `SCP-ACTIVE-SIGNATURE-V1` in its 4,900-byte form, RCTX-061's tests pass against it, and Vector 140 prints a composite signature",
         "Each vector of `25-test-vectors.md` that carried a P-256 signature of these families prints a composite one, and `test_vectors.rs` asserts it",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],

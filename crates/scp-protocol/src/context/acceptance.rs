@@ -33,6 +33,8 @@
 //! key state, found by its identifier in [`OperatorStates`], so another
 //! identity's log that lists the same key bytes bears on nothing.
 
+use std::time::SystemTime;
+
 use scp_crypto::p256::verify_prehash_strict;
 use scp_did::Identifier;
 use scp_kel::{ChainView, ResolvedState};
@@ -42,7 +44,7 @@ use super::first_seen::{FirstSeenMark, FirstSeenSet};
 use super::genesis::OperatorSet;
 use super::host_assignment::{AssignmentInForce, CurrentAssignment};
 use super::submission::{FirstSeen, HeldGenesis};
-use crate::crypto::anchored_key::current_host;
+use crate::crypto::anchored_key::{FreshState, current_host};
 
 /// Why a record's signature set is not accepted as live, or why the
 /// inputs of the check are refused.
@@ -150,6 +152,11 @@ pub struct LiveAcceptanceInput<'a> {
     pub signers: SignerAssignments<'a>,
     /// The member's latest adopted key state of each operator.
     pub operator_states: &'a OperatorStates,
+    /// The verifier's current time, at which each operator state must be
+    /// fresh (`09-security-model.md` §9.7.1, attestation class): a state
+    /// that is not lists no key `Current` for this check, so its operator's
+    /// signature counts for nothing and mints no first-seen mark.
+    pub now: SystemTime,
     /// The key-state head of the last record the member accepted from each
     /// operator, at most one per operator.
     pub last_accepted_heads: &'a [LastAcceptedHead],
@@ -276,20 +283,22 @@ fn signers_of(
 /// the last record accepted from that operator, where condition 3 binds.
 ///
 /// Live acceptance and `09-security-model.md` §9.6.3 step 2, over a chain a
-/// party resolved or a chain a node retains, all count here.
+/// party resolved or a chain a node retains, all count here, each over a
+/// state the freshness check passed.
 pub(crate) fn counts<S: ChainView + ?Sized>(
     sig: &ReceivedRecordSig,
     record_digest: &[u8; 32],
     host_key: &[u8; 33],
-    state: &S,
+    fresh: &FreshState<'_, S>,
     last_head: Option<&[u8; 32]>,
 ) -> bool {
+    let state = fresh.state();
     // Condition 2: the signer assignment names the host key, and the
     // operator's own state lists it `Current` in a host role.
     if sig.host_key != *host_key {
         return false;
     }
-    let Ok(entry) = current_host(state, &sig.operator, &sig.host_key) else {
+    let Ok(entry) = current_host(fresh, &sig.operator, &sig.host_key) else {
         return false;
     };
     // Condition 3: the head is on the operator's log, at or after the last
@@ -375,7 +384,12 @@ pub fn accept_live(
         else {
             continue;
         };
-        let Some(state) = input.operator_states.get(&sig.operator) else {
+        // A state that is not fresh lists no key `Current` here (§9.7.1).
+        let Some(fresh) = input
+            .operator_states
+            .get(&sig.operator)
+            .and_then(|state| FreshState::check(state, input.now).ok())
+        else {
             continue;
         };
         let last_head = input
@@ -386,12 +400,12 @@ pub fn accept_live(
             sig,
             &record_digest,
             &signer.host_key,
-            state,
+            &fresh,
             last_head.map(|head| &head.key_state_head),
         ) {
             counted.push((sig.operator, sig.host_key));
             // `counts` verified the signature under a host key the
-            // operator's state lists `Current`.
+            // operator's fresh state lists `Current`.
             marks.push(FirstSeenMark::verified(signer_digest(
                 &record_digest,
                 &sig.operator,
@@ -430,6 +444,9 @@ pub struct AnchoredAcceptanceInput<'a> {
     pub in_force: &'a [AssignmentInForce],
     /// The member's adopted key state of each operator.
     pub operator_states: &'a OperatorStates,
+    /// The verifier's current time, at which each operator state must be
+    /// fresh (`09-security-model.md` §9.7.1, log-anchored class).
+    pub now: SystemTime,
     /// The member's first-seen records (`09-security-model.md` §9.7.1),
     /// read for each signature by its own mark. A record of the signature
     /// alone admits it under a host key its operator's log marks
@@ -532,7 +549,7 @@ fn accept_anchored(
         let Some(state) = input.operator_states.get(&sig.operator) else {
             continue;
         };
-        let Ok(verified) = sig.verify_log_anchored(record, state) else {
+        let Ok(verified) = sig.verify_log_anchored(record, state, input.now) else {
             continue;
         };
         if matches!(verified.standing(), HostKeyStanding::Compromised { .. })

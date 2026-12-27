@@ -20,6 +20,8 @@
 //! malformed submission, which a running context refuses with reason 11
 //! ([`SubmissionError::refusal_reason`]).
 
+use std::time::SystemTime;
+
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
@@ -495,6 +497,9 @@ pub enum SenderRole<'a> {
         /// The subscriber's resolved key state, under which the envelope's
         /// signature is verified at its `key_state_head`.
         key_state: &'a ResolvedState,
+        /// The verifier's current time, at which `key_state` must be fresh
+        /// (`09-security-model.md` §9.7.1, log-anchored class).
+        now: SystemTime,
         /// Whether the caller holds a first-seen record for this item.
         first_seen: FirstSeen,
     },
@@ -993,9 +998,10 @@ impl Submission {
             SenderRole::Member => self.check_member(input.genesis)?,
             SenderRole::Subscriber {
                 key_state,
+                now,
                 first_seen,
             } => CheckedKind::Subscriber {
-                envelope: self.verify_subscriber(input.genesis, key_state, first_seen)?,
+                envelope: self.verify_subscriber(input.genesis, key_state, now, first_seen)?,
             },
         };
         Ok(CheckedSubmission {

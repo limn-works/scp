@@ -10,6 +10,7 @@
 //! under test.
 
 use std::num::NonZeroU32;
+use std::time::SystemTime;
 
 use scp_crypto::p256::{sign_prehash_rfc6979, verify_prehash_lenient, verify_prehash_strict};
 use scp_did::{DID, Identifier, KeyCondition};
@@ -162,6 +163,7 @@ fn recorded(verified: &VerifiedGenesis) -> FirstSeenSet {
 /// A check against `states` with no pair and no first-seen record.
 fn not_a_pair(states: &[ResolvedState]) -> GenesisCheck<'_> {
     GenesisCheck {
+        now: SystemTime::now(),
         operator_states: states,
         first_seen: NO_RECORDS,
         pair: PairCheck::NotAPair,
@@ -177,6 +179,7 @@ fn as_pair<'a>(
     lo_state: &'a ResolvedState,
 ) -> GenesisCheck<'a> {
     GenesisCheck {
+        now: SystemTime::now(),
         operator_states: states,
         first_seen: NO_RECORDS,
         pair: PairCheck::Pair {
@@ -923,6 +926,35 @@ fn another_contexts_term_refuses_vector_111s_header() -> TestResult {
             header.signature()
         )
         .is_err()
+    );
+    Ok(())
+}
+
+/// `09-security-model.md` §9.7.1, log-anchored class: check 4 verifies each
+/// operator's signature under a state fresh at the verifier's time, at the
+/// last instant inside `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS`, and
+/// refuses the first operator's at the bound itself.
+#[test]
+fn genesis_refused_under_stale_operator_state() -> TestResult {
+    let ([a, b], _) = three()?;
+    let record = signed(unsigned(&[&a, &b], a.operator(), [0; 32])?, &[&a, &b], None)?;
+    let at = SystemTime::now();
+    let states = [a.id.resolved_at(at)?, b.id.resolved_at(at)?];
+    let (inside, past) = crate::test_kel::freshness_edges(at);
+    let verified = record.clone().verify(GenesisCheck {
+        now: inside,
+        ..not_a_pair(&states)
+    })?;
+    assert_eq!(verified.record(), &record);
+    assert_eq!(
+        record.verify(GenesisCheck {
+            now: past,
+            ..not_a_pair(&states)
+        }),
+        Err(GenesisRecordError::OperatorKey {
+            index: 0,
+            error: AnchoredKeyError::StaleKeyState,
+        })
     );
     Ok(())
 }

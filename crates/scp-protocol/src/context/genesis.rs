@@ -599,7 +599,8 @@ pub(crate) fn check_commitment(
 /// ```
 /// use scp_protocol::context::genesis::{CommittedGenesis, ReaderGenesis};
 /// use scp_protocol::context::HostAssignment;
-/// fn current(a: &HostAssignment, committed: &CommittedGenesis, state: &scp_kel::ResolvedState) {
+/// use scp_protocol::crypto::anchored_key::FreshState;
+/// fn current(a: &HostAssignment, committed: &CommittedGenesis, state: &FreshState<'_, scp_kel::ResolvedState>) {
 ///     let _ = a.accept_current(ReaderGenesis::Committed(committed), state);
 /// }
 /// ```
