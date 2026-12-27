@@ -2162,9 +2162,12 @@
       "severity": "major",
       "status": "done",
       "files": [
+        "crates/scp-protocol/src/discovery/push.rs",
         "crates/scp-transport/src/relay/push_gate.rs",
         "crates/scp-transport/src/relay/bridge.rs",
-        "crates/scp-transport/src/native/server.rs"
+        "crates/scp-transport/src/native/public_records.rs",
+        "crates/scp-transport/src/native/server.rs",
+        "crates/scp-transport/src/quic/listener.rs"
       ],
       "description": "Implements **Misdirected registrations** in `10-infrastructure-and-self-hosting.md` \u00a710.7.1 **Nodes behind a bridge**. A client that sends a tier 3 registration to the bridge node directly, instead of inside `BRIDGE_DATA`, would otherwise have the bridge node store the plaintext registration as a blob and deliver the identity's token to any subscriber of that routing ID. The bridge node already holds both inputs of the tier 3 push routing ID, its own canonical URL and each routing ID registered through `BRIDGE_REGISTER` (\u00a710.12.4), so it computes each ID with PUSH-032's derivation and rejects a PUBLISH at it with `4060` PUSH_REGISTRATION_REJECTED (ADR-004), without verifying a signature. The rule is defense in depth under the encryption-as-access-control tenet: the bridge node is untrusted, and no client relies on it. This story owns PUBLISH handling on the bridge node; the side of the node behind the bridge is PUSH-032 and PUSH-033. File locations are indicators.",
       "acceptanceCriteria": [
@@ -2174,8 +2177,8 @@
         "A relay holding registrations for two targets rejects a PUBLISH at the tier 3 ID of each with `4060`."
       ],
       "actionItems": [
-        "Keep the set of tier 3 push routing IDs of held targets beside the bridge registry, updated on register and deregister.",
-        "Reject a PUBLISH at an ID in that set with `4060` before storage, in the same gate the reserved push routing ID passes through.",
+        "Keep the set of tier 3 push routing IDs of held targets in the shared URL handle every listener reads, changed by the bridge registry on register and deregister, and derived from the same own URLs the push gate reserves.",
+        "Reject a PUBLISH at an ID in that set with `4060` before storage, in the same gate the reserved push routing ID passes through, and return no blob there in the read gate every QUERY and SUBSCRIBE backfill passes through, so every transport inherits the rule.",
         "Add the tests to the native server's push tests."
       ],
       "blockedBy": [
