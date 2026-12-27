@@ -795,15 +795,41 @@
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "in-progress",
       "files": [
-        "crates/scp-protocol/src/context/mod.rs"
+        "crates/scp-protocol/src/context/mod.rs",
+        "crates/scp-protocol/src/context/context_record.rs",
+        "crates/scp-protocol/src/context/context_record/tests.rs",
+        "crates/scp-protocol/src/context/context_record/vector_tests.rs",
+        "crates/scp-protocol/src/context/baseline.rs",
+        "crates/scp-protocol/src/context/baseline/tests.rs",
+        "crates/scp-protocol/src/context/baseline/vector_tests.rs",
+        "crates/scp-protocol/src/context/host_assignment.rs",
+        "crates/scp-protocol/src/context/chain.rs",
+        "crates/scp-protocol/src/context/answer.rs",
+        "crates/scp-protocol/src/context/address_record.rs",
+        "crates/scp-protocol/src/context/head_route.rs",
+        "crates/scp-protocol/src/context/submission.rs",
+        "crates/scp-protocol/src/context/join_bundle.rs",
+        "crates/scp-protocol/src/context/invitation_bundle.rs",
+        "crates/scp-protocol/src/context/metadata.rs",
+        "crates/scp-protocol/tests/context_record_misuse.rs",
+        "crates/scp-protocol/tests/item_encode_allocation.rs",
+        ".docs/specs/25-test-vectors.md",
+        "scripts/gen-test-vectors-p256.py",
+        "fuzz/Cargo.toml",
+        "fuzz/README.md",
+        "fuzz/fuzz_targets/fuzz_context_records.rs",
+        "fuzz/dicts/context_records.dict",
+        "fuzz/corpus/fuzz_context_records/",
+        ".github/workflows/fuzz.yml",
+        ".docs/standards/rust.md"
       ],
-      "description": "`05-contexts.md` §5.16.5 defines the kind-0x11 context records (0x01 start, 0x02 host-change, 0x03 move, 0x04 baseline, 0x05 saga phase), §5.16.6 \"Join bundle\" the baseline and the bundle a running context delivers to a joiner, including the checkpoint snapshot, its leaves with RFC 6962 inclusion proofs, and an authors group's `read_bans`, and §5.12.3.1 the `InvitationBundle`, which carries the Welcome only in the Add item's `side`, so `welcome_message` goes. `StructuralMetadata` carries the operator set a member reads before it joins. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.3 defines the kind-0x11 context records (0x01 start, 0x02 host-change, 0x03 move, 0x04 baseline, 0x05 saga phase) and §5.16.2 the move record's digest, §5.16.6 \"Join bundle\" the baseline and the bundle a running context delivers to a joiner, including the checkpoint snapshot, its leaves with RFC 6962 inclusion proofs, and an authors group's `read_bans`, and §5.12.3.1 the `InvitationBundle`, which carries the Welcome only in the Add item's `side`, so `welcome_message` goes. `StructuralMetadata` carries the operator set a member reads before it joins. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "Kind-0x11 records 0x01 start, 0x02 host-change, 0x03 move (`\"SCP-CONTEXT-MOVE-RECORD-V1:\"`), 0x04 baseline and 0x05 saga phase (`\"SCP-SAGA-PHASE-V1:\"`) round-trip and match vectors.",
         "The baseline holds nine fields in order, and `baseline_digest` (`\"SCP-CONTEXT-BASELINE-V2:\"`) matches a vector.",
-        "`governance_state` has nine members, and its hash matches a vector.",
+        "The baseline's `governance_state` field holds the bytes `GovernanceState::governance_state_value` (RCTX-062) returns, read through `GovernanceStateValue::decode`, and Vector 111's baseline carries Vector 111's `governance_state`.",
         "The join bundle encodes in §5.16.6 order, with founding confirmations sorted by operator, and round-trips a bundle with a checkpoint snapshot and its leaves, a bundle with an empty snapshot and every leaf from sequence 0, and an authors-group bundle with its `read_bans` set.",
         "`InvitationBundle` has no `welcome_message`, and carries `checkpoint`, `checkpoint_leaves` (each leaf followed by its inclusion proof) and `checkpoint_read_bans` in §5.12.3.1 order.",
         "`StructuralMetadata` carries the genesis operator set, `operator_threshold`, `leaf_operator` and the current operator set.",
@@ -815,10 +841,20 @@
         "Add the vectors and tests the criteria name."
       ],
       "blockedBy": [
+        "RCTX-004",
         "RCTX-009",
+        "RCTX-062",
         "SCP-401"
       ],
       "sources": [
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.2 Running Context"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.3 Context Leaf"
+        },
         {
           "file": ".docs/specs/05-contexts.md",
           "section": "### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures"
@@ -830,6 +866,10 @@
         {
           "file": ".docs/specs/05-contexts.md",
           "section": "#### 5.12.3.1 InvitationBundle Wire Format"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "#### 9.18.11 Transport and Node"
         }
       ],
       "details": {}
@@ -1801,6 +1841,7 @@
       "acceptanceCriteria": [
         "A peer link opens only to a context that an established outlet interface names, and closes on a `set_digest` mismatch.",
         "A SagaPhase frame is acted on only under the §5.16.7 checks, and the answering phase record is appended before it is sent (`saga_phase_record_rejected_without_interface_record`, `saga_phase_record_rejected_under_superseded_assignment`).",
+        "A running context that holds, for a `saga_id`, a Prepared (0x02) phase record from the target context rejects a later Abort (0x05) phase record from that target, appends nothing for it, and acts on nothing it carries (`saga_abort_from_target_after_prepared_rejected`); an Abort from the initiator after the target's Prepared is accepted (`saga_abort_from_initiator_after_prepared_accepted`).",
         "`saga_id` derives from the initiating chain position, and no supervisor mints a UUID `SagaId`.",
         "`outlet_invoke_cross_context_saga` and its streaming variants have zero occurrences in `crates/scp-ffi*` and `bindings/`, and their matrix rows are removed.",
         "No recovery arm drives another running context.",

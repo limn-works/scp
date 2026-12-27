@@ -23,7 +23,7 @@ use scp_protocol::node::{
     NodeListSource, PageBlob, PageQuery, PersistedListError, ReceivedNodeListRecord,
     RefreshOutcome, ShortRead, encode_key_event_frame,
 };
-use scp_protocol::test_kel::{Identity, TestResult, incept, key, point};
+use scp_protocol::test_kel::{Identity, TestResult, host_point, incept, key, point};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -236,8 +236,8 @@ impl Ctx {
         let mut assignment = HostAssignment {
             operator: op.id(),
             assign_seq,
-            host_key: point(key_seed),
-            host_wrap_key: point(wrap_seed),
+            host_key: host_point(key_seed),
+            host_wrap_key: host_point(wrap_seed),
             key_state_head: op.log.head,
             signature: [0; 64],
         };

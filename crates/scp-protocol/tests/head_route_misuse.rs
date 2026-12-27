@@ -6,7 +6,8 @@
 //! `compile_fail` doctests on the items they name: naming `SealLabel` from
 //! outside the crate (E0603, on `SealLabel`), building an `OpenedPost`
 //! (E0451, on `OpenedPost`), passing a `[u8; 32]` as `HeadFields::member`
-//! (E0308, on `HeadFields`), reading a field of a `ReceivedCloseNotice` or
+//! (E0308, on `HeadFields`), setting a host assignment's `host_key` to a
+//! raw `[u8; 33]` (E0308, on `CompressedPoint`), reading a field of a `ReceivedCloseNotice` or
 //! its bytes through `encode` (E0599, on `ReceivedCloseNotice`) and reading
 //! sealed bytes through a
 //! `CarrierRead` (E0599, on `CarrierRead`). `cargo nextest` runs no doctest; the positive
@@ -33,6 +34,23 @@ fn entry(
     bytes.extend_from_slice(&[0x22; 32]);
     bytes.extend_from_slice(&0u32.to_be_bytes());
     Ok(ReceivedChainEntry::decode(&bytes)?)
+}
+
+/// A caller outside the crate puts a key into a host assignment only
+/// through `CompressedPoint::new`, which refuses 33 zero bytes; the point of
+/// a real key passes and reads back as its bytes. The positive control of
+/// the E0308 doctest on `CompressedPoint`.
+#[test]
+fn host_assignment_key_enters_only_through_the_point_check() -> TestResult {
+    use scp_crypto::p256::P256SecretKey;
+    use scp_protocol::context::{CompressedPoint, NotACompressedPoint};
+
+    assert_eq!(CompressedPoint::new([0; 33]), Err(NotACompressedPoint));
+    let raw = P256SecretKey::from_scalar_bytes(&[0x17; 32])?
+        .public_key()
+        .to_compressed();
+    assert_eq!(CompressedPoint::new(raw)?.as_bytes(), &raw);
+    Ok(())
 }
 
 /// A blob sealed for one context opens under no label of another; the
@@ -82,15 +100,15 @@ mod with_test_kel {
     use scp_protocol::context::submission::ItemBytes;
     use scp_protocol::crypto::anchored_key::AnchoredKeyError;
     use scp_protocol::test_kel::Identity;
-    use scp_protocol::test_kel::{incept, key, point};
+    use scp_protocol::test_kel::{host_point, incept, key};
     use zeroize::Zeroizing;
 
     fn assignment(operator: u8) -> HostAssignment {
         HostAssignment {
             operator: Identifier::from_bytes([operator; 32]),
             assign_seq: 1,
-            host_key: point(1),
-            host_wrap_key: point(2),
+            host_key: host_point(1),
+            host_wrap_key: host_point(2),
             key_state_head: [0x23; 32],
             signature: [0x11; SIGNATURE_LEN],
         }
@@ -166,8 +184,8 @@ mod with_test_kel {
         let mut assignment = HostAssignment {
             operator: operator.identifier,
             assign_seq: 1,
-            host_key: point(seed + 3),
-            host_wrap_key: point(seed + 4),
+            host_key: host_point(seed + 3),
+            host_wrap_key: host_point(seed + 4),
             key_state_head: operator.head,
             signature: [0; SIGNATURE_LEN],
         };

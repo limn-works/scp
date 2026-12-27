@@ -16,7 +16,7 @@ use crate::context::test_fixtures::{
     VECTOR_115_MESSAGE_SUBMISSION_HASH, VECTOR_115_RESUBMISSION, fixture, high_s,
     vector_101_genesis_hash,
 };
-use crate::test_kel::{Identity, TestResult, incept, key, point};
+use crate::test_kel::{Identity, TestResult, host_point, incept, key, point};
 
 /// Spec 25 Vector 109's host private scalars.
 const HOST_SCALAR_MEMBER: &str = "b787bf39f3fe57004e8b12dcf73af1b455c35e7a76ae12cd2f700ac3fd2a7ef4";
@@ -663,8 +663,8 @@ fn assigned(id: &Identity, context: [u8; 32], position: u64) -> TestResult<Assig
     let mut assignment = HostAssignment {
         operator: id.identifier,
         assign_seq: 0,
-        host_key: point(HOST.0),
-        host_wrap_key: point(HOST.1),
+        host_key: host_point(HOST.0),
+        host_wrap_key: host_point(HOST.1),
         key_state_head: id.head,
         signature: [0; 64],
     };
@@ -859,8 +859,8 @@ fn current(id: &Identity, assign_seq: u64) -> TestResult<CurrentAssignment> {
     let mut assignment = HostAssignment {
         operator: id.identifier,
         assign_seq,
-        host_key: point(HOST.0),
-        host_wrap_key: point(HOST.1),
+        host_key: host_point(HOST.0),
+        host_wrap_key: host_point(HOST.1),
         key_state_head: id.head,
         signature: [0; 64],
     };

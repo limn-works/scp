@@ -8,7 +8,7 @@ use crate::context::test_fixtures::{
     VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_ADMIN_DIGEST, VECTOR_111_MEMBER_ASSIGNMENT,
     VECTOR_111_MEMBER_DIGEST, high_s, vector_101_genesis_hash,
 };
-use crate::test_kel::{Identity, TestResult, incept, key, point};
+use crate::test_kel::{Identity, TestResult, host_point, incept, key, point};
 use scp_kel::ResolvedState;
 
 /// The `genesis_hash` of the context the assignments below are for.
@@ -45,8 +45,8 @@ fn signed(
     let mut assignment = HostAssignment {
         operator: id.identifier,
         assign_seq,
-        host_key: point(host.0),
-        host_wrap_key: point(host.1),
+        host_key: host_point(host.0),
+        host_wrap_key: host_point(host.1),
         key_state_head: head,
         signature: [0; 64],
     };
@@ -121,6 +121,29 @@ fn assignment_decode_rejects_each_length_and_non_point() -> TestResult {
     Ok(())
 }
 
+/// `CompressedPoint::new` refuses 33 zero bytes (SEC1 tag 0x00 at length
+/// 33 is no encoding) and an even-tagged x of 1, for which x^3 - 3x + b is
+/// no square mod p, so no point has it; it accepts the even-tagged x of 5,
+/// which is on the curve, and the conversion from a key gives that key's
+/// SEC1 bytes.
+///
+/// Mutant (run, then restored): `new` skips the `from_sec1` check.
+#[test]
+fn compressed_point_refuses_bytes_off_the_curve() -> TestResult {
+    let x = |x: u8| {
+        let mut bytes = [0u8; 33];
+        bytes[0] = 0x02;
+        bytes[32] = x;
+        bytes
+    };
+    assert_eq!(CompressedPoint::new([0; 33]), Err(NotACompressedPoint));
+    assert_eq!(CompressedPoint::new(x(1)), Err(NotACompressedPoint));
+    assert_eq!(CompressedPoint::new(x(5))?.as_bytes(), &x(5));
+    assert_eq!(CompressedPoint::new(point(7))?, host_point(7));
+    assert_eq!(host_point(7).as_bytes(), &point(7));
+    Ok(())
+}
+
 /// `assignment_digest` writes `assign_seq` big-endian between `operator`
 /// and `host_key`: the preimage here is spelled out byte by byte.
 ///
@@ -135,8 +158,8 @@ fn assignment_digest_writes_assign_seq_big_endian() -> TestResult {
     preimage.extend_from_slice(&genesis_hash);
     preimage.extend_from_slice(assignment.operator.as_bytes());
     preimage.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-    preimage.extend_from_slice(&assignment.host_key);
-    preimage.extend_from_slice(&assignment.host_wrap_key);
+    preimage.extend_from_slice(assignment.host_key.as_bytes());
+    preimage.extend_from_slice(assignment.host_wrap_key.as_bytes());
     preimage.extend_from_slice(&assignment.key_state_head);
     let expected: [u8; 32] = Sha256::digest(&preimage).into();
     assert_eq!(assignment.assignment_digest(&genesis_hash), expected);
@@ -429,7 +452,7 @@ fn assignments_differing_only_in_host_wrap_key_are_rivals() -> TestResult {
     let a = accept(&at_head(&id, 1, HOST_A)?, &id)?;
     let b = VerifiedAssignment {
         assignment: HostAssignment {
-            host_wrap_key: point(HOST_B.1),
+            host_wrap_key: host_point(HOST_B.1),
             ..a.assignment
         },
         ..a

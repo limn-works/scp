@@ -20,7 +20,7 @@ use crate::context::submission::HeldGenesis;
 use crate::context::test_fixtures::{
     VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_MEMBER_ASSIGNMENT, vector_101_genesis_hash,
 };
-use crate::test_kel::{Identity, TestResult, incept, key, point};
+use crate::test_kel::{Identity, TestResult, host_point, incept, key, point};
 
 /// Spec 25 Vector 49's frame.
 const VECTOR_49_FRAME: &str = "0636fdc5571e7567818d59a3dec5de6ba1465f22322c24af575034b61fd04be9cd0000000200000002142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d2391441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d2391d9d94d59516fbabfb6bda952c4144a990d99d1068bbde9a5e6f036696eb61d0e000000000000000100000002142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40000000000000000003ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c9026a67d189fe170b3b647b4102d77cddcafeacd1a3f56b8a24f6a3297c8966e55b7baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc08e4030b7046169ab4cd6a835630281eeeac7842bededfe53b5bd21becdccb4096583038f4a880f7569c996e89fe108612052604c30e40575d6fbec4f2731956f8441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d2391000000000000000003c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e03fdeba79445f14f211706b10c1fd7e7124f7fd8cfbd21860a20183f2238f9d5d69ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db148e4748316caee7e63b038e9afec7feb6091b1c045560b6e0014365a6e24b6c1135f8ddab79801500edf361a7db54b59ff4f667e46f4dec61f62e52a0b6a55c9000000020000001d7773733a2f2f6e6f64652e6578616d706c652e636f6d2f7363702f76310000001e7773733a2f2f6e6f6465322e6578616d706c652e636f6d2f7363702f763100000002142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd4003ccb236e0f043a6490ac0c8463ee3cd2cb150fbca60753164151f72f2b449b5c97baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc088769dafee80143f426cce46d0d0e95e61f239252d3df22fb4b494161ba746e170a94f9333ddd0433987b0e4dfbb30b904e5992eb83db400ca3eee878b08296f9441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d239103c68778428c14523e6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1329fbc31a1528ad4a894f7663149ef71c9296a22ba1d4921c2fe97937104cda05c099aeaf7fa1035f433a0e864d189602640b1afc34d13fc778a8f57ff4ad8b3";
@@ -119,8 +119,8 @@ fn wide_frame(count: u8) -> TestResult<Vec<u8>> {
             &HostAssignment {
                 operator: *operator,
                 assign_seq: 0,
-                host_key: point(0x61),
-                host_wrap_key: point(0x62),
+                host_key: host_point(0x61),
+                host_wrap_key: host_point(0x62),
                 key_state_head: [0x63; 32],
                 signature: [0x64; 64],
             }
@@ -746,8 +746,8 @@ fn one_operator_context(id: &Identity) -> TestResult<(OperatorSet, [u8; 32], Hos
     let mut assignment = HostAssignment {
         operator: id.identifier,
         assign_seq: 0,
-        host_key: point(HOST.0),
-        host_wrap_key: point(HOST.1),
+        host_key: host_point(HOST.0),
+        host_wrap_key: host_point(HOST.1),
         key_state_head: id.head,
         signature: [0; 64],
     };

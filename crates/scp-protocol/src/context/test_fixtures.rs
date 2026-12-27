@@ -363,8 +363,8 @@ impl TestOperator {
         let mut assignment = HostAssignment {
             operator: self.id.identifier,
             assign_seq,
-            host_key: crate::test_kel::point(self.host.0),
-            host_wrap_key: crate::test_kel::point(self.host.1),
+            host_key: crate::test_kel::host_point(self.host.0),
+            host_wrap_key: crate::test_kel::host_point(self.host.1),
             key_state_head: self.id.head,
             signature: [0; 64],
         };

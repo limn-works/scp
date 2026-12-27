@@ -783,7 +783,7 @@ impl RecordSigRequest {
         Ok(Self {
             operator: held.operator,
             host_key: entry.host_key,
-            host_wrap_key: held.host_wrap_key,
+            host_wrap_key: *held.host_wrap_key.as_bytes(),
             key_state_head: operator_state.head_digest(),
             record_digest: record.record_digest(),
             key: entry.key,

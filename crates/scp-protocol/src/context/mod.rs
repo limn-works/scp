@@ -37,6 +37,7 @@ pub mod acceptance;
 pub mod address_record;
 pub mod answer;
 pub mod chain;
+pub mod context_record;
 pub mod evidence;
 pub mod head_route;
 pub mod host_assignment;
@@ -81,6 +82,10 @@ pub use chain::{
     RecordSig, RecordSigError, RecordSigRequest, RecordSigRequestConfig, RecordSigRequestError,
     SignedRecord, SignerRule, SigningAssignment, StaleCause, item_hash,
 };
+pub use context_record::{
+    ContextRecord, ContextRecordError, ContextRecordField, MOVE_RECORD_TAG, PHASE_HEADER_LEN,
+    PhaseBody, PhasePayload, RecordType, SAGA_PHASE_TAG, SagaPhase, move_record_digest,
+};
 pub use export::{EXPORT_SCOPE_TAG_FULL, EXPORT_SCOPE_TAG_PUBLIC};
 pub use governance::{
     AccessScope, CheckpointAttestationStatus, ConflictResolution, CosignedCheckpoint,
@@ -97,8 +102,9 @@ pub use group_context_extension::{
     SCP_CONTEXT_EXTENSION_TYPE_ID, ScpContextBindingError, ScpContextExtension, ScpContextGenesis,
 };
 pub use host_assignment::{
-    AnchoredAssignment, AssignmentInForce, AssignmentKeyField, CurrentAssignment, HOST_ASSIGN_TAG,
-    HOST_ASSIGNMENT_LEN, HostAssignment, HostAssignmentError, NoCurrentAssignment,
+    AnchoredAssignment, AssignmentInForce, AssignmentKeyField, AssignmentList, AssignmentListError,
+    AssignmentListField, CompressedPoint, CurrentAssignment, HOST_ASSIGN_TAG, HOST_ASSIGNMENT_LEN,
+    HostAssignment, HostAssignmentError, NoCurrentAssignment, NotACompressedPoint,
     VerifiedAssignment, VoidCause, current_assignment, void_cause,
 };
 pub use invitation_bundle::{

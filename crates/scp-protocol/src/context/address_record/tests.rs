@@ -7,7 +7,7 @@ use scp_did::{BridgeEndpoint, BridgeTarget, KeyCondition};
 
 use super::*;
 use crate::context::chain::ENTRY0_PREVIOUS;
-use crate::context::host_assignment::{AssignmentKeyField, VoidCause};
+use crate::context::host_assignment::{AssignmentKeyField, HOST_ASSIGNMENT_LEN, VoidCause};
 use crate::context::node_address::NodeBridge;
 use crate::context::test_fixtures::{
     CarryingRecord, TestOperator, VECTOR_111_ADMIN_ASSIGNMENT, VECTOR_111_MEMBER_ASSIGNMENT,
@@ -71,14 +71,14 @@ fn matches_vector(route: &NodeAddress, route_hex: &str, digest: &str, bytes: &st
     assert_eq!(hex::encode(built.address_digest()), digest);
     assert_eq!(
         built.signer_rule(),
-        SignerRule::Carried(&built.fields.assignments)
+        SignerRule::Carried(built.fields.assignments.as_slice())
     );
     let encoded = built.encode();
     assert_eq!(hex::encode(&encoded), bytes);
     let read = ReceivedAddressRecord::decode(&encoded)?;
     assert_eq!(read.route(), route);
     assert_eq!(read.sequence(), 1);
-    assert_eq!(read.assignments(), &built.fields.assignments[..]);
+    assert_eq!(read.assignments(), built.fields.assignments.as_slice());
     assert_eq!(read.address_digest(), built.address_digest());
     assert_eq!(read.encode(), encoded);
     for sig in read.record_sigs() {
@@ -111,15 +111,16 @@ fn address_record_bridged_matches_vector_118() -> TestResult {
 
 proptest::proptest! {
     /// Criterion 3: every built record decodes to its own fields and
-    /// re-encodes to its bytes, with or without a bridge.
+    /// re-encodes to its bytes, with or without a bridge. A record names
+    /// at least one assignment (`address_record_with_no_assignments_rejected`).
     #[test]
-    fn address_record_round_trips(sequence in proptest::prelude::any::<u64>(), m in 0usize..=2, bridged in proptest::prelude::any::<bool>(), signed in proptest::prelude::any::<bool>()) {
+    fn address_record_round_trips(sequence in proptest::prelude::any::<u64>(), m in 1usize..=2, bridged in proptest::prelude::any::<bool>(), signed in proptest::prelude::any::<bool>()) {
         let built = (|| -> TestResult<(Vec<u8>, ReceivedAddressRecord, AddressRecord)> {
             let route = if bridged { vector_bridged()? } else { direct("wss://node.example.com/scp/v1")? };
             let mut record = AddressRecord::new(AddressRecordConfig {
                 genesis_hash: vector_101_genesis_hash()?,
                 sequence,
-                assignments: vector_record(route.clone())?.fields.assignments[..m].to_vec(),
+                assignments: vector_record(route.clone())?.fields.assignments.as_slice()[..m].to_vec(),
                 route,
             })?;
             if signed {
@@ -194,6 +195,31 @@ fn address_record_with_too_many_assignments_rejected() -> TestResult {
             route: direct("wss://node.example.com/scp/v1")?,
         }),
         Err(AddressRecordError::TooManyAssignments(17))
+    );
+    Ok(())
+}
+
+/// `m` = 0 is refused with no assignment byte read, and
+/// `AddressRecord::new` refuses no assignment: an address record names the
+/// operators of an operator set, which lists 1 to 16 (§5.16.5 "Address
+/// record"; §5.16.6 check 3).
+#[test]
+fn address_record_with_no_assignments_rejected() -> TestResult {
+    let mut bytes = vector_101_genesis_hash()?.to_vec();
+    bytes.extend_from_slice(&1u64.to_be_bytes());
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    assert_eq!(
+        ReceivedAddressRecord::decode(&bytes),
+        Err(AddressRecordError::NoAssignments)
+    );
+    assert_eq!(
+        AddressRecord::new(AddressRecordConfig {
+            genesis_hash: vector_101_genesis_hash()?,
+            sequence: 1,
+            assignments: Vec::new(),
+            route: direct("wss://node.example.com/scp/v1")?,
+        }),
+        Err(AddressRecordError::NoAssignments)
     );
     Ok(())
 }

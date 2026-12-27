@@ -37,7 +37,7 @@ use scp_node::{ApplicationNode, DhtMode, IdentitySource, Node, NodeConfig, Reach
 use scp_platform::in_memory::InMemoryStorage;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_protocol::context::genesis::OperatorSet;
-use scp_protocol::context::host_assignment::HostAssignment;
+use scp_protocol::context::host_assignment::{CompressedPoint, HostAssignment};
 use scp_protocol::node::{
     NodeListConfig, NodeListRecord, NodeRecordKind, ReceivedNodeListRecord, SCP_NODE_TYPE,
     SERVICE_RECORD_FRAME_VERSION, ServiceEntry, ServiceRecord, classify_node_record,
@@ -1384,8 +1384,8 @@ impl NodeListContext {
         let mut assignment = HostAssignment {
             operator: signer.operator.id,
             assign_seq: u64::try_from(signer.host).unwrap(),
-            host_key: point(host),
-            host_wrap_key: *wrap,
+            host_key: CompressedPoint::from(&host.public_key()),
+            host_wrap_key: CompressedPoint::new(*wrap).unwrap(),
             key_state_head: signer.operator.inception.digest,
             signature: [0; 64],
         };
@@ -2898,7 +2898,7 @@ async fn nls_refuses_copied_honest_and_forged_assignments_after_one_log_read() {
         .collect();
     for (operator, host) in operators[2..].iter().zip(&forger_hosts) {
         let mut forged = context.assignment(&Signer { operator, host: 0 }, &forger_assigning);
-        forged.host_key = point(host);
+        forged.host_key = CompressedPoint::from(&host.public_key());
         forged.signature = sign(
             &forger_assigning,
             &forged.assignment_digest(&context.genesis_hash()),

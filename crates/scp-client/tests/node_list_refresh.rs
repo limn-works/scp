@@ -34,7 +34,7 @@ use scp_protocol::node::{
     NodeListConfig, NodeListPointer, NodeListRecord, NodeListSource, NodeListState, PageBlob,
     PageQuery, RefreshOutcome, RefreshRun, encode_key_event_frame,
 };
-use scp_protocol::test_kel::{Identity, TestResult, incept, key, point};
+use scp_protocol::test_kel::{Identity, TestResult, host_point, incept, key};
 use scp_relay_client::{ClientMessage, NodeEvent, RelayMessage};
 use sha2::{Digest, Sha256};
 
@@ -283,8 +283,8 @@ impl Ctx {
         let mut assignment = HostAssignment {
             operator: op.log.identifier,
             assign_seq: 0,
-            host_key: point(op.host),
-            host_wrap_key: point(op.host.wrapping_add(1)),
+            host_key: host_point(op.host),
+            host_wrap_key: host_point(op.host.wrapping_add(1)),
             key_state_head: op.log.head,
             signature: [0; 64],
         };
