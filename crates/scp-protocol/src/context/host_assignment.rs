@@ -14,7 +14,9 @@ use scp_did::{EntryRole, Identifier, KeyCondition};
 use scp_kel::{ChainView, ResolvedState};
 use sha2::{Digest, Sha256};
 
-use super::genesis::{MAX_OPERATORS, ReaderGenesis};
+use super::acceptance::OperatorStates;
+use super::context_record::ContextRecord;
+use super::genesis::{MAX_OPERATORS, OperatorSet, ReaderGenesis};
 use super::submission::HeldGenesis;
 use crate::bytes::Reader;
 use crate::crypto::anchored_key::{
@@ -296,9 +298,9 @@ impl HostAssignment {
         operator_state: &S,
     ) -> Result<VerifiedAssignment, HostAssignmentError> {
         let key = current_active(operator_state, &self.operator)?;
-        let sequence = operator_state
-            .sequence_of(&self.key_state_head)
-            .map_err(|_| HostAssignmentError::Void(VoidCause::HeadNotOnChain))?;
+        let order = self
+            .order(operator_state)
+            .ok_or(HostAssignmentError::Void(VoidCause::HeadNotOnChain))?;
         if let Some(cause) = void_cause(self, operator_state)? {
             return Err(HostAssignmentError::Void(cause));
         }
@@ -306,7 +308,7 @@ impl HostAssignment {
         self.listed_pair(operator_state)?;
         Ok(VerifiedAssignment {
             assignment: *self,
-            order: (sequence, self.assign_seq),
+            order,
             genesis_hash: *genesis_hash,
         })
     }
@@ -339,6 +341,18 @@ impl HostAssignment {
             assignment: *self,
             genesis_hash: *genesis.genesis_hash(),
         })
+    }
+
+    /// The assignment's order for a reader of `operator_state`: the position
+    /// of its `key_state_head` on that log first, and `assign_seq` second
+    /// (`05-contexts.md` §5.16.5 "Host assignment"), or `None` when the head
+    /// is not on the log. Every comparison of two assignments' order reads
+    /// it.
+    pub(crate) fn order<S: ChainView + ?Sized>(&self, operator_state: &S) -> Option<(u64, u64)> {
+        operator_state
+            .sequence_of(&self.key_state_head)
+            .ok()
+            .map(|sequence| (sequence, self.assign_seq))
     }
 
     /// The one signature check of every verifier: the signature verifies in
@@ -518,8 +532,8 @@ impl AnchoredAssignment {
 /// A record signature at a position is made under, and checked against, the
 /// signing operator's assignment in force there (§5.16.5 "Record
 /// signature"), so a request for one takes this type and not the operator's
-/// current assignment. Its production constructor reads the chain's start,
-/// host-change and move records (RCTX-011).
+/// current assignment. [`assignments_in_force_at`] builds it from the
+/// chain's start, host-change and move records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssignmentInForce {
     assignment: AnchoredAssignment,
@@ -576,6 +590,196 @@ impl AssignmentInForce {
             position,
         }
     }
+}
+
+/// A start, host-change or move record of a chain and its position, as
+/// [`assignments_in_force_at`] reads it; every other record kind is
+/// skipped.
+#[derive(Debug, Clone, Copy)]
+pub struct ChainRecordAt<'a> {
+    /// The record's chain position.
+    pub position: u64,
+    /// The record.
+    pub record: &'a ContextRecord,
+}
+
+/// Why [`assignments_in_force_at`] found no assignment in force.
+///
+/// No variant carries bytes from the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum InForceError {
+    /// The records hold no start record.
+    #[error("the chain records hold no start record")]
+    NoStartRecord,
+    /// The first assignment-carrying record is not a start record at
+    /// position 1, or a later record is a start record.
+    #[error("the start record is not the first assignment-carrying record, at position 1")]
+    StartNotAtPositionOne,
+    /// The start record does not carry exactly one assignment per genesis
+    /// operator.
+    #[error("the start record does not carry one assignment per genesis operator")]
+    StartNotOnePerOperator,
+    /// The records' positions do not strictly ascend.
+    #[error("the chain records are not in strictly ascending position order")]
+    RecordsOutOfOrder,
+    /// A host-change or move record carries an assignment of an identity
+    /// the operator set does not list.
+    #[error("a record carries an assignment of an identity that is no genesis operator")]
+    NotGenesisOperator,
+    /// A host-change or move record's assignment is not ordered above its
+    /// operator's assignment in force before that record.
+    #[error("an assignment is not ordered above its operator's assignment in force before it")]
+    NotOrderedAbove {
+        /// The operator.
+        operator: Identifier,
+    },
+    /// No key state is held for an operator whose assignment is read.
+    #[error("no key state is held for an operator")]
+    MissingState,
+    /// A carried assignment does not verify as log-anchored evidence for
+    /// the held genesis.
+    #[error("carried assignment: {0}")]
+    Assignment(HostAssignmentError),
+}
+
+/// Each operator's assignment in force at `position` of the chain whose
+/// start, host-change and move records `records` holds (`05-contexts.md`
+/// §5.16.4; §5.16.5 "Acceptance", "Host assignment").
+///
+/// At positions 0 and 1 they are the start record's assignments. A
+/// host-change record's carried assignment is in force for its changing
+/// operator from that record's own position. A move record's assignments
+/// are in force after it, so at the move record's own position the
+/// assignments in force before it stay. An operator a move record carries
+/// no assignment for keeps its assignment in force before that record.
+///
+/// Every carried assignment at or before `position` goes through
+/// [`HostAssignment::verify_anchored`] under `genesis`, at its
+/// `key_state_head` and without the later-`Compromised` or void test, so a
+/// later event that voids it leaves it in force. A host-change or move
+/// assignment must be ordered above its operator's assignment in force
+/// before that record, by [`HostAssignment::order`]. Records after
+/// `position`, and baseline and phase records, are not read; an address
+/// record's assignments never enter.
+///
+/// Returns one value per operator of `operator_set`, the genesis operator
+/// set, in ascending byte order of operators, each computed for
+/// `position`.
+///
+/// # Errors
+///
+/// [`InForceError::RecordsOutOfOrder`], [`InForceError::NoStartRecord`],
+/// [`InForceError::StartNotAtPositionOne`],
+/// [`InForceError::StartNotOnePerOperator`],
+/// [`InForceError::NotGenesisOperator`], [`InForceError::MissingState`],
+/// [`InForceError::Assignment`] and [`InForceError::NotOrderedAbove`].
+pub fn assignments_in_force_at(
+    genesis: &HeldGenesis,
+    operator_set: &OperatorSet,
+    records: &[ChainRecordAt<'_>],
+    position: u64,
+    operator_states: &OperatorStates,
+) -> Result<Vec<AssignmentInForce>, InForceError> {
+    if records
+        .windows(2)
+        .any(|pair| pair[0].position >= pair[1].position)
+    {
+        return Err(InForceError::RecordsOutOfOrder);
+    }
+    let mut carrying = records.iter().filter(|at| {
+        matches!(
+            at.record,
+            ContextRecord::Start(_) | ContextRecord::HostChange(_) | ContextRecord::Move(_)
+        )
+    });
+    let start = match carrying.next() {
+        Some(ChainRecordAt {
+            position: 1,
+            record: ContextRecord::Start(list),
+        }) => list,
+        Some(_)
+            if records
+                .iter()
+                .any(|at| matches!(at.record, ContextRecord::Start(_))) =>
+        {
+            return Err(InForceError::StartNotAtPositionOne);
+        }
+        _ => return Err(InForceError::NoStartRecord),
+    };
+    let operators = operator_set.operators();
+    if start.as_slice().len() != operators.len()
+        || start
+            .as_slice()
+            .iter()
+            .zip(operators)
+            .any(|(assignment, operator)| assignment.operator != *operator)
+    {
+        return Err(InForceError::StartNotOnePerOperator);
+    }
+    let mut in_force: Vec<(AnchoredAssignment, (u64, u64))> = start
+        .as_slice()
+        .iter()
+        .map(|assignment| anchored_with_order(assignment, genesis, operator_states))
+        .collect::<Result<_, _>>()?;
+    for at in carrying.take_while(|at| at.position <= position) {
+        let (carried, applies) = match at.record {
+            ContextRecord::Start(_) => return Err(InForceError::StartNotAtPositionOne),
+            ContextRecord::HostChange(assignment) => (std::slice::from_ref(assignment), true),
+            ContextRecord::Move(list) => (list.as_slice(), at.position < position),
+            ContextRecord::Baseline(_) | ContextRecord::Phase(_) => continue,
+        };
+        let mut next = in_force.clone();
+        for assignment in carried {
+            let index = operators
+                .iter()
+                .position(|operator| *operator == assignment.operator)
+                .ok_or(InForceError::NotGenesisOperator)?;
+            let verified = anchored_with_order(assignment, genesis, operator_states)?;
+            let before = in_force
+                .get(index)
+                .ok_or(InForceError::NotGenesisOperator)?;
+            if verified.1 <= before.1 {
+                return Err(InForceError::NotOrderedAbove {
+                    operator: assignment.operator,
+                });
+            }
+            if let Some(slot) = next.get_mut(index) {
+                *slot = verified;
+            }
+        }
+        if applies {
+            in_force = next;
+        }
+    }
+    Ok(in_force
+        .into_iter()
+        .map(|(assignment, _)| AssignmentInForce {
+            assignment,
+            position,
+        })
+        .collect())
+}
+
+/// `assignment` verified as log-anchored evidence under `genesis`, with its
+/// order on its operator's log.
+fn anchored_with_order(
+    assignment: &HostAssignment,
+    genesis: &HeldGenesis,
+    operator_states: &OperatorStates,
+) -> Result<(AnchoredAssignment, (u64, u64)), InForceError> {
+    let state = operator_states
+        .get(&assignment.operator)
+        .ok_or(InForceError::MissingState)?;
+    let anchored = assignment
+        .verify_anchored(genesis, state)
+        .map_err(InForceError::Assignment)?;
+    let order =
+        assignment
+            .order(state)
+            .ok_or(InForceError::Assignment(HostAssignmentError::Key(
+                AnchoredKeyError::HeadNotOnChain,
+            )))?;
+    Ok((anchored, order))
 }
 
 /// The field of an assignment list that ended early.

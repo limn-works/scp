@@ -795,3 +795,325 @@ fn anchored_assignment_after_active_key_compromised() -> TestResult {
     );
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Assignments in force at a chain position (`05-contexts.md` §5.16.5
+// "Acceptance")
+// ---------------------------------------------------------------------------
+
+/// A genesis operator of the in-force tests: its log with two host pairs
+/// installed at sequence 1, its `#active` seed, and the two pairs.
+struct InForceOperator {
+    id: Identity,
+    active: u8,
+    hosts: [(u8, u8); 2],
+}
+
+/// Two operators, in ascending byte order of identifiers.
+fn in_force_operators() -> TestResult<[InForceOperator; 2]> {
+    let mut operators = [
+        InForceOperator {
+            id: incept(0x41, 0x42, 0x43)?.install_hosts(&[(0x44, 0x45), (0x46, 0x47)])?,
+            active: 0x42,
+            hosts: [(0x44, 0x45), (0x46, 0x47)],
+        },
+        InForceOperator {
+            id: incept(0x51, 0x52, 0x53)?.install_hosts(&[(0x54, 0x55), (0x56, 0x57)])?,
+            active: 0x52,
+            hosts: [(0x54, 0x55), (0x56, 0x57)],
+        },
+    ];
+    operators.sort_by(|a, b| a.id.identifier.as_bytes().cmp(b.id.identifier.as_bytes()));
+    Ok(operators)
+}
+
+/// The 2-of-2 operator set of `operators`.
+fn in_force_set(operators: &[InForceOperator; 2]) -> TestResult<OperatorSet> {
+    let ids = [operators[0].id.identifier, operators[1].id.identifier];
+    Ok(OperatorSet::new(2, &ids, ids[0])?)
+}
+
+fn in_force_states(operators: &[InForceOperator; 2]) -> TestResult<OperatorStates> {
+    Ok(OperatorStates::new(vec![
+        operators[0].id.resolved()?,
+        operators[1].id.resolved()?,
+    ])?)
+}
+
+/// `operator`'s assignment of `assign_seq` naming its host pair `host`,
+/// signed by its `#active` key at its head.
+fn assignment_of(
+    operator: &InForceOperator,
+    assign_seq: u64,
+    host: usize,
+) -> TestResult<HostAssignment> {
+    let pair = *operator.hosts.get(host).ok_or("no such host pair")?;
+    signed(
+        &operator.id,
+        operator.active,
+        operator.id.head,
+        assign_seq,
+        pair,
+    )
+}
+
+/// The start record: each operator's first pair at `assign_seq` 0.
+fn start_record(operators: &[InForceOperator; 2]) -> TestResult<ContextRecord> {
+    Ok(ContextRecord::Start(AssignmentList::new(vec![
+        assignment_of(&operators[0], 0, 0)?,
+        assignment_of(&operators[1], 0, 0)?,
+    ])?))
+}
+
+/// The assignments the function returns at `position` over `records`.
+fn in_force(
+    operators: &[InForceOperator; 2],
+    records: &[(u64, &ContextRecord)],
+    position: u64,
+) -> Result<Vec<AssignmentInForce>, InForceError> {
+    let at: Vec<ChainRecordAt<'_>> = records
+        .iter()
+        .map(|&(position, record)| ChainRecordAt { position, record })
+        .collect();
+    let set = in_force_set(operators).map_err(|_| InForceError::NoStartRecord)?;
+    let states = in_force_states(operators).map_err(|_| InForceError::MissingState)?;
+    assignments_in_force_at(&genesis(), &set, &at, position, &states)
+}
+
+/// The assignments of `result`, each checked to be for `position`.
+fn assignments(
+    result: Result<Vec<AssignmentInForce>, InForceError>,
+    position: u64,
+) -> TestResult<Vec<HostAssignment>> {
+    let values = result?;
+    assert!(values.iter().all(|value| value.position() == position));
+    assert!(values.iter().all(|value| *value.genesis_hash() == GENESIS));
+    Ok(values.iter().map(|value| *value.assignment()).collect())
+}
+
+#[test]
+fn in_force_at_position_0_is_start_assignments() -> TestResult {
+    let operators = in_force_operators()?;
+    let start = start_record(&operators)?;
+    let ContextRecord::Start(list) = &start else {
+        return Err("not a start record".into());
+    };
+    let got = assignments(in_force(&operators, &[(1, &start)], 0), 0)?;
+    assert_eq!(got, list.as_slice());
+    Ok(())
+}
+
+#[test]
+fn in_force_at_position_1_is_start_assignments() -> TestResult {
+    let operators = in_force_operators()?;
+    let start = start_record(&operators)?;
+    let ContextRecord::Start(list) = &start else {
+        return Err("not a start record".into());
+    };
+    let got = assignments(in_force(&operators, &[(1, &start)], 1), 1)?;
+    assert_eq!(got, list.as_slice());
+    Ok(())
+}
+
+/// At a host-change record's own position its changing operator's carried
+/// assignment is in force, and the other operator keeps the start's.
+#[test]
+fn host_change_position_carried_for_changer_prior_for_others() -> TestResult {
+    let operators = in_force_operators()?;
+    let start = start_record(&operators)?;
+    let changed = assignment_of(&operators[0], 1, 1)?;
+    let change = ContextRecord::HostChange(changed);
+    let got = assignments(in_force(&operators, &[(1, &start), (3, &change)], 3), 3)?;
+    assert_eq!(got, [changed, assignment_of(&operators[1], 0, 0)?]);
+    Ok(())
+}
+
+#[test]
+fn after_host_change_carried_for_changer() -> TestResult {
+    let operators = in_force_operators()?;
+    let start = start_record(&operators)?;
+    let changed = assignment_of(&operators[0], 1, 1)?;
+    let change = ContextRecord::HostChange(changed);
+    let got = assignments(in_force(&operators, &[(1, &start), (3, &change)], 5), 5)?;
+    assert_eq!(got, [changed, assignment_of(&operators[1], 0, 0)?]);
+    Ok(())
+}
+
+/// A move record's own position is checked against the assignments in
+/// force before it.
+#[test]
+fn move_position_uses_prior_assignments() -> TestResult {
+    let operators = in_force_operators()?;
+    let start = start_record(&operators)?;
+    let moved = ContextRecord::Move(AssignmentList::new(vec![
+        assignment_of(&operators[0], 1, 1)?,
+        assignment_of(&operators[1], 1, 1)?,
+    ])?);
+    let got = assignments(in_force(&operators, &[(1, &start), (4, &moved)], 4), 4)?;
+    assert_eq!(
+        got,
+        [
+            assignment_of(&operators[0], 0, 0)?,
+            assignment_of(&operators[1], 0, 0)?
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn after_move_uses_move_assignments() -> TestResult {
+    let operators = in_force_operators()?;
+    let start = start_record(&operators)?;
+    let carried = vec![
+        assignment_of(&operators[0], 1, 1)?,
+        assignment_of(&operators[1], 1, 1)?,
+    ];
+    let moved = ContextRecord::Move(AssignmentList::new(carried.clone())?);
+    let got = assignments(in_force(&operators, &[(1, &start), (4, &moved)], 5), 5)?;
+    assert_eq!(got, carried);
+    Ok(())
+}
+
+/// A higher-ordered assignment the member holds from an accepted address
+/// record is the operator's current assignment, not its assignment in
+/// force: the result is the chain's.
+#[test]
+fn address_record_higher_assignment_not_returned() -> TestResult {
+    let operators = in_force_operators()?;
+    let start = start_record(&operators)?;
+    let from_address_record = assignment_of(&operators[0], 9, 1)?;
+    let states = in_force_states(&operators)?;
+    let state = states.get(&operators[0].id.identifier).ok_or("no state")?;
+    let current = current_assignment(
+        ReaderGenesis::Held(&genesis()),
+        &[
+            assignment_of(&operators[0], 0, 0)?
+                .accept_current(ReaderGenesis::Held(&genesis()), state)?,
+            from_address_record.accept_current(ReaderGenesis::Held(&genesis()), state)?,
+        ],
+        state,
+    )?;
+    assert_eq!(*current.assignment(), from_address_record);
+    let got = assignments(in_force(&operators, &[(1, &start)], 6), 6)?;
+    assert_eq!(got[0], assignment_of(&operators[0], 0, 0)?);
+    assert_ne!(got[0], from_address_record);
+    Ok(())
+}
+
+/// A rotation of the first operator's `#active` key after the start record
+/// voids its start assignment for a reader, and the assignment stays in
+/// force: the carried assignment is read at its `key_state_head`.
+#[test]
+fn carried_assignment_later_voided_stays_in_force() -> TestResult {
+    let mut operators = in_force_operators()?;
+    let start = start_record(&operators)?;
+    let ContextRecord::Start(list) = &start else {
+        return Err("not a start record".into());
+    };
+    operators[0].id = operators[0].id.clone().rotate(0x4f)?;
+    let rotated = operators[0].id.resolved()?;
+    assert!(matches!(
+        void_cause(&list.as_slice()[0], &rotated)?,
+        Some(VoidCause::ActiveKeyDropped { .. })
+    ));
+    let got = assignments(in_force(&operators, &[(1, &start)], 7), 7)?;
+    assert_eq!(got, list.as_slice());
+    Ok(())
+}
+
+#[test]
+fn start_missing_operator_refused() -> TestResult {
+    let operators = in_force_operators()?;
+    let start = ContextRecord::Start(AssignmentList::new(vec![assignment_of(
+        &operators[0],
+        0,
+        0,
+    )?])?);
+    assert_eq!(
+        in_force(&operators, &[(1, &start)], 1).err(),
+        Some(InForceError::StartNotOnePerOperator)
+    );
+    Ok(())
+}
+
+/// A start record that carries a third identity's assignment beside the
+/// two genesis operators' is refused.
+#[test]
+fn start_extra_assignment_refused() -> TestResult {
+    let operators = in_force_operators()?;
+    let third = InForceOperator {
+        id: incept(0x61, 0x62, 0x63)?.install_hosts(&[(0x64, 0x65)])?,
+        active: 0x62,
+        hosts: [(0x64, 0x65), (0x64, 0x65)],
+    };
+    let mut carried = vec![
+        assignment_of(&operators[0], 0, 0)?,
+        assignment_of(&operators[1], 0, 0)?,
+        assignment_of(&third, 0, 0)?,
+    ];
+    carried.sort_by(|a, b| a.operator.as_bytes().cmp(b.operator.as_bytes()));
+    let start = ContextRecord::Start(AssignmentList::new(carried)?);
+    assert_eq!(
+        in_force(&operators, &[(1, &start)], 1).err(),
+        Some(InForceError::StartNotOnePerOperator)
+    );
+    Ok(())
+}
+
+/// A host-change assignment at the order of the one in force, the same
+/// head and `assign_seq` 0, is refused.
+#[test]
+fn host_change_not_ordered_above_refused() -> TestResult {
+    let operators = in_force_operators()?;
+    let start = start_record(&operators)?;
+    let change = ContextRecord::HostChange(assignment_of(&operators[0], 0, 1)?);
+    assert_eq!(
+        in_force(&operators, &[(1, &start), (3, &change)], 3).err(),
+        Some(InForceError::NotOrderedAbove {
+            operator: operators[0].id.identifier
+        })
+    );
+    Ok(())
+}
+
+/// A move record whose second assignment is at the order of the one in
+/// force is refused, also when the request is for the move's own position.
+#[test]
+fn move_not_ordered_above_refused() -> TestResult {
+    let operators = in_force_operators()?;
+    let start = start_record(&operators)?;
+    let moved = ContextRecord::Move(AssignmentList::new(vec![
+        assignment_of(&operators[0], 1, 1)?,
+        assignment_of(&operators[1], 0, 1)?,
+    ])?);
+    for position in [4, 9] {
+        assert_eq!(
+            in_force(&operators, &[(1, &start), (4, &moved)], position).err(),
+            Some(InForceError::NotOrderedAbove {
+                operator: operators[1].id.identifier
+            })
+        );
+    }
+    Ok(())
+}
+
+/// A start assignment signed over another context's `genesis_hash` fails
+/// its signature under the held genesis.
+#[test]
+fn assignment_of_other_context_refused() -> TestResult {
+    let operators = in_force_operators()?;
+    let mut foreign = assignment_of(&operators[0], 0, 0)?;
+    foreign.signature = sign_prehash_rfc6979(
+        &key(operators[0].active),
+        &foreign.assignment_digest(&[0x6b; 32]),
+    )?;
+    let start = ContextRecord::Start(AssignmentList::new(vec![
+        foreign,
+        assignment_of(&operators[1], 0, 0)?,
+    ])?);
+    assert!(matches!(
+        in_force(&operators, &[(1, &start)], 1),
+        Err(InForceError::Assignment(HostAssignmentError::Signature(_)))
+    ));
+    Ok(())
+}
