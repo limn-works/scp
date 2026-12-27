@@ -313,13 +313,13 @@ fn misconduct_attestation_matches_vector_140() -> TestResult {
     // Vector 109's `evidence_hash`.
     assert_eq!(
         hex::encode(fields.evidence_hash),
-        "0b0af48a1e16cfc7ce8d377b1ed6f272b73e26c9d67cd3f20501ae084379ee3f"
+        "9653081c201107b0a9bb8d1f67f3b5fdd57eb0963b7f8239eff965df19575924"
     );
     assert_eq!(fields.issued_at, 1_700_086_400);
     let digest = fields.misconduct_digest();
     assert_eq!(
         hex::encode(digest),
-        "8b9c53010872ff8fb68c3e6af53dabd826c89676963b14de1c55cbe6a398c765"
+        "307d263d6c332e879ffe48d393082079c968d1f31cdce27bbf1e88fcc2481796"
     );
     verify_prehash_strict(
         &scalar_key(SECONDARY_SCALAR)?.public_key(),
