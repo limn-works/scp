@@ -355,7 +355,7 @@ class AndroidStorage(private val context: Context) : StorageProvider {
 
     private fun openEncryptedDatabase(): SupportSQLiteDatabase {
         val encryptionKey = getOrCreateStorageKey()
-        val factory = SupportFactory(encryptionKey)
+        val factory = SupportOpenHelperFactory(encryptionKey)
         return Room.databaseBuilder(context, ScpDatabase::class.java, "scp.db")
             .openHelperFactory(factory)
             .build()

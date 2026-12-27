@@ -5527,7 +5527,8 @@ jobs:
           fi
 
   # Runs scp-kt-android's src/androidTest suite on an x86_64 emulator against the real
-  # Android Keystore and EncryptedSharedPreferences (ADR-027, SCP-307). The JVM suite in
+  # Android Keystore, EncryptedSharedPreferences and the packaged SQLCipher library
+  # (ADR-027, SCP-307). The JVM suite in
   # kotlin-test runs the same adapter against a fake Keystore, which cannot show that
   # Keystore accepts the P-256 signing and agreement specs, that the API-level probe picks
   # the store a device supports, or that the recorded custody equals what KeyInfo reports.
@@ -5752,6 +5753,10 @@ jobs:
               "custodyMatchesKeyInfo",
               "keysSurviveANewInstance",
               "destroyRemovesEverything",
+              "aSecondInstanceReadsWhatTheFirstWrote",
+              "theFileOnDiskIsEncrypted",
+              "anotherKeyDoesNotOpenTheFile",
+              "deletesAndPrefixScansReachTheDatabase",
           }
           files = sorted(glob.glob("scp-kt-android/build/outputs/androidTest-results/connected/**/*.xml", recursive=True))
           ran, problems = set(), []

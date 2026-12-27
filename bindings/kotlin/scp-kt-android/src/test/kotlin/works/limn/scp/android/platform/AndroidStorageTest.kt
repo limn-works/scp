@@ -17,7 +17,8 @@
 // the raw database file and confirms it is unreadable without the
 // Keystore-derived key. Criterion 13 separately requires hardware tests to run on
 // an API 33+ physical device or an API 33 emulator with Play Store; it names no
-// device for the SQLCipher test. No such test exists.
+// device for the SQLCipher test. AndroidStorageInstrumentedTest opens the raw database
+// file. No test runs `storage_conformance!()` against AndroidStorage.
 //
 // Test strategies:
 //
