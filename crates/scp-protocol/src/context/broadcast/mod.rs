@@ -20,8 +20,8 @@ use crate::crypto::sender_keys::broadcast::{
     BroadcastKeyEpochAdvance, seal_broadcast_key_to_subscriber,
 };
 use crate::crypto::sender_keys::{
-    BroadcastEnvelope, BroadcastKey, SealBroadcastParams, SenderKey, generate_sender_key,
-    seal_broadcast,
+    BroadcastEnvelope, BroadcastKey, SealBroadcastParams, SenderKey, encrypt_broadcast,
+    generate_sender_key, seal_broadcast,
 };
 use crate::crypto::ucan::UcanToken;
 use crate::crypto::ucan::capability::CapabilityUri;
@@ -925,6 +925,42 @@ impl BroadcastContextClassCParts<'_> {
         })
     }
 
+    /// Encrypts `payload` for `author_did` under the author's current
+    /// broadcast key, binding the context, the author's epoch and `sequence`
+    /// as AAD (benign READ). The author signs the result's hash
+    /// (`05-contexts.md` §5.14.5) and passes it to `publish` or
+    /// `apply_reserved_publish`. `sequence` is the value `publish_metadata`
+    /// reports as next, or the one `reserve_publish` returned.
+    ///
+    /// # Errors
+    ///
+    /// [`ContextError::PermissionDenied`] if `author_did` is not an author;
+    /// [`ContextError::MemberNotFound`] if the author entry is missing;
+    /// [`ContextError::CryptoFailed`] if AES-256-GCM fails.
+    pub fn encrypt_publish(
+        &self,
+        author_did: &str,
+        payload: &[u8],
+        nonce: &[u8; 12],
+        sequence: u64,
+    ) -> Result<Vec<u8>, ContextError> {
+        if !self.can_write(author_did) {
+            return Err(ContextError::PermissionDenied(format!(
+                "{author_did} is not an author (messages:write required)"
+            )));
+        }
+        let author = self.authors.get(author_did).ok_or_else(|| {
+            ContextError::MemberNotFound(format!("author not found: {author_did}"))
+        })?;
+        let broadcast_key = BroadcastKey::from_parts(
+            author.broadcast_key.clone(),
+            author.epoch,
+            author.author_did.clone(),
+        );
+        encrypt_broadcast(&broadcast_key, payload, nonce, self.context_id, sequence)
+            .map_err(|e| ContextError::CryptoFailed(format!("encrypt_broadcast failed: {e}")))
+    }
+
     /// Single-phase capability-enforced publish (benign — increments only the
     /// author's `next_sequence`). See [`BroadcastContext::publish`] for the full
     /// contract.
@@ -935,7 +971,7 @@ impl BroadcastContextClassCParts<'_> {
     pub fn publish(
         &mut self,
         author_did: &str,
-        payload: &[u8],
+        encrypted_content: Vec<u8>,
         timestamp: u64,
         signature: ed25519_dalek::Signature,
         nonce: &[u8; 12],
@@ -967,10 +1003,10 @@ impl BroadcastContextClassCParts<'_> {
             sequence,
             timestamp,
             provenance,
-            signature,
+            signature: signature.to_bytes(),
         };
 
-        seal_broadcast(&broadcast_key, payload, nonce, &params)
+        seal_broadcast(&broadcast_key, encrypted_content, nonce, &params)
             .map_err(|e| ContextError::CryptoFailed(format!("seal_broadcast failed: {e}")))
     }
 
@@ -1015,7 +1051,7 @@ impl BroadcastContextClassCParts<'_> {
     pub fn apply_reserved_publish(
         &mut self,
         author_did: &str,
-        payload: &[u8],
+        encrypted_content: Vec<u8>,
         nonce: &[u8; 12],
         apply: ReservedPublishApply,
     ) -> Result<BroadcastEnvelope, ContextError> {
@@ -1040,10 +1076,10 @@ impl BroadcastContextClassCParts<'_> {
             sequence: apply.sequence,
             timestamp: apply.timestamp,
             provenance: apply.provenance,
-            signature: apply.signature,
+            signature: apply.signature.to_bytes(),
         };
 
-        seal_broadcast(&broadcast_key, payload, nonce, &params)
+        seal_broadcast(&broadcast_key, encrypted_content, nonce, &params)
             .map_err(|e| ContextError::CryptoFailed(format!("seal_broadcast failed: {e}")))
     }
 
@@ -1826,6 +1862,37 @@ impl BroadcastContext {
         })
     }
 
+    /// Encrypts `payload` for `author_did` under the author's current
+    /// broadcast key and `sequence` (benign READ). See
+    /// [`BroadcastContextClassCParts::encrypt_publish`].
+    ///
+    /// # Errors
+    ///
+    /// See [`BroadcastContextClassCParts::encrypt_publish`].
+    pub fn encrypt_publish(
+        &self,
+        author_did: &str,
+        payload: &[u8],
+        nonce: &[u8; 12],
+        sequence: u64,
+    ) -> Result<Vec<u8>, ContextError> {
+        if !self.can_write(author_did) {
+            return Err(ContextError::PermissionDenied(format!(
+                "{author_did} is not an author (messages:write required)"
+            )));
+        }
+        let author = self.authors.get(author_did).ok_or_else(|| {
+            ContextError::MemberNotFound(format!("author not found: {author_did}"))
+        })?;
+        let broadcast_key = BroadcastKey::from_parts(
+            author.broadcast_key.clone(),
+            author.epoch,
+            author.author_did.clone(),
+        );
+        encrypt_broadcast(&broadcast_key, payload, nonce, &self.context_id, sequence)
+            .map_err(|e| ContextError::CryptoFailed(format!("encrypt_broadcast failed: {e}")))
+    }
+
     // -----------------------------------------------------------------------
     // Publish (capability-enforced seal)
     // -----------------------------------------------------------------------
@@ -1846,10 +1913,12 @@ impl BroadcastContext {
     /// # Arguments
     ///
     /// * `author_did` -- The DID of the author publishing the message.
-    /// * `payload` -- The plaintext content to encrypt.
+    /// * `encrypted_content` -- The content [`Self::encrypt_publish`] encrypted
+    ///   under the sequence this call assigns.
     /// * `timestamp` -- Unix timestamp in milliseconds.
     /// * `signature` -- Pre-computed Ed25519 signature over the canonical
-    ///   signing payload (see [`crate::crypto::sender_keys::broadcast::build_broadcast_signing_payload`]).
+    ///   signing payload, the ciphertext's hash included (see
+    ///   [`crate::crypto::sender_keys::broadcast::build_broadcast_signing_payload`]).
     /// * `nonce` -- Random 12-byte AES-256-GCM nonce (from
     ///   [`crate::crypto::sender_keys::broadcast::generate_broadcast_nonce`]).
     /// * `provenance` -- Optional provenance metadata (§7.7.1).
@@ -1865,7 +1934,7 @@ impl BroadcastContext {
     pub fn publish(
         &mut self,
         author_did: &str,
-        payload: &[u8],
+        encrypted_content: Vec<u8>,
         timestamp: u64,
         signature: ed25519_dalek::Signature,
         nonce: &[u8; 12],
@@ -1873,8 +1942,14 @@ impl BroadcastContext {
     ) -> Result<BroadcastEnvelope, ContextError> {
         // Benign single-phase publish (only `next_sequence` advances) — delegates
         // to the field-granular Class-C parts.
-        self.class_c_parts()
-            .publish(author_did, payload, timestamp, signature, nonce, provenance)
+        self.class_c_parts().publish(
+            author_did,
+            encrypted_content,
+            timestamp,
+            signature,
+            nonce,
+            provenance,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -1917,8 +1992,9 @@ impl BroadcastContext {
     }
 
     /// Apply a reservation produced by
-    /// [`reserve_publish`](Self::reserve_publish): seal `payload` with the
-    /// already-reserved `sequence` instead of consuming a fresh one.
+    /// [`reserve_publish`](Self::reserve_publish): seal `encrypted_content`,
+    /// which [`Self::encrypt_publish`] produced under the reserved sequence,
+    /// instead of consuming a fresh one.
     ///
     /// This is phase 2 of the two-phase publish path. It does NOT
     /// increment `next_sequence` (phase 1 already did). The resulting
@@ -1935,14 +2011,14 @@ impl BroadcastContext {
     pub fn apply_reserved_publish(
         &mut self,
         author_did: &str,
-        payload: &[u8],
+        encrypted_content: Vec<u8>,
         nonce: &[u8; 12],
         apply: ReservedPublishApply,
     ) -> Result<BroadcastEnvelope, ContextError> {
         // Benign phase-2 seal (reads key material, mutates nothing) — delegates
         // to the field-granular Class-C parts.
         self.class_c_parts()
-            .apply_reserved_publish(author_did, payload, nonce, apply)
+            .apply_reserved_publish(author_did, encrypted_content, nonce, apply)
     }
 
     /// Roll back a reservation produced by
@@ -2467,8 +2543,7 @@ mod tests {
         payload: &[u8],
     ) -> Result<BroadcastEnvelope, ContextError> {
         use crate::crypto::sender_keys::{
-            SigningPayloadFields, build_broadcast_signing_payload, compute_provenance_hash,
-            generate_broadcast_nonce,
+            SigningPayloadFields, build_broadcast_signing_payload, generate_broadcast_nonce,
         };
         use ed25519_dalek::Signer;
 
@@ -2476,10 +2551,10 @@ mod tests {
         let timestamp = 1_700_000_000_000;
         let nonce = generate_broadcast_nonce();
 
-        // Peek at the metadata to construct the signing payload.
+        // Peek at the metadata to encrypt and construct the signing payload.
         let meta = ctx.publish_metadata(author_did)?;
-        let provenance_hash =
-            compute_provenance_hash(None).map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
+        let encrypted_content =
+            ctx.encrypt_publish(author_did, payload, &nonce, meta.next_sequence)?;
         let signing_payload = build_broadcast_signing_payload(&SigningPayloadFields {
             version: crate::envelope::SCP_PROTOCOL_VERSION,
             context_id: meta.context_id,
@@ -2488,12 +2563,20 @@ mod tests {
             key_epoch: meta.key_epoch,
             timestamp,
             nonce: &nonce,
-            provenance_hash: &provenance_hash,
+            encrypted_content: &encrypted_content,
+            provenance: None,
         })
         .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
         let signature = sk.sign(&signing_payload);
 
-        ctx.publish(author_did, payload, timestamp, signature, &nonce, None)
+        ctx.publish(
+            author_did,
+            encrypted_content,
+            timestamp,
+            signature,
+            &nonce,
+            None,
+        )
     }
 
     /// Creates a properly signed UCAN token for testing gated subscription.
@@ -4950,17 +5033,16 @@ mod tests {
         reservation: BroadcastPublishReservation,
     ) -> Result<BroadcastEnvelope, ContextError> {
         use crate::crypto::sender_keys::{
-            SigningPayloadFields, build_broadcast_signing_payload, compute_provenance_hash,
-            generate_broadcast_nonce,
+            SigningPayloadFields, build_broadcast_signing_payload, generate_broadcast_nonce,
         };
         use ed25519_dalek::Signer;
 
         let sk = test_broadcast_signing_key();
         let timestamp = 1_700_000_000_000;
         let nonce = generate_broadcast_nonce();
-        let provenance_hash =
-            compute_provenance_hash(None).map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
         let context_id = ctx.context_id().to_owned();
+        let encrypted_content =
+            ctx.encrypt_publish(author_did, payload, &nonce, reservation.reserved_sequence)?;
         let signing_payload = build_broadcast_signing_payload(&SigningPayloadFields {
             version: crate::envelope::SCP_PROTOCOL_VERSION,
             context_id: &context_id,
@@ -4969,14 +5051,15 @@ mod tests {
             key_epoch: reservation.key_epoch,
             timestamp,
             nonce: &nonce,
-            provenance_hash: &provenance_hash,
+            encrypted_content: &encrypted_content,
+            provenance: None,
         })
         .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
         let signature = sk.sign(&signing_payload);
 
         ctx.apply_reserved_publish(
             author_did,
-            payload,
+            encrypted_content,
             &nonce,
             ReservedPublishApply {
                 sequence: reservation.reserved_sequence,

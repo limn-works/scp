@@ -3,6 +3,8 @@
 //! Pure modules are in `scp-protocol::crypto`. This module retains the MLS
 //! module and agent binding tests, and re-exports pure modules from scp-protocol.
 
+pub mod broadcast;
+
 pub mod mls;
 
 pub mod sender_keys;

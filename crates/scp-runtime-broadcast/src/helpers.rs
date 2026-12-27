@@ -346,6 +346,9 @@ struct PendingBroadcastPublish {
     timestamp: u64,
     /// AES-256-GCM nonce bound into the signed payload.
     nonce: [u8; 12],
+    /// The payload encrypted under the reserved sequence; the signed payload
+    /// binds its SHA-256 (`05-contexts.md` §5.14.5).
+    encrypted_content: Vec<u8>,
 }
 
 /// Publishes `payload` to the broadcast context in one actor turn: reserves
@@ -381,7 +384,7 @@ pub async fn publish_broadcast_in_turn(
     // other signer before a sequence is reserved.
     signer.require_ed25519()?;
 
-    let (pending, signing_payload) = reserve_publish(cell, deps, author_did)?;
+    let (pending, signing_payload) = reserve_publish(cell, deps, author_did, payload)?;
 
     // `reserve_publish` has released its Class-C view borrow; only `cell`
     // itself, which the handler owns for the whole turn, spans the await.
@@ -406,12 +409,14 @@ pub async fn publish_broadcast_in_turn(
     .await
 }
 
-/// Reserves the author's broadcast sequence and builds the 32-byte signing
-/// payload. A failure after the reservation rolls it back before returning.
+/// Reserves the author's broadcast sequence, encrypts `payload` under it, and
+/// builds the 32-byte signing payload over the ciphertext. A failure after
+/// the reservation rolls it back before returning.
 fn reserve_publish(
     cell: &mut ClassSCell,
     deps: &ActorDeps,
     author_did: &DID,
+    payload: &[u8],
 ) -> Result<(PendingBroadcastPublish, [u8; 32]), ContextError> {
     require_active(&cell.handle)?;
 
@@ -435,8 +440,6 @@ fn reserve_publish(
 
     let timestamp = deps.clock.now_millis();
     let nonce = scp_protocol::crypto::sender_keys::generate_broadcast_nonce();
-    let provenance_hash = scp_protocol::crypto::sender_keys::compute_provenance_hash(None)
-        .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
 
     // The sequence reservation is Class-C (the handler reports `mutated`; the
     // run loop coalesce-persists), routed through the non-persisting Class-C
@@ -448,6 +451,18 @@ fn reserve_publish(
 
     let reservation = bc.reserve_publish(author_did.as_ref())?;
 
+    let encrypted_content = match bc.encrypt_publish(
+        author_did.as_ref(),
+        payload,
+        &nonce,
+        reservation.reserved_sequence,
+    ) {
+        Ok(encrypted_content) => encrypted_content,
+        Err(e) => {
+            bc.rollback_reserved_publish(author_did.as_ref(), reservation.reserved_sequence);
+            return Err(e);
+        }
+    };
     let signing_payload = scp_protocol::crypto::sender_keys::build_broadcast_signing_payload(
         &scp_protocol::crypto::sender_keys::SigningPayloadFields {
             version: scp_protocol::envelope::SCP_PROTOCOL_VERSION,
@@ -457,7 +472,8 @@ fn reserve_publish(
             key_epoch: reservation.key_epoch,
             timestamp,
             nonce: &nonce,
-            provenance_hash: &provenance_hash,
+            encrypted_content: &encrypted_content,
+            provenance: None,
         },
     );
     let signing_payload = match signing_payload {
@@ -475,6 +491,7 @@ fn reserve_publish(
             key_epoch: reservation.key_epoch,
             timestamp,
             nonce,
+            encrypted_content,
         },
         signing_payload,
     ))
@@ -512,7 +529,7 @@ async fn apply_guarded(
 ) -> Result<BroadcastEnvelope, ContextError> {
     // Seal under the reserved sequence. On any failure before the seal
     // succeeds, release the reserved sequence so it is not burned.
-    let envelope = match seal_reserved(cell, pending, signature, payload) {
+    let envelope = match seal_reserved(cell, pending, signature) {
         Ok(env) => env,
         Err(e) => {
             release_reserved(cell, pending);
@@ -567,7 +584,6 @@ fn seal_reserved(
     cell: &mut ClassSCell,
     pending: &PendingBroadcastPublish,
     signature: &[u8; 64],
-    payload: &[u8],
 ) -> Result<BroadcastEnvelope, ContextError> {
     require_active(&cell.handle)?;
 
@@ -592,7 +608,7 @@ fn seal_reserved(
 
     bc.apply_reserved_publish(
         pending.author_did.as_ref(),
-        payload,
+        pending.encrypted_content.clone(),
         &pending.nonce,
         scp_protocol::context::broadcast::ReservedPublishApply {
             sequence: pending.reserved_sequence,
@@ -617,29 +633,18 @@ fn release_reserved(cell: &mut ClassSCell, pending: &PendingBroadcastPublish) {
 ///
 /// # Errors
 ///
-/// A message naming the step that failed: the provenance hash, the signing
-/// payload, or the signature check.
+/// A message naming the step that failed: the signing payload or the
+/// signature check.
 #[cfg(test)]
 pub fn check_envelope_signed_by(
     envelope: &BroadcastEnvelope,
     key: &ed25519_dalek::VerifyingKey,
 ) -> Result<(), String> {
     use scp_protocol::crypto::sender_keys::{
-        SigningPayloadFields, build_broadcast_signing_payload, compute_provenance_hash,
+        SigningPayloadFields, build_broadcast_signing_payload,
     };
-    let provenance_hash = compute_provenance_hash(envelope.provenance.as_ref())
-        .map_err(|e| format!("provenance hash: {e}"))?;
-    let digest = build_broadcast_signing_payload(&SigningPayloadFields {
-        version: envelope.version,
-        context_id: &envelope.context_id,
-        author_did: &envelope.author_did,
-        sequence: envelope.sequence,
-        key_epoch: envelope.key_epoch,
-        timestamp: envelope.timestamp,
-        nonce: &envelope.nonce,
-        provenance_hash: &provenance_hash,
-    })
-    .map_err(|e| format!("signing payload: {e}"))?;
+    let digest = build_broadcast_signing_payload(&SigningPayloadFields::of(envelope))
+        .map_err(|e| format!("signing payload: {e}"))?;
     key.verify_strict(
         &digest,
         &ed25519_dalek::Signature::from_bytes(&envelope.signature),

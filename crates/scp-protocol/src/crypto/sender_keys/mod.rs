@@ -20,6 +20,7 @@
 //! - [`SenderKeyError`] — Error type for sender key operations.
 
 pub mod broadcast;
+pub mod broadcast_arm;
 pub mod encrypt;
 pub mod in_group;
 pub mod key_protocol_verify;
@@ -33,11 +34,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub use broadcast::{
     BroadcastEnvelope, BroadcastKey, BroadcastKeyEpochAdvance, BroadcastReplayDetector,
-    SealBroadcastParams, SigningPayloadFields, build_broadcast_key_hpke_aad,
-    build_broadcast_key_hpke_info, build_broadcast_signing_payload, compute_provenance_hash,
-    generate_broadcast_key, generate_broadcast_nonce, open_broadcast, open_broadcast_key,
-    open_broadcast_trusted, rotate_broadcast_key, seal_broadcast, seal_broadcast_key_to_subscriber,
-    validate_broadcast_version,
+    SealBroadcastParams, SigningPayloadFields, broadcast_envelope_digest,
+    build_broadcast_key_hpke_aad, build_broadcast_key_hpke_info, build_broadcast_signing_payload,
+    compute_provenance_hash, encrypt_broadcast, generate_broadcast_key, generate_broadcast_nonce,
+    open_broadcast, open_broadcast_key, open_broadcast_trusted, rotate_broadcast_key,
+    seal_broadcast, seal_broadcast_key_to_subscriber, validate_broadcast_version,
 };
 pub use encrypt::{decrypt_sender_layer, encrypt_sender_layer};
 // build_sender_header, parse_sender_header, and SENDER_HEADER_SIZE are wire-format

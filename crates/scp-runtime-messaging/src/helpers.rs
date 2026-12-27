@@ -196,8 +196,7 @@ pub async fn build_broadcast_envelope(
     let timestamp = clock.now_millis();
     let meta = bc.publish_metadata(sender_did)?;
     let nonce = scp_protocol::crypto::sender_keys::generate_broadcast_nonce();
-    let provenance_hash = scp_protocol::crypto::sender_keys::compute_provenance_hash(None)
-        .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
+    let encrypted_content = bc.encrypt_publish(sender_did, payload, &nonce, meta.next_sequence)?;
     let signing_payload = scp_protocol::crypto::sender_keys::build_broadcast_signing_payload(
         &scp_protocol::crypto::sender_keys::SigningPayloadFields {
             version: scp_protocol::envelope::SCP_PROTOCOL_VERSION,
@@ -207,13 +206,21 @@ pub async fn build_broadcast_envelope(
             key_epoch: meta.key_epoch,
             timestamp,
             nonce: &nonce,
-            provenance_hash: &provenance_hash,
+            encrypted_content: &encrypted_content,
+            provenance: None,
         },
     )
     .map_err(|e| ContextError::CryptoFailed(e.to_string()))?;
     let signature =
         ed25519_dalek::Signature::from_bytes(&signer.sign_bounded_ed25519(&signing_payload).await?);
-    bc.publish(sender_did, payload, timestamp, signature, &nonce, None)
+    bc.publish(
+        sender_did,
+        encrypted_content,
+        timestamp,
+        signature,
+        &nonce,
+        None,
+    )
 }
 
 // ---------------------------------------------------------------------------

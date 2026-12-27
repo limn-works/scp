@@ -335,12 +335,9 @@ pub struct SealBroadcastParams<'a> {
     pub timestamp: u64,
     /// Optional provenance metadata (§7.7.1).
     pub provenance: Option<crate::provenance::DataProvenance>,
-    /// Pre-computed `Ed25519` signature over the canonical signing payload.
-    ///
-    /// Callers must compute this externally via [`build_broadcast_signing_payload`]
-    /// and their key custody provider. This design keeps `seal_broadcast`
-    /// synchronous while allowing async custody-based signing in the caller.
-    pub signature: ed25519_dalek::Signature,
+    /// The author's 64-byte signature over [`build_broadcast_signing_payload`]
+    /// of the sealed fields, the ciphertext included.
+    pub signature: [u8; 64],
 }
 
 /// Computes `SHA-256(serialize(provenance))` if present, or `SHA-256(0x00)` if
@@ -385,12 +382,14 @@ pub fn compute_provenance_hash(
     }
 }
 
-/// Fields for constructing the canonical signing payload of a
-/// `BroadcastEnvelope`. Avoids exceeding clippy's argument limit.
+/// The signed fields of a `BroadcastEnvelope` (`09-security-model.md`
+/// §9.5.2), borrowed from the envelope a verifier holds or from the values a
+/// sender seals.
 ///
-/// Public so callers can compute the signing payload externally and sign
-/// it via their key custody provider before passing the signature to
-/// [`seal_broadcast`] via [`SealBroadcastParams::signature`].
+/// `signing_key_id` is not a field: it is in the preimage only, and a
+/// verifier recomputes the preimage with `#active` alone (§9.5.2;
+/// `05-contexts.md` §5.14.5).
+#[derive(Debug, Clone, Copy)]
 pub struct SigningPayloadFields<'a> {
     /// Protocol version (§13.2.2). SCP/1.0 = `0x0100`.
     pub version: u16,
@@ -406,131 +405,148 @@ pub struct SigningPayloadFields<'a> {
     pub timestamp: u64,
     /// AES-256-GCM nonce (12 bytes).
     pub nonce: &'a [u8; 12],
-    /// SHA-256 hash of the provenance metadata (or `SHA-256(0x00)` if absent).
-    pub provenance_hash: &'a [u8; 32],
+    /// The envelope's `encrypted_content` exactly as carried
+    /// (`ciphertext || auth_tag`); the preimage binds its SHA-256.
+    pub encrypted_content: &'a [u8],
+    /// The provenance metadata, hashed into `provenance_hash`; `None` is the
+    /// absent sentinel.
+    pub provenance: Option<&'a crate::provenance::DataProvenance>,
 }
 
-/// Constructs the canonical signing payload for a `BroadcastEnvelope`.
+impl<'a> SigningPayloadFields<'a> {
+    /// The signed fields of `envelope`, as a verifier recomputes them.
+    #[must_use]
+    pub fn of(envelope: &'a BroadcastEnvelope) -> Self {
+        Self {
+            version: envelope.version,
+            context_id: &envelope.context_id,
+            author_did: &envelope.author_did,
+            sequence: envelope.sequence,
+            key_epoch: envelope.key_epoch,
+            timestamp: envelope.timestamp,
+            nonce: &envelope.nonce,
+            encrypted_content: &envelope.encrypted_content,
+            provenance: envelope.provenance.as_ref(),
+        }
+    }
+}
+
+/// The `"SCP-BROADCAST-ENVELOPE-V1:"` preimage hash of `09-security-model.md`
+/// §9.5.2, the one function every broadcast sign and verify site calls.
 ///
-/// Uses `canonical_hash` with domain separator `"SCP-BROADCAST-ENVELOPE-V1:"`
-/// and length-prefixed variable-length fields, matching the pattern used by
-/// `compute_block_notification_hash` in `key_protocol.rs`.
-///
-/// Field order per §5.14.5 (lines 987-988):
-/// `version`, `context_id`, `author_did`, `sequence`, `key_epoch`, `timestamp`,
-/// `nonce`, `provenance_hash`.
-///
-/// **Security:** The nonce MUST be included in the signature commitment.
-/// Without it, any broadcast key holder can re-encrypt different content under
-/// a fresh nonce and reuse the original author's valid signature (the AEAD
-/// succeeds because they hold the key). Including the nonce binds the signature
-/// to the specific ciphertext operation.
-///
-/// `content_hash` is intentionally omitted. Content integrity is provided by the
-/// AES-256-GCM authentication tag, and omitting it allows signature verification
-/// before decryption (reject forgeries without touching the key material).
-///
-/// Used by both [`seal_broadcast`] (sign) and [`open_broadcast`] (verify).
-///
-/// Public so callers can compute the payload, sign it via key custody, and
-/// pass the resulting signature to [`SealBroadcastParams`].
+/// Field order: `version`, `context_id`, `author_did`, `signing_key_id`
+/// (`#active`), `sequence`, `key_epoch`, `timestamp`, `nonce`,
+/// `content_hash = SHA-256(encrypted_content)`, `provenance_hash` (the absent
+/// sentinel `SHA-256(0x00)` bare when the envelope carries no provenance).
+/// `content_hash` binds the signature to the ciphertext: every subscriber
+/// holds the symmetric broadcast key, so without it a key holder re-encrypts
+/// chosen plaintext under the same nonce and AAD and keeps the author's
+/// signature. The hash covers the carried ciphertext, never the plaintext
+/// (ADR-038), so a receiver still verifies before decrypting.
 ///
 /// # Errors
 ///
-/// Returns [`super::SenderKeyError`] if any field exceeds the canonical hash
-/// length-prefix ceiling (`u32::MAX` bytes). This cannot occur in practice —
-/// protocol messages are bounded to 256 KB by the envelope layer (§9.10.3).
+/// [`SenderKeyError::VerificationFailed`] when provenance cannot be
+/// serialized or a field exceeds the canonical length-prefix ceiling.
 pub fn build_broadcast_signing_payload(
     fields: &SigningPayloadFields<'_>,
 ) -> Result<[u8; 32], super::SenderKeyError> {
     use crate::crypto::canonical::{CanonicalField, canonical_hash};
+    use sha2::{Digest, Sha256};
 
+    let content_hash: [u8; 32] = Sha256::digest(fields.encrypted_content).into();
+    let provenance_hash = fields
+        .provenance
+        .map(|provenance| compute_provenance_hash(Some(provenance)))
+        .transpose()
+        .map_err(|e| {
+            super::SenderKeyError::VerificationFailed(format!("provenance hash failed: {e}"))
+        })?;
+    let provenance_field = provenance_hash
+        .as_ref()
+        .map_or(CanonicalField::Absent, CanonicalField::Fixed32);
     canonical_hash(
         "SCP-BROADCAST-ENVELOPE-V1:",
         &[
             CanonicalField::U16(fields.version),
             CanonicalField::VarBytes(fields.context_id.as_bytes()),
             CanonicalField::VarBytes(fields.author_did.as_bytes()),
+            CanonicalField::VarBytes(scp_did::SigningKeyId::Active.as_bytes()),
             CanonicalField::U64(fields.sequence),
             CanonicalField::U64(fields.key_epoch),
             CanonicalField::U64(fields.timestamp),
             CanonicalField::RawBytes(fields.nonce),
-            CanonicalField::Fixed32(fields.provenance_hash),
+            CanonicalField::Fixed32(&content_hash),
+            provenance_field,
         ],
     )
     .map_err(|e| super::SenderKeyError::VerificationFailed(format!("canonical hash failed: {e}")))
 }
 
-/// Encrypts a payload with the author's broadcast key and packages it into a
-/// [`BroadcastEnvelope`].
-///
-/// Uses AES-256-GCM with a random 12-byte nonce per invocation. The nonce is
-/// stored as a top-level field in the envelope (per §5.14.5), and
-/// `encrypted_content` contains only `ciphertext || auth_tag`.
-///
-/// The `context_id`, `author_did`, `key_epoch`, and `sequence` are bound as
-/// Additional Authenticated Data (AAD) in the AES-256-GCM construction.
-/// This cryptographically authenticates the cleartext metadata fields,
-/// preventing attribution forgery and context/sequence confusion. See issue
-/// #228, #396.
-///
-/// The `params.signature` field must be a pre-computed `Ed25519` signature
-/// over the canonical signing payload (see [`build_broadcast_signing_payload`]).
-/// The signature is verified BEFORE decryption in [`open_broadcast`] to reject
-/// forgeries early (issue #352).
-///
-/// # Signing workflow
-///
-/// Because `seal_broadcast` is synchronous but key custody signing is async,
-/// callers must:
-/// 1. Generate a 12-byte nonce via [`generate_broadcast_nonce`].
-/// 2. Compute the provenance hash via [`compute_provenance_hash`].
-/// 3. Build the signing payload via [`build_broadcast_signing_payload`].
-/// 4. Sign the payload via their async key custody provider.
-/// 5. Pass the nonce and signature to `seal_broadcast` via `SealBroadcastParams`.
-///
-/// For convenience, callers who hold an `ed25519_dalek::SigningKey` directly
-/// (e.g., tests) can sign the payload inline.
-///
-/// # Arguments
-///
-/// * `key` — The author's current broadcast key.
-/// * `payload` — The plaintext content to encrypt.
-/// * `nonce_bytes` — A random 12-byte AES-256-GCM nonce (from [`generate_broadcast_nonce`]).
-/// * `params` — Metadata and pre-computed signature for the expanded envelope fields.
+/// [`build_broadcast_signing_payload`] as the [`PreimageDigest`] a P-256
+/// signer signs and the content arm verifies.
 ///
 /// # Errors
 ///
-/// - [`SenderKeyError::EncryptionFailed`] if AES-256-GCM fails.
+/// As [`build_broadcast_signing_payload`].
 ///
-/// [`encrypt_sender_layer`]: super::encrypt::encrypt_sender_layer
-pub fn seal_broadcast(
+/// [`PreimageDigest`]: crate::crypto::canonical::PreimageDigest
+pub fn broadcast_envelope_digest(
+    fields: &SigningPayloadFields<'_>,
+) -> Result<crate::crypto::canonical::PreimageDigest, super::SenderKeyError> {
+    build_broadcast_signing_payload(fields)
+        .map(crate::crypto::canonical::PreimageDigest::from_canonical_hash)
+}
+
+/// Encrypts `payload` under `key` with `nonce` into the envelope's
+/// `encrypted_content` (`ciphertext || auth_tag`).
+///
+/// The AAD binds `context_id`, the key's author and epoch, and `sequence`.
+/// The author hashes the result into the signature before [`seal_broadcast`]
+/// packs it.
+///
+/// # Errors
+///
+/// [`SenderKeyError::EncryptionFailed`] if AES-256-GCM fails.
+pub fn encrypt_broadcast(
     key: &BroadcastKey,
     payload: &[u8],
     nonce_bytes: &[u8; NONCE_SIZE],
-    params: &SealBroadcastParams<'_>,
-) -> Result<BroadcastEnvelope, SenderKeyError> {
+    context_id: &str,
+    sequence: u64,
+) -> Result<Vec<u8>, SenderKeyError> {
     let cipher = Aes256Gcm::new_from_slice(key.key.as_bytes())
         .map_err(|e| SenderKeyError::EncryptionFailed(e.to_string()))?;
-
-    let nonce = Nonce::from_slice(nonce_bytes);
-
-    let aad = build_broadcast_aad(
-        params.context_id,
-        &key.author_did,
-        key.epoch,
-        params.sequence,
-    );
-    let encrypted_content = cipher
+    let aad = build_broadcast_aad(context_id, &key.author_did, key.epoch, sequence);
+    cipher
         .encrypt(
-            nonce,
+            Nonce::from_slice(nonce_bytes),
             Payload {
                 msg: payload,
                 aad: &aad,
             },
         )
-        .map_err(|e| SenderKeyError::EncryptionFailed(e.to_string()))?;
+        .map_err(|e| SenderKeyError::EncryptionFailed(e.to_string()))
+}
 
+/// Packages `encrypted_content`, which [`encrypt_broadcast`] produced, into
+/// a [`BroadcastEnvelope`] under the author's signature.
+///
+/// The send path (`05-contexts.md` §5.14.5): reserve the sequence, generate
+/// the nonce ([`generate_broadcast_nonce`]), encrypt ([`encrypt_broadcast`]),
+/// sign [`build_broadcast_signing_payload`] over the ciphertext, then seal.
+/// `params.sequence` and `params.context_id` must be the values the content
+/// was encrypted under: the AAD binds them, so a mismatch fails decryption.
+///
+/// # Errors
+///
+/// None today; the `Result` keeps the seal's error type for the callers.
+pub fn seal_broadcast(
+    key: &BroadcastKey,
+    encrypted_content: Vec<u8>,
+    nonce_bytes: &[u8; NONCE_SIZE],
+    params: &SealBroadcastParams<'_>,
+) -> Result<BroadcastEnvelope, SenderKeyError> {
     Ok(BroadcastEnvelope {
         version: crate::envelope::SCP_PROTOCOL_VERSION,
         context_id: params.context_id.to_owned(),
@@ -539,7 +555,7 @@ pub fn seal_broadcast(
         timestamp: params.timestamp,
         key_epoch: key.epoch,
         provenance: params.provenance.clone(),
-        signature: params.signature.to_bytes(),
+        signature: params.signature,
         nonce: *nonce_bytes,
         encrypted_content,
     })
@@ -630,18 +646,7 @@ pub fn open_broadcast(
     // Step 1: Verify signature BEFORE decryption (issue #352).
     // Use the envelope's version (not the constant) so that tampering with
     // the version field causes verification to fail (§13.2.2).
-    let provenance_hash = compute_provenance_hash(envelope.provenance.as_ref())
-        .map_err(|e| SenderKeyError::VerificationFailed(format!("provenance hash failed: {e}")))?;
-    let signing_payload = build_broadcast_signing_payload(&SigningPayloadFields {
-        version: envelope.version,
-        context_id: &envelope.context_id,
-        author_did: &envelope.author_did,
-        sequence: envelope.sequence,
-        key_epoch: envelope.key_epoch,
-        timestamp: envelope.timestamp,
-        nonce: &envelope.nonce,
-        provenance_hash: &provenance_hash,
-    })?;
+    let signing_payload = build_broadcast_signing_payload(&SigningPayloadFields::of(envelope))?;
     let signature = ed25519_dalek::Signature::from_bytes(&envelope.signature);
     verifying_key
         .verify_strict(&signing_payload, &signature)
@@ -986,13 +991,18 @@ mod tests {
         sk.sign(&payload)
     }
 
-    /// Seals a broadcast envelope with test defaults.
-    fn test_seal(key: &BroadcastKey, payload: &[u8]) -> BroadcastEnvelope {
-        let sk = test_signing_key();
+    /// Encrypts, signs over the ciphertext and seals, as the send path of
+    /// `05-contexts.md` §5.14.5 orders it.
+    fn seal_signed(
+        key: &BroadcastKey,
+        sk: &ed25519_dalek::SigningKey,
+        payload: &[u8],
+        provenance: Option<crate::provenance::DataProvenance>,
+    ) -> BroadcastEnvelope {
         let nonce = generate_broadcast_nonce();
-        let provenance_hash = compute_provenance_hash(None).unwrap();
+        let encrypted_content = encrypt_broadcast(key, payload, &nonce, "test-ctx", 1).unwrap();
         let signature = test_sign_with_fields(
-            &sk,
+            sk,
             &SigningPayloadFields {
                 version: crate::envelope::SCP_PROTOCOL_VERSION,
                 context_id: "test-ctx",
@@ -1001,17 +1011,23 @@ mod tests {
                 key_epoch: key.epoch,
                 timestamp: 1_700_000_000_000,
                 nonce: &nonce,
-                provenance_hash: &provenance_hash,
+                encrypted_content: &encrypted_content,
+                provenance: provenance.as_ref(),
             },
         );
         let params = SealBroadcastParams {
             context_id: "test-ctx",
             sequence: 1,
             timestamp: 1_700_000_000_000,
-            provenance: None,
-            signature,
+            provenance,
+            signature: signature.to_bytes(),
         };
-        seal_broadcast(key, payload, &nonce, &params).unwrap()
+        seal_broadcast(key, encrypted_content, &nonce, &params).unwrap()
+    }
+
+    /// Seals a broadcast envelope with test defaults.
+    fn test_seal(key: &BroadcastKey, payload: &[u8]) -> BroadcastEnvelope {
+        seal_signed(key, &test_signing_key(), payload, None)
     }
 
     /// Opens a broadcast envelope using the trusted (no signature check) path.
@@ -1260,30 +1276,7 @@ mod tests {
         let key0 = generate_broadcast_key("did:dht:alice");
         let (key1, _advance) = rotate_broadcast_key(&key0, 1_000).unwrap();
 
-        let sk = test_signing_key();
-        let nonce = generate_broadcast_nonce();
-        let provenance_hash = compute_provenance_hash(None).unwrap();
-        let signature = test_sign_with_fields(
-            &sk,
-            &SigningPayloadFields {
-                version: crate::envelope::SCP_PROTOCOL_VERSION,
-                context_id: "test-ctx",
-                author_did: &key1.author_did,
-                sequence: 1,
-                key_epoch: key1.epoch,
-                timestamp: 1_700_000_000_000,
-                nonce: &nonce,
-                provenance_hash: &provenance_hash,
-            },
-        );
-        let params = SealBroadcastParams {
-            context_id: "test-ctx",
-            sequence: 1,
-            timestamp: 1_700_000_000_000,
-            provenance: None,
-            signature,
-        };
-        let envelope = seal_broadcast(&key1, b"post-rotation", &nonce, &params).unwrap();
+        let envelope = seal_signed(&key1, &test_signing_key(), b"post-rotation", None);
         assert_eq!(envelope.key_epoch, 1);
 
         let decrypted = test_open(&key1, &envelope).unwrap();
@@ -1486,31 +1479,105 @@ mod tests {
         let key = generate_broadcast_key("did:dht:alice");
         let sk = test_signing_key();
         let vk = sk.verifying_key();
-        let nonce = generate_broadcast_nonce();
-        let provenance_hash = compute_provenance_hash(None).unwrap();
-        let signature = test_sign_with_fields(
-            &sk,
-            &SigningPayloadFields {
-                version: crate::envelope::SCP_PROTOCOL_VERSION,
-                context_id: "test-ctx",
-                author_did: &key.author_did,
-                sequence: 1,
-                key_epoch: key.epoch,
-                timestamp: 1_700_000_000_000,
-                nonce: &nonce,
-                provenance_hash: &provenance_hash,
-            },
-        );
-        let params = SealBroadcastParams {
-            context_id: "test-ctx",
-            sequence: 1,
-            timestamp: 1_700_000_000_000,
-            provenance: None,
-            signature,
-        };
-        let envelope = seal_broadcast(&key, b"signed message", &nonce, &params).unwrap();
+        let envelope = seal_signed(&key, &sk, b"signed message", None);
         let decrypted = open_broadcast(&key, &envelope, &vk).unwrap();
         assert_eq!(decrypted, b"signed message");
+    }
+
+    /// The eight-field preimage main signed before the content binding:
+    /// `version`, `context_id`, `author_did`, `sequence`, `key_epoch`,
+    /// `timestamp`, `nonce`, `provenance_hash`.
+    fn old_field_list_payload(envelope: &BroadcastEnvelope) -> [u8; 32] {
+        use crate::crypto::canonical::{CanonicalField, canonical_hash};
+        let provenance_hash = compute_provenance_hash(envelope.provenance.as_ref()).unwrap();
+        canonical_hash(
+            "SCP-BROADCAST-ENVELOPE-V1:",
+            &[
+                CanonicalField::U16(envelope.version),
+                CanonicalField::VarBytes(envelope.context_id.as_bytes()),
+                CanonicalField::VarBytes(envelope.author_did.as_bytes()),
+                CanonicalField::U64(envelope.sequence),
+                CanonicalField::U64(envelope.key_epoch),
+                CanonicalField::U64(envelope.timestamp),
+                CanonicalField::RawBytes(&envelope.nonce),
+                CanonicalField::Fixed32(&provenance_hash),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_signature_over_the_old_field_list_fails() {
+        let key = generate_broadcast_key("did:dht:alice");
+        let sk = test_signing_key();
+        let mut envelope = test_seal(&key, b"old list");
+        envelope.signature = sk.sign(&old_field_list_payload(&envelope)).to_bytes();
+        assert!(matches!(
+            open_broadcast(&key, &envelope, &sk.verifying_key()),
+            Err(SenderKeyError::VerificationFailed(_))
+        ));
+    }
+
+    /// A broadcast-key holder re-encrypts chosen plaintext under the
+    /// author's nonce, AAD and epoch, so the AEAD tag verifies, and keeps
+    /// every other field and the author's signature: the signature fails.
+    #[test]
+    fn swapping_encrypted_content_under_a_valid_signature_fails() {
+        let key = generate_broadcast_key("did:dht:alice");
+        let sk = test_signing_key();
+        let mut envelope = test_seal(&key, b"author's words");
+        envelope.encrypted_content = encrypt_broadcast(
+            &key,
+            b"holder's words",
+            &envelope.nonce,
+            &envelope.context_id,
+            envelope.sequence,
+        )
+        .unwrap();
+        assert_eq!(
+            test_open(&key, &envelope).unwrap(),
+            b"holder's words",
+            "the swapped ciphertext passes the AEAD"
+        );
+        assert!(matches!(
+            open_broadcast(&key, &envelope, &sk.verifying_key()),
+            Err(SenderKeyError::VerificationFailed(_))
+        ));
+    }
+
+    /// The preimage takes `SHA-256(0x00)` bare for absent provenance and the
+    /// provenance hash when present, and the two differ.
+    #[test]
+    fn the_preimage_binds_provenance_presence() {
+        let key = generate_broadcast_key("did:dht:alice");
+        let envelope = test_seal(&key, b"provenance");
+        let absent = build_broadcast_signing_payload(&SigningPayloadFields::of(&envelope)).unwrap();
+        let provenance = crate::provenance::DataProvenance {
+            source_context: "ctx:origin".to_owned(),
+            source_type: crate::provenance::SourceType::Persistent,
+            counterparties: Vec::new(),
+            purpose: None,
+            discovery_method: crate::provenance::DiscoveryMethod::SharedContext(
+                "ctx:shared".to_owned(),
+            ),
+            age: std::time::Duration::from_mins(1),
+            memory_scope: crate::context::params::MemoryScope::Full,
+            chain_depth: 0,
+            chain_path: None,
+            payment_amount: None,
+            payment_adapter: None,
+            payment_receipt_id: None,
+        };
+        let mut with = envelope.clone();
+        with.provenance = Some(provenance);
+        let present = build_broadcast_signing_payload(&SigningPayloadFields::of(&with)).unwrap();
+        assert_ne!(absent, present);
+        assert_eq!(
+            broadcast_envelope_digest(&SigningPayloadFields::of(&envelope))
+                .unwrap()
+                .as_bytes(),
+            &absent
+        );
     }
 
     #[test]

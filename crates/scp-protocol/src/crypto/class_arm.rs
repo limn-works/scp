@@ -118,6 +118,9 @@ pub enum ClassArmError {
     /// after that key's boundary in the context.
     #[error("the content reached the party at or after the retired key's boundary")]
     AfterBoundary,
+    /// The signed structure's §9.5.2 preimage cannot be built.
+    #[error("the signed structure's preimage cannot be built")]
+    PreimageUnencodable,
 }
 
 fn verifies(key: &P256PublicKey, digest: &PreimageDigest, signature: &[u8; 64]) -> bool {
