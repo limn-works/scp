@@ -89,6 +89,11 @@ pub const fn error_code(err: &ClientError) -> &'static str {
         // attestation (spec 09 §9.7.1); the native bridges report the same
         // code.
         ClientError::Mls(MlsError::OwnLeafNotAttested) => "SCP-CRYPTO-4071",
+        // An in-group signature the tree-key arm rejects, and a leaf map
+        // store failure (spec 09 §9.7.1); the native bridges report the
+        // same codes.
+        ClientError::Mls(MlsError::TreeKey(_)) => "SCP-CRYPTO-4072",
+        ClientError::Mls(MlsError::LeafMap(_)) => "SCP-CRYPTO-4073",
         // Generic MLS group operation catch-all (create/add/join/encrypt/decrypt/
         // commit). A browser-owned crypto code, distinct from the native registry's
         // CRYPTO-4010 ("MLS group create error"), whose narrower meaning this
@@ -221,6 +226,8 @@ mod tests {
             ClientError::Mls(MlsError::AttestationSignerNotP256) => "SCP-CRYPTO-4069",
             ClientError::Mls(MlsError::AttestationSign(_)) => "SCP-CRYPTO-4070",
             ClientError::Mls(MlsError::OwnLeafNotAttested) => "SCP-CRYPTO-4071",
+            ClientError::Mls(MlsError::TreeKey(_)) => "SCP-CRYPTO-4072",
+            ClientError::Mls(MlsError::LeafMap(_)) => "SCP-CRYPTO-4073",
             ClientError::Mls(_) => "SCP-CRYPTO-4041",
             ClientError::SenderKey(_) => "SCP-CRYPTO-4020",
             ClientError::EventLog(_) => "SCP-CRYPTO-4030",
@@ -424,6 +431,59 @@ mod tests {
             assert_eq!(
                 error_code(&ClientError::Mls(MlsError::AttestationSign(failure))),
                 "SCP-CRYPTO-4070"
+            );
+        }
+    }
+
+    /// An in-group signature the tree-key arm rejects is `SCP-CRYPTO-4072`,
+    /// the code the native bridges report, and does not fall through to the
+    /// generic `SCP-CRYPTO-4041`.
+    #[test]
+    fn tree_key_error_maps_to_crypto_4072() {
+        assert_eq!(
+            error_code(&ClientError::Mls(MlsError::TreeKey(
+                scp_protocol::context::tree_key::TreeKeyError::SignatureInvalid
+            ))),
+            "SCP-CRYPTO-4072"
+        );
+    }
+
+    /// Every leaf map store failure, one value of each `LeafMapError`
+    /// variant, is `SCP-CRYPTO-4073`, the code the native bridges report,
+    /// and does not fall through to the generic `SCP-CRYPTO-4041`.
+    #[test]
+    fn leaf_map_error_maps_to_crypto_4073() {
+        use scp_mls::leaf_map_store::LeafMapError;
+        use scp_protocol::context::tree_key::{EpochAlreadyMapped, LeafMapDecodeError};
+        let variants = [
+            LeafMapError::Decode(LeafMapDecodeError::Truncated),
+            LeafMapError::EpochAlreadyMapped(EpochAlreadyMapped(1)),
+            LeafMapError::LeafNotAttested { leaf_index: 0 },
+            LeafMapError::LeafAttestation {
+                leaf_index: 0,
+                error: scp_mls::LeafAttestationDecodeError::RoleUnknown,
+            },
+            LeafMapError::LeafKeyNotP256 { leaf_index: 0 },
+            LeafMapError::Storage("storage lock poisoned".to_owned()),
+            LeafMapError::Group(Box::new(MlsError::GroupDestroyed)),
+        ];
+        for error in variants {
+            // A variant added to `LeafMapError` fails this match, so the
+            // list above names every one.
+            match &error {
+                LeafMapError::Decode(_)
+                | LeafMapError::EpochAlreadyMapped(_)
+                | LeafMapError::LeafNotAttested { .. }
+                | LeafMapError::LeafAttestation { .. }
+                | LeafMapError::LeafKeyNotP256 { .. }
+                | LeafMapError::Storage(_)
+                | LeafMapError::Group(_) => {}
+            }
+            let shown = error.to_string();
+            assert_eq!(
+                error_code(&ClientError::Mls(MlsError::LeafMap(error))),
+                "SCP-CRYPTO-4073",
+                "{shown}"
             );
         }
     }

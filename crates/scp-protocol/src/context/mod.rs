@@ -32,6 +32,7 @@ pub mod state_machine;
 pub mod state_wrap;
 pub mod submission;
 pub mod templates;
+pub mod tree_key;
 // Running-context codecs (05-contexts.md §5.16.5, §5.16.7).
 pub mod acceptance;
 pub mod address_record;

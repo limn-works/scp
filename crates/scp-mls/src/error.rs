@@ -419,6 +419,16 @@ pub enum MlsError {
     /// pending Commit, which the committer would otherwise clear.
     #[error("the group already holds a pending commit")]
     CommitAlreadyPending,
+
+    /// The tree-key arm rejected an in-group signature
+    /// (`09-security-model.md` §9.7.1, "Tree-key arm").
+    #[error("tree-key arm: {0}")]
+    TreeKey(#[from] scp_protocol::context::tree_key::TreeKeyError),
+
+    /// A leaf map could not be read or written, or the merge it rides
+    /// failed (`09-security-model.md` §9.7.1, "The leaf map").
+    #[error("leaf map: {0}")]
+    LeafMap(crate::leaf_map_store::LeafMapError),
 }
 
 /// Why a governance leaf block failed to seal or open

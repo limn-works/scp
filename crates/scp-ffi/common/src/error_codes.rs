@@ -940,6 +940,25 @@ pub const CRYPTO_4070: &str = "SCP-CRYPTO-4070";
 ///
 /// Maps from `MlsError::OwnLeafNotAttested`.
 pub const CRYPTO_4071: &str = "SCP-CRYPTO-4071";
+/// An in-group signature was rejected under the tree-key arm (spec 09 §9.7.1).
+///
+/// The cause is one `TreeKeyError` variant: no leaf-map entry (`NoEntry`),
+/// a closed, stale or contested entry (`Closed`, `Stale`, `Contested`), a
+/// signer the leaf does not bind (`SignerMismatch`), a key id other than
+/// `#active` (`NotActive`), an attested `active_key` that is not a P-256
+/// point (`ActiveKeyInvalid`), or a signature that does not verify
+/// (`SignatureInvalid`).
+///
+/// Maps from `MlsError::TreeKey`.
+pub const CRYPTO_4072: &str = "SCP-CRYPTO-4072";
+/// A leaf map could not be built, read or written, or the merge it rides
+/// failed (spec 09 §9.7.1, "The leaf map"); the group is unchanged.
+///
+/// A failure before a received Commit is consumed returns the Commit to
+/// the caller. One after it loses the Commit to the group, which then
+/// recovers the epoch through Welcome-based fast-forward or a group state
+/// reset (spec 23 §23.4.1 source 3, §23.5). Maps from `MlsError::LeafMap`.
+pub const CRYPTO_4073: &str = "SCP-CRYPTO-4073";
 
 // -------------------------------------------------------------------------
 // Transport (SCP-TRANS- 5000--5999)

@@ -1803,6 +1803,8 @@ impl From<scp_core::crypto::mls::error::MlsError> for ScpError {
             }
             E::AttestationSign(_) => codes::CRYPTO_4070,
             E::OwnLeafNotAttested => codes::CRYPTO_4071,
+            E::TreeKey(_) => codes::CRYPTO_4072,
+            E::LeafMap(_) => codes::CRYPTO_4073,
             _ => codes::CRYPTO_4001,
         };
         Self::Crypto {
@@ -36370,5 +36372,61 @@ mod tests {
             other => panic!("expected ScpError::Crypto, got {other:?}"),
         };
         assert_eq!(code, "SCP-CRYPTO-4071");
+    }
+
+    /// An in-group signature the tree-key arm rejects reports
+    /// `SCP-CRYPTO-4072` (spec 09 §9.7.1), not the generic
+    /// `SCP-CRYPTO-4001`.
+    #[test]
+    fn tree_key_error_maps_to_crypto_4072() {
+        use scp_core::context::tree_key::TreeKeyError;
+        use scp_core::crypto::mls::error::MlsError;
+        let code = match ScpError::from(MlsError::TreeKey(TreeKeyError::SignatureInvalid)) {
+            ScpError::Crypto { code, .. } => code,
+            other => panic!("expected ScpError::Crypto, got {other:?}"),
+        };
+        assert_eq!(code, "SCP-CRYPTO-4072");
+    }
+
+    /// Every leaf map store failure, one value of each `LeafMapError`
+    /// variant, reports `SCP-CRYPTO-4073` (spec 09 §9.7.1), not the generic
+    /// `SCP-CRYPTO-4001`.
+    #[test]
+    fn leaf_map_error_maps_to_crypto_4073() {
+        use scp_core::context::tree_key::{EpochAlreadyMapped, LeafMapDecodeError};
+        use scp_core::crypto::mls::error::MlsError;
+        use scp_core::crypto::mls::leaf_map_store::LeafMapError;
+        let variants = [
+            LeafMapError::Decode(LeafMapDecodeError::Truncated),
+            LeafMapError::EpochAlreadyMapped(EpochAlreadyMapped(1)),
+            LeafMapError::LeafNotAttested { leaf_index: 0 },
+            LeafMapError::LeafAttestation {
+                leaf_index: 0,
+                error:
+                    scp_core::crypto::mls::leaf_attestation::LeafAttestationDecodeError::RoleUnknown,
+            },
+            LeafMapError::LeafKeyNotP256 { leaf_index: 0 },
+            LeafMapError::Storage("storage lock poisoned".to_owned()),
+            LeafMapError::Group(Box::new(MlsError::GroupDestroyed)),
+        ];
+        for error in variants {
+            // A variant added to `LeafMapError` fails this match, so the
+            // list above names every one.
+            match &error {
+                LeafMapError::Decode(_)
+                | LeafMapError::EpochAlreadyMapped(_)
+                | LeafMapError::LeafNotAttested { .. }
+                | LeafMapError::LeafAttestation { .. }
+                | LeafMapError::LeafKeyNotP256 { .. }
+                | LeafMapError::Storage(_)
+                | LeafMapError::Group(_) => {}
+            }
+            let shown = error.to_string();
+            let code = match ScpError::from(MlsError::LeafMap(error)) {
+                ScpError::Crypto { code, .. } => code,
+                other => panic!("expected ScpError::Crypto, got {other:?}"),
+            };
+            assert_eq!(code, "SCP-CRYPTO-4073", "{shown}");
+        }
     }
 }

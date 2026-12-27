@@ -606,14 +606,15 @@ A subscriber resolves the `#active` fragment under the arm §9.7.1's classificat
 
 | Order | Field | Encoding |
 |-------|-------|----------|
-| 1 | `requester_did` | 4-byte BE length + UTF-8 bytes |
-| 2 | `sender_did` | 4-byte BE length + UTF-8 bytes |
-| 3 | `epoch` | 8-byte BE u64 |
-| 4 | `wrapping_pubkey` | 4-byte BE length + raw bytes |
-| 5 | `nonce` | 16 bytes (fixed-size CSPRNG, prevents replay) |
-| 6 | `timestamp` | 8-byte BE u64 |
+| 1 | `context_id` | 4-byte BE length + UTF-8 bytes |
+| 2 | `requester_did` | 4-byte BE length + UTF-8 bytes |
+| 3 | `sender_did` | 4-byte BE length + UTF-8 bytes |
+| 4 | `epoch` | 8-byte BE u64 |
+| 5 | `wrapping_pubkey` | 4-byte BE length + raw bytes |
+| 6 | `nonce` | 16 bytes (fixed-size CSPRNG, prevents replay) |
+| 7 | `timestamp` | 8-byte BE u64 |
 
-Note: `context_id` is not in the current signed hash (the request struct does not carry it). Adding it is tracked by #346.
+This preimage gained `context_id` as field 1, ahead of the six fields it had before, and kept the `V1` suffix under §9.5.1's pre-release rule: no signature over the earlier six-field preimage is carried forward.
 
 **Attestation** — domain: `"SCP-ATTESTATION-V1:"`
 
@@ -1206,7 +1207,7 @@ The one exception is an Update proposal whose replacement leaf is current, or, a
 - `"SCP-INNER-ENVELOPE-V1:"`;
 - `"SCP-EPOCH-ADVANCE-V1:"`;
 - `"SCP-BLOCK-NOTIFICATION-V1:"`;
-- `"SCP-KEY-REQUEST-V1:"`, once its preimage binds `context_id` (§9.5.2).
+- `"SCP-KEY-REQUEST-V1:"`.
 
 Every other separator takes the arm the classification table below assigns it, whatever message carries it. The leaf is the MLS sender leaf of the carrying message, in the tree of the epoch whose secrets decrypted it, never the epoch the payload's own `epoch` field names. The signer that the payload names (`sender_did`, `requester_did`, `blocker`) MUST be the identifier that the `0xFF03` attestation on that leaf binds. On a mismatch the verifier rejects, and never falls back to the class arm.
 
@@ -1218,10 +1219,10 @@ Every other separator takes the arm the classification table below assigns it, w
 
 Every member that holds an epoch holds the same tree and the same positions, and the GroupContext commits both (RFC 9420 §8; `05-contexts.md` §5.13.3), so every member reaches the same verdict, a joiner and a running context in `Import` mode included. A signature outside these routes keeps the arm the classification table assigns its separator. That covers a cross-context receipt, a request sent through a node in the clear (such as a `ResetRequest` before a Commit carries it, `23-sync-and-offline-strategy.md` §23.5.2 step 1), and content inside a context snapshot or export.
 
-**The leaf map.** For each epoch whose secrets it holds (§9.7.2), a member keeps a map from `leaf_index` to `{identifier, active_key, status, closed}`. The identifier and `active_key` come from that leaf's `0xFF03` attestation. The status is the leaf's status in that epoch (current, stale or contested).
+**The leaf map.** For each epoch whose secrets it holds (§9.7.2), a member keeps a map from `leaf_index` to `{identifier, active_key, status, closed}`. The identifier and `active_key` come from that leaf's `0xFF03` attestation. The status is the leaf's status in that epoch (current, stale or contested). A leaf whose `0xFF03` attestation names `signing_key_id` `#host`, the context leaf ("The context leaf"), has no entry, so the tree-key arm rejects every signature from it for want of an entry; its acts are authorized as "The context leaf" states.
 - **Writing it.** The member writes the map for an epoch in the transaction that merges the Commit starting the epoch. An installer writes it for the epoch it installs.
 - **Lookup.** The verifier looks up the epoch whose secrets decrypted the carrying message, and the MLS sender's `leaf_index`. That is the leaf MLS authenticated, so the lookup assumes no uniqueness of any key.
-- **Closing.** When a member merges a Commit F that makes leaf L stale or contested, it sets `closed` on L's entry in every retained epoch before F, in the same transaction that merges F. A crash therefore leaves either F unmerged with no mark, or F merged with every mark. A message from a closed entry is rejected, so a party holding L's MLS state cannot place new content in an epoch before F (§9.7.2).
+- **Closing.** When a member merges a Commit F that makes leaf L stale or contested, it sets `closed` on L's entry in every retained epoch before F, in the same transaction that merges F. A crash therefore leaves either F unmerged with no mark, or F merged with every mark. A message from a closed entry is rejected, so a party holding L's MLS state cannot place new content in an epoch before F (§9.7.2). A Remove alone closes no entry, because a Remove records no position and so makes no leaf stale: the removed leaf's entries in the epochs before F stay open, and a message that leaf sent before F and that arrives after F's merge is accepted inside §9.7.2's grace window, as any other in-flight message is.
 - **Lifetime.** An epoch's map lives in the store that holds that epoch's message secrets. In the shipped code that is openmls's `MessageSecretsStore`, inside the MLS group state, which keeps `max_past_epochs` past epochs (2) and which §23.11 step 1 persists to `ProtocolRepository`. The map is written and destroyed in the same transaction as those secrets. Where they survive a restart, the map survives with them. Where they are destroyed, by openmls's past-epoch eviction, at the grace window's end, or by §23.11's recovery steps, the map is destroyed too. A message under an epoch whose secrets are gone does not decrypt, so no lookup misses an entry that a decryptable message needs.
 - **Held messages.** A member that holds a decrypted message for later verification stores `(epoch, leaf_index)` with it and no copy of the entry. Verification reads the live map, so a mark that a later Commit set applies to it.
 - **No entry.** A verifier that finds no entry rejects the signature.
