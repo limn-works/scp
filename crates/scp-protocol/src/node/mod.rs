@@ -10,6 +10,8 @@
 //!   steps, over a port to the nodes it reads.
 //! - [`resolve`]: the settlement of one identity resolution over the
 //!   walks of every node it queries (`03-identity.md` §3.10.4).
+//! - [`service_read`]: the settlement of one service-record read over the
+//!   walks of every node it queries (`03-identity.md` §3.10.13).
 //! - [`address`]: the ADR-004 **Endpoint refusal** judgement of one
 //!   address, which every node dial and the `WebPush` endpoint check run
 //!   (§9.13).
@@ -26,6 +28,7 @@ pub mod kind;
 pub mod list;
 pub mod resolve;
 pub mod service;
+pub mod service_read;
 
 pub use accept::{
     AcceptedNodeList, AcceptedSigners, AdoptedStates, DecodedListState,
@@ -58,4 +61,8 @@ pub use service::{
     ServiceRecordEncodeError, ServiceRecordFrame, ServiceRecordVerifyError, SignedServiceRecord,
     VerifiedServiceRecord, decode_service_record_frame, encode_service_record,
     encode_service_record_frame,
+};
+pub use service_read::{
+    KeyStateBasis, ServiceRecordMark, ServiceRecordRead, ServiceRecordRejection,
+    ServiceRecordVerdict, ServiceRecordWalks,
 };

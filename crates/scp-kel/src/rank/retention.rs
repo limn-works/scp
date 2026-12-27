@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use scp_did::Identifier;
+use scp_did::{Identifier, ServiceKeyDesignationError, designated_service_key};
 
 use super::{
     ChainPairing, Decision, ForkRank, NoResolution, ResolveError, SetResolution, Tournament,
@@ -364,6 +364,63 @@ pub enum RestoreError {
     Resolve(#[from] ResolveError),
 }
 
+/// The shared prefix of a standing `Contested` verdict, read as the basis a
+/// service-record reader verifies its held record under
+/// (`03-identity.md` §3.10.13, `09-security-model.md` §9.7.4.2 R7).
+///
+/// Only [`RetentionSet::contested_basis`] builds one, from the prefix the set
+/// records, so no caller passes a tied suffix's state or any chain it chose.
+/// It exposes the prefix's identifier, its events and the key its key state
+/// designates in the service-record role, and no key state: R7's "MUST NOT
+/// serve that state as the identity's key state" holds because there is no
+/// state here to serve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContestedBasis {
+    identifier: Identifier,
+    events: Vec<[u8; 32]>,
+    designation: Result<[u8; 33], ServiceKeyDesignationError>,
+}
+
+impl ContestedBasis {
+    fn of(prefix: &ValidatedChain) -> Self {
+        let replayed = crate::replay(prefix);
+        let key_state = replayed.key_state();
+        Self {
+            identifier: prefix.identifier(),
+            events: prefix.event_digests().collect(),
+            designation: designated_service_key(key_state.service_key_role, &key_state.keys),
+        }
+    }
+
+    /// The identifier the prefix's inception recomputes to.
+    #[must_use]
+    pub const fn identifier(&self) -> &Identifier {
+        &self.identifier
+    }
+
+    /// Whether the prefix's event at `sequence` has preimage digest
+    /// `digest`: whether a head named by that pair is an event of the
+    /// shared prefix.
+    #[must_use]
+    pub fn contains(&self, digest: &[u8; 32], sequence: u64) -> bool {
+        usize::try_from(sequence)
+            .ok()
+            .and_then(|index| self.events.get(index))
+            == Some(digest)
+    }
+
+    /// The key the prefix's key state designates in the service-record role
+    /// (`scp_did::designated_service_key` over that state's two fields).
+    ///
+    /// # Errors
+    ///
+    /// The designation's [`ServiceKeyDesignationError`] where the prefix's
+    /// key state designates no key.
+    pub const fn designated_service_key(&self) -> Result<[u8; 33], ServiceKeyDesignationError> {
+        self.designation
+    }
+}
+
 /// The divergent suffixes a party retains for one identifier, against one
 /// [`RetentionBasis`].
 ///
@@ -432,6 +489,19 @@ impl RetentionSet {
     #[must_use]
     pub const fn tie_prefix(&self) -> Option<&ValidatedChain> {
         self.tie_prefix.as_ref()
+    }
+
+    /// The verification basis a `Contested` verdict leaves: the shared
+    /// prefix a contested-prefix basis is, or the
+    /// [`tie_prefix`](Self::tie_prefix) beside an accepted basis; `None`
+    /// beside an accepted basis carrying no tie prefix, where the last
+    /// verdict was no `Contested` (`09-security-model.md` §9.7.4.2 R7, R9).
+    #[must_use]
+    pub fn contested_basis(&self) -> Option<ContestedBasis> {
+        match &self.basis {
+            RetentionBasis::ContestedPrefix(prefix) => Some(ContestedBasis::of(prefix)),
+            RetentionBasis::Accepted(_) => self.tie_prefix.as_ref().map(ContestedBasis::of),
+        }
     }
 
     /// Every retained suffix.

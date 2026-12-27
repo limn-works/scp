@@ -1647,3 +1647,58 @@ fn evicted_chain_presented_again_cannot_win_held_first() -> TestResult {
     assert_eq!(by_head(set, again.head())?.observed(), 4);
     Ok(())
 }
+
+/// R7's verification basis for a service-record reader is the shared prefix
+/// the set records: the contested-prefix basis itself, the tie prefix beside
+/// an accepted basis, and nothing beside an accepted basis with no tie
+/// prefix. It names every event of that prefix and no other, and the key the
+/// prefix's key state designates.
+///
+/// Mutants (each run, then restored): `contested_basis` builds from the
+/// accepted chain where no tie prefix is recorded, so the first assertion
+/// fails; and it builds from the accepted chain beside a tie prefix, so the
+/// accepted head is contained and the prefix head is not.
+#[test]
+fn contested_basis_is_the_recorded_shared_prefix() -> TestResult {
+    let mut keys = Keys::new()?;
+    let a = Branch::of(&mut keys, &[Kind::Reveal], 0)?;
+    assert_eq!(registered(&a).contested_basis(), None);
+
+    let prefix = Branch::v41()?;
+    let set = RetentionSet::new(RetentionBasis::ContestedPrefix(prefix.chain.clone()));
+    let got = set
+        .contested_basis()
+        .ok_or("a contested-prefix basis is a verification basis")?;
+    assert_eq!(got.identifier(), &prefix.chain.identifier());
+    for (position, digest) in prefix.chain.event_digests().enumerate() {
+        assert!(got.contains(&digest, u64::try_from(position)?));
+    }
+    let past = prefix.chain.head_sequence() + 1;
+    assert!(!got.contains(&prefix.head(), past));
+    assert!(!got.contains(&digest(0x5a), 0));
+    let replayed = crate::replay(&prefix.chain);
+    assert_eq!(
+        got.designated_service_key(),
+        scp_did::designated_service_key(
+            replayed.key_state().service_key_role,
+            &replayed.key_state().keys
+        )
+    );
+
+    let mut p = a.clone();
+    p.push(&mut keys, Kind::KeyState, 0)?;
+    let mut t1 = p.clone();
+    t1.push(&mut keys, Kind::Reveal, 1)?;
+    let mut t2 = p.clone();
+    t2.push(&mut keys, Kind::CoSigns, 2)?;
+    let mut set = registered(&a);
+    let report = set.after_contest(p.chain.clone(), [t1.chain.clone(), t2.chain.clone()])?;
+    assert!(report.refused.is_empty());
+    assert_eq!(set.tie_prefix(), Some(&p.chain));
+    let got = set
+        .contested_basis()
+        .ok_or("a tie prefix is a verification basis")?;
+    assert!(got.contains(&p.head(), p.chain.head_sequence()));
+    assert!(!got.contains(&t1.head(), t1.chain.head_sequence()));
+    Ok(())
+}
