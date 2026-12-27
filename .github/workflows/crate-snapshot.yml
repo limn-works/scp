@@ -105,10 +105,12 @@ jobs:
           version: "3.12"
       # What the job of ci.yml named in each condition installs before it compiles.
       # These come before the cache, whose key holds the variables they set.
-      - uses: ./.github/actions/pinned-tool
+      - name: Create virtualenv and install maturin
         if: matrix.name == 'pyo3-module' || matrix.name == 'pyo3-module-macos'
-        with:
-          tool: maturin
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          pip install --require-hashes -r .github/requirements/maturin.txt
       - uses: ./.github/actions/pinned-tool
         if: matrix.group == 'wasm32'
         with:

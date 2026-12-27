@@ -83,7 +83,9 @@ class CompileOnly(unittest.TestCase):
             "cargo build -p a": ["cargo", "build", "-p", "a"],
             "cargo metadata": None,
             "maturin build --release": ["maturin", "build", "--release"],
-            "maturin develop --features a": ["maturin", "build", "--compatibility", "linux", "--auditwheel", "skip", "--features", "a"],
+            "maturin develop --features a": ["maturin", "develop", "--features", "a"],
+            "./scripts/uniffi-bindgen.sh --version > /dev/null 2>&1 &": ["scripts/uniffi-bindgen.sh", "--version"],
+            "  ./scripts/uniffi-bindgen.sh generate --language kotlin": ["scripts/uniffi-bindgen.sh", "--version"],
             "bun run build:wasm:test": ["bun", "run", "build:wasm:test"],
             "bun run build": ["bun", "run", "build:wasm"],
             "bun run build:bundle": None,
@@ -583,6 +585,63 @@ class CompleteArchive(unittest.TestCase):
         self.assertIn("::warning::", self.script("finish", "--limit", "0.2"))
         self.assertFalse(self.variables.exists())
         self.assertEqual(sleeper.wait(timeout=10), -signal.SIGKILL)
+
+
+class ScriptedLeg(unittest.TestCase):
+    """A leg whose cargo commands a script starts, one of them for the bindings generator's own workspace."""
+
+    def test_its_archive_holds_the_units_of_both_workspaces(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = pathlib.Path(scratch).resolve()
+            package = '[package]\nname = "{}"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n'
+            for name, content in {
+                ".gitignore": "target\n",
+                "Cargo.toml": package.format("app"),
+                "src/lib.rs": "",
+                "src/main.rs": 'fn main() { println!("printed by the program"); }\n',
+                "tools/uniffi-bindgen/Cargo.toml": package.format("generator"),
+                "tools/uniffi-bindgen/src/lib.rs": "",
+                "tools/uniffi-bindgen/src/main.rs": "fn main() {}\n",
+                "scripts/check-examples-compile.sh": "set -e\ncargo run --offline > printed\n"
+                "cargo build --offline --message-format=json > messages\n"
+                "cargo --version > version\n",
+                "scripts/uniffi-bindgen.sh": "#!/bin/sh\nset -e\ncd tools/uniffi-bindgen\ncargo build --offline --quiet\n",
+                "ci.yml": WORKFLOW.replace("crate-snapshot\n", 'crate-snapshot\n        with: {background: "true"}\n').replace(
+                    "echo ready", "bash scripts/check-examples-compile.sh\n          ./scripts/uniffi-bindgen.sh --version"
+                ),
+            }.items():
+                path = base / "origin" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+            (base / "origin/scripts/uniffi-bindgen.sh").chmod(0o755)
+            git(base / "origin", "init", "-q")
+            git(base / "origin", "add", "-A")
+            git(base / "origin", "commit", "-qm", "one")
+            checkout, archive = base / "checkout", base / "one.tar.zst"
+            git(base, "clone", "-q", "origin", "checkout")
+            command = [sys.executable, SCRIPT, "save", "--workflow", "ci.yml", "--name", "test-app", "--archive", archive]
+            saved = subprocess.run(command, cwd=checkout, capture_output=True, text=True, check=False)
+            self.assertEqual(saved.returncode, 0, saved.stderr)
+            # The script reads what its program prints, and the messages only where it asked.
+            self.assertEqual((checkout / "printed").read_text(), "printed by the program\n")
+            self.assertIn('"compiler-artifact"', (checkout / "messages").read_text())
+            self.assertTrue((checkout / "version").read_text().startswith("cargo "))
+
+            shutil.rmtree(checkout)
+            git(base, "clone", "-q", "origin", "checkout")
+            restored = run_script(GitHub(archive), checkout, "restore", "--name", "test-app", "--artifacts", '{"main": {"test-app": 5}}')
+            self.assertIn("0 package(s) differ", restored.stdout)
+            built = subprocess.run(
+                ["cargo", "build", "--offline", "--message-format=json"],
+                cwd=checkout / "tools/uniffi-bindgen",
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            messages = [json.loads(line) for line in built.stdout.splitlines() if '"compiler-artifact"' in line]
+            # The generator's program links again; cargo's message gives its path without a hash.
+            fresh = {message["target"]["kind"][0]: message["fresh"] for message in messages}
+            self.assertEqual(fresh, {"lib": True, "bin": False})
 
 
 class Workflows(unittest.TestCase):

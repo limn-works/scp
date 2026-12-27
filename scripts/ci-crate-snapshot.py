@@ -37,10 +37,10 @@ holds its tests and examples too. rust-cache restored no unit of a workspace cra
 one `save` finds was compiled by the leg's own commands. It takes each leg's commands from ci.yml, so an edited
 command changes the archive without a second edit.
 
-When a leg restores in the background and every command of it is a cargo command, its
-archive is complete: it also holds the
-third-party units those commands use, which cargo's JSON messages name, and the registry
-files the lockfile needs. The leg then restores no rust-cache group, whose entry holds the
+When a leg restores in the background, its archive is complete: it also holds the
+third-party units its commands use, which cargo's JSON messages name, and the registry
+files the lockfile needs. A leg that compiles through maturin, wasm-pack or a script runs
+under a `cargo` that logs those messages. The leg then restores no rust-cache group, whose entry holds the
 units of every other leg that shares it: 1.2 GB where one leg needs a fraction of it. A
 complete archive downloads and unpacks in the background while the job installs its
 compiler (`restore --background`, then `finish`).
@@ -94,6 +94,10 @@ MAIN = "main"
 PULL_REQUEST = "pull request"
 # Archive members under this name belong in cargo's home, and every other in the target directory.
 CARGO_HOME = "cargo-home"
+# Members under this name belong in the repository, outside its target directory.
+REPOSITORY = "repository"
+# The Kotlin bindings generator is a workspace of its own, and scripts/uniffi-bindgen.sh builds it here.
+TOOL_TARGET = "tools/uniffi-bindgen/target"
 # Starts the last line a restore prints; what follows says whether the archive was complete.
 RESTORED = "restored-complete="
 # A restore prints this line when no package differs from main's build, so a pull request's job
@@ -102,6 +106,8 @@ CURRENT = "main compiled every crate of this checkout"
 # Any date before the archive's build serves; this one is recognizable in a listing.
 PAST = 978307200
 CLIPPY_CONFIGURATIONS = {"clippy.toml", ".clippy.toml"}
+# The cargo subcommands that compile and take `--message-format`.
+COMPILING = {"build", "b", "check", "c", "clippy", "run", "r", "rustc", "test", "t"}
 UNIT_PARENTS = {".fingerprint", "build"}
 # Cargo 1.98 and 1.100 name the directory of a unit's fingerprint so.
 UNIT_FINGERPRINTS = {".fingerprint", "fingerprint"}
@@ -145,15 +151,13 @@ def compile_only(line: str) -> list[str] | None:
     None for a line that is no compile. `cargo nextest run` compiles through
     `cargo test --no-run`, so that is what stands in for it here.
     """
-    if match := re.match(r"\s*maturin develop(\s.*)", line):
-        # `develop` installs into a virtual environment, which a snapshot has none of. Both
-        # compile the same units of our libraries. `skip` leaves unrepaired a wheel that
-        # nobody installs.
-        return ["maturin", "build", "--compatibility", "linux", "--auditwheel", "skip", *shlex.split(match[1], comments=True)]
+    if re.match(r"\s*(\./)?scripts/uniffi-bindgen\.sh\s", line):
+        # Every form of it compiles the generator, and this one reads no library.
+        return ["scripts/uniffi-bindgen.sh", "--version"]
     if match := re.match(r"\s*bun run build(:wasm:test)?\s*$", line):
         # `build` also bundles, which needs the package's dependencies.
         return ["bun", "run", match[1] and "build:wasm:test" or "build:wasm"]
-    if re.match(r"\s*(maturin build|bash scripts/(check-standalone-crates|check-examples-compile)\.sh|bindings/swift/build-xcframework\.sh)(\s|$)", line):
+    if re.match(r"\s*(maturin (build|develop)|bash scripts/(check-standalone-crates|check-examples-compile)\.sh|bindings/swift/build-xcframework\.sh)(\s|$)", line):
         return shlex.split(line, comments=True)
     if not re.match(r"\s*cargo\s", line):
         return None
@@ -324,16 +328,30 @@ def registry_files(home: Path) -> list[Path]:
     return [path for part in parts for path in sorted(part.rglob("*")) if path.is_file() and not path.is_symlink()]
 
 
-def write_archive(archive: Path, manifest: bytes, target: Path, files: list[Path], home_files: list[Path]) -> None:
+def member_name(root: Path, path: Path) -> str:
+    """The name a file has in an archive; `destination` is the inverse."""
+    if path.is_relative_to(cargo_home()):
+        return f"{CARGO_HOME}/{path.relative_to(cargo_home()).as_posix()}"
+    if path.is_relative_to(root / "target"):
+        return path.relative_to(root / "target").as_posix()
+    return f"{REPOSITORY}/{path.relative_to(root).as_posix()}"
+
+
+def destination(root: Path, member: str) -> Path:
+    top, _, rest = member.partition("/")
+    if top == CARGO_HOME:
+        return cargo_home() / rest
+    return root / rest if top == REPOSITORY else root / "target" / member
+
+
+def write_archive(archive: Path, manifest: bytes, root: Path, files: list[Path]) -> None:
     pack = ["zstd", "-q", "-T0", "-3", "-f", "-o", str(archive)]
     with subprocess.Popen(pack, stdin=subprocess.PIPE) as packer, tarfile.open(fileobj=packer.stdin, mode="w|") as out:
         info = tarfile.TarInfo(MANIFEST)
         info.size = len(manifest)
         out.addfile(info, io.BytesIO(manifest))
         for path in files:
-            out.add(path, arcname=path.relative_to(target).as_posix(), recursive=False)
-        for path in home_files:
-            out.add(path, arcname=f"{CARGO_HOME}/{path.relative_to(cargo_home()).as_posix()}", recursive=False)
+            out.add(path, arcname=member_name(root, path), recursive=False)
     if packer.returncode:
         raise SystemExit(f"::error::zstd exited {packer.returncode} writing {archive}")
 
@@ -357,6 +375,50 @@ def tree_files(tree: Path, scripted: set[str]) -> list[Path]:
     return kept
 
 
+def recording_cargo(directory: Path) -> tuple[dict[str, str], Path]:
+    """The environment in which every cargo a command starts logs its JSON messages, and the log.
+
+    maturin, wasm-pack and the shell scripts start cargo themselves, so a `cargo` that comes
+    first on PATH adds the option.
+    """
+    program, messages = directory / "bin" / "cargo", directory / "messages"
+    program.parent.mkdir()
+    program.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{Path(__file__).resolve()}" cargo "$@"\n')
+    program.chmod(0o755)
+    messages.touch()
+    return {
+        "PATH": f"{program.parent}{os.pathsep}{os.environ['PATH']}",
+        "SNAPSHOT_CARGO": shutil.which("cargo") or "cargo",
+        "SNAPSHOT_MESSAGES": str(messages),
+    }, messages
+
+
+def record_cargo(arguments: list[str]) -> int:
+    """Run the real cargo and log the messages it prints about the units it compiled or found compiled."""
+    cargo = os.environ["SNAPSHOT_CARGO"]
+    verb = next((at for at, word in enumerate(arguments) if not word.startswith("+")), 0)
+    if arguments[verb : verb + 1] == [] or arguments[verb] not in COMPILING:
+        os.execv(cargo, ["cargo", *arguments])
+    ends = arguments.index("--") if "--" in arguments else len(arguments)
+    asked = any(word.startswith("--message-format") for word in arguments[:ends])
+    if not asked:
+        arguments = [*arguments[: verb + 1], "--message-format=json-render-diagnostics", *arguments[verb + 1 :]]
+    with (
+        subprocess.Popen([cargo, *arguments], stdout=subprocess.PIPE) as built,
+        Path(os.environ["SNAPSHOT_MESSAGES"]).open("ab") as log,
+    ):
+        assert built.stdout is not None
+        for line in built.stdout:
+            message = line.startswith(b'{"reason":')
+            if message:
+                log.write(line)
+            # The caller reads the output of a program it runs, and the messages it asked for.
+            if asked or not message:
+                sys.stdout.buffer.write(line)
+                sys.stdout.buffer.flush()
+    return built.returncode
+
+
 def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None, *, ours_only: bool = False) -> int:
     """Run a leg's compiles and archive what they use.
 
@@ -365,7 +427,8 @@ def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None
     change made cargo stop using, built from other sources, and only the names tell.
     """
     job, background, commands = leg_commands(workflow, name)
-    target = root.resolve() / "target"
+    root = root.resolve()
+    target = root / "target"
     metadata = json.loads(run("cargo", "metadata", "--no-deps", "--format-version", "1", cwd=root))
     scripted = {
         package["name"]
@@ -379,30 +442,28 @@ def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None
         recorded |= {"workflow": workflow.as_posix(), "surroundings": surroundings(workflow, job, blobs)}
     # Only a leg that restores before `cargo fetch` may take the registry index from an
     # archive: afterwards, main's index would replace the one that lists a new version.
-    complete = background and not tree and all(command.argv[0] == "cargo" for command in commands)
-    if ours_only and not complete:
-        print(f"{name} compiles through a script, so cargo cannot name the units it used, and nothing is archived")
-        return 0
+    complete = background and not tree
     recorded["complete"] = complete and not ours_only
-    ours, theirs = set(), set()
-    for command in commands:
-        argv = list(command.argv)
-        if complete:
-            argv.insert(2, "--message-format=json-render-diagnostics")
-        print("+", shlex.join(argv), flush=True)
-        built = subprocess.run(
-            argv,
-            cwd=root / command.directory,
-            env=os.environ | dict(command.environment),
-            check=False,
-            stdout=subprocess.PIPE if complete else None,
-            text=True,
-        )
-        for found, more in zip((ours, theirs), unit_hashes(built.stdout or ""), strict=True):
-            found |= more
-        if built.returncode:
-            print(f"::error::{command.argv[0]} exited {built.returncode}")
-            return 1
+    with tempfile.TemporaryDirectory() as scratch:
+        recording, messages = recording_cargo(Path(scratch)) if complete else ({}, None)
+        # `maturin develop` installs into the job's virtual environment and tells pyo3's build
+        # script to read that environment's Python, so another one would compile other units.
+        environment = root / ".venv"
+        if environment.is_dir():
+            path = recording.get("PATH", os.environ["PATH"])
+            recording |= {"VIRTUAL_ENV": str(environment), "PATH": f"{environment / 'bin'}{os.pathsep}{path}"}
+        for command in commands:
+            print("+", shlex.join(command.argv), flush=True)
+            built = subprocess.run(
+                command.argv,
+                cwd=root / command.directory,
+                env=os.environ | dict(command.environment) | recording,
+                check=False,
+            )
+            if built.returncode:
+                print(f"::error::{command.argv[0]} exited {built.returncode}")
+                return 1
+        ours, theirs = unit_hashes(messages.read_text(encoding="utf-8")) if messages else (set(), set())
     if tree:
         files = tree_files((root / tree).resolve(), scripted)
     else:
@@ -410,16 +471,15 @@ def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None
         if ours_only:
             used = set(files_of(target, ours))
             files = [path for path in files if path in used]
+        files += files_of(root / TOOL_TARGET, ours)
         # `restore` leaves these packed when a newer archive holds the workspace's units.
-        recorded["ours"] = [path.relative_to(target).as_posix() for path in files]
+        recorded["ours"] = [member_name(root, path) for path in files]
     if not files:
         print(f"::error::the commands of {name} build no library `save` keeps")
         return 1
-    home_files = []
     if recorded["complete"]:
-        files += files_of(target, theirs)
-        home_files = registry_files(cargo_home())
-    write_archive(archive, json.dumps(recorded).encode(), target, files, home_files)
+        files += [*files_of(target, theirs), *files_of(root / TOOL_TARGET, theirs - ours), *registry_files(cargo_home())]
+    write_archive(archive, json.dumps(recorded).encode(), root, files)
     print(f"{name}: {len(files)} files, {archive.stat().st_size / 1e6:.0f} MB")
     return 0
 
@@ -605,11 +665,9 @@ def unpack(archive: Path, root: Path, *, without: frozenset[str] = frozenset()) 
         # short leaves no unit that cargo takes for finished.
         unpacked = [path for path in Path(staging).rglob("*") if path.is_file()]
         for path in sorted(unpacked, key=lambda path: not UNIT_FINGERPRINTS.isdisjoint(path.parts)):
-            member = path.relative_to(staging)
-            at_home = member.parts[0] == CARGO_HOME
-            destination = cargo_home() / Path(*member.parts[1:]) if at_home else target / member
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(path, destination)
+            place = destination(root, path.relative_to(staging).as_posix())
+            place.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(path, place)
 
 
 def date_files(root: Path, recorded: dict[str, str]) -> set[str]:
@@ -687,15 +745,16 @@ def fetch(source: str, artifact: int, root: Path, into: Path) -> tuple[Path, dic
         return None
 
 
-def date_above(target: Path, ours: list[str]) -> None:
+def date_above(root: Path, ours: list[str]) -> None:
     """Date our units as the newest file here, because cargo rebuilds a unit older than one it depends on.
 
     Main may have compiled a third-party crate after the pull request's run compiled ours.
     Cargo compares the two crates' fingerprints as well, so a different build still counts.
     """
-    newest = max(path.stat().st_mtime_ns for path in target.rglob("*") if path.is_file())
-    for path in ours:
-        os.utime(target / path, ns=(newest, newest))
+    targets = (root / "target", root / TOOL_TARGET)
+    newest = max(path.stat().st_mtime_ns for target in targets for path in target.rglob("*") if path.is_file())
+    for member in ours:
+        os.utime(destination(root, member), ns=(newest, newest))
 
 
 def restore(root: Path, artifacts: str, name: str) -> bool:
@@ -731,7 +790,7 @@ def restore(root: Path, artifacts: str, name: str) -> bool:
                 # An archive that does not list our units could bring back one built from other sources.
                 if below.get("complete") and "ours" in below:
                     unpack(archive, root, without=frozenset(below["ours"]))
-                    date_above(root / "target", manifest["ours"])
+                    date_above(root, manifest["ours"])
                     complete = True
             changed = date_files(root, manifest["files"])
     # Every file keeps its checkout date until `date_files`, so a failure at any point
@@ -792,6 +851,8 @@ def finish(limit: float) -> int:
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["cargo"]:
+        return record_cargo(sys.argv[2:])
     parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     parser.add_argument("--root", type=Path, default=Path("."))
     commands = parser.add_subparsers(dest="command", required=True)
