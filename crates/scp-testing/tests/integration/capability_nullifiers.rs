@@ -18,8 +18,8 @@
 //!   answering, and its answer no longer carries the guarantee"), and
 //!   SCP-CAPSEL-8012 forbids one in a shipped artifact. The detector cannot
 //!   decide whether a body does its work: a body that reads an input and
-//!   discards the result passes it. For that case the inventory review is the
-//!   control.
+//!   discards the result passes it. For that case a reviewer reads the impl's
+//!   inventory record.
 //!
 //! # Which traits count
 //!
@@ -4436,15 +4436,16 @@ fn scanned_inventory(scan: &WorkspaceScan) -> Result<Inventory, String> {
 }
 
 /// What the baseline's `_` keys say, which a rewrite keeps.
-const BASELINE_COMMENT: &str = "G1 step 4, the capability-impl inventory, which is the control. \
-    Every implementation of a registered capability trait that a shipped crate's source can \
-    produce is a record with its trait, type, gating and the methods it defines, and a \
-    production record carries a classification and a reason that a reviewer reads. Every \
-    position the walk cannot read is a frozen record: each production include it cannot read, \
-    each production macro_rules! that can emit a registered impl, each invocation of one, and \
-    the workspace's procedural-macro crates. The file also freezes the trait registry and the \
-    three lists that admit code to a shipped path. The gate is \
-    capability_impl_inventory_matches_the_baseline in \
+const BASELINE_COMMENT: &str = "G1 step 4, the capability-impl inventory. Every hand-written \
+    impl of a registered capability trait in a shipped crate's source, written with a path the \
+    walk resolves, is a record with its trait, type, gating and the methods it defines, and a \
+    production record carries a classification and a reason that a reviewer reads; a change to \
+    that set fails until someone classifies it. Outside that set the gate is an indicator, and \
+    the gate file's header lists what the walk does not see. Each production include the walk \
+    cannot read, each production macro_rules! that can emit a registered impl, each invocation \
+    of one, and the workspace's procedural-macro crates are frozen records. The file also \
+    freezes the trait registry and the three lists that admit code to a shipped path. The gate \
+    is capability_impl_inventory_matches_the_baseline in \
     crates/scp-testing/tests/integration/capability_nullifiers.rs. Impls that only cfg(test) \
     compiles are not recorded.";
 const BASELINE_HOW_TO_UPDATE: &str = "Run SCP_UPDATE_CAPABILITY_INVENTORY=1 cargo test -p \
