@@ -1741,49 +1741,6 @@ impl UniffiBridgeInstance {
         .map_err(to_error)
     }
 
-    /// Writes this context's UCAN revocation list to this instance's durable
-    /// store.
-    ///
-    /// Called by `ucan_revoke` once the core revocation pipeline has succeeded,
-    /// so the durable record agrees with the in-memory list before
-    /// `ucan_revoke` returns.
-    ///
-    /// # Errors
-    ///
-    /// Returns `ScpError::Context` if the write fails. The caller propagates
-    /// the failure instead of reporting a revocation that the next process
-    /// start would forget.
-    pub(crate) fn persist_ucan_revocation_blocking(
-        &self,
-        context_id: &str,
-    ) -> Result<(), crate::ScpError> {
-        let to_error = |msg: String| crate::ScpError::Context {
-            msg,
-            code: codes::CTX_2023.to_owned(),
-        };
-        // The write runs while this call holds the context's registry entry, so
-        // two concurrent writers land in the order they read the list and the
-        // last write carries every revocation made before it.
-        self.with_ucan_state(context_id, |state| {
-            scp_ffi_common::ucan_durable_state::block_on_storage(
-                Some(crate::runtime()),
-                self.protocol_repository
-                    .persist_ucan_revocation_list(context_id, &state.revocation_list),
-            )
-        })
-        .ok_or_else(|| to_error(format!("context '{context_id}' not found in UCAN registry")))?
-        .map_err(|e| {
-            to_error(format!(
-                "failed to persist UCAN revocation for '{context_id}': {e}"
-            ))
-        })?
-        .map_err(|e| {
-            to_error(format!(
-                "failed to persist UCAN revocation for '{context_id}': {e}"
-            ))
-        })
-    }
-
     /// Writes the nonce a validation run recorded to this instance's durable
     /// store, through
     /// [`scp_ffi_common::ucan_durable_state::persist_recorded_nonce`].

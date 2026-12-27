@@ -2485,7 +2485,14 @@ class SCP internal constructor(
             proofs = proofs,
         )
 
-    /** Forwards to [NativeScp.ucanRevoke] on [inner]. */
+    /**
+     * Forwards to [NativeScp.ucanRevoke] on [inner], which refuses every
+     * revocation: a revocation travels as a Commit carrying a `TokenRevoked`
+     * leaf, and no code builds that Commit until SCP-055. Throws
+     * `ScpException.Context` with `SCP-CTX-2023` when the context is not
+     * active, and otherwise `ScpException.Permission` with `SCP-PERM-3031`;
+     * nothing is revoked.
+     */
     suspend fun ucanRevoke(
         handle: ContextHandle,
         token: String,

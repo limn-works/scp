@@ -3080,6 +3080,10 @@ impl Scp {
     }
 
     /// The JS entry point of [`Self::run_ucan_revoke`].
+    ///
+    /// Rejects with `SCP-PERM-3031` after its input and lifecycle checks:
+    /// no revocation Commit can be built until SCP-055, so nothing is
+    /// revoked.
     #[napi(js_name = "ucanRevoke")]
     pub fn ucan_revoke<'env>(
         &self,
@@ -5883,7 +5887,8 @@ impl Scp {
         .await
     }
 
-    /// Per-instance equivalent of the free-function `ucan_revoke`.
+    /// Per-instance equivalent of the free-function `ucan_revoke`; refuses
+    /// with `SCP-PERM-3031` as `ucan::ucan_revoke_on` states.
     pub async fn run_ucan_revoke(
         &self,
         handle: &NapiContextHandle,

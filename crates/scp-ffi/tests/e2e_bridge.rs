@@ -1631,11 +1631,18 @@ fn cross_domain_identity_context_outlet_eventlog_provenance() {
         let events = scp.event_log_query(py, &ctx_id, None).unwrap();
         assert!(!events.is_empty());
 
-        // Revoke a token (revoker is the context creator).
+        // A revoke refuses with SCP-PERM-3031 until SCP-055 builds the
+        // revocation Commit, even for the context creator.
         let dummy = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsInVjdiI6IjAuMTAuMCJ9.\
             eyJpc3MiOiJkaWQ6a2V5OnRlc3QiLCJhdWQiOiJkaWQ6a2V5OnRlc3QyIiwiZXhwIjo5OTk5OTk5OTk5LCJubmMiOiIxNjk5OTk5MDAwMDAwLWFhYmJjY2RkMTEyMjMzNDQiLCJhdHQiOltdLCJwcmYiOltdfQ.\
             dGVzdC1zaWduYXR1cmUtYnl0ZXMtMDAwMDAwMDAwMDAw";
-        scp.ucan_revoke(py, &ctx_id, dummy, &did_a).unwrap();
+        let refused = scp
+            .ucan_revoke(py, &ctx_id, dummy, &did_a)
+            .expect_err("ucan_revoke must refuse while no revocation Commit can be built");
+        assert!(
+            refused.to_string().contains("SCP-PERM-3031"),
+            "the refusal must carry SCP-PERM-3031, got: {refused}"
+        );
 
         // Evaluate provenance (pure helper — module-level free fn per ADR-048 §1).
         let q = _scp_core::provenance::evaluate_provenance_quality(

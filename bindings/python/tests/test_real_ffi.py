@@ -35,7 +35,7 @@ except Exception as _exc:
     pytest.skip(skip_reason_if_extension_absent(_exc), allow_module_level=True)
 
 from scp_sdk import SCP, Context
-from scp_sdk.errors import ContextError, ScpError, ValidationError
+from scp_sdk.errors import ContextError, ScpError, UcanPermissionError, ValidationError
 from scp_sdk.outlets import OutletRegistrationPolicy
 from tests.harness_custody import (
     create_in_memory_identity,
@@ -845,7 +845,7 @@ class TestOutlets:
 class TestUcan:
     """UCAN mint and revoke through real FFI."""
 
-    async def test_mint_and_revoke(self, scp: SCP):
+    async def test_mint_then_revoke_refuses_with_perm_3031(self, scp: SCP):
         alice = await create_in_memory_identity(scp)
         bob = await create_in_memory_identity(scp)
         handle = scp._native.context_create(
@@ -868,7 +868,9 @@ class TestUcan:
         assert token.audience == bob.did
 
         # Revoke — construct a minimal valid JWT since PyUcanToken doesn't
-        # expose the encoded JWT field. The revoker is the context creator.
+        # expose the encoded JWT field. The revoker is the context creator,
+        # and the revoke still refuses with SCP-PERM-3031: no revocation
+        # Commit can be built until SCP-055.
         import base64
         import json
 
@@ -897,10 +899,9 @@ class TestUcan:
         )
         sig = base64.urlsafe_b64encode(b"test-sig-bytes-0000000000000000").rstrip(b"=").decode()
         test_jwt = f"{header}.{payload}.{sig}"
-        try:
-            scp._native.ucan_revoke(handle.context_id, test_jwt, alice.did)
-        except Exception:
-            pass  # May fail depending on implementation state
+        with pytest.raises(UcanPermissionError) as refused:
+            await scp.ucan_revoke(handle.context_id, test_jwt, alice.did)
+        assert refused.value.code == "SCP-PERM-3031"
 
     async def test_ucan_validate_fails_closed_without_presenting_agent(self, scp: SCP):
         """The ENFORCING ucan_validate gate requires a presenting agent.

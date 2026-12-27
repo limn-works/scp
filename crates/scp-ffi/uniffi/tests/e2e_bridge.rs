@@ -885,7 +885,7 @@ async fn outlet_register_and_verify() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn ucan_mint_and_revoke() {
+async fn ucan_mint_then_revoke_refuses() {
     let scp = Scp::new_in_memory_for_test();
     let alice = scp
         .identity_create("in_memory".to_owned(), None)
@@ -919,12 +919,16 @@ async fn ucan_mint_and_revoke() {
     let caps = token.capabilities();
     assert!(!caps.is_empty(), "Capabilities should be non-empty");
 
-    // Alice is both issuer of this token and creator of this context, so
-    // `BridgeRevocationAuthorizer` accepts her. An earlier version bound that
-    // result to `_`, which passed whether revocation ran or failed.
-    scp.ucan_revoke(handle, token.encoded(), alice.did())
+    // No revocation Commit can be built until SCP-055, so the revoke refuses
+    // with `SCP-PERM-3031` even for the token's issuer and context creator.
+    let err = scp
+        .ucan_revoke(handle, token.encoded(), alice.did())
         .await
-        .expect("a context creator may revoke a token she issued");
+        .expect_err("ucan_revoke must refuse while no revocation Commit can be built");
+    assert!(
+        matches!(&err, ScpError::Permission { code, .. } if code == "SCP-PERM-3031"),
+        "the refusal must be Permission SCP-PERM-3031, got: {err:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

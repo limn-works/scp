@@ -3662,8 +3662,10 @@ export class SCP {
   }
 
   /**
-   * Revokes `token` in the context, as its issuer or the context creator.
-   * Throws {@link "./errors".ContextError} carrying `SCP-CTX-2023` when the context is not active.
+   * Refuses to revoke `token`: a revocation travels as a Commit carrying a
+   * `TokenRevoked` leaf, and no code builds that Commit until SCP-055.
+   * Throws {@link "./errors".ContextError} carrying `SCP-CTX-2023` when the context is not active,
+   * and otherwise {@link "./errors".UcanPermissionError} carrying `SCP-PERM-3031`; nothing is revoked.
    */
   async ucanRevoke(context: Context, token: string, revokerDid: string): Promise<void> {
     const handle = contextHandle("ucanRevoke", "context", context);

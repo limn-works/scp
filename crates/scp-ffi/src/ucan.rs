@@ -6,7 +6,8 @@
 //!   ADR-016 pipeline with Ed25519 signature verification.
 //! - `PyScp::ucan_mint` -- Mint a new UCAN token for a member.
 //! - `PyScp::ucan_delegate` -- Delegate a UCAN token to another member.
-//! - `PyScp::ucan_revoke` -- Revoke a UCAN token.
+//! - `PyScp::ucan_revoke` -- Refuses with `SCP-PERM-3031` until SCP-055
+//!   builds the revocation Commit.
 //!
 //! Migrated from flat `#[pyfunction]` exports to `#[pymethods] impl PyScp`
 //! methods in Phase 4 PR 4 sub-slice C (#1549).
@@ -44,7 +45,6 @@ use scp_core::crypto::ucan::Attenuation;
 use scp_core::crypto::ucan::UcanError as CoreUcanError;
 use scp_core::crypto::ucan::capability::CapabilityUri;
 use scp_core::crypto::ucan::mint::{DelegateParams, MintParams, delegate_ucan, mint_ucan};
-use scp_core::crypto::ucan::revoke::revoke_ucan as core_revoke_ucan;
 use scp_core::crypto::ucan::validate::{
     CapabilityValidation, DEFAULT_CLOCK_SKEW_TOLERANCE_SECS, ValidationContext, evaluate_ucan,
     parse_ucan, validate_ucan,
@@ -228,12 +228,13 @@ impl PyCapabilityValidation {
 
 /// Refuses to mint, delegate or revoke a UCAN in `context_id` unless this
 /// bridge holds the context's `FfiBridgeState`, whose revocation list
-/// `ucan_revoke` writes and `ucan_validate` reads.
+/// `ucan_validate` reads.
 ///
 /// `ucan_mint` and `ucan_delegate` read nothing else from that state, so
 /// without this check they would issue a token for a context whose state this
-/// bridge never registered or already released, and `ucan_revoke` on this
-/// bridge could not revoke that token.
+/// bridge never registered or already released. `ucan_revoke` runs the same
+/// check before it refuses, so its refusal keeps the order of the other UCAN
+/// entry points.
 fn require_revocable_ucan_context(
     bi: &crate::runtime::PyBridgeInstance,
     context_id: &str,
@@ -795,30 +796,27 @@ impl crate::scp::PyScp {
         .stamp_instance_id(bi))
     }
 
-    /// Revokes a UCAN token using the full revocation pipeline.
+    /// Refuses to revoke a UCAN token: this build cannot distribute a
+    /// revocation.
     ///
-    /// Performs the complete UCAN revocation flow from ADR-016:
-    ///
-    /// 1. **Authorization** -- Verifies the revoker is the token's issuer or the
-    ///    context creator via `BridgeRevocationAuthorizer`.
-    /// 2. **Local revocation** -- Adds the token CID to the context's
-    ///    `RevocationList` (fail-closed via `RevocationPending` state).
-    /// 3. **Distribution** -- Logs the revocation for transport-layer broadcast
-    ///    (MLS distribution deferred to transport connection).
-    /// 4. **Event logging** -- Appends a `TokenRevoked` event to the context's
-    ///    Merkle event log.
+    /// In a context with an MLS group a revocation travels as one Commit that
+    /// carries a `TokenRevoked` leaf, and the revoker denies the token from the
+    /// moment it builds that Commit (`07-trust-validation-and-capabilities.md`
+    /// §7.3.1.1 "With a revocation"; ADR-016 as amended; ADR-066 decision 28).
+    /// No code builds that Commit yet (SCP-055), so this call checks its input
+    /// and the context's lifecycle and then refuses. It changes no state: the
+    /// revocation list gains no entry and the event log gains no leaf.
     ///
     /// # Arguments
     ///
     /// * `context_id` -- The ID of the context the token belongs to.
     /// * `token` -- The full encoded UCAN token string (JWT format).
-    /// * `revoker_did` -- The DID of the entity requesting the revocation. Must
-    ///   be either the token's issuer or the context creator.
+    /// * `revoker_did` -- The DID of the entity requesting the revocation.
     ///
     /// # Errors
     ///
-    /// Raises `UcanError` if revocation fails: unauthorized revoker, malformed
-    /// token, or event log append failure.
+    /// Raises `ValidationError` when `context_id`, `token` or `revoker_did` is
+    /// malformed.
     ///
     /// Raises `ContextError` with `SCP-CTX-2023` when the context's supervisor
     /// actor reports any state other than `Active` or when no actor serves the
@@ -827,7 +825,7 @@ impl crate::scp::PyScp {
     /// Raises `ContextError` with `SCP-CTX-2001` when the supervisor admits the
     /// context but this bridge holds no state for it.
     ///
-    /// See ADR-016 acceptance criterion 5. Closes #499.
+    /// Otherwise raises `UcanError` with `SCP-PERM-3031`.
     pub fn ucan_revoke(
         &self,
         py: Python<'_>,
@@ -839,55 +837,17 @@ impl crate::scp::PyScp {
         validate::validate_context_id(context_id)?;
         validate::validate_ucan_token(token)?;
         validate::validate_did(revoker_did)?;
-
-        // The authorizer admits the token's issuer or the context creator. The
-        // creator DID comes from the supervisor actor, so a context no actor
-        // serves refuses. Read BEFORE the token parse: an unknown or actor-less
-        // context refuses on its own account rather than on the shape of a
-        // caller-supplied token.
-        let creator_did =
-            active_ucan_role_state(py, bi, context_id, "revoke a UCAN in context")?.creator_did;
-        // A context this bridge holds no state for also refuses before the parse.
+        active_ucan_role_state(py, bi, context_id, "revoke a UCAN in context")?;
         require_revocable_ucan_context(bi, context_id)?;
 
-        // Parse the token to extract the issuer DID for authorization.
-        let parsed = parse_ucan(token).map_err(ScpPyError::from)?;
-
-        crate::runtime::with_context(bi, context_id, |rt| {
-            use crate::bridge_adapters::{
-                BridgeRevocationAuthorizer, BridgeRevocationDistributor,
-                BridgeRevocationEventLogger,
-            };
-            use std::cell::RefCell;
-
-            let authorizer = BridgeRevocationAuthorizer {
-                issuer_did: parsed.payload.iss.clone(),
-                creator_did: creator_did.clone(),
-            };
-            let distributor = BridgeRevocationDistributor;
-            let event_log_cell = RefCell::new(&mut rt.event_log);
-            let event_logger = BridgeRevocationEventLogger {
-                event_log: &event_log_cell,
-            };
-
-            core_revoke_ucan(
-                &mut rt.revocation_list,
-                token,
-                revoker_did,
-                &authorizer,
-                &distributor,
-                &event_logger,
-            )
-            .map_err(ScpPyError::from)
-        })?;
-
-        // Make the revocation durable before returning. The in-memory list
-        // already denies the token, so a failure here leaves the instance in
-        // the more restrictive state and tells the caller the record did not
-        // land.
-        crate::runtime::persist_ucan_revocation_blocking(bi, context_id)?;
-
-        Ok(())
+        // Stub — see SCP-055
+        Err(ScpPyError::UcanError {
+            message: format!(
+                "UCAN revocation unavailable: no revocation Commit can be built for context '{context_id}'"
+            ),
+            code: scp_ffi_common::error_codes::PERM_3031.to_owned(),
+        }
+        .into())
     }
 }
 
@@ -1156,46 +1116,8 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // PyScp::ucan_revoke — one bridge operation Python SDK code calls
-    //
-    // Both tests call `PyScp::ucan_revoke` itself, so they fail if it stops
-    // passing its event logger, passes a wrong revoker DID, stops calling
-    // `revoke_ucan`, or drops its authorizer. NAPI carries a matching pair in
-    // `ucan_revoke_wiring`.
+    // PyScp::ucan_revoke refuses until SCP-055 builds the revocation Commit
     // -----------------------------------------------------------------------
-
-    /// Issuer and creator of whichever token both tests revoke.
-    const REVOKE_CREATOR_DID: &str = "did:dht:zCreator";
-
-    /// A DID that is neither issuer nor context creator, so
-    /// `BridgeRevocationAuthorizer` must reject it.
-    const REVOKE_OUTSIDER_DID: &str = "did:dht:zUnauthorized";
-
-    /// A token whose `iss` is [`REVOKE_CREATOR_DID`] and whose `aud` is a
-    /// member DID. `revoke_ucan` authorizes on those two DIDs and verifies no
-    /// signature, so a fixed encoding suffices here.
-    const REVOKE_TEST_TOKEN: &str = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsInVjdiI6IjAuMTAuMCJ9.\
-        eyJpc3MiOiJkaWQ6ZGh0OnpDcmVhdG9yIiwiYXVkIjoiZGlkOmRodDp6TWVtYmVyIiwiZXhwIjo5OTk5OTk5OTk5LCJubmMiOiIxNjk5OTk5MDAwMDAwLWFhYmJjY2RkMTEyMjMzNDQiLCJhdHQiOltdLCJwcmYiOltdfQ.\
-        dGVzdC1zaWduYXR1cmU";
-
-    /// Registers a context owned by [`REVOKE_CREATOR_DID`] on a fresh bridge
-    /// instance, and returns that instance with its context ID.
-    fn revocable_context() -> (crate::scp::PyScp, String) {
-        crate::init_runtime().ok();
-        let scp = crate::scp::PyScp::new_in_memory_for_test();
-        let context_id = format!("ctx-revoke-{}", uuid::Uuid::new_v4());
-        crate::runtime::register_context(&scp.inner, &context_id, REVOKE_CREATOR_DID, &[])
-            .expect("register_context should succeed");
-        // `ucan_revoke` reads the context creator from the supervisor actor,
-        // so the fixture creates the context there as well.
-        crate::runtime::create_supervisor_context_for_test(
-            &scp.inner,
-            &context_id,
-            REVOKE_CREATOR_DID,
-            &["messages:read".to_owned()],
-        );
-        (scp, context_id)
-    }
 
     /// Reads how many leaves a context's UCAN-registry event log holds.
     fn revoke_event_count(scp: &crate::scp::PyScp, context_id: &str) -> u64 {
@@ -1221,53 +1143,76 @@ mod tests {
         .expect("this context must be registered in UCAN state registry")
     }
 
+    /// The context's creator A revokes a token A minted for member B in an
+    /// `Active` context. The call refuses with `UcanError` `SCP-PERM-3031`,
+    /// because no revocation Commit can be built, and changes nothing: the
+    /// event log keeps its leaf count, the revocation list does not name the
+    /// token, and the token still validates for B.
     #[test]
-    fn ucan_revoke_marks_token_revoked_and_logs_event() {
-        pyo3::Python::with_gil(|py| {
-            let (scp, context_id) = revocable_context();
+    fn ucan_revoke_refuses_with_perm_3031_and_changes_nothing() {
+        pyo3::prepare_freethreaded_python();
+        crate::init_runtime().ok();
+        Python::with_gil(|py| {
+            let scp = crate::scp::PyScp::new_in_memory_for_test();
+            let creator = scp
+                .identity_create(py, "in_memory", None)
+                .expect("identity_create should succeed")
+                .did()
+                .to_owned();
+            let params = pyo3::types::PyDict::new(py);
+            params
+                .set_item("ceiling", vec!["messages:read", "messages:write"])
+                .unwrap();
+            params
+                .set_item(
+                    "governance",
+                    crate::runtime::single_admin_governance_for_test(py),
+                )
+                .unwrap();
+            crate::runtime::set_creation_members_for_test(&params).unwrap();
+            params.set_item("memory_scope", "full").unwrap();
+            let context_id = scp
+                .context_create(py, &creator, &params)
+                .expect("context_create should succeed")
+                .context_id()
+                .to_owned();
+            let member = "did:dht:z6MkPyo3RevokeRefusedMember";
+            let capability = format!("scp:ctx:{context_id}/messages:read");
+            let token = scp
+                .ucan_mint(
+                    py,
+                    &context_id,
+                    member,
+                    vec!["messages:read".to_owned()],
+                    None,
+                )
+                .expect("the creator may mint a token in its own context")
+                .encoded;
             let events_before = revoke_event_count(&scp, &context_id);
 
-            scp.ucan_revoke(py, &context_id, REVOKE_TEST_TOKEN, REVOKE_CREATOR_DID)
-                .expect("ucan_revoke must accept a context creator as revoker");
-
-            let token_cid =
-                scp_core::crypto::ucan::revoke::compute_revocation_cid(REVOKE_TEST_TOKEN);
+            let err = scp
+                .ucan_revoke(py, &context_id, &token, &creator)
+                .expect_err("ucan_revoke must refuse while no revocation Commit can be built");
             assert!(
-                revoke_checker_reports_revoked(&scp, &context_id, &token_cid),
-                "a token revoked through PyScp::ucan_revoke must be reported as revoked by \
-             BridgeRevocationChecker, which ucan_validate reads"
+                err.is_instance_of::<crate::error::UcanError>(py)
+                    && err
+                        .to_string()
+                        .contains(scp_ffi_common::error_codes::PERM_3031),
+                "the refusal must be UcanError SCP-PERM-3031, got: {err}"
             );
 
-            let events_after = revoke_event_count(&scp, &context_id);
-            assert!(
-                events_after > events_before,
-                "ucan_revoke must append a TokenRevoked event: this log held {events_before} \
-             leaves before that call and {events_after} after"
+            assert_eq!(
+                revoke_event_count(&scp, &context_id),
+                events_before,
+                "a refused revocation must append no event-log leaf"
             );
-        });
-    }
-
-    #[test]
-    fn ucan_revoke_rejects_unauthorized_revoker() {
-        pyo3::Python::with_gil(|py| {
-            let (scp, context_id) = revocable_context();
-
-            let error = scp
-                .ucan_revoke(py, &context_id, REVOKE_TEST_TOKEN, REVOKE_OUTSIDER_DID)
-                .expect_err("ucan_revoke must reject a revoker it never authorized");
-
-            let message = error.to_string();
-            assert!(
-                message.contains(REVOKE_OUTSIDER_DID),
-                "this rejection must name whichever revoker it refused, got: {message}"
-            );
-
-            let token_cid =
-                scp_core::crypto::ucan::revoke::compute_revocation_cid(REVOKE_TEST_TOKEN);
+            let token_cid = scp_core::crypto::ucan::revoke::compute_revocation_cid(&token);
             assert!(
                 !revoke_checker_reports_revoked(&scp, &context_id, &token_cid),
-                "a rejected revocation must leave its token unrevoked"
+                "a refused revocation must leave the revocation list without the token"
             );
+            scp.ucan_validate(py, &context_id, &token, &capability, member, None)
+                .expect("a token whose revocation was refused still validates");
         });
     }
 
@@ -1424,9 +1369,9 @@ mod tests {
     /// `ucan_mint`, `ucan_delegate` and `ucan_revoke` refuse a context the
     /// supervisor serves as `Active` when this bridge holds no `FfiBridgeState`
     /// for it, the state an import or a restore leaves on this bridge, with
-    /// `ContextError` `SCP-CTX-2001`. `ucan_revoke` writes the revocation list
-    /// that state holds, so a token mint or delegate issued there could not be
-    /// revoked on this bridge.
+    /// `ContextError` `SCP-CTX-2001`. That state holds the revocation list
+    /// `ucan_validate` reads, and `ucan_revoke` runs this check before its
+    /// `SCP-PERM-3031` refusal.
     #[test]
     fn ucan_mint_delegate_and_revoke_refuse_a_context_this_bridge_holds_no_state_for() {
         pyo3::Python::with_gil(|py| {
@@ -1970,10 +1915,9 @@ mod tests {
         });
     }
 
-    /// `ucan_revoke` decides who may revoke by comparing the revoker against the
-    /// token issuer and the context creator, and it reads that creator from the
-    /// supervisor — so a context with no supervisor role state refuses before it
-    /// touches the bridge-owned revocation list.
+    /// `ucan_revoke` runs the supervisor lifecycle gate before it refuses, so a
+    /// context with no supervisor role state refuses with `SCP-CTX-2023`, not
+    /// with the `SCP-PERM-3031` refusal.
     #[test]
     fn ucan_revoke_refuses_without_supervisor_role_state() {
         pyo3::Python::with_gil(|py| {
@@ -1993,40 +1937,25 @@ mod tests {
         });
     }
 
-    /// `ucan_revoke` admits the context creator the SUPERVISOR holds.
-    #[test]
-    fn ucan_revoke_authorizes_the_supervisor_creator() {
-        pyo3::Python::with_gil(|py| {
-            crate::init_runtime().ok();
-            let ffi_creator = "did:dht:z6MkUcanRevokeFfiCreator";
-            let supervisor_creator = "did:dht:z6MkUcanRevokeSupervisorCreator";
-            let scp = crate::scp::PyScp::new_in_memory_for_test();
-            let bi = &*scp.inner;
-            let ctx_id = format!("ucan-revoke-creator-{}", uuid::Uuid::new_v4());
-            crate::runtime::register_context(bi, &ctx_id, ffi_creator, &[]).unwrap();
-            crate::runtime::create_supervisor_context_for_test(
-                bi,
-                &ctx_id,
-                supervisor_creator,
-                &["messages:read".to_owned()],
-            );
-            let token_cid =
-                scp_core::crypto::ucan::revoke::compute_revocation_cid(REVOKE_TEST_TOKEN);
-
-            let refused = scp
-                .ucan_revoke(py, &ctx_id, REVOKE_TEST_TOKEN, ffi_creator)
-                .expect_err("a revoker the supervisor does not name as creator must be refused");
-            assert!(
-                refused.to_string().contains(ffi_creator),
-                "the refusal must name the revoker it refused: {refused}"
-            );
-            assert!(!revoke_checker_reports_revoked(&scp, &ctx_id, &token_cid));
-
-            scp.ucan_revoke(py, &ctx_id, REVOKE_TEST_TOKEN, supervisor_creator)
-                .expect("the supervisor's creator may revoke any token in its context");
-            assert!(revoke_checker_reports_revoked(&scp, &ctx_id, &token_cid));
-            crate::runtime::remove_context(bi, &ctx_id);
-        });
+    /// Writes a durable revocation record naming `token` for `context_id` to
+    /// `scp`'s store, as a revocation would leave it once SCP-055 builds the
+    /// revocation Commit.
+    fn persist_revocation_record(scp: &crate::scp::PyScp, context_id: &str, token: &str) {
+        let mut revocations =
+            scp_core::crypto::ucan::revoke::RevocationList::new(context_id.to_owned());
+        revocations.revoke(scp_core::crypto::ucan::revoke::compute_revocation_cid(
+            token,
+        ));
+        crate::runtime()
+            .expect("bridge runtime")
+            .block_on(scp_ffi_common::ucan_durable_state::persist_revocation_list(
+                scp.inner
+                    .storage_provider()
+                    .expect("the instance selected a store"),
+                context_id,
+                &revocations,
+            ))
+            .expect("the durable revocation record must land");
     }
 
     /// A bridge instance over the `SQLCipher` store at `path`, as a process
@@ -2049,8 +1978,11 @@ mod tests {
     /// A token revoked and a nonce recorded on one bridge instance stay
     /// revoked and recorded on a new instance opened over the same store.
     ///
-    /// Instance A creates a context, mints three tokens, revokes the first
-    /// without presenting it, and presents the second. Instance B reopens the
+    /// Instance A creates a context, mints three tokens, writes a durable
+    /// revocation record naming the first without presenting it, and presents
+    /// the second. No bridge call writes that record until SCP-055 builds the
+    /// revocation Commit, so the test writes it through
+    /// `ucan_durable_state::persist_revocation_list`. Instance B reopens the
     /// `SQLCipher` store, restores the context, and registers its bridge state
     /// through the readmitting registration path, so the only source of B's
     /// revocation list and nonce tracker is the durable record A wrote. B must
@@ -2104,8 +2036,7 @@ mod tests {
             // A never presents the revoked token: step 9 records a nonce before
             // step 10 checks revocation, so a presentation here would make B
             // refuse it as a replay and hide whether the revocation survived.
-            scp.ucan_revoke(py, &context_id, revoked, &creator)
-                .expect("the context creator may revoke a token in its context");
+            persist_revocation_record(&scp, &context_id, revoked);
             scp.ucan_validate(py, &context_id, used, &capability, member, None)
                 .expect("an unrevoked token validates on A");
             // The PyO3 resolver keeps its DHT client per instance, and under

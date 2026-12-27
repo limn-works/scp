@@ -1152,7 +1152,7 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       await napi.ucanValidate(ctx, token.encoded, fullUri, member.did);
     });
 
-    test("revokes a token", async () => {
+    test("ucanRevoke refuses with SCP-PERM-3031", async () => {
       const admin = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const member = await napi.identityCreate(HARNESS_IN_MEMORY_CUSTODY);
       const ctx = await napi.contextCreate(
@@ -1166,8 +1166,9 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       );
 
       const token = await napi.ucanMint(ctx, member.did, ["messages:read"]);
-      // Revocation by the context creator should not throw.
-      await napi.ucanRevoke(ctx, token.encoded, admin.did);
+      // No revocation Commit can be built until SCP-055, so even the context
+      // creator's revocation is refused.
+      await expect(napi.ucanRevoke(ctx, token.encoded, admin.did)).rejects.toThrow(/SCP-PERM-3031/);
     });
 
     // C3c (ADR-059, §7.2.4): structured read-only diagnostic.
@@ -2398,21 +2399,14 @@ suite.describe("Real NAPI bridge E2E", ({ createNativeBridge, rawAddon }) => {
       await napi.ucanValidate(ctx, readToken.encoded, readCap, member.did);
       await napi.ucanValidate(ctx, writeToken.encoded, writeCap, member.did);
 
-      // Revoke the read token (revoker is the admin/context creator).
-      await napi.ucanRevoke(ctx, readToken.encoded, admin.did);
-
-      // Verify the revoked token is rejected.
-      await expect(
-        napi.ucanValidate(ctx, readToken.encoded, readCap, member.did),
-      ).rejects.toThrow();
-
-      // Mint a fresh write token to verify non-revoked capabilities still work.
-      // The original writeToken's nonce was already consumed at line 927, so
-      // re-validating it would fail on nonce replay (ADR-016 step 9) before
-      // the revocation check is reached.
-      const freshWriteToken = await napi.ucanMint(ctx, member.did, ["messages:write"]);
-      const freshWriteCap = freshWriteToken.capabilities[0] as string;
-      await napi.ucanValidate(ctx, freshWriteToken.encoded, freshWriteCap, member.did);
+      // The revoke refuses with SCP-PERM-3031 until SCP-055 builds the
+      // revocation Commit, and revokes nothing: a fresh read token, which
+      // no earlier validation consumed, still validates after it.
+      const freshReadToken = await napi.ucanMint(ctx, member.did, ["messages:read"]);
+      await expect(napi.ucanRevoke(ctx, freshReadToken.encoded, admin.did)).rejects.toThrow(
+        /SCP-PERM-3031/,
+      );
+      await napi.ucanValidate(ctx, freshReadToken.encoded, readCap, member.did);
     });
   });
 

@@ -192,10 +192,11 @@ pub mod bridge_runtime;
 pub mod outlet_stream_credit;
 
 // Durable per-context UCAN revocation list and nonce tracker (ADR-016 criteria
-// 5 and 6) shared by all three bridges. A bridge instance writes a revocation
-// through this module as part of `ucan_revoke` and rebuilds its revocation and
-// nonce state through this module when it constructs per-context UCAN state, so
-// a token revoked before a restart stays revoked after one. Requires
+// 5 and 6) shared by all three bridges. A bridge instance rebuilds its
+// revocation and nonce state through this module when it constructs
+// per-context UCAN state, so a token revoked before a restart stays revoked
+// after one. No bridge writes a revocation yet: `ucan_revoke` refuses until
+// SCP-055 builds the revocation Commit. Requires
 // scp-platform and scp-core (behind `resolvers`, which always pulls both in).
 #[cfg(feature = "resolvers")]
 pub mod ucan_durable_state;

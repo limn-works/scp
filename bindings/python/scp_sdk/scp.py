@@ -1980,10 +1980,14 @@ class SCP:
         return UcanToken._from_bridge(raw)
 
     async def ucan_revoke(self, context_id: str, token: str, revoker_did: str) -> Any:
-        """Delegate to ``_scp_core.SCP.ucan_revoke``.
+        """Delegate to ``_scp_core.SCP.ucan_revoke``, which refuses every revocation.
+
+        A revocation travels as a Commit carrying a ``TokenRevoked`` leaf, and no
+        code builds that Commit until SCP-055, so nothing is revoked.
 
         Raises :class:`~scp_sdk.errors.ContextError` carrying ``SCP-CTX-2023`` when
-        the context is not active.
+        the context is not active, and otherwise
+        :class:`~scp_sdk.errors.UcanPermissionError` carrying ``SCP-PERM-3031``.
         """
         try:
             return await asyncio.to_thread(self._native.ucan_revoke, context_id, token, revoker_did)

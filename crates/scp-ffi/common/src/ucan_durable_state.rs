@@ -14,12 +14,17 @@
 //! revocation the protocol then forgot. Replay protection reset with it — every
 //! nonce the tracker had recorded became replayable again.
 //!
-//! ADR-016 acceptance criterion 5 requires `revoke_ucan` to append a
-//! `TokenRevoked` event to the context's event log, and the bridges do append
-//! one (see `BridgeRevocationEventLogger` in [`crate::resolvers`]). That event
-//! lands in the bridge-local `EventLog`, which no bridge persists or reloads, so
-//! the event alone cannot rebuild the revocation list. This module supplies the
-//! durable record the rebuild reads.
+//! A bridge-local `EventLog` is neither persisted nor reloaded, so no event can
+//! rebuild the revocation list. This module supplies the durable record the
+//! rebuild reads.
+//!
+//! No bridge writes that record today. In a context with an MLS group a
+//! revocation travels as one Commit that carries a `TokenRevoked` leaf
+//! (`07-trust-validation-and-capabilities.md` §7.3.1.1 "With a revocation"),
+//! no code builds that Commit yet, and every bridge's `ucan_revoke` refuses
+//! with `SCP-PERM-3031` until SCP-055 builds it. The read side still runs at
+//! every per-context UCAN-state construction, so a store that holds a record
+//! keeps denying the tokens it names.
 //!
 //! # Mechanism
 //!
@@ -28,7 +33,7 @@
 //!
 //! | Key | Value | Written by | Read by |
 //! |---|---|---|---|
-//! | `context/{ctx}/ucan/revocation_list` | serialized [`RevocationList`] | every bridge's `ucan_revoke`, after `revoke_ucan` succeeds | [`hydrate_core`], at per-context UCAN-state construction |
+//! | `context/{ctx}/ucan/revocation_list` | serialized [`RevocationList`] | [`persist_revocation_list`]; no bridge calls it until SCP-055 | [`hydrate_core`], at per-context UCAN-state construction |
 //! | `context/{ctx}/ucan/nonce/{hex(nonce)}`, one key per recorded nonce | serialized `(first_seen_secs, token_expiry_secs)` | [`persist_recorded_nonce`], called by every bridge's UCAN-validation entry points after a validation pipeline run that recorded a nonce | [`hydrate_core`], at per-context UCAN-state construction, which lists the `context/{ctx}/ucan/nonce/` prefix |
 //!
 //! Recording a nonce writes that nonce's key and nothing else, so the bytes
@@ -201,12 +206,9 @@ async fn delete_key<S: Storage>(storage: &S, key: &str) -> Result<(), UcanDurabl
 
 /// Writes the context's revocation list to durable storage.
 ///
-/// Every bridge calls this immediately after
-/// `scp_core::crypto::ucan::revoke::revoke_ucan` returns `Ok`, so the durable
-/// record and the in-memory list agree before `ucan_revoke` returns to the
-/// caller. A write failure is reported to the caller rather than swallowed: the
-/// in-memory list already denies the token (the more restrictive state), and the
-/// caller learns that the revocation did not become durable and can retry.
+/// No bridge calls this yet: every bridge's `ucan_revoke` refuses with
+/// `SCP-PERM-3031` until SCP-055 builds the revocation Commit. A write failure
+/// is reported to the caller rather than swallowed.
 ///
 /// # Errors
 ///

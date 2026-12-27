@@ -16488,6 +16488,21 @@ impl Scp {
     ///
     /// Routes through `&*self.inner`. Rejects any `ContextHandle` whose
     /// `instance_id` does not match this `SCP`'s.
+    ///
+    /// Refuses every revocation. In a context with an MLS group a revocation
+    /// travels as one Commit that carries a `TokenRevoked` leaf, and the
+    /// revoker denies the token from the moment it builds that Commit
+    /// (`07-trust-validation-and-capabilities.md` §7.3.1.1 "With a
+    /// revocation"; ADR-066 decision 28). No code builds that Commit yet
+    /// (SCP-055), so this checks the handle, the input and the context's
+    /// lifecycle and then refuses, changing no state.
+    ///
+    /// # Errors
+    ///
+    /// `SCP-PERM-3030` for a handle from another instance, `SCP-VALID-7010`
+    /// or `SCP-VALID-7011` for a malformed token or DID, `SCP-CTX-2023` when
+    /// the supervisor does not report the context `Active`, and otherwise
+    /// [`ScpError::Permission`] with `SCP-PERM-3031`.
     pub async fn ucan_revoke(
         &self,
         handle: Arc<ContextHandle>,
@@ -16510,67 +16525,27 @@ impl Scp {
         let bi = Arc::clone(&self.inner);
         runtime()
             .spawn(async move {
-                use scp_core::crypto::ucan::validate::parse_ucan;
-                use scp_ffi_common::{
-                    BridgeRevocationAuthorizer, BridgeRevocationDistributor,
-                    BridgeRevocationEventLogger,
-                };
-                use std::cell::RefCell;
+                // The supervisor must report `Active`, and the refusal
+                // withholds every answer about the context from a caller this
+                // call has not authorized. This gate builds no UCAN state.
+                bi.require_active_context_before_authz(
+                    &handle.context_id,
+                    "revoke a UCAN in context",
+                    |msg| ScpError::Context {
+                        msg,
+                        code: codes::CTX_2023.to_owned(),
+                    },
+                )
+                .await?;
 
-                // Parse the token to extract the issuer DID for authorization.
-                let parsed = parse_ucan(&token).map_err(ScpError::from)?;
-
-                // The supervisor must report `Active` before this bridge touches
-                // the context's revocation list or nonce tracker, and the refusal
-                // withholds every answer about the context from a caller this call
-                // has not yet authorized.
-                let role_state = bi
-                    .require_active_context_with_ucan_before_authz(
-                        &handle.context_id,
-                        "revoke a UCAN in context",
-                        |msg| ScpError::Context {
-                            msg,
-                            code: codes::CTX_2023.to_owned(),
-                        },
-                    )
-                    .await?;
-                // `revoke_ucan` admits a revoker who is either the token's issuer or
-                // the context creator, and that creator comes from the supervisor
-                // actor.
-                let creator_did = role_state.creator_did;
-
-                // Execute the full revocation pipeline within the UCAN state closure.
-                bi.with_ucan_state(&handle.context_id, |ucan_state| {
-                    let authorizer = BridgeRevocationAuthorizer {
-                        issuer_did: parsed.payload.iss.clone(),
-                        creator_did: creator_did.clone(),
-                    };
-                    let distributor = BridgeRevocationDistributor;
-                    let event_log_cell = RefCell::new(&mut ucan_state.event_log);
-                    let event_logger = BridgeRevocationEventLogger {
-                        event_log: &event_log_cell,
-                    };
-
-                    scp_core::crypto::ucan::revoke::revoke_ucan(
-                        &mut ucan_state.revocation_list,
-                        &token,
-                        &revoker_did,
-                        &authorizer,
-                        &distributor,
-                        &event_logger,
-                    )
-                    .map_err(ScpError::from)
+                // Stub — see SCP-055
+                Err(ScpError::Permission {
+                    msg: format!(
+                        "UCAN revocation unavailable: no revocation Commit can be built for context '{}'",
+                        handle.context_id
+                    ),
+                    code: codes::PERM_3031.to_owned(),
                 })
-                .ok_or_else(|| ScpError::Permission {
-                    msg: format!("context '{}' not found in UCAN registry", handle.context_id),
-                    code: codes::PERM_3006.to_owned(),
-                })??;
-
-                // The revocation reaches durable storage before `ucan_revoke`
-                // returns, so a token revoked now stays revoked after the bridge
-                // instance is rebuilt. A failed write fails the call instead of
-                // reporting a revocation the next process start would forget.
-                bi.persist_ucan_revocation_blocking(&handle.context_id)
             })
             .await
             .map_err(|e| ScpError::Permission {
@@ -22622,16 +22597,14 @@ mod tests {
         .expect("a messages:write token must validate");
     }
 
-    /// A token revoked before a close stays refused after the close released
-    /// the context's revocation list, and `ensure_ucan_registered` builds no
-    /// state for the released id until `readmit_context` clears the mark.
-    ///
-    /// `finalize_close` takes the context to `Closed`, and the actor stays
-    /// resident and still answers the role-state read, so the refusal comes
-    /// from the lifecycle gate, not from a missing role state.
+    /// The context's creator revokes a token it minted for a member in an
+    /// `Active` context. `ucan_revoke` refuses with `ScpError::Permission`
+    /// `SCP-PERM-3031`, because no revocation Commit can be built, and changes
+    /// nothing: the event log keeps its leaf count, the revocation list does
+    /// not name the token, and the token still validates for the member.
     #[test]
     #[cfg(feature = "testing")]
-    fn revoked_token_stays_refused_after_a_close_released_the_revocation_list() {
+    fn ucan_revoke_refuses_with_perm_3031_and_changes_nothing() {
         let rt = runtime();
         let scp = scp_test();
         let identity = rt
@@ -22641,7 +22614,115 @@ mod tests {
             .block_on(scp.context_create(Arc::clone(&identity), closable_test_params()))
             .expect("context_create should succeed");
         let context_id = handle.context_id();
-        let audience = "did:dht:z6MkUniffiRevokedAcrossClose".to_owned();
+        let member = "did:dht:z6MkUniffiRevokeRefusedMember".to_owned();
+        let minted = rt
+            .block_on(scp.ucan_mint(
+                Arc::clone(&handle),
+                member.clone(),
+                vec!["messages:write".to_owned()],
+                None,
+            ))
+            .expect("the creator's mint should succeed");
+        let token = minted.encoded.clone();
+        let capability = format!("scp:ctx:{context_id}/messages:write");
+        // Register the UCAN state before the baseline read, so the baseline
+        // predates the `ucan_revoke` call.
+        rt.block_on(scp.inner.ensure_ucan_registered_while_active(&context_id))
+            .expect("the read of an active context must succeed");
+        let event_count = || {
+            scp.inner
+                .with_ucan_state(&context_id, |state| {
+                    scp_event_log::tree::event_count(&state.event_log)
+                })
+                .expect("the context's UCAN state is registered")
+        };
+        let events_before = event_count();
+
+        let err = rt
+            .block_on(scp.ucan_revoke(Arc::clone(&handle), token.clone(), identity.did()))
+            .expect_err("ucan_revoke must refuse while no revocation Commit can be built");
+        assert!(
+            matches!(&err, ScpError::Permission { code, .. } if code == codes::PERM_3031),
+            "the refusal must be Permission SCP-PERM-3031, got: {err:?}"
+        );
+
+        assert_eq!(
+            event_count(),
+            events_before,
+            "a refused revocation must append no event-log leaf"
+        );
+        let token_cid = scp_core::crypto::ucan::revoke::compute_revocation_cid(&token);
+        assert_eq!(
+            scp.inner.with_ucan_state(&context_id, |state| state
+                .revocation_list
+                .is_revoked(&token_cid)),
+            Some(false),
+            "a refused revocation must leave the revocation list without the token"
+        );
+        rt.block_on(scp.ucan_validate(Arc::clone(&handle), token, capability, member, None))
+            .expect("a token whose revocation was refused still validates");
+    }
+
+    /// `ucan_revoke` on a context the creator closed refuses at the lifecycle
+    /// gate with `SCP-CTX-2023` and the withheld text, not with the
+    /// `SCP-PERM-3031` refusal, so the gate runs first.
+    #[test]
+    #[cfg(feature = "testing")]
+    fn ucan_revoke_on_a_closed_context_still_refuses_with_ctx_2023() {
+        let rt = runtime();
+        let scp = scp_test();
+        let identity = rt
+            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .expect("identity_create failed");
+        let handle = rt
+            .block_on(scp.context_create(Arc::clone(&identity), closable_test_params()))
+            .expect("context_create should succeed");
+        let token = rt
+            .block_on(scp.ucan_mint(
+                Arc::clone(&handle),
+                "did:dht:z6MkUniffiRevokeClosedMember".to_owned(),
+                vec!["messages:write".to_owned()],
+                None,
+            ))
+            .expect("the creator's mint should succeed")
+            .encoded
+            .clone();
+        rt.block_on(scp.context_close(Arc::clone(&handle), Arc::clone(&identity)))
+            .expect("the creator's close should succeed");
+        rt.block_on(scp.finalize_close(Arc::clone(&handle)))
+            .expect("finalize should take the context from closing to closed");
+
+        let err = rt
+            .block_on(scp.ucan_revoke(Arc::clone(&handle), token, identity.did()))
+            .expect_err("ucan_revoke must refuse a closed context");
+        assert!(
+            matches!(&err, ScpError::Context { code, msg }
+                if code == codes::CTX_2023
+                    && msg.contains(scp_ffi_common::CONTEXT_NOT_ACTIVE_WITHHELD)),
+            "the refusal must come from the lifecycle gate: {err:?}"
+        );
+    }
+
+    /// A token that validated before a close is refused after the close
+    /// released the context's UCAN state, and `ensure_ucan_registered` builds
+    /// no state for the released id until `readmit_context` clears the mark.
+    ///
+    /// `finalize_close` takes the context to `Closed`, and the actor stays
+    /// resident and still answers the role-state read, so the refusal comes
+    /// from the lifecycle gate, not from a missing role state.
+    #[test]
+    #[cfg(feature = "testing")]
+    fn a_token_is_refused_after_a_close_released_the_ucan_state() {
+        let rt = runtime();
+        let scp = scp_test();
+        let identity = rt
+            .block_on(scp.identity_create("in_memory".to_owned(), None))
+            .expect("identity_create failed");
+        let handle = rt
+            .block_on(scp.context_create(Arc::clone(&identity), closable_test_params()))
+            .expect("context_create should succeed");
+        let context_id = handle.context_id();
+        let audience = "did:dht:z6MkUniffiRefusedAcrossClose".to_owned();
 
         let minted = rt
             .block_on(scp.ucan_mint(
@@ -22666,9 +22747,7 @@ mod tests {
             audience.clone(),
             None,
         ))
-        .expect("an unrevoked token must validate while the context is active");
-        rt.block_on(scp.ucan_revoke(Arc::clone(&handle), token.clone(), identity.did()))
-            .expect("the creator may revoke a token the creator issued");
+        .expect("a token must validate while the context is active");
 
         rt.block_on(scp.context_close(Arc::clone(&handle), Arc::clone(&identity)))
             .expect("the creator's close should succeed");
@@ -22687,7 +22766,7 @@ mod tests {
 
         let err = rt
             .block_on(scp.ucan_validate(Arc::clone(&handle), token, capability, audience, None))
-            .expect_err("a token revoked before the close must not validate after it");
+            .expect_err("a token must not validate after the close");
         assert!(
             matches!(&err, ScpError::Context { code, msg }
                 if code == codes::CTX_2023
@@ -22902,8 +22981,11 @@ mod tests {
     /// A token revoked and a nonce recorded on one bridge instance stay
     /// revoked and recorded on a new instance opened over the same store.
     ///
-    /// Instance A creates a context, mints three tokens, revokes the first
-    /// without presenting it, and presents the second. Instance B reopens the
+    /// Instance A creates a context, mints three tokens, writes a durable
+    /// revocation record naming the first without presenting it, and presents
+    /// the second. No bridge call writes that record until SCP-055 builds the
+    /// revocation Commit, so the test writes it through
+    /// `ucan_durable_state::persist_revocation_list`. Instance B reopens the
     /// `SQLCipher` store, restores the context, and starts with no UCAN state, so
     /// the only source of B's revocation list and nonce tracker is the durable
     /// record A wrote. B must refuse the first token as revoked, the second as
@@ -22953,8 +23035,22 @@ mod tests {
         // A never presents the revoked token: step 9 records a nonce before
         // step 10 checks revocation, so a presentation here would make B refuse
         // it as a replay and hide whether the revocation survived.
-        rt.block_on(scp.ucan_revoke(Arc::clone(&handle), revoked.clone(), creator.clone()))
-            .expect("the creator may revoke a token the creator issued");
+        let mut revocations =
+            scp_core::crypto::ucan::revoke::RevocationList::new(context_id.clone());
+        revocations.revoke(scp_core::crypto::ucan::revoke::compute_revocation_cid(
+            &revoked,
+        ));
+        let scp_ffi_common::bridge_runtime::ProtocolRepoVariant::Sqlite(repo) =
+            &scp.inner.protocol_repository
+        else {
+            panic!("instance A opened a SQLCipher store");
+        };
+        rt.block_on(scp_ffi_common::ucan_durable_state::persist_revocation_list(
+            repo.storage(),
+            &context_id,
+            &revocations,
+        ))
+        .expect("the durable revocation record must land");
         rt.block_on(scp.ucan_validate(
             Arc::clone(&handle),
             used.clone(),
@@ -34547,16 +34643,14 @@ mod tests {
     }
 
     /// `ucan_validate` and `ucan_evaluate` anchor the chain on the creator the
-    /// supervisor holds (ADR-016 step 4), and `ucan_revoke` admits that
-    /// creator as a revoker, when the handle names another creator.
+    /// supervisor holds (ADR-016 step 4) when the handle names another
+    /// creator.
     ///
-    /// The owner's token validates under a handle naming `other`, and a
-    /// revoke of the holder's delegation by `other` is refused while the same
-    /// revoke by the owner succeeds. An edit that read the creator from the
-    /// handle fails each assertion.
+    /// The owner's token validates under a handle naming `other`. An edit that
+    /// read the creator from the handle fails each assertion.
     #[test]
     #[cfg(feature = "testing")]
-    fn ucan_validate_evaluate_and_revoke_use_the_supervisor_creator() {
+    fn ucan_validate_and_evaluate_use_the_supervisor_creator() {
         let rt = runtime();
         let scp = scp_test();
         let owner = rt
@@ -34585,16 +34679,14 @@ mod tests {
             .expect("a mint by the context creator must succeed")
             .encoded();
         let cap = format!("scp:ctx:{context_id}/messages:write");
-        let delegated = rt
-            .block_on(scp.ucan_delegate(
-                Arc::clone(&created),
-                holder.did(),
-                "did:dht:z6MkUniffiLiveCreatorDelegatee".to_owned(),
-                token.clone(),
-                vec![cap.clone()],
-            ))
-            .expect("the holder's delegation must succeed")
-            .encoded();
+        rt.block_on(scp.ucan_delegate(
+            Arc::clone(&created),
+            holder.did(),
+            "did:dht:z6MkUniffiLiveCreatorDelegatee".to_owned(),
+            token.clone(),
+            vec![cap.clone()],
+        ))
+        .expect("the holder's delegation must succeed");
 
         let other = "did:dht:z6MkUniffiHandleCreator";
         assert!(
@@ -34617,18 +34709,8 @@ mod tests {
             evaluation.signatures_valid,
             "evaluate must anchor the chain on the supervisor's creator: {evaluation:?}"
         );
-        rt.block_on(scp.ucan_validate(Arc::clone(&handle), token, cap, holder.did(), None))
+        rt.block_on(scp.ucan_validate(handle, token, cap, holder.did(), None))
             .expect("validate must anchor the chain on the supervisor's creator");
-
-        let refused = rt
-            .block_on(scp.ucan_revoke(Arc::clone(&handle), delegated.clone(), other.to_owned()))
-            .expect_err("a creator the supervisor does not hold must not revoke");
-        assert!(
-            refused.to_string().contains("neither the token issuer"),
-            "the refusal must be the revoker authorization: {refused}"
-        );
-        rt.block_on(scp.ucan_revoke(handle, delegated, owner.did()))
-            .expect("the supervisor's creator must revoke a token it did not issue");
     }
 
     /// Every UCAN entry point refuses once no actor serves the context, and the

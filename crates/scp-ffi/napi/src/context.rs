@@ -7117,11 +7117,6 @@ mod tests {
         handle
     }
 
-    /// A DID that no identity and no supervisor context carries, for the
-    /// tests below that need a caller who is not the context's creator.
-    #[cfg(feature = "testing")]
-    const OUTSIDER_DID: &str = "did:dht:z6MkNapiOutsiderOnly";
-
     /// Calls all five UCAN entry points against `handle` and asserts each one
     /// refuses with the withheld pre-authorization refusal: `SCP-CTX-2023`, the
     /// shared withheld text, and neither the context id, the lifecycle state,
@@ -7781,45 +7776,6 @@ mod tests {
         )
         .await
         .expect("the token must carry the creator's own signature");
-    }
-
-    /// `ucan_revoke_on` admits the creator the supervisor holds, and refuses
-    /// a revoker who is neither that creator nor the token's issuer, the
-    /// handle's creator included.
-    ///
-    /// The token's issuer is a third identity, so only the creator clause of
-    /// the revocation authorizer can admit either revoker.
-    #[cfg(feature = "testing")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ucan_revoke_authorizes_the_supervisor_creator_not_an_outsider() {
-        let scp = crate::scp::Scp::new_in_memory_for_test();
-        // The donor context's owner issues the token; the revocation runs in a
-        // second context with a different supervisor creator.
-        let (bi, _donor, token, _cap, issuer_did, _holder) =
-            active_context_with_token(&scp, &["messages:read", "messages:write"]).await;
-        let creator_did = "did:dht:z6MkNapiRevokeLiveCreator";
-        let ctx_id = format!("napi-revoke-live-creator-{}", uuid::Uuid::new_v4());
-        crate::runtime::create_supervisor_context_for_test(&bi, &ctx_id, creator_did)
-            .await
-            .expect("test supervisor context creation must succeed");
-        crate::runtime::register_test_context(&bi, &ctx_id);
-        let handle = keyless_creator_handle_for(&bi, &ctx_id);
-        assert_ne!(issuer_did, creator_did);
-        assert_ne!(issuer_did, crate::runtime::KEYLESS_HANDLE_CREATOR);
-
-        for revoker in [OUTSIDER_DID, crate::runtime::KEYLESS_HANDLE_CREATOR] {
-            let err = crate::ucan::ucan_revoke_on(&bi, &handle, token.clone(), revoker.to_owned())
-                .await
-                .expect_err("a revoker that is neither the issuer nor the live creator");
-            assert!(
-                err.to_string().contains("neither the token issuer"),
-                "the refusal of {revoker} must come from BridgeRevocationAuthorizer, got: {err}"
-            );
-        }
-
-        crate::ucan::ucan_revoke_on(&bi, &handle, token, creator_did.to_owned())
-            .await
-            .expect("the supervisor's creator may revoke a token in its context");
     }
 
     /// A context no supervisor actor serves fails every lifecycle gate closed.
@@ -10688,17 +10644,19 @@ mod tests {
         );
     }
 
-    /// A UCAN revoked through `ucan_revoke` before a restart is still refused
-    /// by `ucan_validate` after one, and a nonce `ucan_validate` accepted
-    /// before the restart is still refused as a replay after it (#2298).
+    /// A UCAN named in the durable revocation record before a restart is
+    /// still refused by `ucan_validate` after one, and a nonce `ucan_validate`
+    /// accepted before the restart is still refused as a replay after it.
     ///
     /// Instance A creates a context over a `SQLCipher` store, mints three
-    /// tokens, revokes the first through the real `ucan_revoke_on`, and
-    /// validates the second through the real `ucan_validate_on`. Instance B
+    /// tokens, writes a durable revocation record naming the first through
+    /// `ucan_durable_state::persist_revocation_list` (no bridge call writes
+    /// one until SCP-055 builds the revocation Commit), and validates the
+    /// second through the real `ucan_validate_on`. Instance B
     /// reopens the same store, restores the context, and drives
     /// `ucan_validate_on` again: the first token must fail at the revocation
     /// step, the second at the nonce step, and the third, which A never
-    /// touched, must pass. Removing either durable write or the hydration at
+    /// touched, must pass. Removing the nonce write or the hydration at
     /// registration makes B accept a refused token.
     #[cfg(feature = "testing")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10762,9 +10720,22 @@ mod tests {
         // A never presents the revoked token: step 9 records a nonce before
         // step 10 checks revocation, so a presentation here would make B refuse
         // it as a replay and hide whether the revocation survived.
-        crate::ucan::ucan_revoke_on(&bi, &handle, revoked.clone(), did.clone())
-            .await
-            .expect("the context creator may revoke a token in its context");
+        let mut revocations = scp_core::crypto::ucan::revoke::RevocationList::new(ctx_id.clone());
+        revocations.revoke(scp_core::crypto::ucan::revoke::compute_revocation_cid(
+            &revoked,
+        ));
+        let crate::runtime::ProtocolRepoVariant::Sqlite(repo) =
+            crate::runtime::protocol_repository(&bi)
+        else {
+            panic!("instance A opened a SQLCipher store");
+        };
+        scp_ffi_common::ucan_durable_state::persist_revocation_list(
+            repo.storage(),
+            &ctx_id,
+            &revocations,
+        )
+        .await
+        .expect("the durable revocation record must land");
         crate::ucan::ucan_validate_on(
             &bi,
             &handle,

@@ -823,6 +823,13 @@ pub const PERM_3022: &str = "SCP-PERM-3022";
 pub const PERM_3023: &str = "SCP-PERM-3023";
 /// Handle affinity violation — handle from a different SCP instance.
 pub const PERM_3030: &str = "SCP-PERM-3030";
+/// UCAN revocation unavailable.
+///
+/// This build cannot build the revocation Commit that
+/// `07-trust-validation-and-capabilities.md` §7.3.1.1 "With a revocation"
+/// requires (SCP-055). Nothing changes: no revocation-list entry, no
+/// event-log leaf.
+pub const PERM_3031: &str = "SCP-PERM-3031";
 
 // -------------------------------------------------------------------------
 // Crypto (SCP-CRYPTO- 4000--4999)

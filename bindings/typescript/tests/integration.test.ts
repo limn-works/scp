@@ -1384,7 +1384,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       expect(nonceReplayErr).toBeInstanceOf(Error);
     });
 
-    it("scp.ucanRevoke causes subsequent validation to fail", async () => {
+    it("scp.ucanRevoke refuses with SCP-PERM-3031 and the token still validates", async () => {
       const admin = await createInMemoryIdentity(scp);
       const member = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(admin, {
@@ -1398,14 +1398,15 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
         capabilities: string[];
       };
       const cap = token.capabilities[0] as string;
-      await scp.ucanRevoke(ctx, token.encoded, admin.did);
-      let revokedErr: unknown;
+      let refusal: unknown;
       try {
-        await scp.ucanValidate(ctx, token.encoded, cap, member.did);
+        await scp.ucanRevoke(ctx, token.encoded, admin.did);
       } catch (e) {
-        revokedErr = e;
+        refusal = e;
       }
-      expect(revokedErr).toBeInstanceOf(Error);
+      expect(refusal).toBeInstanceOf(UcanPermissionError);
+      expect((refusal as UcanPermissionError).code).toBe("SCP-PERM-3031");
+      await scp.ucanValidate(ctx, token.encoded, cap, member.did);
     });
 
     it("scp.ucanDelegate scopes a minted token down to a subset audience", async () => {
@@ -2271,7 +2272,7 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       await scp.contextClose(ctx, alice.did);
     });
 
-    it("E2E UCAN lifecycle: mint -> validate -> revoke -> validation fails", async () => {
+    it("E2E UCAN lifecycle: mint -> validate -> revoke refuses with SCP-PERM-3031", async () => {
       const admin = await createInMemoryIdentity(scp);
       const member = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(admin, {
@@ -2286,14 +2287,9 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       };
       const cap = token.capabilities[0] as string;
       await scp.ucanValidate(ctx, token.encoded, cap, member.did);
-      await scp.ucanRevoke(ctx, token.encoded, admin.did);
-      let e2eRevokedErr: unknown;
-      try {
-        await scp.ucanValidate(ctx, token.encoded, cap, member.did);
-      } catch (e) {
-        e2eRevokedErr = e;
-      }
-      expect(e2eRevokedErr).toBeInstanceOf(Error);
+      await expect(scp.ucanRevoke(ctx, token.encoded, admin.did)).rejects.toMatchObject({
+        code: "SCP-PERM-3031",
+      });
     });
 
     it("E2E broadcast lifecycle: create -> subscribe -> publish -> unsubscribe", async () => {

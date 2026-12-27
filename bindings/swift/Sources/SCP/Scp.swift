@@ -1399,7 +1399,12 @@ public extension SCP {
         try await inner.ucanMint(handle: handle, memberDid: memberDid, capabilities: capabilities, proofs: proofs)
     }
 
-    /// Forwards to ``Scp/ucanRevoke`` on ``inner``.
+    /// Forwards to ``Scp/ucanRevoke`` on ``inner``, which refuses every
+    /// revocation: a revocation travels as a Commit carrying a `TokenRevoked`
+    /// leaf, and no code builds that Commit until SCP-055. Throws
+    /// `ScpError.Context` with `SCP-CTX-2023` when the context is not active,
+    /// and otherwise `ScpError.Permission` with `SCP-PERM-3031`; nothing is
+    /// revoked.
     func ucanRevoke(handle: ContextHandle, token: String, revokerDid: String) async throws {
         try await inner.ucanRevoke(handle: handle, token: token, revokerDid: revokerDid)
     }

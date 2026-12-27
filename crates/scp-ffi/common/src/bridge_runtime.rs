@@ -377,40 +377,6 @@ impl ProtocolRepoVariant {
         }
     }
 
-    /// Writes the context's UCAN revocation list to whichever `Storage` backend
-    /// this repository wraps, so a token revoked now stays revoked after the
-    /// bridge instance is rebuilt.
-    ///
-    /// The napi-rs and `UniFFI` bridges call this from `ucan_revoke` once
-    /// `scp_core::crypto::ucan::revoke::revoke_ucan` has succeeded; the `PyO3`
-    /// bridge calls
-    /// [`persist_revocation_list`](crate::ucan_durable_state::persist_revocation_list)
-    /// directly against its `StorageProvider`. The record lands in the same
-    /// per-instance backend that already holds the event log and the context
-    /// snapshots (spec §17.6).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`UcanDurableStateError`](crate::ucan_durable_state::UcanDurableStateError)
-    /// if the context id is not a safe key component, the list cannot be
-    /// encoded, or the storage write fails.
-    pub async fn persist_ucan_revocation_list(
-        &self,
-        context_id: &str,
-        list: &scp_core::crypto::ucan::revoke::RevocationList,
-    ) -> Result<(), crate::ucan_durable_state::UcanDurableStateError> {
-        match self {
-            Self::InMemory(repo) => {
-                crate::ucan_durable_state::persist_revocation_list(repo.storage(), context_id, list)
-                    .await
-            }
-            Self::Sqlite(repo) => {
-                crate::ucan_durable_state::persist_revocation_list(repo.storage(), context_id, list)
-                    .await
-            }
-        }
-    }
-
     /// Writes the nonce a UCAN-validation run recorded to whichever `Storage`
     /// backend this repository wraps, through
     /// [`persist_recorded_nonce`](crate::ucan_durable_state::persist_recorded_nonce),
