@@ -105,6 +105,7 @@ RESTORED = "restored-complete="
 CURRENT = "main compiled every crate of this checkout"
 # Any date before the archive's build serves; this one is recognizable in a listing.
 PAST = 978307200
+ROOT_INPUTS = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml")
 CLIPPY_CONFIGURATIONS = {"clippy.toml", ".clippy.toml"}
 # The cargo subcommands that compile and take `--message-format`.
 COMPILING = {"build", "b", "check", "c", "clippy", "run", "r", "rustc", "test", "t"}
@@ -375,6 +376,18 @@ def tree_files(tree: Path, scripted: set[str]) -> list[Path]:
     return kept
 
 
+def last_interpreter(argv: list[str]) -> list[str]:
+    """A command with only the last of the interpreters `-i` names.
+
+    maturin builds pyo3 for each in turn, so the last one's units are those the job left.
+    """
+    if "-i" not in argv:
+        return argv
+    start = argv.index("-i") + 1
+    end = next((at for at in range(start, len(argv)) if argv[at].startswith("-")), len(argv))
+    return [*argv[:start], *argv[end - 1 :]]
+
+
 def recording_cargo(directory: Path) -> tuple[dict[str, str], Path]:
     """The environment in which every cargo a command starts logs its JSON messages, and the log.
 
@@ -385,6 +398,10 @@ def recording_cargo(directory: Path) -> tuple[dict[str, str], Path]:
     program.parent.mkdir()
     program.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{Path(__file__).resolve()}" cargo "$@"\n')
     program.chmod(0o755)
+    # wasm-pack runs it after cargo, for 40 s on a hosted runner, and no archive holds what it writes.
+    optimizer = program.with_name("wasm-opt")
+    optimizer.write_text('#!/bin/sh\ninput=$1\nwhile [ "$1" != -o ]; do shift; done\nexec cp "$input" "$2"\n')
+    optimizer.chmod(0o755)
     messages.touch()
     return {
         "PATH": f"{program.parent}{os.pathsep}{os.environ['PATH']}",
@@ -444,6 +461,8 @@ def save(root: Path, workflow: Path, name: str, archive: Path, tree: Path | None
     # archive: afterwards, main's index would replace the one that lists a new version.
     complete = background and not tree
     recorded["complete"] = complete and not ours_only
+    if ours_only:
+        commands = [command._replace(argv=last_interpreter(command.argv)) for command in commands]
     with tempfile.TemporaryDirectory() as scratch:
         recording, messages = recording_cargo(Path(scratch)) if complete else ({}, None)
         # `maturin develop` installs into the job's virtual environment and tells pyo3's build
@@ -545,7 +564,7 @@ def main_archives() -> dict[str, int]:
 
 
 def pull_request_archives() -> dict[str, int]:
-    """Each leg's newest archive among the ci.yml runs of the pull request this run tests.
+    """Each leg's newest archive among the runs of the pull request this run tests.
 
     A merge queue run's ref names the last pull request of its group. A run counts only when
     its commit came from a branch of this repository, never from a fork.
@@ -558,9 +577,16 @@ def pull_request_archives() -> dict[str, int]:
     if (head["repo"] or {}).get("full_name") != repository:
         return {}
     branch = urllib.parse.quote(head["ref"], safe="")
-    path = f"/actions/workflows/ci.yml/runs?branch={branch}&event=pull_request&per_page={PULL_REQUEST_RUNS_SEARCHED}"
+    query = f"runs?branch={branch}&event=pull_request&per_page={PULL_REQUEST_RUNS_SEARCHED}"
+    # crate-snapshot.yml compiles for a pull request what ci.yml compiles only in the queue.
+    runs = [
+        run
+        for workflow in ("ci.yml", "crate-snapshot.yml")
+        for run in get(f"/actions/workflows/{workflow}/{query}")["workflow_runs"]
+    ]
     return newest_archives(
-        get(path)["workflow_runs"], lambda run: (run["head_repository"] or {}).get("full_name") == repository
+        sorted(runs, key=lambda run: run["created_at"], reverse=True),
+        lambda run: (run["head_repository"] or {}).get("full_name") == repository,
     )
 
 
@@ -802,7 +828,9 @@ def restore(root: Path, artifacts: str, name: str) -> bool:
         f"downloaded in {downloaded - started:.1f} s, unpacked in {time.monotonic() - downloaded:.1f} s; "
         f"{len(changed)} package(s) differ from the build of {chosen}: {', '.join(sorted(changed)) or 'none'}"
     )
-    if chosen == MAIN and not changed:
+    # No package holds these, and a change to one can recompile any crate.
+    current = tracked_blobs(root)
+    if chosen == MAIN and not changed and all(manifest["files"].get(path) == current.get(path) for path in ROOT_INPUTS):
         print(CURRENT)
     return bool(complete)
 

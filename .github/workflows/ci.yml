@@ -4407,6 +4407,12 @@ jobs:
             bindings/swift/Headers
             bindings/swift/Sources/SCP/Internal/ScpBindings.swift
           key: bridge-artifact-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml', '.cargo/**', 'crates/**', 'bindings/swift/build-xcframework.sh') }}-${{ steps.artifact-inputs.outputs.digest }}
+      # crate-snapshot-save installs PyYAML, which the image's own Python refuses.
+      - uses: ./.github/actions/toolcache-setup
+        if: steps.artifact-cache.outputs.cache-hit != 'true'
+        with:
+          tool: python
+          version: "3.12"
       - uses: ./.github/actions/crate-snapshot
         if: steps.artifact-cache.outputs.cache-hit != 'true'
         with:

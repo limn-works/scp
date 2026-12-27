@@ -19,9 +19,19 @@ name: Crate snapshot
 # This is a separate workflow and not part of cache-warm.yml because a cache-warm.yml job
 # compiles nothing when its entry exists, and saves its entry only when the job ends.
 
+#
+# On a pull request only job `pull-request` runs. ci.yml builds the macOS bridge libraries for
+# a Rust change in the merge queue alone, so no pull request run left the queue anything to
+# start from. This job compiles them beforehand, and nothing waits for it.
+
 on:
   push:
     branches: [main]
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
 
 permissions:
   contents: read
@@ -39,6 +49,7 @@ env:
 jobs:
   snapshot:
     name: Snapshot ${{ matrix.name }}
+    if: github.event_name == 'push'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     # A newer push waits for the leg that is running, so a steady stream of merges still
@@ -176,6 +187,7 @@ jobs:
   # Apart from `snapshot` because its cache key holds RUSTFLAGS, which only a job's `env:` may set.
   python-wheel-build:
     name: Snapshot ${{ matrix.name }}
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     concurrency:
@@ -222,6 +234,7 @@ jobs:
 
   standalone-crates:
     name: Snapshot ${{ matrix.name }}
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     concurrency:
@@ -259,6 +272,7 @@ jobs:
 
   native-c-windows:
     name: Snapshot native-c-windows
+    if: github.event_name == 'push'
     runs-on: windows-latest
     timeout-minutes: 45
     concurrency:
@@ -295,6 +309,7 @@ jobs:
 
   native-c-universal2:
     name: Snapshot native-c-universal2
+    if: github.event_name == 'push'
     runs-on: macos-latest
     timeout-minutes: 45
     concurrency:
@@ -324,4 +339,63 @@ jobs:
           path: ${{ runner.temp }}/snapshot.tar.zst
           compression-level: 0
           retention-days: 14
+          if-no-files-found: error
+
+  pull-request:
+    name: Compile ${{ matrix.name }} ahead of the merge queue
+    # A fork's archive is never restored; scripts/ci-crate-snapshot.py says where that is checked.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    concurrency:
+      group: crate-snapshot-${{ matrix.name }}-${{ github.ref }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: xcframework, group: apple-uniffi-ci-bridge }
+          - { name: pyo3-module-macos, group: apple-parity-ci-bridge }
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SNAPSHOT_NAME: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/toolcache-setup
+        with:
+          tool: python
+          version: "3.12"
+      - name: Restore what main or this pull request's last run compiled
+        run: python3 scripts/ci-crate-snapshot.py restore --background --name "$SNAPSHOT_NAME" --artifacts "$(python3 scripts/ci-crate-snapshot.py locate)"
+      - name: Create virtualenv and install maturin
+        if: matrix.name == 'pyo3-module-macos'
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          pip install --require-hashes -r .github/requirements/maturin.txt
+      - uses: ./.github/actions/rust-toolchain
+      - uses: ./.github/actions/crate-snapshot-finish
+      - uses: ./.github/actions/rust-cache
+        with:
+          shared-key: ${{ matrix.group }}
+          save-if: false
+      - uses: ./.github/actions/cargo-fetch
+      - run: python3 -m pip install --quiet --require-hashes -r .github/requirements/pyyaml.txt
+      - name: Compile the leg's crates and archive ours
+        if: env.CRATE_SNAPSHOT_CURRENT != 'true'
+        run: python3 scripts/ci-crate-snapshot.py save --ours-only --name "$SNAPSHOT_NAME" --archive "$RUNNER_TEMP/snapshot.tar.zst"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: env.CRATE_SNAPSHOT_CURRENT != 'true'
+        with:
+          name: crate-snapshot-${{ matrix.name }}
+          path: ${{ runner.temp }}/snapshot.tar.zst
+          compression-level: 0
+          retention-days: 3
           if-no-files-found: error
