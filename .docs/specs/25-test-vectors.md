@@ -3363,7 +3363,7 @@ Baseline frame body: 3061 bytes, SHA-256
   0x19c8274d363f52fe69412c74ee56669870c634235d11dbfdab2f6ab8c9f6160b
 ```
 
-### Vector 153: a child context's extension
+### Vector 156: a child context's extension
 
 A child of Vector 111's context and of a second context whose identifier is `"ctx-"` ‖ lowercase hex of SHA-256(`"SCP-CONTEXT-ID-V1:"` ‖ SHA-256(`"SCP test vector second parent genesis"`)) (`05-contexts.md` §5.12.3.5 `parents` row, §5.13.3 rule 5). The child's `c` is Vector 111's `c` with this `parents` member, the two parents in the order of general rule 7, each with the one `ParentGovernanceConfig` context creation accepts (473 bytes):
 

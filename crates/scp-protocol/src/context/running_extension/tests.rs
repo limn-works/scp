@@ -31,11 +31,11 @@ use spec_25::SPEC_25;
 /// The line that introduces Vector 111's epoch-1 extension.
 const VECTOR_111_HEADER: &str = "in RFC 8785 form (1297 bytes):";
 
-/// The line that introduces Vector 153's `parents` member.
-const VECTOR_153_PARENTS_HEADER: &str = "context creation accepts (473 bytes):";
+/// The line that introduces Vector 156's `parents` member.
+const VECTOR_156_PARENTS_HEADER: &str = "context creation accepts (473 bytes):";
 
-/// The line that introduces Vector 153's child extension.
-const VECTOR_153_HEADER: &str = "In RFC 8785 form (1500 bytes):";
+/// The line that introduces Vector 156's child extension.
+const VECTOR_156_HEADER: &str = "In RFC 8785 form (1500 bytes):";
 
 /// The block spec 25 prints after the line ending in `header`, its wrapped
 /// lines joined, and the first hexadecimal value after `digest_prefix`
@@ -61,9 +61,9 @@ fn vector_111_extension() -> TestResult<(String, String)> {
     printed_block(VECTOR_111_HEADER, "SHA-256: 0x")
 }
 
-/// Vector 153's printed child extension and its SHA-256.
-fn vector_153_extension() -> TestResult<(String, String)> {
-    printed_block(VECTOR_153_HEADER, "SHA-256: 0x")
+/// Vector 156's printed child extension and its SHA-256.
+fn vector_156_extension() -> TestResult<(String, String)> {
+    printed_block(VECTOR_156_HEADER, "SHA-256: 0x")
 }
 
 fn hex32(text: &str) -> TestResult<[u8; 32]> {
@@ -838,23 +838,23 @@ fn every_context_leaf_kind_but_founding_sets_the_key_its_replacement_gives() -> 
 }
 
 // ---------------------------------------------------------------------------
-// Rule 5 and the identifier members (Vector 153, "Serialization")
+// Rule 5 and the identifier members (Vector 156, "Serialization")
 // ---------------------------------------------------------------------------
 
-/// Vector 153's child extension decodes and writes back byte for byte as
+/// Vector 156's child extension decodes and writes back byte for byte as
 /// printed (1500 bytes, the printed SHA-256), and its
 /// `parent_governance_hash` is SHA-256 of the printed `parents` member,
 /// which the shared `parent_governance_hash` computes from the two parents
 /// in either order.
 #[test]
-fn child_extension_matches_vector_153() -> TestResult {
-    let (printed, digest) = vector_153_extension()?;
+fn child_extension_matches_vector_156() -> TestResult {
+    let (printed, digest) = vector_156_extension()?;
     assert_eq!(printed.len(), 1500);
     assert_eq!(hex::encode(Sha256::digest(printed.as_bytes())), digest);
     let extension = ScpContextExtension::from_canonical_bytes(printed.as_bytes())?;
     assert_eq!(extension.to_canonical_bytes()?, printed.as_bytes());
 
-    let (parents_member, printed_hash) = printed_block(VECTOR_153_PARENTS_HEADER, "0x")?;
+    let (parents_member, printed_hash) = printed_block(VECTOR_156_PARENTS_HEADER, "0x")?;
     assert_eq!(parents_member.len(), 473);
     let member_hash: [u8; 32] = Sha256::digest(parents_member.as_bytes()).into();
     assert_eq!(hex::encode(member_hash), printed_hash);
@@ -881,7 +881,7 @@ fn child_extension_matches_vector_153() -> TestResult {
 /// twice, is refused (§5.13.3 "Serialization", rule 5).
 #[test]
 fn parent_context_ids_out_of_order_or_repeated_are_refused() -> TestResult {
-    let (printed, _) = vector_153_extension()?;
+    let (printed, _) = vector_156_extension()?;
     let first = "ctx-2dd43cdeca7275f33b63f803002cf0b690c0afc37f34c088c4ec69fdced1d9bd";
     let second = "ctx-5ae1572dc9d176482e8c88ef84579bbc2497746219cf643ba08ccd4a4d643928";
     let ids = format!("[\"{first}\",\"{second}\"]");
@@ -905,7 +905,7 @@ fn parent_context_ids_out_of_order_or_repeated_are_refused() -> TestResult {
 /// §5.16.6).
 #[test]
 fn a_context_id_not_in_its_text_form_is_refused() -> TestResult {
-    let (child, _) = vector_153_extension()?;
+    let (child, _) = vector_156_extension()?;
     let own = "ctx-4f5e593b9bcf76d87b2d81cf5335b9bcfefb3f4730cf8442961fddff89b99096";
     let parent = "ctx-5ae1572dc9d176482e8c88ef84579bbc2497746219cf643ba08ccd4a4d643928";
     for (value, member) in [(own, "context_id"), (parent, "parent_context_ids")] {
@@ -938,7 +938,7 @@ fn a_root_with_a_parent_hash_and_a_child_without_one_are_refused() -> TestResult
         )?,
         Err(ScpContextBindingError::ParentStructureInvalid { .. })
     ));
-    let (child, _) = vector_153_extension()?;
+    let (child, _) = vector_156_extension()?;
     assert!(matches!(
         decode_with(
             &child,
