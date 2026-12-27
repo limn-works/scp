@@ -413,8 +413,12 @@ def locate() -> dict[str, int]:
     `branch=main` also matches a tag named `main`, so each run's commit must be on the branch.
     """
 
+    left = None
+
     def get(path: str) -> dict:
+        nonlocal left
         with urllib.request.urlopen(api_request(path), timeout=15) as response:
+            left = response.headers.get("X-RateLimit-Remaining")
             return json.load(response)
 
     listing = get(f"/actions/workflows/crate-snapshot.yml/runs?branch=main&event=push&per_page={RUNS_SEARCHED}")
@@ -437,6 +441,8 @@ def locate() -> dict[str, int]:
         found = artifacts | found
         if run["conclusion"] == "success":
             break
+    # Every job of every run shares these, and each restore takes one.
+    print(f"{left} API requests left this hour for this repository's workflows", file=sys.stderr)
     return found
 
 
