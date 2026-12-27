@@ -536,66 +536,34 @@
 
     @Suite("node start is macOS-only")
     struct NodeStartPlatformTests {
-        /// Type-checks the SDK sources plus a file that calls
-        /// `scp.nodeStart(config:)` for `target`; returns the compiler's exit
-        /// status and its error lines.
-        private func typecheck(sdk: String, target: String) throws -> (Int32, [String]) {
-            let probeDir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("scp-node-start-probe-\(UUID().uuidString)")
-            try FileManager.default.createDirectory(at: probeDir, withIntermediateDirectories: true)
-            defer { try? FileManager.default.removeItem(at: probeDir) }
-            let probe = probeDir.appendingPathComponent("NodeStartProbe.swift")
-            try Data("""
-            extension SCP {
-                func nodeStartProbe(_ config: NodeStartConfig) async throws -> Node {
-                    try await nodeStart(config: config)
-                }
-            }
-
-            """.utf8).write(to: probe)
-
-            let sources = packageRoot.appendingPathComponent("Sources/SCP")
-            let enumerator = FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil)
-            let files = (enumerator?.allObjects as? [URL] ?? [])
-                .filter { $0.pathExtension == "swift" }
-                .map(\.path)
-            #expect(files.count > 10, "the SDK sources were not found at \(sources.path)")
-
-            // Without `-whole-module-optimization`, swiftc starts one compiler process per
-            // source file, and each process parses every other file again.
+        /// Runs `check-node-start-platform.sh`, which type-checks the SDK sources and a
+        /// call of `scp.nodeStart(config:)`; returns its exit status and output.
+        private func check(platform: String) throws -> (Int32, String) {
             let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+            process.executableURL = URL(fileURLWithPath: "/bin/bash")
             process.arguments = [
-                "--sdk", sdk, "swiftc", "-typecheck", "-whole-module-optimization",
-                "-target", target, "-swift-version", "5", "-module-name", "SCP", "-I", packageRoot.appendingPathComponent("Headers").path
-            ] + files + [probe.path]
+                packageRoot.appendingPathComponent("check-node-start-platform.sh").path, platform
+            ]
             let output = Pipe()
             process.standardOutput = output
             process.standardError = output
             try process.run()
             let bytes = output.fileHandleForReading.readDataToEndOfFile()
-            let text = try #require(String(bytes: bytes, encoding: .utf8), "swiftc wrote output that is not UTF-8")
             process.waitUntilExit()
-            let errors = text.split(separator: "\n").map(String.init).filter { $0.contains(": error: ") }
-            return (process.terminationStatus, errors)
+            return (process.terminationStatus, String(bytes: bytes, encoding: .utf8) ?? "output is not UTF-8")
         }
 
-        /// On macOS the probe type-checks, so the probe and the compiler
-        /// invocation are sound.
+        /// The SDK and the call type-check for macOS.
         @Test func macOSBuildHasNodeStart() throws {
-            let (status, errors) = try typecheck(sdk: "macosx", target: "arm64-apple-macos14.0")
-            #expect(errors.isEmpty)
-            #expect(status == 0)
+            let (status, output) = try check(platform: "macos")
+            #expect(status == 0, "\(output)")
         }
 
-        /// On iOS the rest of the SDK type-checks and the probe's one error is
-        /// that `nodeStart` does not exist.
+        /// The SDK type-checks for iOS, and the call's one error is that `nodeStart`
+        /// does not exist.
         @Test func iOSBuildHasNoNodeStart() throws {
-            let (status, errors) = try typecheck(sdk: "iphoneos", target: "arm64-apple-ios17.0")
-            #expect(status != 0)
-            #expect(errors.count == 1, "\(errors)")
-            #expect(errors.first?.contains("NodeStartProbe.swift") == true, "\(errors)")
-            #expect(errors.first?.contains("cannot find 'nodeStart' in scope") == true, "\(errors)")
+            let (status, output) = try check(platform: "ios")
+            #expect(status == 0, "\(output)")
         }
     }
 #endif

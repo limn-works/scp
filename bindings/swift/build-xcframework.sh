@@ -225,6 +225,10 @@ if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
     BINDGEN_PROFILE_FLAGS="--profile $CARGO_PROFILE --target $TARGET_MACOS_ARM"
 fi
 
+#
+# `--no-format`: without it uniffi-bindgen runs `xcrun swift-format <file>`, which prints
+# the formatted source to a pipe nothing reads and leaves the file as it was. That took
+# 7 s for the 24,000 generated lines.
 # shellcheck disable=SC2086
 cargo run \
     $BINDGEN_PROFILE_FLAGS \
@@ -234,6 +238,7 @@ cargo run \
     -- generate \
     --library "$HOST_DYLIB" \
     --language swift \
+    --no-format \
     --out-dir "$UNIFFI_OUT_DIR"
 
 # UniFFI generates files named after the crate: scp_ffi_uniffi.swift,
@@ -312,12 +317,45 @@ done
 # ---------------------------------------------------------------------------
 
 if [ "$DEV_MODE" = true ]; then
-    # Dev mode: single-slice XCFramework with just macOS arm64
+    # Dev mode: single-slice XCFramework with just macOS arm64, laid out here byte for
+    # byte as `xcodebuild -create-xcframework -library ... -headers ...` lays it out,
+    # which takes 5 s to start. The full build below runs xcodebuild itself.
     log "Creating dev XCFramework (macOS arm64 only)"
-    xcodebuild -create-xcframework \
-        -library "$TARGET_DIR/$TARGET_MACOS_ARM/$PROFILE_DIR/$FFI_LIB_NAME" \
-        -headers "$HEADER_DIR" \
-        -output "$XCFRAMEWORK_OUTPUT"
+    DEV_SLICE="$XCFRAMEWORK_OUTPUT/macos-arm64"
+    mkdir -p "$DEV_SLICE"
+    cp "$TARGET_DIR/$TARGET_MACOS_ARM/$PROFILE_DIR/$FFI_LIB_NAME" "$DEV_SLICE/$FFI_LIB_NAME"
+    cp -R "$HEADER_DIR" "$DEV_SLICE/Headers"
+    cat > "$XCFRAMEWORK_OUTPUT/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AvailableLibraries</key>
+	<array>
+		<dict>
+			<key>BinaryPath</key>
+			<string>$FFI_LIB_NAME</string>
+			<key>HeadersPath</key>
+			<string>Headers</string>
+			<key>LibraryIdentifier</key>
+			<string>macos-arm64</string>
+			<key>LibraryPath</key>
+			<string>$FFI_LIB_NAME</string>
+			<key>SupportedArchitectures</key>
+			<array>
+				<string>arm64</string>
+			</array>
+			<key>SupportedPlatform</key>
+			<string>macos</string>
+		</dict>
+	</array>
+	<key>CFBundlePackageType</key>
+	<string>XFWK</string>
+	<key>XCFrameworkFormatVersion</key>
+	<string>1.0</string>
+</dict>
+</plist>
+PLIST
 else
     # Full build: create fat libraries, then three-slice XCFramework
 

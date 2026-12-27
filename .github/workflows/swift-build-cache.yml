@@ -1,0 +1,100 @@
+name: Swift build cache
+
+# Compiles the two Swift packages ci.yml's macOS jobs build, and saves what the compiler
+# wrote, so that those jobs compile the sources that differ and no others. Compiling
+# bindings/swift with its tests from nothing took 81 to 96 s in every run; restoring this
+# entry and building took 13 s, and an edited source compiled again (run 52188164617).
+#
+# It compiles against the newest XCFramework job xcframework of ci.yml saved on `main`,
+# which can be one push old. When this commit changes the bindings, a run that restores
+# this entry compiles what the new bindings change.
+#
+# The entry leaves out the bridge library and everything linked against it, so a job that
+# restores it links its own.
+#
+# It runs daily as well, because an entry another Xcode wrote serves nothing: SwiftPM
+# compares the compiler's version and compiles everything when it differs.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "bindings/swift/**"
+      - "bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/**"
+      - "crates/scp-ffi/uniffi/**"
+      - "crates/scp-ffi/common/**"
+      - "scripts/ci-date-by-content.py"
+      - ".github/workflows/swift-build-cache.yml"
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: swift-build-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SCP_SWIFT_OMIT_DOCC_PLUGIN: "1"
+
+jobs:
+  build:
+    name: Compile ${{ matrix.name }}
+    runs-on: macos-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: package
+            directory: bindings/swift
+            build: swift build --build-tests
+          - name: parity-runner
+            directory: bindings/python/tests/bridge_parity/helpers/swift_bridge_runner
+            build: swift build
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Read the runner image's version
+        id: image
+        run: echo "version=${ImageVersion:?ImageVersion is unset}" >> "$GITHUB_OUTPUT"
+      # No entry has the key `none`, so this restores the newest.
+      - name: Restore the XCFramework of the last run on main
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            bindings/swift/ScpFFI.xcframework
+            bindings/swift/Headers
+            bindings/swift/Sources/SCP/Internal/ScpBindings.swift
+          key: bridge-artifact-v1-xcframework-${{ runner.os }}-${{ runner.arch }}-none
+          restore-keys: bridge-artifact-v1-xcframework-${{ runner.os }}-${{ runner.arch }}-
+      - name: Date the Swift sources by content
+        run: python3 scripts/ci-date-by-content.py bindings/swift/Sources bindings/swift/Tests bindings/swift/Package.swift bindings/python/tests/bridge_parity/helpers/swift_bridge_runner
+      # The Swift sources and the runner image, whose Xcode compiles them, decide what the
+      # entry holds. The bindings restored above are one of the sources.
+      - name: Look for an entry of the same sources and image
+        id: entry
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ matrix.directory }}/.build
+          key: swift-build-v1-${{ matrix.name }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.version }}-${{ hashFiles('bindings/swift/Sources/**', 'bindings/swift/Tests/**', 'bindings/swift/Package.swift', 'bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/**', 'scripts/ci-date-by-content.py') }}
+          lookup-only: true
+      - name: Compile the package
+        if: steps.entry.outputs.cache-hit != 'true'
+        working-directory: ${{ matrix.directory }}
+        run: ${{ matrix.build }}
+      # A reader copies its own run's library and links against it.
+      - name: Drop the bridge library and what links it
+        if: steps.entry.outputs.cache-hit != 'true'
+        working-directory: ${{ matrix.directory }}
+        run: |
+          find .build -name '*.xctest' -prune -exec rm -rf {} +
+          find .build -type f \( -name 'libscp_ffi_uniffi.a' -o -name swift-bridge-runner \) -delete
+          du -sh .build
+      - name: Save what the compiler wrote
+        if: steps.entry.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ matrix.directory }}/.build
+          key: ${{ steps.entry.outputs.cache-primary-key }}
