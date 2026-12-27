@@ -339,6 +339,7 @@ fn genesis() -> TestResult<GenesisGovernance> {
         memory_scope: MemoryScope::Ephemeral,
         ttl_deadline: None,
         outlet_policy: OutletRegistrationPolicy::try_new(Vec::new())?,
+        node_list: None,
         mode: ContextMode::Encrypted,
     })
 }

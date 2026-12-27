@@ -374,7 +374,7 @@ Sent as plaintext, because the member cannot encrypt at the current epoch; how i
 
 ### 23.16.8 Signed Context Export — deleted 2026-12-19
 
-**This section is gone and this heading records why.** A member's SDK exports and imports no context state (`05-contexts.md` §5.16.7, "What it keeps"; ADR-071, "What not to build"). A running context moves by the HPKE Auth move export of `05-contexts.md` §5.16.2, "Move", whose plaintext the AEAD covers and whose entries carry threshold record signatures, so no snapshot signature remains. `SCP-CTX-2093` and `SCP-CTX-2094` are retired, and `SCP-CONTEXT-EXPORT-V3:` and `SCP-EXPORT-ENTRY:` are never reassigned.
+**This section is gone and this heading records why.** A member's SDK exports and imports no context state (`05-contexts.md` §5.16.7, "What it keeps"; ADR-071, "What not to build"). A running context moves by the signed HPKE move export of `05-contexts.md` §5.16.2, "Move", whose plaintext the AEAD covers and whose entries carry threshold record signatures, so no snapshot signature remains. `SCP-CTX-2093` and `SCP-CTX-2094` are retired, and `SCP-CONTEXT-EXPORT-V3:` and `SCP-EXPORT-ENTRY:` are never reassigned.
 
 ## 23.17 Snapshot Sequence-Floor Invariants
 

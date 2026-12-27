@@ -145,7 +145,7 @@ const STRUCTURAL_FIELDS: [&str; 17] = [
 pub(crate) fn vector_111_baseline() -> TestResult<BaselineBody> {
     let frame = ReceivedBaselineFrame::decode(
         vector_101_genesis_hash()?,
-        &spec_bytes("baseline frame, position 2 (3044 bytes):")?,
+        &spec_bytes("baseline frame, position 2 (3061 bytes):")?,
     )?;
     Ok(frame.body().clone())
 }

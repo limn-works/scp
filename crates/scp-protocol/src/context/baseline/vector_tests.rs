@@ -15,7 +15,7 @@ use crate::test_kel::TestResult;
 use spec_25::section;
 
 /// The header of the frame Vector 122 prints.
-const FRAME: &str = "baseline frame, position 2 (3044 bytes):";
+const FRAME: &str = "baseline frame, position 2 (3061 bytes):";
 
 /// The nine field names in §5.16.6 order, as Vector 122's headers spell them.
 const NAMES: [&str; 9] = [
@@ -98,7 +98,7 @@ fn read_frame() -> TestResult<(Vec<u8>, ReceivedBaselineFrame)> {
     Ok((bytes, frame))
 }
 
-/// The frame is 3,044 bytes with the SHA-256 Vector 111 prints, and reads
+/// The frame is 3,061 bytes with the SHA-256 Vector 111 prints, and reads
 /// back as itself; its `baseline_digest` is Vector 111's, its `p_add` 2 and
 /// its `entry_digest` the fixture "founding entry digest 2".
 ///
@@ -106,11 +106,11 @@ fn read_frame() -> TestResult<(Vec<u8>, ReceivedBaselineFrame)> {
 #[test]
 fn baseline_frame_matches_vector_111() -> TestResult {
     let (bytes, frame) = read_frame()?;
-    assert_eq!(bytes.len(), 3044);
+    assert_eq!(bytes.len(), 3061);
     let sha: [u8; 32] = Sha256::digest(&bytes).into();
     assert_eq!(
         sha,
-        spec_digest("Baseline frame body: 3044 bytes, SHA-256")?
+        spec_digest("Baseline frame body: 3061 bytes, SHA-256")?
     );
     assert_eq!(frame.encode(), bytes);
     assert_eq!(frame.baseline_digest(), spec_digest("baseline_digest:")?);

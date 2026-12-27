@@ -1035,7 +1035,7 @@ fn head_reattest_digest_matches_vector_123() -> TestResult {
     .entry_digest();
     assert_eq!(
         hex::encode(entry_digest_3),
-        "dea04bda9724ec48de8d3f66baf27c34cd06293d9bb535dd48b6d631aa37302d"
+        "15dd97cdec1f34f11cd71310384061df4087a92f5e6659ce05751869813a3511"
     );
     let bytes = spec_bytes("head_reattestation (300 bytes):")?;
     let reattestation = HeadReattestation::decode(&bytes)?;
@@ -1047,12 +1047,12 @@ fn head_reattest_digest_matches_vector_123() -> TestResult {
         (
             member,
             SECONDARY_SCALAR,
-            "05a5f5b30a2348308dfd7383d32594e7c239b0a249e6c2733bc54bc331a2c3c8",
+            "3df75aa644ca999231f7e12851ef309ee56a57740de5529c6f7b5f4364c000a0",
         ),
         (
             admin,
             REFERENCE_SCALAR,
-            "8941c903af191c604729a4370880085b44461a8678ead311e6f7003398929b5c",
+            "538899e00e6a51109ed0c0d548dfe4e950160fad0478b9b61042575752fc7865",
         ),
     ];
     assert_eq!(reattestation.sigs().len(), 2);

@@ -1,7 +1,8 @@
 name: Restore the workspace crates main already compiled
 description: >-
   Unpacks the library units crate-snapshot.yml built from `main` with this leg's own cargo
-  commands, and dates the checkout's files so that cargo rebuilds each crate this change
+  commands, or those the pull request's own last run of this leg uploaded when fewer crates
+  changed since, and dates the checkout's files so that cargo rebuilds each crate this change
   touches and each crate above it. scripts/ci-crate-snapshot.py states what a snapshot
   holds and why a stale unit cannot survive. When nothing can be restored the job compiles
   every crate, as it does with no snapshot. A leg whose archive is complete restores in the

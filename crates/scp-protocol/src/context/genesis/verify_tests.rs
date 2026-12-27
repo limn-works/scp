@@ -736,13 +736,13 @@ fn verified_genesis_derives_its_ids_from_its_genesis_hash() -> TestResult {
     assert_eq!(verified.context_id(), context_id(&hash));
     assert_eq!(
         verified.context_id(),
-        "ctx-c805894a511de060e229093603c2c2eacab10faf6be6c877d606b0a61e0b1252"
+        "ctx-2dd43cdeca7275f33b63f803002cf0b690c0afc37f34c088c4ec69fdced1d9bd"
     );
     assert_ne!(verified.context_id(), context_id(&rest));
     assert_eq!(verified.mls_group_id(), mls_group_id(&hash, &key));
     assert_eq!(
         hex::encode(verified.mls_group_id()),
-        "a66f23318d38b2cc12a20a25bea0845ca7620695c3eb6c6254dfb7f74a7be199"
+        "e8956c44dc29827edd260f9db2661d0b3cd5a4358dc867b7810a4b383b5a61a3"
     );
     assert_ne!(verified.mls_group_id(), mls_group_id(&rest, &key));
     Ok(())
@@ -776,7 +776,7 @@ const VECTOR_101_SET_DIGEST: &str =
 
 /// Vector 111's `rest_digest_0`.
 const VECTOR_111_REST_DIGEST_0: &str =
-    "f22f6d000869a2f32769ac0557d0d77d6945676a2e9a4c1235018181edde6578";
+    "28f98dc94b84ba2db74befb9aafbb4bf70f2068cfe60cfecb84a41c665670aa9";
 
 fn hex32(text: &str) -> TestResult<[u8; 32]> {
     Ok(hex::decode(text)?.try_into().map_err(|_| "not 32 bytes")?)
@@ -877,13 +877,13 @@ fn vector_111_genesis_term_derives_from_the_verified_record() -> TestResult {
     );
     assert_eq!(
         hex::encode(held.term()),
-        "6a99dd40f8997de3870706538dccd71ff895d2534a09fffa9cdb4ddb78d4edf1"
+        "c2565810987fa2731794e9a9f001f1ee0f62a9c668dabab1cb610f7c5225cd16"
     );
     let header = vector_111_header()?;
     let digest = header.digest(&OutletContext::Genesis(held));
     assert_eq!(
         hex::encode(digest),
-        "f619c5139bb9086f6b2a5f0c4dc8694a3b27fc5671ecf7a4bc3f0122928dfda6"
+        "5a6427abd31c9a92beb837c37e58dc6391ffcbc684a3823930a751295d71d9e3"
     );
     verify_prehash_strict(
         &scalar_key(REFERENCE_SCALAR)?.public_key(),
