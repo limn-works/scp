@@ -14,7 +14,7 @@ import XCTest
 ///   - the public type surface (SagaResult faithful pass-through incl. nil;
 ///     the three typed ScpError.Saga* cases carrying their fields), and
 ///   - the wrapper-layer guards that mirror the sibling
-///     `invokeOutletCrossContext` (source-active + UTF-8 input), and
+///     `ctx.outlets.invokeCrossContext` (source-active + UTF-8 input), and
 ///   - end-to-end argument forwarding through the real UniFFI bridge.
 ///
 /// The suite links the Rust binary built with `testing`, so
@@ -162,7 +162,7 @@ final class OutletSagaTests: XCTestCase {
         XCTAssertEqual(contendedContext, "ctx-shared-42")
     }
 
-    // MARK: - Wrapper guards (mirror the sibling invokeOutletCrossContext)
+    // MARK: - Wrapper guards (mirror the sibling ctx.outlets.invokeCrossContext)
 
     /// A non-active source context is rejected before any bridge call with
     /// `ScpError.Context` `SCP-CTX-2001`.
@@ -238,7 +238,7 @@ final class OutletSagaTests: XCTestCase {
         let identity = try await createInMemoryIdentity(scp)
         let source = try await makeContext(identity: identity)
         let target = try await makeContext(identity: identity)
-        // `registerOutlet` throws `SCP-OUTLET-6036` until SCP-342 builds the
+        // `outlets.register` throws `SCP-OUTLET-6036` until SCP-342 builds the
         // outlet Commit, so the saga names an outlet the target never
         // installed; the bridge still answers with a typed error.
         let outletId = "outlet-weather"
@@ -277,8 +277,8 @@ final class OutletSagaTests: XCTestCase {
         let identity = try await createInMemoryIdentity(scp)
         let context = try await makeContext(identity: identity)
         do {
-            _ = try await context.registerOutlet(
-                OutletDefinition(
+            _ = try await context.outlets.register(
+                definition: OutletDefinition(
                     name: "summarizer",
                     description: "Summarizes recent messages",
                     kind: .query,
@@ -297,7 +297,7 @@ final class OutletSagaTests: XCTestCase {
                     ]
                 )
             )
-            XCTFail("registerOutlet must throw SCP-OUTLET-6036 until SCP-342")
+            XCTFail("outlets.register must throw SCP-OUTLET-6036 until SCP-342")
         } catch let ScpError.Outlet(_, code) {
             XCTAssertEqual(code, "SCP-OUTLET-6036")
         }

@@ -2997,6 +2997,52 @@ impl Scp {
         })
     }
 
+    /// The JS entry point of [`Self::run_outlet_list`].
+    #[napi(js_name = "outletList")]
+    pub fn outlet_list<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Vec<String>>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.run_outlet_list(&handle).await
+        })
+    }
+
+    /// The JS entry point of [`Self::run_outlet_get`].
+    #[napi(js_name = "outletGet")]
+    pub fn outlet_get<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+        outlet_id: String,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, String>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.run_outlet_get(&handle, outlet_id).await
+        })
+    }
+
+    /// The JS entry point of [`Self::run_outlet_interface_list`].
+    #[napi(js_name = "outletInterfaceList")]
+    pub fn outlet_interface_list<'env>(
+        &self,
+        env: &'env napi::Env,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'env, Vec<String>>> {
+        let this = self.clone();
+        let handle = handle.clone();
+        env.spawn_future(async move {
+            crate::napi_check_handle!(&this.inner.core, &handle);
+            this.run_outlet_interface_list(&handle).await
+        })
+    }
+
     /// The JS entry point of [`Self::run_outlet_interface_revoke`].
     #[napi(js_name = "outletInterfaceRevoke")]
     pub fn outlet_interface_revoke<'env>(
@@ -5903,6 +5949,32 @@ impl Scp {
         interface_id_hex: String,
     ) -> napi::Result<String> {
         crate::outlets::outlet_interface_revoke_on(&self.inner, handle, interface_id_hex)
+    }
+
+    /// The outlets `handle`'s context holds, each as its registration terms
+    /// JSON. See [`crate::outlets::outlet_list_on`].
+    pub async fn run_outlet_list(&self, handle: &NapiContextHandle) -> napi::Result<Vec<String>> {
+        crate::outlets::outlet_list_on(&self.inner, handle).await
+    }
+
+    /// The registration terms JSON of one outlet `handle`'s context holds.
+    /// See [`crate::outlets::outlet_get_on`].
+    pub async fn run_outlet_get(
+        &self,
+        handle: &NapiContextHandle,
+        outlet_id: String,
+    ) -> napi::Result<String> {
+        crate::outlets::outlet_get_on(&self.inner, handle, outlet_id).await
+    }
+
+    /// The cross-context outlet interfaces `handle`'s context holds, each as
+    /// its `OutletInterface` JSON. See
+    /// [`crate::outlets::outlet_interface_list_on`].
+    pub async fn run_outlet_interface_list(
+        &self,
+        handle: &NapiContextHandle,
+    ) -> napi::Result<Vec<String>> {
+        crate::outlets::outlet_interface_list_on(&self.inner, handle).await
     }
 
     /// Per-instance equivalent of the free-function `ucan_validate`.

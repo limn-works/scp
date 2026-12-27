@@ -1317,6 +1317,12 @@ public extension SCP {
         try await inner.tombstoneMigratedContext(handle: handle)
     }
 
+    /// Forwards to ``Scp/outletGet`` on ``inner``: the registration terms
+    /// JSON of one outlet the context holds, or `SCP-OUTLET-6002`.
+    func outletGet(handle: ContextHandle, outletId: String) async throws -> String {
+        try await inner.outletGet(handle: handle, outletId: outletId)
+    }
+
     /// Forwards to ``Scp/outletInterfaceAccept`` on ``inner``.
     func outletInterfaceAccept(handle: ContextHandle, interfaceJson: String) async throws -> String {
         try await inner.outletInterfaceAccept(handle: handle, interfaceJson: interfaceJson)
@@ -1325,6 +1331,12 @@ public extension SCP {
     /// Forwards to ``Scp/outletInterfaceExpose`` on ``inner``.
     func outletInterfaceExpose(handle: ContextHandle, outletId: String, targetContextId: String, rateLimitJson: String?) async throws -> String {
         try await inner.outletInterfaceExpose(handle: handle, outletId: outletId, targetContextId: targetContextId, rateLimitJson: rateLimitJson)
+    }
+
+    /// Forwards to ``Scp/outletInterfaceList`` on ``inner``: one
+    /// `OutletInterface` JSON per interface the context holds.
+    func outletInterfaceList(handle: ContextHandle) async throws -> [String] {
+        try await inner.outletInterfaceList(handle: handle)
     }
 
     /// Forwards to ``Scp/outletInterfaceRevoke`` on ``inner``.
@@ -1400,6 +1412,12 @@ public extension SCP {
     /// Seals a witness-absent durable prefix and resolves the saga `Committed`.
     func outletStreamingSagaRecoverTruncatedClose(sagaId: String, callerDid: String) async throws {
         try await inner.outletStreamingSagaRecoverTruncatedClose(sagaId: sagaId, callerDid: callerDid)
+    }
+
+    /// Forwards to ``Scp/outletList`` on ``inner``: one registration terms
+    /// JSON per outlet the context holds.
+    func outletList(handle: ContextHandle) async throws -> [String] {
+        try await inner.outletList(handle: handle)
     }
 
     /// Forwards to ``Scp/outletRegister`` on ``inner``, which throws

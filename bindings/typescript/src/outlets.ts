@@ -1,23 +1,19 @@
 /**
  * Outlets module for the SCP TypeScript SDK.
  *
- * Provides {@link defineOutletDefinition} — a pure helper that builds
- * validated {@link OutletDefinition} objects for registration via
- * `Context.registerOutlet()`.
- *
- * The cross-context and stateful-session entry points
- * (`outletInvokeCrossContext`, `outletSessionCreate`,
- * `outletSessionInvoke`, `outletSessionClose`) moved onto the {@link SCP}
- * class in Phase 4 PR 4 (#1549, ADR-048) as
- * `scp.outletInvokeCrossContext(...)`, `scp.outletSessionCreate(...)`,
- * `scp.outletSessionInvoke(...)`, `scp.outletSessionClose(...)`. The
- * free-function shims that predated ADR-048 were deleted in the same
- * commit.
+ * Provides {@link defineOutletDefinition}, a pure helper that builds a
+ * validated {@link OutletDefinition}, and {@link OutletNamespace}, the
+ * `ctx.outlets` namespace whose verbs register, invoke, update, get, list,
+ * verify and deregister an outlet, invoke one across contexts, and reach
+ * `ctx.outlets.sessions` ({@link SessionsNamespace}) and `ctx.outlets.offers`
+ * ({@link OffersNamespace}). Each verb forwards to the matching `SCP.outlet*`
+ * method, which forwards 1:1 to the native addon.
  *
  * See ADR-010 (Outlet Registry), ADR-022 in `.docs/adrs/phase-4.md`, and
  * spec sections 6.2 / 6.2.1 for cross-context invocation and stateful sessions.
  */
 
+import type { Context } from "./context";
 import {
   InvalidGrant,
   mapBridgeError,
@@ -28,12 +24,14 @@ import {
   StreamGap,
   ValidationError,
 } from "./errors";
+import type { SCP } from "./scp";
 import type {
   OutletCost,
   OutletDefinition,
   OutletKind,
   OutletMessageTemplate,
   OutletReadArea,
+  OutletVerificationResult,
   TestVector,
 } from "./types";
 
@@ -45,7 +43,7 @@ import type {
  * Creates a validated `OutletDefinition` object.
  *
  * Validates required fields and returns an immutable outlet definition suitable
- * for registration via `Context.registerOutlet()`.
+ * for registration via `ctx.outlets.register()`.
  *
  * @param params - Outlet definition parameters.
  * @returns A validated `OutletDefinition`.
@@ -355,7 +353,7 @@ export class OutletStreamChunk {
 
 /**
  * The immutable `outletStreamOpen` argument set, captured at
- * {@link Outlets.invoke} and replayed on the (lazy) first open.
+ * {@link OutletNamespace.invoke} and replayed on the (lazy) first open.
  *
  * @internal
  */
@@ -443,7 +441,7 @@ export class InvocationHandle implements PromiseLike<Aggregate>, AsyncIterable<O
    */
   #expectedSequence = 0;
 
-  /** @internal Construct via {@link Outlets.invoke}, never directly. */
+  /** @internal Construct via {@link OutletNamespace.invoke}, never directly. */
   constructor(native: OutletStreamNative, params: StreamOpenParams) {
     this.#native = native;
     this.#params = params;
@@ -686,7 +684,7 @@ export class InvocationHandle implements PromiseLike<Aggregate>, AsyncIterable<O
 }
 
 /**
- * Options for {@link Outlets.invoke}. Every field beyond the outlet id and
+ * Options for {@link OutletNamespace.invoke}. Every field beyond the outlet id and
  * input is a named, optional member of a single flat config object (agent-first
  * API: no positional soup, no builder).
  */
@@ -712,24 +710,325 @@ export interface InvokeOptions {
   readonly estimatedChunkCount?: number;
 }
 
+// ---------------------------------------------------------------------------
+// The outlet namespace (SCP-OUT-006, SCP-OUT-017)
+// ---------------------------------------------------------------------------
+
 /**
- * The `ctx.outlets` accessor — the home of the single `invoke` verb.
- *
- * Bound to one {@link import("./context").Context}: it carries the context's
- * raw bridge handle and the caller DID that context is scoped to, and
- * dispatches to the context's owning NAPI bridge. Obtain it via
- * `ctx.outlets`, never construct it directly.
+ * An outlet session identifier (spec 06 §6.2.1: "an opaque session
+ * identifier"). A branded `string`, so the compiler refuses a raw string, or
+ * an outlet id, where a session id belongs. The SDK checks no format.
  */
-export class Outlets {
+export type SessionId = string & { readonly __brand: "SessionId" };
+
+/** Wraps a raw session id string as a {@link SessionId}, with no format check. */
+export function sessionId(raw: string): SessionId {
+  return raw as SessionId;
+}
+
+/**
+ * An outlet the context holds, decoded from the bridge's
+ * `OutletRegistrationTerms` JSON (spec 05 §5.4.1).
+ */
+export interface RegisteredOutlet {
+  /** The outlet's id within the context. */
+  readonly outletId: string;
+  /** Query or Action (spec 05 §5.4.2). */
+  readonly kind: OutletKind;
+  /** Human-readable name. */
+  readonly name: string;
+  /** Operator-authored description. */
+  readonly description: string;
+  /** The identity accountable for the outlet. */
+  readonly operatorDid: string;
+  /** Unix seconds of registration, operator-declared. */
+  readonly registeredAt: number;
+  /** The whole decoded terms object, so no term is dropped. */
+  readonly terms: Readonly<Record<string, unknown>>;
+}
+
+/** Builds the error a malformed terms object from the bridge raises. */
+function malformedTerms(detail: string): OutletError {
+  return new OutletError(
+    `malformed outlet registration terms from bridge: ${detail}`,
+    "SCP-OUTLET-6100",
+  );
+}
+
+/** Reads a string field of `terms`, refusing a missing or mistyped one. */
+function termsString(terms: Record<string, unknown>, field: string): string {
+  const value = terms[field];
+  if (typeof value !== "string") {
+    throw malformedTerms(`'${field}' must be a string`);
+  }
+  return value;
+}
+
+/**
+ * Parses one `OutletRegistrationTerms` JSON object into a
+ * {@link RegisteredOutlet}. Throws {@link OutletError} (`SCP-OUTLET-6100`)
+ * when the text is not JSON, is not an object, or lacks or mistypes a field.
+ *
+ * @internal Exported for tests.
+ */
+export function _parseRegisteredOutlet(json: string): RegisteredOutlet {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch (cause) {
+    throw malformedTerms((cause as Error)?.message ?? String(cause));
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw malformedTerms("expected an object");
+  }
+  const terms = parsed as Record<string, unknown>;
+  const kind = terms.kind;
+  if (kind !== "Query" && kind !== "Action") {
+    throw malformedTerms('\'kind\' must be "Query" or "Action"');
+  }
+  const registeredAt = terms.registered_at;
+  if (typeof registeredAt !== "number" || !Number.isInteger(registeredAt) || registeredAt < 0) {
+    throw malformedTerms("'registered_at' must be a non-negative integer");
+  }
+  return {
+    outletId: termsString(terms, "outlet_id"),
+    kind,
+    name: termsString(terms, "name"),
+    description: termsString(terms, "description"),
+    operatorDid: termsString(terms, "operator_did"),
+    registeredAt,
+    terms,
+  };
+}
+
+/**
+ * Options for {@link OutletNamespace.invokeCrossContext}: one flat named-field
+ * object (ADR-052, `.docs/standards/construction.md`), so a target and an
+ * outlet id cannot swap positions silently. The source context is the
+ * namespace's own context, and the invoker is the identity it is bound to.
+ */
+export interface InvokeCrossContextOptions {
+  /** The context that hosts the outlet. */
+  readonly target: Context;
+  /** The outlet's id in the target context. */
+  readonly outletId: string;
+  /** JSON-compatible outlet input. */
+  readonly input: Readonly<Record<string, unknown>>;
+  /** The invocation UCAN. */
+  readonly ucanToken: string;
+  /** The caller-asserted inbound provenance depth, an integer in `0..255`. */
+  readonly chainDepth: number;
+  /** UCAN delegation-chain proof tokens. */
+  readonly proofTokens?: readonly string[];
+}
+
+/**
+ * Stateful outlet sessions (spec 06 §6.2.1), reached as
+ * `ctx.outlets.sessions`. `ctx.outlets.sessions.invoke` routes a call through
+ * a session `open` returned; `ctx.outlets.invoke` opens a stream with no
+ * session.
+ */
+export class SessionsNamespace {
+  readonly #scp: SCP;
+  readonly #context: Context;
+
+  /** @internal Obtain via `ctx.outlets.sessions`, never directly. */
+  constructor(scp: SCP, context: Context) {
+    this.#scp = scp;
+    this.#context = context;
+  }
+
+  /** Opens a session on `outletId` for `sourceContextId` (bridge `outlet_session_create`). */
+  async open(outletId: string, sourceContextId: string, ttlSeconds?: number): Promise<SessionId> {
+    return sessionId(
+      await this.#scp.outletSessionCreate(this.#context, outletId, sourceContextId, ttlSeconds),
+    );
+  }
+
+  /**
+   * Invokes the session's outlet as the identity this context is bound to
+   * (bridge `outlet_session_invoke`), returning the bridge's result JSON.
+   */
+  async invoke(
+    sessionId: SessionId,
+    input: Readonly<Record<string, unknown>>,
+    ucanToken: string,
+    proofTokens?: readonly string[],
+  ): Promise<string> {
+    return await this.#scp.outletSessionInvoke(
+      this.#context,
+      sessionId,
+      JSON.stringify(input),
+      this.#context.identityDid,
+      ucanToken,
+      proofTokens,
+    );
+  }
+
+  /** Closes the session (bridge `outlet_session_close`). */
+  async close(sessionId: SessionId): Promise<void> {
+    await this.#scp.outletSessionClose(this.#context, sessionId);
+  }
+}
+
+/**
+ * The bidirectional consent protocol for cross-context interfaces (spec 06
+ * §6.2.0.1), reached as `ctx.outlets.offers`.
+ */
+export class OffersNamespace {
+  readonly #scp: SCP;
+  readonly #context: Context;
+
+  /** @internal Obtain via `ctx.outlets.offers`, never directly. */
+  constructor(scp: SCP, context: Context) {
+    this.#scp = scp;
+    this.#context = context;
+  }
+
+  /**
+   * Offers `outletId` to `targetContextId` (bridge `outlet_interface_expose`),
+   * returning the offer JSON the target accepts.
+   */
+  async propose(
+    outletId: string,
+    targetContextId: string,
+    rateLimitJson?: string,
+  ): Promise<string> {
+    return await this.#scp.outletInterfaceExpose(
+      this.#context,
+      outletId,
+      targetContextId,
+      rateLimitJson,
+    );
+  }
+
+  /** Accepts an offer (bridge `outlet_interface_accept`), returning the interface JSON. */
+  async accept(offerJson: string): Promise<string> {
+    return await this.#scp.outletInterfaceAccept(this.#context, offerJson);
+  }
+
+  /** Revokes an established interface (bridge `outlet_interface_revoke`). */
+  async revoke(interfaceIdHex: string): Promise<string> {
+    return await this.#scp.outletInterfaceRevoke(this.#context, interfaceIdHex);
+  }
+
+  /**
+   * Lists the context's established interfaces (bridge
+   * `outlet_interface_list`), one `OutletInterface` JSON object each.
+   */
+  async list(): Promise<readonly string[]> {
+    return await this.#scp.outletInterfaceList(this.#context);
+  }
+}
+
+/**
+ * The `ctx.outlets` namespace: register, invoke, update, get, list, verify
+ * and deregister an outlet, invoke one across contexts, and reach the
+ * {@link SessionsNamespace} and {@link OffersNamespace}.
+ *
+ * Bound to one {@link Context}: every verb acts on that context, and a verb
+ * that needs the invoker uses the identity the context is bound to. Obtain it
+ * via `ctx.outlets`, never construct it directly.
+ */
+export class OutletNamespace {
   readonly #native: OutletStreamNative;
-  readonly #contextHandle: unknown;
-  readonly #defaultCallerDid: string;
+  readonly #scp: SCP;
+  readonly #context: Context;
+
+  /** Stateful outlet sessions (spec 06 §6.2.1). */
+  readonly sessions: SessionsNamespace;
+
+  /** Cross-context interface offers (spec 06 §6.2.0.1). */
+  readonly offers: OffersNamespace;
 
   /** @internal Obtain via `ctx.outlets`, never directly. */
-  constructor(native: OutletStreamNative, contextHandle: unknown, defaultCallerDid: string) {
+  constructor(native: OutletStreamNative, scp: SCP, context: Context) {
     this.#native = native;
-    this.#contextHandle = contextHandle;
-    this.#defaultCallerDid = defaultCallerDid;
+    this.#scp = scp;
+    this.#context = context;
+    this.sessions = new SessionsNamespace(scp, context);
+    this.offers = new OffersNamespace(scp, context);
+  }
+
+  /**
+   * Registers `definition` (bridge `outlet_register`). The bridge validates
+   * the definition and then refuses with `SCP-OUTLET-6036`, because no outlet
+   * Commit can be built yet (SCP-342).
+   */
+  async register(definition: OutletDefinition): Promise<string> {
+    return await this.#scp.outletRegister(this.#context, definition);
+  }
+
+  /**
+   * Updates a registered outlet. Spec 05 §5.4 "Registration and its policy":
+   * one Commit kind registers a new outlet and updates a registered one. An
+   * outlet's id is not its name, so this finds the outlet by name in
+   * {@link list}, refuses with {@link OutletError} `SCP-OUTLET-6002` when the
+   * context holds no outlet of that name, and otherwise makes the same
+   * `outlet_register` call as {@link register}.
+   */
+  async update(definition: OutletDefinition): Promise<string> {
+    const registered = await this.list();
+    if (!registered.some((outlet) => outlet.name === definition.name)) {
+      throw new OutletError(
+        `cannot update outlet '${definition.name}': the context holds no outlet of that name`,
+        "SCP-OUTLET-6002",
+      );
+    }
+    return await this.#scp.outletRegister(this.#context, definition);
+  }
+
+  /**
+   * Returns the outlet `outletId` (bridge `outlet_get`). Rejects with
+   * `SCP-OUTLET-6002` for an outlet the context does not hold, and with
+   * {@link OutletError} `SCP-OUTLET-6100` for malformed terms.
+   */
+  async get(outletId: string): Promise<RegisteredOutlet> {
+    return _parseRegisteredOutlet(await this.#scp.outletGet(this.#context, outletId));
+  }
+
+  /** Returns every outlet the context holds (bridge `outlet_list`). */
+  async list(): Promise<readonly RegisteredOutlet[]> {
+    const raw = await this.#scp.outletList(this.#context);
+    return raw.map(_parseRegisteredOutlet);
+  }
+
+  /** Runs the outlet's test vectors (bridge `outlet_verify`). */
+  async verify(outletId: string): Promise<OutletVerificationResult> {
+    return (await this.#scp.outletVerify(this.#context, outletId)) as OutletVerificationResult;
+  }
+
+  /**
+   * Removes a registered outlet. After {@link get} confirms the outlet exists
+   * (`SCP-OUTLET-6002` when it does not), this refuses with
+   * `SCP-OUTLET-6036`: removal is an outlet Commit carrying `OutletRemoved`,
+   * and no code builds one yet.
+   */
+  async deregister(outletId: string): Promise<void> {
+    await this.get(outletId);
+    // Stub — see SCP-342
+    throw new OutletError(
+      `cannot deregister outlet '${outletId}': no outlet Commit can be built until SCP-342`,
+      "SCP-OUTLET-6036",
+    );
+  }
+
+  /**
+   * Invokes an outlet another context hosts (bridge
+   * `outlet_invoke_cross_context`), from this context, as the identity this
+   * context is bound to. Returns the bridge's result JSON.
+   */
+  async invokeCrossContext(options: InvokeCrossContextOptions): Promise<string> {
+    return await this.#scp.outletInvokeCrossContext(
+      this.#context,
+      options.target,
+      options.outletId,
+      JSON.stringify(options.input),
+      this.#context.identityDid,
+      options.ucanToken,
+      options.chainDepth,
+      options.proofTokens,
+    );
   }
 
   /**
@@ -754,10 +1053,10 @@ export class Outlets {
     options: InvokeOptions,
   ): InvocationHandle {
     const params: StreamOpenParams = {
-      contextHandle: this.#contextHandle,
+      contextHandle: this.#context._rawHandle,
       outletId,
       input,
-      callerDid: options.callerDid ?? this.#defaultCallerDid,
+      callerDid: options.callerDid ?? this.#context.identityDid,
       ucanToken: options.ucanToken,
       proofTokens: options.proofTokens,
       spendingUcan: options.spendingUcan,

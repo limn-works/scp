@@ -78,6 +78,38 @@ suspend fun main() {
 
 `scp-kt/src/test/kotlin/works/limn/scp/quickstart/ReadmeQuickStart.kt` holds a copy of the block above, and `ReadmeQuickStartTest` checks that the copy matches this file and runs it.
 
+## Outlets
+
+The Kotlin SDK has no `Context` type, so `scp.outlets(handle, identity)` returns the `OutletNamespace` that the other SDKs reach as `ctx.outlets`. The namespace is bound to one context and to the identity that invokes through it. `ctx.outlets.invoke(...)` and `ctx.outlets.sessions.invoke(...)` are distinct verbs. `ctx.outlets.invoke(...)` opens a stream outside any session and returns an `InvocationHandle`. `ctx.outlets.sessions.invoke(...)` calls the outlet through a session that `sessions.open` opened (spec 06 §6.2.1) and returns the output JSON. A `SessionId` is its own type, so the compiler rejects an outlet id passed where a session id belongs.
+
+```kotlin
+import uniffi.scp.ContextHandle
+import uniffi.scp.Identity
+import works.limn.scp.SCP
+import works.limn.scp.outlets
+
+suspend fun callWeather(
+    scp: SCP,
+    ctx: ContextHandle,
+    identity: Identity,
+    ucanToken: String,
+) {
+    val outlets = scp.outlets(ctx, identity)
+
+    // ctx.outlets.invoke: one stream, drained to its End aggregate.
+    val aggregate = outlets.invoke(outletId = "weather", inputJson = """{"city":"Berlin"}""", ucanToken = ucanToken).aggregate()
+    println("Aggregate: ${aggregate.value}")
+
+    // ctx.outlets.sessions.invoke: calls through an open session.
+    val sessionId = outlets.sessions.open(outletId = "weather", sourceContextId = "ctx-source-id")
+    val output = outlets.sessions.invoke(sessionId = sessionId, input = """{"city":"Paris"}""", ucanToken = ucanToken)
+    println("Session output: $output")
+    outlets.sessions.close(sessionId)
+}
+```
+
+`register(definition)` takes an `OutletDefinition` whose `kind` (`OutletKind.QUERY` or `OutletKind.ACTION`) has no default. `get`, `list`, `verify`, `update` and `deregister` read and change the context's registered outlets. `offers` proposes, accepts, revokes and lists outlet interfaces with other contexts, and `invokeCrossContext(InvokeCrossContextOptions(...))` invokes an outlet of another context.
+
 ## Requirements
 
 - Kotlin >= 2.0

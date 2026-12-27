@@ -290,6 +290,10 @@ export interface Bridge {
     spendingUcan?: string,
   ): Promise<string>;
   outletVerify(handle: BridgeContextHandle, outletId: string): Promise<OutletVerificationResult>;
+  /** One `OutletRegistrationTerms` JSON object; `SCP-OUTLET-6002` for an outlet the context does not hold. */
+  outletGet(handle: BridgeContextHandle, outletId: string): Promise<string>;
+  /** One `OutletRegistrationTerms` JSON object per outlet the context holds. */
+  outletList(handle: BridgeContextHandle): Promise<string[]>;
 
   // Bidirectional consent protocol (§6.2.0.1)
   outletInterfaceExpose(
@@ -300,6 +304,8 @@ export interface Bridge {
   ): Promise<string>;
   outletInterfaceAccept(handle: BridgeContextHandle, interfaceJson: string): Promise<string>;
   outletInterfaceRevoke(handle: BridgeContextHandle, interfaceIdHex: string): Promise<string>;
+  /** One `OutletInterface` JSON object per interface the context has established. */
+  outletInterfaceList(handle: BridgeContextHandle): Promise<string[]>;
 
   // Cross-context outlet invocation (spec section 6.2)
   outletInvokeCrossContext(

@@ -731,6 +731,116 @@ fn outlet_verify_impl(
     .into())
 }
 
+/// The outlets `context_id` holds, each as the JSON of its
+/// `OutletRegistrationTerms`, in the commit order of their `OutletRegistered`
+/// leaves (`05-contexts.md` §5.4 "Registration and its policy").
+///
+/// Reads the context actor's registry through
+/// `Supervisor::registered_outlets`.
+///
+/// # Errors
+///
+/// Raises `ValidationError` for a malformed `context_id`, the supervisor's
+/// context error (by `classify_context_error`) for a context it does not
+/// serve or could not reach, and `ContextError` with `SCP-OUTLET-6001` when a
+/// registration does not serialize.
+fn outlet_list_impl(
+    py: Python<'_>,
+    bi: &PyBridgeInstance,
+    context_id: &str,
+) -> PyResult<Vec<String>> {
+    validate::validate_context_id(context_id)?;
+    let supervisor = crate::runtime::supervisor(bi)?.clone();
+    let outlets =
+        crate::actor_wait::block_on_released(py, supervisor.registered_outlets(context_id))?
+            .map_err(ScpPyError::from)?;
+    outlets
+        .iter()
+        .map(|terms| {
+            serde_json::to_string(terms).map_err(|e| {
+                ScpPyError::ContextError {
+                    message: format!("failed to serialize outlet '{}': {e}", terms.outlet_id),
+                    code: codes::OUTLET_6001.to_owned(),
+                }
+                .into()
+            })
+        })
+        .collect()
+}
+
+/// The JSON of the `OutletRegistrationTerms` of outlet `outlet_id` in
+/// `context_id`.
+///
+/// # Errors
+///
+/// Raises `ValidationError` for a malformed `context_id` or `outlet_id`, the
+/// errors of [`outlet_list_impl`], and `ContextError` with `SCP-OUTLET-6002`
+/// for an outlet the context does not hold.
+fn outlet_get_impl(
+    py: Python<'_>,
+    bi: &PyBridgeInstance,
+    context_id: &str,
+    outlet_id: &str,
+) -> PyResult<String> {
+    validate::validate_context_id(context_id)?;
+    validate::validate_outlet_id(outlet_id)?;
+    let supervisor = crate::runtime::supervisor(bi)?.clone();
+    let outlets =
+        crate::actor_wait::block_on_released(py, supervisor.registered_outlets(context_id))?
+            .map_err(ScpPyError::from)?;
+    let terms = outlets
+        .iter()
+        .find(|terms| terms.outlet_id == outlet_id)
+        .ok_or_else(|| ScpPyError::ContextError {
+            message: format!("outlet '{outlet_id}' not found in context '{context_id}'"),
+            code: codes::OUTLET_6002.to_owned(),
+        })?;
+    serde_json::to_string(terms).map_err(|e| {
+        ScpPyError::ContextError {
+            message: format!("failed to serialize outlet '{outlet_id}': {e}"),
+            code: codes::OUTLET_6001.to_owned(),
+        }
+        .into()
+    })
+}
+
+/// The cross-context outlet interfaces `context_id` holds (`06-*.md`
+/// §6.2.0.1), each as the `OutletInterface` JSON that
+/// `outlet_interface_expose` and `outlet_interface_accept` return.
+///
+/// Reads the context actor's interfaces through
+/// `Supervisor::outlet_interfaces`.
+///
+/// # Errors
+///
+/// Raises `ValidationError` for a malformed `context_id`, the supervisor's
+/// context error for a context it does not serve or could not reach, and
+/// `ContextError` with `SCP-OUTLET-6012` when an interface does not
+/// serialize.
+fn outlet_interface_list_impl(
+    py: Python<'_>,
+    bi: &PyBridgeInstance,
+    context_id: &str,
+) -> PyResult<Vec<String>> {
+    validate::validate_context_id(context_id)?;
+    let supervisor = crate::runtime::supervisor(bi)?.clone();
+    let interfaces =
+        crate::actor_wait::block_on_released(py, supervisor.outlet_interfaces(context_id))?
+            .map_err(ScpPyError::from)?;
+    interfaces
+        .iter()
+        .map(|interface| {
+            serde_json::to_string(interface).map_err(|e| {
+                ScpPyError::ContextError {
+                    message: format!("failed to serialize OutletInterface: {e}"),
+                    code: codes::OUTLET_6012.to_owned(),
+                }
+                .into()
+            })
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -2150,6 +2260,46 @@ impl crate::scp::PyScp {
             proof_tokens,
             spending_ucan,
         )
+    }
+
+    /// The outlets the context holds, each as its registration terms JSON.
+    ///
+    /// # Errors
+    ///
+    /// Raises `ValidationError` for a malformed `context_id`, and
+    /// `ContextError` for a context the supervisor does not serve.
+    #[pyo3(name = "outlet_list")]
+    pub fn outlet_list(&self, py: Python<'_>, context_id: &str) -> PyResult<Vec<String>> {
+        outlet_list_impl(py, &self.inner, context_id)
+    }
+
+    /// The registration terms JSON of one outlet the context holds.
+    ///
+    /// # Errors
+    ///
+    /// Raises `ValidationError` for a malformed id, `ContextError` for a
+    /// context the supervisor does not serve, and `ContextError` with
+    /// `SCP-OUTLET-6002` for an outlet the context does not hold.
+    #[pyo3(name = "outlet_get")]
+    pub fn outlet_get(
+        &self,
+        py: Python<'_>,
+        context_id: &str,
+        outlet_id: &str,
+    ) -> PyResult<String> {
+        outlet_get_impl(py, &self.inner, context_id, outlet_id)
+    }
+
+    /// The cross-context outlet interfaces the context holds, each as its
+    /// `OutletInterface` JSON.
+    ///
+    /// # Errors
+    ///
+    /// Raises `ValidationError` for a malformed `context_id`, and
+    /// `ContextError` for a context the supervisor does not serve.
+    #[pyo3(name = "outlet_interface_list")]
+    pub fn outlet_interface_list(&self, py: Python<'_>, context_id: &str) -> PyResult<Vec<String>> {
+        outlet_interface_list_impl(py, &self.inner, context_id)
     }
 
     /// Verifies an outlet against its registered test vectors.

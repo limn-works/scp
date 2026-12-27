@@ -1573,6 +1573,117 @@ pub(crate) async fn outlet_interface_accept_on(
         .map_err(napi::Error::from)
 }
 
+/// The outlets `handle`'s context holds, read from its actor through
+/// `Supervisor::registered_outlets`, in the commit order of their
+/// `OutletRegistered` leaves (`05-contexts.md` §5.4 "Registration and its
+/// policy").
+async fn registered_outlets_on(
+    bi: &crate::runtime::NapiBridgeInstance,
+    handle: &NapiContextHandle,
+) -> napi::Result<Vec<scp_core::context::outlets::OutletRegistrationTerms>> {
+    crate::napi_check_handle!(&bi.core, handle);
+    let supervisor = std::sync::Arc::clone(crate::runtime::supervisor(bi)?);
+    supervisor
+        .registered_outlets(&handle.context_id())
+        .await
+        .map_err(|e| napi::Error::from(ScpNapiError::from(e)))
+}
+
+/// The JSON of `terms`, or `SCP-OUTLET-6001` when it does not serialize.
+fn outlet_terms_json(
+    terms: &scp_core::context::outlets::OutletRegistrationTerms,
+) -> napi::Result<String> {
+    serde_json::to_string(terms).map_err(|e| {
+        napi::Error::from(ScpNapiError::Outlet {
+            message: format!("failed to serialize outlet '{}': {e}", terms.outlet_id),
+            code: codes::OUTLET_6001.to_owned(),
+        })
+    })
+}
+
+/// The outlets `handle`'s context holds, each as the JSON of its
+/// `OutletRegistrationTerms`.
+///
+/// # Errors
+///
+/// `SCP-PERM-3030` for a handle from another instance, `SCP-CTX-2000` when
+/// no supervisor is attached, the supervisor's context error (by
+/// `classify_context_error`) for a context it does not serve or could not
+/// reach, and `SCP-OUTLET-6001` when a registration does not serialize.
+pub(crate) async fn outlet_list_on(
+    bi: &crate::runtime::NapiBridgeInstance,
+    handle: &NapiContextHandle,
+) -> napi::Result<Vec<String>> {
+    registered_outlets_on(bi, handle)
+        .await?
+        .iter()
+        .map(outlet_terms_json)
+        .collect()
+}
+
+/// The registration terms JSON of outlet `outlet_id` in `handle`'s context.
+///
+/// # Errors
+///
+/// `SCP-VALID-*` for a malformed `outlet_id`, the errors of
+/// [`outlet_list_on`], and `SCP-OUTLET-6002` for an outlet the context does
+/// not hold.
+pub(crate) async fn outlet_get_on(
+    bi: &crate::runtime::NapiBridgeInstance,
+    handle: &NapiContextHandle,
+    outlet_id: String,
+) -> napi::Result<String> {
+    validate_outlet_id(&outlet_id).map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
+    let outlets = registered_outlets_on(bi, handle).await?;
+    let terms = outlets
+        .iter()
+        .find(|terms| terms.outlet_id == outlet_id)
+        .ok_or_else(|| {
+            napi::Error::from(ScpNapiError::Outlet {
+                message: format!(
+                    "outlet '{outlet_id}' not found in context '{}'",
+                    handle.context_id()
+                ),
+                code: codes::OUTLET_6002.to_owned(),
+            })
+        })?;
+    outlet_terms_json(terms)
+}
+
+/// The cross-context outlet interfaces `handle`'s context holds (`06-*.md`
+/// §6.2.0.1), each as the `OutletInterface` JSON that
+/// `outlet_interface_expose` and `outlet_interface_accept` return, read from
+/// its actor through `Supervisor::outlet_interfaces`.
+///
+/// # Errors
+///
+/// `SCP-PERM-3030` for a handle from another instance, `SCP-CTX-2000` when
+/// no supervisor is attached, the supervisor's context error for a context it
+/// does not serve or could not reach, and `SCP-OUTLET-6012` when an interface
+/// does not serialize.
+pub(crate) async fn outlet_interface_list_on(
+    bi: &crate::runtime::NapiBridgeInstance,
+    handle: &NapiContextHandle,
+) -> napi::Result<Vec<String>> {
+    crate::napi_check_handle!(&bi.core, handle);
+    let supervisor = std::sync::Arc::clone(crate::runtime::supervisor(bi)?);
+    let interfaces = supervisor
+        .outlet_interfaces(&handle.context_id())
+        .await
+        .map_err(|e| napi::Error::from(ScpNapiError::from(e)))?;
+    interfaces
+        .iter()
+        .map(|interface| {
+            serde_json::to_string(interface).map_err(|e| {
+                napi::Error::from(ScpNapiError::Outlet {
+                    message: format!("failed to serialize OutletInterface: {e}"),
+                    code: codes::OUTLET_6012.to_owned(),
+                })
+            })
+        })
+        .collect()
+}
+
 /// Per-bridge-instance implementation of [`Scp::outlet_interface_revoke`](crate::scp::Scp::outlet_interface_revoke).
 ///
 /// Carries no lifecycle gate: this one reads no context state and grants
@@ -2392,6 +2503,122 @@ mod tests {
                 .publish(&public_key, &signature, value, seq)
                 .await
                 .expect("publish into the resolver-visible store");
+        }
+
+        /// `outlet_list_on`, `outlet_get_on` and `outlet_interface_list_on` read
+        /// the context actor's governance state. A new context lists no outlet
+        /// and no interface; once the actor holds an outlet and an established
+        /// interface, the reads return each as its JSON, and `outlet_get_on`
+        /// refuses an id the actor does not hold with `SCP-OUTLET-6002`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn outlet_registry_reads_return_what_the_context_actor_holds() {
+            let scp = crate::scp::Scp::new_in_memory_for_test();
+            let bi = std::sync::Arc::clone(&scp.inner);
+            let resolver_dht = install_seedable_resolver(&bi);
+            let owner_identity = scp
+                .run_identity_create("in_memory".to_owned(), None)
+                .await
+                .expect("identity_create should succeed");
+            let owner = owner_identity.inner.did.clone();
+            seed_owner_document_into_resolver(&owner_identity, &resolver_dht).await;
+
+            let params_a = serde_json::json!({
+                "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
+                "ceiling": ["governance:propose", "outlet:interface"],
+                "memoryScope": "ephemeral",
+            })
+            .to_string();
+            let handle_a = crate::context::context_create_on(&bi, &owner_identity, params_a)
+                .await
+                .expect("context_create A should succeed");
+            let ctx_a = handle_a.context_id();
+            let params_b = serde_json::json!({
+                "governance": {"model": "single_admin"},
+                "epochRetention": 8,
+                "outletRegistrationPolicy": {"rules": []},
+                "ceiling": ["governance:propose", "outlet:register"],
+                "memoryScope": "ephemeral",
+            })
+            .to_string();
+            let handle_b = crate::context::context_create_on(&bi, &owner_identity, params_b)
+                .await
+                .expect("context_create B should succeed");
+            let ctx_b = handle_b.context_id();
+
+            assert!(
+                outlet_list_on(&bi, &handle_b)
+                    .await
+                    .expect("outlet_list of a new context")
+                    .is_empty(),
+                "a new context holds no outlet"
+            );
+            assert!(
+                outlet_interface_list_on(&bi, &handle_a)
+                    .await
+                    .expect("outlet_interface_list of a new context")
+                    .is_empty(),
+                "a new context holds no interface"
+            );
+
+            let outlet_name = "registry_read_outlet";
+            let outlet_id = scp_ffi_common::outlet_id::generate_outlet_id(outlet_name);
+            crate::runtime::supervisor(&bi)
+                .expect("the bridge holds a supervisor")
+                .test_install_outlet(&ctx_b, saga_outlet_terms(&outlet_id, outlet_name, &owner))
+                .await
+                .expect("the test installer installs the outlet");
+
+            let listed = outlet_list_on(&bi, &handle_b)
+                .await
+                .expect("outlet_list after the install");
+            assert_eq!(listed.len(), 1, "the actor holds one outlet");
+            let listed_terms: scp_core::context::outlets::OutletRegistrationTerms =
+                serde_json::from_str(&listed[0]).expect("outlet_list returns terms JSON");
+            assert_eq!(listed_terms.outlet_id, outlet_id);
+            assert_eq!(listed_terms.name, outlet_name);
+
+            let got = outlet_get_on(&bi, &handle_b, outlet_id.clone())
+                .await
+                .expect("outlet_get of the installed outlet");
+            assert_eq!(
+                got, listed[0],
+                "outlet_get returns the terms outlet_list lists"
+            );
+
+            let absent = outlet_get_on(&bi, &handle_b, "absent-outlet".to_owned())
+                .await
+                .expect_err("outlet_get of an outlet the actor does not hold");
+            assert!(
+                absent.to_string().contains(codes::OUTLET_6002),
+                "an absent outlet refuses with SCP-OUTLET-6002, got {absent}"
+            );
+            assert!(
+                outlet_list_on(&bi, &handle_a)
+                    .await
+                    .expect("outlet_list of context A")
+                    .is_empty(),
+                "the install in B adds no outlet to A"
+            );
+
+            crate::context::context_governance_propose_on(
+                &bi,
+                &handle_a,
+                establish_interface_action_json(&ctx_a, &ctx_b, &outlet_id),
+                owner.clone(),
+            )
+            .await
+            .expect("EstablishOutletInterface must auto-execute under single_admin");
+            let interfaces = outlet_interface_list_on(&bi, &handle_a)
+                .await
+                .expect("outlet_interface_list after the establish");
+            assert_eq!(interfaces.len(), 1, "A holds the established interface");
+            let interface: scp_core::context::outlets::interface::OutletInterface =
+                serde_json::from_str(&interfaces[0]).expect("an OutletInterface JSON");
+            assert_eq!(interface.outlet_id, outlet_id);
+            assert_eq!(interface.target_context, ctx_b);
+            assert!(interface.approved_by_source && interface.approved_by_target);
         }
 
         /// Full `Committed` terminal through the NAPI bridge: an authenticated

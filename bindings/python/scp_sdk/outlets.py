@@ -11,7 +11,14 @@ Registration / definition types:
 The streaming invocation surface (§5.4.5, SCP-OUT-006 / SCP-OUT-038) — the
 SINGLE public verb ``ctx.outlets.invoke(...)`` and the objects it returns:
 
-- :class:`Outlets` -- the ``ctx.outlets`` accessor holding :meth:`Outlets.invoke`.
+- :class:`OutletNamespace` -- the ``ctx.outlets`` accessor holding
+  :meth:`OutletNamespace.invoke` and the register / update / get / list /
+  verify / deregister / invoke_cross_context verbs, with
+  :class:`SessionsNamespace` (``ctx.outlets.sessions``) and
+  :class:`OffersNamespace` (``ctx.outlets.offers``).
+- :class:`RegisteredOutlet` -- an outlet the context holds.
+- :data:`SessionId` -- an opaque outlet session identifier.
+- :class:`InvokeCrossContextOptions` -- the options of a cross-context invocation.
 - :class:`InvocationHandle` -- awaitable (aggregated ``End`` result) + async-iterable
   (per-chunk) handle with :meth:`~InvocationHandle.grant_credit` /
   :meth:`~InvocationHandle.cancel` control-plane methods.
@@ -30,11 +37,12 @@ See ``.docs/adrs/phase-3.md`` ADR-014 acceptance criterion 3,
 from __future__ import annotations
 
 import asyncio
+import builtins
 import enum
 import json
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, TypeAlias, final
+from typing import TYPE_CHECKING, Any, Final, NewType, TypeAlias, final
 
 from scp_sdk.errors import (
     BRIDGE_ERROR_MAP,
@@ -54,7 +62,9 @@ from scp_sdk.errors import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Generator
 
+    from scp_sdk.context import Context
     from scp_sdk.identity import Identity
+    from scp_sdk.scp import SCP
 
 
 #: Matches the leading ``[SCP-CAT-NNNN]`` code the bridge's ``ScpPyError``
@@ -771,7 +781,7 @@ class Aggregate:
 @dataclass
 class _StreamOpenParams:
     """The immutable ``outlet_stream_open`` argument set, captured at
-    :meth:`Outlets.invoke` and replayed on the (lazy) first open."""
+    :meth:`OutletNamespace.invoke` and replayed on the (lazy) first open."""
 
     context_id: str
     outlet_id: str
@@ -1087,21 +1097,346 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-class Outlets:
-    """The ``ctx.outlets`` accessor — the home of the single ``invoke`` verb.
+#: An outlet session identifier (spec 06 §6.2.1: "an opaque session
+#: identifier"). A distinct type from ``str`` so a type checker rejects an
+#: outlet id passed to :meth:`SessionsNamespace.invoke` or
+#: :meth:`SessionsNamespace.close`. Opaque: the SDK checks no format.
+SessionId = NewType("SessionId", str)
 
-    Bound to one :class:`~scp_sdk.context.Context`: it carries the context id
-    and the caller DID that context is scoped to, and dispatches to the
-    context's owning :class:`~scp_sdk.SCP` native bridge. Construct via
-    :attr:`scp_sdk.context.Context.outlets`, never directly.
+#: The code a malformed bridge reply carries: a ``Protocol``-class outlet
+#: violation (spec 05 §5.4.4).
+_PROTOCOL_VIOLATION_CODE: Final = "SCP-OUTLET-6100"
+
+#: The code an outlet the context does not hold carries (``SCP-OUTLET-6002``).
+_OUTLET_NOT_FOUND_CODE: Final = "SCP-OUTLET-6002"
+
+#: The code every outlet change refuses with until an outlet Commit can be
+#: built (``SCP-OUTLET-6036``, SCP-342).
+_REGISTRATION_UNAVAILABLE_CODE: Final = "SCP-OUTLET-6036"
+
+
+def _malformed_terms(detail: str) -> ProtocolError:
+    return ProtocolError(
+        f"malformed outlet registration terms from bridge: {detail}",
+        code=_PROTOCOL_VIOLATION_CODE,
+    )
+
+
+def _terms_str(terms: dict[str, Any], field: str) -> str:
+    value = terms.get(field)
+    if not isinstance(value, str):
+        raise _malformed_terms(f"{field!r} must be a string, got {value!r}")
+    return value
+
+
+@dataclass(frozen=True, kw_only=True)
+class RegisteredOutlet:
+    """An outlet the context holds, parsed from its ``OutletRegistrationTerms``
+    JSON (spec 05 §5.4.1).
+
+    Returned by :meth:`OutletNamespace.get` and :meth:`OutletNamespace.list`.
+    ``terms`` is the whole decoded terms object, so no term is dropped; the
+    named fields are read from it. A field missing or mistyped in the JSON
+    raises :class:`~scp_sdk.errors.ProtocolError` (``SCP-OUTLET-6100``),
+    never a default.
     """
 
-    __slots__ = ("_context_id", "_default_caller_did", "_native")
+    #: The outlet's registration id, unique within the context.
+    outlet_id: str
 
-    def __init__(self, native: Any, context_id: str, default_caller_did: str) -> None:
-        self._native = native
-        self._context_id = context_id
-        self._default_caller_did = default_caller_did
+    #: Query or Action (§5.4.2).
+    kind: OutletKind
+
+    #: Human-readable name.
+    name: str
+
+    #: Operator-authored description.
+    description: str
+
+    #: The identity accountable for the outlet.
+    operator_did: str
+
+    #: Unix seconds of registration, operator-declared.
+    registered_at: int
+
+    #: The whole decoded ``OutletRegistrationTerms`` JSON object.
+    terms: dict[str, Any]
+
+    @classmethod
+    def _from_terms_json(cls, raw: str) -> RegisteredOutlet:
+        """Parse one ``OutletRegistrationTerms`` JSON text from the bridge."""
+        try:
+            terms = json.loads(raw)
+        except (ValueError, TypeError) as exc:
+            raise _malformed_terms(str(exc)) from exc
+        if not isinstance(terms, dict):
+            raise _malformed_terms("expected a JSON object")
+        kind = terms.get("kind")
+        if kind not in (OutletKind.Query.value, OutletKind.Action.value):
+            raise _malformed_terms(f"'kind' must be 'Query' or 'Action', got {kind!r}")
+        registered_at = terms.get("registered_at")
+        if isinstance(registered_at, bool) or not isinstance(registered_at, int):
+            raise _malformed_terms(f"'registered_at' must be an integer, got {registered_at!r}")
+        return cls(
+            outlet_id=_terms_str(terms, "outlet_id"),
+            kind=OutletKind(kind),
+            name=_terms_str(terms, "name"),
+            description=_terms_str(terms, "description"),
+            operator_did=_terms_str(terms, "operator_did"),
+            registered_at=registered_at,
+            terms=terms,
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class InvokeCrossContextOptions:
+    """The options of :meth:`OutletNamespace.invoke_cross_context` (spec 06
+    §6.2), one flat named-field object per ADR-052.
+
+    Keyword-only, so ``target`` and ``outlet_id`` cannot be swapped by
+    position. The source context is the namespace's own context, and the
+    invoker is the identity that context is bound to.
+    """
+
+    #: The target context that holds the outlet.
+    target: Context
+
+    #: Registration id of the outlet in ``target``.
+    outlet_id: str
+
+    #: JSON-compatible input value.
+    input: dict[str, Any]
+
+    #: The invoker's authorizing UCAN.
+    ucan_token: str
+
+    #: The cross-context chain depth, an integer in ``0..255``.
+    chain_depth: int
+
+    #: Optional UCAN delegation-chain proof tokens.
+    proof_tokens: list[str] | None = None
+
+
+class _BoundContext:
+    """The SCP instance and context one outlet namespace is bound to."""
+
+    __slots__ = ("_context", "_scp")
+
+    def __init__(self, scp: SCP, context: Context) -> None:
+        self._scp = scp
+        self._context = context
+
+    @property
+    def _context_id(self) -> str:
+        return self._context.context_id
+
+    def _invoker_did(self) -> str:
+        """The DID of the identity this context is bound to."""
+        did = self._context.identity_did
+        if not did:
+            raise ContextError(
+                "Context is bound to no identity; obtain the context from an "
+                "SCP factory method that names its identity",
+                code="SCP-CTX-2000",
+            )
+        return did
+
+
+class SessionsNamespace(_BoundContext):
+    """``ctx.outlets.sessions`` — stateful outlet sessions (spec 06 §6.2.1).
+
+    ``sessions.invoke`` routes an invocation through an existing session and
+    is distinct from ``ctx.outlets.invoke``, which opens a non-session stream.
+    """
+
+    __slots__ = ()
+
+    async def open(
+        self,
+        outlet_id: str,
+        source_context_id: str,
+        ttl_seconds: int | None = None,
+    ) -> SessionId:
+        """Open a session on ``outlet_id`` for ``source_context_id``
+        (bridge ``outlet_session_create``) and return its :data:`SessionId`."""
+        raw = await self._scp.outlet_session_create(
+            self._context_id, outlet_id, source_context_id, ttl_seconds
+        )
+        return SessionId(str(raw))
+
+    async def invoke(
+        self,
+        session_id: SessionId,
+        input: dict[str, Any],
+        *,
+        ucan_token: str,
+        proof_tokens: list[str] | None = None,
+    ) -> Any:
+        """Invoke the session's outlet (bridge ``outlet_session_invoke``) as
+        the identity this context is bound to."""
+        return await self._scp.outlet_session_invoke(
+            self._context_id,
+            session_id,
+            input,
+            self._invoker_did(),
+            ucan_token,
+            proof_tokens,
+        )
+
+    async def close(self, session_id: SessionId) -> None:
+        """Close the session (bridge ``outlet_session_close``)."""
+        await self._scp.outlet_session_close(self._context_id, session_id)
+
+
+class OffersNamespace(_BoundContext):
+    """``ctx.outlets.offers`` — cross-context outlet interfaces (spec 06
+    §6.2.0.1)."""
+
+    __slots__ = ()
+
+    async def propose(
+        self,
+        outlet_id: str,
+        target_context_id: str,
+        rate_limit_json: str | None = None,
+    ) -> str:
+        """Offer ``outlet_id`` to ``target_context_id`` (bridge
+        ``outlet_interface_expose``); returns the offer JSON."""
+        return str(
+            await self._scp.outlet_interface_expose(
+                self._context_id, outlet_id, target_context_id, rate_limit_json
+            )
+        )
+
+    async def accept(self, offer_json: str) -> str:
+        """Accept an offer made to this context (bridge
+        ``outlet_interface_accept``); returns the interface JSON."""
+        return str(await self._scp.outlet_interface_accept(self._context_id, offer_json))
+
+    async def revoke(self, interface_id_hex: str) -> str:
+        """Revoke an interface (bridge ``outlet_interface_revoke``)."""
+        return str(await self._scp.outlet_interface_revoke(self._context_id, interface_id_hex))
+
+    async def list(self) -> builtins.list[str]:
+        """The ``OutletInterface`` JSON of every interface this context has
+        established (bridge ``outlet_interface_list``)."""
+        return await self._scp.outlet_interface_list(self._context_id)
+
+
+class OutletNamespace(_BoundContext):
+    """``ctx.outlets`` — every outlet verb of one context (spec 05 §5.4).
+
+    Bound to one :class:`~scp_sdk.context.Context` and its owning
+    :class:`~scp_sdk.SCP`. Construct via
+    :attr:`scp_sdk.context.Context.outlets`, never directly.
+    :attr:`sessions` holds the session verbs and :attr:`offers` the
+    cross-context interface verbs.
+    """
+
+    __slots__ = ("offers", "sessions")
+
+    def __init__(self, scp: SCP, context: Context) -> None:
+        super().__init__(scp, context)
+        #: Stateful outlet sessions (spec 06 §6.2.1).
+        self.sessions = SessionsNamespace(scp, context)
+        #: Cross-context outlet interfaces (spec 06 §6.2.0.1).
+        self.offers = OffersNamespace(scp, context)
+
+    async def register(self, definition: OutletDefinition) -> str:
+        """Register ``definition`` in this context (bridge ``outlet_register``).
+
+        The bridge validates the registration, then refuses with
+        :class:`~scp_sdk.errors.OutletError` code ``SCP-OUTLET-6036``: no
+        outlet Commit can be built yet (SCP-342).
+        """
+        if not isinstance(definition, OutletDefinition):
+            raise TypeError(
+                f"register takes an OutletDefinition, got {type(definition).__name__}",
+            )
+        return str(await self._scp.outlet_register(self._context_id, definition))
+
+    async def update(self, definition: OutletDefinition) -> str:
+        """Update the registered outlet whose name is ``definition.name``.
+
+        Spec 05 §5.4 "Registration and its policy": one Commit kind registers
+        a new outlet and updates a registered one, so an update is the
+        registration call. The bridge, not the SDK, derives an outlet's id
+        from its name, so :meth:`list` runs first and the update matches the
+        registered outlet by ``name``. When the context holds no outlet of
+        that name, it refuses with :class:`~scp_sdk.errors.OutletError` code
+        ``SCP-OUTLET-6002``.
+        """
+        if not isinstance(definition, OutletDefinition):
+            raise TypeError(
+                f"update takes an OutletDefinition, got {type(definition).__name__}",
+            )
+        registered = await self.list()
+        if not any(outlet.name == definition.name for outlet in registered):
+            raise OutletError(
+                f"cannot update outlet {definition.name!r}: the context holds no "
+                "outlet of that name",
+                code=_OUTLET_NOT_FOUND_CODE,
+            )
+        return await self.register(definition)
+
+    async def get(self, outlet_id: str) -> RegisteredOutlet:
+        """The registered outlet ``outlet_id`` (bridge ``outlet_get``).
+
+        Raises :class:`~scp_sdk.errors.OutletError` code ``SCP-OUTLET-6002``
+        for an outlet the context does not hold.
+        """
+        raw = await self._scp.outlet_get(self._context_id, outlet_id)
+        return RegisteredOutlet._from_terms_json(raw)
+
+    async def verify(self, outlet_id: str) -> Any:
+        """Verify ``outlet_id`` against its test vectors (bridge
+        ``outlet_verify``)."""
+        return await self._scp.outlet_verify(self._context_id, outlet_id)
+
+    async def deregister(self, outlet_id: str) -> None:
+        """Remove the registered outlet ``outlet_id``.
+
+        :meth:`get` runs first, so an outlet the context does not hold
+        refuses with ``SCP-OUTLET-6002``. A registered one refuses with
+        :class:`~scp_sdk.errors.OutletError` code ``SCP-OUTLET-6036``:
+        removal is an outlet Commit carrying ``OutletRemoved``, and none can
+        be built yet.
+        """
+        await self.get(outlet_id)
+        # Stub — see SCP-342
+        raise OutletError(
+            f"cannot deregister outlet {outlet_id!r}: no outlet Commit can be built",
+            code=_REGISTRATION_UNAVAILABLE_CODE,
+        )
+
+    async def invoke_cross_context(self, options: InvokeCrossContextOptions) -> Any:
+        """Invoke an outlet another context holds (spec 06 §6.2; bridge
+        ``outlet_invoke_cross_context``).
+
+        The source context is this namespace's context, and the invoker is
+        the identity it is bound to.
+        """
+        from scp_sdk.context import Context
+
+        if not isinstance(options, InvokeCrossContextOptions):
+            raise TypeError(
+                "invoke_cross_context takes an InvokeCrossContextOptions, got "
+                f"{type(options).__name__}",
+            )
+        if not isinstance(options.target, Context):
+            raise TypeError(
+                f"options.target must be a Context, got {type(options.target).__name__}",
+            )
+        return await self._scp.outlet_invoke_cross_context(
+            self._context_id,
+            options.target.context_id,
+            options.outlet_id,
+            options.input,
+            self._invoker_did(),
+            options.ucan_token,
+            options.chain_depth,
+            options.proof_tokens,
+        )
 
     def invoke(
         self,
@@ -1110,19 +1445,20 @@ class Outlets:
         *,
         ucan_token: str,
         caller_did: str | None = None,
-        proof_tokens: list[str] | None = None,
+        proof_tokens: builtins.list[str] | None = None,
         spending_ucan: str | None = None,
         timeout_ms: int | None = None,
         estimated_chunk_count: int | None = None,
     ) -> InvocationHandle:
         """Invoke ``outlet_id`` and return its :class:`InvocationHandle`.
 
-        This is the ONLY public invocation verb (SCP-OUT-006). The returned
-        handle is both awaitable (``await handle`` -> :class:`Aggregate`) and
-        async-iterable (``async for chunk in handle``); the streaming FFI ops
-        are wrapped behind it. ``invoke`` itself performs no I/O and does not
-        block — the stream opens lazily on first ``await`` / iteration /
-        control-plane call.
+        The returned handle is both awaitable (``await handle`` ->
+        :class:`Aggregate`) and async-iterable (``async for chunk in
+        handle``); the streaming FFI ops are wrapped behind it. ``invoke``
+        itself performs no I/O and does not block — the stream opens lazily
+        on first ``await`` / iteration / control-plane call. It opens a
+        non-session stream; :meth:`SessionsNamespace.invoke` routes through
+        an existing session.
 
         Args:
             outlet_id: Registration id of the target outlet.
@@ -1143,14 +1479,19 @@ class Outlets:
             context_id=self._context_id,
             outlet_id=outlet_id,
             input=input,
-            caller_did=caller_did if caller_did is not None else self._default_caller_did,
+            caller_did=caller_did if caller_did is not None else self._context.identity_did,
             ucan_token=ucan_token,
             proof_tokens=proof_tokens,
             spending_ucan=spending_ucan,
             timeout_ms=timeout_ms,
             estimated_chunk_count=estimated_chunk_count,
         )
-        return InvocationHandle(self._native, params)
+        return InvocationHandle(self._scp._native, params)
+
+    async def list(self) -> builtins.list[RegisteredOutlet]:
+        """Every outlet the context holds (bridge ``outlet_list``)."""
+        raws = await self._scp.outlet_list(self._context_id)
+        return [RegisteredOutlet._from_terms_json(raw) for raw in raws]
 
 
 # ---------------------------------------------------------------------------
@@ -1431,14 +1772,19 @@ __all__ = [
     "Aggregate",
     "Credit",
     "InvocationHandle",
+    "InvokeCrossContextOptions",
+    "OffersNamespace",
     "OutletCost",
     "OutletDefinition",
     "OutletKind",
     "OutletMessageTemplate",
+    "OutletNamespace",
     "OutletReadArea",
     "OutletStreamChunk",
-    "Outlets",
+    "RegisteredOutlet",
     "SagaResult",
+    "SessionId",
+    "SessionsNamespace",
     "StreamingSagaHandle",
     "TestVector",
 ]

@@ -178,6 +178,36 @@ asyncio.run(main())
 
 `tests/test_readme_quickstart.py` runs this block too.
 
+## Outlets
+
+`ctx.outlets` holds every outlet verb of a context. Two of its verbs invoke an outlet, and they are distinct:
+
+- `ctx.outlets.invoke(outlet_id, input, ucan_token=...)` opens a stream outside any session. The handle it returns is awaitable, for the aggregate, and async-iterable, for each chunk.
+- `ctx.outlets.sessions.invoke(session_id, input, ucan_token=...)` routes one call through a session that `ctx.outlets.sessions.open(...)` opened (spec 06 §6.2.1). It takes a `SessionId`, never an outlet id.
+
+```python
+from scp_sdk import Context
+
+
+async def call_outlets(ctx: Context, ucan_token: str, source_context_id: str) -> None:
+    # One stream outside any session.
+    handle = ctx.outlets.invoke("recipe_search", {"query": "basil"}, ucan_token=ucan_token)
+    async for chunk in handle:
+        print(chunk.kind, chunk.payload)
+    aggregate = await handle
+    print(aggregate.value)
+
+    # A session: open it, invoke through it, close it.
+    session_id = await ctx.outlets.sessions.open("recipe_search", source_context_id)
+    result = await ctx.outlets.sessions.invoke(
+        session_id, {"query": "thyme"}, ucan_token=ucan_token
+    )
+    print(result)
+    await ctx.outlets.sessions.close(session_id)
+```
+
+No build registers an outlet yet: `ctx.outlets.register` refuses with `SCP-OUTLET-6036` (SCP-342), so this block shows the calls and does not run against a fresh context.
+
 ## Source
 
 - Scaffold: `.docs/scaffold/python.md`

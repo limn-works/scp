@@ -259,6 +259,24 @@ pub fn capability_requirements(
     state.handle.params().capability_requirements.clone()
 }
 
+/// Returns a clone of the outlets the context holds, in the commit order of
+/// its `OutletRegistered` leaves (spec 05 §5.4 "Registration and its policy").
+#[must_use]
+pub fn registered_outlets(
+    state: &PerContextState,
+) -> Vec<scp_protocol::context::outlets::OutletRegistrationTerms> {
+    state.governance().registered_outlets.clone()
+}
+
+/// Returns a clone of the cross-context outlet interfaces the context holds
+/// (spec 06 §6.2.0.1), each with its two approval flags.
+#[must_use]
+pub fn outlet_interfaces(
+    state: &PerContextState,
+) -> Vec<scp_protocol::context::outlets::interface::OutletInterface> {
+    state.governance().outlet_interfaces.clone()
+}
+
 /// Returns a clone of the role state for a context.
 #[must_use]
 pub fn get_role_state(state: &PerContextState) -> ContextRoleState {

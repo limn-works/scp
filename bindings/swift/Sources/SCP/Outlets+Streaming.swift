@@ -375,7 +375,7 @@ struct ContextStreamBridge: OutletStreamNative {
     }
 }
 
-/// The immutable `openStream` argument set, captured at ``Outlets/invoke`` and
+/// The immutable `openStream` argument set, captured at ``OutletNamespace/invoke(outletId:input:ucanToken:callerDid:proofTokens:spendingUcan:timeoutMs:estimatedChunkCount:)`` and
 /// replayed on the (lazy) first open.
 struct OutletStreamOpenParams {
     let outletId: String
@@ -389,7 +389,7 @@ struct OutletStreamOpenParams {
 
     /// Renders the captured `input` bytes as the UTF-8 JSON string the bridge
     /// consumes — deferred to open so a bad-UTF-8 input surfaces on the first
-    /// await / iteration / grant, not from the non-throwing ``Outlets/invoke``.
+    /// await / iteration / grant, not from the non-throwing ``OutletNamespace/invoke(outletId:input:ucanToken:callerDid:proofTokens:spendingUcan:timeoutMs:estimatedChunkCount:)``.
     func inputJson() throws -> String {
         guard let json = String(data: input, encoding: .utf8) else {
             throw ScpError.Outlet(
@@ -433,7 +433,7 @@ struct OutletStreamOpenParams {
 /// silently splitting the chunk sequence between them. The handle is an `actor`,
 /// so the shared drain is serialized and the terminal cache is race-free.
 ///
-/// The stream opens LAZILY — ``Outlets/invoke`` returns immediately without
+/// The stream opens LAZILY — ``OutletNamespace/invoke(outletId:input:ucanToken:callerDid:proofTokens:spendingUcan:timeoutMs:estimatedChunkCount:)`` returns immediately without
 /// blocking or throwing, and the `outletStreamOpen` FFI call happens on the
 /// first iteration, ``aggregate()``, or ``grantCredit(_:)`` (a grant needs a
 /// live stream). ``cancel()`` on a never-opened handle is a local no-op close —
@@ -699,15 +699,20 @@ extension InvocationHandle: AsyncSequence {
     }
 }
 
-// MARK: - Outlets — the ctx.outlets accessor
+// MARK: - OutletNamespace — the ctx.outlets namespace
 
-/// The `ctx.outlets` accessor — the home of the single ``invoke(outletId:input:ucanToken:callerDid:proofTokens:spendingUcan:timeoutMs:estimatedChunkCount:)``
-/// verb.
+/// The `ctx.outlets` namespace (SCP-OUT-006): the verbs `register`, `invoke`,
+/// `update`, `get`, `list`, `verify`, `deregister` and `invokeCrossContext`,
+/// and the ``sessions`` and ``offers`` sub-namespaces.
 ///
 /// Bound to one ``Context``: it carries the caller DID that context is scoped to
 /// and dispatches to the context's owning UniFFI bridge. Obtain via
-/// ``Context/outlets``, never construct directly.
-public struct Outlets: Sendable {
+/// ``Context/outlets``, never construct directly. The streaming ``invoke(outletId:input:ucanToken:callerDid:proofTokens:spendingUcan:timeoutMs:estimatedChunkCount:)``
+/// is declared here; the other verbs are in `Outlets.swift`.
+public struct OutletNamespace: Sendable {
+    /// The non-streaming bridge calls (``ContextOutletBridge`` in production).
+    let native: any OutletNamespaceNative
+    /// The streaming bridge calls (``ContextStreamBridge`` in production).
     let bridge: any OutletStreamNative
     let defaultCallerDid: String
 
@@ -764,7 +769,8 @@ public struct Outlets: Sendable {
 // MARK: - Context.outlets accessor
 
 public extension Context {
-    /// The single-verb streaming outlet accessor (§5.4.5, SCP-OUT-038).
+    /// The context's outlet namespace (SCP-OUT-006), whose streaming `invoke`
+    /// is §5.4.5's single invocation verb (SCP-OUT-038).
     ///
     /// `nonisolated` so `ctx.outlets.invoke(...)` reads synchronously without
     /// `await` — matching the canonical contract where `invoke` is non-async
@@ -780,8 +786,9 @@ public extension Context {
     /// for try await chunk in handle { … }
     /// let result = try await handle.aggregate()
     /// ```
-    nonisolated var outlets: Outlets {
-        Outlets(
+    nonisolated var outlets: OutletNamespace {
+        OutletNamespace(
+            native: ContextOutletBridge(context: self),
             bridge: ContextStreamBridge(scp: scp, handle: handle),
             defaultCallerDid: identity.did()
         )

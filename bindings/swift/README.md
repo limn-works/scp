@@ -135,6 +135,34 @@ func foundWithNodeList(scp: SCP, identity: Identity) async throws -> (ContextNod
 
 `Tests/SCPTests/ReadmeNodeList.swift` holds a compiled copy of this block, and `ReadmeQuickStartTests` checks it against this file and runs it.
 
+## Outlets
+
+`ctx.outlets` holds a context's outlet verbs: `register`, `invoke`, `update`, `get`, `list`, `verify`, `deregister` and `invokeCrossContext`, with the sub-namespaces `sessions` (`open`, `invoke`, `close`) and `offers` (`propose`, `accept`, `revoke`, `list`).
+
+`ctx.outlets.invoke` and `ctx.outlets.sessions.invoke` are distinct verbs. `ctx.outlets.invoke(outletId:input:ucanToken:)` opens one stream with no session and returns an `InvocationHandle`, which you iterate chunk by chunk or drain with `aggregate()`. `ctx.outlets.sessions.invoke(sessionId:input:ucanToken:)` calls through a session that `ctx.outlets.sessions.open` returned. A session id is a `SessionId`, not a `String`, so the compiler rejects an outlet id passed where a session id belongs.
+
+```swift
+import Foundation
+import SCP
+
+/// Calls the `forecast` outlet twice: once as a stream, once through a session.
+func forecastTwice(ctx: Context, sourceContextId: String, ucanToken: String) async throws -> (Aggregate, String) {
+    let input = Data(#"{"city":"Berlin"}"#.utf8)
+
+    // ctx.outlets.invoke opens one stream with no session; aggregate() drains it.
+    let stream = ctx.outlets.invoke(outletId: "forecast", input: input, ucanToken: ucanToken)
+    let aggregate = try await stream.aggregate()
+
+    // ctx.outlets.sessions.invoke calls through a session that open() returned.
+    let session = try await ctx.outlets.sessions.open(outletId: "forecast", sourceContextId: sourceContextId)
+    let output = try await ctx.outlets.sessions.invoke(sessionId: session, input: input, ucanToken: ucanToken)
+    try await ctx.outlets.sessions.close(sessionId: session)
+    return (aggregate, output)
+}
+```
+
+`Tests/SCPTests/ReadmeOutlets.swift` holds a compiled copy of this block, and `ReadmeQuickStartTests` checks it against this file. `register` takes an `OutletDefinition`, whose `kind` (`.query` or `.action`) has no default, and it refuses with `SCP-OUTLET-6036` until an outlet Commit can be built, so no outlet exists yet for this block to call.
+
 ## Platform Support
 
 - iOS >= 17

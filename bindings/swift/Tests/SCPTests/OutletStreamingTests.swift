@@ -707,8 +707,8 @@ private extension OutletStreamingTests {
         try chunk(sequence, ["@type": "error", "code": code, "message": message, "terminal": terminal])
     }
 
-    func makeOutlets(_ native: OutletStreamNative, callerDid: String = "did:dht:caller") -> Outlets {
-        Outlets(bridge: native, defaultCallerDid: callerDid)
+    func makeOutlets(_ native: OutletStreamNative, callerDid: String = "did:dht:caller") -> OutletNamespace {
+        OutletNamespace(native: RecordingOutletNative(), bridge: native, defaultCallerDid: callerDid)
     }
 
     func invoke(_ native: FakeNative, callerDid: String? = nil) -> InvocationHandle {

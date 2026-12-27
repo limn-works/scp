@@ -2217,6 +2217,25 @@ class SCP internal constructor(
             outletId = outletId,
         )
 
+    /**
+     * Forwards to [NativeScp.outletGet] on [inner]: one `OutletRegistrationTerms`
+     * JSON object, or `SCP-OUTLET-6002` when the context holds no outlet [outletId].
+     */
+    suspend fun outletGet(
+        handle: ContextHandle,
+        outletId: String,
+    ): String =
+        inner.outletGet(
+            handle = handle,
+            outletId = outletId,
+        )
+
+    /** Forwards to [NativeScp.outletList] on [inner]: one terms JSON object per registered outlet. */
+    suspend fun outletList(handle: ContextHandle): List<String> = inner.outletList(handle = handle)
+
+    /** Forwards to [NativeScp.outletInterfaceList] on [inner]: one `OutletInterface` JSON object per interface. */
+    suspend fun outletInterfaceList(handle: ContextHandle): List<String> = inner.outletInterfaceList(handle = handle)
+
     /** Forwards to [NativeScp.transportConnect] on [inner]. */
     suspend fun transportConnect(relayUrl: String): TransportManager = inner.transportConnect(relayUrl = relayUrl)
 

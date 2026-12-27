@@ -1481,6 +1481,71 @@ OP_CONTEXT_CREATE_NODE_LIST_REFUSED = OpSpec(
 )
 
 
+# op 14: outlet_registry_read_parity_new_context
+#
+# Every bridge creates a context and reads its outlet registry and its
+# cross-context outlet interfaces through the `outlet_list`,
+# `outlet_interface_list` and `outlet_get` exports: PyO3 `SCP.outlet_list`,
+# NAPI `outletList`, UniFFI `outletList` from Kotlin and Swift. Each read
+# reaches the context actor through `Supervisor::registered_outlets` and
+# `Supervisor::outlet_interfaces`.
+#
+# A new context holds no outlet (05-contexts.md §5.4 "Registration and its
+# policy": only an outlet Commit adds one) and no interface (06 §6.2.0.1:
+# only an established offer adds one), so every bridge must list none of
+# either and refuse `outlet_get` of an id with SCP-OUTLET-6002, the code the
+# native registry (`OUTLET_6002`) defines as outlet not found.
+# ---------------------------------------------------------------------------
+
+
+EXPECTED_OUTLET_NOT_FOUND_CODE = "SCP-OUTLET-6002"
+PARITY_ABSENT_OUTLET_ID = "parity-absent-outlet"
+
+
+def _py_outlet_registry_read(ctx: OpContext) -> dict[str, Any]:
+    scp, identity = ctx.attached_scp()
+    handle = scp.context_create(
+        identity.did,
+        {
+            "governance": {"model": "single_admin"},
+            "epoch_retention": 8,
+            "outlet_registration_policy": {"rules": []},
+            "mode": "encrypted",
+            "ceiling": _PARITY_CEILING,
+        },
+    )
+    outlets = scp.outlet_list(handle.context_id)
+    interfaces = scp.outlet_interface_list(handle.context_id)
+    try:
+        scp.outlet_get(handle.context_id, PARITY_ABSENT_OUTLET_ID)
+    except Exception as err:
+        code = getattr(err, "code", None) or _extract_code(str(err))
+        absent = {"error": {"type": type(err).__name__, "code": code or "UNKNOWN"}}
+    else:
+        absent = {"error": {"type": "none", "code": "NONE"}}
+    return {"outlet_count": len(outlets), "interface_count": len(interfaces), "absent_get": absent}
+
+
+OP_OUTLET_REGISTRY_READ = OpSpec(
+    name="outlet_registry_read_parity_new_context",
+    py_call=_py_outlet_registry_read,
+    node_call={"op": "outlet_registry_read", "args": {"outlet_id": PARITY_ABSENT_OUTLET_ID}},
+    schema=OpSchema(
+        fields=(
+            FieldSpec("outlet_count", "exact"),
+            FieldSpec("interface_count", "exact"),
+            FieldSpec("absent_get.error.type", "ignore"),
+            FieldSpec("absent_get.error.code", "exact"),
+        )
+    ),
+    expected_values=(
+        ("outlet_count", 0),
+        ("interface_count", 0),
+        ("absent_get.error.code", EXPECTED_OUTLET_NOT_FOUND_CODE),
+    ),
+)
+
+
 # ---------------------------------------------------------------------------
 # Why there is NO missing-signing-custody parity op here.
 #
@@ -1521,4 +1586,5 @@ SEED_OPS: tuple[OpSpec, ...] = (
     OP_EVENT_LOG_VERIFY,
     OP_CONTEXT_CREATE_WITH_NODE_LIST,
     OP_CONTEXT_CREATE_NODE_LIST_REFUSED,
+    OP_OUTLET_REGISTRY_READ,
 )

@@ -699,6 +699,41 @@ ALIASES: dict[tuple[str, str], dict[str, list[str]]] = {
         "kotlin": ["outletInterfaceRevoke"],
         "swift": ["outletInterfaceRevoke"],
     },
+    # Outlet registry and interface reads (SCP-OUT-006): the SCP-level 1:1
+    # forwarders to the bridge's outlet_get / outlet_list /
+    # outlet_interface_list; ctx.outlets.get / list / offers.list wrap them.
+    ("Outlets", "interface_list"): {
+        "python": ["outlet_interface_list"],
+        "typescript": ["outletInterfaceList"],
+        "kotlin": ["outletInterfaceList"],
+        "swift": ["outletInterfaceList"],
+    },
+    ("Outlets", "get"): {
+        "python": ["outlet_get"],
+        "typescript": ["outletGet"],
+        "kotlin": ["outletGet"],
+        "swift": ["outletGet"],
+    },
+    ("Outlets", "list"): {
+        "python": ["outlet_list"],
+        "typescript": ["outletList"],
+        "kotlin": ["outletList"],
+        "swift": ["outletList"],
+    },
+    # update / deregister live only on the outlet namespace (no bridge op of
+    # their own), so their SDK symbols are the namespace methods.
+    ("Outlets", "update"): {
+        "python": ["OutletNamespace.update"],
+        "typescript": ["update"],
+        "kotlin": ["update"],
+        "swift": ["update"],
+    },
+    ("Outlets", "deregister"): {
+        "python": ["OutletNamespace.deregister"],
+        "typescript": ["deregister"],
+        "kotlin": ["deregister"],
+        "swift": ["deregister"],
+    },
     # Trust -- bare names in all SDKs
     ("Trust", "evaluate_trust"): {
         "python": ["evaluate_trust"],

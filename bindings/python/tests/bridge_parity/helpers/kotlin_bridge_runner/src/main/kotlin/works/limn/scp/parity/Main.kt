@@ -708,6 +708,38 @@ private suspend fun opEventLogVerify(args: JsonObject): JsonObject =
         }
     }
 
+/**
+ * Lists the outlets and outlet interfaces of a new context and reads an
+ * outlet it does not hold, through the UniFFI `outletList`,
+ * `outletInterfaceList` and `outletGet` exports. Mirrors
+ * `seed_operations.py::_py_outlet_registry_read`.
+ */
+private suspend fun opOutletRegistryRead(args: JsonObject): JsonObject =
+    uniffi.scp.Scp.withStorage(uniffi.scp.StorageConfig.InMemory).use { scp ->
+        val outletId = args.getValue("outlet_id").jsonPrimitive.content
+        val identity = scp.identityCreate("in_memory", null)
+        val handle = scp.contextCreate(identity, buildContextParams())
+        val outlets = scp.outletList(handle)
+        val interfaces = scp.outletInterfaceList(handle)
+        val absent = try {
+            scp.outletGet(handle, outletId)
+            buildJsonObject {
+                put("type", JsonPrimitive("none"))
+                put("code", JsonPrimitive("NONE"))
+            }
+        } catch (e: Throwable) {
+            buildJsonObject {
+                put("type", JsonPrimitive(e::class.simpleName ?: "Exception"))
+                put("code", JsonPrimitive(extractScpCode(e.message ?: e.toString())))
+            }
+        }
+        buildJsonObject {
+            put("outlet_count", JsonPrimitive(outlets.size))
+            put("interface_count", JsonPrimitive(interfaces.size))
+            put("absent_get", buildJsonObject { put("error", absent) })
+        }
+    }
+
 // Fixed 32-byte nonce used when `signed_at_override` pins the SCPID
 // response. Must match
 // `bindings/python/tests/bridge_parity/seed_operations.py::PARITY_NONCE_HEX`.
@@ -818,6 +850,7 @@ private suspend fun dispatch(req: RawRequest): String {
             "transport_status" -> opTransportStatus(req.args)
             "event_log_query_filtered" -> opEventLogQueryFiltered(req.args)
             "event_log_verify" -> opEventLogVerify(req.args)
+            "outlet_registry_read" -> opOutletRegistryRead(req.args)
             "unregistered_did_rejected" -> opUnregisteredDidRejected(req.args)
             "outlet_capability_parse" -> opOutletCapabilityParse(req.args)
             else -> return errResponse(

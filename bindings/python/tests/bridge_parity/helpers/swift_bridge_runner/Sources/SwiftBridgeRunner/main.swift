@@ -820,6 +820,42 @@ func opEventLogVerify(_ req: BridgeRequest) async throws -> [String: JSONValue] 
     ]
 }
 
+/// Lists the outlets and outlet interfaces of a new context and reads an
+/// outlet it does not hold, through the UniFFI `outletList`,
+/// `outletInterfaceList` and `outletGet` exports. Mirrors
+/// `seed_operations.py::_py_outlet_registry_read`.
+func opOutletRegistryRead(_ req: BridgeRequest) async throws -> [String: JSONValue] {
+    guard let outletId = req.args["outlet_id"]?.stringValue else {
+        throw NSError(
+            domain: "swift_bridge_runner",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "outlet_registry_read: args lack the string outlet_id"]
+        )
+    }
+    let scp = try Scp.withStorage(config: .inMemory)
+    let identity = try await scp.identityCreate(custody: "in_memory", testingSeed: nil)
+    let handle = try await scp.contextCreate(
+        identity: identity, params: buildContextParams()
+    )
+    let outlets = try await scp.outletList(handle: handle)
+    let interfaces = try await scp.outletInterfaceList(handle: handle)
+    let absent: JSONValue
+    do {
+        _ = try await scp.outletGet(handle: handle, outletId: outletId)
+        absent = .object(["type": .string("none"), "code": .string("NONE")])
+    } catch {
+        absent = .object([
+            "type": .string(String(describing: type(of: error))),
+            "code": .string(extractScpCode(String(describing: error)))
+        ])
+    }
+    return [
+        "outlet_count": .integer(Int64(outlets.count)),
+        "interface_count": .integer(Int64(interfaces.count)),
+        "absent_get": .object(["error": absent])
+    ]
+}
+
 // Fixed 32-byte nonce used when `signed_at_override` pins the SCPID
 // response. Must match
 // `bindings/python/tests/bridge_parity/seed_operations.py::PARITY_NONCE_HEX`.
@@ -952,6 +988,8 @@ func dispatch(_ req: BridgeRequest) async -> Any {
             result = try await opEventLogQueryFiltered(req)
         case "event_log_verify":
             result = try await opEventLogVerify(req)
+        case "outlet_registry_read":
+            result = try await opOutletRegistryRead(req)
         case "unregistered_did_rejected":
             result = try await opUnregisteredDidRejected(req)
         case "outlet_capability_parse":

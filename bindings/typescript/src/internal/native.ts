@@ -947,6 +947,17 @@ export function createNativeBridge(scp: SCP): Bridge {
       return result;
     },
 
+    async outletGet(handle: BridgeContextHandle, outletId: string): Promise<string> {
+      return await (native.outletGet as (h: BridgeContextHandle, o: string) => Promise<string>)(
+        handle,
+        outletId,
+      );
+    },
+
+    async outletList(handle: BridgeContextHandle): Promise<string[]> {
+      return await (native.outletList as (h: BridgeContextHandle) => Promise<string[]>)(handle);
+    },
+
     // Bidirectional consent protocol (§6.2.0.1)
     async outletInterfaceExpose(
       handle: BridgeContextHandle,
@@ -980,6 +991,12 @@ export function createNativeBridge(scp: SCP): Bridge {
       return await (
         native.outletInterfaceRevoke as (h: BridgeContextHandle, id: string) => Promise<string>
       )(handle, interfaceIdHex);
+    },
+
+    async outletInterfaceList(handle: BridgeContextHandle): Promise<string[]> {
+      return await (native.outletInterfaceList as (h: BridgeContextHandle) => Promise<string[]>)(
+        handle,
+      );
     },
 
     // Cross-context outlet invocation (spec section 6.2)

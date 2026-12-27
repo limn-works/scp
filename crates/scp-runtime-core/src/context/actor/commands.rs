@@ -2711,6 +2711,29 @@ pub enum QueriesCommand {
         /// Oneshot reply channel.
         reply: oneshot::Sender<Result<scp_protocol::trust::CapabilityRequirements, ContextError>>,
     },
+    /// The outlets the context holds: its commit-ordered
+    /// `GovernanceState::registered_outlets` (spec 05 §5.4 "Registration and
+    /// its policy"). Hard-error on an unknown context: an empty list for a
+    /// context this read could not reach would claim it holds no outlet.
+    RegisteredOutlets {
+        /// Context identifier string.
+        context_id: String,
+        /// Oneshot reply channel.
+        reply: oneshot::Sender<
+            Result<Vec<scp_protocol::context::outlets::OutletRegistrationTerms>, ContextError>,
+        >,
+    },
+    /// The cross-context outlet interfaces the context holds (spec 06
+    /// §6.2.0.1), its `GovernanceState::outlet_interfaces`. Hard-error on an
+    /// unknown context, for the reason [`Self::RegisteredOutlets`] gives.
+    OutletInterfaces {
+        /// Context identifier string.
+        context_id: String,
+        /// Oneshot reply channel.
+        reply: oneshot::Sender<
+            Result<Vec<scp_protocol::context::outlets::interface::OutletInterface>, ContextError>,
+        >,
+    },
     /// The context's stored relay set (§5.12.3.1 `relay_urls`,
     /// `PerContextState::relay_urls`).
     RelayUrls {

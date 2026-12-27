@@ -3635,6 +3635,41 @@ class SCP:
 
     # region Outlets
 
+    async def outlet_get(self, context_id: str, outlet_id: str) -> str:
+        """Delegate to ``_scp_core.SCP.outlet_get``.
+
+        Returns the registered outlet's ``OutletRegistrationTerms`` as JSON
+        text. Raises :class:`~scp_sdk.errors.OutletError` with code
+        ``SCP-OUTLET-6002`` for an outlet the context does not hold.
+        """
+        try:
+            return await asyncio.to_thread(self._native.outlet_get, context_id, outlet_id)
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from exc
+
+    async def outlet_list(self, context_id: str) -> list[str]:
+        """Delegate to ``_scp_core.SCP.outlet_list``.
+
+        Returns one ``OutletRegistrationTerms`` JSON text per outlet the
+        context holds.
+        """
+        try:
+            return await asyncio.to_thread(self._native.outlet_list, context_id)
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from exc
+
+    async def outlet_interface_list(self, context_id: str) -> list[str]:
+        """Delegate to ``_scp_core.SCP.outlet_interface_list``.
+
+        Returns one ``OutletInterface`` JSON text per interface the context
+        has established, the JSON :meth:`outlet_interface_expose` and
+        :meth:`outlet_interface_accept` return.
+        """
+        try:
+            return await asyncio.to_thread(self._native.outlet_interface_list, context_id)
+        except Exception as exc:
+            raise _coded_bridge_error(exc) from exc
+
     async def outlet_interface_accept(self, context_id: str, interface_json: str) -> Any:
         """Delegate to ``_scp_core.SCP.outlet_interface_accept``."""
         try:
@@ -3854,7 +3889,7 @@ class SCP:
         Commit-transition) and whose iteration drains chunks via
         ``outlet_streaming_saga_poll_next``. This method performs NO I/O and
         does NOT block — the saga opens lazily on first ``await`` / iteration,
-        matching the same-context :meth:`~scp_sdk.outlets.Outlets.invoke`.
+        matching the same-context :meth:`~scp_sdk.outlets.OutletNamespace.invoke`.
 
         There is NO live control plane (grant_credit / cancel) for the
         cross-context saga stream — per §6.2.5 / SCP-OUT-046 the credit window

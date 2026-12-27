@@ -1639,6 +1639,47 @@ pub(crate) fn extract_scp_code(message: &str) -> Option<String> {
     Some(format!("SCP-{category}-{number}"))
 }
 
+/// The supervisor attached to `bi`, or `SCP-CTX-2000` when none is.
+fn attached_supervisor(
+    bi: &crate::runtime::UniffiBridgeInstance,
+) -> Result<Arc<scp_core::context::supervisor::Supervisor>, ScpError> {
+    bi.core
+        .supervisor()
+        .map(Arc::clone)
+        .ok_or_else(|| ScpError::Context {
+            msg: "supervisor not initialized — cannot read the context's outlets".to_owned(),
+            code: codes::CTX_2000.to_owned(),
+        })
+}
+
+/// The outlets `context_id` holds, read from its actor through
+/// `Supervisor::registered_outlets`.
+async fn registered_outlets_of(
+    bi: &crate::runtime::UniffiBridgeInstance,
+    context_id: &str,
+) -> Result<Vec<scp_core::context::outlets::OutletRegistrationTerms>, ScpError> {
+    let supervisor = attached_supervisor(bi)?;
+    let context_id = context_id.to_owned();
+    runtime()
+        .spawn(async move { supervisor.registered_outlets(&context_id).await })
+        .await
+        .map_err(|e| ScpError::Outlet {
+            msg: format!("tokio task join error during an outlet registry read: {e}"),
+            code: codes::OUTLET_6001.to_owned(),
+        })?
+        .map_err(ScpError::from)
+}
+
+/// The JSON of `terms`, or `SCP-OUTLET-6001` when it does not serialize.
+fn outlet_terms_json(
+    terms: &scp_core::context::outlets::OutletRegistrationTerms,
+) -> Result<String, ScpError> {
+    serde_json::to_string(terms).map_err(|e| ScpError::Outlet {
+        msg: format!("failed to serialize outlet '{}': {e}", terms.outlet_id),
+        code: codes::OUTLET_6001.to_owned(),
+    })
+}
+
 impl From<scp_core::context::ContextError> for ScpError {
     /// Maps through the shared [`classify_context_error`], so every
     /// `ContextError` variant carries the same code in every binding.
@@ -14759,6 +14800,101 @@ impl Scp {
                 msg: format!("tokio task join error during outlet verification: {e}"),
                 code: codes::OUTLET_6008.to_owned(),
             })?
+    }
+
+    /// The outlets the handle's context holds, each as the JSON of its
+    /// `OutletRegistrationTerms`, in the commit order of their
+    /// `OutletRegistered` leaves (`05-contexts.md` §5.4 "Registration and its
+    /// policy"). Reads the context actor's registry through
+    /// `Supervisor::registered_outlets`.
+    ///
+    /// # Errors
+    ///
+    /// `SCP-PERM-3030` for a handle from another instance, `SCP-CTX-2000`
+    /// when no supervisor is attached, the supervisor's context error (by
+    /// `classify_context_error`) for a context it does not serve or could not
+    /// reach, and [`ScpError::Outlet`] with `SCP-OUTLET-6001` when a
+    /// registration does not serialize.
+    pub async fn outlet_list(&self, handle: Arc<ContextHandle>) -> Result<Vec<String>, ScpError> {
+        self.inner
+            .core
+            .check_handle(handle.instance_id())
+            .map_err(ScpError::from)?;
+        let outlets = registered_outlets_of(&self.inner, &handle.context_id).await?;
+        outlets.iter().map(outlet_terms_json).collect()
+    }
+
+    /// The registration terms JSON of outlet `outlet_id` in the handle's
+    /// context.
+    ///
+    /// # Errors
+    ///
+    /// `SCP-VALID-*` for a malformed `outlet_id`, the errors of
+    /// [`Self::outlet_list`], and [`ScpError::Outlet`] with `SCP-OUTLET-6002`
+    /// for an outlet the context does not hold.
+    pub async fn outlet_get(
+        &self,
+        handle: Arc<ContextHandle>,
+        outlet_id: String,
+    ) -> Result<String, ScpError> {
+        self.inner
+            .core
+            .check_handle(handle.instance_id())
+            .map_err(ScpError::from)?;
+        validate_outlet_id(&outlet_id)?;
+        let outlets = registered_outlets_of(&self.inner, &handle.context_id).await?;
+        let terms = outlets
+            .iter()
+            .find(|terms| terms.outlet_id == outlet_id)
+            .ok_or_else(|| ScpError::Outlet {
+                msg: format!(
+                    "outlet '{outlet_id}' not found in context '{}'",
+                    handle.context_id
+                ),
+                code: codes::OUTLET_6002.to_owned(),
+            })?;
+        outlet_terms_json(terms)
+    }
+
+    /// The cross-context outlet interfaces the handle's context holds
+    /// (`06-*.md` §6.2.0.1), each as the `OutletInterface` JSON that
+    /// `outlet_interface_expose` and `outlet_interface_accept` return. Reads
+    /// the context actor's interfaces through `Supervisor::outlet_interfaces`.
+    ///
+    /// # Errors
+    ///
+    /// `SCP-PERM-3030` for a handle from another instance, `SCP-CTX-2000`
+    /// when no supervisor is attached, the supervisor's context error for a
+    /// context it does not serve or could not reach, and
+    /// [`ScpError::Outlet`] with `SCP-OUTLET-6012` when an interface does not
+    /// serialize.
+    pub async fn outlet_interface_list(
+        &self,
+        handle: Arc<ContextHandle>,
+    ) -> Result<Vec<String>, ScpError> {
+        self.inner
+            .core
+            .check_handle(handle.instance_id())
+            .map_err(ScpError::from)?;
+        let supervisor = attached_supervisor(&self.inner)?;
+        let context_id = handle.context_id.clone();
+        let interfaces = runtime()
+            .spawn(async move { supervisor.outlet_interfaces(&context_id).await })
+            .await
+            .map_err(|e| ScpError::Outlet {
+                msg: format!("tokio task join error during outlet_interface_list: {e}"),
+                code: codes::OUTLET_6012.to_owned(),
+            })?
+            .map_err(ScpError::from)?;
+        interfaces
+            .iter()
+            .map(|interface| {
+                serde_json::to_string(interface).map_err(|e| ScpError::Outlet {
+                    msg: format!("failed to serialize OutletInterface: {e}"),
+                    code: codes::OUTLET_6012.to_owned(),
+                })
+            })
+            .collect()
     }
 
     /// Per-instance equivalent of the free-function

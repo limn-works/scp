@@ -93,6 +93,10 @@ final class ReadmeQuickStartTests: XCTestCase {
         try await scp.shutdown(timeoutMillis: 1000)
     }
 
+    func testOutletsCopyMatchesTheReadmeBlock() throws {
+        try assertCopyMatchesReadme(copyFile: "ReadmeOutlets.swift", heading: "Outlets")
+    }
+
     /// XCTest runs these methods serially, and the variables are restored
     /// before the method returns.
     func testReadmeQuickStartRuns() async throws {

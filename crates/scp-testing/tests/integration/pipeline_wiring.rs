@@ -10688,3 +10688,147 @@ fn invitation_bundle_hash_reads_sha256_of_stored_c() {
         );
     }
 }
+
+// --- Outlet registry and interface reads (05-contexts.md §5.4, 06 §6.2.0.1) ---
+
+/// Each bridge's `outlet_list`, `outlet_get` and `outlet_interface_list`
+/// reaches the context actor: the bridge calls `Supervisor::registered_outlets`
+/// or `Supervisor::outlet_interfaces`, the supervisor sends the matching
+/// `QueriesCommand` through the actor mailbox, the queries handler answers it
+/// from the queries helper, and the helper reads the actor's
+/// `GovernanceState`. A bridge that read its own handle-local registry instead
+/// would list outlets no Commit registered.
+#[test]
+fn outlet_registry_reads_reach_the_context_actor() {
+    const QUERIES_HANDLER_SRC: &str =
+        include_str!("../../../../crates/scp-runtime-queries/src/handler.rs");
+    for (supervisor_fn, command, helper, field) in [
+        (
+            "registered_outlets",
+            "QueriesCommand::RegisteredOutlets",
+            "helpers::registered_outlets(state)",
+            "governance().registered_outlets",
+        ),
+        (
+            "outlet_interfaces",
+            "QueriesCommand::OutletInterfaces",
+            "helpers::outlet_interfaces(state)",
+            "governance().outlet_interfaces",
+        ),
+    ] {
+        let body = inherent_method_body(SUPERVISOR_SRC, "Supervisor", supervisor_fn);
+        assert!(
+            body.contains(command) && body.contains("dispatch_via_mailbox"),
+            "Supervisor::{supervisor_fn} must send {command} through the actor mailbox"
+        );
+        assert!(
+            strip_non_code(QUERIES_HANDLER_SRC).contains(helper),
+            "the queries handler must answer {command} with {helper}"
+        );
+        assert!(
+            fn_body_contains(MANAGER_SRC, supervisor_fn, field),
+            "the queries helper {supervisor_fn} must read the actor's {field}"
+        );
+    }
+    for (bridge, src, list_fn, get_fn, interfaces_fn) in [
+        (
+            "PyO3",
+            PYO3_OUTLETS_SRC,
+            "outlet_list_impl",
+            "outlet_get_impl",
+            "outlet_interface_list_impl",
+        ),
+        (
+            "UniFFI",
+            UNIFFI_BRIDGE_SRC,
+            "registered_outlets_of",
+            "outlet_get",
+            "outlet_interface_list",
+        ),
+        (
+            "NAPI",
+            NAPI_OUTLETS_SRC,
+            "registered_outlets_on",
+            "outlet_get_on",
+            "outlet_interface_list_on",
+        ),
+    ] {
+        assert!(
+            fn_body_contains(src, list_fn, "registered_outlets("),
+            "the {bridge} outlet registry read {list_fn} must call Supervisor::registered_outlets"
+        );
+        assert!(
+            fn_body_contains(src, get_fn, "OUTLET_6002"),
+            "the {bridge} {get_fn} must refuse an absent outlet with SCP-OUTLET-6002"
+        );
+        assert!(
+            fn_body_contains(src, interfaces_fn, "outlet_interfaces("),
+            "the {bridge} {interfaces_fn} must call Supervisor::outlet_interfaces"
+        );
+    }
+    assert!(
+        fn_body_contains(UNIFFI_BRIDGE_SRC, "outlet_list", "registered_outlets_of(")
+            && fn_body_contains(UNIFFI_BRIDGE_SRC, "outlet_get", "registered_outlets_of("),
+        "the UniFFI outlet_list and outlet_get must read through registered_outlets_of"
+    );
+    assert!(
+        fn_body_contains(NAPI_OUTLETS_SRC, "outlet_list_on", "registered_outlets_on(")
+            && fn_body_contains(NAPI_OUTLETS_SRC, "outlet_get_on", "registered_outlets_on("),
+        "the NAPI outlet_list_on and outlet_get_on must read through registered_outlets_on"
+    );
+    assert!(
+        fn_body_contains(PYO3_OUTLETS_SRC, "outlet_get_impl", "registered_outlets("),
+        "the PyO3 outlet_get_impl must call Supervisor::registered_outlets"
+    );
+}
+
+/// Each bridge's `outlet_register` asks the supervisor actor for the context's
+/// Active role state, runs the registration's checks against it
+/// (`validate_registration`), and then refuses with `SCP-OUTLET-6036`, because
+/// no outlet Commit can be built (05-contexts.md §5.4 "Registration and its
+/// policy", SCP-342). Each bridge's `outlet_verify` asks the actor whether the
+/// context is Active and refuses with `SCP-OUTLET-6037`, because no executor
+/// runs the test vectors (SCP-026). A bridge that skipped the actor gate, or
+/// installed or verified anything, would fail here.
+#[test]
+fn outlet_register_and_verify_reach_the_actor_gate_and_refuse_honestly() {
+    for (bridge, src, register_fn, register_gate, verify_fn, verify_gate) in [
+        (
+            "PyO3",
+            PYO3_OUTLETS_SRC,
+            "outlet_register_impl",
+            "active_outlet_role_state(",
+            "outlet_verify_impl",
+            "active_outlet_role_state(",
+        ),
+        (
+            "UniFFI",
+            UNIFFI_BRIDGE_SRC,
+            "outlet_register",
+            "require_active_context_before_authz(",
+            "outlet_verify",
+            "require_active_context_before_authz(",
+        ),
+        (
+            "NAPI",
+            NAPI_OUTLETS_SRC,
+            "outlet_register_on",
+            "active_role_state_before_authz(",
+            "outlet_verify_on",
+            "require_active_context_before_authz(",
+        ),
+    ] {
+        for needle in [register_gate, "validate_registration(", "OUTLET_6036"] {
+            assert!(
+                fn_body_contains(src, register_fn, needle),
+                "the {bridge} {register_fn} must contain {needle}"
+            );
+        }
+        for needle in [verify_gate, "OUTLET_6037"] {
+            assert!(
+                fn_body_contains(src, verify_fn, needle),
+                "the {bridge} {verify_fn} must contain {needle}"
+            );
+        }
+    }
+}

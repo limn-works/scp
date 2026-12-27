@@ -13,7 +13,7 @@
  * mirroring `bindings/python/tests/test_outlets_streaming.py`. The fake is
  * mounted as the whole SCP `#native` via `__constructScpWithNativeForTests`,
  * so every test drives the REAL `ctx.outlets.invoke(...)` accessor path (not a
- * hand-built Outlets), exactly as an application would.
+ * hand-built OutletNamespace), exactly as an application would.
  */
 
 import { describe, expect, it } from "bun:test";
@@ -35,9 +35,9 @@ import {
   type Aggregate,
   Credit,
   InvocationHandle,
+  OutletNamespace,
   OutletStreamChunk,
   type OutletStreamNative,
-  Outlets,
 } from "../src/outlets";
 import { __constructScpWithNativeForTests } from "../src/scp";
 
@@ -240,9 +240,9 @@ describe("error hierarchy", () => {
 // ---------------------------------------------------------------------------
 
 describe("ctx.outlets accessor", () => {
-  it("returns an Outlets instance", () => {
+  it("returns an OutletNamespace instance", () => {
     const ctx = makeCtx(new FakeNative([]));
-    expect(ctx.outlets).toBeInstanceOf(Outlets);
+    expect(ctx.outlets).toBeInstanceOf(OutletNamespace);
   });
 
   it("throws ContextError when the Context has no bound SCP", () => {

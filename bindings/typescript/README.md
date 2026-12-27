@@ -102,6 +102,51 @@ await scp.shutdown(5);
 
 `tests/readme-quickstart.test.ts` runs the block above.
 
+## Outlets
+
+`ctx.outlets` is the outlet namespace of a context. It registers, invokes, updates, gets, lists, verifies and deregisters outlets, invokes an outlet another context hosts, and holds two sub-namespaces: `ctx.outlets.sessions` and `ctx.outlets.offers`. Until SCP-342, `register`, `update` and `deregister` refuse with `SCP-OUTLET-6036`, because no outlet Commit can be built yet.
+
+`ctx.outlets.invoke` and `ctx.outlets.sessions.invoke` are distinct calls. `ctx.outlets.invoke(outletId, input, options)` opens a stream with no session and returns an `InvocationHandle`. `ctx.outlets.sessions.invoke(sessionId, input, ucanToken)` routes a call through a session that `ctx.outlets.sessions.open` returned (spec `06` §6.2.1), and takes a `SessionId`, which the compiler does not accept a plain string for.
+
+```typescript
+import { defineOutletDefinition } from "@limn-works/scp-ts";
+
+// `kind` is a required field: a definition without it does not compile.
+const definition = defineOutletDefinition({
+  name: "weather",
+  description: "Reports the weather for a city",
+  kind: "Query",
+  readsContext: new Set(),
+  declaredCapabilities: [],
+  messageCatalog: [],
+  inputSchema: { type: "object" },
+  outputSchema: { type: "object" },
+  operator: identity.did,
+  implementationHash: new Uint8Array(32),
+});
+await ctx.outlets.register(definition);
+
+// One invocation, no session: await the handle for the aggregate, or iterate it for chunks.
+const handle = ctx.outlets.invoke("weather", { city: "Oslo" }, { ucanToken });
+const aggregate = await handle;
+console.log(aggregate.value);
+
+// A stateful session: open it, invoke through it, close it.
+const sessionId = await ctx.outlets.sessions.open("weather", sourceContextId);
+const result = await ctx.outlets.sessions.invoke(sessionId, { city: "Bergen" }, ucanToken);
+console.log(result);
+await ctx.outlets.sessions.close(sessionId);
+
+// An outlet another context hosts, from this context, as the identity it is bound to.
+await ctx.outlets.invokeCrossContext({
+  target: otherCtx,
+  outletId: "weather",
+  input: { city: "Tromsø" },
+  ucanToken,
+  chainDepth: 0,
+});
+```
+
 ## Runtime Support
 
 | Target | FFI Bridge | Runtime |

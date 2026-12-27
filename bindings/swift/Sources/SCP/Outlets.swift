@@ -47,24 +47,6 @@ public nonisolated struct OutletInvocationResult: Sendable {
     }
 }
 
-// MARK: - OutletSessionResult
-
-/// The result of creating a stateful outlet session.
-///
-/// Contains the session ID and metadata needed to invoke the outlet within
-/// the session.
-///
-/// See spec section 6.2.1 (Stateful Outlet Sessions).
-public nonisolated struct OutletSessionResult: Sendable {
-    /// The unique session ID (UUID).
-    public let sessionId: String
-
-    /// Memberwise initializer.
-    public init(sessionId: String) {
-        self.sessionId = sessionId
-    }
-}
-
 // Phase 4 PR 4 (ADR-048 demolition, #1549): the `OutletBridge` namespace —
 // injectable closures whose defaults called `Scp.defaultInstance()` — has
 // been deleted. Every outlet operation dispatches through the ``SCP``
@@ -73,7 +55,9 @@ public nonisolated struct OutletSessionResult: Sendable {
 
 // MARK: - Context Outlet Extensions
 
-/// Outlet invocation and management extensions for ``Context``.
+/// The unary invocation and cross-context saga entry points on ``Context``.
+/// Registration, reads, verification, the single cross-context call, sessions
+/// and offers live on ``OutletNamespace`` (``Context/outlets``).
 public extension Context {
     /// Invokes a registered outlet in this context.
     ///
@@ -135,135 +119,10 @@ public extension Context {
         )
     }
 
-    /// Registers an outlet in this context.
-    ///
-    /// Delegates to the UniFFI ``outletRegister`` bridge function, which
-    /// validates the definition, runs the lifecycle gate and the
-    /// `outlet:register` check, and then throws `SCP-OUTLET-6036`, installing
-    /// nothing: no outlet Commit can be built and no operator signature
-    /// verified until SCP-342.
-    ///
-    /// - Parameters:
-    ///   - definition: The ``OutletDefinition`` describing the outlet.
-    /// - Returns: The assigned outlet identifier, once SCP-342 lands.
-    /// - Throws: ``ScpError/Outlet(msg:code:)`` with `SCP-OUTLET-6036` for a
-    ///   registration every check admits, or with the failing check's code.
-    ///   ``ScpError/Context(msg:code:)`` if the context is not active.
-    ///
-    /// ## Provenance
-    ///
-    /// - ADR-026 (Swift SDK) in `.docs/adrs/phase-5.md`
-    /// - Story SCP-221
-    func registerOutlet(
-        _ definition: OutletDefinition
-    ) async throws -> String {
-        guard state == .active else {
-            throw ScpError.Context(
-                msg: "Context is not active",
-                code: "SCP-CTX-2001"
-            )
-        }
-        return try await scp.outletRegister(handle: handle, definition: definition)
-    }
-
-    /// Refuses to verify an outlet: no executor runs an outlet's test
-    /// vectors until SCP-026.
-    ///
-    /// Delegates to the UniFFI ``outletVerify`` bridge function.
-    ///
-    /// - Parameters:
-    ///   - outlet: The name of the outlet to verify.
-    /// - Returns: Never, until SCP-026 gives the bridge an executor.
-    /// - Throws: ``ScpError/Outlet(msg:code:)`` with `SCP-OUTLET-6002` for an
-    ///   outlet the context does not hold and `SCP-OUTLET-6037` for a
-    ///   registered one. ``ScpError/Context(msg:code:)`` if the context is
-    ///   not active.
-    ///
-    /// ## Provenance
-    ///
-    /// - ADR-026 (Swift SDK) in `.docs/adrs/phase-5.md`
-    /// - Story SCP-221
-    func verifyOutlet(
-        _ outlet: String
-    ) async throws -> OutletVerificationResult {
-        guard state == .active else {
-            throw ScpError.Context(
-                msg: "Context is not active",
-                code: "SCP-CTX-2001"
-            )
-        }
-        return try await scp.outletVerify(handle: handle, outletId: outlet)
-    }
-
-    /// Invokes an outlet registered in a different context (cross-context).
-    ///
-    /// Delegates to the UniFFI ``outletInvokeCrossContext`` bridge function.
-    /// Requires bidirectional consent: the source context must allow outbound
-    /// outlet calls and the target context must allow inbound outlet calls.
-    /// Chain depth is enforced (max 3 hops per spec section 6.2).
-    ///
-    /// - Parameters:
-    ///   - outlet: The outlet ID to invoke in the target context.
-    ///   - input: The outlet input as serialized JSON data.
-    ///   - identity: The ``Identity`` of the invoking agent.
-    ///   - targetContext: The ``Context`` containing the target outlet.
-    ///   - chainDepth: Current chain depth (0 for direct invocation).
-    ///   - invokeCrossContextFn: Bridge function override for testing.
-    /// - Returns: A ``OutletInvocationResult`` containing the outlet's output
-    ///   and provenance metadata.
-    /// - Throws: ``ScpError/Outlet(msg:code:)`` if the outlet is not found,
-    ///   chain depth exceeds the limit, or consent is denied.
-    ///   ``ScpError/Context(msg:code:)`` if either context is not active.
-    ///
-    /// ## Provenance
-    ///
-    /// - Spec section 6.2 (Cross-Context Outlet Interfaces)
-    /// - Story #322
-    func invokeOutletCrossContext(
-        _ outlet: String,
-        input: Data,
-        identity: Identity,
-        targetContext: Context,
-        ucanToken: String,
-        chainDepth: UInt8 = 0,
-        proofTokens: [String]? = nil,
-        invokerDid: String? = nil
-    ) async throws -> OutletInvocationResult {
-        guard state == .active else {
-            throw ScpError.Context(
-                msg: "Source context is not active",
-                code: "SCP-CTX-2001"
-            )
-        }
-        guard let inputJson = String(data: input, encoding: .utf8) else {
-            throw ScpError.Outlet(
-                msg: "Outlet input is not valid UTF-8",
-                code: "SCP-OUTLET-6001"
-            )
-        }
-        let targetHandle = targetContext.handle
-        let outputJson = try await scp.outletInvokeCrossContext(
-            sourceHandle: handle,
-            targetHandle: targetHandle,
-            outletId: outlet,
-            inputJson: inputJson,
-            identity: identity,
-            ucanToken: ucanToken,
-            chainDepth: chainDepth,
-            proofTokens: proofTokens
-        )
-        return OutletInvocationResult(
-            output: Data(outputJson.utf8),
-            invokerDid: invokerDid ?? identity.did(),
-            contextId: contextId,
-            timestamp: UInt64(Date().timeIntervalSince1970 * 1000)
-        )
-    }
-
     /// Runs the §6.2.4 atomic cross-context outlet-invocation saga.
     ///
     /// Delegates to the UniFFI ``outletInvokeCrossContextSaga`` bridge function.
-    /// Unlike ``invokeOutletCrossContext(_:input:identity:targetContext:ucanToken:chainDepth:proofTokens:invokerDid:)``
+    /// Unlike ``OutletNamespace/invokeCrossContext(target:outletId:input:ucanToken:chainDepth:proofTokens:)``
     /// (a single synchronous cross-context call), this drives the durable
     /// two-phase saga to a terminal: the call blocks until the saga either
     /// commits — resolving to a ``SagaResult`` carrying the supervisor-minted
@@ -355,204 +214,510 @@ public extension Context {
             ucanProofId: ucanProofId
         )
     }
+}
 
-    /// Creates a stateful outlet session for repeated invocations.
+// MARK: - SessionId
+
+/// The identifier of a stateful outlet session (spec section 6.2.1: "an
+/// opaque session identifier").
+///
+/// A distinct type from `String`, so the compiler rejects a session id passed
+/// where an outlet id belongs and the reverse. The SDK checks no format: the
+/// identifier is opaque.
+public nonisolated struct SessionId: Sendable, Hashable {
+    /// The identifier the bridge returned.
+    public let raw: String
+
+    /// Wraps an identifier the bridge returned.
+    public init(raw: String) {
+        self.raw = raw
+    }
+}
+
+// MARK: - RegisteredOutlet
+
+/// One outlet a context holds, parsed from the JSON of its
+/// `OutletRegistrationTerms` (spec section 5.4.1).
+///
+/// ``OutletNamespace/get(outletId:)`` and ``OutletNamespace/list()`` return it.
+/// `terms` holds the whole decoded object, so no term is dropped; the other
+/// fields are the terms a caller reads most.
+public nonisolated struct RegisteredOutlet: Sendable, Equatable {
+    /// The outlet's identifier (`outlet_id`).
+    public let outletId: String
+    /// The outlet's semantic class (`kind`, spec section 5.4.2).
+    public let kind: OutletKind
+    /// The outlet's human-readable name (`name`).
+    public let name: String
+    /// The outlet's description (`description`).
+    public let description: String
+    /// The DID of the outlet's operator (`operator_did`).
+    public let operatorDid: String
+    /// When the outlet was registered (`registered_at`).
+    public let registeredAt: UInt64
+    /// Every term of the registration, as decoded JSON.
+    public let terms: [String: JSONValue]
+
+    /// Parses the terms JSON the bridge returns.
     ///
-    /// Delegates to the UniFFI ``outletSessionCreate`` bridge function.
-    /// Sessions have an optional TTL and a per-caller cap (default 1000, ADR-043).
-    ///
-    /// - Parameters:
-    ///   - outletId: The outlet ID to create a session for.
-    ///   - sourceContextId: The context ID of the calling context.
-    ///   - ttlSeconds: Time-to-live for the session in seconds, or `nil` for
-    ///     a session that persists for the lifetime of the context (spec section 6.2.1).
-    ///   - sessionCreateFn: Bridge function override for testing.
-    /// - Returns: A ``OutletSessionResult`` containing the session ID.
-    /// - Throws: ``ScpError/Outlet(msg:code:)`` if session creation fails.
-    ///   ``ScpError/Context(msg:code:)`` if the context is not active.
-    ///
-    /// ## Provenance
-    ///
-    /// - Spec section 6.2.1 (Stateful Outlet Sessions)
-    /// - Story #322
-    func createOutletSession(
-        outletId: String,
-        sourceContextId: String,
-        ttlSeconds: UInt64? = nil
-    ) async throws -> OutletSessionResult {
-        guard state == .active else {
-            throw ScpError.Context(
-                msg: "Context is not active",
-                code: "SCP-CTX-2001"
-            )
+    /// - Throws: ``OutletError/protocolViolation(msg:code:)`` (`SCP-OUTLET-6100`)
+    ///   when the JSON is not an object, or a named field is missing or has
+    ///   the wrong type. No field takes a default.
+    static func parse(_ json: String) throws -> RegisteredOutlet {
+        let decoded: JSONValue
+        do {
+            decoded = try JSONDecoder().decode(JSONValue.self, from: Data(json.utf8))
+        } catch {
+            throw malformed("not JSON: \(error)")
         }
-        let sessionId = try await scp.outletSessionCreate(
-            handle: handle,
+        guard case let .object(terms) = decoded else {
+            throw malformed("not a JSON object")
+        }
+        let kind: OutletKind
+        switch try string(terms, "kind") {
+        case "Query": kind = .query
+        case "Action": kind = .action
+        case let other: throw malformed("field 'kind' is '\(other)', not 'Query' or 'Action'")
+        }
+        guard case let .integer(registeredAt) = terms["registered_at"], registeredAt >= 0 else {
+            throw malformed("field 'registered_at' is missing or not a non-negative integer")
+        }
+        return try RegisteredOutlet(
+            outletId: string(terms, "outlet_id"),
+            kind: kind,
+            name: string(terms, "name"),
+            description: string(terms, "description"),
+            operatorDid: string(terms, "operator_did"),
+            registeredAt: UInt64(registeredAt),
+            terms: terms
+        )
+    }
+
+    private static func string(_ terms: [String: JSONValue], _ key: String) throws -> String {
+        guard case let .string(value) = terms[key] else {
+            throw malformed("field '\(key)' is missing or not a string")
+        }
+        return value
+    }
+
+    private static func malformed(_ reason: String) -> OutletError {
+        OutletError.protocolViolation(
+            msg: "malformed outlet registration terms from bridge: \(reason)",
+            code: "SCP-OUTLET-6100"
+        )
+    }
+}
+
+// MARK: - OutletNamespaceNative — the bridge calls the namespace makes
+
+/// The UniFFI calls ``OutletNamespace``, ``SessionsNamespace`` and
+/// ``OffersNamespace`` make, one method per bridge function.
+///
+/// The production conformer (``ContextOutletBridge``) forwards to the
+/// context's ``SCP`` instance with the context's handle and identity; tests
+/// inject a recording fake, so the namespace runs without the native library.
+protocol OutletNamespaceNative: Sendable {
+    func register(definition: OutletDefinition) async throws -> String
+    func get(outletId: String) async throws -> String
+    func list() async throws -> [String]
+    func verify(outletId: String) async throws -> OutletVerificationResult
+    func invokeCrossContext(
+        target: Context,
+        outletId: String,
+        inputJson: String,
+        ucanToken: String,
+        chainDepth: UInt8,
+        proofTokens: [String]?
+    ) async throws -> String
+    func sessionCreate(outletId: String, sourceContextId: String, ttlSeconds: UInt64?) async throws -> String
+    func sessionInvoke(sessionId: String, inputJson: String, ucanToken: String, proofTokens: [String]?) async throws -> String
+    func sessionClose(sessionId: String) async throws
+    func interfaceExpose(outletId: String, targetContextId: String, rateLimitJson: String?) async throws -> String
+    func interfaceAccept(interfaceJson: String) async throws -> String
+    func interfaceRevoke(interfaceIdHex: String) async throws -> String
+    func interfaceList() async throws -> [String]
+}
+
+/// Production ``OutletNamespaceNative``: forwards each call to the context's
+/// ``SCP`` instance with the context's handle, and passes the context's bound
+/// identity where the bridge needs the invoker.
+///
+/// A write refuses with ``ScpError/Context(msg:code:)`` (`SCP-CTX-2001`) when
+/// the context's cached state is not active, as the context's other write
+/// entry points do; the reads go to the bridge, which answers for the
+/// context's state.
+struct ContextOutletBridge: OutletNamespaceNative {
+    let context: Context
+
+    private func requireActive() async throws {
+        guard await context.state == .active else {
+            throw ScpError.Context(msg: "Context is not active", code: "SCP-CTX-2001")
+        }
+    }
+
+    func register(definition: OutletDefinition) async throws -> String {
+        try await requireActive()
+        return try await context.scp.outletRegister(handle: context.handle, definition: definition)
+    }
+
+    func get(outletId: String) async throws -> String {
+        try await context.scp.outletGet(handle: context.handle, outletId: outletId)
+    }
+
+    func list() async throws -> [String] {
+        try await context.scp.outletList(handle: context.handle)
+    }
+
+    func verify(outletId: String) async throws -> OutletVerificationResult {
+        try await requireActive()
+        return try await context.scp.outletVerify(handle: context.handle, outletId: outletId)
+    }
+
+    func invokeCrossContext(
+        target: Context,
+        outletId: String,
+        inputJson: String,
+        ucanToken: String,
+        chainDepth: UInt8,
+        proofTokens: [String]?
+    ) async throws -> String {
+        try await requireActive()
+        return try await context.scp.outletInvokeCrossContext(
+            sourceHandle: context.handle,
+            targetHandle: target.handle,
+            outletId: outletId,
+            inputJson: inputJson,
+            identity: context.identity,
+            ucanToken: ucanToken,
+            chainDepth: chainDepth,
+            proofTokens: proofTokens
+        )
+    }
+
+    func sessionCreate(outletId: String, sourceContextId: String, ttlSeconds: UInt64?) async throws -> String {
+        try await requireActive()
+        return try await context.scp.outletSessionCreate(
+            handle: context.handle,
             outletId: outletId,
             sourceContextId: sourceContextId,
             ttlSeconds: ttlSeconds
         )
-        return OutletSessionResult(sessionId: sessionId)
     }
 
-    /// Invokes an outlet within an active session.
-    ///
-    /// Delegates to the UniFFI ``outletSessionInvoke`` bridge function.
-    /// Each invocation increments the session call count and checks
-    /// TTL expiry.
-    ///
-    /// - Parameters:
-    ///   - sessionId: The session ID from ``createOutletSession``.
-    ///   - input: The outlet input as serialized JSON data.
-    ///   - identity: The ``Identity`` of the invoking agent.
-    ///   - sessionInvokeFn: Bridge function override for testing.
-    /// - Returns: A ``OutletInvocationResult`` containing the outlet's output.
-    /// - Throws: ``ScpError/Outlet(msg:code:)`` if the session is expired
-    ///   or not found. ``ScpError/Context(msg:code:)`` if the context
-    ///   is not active.
-    ///
-    /// ## Provenance
-    ///
-    /// - Spec section 6.2.1 (Stateful Outlet Sessions)
-    /// - Story #322
-    func invokeOutletSession(
-        sessionId: String,
-        input: Data,
-        identity: Identity,
-        ucanToken: String,
-        proofTokens: [String]? = nil,
-        invokerDid: String? = nil
-    ) async throws -> OutletInvocationResult {
-        guard state == .active else {
-            throw ScpError.Context(
-                msg: "Context is not active",
-                code: "SCP-CTX-2001"
-            )
-        }
-        guard let inputJson = String(data: input, encoding: .utf8) else {
-            throw ScpError.Outlet(
-                msg: "Outlet input is not valid UTF-8",
-                code: "SCP-OUTLET-6001"
-            )
-        }
-        let outputJson = try await scp.outletSessionInvoke(
-            handle: handle,
+    func sessionInvoke(sessionId: String, inputJson: String, ucanToken: String, proofTokens: [String]?) async throws -> String {
+        try await requireActive()
+        return try await context.scp.outletSessionInvoke(
+            handle: context.handle,
             sessionId: sessionId,
             inputJson: inputJson,
-            identity: identity,
+            identity: context.identity,
             ucanToken: ucanToken,
             proofTokens: proofTokens
         )
-        return OutletInvocationResult(
-            output: Data(outputJson.utf8),
-            invokerDid: invokerDid ?? identity.did(),
-            contextId: contextId,
-            timestamp: UInt64(Date().timeIntervalSince1970 * 1000)
-        )
     }
 
-    /// Closes a stateful outlet session.
-    ///
-    /// Delegates to the UniFFI ``outletSessionClose`` bridge function.
-    /// The session is removed and can no longer be invoked.
-    ///
-    /// - Parameters:
-    ///   - sessionId: The session ID to close.
-    ///   - sessionCloseFn: Bridge function override for testing.
-    /// - Throws: ``ScpError/Outlet(msg:code:)`` if the session is not
-    ///   found. ``ScpError/Context(msg:code:)`` if the context is
-    ///   not active.
-    ///
-    /// ## Provenance
-    ///
-    /// - Spec section 6.2.1 (Stateful Outlet Sessions)
-    /// - Story #322
-    func closeOutletSession(
-        sessionId: String
-    ) async throws {
-        guard state == .active else {
-            throw ScpError.Context(
-                msg: "Context is not active",
-                code: "SCP-CTX-2001"
-            )
-        }
-        try await scp.outletSessionClose(handle: handle, sessionId: sessionId)
+    func sessionClose(sessionId: String) async throws {
+        try await requireActive()
+        try await context.scp.outletSessionClose(handle: context.handle, sessionId: sessionId)
     }
 
-    // MARK: - Bidirectional Consent Protocol (§6.2.0.1)
-
-    /// Exposes an outlet interface for cross-context sharing (step 1).
-    ///
-    /// The caller (admin of the source context) proposes sharing a specific
-    /// outlet with a target context.
-    ///
-    /// - Parameters:
-    ///   - outletId: The ID of the outlet to expose.
-    ///   - targetContextId: The target context to expose the outlet to.
-    ///   - rateLimitJson: Optional per-interface rate limit as a JSON string.
-    ///   - interfaceExposeFn: Bridge function override for testing.
-    /// - Returns: The ``OutletInterface`` as a JSON string.
-    /// - Throws: ``ScpError/Outlet(msg:code:)`` if the caller is not an admin
-    ///   or the outlet is not found.
-    func exposeOutletInterface(
-        outletId: String,
-        targetContextId: String,
-        rateLimitJson: String? = nil
-    ) async throws -> String {
-        guard state == .active else {
-            throw ScpError.Context(
-                msg: "Context is not active",
-                code: "SCP-CTX-2001"
-            )
-        }
-        return try await scp.outletInterfaceExpose(
-            handle: handle,
+    func interfaceExpose(outletId: String, targetContextId: String, rateLimitJson: String?) async throws -> String {
+        try await requireActive()
+        return try await context.scp.outletInterfaceExpose(
+            handle: context.handle,
             outletId: outletId,
             targetContextId: targetContextId,
             rateLimitJson: rateLimitJson
         )
     }
 
-    /// Accepts a cross-context outlet interface (step 4).
-    ///
-    /// Sets `approved_by_target = true` on the interface.
-    ///
-    /// - Parameters:
-    ///   - interfaceJson: The ``OutletInterface`` JSON string to accept.
-    ///   - interfaceAcceptFn: Bridge function override for testing.
-    /// - Returns: The updated ``OutletInterface`` as a JSON string.
-    /// - Throws: ``ScpError/Outlet(msg:code:)`` if the caller is not an admin
-    ///   or context mismatch.
-    func acceptOutletInterface(
-        interfaceJson: String
-    ) async throws -> String {
-        guard state == .active else {
-            throw ScpError.Context(
-                msg: "Context is not active",
-                code: "SCP-CTX-2001"
-            )
-        }
-        return try await scp.outletInterfaceAccept(handle: handle, interfaceJson: interfaceJson)
+    func interfaceAccept(interfaceJson: String) async throws -> String {
+        try await requireActive()
+        return try await context.scp.outletInterfaceAccept(handle: context.handle, interfaceJson: interfaceJson)
     }
 
-    /// Revokes a cross-context outlet interface (step 5).
+    func interfaceRevoke(interfaceIdHex: String) async throws -> String {
+        try await requireActive()
+        return try await context.scp.outletInterfaceRevoke(handle: context.handle, interfaceIdHex: interfaceIdHex)
+    }
+
+    func interfaceList() async throws -> [String] {
+        try await context.scp.outletInterfaceList(handle: context.handle)
+    }
+}
+
+/// Renders outlet input bytes as the UTF-8 JSON string the bridge takes.
+///
+/// - Throws: ``ScpError/Outlet(msg:code:)`` (`SCP-OUTLET-6001`) for bytes that
+///   are not UTF-8.
+private func outletInputJson(_ input: Data) throws -> String {
+    guard let json = String(data: input, encoding: .utf8) else {
+        throw ScpError.Outlet(msg: "Outlet input is not valid UTF-8", code: "SCP-OUTLET-6001")
+    }
+    return json
+}
+
+// MARK: - OutletNamespace verbs
+
+public extension OutletNamespace {
+    /// The context's stateful outlet sessions (spec section 6.2.1).
+    var sessions: SessionsNamespace {
+        SessionsNamespace(native: native)
+    }
+
+    /// The context's cross-context outlet offers (spec section 6.2.0.1).
+    var offers: OffersNamespace {
+        OffersNamespace(native: native)
+    }
+
+    /// Registers an outlet in the context.
     ///
-    /// Either context may revoke unilaterally.
+    /// Calls the UniFFI `outletRegister`, which validates the definition, runs
+    /// the lifecycle gate and the `outlet:register` check, and then refuses
+    /// with `SCP-OUTLET-6036`, installing nothing: no outlet Commit can be
+    /// built yet (spec section 5.4, "Registration and its policy").
     ///
-    /// - Parameters:
-    ///   - interfaceIdHex: The 32-byte interface/offer ID as a hex string.
-    ///   - interfaceRevokeFn: Bridge function override for testing.
-    /// - Returns: The ``InterfaceRevoked`` event as a JSON string.
-    /// - Throws: ``ScpError/Validation(msg:code:)`` if the hex ID is invalid.
-    func revokeOutletInterface(
-        interfaceIdHex: String
-    ) async throws -> String {
-        guard state == .active else {
-            throw ScpError.Context(
-                msg: "Context is not active",
-                code: "SCP-CTX-2001"
+    /// - Parameter definition: The outlet's terms; `kind` is a required field
+    ///   with no default.
+    /// - Returns: The outlet's identifier, once an outlet Commit can be built.
+    /// - Throws: ``ScpError/Outlet(msg:code:)`` with `SCP-OUTLET-6036` for a
+    ///   registration every check admits, or with the failing check's code;
+    ///   ``ScpError/Context(msg:code:)`` (`SCP-CTX-2001`) when the context is
+    ///   not active.
+    func register(definition: OutletDefinition) async throws -> String {
+        try await native.register(definition: definition)
+    }
+
+    /// Changes a registered outlet.
+    ///
+    /// Spec section 5.4, "Registration and its policy": one outlet Commit kind
+    /// registers a new `outlet_id` and updates a registered one. An outlet's
+    /// identifier is the bridge's, not its name, so this reads ``list()`` for
+    /// an outlet whose `name` is `definition.name`, then makes the same
+    /// `outletRegister` call as ``register(definition:)``.
+    ///
+    /// - Throws: ``ScpError/Outlet(msg:code:)`` with `SCP-OUTLET-6002` when the
+    ///   context holds no outlet named `definition.name`, and otherwise what
+    ///   ``list()`` and ``register(definition:)`` throw.
+    func update(definition: OutletDefinition) async throws -> String {
+        guard try await list().contains(where: { $0.name == definition.name }) else {
+            throw ScpError.Outlet(
+                msg: "the context holds no outlet named '\(definition.name)' to update",
+                code: "SCP-OUTLET-6002"
             )
         }
-        return try await scp.outletInterfaceRevoke(handle: handle, interfaceIdHex: interfaceIdHex)
+        return try await native.register(definition: definition)
+    }
+
+    /// The registration of one outlet the context holds.
+    ///
+    /// - Throws: ``ScpError/Outlet(msg:code:)`` with `SCP-OUTLET-6002` for an
+    ///   outlet the context does not hold; a context error for an unknown
+    ///   context; ``OutletError/protocolViolation(msg:code:)`` when the
+    ///   bridge's terms JSON is malformed.
+    func get(outletId: String) async throws -> RegisteredOutlet {
+        try await RegisteredOutlet.parse(native.get(outletId: outletId))
+    }
+
+    /// Every outlet the context holds, in the commit order of their
+    /// registrations.
+    ///
+    /// - Throws: a context error for an unknown context;
+    ///   ``OutletError/protocolViolation(msg:code:)`` when one terms JSON is
+    ///   malformed.
+    func list() async throws -> [RegisteredOutlet] {
+        try await native.list().map(RegisteredOutlet.parse)
+    }
+
+    /// Refuses to verify an outlet: no executor runs an outlet's test vectors
+    /// until SCP-026.
+    ///
+    /// - Throws: ``ScpError/Outlet(msg:code:)`` with `SCP-OUTLET-6002` for an
+    ///   outlet the context does not hold and `SCP-OUTLET-6037` for a
+    ///   registered one; ``ScpError/Context(msg:code:)`` (`SCP-CTX-2001`) when
+    ///   the context is not active.
+    func verify(outletId: String) async throws -> OutletVerificationResult {
+        try await native.verify(outletId: outletId)
+    }
+
+    /// Removes a registered outlet.
+    ///
+    /// After ``get(outletId:)`` confirms the context holds the outlet, this
+    /// refuses: removal is an outlet Commit carrying `OutletRemoved` (spec
+    /// section 5.4, "Registration and its policy"), and no code builds one.
+    ///
+    /// - Throws: ``ScpError/Outlet(msg:code:)`` with `SCP-OUTLET-6002` for an
+    ///   outlet the context does not hold, and with `SCP-OUTLET-6036` for one
+    ///   it holds.
+    func deregister(outletId: String) async throws {
+        _ = try await get(outletId: outletId)
+        // Stub — see SCP-342
+        throw ScpError.Outlet(
+            msg: "outlet '\(outletId)' cannot be removed: no outlet Commit carrying OutletRemoved can be built yet",
+            code: "SCP-OUTLET-6036"
+        )
+    }
+
+    /// Invokes an outlet another context holds, from this context (spec
+    /// section 6.2).
+    ///
+    /// Calls the UniFFI `outletInvokeCrossContext` with this context as the
+    /// source and the context's bound identity as the invoker. Both contexts
+    /// must consent: the source allows outbound outlet calls and the target
+    /// allows inbound ones. The bridge enforces the chain-depth limit.
+    ///
+    /// - Parameters:
+    ///   - target: The context holding the outlet.
+    ///   - outletId: The outlet's identifier in `target`.
+    ///   - input: The outlet input as JSON bytes.
+    ///   - ucanToken: The UCAN authorizing the call.
+    ///   - chainDepth: The inbound chain depth (0 for a direct call).
+    ///   - proofTokens: UCAN delegation-chain proof tokens, if any.
+    /// - Returns: The outlet's output JSON.
+    /// - Throws: ``ScpError/Outlet(msg:code:)`` (`SCP-OUTLET-6001`) for input
+    ///   that is not UTF-8, or the bridge's outlet error for an unknown
+    ///   outlet, an exceeded chain depth or a refused consent;
+    ///   ``ScpError/Context(msg:code:)`` (`SCP-CTX-2001`) when this context is
+    ///   not active.
+    func invokeCrossContext(
+        target: Context,
+        outletId: String,
+        input: Data,
+        ucanToken: String,
+        chainDepth: UInt8,
+        proofTokens: [String]? = nil
+    ) async throws -> String {
+        try await native.invokeCrossContext(
+            target: target,
+            outletId: outletId,
+            inputJson: outletInputJson(input),
+            ucanToken: ucanToken,
+            chainDepth: chainDepth,
+            proofTokens: proofTokens
+        )
+    }
+}
+
+// MARK: - SessionsNamespace
+
+/// The `ctx.outlets.sessions` namespace: stateful outlet sessions (spec
+/// section 6.2.1).
+///
+/// ``invoke(sessionId:input:ucanToken:proofTokens:)`` routes a call through an
+/// open session; ``OutletNamespace/invoke(outletId:input:ucanToken:callerDid:proofTokens:spendingUcan:timeoutMs:estimatedChunkCount:)``
+/// opens a stream with no session. They are distinct verbs, and the
+/// ``SessionId`` type keeps a session id out of the outlet-id slot.
+public struct SessionsNamespace: Sendable {
+    let native: any OutletNamespaceNative
+
+    /// Opens a session on an outlet the context holds.
+    ///
+    /// - Parameters:
+    ///   - outletId: The outlet the session calls.
+    ///   - sourceContextId: The identifier of the calling context.
+    ///   - ttlSeconds: The session's lifetime in seconds, or `nil` for a
+    ///     session that lasts as long as the context.
+    /// - Returns: The new session's identifier.
+    /// - Throws: ``ScpError/Outlet(msg:code:)`` when the bridge refuses the
+    ///   session; ``ScpError/Context(msg:code:)`` (`SCP-CTX-2001`) when the
+    ///   context is not active.
+    public func open(outletId: String, sourceContextId: String, ttlSeconds: UInt64? = nil) async throws -> SessionId {
+        try await SessionId(raw: native.sessionCreate(
+            outletId: outletId,
+            sourceContextId: sourceContextId,
+            ttlSeconds: ttlSeconds
+        ))
+    }
+
+    /// Calls the session's outlet through the session, as the context's bound
+    /// identity.
+    ///
+    /// - Parameters:
+    ///   - sessionId: The session ``open(outletId:sourceContextId:ttlSeconds:)``
+    ///     returned.
+    ///   - input: The outlet input as JSON bytes.
+    ///   - ucanToken: The UCAN authorizing the call.
+    ///   - proofTokens: UCAN delegation-chain proof tokens, if any.
+    /// - Returns: The outlet's output JSON.
+    /// - Throws: ``ScpError/Outlet(msg:code:)`` (`SCP-OUTLET-6001`) for input
+    ///   that is not UTF-8, or the bridge's outlet error for an expired or
+    ///   unknown session; ``ScpError/Context(msg:code:)`` (`SCP-CTX-2001`)
+    ///   when the context is not active.
+    public func invoke(
+        sessionId: SessionId,
+        input: Data,
+        ucanToken: String,
+        proofTokens: [String]? = nil
+    ) async throws -> String {
+        try await native.sessionInvoke(
+            sessionId: sessionId.raw,
+            inputJson: outletInputJson(input),
+            ucanToken: ucanToken,
+            proofTokens: proofTokens
+        )
+    }
+
+    /// Closes a session; it can no longer be called.
+    ///
+    /// - Throws: ``ScpError/Outlet(msg:code:)`` for an unknown session;
+    ///   ``ScpError/Context(msg:code:)`` (`SCP-CTX-2001`) when the context is
+    ///   not active.
+    public func close(sessionId: SessionId) async throws {
+        try await native.sessionClose(sessionId: sessionId.raw)
+    }
+}
+
+// MARK: - OffersNamespace
+
+/// The `ctx.outlets.offers` namespace: the bidirectional consent protocol for
+/// sharing an outlet with another context (spec section 6.2.0.1).
+public struct OffersNamespace: Sendable {
+    let native: any OutletNamespaceNative
+
+    /// Offers one of this context's outlets to a target context (step 1).
+    ///
+    /// - Parameters:
+    ///   - outletId: The outlet to offer.
+    ///   - targetContextId: The context the offer names.
+    ///   - rateLimit: The per-interface rate limit as JSON, or `nil` for none.
+    /// - Returns: The `OutletInterface` JSON.
+    /// - Throws: ``ScpError/Outlet(msg:code:)`` when the caller is not an
+    ///   admin or the outlet is unknown; ``ScpError/Context(msg:code:)``
+    ///   (`SCP-CTX-2001`) when the context is not active.
+    public func propose(outletId: String, targetContextId: String, rateLimit: String? = nil) async throws -> String {
+        try await native.interfaceExpose(outletId: outletId, targetContextId: targetContextId, rateLimitJson: rateLimit)
+    }
+
+    /// Accepts an offer another context made to this one (step 4).
+    ///
+    /// - Parameter offerJson: The `OutletInterface` JSON the offering context
+    ///   produced.
+    /// - Returns: The accepted `OutletInterface` JSON.
+    /// - Throws: ``ScpError/Outlet(msg:code:)`` when the caller is not an
+    ///   admin or the offer names another context;
+    ///   ``ScpError/Context(msg:code:)`` (`SCP-CTX-2001`) when the context is
+    ///   not active.
+    public func accept(offerJson: String) async throws -> String {
+        try await native.interfaceAccept(interfaceJson: offerJson)
+    }
+
+    /// Revokes an interface (step 5); either context may revoke alone.
+    ///
+    /// - Parameter interfaceIdHex: The 32-byte interface identifier as hex.
+    /// - Returns: The `InterfaceRevoked` event JSON.
+    /// - Throws: ``ScpError/Validation(msg:code:)`` for a malformed identifier;
+    ///   ``ScpError/Context(msg:code:)`` (`SCP-CTX-2001`) when the context is
+    ///   not active.
+    public func revoke(interfaceIdHex: String) async throws -> String {
+        try await native.interfaceRevoke(interfaceIdHex: interfaceIdHex)
+    }
+
+    /// Every interface the context holds, each as the `OutletInterface` JSON
+    /// ``propose(outletId:targetContextId:rateLimit:)`` and
+    /// ``accept(offerJson:)`` return.
+    ///
+    /// - Throws: a context error for an unknown context.
+    public func list() async throws -> [String] {
+        try await native.interfaceList()
     }
 }

@@ -76,7 +76,10 @@ export { Context } from "./context";
 
 export type {
   Aggregate,
+  InvokeCrossContextOptions,
   InvokeOptions,
+  RegisteredOutlet,
+  SessionId,
   StreamingSagaNative,
   StreamingSagaOptions,
 } from "./outlets";
@@ -84,9 +87,12 @@ export {
   Credit,
   defineOutletDefinition,
   InvocationHandle,
+  OffersNamespace,
+  OutletNamespace,
   OutletStreamChunk,
-  Outlets,
+  SessionsNamespace,
   StreamingSagaHandle,
+  sessionId,
 } from "./outlets";
 
 // ---------------------------------------------------------------------------

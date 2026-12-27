@@ -22,7 +22,7 @@
 import { ContextError, ValidationError } from "./errors";
 import type { BridgeContextHandle } from "./internal/bridge";
 import type { OutletStreamNative } from "./outlets";
-import { Outlets } from "./outlets";
+import { OutletNamespace } from "./outlets";
 import { __getNativeScp, type SCP } from "./scp";
 import type { PublicGovernanceModel } from "./types";
 
@@ -353,18 +353,17 @@ export class Context {
   }
 
   /**
-   * The outlet accessor for this context (§5.4.5, SCP-OUT-038).
-   *
-   * Exposes the single public invocation verb —
-   * `ctx.outlets.invoke(outletId, input, { ucanToken })` — returning an
-   * {@link InvocationHandle} that is both `PromiseLike<Aggregate>` (the
-   * aggregated result) and `AsyncIterable<OutletStreamChunk>` (per-chunk
+   * The outlet namespace for this context (SCP-OUT-006): register, invoke,
+   * update, get, list, verify, deregister and `invokeCrossContext`, plus
+   * `sessions` and `offers`. `ctx.outlets.invoke(outletId, input, { ucanToken })`
+   * returns an {@link InvocationHandle} that is both `PromiseLike<Aggregate>`
+   * (the aggregated result) and `AsyncIterable<OutletStreamChunk>` (per-chunk
    * streaming).
    *
    * @throws {ContextError} If this `Context` was created without an owning
    *   `SCP` instance (a bare handle used only for inspection).
    */
-  get outlets(): Outlets {
+  get outlets(): OutletNamespace {
     if (this.#scp === null) {
       throw new ContextError(
         "Context has no bound SCP instance; obtain the context from an SCP " +
@@ -373,7 +372,7 @@ export class Context {
       );
     }
     const native = __getNativeScp(this.#scp) as unknown as OutletStreamNative;
-    return new Outlets(native, this.#rawHandle, this.identityDid);
+    return new OutletNamespace(native, this.#scp, this);
   }
 }
 

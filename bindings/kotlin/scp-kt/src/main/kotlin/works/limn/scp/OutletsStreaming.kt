@@ -3,7 +3,7 @@
 //
 // This is the faithful Kotlin mirror of the Python reference SDK
 // (`bindings/python/scp_sdk/outlets.py`, C11a). The SDK exposes EXACTLY ONE
-// public invocation verb — `ctx.outlets.invoke(...)` (see [Outlets] in
+// public invocation verb — `ctx.outlets.invoke(...)` (see [OutletNamespace] in
 // Outlets.kt) — returning an [InvocationHandle] that drains the §5.4.5
 // streaming FFI ops (`outletStreamOpen` / `outletStreamPollNext` /
 // `outletStreamGrantCredit` / `outletStreamCancel`) BEHIND the handle. There is
@@ -327,7 +327,7 @@ public interface OutletStreamNative {
 }
 
 /**
- * The immutable `outletStreamOpen` argument set, captured at [Outlets.invoke]
+ * The immutable `outletStreamOpen` argument set, captured at [OutletNamespace.invoke]
  * and replayed on the (lazy) first open. Mirrors Python's `_StreamOpenParams`.
  */
 internal data class StreamOpenParams(
@@ -376,7 +376,7 @@ internal data class StreamOpenParams(
  * Two control-plane methods extend the handle: [grantCredit] and [cancel]. Both
  * raise [StreamAlreadyClosed] once the stream has reached a terminal chunk.
  *
- * The stream opens LAZILY — [Outlets.invoke] returns immediately without
+ * The stream opens LAZILY — [OutletNamespace.invoke] returns immediately without
  * blocking, and `outletStreamOpen` runs on the first [aggregate] / [asFlow]
  * collection / [grantCredit]. [cancel] on a never-opened handle is a local
  * no-op close: it does NOT open the stream (no escrow reservation / admission

@@ -3132,6 +3132,18 @@ public protocol ScpProtocol: AnyObject, Sendable {
     func nodeStartLocal(dataDir: String, identity: Identity?, passphrase: String?) async throws  -> NodeHandle
     
     /**
+     * The registration terms JSON of outlet `outlet_id` in the handle's
+     * context.
+     *
+     * # Errors
+     *
+     * `SCP-VALID-*` for a malformed `outlet_id`, the errors of
+     * [`Self::outlet_list`], and [`ScpError::Outlet`] with `SCP-OUTLET-6002`
+     * for an outlet the context does not hold.
+     */
+    func outletGet(handle: ContextHandle, outletId: String) async throws  -> String
+    
+    /**
      * Per-instance equivalent of the free-function `outlet_interface_accept`.
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
@@ -3146,6 +3158,22 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * `instance_id` does not match this `SCP`'s.
      */
     func outletInterfaceExpose(handle: ContextHandle, outletId: String, targetContextId: String, rateLimitJson: String?) async throws  -> String
+    
+    /**
+     * The cross-context outlet interfaces the handle's context holds
+     * (`06-*.md` §6.2.0.1), each as the `OutletInterface` JSON that
+     * `outlet_interface_expose` and `outlet_interface_accept` return. Reads
+     * the context actor's interfaces through `Supervisor::outlet_interfaces`.
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-CTX-2000`
+     * when no supervisor is attached, the supervisor's context error for a
+     * context it does not serve or could not reach, and
+     * [`ScpError::Outlet`] with `SCP-OUTLET-6012` when an interface does not
+     * serialize.
+     */
+    func outletInterfaceList(handle: ContextHandle) async throws  -> [String]
     
     /**
      * Per-instance equivalent of the free-function `outlet_interface_revoke`.
@@ -3264,6 +3292,23 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * See spec §6.2.4 and ADR-049 §3a.
      */
     func outletInvokeCrossContextSaga(sourceHandle: ContextHandle, targetHandle: ContextHandle, callerDid: String, outletRegistrationId: String, inputJson: String, assertedNonceHex: String, timestampMs: UInt64, chainDepth: UInt8, ucanProofId: String?) async throws  -> SagaResult
+    
+    /**
+     * The outlets the handle's context holds, each as the JSON of its
+     * `OutletRegistrationTerms`, in the commit order of their
+     * `OutletRegistered` leaves (`05-contexts.md` §5.4 "Registration and its
+     * policy"). Reads the context actor's registry through
+     * `Supervisor::registered_outlets`.
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-CTX-2000`
+     * when no supervisor is attached, the supervisor's context error (by
+     * `classify_context_error`) for a context it does not serve or could not
+     * reach, and [`ScpError::Outlet`] with `SCP-OUTLET-6001` when a
+     * registration does not serialize.
+     */
+    func outletList(handle: ContextHandle) async throws  -> [String]
     
     /**
      * Per-instance equivalent of the free-function `outlet_register`.
@@ -6598,6 +6643,33 @@ open func nodeStartLocal(dataDir: String, identity: Identity?, passphrase: Strin
 }
     
     /**
+     * The registration terms JSON of outlet `outlet_id` in the handle's
+     * context.
+     *
+     * # Errors
+     *
+     * `SCP-VALID-*` for a malformed `outlet_id`, the errors of
+     * [`Self::outlet_list`], and [`ScpError::Outlet`] with `SCP-OUTLET-6002`
+     * for an outlet the context does not hold.
+     */
+open func outletGet(handle: ContextHandle, outletId: String)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_scp_ffi_uniffi_fn_method_scp_outlet_get(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeContextHandle_lower(handle),FfiConverterString.lower(outletId)
+                )
+            },
+            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeScpError_lift
+        )
+}
+    
+    /**
      * Per-instance equivalent of the free-function `outlet_interface_accept`.
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
@@ -6639,6 +6711,37 @@ open func outletInterfaceExpose(handle: ContextHandle, outletId: String, targetC
             completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeScpError_lift
+        )
+}
+    
+    /**
+     * The cross-context outlet interfaces the handle's context holds
+     * (`06-*.md` §6.2.0.1), each as the `OutletInterface` JSON that
+     * `outlet_interface_expose` and `outlet_interface_accept` return. Reads
+     * the context actor's interfaces through `Supervisor::outlet_interfaces`.
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-CTX-2000`
+     * when no supervisor is attached, the supervisor's context error for a
+     * context it does not serve or could not reach, and
+     * [`ScpError::Outlet`] with `SCP-OUTLET-6012` when an interface does not
+     * serialize.
+     */
+open func outletInterfaceList(handle: ContextHandle)async throws  -> [String]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_scp_ffi_uniffi_fn_method_scp_outlet_interface_list(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeContextHandle_lower(handle)
+                )
+            },
+            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceString.lift,
             errorHandler: FfiConverterTypeScpError_lift
         )
 }
@@ -6817,6 +6920,38 @@ open func outletInvokeCrossContextSaga(sourceHandle: ContextHandle, targetHandle
             completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeSagaResult_lift,
+            errorHandler: FfiConverterTypeScpError_lift
+        )
+}
+    
+    /**
+     * The outlets the handle's context holds, each as the JSON of its
+     * `OutletRegistrationTerms`, in the commit order of their
+     * `OutletRegistered` leaves (`05-contexts.md` §5.4 "Registration and its
+     * policy"). Reads the context actor's registry through
+     * `Supervisor::registered_outlets`.
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-CTX-2000`
+     * when no supervisor is attached, the supervisor's context error (by
+     * `classify_context_error`) for a context it does not serve or could not
+     * reach, and [`ScpError::Outlet`] with `SCP-OUTLET-6001` when a
+     * registration does not serialize.
+     */
+open func outletList(handle: ContextHandle)async throws  -> [String]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_scp_ffi_uniffi_fn_method_scp_outlet_list(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeContextHandle_lower(handle)
+                )
+            },
+            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceString.lift,
             errorHandler: FfiConverterTypeScpError_lift
         )
 }
@@ -23600,10 +23735,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_node_start_local() != 37328) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_get() != 49524) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_interface_accept() != 73) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_interface_expose() != 3812) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_interface_list() != 61743) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_interface_revoke() != 18966) {
@@ -23616,6 +23757,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_invoke_cross_context_saga() != 6751) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_list() != 3285) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_register() != 40641) {

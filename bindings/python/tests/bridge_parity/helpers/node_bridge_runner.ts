@@ -363,6 +363,12 @@ async function dispatch(req: BridgeRequest): Promise<OkResponse | ErrResponse> {
           ok: true,
           result: await opEventLogVerify(req),
         };
+      case "outlet_registry_read":
+        return {
+          id: req.id,
+          ok: true,
+          result: await opOutletRegistryRead(req),
+        };
       case "unregistered_did_rejected":
         return {
           id: req.id,
@@ -927,6 +933,36 @@ async function opEventLogVerify(req: BridgeRequest): Promise<Record<string, unkn
     };
   }
   return { leaf_index_claimed: leafIndex, inclusion, absence };
+}
+
+// Lists the outlets and outlet interfaces of a new context and reads an
+// outlet it does not hold, through the NAPI `outletList`,
+// `outletInterfaceList` and `outletGet` exports. Mirrors
+// `seed_operations.py::_py_outlet_registry_read`.
+async function opOutletRegistryRead(req: BridgeRequest): Promise<Record<string, unknown>> {
+  requireNapi(req.bridgeMode);
+  const outletId = String(req.args.outlet_id);
+  const params = { governance: { model: "single_admin" }, epochRetention: 8, outletRegistrationPolicy: { rules: [] }, mode: "encrypted", ceiling: PARITY_CEILING };
+  const scp = await newNapiScp();
+  const identity = await scp.identityCreate("in_memory");
+  const handle = await scp.contextCreate(identity, JSON.stringify(params));
+  const outlets = await scp.outletList(handle);
+  const interfaces = await scp.outletInterfaceList(handle);
+  let absent: Record<string, unknown>;
+  try {
+    await scp.outletGet(handle, outletId);
+    absent = { error: { type: "none", code: "NONE" } };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    const codeMatch = message.match(/SCP-[A-Z]+-\d+/);
+    absent = {
+      error: {
+        type: err instanceof Error ? err.constructor.name : "unknown",
+        code: codeMatch ? codeMatch[0] : "UNKNOWN",
+      },
+    };
+  }
+  return { outlet_count: outlets.length, interface_count: interfaces.length, absent_get: absent };
 }
 
 async function opSignMessage(req: BridgeRequest): Promise<Record<string, unknown>> {

@@ -3377,6 +3377,32 @@ export class SCP {
     }
   }
 
+  /**
+   * Returns the `OutletRegistrationTerms` JSON of the outlet `outletId`.
+   * Rejects with `SCP-OUTLET-6002` for an outlet the context does not hold.
+   */
+  async outletGet(context: Context, outletId: string): Promise<string> {
+    const handle = contextHandle("outletGet", "context", context);
+    try {
+      return await (this.#native.outletGet as (h: unknown, o: string) => Promise<string>)(
+        handle,
+        outletId,
+      );
+    } catch (err) {
+      throw mapBridgeError(err);
+    }
+  }
+
+  /** Returns one `OutletRegistrationTerms` JSON object per outlet the context holds. */
+  async outletList(context: Context): Promise<string[]> {
+    const handle = contextHandle("outletList", "context", context);
+    try {
+      return await (this.#native.outletList as (h: unknown) => Promise<string[]>)(handle);
+    } catch (err) {
+      throw mapBridgeError(err);
+    }
+  }
+
   async outletInvokeCrossContext(
     sourceContext: Context,
     targetContext: Context,
@@ -3707,6 +3733,16 @@ export class SCP {
     return await (
       this.#native.outletInterfaceRevoke as (h: unknown, id: string) => Promise<string>
     )(handle, interfaceIdHex);
+  }
+
+  /** Returns one `OutletInterface` JSON object per interface the context has established. */
+  async outletInterfaceList(context: Context): Promise<string[]> {
+    const handle = contextHandle("outletInterfaceList", "context", context);
+    try {
+      return await (this.#native.outletInterfaceList as (h: unknown) => Promise<string[]>)(handle);
+    } catch (err) {
+      throw mapBridgeError(err);
+    }
   }
 
   // ───────────────────────────────────────────────────────────────────────

@@ -2371,6 +2371,45 @@
       ]
     },
     {
+      "canonical": "outlet_interface_list",
+      "category": "outlets",
+      "pyo3": [
+        "outlet_interface_list"
+      ],
+      "uniffi": [
+        "outlet_interface_list"
+      ],
+      "napi": [
+        "outlet_interface_list"
+      ]
+    },
+    {
+      "canonical": "outlet_get",
+      "category": "outlets",
+      "pyo3": [
+        "outlet_get"
+      ],
+      "uniffi": [
+        "outlet_get"
+      ],
+      "napi": [
+        "outlet_get"
+      ]
+    },
+    {
+      "canonical": "outlet_list",
+      "category": "outlets",
+      "pyo3": [
+        "outlet_list"
+      ],
+      "uniffi": [
+        "outlet_list"
+      ],
+      "napi": [
+        "outlet_list"
+      ]
+    },
+    {
       "canonical": "outlet_stream_open",
       "category": "outlets",
       "pyo3": [
