@@ -1586,13 +1586,12 @@ def emit_keypackage_attestation() -> None:
 
 
 # ---------------------------------------------------------------------------
-# §25.25 Custody violation and counter-attestation (§9.5.2, §9.18.2)
+# §25.25 Vectors of two deleted records
 # ---------------------------------------------------------------------------
 
-# §25.25's custody-violation and counter-attestation vectors were deleted on 2026-09-10.
-# The identity-substrate plan's §1 table marks both constructs CUT (Alec's 2026-08-25 Ruling 2,
-# reconfirmed 2026-08-31), and Track U4 owns the teardown of the §9.5.2 preimage tables and the
-# shipped code. Re-signing their preimages onto P-256 would have widened that teardown.
+# §25.25's vectors were deleted on 2026-09-10 with the two records the
+# 2026-08-25 ruling cut (09-security-model.md §9.5.2), so this script builds
+# neither.
 
 
 # ---------------------------------------------------------------------------

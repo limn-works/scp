@@ -240,20 +240,6 @@ FOREIGN: dict[str, tuple[str, frozenset[str]]] = {
         "the protocol-row digests of the 07-trust-validation-and-capabilities.md table",
         frozenset({"79c22d08d2b21756", "a0a19dc74ad3f614"}),
     ),
-    "crates/scp-protocol/src/trust/custody_violation.rs": (
-        "custody-violation signing vectors; §25.25 records them deleted",
-        frozenset(
-            {
-                "13c257bcdd964579",
-                "1f091ad3bbbc14b1",
-                "21a346bc2ddb011a",
-                "2f6c34b00060e519",
-                "8fc2729503f0f3a8",
-                "97637c7bce05663f",
-                "b35121efde20b8d2",
-            }
-        ),
-    ),
     "crates/scp-runtime-messaging/src/pseudonym_rotation_runtime_tests.rs": (
         "Vector 58's pseudonym preimages, which spec 25 states no script generates",
         frozenset({"4d61919cc6c61257", "66d11a29cd90b328"}),
