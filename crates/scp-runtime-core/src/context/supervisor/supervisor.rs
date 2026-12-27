@@ -16717,7 +16717,7 @@ impl Supervisor {
             .propose_governance_action_checked_carrying_key_package(
                 &context_id,
                 &creator_did,
-                scp_protocol::context::governance::ProposalInput::from_action(
+                scp_protocol::context::governance::ProposalInput::try_from(
                     GovernanceAction::AddMember {
                         // The joiner self-assigns the default "member" role in
                         // `build_welcome_joiner_state`; the creator-side add MUST
@@ -16906,7 +16906,7 @@ impl Supervisor {
                     .propose_governance_action_checked_carrying_key_package(
                         &context_id,
                         &creator_did,
-                        scp_protocol::context::governance::ProposalInput::from_action(
+                        scp_protocol::context::governance::ProposalInput::try_from(
                             GovernanceAction::RemoveMember {
                                 did: invitee_did.clone(),
                                 reason: Some(
@@ -18686,7 +18686,7 @@ impl Supervisor {
         &self,
         context_id: &str,
         proposer_did: &DID,
-        action: scp_protocol::context::governance::GovernanceAction,
+        input: scp_protocol::context::governance::ProposalInput,
         signer: &crate::context::actor::signer::CommandSigner,
     ) -> Result<
         (
@@ -18696,8 +18696,6 @@ impl Supervisor {
         ),
         ContextError,
     > {
-        let input = scp_protocol::context::governance::ProposalInput::from_action(action)
-            .map_err(|e| ContextError::GovernanceFailed(e.to_string()))?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let payload = Box::new(
             crate::context::actor::commands::ProposeGovernanceActionPayload {

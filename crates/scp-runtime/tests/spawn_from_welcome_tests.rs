@@ -3050,7 +3050,9 @@ async fn welcome_joiner_holds_a_promotion_executed_before_the_invite() {
         .propose_governance_action(
             &ctx_id,
             &alice,
-            GovernanceAction::PromoteContext,
+            GovernanceAction::PromoteContext
+                .try_into()
+                .expect("a plain action"),
             &CommandSigner::local_ed25519(alice_signing_key().clone()),
         )
         .await
@@ -3109,7 +3111,9 @@ async fn welcome_joiner_holds_a_rotation_policy_governance_replaced_before_the_i
             &alice,
             GovernanceAction::ModifyPseudonymRotationPolicy {
                 new_policy: Some(policy),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &CommandSigner::local_ed25519(alice_signing_key().clone()),
         )
         .await

@@ -141,7 +141,7 @@ pub fn outcome_error_sketch(err: &ContextError) -> ContextError {
         ContextError::ProposalNotRecorded { proposal_id } => ContextError::ProposalNotRecorded {
             proposal_id: proposal_id.clone(),
         },
-        ContextError::ChildParamsMissing { proposal_id } => ContextError::ChildParamsMissing {
+        ContextError::ChildParamsUnmatched { proposal_id } => ContextError::ChildParamsUnmatched {
             proposal_id: proposal_id.clone(),
         },
         ContextError::ChildParentNotListed { context_id } => ContextError::ChildParentNotListed {
@@ -317,7 +317,7 @@ mod outcome_sketch_tests {
             ContextError::ProposalNotRecorded {
                 proposal_id: "07".repeat(32),
             },
-            ContextError::ChildParamsMissing {
+            ContextError::ChildParamsUnmatched {
                 proposal_id: "07".repeat(32),
             },
             ContextError::ChildParentNotListed {

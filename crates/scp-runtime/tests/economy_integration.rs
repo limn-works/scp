@@ -712,7 +712,9 @@ async fn invariant_4_receipt_local_buffer_and_convergent_log_merkle_proof() {
                 scp_protocol::context::governance::GovernanceAction::ChangeRole {
                     did: scp_did::DID::from("did:dht:z6MkJoiner"),
                     new_role: "moderator".to_owned(),
-                },
+                }
+                .try_into()
+                .expect("a plain action"),
             )
             .unwrap(),
         )

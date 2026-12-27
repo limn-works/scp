@@ -90,7 +90,7 @@ pub fn classify_context_error(e: &ContextError) -> ContextErrorClass<'_> {
         ContextError::RoleStateRejected(_) => K::Context(codes::CTX_2145),
         ContextError::MajorityFloorNotMet { .. } => K::Context(codes::CTX_2146),
         ContextError::ProposalNotRecorded { .. } => K::Context(codes::CTX_2009),
-        ContextError::ChildParamsMissing { .. } => K::Context(codes::CTX_2010),
+        ContextError::ChildParamsUnmatched { .. } => K::Context(codes::CTX_2010),
         ContextError::ChildCeilingExceedsParent { .. } => K::Context(codes::CTX_2029),
         ContextError::ChildParentNotListed { .. } => K::Context(codes::CTX_2047),
         ContextError::GenesisOutletsUnsupported { .. } => K::Context(codes::CTX_2148),
@@ -264,7 +264,7 @@ mod tests {
         ));
         for (child, expected) in [
             (
-                ContextError::ChildParamsMissing {
+                ContextError::ChildParamsUnmatched {
                     proposal_id: "07".repeat(32),
                 },
                 codes::CTX_2010,

@@ -223,7 +223,9 @@ async fn supervisor_send_emits_stripped_message_sent_to_subscriber() {
             scp_protocol::context::governance::GovernanceAction::AddMember {
                 did: bob(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await

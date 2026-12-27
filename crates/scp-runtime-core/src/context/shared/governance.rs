@@ -183,7 +183,7 @@ impl MigrationBootstrap {
         if reserved.is_some() {
             Ok(reserved)
         } else if matches!(
-            proposal.action,
+            proposal.action(),
             GovernanceAction::ProposeContextMigration { .. }
         ) {
             Self::reserve(deps, context_id, &proposal.proposal_id).map(Some)
@@ -320,9 +320,9 @@ pub fn conflicting_approved<'c>(
         .iter()
         .filter(move |(_, (existing, _, _))| {
             scp_protocol::context::governance::actions_conflict(
-                &proposal.action,
+                proposal.action(),
                 &proposal.proposer_did,
-                &existing.action,
+                existing.action(),
                 &existing.proposer_did,
             )
         })

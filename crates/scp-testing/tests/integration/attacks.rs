@@ -580,7 +580,9 @@ async fn double_vote_rejected() {
             GovernanceAction::AddMember {
                 did: "did:dht:z6MkNew".into(),
                 role: "member".to_owned(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &ctx,
             &sk_for(1),
         )
@@ -631,7 +633,9 @@ async fn voting_window_expired() {
             GovernanceAction::AddMember {
                 did: "did:dht:z6MkNew".into(),
                 role: "member".to_owned(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &ctx,
             &sk_for(1),
         )
@@ -697,7 +701,9 @@ async fn minority_cannot_block_majority() {
             GovernanceAction::AddMember {
                 did: "did:dht:z6MkNew".into(),
                 role: "member".to_owned(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &ctx,
             &sk_for(1),
         )
@@ -1725,7 +1731,9 @@ async fn threshold_voting_after_window_expired() {
     let (proposal, _) = engine
         .propose(
             &alice_did(),
-            GovernanceAction::CloseContext { reason: None },
+            GovernanceAction::CloseContext { reason: None }
+                .try_into()
+                .expect("a plain action"),
             &ctx,
             &sk_for(1),
         )

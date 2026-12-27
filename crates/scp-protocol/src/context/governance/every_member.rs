@@ -218,7 +218,7 @@ impl EveryMemberStore {
         context: &GovernanceContext,
         proposer_vote: Option<SignedVote>,
     ) -> Result<(GovernanceProposal, Vec<GovernanceEvent>), GovernanceError> {
-        let (action, child_params) = input.into_parts();
+        let action = input.action().clone();
         let intent = self.precheck_propose(proposer, &action, context)?;
         let proposal_id = intent.proposal_id();
         let vote = proposer_vote_for(&intent, proposer_vote)?.ok_or(
@@ -239,8 +239,7 @@ impl EveryMemberStore {
             proposal_id,
             context_id: context.context_id.clone(),
             proposer_did: proposer.clone(),
-            action: action.clone(),
-            child_params,
+            input,
             status: ProposalStatus::Pending,
             created_at: context.now,
             voting_deadline,
@@ -464,6 +463,13 @@ impl EveryMemberStore {
         reason: String,
     ) -> Result<Vec<GovernanceEvent>, GovernanceError> {
         invalidate_in(&mut self.proposals, proposal_id, reason)
+    }
+
+    fn expire_proposal(
+        &mut self,
+        proposal_id: &ProposalId,
+    ) -> Result<Vec<GovernanceEvent>, GovernanceError> {
+        super::expire_in(&mut self.proposals, proposal_id)
     }
 }
 
@@ -711,6 +717,17 @@ impl GovernanceEngine for GovernanceEngines {
         }
     }
 
+    fn expire_proposal(
+        &mut self,
+        proposal_id: &ProposalId,
+    ) -> Result<Vec<GovernanceEvent>, GovernanceError> {
+        if self.every_member.holds(proposal_id) {
+            self.every_member.expire_proposal(proposal_id)
+        } else {
+            self.model.expire_proposal(proposal_id)
+        }
+    }
+
     /// The signer form reaches the model engine only: a vote on an
     /// `ExtendTtl` or `PromoteContext` counts by membership, which a signer
     /// removal leaves unchanged.
@@ -817,6 +834,11 @@ mod tests {
         }
     }
 
+    /// `action` as a proposal input; a `CreateChildContext` is refused.
+    fn plain(action: GovernanceAction) -> Result<ProposalInput, GovernanceError> {
+        ProposalInput::try_from(action).map_err(|e| GovernanceError::InvalidConfig(e.to_string()))
+    }
+
     fn engines(model: Box<dyn GovernanceEngine>) -> GovernanceEngines {
         GovernanceEngines::new(model, WINDOW, resolver())
     }
@@ -829,7 +851,9 @@ mod tests {
         engine: &mut GovernanceEngines,
         ctx: &GovernanceContext,
     ) -> Result<GovernanceProposal, GovernanceError> {
-        Ok(engine.propose(&alice(), extend(), ctx, &key(&alice()))?.0)
+        Ok(engine
+            .propose(&alice(), plain(extend())?, ctx, &key(&alice()))?
+            .0)
     }
 
     /// The status of a tracked proposal; `None` when the engine holds none.
@@ -862,7 +886,7 @@ mod tests {
             let mut engine = engines(model);
             for action in [extend(), GovernanceAction::PromoteContext] {
                 let (proposal, _) =
-                    engine.propose(&alice(), action.clone(), &ctx, &key(&alice()))?;
+                    engine.propose(&alice(), plain(action.clone())?, &ctx, &key(&alice()))?;
                 assert!(
                     engine
                         .model_engine()
@@ -875,10 +899,10 @@ mod tests {
             }
             let (ordinary, _) = engine.propose(
                 &alice(),
-                GovernanceAction::AddMember {
+                plain(GovernanceAction::AddMember {
                     did: dave(),
                     role: "member".to_owned(),
-                },
+                })?,
                 &ctx,
                 &key(&alice()),
             )?;
@@ -1059,17 +1083,18 @@ mod tests {
     /// `SingleAdmin`, Bob, a member who is not the admin, cannot propose an
     /// `ExtendTtl` or a `PromoteContext`, and the store records nothing.
     #[test]
-    fn only_a_proposer_the_model_admits_proposes_either_action() {
+    fn only_a_proposer_the_model_admits_proposes_either_action() -> Result<(), GovernanceError> {
         let mut engine = single_admin();
         let ctx = context(&abc(), NOW);
         for action in [extend(), GovernanceAction::PromoteContext] {
-            let refused = engine.propose(&bob(), action.clone(), &ctx, &key(&bob()));
+            let refused = engine.propose(&bob(), plain(action.clone())?, &ctx, &key(&bob()));
             assert!(refused.is_err(), "{action:?}: {refused:?}");
         }
         assert!(
             engine.list_proposals().is_empty(),
             "no proposal is recorded"
         );
+        Ok(())
     }
 
     /// A member's departure takes its approval off an `Approved` proposal
@@ -1165,6 +1190,67 @@ mod tests {
             matches!(refused, Err(GovernanceError::ProposalNotPending { .. })),
             "{refused:?}"
         );
+        Ok(())
+    }
+
+    /// A `CreateChildContext` proposed through the routed engines reaches the
+    /// model engine, which stores the `child_params` its input carries, and
+    /// the store holds nothing for it (`05-contexts.md` §5.9.1 item 7).
+    #[test]
+    fn routed_engines_store_a_childs_params() -> Result<(), GovernanceError> {
+        let child = crate::context::ChildParams::for_test_of(
+            &crate::context::params::ContextParams::for_test(),
+        )
+        .map_err(|e| GovernanceError::InvalidConfig(e.to_string()))?;
+        let mut engine = single_admin();
+        let ctx = context(&abc(), NOW);
+        let (proposal, _) = engine.propose(
+            &alice(),
+            ProposalInput::create_child_context(child.clone()),
+            &ctx,
+            &key(&alice()),
+        )?;
+        assert!(!engine.every_member.holds(&proposal.proposal_id));
+        let stored = engine.get_proposal(&proposal.proposal_id).ok_or_else(|| {
+            GovernanceError::ProposalNotFound {
+                id: hex::encode(proposal.proposal_id),
+            }
+        })?;
+        assert_eq!(stored.child_params(), Some(&child));
+        Ok(())
+    }
+
+    /// `expire_proposal` marks an `Approved` proposal `Expired`, reports the
+    /// resolution, and refuses a proposal that already ended.
+    #[test]
+    fn expiry_takes_an_approved_proposal_and_refuses_an_ended_one() -> Result<(), GovernanceError> {
+        let ctx = context(&abc(), NOW);
+        let mut engine = single_admin();
+        let id = propose(&mut engine, &ctx)?.proposal_id;
+        engine.approve(&id, &bob(), &ctx, &key(&bob()))?;
+        engine.approve(&id, &carol(), &ctx, &key(&carol()))?;
+        assert_eq!(status_of(&engine, &id), Some(ProposalStatus::Approved));
+        let events = engine.expire_proposal(&id)?;
+        assert!(
+            matches!(
+                events.as_slice(),
+                [GovernanceEvent::ProposalResolved {
+                    proposal_id,
+                    status: ProposalStatus::Expired,
+                }] if *proposal_id == id
+            ),
+            "{events:?}"
+        );
+        assert_eq!(status_of(&engine, &id), Some(ProposalStatus::Expired));
+        let refused = engine.expire_proposal(&id);
+        assert!(
+            matches!(refused, Err(GovernanceError::ProposalNotPending { .. })),
+            "{refused:?}"
+        );
+        assert!(matches!(
+            engine.expire_proposal(&[0xEE; 32]),
+            Err(GovernanceError::ProposalNotFound { .. })
+        ));
         Ok(())
     }
 

@@ -898,7 +898,7 @@ mod tests {
     fn child_creation_refusals_surface_their_codes() {
         for (err, expected) in [
             (
-                scp_core::context::ContextError::ChildParamsMissing {
+                scp_core::context::ContextError::ChildParamsUnmatched {
                     proposal_id: "07".repeat(32),
                 },
                 codes::CTX_2010,

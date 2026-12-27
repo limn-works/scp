@@ -1867,7 +1867,7 @@ mod tests {
         let (proposal, _events) = engine
             .propose(
                 &DID(CREATOR_DID.to_owned()),
-                action,
+                action.try_into().expect("a plain action"),
                 &GovernanceContext {
                     quorum: scp_protocol::context::governance::GovernanceRoster::single_admin(DID(
                         CREATOR_DID.to_owned(),
@@ -2132,7 +2132,9 @@ mod tests {
                 GovernanceAction::RevokeAccess {
                     did: DID(SUBSCRIBER_DID.to_owned()),
                     access: AccessScope::Read,
-                },
+                }
+                .try_into()
+                .expect("a plain action"),
                 &GovernanceContext {
                     quorum: scp_protocol::context::governance::GovernanceRoster::single_admin(DID(
                         CREATOR_DID.to_owned(),
@@ -2513,10 +2515,14 @@ mod tests {
                 .is_ok(),
             "control: the untampered proposal encodes"
         );
-        proposal.action = GovernanceAction::RevokeAccess {
-            did: DID(SUBSCRIBER_DID.to_owned()),
-            access: AccessScope::Write,
-        };
+        proposal.replace_input_for_test(
+            GovernanceAction::RevokeAccess {
+                did: DID(SUBSCRIBER_DID.to_owned()),
+                access: AccessScope::Write,
+            }
+            .try_into()
+            .expect("a plain action"),
+        );
         let result =
             scp_runtime_governance::testing_access::ExecutedProposal::new(&proposal, &executor)
                 .map(|_| ());
@@ -2682,6 +2688,16 @@ mod tests {
             self.inner.invalidate_proposal(proposal_id, reason)
         }
 
+        fn expire_proposal(
+            &mut self,
+            proposal_id: &scp_protocol::context::governance::ProposalId,
+        ) -> Result<
+            Vec<scp_protocol::context::governance::GovernanceEvent>,
+            scp_protocol::context::governance::GovernanceError,
+        > {
+            self.inner.expire_proposal(proposal_id)
+        }
+
         fn checkpoint_cosignature_requirements(
             &self,
             quorum: &scp_protocol::context::governance::GovernanceRoster,
@@ -2740,10 +2756,14 @@ mod tests {
             .get_proposal(&proposal_id)
             .cloned()
             .expect("the seeded proposal is engine-tracked");
-        tampered.action = GovernanceAction::RevokeAccess {
-            did: DID(SUBSCRIBER_DID.to_owned()),
-            access: AccessScope::Write,
-        };
+        tampered.replace_input_for_test(
+            GovernanceAction::RevokeAccess {
+                did: DID(SUBSCRIBER_DID.to_owned()),
+                access: AccessScope::Write,
+            }
+            .try_into()
+            .expect("a plain action"),
+        );
         let inner = state.governance().engine.boxed_clone();
         state.governance_mut().engine = routed(
             TamperingEngine { inner, tampered },
@@ -3037,29 +3057,21 @@ mod tests {
                 grace_period_secs: 60,
                 auto_invite: false,
             },
+            // A child's params ride its child_params. The fixtures `c`'s
+            // encoder refuses never build an input; scp-protocol's
+            // `child_params_refuse_parameters_c_refuses` tests them.
             ProposedArm::Child => {
-                // A child's params ride its child_params; check 3 refuses
-                // some fixtures before any proposal exists.
-                match scp_protocol::context::ChildParams::for_test_of(&params) {
-                    Ok(child) => {
-                        return Box::pin(propose_destination_input(
-                            scp_protocol::context::governance::ProposalInput::create_child_context(
-                                child,
-                            ),
-                        ))
-                        .await;
-                    }
-                    Err(e) => {
-                        return (
-                            Err(ContextError::GovernanceFailed(format!("child_params: {e}"))),
-                            false,
-                        );
-                    }
-                }
+                return Box::pin(propose_destination_input(
+                    scp_protocol::context::governance::ProposalInput::create_child_context(
+                        scp_protocol::context::ChildParams::for_test_of(&params)
+                            .expect("the fixture encodes into c_child"),
+                    ),
+                ))
+                .await;
             }
         };
         Box::pin(propose_destination_input(
-            scp_protocol::context::governance::ProposalInput::from_action(action)
+            scp_protocol::context::governance::ProposalInput::try_from(action)
                 .expect("not a CreateChildContext"),
         ))
         .await
@@ -3116,18 +3128,6 @@ mod tests {
         move |e| matches!(e, ContextError::CreationFailed(m) if m.contains(field))
     }
 
-    /// A child whose params `c`'s encoder refuses has no `child_params`, so
-    /// the refusal names `c`'s member before any proposal exists, as
-    /// `ProposalInput::from_json` refuses it at a bridge (`05-contexts.md`
-    /// §5.9.1 item 7, §5.12.3.5).
-    fn c_refuses(member: &'static str) -> impl Fn(&ContextError) -> bool {
-        move |e| {
-            matches!(e, ContextError::GovernanceFailed(m)
-                if m.starts_with("child_params: c_child: c member")
-                    && m.contains(&format!("\"{member}\"")))
-        }
-    }
-
     proposal_refuses!(
         child_refuses_an_empty_ceiling,
         ProposedArm::Child,
@@ -3142,12 +3142,6 @@ mod tests {
         ProposedArm::Migration,
         scp_runtime_core::context::params_validation::failing::malformed_ceiling_entry,
         |e| names("ceiling entry invalid")(e)
-    );
-    proposal_refuses!(
-        child_refuses_a_malformed_ceiling_entry,
-        ProposedArm::Child,
-        scp_runtime_core::context::params_validation::failing::malformed_ceiling_entry,
-        |e| c_refuses("ceiling")(e)
     );
     proposal_refuses!(
         migration_refuses_an_unsupported_version,
@@ -3168,22 +3162,10 @@ mod tests {
         |e| names("governance invalid")(e)
     );
     proposal_refuses!(
-        child_refuses_repeated_signer_governance,
-        ProposedArm::Child,
-        scp_runtime_core::context::params_validation::failing::repeated_signer_governance,
-        |e| c_refuses("governance")(e)
-    );
-    proposal_refuses!(
         migration_refuses_a_consequence_rule,
         ProposedArm::Migration,
         scp_runtime_core::context::params_validation::failing::consequence_rule,
         |e| names("consequence_rules")(e)
-    );
-    proposal_refuses!(
-        child_refuses_a_consequence_rule,
-        ProposedArm::Child,
-        scp_runtime_core::context::params_validation::failing::consequence_rule,
-        |e| c_refuses("consequence_rules")(e)
     );
     proposal_refuses!(
         migration_refuses_an_unavailable_pricing_metric,
@@ -3202,12 +3184,6 @@ mod tests {
         ProposedArm::Migration,
         scp_runtime_core::context::params_validation::failing::triggerless_rotation,
         |e| names("pseudonym_rotation")(e)
-    );
-    proposal_refuses!(
-        child_refuses_a_triggerless_rotation,
-        ProposedArm::Child,
-        scp_runtime_core::context::params_validation::failing::triggerless_rotation,
-        |e| c_refuses("pseudonym_rotation")(e)
     );
     proposal_refuses!(
         migration_refuses_a_genesis_outlet,
@@ -3307,7 +3283,7 @@ mod tests {
             &deps,
             &ctx_hex,
             &DID(LURKER_DID.to_owned()),
-            scp_protocol::context::governance::ProposalInput::from_action(migrate(Vec::new()))
+            scp_protocol::context::governance::ProposalInput::try_from(migrate(Vec::new()))
                 .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(creator_key().clone()),
             true,
@@ -3325,7 +3301,7 @@ mod tests {
             &deps,
             &ctx_hex,
             &proposer,
-            scp_protocol::context::governance::ProposalInput::from_action(migrate(Vec::new()))
+            scp_protocol::context::governance::ProposalInput::try_from(migrate(Vec::new()))
                 .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(creator_key().clone()),
             false,
@@ -3351,7 +3327,7 @@ mod tests {
             &deps,
             &ctx_hex,
             &proposer,
-            scp_protocol::context::governance::ProposalInput::from_action(migrate(vec![
+            scp_protocol::context::governance::ProposalInput::try_from(migrate(vec![
                 Capability::MessagesRead,
             ]))
             .expect("not a CreateChildContext"),
@@ -3387,22 +3363,25 @@ mod tests {
         let proposer = DID(CREATOR_DID.to_owned());
 
         // An approved, not-yet-executed ejection of the proposer.
-        let ejection = GovernanceProposal {
-            proposal_id: [7u8; 32],
-            context_id: ctx_hex.clone(),
-            proposer_did: proposer.clone(),
-            action: GovernanceAction::RemoveMember {
-                did: proposer.clone(),
-                reason: None,
+        let ejection = GovernanceProposal::new(
+            scp_protocol::context::governance::GovernanceProposalConfig {
+                proposal_id: [7u8; 32],
+                context_id: ctx_hex.clone(),
+                proposer_did: proposer.clone(),
+                input: (GovernanceAction::RemoveMember {
+                    did: proposer.clone(),
+                    reason: None,
+                })
+                .try_into()
+                .expect("a plain action"),
+                status: ProposalStatus::Approved,
+                created_at: 0,
+                voting_deadline: 0,
+                approvals: Vec::new(),
+                rejections: Vec::new(),
+                created_at_epoch: None,
             },
-            status: ProposalStatus::Approved,
-            created_at: 0,
-            voting_deadline: 0,
-            approvals: Vec::new(),
-            rejections: Vec::new(),
-            created_at_epoch: None,
-            child_params: None,
-        };
+        );
         cell.class_c_view()
             .governance_class_c_mut()
             .approved_proposals_mut()
@@ -3413,7 +3392,7 @@ mod tests {
             &deps,
             &ctx_hex,
             &proposer,
-            scp_protocol::context::governance::ProposalInput::from_action(
+            scp_protocol::context::governance::ProposalInput::try_from(
                 GovernanceAction::ProposeContextMigration {
                     new_context_params: Box::new(scp_protocol::context::params::ContextParams {
                         ceiling: Vec::new(),
@@ -3474,7 +3453,7 @@ mod tests {
             &deps,
             &ctx_hex,
             &DID(LURKER_DID.to_owned()),
-            scp_protocol::context::governance::ProposalInput::from_action(empty_migration())
+            scp_protocol::context::governance::ProposalInput::try_from(empty_migration())
                 .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(creator_key().clone()),
             false,
@@ -3494,7 +3473,7 @@ mod tests {
             &deps,
             &ctx_hex,
             &DID(CREATOR_DID.to_owned()),
-            scp_protocol::context::governance::ProposalInput::from_action(empty_migration())
+            scp_protocol::context::governance::ProposalInput::try_from(empty_migration())
                 .expect("not a CreateChildContext"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(creator_key().clone()),
             false,
@@ -3753,7 +3732,7 @@ mod tests {
                 &deps,
                 &ctx_hex,
                 &creator,
-                scp_protocol::context::governance::ProposalInput::from_action(migrate())
+                scp_protocol::context::governance::ProposalInput::try_from(migrate())
                     .expect("not a CreateChildContext"),
                 &signer,
                 false,
@@ -3782,7 +3761,7 @@ mod tests {
             &deps,
             &ctx_hex,
             &creator,
-            scp_protocol::context::governance::ProposalInput::from_action(migrate())
+            scp_protocol::context::governance::ProposalInput::try_from(migrate())
                 .expect("not a CreateChildContext"),
             &signer,
             false,
@@ -4156,7 +4135,7 @@ mod tests {
                 deps,
                 ctx_hex,
                 &DID(CREATOR_DID.to_owned()),
-                scp_protocol::context::governance::ProposalInput::from_action(
+                scp_protocol::context::governance::ProposalInput::try_from(
                     scp_protocol::context::governance::GovernanceAction::ExtendTtl {
                         additional_secs,
                     },
@@ -4708,31 +4687,34 @@ mod tests {
             let deadline_before = state.ttl().timer.deadline_unix_secs;
             let proposal_id = [0x44; 32];
             state.governance_mut().engine.seed_every_member_proposal(
-                scp_protocol::context::governance::GovernanceProposal {
-                    proposal_id,
-                    context_id: ctx_hex.clone(),
-                    proposer_did: DID(CREATOR_DID.to_owned()),
-                    action: GovernanceAction::ExtendTtl {
-                        additional_secs: EXTENSION_SECS,
-                    },
-                    status: ProposalStatus::Pending,
-                    created_at: 1_700_000_000,
-                    voting_deadline: 1_700_000_000 + SINGLE_ADMIN_VOTING_WINDOW_SECS,
-                    approvals: approvers
-                        .iter()
-                        .map(|did| {
-                            signed_vote(
-                                &VoteType::Approve,
-                                &DID((*did).to_owned()),
-                                1_700_000_000,
-                                [0; 64],
-                            )
+                scp_protocol::context::governance::GovernanceProposal::new(
+                    scp_protocol::context::governance::GovernanceProposalConfig {
+                        proposal_id,
+                        context_id: ctx_hex.clone(),
+                        proposer_did: DID(CREATOR_DID.to_owned()),
+                        input: (GovernanceAction::ExtendTtl {
+                            additional_secs: EXTENSION_SECS,
                         })
-                        .collect(),
-                    rejections: Vec::new(),
-                    created_at_epoch: Some(0),
-                    child_params: None,
-                },
+                        .try_into()
+                        .expect("a plain action"),
+                        status: ProposalStatus::Pending,
+                        created_at: 1_700_000_000,
+                        voting_deadline: 1_700_000_000 + SINGLE_ADMIN_VOTING_WINDOW_SECS,
+                        approvals: approvers
+                            .iter()
+                            .map(|did| {
+                                signed_vote(
+                                    &VoteType::Approve,
+                                    &DID((*did).to_owned()),
+                                    1_700_000_000,
+                                    [0; 64],
+                                )
+                            })
+                            .collect(),
+                        rejections: Vec::new(),
+                        created_at_epoch: Some(0),
+                    },
+                ),
             );
             let mut cell = ClassSCell::new_for_test(state);
             let types_before = fixture.event_types();

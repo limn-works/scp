@@ -5,25 +5,25 @@
 //! `[dev-dependencies] scp-ffi-common = { ..., features = ["testing"] }`.
 
 use scp_core::context::governance::{
-    GovernanceAction, GovernanceProposal, ProposalStatus, SignedVote, VoteType,
+    GovernanceProposal, ProposalInput, ProposalStatus, SignedVote, VoteType,
 };
 use scp_did::DID;
 
-/// Build a [`GovernanceProposal`] in `Approved` status with a single approval
+/// Build a [`GovernanceProposal`] of `input` in `Approved` status with a single approval
 /// vote.  Used across bridge test suites to drive governance execution without
 /// a full voting round-trip.
 #[must_use]
 pub fn approved_proposal(
     pid: [u8; 32],
     context_id: &str,
-    action: GovernanceAction,
+    input: ProposalInput,
     approver_did: &str,
 ) -> GovernanceProposal {
-    GovernanceProposal {
+    GovernanceProposal::new(scp_core::context::governance::GovernanceProposalConfig {
         proposal_id: pid,
         context_id: context_id.into(),
         proposer_did: DID(approver_did.to_owned()),
-        action,
+        input,
         status: ProposalStatus::Approved,
         created_at: 1000,
         voting_deadline: 2000,
@@ -35,8 +35,7 @@ pub fn approved_proposal(
         }],
         rejections: Vec::new(),
         created_at_epoch: None,
-        child_params: None,
-    }
+    })
 }
 
 /// The `bridgeTarget` the fixture's accepted bridge entry carries.

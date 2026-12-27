@@ -1568,7 +1568,10 @@ async fn fullstack_direct_execute_genuine_runs_once_then_replay_rejected() {
         did: DID(ALICE_DID.to_owned()),
         new_role: "observer".to_owned(),
     };
-    let proposal = alice.propose_governance(ctx_id, action).await.unwrap();
+    let proposal = alice
+        .propose_governance(ctx_id, action.try_into().unwrap())
+        .await
+        .unwrap();
     let status = alice
         .approve_governance(ctx_id, &proposal.proposal_id)
         .await

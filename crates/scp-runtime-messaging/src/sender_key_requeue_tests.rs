@@ -1213,7 +1213,7 @@ mod operations {
             .propose_governance_action_checked(
                 &node.ctx,
                 &DID::from(ALICE),
-                scp_protocol::context::governance::ProposalInput::from_action(action)
+                scp_protocol::context::governance::ProposalInput::try_from(action)
                     .expect("not a CreateChildContext"),
                 &signer(ALICE),
             )
@@ -1304,7 +1304,7 @@ mod operations {
                         scp_runtime_core::context::actor::commands::ProposeGovernanceActionPayload {
                             context_id: node.ctx.clone(),
                             proposer_did: DID::from(ALICE),
-                            input: scp_protocol::context::governance::ProposalInput::from_action(
+                            input: scp_protocol::context::governance::ProposalInput::try_from(
                                 GovernanceAction::ResetMember {
                                     did: DID::from(BOB),
                                     reason: "test".to_owned(),

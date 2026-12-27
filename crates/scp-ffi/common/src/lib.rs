@@ -225,6 +225,16 @@ pub mod wrapping_custody;
 #[cfg(feature = "resolvers")]
 pub mod context_params;
 
+// The JSON form of a create call's context parameters, parsed once for
+// napi's create and for a child creation proposal on every bridge.
+#[cfg(feature = "resolvers")]
+pub mod context_params_json;
+
+// The JSON input of a governance proposal, parsed once for every bridge,
+// with the one error code each refusal carries.
+#[cfg(feature = "resolvers")]
+pub mod proposal_input;
+
 // Canonical event-log filter shared across PyO3, napi-rs, and UniFFI.
 // Pins `after_sequence` / `before_sequence` / `event_type` / `actor_did` /
 // `limit` semantics so the three bridges cannot drift. Requires scp-core

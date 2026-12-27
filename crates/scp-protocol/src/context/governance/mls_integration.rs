@@ -176,7 +176,7 @@ pub fn generate_mls_operations(
         });
     }
 
-    let operation = match &proposal.action {
+    let operation = match proposal.action() {
         GovernanceAction::AddMember { did, role } => Some(MlsOperation::AddMember {
             did: did.clone(),
             role: role.clone(),
@@ -431,7 +431,7 @@ pub fn check_consistency(
 #[must_use]
 pub fn requires_mls_coordination(proposal: &GovernanceProposal) -> bool {
     proposal.status == ProposalStatus::Approved
-        && classify_action(&proposal.action) == MlsImpact::MembershipChange
+        && classify_action(proposal.action()) == MlsImpact::MembershipChange
 }
 
 /// Invalidate pending proposals after a group state reset (ADR-029 Tier 3).
@@ -539,8 +539,7 @@ mod tests {
             proposal_id: [1u8; 32],
             context_id: "ctx-mls-test".to_owned(),
             proposer_did: alice(),
-            action,
-            child_params: None,
+            input: action.try_into().expect("a plain action"),
             status: ProposalStatus::Approved,
             created_at: 1_700_000_000,
             voting_deadline: 1_700_086_400,
@@ -565,8 +564,7 @@ mod tests {
             proposal_id: [2u8; 32],
             context_id: "ctx-mls-test".to_owned(),
             proposer_did: alice(),
-            action,
-            child_params: None,
+            input: action.try_into().expect("a plain action"),
             status: ProposalStatus::Pending,
             created_at: 1_700_000_000,
             voting_deadline: 1_700_086_400,

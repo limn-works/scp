@@ -5726,7 +5726,7 @@ mod restore_reconcile_tests {
             .propose_governance_action_checked(
                 ctx_id,
                 &outsider,
-                scp_protocol::context::governance::ProposalInput::from_action(modify(Some(policy)))
+                scp_protocol::context::governance::ProposalInput::try_from(modify(Some(policy)))
                     .expect("not a CreateChildContext"),
                 &scp_runtime_core::context::actor::signer::CommandSigner::local_ed25519(
                     outsider_key.clone(),
@@ -5745,7 +5745,7 @@ mod restore_reconcile_tests {
             .propose_governance_action_checked(
                 ctx_id,
                 &admin,
-                scp_protocol::context::governance::ProposalInput::from_action(modify(Some(
+                scp_protocol::context::governance::ProposalInput::try_from(modify(Some(
                     PseudonymRotationPolicy {
                         interval_secs: None,
                         on_membership_change: false,
@@ -5769,7 +5769,7 @@ mod restore_reconcile_tests {
             .propose_governance_action_checked(
                 ctx_id,
                 &admin,
-                scp_protocol::context::governance::ProposalInput::from_action(modify(Some(policy)))
+                scp_protocol::context::governance::ProposalInput::try_from(modify(Some(policy)))
                     .expect("not a CreateChildContext"),
                 &scp_runtime_core::context::actor::signer::CommandSigner::local_ed25519(
                     admin_key.clone(),
@@ -5894,7 +5894,7 @@ mod restore_reconcile_tests {
                 .propose_governance_action_checked(
                     ctx_id,
                     &admin,
-                    scp_protocol::context::governance::ProposalInput::from_action(
+                    scp_protocol::context::governance::ProposalInput::try_from(
                         GovernanceAction::AddMember {
                             did: bob.clone(),
                             role: "member".to_owned(),
@@ -5919,7 +5919,7 @@ mod restore_reconcile_tests {
                 .propose_governance_action_checked(
                     ctx_id,
                     &admin,
-                    scp_protocol::context::governance::ProposalInput::from_action(
+                    scp_protocol::context::governance::ProposalInput::try_from(
                         GovernanceAction::ModifyPseudonymRotationPolicy {
                             new_policy: Some(scp_protocol::context::PseudonymRotationPolicy {
                                 interval_secs: None,
@@ -5951,7 +5951,7 @@ mod restore_reconcile_tests {
                     .propose_governance_action_checked(
                         ctx_id,
                         &admin,
-                        scp_protocol::context::governance::ProposalInput::from_action(
+                        scp_protocol::context::governance::ProposalInput::try_from(
                             GovernanceAction::RemoveMember {
                                 did: bob.clone(),
                                 reason: None,

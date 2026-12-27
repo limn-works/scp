@@ -381,7 +381,8 @@ async fn readd_after_removal(removal: Removal) -> TestResult {
                     scp_core::context::governance::GovernanceAction::RemoveMember {
                         did: DID::from(CAROL),
                         reason: None,
-                    },
+                    }
+                    .try_into()?,
                 )
                 .await?;
             let _ = alice.take_sent_ciphertexts();

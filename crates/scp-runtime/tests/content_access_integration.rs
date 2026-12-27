@@ -234,7 +234,7 @@ fn propose_and_approve_threshold<'a>(
             .propose_governance_action_checked(
                 ctx_id,
                 &alice(),
-                scp_protocol::context::governance::ProposalInput::from_action(action)
+                scp_protocol::context::governance::ProposalInput::try_from(action)
                     .expect("not a CreateChildContext"),
                 &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
             )
@@ -787,7 +787,9 @@ async fn tier3_governance_revoke_write_access() {
             GovernanceAction::AddMember {
                 did: author_did(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await
@@ -1524,7 +1526,9 @@ async fn governance_tier_stacking_via_context_manager() {
             GovernanceAction::AddMember {
                 did: dave(),
                 role: "member".into(),
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
             &scp_runtime_core::context::actor::CommandSigner::local_ed25519(sk_alice.clone()),
         )
         .await

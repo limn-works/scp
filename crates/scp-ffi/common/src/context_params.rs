@@ -27,7 +27,7 @@ use scp_did::DID;
 use scp_protocol::context::outlets::{OutletRegistrationHeader, OutletRegistrationPolicy};
 use scp_protocol::trust::{AdmissionError, CapabilityRequirement, RawCapabilityRequirement};
 
-use crate::error_codes::{VALID_7000, admission_error_code};
+use crate::error_codes::{VALID_7000, VALID_7004, VALID_7005, admission_error_code};
 
 /// Why [`build_context_params`] refused a bridge's parameters.
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +46,14 @@ pub enum ContextParamsError {
     /// `single_admin` for it. The bridge reports [`VALID_7000`].
     #[error("the threshold governance policy needs at least one signer, and none was given")]
     EmptySignerList,
+    /// The parameters declare no ceiling, a `null` one, or an empty one
+    /// (construction.md M2). The bridge reports [`VALID_7004`] for the first
+    /// two, a missing required field, and [`VALID_7005`] for the third, an
+    /// invalid field value, as for [`ContextError::CeilingRequired`].
+    ///
+    /// [`ContextError::CeilingRequired`]: scp_core::context::ContextError::CeilingRequired
+    #[error("context creation requires a non-empty capability ceiling: {0}")]
+    CeilingRequired(scp_core::context::CeilingDeclaration),
 }
 
 impl From<String> for ContextParamsError {
@@ -62,6 +70,11 @@ impl ContextParamsError {
         match self {
             Self::Invalid(_) | Self::EmptySignerList => VALID_7000,
             Self::Requirement(e) => admission_error_code(e).0,
+            Self::CeilingRequired(
+                scp_core::context::CeilingDeclaration::Absent
+                | scp_core::context::CeilingDeclaration::Null,
+            ) => VALID_7004,
+            Self::CeilingRequired(scp_core::context::CeilingDeclaration::Empty) => VALID_7005,
         }
     }
 }

@@ -1940,9 +1940,9 @@ pub(crate) fn default_ceiling_strings() -> Vec<String> {
 // Governance proposal lifecycle (#621)
 // ---------------------------------------------------------------------------
 
-/// Validates and proposes a decoded governance action through the
-/// supervisor, for `governance_propose` and the typed proposal exports,
-/// each of which builds its wire string from the outcome.
+/// Proposes an input `parse_proposal_input` parsed and checked through the
+/// supervisor, for `governance_propose`, which builds its wire string from
+/// the outcome.
 fn propose_governance_action(
     py: Python<'_>,
     bi: &crate::runtime::PyBridgeInstance,
@@ -1958,9 +1958,6 @@ fn propose_governance_action(
     let proposer_did = scp_did::DID(identity_did.to_owned());
 
     crate::actor_wait::block_on_released(py, async move {
-        scp_ffi_common::validate::validate_proposal_input_strings(&input)
-            .map_err(|e| PyValueError::new_err(format!("SCP-CTX-2040: {}", e.message)))?;
-
         let outcome = sup
             .propose_governance_action_checked(&context_id, &proposer_did, input, &signer)
             .await
@@ -4306,20 +4303,27 @@ impl crate::scp::PyScp {
     ///
     /// * `handle` -- The context handle.
     /// * `identity_did` -- DID of the proposer.
-    /// * `action_json` -- JSON-serialized `GovernanceAction`, or for a child
-    ///   context `{"CreateChildContext": {params, creator, operator_threshold,
-    ///   operators, leaf_operator}}`, from which the core derives the action's
-    ///   `match_hash` (spec 05 §5.9.1 item 7; `ProposalInput::from_json`).
+    /// * `action_json` -- One of the forms
+    ///   `scp_ffi_common::proposal_input::parse_proposal_input` reads
+    ///   (`.docs/standards/sdk-common.md` §Child context proposals): a
+    ///   JSON-serialized `GovernanceAction`; for a child the proposer creates,
+    ///   `{"CreateChildContext": {params, creator, operator_threshold,
+    ///   operators, leaf_operator, parents}}`, for which the core draws the
+    ///   child's key; or for a co-parent, `{"CreateChildContext":
+    ///   {child_params}}`.
     ///
     /// # Returns
     ///
     /// JSON string with `{ "proposal_id": hex, "status": string,
-    /// "execution_result": string | null }`.
+    /// "execution_result": string | null }`, and for a child `child_params`
+    /// and `match_hash` in lowercase hexadecimal.
     ///
     /// # Errors
     ///
-    /// Returns `RuntimeError` (SCP-CTX-2040) if the context manager is not
-    /// initialized, the action JSON is invalid, or the proposal fails.
+    /// Raises `ValidationError` with the code
+    /// `ProposeInputError::code` gives (SCP-CTX-2040, SCP-CTX-2048, or a
+    /// create call's code for `params`) for an input it refuses, and the
+    /// supervisor's typed error when the proposal fails.
     #[pyo3(signature = (handle, identity_did, action_json))]
     pub fn governance_propose(
         &self,
@@ -4330,13 +4334,14 @@ impl crate::scp::PyScp {
     ) -> PyResult<String> {
         let bi = &*self.inner;
         crate::pyscp_check_handle!(&bi.core, handle);
-        // The JSON form of a `GovernanceAction`, or of a child creation's
-        // parameters, from which the input derives `match_hash`.
+        // One parse for every bridge: an action, a child's parameters (the
+        // core draws its key) or a co-parent's `child_params`.
         let input =
-            scp_core::context::governance::ProposalInput::from_json(action_json).map_err(|e| {
-                PyValueError::new_err(format!(
-                    "SCP-CTX-2040: invalid governance proposal input: {e}"
-                ))
+            scp_ffi_common::proposal_input::parse_proposal_input(action_json).map_err(|e| {
+                crate::error::ScpPyError::ValidationError {
+                    message: e.to_string(),
+                    code: e.code().to_owned(),
+                }
             })?;
         let outcome = propose_governance_action(py, bi, handle, identity_did, input)?;
         Ok(
@@ -4344,6 +4349,7 @@ impl crate::scp::PyScp {
                 &outcome.proposal.proposal_id,
                 &outcome.status,
                 outcome.execution_result.as_ref(),
+                outcome.proposal.child_params(),
             ),
         )
     }

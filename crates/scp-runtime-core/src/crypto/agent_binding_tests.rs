@@ -389,7 +389,12 @@ mod tests {
         // Admin proposes.
         let action = GovernanceAction::CloseContext { reason: None };
         let (proposal, _events) = engine
-            .propose(&admin_did, action, &ctx, &admin_signing_key)
+            .propose(
+                &admin_did,
+                action.try_into().expect("a plain action"),
+                &ctx,
+                &admin_signing_key,
+            )
             .unwrap();
 
         let proposal_id = proposal.proposal_id;

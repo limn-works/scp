@@ -1428,7 +1428,9 @@ mod tests {
                 crate::context::governance::GovernanceAction::RemoveMember {
                     did: DID::from("did:key:alice"),
                     reason: None,
-                },
+                }
+                .try_into()
+                .expect("a plain action"),
             )
             .unwrap(),
         )

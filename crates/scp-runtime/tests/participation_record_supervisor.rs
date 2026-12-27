@@ -81,7 +81,9 @@ fn gov_payload(target_did: &str) -> EventPayload {
             scp_protocol::context::governance::GovernanceAction::RemoveMember {
                 did: scp_did::DID::from(target_did),
                 reason: None,
-            },
+            }
+            .try_into()
+            .expect("a plain action"),
         )
         .expect("a real proposal's payload"),
     )

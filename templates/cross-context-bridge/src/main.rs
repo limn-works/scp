@@ -51,7 +51,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use scp_core::context::actor::CommandSigner;
 use scp_core::context::builder::{ContextEventLogProvider, ContextTransportProvider};
-use scp_core::context::governance::{GovernanceAction, GovernanceError, GovernanceModelConfig, ProposalInput};
+use scp_core::context::governance::{
+    GovernanceAction, GovernanceModelConfig, ProposalInput, ProposalInputError,
+};
 use scp_core::context::outlets::interface::OutletInterface;
 use scp_core::context::outlets::{OutletKind, OutletRegistrationTerms, OutletSchema};
 use scp_core::context::persistence::ContextPersistence;
@@ -138,7 +140,7 @@ enum BridgeError {
     /// A governance action could not become a proposal input.
     Input {
         action: &'static str,
-        error: GovernanceError,
+        error: ProposalInputError,
     },
     /// A governance action was refused.
     Governance {
@@ -480,7 +482,7 @@ async fn govern(
     name: &'static str,
     action: GovernanceAction,
 ) -> Result<(), BridgeError> {
-    let input = ProposalInput::from_action(action).map_err(|error| BridgeError::Input {
+    let input = ProposalInput::try_from(action).map_err(|error| BridgeError::Input {
         action: name,
         error,
     })?;

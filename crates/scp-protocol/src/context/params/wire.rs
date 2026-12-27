@@ -20,7 +20,7 @@ use serde_json::{Map, Value};
 
 use super::{ContextParams, GenesisParent, TemplateId};
 use crate::context::governance::GovernanceModelConfig;
-use crate::context::nesting::{OnSeverPolicy, ParentGovernanceConfig};
+use crate::context::nesting::ParentGovernanceConfig;
 use crate::context::outlets::OutletRegistrationHeader;
 use crate::context::roles::{
     Capability, RoleDefinition, RoleError, check_threshold_counts, read_ceiling, validate_role_name,
@@ -694,11 +694,7 @@ fn outlets_value(outlets: &[OutletRegistrationHeader]) -> WireResult<Value> {
 /// The only parent governance configuration context creation accepts
 /// (spec 05 §5.12.3.5 `parents` row, §5.13.4).
 fn is_creatable_parent_config(config: &ParentGovernanceConfig) -> bool {
-    !config.can_close_child
-        && !config.can_evict_members
-        && !config.can_restrict_ceiling
-        && config.requires_approval_for.is_empty()
-        && config.on_sever == OnSeverPolicy::PreserveMembership
+    *config == ParentGovernanceConfig::at_creation()
 }
 
 fn parent_config_value() -> Value {
@@ -873,13 +869,7 @@ fn decode_parents(members: &Members) -> WireResult<Vec<GenesisParent>> {
                 return Err(ContextParamsWireError::ListNotCanonical { name: "parents" });
             }
             Ok(GenesisParent {
-                config: ParentGovernanceConfig {
-                    can_close_child: false,
-                    can_evict_members: false,
-                    can_restrict_ceiling: false,
-                    requires_approval_for: BTreeSet::new(),
-                    on_sever: OnSeverPolicy::PreserveMembership,
-                },
+                config: ParentGovernanceConfig::at_creation(),
                 context_id: id.to_owned(),
             })
         })

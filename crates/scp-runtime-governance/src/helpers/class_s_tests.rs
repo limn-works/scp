@@ -236,24 +236,25 @@ async fn dispatch_approved(
     let created_at = 1_700_000_000;
     let action_bytes = scp_protocol::jcs::to_vec(&action, scp_protocol::jcs::IntegerBound::Exact)
         .expect("action encodes");
-    let proposal = GovernanceProposal {
-        proposal_id: scp_protocol::context::governance::compute_proposal_id(
-            &context_id,
-            &proposer,
-            &action_bytes,
+    let proposal = GovernanceProposal::new(
+        scp_protocol::context::governance::GovernanceProposalConfig {
+            proposal_id: scp_protocol::context::governance::compute_proposal_id(
+                &context_id,
+                &proposer,
+                &action_bytes,
+                created_at,
+            ),
+            context_id: context_id.clone(),
+            proposer_did: proposer.clone(),
+            input: action.try_into().expect("a plain action"),
+            status: ProposalStatus::Approved,
             created_at,
-        ),
-        context_id: context_id.clone(),
-        proposer_did: proposer.clone(),
-        action,
-        status: ProposalStatus::Approved,
-        created_at,
-        voting_deadline: created_at + 3_600,
-        approvals: Vec::new(),
-        rejections: Vec::new(),
-        created_at_epoch: None,
-        child_params: None,
-    };
+            voting_deadline: created_at + 3_600,
+            approvals: Vec::new(),
+            rejections: Vec::new(),
+            created_at_epoch: None,
+        },
+    );
     let executed = crate::helpers::ExecutedProposal::new(&proposal, &proposer)
         .expect("the action hashes to its proposal id");
     crate::helpers::dispatch_governance_action(cell, deps, &context_id, &executed, None, None).await
@@ -978,22 +979,25 @@ fn three_field_action_state(
             // Two approved proposals that conflict: one member given two
             // different roles.
             for (id, role) in [(*proposal_a, "observer"), (*proposal_b, "admin")] {
-                let proposal = scp_protocol::context::governance::GovernanceProposal {
-                    proposal_id: id,
-                    context_id: ctx_hex(byte),
-                    proposer_did: DID(THREE_FIELD_ADMIN.to_owned()),
-                    action: A::ChangeRole {
-                        did: DID(THREE_FIELD_MEMBER.to_owned()),
-                        new_role: role.to_owned(),
+                let proposal = scp_protocol::context::governance::GovernanceProposal::new(
+                    scp_protocol::context::governance::GovernanceProposalConfig {
+                        proposal_id: id,
+                        context_id: ctx_hex(byte),
+                        proposer_did: DID(THREE_FIELD_ADMIN.to_owned()),
+                        input: (A::ChangeRole {
+                            did: DID(THREE_FIELD_MEMBER.to_owned()),
+                            new_role: role.to_owned(),
+                        })
+                        .try_into()
+                        .expect("a plain action"),
+                        status: scp_protocol::context::governance::ProposalStatus::Approved,
+                        created_at: 1_700_000_000,
+                        voting_deadline: 1_700_003_600,
+                        approvals: Vec::new(),
+                        rejections: Vec::new(),
+                        created_at_epoch: None,
                     },
-                    status: scp_protocol::context::governance::ProposalStatus::Approved,
-                    created_at: 1_700_000_000,
-                    voting_deadline: 1_700_003_600,
-                    approvals: Vec::new(),
-                    rejections: Vec::new(),
-                    created_at_epoch: None,
-                    child_params: None,
-                };
+                );
                 state
                     .governance_mut()
                     .approved_proposals
@@ -1174,30 +1178,19 @@ async fn three_field_cell(
     ClassSCell::new_for_test(state)
 }
 
-/// `action` with the `child_params` its proposal carries: a
-/// `CreateChildContext` gets a child whose parents list `context_id` and the
-/// `match_hash` of it, and every other action none.
-fn with_child_params(
+/// The input of `action`: a `CreateChildContext` gets a child whose parents
+/// list `context_id`, and its `match_hash`; every other action is plain.
+fn input_of(
     action: scp_protocol::context::governance::GovernanceAction,
     context_id: &str,
-) -> (
-    scp_protocol::context::governance::GovernanceAction,
-    Option<scp_protocol::context::ChildParams>,
-) {
-    use scp_protocol::context::governance::GovernanceAction;
+) -> scp_protocol::context::governance::ProposalInput {
+    use scp_protocol::context::governance::{GovernanceAction, ProposalInput};
     match action {
-        GovernanceAction::CreateChildContext { .. } => {
-            let child =
-                scp_protocol::context::ChildParams::for_test_child_of(context_id, Vec::new())
-                    .expect("child params");
-            (
-                GovernanceAction::CreateChildContext {
-                    match_hash: child.match_hash(),
-                },
-                Some(child),
-            )
-        }
-        other => (other, None),
+        GovernanceAction::CreateChildContext { .. } => ProposalInput::create_child_context(
+            scp_protocol::context::ChildParams::for_test_child_of(context_id, Vec::new())
+                .expect("child params"),
+        ),
+        other => ProposalInput::try_from(other).expect("a plain action"),
     }
 }
 
@@ -1242,33 +1235,34 @@ async fn every_governance_action_leaves_the_three_fields_unchanged() {
         );
         let context_id = ctx_hex(byte);
         let created_at = 1_700_000_000;
-        let (action, child_params) = with_child_params(action, &context_id);
+        let input = input_of(action, &context_id);
         let action_bytes =
-            scp_protocol::jcs::to_vec(&action, scp_protocol::jcs::IntegerBound::Exact)
+            scp_protocol::jcs::to_vec(input.action(), scp_protocol::jcs::IntegerBound::Exact)
                 .expect("action encodes");
-        let proposal = GovernanceProposal {
-            proposal_id: scp_protocol::context::governance::compute_proposal_id(
-                &context_id,
-                &proposer,
-                &action_bytes,
+        let proposal = GovernanceProposal::new(
+            scp_protocol::context::governance::GovernanceProposalConfig {
+                proposal_id: scp_protocol::context::governance::compute_proposal_id(
+                    &context_id,
+                    &proposer,
+                    &action_bytes,
+                    created_at,
+                ),
+                context_id: context_id.clone(),
+                proposer_did: proposer.clone(),
+                input,
+                status: ProposalStatus::Approved,
                 created_at,
-            ),
-            context_id: context_id.clone(),
-            proposer_did: proposer.clone(),
-            action,
-            status: ProposalStatus::Approved,
-            created_at,
-            voting_deadline: created_at + 3_600,
-            approvals: Vec::new(),
-            rejections: Vec::new(),
-            created_at_epoch: None,
-            child_params,
-        };
+                voting_deadline: created_at + 3_600,
+                approvals: Vec::new(),
+                rejections: Vec::new(),
+                created_at_epoch: None,
+            },
+        );
         let executed = crate::helpers::ExecutedProposal::new(&proposal, &proposer)
             .expect("the action hashes to its proposal id");
         // The reset executor takes the new leaf's key package, and the
         // migration executor the bootstrap its caller reserved.
-        let key_package = matches!(proposal.action, GovernanceAction::ResetMember { .. })
+        let key_package = matches!(proposal.action(), GovernanceAction::ResetMember { .. })
             .then(|| three_field_key_package(THREE_FIELD_MEMBER));
         let outcome = crate::helpers::dispatch_governance_action(
             &mut cell,
@@ -1277,7 +1271,7 @@ async fn every_governance_action_leaves_the_three_fields_unchanged() {
             &executed,
             key_package.as_deref(),
             matches!(
-                proposal.action,
+                proposal.action(),
                 GovernanceAction::ProposeContextMigration { .. }
             )
             .then(|| {
@@ -1391,8 +1385,9 @@ async fn register_outlet_execution_refuses_and_installs_nothing() {
 }
 
 // ------------------------------------------------------------------
-// execute_create_child_context — the parent's checks of the child its
-// proposal carries (spec 05 §5.9.1 item 7, §5.13.2 item 2 (a)).
+// check_child_executable and execute_create_child_context — the parent's
+// checks of the child its proposal carries (spec 05 §5.9.1 item 7, §5.13.2
+// item 2 (a)).
 // ------------------------------------------------------------------
 
 /// An active cell whose ceiling is `ceiling`.
@@ -1410,23 +1405,25 @@ fn parent_cell(ctx_byte: u8, ceiling: Vec<scp_protocol::context::roles::Capabili
     ClassSCell::new_for_test(state)
 }
 
-/// Dispatches an approved `CreateChildContext` naming `match_hash`, whose
-/// proposal carries `child_params`, through the production executor path.
+/// Dispatches an approved `CreateChildContext` carrying `child` through the
+/// production executor path.
 async fn dispatch_child(
     cell: &mut ClassSCell,
     deps: &ActorDeps,
     ctx_byte: u8,
-    match_hash: [u8; 32],
-    child_params: Option<scp_protocol::context::ChildParams>,
+    child: scp_protocol::context::ChildParams,
 ) -> Result<scp_runtime_core::context::state::GovernanceActionResult, ContextError> {
-    use scp_protocol::context::governance::{GovernanceAction, GovernanceProposal, ProposalStatus};
+    use scp_protocol::context::governance::{
+        GovernanceProposal, GovernanceProposalConfig, ProposalInput, ProposalStatus,
+    };
     let context_id = ctx_hex(ctx_byte);
     let proposer = DID("did:example:admin".to_owned());
     let created_at = 1_700_000_000;
-    let action = GovernanceAction::CreateChildContext { match_hash };
-    let action_bytes = scp_protocol::jcs::to_vec(&action, scp_protocol::jcs::IntegerBound::Exact)
-        .expect("action encodes");
-    let proposal = GovernanceProposal {
+    let input = ProposalInput::create_child_context(child);
+    let action_bytes =
+        scp_protocol::jcs::to_vec(input.action(), scp_protocol::jcs::IntegerBound::Exact)
+            .expect("action encodes");
+    let proposal = GovernanceProposal::new(GovernanceProposalConfig {
         proposal_id: scp_protocol::context::governance::compute_proposal_id(
             &context_id,
             &proposer,
@@ -1435,15 +1432,14 @@ async fn dispatch_child(
         ),
         context_id: context_id.clone(),
         proposer_did: proposer.clone(),
-        action,
-        child_params,
+        input,
         status: ProposalStatus::Approved,
         created_at,
         voting_deadline: created_at + 3_600,
         approvals: Vec::new(),
         rejections: Vec::new(),
         created_at_epoch: None,
-    };
+    });
     let executed = crate::helpers::ExecutedProposal::new(&proposal, &proposer)
         .expect("the action hashes to its proposal id");
     crate::helpers::dispatch_governance_action(cell, deps, &context_id, &executed, None, None).await
@@ -1458,7 +1454,21 @@ fn child_of(
         .expect("child params")
 }
 
-/// The parent's ceiling as `observed` reads it, and an executed child
+/// `check_child_executable` on the cell's ceiling for `child`.
+fn check_child(
+    cell: &ClassSCell,
+    ctx_byte: u8,
+    child: scp_protocol::context::ChildParams,
+) -> Result<(), ContextError> {
+    crate::helpers::check_child_executable(
+        cell.role_state.ceiling(),
+        &ctx_hex(ctx_byte),
+        &[0x5A; 32],
+        &scp_protocol::context::governance::ProposalInput::create_child_context(child),
+    )
+}
+
+/// A child within the parent's ceiling passes the checks, and its dispatch
 /// appends one leaf.
 #[tokio::test]
 async fn create_child_context_executes_a_child_within_the_ceiling() {
@@ -1469,7 +1479,9 @@ async fn create_child_context_executes_a_child_within_the_ceiling() {
         vec![Capability::ChildContextCreate, Capability::MessagesRead],
     );
     let child = child_of(0xD0, vec![Capability::MessagesRead]);
-    let res = dispatch_child(&mut cell, &deps, 0xD0, child.match_hash(), Some(child)).await;
+    let checked = check_child(&cell, 0xD0, child.clone());
+    assert!(checked.is_ok(), "{checked:?}");
+    let res = dispatch_child(&mut cell, &deps, 0xD0, child).await;
     assert!(
         matches!(
             res,
@@ -1481,12 +1493,11 @@ async fn create_child_context_executes_a_child_within_the_ceiling() {
 }
 
 /// A child ceiling capability the parent's ceiling does not cover is named
-/// in the refusal, and nothing is appended.
-#[tokio::test]
-async fn create_child_context_refuses_child_ceiling_outside_parent() {
+/// in the refusal.
+#[test]
+fn check_child_refuses_child_ceiling_outside_parent() {
     use scp_protocol::context::roles::Capability;
-    let (deps, appends) = counting_deps().await;
-    let mut cell = parent_cell(
+    let cell = parent_cell(
         0xD1,
         vec![Capability::ChildContextCreate, Capability::MessagesRead],
     );
@@ -1494,17 +1505,15 @@ async fn create_child_context_refuses_child_ceiling_outside_parent() {
         0xD1,
         vec![Capability::MessagesRead, Capability::MessagesWrite],
     );
-    let before = observed(&cell, &appends);
-    let res = dispatch_child(&mut cell, &deps, 0xD1, child.match_hash(), Some(child)).await;
+    let refused = check_child(&cell, 0xD1, child);
     assert!(
         matches!(
-            &res,
+            &refused,
             Err(ContextError::ChildCeilingExceedsParent { capabilities })
-                if capabilities == &[Capability::MessagesWrite.to_string()]
+                if *capabilities == [Capability::MessagesWrite.to_string()]
         ),
-        "{res:?}"
+        "{refused:?}"
     );
-    assert_eq!(observed(&cell, &appends), before);
 }
 
 /// A parent's `outlet:call:*` covers a child's `outlet:call:x`, and its
@@ -1528,7 +1537,9 @@ async fn create_child_context_accepts_ceiling_covered_by_wildcard() {
         "non-vacuity: only wildcard coverage admits payments:refund"
     );
     let child = child_of(0xD2, vec![cap("outlet:call:x"), cap("payments:refund")]);
-    let res = dispatch_child(&mut cell, &deps, 0xD2, child.match_hash(), Some(child)).await;
+    let checked = check_child(&cell, 0xD2, child.clone());
+    assert!(checked.is_ok(), "{checked:?}");
+    let res = dispatch_child(&mut cell, &deps, 0xD2, child).await;
     assert!(
         matches!(
             res,
@@ -1539,57 +1550,14 @@ async fn create_child_context_accepts_ceiling_covered_by_wildcard() {
     assert_eq!(appends.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-/// A proposal whose stored `child_params` are absent is refused with
-/// `ChildParamsMissing` naming it, and nothing is appended.
-#[tokio::test]
-async fn create_child_context_refuses_missing_child_params() {
-    use scp_protocol::context::roles::Capability;
-    let (deps, appends) = counting_deps().await;
-    let mut cell = parent_cell(
-        0xD3,
-        vec![Capability::ChildContextCreate, Capability::MessagesRead],
-    );
-    let child = child_of(0xD3, vec![Capability::MessagesRead]);
-    let before = observed(&cell, &appends);
-    let res = dispatch_child(&mut cell, &deps, 0xD3, child.match_hash(), None).await;
-    assert!(
-        matches!(&res, Err(ContextError::ChildParamsMissing { proposal_id }) if proposal_id.len() == 64),
-        "{res:?}"
-    );
-    assert_eq!(observed(&cell, &appends), before);
-}
-
-/// A proposal whose stored `child_params` hash to another `match_hash` is
-/// refused as one that carries none.
-#[tokio::test]
-async fn create_child_context_refuses_child_params_of_another_hash() {
-    use scp_protocol::context::roles::Capability;
-    let (deps, appends) = counting_deps().await;
-    let mut cell = parent_cell(
-        0xD4,
-        vec![Capability::ChildContextCreate, Capability::MessagesRead],
-    );
-    let named = child_of(0xD4, vec![Capability::MessagesRead]);
-    let carried = child_of(0xD4, Vec::new());
-    assert_ne!(named.match_hash(), carried.match_hash());
-    let before = observed(&cell, &appends);
-    let res = dispatch_child(&mut cell, &deps, 0xD4, named.match_hash(), Some(carried)).await;
-    assert!(
-        matches!(&res, Err(ContextError::ChildParamsMissing { .. })),
-        "{res:?}"
-    );
-    assert_eq!(observed(&cell, &appends), before);
-}
-
 /// A child whose `parents` list another context, or none (a root context's
 /// parameters), is refused with `ChildParentNotListed`, before the ceiling
-/// check: the second child's ceiling also exceeds the parent's.
-#[tokio::test]
-async fn create_child_context_refuses_child_that_does_not_list_it() {
+/// check: the first child's ceiling also exceeds the parent's.
+#[test]
+fn check_child_refuses_child_that_does_not_list_it() {
     use scp_protocol::context::params::ContextParams;
     use scp_protocol::context::roles::Capability;
-    let (deps, appends) = counting_deps().await;
-    let mut cell = parent_cell(
+    let cell = parent_cell(
         0xD5,
         vec![Capability::ChildContextCreate, Capability::MessagesRead],
     );
@@ -1601,12 +1569,33 @@ async fn create_child_context_refuses_child_that_does_not_list_it() {
         .expect("root params");
     assert!(root.c_child().params().parents.is_empty());
     for (child, case) in [(other, "another parent"), (root, "no parent")] {
-        let before = observed(&cell, &appends);
-        let res = dispatch_child(&mut cell, &deps, 0xD5, child.match_hash(), Some(child)).await;
+        let refused = check_child(&cell, 0xD5, child);
         assert!(
-            matches!(&res, Err(ContextError::ChildParentNotListed { context_id }) if *context_id == ctx_hex(0xD5)),
-            "{case}: {res:?}"
+            matches!(&refused, Err(ContextError::ChildParentNotListed { context_id }) if *context_id == ctx_hex(0xD5)),
+            "{case}: {refused:?}"
         );
-        assert_eq!(observed(&cell, &appends), before, "{case}");
+    }
+}
+
+/// Every action but `CreateChildContext` passes the child checks, whatever
+/// the ceiling.
+#[test]
+fn check_child_passes_every_other_action() {
+    let cell = parent_cell(0xD7, Vec::new());
+    for action in membership_and_role_actions().into_iter().filter(|a| {
+        !matches!(
+            a,
+            scp_protocol::context::governance::GovernanceAction::CreateChildContext { .. }
+        )
+    }) {
+        let input = scp_protocol::context::governance::ProposalInput::try_from(action)
+            .expect("a plain action");
+        let checked = crate::helpers::check_child_executable(
+            cell.role_state.ceiling(),
+            &ctx_hex(0xD7),
+            &[0x5B; 32],
+            &input,
+        );
+        assert!(checked.is_ok(), "{:?}: {checked:?}", input.action());
     }
 }

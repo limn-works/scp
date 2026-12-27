@@ -506,446 +506,31 @@ async fn announce_pseudonym_best_effort(
 // Shared context-params parsing (create + Welcome-join)
 // ---------------------------------------------------------------------------
 
-/// Legible context parameters parsed from the JSON surface, in both the core
-/// [`ContextParams`](scp_core::context::ContextParams) form (for the runtime)
-/// and the raw handle-metadata fields (for building [`NapiContextHandle`]).
-///
-/// Shared by [`context_create_on`] and [`context_join_from_welcome_on`] so the
-/// two entry points parse the identical param grammar — mirroring the `PyO3`
-/// reference bridge, whose `context_create` and `context_join_from_welcome`
-/// both route through `PyContextParams::from_py_dict` + `build_core_context_params`.
-struct ParsedContextParams {
-    /// The runtime [`ContextParams`](scp_core::context::ContextParams).
-    core: scp_core::context::ContextParams,
-    /// Raw mode string (`"Encrypted"` / `"Broadcast"`) for the handle.
-    mode: String,
-    /// Raw ceiling entries for the handle (normalized to UCAN names on build).
-    ceiling: Vec<String>,
-    /// Ceiling policy string for the handle.
-    ceiling_policy: String,
-    /// Optional TTL seconds for the handle.
-    ttl_seconds: Option<u64>,
-    /// Optional promotion policy for the handle.
-    promotion_policy: Option<String>,
-    /// Governance model string for the handle.
-    governance: String,
-    /// Optional economic policy string for the handle.
-    economic_policy: Option<String>,
-}
-
-/// Parses the JSON context-parameters surface into a [`ParsedContextParams`].
-///
-/// Delegates all validation and `ContextParams` construction to the shared
-/// `scp-ffi-common` builder (#1447) — the single source of truth across all
-/// bridges.
+/// Parses the JSON context-parameters surface through the shared
+/// [`parse_context_params_json`](scp_ffi_common::context_params_json::parse_context_params_json),
+/// which a child creation proposal's `params` also goes through, so the
+/// create call, the Welcome join and a child's parameters read one grammar.
 ///
 /// # Errors
 ///
-/// Returns `ScpNapiError::Validation`:
-/// - `SCP-VALID-7004` ([`ContextError::CeilingRequired`](scp_core::context::ContextError::CeilingRequired))
-///   if `ceiling` is absent or `null`;
-/// - `SCP-VALID-7005` (the same variant) if `ceiling` is an empty array;
-/// - `SCP-VALID-7000` if the JSON is malformed or is not an object, if
-///   `ceiling` is neither `null` nor an array, if a `ceiling` entry is not a
-///   string, or if the parameters fail the common builder's validation.
-fn parse_context_params(params_json: &str, creator: &DID) -> napi::Result<ParsedContextParams> {
-    let params: serde_json::Value = serde_json::from_str(params_json).map_err(|e| {
-        NapiError::from(ScpNapiError::Validation {
-            message: format!(
-                "params_json is not valid JSON: {e} — pass a JSON-encoded context parameters object"
-            ),
-            code: codes::VALID_7000.to_owned(),
-        })
-    })?;
-    // Every field below indexes `params` by key, and serde_json's index reads
-    // `Null` for any key of a non-object value, so an array, string, number,
-    // bool, or `null` would otherwise build a context from the defaults of
-    // every field that the caller never declared.
-    let Some(members) = params.as_object() else {
-        return Err(NapiError::from(ScpNapiError::Validation {
-            message: format!(
-                "params_json must be a JSON object of context parameters, got {params}"
-            ),
-            code: codes::VALID_7000.to_owned(),
-        }));
-    };
-    // A member this bridge does not read, such as a misspelled one, would
-    // otherwise leave the member the caller meant at its absent value with
-    // no error.
-    if let Some(unknown) = members
-        .keys()
-        .find(|key| !CONTEXT_PARAMS_MEMBERS.contains(&key.as_str()))
-    {
-        return Err(NapiError::from(ScpNapiError::Validation {
-            message: format!(
-                "unknown context params member {unknown:?}; the members are {CONTEXT_PARAMS_MEMBERS:?}"
-            ),
-            code: codes::VALID_7000.to_owned(),
-        }));
-    }
-    let roles = parse_roles(&params["roles"])?;
-    let outlets = parse_outlet_names(&params["outlets"])?;
-
-    let mode_str = params["mode"].as_str().unwrap_or("Encrypted").to_owned();
-    // ceiling: string[], required and non-empty (construction.md M2).
-    //
-    // An absent key or a `null` value declares no ceiling, which would leave
-    // the context's security boundary to a default nobody chose; an empty
-    // array declares a context no member can use. All three reject with
-    // `ContextError::CeilingRequired` before any context state exists. A
-    // non-empty array stands as written, and the supervisor installs it
-    // verbatim. Any other JSON type, and any non-string entry inside the
-    // array, is a malformed declaration and rejects, because dropping the
-    // entry would hand the caller a narrower ceiling than the one they wrote
-    // and hide the mistake behind a context that refuses the capability.
-    let ceiling: Vec<String> = match &params["ceiling"] {
-        serde_json::Value::Null => {
-            let declared = if params.get("ceiling").is_some() {
-                scp_core::context::CeilingDeclaration::Null
-            } else {
-                scp_core::context::CeilingDeclaration::Absent
-            };
-            return Err(NapiError::from(ScpNapiError::from(
-                scp_core::context::ContextError::CeilingRequired(declared),
-            )));
-        }
-        serde_json::Value::Array(entries) if entries.is_empty() => {
-            return Err(NapiError::from(ScpNapiError::from(
-                scp_core::context::ContextError::CeilingRequired(
-                    scp_core::context::CeilingDeclaration::Empty,
-                ),
-            )));
-        }
-        serde_json::Value::Array(entries) => entries
-            .iter()
-            .map(|entry| {
-                entry.as_str().map(str::to_owned).ok_or_else(|| {
-                    NapiError::from(ScpNapiError::Validation {
-                        message: format!("ceiling entries must be capability strings, got {entry}"),
-                        code: codes::VALID_7000.to_owned(),
-                    })
-                })
-            })
-            .collect::<napi::Result<Vec<String>>>()?,
-        other => {
-            return Err(NapiError::from(ScpNapiError::Validation {
-                message: format!(
-                    "ceiling must be a non-empty array of capability strings, got {other}"
-                ),
-                code: codes::VALID_7000.to_owned(),
-            }));
-        }
-    };
-    let ceiling_policy = params["ceilingPolicy"]
-        .as_str()
-        .unwrap_or("immutable")
-        .to_owned();
-    let ttl_seconds = params["ttlSeconds"].as_u64();
-    let promotion_policy = params["promotionPolicy"].as_str().map(str::to_owned);
-    // The governance policy (spec 05 §5.13.3) is a required choice: no
-    // default model is substituted (construction.md).
-    if params["governance"].is_null() {
-        return Err(NapiError::from(ScpNapiError::Validation {
-            message: "governance is required: { model: \"single_admin\" | \"threshold\" | \
-                      \"majority\" | \"unanimity\", ... }"
-                .to_owned(),
-            code: codes::VALID_7000.to_owned(),
-        }));
-    }
-    let governance_input = scp_ffi_common::context_params::GovernanceInput::from_json(
-        &params["governance"],
-        scp_ffi_common::context_params::KeyCase::Camel,
-    )
-    .map_err(|e| {
-        NapiError::from(ScpNapiError::Validation {
-            message: e.to_string(),
-            code: e.code().to_owned(),
-        })
-    })?;
-    let economic_policy = params["economicPolicy"].as_str().map(str::to_owned);
-
-    // Parse consequence_rules from params (ADR-017, #1531). Accepts either a
-    // JSON array (preferred) or a JSON-encoded string for legacy callers.
-    // Normalize to a JSON string for the common builder.
-    let consequence_rules_json: Option<String> = match &params["consequenceRules"] {
-        serde_json::Value::Null => None,
-        serde_json::Value::String(s) => Some(s.clone()),
-        other => Some(serde_json::to_string(other).map_err(|e| {
-            NapiError::from(ScpNapiError::Validation {
-                message: format!("invalid consequenceRules: {e}"),
-                code: codes::VALID_7000.to_owned(),
-            })
-        })?),
-    };
-
-    // Whether a consequence rule may name RevokeAccess (spec 05 §5.12.3.5).
-    // Absent means false; any value other than a boolean is refused.
-    let allow_automatic_access_revocation = match &params["allowAutomaticAccessRevocation"] {
-        serde_json::Value::Null => false,
-        serde_json::Value::Bool(b) => *b,
-        _ => {
-            return Err(NapiError::from(ScpNapiError::Validation {
-                message: "allowAutomaticAccessRevocation must be a boolean".to_owned(),
-                code: codes::VALID_7000.to_owned(),
-            }));
-        }
-    };
-
-    // The admission capability requirements (spec §7.3.4.4): the JSON string
-    // the TypeScript SDK encodes from its typed requirements, which the
-    // common builder parses through the validating type. Any other JSON type
-    // is refused, so the bridge has one input shape.
-    let capability_requirements_json: Option<String> = match &params["capabilityRequirements"] {
-        serde_json::Value::Null => None,
-        serde_json::Value::String(s) => Some(s.clone()),
-        _ => {
-            return Err(NapiError::from(ScpNapiError::Validation {
-                message: "capabilityRequirements must be a JSON string".to_owned(),
-                code: codes::VALID_7000.to_owned(),
-            }));
-        }
-    };
-
-    // Parse minProtocolVersion: [major, minor] array or null (spec §13.4).
-    let min_protocol_version = params["minProtocolVersion"].as_array().and_then(|arr| {
-        let major = u8::try_from(arr.first()?.as_u64()?).ok()?;
-        let minor = u8::try_from(arr.get(1)?.as_u64()?).ok()?;
-        Some((major, minor))
-    });
-
-    // Parse context-configurable limits (ADR-043).
-    let max_chain_depth = params["maxChainDepth"]
-        .as_u64()
-        .and_then(|v| u8::try_from(v).ok());
-    let max_nesting_depth = params["maxNestingDepth"]
-        .as_u64()
-        .and_then(|v| u32::try_from(v).ok());
-    let session_cap = params["sessionCap"]
-        .as_u64()
-        .and_then(|v| u32::try_from(v).ok());
-
-    let memory_scope_str = params["memoryScope"]
-        .as_str()
-        .unwrap_or("ephemeral")
-        .to_owned();
-
-    let pseudonym_rotation = parse_pseudonym_rotation(&params["pseudonymRotation"])?;
-
-    // The two members a create call must name and no default fills (spec 05
-    // §5.16.2 item 11, §5.4): `epochRetention`, an integer from 1 to
-    // 2^32−1, and `outletRegistrationPolicy`, an object in the policy's wire
-    // form `{ rules: [...] }`. Absent, null, or malformed is SCP-VALID-7000.
-    let refused = |e: scp_ffi_common::context_params::ContextParamsError| {
-        NapiError::from(ScpNapiError::Validation {
-            message: e.to_string(),
-            code: e.code().to_owned(),
-        })
-    };
-    let retention = match &params["epochRetention"] {
-        serde_json::Value::Null => None,
-        serde_json::Value::Number(n) => Some(n.as_i64().ok_or_else(|| {
-            NapiError::from(ScpNapiError::Validation {
-                message: format!("epochRetention must be an integer, got {n}"),
-                code: codes::VALID_7000.to_owned(),
-            })
-        })?),
-        other => {
-            return Err(NapiError::from(ScpNapiError::Validation {
-                message: format!("epochRetention must be an integer, got {other}"),
-                code: codes::VALID_7000.to_owned(),
-            }));
-        }
-    };
-    let epoch_retention =
-        scp_ffi_common::context_params::parse_epoch_retention(retention).map_err(refused)?;
-    let policy = match &params["outletRegistrationPolicy"] {
-        serde_json::Value::Null => None,
-        other => Some(other),
-    };
-    let outlet_registration_policy =
-        scp_ffi_common::context_params::parse_outlet_registration_policy(policy)
-            .map_err(refused)?;
-
-    // Delegate to the shared context-params builder (#1447). All parsing,
-    // validation, and ContextParams construction happens in scp-ffi-common.
-    let common = scp_ffi_common::context_params::CommonContextParams {
-        mode: mode_str.clone(),
-        ceiling: ceiling.clone(),
-        ceiling_policy: ceiling_policy.clone(),
-        promotion_policy: promotion_policy.clone().unwrap_or_default(),
-        memory_scope: memory_scope_str,
-        governance: governance_input,
-        ttl: ttl_seconds.map(std::time::Duration::from_secs),
-        min_protocol_version,
-        max_chain_depth,
-        max_nesting_depth,
-        session_cap,
-        economic_policy_json: economic_policy.clone(),
-        capability_requirements_json,
-        consequence_rules_json,
-        allow_automatic_access_revocation,
-        pseudonym_rotation,
-        epoch_retention,
-        outlet_registration_policy,
-        // Named so a new common field does not compile until this bridge
-        // reads it.
-        roles,
-        outlets,
-        template_id: None,
-    };
-
-    let core =
-        scp_ffi_common::context_params::build_context_params(&common, creator).map_err(|e| {
+/// Returns `ScpNapiError::Validation` with the code
+/// [`ContextParamsError::code`](scp_ffi_common::context_params::ContextParamsError::code)
+/// gives: `SCP-VALID-7004` if `ceiling` is absent or `null`,
+/// `SCP-VALID-7005` if it is an empty array, and `SCP-VALID-7000` for a
+/// malformed or non-object JSON, an unknown member, a malformed `ceiling`,
+/// or parameters the common builder refuses.
+fn parse_context_params(
+    params_json: &str,
+    creator: &DID,
+) -> napi::Result<scp_ffi_common::context_params_json::ParsedContextParams> {
+    scp_ffi_common::context_params_json::parse_context_params_json(params_json, creator).map_err(
+        |e| {
             NapiError::from(ScpNapiError::Validation {
                 message: e.to_string(),
                 code: e.code().to_owned(),
             })
-        })?;
-
-    let governance =
-        scp_ffi_common::context_params::governance_model_name(&core.governance).to_owned();
-    Ok(ParsedContextParams {
-        core,
-        mode: mode_str,
-        ceiling,
-        ceiling_policy,
-        ttl_seconds,
-        promotion_policy,
-        governance,
-        economic_policy,
-    })
-}
-
-/// Every top-level member `parse_context_params` reads, under the names the
-/// TypeScript `ContextParams` declares; any other member is refused.
-const CONTEXT_PARAMS_MEMBERS: &[&str] = &[
-    "allowAutomaticAccessRevocation",
-    "capabilityRequirements",
-    "ceiling",
-    "ceilingPolicy",
-    "consequenceRules",
-    "economicPolicy",
-    "epochRetention",
-    "governance",
-    "maxChainDepth",
-    "maxNestingDepth",
-    "memoryScope",
-    "minProtocolVersion",
-    "mode",
-    "outletRegistrationPolicy",
-    "outlets",
-    "promotionPolicy",
-    "pseudonymRotation",
-    "roles",
-    "sessionCap",
-    "ttlSeconds",
-];
-
-/// Parses the `roles` member, `{ [role]: string[] }` (spec 05 §5.5.1):
-/// absent or `null` declares no custom role; any other shape, and any
-/// capability that is not a string, is `SCP-VALID-7000`. The common builder
-/// parses each capability.
-fn parse_roles(value: &serde_json::Value) -> napi::Result<Vec<(String, Vec<String>)>> {
-    let invalid = |detail: String| {
-        NapiError::from(ScpNapiError::Validation {
-            message: format!(
-                "roles must map each role name to a list of capability strings: {detail}"
-            ),
-            code: codes::VALID_7000.to_owned(),
-        })
-    };
-    match value {
-        serde_json::Value::Null => Ok(Vec::new()),
-        serde_json::Value::Object(map) => map
-            .iter()
-            .map(|(name, caps)| {
-                let caps = caps
-                    .as_array()
-                    .ok_or_else(|| invalid(format!("role {name:?} maps to {caps}")))?
-                    .iter()
-                    .map(|cap| {
-                        cap.as_str()
-                            .map(str::to_owned)
-                            .ok_or_else(|| invalid(format!("role {name:?} lists {cap}")))
-                    })
-                    .collect::<napi::Result<Vec<String>>>()?;
-                Ok((name.clone(), caps))
-            })
-            .collect(),
-        other => Err(invalid(format!("got {other}"))),
-    }
-}
-
-/// Parses the `outlets` member, a list of outlet names: absent or `null` is
-/// none. The common builder refuses a non-empty list (genesis outlets are
-/// unsupported); a list entry that is not a string, or another shape, is
-/// `SCP-VALID-7000` here.
-fn parse_outlet_names(value: &serde_json::Value) -> napi::Result<Vec<String>> {
-    let invalid = |detail: String| {
-        NapiError::from(ScpNapiError::Validation {
-            message: format!("outlets must be a list of outlet names: {detail}"),
-            code: codes::VALID_7000.to_owned(),
-        })
-    };
-    match value {
-        serde_json::Value::Null => Ok(Vec::new()),
-        serde_json::Value::Array(names) => names
-            .iter()
-            .map(|name| {
-                name.as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| invalid(format!("got {name}")))
-            })
-            .collect(),
-        other => Err(invalid(format!("got {other}"))),
-    }
-}
-
-/// Parses the `pseudonymRotation` value of a context-params JSON (spec 09
-/// §9.10.4.1): `null` or absent disables rotation; otherwise it must be
-/// `{ intervalSecs?: number | null, onMembershipChange: boolean }`. A
-/// non-object, an unknown or misspelled key (so a typo cannot leave rotation
-/// off), a missing or mistyped field each fail with `SCP-VALID-7000`; the
-/// common builder then applies the §9.10.4.1 validity criterion.
-fn parse_pseudonym_rotation(
-    value: &serde_json::Value,
-) -> napi::Result<Option<scp_core::context::PseudonymRotationPolicy>> {
-    let invalid = |detail: String| {
-        NapiError::from(ScpNapiError::Validation {
-            message: format!(
-                "invalid pseudonymRotation (spec §9.10.4.1): {detail}; expected null or \
-                 {{ intervalSecs?: number | null, onMembershipChange: boolean }}"
-            ),
-            code: codes::VALID_7000.to_owned(),
-        })
-    };
-    let object = match value {
-        serde_json::Value::Null => return Ok(None),
-        serde_json::Value::Object(object) => object,
-        other => return Err(invalid(format!("not an object: {other}"))),
-    };
-    if let Some(key) = object
-        .keys()
-        .find(|k| *k != "intervalSecs" && *k != "onMembershipChange")
-    {
-        return Err(invalid(format!("unknown key '{key}'")));
-    }
-    let interval_secs =
-        match object.get("intervalSecs") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(v) => Some(v.as_u64().ok_or_else(|| {
-                invalid(format!("intervalSecs is not a non-negative integer: {v}"))
-            })?),
-        };
-    let on_membership_change = match object.get("onMembershipChange") {
-        Some(serde_json::Value::Bool(b)) => *b,
-        Some(v) => return Err(invalid(format!("onMembershipChange is not a boolean: {v}"))),
-        None => return Err(invalid("missing onMembershipChange".to_owned())),
-    };
-    Ok(Some(scp_core::context::PseudonymRotationPolicy {
-        interval_secs,
-        on_membership_change,
-    }))
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -4075,42 +3660,36 @@ pub(crate) async fn context_governance_propose_on(
     proposer_did: String,
 ) -> napi::Result<String> {
     crate::napi_check_handle!(&bi.core, handle);
-    // The JSON form of a `GovernanceAction`, or of a child creation's
-    // parameters, from which the input derives `match_hash`.
-    let input = ProposalInput::from_json(&action_json).map_err(|e| {
-        NapiError::from(ScpNapiError::Validation {
-            message: format!("invalid governance proposal input: {e}"),
-            code: codes::CTX_2040.to_owned(),
-        })
-    })?;
+    // One parse for every bridge: an action, a child's parameters (the core
+    // draws its key) or a co-parent's `child_params`; it also checks the
+    // input's user-authored strings.
+    let input =
+        scp_ffi_common::proposal_input::parse_proposal_input(&action_json).map_err(|e| {
+            NapiError::from(ScpNapiError::Validation {
+                message: e.to_string(),
+                code: e.code().to_owned(),
+            })
+        })?;
     let outcome = propose_governance_action_on(bi, handle, input, proposer_did).await?;
     Ok(
         scp_ffi_common::governance_result::governance_propose_response(
             &outcome.proposal.proposal_id,
             &outcome.status,
             outcome.execution_result.as_ref(),
+            outcome.proposal.child_params(),
         ),
     )
 }
 
-/// Validates and proposes a decoded governance action through the
-/// supervisor's governance shim; each caller builds its wire string from
-/// the outcome.
+/// Proposes an input `parse_proposal_input` parsed and checked through the
+/// supervisor's governance shim; the caller builds its wire string from the
+/// outcome.
 async fn propose_governance_action_on(
     bi: &NapiBridgeInstance,
     handle: &NapiContextHandle,
     input: ProposalInput,
     proposer_did: String,
 ) -> napi::Result<scp_core::context::state::ProposalOutcome> {
-    // Defense-in-depth: validate user-controlled string fields at the FFI
-    // boundary before the action reaches the ContextManager (#1601).
-    scp_ffi_common::validate::validate_proposal_input_strings(&input).map_err(|e| {
-        NapiError::from(ScpNapiError::Validation {
-            message: e.message,
-            code: codes::CTX_2040.to_owned(),
-        })
-    })?;
-
     use scp_core::context::actor::commands::{GovernanceCommand, ProposeGovernanceActionPayload};
 
     let signer = resolve_napi_signer(handle).await?;

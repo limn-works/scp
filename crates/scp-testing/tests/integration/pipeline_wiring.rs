@@ -311,6 +311,8 @@ const LEDGER_SRC: &str = include_str!(
 );
 const FFI_CONTEXT_PARAMS_SRC: &str =
     include_str!("../../../../crates/scp-ffi/common/src/context_params.rs");
+const FFI_CONTEXT_PARAMS_JSON_SRC: &str =
+    include_str!("../../../../crates/scp-ffi/common/src/context_params_json.rs");
 const NAPI_SCP_SRC: &str = include_str!("../../../../crates/scp-ffi/napi/src/scp.rs");
 // Each bridge's `node_start` (construction.md §"Node start — `NodeStartConfig`"):
 // PyO3's and napi-rs's bodies live in `node_start_on` in their `server.rs`,
@@ -7367,6 +7369,14 @@ fn ffi_context_create_reads_capability_requirements() {
         ) && fn_body_contains(
             NAPI_CONTEXT_SRC,
             "parse_context_params",
+            "scp_ffi_common::context_params_json::parse_context_params_json("
+        ) && fn_body_contains(
+            FFI_CONTEXT_PARAMS_JSON_SRC,
+            "parse_context_params_json",
+            "parse_context_params_value(&params, creator)"
+        ) && fn_body_contains(
+            FFI_CONTEXT_PARAMS_JSON_SRC,
+            "parse_context_params_value",
             "capability_requirements_json,"
         ) && fn_body_contains(
             UNIFFI_BRIDGE_SRC,
@@ -10167,54 +10177,112 @@ fn reached_only_by_tests<'a>(name: &str, others: impl Iterator<Item = &'a String
     true
 }
 
-/// Spec 05 §5.9.1 item 7, §5.13.2 item 2 (a): `dispatch_governance_action`,
-/// the dispatcher that holds the proposal, hands `execute_create_child_context`
-/// the proposal's `child_params`, and `execute_create_child_context` checks the
-/// child's ceiling with `.uncovered(` before it appends the
-/// `ChildContextCreated` leaf.
+/// Spec 05 §5.9.1 item 7, §5.13.2 item 2 (a), §5.2.1: the parent's child
+/// checks are one function, `check_child_executable`, which reads `c_child`'s
+/// `parents` and then checks its ceiling with `.uncovered(`. The propose path
+/// runs it before the proposal is recorded (`propose_signed`), and
+/// `execute_governance_action` runs it, through `check_still_executable`,
+/// before the replay marker (`begin_class_s`) and the dispatch that appends
+/// the `ChildContextCreated` leaf; `check_still_executable` makes its refusal
+/// `Unexecutable::Expired`, which `refuse_unexecutable_proposal` ends as an
+/// expiry. `dispatch_governance_action` routes the action to
+/// `execute_create_child_context`, which appends the leaf, and
+/// `dispatch_context_governance_action`, which holds no proposal, never
+/// executes a child.
 #[test]
-fn dispatch_governance_action_hands_create_child_context_its_child_params() {
-    let dispatch: String = extract_fn_body(MANAGER_SRC, "dispatch_governance_action")
-        .expect("dispatch_governance_action not found")
-        .split_whitespace()
-        .collect();
-    let arm = dispatch
-        .find("GovernanceAction::CreateChildContext{match_hash}=>{execute_create_child_context(")
-        .expect("dispatch_governance_action must route CreateChildContext to its executor");
-    let rest = dispatch.get(arm..).unwrap_or_default();
-    let next_arm = rest
-        .get(1..)
-        .and_then(|r| r.find("GovernanceAction::"))
-        .unwrap_or(rest.len());
+fn child_checks_run_at_propose_and_before_the_replay_marker() {
+    let squash = |name: &str| -> String {
+        extract_fn_body(MANAGER_SRC, name)
+            .unwrap_or_else(|| panic!("{name} not found"))
+            .split_whitespace()
+            .collect()
+    };
+    let check = squash("check_child_executable");
+    let parents = check
+        .find(".parents")
+        .expect("check_child_executable must read c_child's parents");
+    let uncovered = check
+        .find(".uncovered(")
+        .expect("check_child_executable must check the child ceiling");
     assert!(
-        rest.get(..next_arm)
-            .is_some_and(|call| call.contains("proposal.child_params.as_ref()")),
-        "the CreateChildContext arm must pass proposal.child_params"
+        parents < uncovered,
+        "the parents check must come before the ceiling check"
     );
-    let context: String = extract_fn_body(MANAGER_SRC, "dispatch_context_governance_action")
-        .expect("dispatch_context_governance_action not found")
-        .split_whitespace()
-        .collect();
+    assert!(
+        check.contains("input.child_params()") && check.contains("child.match_hash()"),
+        "check_child_executable must read the child from the input's child_params and match its hash"
+    );
+
+    let propose = squash("propose_governance_action_inner");
+    let checked = propose
+        .find("check_child_executable(")
+        .expect("the propose path must run the child checks");
+    let recorded = propose
+        .find(".propose_signed(proposer_did,input,&gov_ctx,proposer_vote)")
+        .expect("the propose path must record the proposal");
+    assert!(
+        checked < recorded,
+        "the child checks must refuse before the proposal is recorded"
+    );
+
+    let still = squash("check_still_executable");
+    let checked = still
+        .find("check_child_executable(")
+        .expect("check_still_executable must run the child checks");
+    let expired = still
+        .get(checked..)
+        .and_then(|rest| rest.find(".map_err(Unexecutable::Expired)"))
+        .map(|at| at + checked)
+        .expect("a child refused at execution must be Unexecutable::Expired");
+    assert!(
+        checked < expired,
+        "the child checks' refusal must become an expiry"
+    );
+    let execute = squash("execute_governance_action");
+    let checked = execute
+        .find("check_still_executable(cell,deps,context_id,proposal)")
+        .expect("execute_governance_action must run the re-checks");
+    let expired = execute
+        .get(checked..)
+        .and_then(|rest| {
+            rest.find(
+                "refuse_unexecutable_proposal(cell,deps,context_id,proposal,unexecutable).await",
+            )
+        })
+        .map(|at| at + checked)
+        .expect("a proposal the re-checks refuse must end through refuse_unexecutable_proposal");
+    let marker = execute
+        .find("cell.begin_class_s(")
+        .expect("execute_governance_action must write the replay marker");
+    let dispatch = execute
+        .find("dispatch_governance_action(cell,deps,context_id,&executed,")
+        .expect("execute_governance_action must dispatch");
+    assert!(
+        checked < expired && expired < marker && marker < dispatch,
+        "the child checks and their expiry must come before the replay marker and the dispatch"
+    );
+    let refuse = squash("refuse_unexecutable_proposal");
+    assert!(
+        refuse.contains(".expire_proposal(&proposal.proposal_id)")
+            && refuse.contains("approved_proposals.remove(&proposal.proposal_id)"),
+        "refuse_unexecutable_proposal must expire the proposal and remove it from the approved set"
+    );
+
+    let dispatch = squash("dispatch_governance_action");
+    assert!(
+        dispatch
+            .contains("GovernanceAction::CreateChildContext{..}=>{execute_create_child_context("),
+        "dispatch_governance_action must route CreateChildContext to its executor"
+    );
+    let context = squash("dispatch_context_governance_action");
     assert!(
         !context.contains("execute_create_child_context("),
         "dispatch_context_governance_action holds no proposal and must not execute a child"
     );
-    let execute: String = extract_fn_body(MANAGER_SRC, "execute_create_child_context")
-        .expect("execute_create_child_context not found")
-        .split_whitespace()
-        .collect();
-    let parents = execute
-        .find(".parents")
-        .expect("execute_create_child_context must read c_child's parents");
-    let uncovered = execute
-        .find(".uncovered(")
-        .expect("execute_create_child_context must check the child ceiling");
-    let append = execute
-        .find("append_context_event(")
-        .expect("execute_create_child_context must append its leaf");
+    let execute_child = squash("execute_create_child_context");
     assert!(
-        parents < uncovered && uncovered < append,
-        "the parents check, then the ceiling check, must come before the append"
+        execute_child.contains("append_context_event("),
+        "execute_create_child_context must append its leaf"
     );
 }
 

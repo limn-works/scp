@@ -684,28 +684,31 @@ pub enum ContextError {
         proposal_id: String,
     },
 
-    /// A parent refused to execute a `CreateChildContext` whose proposal
-    /// carries no `child_params`, or `child_params` that do not hash to the
-    /// action's `match_hash`, and sent no Commit (`05-contexts.md` §5.9.1
+    /// A parent refused to record or execute a `CreateChildContext` whose
+    /// proposal carries no `child_params`, or `child_params` that do not hash
+    /// to the action's `match_hash`, and sent no Commit; a proposal refused
+    /// at execution is marked expired (`05-contexts.md` §5.2.1, §5.9.1
     /// item 7, §5.13.2 item 2 (a)).
     #[error("proposal {proposal_id} carries no child_params that hash to its match_hash")]
-    ChildParamsMissing {
+    ChildParamsUnmatched {
         /// Hex-encoded proposal ID.
         proposal_id: String,
     },
 
-    /// A parent refused to execute a `CreateChildContext` whose `c_child`
-    /// does not list the parent among `parents`, and sent no Commit
-    /// (`05-contexts.md` §5.13.2 item 2 (a)).
+    /// A parent refused to record or execute a `CreateChildContext` whose
+    /// `c_child` does not list the parent among `parents`, and sent no
+    /// Commit; a proposal refused at execution is marked expired
+    /// (`05-contexts.md` §5.2.1, §5.13.2 item 2 (a)).
     #[error("the child's parents do not list context {context_id}")]
     ChildParentNotListed {
         /// The executing parent's context identifier.
         context_id: String,
     },
 
-    /// A parent refused to execute a `CreateChildContext` whose `c_child`
-    /// ceiling holds capabilities its own ceiling does not cover, and sent no
-    /// Commit (`05-contexts.md` §5.13.2 item 2 (a), §5.3.1).
+    /// A parent refused to record or execute a `CreateChildContext` whose
+    /// `c_child` ceiling holds capabilities its own ceiling does not cover,
+    /// and sent no Commit; a proposal refused at execution is marked expired
+    /// (`05-contexts.md` §5.2.1, §5.13.2 item 2 (a), §5.3.1).
     #[error("child ceiling exceeds the parent's: {capabilities:?}")]
     ChildCeilingExceedsParent {
         /// The child capabilities the parent's ceiling does not cover.
