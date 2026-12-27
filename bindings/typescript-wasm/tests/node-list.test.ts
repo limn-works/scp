@@ -1,7 +1,7 @@
 /**
  * The node-list wrappers of {@link ScpBrowserClient} over the real wasm
  * (`09-security-model.md` §9.6.3, §9.6.4): one test per wrapper. The build
- * under test carries no `NODE_LIST_POINTER`, so the refresh resolves to
+ * under test carries no release pointer, so the refresh resolves to
  * `null` and no list is held.
  */
 

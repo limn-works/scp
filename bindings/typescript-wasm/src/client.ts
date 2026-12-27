@@ -435,7 +435,7 @@ export class ScpBrowserClient {
    * Runs one node-list refresh now (`09-security-model.md` §9.6.3, "The
    * fetch"), beside the refresh the client runs at launch and once per
    * `SELF_OBSERVATION_INTERVAL`. Resolves to `null` in a build that carries no
-   * `NODE_LIST_POINTER`, which fetches nothing (§9.6.4).
+   * release pointer, which fetches nothing (§9.6.4).
    *
    * @throws {ContextError} `SCP-CTX-2152` while another refresh runs.
    * @throws {StorageError} `SCP-STORAGE-8010` when the list cannot be persisted.
