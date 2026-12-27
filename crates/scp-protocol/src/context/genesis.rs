@@ -27,6 +27,9 @@
 //!
 //! The record built on the set, its strict parser and its digests are in
 //! `record.rs`: [`UnsignedGenesis`], [`GenesisRecord`], [`context_id`].
+//! The verification of its signatures and of a standing pair's consent as
+//! log-anchored evidence is in `verify.rs`: [`GenesisRecord::verify`] gives
+//! the one [`VerifiedGenesis`].
 
 use std::fmt;
 
@@ -55,6 +58,14 @@ pub const OPERATOR_SET_HASH_TAG: &[u8; 28] = b"SCP-CONTEXT-OPERATOR-SET-V2:";
 /// The domain separator of the MLS group ID (`09-security-model.md`
 /// §9.18.2).
 pub const MLS_GROUP_ID_TAG: &[u8; 20] = b"SCP-MLS-GROUP-ID-V1:";
+
+/// The domain separator of a standing pair's `pair_digest`
+/// (`09-security-model.md` §9.18.2).
+pub const STANDING_PAIR_TAG: &[u8; 21] = b"SCP-STANDING-PAIR-V1:";
+
+/// The domain separator of a standing pair's consent digest, which `id_lo`
+/// signs (`09-security-model.md` §9.18.2).
+pub const STANDING_CONSENT_TAG: &[u8; 24] = b"SCP-STANDING-CONSENT-V1:";
 
 /// The bytes of a genesis record's `predecessor` (§5.16.6).
 pub const PREDECESSOR_LEN: usize = 136;
@@ -481,6 +492,51 @@ pub fn mls_group_id(
         .into()
 }
 
+/// A standing pair's `pair_digest`, or `None` when `a` and `b` are one
+/// identifier.
+///
+/// `pair_digest` = SHA-256([`STANDING_PAIR_TAG`] ‖ `id_lo` ‖ `id_hi`), over
+/// the pair's two identifiers in ascending byte order (§5.15.8, §5.16.6
+/// `pair_digest` row); a pair has two members, so one identifier twice
+/// names no pair.
+#[must_use]
+pub fn pair_digest(a: &Identifier, b: &Identifier) -> Option<[u8; 32]> {
+    let (id_lo, id_hi) = match a.as_bytes().cmp(b.as_bytes()) {
+        std::cmp::Ordering::Less => (a, b),
+        std::cmp::Ordering::Greater => (b, a),
+        std::cmp::Ordering::Equal => return None,
+    };
+    Some(
+        Sha256::new()
+            .chain_update(STANDING_PAIR_TAG)
+            .chain_update(id_lo.as_bytes())
+            .chain_update(id_hi.as_bytes())
+            .finalize()
+            .into(),
+    )
+}
+
+/// The digest `id_lo` signs to consent to a standing pair's genesis record
+/// whose operators exclude it (§5.16.6 "Standing pair").
+///
+/// The digest is SHA-256([`STANDING_CONSENT_TAG`] ‖ `genesis_hash` ‖
+/// `id_lo` ‖ `key_state_head`), `key_state_head` being `id_lo`'s at
+/// signing.
+#[must_use]
+pub fn standing_consent_digest(
+    genesis_hash: &[u8; 32],
+    id_lo: &Identifier,
+    key_state_head: &[u8; 32],
+) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(STANDING_CONSENT_TAG)
+        .chain_update(genesis_hash)
+        .chain_update(id_lo.as_bytes())
+        .chain_update(key_state_head)
+        .finalize()
+        .into()
+}
+
 /// `operator_set` and `rest_digest` recompute a genesis hash other than the
 /// one checked. It carries nothing from the input, so a refusal reports no
 /// bytes a sender chose.
@@ -622,11 +678,16 @@ fn checked_count(n: u32) -> Result<u8, GenesisError> {
 mod tests;
 
 mod record;
+mod verify;
 
 pub use record::{
     ConsentTail, GenesisField, GenesisOperator, GenesisRecord, GenesisRecordError, Predecessor,
     UnsignedGenesis, UnsignedGenesisFields,
 };
+pub use verify::{GenesisCheck, PairCheck, VerifiedGenesis};
 
 #[cfg(test)]
 mod record_tests;
+
+#[cfg(test)]
+mod verify_tests;

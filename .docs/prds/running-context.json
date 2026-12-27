@@ -418,7 +418,7 @@
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
-      "status": "in-progress",
+      "status": "done",
       "files": [
         "crates/scp-protocol/src/context/genesis.rs",
         "crates/scp-protocol/src/context/genesis/record.rs",
@@ -440,6 +440,7 @@
         "fuzz/README.md",
         "fuzz/dicts/fuzz_genesis_record.dict",
         "fuzz/corpus/fuzz_genesis_record/seed_vector_101",
+        "fuzz/corpus/fuzz_genesis_record/seed_has_predecessor_2",
         ".github/workflows/fuzz.yml"
       ],
       "description": "`05-contexts.md` §5.16.6 defines the genesis record that founds a context: the genesis record's `operator_set` and `genesis_rest`, committed as `genesis_hash` under `\"SCP-CONTEXT-GENESIS-V2:\"` over `set_digest` and `rest_digest` (`\"SCP-CONTEXT-GENESIS-REST-V1:\"`), its operators with roles, `operator_threshold`, `leaf_operator` and `creator`, and one signature per operator. `context_id` derives from `genesis_hash`. §5.16.4 defines the operator set and its digests, and §5.16.2 \"Start\" derives the MLS group ID from `genesis_hash` and `context_metadata_key`. A standing-pair genesis carries the pair digest and `id_lo`'s consent after the operator signatures. RCTX-064 builds the `operator_set` codec, `set_digest` and the recompute of `genesis_hash` from `operator_set` and `rest_digest`. This story builds the rest of the pure codec and checks in `scp-protocol` on them; RCTX-034 builds and signs a record, RCTX-015 starts a running context from one, and RCTX-035 checks one at join. Module and file locations named here are indicators.",
@@ -1972,7 +1973,7 @@
       ],
       "description": "`05-contexts.md` §5.12.3, §5.16.4 and §5.16.6 \"Who signs\": a member SDK builds a genesis record, has each operator sign it, signs operator claims (`\"SCP-CONTEXT-OPERATOR-CLAIM-V1:\"`) and host assignments under `#active`. For a genesis record that names one operator, `create_context` on a computer builds, signs and starts its running context in one call. How creation collects signatures for more than one operator is held by `00-open-questions.md` \"Creation API for a multi-operator genesis\", so that call returns a typed error. A phone or browser build has no host, so `create_context` returns a typed error naming it. Done story SCP-019 built member-side creation and records RCTX-034 in `details.superseded_by`. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "`genesis_build` and `genesis_sign` produce a record that the RCTX-004 verifier accepts.",
+        "`genesis_build` and `genesis_sign` produce a record that the RCTX-004 verifier accepts. For a standing pair, `genesis_build` sets `pair_digest` to `pair_digest` of the pair's two identifiers (`05-contexts.md` §5.15.8, §5.16.6), and a test decides it against the RCTX-004 verifier, which refuses a record whose `pair_digest` is not the pair's with `PairDigestMismatch`.",
         "`genesis_build` draws `nonce` from the operating system's CSPRNG and has no nonce parameter; two builds from identical inputs give different nonces and different `genesis_hash` values.",
         "`operator_claim_sign` (`\"SCP-CONTEXT-OPERATOR-CLAIM-V1:\"`) and `host_assignment_sign` sign under `#active`.",
         "`create_context` with one operator on a computer builds, signs and calls `context_start` in one call.",

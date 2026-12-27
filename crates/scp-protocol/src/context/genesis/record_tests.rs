@@ -57,7 +57,7 @@ const VECTOR_101_RECORD_SHA256: &str =
     "5db1b5301f949fb34c7391820b17f605d5bcae746cf00a637085eea6f88f0fb6";
 
 /// Vector 111's `c`, which Vector 101's `params_hash` commits.
-fn vector_111_params() -> Result<GenesisParams, Box<dyn std::error::Error>> {
+pub(super) fn vector_111_params() -> Result<GenesisParams, Box<dyn std::error::Error>> {
     Ok(GenesisParams::from_wire(VECTOR_111_C.as_bytes().to_vec())?)
 }
 
@@ -132,7 +132,7 @@ impl Raw {
 }
 
 /// Vector 101's fields as the constructor takes them.
-fn vector_101_fields() -> Result<UnsignedGenesisFields, Box<dyn std::error::Error>> {
+pub(super) fn vector_101_fields() -> Result<UnsignedGenesisFields, Box<dyn std::error::Error>> {
     Ok(UnsignedGenesisFields {
         operator_set: vector_101_set()?,
         params: vector_111_params()?,
@@ -157,7 +157,7 @@ fn vector_101_fields() -> Result<UnsignedGenesisFields, Box<dyn std::error::Erro
 /// Vector 101's record, each operator signing `genesis_hash` in operator
 /// order with its §25.2 key: the member the secondary key, the admin the
 /// reference key.
-fn vector_101_record() -> Result<GenesisRecord, Box<dyn std::error::Error>> {
+pub(super) fn vector_101_record() -> Result<GenesisRecord, Box<dyn std::error::Error>> {
     let unsigned = UnsignedGenesis::new(vector_101_fields()?)?;
     let hash = unsigned.genesis_hash();
     let signatures = vec![
@@ -165,6 +165,24 @@ fn vector_101_record() -> Result<GenesisRecord, Box<dyn std::error::Error>> {
         scp_crypto::p256::sign_prehash_rfc6979(&scalar_key(REFERENCE_SCALAR)?, &hash)?,
     ];
     Ok(unsigned.into_record(signatures, None)?)
+}
+
+/// `record` built again from its accessors through `UnsignedGenesis::new`
+/// and `into_record`, which write every field anew. A round trip compares
+/// with these bytes, not with `encode`, which returns the bytes `decode`
+/// kept.
+pub(super) fn rebuilt(record: &GenesisRecord) -> Result<GenesisRecord, GenesisRecordError> {
+    UnsignedGenesis::new(UnsignedGenesisFields {
+        operator_set: *record.operator_set(),
+        params: record.params().clone(),
+        operators: record.operators().to_vec(),
+        creator: record.creator(),
+        pair_digest: record.pair_digest(),
+        predecessor: record.predecessor().copied(),
+        created_at_secs: record.created_at_secs(),
+        nonce: record.nonce(),
+    })?
+    .into_record(record.signatures().to_vec(), record.consent().copied())
 }
 
 /// `ContextParams::for_test` with `edit` applied, as `c`.
@@ -232,7 +250,9 @@ fn vector_101_record_decodes_and_re_encodes() -> TestResult {
     let bytes = raw.bytes();
     assert_eq!(bytes, built.encode());
     let decoded = GenesisRecord::decode(&bytes, vector_111_params()?)?;
-    assert_eq!(decoded.encode(), bytes.as_slice());
+    let again = rebuilt(&decoded)?;
+    assert_eq!(again.encode(), bytes.as_slice());
+    assert_eq!(again, decoded);
     assert_eq!(decoded, built);
     assert_eq!(decoded.operator_set(), &vector_101_set()?);
     assert_eq!(decoded.params().c(), VECTOR_111_C.as_bytes());
@@ -491,7 +511,9 @@ fn decode_accepts_a_consent_tail_on_a_one_operator_pair() -> TestResult {
             consent: [0x66; 64],
         })
     );
-    assert_eq!(record.encode(), bytes.as_slice());
+    let again = rebuilt(&record)?;
+    assert_eq!(again.encode(), bytes.as_slice());
+    assert_eq!(again, record);
     Ok(())
 }
 
@@ -590,7 +612,9 @@ fn decode_accepts_a_predecessor() -> TestResult {
     let bytes = raw.bytes();
     let decoded = GenesisRecord::decode(&bytes, vector_111_params()?)?;
     assert_eq!(decoded.predecessor(), Some(&predecessor));
-    assert_eq!(decoded.encode(), bytes.as_slice());
+    let again = rebuilt(&decoded)?;
+    assert_eq!(again.encode(), bytes.as_slice());
+    assert_eq!(again, decoded);
     assert_eq!(decoded.genesis_rest().len(), 214 + PREDECESSOR_LEN);
     let mut fields = vector_101_fields()?;
     fields.predecessor = Some(predecessor);

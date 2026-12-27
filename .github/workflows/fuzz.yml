@@ -167,6 +167,12 @@ jobs:
             dict: node_list_record.dict
             max_len: 4096
             time: 900
+          # 05-contexts.md §5.16.6: a record of 16 operators with 64-byte roles
+          # and a predecessor is 3,401 bytes.
+          - target: fuzz_genesis_record
+            dict: fuzz_genesis_record.dict
+            max_len: 4096
+            time: 900
           # Tier 2 — Parsers & Content Trust Boundaries — 5 min each
           - target: fuzz_parse_ucan
             dict: ucan_jwt.dict

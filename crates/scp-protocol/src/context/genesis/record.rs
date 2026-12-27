@@ -34,9 +34,13 @@ use crate::context::roles::{
     Capability, CapabilityCeiling, MAX_ROLE_NAME_LENGTH, builtin_author, builtin_roles,
     check_threshold_counts, mode_role_names,
 };
+use crate::crypto::anchored_key::AnchoredKeyError;
 
 /// The bytes of one operator's genesis signature.
 const SIGNATURE_LEN: usize = 64;
+
+/// The bytes of `params_hash`, the first field of `genesis_rest`.
+const PARAMS_HASH_LEN: usize = 32;
 
 /// The role every genesis record's `creator` holds (§5.16.6 `creator` row).
 const CREATOR_ROLE: &str = "admin";
@@ -207,6 +211,93 @@ pub enum GenesisRecordError {
         threshold: u32,
         /// The policy's signers.
         signers: usize,
+    },
+    /// The resolved key states given number other than the operators.
+    #[error("{got} resolved key states for {expected} operators")]
+    OperatorStates {
+        /// The operators the operator set lists.
+        expected: usize,
+        /// The resolved key states given.
+        got: usize,
+    },
+    /// Resolved key state `index` is not operator `index`'s.
+    #[error("resolved key state {index} is not operator {index}'s")]
+    OperatorStateMismatch {
+        /// The operator's position, from 0.
+        index: usize,
+    },
+    /// Operator `index`'s `#active` key could not be read at its
+    /// `key_state_head`.
+    #[error("operator {index}'s key: {error}")]
+    OperatorKey {
+        /// The operator's position, from 0.
+        index: usize,
+        /// Why the key could not be read.
+        error: AnchoredKeyError,
+    },
+    /// Operator `index`'s chain lists its signing key `Compromised` and the
+    /// verifier holds no first-seen record (`09-security-model.md` §9.7.1).
+    #[error("operator {index}'s key is Compromised from {from} and no first-seen record exists")]
+    CompromisedUnrecorded {
+        /// The operator's position, from 0.
+        index: usize,
+        /// The position the `Compromised` entry names.
+        from: u64,
+    },
+    /// Operator `index`'s signature does not verify over `genesis_hash`
+    /// under its `#active` key at its `key_state_head`.
+    #[error("operator {index}'s signature does not verify over genesis_hash")]
+    OperatorSignature {
+        /// The operator's position, from 0.
+        index: usize,
+    },
+    /// The verifier checks no standing pair and the record's `pair_digest`
+    /// is not zero.
+    #[error("the record founds a standing pair and no pair was given to check")]
+    PairNotExpected,
+    /// The verifier checks a standing pair and the record's `pair_digest`
+    /// is zero.
+    #[error("a standing pair was given and the record founds none")]
+    PairExpected,
+    /// The pair given names one identifier twice, or its `id_lo` key state
+    /// is not the lower member's.
+    #[error("the pair given is not two identifiers with id_lo's key state")]
+    PairMembers,
+    /// The record's `pair_digest` is not the one the pair given determines.
+    #[error("pair_digest is not the given pair's")]
+    PairDigestMismatch,
+    /// Operator `index` is neither `id_lo` nor `id_hi`.
+    #[error("operator {index} is neither member of the pair")]
+    OperatorOutsidePair {
+        /// The operator's position, from 0.
+        index: usize,
+    },
+    /// `id_lo` is an operator and the record carries a consent tail.
+    #[error("id_lo is an operator and the record carries a consent tail")]
+    ConsentWithIdLoOperator,
+    /// `id_lo` is not an operator and the record carries no consent tail.
+    #[error("id_lo is not an operator and the record carries no consent tail")]
+    ConsentMissing,
+    /// `id_lo`'s `#active` key could not be read at the tail's
+    /// `key_state_head`.
+    #[error("id_lo's key: {0}")]
+    ConsentKey(AnchoredKeyError),
+    /// `id_lo`'s chain lists its consent key `Compromised` and the verifier
+    /// holds no first-seen record.
+    #[error("id_lo's key is Compromised from {from} and no first-seen record exists")]
+    ConsentCompromisedUnrecorded {
+        /// The position the `Compromised` entry names.
+        from: u64,
+    },
+    /// The consent does not verify over the standing consent digest.
+    #[error("id_lo's consent does not verify over the standing consent digest")]
+    ConsentSignature,
+    /// A standing pair's `c` carries an `epoch_retention` other than
+    /// `STANDING_PAIR_EPOCH_RETENTION` (§5.15.8).
+    #[error("a standing pair's c carries epoch_retention {epoch_retention}, not 8")]
+    PairEpochRetention {
+        /// The `epoch_retention` `c` carries.
+        epoch_retention: u32,
     },
 }
 
@@ -564,6 +655,12 @@ impl GenesisRecord {
         self.unsigned.rest.created_at_secs
     }
 
+    /// The 32 bytes the creator drew from a CSPRNG for this record.
+    #[must_use]
+    pub const fn nonce(&self) -> [u8; 32] {
+        self.unsigned.rest.nonce
+    }
+
     /// One signature per operator, in operator order.
     #[must_use]
     pub fn signatures(&self) -> &[[u8; SIGNATURE_LEN]] {
@@ -598,6 +695,25 @@ impl GenesisRecord {
     #[must_use]
     pub fn genesis_hash(&self) -> [u8; 32] {
         self.unsigned.genesis_hash()
+    }
+
+    /// The record's `rest_digest` computed with `params_hash` replaced:
+    /// SHA-256([`REST_TAG`] ‖ `params_hash` ‖ `genesis_rest` after its own
+    /// `params_hash`). A genesis outlet's context term reads it with
+    /// SHA-256(`c_0`) as `rest_digest_0` (§5.4.1 "Signature scope"); this
+    /// is the one place that rewrites `params_hash`.
+    pub(crate) fn rest_digest_with(&self, params_hash: &[u8; 32]) -> [u8; 32] {
+        // Every `genesis_rest` starts with its 32-byte `params_hash`:
+        // `encode_rest` writes it first, and `decode` keeps the bytes
+        // `read_rest` read from it on, `params_hash` first. So the range
+        // lies inside the bytes.
+        let after_params_hash = &self.unsigned.genesis_rest[PARAMS_HASH_LEN..];
+        Sha256::new()
+            .chain_update(REST_TAG)
+            .chain_update(params_hash)
+            .chain_update(after_params_hash)
+            .finalize()
+            .into()
     }
 }
 

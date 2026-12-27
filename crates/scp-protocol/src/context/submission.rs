@@ -24,6 +24,7 @@ use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
 
+use super::genesis::VerifiedGenesis;
 use super::refusal_reason::RefusalReason;
 use crate::bytes::{Reader, be32_len, put_var};
 
@@ -440,13 +441,32 @@ pub enum HeaderField {
 /// A context's `genesis_hash` as its verified genesis record gives it: the
 /// value [`Submission::check`] compares a submission's `genesis_hash` with.
 ///
-/// Its field is private and its only constructor is for tests, so a
-/// submission's own `genesis_hash` cannot stand in for it; the verified
-/// genesis record gains the production constructor (RCTX-004).
+/// Its field is private and its one production constructor is
+/// [`HeldGenesis::from_verified`], which reads a [`VerifiedGenesis`], so a
+/// submission's own `genesis_hash` cannot stand in for it. Code outside this
+/// crate cannot build one from 32 bytes:
+///
+/// ```compile_fail,E0603
+/// use scp_protocol::context::HeldGenesis;
+/// fn forge(genesis_hash: [u8; 32]) -> HeldGenesis {
+///     HeldGenesis(genesis_hash)
+/// }
+/// ```
+///
+/// The positive control is the integration test
+/// `outside_code_verifies_a_record_and_holds_its_values`, which builds one
+/// through [`HeldGenesis::from_verified`] from outside this crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HeldGenesis([u8; 32]);
 
 impl HeldGenesis {
+    /// The `genesis_hash` of a verified genesis record
+    /// (`05-contexts.md` §5.16.6 check 4).
+    #[must_use]
+    pub const fn from_verified(genesis: &VerifiedGenesis) -> Self {
+        Self(genesis.genesis_hash())
+    }
+
     /// A held `genesis_hash` for tests and fuzz targets.
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
@@ -478,13 +498,19 @@ pub enum SenderRole<'a> {
 }
 
 /// Whether the verifier holds `09-security-model.md` §9.7.1's first-seen
-/// record for a log-anchored item: a subscriber item, or an outlet
-/// registration (`05-contexts.md` §5.4).
+/// record for a log-anchored item.
+///
+/// The items are a subscriber item, an outlet registration
+/// (`05-contexts.md` §5.4), and a genesis record with its operator
+/// signatures and its standing-pair consent (§5.16.6).
 ///
 /// A record means it verified the item against an adopted chain for the
 /// signer that did not list the signing key `Compromised`, and recorded it
 /// with that verification, before it adopted the event that lists the key
-/// `Compromised`. Holding the bytes earlier is not a record.
+/// `Compromised`. Holding the bytes earlier is not a record. Where one check
+/// covers more than one signer, as a genesis record's does for each
+/// operator and for the consent's `id_lo`, `Recorded` holds only when the
+/// verifier has such a record for every signer the check covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirstSeen {
     /// The caller recorded the item with such a verification.
