@@ -1314,7 +1314,8 @@ public extension SCP {
         try await inner.outletStreamingSagaRecoverTruncatedClose(sagaId: sagaId, callerDid: callerDid)
     }
 
-    /// Forwards to ``Scp/outletRegister`` on ``inner``.
+    /// Forwards to ``Scp/outletRegister`` on ``inner``, which throws
+    /// `SCP-OUTLET-6036` after validating until SCP-342 builds the outlet Commit.
     func outletRegister(handle: ContextHandle, definition: OutletDefinition) async throws -> String {
         try await inner.outletRegister(handle: handle, definition: definition)
     }

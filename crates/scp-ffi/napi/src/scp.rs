@@ -5315,7 +5315,10 @@ impl Scp {
         crate::context::context_import_on(&self.inner, data, importer_did).await
     }
 
-    /// Per-instance equivalent of the free-function `outlet_register`.
+    /// Per-instance equivalent of the free-function `outlet_register`. It
+    /// validates the definition and runs the lifecycle gate, then refuses with
+    /// `SCP-OUTLET-6036` and installs nothing until SCP-342 builds the outlet
+    /// Commit (`crate::outlets::outlet_register_on`).
     pub async fn run_outlet_register(
         &self,
         handle: &NapiContextHandle,

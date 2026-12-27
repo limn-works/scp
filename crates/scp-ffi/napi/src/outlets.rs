@@ -373,6 +373,13 @@ fn outlet_definition_terms(
 // ---------------------------------------------------------------------------
 
 /// Per-bridge-instance implementation of [`Scp::outlet_register`](crate::scp::Scp::outlet_register).
+///
+/// An outlet enters the registry only through an outlet Commit whose operator
+/// signature verifies (`05-contexts.md` §5.4 "Registration and its policy").
+/// No code builds that Commit or verifies that signature yet (SCP-342), so this
+/// converts and validates the definition, runs the lifecycle gate, and then
+/// refuses with `SCP-OUTLET-6036`, installing nothing and building no UCAN
+/// state.
 pub(crate) async fn outlet_register_on(
     bi: &crate::runtime::NapiBridgeInstance,
     handle: &NapiContextHandle,
@@ -389,25 +396,59 @@ pub(crate) async fn outlet_register_on(
     // `crate::runtime::active_role_state_before_authz`.
     let role_state = crate::runtime::active_role_state_before_authz(
         bi,
-        &handle.context_id(),
+        &context_id,
         "register outlet in context",
         outlet_refusal(codes::OUTLET_6003),
     )
     .await
     .map_err(napi::Error::from)?;
 
-    // Ensure UCAN state is registered so the outlet registry is available.
+    // The registrant's `outlet:register` capability and every check that
+    // reads the definition alone, with the code registration reports for
+    // each. The registrant is the context creator: this entry point receives
+    // no caller identity.
+    core_registration
+        .validate_registration(&role_state, &role_state.creator_did)
+        .map_err(|e| ScpNapiError::Outlet {
+            message: format!("outlet registration failed: {e}"),
+            code: codes::OUTLET_6001.to_owned(),
+        })?;
+
+    // Stub — see SCP-342
+    Err(ScpNapiError::Outlet {
+        message: format!(
+            "outlet registration unavailable: no outlet Commit can be built and no operator signature verified in context '{context_id}'"
+        ),
+        code: codes::OUTLET_6036.to_owned(),
+    }
+    .into())
+}
+
+/// Test harness only: installs terms no operator signature covers.
+///
+/// Converts `definition` as [`outlet_register_on`] does and installs the terms
+/// in the context's bridge-local registry through the test-harness
+/// `register_outlet`, with the context creator as registrant, so a test can
+/// invoke an outlet while `outlet_register_on` refuses.
+#[cfg(test)]
+pub(crate) async fn outlet_register_for_test_on(
+    bi: &crate::runtime::NapiBridgeInstance,
+    handle: &NapiContextHandle,
+    definition: NapiOutletDefinition,
+) -> napi::Result<String> {
+    crate::napi_check_handle!(&bi.core, handle);
+    let context_id = handle.context_id();
+    let core_registration = outlet_definition_terms(definition)?;
+    let role_state = crate::runtime::active_role_state_before_authz(
+        bi,
+        &context_id,
+        "register outlet in context",
+        outlet_refusal(codes::OUTLET_6003),
+    )
+    .await
+    .map_err(napi::Error::from)?;
     crate::runtime::ensure_registered(bi, handle)?;
-
-    // The gate above read the registrant's authority from the supervisor
-    // actor, before this call takes the FFI shard lock. `register_outlet` checks whether the registrant it
-    // receives holds `outlet:register`, and this entry point passes the context
-    // creator (`role_state.creator_did`) as that registrant: it receives no
-    // caller identity, so the check does not ask whether the caller holds the
-    // capability. The role state is the one the supervisor holds now.
     let creator_did = role_state.creator_did.clone();
-
-    // Register the outlet in the context's outlet registry.
     let registered_id = crate::runtime::with_context(bi, &context_id, |rt| {
         let (registered_id, _event) = scp_core::context::outlets::register_outlet(
             &mut rt.outlet_registry,
@@ -422,7 +463,6 @@ pub(crate) async fn outlet_register_on(
         Ok(registered_id)
     })
     .map_err(napi::Error::from)?;
-
     Ok(registered_id)
 }
 
@@ -1598,6 +1638,81 @@ mod tests {
     use super::*;
     use scp_ffi_common::error_codes as codes;
 
+    /// `outlet_register_on` on an `Active` context whose supervisor ceiling
+    /// holds `outlet:register`, with a valid definition, refuses with
+    /// `ScpNapiError::Outlet` `SCP-OUTLET-6036` and installs nothing: an
+    /// invocation of the outlet the definition names fails as not registered,
+    /// and the bridge's registry stays empty.
+    #[cfg(feature = "testing")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outlet_register_refuses_with_outlet_6036_and_installs_nothing() {
+        use crate::context::NapiContextHandle;
+
+        let bi = std::sync::Arc::new(crate::runtime::NapiBridgeInstance::new_napi());
+        let ctx_id = format!("ctx-napi-register-refused-{}", uuid::Uuid::new_v4());
+        let creator_did = "did:dht:z6MkNapiRegisterRefused";
+        crate::runtime::create_supervisor_context_with_ceiling_for_test(
+            &bi,
+            &ctx_id,
+            creator_did,
+            &["messages:write", "outlet:register", "outlet:call:*"],
+        )
+        .await
+        .expect("create supervisor context");
+        let handle = NapiContextHandle::test_active_on(&bi, ctx_id.clone(), creator_did.to_owned());
+
+        let definition = NapiOutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
+            name: "napi-refused-probe".to_owned(),
+            description: "probes the registration refusal".to_owned(),
+            kind: NapiOutletKind::Action,
+            input_schema_json:
+                r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"number"}}}"#
+                    .to_owned(),
+            output_schema_json: r#"{"type":"object"}"#.to_owned(),
+            test_vectors_json: None,
+            implementation_hash: vec![0xAB; 32],
+            operator_did: creator_did.to_owned(),
+            cost: None,
+        };
+        let outlet_id = scp_ffi_common::outlet_id::generate_outlet_id("napi-refused-probe");
+
+        let err = outlet_register_on(&bi, &handle, definition)
+            .await
+            .expect_err("registration must refuse while no outlet Commit can be built");
+        assert!(
+            err.to_string().contains(codes::OUTLET_6036)
+                && err.to_string().contains("outlet registration unavailable"),
+            "the refusal must be the SCP-OUTLET-6036 outlet error, got: {err}"
+        );
+
+        let invoke_err = outlet_invoke_on(
+            &bi,
+            &handle,
+            outlet_id,
+            r#"{"a":"x","b":1}"#.to_owned(),
+            creator_did.to_owned(),
+            "aaa.bbb.ccc".to_owned(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("an outlet the refusal did not install cannot be invoked");
+        assert!(
+            invoke_err.to_string().contains("not registered"),
+            "the invocation must fail as not registered, got: {invoke_err}"
+        );
+        let empty =
+            crate::runtime::with_context(&bi, &ctx_id, |rt| Ok(rt.outlet_registry.is_empty()))
+                .expect("the invocation registered the context's UCAN state");
+        assert!(empty, "a refused registration must install nothing");
+
+        crate::runtime::remove_context(&bi, &ctx_id);
+    }
+
     /// `registered_at` on an outlet registered via the NAPI bridge must be a
     /// seconds-epoch timestamp, not milliseconds or hardcoded 0.
     /// Calls the actual `outlet_register` bridge function and inspects the
@@ -1638,7 +1753,7 @@ mod tests {
             cost: None,
         };
 
-        let outlet_id = outlet_register_on(&bi, &handle, definition)
+        let outlet_id = outlet_register_for_test_on(&bi, &handle, definition)
             .await
             .expect("outlet_register should succeed");
 
@@ -1737,7 +1852,7 @@ mod tests {
             ],
         };
 
-            let outlet_id = outlet_register_on(&bi, &handle, definition)
+            let outlet_id = outlet_register_for_test_on(&bi, &handle, definition)
                 .await
                 .expect("outlet_register should succeed");
             let stored = crate::runtime::with_context(&bi, &ctx_id, |rt| {
@@ -1867,7 +1982,7 @@ mod tests {
                 operator_did: creator_did.to_owned(),
                 cost: None,
             };
-            let outlet_id = outlet_register_on(&bi, &handle, definition)
+            let outlet_id = outlet_register_for_test_on(&bi, &handle, definition)
                 .await
                 .unwrap_or_else(|e| panic!("case {} must register: {e}", case.name));
             let terms = crate::runtime::with_context(&bi, &ctx_id, |rt| {
@@ -2351,10 +2466,13 @@ mod tests {
             // Register the outlet into B's FFI-side registry (so register_outlet_handler
             // accepts it) and attach the deterministic handler the executor runs at
             // Commit-B.
-            let ffi_outlet_id =
-                outlet_register_on(&bi, &handle_b, build_napi_outlet_def(outlet_name, &owner))
-                    .await
-                    .expect("FFI outlet_register should succeed");
+            let ffi_outlet_id = outlet_register_for_test_on(
+                &bi,
+                &handle_b,
+                build_napi_outlet_def(outlet_name, &owner),
+            )
+            .await
+            .expect("FFI outlet_register should succeed");
             assert_eq!(
                 ffi_outlet_id, outlet_id,
                 "FFI and governance outlet ids must agree (deterministic generate_outlet_id)"

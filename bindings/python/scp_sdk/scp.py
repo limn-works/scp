@@ -3731,6 +3731,11 @@ class SCP:
         :meth:`~scp_sdk.outlets.OutletDefinition.to_dict`, which emits the
         required §5.4.2 ``kind`` wire string) or a raw registration ``dict``
         (passed through unchanged, e.g. for the bridge-parity harness).
+
+        The bridge validates the registration and runs the lifecycle gate and
+        the ``outlet:register`` check, then raises ``ContextError`` with code
+        ``SCP-OUTLET-6036`` and installs nothing: no outlet Commit can be built
+        and no operator signature verified until SCP-342.
         """
         from scp_sdk.outlets import OutletDefinition
 

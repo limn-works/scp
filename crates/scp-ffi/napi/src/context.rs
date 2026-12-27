@@ -10065,7 +10065,8 @@ mod tests {
 
     /// `outlet_register_on` refuses the creator when the supervisor ceiling
     /// omits `outlet:register`, although the handle's ceiling carries it, and
-    /// admits the creator once the supervisor ceiling carries it.
+    /// passes that check once the supervisor ceiling carries it, reaching the
+    /// `SCP-OUTLET-6036` refusal that stands until SCP-342.
     #[cfg(feature = "testing")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn outlet_register_follows_the_supervisor_ceiling_not_the_bridge_copy() {
@@ -10105,13 +10106,18 @@ mod tests {
         .await
         .expect("test supervisor context creation must succeed");
         crate::runtime::register_test_context(&bi, &wide);
-        crate::outlets::outlet_register_on(
+        let err = crate::outlets::outlet_register_on(
             &bi,
             &wide_ceiling_handle_for(&bi, &wide, creator),
             outlet_fixture_definition("napi-wide-ceiling-probe", creator),
         )
         .await
-        .expect("a supervisor ceiling carrying outlet:register must admit registration");
+        .expect_err("registration refuses until the outlet Commit exists");
+        assert!(
+            err.to_string().contains(codes::OUTLET_6036)
+                && !err.to_string().contains("OutletRegister"),
+            "a supervisor ceiling carrying outlet:register must pass the capability check: {err}"
+        );
     }
 
     /// Outlet invocation, cross-context invocation, session invocation,
@@ -10142,7 +10148,7 @@ mod tests {
         crate::runtime::register_test_context(&bi, &source_id);
         let source = keyless_creator_handle_for(&bi, &source_id);
 
-        let outlet_id = crate::outlets::outlet_register_on(
+        let outlet_id = crate::outlets::outlet_register_for_test_on(
             &bi,
             &target,
             outlet_fixture_definition("napi-live-authz-probe", &owner_did),

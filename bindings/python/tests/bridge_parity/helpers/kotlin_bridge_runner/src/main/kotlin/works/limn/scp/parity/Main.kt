@@ -357,25 +357,48 @@ private suspend fun opOutletRegister(args: JsonObject): JsonObject =
             """{"type":"object","properties":{"x":{"type":"integer"},"label":{"type":"string"}}}"""
         val outputSchema =
             """{"type":"object","properties":{"y":{"type":"integer"},"status":{"type":"string"}}}"""
-        val outletId = scp.outletRegister(
-            handle,
-            uniffi.scp.OutletDefinition(
-                name = PARITY_OUTLET_NAME,
-                description = "parity harness probe outlet",
-                kind = uniffi.scp.OutletKind.ACTION,
-                readsContext = emptyList(),
-                declaredCapabilities = emptyList(),
-                inputSchemaJson = inputSchema,
-                outputSchemaJson = outputSchema,
-                aggregateSchemaJson = null,
-                operatorDid = identity.did(),
-                testVectorsJson = null,
-                implementationHash = ByteArray(32) { 0xAB.toByte() },
-                cost = null,
-                messageCatalog = emptyList()
+        // No bridge builds the outlet Commit yet (SCP-342), so a valid
+        // registration refuses with SCP-OUTLET-6036; the op reports that error.
+        try {
+            scp.outletRegister(
+                handle,
+                uniffi.scp.OutletDefinition(
+                    name = PARITY_OUTLET_NAME,
+                    description = "parity harness probe outlet",
+                    kind = uniffi.scp.OutletKind.ACTION,
+                    readsContext = emptyList(),
+                    declaredCapabilities = emptyList(),
+                    inputSchemaJson = inputSchema,
+                    outputSchemaJson = outputSchema,
+                    aggregateSchemaJson = null,
+                    operatorDid = identity.did(),
+                    testVectorsJson = null,
+                    implementationHash = ByteArray(32) { 0xAB.toByte() },
+                    cost = null,
+                    messageCatalog = emptyList()
+                )
             )
-        )
-        buildJsonObject { put("outlet_id", JsonPrimitive(outletId)) }
+            buildJsonObject {
+                put(
+                    "error",
+                    buildJsonObject {
+                        put("type", JsonPrimitive("none"))
+                        put("code", JsonPrimitive("NONE"))
+                    }
+                )
+            }
+        } catch (e: Throwable) {
+            val message = e.message ?: e.toString()
+            buildJsonObject {
+                put(
+                    "error",
+                    buildJsonObject {
+                        put("type", JsonPrimitive(e::class.simpleName ?: "Exception"))
+                        put("code", JsonPrimitive(extractScpCode(message)))
+                    }
+                )
+            }
+        }
     }
 
 private suspend fun opUcanMint(args: JsonObject): JsonObject =

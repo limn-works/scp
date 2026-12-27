@@ -3123,6 +3123,11 @@ export class SCP {
   // Domain: Outlet
   // ───────────────────────────────────────────────────────────────────────
 
+  /**
+   * Validates `definition`, runs the lifecycle gate and the `outlet:register`
+   * check, then rejects with `SCP-OUTLET-6036` and installs nothing: no outlet
+   * Commit can be built and no operator signature verified until SCP-342.
+   */
   async outletRegister(context: Context, definition: OutletDefinition): Promise<string> {
     const handle = contextHandle("outletRegister", "context", context);
     try {

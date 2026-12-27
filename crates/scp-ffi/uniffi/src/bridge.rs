@@ -2990,6 +2990,51 @@ pub struct OutletCostDefinition {
     pub cost_formula: Option<String>,
 }
 
+/// Test harness only: installs terms no operator signature covers.
+///
+/// Converts `definition` as [`Scp::outlet_register`] does and installs the
+/// terms in `handle`'s bridge-local registry through the test-harness
+/// `register_outlet`, with the context creator as registrant, so a test can
+/// invoke an outlet while `outlet_register` refuses.
+#[cfg(test)]
+pub(crate) async fn outlet_register_for_test(
+    scp: &Scp,
+    handle: Arc<ContextHandle>,
+    definition: OutletDefinition,
+) -> Result<String, ScpError> {
+    scp.inner
+        .core
+        .check_handle(handle.instance_id())
+        .map_err(ScpError::from)?;
+    let core_registration = outlet_definition_terms(definition)?;
+    let role_state = scp
+        .inner
+        .require_active_context_before_authz(
+            &handle.context_id,
+            "register outlet in context",
+            |msg| ScpError::Outlet {
+                msg,
+                code: codes::OUTLET_6003.to_owned(),
+            },
+        )
+        .await?;
+    let mut registry = handle
+        .outlet_registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (registered_id, _event) = scp_core::context::outlets::register_outlet(
+        &mut registry,
+        &role_state,
+        core_registration,
+        &role_state.creator_did,
+    )
+    .map_err(|e| ScpError::Outlet {
+        msg: format!("outlet registration failed: {e}"),
+        code: codes::OUTLET_6001.to_owned(),
+    })?;
+    Ok(registered_id)
+}
+
 /// The registration terms `definition` defines, registered now, through the
 /// conversion all three bridges share
 /// (`scp_ffi_common::outlet_terms::outlet_terms`).
@@ -14139,6 +14184,13 @@ impl Scp {
     ///
     /// Routes through `&*self.inner`. Rejects any `ContextHandle` whose
     /// `instance_id` does not match this `SCP`'s.
+    ///
+    /// An outlet enters the registry only through an outlet Commit whose
+    /// operator signature verifies (`05-contexts.md` §5.4 "Registration and
+    /// its policy"). No code builds that Commit or verifies that signature yet
+    /// (SCP-342), so this converts and validates the definition, runs the
+    /// lifecycle gate and the registrant's capability check, and then refuses
+    /// with `SCP-OUTLET-6036`, installing nothing.
     pub async fn outlet_register(
         &self,
         handle: Arc<ContextHandle>,
@@ -14168,27 +14220,26 @@ impl Scp {
                     )
                     .await?;
 
-                // The capability check reads the supervisor's role state:
-                // its membership, roles, and ceiling. It asks whether the
-                // context creator (`role_state.creator_did`) holds the
-                // capability, because this entry point receives no caller
-                // identity.
-                let mut registry = handle
-                    .outlet_registry
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let (registered_id, _event) = scp_core::context::outlets::register_outlet(
-                    &mut registry,
-                    &role_state,
-                    core_registration,
-                    &role_state.creator_did,
-                )
-                .map_err(|e| ScpError::Outlet {
-                    msg: format!("outlet registration failed: {e}"),
-                    code: codes::OUTLET_6001.to_owned(),
-                })?;
+                // The capability check reads the supervisor's role state: its
+                // membership, roles, and ceiling. It asks whether the context
+                // creator (`role_state.creator_did`) holds the capability,
+                // because this entry point receives no caller identity. The
+                // checks that read the definition alone follow it.
+                core_registration
+                    .validate_registration(&role_state, &role_state.creator_did)
+                    .map_err(|e| ScpError::Outlet {
+                        msg: format!("outlet registration failed: {e}"),
+                        code: codes::OUTLET_6001.to_owned(),
+                    })?;
 
-                Ok(registered_id)
+                // Stub — see SCP-342
+                Err(ScpError::Outlet {
+                    msg: format!(
+                        "outlet registration unavailable: no outlet Commit can be built and no operator signature verified in context '{}'",
+                        handle.context_id
+                    ),
+                    code: codes::OUTLET_6036.to_owned(),
+                })
             })
             .await
             .map_err(|e| ScpError::Outlet {
@@ -27491,8 +27542,7 @@ mod tests {
             cost: None,
         };
 
-        let outlet_id = scp
-            .outlet_register(handle.clone(), def)
+        let outlet_id = crate::bridge::outlet_register_for_test(&scp, handle.clone(), def)
             .await
             .expect("outlet_register should succeed");
 
@@ -27544,8 +27594,7 @@ mod tests {
             cost: None,
         };
 
-        let outlet_id = scp
-            .outlet_register(handle.clone(), def)
+        let outlet_id = crate::bridge::outlet_register_for_test(&scp, handle.clone(), def)
             .await
             .expect("outlet_register should succeed");
 
@@ -30817,8 +30866,7 @@ mod tests {
             operator_did: "did:dht:z6MkTestUser".to_owned(),
             cost: None,
         };
-        let outlet_id = scp
-            .outlet_register(Arc::clone(&handle), def)
+        let outlet_id = crate::bridge::outlet_register_for_test(&scp, Arc::clone(&handle), def)
             .await
             .expect("outlet_register must succeed");
 
@@ -33260,8 +33308,9 @@ mod tests {
     }
 
     /// `outlet_register` refuses the creator when the supervisor ceiling lacks
-    /// `outlet:register`, and admits the creator once the supervisor ceiling
-    /// carries it.
+    /// `outlet:register`, and passes that check once the supervisor ceiling
+    /// carries it, reaching the `SCP-OUTLET-6036` refusal that stands until
+    /// SCP-342.
     ///
     /// Before the live read existed, `outlet_register` graded the registrant
     /// against a `ContextRoleState` it built on the spot from the handle's
@@ -33303,10 +33352,86 @@ mod tests {
         let wide_scp = scp_test();
         let (wide, _key) =
             callback_context_handle(&wide_scp, &["messages:write", "outlet:register"]).await;
-        wide_scp
+        let err = wide_scp
             .outlet_register(wide, definition("uniffi-wide-ceiling-probe", &operator))
             .await
-            .expect("a supervisor ceiling carrying outlet:register must admit registration");
+            .expect_err("registration refuses until the outlet Commit exists");
+        assert!(
+            matches!(&err, ScpError::Outlet { code, .. } if code == codes::OUTLET_6036),
+            "a supervisor ceiling carrying outlet:register must pass the capability check: {err}"
+        );
+    }
+
+    /// `outlet_register` on an `Active` context whose supervisor ceiling holds
+    /// `outlet:register`, with a valid definition, refuses with
+    /// `ScpError::Outlet` `SCP-OUTLET-6036` and installs nothing: the handle's
+    /// registry stays empty, and an invocation of the outlet the definition
+    /// names fails as not registered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outlet_register_refuses_with_outlet_6036_and_installs_nothing() {
+        let scp = scp_test();
+        let (handle, _key) = callback_context_handle(
+            &scp,
+            &["messages:write", "outlet:register", "outlet:call:*"],
+        )
+        .await;
+        let operator = handle.creator_did.clone();
+        let definition = OutletDefinition {
+            reads_context: Vec::new(),
+            declared_capabilities: Vec::new(),
+            aggregate_schema_json: None,
+            message_catalog: Vec::new(),
+            name: "uniffi-refused-probe".to_owned(),
+            description: "probes the registration refusal".to_owned(),
+            kind: OutletKind::Action,
+            input_schema_json:
+                r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"number"}}}"#
+                    .to_owned(),
+            output_schema_json: r#"{"type":"object"}"#.to_owned(),
+            test_vectors_json: None,
+            implementation_hash: vec![0xAB; 32],
+            operator_did: operator,
+            cost: None,
+        };
+
+        let err = scp
+            .outlet_register(Arc::clone(&handle), definition)
+            .await
+            .expect_err("registration must refuse while no outlet Commit can be built");
+        assert!(
+            matches!(&err, ScpError::Outlet { code, .. } if code == codes::OUTLET_6036),
+            "the refusal must be ScpError::Outlet SCP-OUTLET-6036, got: {err}"
+        );
+        assert!(
+            handle
+                .outlet_registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "a refused registration must install nothing"
+        );
+
+        let invoker = scp
+            .identity_create("in_memory".to_owned(), None)
+            .await
+            .expect("identity_create");
+        let invoke_err = scp
+            .outlet_invoke(
+                Arc::clone(&handle),
+                scp_ffi_common::outlet_id::generate_outlet_id("uniffi-refused-probe"),
+                r#"{"a":"x","b":1}"#.to_owned(),
+                invoker,
+                Some("aaa.bbb.ccc".to_owned()),
+                None,
+                None,
+            )
+            .await
+            .expect_err("an outlet the refusal did not install cannot be invoked");
+        assert!(
+            matches!(&invoke_err, ScpError::Outlet { code, msg }
+                if code == codes::OUTLET_6002 && msg.contains("not registered")),
+            "the invocation must fail as not registered, got: {invoke_err}"
+        );
     }
 
     /// The terms `outlet_register` stored under `outlet_id` on `handle`.
@@ -33390,10 +33515,10 @@ mod tests {
                 },
             ],
         };
-            let outlet_id = scp
-                .outlet_register(Arc::clone(&handle), definition)
-                .await
-                .expect("outlet_register should succeed");
+            let outlet_id =
+                crate::bridge::outlet_register_for_test(&scp, Arc::clone(&handle), definition)
+                    .await
+                    .expect("outlet_register should succeed");
             let stored = stored_outlet_terms(&handle, &outlet_id);
             let expected = OutletRegistrationTerms {
                 outlet_id: format!("outlet-{name}"),
@@ -33504,10 +33629,10 @@ mod tests {
                 implementation_hash: vec![0xAB; 32],
                 cost: None,
             };
-            let outlet_id = scp
-                .outlet_register(Arc::clone(&handle), definition)
-                .await
-                .unwrap_or_else(|e| panic!("case {} must register: {e:?}", case.name));
+            let outlet_id =
+                crate::bridge::outlet_register_for_test(&scp, Arc::clone(&handle), definition)
+                    .await
+                    .unwrap_or_else(|e| panic!("case {} must register: {e:?}", case.name));
             assert_eq!(
                 outlet_hash_fixture_stored_hash(case, &stored_outlet_terms(&handle, &outlet_id)),
                 case.hash,
@@ -34473,7 +34598,7 @@ mod tests {
             .expect("context_create should succeed");
         let context_id = handle.context_id();
         let outlet_id = rt
-            .block_on(scp.outlet_register(
+            .block_on(crate::bridge::outlet_register_for_test(&scp,
                 Arc::clone(&handle),
                 OutletDefinition {
                     reads_context: Vec::new(),
@@ -35423,10 +35548,10 @@ mod tests {
                 implementation_hash: vec![0xAB; 32],
                 cost: None,
             };
-            let ffi_outlet_id = scp
-                .outlet_register(Arc::clone(&handle_b), definition)
-                .await
-                .expect("FFI-side outlet registration must succeed");
+            let ffi_outlet_id =
+                crate::bridge::outlet_register_for_test(&scp, Arc::clone(&handle_b), definition)
+                    .await
+                    .expect("FFI-side outlet registration must succeed");
             assert_eq!(
                 ffi_outlet_id, outlet_id,
                 "FFI and governance outlet ids must agree (deterministic outlet-{{name}})"
@@ -35598,10 +35723,10 @@ mod tests {
                 implementation_hash: vec![0xAB; 32],
                 cost: None,
             };
-            let ffi_outlet_id = scp
-                .outlet_register(Arc::clone(&handle_b), definition)
-                .await
-                .expect("FFI-side outlet registration must succeed");
+            let ffi_outlet_id =
+                crate::bridge::outlet_register_for_test(&scp, Arc::clone(&handle_b), definition)
+                    .await
+                    .expect("FFI-side outlet registration must succeed");
             assert_eq!(
                 ffi_outlet_id, outlet_id,
                 "FFI and governance outlet ids must agree (deterministic outlet-{{name}})"

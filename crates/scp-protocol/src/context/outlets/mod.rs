@@ -96,8 +96,10 @@ pub use registration::{
 };
 pub use registry::{
     OutletCost, OutletRegistry, OutletSchema, OutletTestVector, OutletVerificationResult,
-    VectorResult, register_outlet, update_outlet, verify_outlet,
+    VectorResult, verify_outlet,
 };
+#[cfg(any(test, feature = "testing"))]
+pub use registry::{register_outlet, update_outlet};
 pub use schema::{SchemaValidationError, validate_schema, validate_value_against_schema};
 pub use stream::{
     CancelSigningInputs, ChunkPayload, CreditGrantSigningInputs, DEFAULT_CREDIT_WINDOW,

@@ -92,6 +92,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         registered_at: 0,
     };
 
+    // `register_outlet` is a test-harness installer (it compiles only under
+    // the `testing` feature): it installs terms no operator signature covers.
+    // The SDK's `outlet_register` returns SCP-OUTLET-6036 today, until SCP-342
+    // builds the outlet Commit.
     let (outlet_id, event) = register_outlet(&mut registry, &role_state, registration, &creator)
         .map_err(|e| e.to_string())?;
     println!("Registered outlet: {outlet_id}");

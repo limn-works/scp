@@ -2063,7 +2063,10 @@ class SCP internal constructor(
         callerDid: String,
     ) = inner.outletStreamingSagaRecoverTruncatedClose(sagaId = sagaId, callerDid = callerDid)
 
-    /** Forwards to [NativeScp.outletRegister] on [inner]. */
+    /**
+     * Forwards to [NativeScp.outletRegister] on [inner], which throws
+     * `SCP-OUTLET-6036` after validating until SCP-342 builds the outlet Commit.
+     */
     suspend fun outletRegister(
         handle: ContextHandle,
         definition: OutletDefinition,

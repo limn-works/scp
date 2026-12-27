@@ -747,7 +747,7 @@ class TestContext:
 class TestOutlets:
     """Outlet registration and verification through real FFI."""
 
-    async def test_register_and_verify(self, scp: SCP):
+    async def test_outlet_register_refuses_with_outlet_6036(self, scp: SCP):
         alice = await create_in_memory_identity(scp)
         handle = scp._native.context_create(
             alice.did,
@@ -759,42 +759,46 @@ class TestOutlets:
                 "outlet_registration_policy": {"rules": []},
             },
         )
-        outlet_id = scp._native.outlet_register(
-            handle.context_id,
-            {
-                "name": "test_outlet",
-                "description": "A test outlet",
-                "kind": "Action",
-                "reads_context": [],
-                "declared_capabilities": [],
-                "message_catalog": [],
-                "implementation_hash": "ab" * 32,
-                "operator_did": alice.did,
-                "schema": {
-                    "input_schema": {
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string"},
-                            "limit": {"type": "integer"},
+        # No bridge builds the outlet Commit yet (SCP-342), so a valid
+        # registration refuses with SCP-OUTLET-6036 and installs nothing.
+        with pytest.raises(Exception) as refused:
+            scp._native.outlet_register(
+                handle.context_id,
+                {
+                    "name": "test_outlet",
+                    "description": "A test outlet",
+                    "kind": "Action",
+                    "reads_context": [],
+                    "declared_capabilities": [],
+                    "message_catalog": [],
+                    "implementation_hash": "ab" * 32,
+                    "operator_did": alice.did,
+                    "schema": {
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {
+                                "query": {"type": "string"},
+                                "limit": {"type": "integer"},
+                            },
                         },
-                    },
-                    "output_schema": {
-                        "type": "object",
-                        "properties": {
-                            "results": {"type": "array"},
-                            "count": {"type": "integer"},
+                        "output_schema": {
+                            "type": "object",
+                            "properties": {
+                                "results": {"type": "array"},
+                                "count": {"type": "integer"},
+                            },
                         },
                     },
                 },
-            },
-        )
-        assert outlet_id
-        assert len(outlet_id) > 0
+            )
+        assert type(refused.value).__name__ == "ContextError"
+        assert "SCP-OUTLET-6036" in str(refused.value)
+        with pytest.raises(Exception):
+            scp._native.outlet_verify(handle.context_id, "outlet-test_outlet")
 
-        result = scp._native.outlet_verify(handle.context_id, outlet_id)
-        assert result.passed
-
-    async def test_register_a_typed_definition_with_its_signed_terms(self, scp: SCP):
+    async def test_a_typed_definition_passes_validation_and_refuses_with_outlet_6036(
+        self, scp: SCP
+    ):
         from scp_sdk.outlets import (
             OutletDefinition,
             OutletKind,
@@ -831,10 +835,13 @@ class TestOutlets:
             implementation_hash=bytes.fromhex("cd" * 32),
             operator=alice.did,
         )
-        # The bridge refuses a registration missing any signed term, so the
-        # registration succeeds only when the SDK carries every one.
-        outlet_id = await scp.outlet_register(handle.context_id, definition)
-        assert outlet_id == "outlet-typed_outlet"
+        # The bridge refuses a registration missing any signed term with a
+        # validation code before its SCP-OUTLET-6036 refusal (SCP-342), so the
+        # refusal code shows the SDK carried every term.
+        with pytest.raises(Exception) as refused:
+            await scp.outlet_register(handle.context_id, definition)
+        assert type(refused.value).__name__ == "ContextError"
+        assert "SCP-OUTLET-6036" in str(refused.value)
 
 
 # ---------------------------------------------------------------------------

@@ -1496,103 +1496,45 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
       };
     }
 
-    it("scp.outletRegister returns an outlet ID", async () => {
+    // No bridge builds the outlet Commit yet (SCP-342), so a registration
+    // that passes every check refuses with SCP-OUTLET-6036 and installs
+    // nothing. Invocation and verification of an installed outlet stay
+    // covered by the Rust bridge tests, which install through a test-only
+    // registration.
+    it("scp.outletRegister refuses with SCP-OUTLET-6036 and installs nothing", async () => {
       const identity = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(identity, {
-        governance: { model: "single_admin" },
-        epochRetention: 8,
-        outletRegistrationPolicy: { rules: [] },
-        ceiling: ["outlet:register"],
-      });
-      const outletId = await scp.outletRegister(
-        ctx,
-        makeOutletDef({
-          name: "scp-class-echo",
-          description: "Echoes via SCP class",
-          operator: identity.did,
-        }),
-      );
-      expect(typeof outletId).toBe("string");
-      expect(outletId.length).toBeGreaterThan(0);
-    });
-
-    it("scp.outletRegister carries test vectors the protocol type admits", async () => {
-      const identity = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(identity, {
-        governance: { model: "single_admin" },
-        epochRetention: 8,
-        outletRegistrationPolicy: { rules: [] },
-        ceiling: ["outlet:register"],
-      });
-      const outletId = await scp.outletRegister(ctx, {
-        ...makeOutletDef({
-          name: "scp-class-vectors",
-          description: "Carries a test vector",
-          operator: identity.did,
-        }),
-        testVectors: [
-          { input: { x: 1, mode: "double" }, expectedOutput: { y: 2 }, description: "doubles one" },
-        ],
-      });
-      expect(outletId.length).toBeGreaterThan(0);
-    });
-
-    it("scp.outletInvoke executes a registered outlet with a valid UCAN", async () => {
-      const admin = await createInMemoryIdentity(scp);
-      const member = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(admin, {
         governance: { model: "single_admin" },
         epochRetention: 8,
         outletRegistrationPolicy: { rules: [] },
         ceiling: ["outlet:register", "outlet:call:*"],
       });
-      await scp.contextJoin(ctx, member.did);
-      const outletId = await scp.outletRegister(
-        ctx,
-        makeOutletDef({ name: "scp-class-add", description: "Adds", operator: admin.did }),
-      );
-      const ucan = (await scp.ucanMint(ctx, member.did, ["outlet:call:*"])) as {
+      await expect(
+        scp.outletRegister(
+          ctx,
+          makeOutletDef({
+            name: "scp-class-echo",
+            description: "Echoes via SCP class",
+            operator: identity.did,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: "SCP-OUTLET-6036" });
+      const ucan = (await scp.ucanMint(ctx, identity.did, ["outlet:call:*"])) as {
         encoded: string;
       };
-      const result = await scp.outletInvoke(
-        ctx,
-        outletId,
-        JSON.stringify({ x: 7, mode: "double" }),
-        member.did,
-        ucan.encoded,
-      );
-      expect(typeof result).toBe("string");
-      // Parseable as JSON — the executor returns a structured payload.
-      JSON.parse(result);
+      await expect(
+        scp.outletInvoke(
+          ctx,
+          "outlet-scp-class-echo",
+          JSON.stringify({ x: 7, mode: "double" }),
+          identity.did,
+          ucan.encoded,
+        ),
+      ).rejects.toThrow(/not registered/);
+      await expect(scp.outletVerify(ctx, "outlet-scp-class-echo")).rejects.toThrow();
     });
 
-    it("scp.outletInvoke fails without a UCAN for the matching capability", async () => {
-      const admin = await createInMemoryIdentity(scp);
-      const outsider = await createInMemoryIdentity(scp);
-      const ctx = await scp.contextCreate(admin, {
-        governance: { model: "single_admin" },
-        epochRetention: 8,
-        outletRegistrationPolicy: { rules: [] },
-        ceiling: ["outlet:register", "outlet:call:*"],
-      });
-      const outletId = await scp.outletRegister(
-        ctx,
-        makeOutletDef({
-          name: "scp-class-denied",
-          description: "Unreachable",
-          operator: admin.did,
-        }),
-      );
-      let threw = false;
-      try {
-        await scp.outletInvoke(ctx, outletId, "{}", outsider.did, "");
-      } catch {
-        threw = true;
-      }
-      expect(threw).toBe(true);
-    });
-
-    it("scp.outletVerify returns a verification summary", async () => {
+    it("a definition carrying test vectors passes validation and refuses with SCP-OUTLET-6036", async () => {
       const identity = await createInMemoryIdentity(scp);
       const ctx = await scp.contextCreate(identity, {
         governance: { model: "single_admin" },
@@ -1600,28 +1542,22 @@ nativeSuite.describe("SCP class real NAPI integration", () => {
         outletRegistrationPolicy: { rules: [] },
         ceiling: ["outlet:register"],
       });
-      const outletId = await scp.outletRegister(
-        ctx,
-        makeOutletDef({
-          name: "scp-class-verify-me",
-          description: "Verifiable",
-          operator: identity.did,
-          // 2-field input keeps us over the specificity floor; the
-          // output stays permissive so outletVerify's default payload
-          // is accepted without a closed schema.
-          input: {
-            type: "object",
-            properties: { q: { type: "string" }, limit: { type: "number" } },
-            required: ["q", "limit"],
-          },
+      await expect(
+        scp.outletRegister(ctx, {
+          ...makeOutletDef({
+            name: "scp-class-vectors",
+            description: "Carries a test vector",
+            operator: identity.did,
+          }),
+          testVectors: [
+            {
+              input: { x: 1, mode: "double" },
+              expectedOutput: { y: 2 },
+              description: "doubles one",
+            },
+          ],
         }),
-      );
-      const verification = (await scp.outletVerify(ctx, outletId)) as {
-        passed: boolean;
-        failures: unknown[];
-      };
-      expect(typeof verification.passed).toBe("boolean");
-      expect(Array.isArray(verification.failures)).toBe(true);
+      ).rejects.toMatchObject({ code: "SCP-OUTLET-6036" });
     });
   });
 

@@ -1198,6 +1198,12 @@ pub const OUTLET_6032: &str = "SCP-OUTLET-6032";
 pub const OUTLET_6033: &str = "SCP-OUTLET-6033";
 /// Outlet verify output schema error.
 pub const OUTLET_6035: &str = "SCP-OUTLET-6035";
+/// Outlet registration unavailable.
+///
+/// This build cannot build the outlet Commit or verify the operator signature
+/// that `05-contexts.md` §5.4 "Registration and its policy" requires
+/// (SCP-342). Nothing is installed.
+pub const OUTLET_6036: &str = "SCP-OUTLET-6036";
 
 // -------------------------------------------------------------------------
 // Validation (SCP-VALID- 7000--7999)

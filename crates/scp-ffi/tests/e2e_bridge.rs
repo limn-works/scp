@@ -741,7 +741,7 @@ fn context_create_establishes_mls_group() {
 // ============================================================================
 
 #[test]
-fn outlet_register_and_verify() {
+fn outlet_register_refuses_and_verify_runs_the_installed_vectors() {
     Python::with_gil(|py| {
         let scp = _scp_core::scp::PyScp::new_in_memory_for_test();
         runtime::init_context_manager_for_test(scp.bridge_instance())
@@ -789,9 +789,19 @@ fn outlet_register_and_verify() {
         reg.set_item("test_vectors", tv_list).unwrap();
         set_required_outlet_fields(py, &reg);
 
-        let outlet_id = scp
+        // The SDK entry point refuses until SCP-342 builds the outlet Commit,
+        // so the vectors run against terms the test-harness installer put in.
+        let refusal = scp
             .outlet_register(py, &ctx_id, &reg.as_borrowed())
-            .unwrap();
+            .expect_err("outlet_register refuses until SCP-342");
+        assert!(refusal.to_string().contains("SCP-OUTLET-6036"), "{refusal}");
+        let outlet_id = _scp_core::outlets::outlet_register_for_test(
+            py,
+            scp.bridge_instance(),
+            &ctx_id,
+            &reg.as_borrowed(),
+        )
+        .unwrap();
         assert!(outlet_id.contains("test_outlet"));
 
         let result = scp.outlet_verify(py, &ctx_id, &outlet_id).unwrap();
@@ -1603,9 +1613,13 @@ fn cross_domain_identity_context_outlet_eventlog_provenance() {
 
         // Register an outlet using the helper.
         let reg = build_outlet_reg(py, "cross_domain_outlet", &did_a);
-        let outlet_id = scp
-            .outlet_register(py, &ctx_id, &reg.as_borrowed())
-            .unwrap();
+        let outlet_id = _scp_core::outlets::outlet_register_for_test(
+            py,
+            scp.bridge_instance(),
+            &ctx_id,
+            &reg.as_borrowed(),
+        )
+        .unwrap();
         assert!(!outlet_id.is_empty());
 
         // Verify outlet.
@@ -1784,8 +1798,13 @@ fn register_saga_outlet(
     operator_did: &str,
 ) -> String {
     let reg = build_outlet_reg(py, "xctx_saga_outlet", operator_did);
-    scp.outlet_register(py, context_id, &reg.as_borrowed())
-        .unwrap()
+    _scp_core::outlets::outlet_register_for_test(
+        py,
+        scp.bridge_instance(),
+        context_id,
+        &reg.as_borrowed(),
+    )
+    .unwrap()
 }
 
 /// A valid 16-byte nonce as a 32-char hex string.
@@ -2655,7 +2674,13 @@ fn establish_xctx_saga_commit_preconditions(
     // the FFI-side `outlet_registry`, so register it there too (same id), then
     // attach a deterministic handler returning the numeric `{sum, ok}`.
     let reg = build_outlet_reg(py, outlet_name, &owner);
-    let ffi_outlet_id = scp.outlet_register(py, &ctx_b, &reg.as_borrowed()).unwrap();
+    let ffi_outlet_id = _scp_core::outlets::outlet_register_for_test(
+        py,
+        scp.bridge_instance(),
+        &ctx_b,
+        &reg.as_borrowed(),
+    )
+    .unwrap();
     assert_eq!(
         ffi_outlet_id, outlet_id,
         "FFI and governance outlet ids must agree (deterministic generate_outlet_id)"
@@ -2929,7 +2954,13 @@ fn establish_xctx_streaming_saga_preconditions(
     scp.governance_propose(py, &handle_b, &owner, &register_json)
         .expect("RegisterOutlet must auto-execute under single_admin");
     let reg = build_outlet_reg(py, outlet_name, &owner);
-    let ffi_outlet_id = scp.outlet_register(py, &ctx_b, &reg.as_borrowed()).unwrap();
+    let ffi_outlet_id = _scp_core::outlets::outlet_register_for_test(
+        py,
+        scp.bridge_instance(),
+        &ctx_b,
+        &reg.as_borrowed(),
+    )
+    .unwrap();
     assert_eq!(
         ffi_outlet_id, outlet_id,
         "FFI and governance outlet ids must agree (deterministic generate_outlet_id)"
@@ -3192,7 +3223,13 @@ fn outlet_stream_open_path_wired_and_control_plane_not_found() {
 
         // Outlet operated by the creator (co-resident custody signs chunks).
         let reg = build_outlet_reg(py, "streaming_calc", &creator);
-        let outlet_id = scp.outlet_register(py, &ctx, &reg.as_borrowed()).unwrap();
+        let outlet_id = _scp_core::outlets::outlet_register_for_test(
+            py,
+            scp.bridge_instance(),
+            &ctx,
+            &reg.as_borrowed(),
+        )
+        .unwrap();
 
         // Schema-valid Data value ({sum, ok}).
         runtime::register_outlet_handler(
@@ -3385,7 +3422,13 @@ fn outlet_stream_live_poll_next_drains_to_terminal_without_gil_deadlock() {
         // Zero-cost outlet operated by the creator (co-resident custody signs
         // chunks).
         let reg = build_outlet_reg(py, "streaming_live", &creator);
-        let outlet_id = scp.outlet_register(py, &ctx, &reg.as_borrowed()).unwrap();
+        let outlet_id = _scp_core::outlets::outlet_register_for_test(
+            py,
+            scp.bridge_instance(),
+            &ctx,
+            &reg.as_borrowed(),
+        )
+        .unwrap();
 
         // Register a REAL PYTHON handler through the bridge's
         // `mcp_register_outlet_handler` path — the closure that reacquires the
@@ -4190,9 +4233,13 @@ fn supervisor_only_member_context(
     let ctx_id = handle_context_id(py, &handle);
 
     let reg = build_outlet_reg(py, "supervisor_member_outlet", owner);
-    let outlet_id = scp
-        .outlet_register(py, &ctx_id, &reg.as_borrowed())
-        .unwrap();
+    let outlet_id = _scp_core::outlets::outlet_register_for_test(
+        py,
+        scp.bridge_instance(),
+        &ctx_id,
+        &reg.as_borrowed(),
+    )
+    .unwrap();
 
     let rt = test_runtime();
     let supervisor = runtime::supervisor(scp.bridge_instance()).unwrap().clone();
@@ -4458,9 +4505,13 @@ fn session_invoke_validates_the_ucan_against_the_supervisor_ceiling() {
         .expect("grant OutletCallAll in the supervisor");
 
         let reg = build_outlet_reg(py, "supervisor_ceiling_outlet", &owner);
-        let outlet_id = scp
-            .outlet_register(py, &ctx_id, &reg.as_borrowed())
-            .unwrap();
+        let outlet_id = _scp_core::outlets::outlet_register_for_test(
+            py,
+            scp.bridge_instance(),
+            &ctx_id,
+            &reg.as_borrowed(),
+        )
+        .unwrap();
         let ucan = scp
             .ucan_mint(
                 py,

@@ -837,7 +837,7 @@ async fn broadcast_lifecycle() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn outlet_register_and_verify() {
+async fn outlet_register_refuses_and_installs_nothing() {
     let scp = Scp::new_in_memory_for_test();
     let alice = scp
         .identity_create("in_memory".to_owned(), None)
@@ -869,15 +869,22 @@ async fn outlet_register_and_verify() {
         cost: None,
     };
 
-    let outlet_id = scp
+    // No code builds the outlet Commit yet (SCP-342), so a valid
+    // registration refuses with SCP-OUTLET-6036 and installs nothing.
+    let err = scp
         .outlet_register(handle.clone(), definition)
         .await
-        .unwrap();
-    assert!(!outlet_id.is_empty(), "Outlet ID should be non-empty");
-
-    // Verify the registered outlet
-    let verification = scp.outlet_verify(handle, outlet_id).await.unwrap();
-    assert!(verification.passed, "Outlet verification should pass");
+        .expect_err("outlet_register must refuse until SCP-342");
+    assert!(
+        matches!(&err, ScpError::Outlet { code, .. } if code == "SCP-OUTLET-6036"),
+        "the refusal must be ScpError::Outlet SCP-OUTLET-6036, got: {err:?}"
+    );
+    assert!(
+        scp.outlet_verify(handle, "outlet-calculator".to_owned())
+            .await
+            .is_err(),
+        "a refused registration leaves no outlet to verify"
+    );
 }
 
 // ---------------------------------------------------------------------------

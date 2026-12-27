@@ -304,11 +304,10 @@ class OutletSagaTest {
                 val identity = scp.identityCreateInMemory()
                 val source = scp.contextCreate(identity = identity, params = makeParams())
                 val target = scp.contextCreate(identity = identity, params = makeParams())
-                val outletId =
-                    scp.outletRegister(
-                        handle = target,
-                        definition = weatherOutlet(operatorDid = identity.did()),
-                    )
+                // `outletRegister` throws `SCP-OUTLET-6036` until SCP-342 builds
+                // the outlet Commit, so the saga names an outlet the target never
+                // installed; the bridge still answers with a typed exception.
+                val outletId = "outlet-weather"
 
                 try {
                     val result =
@@ -353,8 +352,9 @@ class OutletSagaTest {
 
     /**
      * The real bridge refuses a definition missing a signed term (spec section
-     * 5.4.1) or naming an unknown read area, so this registration succeeds only
-     * when the generated record carries each term to the bridge.
+     * 5.4.1) or naming an unknown read area with a validation code before its
+     * `SCP-OUTLET-6036` refusal (SCP-342), so the refusal code shows the
+     * generated record carried each term to the bridge.
      */
     @Test
     fun `outletRegister carries read areas, a capability and a two-entry catalog`() {
@@ -364,39 +364,45 @@ class OutletSagaTest {
                 scp.configureLocalTransport(localDid = "did:key:z6MkKotlinOutletTermsTest")
                 val identity = scp.identityCreateInMemory()
                 val handle = scp.contextCreate(identity = identity, params = makeParams())
-                val outletId =
-                    scp.outletRegister(
-                        handle = handle,
-                        definition =
-                            OutletDefinition(
-                                name = "summarizer",
-                                description = "Summarizes recent messages",
-                                kind = OutletKind.QUERY,
-                                readsContext = listOf(OutletReadArea.MESSAGES, OutletReadArea.MEMBERSHIP),
-                                declaredCapabilities = listOf("messages:read"),
-                                inputSchemaJson =
-                                    """{"type":"object","properties":{"query":{"type":"string"},""" +
-                                        """"limit":{"type":"integer"}}}""",
-                                outputSchemaJson = """{"type":"object","properties":{"summary":{"type":"string"}}}""",
-                                aggregateSchemaJson = null,
-                                operatorDid = identity.did(),
-                                testVectorsJson = null,
-                                implementationHash = ByteArray(32) { 0xCD.toByte() },
-                                cost = null,
-                                messageCatalog =
-                                    listOf(
-                                        OutletMessageTemplate(
-                                            key = "summary.ready",
-                                            template = "The summary is ready.",
+                val refusal =
+                    runCatching {
+                        scp.outletRegister(
+                            handle = handle,
+                            definition =
+                                OutletDefinition(
+                                    name = "summarizer",
+                                    description = "Summarizes recent messages",
+                                    kind = OutletKind.QUERY,
+                                    readsContext = listOf(OutletReadArea.MESSAGES, OutletReadArea.MEMBERSHIP),
+                                    declaredCapabilities = listOf("messages:read"),
+                                    inputSchemaJson =
+                                        """{"type":"object","properties":{"query":{"type":"string"},""" +
+                                            """"limit":{"type":"integer"}}}""",
+                                    outputSchemaJson =
+                                        """{"type":"object","properties":{"summary":{"type":"string"}}}""",
+                                    aggregateSchemaJson = null,
+                                    operatorDid = identity.did(),
+                                    testVectorsJson = null,
+                                    implementationHash = ByteArray(32) { 0xCD.toByte() },
+                                    cost = null,
+                                    messageCatalog =
+                                        listOf(
+                                            OutletMessageTemplate(
+                                                key = "summary.ready",
+                                                template = "The summary is ready.",
+                                            ),
+                                            OutletMessageTemplate(
+                                                key = "summary.empty",
+                                                template = "No message matched.",
+                                            ),
                                         ),
-                                        OutletMessageTemplate(
-                                            key = "summary.empty",
-                                            template = "No message matched.",
-                                        ),
-                                    ),
-                            ),
-                    )
-                assertEquals("outlet-summarizer", outletId)
+                                ),
+                        )
+                    }.exceptionOrNull()
+                assertTrue(
+                    refusal is ScpException && refusal.message!!.contains("SCP-OUTLET-6036"),
+                    "outletRegister must throw SCP-OUTLET-6036 until SCP-342, got $refusal",
+                )
             } finally {
                 val shutdownBridge =
                     CoroutineBridge(
@@ -438,26 +444,5 @@ class OutletSagaTest {
             allowAutomaticAccessRevocation = false,
             capabilityRequirementsJson = null,
             pseudonymRotation = null,
-        )
-
-    private fun weatherOutlet(operatorDid: String): OutletDefinition =
-        OutletDefinition(
-            name = "weather",
-            description = "Get current weather for a city",
-            kind = OutletKind.ACTION,
-            readsContext = emptyList(),
-            declaredCapabilities = emptyList(),
-            aggregateSchemaJson = null,
-            messageCatalog = emptyList(),
-            inputSchemaJson =
-                """{"type":"object","properties":{"city":{"type":"string"},""" +
-                    """"unit":{"type":"string"}},"required":["city"]}""",
-            outputSchemaJson =
-                """{"type":"object","properties":{"tempC":{"type":"number"},""" +
-                    """"condition":{"type":"string"}}}""",
-            operatorDid = operatorDid,
-            testVectorsJson = "[]",
-            implementationHash = ByteArray(32) { 0xAB.toByte() },
-            cost = null,
         )
 }
