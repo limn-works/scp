@@ -765,11 +765,11 @@
         "crates/scp-testing/tests/integration/key_state_params.rs",
         "crates/scp-protocol/src/bytes.rs"
       ],
-      "description": "`05-contexts.md` §5.16.5 \"Submission\": the `mls` of a kind 0x01, 0x02 or 0x03 submission is an MLSMessage whose `authenticated_data` begins with the 99-byte header `ad` under `\"SCP-SUBMIT-AD-V1:\"`, so a running context reads `kind` and `class` before it decrypts. Kinds 0x01 and 0x10 carry an MLSMessage whose `content_type` is `commit`, and kinds 0x02 and 0x03 one whose `content_type` is `application`. A kind-0x04 submission carries no `mls`, a kind-0x11 item is a context record, and a subscriber submission is kind 0x02 and carries a subscriber envelope in place of `mls`. A kind-0x02 or 0x03 submission's `authenticated_data` is `ad` alone (99 bytes). A Commit's `side` is `welcome ‖ reseat_request ‖ rejoin_proofs`. A member Commit's `authenticated_data` is `ad` followed by its governance leaf block (32,904 bytes); a context-leaf Commit carries the block alone (32,805 bytes). A broadcast subscriber submits in its own envelope. SCP-328 places the block in the Commit; this story is the header codec. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.5 \"Submission\": the `mls` of a kind 0x01, 0x02 or 0x03 submission is an MLSMessage whose `authenticated_data` begins with the 99-byte header `ad` under `\"SCP-SUBMIT-AD-V1:\"`, so a running context reads `kind` and `class` before it decrypts. Kinds 0x01 and 0x10 carry an MLSMessage whose `content_type` is `commit`, and kinds 0x02 and 0x03 one whose `content_type` is `application`. A kind-0x04 submission carries no `mls`, a kind-0x11 item is a context record, and a subscriber submission is kind 0x02 and carries a subscriber envelope in place of `mls`. A kind-0x02 or 0x03 submission's `authenticated_data` is `ad` alone (99 bytes). A Commit's `side` is `welcome ‖ reseat_request ‖ rejoin_proofs ‖ votes`. A member Commit's `authenticated_data` is `ad` followed by its governance leaf block (32,904 bytes); a context-leaf Commit carries the block alone (32,805 bytes). A broadcast subscriber submits in its own envelope. SCP-328 places the block in the Commit; this story is the header codec. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "`ad` is 99 bytes under `\"SCP-SUBMIT-AD-V1:\"`, and a vector fixes it.",
         "Kinds 0x01 to 0x05, 0x10 and 0x11 decode and every other kind byte is rejected. Kinds 0x01 and 0x10 carry an MLSMessage whose `content_type` is `commit`, and kinds 0x02 and 0x03 one whose `content_type` is `application`. A kind-0x04 submission carries no `mls`. A subscriber submission is kind 0x02 and carries a subscriber envelope in place of `mls`. Any other pairing is refused with reason 11, one test per kind. A kind-0x05 submission names its resubmitter in `sender` and `leaf_index`, carries a zero `class` and `sender_seq` and an empty `mls`, and carries as its `side` exactly one inner submission of kind 0x01, 0x02 or 0x03; any other form is refused with reason 11, one test per rule.",
-        "A Commit's `side` is `BE32(len(welcome)) ‖ welcome ‖ BE32(len(reseat_request)) ‖ reseat_request ‖ BE32(len(rejoin_proofs)) ‖ rejoin_proofs` with no byte after it; a non-empty `reseat_request` decodes under §5.12.3.4; `rejoin_proofs` is `BE32(n) ‖ n × (BE32(len(proof)) ‖ proof)` with each proof `BE64(leaf_index) ‖ BE64(tree_size) ‖ BE8(m) ‖ m × 32 bytes`; the reader checks every length against the bytes present before it reads; any other form is refused with reason 11, one test per rule.",
+        "A Commit's `side` is `BE32(len(welcome)) ‖ welcome ‖ BE32(len(reseat_request)) ‖ reseat_request ‖ BE32(len(rejoin_proofs)) ‖ rejoin_proofs ‖ BE32(len(votes)) ‖ votes` with no byte after it; the reader refuses a `votes` longer than 464,672 bytes and hands the rest to PQ-008's decoder; a non-empty `reseat_request` decodes under §5.12.3.4; `rejoin_proofs` is `BE32(n) ‖ n × (BE32(len(proof)) ‖ proof)` with each proof `BE64(leaf_index) ‖ BE64(tree_size) ‖ BE8(m) ‖ m × 32 bytes`; the reader checks every length against the bytes present before it reads; any other form is refused with reason 11, one test per rule.",
         "A member Commit's `authenticated_data` is `ad ‖ block` (32,904 bytes), a context-leaf Commit's is the block alone (32,805 bytes), and a kind-0x02 or 0x03 message's is `ad` alone (99 bytes), and a reader rejects any other length.",
         "The kind-0x04 header comparison and the `side_hash` comparison reject a mismatch.",
         "The subscriber envelope (`\"SCP-SUBSCRIBER-SUBMIT-V1:\"`) round-trips, and `Submission::check` with the subscriber role runs the header comparison and the log-anchored signature check together, one test per rule. `SenderRole::Subscriber` carries a required first-seen field, by which the caller states whether it holds a first-seen record for the item (`09-security-model.md` §9.7.1, \"Why the log-anchored class exists, and the limit it carries\"); a signing key the subscriber's chain lists `Compromised` anywhere is accepted only when that field states a record and is otherwise refused with its own error, and a key the chain drops `Superseded` needs no record, one test each (no event drops an `#active` key `Retired`, because every snapshot lists one `Current` `#active` and `Retired` names no successor). The log-anchored key reader returns a type that names a later `Compromised` entry, so each of its callers matches on it. It reads that entry through one `scp-kel` lookup over the `Compromised` entries the chain records as it accepts each event, whose cost does not grow with the chain's length, and `scp-node`'s node-list selection reads the same lookup. Each test of a later `Compromised` key places the dropping event below the head, with one more rotation above it, and `VerifiedNodeBinding::verify`, `AdmittedNodeListEntry::admit`, `VerifiedNodeListRecord::verify` in the attribution class and `AdmittedNodeListRecord::admit`, which hold no first-seen record, refuse such a key, one test per caller.",
@@ -794,6 +794,10 @@
         {
           "file": ".docs/specs/07-trust-validation-and-capabilities.md",
           "section": "#### 7.3.1.1 Governance Leaves Carried in the Commit"
+        },
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
         }
       ],
       "details": {}
@@ -1164,7 +1168,7 @@
         "Each sealed blob is hashed against the manifest before it is opened.",
         "`A` equals `R` after reassembly, or the read fails.",
         "Each chunk of founding evidence is sealed under the join-time key with label `SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1`, and a chunk presented to the reader as a post is refused.",
-        "An invitation bundle posts and reads under HPKE Base per blob to the invitee's `scp_wrapping_key` with §5.12.3.1's `info` and `aad`, each blob `enc (65) ‖ ct`, and each chunk under the `\"scp-invitation-chunk-v1\"` `info`, so no chunk opens as a bundle or a first blob; a bundle longer than `MAX_RECORD_CHUNK_BYTES` round-trips under that seal. Until that seal exists, the reader refuses a bundle's first blob before it names any chunk route.",
+        "An invitation bundle posts and reads under HPKE Base per blob to the invitee's `scp_wrapping_key` with §5.12.3.1's `info` and `aad`, each blob `enc (1,665) ‖ ct`, and each chunk under the `\"scp-invitation-chunk-v1\"` `info`, so no chunk opens as a bundle or a first blob; a bundle longer than `MAX_RECORD_CHUNK_BYTES` round-trips under that seal. Until that seal exists, the reader refuses a bundle's first blob before it names any chunk route.",
         "Drop evidence (tag 0x02) and observation evidence (tag 0x03) travel through the carrier with `A` = `tag`, `r`, `e` and `A` = `tag`, `e`, each row's `A` beginning with its own `tag`, and the reader runs the row's check on `A` before any chunk (`drop_evidence_chunked_round_trips`, `observation_evidence_chunked_round_trips`, `drop_head_check_runs_before_any_chunk`, `observation_head_check_refuses_unheld_position`, `first_blob_tag_mismatch_rejected`, and a boundary table per tag at `len(R)` = 261,119, 261,120 and 261,121). The founding row's `tag` is RCTX-014's."
       ],
       "actionItems": [
@@ -1173,7 +1177,8 @@
       ],
       "blockedBy": [
         "RCTX-010",
-        "RCTX-011"
+        "RCTX-011",
+        "PQ-007"
       ],
       "sources": [
         {
@@ -1356,9 +1361,9 @@
         "scripts/tests/ci-gate/ci_gate_selftest.py",
         "Cargo.lock"
       ],
-      "description": "`05-contexts.md` §5.16.2 items 8 and 9: a running context seals every stored object under a key derived from a random 32-byte storage key, which it wraps with HPKE Auth to its leaf operator's host wrapping key, so a node stores no plaintext. On an operator change, a host-key rotation, a retirement or compromise mark, and a move it draws a new storage key, re-seals, then deletes old wraps and old ciphertext. Done story SCP-PERSIST-022 in `persistence.json` wired the earlier persistence and records RCTX-016 in `details.superseded_by`. The store compiles in `scp-runtime-core` behind its `context-store` feature. This story is internal to `context_start` (RCTX-015), so no FFI, SDK or matrix item applies; RCTX-015's criterion 7 owns the `pipeline_wiring.rs` assertion that a running context persists through this store. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.2 items 8 and 9: a running context seals every stored object under a key derived from a random 32-byte storage key, which it seals with HPKE Base to its leaf operator's host wrapping key and signs with that operator's host key, so a node stores no plaintext. On an operator change, a host-key rotation, a retirement or compromise mark, and a move it draws a new storage key, re-seals, then deletes old wraps and old ciphertext. Done story SCP-PERSIST-022 in `persistence.json` wired the earlier persistence and records RCTX-016 in `details.superseded_by`. The store compiles in `scp-runtime-core` behind its `context-store` feature. This story is internal to `context_start` (RCTX-015), so no FFI, SDK or matrix item applies; RCTX-015's criterion 7 owns the `pipeline_wiring.rs` assertion that a running context persists through this store. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
-        "`storage_key_wrap` is HPKE Auth with sender and recipient the leaf operator's host wrapping key and `info` `\"SCP-CONTEXT-STATE-WRAP-V1:\"` ‖ `genesis_hash` ‖ BE64(`state_key_seq`), and open refuses Base mode and any other `pk_s`. `HostWrapping` reads its host wrapping key from custody for its handle, so a wrap is always sealed to and opened with that handle's own key, and the store keeps a new wrap only after opening it through custody (`host_wrapping_reads_its_key_from_custody`, `wrap_is_opened_before_it_is_returned`).",
+        "`storage_key_wrap` is an HPKE Base seal to the leaf operator's host wrapping key with `info` `\"SCP-CONTEXT-STATE-WRAP-V1:\"` ‖ `genesis_hash` ‖ BE64(`state_key_seq`), then the leaf operator's host key's signature under `\"SCP-CONTEXT-STATE-WRAP-SIG-V1:\"`, and open refuses a missing signature, a signature by another key and an altered seal before it calls `decapsulate`. `HostWrapping` reads its host wrapping key from custody for its handle, so a wrap is always sealed to and opened with that handle's own key, and the store keeps a new wrap only after opening it through custody (`host_wrapping_reads_its_key_from_custody`, `wrap_is_opened_before_it_is_returned`).",
         "`object_key` = HKDF-Expand(storage_key, `\"SCP-CONTEXT-STORE-V1:\"` ‖ kind ‖ id, 32), Expand only, under AES-256-GCM with a random nonce and the §5.16.2 `aad`, and `object_id` = HMAC-SHA-256(HKDF-Expand(storage_key, `\"SCP-CONTEXT-STORE-ID-V1\"`, 32), name) (`object_key_matches_hkdf_expand` and `object_id_matches_keyed_hmac` against values computed outside the crate; `object_id_is_keyed`).",
         "Node storage holds no plaintext (`node_sees_only_ciphertext` scans the store).",
         "An operator change, a host-key rotation, a retirement or compromise mark, and a move each draw a new key, re-seal, then delete old wraps and ciphertext (`state_key_rotates_on_host_key_rotation`, `former_wrap_key_opens_no_later_epoch`).",
@@ -1378,7 +1383,9 @@
         "Add storage-key replacement with crash recovery.",
         "Add the tests the criteria name."
       ],
-      "blockedBy": [],
+      "blockedBy": [
+        "PQ-007"
+      ],
       "sources": [
         {
           "file": ".docs/specs/05-contexts.md",
@@ -1387,6 +1394,10 @@
         {
           "file": ".docs/specs/17-persistence-and-storage.md",
           "section": "### Connections at Process Exit"
+        },
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
         }
       ],
       "details": {}
@@ -1466,11 +1477,11 @@
         ".docs/standards/sdk-capability-matrix.json",
         "crates/scp-testing/tests/integration/pipeline_wiring.rs"
       ],
-      "description": "`05-contexts.md` §5.16.2 \"Move\": on its old computer a running context stops accepting submissions, appends a move record that lists every operator's new host assignment, refuses later submissions with reason 9, and seals its full state as a move export under HPKE Auth. On the new computer it starts in `Import` mode, checks the export, rebuilds per item 10, draws a new storage key and replaces the context leaf before it accepts submissions. The old host deletes its state when shown a later entry signed by the new host. The host operations are named `context_move_export` and `context_move_import` (plan section 10, O9 option (a)). RCTX-054 deletes the member operations `context_export` and `context_import` in the same PR, and RCTX-050 adds the state checks of step 4. Module and file locations named here are indicators.",
+      "description": "`05-contexts.md` §5.16.2 \"Move\": on its old computer a running context stops accepting submissions, appends a move record that lists every operator's new host assignment, refuses later submissions with reason 9, and seals its full state as a move export, an HPKE Base seal that its old host key signs. On the new computer it starts in `Import` mode, checks the export, rebuilds per item 10, draws a new storage key and replaces the context leaf before it accepts submissions. The old host deletes its state when shown a later entry signed by the new host. The host operations are named `context_move_export` and `context_move_import` (plan section 10, O9 option (a)). RCTX-054 deletes the member operations `context_export` and `context_import` in the same PR, and RCTX-050 adds the state checks of step 4. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "The old host stops accepting, appends the move record, and refuses later submissions with reason 9.",
-        "`move_export` is HPKE Auth under `\"SCP-CONTEXT-MOVE-V1:\"` with the §5.16.2 `aad`.",
-        "`Import` checks the sender wrapping key, every imported entry's `operator_threshold` signatures, the genesis signatures, that the last entry is the move record, that the assignments name host keys and host wrapping keys held for each assignment's operator on the host computer, and checks under attribution only the entries after the position of the last head re-attestation that counts, accepting each entry at or below it whose previous-entry digests link it to the re-attested entry; a re-attestation counts under the verifier rule of `05-contexts.md` §5.16.5 \"Head re-attestation\" (rejected for entries out of operator order or a repeated operator, failing entries dropped, the rest counted against `operator_threshold`), and an import whose re-attestation does not count is refused (`move_import_rejects_base_mode_forgery`, `move_import_verifies_chain_from_genesis`, `move_import_rejects_wrap_key_not_held`, `move_import_accepts_entries_covered_by_head_reattestation`).",
+        "`move_export` is `old_host_key`, its signature under `\"SCP-CONTEXT-MOVE-SIG-V1:\"`, and an HPKE Base seal under `\"SCP-CONTEXT-MOVE-V1:\"` with the §5.16.2 `aad`.",
+        "`Import` verifies the export's signature under its `old_host_key` before it opens the seal, checks that the old leaf operator's assignment in force before the move record named that key, and then checks every imported entry's `operator_threshold` signatures, the genesis signatures, that the last entry is the move record, that the assignments name host keys and host wrapping keys held for each assignment's operator on the host computer, and checks under attribution only the entries after the position of the last head re-attestation that counts, accepting each entry at or below it whose previous-entry digests link it to the re-attested entry; a re-attestation counts under the verifier rule of `05-contexts.md` §5.16.5 \"Head re-attestation\" (rejected for entries out of operator order or a repeated operator, failing entries dropped, the rest counted against `operator_threshold`), and an import whose re-attestation does not count is refused (`move_import_rejects_unsigned_or_forged_export`, `move_import_verifies_chain_from_genesis`, `move_import_rejects_wrap_key_not_held`, `move_import_accepts_entries_covered_by_head_reattestation`).",
         "`Import` refuses a move record whose assignment names a key the host computer holds for another operator with `ImportError::HostKeyHeldForAnother { operator, host_key }`, and one naming a key the host computer does not hold with `ImportError::HostKeyNotHeld { operator, host_key }`, so the importing operator can apply the drop rule: a test per variant (`05-contexts.md` §5.16.5, \"Host key\").",
         "After every old host key is marked `Compromised`, an import whose move record a threshold of operators re-attests with `#active` is accepted, whether the re-attestation comes from its export or is assembled from its head route, and an import with no such re-attestation is refused, and the importing running context signs nothing before its item-10 rebuild: a test per case.",
         "The move export carries the latest head re-attestation: a test.",
@@ -1500,6 +1511,10 @@
         {
           "file": ".docs/specs/05-contexts.md",
           "section": "### 5.16.7 Member Client"
+        },
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
         }
       ],
       "details": {}
@@ -1581,7 +1596,7 @@
       "description": "`05-contexts.md` §5.16.7 \"Context link\": a node routes by the cleartext `route_id` and carries ciphertext; the running context runs the Hello, Accept and Prove handshake for modes 0x01 member, 0x02 re-seat, 0x03 subscriber and 0x04 peer, derives link keys under HKDF `\"SCP-CONTEXT-LINK-V1\"`, and decodes frames 0x01 to 0x06 and 0x0A to 0x0D. A re-seat link accepts only a re-seat request. A link closes on host-key rotation or move. Link dispatch goes into the actor; the link is internal to `context_start`, so no FFI, SDK or matrix item applies. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "The node routes by cleartext `route_id` and carries ciphertext.",
-        "Hello, Accept and Prove follow §5.16.7 for modes 0x01 member, 0x02 re-seat, 0x03 subscriber and 0x04 peer, with labels `\"SCP-CONTEXT-CONN-V1:\"`, `\"SCP-CONTEXT-CONN-RESEAT-V1:\"`, `\"SCP-CONTEXT-CONN-SUBSCRIBER-V1:\"` and `\"SCP-CONTEXT-CONN-PEER-V1:\"` and HKDF `\"SCP-CONTEXT-LINK-V1\"`.",
+        "Hello, Accept and Prove follow §5.16.7 for modes 0x01 member, 0x02 re-seat, 0x03 subscriber and 0x04 peer, with labels `\"SCP-CONTEXT-CONN-V1:\"`, `\"SCP-CONTEXT-CONN-RESEAT-V1:\"`, `\"SCP-CONTEXT-CONN-SUBSCRIBER-V1:\"` and `\"SCP-CONTEXT-CONN-PEER-V1:\"` and HKDF `\"SCP-CONTEXT-LINK-V1\"`. The member's Hello carries a fresh 1,665-byte MLKEM1024-P384 public key, the Accept carries the encapsulated key, and each side refuses a key or `enc` that fails the checks of `09-security-model.md` §9.5: one test each.",
         "`handshake_rejects_wrong_host_key` and `handshake_rejects_superseded_assignment` pass.",
         "A re-seat link accepts only a re-seat request (`reseat_link_accepts_only_reseat`).",
         "Frames 0x01 to 0x07 and 0x0A to 0x0D decode, and any other frame closes the link.",
@@ -1595,12 +1610,17 @@
         "Add the tests the criteria name."
       ],
       "blockedBy": [
-        "RCTX-015"
+        "RCTX-015",
+        "PQ-005"
       ],
       "sources": [
         {
           "file": ".docs/specs/05-contexts.md",
           "section": "### 5.16.7 Member Client"
+        },
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
         }
       ],
       "details": {}
@@ -1864,7 +1884,8 @@
         "Add the tests the criteria name."
       ],
       "blockedBy": [
-        "RCTX-021"
+        "RCTX-021",
+        "PQ-007"
       ],
       "sources": [
         {
@@ -2188,7 +2209,8 @@
         "Add the tests the criteria name."
       ],
       "blockedBy": [
-        "RCTX-030"
+        "RCTX-030",
+        "PQ-007"
       ],
       "sources": [
         {
