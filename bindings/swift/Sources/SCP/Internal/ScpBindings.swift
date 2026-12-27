@@ -3252,6 +3252,13 @@ public protocol ScpProtocol: AnyObject, Sendable {
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
      * `instance_id` does not match this `SCP`'s.
+     *
+     * An outlet enters the registry only through an outlet Commit whose
+     * operator signature verifies (`05-contexts.md` §5.4 "Registration and
+     * its policy"). No code builds that Commit or verifies that signature yet
+     * (SCP-342), so this converts and validates the definition, runs the
+     * lifecycle gate and the registrant's capability check, and then refuses
+     * with `SCP-OUTLET-6036`, installing nothing.
      */
     func outletRegister(handle: ContextHandle, definition: OutletDefinition) async throws  -> String
     
@@ -3443,7 +3450,16 @@ public protocol ScpProtocol: AnyObject, Sendable {
      * Per-instance equivalent of the free-function `outlet_verify`.
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
-     * `instance_id` does not match this `SCP`'s.
+     * `instance_id` does not match this `SCP`'s. Refuses every verification:
+     * a verdict needs an executor that invokes the outlet with each test
+     * vector's input, and this bridge holds none (SCP-026).
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-OUTLET-6007`
+     * when the supervisor does not report the context `Active`,
+     * `SCP-OUTLET-6002` for an outlet the handle's registry does not hold,
+     * and otherwise [`ScpError::Outlet`] with `SCP-OUTLET-6037`.
      */
     func outletVerify(handle: ContextHandle, outletId: String) async throws  -> OutletVerificationResult
     
@@ -3950,6 +3966,21 @@ public protocol ScpProtocol: AnyObject, Sendable {
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
      * `instance_id` does not match this `SCP`'s.
+     *
+     * Refuses every revocation. In a context with an MLS group a revocation
+     * travels as one Commit that carries a `TokenRevoked` leaf, and the
+     * revoker denies the token from the moment it builds that Commit
+     * (`07-trust-validation-and-capabilities.md` §7.3.1.1 "With a
+     * revocation"; ADR-066 decision 28). No code builds that Commit yet
+     * (SCP-055), so this checks the handle, the input and the context's
+     * lifecycle and then refuses, changing no state.
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-VALID-7010`
+     * or `SCP-VALID-7011` for a malformed token or DID, `SCP-CTX-2023` when
+     * the supervisor does not report the context `Active`, and otherwise
+     * [`ScpError::Permission`] with `SCP-PERM-3031`.
      */
     func ucanRevoke(handle: ContextHandle, token: String, revokerDid: String) async throws 
     
@@ -6744,6 +6775,13 @@ open func outletInvokeCrossContextSaga(sourceHandle: ContextHandle, targetHandle
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
      * `instance_id` does not match this `SCP`'s.
+     *
+     * An outlet enters the registry only through an outlet Commit whose
+     * operator signature verifies (`05-contexts.md` §5.4 "Registration and
+     * its policy"). No code builds that Commit or verifies that signature yet
+     * (SCP-342), so this converts and validates the definition, runs the
+     * lifecycle gate and the registrant's capability check, and then refuses
+     * with `SCP-OUTLET-6036`, installing nothing.
      */
 open func outletRegister(handle: ContextHandle, definition: OutletDefinition)async throws  -> String  {
     return
@@ -7145,7 +7183,16 @@ open func outletStreamingSagaRecoverTruncatedClose(sagaId: String, callerDid: St
      * Per-instance equivalent of the free-function `outlet_verify`.
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
-     * `instance_id` does not match this `SCP`'s.
+     * `instance_id` does not match this `SCP`'s. Refuses every verification:
+     * a verdict needs an executor that invokes the outlet with each test
+     * vector's input, and this bridge holds none (SCP-026).
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-OUTLET-6007`
+     * when the supervisor does not report the context `Active`,
+     * `SCP-OUTLET-6002` for an outlet the handle's registry does not hold,
+     * and otherwise [`ScpError::Outlet`] with `SCP-OUTLET-6037`.
      */
 open func outletVerify(handle: ContextHandle, outletId: String)async throws  -> OutletVerificationResult  {
     return
@@ -8175,6 +8222,21 @@ open func ucanMint(handle: ContextHandle, memberDid: String, capabilities: [Stri
      *
      * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
      * `instance_id` does not match this `SCP`'s.
+     *
+     * Refuses every revocation. In a context with an MLS group a revocation
+     * travels as one Commit that carries a `TokenRevoked` leaf, and the
+     * revoker denies the token from the moment it builds that Commit
+     * (`07-trust-validation-and-capabilities.md` §7.3.1.1 "With a
+     * revocation"; ADR-066 decision 28). No code builds that Commit yet
+     * (SCP-055), so this checks the handle, the input and the context's
+     * lifecycle and then refuses, changing no state.
+     *
+     * # Errors
+     *
+     * `SCP-PERM-3030` for a handle from another instance, `SCP-VALID-7010`
+     * or `SCP-VALID-7011` for a malformed token or DID, `SCP-CTX-2023` when
+     * the supervisor does not report the context `Active`, and otherwise
+     * [`ScpError::Permission`] with `SCP-PERM-3031`.
      */
 open func ucanRevoke(handle: ContextHandle, token: String, revokerDid: String)async throws   {
     return
@@ -23474,7 +23536,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_invoke_cross_context_saga() != 6751) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_register() != 48642) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_register() != 40641) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_session_close() != 40222) {
@@ -23516,7 +23578,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_streaming_saga_recover_truncated_close() != 47469) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_verify() != 31142) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_outlet_verify() != 19005) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_participation_record() != 55185) {
@@ -23648,7 +23710,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_ucan_mint() != 2465) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_ucan_revoke() != 34885) {
+    if (uniffi_scp_ffi_uniffi_checksum_method_scp_ucan_revoke() != 47372) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_ucan_validate() != 28821) {

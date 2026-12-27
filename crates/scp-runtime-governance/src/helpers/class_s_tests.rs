@@ -1205,9 +1205,41 @@ fn input_of(
 /// proposal yet (stub, SCP-329), and `RegisterOutlet` runs its executor to the
 /// `OutletRegistrationUnavailable` refusal, because no code verifies an
 /// operator signature yet (stub, SCP-342).
+/// The `Approved` proposal of `input` that `proposer` made in `context_id`,
+/// with the identifier its action hashes to.
+fn approved_proposal(
+    context_id: &str,
+    proposer: &DID,
+    input: scp_protocol::context::governance::ProposalInput,
+) -> scp_protocol::context::governance::GovernanceProposal {
+    let created_at = 1_700_000_000;
+    let action_bytes =
+        scp_protocol::jcs::to_vec(input.action(), scp_protocol::jcs::IntegerBound::Exact)
+            .expect("action encodes");
+    scp_protocol::context::governance::GovernanceProposal::new(
+        scp_protocol::context::governance::GovernanceProposalConfig {
+            proposal_id: scp_protocol::context::governance::compute_proposal_id(
+                context_id,
+                proposer,
+                &action_bytes,
+                created_at,
+            ),
+            context_id: context_id.to_owned(),
+            proposer_did: proposer.clone(),
+            input,
+            status: scp_protocol::context::governance::ProposalStatus::Approved,
+            created_at,
+            voting_deadline: created_at + 3_600,
+            approvals: Vec::new(),
+            rejections: Vec::new(),
+            created_at_epoch: None,
+        },
+    )
+}
+
 #[tokio::test]
 async fn every_governance_action_leaves_the_three_fields_unchanged() {
-    use scp_protocol::context::governance::{GovernanceAction, GovernanceProposal, ProposalStatus};
+    use scp_protocol::context::governance::GovernanceAction;
 
     let actions = one_action_per_variant();
     let mut seen = [false; 31];
@@ -1234,30 +1266,8 @@ async fn every_governance_action_leaves_the_three_fields_unchanged() {
             "non-vacuity: every field holds a value other than its default"
         );
         let context_id = ctx_hex(byte);
-        let created_at = 1_700_000_000;
         let input = input_of(action, &context_id);
-        let action_bytes =
-            scp_protocol::jcs::to_vec(input.action(), scp_protocol::jcs::IntegerBound::Exact)
-                .expect("action encodes");
-        let proposal = GovernanceProposal::new(
-            scp_protocol::context::governance::GovernanceProposalConfig {
-                proposal_id: scp_protocol::context::governance::compute_proposal_id(
-                    &context_id,
-                    &proposer,
-                    &action_bytes,
-                    created_at,
-                ),
-                context_id: context_id.clone(),
-                proposer_did: proposer.clone(),
-                input,
-                status: ProposalStatus::Approved,
-                created_at,
-                voting_deadline: created_at + 3_600,
-                approvals: Vec::new(),
-                rejections: Vec::new(),
-                created_at_epoch: None,
-            },
-        );
+        let proposal = approved_proposal(&context_id, &proposer, input);
         let executed = crate::helpers::ExecutedProposal::new(&proposal, &proposer)
             .expect("the action hashes to its proposal id");
         // The reset executor takes the new leaf's key package, and the
@@ -1345,24 +1355,25 @@ async fn register_outlet_execution_refuses_and_installs_nothing() {
     let created_at = 1_700_000_000;
     let action_bytes = scp_protocol::jcs::to_vec(&action, scp_protocol::jcs::IntegerBound::Exact)
         .expect("action encodes");
-    let proposal = GovernanceProposal {
-        proposal_id: scp_protocol::context::governance::compute_proposal_id(
-            &context_id,
-            &proposer,
-            &action_bytes,
+    let proposal = GovernanceProposal::new(
+        scp_protocol::context::governance::GovernanceProposalConfig {
+            proposal_id: scp_protocol::context::governance::compute_proposal_id(
+                &context_id,
+                &proposer,
+                &action_bytes,
+                created_at,
+            ),
+            context_id: context_id.clone(),
+            proposer_did: proposer.clone(),
+            input: action.try_into().expect("a plain action"),
+            status: ProposalStatus::Approved,
             created_at,
-        ),
-        context_id: context_id.clone(),
-        proposer_did: proposer.clone(),
-        action,
-        child_params: None,
-        status: ProposalStatus::Approved,
-        created_at,
-        voting_deadline: created_at + 3_600,
-        approvals: Vec::new(),
-        rejections: Vec::new(),
-        created_at_epoch: None,
-    };
+            voting_deadline: created_at + 3_600,
+            approvals: Vec::new(),
+            rejections: Vec::new(),
+            created_at_epoch: None,
+        },
+    );
     let executed = crate::helpers::ExecutedProposal::new(&proposal, &proposer)
         .expect("the action hashes to its proposal id");
 

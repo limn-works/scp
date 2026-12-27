@@ -8385,7 +8385,8 @@ mod commit_broadcast_retry_tests {
                 &deps,
                 &ctx_hex(),
                 &did(A),
-                action,
+                scp_protocol::context::governance::ProposalInput::try_from(action)
+                    .expect("not a CreateChildContext"),
                 &signer,
                 false,
                 None,
