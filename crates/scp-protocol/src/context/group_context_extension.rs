@@ -1404,6 +1404,8 @@ mod tests {
                 creator_did: creator(),
                 creation_timestamp_secs: TEST_T0,
                 mode: ContextMode::Encrypted,
+                ttl: None,
+                promotion_policy: crate::context::params::PromotionPolicy::NoPromotion,
                 governance: &gov,
                 ceiling_policy: CeilingPolicy::Immutable,
                 ceiling: &cap,
