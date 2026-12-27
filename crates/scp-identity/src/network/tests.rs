@@ -51,6 +51,10 @@ struct Nodes {
     served: Mutex<Served>,
     documents: Mutex<BTreeMap<String, Vec<u8>>>,
     unreachable: Mutex<Vec<String>>,
+    /// The time each node takes to answer each page, on tokio's clock.
+    delays: Mutex<BTreeMap<String, std::time::Duration>>,
+    /// The routing id of every QUERY any node was sent, in order.
+    queried: Mutex<Vec<[u8; 32]>>,
 }
 
 #[derive(Clone, Default)]
@@ -91,6 +95,26 @@ impl Source {
             .push(url.to_owned());
     }
 
+    /// How many QUERYs any node was sent at `routing`.
+    fn queries_at(&self, routing: [u8; 32]) -> usize {
+        self.0
+            .queried
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|queried| **queried == routing)
+            .count()
+    }
+
+    /// Makes `url` answer every page `delay` after it is asked.
+    fn delay(&self, url: &str, delay: std::time::Duration) {
+        self.0
+            .delays
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(url.to_owned(), delay);
+    }
+
     fn reachable(&self, url: &NodeUrl) -> bool {
         !self
             .0
@@ -110,6 +134,11 @@ impl NodeListSource for Source {
         url: &NodeUrl,
         query: PageQuery,
     ) -> impl Future<Output = Result<Vec<PageBlob>, &'static str>> + Send {
+        self.0
+            .queried
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(query.routing_id);
         let page = if self.reachable(url) {
             let served = self
                 .0
@@ -139,7 +168,19 @@ impl NodeListSource for Source {
         } else {
             Err("the node answered nothing")
         };
-        std::future::ready(page)
+        let delay = self
+            .0
+            .delays
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(url.as_str())
+            .copied();
+        async move {
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+            page
+        }
     }
 }
 

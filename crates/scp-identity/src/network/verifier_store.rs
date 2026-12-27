@@ -32,10 +32,17 @@ use crate::kel::IdentityError;
 /// The format version this module writes and the one it reads.
 const VERSION: u8 = 1;
 
-/// The most entries any list in the record holds: units, suffixes, heads,
-/// URLs and fork reports. R9 bounds what a verifier retains far below it,
-/// so a count past it is a damaged value.
+/// The most entries any list of fixed-size entries in the record holds:
+/// suffixes, heads, URLs and fork reports. R9 bounds what a verifier
+/// retains far below it, so a count past it is a damaged value. The units
+/// take no count bound, only [`MAX_HELD_UNIT_BYTES`].
 const MAX_LIST: u32 = 65_536;
+
+/// The most bytes the held units sum to (`17-persistence-and-storage.md`
+/// §17.3): R9's fetch bound for the accepted chain, which one source's walk
+/// served, and R9's retention bound for the divergent suffixes, each
+/// `MAX_RETAINED_BYTES`. R9 sets no bound on the number of events.
+const MAX_HELD_UNIT_BYTES: u64 = 2 * MAX_RETAINED_BYTES as u64;
 
 /// The longest URL text the record holds.
 const MAX_URL_BYTES: u16 = 2048;
@@ -303,12 +310,18 @@ fn put_held(out: &mut Vec<u8>, held: &HeldSet) -> Result<(), Malformed> {
         }
     }
     let units = &held.retention.units;
-    out.extend_from_slice(&count(units.len(), "too many units")?.to_be_bytes());
+    let n_units = u32::try_from(units.len()).map_err(|_| Malformed("too many units"))?;
+    out.extend_from_slice(&n_units.to_be_bytes());
+    let mut total: u64 = 0;
     for unit in units {
         let len = u32::try_from(unit.len())
             .ok()
             .filter(|len| *len <= MAX_RETAINED_BYTES)
             .ok_or(Malformed("a unit past the retained bound"))?;
+        total = total.saturating_add(u64::from(len));
+        if total > MAX_HELD_UNIT_BYTES {
+            return Err(Malformed("units past the held byte bound"));
+        }
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(unit);
     }
@@ -520,12 +533,20 @@ impl<'a> Reader<'a> {
                 None
             },
         };
-        let n_units = self.count()?;
-        let mut units: Vec<Arc<[u8]>> = Vec::with_capacity(n_units.min(1024));
+        // No count bound: each unit's length prefix and bytes must be
+        // present, so a forged count fails at the end of the value, and the
+        // byte bound is the protocol's.
+        let n_units = self.u32()?;
+        let mut units: Vec<Arc<[u8]>> = Vec::new();
+        let mut total: u64 = 0;
         for _ in 0..n_units {
             let len = self.u32()?;
             if len > MAX_RETAINED_BYTES {
                 return Err(Malformed("a unit past the retained bound"));
+            }
+            total = total.saturating_add(u64::from(len));
+            if total > MAX_HELD_UNIT_BYTES {
+                return Err(Malformed("units past the held byte bound"));
             }
             let len = usize::try_from(len).map_err(|_| Malformed("a unit past its bound"))?;
             units.push(Arc::from(self.take(len)?));

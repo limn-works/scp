@@ -194,7 +194,12 @@ pub struct WithheldEvent {
 /// decision, the maximum-severity alert, R9's retention of the suffix, and
 /// the re-publication from the first event the entry lacks.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServedChainReading(Reading);
+pub struct ServedChainReading {
+    reading: Reading,
+    /// The digests of the events of [`ServedChainReading::candidate`] that
+    /// `own` does not hold and the SDK did not author, in chain order.
+    unauthored: Vec<[u8; 32]>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Reading {
@@ -219,7 +224,7 @@ impl ServedChainReading {
     /// R10's relation, decided over the valid prefix.
     #[must_use]
     pub const fn relation(&self) -> ChainRelation {
-        match &self.0 {
+        match &self.reading {
             Reading::Absent => ChainRelation::Absent,
             Reading::Identical(_) => ChainRelation::Identical,
             Reading::Superseded(_) => ChainRelation::Superseded,
@@ -232,7 +237,7 @@ impl ServedChainReading {
     /// The served valid prefix; `None` under `Absent` alone.
     #[must_use]
     pub const fn served(&self) -> Option<&ValidatedChain> {
-        match &self.0 {
+        match &self.reading {
             Reading::Absent => None,
             Reading::Identical(served)
             | Reading::Superseded(served)
@@ -253,7 +258,7 @@ impl ServedChainReading {
     /// alone.
     #[must_use]
     pub const fn divergence(&self) -> Option<&Divergence> {
-        match &self.0 {
+        match &self.reading {
             Reading::Diverged { divergence, .. } => Some(divergence),
             Reading::Absent
             | Reading::Identical(_)
@@ -277,7 +282,7 @@ impl ServedChainReading {
     /// suffix is [`Self::served`] from its sequence to the head.
     #[must_use]
     pub const fn withheld(&self) -> Option<WithheldEvent> {
-        match &self.0 {
+        match &self.reading {
             Reading::Withheld { withheld, .. } => Some(*withheld),
             Reading::Absent
             | Reading::Identical(_)
@@ -285,6 +290,22 @@ impl ServedChainReading {
             | Reading::Adopted(_)
             | Reading::Diverged { .. } => None,
         }
+    }
+
+    /// The digests of the events this reading's arm would adopt that the
+    /// controller's own log does not hold and the SDK did not author, in
+    /// chain order: the events of [`Self::candidate`] past what `own`
+    /// holds. Empty where the arm adopts nothing.
+    ///
+    /// R10's extending arm: the SDK "alerts at maximum severity on every
+    /// event in that prefix that it did not author", and R10: "The SDK MUST
+    /// treat any reveal-authorized event on its identity's chain it did not
+    /// sign, and any root-signed event it did not author, as evidence of
+    /// compromise". A caller reads the alert off this set, so no relation
+    /// arm decides it separately.
+    #[must_use]
+    pub fn unauthored(&self) -> &[[u8; 32]] {
+        &self.unauthored
     }
 
     /// The chain this reading's arm names for adoption, which R6 ranks
@@ -296,7 +317,7 @@ impl ServedChainReading {
     /// relation, whose arm adopts nothing.
     #[must_use]
     pub fn candidate(&self) -> Option<&ValidatedChain> {
-        match &self.0 {
+        match &self.reading {
             Reading::Adopted(served) => Some(served),
             Reading::Withheld { adopted, .. } => Some(adopted),
             Reading::Diverged { served, .. } => self.served_outranks_own().then_some(served),
@@ -356,7 +377,10 @@ pub fn classify_relation(
         // position is unserved, so units that hold no valid inception serve
         // no chain.
         EntryVerdict::NoInception | EntryVerdict::InceptionInvalid { .. } => {
-            vec![ServedChainReading(Reading::Absent)]
+            vec![ServedChainReading {
+                reading: Reading::Absent,
+                unauthored: Vec::new(),
+            }]
         }
         EntryVerdict::Valid { chains } => chains
             .iter()
@@ -426,7 +450,7 @@ fn read_chain(
     authored: &[[u8; 32]],
 ) -> Result<ServedChainReading, RelationError> {
     let served = chain.clone();
-    Ok(ServedChainReading(match pair_chains(own, chain)? {
+    let reading = match pair_chains(own, chain)? {
         // R10: "**Identical** — the chain's head is the head the
         // controller's own log holds. The SDK performs no act."
         ChainPairing::Identical => Reading::Identical(served),
@@ -444,7 +468,21 @@ fn read_chain(
         // signing rule's marker clause above." The ranks are own's, then
         // the served chain's, in `pair_chains`' argument order.
         ChainPairing::Diverged(divergence) => Reading::Diverged { served, divergence },
-    }))
+    };
+    let mut reading = ServedChainReading {
+        reading,
+        unauthored: Vec::new(),
+    };
+    reading.unauthored = reading.candidate().map_or_else(Vec::new, |candidate| {
+        candidate
+            .events()
+            .map(|event| event.digest)
+            .filter(|digest| {
+                !authored.contains(digest) && !own.events().any(|held| held.digest == *digest)
+            })
+            .collect()
+    });
+    Ok(reading)
 }
 
 /// The extending arm's reading of a served `chain` that `own` is a proper

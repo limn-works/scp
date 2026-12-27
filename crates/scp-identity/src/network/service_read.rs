@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::time::SystemTime;
 
 use scp_did::{Identifier, NodeUrl};
-use scp_kel::ResolutionVerdict;
+use scp_kel::{ResolutionVerdict, ResolvedState, classify_cached};
 use scp_platform::EncryptedStorage;
 use scp_protocol::node::{
     KeyStateBasis, NodeListSource, ResolutionOutcome, ServiceRecordMark, ServiceRecordRead,
@@ -89,13 +89,8 @@ where
         if let Some(own) = self.fresh_own_nodes(identifier).await? {
             return self.resolve_over(identifier, own).await;
         }
-        let contested = verifier_store::load(&self.storage, identifier)
-            .await?
-            .and_then(|record| record.held)
-            .is_some_and(|held| held.contested());
-        if contested {
-            let own = adopted_nodes(&self.read_contested(identifier).await?);
-            return self.resolve_over(identifier, own).await;
+        if let Some(verdict) = self.read_contested(identifier).await? {
+            return self.resolve_over(identifier, adopted_nodes(&verdict)).await;
         }
         let first = self.resolve_over(identifier, Vec::new()).await?;
         let own = adopted_nodes(&self.settle_record(identifier, &first).await?);
@@ -122,46 +117,103 @@ where
         &self,
         identifier: &Identifier,
     ) -> Result<ServiceRecordVerdict, IdentityError> {
-        let contested = verifier_store::load(&self.storage, identifier)
-            .await?
-            .and_then(|record| record.held)
-            .is_some_and(|held| held.contested());
-        if contested {
-            return self.read_contested(identifier).await;
+        if let Some(verdict) = self.read_contested(identifier).await? {
+            return Ok(verdict);
         }
         let outcome = self.resolve_over(identifier, Vec::new()).await?;
         self.settle_record(identifier, &outcome).await
     }
 
-    /// The record read under `outcome`'s key state. Where `outcome` is
-    /// `Contested`, the read settles as under a held contest. Where it
-    /// carries no key state otherwise, the read reads no record and returns
+    /// The record read under `outcome`'s key state (§3.10.13, "How a
+    /// backend runs a read"). Where `outcome` is `Contested`, the read
+    /// settles as under a held contest. Where it carries no key state
+    /// otherwise, a `Discarded` or `Inconclusive` verdict, the read settles
+    /// under the key state the held accepted, uncontested basis replays to,
+    /// which those verdicts keep (`09-security-model.md` §9.7.4.2 R11,
+    /// R14); where no such basis is held it reads no record and returns
     /// `Inconclusive` with `exhausted` 0 and `reached` the listed URLs the
-    /// resolution reached. Otherwise it reads the record's address on the
-    /// publication set, the held record's `SCPNode` URLs and the fallback
-    /// set over them, settles under the resolved state against the held
-    /// mark, and writes the mark it returns before the verdict returns.
+    /// resolution reached. With a key state it reads the record's address
+    /// on the publication set, the held record's `SCPNode` URLs and the
+    /// fallback set over them, settles against the held mark, and writes
+    /// the mark it returns before the verdict returns.
     async fn settle_record(
         &self,
         identifier: &Identifier,
         outcome: &ResolutionOutcome,
     ) -> Result<ServiceRecordVerdict, IdentityError> {
-        let Some(state) = &outcome.key_state else {
-            if matches!(outcome.verdict, ResolutionVerdict::Contested { .. }) {
-                return self.read_contested(identifier).await;
+        let held_state;
+        let state = if let Some(state) = &outcome.key_state {
+            state
+        } else {
+            if matches!(outcome.verdict, ResolutionVerdict::Contested { .. })
+                && let Some(verdict) = self.read_contested(identifier).await?
+            {
+                return Ok(verdict);
             }
-            let listed = self.listed();
-            let reached = outcome
-                .sources
-                .nodes_reached
-                .iter()
-                .filter(|url| listed.contains(*url))
-                .count();
-            return Ok(ServiceRecordVerdict::Inconclusive {
-                exhausted: 0,
-                reached: u32::try_from(reached).unwrap_or(u32::MAX),
-            });
+            held_state = self.held_basis_state(identifier).await?;
+            if let Some(state) = &held_state {
+                state
+            } else {
+                return Ok(self.unverifiable(outcome));
+            }
         };
+        self.read_under(identifier, state).await
+    }
+
+    /// The key state the held accepted, uncontested basis replays to, at the
+    /// instant of the resolution that cached it; `None` where the verifier
+    /// holds no such basis.
+    ///
+    /// # Errors
+    ///
+    /// [`IdentityError::PersistFailed`] where the record cannot be read or
+    /// rebuilt, or holds an accepted basis and no resolution instant, which
+    /// only a damaged record does.
+    async fn held_basis_state(
+        &self,
+        identifier: &Identifier,
+    ) -> Result<Option<ResolvedState>, IdentityError> {
+        let Some(record) = verifier_store::load(&self.storage, identifier).await? else {
+            return Ok(None);
+        };
+        let Some(held) = record.held.as_ref().filter(|held| !held.contested()) else {
+            return Ok(None);
+        };
+        let set = held.restore(identifier)?;
+        let Some(resolved_at) = record.resolved_at else {
+            return if classify_cached(&set, SystemTime::UNIX_EPOCH).is_some() {
+                tracing::error!("a verifier record holds an accepted basis and no instant");
+                Err(IdentityError::PersistFailed)
+            } else {
+                Ok(None)
+            };
+        };
+        Ok(classify_cached(&set, resolved_at).and_then(|cached| cached.key_state))
+    }
+
+    /// The read's verdict where no key state verifies a record: no query,
+    /// `exhausted` 0 and `reached` the listed URLs `outcome` reached.
+    fn unverifiable(&self, outcome: &ResolutionOutcome) -> ServiceRecordVerdict {
+        let listed = self.listed();
+        let reached = outcome
+            .sources
+            .nodes_reached
+            .iter()
+            .filter(|url| listed.contains(*url))
+            .count();
+        ServiceRecordVerdict::Inconclusive {
+            exhausted: 0,
+            reached: u32::try_from(reached).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// The record read under `state`, its mark written before the verdict
+    /// returns.
+    async fn read_under(
+        &self,
+        identifier: &Identifier,
+        state: &ResolvedState,
+    ) -> Result<ServiceRecordVerdict, IdentityError> {
         let record = verifier_store::load(&self.storage, identifier)
             .await?
             .unwrap_or_default();
@@ -200,18 +252,27 @@ where
 
     /// The contested arm (§3.10.13): the held record where it qualifies
     /// under the held set's shared prefix, no query, and the mark kept.
-    async fn read_contested(
+    /// `None` where the held verdict is not `Contested`, decided under the
+    /// record lock the held set is read under, so a contest another
+    /// resolution ended meanwhile falls through to the caller's resolved
+    /// path.
+    ///
+    /// # Errors
+    ///
+    /// [`IdentityError::PersistFailed`] where the record cannot be read or
+    /// rebuilt, or a `Contested` verdict is held over a set that records no
+    /// contest.
+    pub(super) async fn read_contested(
         &self,
         identifier: &Identifier,
-    ) -> Result<ServiceRecordVerdict, IdentityError> {
+    ) -> Result<Option<ServiceRecordVerdict>, IdentityError> {
         let _one = self.records.lock().await;
-        let record = verifier_store::load(&self.storage, identifier)
-            .await?
-            .unwrap_or_default();
-        let held = record.held.as_ref().ok_or_else(|| {
-            tracing::error!("a contested read found no held set");
-            IdentityError::PersistFailed
-        })?;
+        let Some(record) = verifier_store::load(&self.storage, identifier).await? else {
+            return Ok(None);
+        };
+        let Some(held) = record.held.as_ref().filter(|held| held.contested()) else {
+            return Ok(None);
+        };
         let basis = held.restore(identifier)?.contested_basis().ok_or_else(|| {
             tracing::error!("a contested verdict is held over a set that records no contest");
             IdentityError::PersistFailed
@@ -229,7 +290,7 @@ where
             record.mark.as_ref().map(|held| &held.mark),
             SystemTime::now(),
         );
-        Ok(verdict)
+        Ok(Some(verdict))
     }
 
     /// The URLs of the held list, empty where none is held.

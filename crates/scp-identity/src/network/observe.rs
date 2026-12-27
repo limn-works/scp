@@ -13,14 +13,16 @@
 //! chain.
 
 use scp_did::Identifier;
-use scp_kel::constants::HELD_HEAD_MARKER_BYTES;
+use scp_kel::constants::{HELD_HEAD_MARKER_BYTES, MAX_RETAINED_BYTES};
 use scp_kel::{
     CheckStep, Discarded, EntryAdoption, EntryVerdict, EventUnit, HeldHeadMarker, InceptionDefect,
     MarkerMode, RelationError, ReplayedState, RoutingKind, SourceExhaustion, ValidatedChain,
     decode_event, replay, routing_id, validate_entry,
 };
 use scp_platform::EncryptedStorage;
-use scp_protocol::node::{NodeListSource, PageWalk, decode_key_event_frame};
+use scp_protocol::node::{
+    FrameEvent, NodeListSource, PageWalk, SourceWalk, decode_key_event_frame,
+};
 
 pub use scp_kel::{ChainRelation, ExtendingAct};
 
@@ -161,8 +163,11 @@ pub struct SelfLog {
 /// The format version of the retained-log value.
 const LOG_VERSION: u8 = 1;
 
-/// The most units the retained-log value holds.
-const MAX_LOG_UNITS: u32 = 65_536;
+/// The most bytes the retained log's units sum to: R9's fetch bound, which
+/// bounds the bytes any chain the controller adopted was read in
+/// (`17-persistence-and-storage.md` §17.3). R9 sets no bound on the number
+/// of events.
+const MAX_LOG_BYTES: u64 = MAX_RETAINED_BYTES as u64;
 
 /// The store key of `identifier`'s retained log:
 /// `identity/{hex identifier}/retained_log`.
@@ -175,19 +180,28 @@ pub(super) fn log_key(identifier: &Identifier) -> String {
 
 /// The value: `0x01 ‖ marker (HELD_HEAD_MARKER_BYTES) ‖ BE32 n ‖ n × (BE32
 /// len ‖ unit)`.
-pub(super) fn encode_log(
+///
+/// # Errors
+///
+/// [`IdentityError::PersistFailed`] where the units sum past
+/// [`MAX_LOG_BYTES`].
+pub(super) fn encode_log<U: AsRef<[u8]>>(
     marker: &HeldHeadMarker,
-    units: &[Vec<u8>],
+    units: &[U],
 ) -> Result<Vec<u8>, IdentityError> {
     let mut out = vec![LOG_VERSION];
     out.extend_from_slice(&marker.to_bytes());
-    let n = u32::try_from(units.len())
-        .ok()
-        .filter(|n| *n <= MAX_LOG_UNITS)
-        .ok_or(IdentityError::PersistFailed)?;
+    let n = u32::try_from(units.len()).map_err(|_| IdentityError::PersistFailed)?;
     out.extend_from_slice(&n.to_be_bytes());
+    let mut total: u64 = 0;
     for unit in units {
+        let unit = unit.as_ref();
         let len = u32::try_from(unit.len()).map_err(|_| IdentityError::PersistFailed)?;
+        total = total.saturating_add(u64::from(len));
+        if total > MAX_LOG_BYTES {
+            tracing::error!("the retained log is past the fetch bound; not written");
+            return Err(IdentityError::PersistFailed);
+        }
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(unit);
     }
@@ -195,8 +209,8 @@ pub(super) fn encode_log(
 }
 
 /// The marker and units a stored value holds, refusing an unknown version,
-/// a truncated value, trailing bytes and a count past its bound.
-fn decode_log(bytes: &[u8]) -> Option<(HeldHeadMarker, Vec<Vec<u8>>)> {
+/// a truncated value, trailing bytes and units past [`MAX_LOG_BYTES`].
+pub(super) fn decode_log(bytes: &[u8]) -> Option<(HeldHeadMarker, Vec<Vec<u8>>)> {
     let marker_len = usize::try_from(HELD_HEAD_MARKER_BYTES).ok()?;
     let (version, rest) = bytes.split_first()?;
     if *version != LOG_VERSION || rest.len() < marker_len + 4 {
@@ -206,16 +220,19 @@ fn decode_log(bytes: &[u8]) -> Option<(HeldHeadMarker, Vec<Vec<u8>>)> {
     let marker = HeldHeadMarker::from_bytes(marker).ok()?;
     let (n, mut rest) = rest.split_at(4);
     let n = u32::from_be_bytes(n.try_into().ok()?);
-    if n > MAX_LOG_UNITS {
-        return None;
-    }
     let mut units = Vec::new();
+    let mut total: u64 = 0;
     for _ in 0..n {
         if rest.len() < 4 {
             return None;
         }
         let (len, tail) = rest.split_at(4);
-        let len = usize::try_from(u32::from_be_bytes(len.try_into().ok()?)).ok()?;
+        let len = u32::from_be_bytes(len.try_into().ok()?);
+        total = total.saturating_add(u64::from(len));
+        if total > MAX_LOG_BYTES {
+            return None;
+        }
+        let len = usize::try_from(len).ok()?;
         if tail.len() < len {
             return None;
         }
@@ -250,8 +267,11 @@ fn discarded_own(units: &[&[u8]], discarded: &Discarded) -> DiscardedOwnEvent {
 }
 
 /// The controller's own chain in `units` under R3's check order, and every
-/// own unit it discards. Where the units hold more than one valid chain,
-/// the chain with the highest head sequence, then the lowest head digest.
+/// own unit it discards (`17-persistence-and-storage.md` §17.3). Where the
+/// units hold more than one valid chain, the chain that holds `marker`'s
+/// head; where none holds it or no marker is held, the chain with the
+/// highest head sequence, then the lowest head digest, and among chains
+/// holding the head the same order decides.
 ///
 /// # Errors
 ///
@@ -261,6 +281,7 @@ fn discarded_own(units: &[&[u8]], discarded: &Discarded) -> DiscardedOwnEvent {
 fn own_chain(
     identifier: &Identifier,
     units: &[&[u8]],
+    marker: Option<&HeldHeadMarker>,
 ) -> Result<(ValidatedChain, Vec<DiscardedOwnEvent>), IdentityError> {
     let validation = validate_entry(identifier, units);
     let discards = validation
@@ -270,11 +291,19 @@ fn own_chain(
         .collect();
     match validation.verdict {
         EntryVerdict::Valid { chains } => {
+            let holds_marker = |chain: &ValidatedChain| {
+                marker.is_some_and(|marker| {
+                    chain
+                        .event_digests()
+                        .any(|digest| digest == marker.event_digest())
+                })
+            };
             let chain = chains
                 .iter()
                 .max_by(|a, b| {
-                    a.head_sequence()
-                        .cmp(&b.head_sequence())
+                    holds_marker(a)
+                        .cmp(&holds_marker(b))
+                        .then_with(|| a.head_sequence().cmp(&b.head_sequence()))
                         .then_with(|| b.head_digest().cmp(&a.head_digest()))
                 })
                 .cloned()
@@ -295,25 +324,108 @@ fn own_chain(
     }
 }
 
+/// `stored` then each of `added` that `stored` does not hold byte for byte,
+/// so a pass reads every unit the stored log holds and the caller's besides.
+fn merged<'a>(stored: &'a [Vec<u8>], added: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
+    let mut units: Vec<&[u8]> = stored.iter().map(Vec::as_slice).collect();
+    for unit in added {
+        if !units.contains(&unit.as_slice()) {
+            units.push(unit);
+        }
+    }
+    units
+}
+
 /// A chain's units, inception first.
 fn units_of_chain(chain: &ValidatedChain) -> Vec<Vec<u8>> {
     chain.units().map(|(_, unit)| unit.to_vec()).collect()
 }
 
 /// The event units every key-event frame among `blobs` carries for
-/// `identifier`, in served order (§3.10.4 step 3(a)).
-fn served_units(identifier: &Identifier, blobs: &[Vec<u8>]) -> Vec<Vec<u8>> {
+/// `identifier`, in served order (§3.10.4 step 3(a)), borrowed from the
+/// walk's bytes.
+fn served_units<'a>(identifier: &Identifier, blobs: &'a [Vec<u8>]) -> Vec<&'a [u8]> {
     blobs
         .iter()
         .filter_map(|blob| decode_key_event_frame(blob).ok())
         .filter(|frame| frame.identifier() == *identifier)
-        .flat_map(|frame| {
-            frame
-                .events()
-                .map(|event| event.unit().to_vec())
-                .collect::<Vec<_>>()
-        })
+        .flat_map(|frame| frame.events().map(FrameEvent::unit).collect::<Vec<_>>())
         .collect()
+}
+
+/// What one walked entry of the publication set observed against `own`,
+/// moving `own` to the chain the entry's adoption names (R10, "One entry
+/// adopts at most one chain"). An observation is alerted where its
+/// relation is `Diverged` or `Extending(Withheld)`, where the chain it
+/// would adopt holds an event the controller did not author, where the
+/// entry served a unit R3 discards, and where it served units that chain
+/// to nothing.
+fn observe_entry<E>(
+    identifier: &Identifier,
+    walk: &SourceWalk<E>,
+    own: &mut ValidatedChain,
+    authored: &[[u8; 32]],
+) -> Result<EntryObservation, IdentityError> {
+    let entry = walk.url.as_str().to_owned();
+    if !walk.answered {
+        tracing::warn!(entry, "an entry of the publication set answered nothing");
+        return Ok(EntryObservation {
+            entry,
+            reach: EntryReach::Unreachable,
+        });
+    }
+    if walk.exhaustion != SourceExhaustion::Exhausted {
+        tracing::warn!(
+            entry,
+            "an entry of the publication set was not read to exhaustion"
+        );
+        return Ok(EntryObservation {
+            entry,
+            reach: EntryReach::Unexhausted,
+        });
+    }
+    let served = served_units(identifier, &walk.blobs);
+    let relations = scp_kel::classify_relation(own, &served, authored)
+        .map_err(|error| relation_fault(&error))?;
+    let damaged = !relations.discarded().is_empty();
+    let observations: Vec<ChainObservation> = relations
+        .readings()
+        .iter()
+        .map(|reading| {
+            let relation = reading.relation();
+            let alerted = damaged
+                || !reading.unauthored().is_empty()
+                || match relation {
+                    ChainRelation::Diverged | ChainRelation::Extending(ExtendingAct::Withheld) => {
+                        true
+                    }
+                    ChainRelation::Absent => relations.served_any_unit(),
+                    ChainRelation::Identical
+                    | ChainRelation::Superseded
+                    | ChainRelation::Extending(ExtendingAct::Adopted) => false,
+                };
+            ChainObservation {
+                head: reading.head(),
+                relation,
+                republished: None,
+                alerted,
+            }
+        })
+        .collect();
+    if observations.iter().any(|observation| observation.alerted) {
+        tracing::warn!(entry, "self-observation alert");
+    }
+    match relations.adoption() {
+        EntryAdoption::Adopt(chain) => *own = chain.clone(),
+        EntryAdoption::Contested { .. } => {
+            tracing::warn!(entry, "the entry's chains tie the own log; adopting none");
+        }
+        EntryAdoption::Keep => {}
+    }
+    Ok(EntryObservation {
+        entry,
+        reach: EntryReach::Answered(observations),
+    })
 }
 
 /// A relation fault, which valid chains of one identifier never reach,
@@ -351,7 +463,7 @@ where
             return Ok(None);
         };
         let refs: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
-        let (chain, discarded) = own_chain(identifier, &refs)?;
+        let (chain, discarded) = own_chain(identifier, &refs, Some(&marker))?;
         Ok(Some(SelfLog {
             units: units_of_chain(&chain),
             state: replay(&chain),
@@ -384,40 +496,44 @@ where
 
     /// One self-observation pass (`IdentityBackend::observe`).
     ///
-    /// `retained` is the controller's own retained log as raw units. R3's
-    /// check order runs over it first: each unit it discards is a
-    /// [`DiscardedOwnEvent`], and the pass reads the valid chain it leaves.
     /// Each entry of the publication set (the identity's own nodes and the
-    /// fallback set over them) is walked at once. An entry that answered
-    /// nothing is `Unreachable`, one the walk did not read to exhaustion is
-    /// `Unexhausted`, and each other entry yields one observation per chain
-    /// it served. An observation is alerted where its relation is
-    /// `Diverged` or `Extending(Withheld)`, and where the entry served a
-    /// unit R3 discards or frames that chain to nothing. Entries are read in
-    /// ascending URL order, and each entry's adoption (R10, "One entry
-    /// adopts at most one chain") moves the chain later entries are read
-    /// against. A `Contested` adoption adopts nothing.
+    /// fallback set over them) is walked at once. Then, under the
+    /// identifier's record lock held until the write, the pass reads the
+    /// stored retained log, which is the source of truth, merges
+    /// `retained`'s units into it, and runs R3's check order over the
+    /// merge: each unit it discards is a [`DiscardedOwnEvent`], and the
+    /// own chain is the valid chain that holds the stored marker's head
+    /// (`17-persistence-and-storage.md` §17.3). A stale or concurrent
+    /// caller's units therefore never shorten the stored log.
     ///
-    /// The pass then writes the retained log and the marker in one store
-    /// write: the adopted chain and a marker at its head where the pass
-    /// adopted one; otherwise the valid chain, with the stored marker moved
-    /// to its head where the chain contains the marked head, kept where it
-    /// does not, and written at its head where none was stored.
+    /// An entry that answered nothing is `Unreachable`, one the walk did
+    /// not read to exhaustion is `Unexhausted`, and each other entry yields
+    /// one observation per chain it served. An observation is alerted where
+    /// its relation is `Diverged` or `Extending(Withheld)`, where the chain
+    /// it would adopt holds an event the controller did not author
+    /// ([`scp_kel::ServedChainReading::unauthored`]), where the entry
+    /// served a unit R3 discards, and where it served units that chain to
+    /// nothing. Entries are read in ascending URL order, and each entry's
+    /// adoption (R10, "One entry adopts at most one chain") moves the chain
+    /// later entries are read against. A `Contested` adoption adopts
+    /// nothing.
+    ///
+    /// The pass then writes the own chain's units and the marker in one
+    /// store write: the stored marker moved to the own chain's head with
+    /// its mode kept ([`HeldHeadMarker::advance`]), or a marker with mode
+    /// `Any` at that head where none was stored.
     ///
     /// # Errors
     ///
-    /// [`IdentityError::IllegalKeyEvent`] where `retained` holds no valid
-    /// inception of `identifier`, and [`IdentityError::PersistFailed`]
-    /// where the verifier record or the retained log cannot be read or
-    /// written.
+    /// [`IdentityError::IllegalKeyEvent`] where the stored and the
+    /// caller's units hold no valid inception of `identifier`, and
+    /// [`IdentityError::PersistFailed`] where the verifier record or the
+    /// retained log cannot be read or written.
     pub(super) async fn observe_pass(
         &self,
         identifier: &Identifier,
         retained: &[Vec<u8>],
     ) -> Result<SelfObservation, IdentityError> {
-        let refs: Vec<&[u8]> = retained.iter().map(Vec::as_slice).collect();
-        let (mut own, discarded_own) = own_chain(identifier, &refs)?;
-        let authored: Vec<[u8; 32]> = own.event_digests().collect();
         let own_nodes = self.own_nodes(identifier).await?;
         let fallback = self
             .adopted_list()
@@ -429,74 +545,23 @@ where
             .map(|url| PageWalk::new(url, routing))
             .collect();
         drive(&self.client, walks.iter_mut().collect()).await;
-        let mut adopted = false;
+
+        let _one = self.records.lock().await;
+        let (stored_marker, stored_units) = self
+            .load_log(identifier)
+            .await?
+            .map_or((None, Vec::new()), |(marker, units)| (Some(marker), units));
+        let units = merged(&stored_units, retained);
+        let (mut own, discarded_own) = own_chain(identifier, &units, stored_marker.as_ref())?;
+        let authored: Vec<[u8; 32]> = own.event_digests().collect();
         let mut entries = Vec::with_capacity(walks.len());
         for walk in walks {
-            let walk = walk.finish();
-            let entry = walk.url.as_str().to_owned();
-            if !walk.answered {
-                tracing::warn!(entry, "an entry of the publication set answered nothing");
-                entries.push(EntryObservation {
-                    entry,
-                    reach: EntryReach::Unreachable,
-                });
-                continue;
-            }
-            if walk.exhaustion != SourceExhaustion::Exhausted {
-                tracing::warn!(
-                    entry,
-                    "an entry of the publication set was not read to exhaustion"
-                );
-                entries.push(EntryObservation {
-                    entry,
-                    reach: EntryReach::Unexhausted,
-                });
-                continue;
-            }
-            let served = served_units(identifier, &walk.blobs);
-            let served_refs: Vec<&[u8]> = served.iter().map(Vec::as_slice).collect();
-            let relations = scp_kel::classify_relation(&own, &served_refs, &authored)
-                .map_err(|error| relation_fault(&error))?;
-            let damaged = !relations.discarded().is_empty();
-            let observations: Vec<ChainObservation> = relations
-                .readings()
-                .iter()
-                .map(|reading| {
-                    let relation = reading.relation();
-                    let alerted = damaged
-                        || match relation {
-                            ChainRelation::Diverged
-                            | ChainRelation::Extending(ExtendingAct::Withheld) => true,
-                            ChainRelation::Absent => relations.served_any_unit(),
-                            ChainRelation::Identical
-                            | ChainRelation::Superseded
-                            | ChainRelation::Extending(ExtendingAct::Adopted) => false,
-                        };
-                    ChainObservation {
-                        head: reading.head(),
-                        relation,
-                        republished: None,
-                        alerted,
-                    }
-                })
-                .collect();
-            if observations.iter().any(|observation| observation.alerted) {
-                tracing::warn!(entry, "self-observation alert");
-            }
-            match relations.adoption() {
-                EntryAdoption::Adopt(chain) => {
-                    own = chain.clone();
-                    adopted = true;
-                }
-                EntryAdoption::Contested { .. } => {
-                    tracing::warn!(entry, "the entry's chains tie the own log; adopting none");
-                }
-                EntryAdoption::Keep => {}
-            }
-            entries.push(EntryObservation {
-                entry,
-                reach: EntryReach::Answered(observations),
-            });
+            entries.push(observe_entry(
+                identifier,
+                &walk.finish(),
+                &mut own,
+                &authored,
+            )?);
         }
         for discarded in &discarded_own {
             tracing::warn!(
@@ -505,41 +570,22 @@ where
                 "an own event of the retained log is discarded"
             );
         }
-        self.persist_log(identifier, &own, adopted).await?;
-        Ok(SelfObservation {
-            entries,
-            discarded_own,
-        })
-    }
-
-    /// Writes `own` and the marker R10's marker clause leaves after the
-    /// pass, in one store write.
-    async fn persist_log(
-        &self,
-        identifier: &Identifier,
-        own: &ValidatedChain,
-        adopted: bool,
-    ) -> Result<(), IdentityError> {
-        let _one = self.records.lock().await;
-        let stored = self.load_log(identifier).await?.map(|(marker, _)| marker);
-        let marker = match stored {
-            Some(marker)
-                if !adopted
-                    && !own
-                        .event_digests()
-                        .any(|digest| digest == marker.event_digest()) =>
-            {
-                marker
-            }
-            Some(_) | None => HeldHeadMarker::adopt(own, MarkerMode::Any),
-        };
-        let bytes = encode_log(&marker, &units_of_chain(own))?;
+        let marker = stored_marker.map_or_else(
+            || HeldHeadMarker::adopt(&own, MarkerMode::Any),
+            |marker| marker.advance(&own),
+        );
+        let own_units: Vec<_> = own.units().map(|(_, unit)| unit).collect();
+        let bytes = encode_log(&marker, &own_units)?;
         self.storage
             .store(&log_key(identifier), &bytes)
             .await
             .map_err(|error| {
                 tracing::error!(%error, "the retained log could not be written");
                 IdentityError::PersistFailed
-            })
+            })?;
+        Ok(SelfObservation {
+            entries,
+            discarded_own,
+        })
     }
 }

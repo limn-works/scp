@@ -34,7 +34,9 @@ use scp_protocol::node::{
     ServiceRecordVerdict, encode_key_event_frame, encode_service_record,
     encode_service_record_frame,
 };
-use scp_protocol::test_kel::{Identity, TestResult, host_point, incept, key, point};
+use scp_protocol::test_kel::{
+    Identity, Inception, TestResult, host_point, incept, incept_from, key, point,
+};
 use scp_relay_client::BlobLifetime;
 use scp_testing::nodes::{AdversarialNode, AdversarialNodeConfig, NodePolicy, UnadmittedRecord};
 use scp_transport::native::node_client::{NodeClient, NodeClientConfig, Publish, SystemResolver};
@@ -124,9 +126,12 @@ async fn node(policy: NodePolicy) -> TestResult<AdversarialNode> {
     .await?)
 }
 
-fn client() -> NodeClient {
+/// A client that dials `configured`: `NodeClient` dials a loopback address
+/// only where its configuration names it, so every node a test reads is
+/// named here.
+fn client(configured: Vec<NodeUrl>) -> NodeClient {
     NodeClient::new(NodeClientConfig {
-        configured: Vec::new(),
+        configured,
         resolver: Arc::new(SystemResolver::new()),
     })
     .with_request_deadline(DEADLINE)
@@ -173,8 +178,9 @@ async fn publish_log(node: &AdversarialNode, log: &Identity, from: usize) -> Tes
     .await
 }
 
-/// Every page a [`Counted`] served: its node's URL and its blob ids.
-type Pages = Arc<Mutex<Vec<(String, Vec<[u8; 32]>)>>>;
+/// Every page a [`Counted`] served: its node's URL, the routing id it was
+/// asked for, and its blob ids.
+type Pages = Arc<Mutex<Vec<(String, [u8; 32], Vec<[u8; 32]>)>>>;
 
 /// A port over `NodeReader` that records every page it served, so a test
 /// counts QUERYs and blobs per node.
@@ -191,16 +197,18 @@ impl NodeListSource for Counted {
         url: &NodeUrl,
         query: PageQuery,
     ) -> impl Future<Output = Result<Vec<PageBlob>, Self::Error>> + Send {
+        let routing = query.routing_id;
         let page = self.reader.query_page(url, query);
         let pages = Arc::clone(&self.pages);
         let url = url.as_str().to_owned();
         async move {
             let page = page.await;
             if let Ok(blobs) = &page {
-                pages
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push((url, blobs.iter().map(|blob| blob.blob_id).collect()));
+                pages.lock().unwrap_or_else(PoisonError::into_inner).push((
+                    url,
+                    routing,
+                    blobs.iter().map(|blob| blob.blob_id).collect(),
+                ));
             }
             page
         }
@@ -228,9 +236,14 @@ struct Setup {
     pages: Pages,
     store: Store,
     pointer: NodeListPointer,
+    /// Every URL the network's client dials.
+    configured: Vec<NodeUrl>,
 }
 
-async fn setup(listed: &[NodeUrl]) -> TestResult<Setup> {
+/// A network whose client dials the bootstrap node, every URL of `listed`
+/// and each of `unlisted`, which a test's service record names, and which
+/// adopted a list naming `listed`.
+async fn setup(listed: &[NodeUrl], unlisted: &[NodeUrl]) -> TestResult<Setup> {
     let log = operator()?;
     let ctx = Ctx::new(&log.identifier)?;
     let bootstrap = node(NodePolicy::Honest).await?;
@@ -252,10 +265,14 @@ async fn setup(listed: &[NodeUrl]) -> TestResult<Setup> {
         Zeroizing::new([3; 32]),
     ));
     let pages = Arc::new(Mutex::new(Vec::new()));
+    let configured: Vec<NodeUrl> = std::iter::once(bootstrap.url())
+        .chain(listed.iter().cloned())
+        .chain(unlisted.iter().cloned())
+        .collect();
     let net = NodeNetwork::with_pointer(
         Arc::clone(&store),
         Counted {
-            reader: NodeReader::new(client()),
+            reader: NodeReader::new(client(configured.clone())),
             pages: Arc::clone(&pages),
         },
         pointer.clone(),
@@ -271,6 +288,7 @@ async fn setup(listed: &[NodeUrl]) -> TestResult<Setup> {
         pages,
         store,
         pointer,
+        configured,
     })
 }
 
@@ -303,7 +321,7 @@ async fn floor_met_three_listed_exhausted() -> TestResult {
     let log = subject()?.rotate(0x43)?;
     let nodes = honest_nodes(3, &log).await?;
     let refs: Vec<&AdversarialNode> = nodes.iter().collect();
-    let setup = setup(&urls(&refs)).await?;
+    let setup = setup(&urls(&refs), &[]).await?;
     let outcome = setup.net.resolve(&log.identifier).await?;
     assert_eq!(
         outcome.verdict,
@@ -330,7 +348,7 @@ async fn floor_not_met_two_of_three_listed() -> TestResult {
     })
     .await?;
     let refs = vec![&nodes[0], &nodes[1], &silent];
-    let setup = setup(&urls(&refs)).await?;
+    let setup = setup(&urls(&refs), &[]).await?;
     let outcome = setup.net.resolve(&log.identifier).await?;
     let ResolutionVerdict::Inconclusive {
         cause: scp_kel::InconclusiveCause::BelowFloor { exhausted, .. },
@@ -342,6 +360,39 @@ async fn floor_not_met_two_of_three_listed() -> TestResult {
     assert!(outcome.key_state.is_none());
     assert!(!outcome.sources.exhausted.contains(&silent.url()));
     assert!(!outcome.sources.nodes_reached.contains(&silent.url()));
+    Ok(())
+}
+
+/// A listed node answers its first QUERY page and never the next, so it
+/// answered and was not read to exhaustion: it is in `unexhausted`, not in
+/// `exhausted`, and the floor does not count it, so two exhausted listed
+/// nodes leave the resolution `BelowFloor` (R11).
+///
+/// Mutant: count an answered source toward the floor whatever its walk's
+/// end.
+#[tokio::test]
+async fn floor_not_met_unexhausted_listed_node() -> TestResult {
+    let log = subject()?;
+    let nodes = honest_nodes(2, &log).await?;
+    let stalling = node(NodePolicy::StallQueriesAfter {
+        pages: std::num::NonZeroU32::MIN,
+    })
+    .await?;
+    publish_log(&stalling, &log, 0).await?;
+    let refs = vec![&nodes[0], &nodes[1], &stalling];
+    let setup = setup(&urls(&refs), &[]).await?;
+    let outcome = setup.net.resolve(&log.identifier).await?;
+    let ResolutionVerdict::Inconclusive {
+        cause: scp_kel::InconclusiveCause::BelowFloor { exhausted, .. },
+    } = outcome.verdict
+    else {
+        return Err(format!("not below the floor: {:?}", outcome.verdict).into());
+    };
+    assert_eq!(exhausted, 2);
+    assert!(outcome.key_state.is_none());
+    assert_eq!(outcome.sources.unexhausted, vec![stalling.url()]);
+    assert!(!outcome.sources.exhausted.contains(&stalling.url()));
+    assert!(outcome.sources.nodes_reached.contains(&stalling.url()));
     Ok(())
 }
 
@@ -387,7 +438,7 @@ async fn floor_ignores_unlisted_own_node() -> TestResult {
         .await?;
     }
     let refs: Vec<&AdversarialNode> = listed.iter().collect();
-    let setup = setup(&urls(&refs)).await?;
+    let setup = setup(&urls(&refs), &[own[0].url()]).await?;
     let outcome = setup.net.resolve(&log.identifier).await?;
     assert!(outcome.sources.nodes_reached.contains(&own[0].url()));
     assert!(!outcome.sources.exhausted.contains(&own[0].url()));
@@ -403,7 +454,7 @@ async fn held_baseline_single_node() -> TestResult {
     let log = subject()?;
     let mut nodes = honest_nodes(3, &log).await?;
     let refs: Vec<&AdversarialNode> = nodes.iter().collect();
-    let setup = setup(&urls(&refs)).await?;
+    let setup = setup(&urls(&refs), &[]).await?;
     setup.net.resolve(&log.identifier).await?;
     let rotated = log.clone().rotate(0x44)?;
     publish_log(&nodes[0], &rotated, 1).await?;
@@ -449,7 +500,7 @@ async fn resolve_waits_for_honest_late_node() -> TestResult {
         late.push(serving);
     }
     let refs = vec![&withholding, &late[0], &late[1]];
-    let setup = setup(&urls(&refs)).await?;
+    let setup = setup(&urls(&refs), &[]).await?;
     let outcome = setup.net.resolve(&log.identifier).await?;
     assert_eq!(
         outcome.verdict,
@@ -493,7 +544,7 @@ async fn resolve_walk_reads_250_blobs_once() -> TestResult {
     }
     let others = honest_nodes(2, &log).await?;
     let refs = vec![&clocked, &others[0], &others[1]];
-    let setup = setup(&urls(&refs)).await?;
+    let setup = setup(&urls(&refs), &[]).await?;
     setup
         .pages
         .lock()
@@ -507,13 +558,16 @@ async fn resolve_walk_reads_250_blobs_once() -> TestResult {
             .map(scp_kel::ResolvedState::head_sequence),
         Some(249)
     );
+    // The key-event walk alone: the service-record read walks the same
+    // node at its `scp:svc:` address, and that page is not this walk's.
+    let key_events = routing_id(RoutingKind::KeyEvents, &log.identifier);
     let pages: Vec<Vec<[u8; 32]>> = setup
         .pages
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
-        .filter(|(url, _)| url == clocked.url().as_str())
-        .map(|(_, ids)| ids.clone())
+        .filter(|(url, routing, _)| url == clocked.url().as_str() && *routing == key_events)
+        .map(|(_, _, ids)| ids.clone())
         .collect();
     assert_eq!(
         pages.iter().map(Vec::len).collect::<Vec<_>>(),
@@ -539,7 +593,7 @@ async fn kel_read_reports_fork_from_two_nodes() -> TestResult {
     let second = honest_nodes(1, &branch).await?;
     let third = honest_nodes(1, &log).await?;
     let refs = vec![&first[0], &second[0], &third[0]];
-    let setup = setup(&urls(&refs)).await?;
+    let setup = setup(&urls(&refs), &[]).await?;
     let outcome = setup.net.resolve(&log.identifier).await?;
     assert_eq!(
         outcome.verdict,
@@ -568,7 +622,7 @@ async fn kel_read_reports_fork_from_two_nodes() -> TestResult {
     let restarted = NodeNetwork::with_pointer(
         Arc::clone(&setup.store),
         Counted {
-            reader: NodeReader::new(client()),
+            reader: NodeReader::new(client(setup.configured.clone())),
             pages: Arc::new(Mutex::new(Vec::new())),
         },
         setup.pointer.clone(),
@@ -609,7 +663,7 @@ async fn read_service_record_rejects_other_identity() -> TestResult {
         nodes.push(serving);
     }
     let refs: Vec<&AdversarialNode> = nodes.iter().collect();
-    let setup = setup(&urls(&refs)).await?;
+    let setup = setup(&urls(&refs), &[]).await?;
     assert_eq!(
         setup.net.read_service_record(&log.identifier).await?,
         ServiceRecordVerdict::Rejected {
@@ -683,13 +737,229 @@ fn a26(log: &Identity) -> TestResult<(Vec<u8>, [u8; 32])> {
     signed_unit(&preimage, &root)
 }
 
-/// A network over `listed`, and the blobs `node` holds at `log`'s
-/// `scp:did:` address.
-async fn held_count(node: &AdversarialNode, log: &Identity) -> TestResult<usize> {
-    Ok(node
-        .held(&routing_id(RoutingKind::KeyEvents, &log.identifier))
+// --- criterion 16: an illegal event a node served ---------------------------
+
+/// Spec 25 §25.2's reference seed: Vector 41's root member.
+const REFERENCE_SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+/// Spec 25 §25.2's secondary seed: Vector 41's `#active` key.
+const SECONDARY_SEED: &str = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb";
+/// Spec 25 Vector 41's event digest.
+const V41_DIGEST: &str = "c339ba3c070fc055d1d5818108d2d246097338f745991112a2a170e6d7845e08";
+/// Spec 25 Vector 41's identifier.
+const V41_IDENTIFIER: &str = "ebc1e8772eea5bd4c8c6e7a6f4e741f1e944a585fd40f9bae2e14749355c7e1f";
+/// Spec 25 Vector 47a's commitment, which Vector 41 fixes.
+const V47A_COMMITMENT: &str = "421be508c6ed135a9737895007e5ba16f9542e1b3440f6d00a515de80a3e43eb";
+/// Spec 25 Vector 50's `#active` key, which its `KeyState` installs on
+/// Vector 41.
+const V50_ACTIVE: &str = "03735562d55f046d492378b4befda62446f1ee5cc38e75e707a10965d1a4527236";
+
+fn hex_array<const N: usize>(text: &str) -> TestResult<[u8; N]> {
+    hex::decode(text)?
+        .try_into()
+        .map_err(|_| format!("expected {N} bytes").into())
+}
+
+/// The P-256 key spec 25 derives from the hex `seed`.
+fn seed_key(seed: &str) -> TestResult<P256SecretKey> {
+    Ok(P256SecretKey::from_seed(
+        SeedLabel::TestVectorKey,
+        &hex_array(seed)?,
+    ))
+}
+
+/// Vector 41, checked against the digest and identifier spec 25 prints,
+/// and its root key.
+fn v41() -> TestResult<(Identity, P256SecretKey)> {
+    let log = incept_from(Inception {
+        root: seed_key(REFERENCE_SEED)?,
+        active: seed_key(SECONDARY_SEED)?.public_key().to_compressed(),
+        host: None,
+        commitment: hex_array(V47A_COMMITMENT)?,
+        custody_type: CustodyType::Passkey,
+    })?;
+    if log.head != hex_array::<32>(V41_DIGEST)?
+        || log.identifier != Identifier::from_bytes(hex_array(V41_IDENTIFIER)?)
+    {
+        return Err("the inception is not Vector 41".into());
+    }
+    Ok((log, seed_key(REFERENCE_SEED)?))
+}
+
+/// C16-on-V41 (R3 indicator A26): a `KeyState` on Vector 41 listing
+/// Vector 50's `#active` key and a second `#active` key `Current`, signed
+/// by Vector 41's root.
+fn c16_on_v41(v41: &Identity, root: &P256SecretKey) -> TestResult<Vec<u8>> {
+    let second: [u8; 32] = Sha256::digest(b"pr3-active-2").into();
+    let passkey = |key, role, condition| KeyEntry {
+        custody_type: CustodyType::Passkey,
+        ..entry(key, role, condition)
+    };
+    let preimage = EventPreimage::key_state(KeyStateFields {
+        identifier: v41.identifier,
+        sequence: 1,
+        predecessor_digest: v41.head,
+        root_group: root_group(),
+        key_state: KeyStateSnapshot {
+            root_threshold: 1,
+            keys: vec![
+                passkey(
+                    root.public_key().to_compressed(),
+                    EntryRole::RootMember,
+                    KeyCondition::Current,
+                ),
+                passkey(
+                    hex_array(V50_ACTIVE)?,
+                    EntryRole::Active,
+                    KeyCondition::Current,
+                ),
+                passkey(
+                    seed_key(SECONDARY_SEED)?.public_key().to_compressed(),
+                    EntryRole::Active,
+                    KeyCondition::Superseded,
+                ),
+                passkey(
+                    P256SecretKey::from_seed(SeedLabel::TestVectorKey, &second)
+                        .public_key()
+                        .to_compressed(),
+                    EntryRole::Active,
+                    KeyCondition::Current,
+                ),
+            ],
+            service_key_role: KeyRole::Active,
+            delegator: Identifier::ZERO,
+        },
+        seals: Vec::new(),
+    });
+    Ok(signed_unit(&preimage, root)?.0)
+}
+
+/// Three nodes that store frames without the §9.10.12 admission check,
+/// each serving Vector 41's frame and then one frame per unit of `at_one`
+/// at sequence 1.
+async fn unadmitted_v41(v41: &Identity, at_one: &[&[u8]]) -> TestResult<Vec<AdversarialNode>> {
+    let routing = routing_id(RoutingKind::KeyEvents, &v41.identifier);
+    let mut records = vec![UnadmittedRecord {
+        routing_id: routing,
+        blob: frame_from(v41, 0)?,
+    }];
+    for unit in at_one {
+        records.push(UnadmittedRecord {
+            routing_id: routing,
+            blob: encode_key_event_frame(&v41.identifier, 1, &[*unit])?,
+        });
+    }
+    let mut nodes = Vec::with_capacity(3);
+    for _ in 0..3 {
+        nodes.push(
+            node(NodePolicy::ServeUnadmitted {
+                records: records.clone(),
+            })
+            .await?,
+        );
+    }
+    Ok(nodes)
+}
+
+/// Criterion 16 through `resolve`: nodes that admit nothing serve
+/// [Vector 41, C16-on-V41, the legal `KeyState` installing Vector 50's
+/// `#active` key]; the illegal event is skipped and the legal one adopted,
+/// and [Vector 41, C16-on-V41] alone adopts Vector 41. Neither is
+/// `Invalid`.
+///
+/// Mutant: read a validation with any discard as an invalid inception.
+#[tokio::test]
+async fn resolve_skips_illegal_c16_served_by_nodes() -> TestResult {
+    let (v41, root) = v41()?;
+    let c16 = c16_on_v41(&v41, &root)?;
+    let legal = v41
+        .clone()
+        .rotate_to(hex_array(V50_ACTIVE)?, KeyCondition::Superseded)?;
+    let legal_unit = legal.units().last().ok_or("no event at sequence 1")?;
+    let nodes = unadmitted_v41(&v41, &[&c16, legal_unit]).await?;
+    let refs: Vec<&AdversarialNode> = nodes.iter().collect();
+    let legal_setup = setup(&urls(&refs), &[]).await?;
+    let outcome = legal_setup.net.resolve(&v41.identifier).await?;
+    assert_eq!(
+        outcome.verdict,
+        ResolutionVerdict::Adopted {
+            head: legal.head,
+            baseline_decreased: false
+        }
+    );
+    let state = outcome.key_state.as_ref().ok_or("no key state")?;
+    assert_eq!(state.head_digest(), legal.head);
+    assert_eq!(state.head_sequence(), 1);
+
+    let alone = unadmitted_v41(&v41, &[&c16]).await?;
+    let refs: Vec<&AdversarialNode> = alone.iter().collect();
+    let alone_setup = setup(&urls(&refs), &[]).await?;
+    let outcome = alone_setup.net.resolve(&v41.identifier).await?;
+    assert_eq!(
+        outcome.verdict,
+        ResolutionVerdict::Adopted {
+            head: v41.head,
+            baseline_decreased: false
+        }
+    );
+    assert_eq!(
+        outcome
+            .key_state
+            .as_ref()
+            .map(scp_kel::ResolvedState::head_sequence),
+        Some(0)
+    );
+    Ok(())
+}
+
+// --- criterion 14: the retained log is re-validated on load ----------------
+
+/// Criterion 14: a retained log persisted with the controller's own A26
+/// `KeyState` at sequence 1, which R3 discards at its content check, is
+/// re-validated on load: the event is reported as discarded with its
+/// digest and stage, and the log reads the inception alone.
+///
+/// Mutant: return the stored units without `validate_entry`.
+#[tokio::test]
+async fn retained_log_reload_discards_own_a26() -> TestResult {
+    let log = subject()?;
+    let (own, own_digest) = a26(&log)?;
+    let serving = node(NodePolicy::Honest).await?;
+    let setup = setup(&[serving.url()], &[]).await?;
+    let scp_kel::EntryVerdict::Valid { chains } =
+        scp_kel::validate_entry(&log.identifier, &[log.units()[0].as_slice()]).verdict
+    else {
+        return Err("the inception does not validate".into());
+    };
+    let inception = chains.single().ok_or("one chain")?;
+    let marker = scp_kel::HeldHeadMarker::adopt(inception, scp_kel::MarkerMode::Any);
+    // The value `17-persistence-and-storage.md` §17.3 defines: version 1,
+    // the marker, then each unit length-prefixed.
+    let mut value = vec![1];
+    value.extend_from_slice(&marker.to_bytes());
+    value.extend_from_slice(&2u32.to_be_bytes());
+    for unit in [&log.units()[0], &own] {
+        value.extend_from_slice(&u32::try_from(unit.len())?.to_be_bytes());
+        value.extend_from_slice(unit);
+    }
+    let key = format!(
+        "identity/{}/retained_log",
+        hex::encode(log.identifier.as_bytes())
+    );
+    scp_platform::Storage::store(&setup.store, &key, &value).await?;
+    let loaded = setup
+        .net
+        .retained_log(&log.identifier)
         .await?
-        .len())
+        .ok_or("no retained log")?;
+    assert_eq!(loaded.units, vec![log.units()[0].clone()]);
+    assert_eq!(loaded.marker, marker);
+    assert_eq!(loaded.discarded.len(), 1);
+    let discarded = loaded.discarded[0];
+    assert_eq!(discarded.event_digest, Some(own_digest));
+    assert_eq!(discarded.stage, CheckStep::Content);
+    assert_eq!(discarded.class, OwnDiscardClass::Change);
+    assert_eq!(discarded.sequence, 1);
+    Ok(())
 }
 
 /// Criterion 15: an own A26 at sequence 1 against a separator-flipped junk
@@ -715,8 +985,8 @@ async fn observe_reports_discarded_own_a26() -> TestResult {
         ],
     })
     .await?;
-    let setup = setup(&[serving.url()]).await?;
-    let before = held_count(&serving, &log).await?;
+    let setup = setup(&[serving.url()], &[]).await?;
+    let before = serving.publishes_received();
     let retained = vec![log.units()[0].clone(), own];
     let pass = setup.net.observe(&log.identifier, &retained).await?;
     assert_eq!(pass.discarded_own.len(), 1);
@@ -733,7 +1003,7 @@ async fn observe_reports_discarded_own_a26() -> TestResult {
     assert_eq!(chains[0].relation, ChainRelation::Identical);
     assert!(chains[0].alerted);
     assert!(chains[0].republished.is_none());
-    assert_eq!(held_count(&serving, &log).await?, before);
+    assert_eq!(serving.publishes_received(), before);
     Ok(())
 }
 
@@ -757,8 +1027,8 @@ async fn observe_alerts_on_foreign_a26_without_discard() -> TestResult {
         ],
     })
     .await?;
-    let setup = setup(&[serving.url()]).await?;
-    let before = held_count(&serving, &log).await?;
+    let setup = setup(&[serving.url()], &[]).await?;
+    let before = serving.publishes_received();
     let pass = setup
         .net
         .observe(&log.identifier, &[log.units()[0].clone()])
@@ -768,7 +1038,7 @@ async fn observe_alerts_on_foreign_a26_without_discard() -> TestResult {
         return Err("the entry was not read to exhaustion".into());
     };
     assert!(chains.iter().any(|chain| chain.alerted));
-    assert_eq!(held_count(&serving, &log).await?, before);
+    assert_eq!(serving.publishes_received(), before);
     Ok(())
 }
 
@@ -790,8 +1060,8 @@ async fn observe_adopts_higher_ranked_chain() -> TestResult {
         frames: vec![frame_from(&rolled, 0)?],
     })
     .await?;
-    let setup = setup(&[serving.url()]).await?;
-    let before = held_count(&serving, &log).await?;
+    let setup = setup(&[serving.url()], &[]).await?;
+    let before = serving.publishes_received();
     let pass = setup.net.observe(&log.identifier, own.units()).await?;
     let EntryReach::Answered(chains) = &pass.entries[0].reach else {
         return Err("the entry was not read to exhaustion".into());
@@ -820,6 +1090,6 @@ async fn observe_adopts_higher_ranked_chain() -> TestResult {
     assert_eq!(chains[0].relation, ChainRelation::Identical);
     assert!(chains[0].republished.is_none());
     assert!(second.discarded_own.is_empty());
-    assert_eq!(held_count(&serving, &log).await?, before);
+    assert_eq!(serving.publishes_received(), before);
     Ok(())
 }

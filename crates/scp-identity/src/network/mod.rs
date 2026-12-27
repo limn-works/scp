@@ -49,7 +49,7 @@ pub use observe::{
     ExtendingAct, NotSentReason, OwnDiscardClass, SelfLog, SelfObservation,
 };
 pub use policy::{DeclaredWritePolicy, WellKnownSource, declared_write_policy};
-pub use resolve::{HeldResolution, IdentityForkObserved};
+pub use resolve::IdentityForkObserved;
 pub use verifier_store::ContactTier;
 
 /// The node network: the node list it accepted, the pointer it accepts

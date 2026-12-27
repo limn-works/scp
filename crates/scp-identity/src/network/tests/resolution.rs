@@ -7,13 +7,16 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use scp_kel::{ResolutionVerdict, TieClass};
+use scp_kel::{
+    ChainRelation, ExtendingAct, HeldHeadMarker, MarkerMode, ResolutionVerdict, RetentionSet,
+    TieClass,
+};
 use scp_platform::PlatformError;
-use scp_protocol::node::HeadProvenance;
+use scp_protocol::node::{HeadProvenance, ServiceRecordMark, ServiceRecordVerdict};
 
-use super::super::observe::{encode_log, log_key};
+use super::super::observe::{EntryReach, decode_log, encode_log, log_key};
 use super::super::resolve::cached_return;
-use super::super::verifier_store::{self, ContactTier, VerifierRecord};
+use super::super::verifier_store::{self, ContactTier, HeldMark, VerifierRecord};
 use super::*;
 
 const LISTED_C: &str = "wss://c.example.com/scp/v1";
@@ -95,6 +98,16 @@ fn serve_log(source: &Source, url: &str, log: &Identity, from: usize) -> TestRes
 
 fn subject() -> TestResult<Identity> {
     incept(0x40, 0x41, 0x42)
+}
+
+/// The verdict and the set the verifier record holds for `identifier`.
+async fn held_set<T: EncryptedStorage>(
+    net: &NodeNetwork<T, Source>,
+    identifier: &Identifier,
+) -> TestResult<(ResolutionVerdict, RetentionSet)> {
+    let record = record_of(net, identifier).await?;
+    let held = record.held.as_ref().ok_or("nothing held")?;
+    Ok((held.verdict.clone(), held.restore(identifier)?))
 }
 
 async fn record_of<T: EncryptedStorage>(
@@ -220,12 +233,8 @@ async fn resolve_restart_restores_contested_state() -> TestResult {
     assert_eq!(*shared_prefix_head, log.head);
     assert!(first.key_state.is_none());
 
-    let before = net
-        .held_resolution(&log.identifier)
-        .await?
-        .ok_or("nothing held")?;
+    let (_, before) = held_set(&net, &log.identifier).await?;
     let observed: Vec<[u8; 32]> = before
-        .retention
         .persisted()
         .suffixes
         .iter()
@@ -233,13 +242,9 @@ async fn resolve_restart_restores_contested_state() -> TestResult {
         .collect();
     drop(net);
     let again = restarted(&source, Arc::clone(&store)).await?;
-    let held = again
-        .held_resolution(&log.identifier)
-        .await?
-        .ok_or("nothing restored")?;
-    assert_eq!(held.verdict, first.verdict);
+    let (verdict, held) = held_set(&again, &log.identifier).await?;
+    assert_eq!(verdict, first.verdict);
     let restored: Vec<[u8; 32]> = held
-        .retention
         .persisted()
         .suffixes
         .iter()
@@ -249,17 +254,10 @@ async fn resolve_restart_restores_contested_state() -> TestResult {
     let mut sorted = restored.clone();
     sorted.sort_unstable();
     assert_eq!(sorted, heads);
-    assert_eq!(held.retention.basis().chain().head_digest(), log.head);
+    assert_eq!(held.basis().chain().head_digest(), log.head);
+    assert_eq!(held.persisted().units, before.persisted().units);
     assert_eq!(
-        held.retention.persisted().units,
-        before.retention.persisted().units
-    );
-    assert_eq!(
-        held.retention
-            .persisted()
-            .units
-            .first()
-            .map(|unit| unit.to_vec()),
+        held.persisted().units.first().map(|unit| unit.to_vec()),
         log.units().first().cloned()
     );
 
@@ -278,14 +276,10 @@ async fn resolve_restart_restores_contested_state() -> TestResult {
     assert_eq!(adopted.unadopted_heads, heads);
     drop(again);
     let third = restarted(&source, store).await?;
-    let held = third
-        .held_resolution(&log.identifier)
-        .await?
-        .ok_or("nothing restored")?;
-    assert_eq!(held.verdict, adopted.verdict);
-    assert_eq!(held.retention.basis().chain().head_digest(), rolled.head);
+    let (verdict, held) = held_set(&third, &log.identifier).await?;
+    assert_eq!(verdict, adopted.verdict);
+    assert_eq!(held.basis().chain().head_digest(), rolled.head);
     let kept: Vec<[u8; 32]> = held
-        .retention
         .persisted()
         .suffixes
         .iter()
@@ -440,30 +434,29 @@ async fn cached_return_seven_day_bound() -> TestResult {
     Ok(())
 }
 
-/// The capture dispatcher and a second, both live before any callsite of
-/// this module registers, so each thread's default decides what is
-/// recorded (as `republish.rs` does).
-static CAPTURE: std::sync::LazyLock<[tracing::Dispatch; 2]> = std::sync::LazyLock::new(|| {
-    [
-        tracing::Dispatch::new(
-            tracing_subscriber::fmt()
-                .with_writer(ThreadBuf)
-                .with_ansi(false)
-                .finish(),
-        ),
-        tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
-    ]
-});
+/// A writer into one test's own buffer: no static and no thread-local, so
+/// the capture belongs to the dispatcher the test builds.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
 
-thread_local! {
-    static CAPTURED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(
+            &self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_owned()
+    }
 }
 
-struct ThreadBuf;
-
-impl std::io::Write for ThreadBuf {
+impl std::io::Write for Captured {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        CAPTURED.with_borrow_mut(|captured| captured.extend_from_slice(buf));
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(buf);
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -471,32 +464,43 @@ impl std::io::Write for ThreadBuf {
     }
 }
 
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ThreadBuf {
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
     type Writer = Self;
     fn make_writer(&'a self) -> Self::Writer {
-        Self
+        self.clone()
     }
 }
 
 /// Criterion 7: the stale cached return writes a warning log.
 ///
+/// The capture is this thread's default dispatcher while the resolution
+/// runs on the current-thread runtime, and the callsite interest is rebuilt
+/// once it is set, so a callsite another test registered first is enabled
+/// for it.
+///
 /// Mutant: delete the `warn!`.
 #[tokio::test(flavor = "current_thread")]
 async fn resolve_cached_return_logs_warning() -> TestResult {
-    let [capture, _] = &*CAPTURE;
     let source = Source::default();
     let log = subject()?;
     let (net, _) = resolved_once(&source, &log).await?;
     for url in LISTED {
         source.silence(url);
     }
-    CAPTURED.with_borrow_mut(Vec::clear);
+    let captured = Captured::default();
+    let capture = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .finish(),
+    );
     let outcome = {
-        let _guard = tracing::dispatcher::set_default(capture);
+        let _guard = tracing::dispatcher::set_default(&capture);
+        tracing::callsite::rebuild_interest_cache();
         net.resolve(&log.identifier).await?
     };
     assert_eq!(outcome.verdict, ResolutionVerdict::Confirmed);
-    let text = CAPTURED.with_borrow(|captured| String::from_utf8_lossy(captured).into_owned());
+    let text = captured.text();
     assert!(text.contains("WARN"), "{text}");
     assert!(text.contains("cached key state, which is stale"), "{text}");
     Ok(())
@@ -698,5 +702,559 @@ async fn retained_log_reload_discards_illegal_own_event() -> TestResult {
     assert_eq!(loaded.discarded.len(), 1);
     assert_eq!(loaded.marker, marker);
     assert_eq!(loaded.state, scp_kel::replay(own));
+    Ok(())
+}
+
+// --- the stored bounds are bytes ---------------------------------------------
+
+/// The verifier record and the retained-log value hold more units than any
+/// count bound would admit, because R9 bounds their bytes and no count of
+/// events (`17-persistence-and-storage.md` §17.3).
+///
+/// Mutant: refuse a unit count past 65,536.
+#[tokio::test]
+async fn stored_units_take_no_count_bound() -> TestResult {
+    const UNITS: usize = 70_000;
+    let source = Source::default();
+    let log = subject()?;
+    let (net, _) = resolved_once(&source, &log).await?;
+    let mut record = record_of(&net, &log.identifier).await?;
+    let held = record.held.as_mut().ok_or("no held set")?;
+    held.retention
+        .units
+        .extend((0..UNITS).map(|_| Arc::<[u8]>::from(&[0x5a][..])));
+    let bytes = verifier_store::encode(&record).map_err(|_| "encode")?;
+    assert_eq!(verifier_store::decode(&bytes).ok(), Some(record));
+
+    let marker = HeldHeadMarker::adopt(&inception_chain(&log)?, MarkerMode::Any);
+    let units = vec![vec![0x5a]; UNITS];
+    let value = encode_log(&marker, &units)?;
+    assert_eq!(decode_log(&value), Some((marker, units)));
+    Ok(())
+}
+
+// --- observe ---------------------------------------------------------------
+
+/// `log`'s inception as a validated chain.
+fn inception_chain(log: &Identity) -> TestResult<scp_kel::ValidatedChain> {
+    let scp_kel::EntryVerdict::Valid { chains } =
+        scp_kel::validate_entry(&log.identifier, &[log.units()[0].as_slice()]).verdict
+    else {
+        return Err("the inception does not validate".into());
+    };
+    Ok(chains.single().ok_or("one chain")?.clone())
+}
+
+/// Stores `units` and `marker` as `identifier`'s retained log.
+async fn store_log<T: EncryptedStorage>(
+    net: &NodeNetwork<T, Source>,
+    identifier: &Identifier,
+    marker: &HeldHeadMarker,
+    units: &[Vec<u8>],
+) -> TestResult {
+    net.storage
+        .store(&log_key(identifier), &encode_log(marker, units)?)
+        .await?;
+    Ok(())
+}
+
+async fn self_log<T: EncryptedStorage>(
+    net: &NodeNetwork<T, Source>,
+    identifier: &Identifier,
+) -> TestResult<SelfLog> {
+    Ok(net
+        .retained_log(identifier)
+        .await?
+        .ok_or("no retained log")?)
+}
+
+/// R10's extending arm: a pass that adopts a root-signed `KeyState` the
+/// controller did not author alerts on it, though its relation is
+/// `Extending(Adopted)`; the next entry, which serves the adopted chain,
+/// is `Identical` and not alerted.
+///
+/// Mutant: set `alerted` false under `Extending(Adopted)`.
+#[tokio::test]
+async fn observe_alerts_on_adopted_foreign_key_state() -> TestResult {
+    let source = Source::default();
+    let log = subject()?;
+    let foreign = log.clone().rotate(0x55)?;
+    for url in LISTED {
+        serve_log(&source, url, &foreign, 0)?;
+    }
+    let net = listed_network(&source, store()).await?;
+    let pass = net
+        .observe(&log.identifier, &[log.units()[0].clone()])
+        .await?;
+    assert_eq!(pass.entries.len(), 3);
+    assert_eq!(pass.entries[0].entry, LISTED_A);
+    let EntryReach::Answered(first) = &pass.entries[0].reach else {
+        return Err("the first entry was not read to exhaustion".into());
+    };
+    assert_eq!(
+        first,
+        &vec![ChainObservation {
+            head: Some(foreign.head),
+            relation: ChainRelation::Extending(ExtendingAct::Adopted),
+            republished: None,
+            alerted: true,
+        }]
+    );
+    let EntryReach::Answered(second) = &pass.entries[1].reach else {
+        return Err("the second entry was not read to exhaustion".into());
+    };
+    assert_eq!(second[0].relation, ChainRelation::Identical);
+    assert!(!second[0].alerted);
+    assert_eq!(
+        self_log(&net, &log.identifier).await?.units,
+        foreign.units().to_vec()
+    );
+    Ok(())
+}
+
+/// R10's marker clause: a stored `RevealOnly` marker keeps its mode across
+/// a pass that adopts nothing and across a pass that adopts, which moves
+/// it to the adopted head; `observe` is no resolution.
+///
+/// Mutant: write the marker under `MarkerMode::Any` on adoption.
+#[tokio::test]
+async fn observe_keeps_reveal_only_marker() -> TestResult {
+    let source = Source::default();
+    let log = subject()?;
+    for url in LISTED {
+        serve_log(&source, url, &log, 0)?;
+    }
+    let net = listed_network(&source, store()).await?;
+    let marker = HeldHeadMarker::adopt(&inception_chain(&log)?, MarkerMode::RevealOnly);
+    store_log(&net, &log.identifier, &marker, &log.units()[..1]).await?;
+    net.observe(&log.identifier, &log.units()[..1]).await?;
+    let kept = self_log(&net, &log.identifier).await?;
+    assert_eq!(kept.marker, marker);
+
+    let rotated = log.clone().rotate(0x56)?;
+    source.clear();
+    for url in LISTED {
+        serve_log(&source, url, &rotated, 0)?;
+    }
+    net.observe(&log.identifier, &kept.units).await?;
+    let moved = self_log(&net, &log.identifier).await?;
+    assert_eq!(moved.units, rotated.units().to_vec());
+    assert_eq!(moved.marker.event_digest(), rotated.head);
+    assert_eq!(moved.marker.sequence(), 1);
+    assert_eq!(moved.marker.mode(), MarkerMode::RevealOnly);
+    Ok(())
+}
+
+/// The stored log is the source of truth: a pass handed a stale log, the
+/// inception alone, while the nodes lag at the inception too, leaves the
+/// stored chain and its marker as they were, so the marker names a head
+/// the stored log holds.
+///
+/// Mutant: read the caller's units alone.
+#[tokio::test]
+async fn observe_stale_retained_log_keeps_stored_chain() -> TestResult {
+    let source = Source::default();
+    let log = subject()?;
+    let rotated = log.clone().rotate(0x57)?;
+    for url in LISTED {
+        serve_log(&source, url, &log, 0)?;
+    }
+    let net = listed_network(&source, store()).await?;
+    net.observe(&log.identifier, rotated.units()).await?;
+    let stored = self_log(&net, &log.identifier).await?;
+    assert_eq!(stored.units, rotated.units().to_vec());
+    net.observe(&log.identifier, &log.units()[..1]).await?;
+    let after = self_log(&net, &log.identifier).await?;
+    assert_eq!(after.units, rotated.units().to_vec());
+    assert_eq!(after.marker, stored.marker);
+    assert_eq!(after.marker.event_digest(), rotated.head);
+    Ok(())
+}
+
+/// Two passes at once, one handed the inception alone and one the longer
+/// chain, leave the longer chain stored whichever writes last, with the
+/// marker at its head.
+///
+/// Mutant: drop the record lock between the read of the stored log and
+/// its write, or read the caller's units alone.
+#[tokio::test]
+async fn observe_concurrent_passes_keep_longest_log() -> TestResult {
+    let source = Source::default();
+    let log = subject()?;
+    let rotated = log.clone().rotate(0x58)?;
+    for url in LISTED {
+        serve_log(&source, url, &log, 0)?;
+    }
+    let net = listed_network(&source, store()).await?;
+    let (with_chain, with_inception) = tokio::join!(
+        net.observe(&log.identifier, rotated.units()),
+        net.observe(&log.identifier, &log.units()[..1]),
+    );
+    with_chain?;
+    with_inception?;
+    let after = self_log(&net, &log.identifier).await?;
+    assert_eq!(after.units, rotated.units().to_vec());
+    assert_eq!(after.marker.event_digest(), rotated.head);
+    Ok(())
+}
+
+// --- the service-record read ----------------------------------------------
+
+/// A signed service record of `log` naming `nodes` as its `SCPNode`
+/// entries, signed by `log`'s `#active` key `active`.
+fn service_frame(log: &Identity, active: u8, nodes: &[&str]) -> TestResult<Vec<u8>> {
+    use scp_protocol::node::{
+        SCP_NODE_TYPE, ServiceEntry, ServiceRecord, encode_service_record,
+        encode_service_record_frame,
+    };
+    let record = ServiceRecord {
+        identifier: log.identifier,
+        sequence: 1,
+        entries: nodes
+            .iter()
+            .enumerate()
+            .map(|(at, url)| ServiceEntry {
+                id: format!("#node-{at}"),
+                entry_type: SCP_NODE_TYPE.to_owned(),
+                service_endpoint: (*url).to_owned(),
+            })
+            .collect(),
+    };
+    let encoded = encode_service_record(&record)?;
+    let signature = sign_prehash_rfc6979(&key(active), &encoded.signing_digest())?;
+    Ok(
+        encode_service_record_frame(encoded, &signature, &log.retained()?)?
+            .frame()
+            .to_vec(),
+    )
+}
+
+fn service_routing(log: &Identity) -> [u8; 32] {
+    routing_id(RoutingKind::ServiceRecord, &log.identifier)
+}
+
+/// §3.10.13: where the fallback set lags, so the first resolution reads
+/// no key event and returns no key state, the read settles under the held
+/// basis, adopts the record naming the identity's own node, and `resolve`
+/// reaches that node and adopts the rotation only it serves.
+///
+/// Mutant: return `Inconclusive` wherever the first resolution carries no
+/// key state.
+#[tokio::test]
+async fn resolve_reaches_own_nodes_under_held_basis() -> TestResult {
+    let source = Source::default();
+    let log = subject()?;
+    let (net, _) = resolved_once(&source, &log).await?;
+    let rotated = log.clone().rotate(0x59)?;
+    source.clear();
+    let record = service_frame(&log, 0x41, &[OTHER])?;
+    for url in LISTED {
+        source.serve(url, service_routing(&log), record.clone());
+    }
+    serve_log(&source, OTHER, &rotated, 0)?;
+    let outcome = net.resolve(&log.identifier).await?;
+    assert!(
+        outcome
+            .sources
+            .nodes_reached
+            .contains(&NodeUrl::new(OTHER)?)
+    );
+    assert_eq!(
+        outcome.verdict,
+        ResolutionVerdict::Adopted {
+            head: rotated.head,
+            baseline_decreased: false
+        }
+    );
+    Ok(())
+}
+
+/// §3.10.13: a reader holding no basis whose first resolution returns no
+/// key state reads no record: `Inconclusive` with `exhausted` 0, `reached`
+/// the listed URLs that answered, and no `scp:svc:` QUERY sent.
+///
+/// Mutant: query the record's address before checking for a key state.
+#[tokio::test]
+async fn read_without_key_state_or_basis_is_inconclusive() -> TestResult {
+    let source = Source::default();
+    let log = subject()?;
+    let record = service_frame(&log, 0x41, &[LISTED_A])?;
+    for url in LISTED {
+        serve_log(&source, url, &log, 0)?;
+        source.serve(url, service_routing(&log), record.clone());
+    }
+    source.silence(LISTED_C);
+    let net = listed_network(&source, store()).await?;
+    assert_eq!(
+        net.read_service_record(&log.identifier).await?,
+        ServiceRecordVerdict::Inconclusive {
+            exhausted: 0,
+            reached: 2
+        }
+    );
+    assert_eq!(source.queries_at(service_routing(&log)), 0);
+    Ok(())
+}
+
+/// Serves `log` and a record naming [`LISTED_A`] at every listed node, and
+/// returns a network that read and adopted that record.
+async fn with_record(source: &Source, log: &Identity) -> TestResult<NodeNetwork<Store, Source>> {
+    let record = service_frame(log, 0x41, &[LISTED_A])?;
+    for url in LISTED {
+        serve_log(source, url, log, 0)?;
+        source.serve(url, service_routing(log), record.clone());
+    }
+    let net = listed_network(source, store()).await?;
+    let ServiceRecordVerdict::Adopted { record } = net.read_service_record(&log.identifier).await?
+    else {
+        return Err("the record was not adopted".into());
+    };
+    assert_eq!(record.node_urls(), vec![NodeUrl::new(LISTED_A)?]);
+    Ok(net)
+}
+
+/// §3.10.13's contested paragraph: under a held `Contested` verdict the
+/// read sends no QUERY and returns the held record, which qualifies under
+/// the shared prefix.
+///
+/// Mutant: resolve before settling the contested arm.
+#[tokio::test]
+async fn contested_read_sends_no_query_and_returns_held_record() -> TestResult {
+    let source = Source::default();
+    let log = subject()?;
+    let net = with_record(&source, &log).await?;
+    let (a, b) = tied(&log)?;
+    for url in LISTED {
+        serve_log(&source, url, &a, 1)?;
+        serve_log(&source, url, &b, 1)?;
+    }
+    let contested = net.resolve(&log.identifier).await?;
+    assert!(
+        matches!(contested.verdict, ResolutionVerdict::Contested { .. }),
+        "{:?}",
+        contested.verdict
+    );
+    let key_events = routing_id(RoutingKind::KeyEvents, &log.identifier);
+    let before = (
+        source.queries_at(key_events),
+        source.queries_at(service_routing(&log)),
+    );
+    let ServiceRecordVerdict::Adopted { record } = net.read_service_record(&log.identifier).await?
+    else {
+        return Err("the held record does not qualify".into());
+    };
+    assert_eq!(record.node_urls(), vec![NodeUrl::new(LISTED_A)?]);
+    assert_eq!(
+        (
+            source.queries_at(key_events),
+            source.queries_at(service_routing(&log)),
+        ),
+        before
+    );
+    Ok(())
+}
+
+/// The contested arm is decided under the lock it reads: where no
+/// `Contested` verdict is held, it returns nothing, never `PersistFailed`,
+/// so the caller takes the resolved path.
+///
+/// Mutant: refuse a held set that records no contest.
+#[tokio::test]
+async fn contested_arm_falls_through_without_a_contest() -> TestResult {
+    let source = Source::default();
+    let log = subject()?;
+    let net = with_record(&source, &log).await?;
+    assert_eq!(net.read_contested(&log.identifier).await?, None);
+    Ok(())
+}
+
+/// Makes the held service-record copy of `identifier` `age` old.
+async fn age_mark<T: EncryptedStorage>(
+    net: &NodeNetwork<T, Source>,
+    identifier: &Identifier,
+    age: Duration,
+) -> TestResult {
+    let mut record = record_of(net, identifier).await?;
+    let held = record.mark.take().ok_or("no mark held")?;
+    let mark = ServiceRecordMark::restore(
+        held.mark.frame(),
+        *held.mark.designated_key(),
+        at(SystemTime::now(), age, true)?,
+        *held.mark.anchor_head(),
+        held.mark.anchor_sequence(),
+    )?;
+    record.mark = Some(HeldMark {
+        mark,
+        nodes: held.nodes,
+    });
+    verifier_store::store(&net.storage, identifier, &record).await?;
+    Ok(())
+}
+
+/// §3.10.4 step 2 and §9.10.7 item 3: `resolve` routes on the held copy
+/// without a read while the copy is younger than its tier's bound, a
+/// minute below it, and reads the record again a second past it, for each
+/// tier.
+///
+/// Mutant: compare the copy's age with the active bound whatever the tier.
+#[tokio::test]
+async fn held_copy_routes_within_tier_bound_and_reads_past_it() -> TestResult {
+    for (tier, bound) in [(ContactTier::Active, DAY), (ContactTier::Inactive, DAY * 7)] {
+        let source = Source::default();
+        let log = subject()?;
+        let net = with_record(&source, &log).await?;
+        net.set_contact_tier(&log.identifier, tier).await?;
+        let reads = || source.queries_at(service_routing(&log));
+
+        age_mark(
+            &net,
+            &log.identifier,
+            bound
+                .checked_sub(Duration::from_secs(60))
+                .ok_or("a bound under a minute")?,
+        )
+        .await?;
+        let before = reads();
+        net.resolve(&log.identifier).await?;
+        assert_eq!(reads(), before, "{tier:?}: read within the bound");
+
+        age_mark(&net, &log.identifier, bound + SECOND).await?;
+        net.resolve(&log.identifier).await?;
+        assert!(reads() > before, "{tier:?}: no read past the bound");
+    }
+    Ok(())
+}
+
+// --- the walk deadline ------------------------------------------------------
+
+/// R9's walk deadline, on a paused clock: a listed node answering each
+/// two-blob page 29 s after it is asked, inside the page deadline, still
+/// serving at `SOURCE_WALK_DEADLINE_SECS`, ends unexhausted there, and the
+/// resolution settles once the deadline passes.
+///
+/// Mutant: drive each walk until it ends, with no walk deadline.
+#[tokio::test(start_paused = true)]
+async fn resolve_walk_deadline_ends_slow_source_unexhausted() -> TestResult {
+    let walk_deadline = Duration::from_secs(scp_kel::constants::SOURCE_WALK_DEADLINE_SECS);
+    let source = Source::default();
+    let log = subject()?;
+    serve_log(&source, LISTED_A, &log, 0)?;
+    serve_log(&source, LISTED_B, &log, 0)?;
+    for _ in 0..20 {
+        serve_log(&source, LISTED_C, &log, 0)?;
+    }
+    let net = listed_network(&source, store()).await?;
+    source.delay(LISTED_C, Duration::from_secs(29));
+    let started = tokio::time::Instant::now();
+    let outcome = net.resolve(&log.identifier).await?;
+    let elapsed = started.elapsed();
+    let slow = NodeUrl::new(LISTED_C)?;
+    assert_eq!(outcome.sources.unexhausted, vec![slow.clone()]);
+    assert!(!outcome.sources.exhausted.contains(&slow));
+    assert!(outcome.sources.nodes_reached.contains(&slow));
+    assert!(elapsed >= walk_deadline, "{elapsed:?}");
+    assert!(
+        elapsed < walk_deadline + Duration::from_secs(29),
+        "{elapsed:?}"
+    );
+    Ok(())
+}
+
+// --- the cached return and the restart --------------------------------------
+
+/// The cached return substitutes no provenance: a record that holds a set
+/// and no provenance, which only a damaged record does, gives no cached
+/// outcome.
+///
+/// Mutant: default the provenance to `SingleNode`.
+#[tokio::test]
+async fn cached_return_without_provenance_returns_nothing() -> TestResult {
+    let source = Source::default();
+    let log = subject()?;
+    let (net, cached_at) = resolved_once(&source, &log).await?;
+    let mut record = record_of(&net, &log.identifier).await?;
+    let held = record
+        .held
+        .as_ref()
+        .ok_or("no held set")?
+        .restore(&log.identifier)?;
+    let now = at(cached_at, SECOND, false)?;
+    assert!(cached_return(&record, Some(&held), now).is_some());
+    record.provenance = None;
+    assert!(cached_return(&record, Some(&held), now).is_none());
+    Ok(())
+}
+
+/// Criterion 19: a resolution retains two suffixes tied at sequence 2 and
+/// persists the contest; a later rollover at sequence 1, which forks below
+/// the suffixes' fork, is adopted with both suffixes kept; a restart
+/// restores the adoption, the suffixes in the order the resolver first
+/// observed each, and the baseline from the held units.
+///
+/// Mutant: restore the suffixes sorted by head.
+#[tokio::test]
+async fn resolve_restart_after_fork_below_retained_suffixes() -> TestResult {
+    let source = Source::default();
+    let inception = subject()?;
+    let base = inception.clone().rotate(0x43)?;
+    let (a, b) = tied(&base)?;
+    for url in LISTED {
+        serve_log(&source, url, &base, 0)?;
+        serve_log(&source, url, &a, 2)?;
+        serve_log(&source, url, &b, 2)?;
+    }
+    let store = store();
+    let net = listed_network(&source, Arc::clone(&store)).await?;
+    let first = net.resolve(&base.identifier).await?;
+    let ResolutionVerdict::Contested {
+        shared_prefix_head, ..
+    } = &first.verdict
+    else {
+        return Err(format!("not contested: {:?}", first.verdict).into());
+    };
+    assert_eq!(*shared_prefix_head, base.head);
+    let (_, contested) = held_set(&net, &base.identifier).await?;
+    let observed: Vec<[u8; 32]> = contested
+        .persisted()
+        .suffixes
+        .iter()
+        .map(|suffix| suffix.head)
+        .collect();
+    let mut heads = vec![a.head, b.head];
+    heads.sort_unstable();
+    let mut sorted = observed.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, heads);
+
+    let rolled = inception.clone().rollover(0x53)?;
+    for url in LISTED {
+        serve_log(&source, url, &rolled, 1)?;
+    }
+    let adopted = net.resolve(&base.identifier).await?;
+    assert_eq!(
+        adopted.verdict,
+        ResolutionVerdict::Adopted {
+            head: rolled.head,
+            baseline_decreased: false
+        }
+    );
+    assert!(adopted.unadopted_heads.contains(&a.head));
+    assert!(adopted.unadopted_heads.contains(&b.head));
+    drop(net);
+    let again = restarted(&source, store).await?;
+    let (verdict, held) = held_set(&again, &base.identifier).await?;
+    assert_eq!(verdict, adopted.verdict);
+    assert_eq!(held.basis().chain().head_digest(), rolled.head);
+    let kept: Vec<[u8; 32]> = held
+        .persisted()
+        .suffixes
+        .iter()
+        .map(|suffix| suffix.head)
+        .collect();
+    assert_eq!(kept, observed);
+    assert_eq!(
+        held.persisted().units.first().map(|unit| unit.to_vec()),
+        inception.units().first().cloned()
+    );
     Ok(())
 }

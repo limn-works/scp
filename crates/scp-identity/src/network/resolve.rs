@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use futures::future::join_all;
 use scp_did::{Identifier, NodeUrl};
-use scp_kel::constants::RESOLUTION_SOURCE_DEADLINE_SECS;
+use scp_kel::constants::{RESOLUTION_SOURCE_DEADLINE_SECS, SOURCE_WALK_DEADLINE_SECS};
 use scp_kel::{AdoptedBasis, ResolutionVerdict, ResolvedState, RetentionSet, classify_cached};
 use scp_platform::EncryptedStorage;
 use scp_protocol::node::{
@@ -39,46 +39,61 @@ pub struct IdentityForkObserved {
     pub branch_head: [u8; 32],
 }
 
-/// The last verdict that moved the set the verifier holds for an
-/// identifier, and that set, rebuilt from the raw units it persisted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HeldResolution {
-    /// The last `Confirmed`, `Adopted` or `Contested` verdict.
-    pub verdict: ResolutionVerdict,
-    /// The retention set, its basis and every retained suffix.
-    pub retention: RetentionSet,
-}
-
 /// How long a QUERY page may go unanswered before the walk of its source
 /// ends as failed (`09-security-model.md` §9.18.17).
 const SOURCE_DEADLINE: Duration = Duration::from_secs(RESOLUTION_SOURCE_DEADLINE_SECS);
 
+/// How long one source's walk may run from its first QUERY before it ends
+/// unexhausted (`09-security-model.md` §9.7.4.2 R9, §9.18.17).
+const WALK_DEADLINE: Duration = Duration::from_secs(SOURCE_WALK_DEADLINE_SECS);
+
 /// Drives every walk at once through `client`, each page by page until its
-/// walk ends, and ends a walk whose page goes unanswered past
-/// [`SOURCE_DEADLINE`] (§3.10.4 step 4): the core's `finish` reads a walk
-/// left before its end as failed. Returns once every walk has ended.
+/// walk ends (§3.10.4 step 4). A walk whose page goes unanswered past
+/// [`SOURCE_DEADLINE`] is left before its end, which the core's `finish`
+/// reads as failed; a walk still running at [`WALK_DEADLINE`] after its
+/// first query ends unexhausted, as at R9's fetch bound. Returns once every
+/// walk has ended, so no source holds the caller past the walk deadline.
 pub(super) async fn drive<C>(client: &C, walks: Vec<&mut PageWalk<C::Error>>)
 where
     C: NodeListSource + Sync,
     C::Error: Send,
 {
     join_all(walks.into_iter().map(|walk| async move {
-        while let Some(query) = walk.next_query() {
-            let url = walk.url().clone();
-            if let Ok(page) =
-                tokio::time::timeout(SOURCE_DEADLINE, client.query_page(&url, query)).await
-            {
-                walk.feed(page);
-            } else {
-                tracing::warn!(
-                    url = url.as_str(),
-                    "a node left a QUERY page unanswered past the source deadline"
-                );
-                break;
-            }
+        if tokio::time::timeout(WALK_DEADLINE, walk_pages(client, &mut *walk))
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                url = walk.url().as_str(),
+                "a node's walk ran past the walk deadline; reading it as unexhausted"
+            );
+            walk.stop_at_walk_deadline();
         }
     }))
     .await;
+}
+
+/// One walk's pages, until the walk ends or a page goes unanswered past
+/// [`SOURCE_DEADLINE`].
+async fn walk_pages<C>(client: &C, walk: &mut PageWalk<C::Error>)
+where
+    C: NodeListSource + Sync,
+    C::Error: Send,
+{
+    while let Some(query) = walk.next_query() {
+        let url = walk.url().clone();
+        if let Ok(page) =
+            tokio::time::timeout(SOURCE_DEADLINE, client.query_page(&url, query)).await
+        {
+            walk.feed(page);
+        } else {
+            tracing::warn!(
+                url = url.as_str(),
+                "a node left a QUERY page unanswered past the source deadline"
+            );
+            return;
+        }
+    }
 }
 
 /// The fallback set over the URLs `own` names (`09-security-model.md`
@@ -319,32 +334,6 @@ where
         }
         Ok(taken)
     }
-
-    /// The last verdict that moved the set this verifier holds for
-    /// `identifier`, with that set rebuilt from its persisted units, or
-    /// `None` where it holds none.
-    ///
-    /// # Errors
-    ///
-    /// [`IdentityError::PersistFailed`] where the record cannot be read or
-    /// rebuilt.
-    pub async fn held_resolution(
-        &self,
-        identifier: &Identifier,
-    ) -> Result<Option<HeldResolution>, IdentityError> {
-        let Some(record) = verifier_store::load(&self.storage, identifier).await? else {
-            return Ok(None);
-        };
-        record
-            .held
-            .map(|held| {
-                Ok(HeldResolution {
-                    retention: held.restore(identifier)?,
-                    verdict: held.verdict,
-                })
-            })
-            .transpose()
-    }
 }
 
 /// The cached key state at `now` where its age is below `bound` and the
@@ -371,13 +360,19 @@ fn cached_state(
 /// §3.10.4's return where every node fails: `Confirmed` with the cached key
 /// state, under seven days old whatever the tier, no node reached, the head
 /// provenance the earlier resolution recorded, and the branch heads the set
-/// retains. `None` where no such cache exists.
+/// retains. `None` where no such cache exists, and where the record holds a
+/// set and no provenance, which only a damaged record does: the return
+/// substitutes no provenance (`17-persistence-and-storage.md` §17.3).
 pub(super) fn cached_return(
     record: &VerifierRecord,
     held: Option<&RetentionSet>,
     now: SystemTime,
 ) -> Option<ResolutionOutcome> {
     let state = cached_state(record, held, now, CACHED_RETURN_BOUND)?;
+    let Some(head_provenance) = record.provenance else {
+        tracing::error!("a verifier record holds a set and no provenance; no cached return");
+        return None;
+    };
     let basis = state.head_digest();
     let mut unadopted_heads: Vec<[u8; 32]> = held?
         .suffixes()
@@ -394,9 +389,7 @@ pub(super) fn cached_return(
             nodes_reached: Vec::new(),
             exhausted: Vec::new(),
             unexhausted: Vec::new(),
-            head_provenance: record
-                .provenance
-                .unwrap_or(scp_protocol::node::HeadProvenance::SingleNode),
+            head_provenance,
         },
         residue: 0,
         unadopted_heads,

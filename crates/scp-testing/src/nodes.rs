@@ -43,6 +43,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -197,6 +198,15 @@ pub enum NodePolicy {
     RejectPublish {
         /// The ADR-004 error code each PUBLISH gets.
         code: u16,
+    },
+    /// Forwards the first `pages` QUERYs the node receives, counted across
+    /// every connection and routing id, and never answers a later one, so a
+    /// page walk reads its first pages and then stalls: a source that
+    /// answered and was not read to exhaustion (`09-security-model.md`
+    /// §9.7.4.2 R11).
+    StallQueriesAfter {
+        /// How many QUERYs the node answers.
+        pages: NonZeroU32,
     },
     /// Never answers the messages `messages` names and keeps the connection
     /// open.
@@ -377,6 +387,8 @@ impl From<tokio_tungstenite::tungstenite::Error> for AdversarialNodeError {
 pub struct AdversarialNode {
     url: NodeUrl,
     storage: Arc<BlobStorageBackend>,
+    /// Every PUBLISH the proxy received from a client.
+    publishes: Arc<AtomicU64>,
     node: ShutdownHandle,
     proxy: Option<JoinHandle<()>>,
     stop: CancellationToken,
@@ -466,6 +478,7 @@ impl AdversarialNode {
         let fault = Arc::new(Mutex::new(None));
         let stop = CancellationToken::new();
         let cut_links = CancellationToken::new();
+        let publishes = Arc::new(AtomicU64::new(0));
         let shared = Arc::new(Shared {
             node: node_addr,
             policy,
@@ -473,6 +486,8 @@ impl AdversarialNode {
             live,
             cursors: Mutex::new(HashMap::new()),
             cut_links: cut_links.clone(),
+            publishes: Arc::clone(&publishes),
+            queries: AtomicU32::new(0),
         });
         let proxy = tokio::spawn(accept_loop(
             proxy_listener,
@@ -483,6 +498,7 @@ impl AdversarialNode {
         Ok(Self {
             url,
             storage,
+            publishes,
             node,
             proxy: Some(proxy),
             stop,
@@ -495,6 +511,14 @@ impl AdversarialNode {
     #[must_use]
     pub fn url(&self) -> NodeUrl {
         self.url.clone()
+    }
+
+    /// How many PUBLISH messages the proxy received from clients since the
+    /// node started, whatever the node or the policy then did with each:
+    /// a refused or discarded PUBLISH counts.
+    #[must_use]
+    pub fn publishes_received(&self) -> u64 {
+        self.publishes.load(Ordering::SeqCst)
     }
 
     /// Every blob the store holds at `routing_id`, in ascending
@@ -630,6 +654,11 @@ struct Shared {
     /// [`AdversarialNodeError::UnservedCursor`].
     cursors: Mutex<HashMap<CursorKey, Position>>,
     cut_links: CancellationToken,
+    /// Every PUBLISH a client sent, counted before any policy reads it.
+    publishes: Arc<AtomicU64>,
+    /// Every QUERY a client sent, across connections, for
+    /// [`NodePolicy::StallQueriesAfter`].
+    queries: AtomicU32,
 }
 
 type Position = (u64, [u8; 32]);
@@ -901,6 +930,14 @@ struct Link<'a> {
 impl Link<'_> {
     /// Handles one client message; `false` once the client is gone.
     async fn client_message(mut self, message: Message) -> Result<bool, AdversarialNodeError> {
+        if let Message::Binary(bytes) = &message
+            && matches!(
+                ClientMessage::from_bytes(bytes),
+                Ok(ClientMessage::Publish { .. })
+            )
+        {
+            self.shared.publishes.fetch_add(1, Ordering::SeqCst);
+        }
         match &self.shared.policy {
             NodePolicy::Silence {
                 messages: Silenced::Everything,
@@ -950,6 +987,12 @@ impl Link<'_> {
                 },
                 ClientMessage::Query { .. },
             ) => Ok(true),
+            (NodePolicy::StallQueriesAfter { pages }, ClientMessage::Query { .. }) => {
+                if self.shared.queries.fetch_add(1, Ordering::SeqCst) < pages.get() {
+                    self.to_node.send(Message::Binary(bytes)).await?;
+                }
+                Ok(true)
+            }
             (
                 policy,
                 ClientMessage::Query {

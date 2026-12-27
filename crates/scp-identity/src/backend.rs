@@ -118,13 +118,16 @@ pub trait IdentityBackend: sealed::Sealed + Send + Sync {
     /// what each served against `retained`, the controller's own retained
     /// log as raw units, under `09-security-model.md` §9.7.4.2 R10.
     /// Publishes nothing: the caller publishes what R10's arms name. The
-    /// log the pass adopts, with its held-head marker, is persisted as raw
-    /// units before the observation returns.
+    /// stored retained log is the source of truth: the pass merges
+    /// `retained` into it, so a stale `retained` never shortens it, and
+    /// persists the log it adopts, with its held-head marker in the mode it
+    /// was stored in, as raw units before the observation returns
+    /// (`17-persistence-and-storage.md` §17.3).
     ///
     /// # Errors
     ///
-    /// [`IdentityError::IllegalKeyEvent`] where `retained` holds no valid
-    /// inception of `identifier`, and [`IdentityError::PersistFailed`]
+    /// [`IdentityError::IllegalKeyEvent`] where the stored log and
+    /// `retained` hold no valid inception of `identifier`, and [`IdentityError::PersistFailed`]
     /// where a record cannot be read or written.
     fn observe(
         &self,

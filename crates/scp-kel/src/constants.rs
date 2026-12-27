@@ -69,8 +69,19 @@ pub const FIRST_CONTACT_FLOOR: u32 = 3;
 /// (§9.18.17; `03-identity.md` §3.10.4 step 4).
 ///
 /// A source that leaves a page unanswered past it counts as failed for that
-/// resolution. R9's fetch bound, not this constant, bounds the walk.
+/// resolution. R9's fetch bound and [`SOURCE_WALK_DEADLINE_SECS`], not this
+/// constant, bound the walk.
 pub const RESOLUTION_SOURCE_DEADLINE_SECS: u64 = 30;
+
+/// The time a resolver gives one source's page walk from its first QUERY,
+/// four page deadlines (§9.7.4.2 R9, §9.18.17).
+///
+/// A walk past it ends unexhausted, as one stopped at R9's fetch bound, so
+/// a source answering each page with one small blob just inside
+/// [`RESOLUTION_SOURCE_DEADLINE_SECS`] holds no resolution past it.
+pub const SOURCE_WALK_DEADLINE_SECS: u64 = 120;
+
+const _: () = assert!(SOURCE_WALK_DEADLINE_SECS == 4 * RESOLUTION_SOURCE_DEADLINE_SECS);
 
 /// The fewest bytes an assertion's `authenticatorData` may carry: the
 /// 32-byte `rpIdHash`, the flags byte at byte 32, and the 4-byte counter
