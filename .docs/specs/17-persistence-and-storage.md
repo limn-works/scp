@@ -1020,6 +1020,7 @@ impl StorageProvider<CURRENT_VERSION> for InMemoryMlsStorage {
 
 - **Sender keys and sender key store** — per-member symmetric keys for the sender key layer (ADR-001, §23)
 - **MLS signer** (`SignatureKeyPair`) — P-256 signing credential used by OpenMLS under RFC 9420 ciphersuite 2
+- **Pending leaf signers** — the `SignatureKeyPair` of each replacement leaf this member minted that a pending own Commit or a pending own Update proposal carries (`09-security-model.md` §9.7.1 check 4a). The group holds them until a merge; after every merge its signer is the held key pair whose public key is the merged own leaf's `signature_key`, and it zeroizes every other
 - **Member wrapping keys** — per-member DHKEM(P-256) wrapping public keys (65-byte uncompressed SEC1), read from each member's `scp_wrapping_key` (0xFF01) leaf extension (`09-security-model.md` §9.16.1)
 - **Sender key epoch** — monotonic counter tracking sender key rotation
 
