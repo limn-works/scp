@@ -147,6 +147,7 @@ fn trailing_byte_rejected_each_record_type() -> TestResult {
         ContextRecord::Start(list(ascending(2))?),
         ContextRecord::HostChange(assignment(4)),
         ContextRecord::Move(list(ascending(2))?),
+        ContextRecord::Phase(phase_body(PhasePayload::Commit)),
     ];
     for record in records {
         let mut item = record.encode()?.into_vec();
@@ -304,4 +305,269 @@ fn context_record_item_over_max_item_bytes_rejected() {
         ItemBytes::new(&zeros).err(),
         Some(ItemTooLong(MAX_ITEM_BYTES + 1))
     );
+}
+
+/// A phase body of fixed fields around `payload`.
+fn phase_body(payload: PhasePayload) -> PhaseBody {
+    PhaseBody {
+        saga_id: [0x5a; 32],
+        to_genesis_hash: [0x70; 32],
+        from_position: 41,
+        from_entry_digest: [0xe4; 32],
+        previous_phase_digest: [0x9d; 32],
+        payload,
+    }
+}
+
+/// One payload of each phase: a 3-byte envelope, nothing, nothing, a
+/// 5-byte receipt and reason 0x0102.
+fn each_phase() -> [PhasePayload; 5] {
+    [
+        PhasePayload::Prepare {
+            envelope: vec![0xe1, 0xe2, 0xe3],
+        },
+        PhasePayload::Prepared,
+        PhasePayload::Commit,
+        PhasePayload::Committed {
+            receipt: vec![0xc1, 0xc2, 0xc3, 0xc4, 0xc5],
+        },
+        PhasePayload::Abort { reason: 0x0102 },
+    ]
+}
+
+/// `0x05 ‖ phase_body` with `phase` and `payload` written as given, whether
+/// or not they agree.
+fn phase_item(phase: u8, payload: &[u8]) -> TestResult<Vec<u8>> {
+    let mut out = vec![0x05];
+    out.extend_from_slice(&[0x5a; 32]);
+    out.push(phase);
+    out.extend_from_slice(&[0x70; 32]);
+    out.extend_from_slice(&41u64.to_be_bytes());
+    out.extend_from_slice(&[0xe4; 32]);
+    out.extend_from_slice(&[0x9d; 32]);
+    out.extend_from_slice(&u32::try_from(payload.len())?.to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Each phase byte's record is `0x05 ‖ phase_body` and reads back as
+/// itself; an Abort carries its reason as `BE16`.
+///
+/// Mutant (run, then restored): an Abort writes its reason as `BE32`.
+#[test]
+fn phase_record_round_trips_each_phase() -> TestResult {
+    for (payload, (phase, bytes)) in each_phase().into_iter().zip([
+        (0x01, vec![0xe1, 0xe2, 0xe3]),
+        (0x02, Vec::new()),
+        (0x03, Vec::new()),
+        (0x04, vec![0xc1, 0xc2, 0xc3, 0xc4, 0xc5]),
+        (0x05, vec![0x01, 0x02]),
+    ]) {
+        assert_eq!(payload.phase().byte(), phase);
+        let record = ContextRecord::Phase(phase_body(payload));
+        let item = record.encode()?;
+        assert_eq!(
+            item.as_slice(),
+            phase_item(phase, &bytes)?,
+            "phase {phase:#04x}"
+        );
+        assert_eq!(item.as_slice().len(), 1 + PHASE_HEADER_LEN + bytes.len());
+        assert_eq!(record.record_type(), RecordType::Phase);
+        assert_eq!(
+            ContextRecord::decode(item.as_item())?,
+            record,
+            "phase {phase:#04x}"
+        );
+    }
+    Ok(())
+}
+
+/// `phase_digest` is its §5.16.3 definition for each phase: the payload
+/// enters as `SHA-256(payload)`, and `from_genesis_hash`, which the body
+/// does not carry, enters after `BE8(phase)`.
+#[test]
+fn phase_digest_is_its_definition() {
+    let from_genesis_hash = [0x36; 32];
+    for payload in each_phase() {
+        let body = phase_body(payload);
+        let mut preimage = SAGA_PHASE_TAG.to_vec();
+        preimage.extend_from_slice(&body.saga_id);
+        preimage.push(body.payload.phase().byte());
+        preimage.extend_from_slice(&from_genesis_hash);
+        preimage.extend_from_slice(&body.to_genesis_hash);
+        preimage.extend_from_slice(&body.from_position.to_be_bytes());
+        preimage.extend_from_slice(&body.from_entry_digest);
+        preimage.extend_from_slice(&body.previous_phase_digest);
+        preimage.extend_from_slice(&Sha256::digest(body.payload.bytes()));
+        let expected: [u8; 32] = Sha256::digest(&preimage).into();
+        assert_eq!(body.phase_digest(&from_genesis_hash), expected);
+        assert_ne!(body.phase_digest(&[0x37; 32]), expected);
+    }
+}
+
+/// A `phase` that names no saga phase is refused.
+///
+/// Mutant (run, then restored): an unknown phase decodes as Abort.
+#[test]
+fn phase_rejected() -> TestResult {
+    for phase in [0x00, 0x06] {
+        assert_eq!(
+            decode(&phase_item(phase, &[0x01, 0x02])?),
+            Err(ContextRecordError::UnknownPhase(phase)),
+            "phase {phase:#04x}"
+        );
+    }
+    Ok(())
+}
+
+/// Table 3.1, Prepared: an empty payload is accepted, one byte refused.
+/// The writer cannot express the refusal: `PhasePayload::Prepared` holds no
+/// bytes.
+#[test]
+fn prepared_with_payload_rejected() -> TestResult {
+    let empty = phase_item(0x02, &[])?;
+    assert_eq!(decode(&empty)?.encode()?.as_slice(), empty);
+    assert_eq!(
+        decode(&phase_item(0x02, &[0])?),
+        Err(ContextRecordError::PayloadForPhase {
+            phase: SagaPhase::Prepared,
+            len: 1
+        })
+    );
+    Ok(())
+}
+
+/// Table 3.1, Commit: an empty payload is accepted, one byte refused.
+///
+/// Mutant (run, then restored): the reader skips the shape check for
+/// Commit.
+#[test]
+fn commit_with_payload_rejected() -> TestResult {
+    let empty = phase_item(0x03, &[])?;
+    assert_eq!(decode(&empty)?.encode()?.as_slice(), empty);
+    assert_eq!(
+        decode(&phase_item(0x03, &[0])?),
+        Err(ContextRecordError::PayloadForPhase {
+            phase: SagaPhase::Commit,
+            len: 1
+        })
+    );
+    Ok(())
+}
+
+/// Table 3.1, Abort: a payload of 2 bytes is accepted; 0, 1 and 3 bytes
+/// are refused before any payload byte is read.
+#[test]
+fn abort_payload_not_two_bytes_rejected() -> TestResult {
+    let two = phase_item(0x05, &[0x00, 0x07])?;
+    assert_eq!(
+        decode(&two)?,
+        ContextRecord::Phase(phase_body(PhasePayload::Abort { reason: 7 }))
+    );
+    for len in [0u32, 1, 3] {
+        let mut item = phase_item(0x05, &[])?;
+        let at = item.len() - 4;
+        item[at..].copy_from_slice(&len.to_be_bytes());
+        assert_eq!(
+            decode(&item),
+            Err(ContextRecordError::PayloadForPhase {
+                phase: SagaPhase::Abort,
+                len
+            }),
+            "len {len}"
+        );
+    }
+    Ok(())
+}
+
+/// A phase record cut inside each field names that field.
+#[test]
+fn phase_record_truncated_in_each_field() -> TestResult {
+    let item = phase_item(0x01, &[0xe1, 0xe2])?;
+    for (len, field) in [
+        (1, ContextRecordField::SagaId),
+        (33, ContextRecordField::Phase),
+        (34, ContextRecordField::ToGenesisHash),
+        (66, ContextRecordField::FromPosition),
+        (74, ContextRecordField::FromEntryDigest),
+        (106, ContextRecordField::PreviousPhaseDigest),
+        (138, ContextRecordField::PayloadLength),
+        (143, ContextRecordField::Payload),
+    ] {
+        assert_eq!(
+            decode(&item[..len]),
+            Err(ContextRecordError::Truncated(field)),
+            "{len}"
+        );
+    }
+    Ok(())
+}
+
+/// Table 3.2, phase payload prefix: a Prepare header whose `BE32(len)` is
+/// one under, at and one past `MAX_ITEM_BYTES`, over 10 bytes. Past the
+/// bound is refused as too long before any payload byte is read; at and
+/// under, the payload is cut short.
+///
+/// Mutant (run, then restored): the prefix check removed, so `MAX + 1`
+/// reads as `Truncated(Payload)`.
+#[test]
+fn phase_payload_length_checked_before_read() -> TestResult {
+    for (len, expected) in [
+        (
+            MAX_ITEM_BYTES - 1,
+            ContextRecordError::Truncated(ContextRecordField::Payload),
+        ),
+        (
+            MAX_ITEM_BYTES,
+            ContextRecordError::Truncated(ContextRecordField::Payload),
+        ),
+        (
+            MAX_ITEM_BYTES + 1,
+            ContextRecordError::TooLong(MAX_ITEM_BYTES + 1),
+        ),
+    ] {
+        let mut item = phase_item(0x01, &[])?;
+        let at = item.len() - 4;
+        item[at..].copy_from_slice(&u32::try_from(len)?.to_be_bytes());
+        item.extend_from_slice(&[0u8; 10]);
+        assert_eq!(item.len(), 1 + PHASE_HEADER_LEN + 10);
+        assert_eq!(decode(&item), Err(expected), "len(payload) {len}");
+    }
+    Ok(())
+}
+
+/// Table 3.2, phase encoder: a Prepare whose envelope makes the item one
+/// under and at `MAX_ITEM_BYTES` encodes to an item of that length; one
+/// past is refused. One envelope allocation, truncated in place.
+///
+/// Mutant (run, then restored): `encode` counts the item one byte long,
+/// so the item of exactly `MAX_ITEM_BYTES` is refused. The refusal past the
+/// bound is checked twice, by `ItemBuf::output` before allocation
+/// (`phase_record_encode_refuses_before_allocating`) and by `ItemBuf::new`.
+#[test]
+fn phase_encode_over_max_item_bytes_refused_before_allocation() {
+    let mut record = ContextRecord::Phase(phase_body(PhasePayload::Prepare {
+        envelope: vec![0u8; MAX_ITEM_BYTES + 1 - 1 - PHASE_HEADER_LEN],
+    }));
+    assert_eq!(
+        record
+            .encode()
+            .map(ItemBuf::into_vec)
+            .map(|item| item.len()),
+        Err(ContextRecordError::TooLong(MAX_ITEM_BYTES + 1))
+    );
+    for len in [MAX_ITEM_BYTES, MAX_ITEM_BYTES - 1] {
+        if let ContextRecord::Phase(PhaseBody {
+            payload: PhasePayload::Prepare { envelope },
+            ..
+        }) = &mut record
+        {
+            envelope.truncate(len - 1 - PHASE_HEADER_LEN);
+        }
+        assert_eq!(
+            record.encode().map(|item| item.as_slice().len()),
+            Ok(len),
+            "item {len}"
+        );
+    }
 }

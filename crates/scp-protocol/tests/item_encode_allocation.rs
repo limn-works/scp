@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use scp_did::Identifier;
 use scp_protocol::context::{
-    CommitClass, ContextCommitItem, MAX_ITEM_BYTES, Submission, SubmissionError, SubmissionKind,
+    CommitClass, ContextCommitItem, ContextRecord, ContextRecordError, MAX_ITEM_BYTES, PhaseBody,
+    PhasePayload, Submission, SubmissionError, SubmissionKind,
 };
 
 /// Forwards to `System`, recording the largest block size requested while
@@ -106,6 +107,28 @@ fn context_commit_item_encode_refuses_before_allocating() {
     };
     let (result, largest) = largest_during(|| item.encode());
     assert!(matches!(result, Err(SubmissionError::TooLong(_))));
+    assert!(largest < MAX_ITEM_BYTES, "allocated {largest} bytes");
+}
+
+/// A phase record whose Prepare envelope alone is `MAX_ITEM_BYTES` bytes
+/// is refused with no block as large as its envelope allocated.
+///
+/// Mutant (run, then restored): the phase encoder builds its payload into a
+/// fresh `Vec` before the length check.
+#[test]
+fn phase_record_encode_refuses_before_allocating() {
+    let record = ContextRecord::Phase(PhaseBody {
+        saga_id: [0x5a; 32],
+        to_genesis_hash: [0x70; 32],
+        from_position: 41,
+        from_entry_digest: [0xe4; 32],
+        previous_phase_digest: [0x9d; 32],
+        payload: PhasePayload::Prepare {
+            envelope: vec![0u8; MAX_ITEM_BYTES],
+        },
+    });
+    let (result, largest) = largest_during(|| record.encode());
+    assert!(matches!(result, Err(ContextRecordError::TooLong(_))));
     assert!(largest < MAX_ITEM_BYTES, "allocated {largest} bytes");
 }
 

@@ -83,8 +83,8 @@ pub use chain::{
     SignedRecord, SignerRule, SigningAssignment, StaleCause, item_hash,
 };
 pub use context_record::{
-    ContextRecord, ContextRecordError, ContextRecordField, MOVE_RECORD_TAG, RecordType,
-    move_record_digest,
+    ContextRecord, ContextRecordError, ContextRecordField, MOVE_RECORD_TAG, PHASE_HEADER_LEN,
+    PhaseBody, PhasePayload, RecordType, SAGA_PHASE_TAG, SagaPhase, move_record_digest,
 };
 pub use export::{EXPORT_SCOPE_TAG_FULL, EXPORT_SCOPE_TAG_PUBLIC};
 pub use governance::{
