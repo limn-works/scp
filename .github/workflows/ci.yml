@@ -367,8 +367,8 @@ jobs:
           # waits for. It is the entry ahead in the queue when there is one, and that
           # entry's own run tests its changes. That is enough only while the queue's
           # grouping strategy is ALLGREEN, which merges no entry whose own run failed;
-          # under HEADGREEN a failed entry can merge with the passing one behind it. Empty on every other event, where the
-          # action's default applies.
+          # under HEADGREEN a failed entry can merge with the passing one behind it.
+          # Empty on every other event, where the action's default applies.
           base: ${{ github.event.merge_group.base_sha }}
           filters: |
             # The files that decide how every lane compiles, rather than what any one lane
@@ -634,6 +634,9 @@ jobs:
               - 'crates/scp-alloc/**'
               - 'crates/scp-ffi/common/**'
               - 'scripts/generate-uniffi-kotlin.sh'
+              # Jobs kotlin-test and bridge-parity-kotlin wait for their bridge
+              # artifact with this script.
+              - 'scripts/ci-await-artifact.py'
               # Both Kotlin binding generators build and run this tool, and
               # scripts/uniffi-bindgen.sh checks the tool's lock against the root
               # Cargo.lock before it builds.
@@ -643,6 +646,9 @@ jobs:
               - '.github/workflows/ci.yml'
             swift:
               - 'bindings/swift/**'
+              # Jobs swift-build-test and bridge-parity-swift wait for their bridge
+              # artifact with this script.
+              - 'scripts/ci-await-artifact.py'
               - 'crates/scp-ffi/uniffi/**'
               # scp-alloc is linked into every shipped artifact (its crate root
               # carries `use scp_alloc as _;`), so a change there changes what
@@ -1770,7 +1776,8 @@ jobs:
       - uses: ./.github/actions/rust-toolchain
         with:
           components: rustfmt
-      - uses: ./.github/actions/cargo-fetch
+      # No fetch step: `cargo fmt` reads the workspace with `cargo metadata --no-deps`,
+      # which needs no package but the checkout's own.
       - run: cargo fmt --all -- --check
 
   # ── Why this job is a matrix ────────────────────────────────────────────────
@@ -3814,8 +3821,8 @@ jobs:
   # the others then wait on. A consumer starts only after every job in its `needs` list
   # finishes, so putting both macOS builds in one job makes bridge-parity-swift wait
   # for the whole of it and finish later than it does today. Job xcframework and job
-  # pyo3-module-macos run concurrently instead, and bridge-parity-swift starts when the
-  # slower of the two ends.
+  # pyo3-module-macos run concurrently instead, and bridge-parity-swift waits only for
+  # the slower of the two.
   #
   # WHICH FEATURE SETS ARE THE SAME, read out of the manifests rather than off the
   # command lines, because the four consumers spell one set three ways:
@@ -5272,7 +5279,11 @@ jobs:
     # and installs no Rust toolchain.
     # Its own tests need `kotlin || rust`. The `python` clause keeps the suite running
     # on every change it ran on when this job was also the producer.
-    needs: [changes, uniffi-cdylib-linux]
+    #
+    # It names only `changes` in `needs`, so it starts together with
+    # uniffi-cdylib-linux. Until that job ends it compiles against the bindings the last
+    # run on `main` saved; job swift-build-test's comment describes the arrangement.
+    needs: changes
     if: >-
       github.event_name != 'push' &&
       (needs.changes.outputs.python == 'true' ||
@@ -5281,6 +5292,10 @@ jobs:
     name: Kotlin / test
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
+      actions: read
     # cache-warm.yml's `gradle` job writes the Gradle home this job restores; its
     # comment says why every Kotlin job shares this key.
     env:
@@ -5311,14 +5326,43 @@ jobs:
       - uses: ./.github/actions/android-sdk
         with:
           packages: platforms;android-35
-      # The artifact root is the workspace (see the upload in uniffi-cdylib-linux), so `.`
-      # restores `target/debug/libscp_ffi_uniffi.so` and the generated `scp.kt` to the
-      # paths the producer wrote them at. A missing artifact fails this step.
-      - name: Download UniFFI cdylib and Kotlin bindings
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      # No entry has the key `none`, so this restores the newest entry job
+      # uniffi-cdylib-linux saved on `main`, whatever its inputs were.
+      - name: Restore the Kotlin bindings of the last run on main
+        id: previous
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          name: uniffi-kotlin-linux
-          path: .
+          path: |
+            target/debug/libscp_ffi_uniffi.so
+            bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal/uniffi/scp/scp.kt
+          key: bridge-artifact-v1-uniffi-cdylib-linux-${{ runner.os }}-${{ runner.arch }}-none
+          restore-keys: bridge-artifact-v1-uniffi-cdylib-linux-${{ runner.os }}-${{ runner.arch }}-
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+        with:
+          cache-read-only: true
+      # A failure here says nothing about this change: the bindings are another
+      # commit's. The step that runs the tests compiles again, against this run's.
+      - name: Compile against the last run's bindings while this run's are built
+        if: steps.previous.outputs.cache-matched-key != ''
+        working-directory: bindings/kotlin
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: >-
+          ./gradlew --parallel :scp-kt:testClasses :scp-kt-android:compileDebugUnitTestSources
+          -Pscp.uniffi.prebuiltBindings=true
+          || echo "::notice::this change does not compile against the bindings main last built"
+      # The artifact root is the workspace (see the upload in uniffi-cdylib-linux), so `.`
+      # writes `target/debug/libscp_ffi_uniffi.so` and the generated `scp.kt` to the
+      # paths the producer wrote them at. A missing artifact fails this step.
+      - name: Wait for this run's UniFFI cdylib and Kotlin bindings
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Without this a cdylib the producer left out would load as main's.
+          rm -f target/debug/libscp_ffi_uniffi.so
+          python3 scripts/ci-await-artifact.py --name uniffi-kotlin-linux \
+            --producer "Bridge artifact / UniFFI cdylib + Kotlin bindings (linux)" --into . \
+            --exact bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal/uniffi/scp
       # A download that left either file out or empty fails here, naming the file,
       # rather than as a Gradle compile error or a JNA load error in a later step.
       - name: Assert the downloaded cdylib and bindings are present
@@ -5332,9 +5376,6 @@ jobs:
               exit 1
             fi
           done
-      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
-        with:
-          cache-read-only: true
       - name: Run tests
         working-directory: bindings/kotlin
         env:
@@ -5769,7 +5810,14 @@ jobs:
     # Job xcframework builds ScpFFI.xcframework and regenerates ScpBindings.swift for
     # this job. This job runs no cargo command, so it installs no Rust toolchain and
     # reads no cargo cache.
-    needs: [changes, xcframework]
+    #
+    # It names only `changes` in `needs`, so it starts together with xcframework. Until
+    # that job ends it compiles the package against the XCFramework the last run on
+    # `main` saved. scripts/ci-await-artifact.py then writes this run's XCFramework and
+    # bindings over that one, and the second build recompiles what differs. The tests run
+    # only what the second build linked. As a consumer of xcframework in `needs`, this
+    # job started its 94 s compile after the 3 min 30 s Rust build.
+    needs: changes
     if: >-
       github.event_name != 'push' &&
       (needs.changes.outputs.swift == 'true' ||
@@ -5778,6 +5826,10 @@ jobs:
     name: Swift / build + test
     runs-on: macos-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
+      actions: read
     # Package.swift reads this variable. `1` leaves out the DocC plugin, whose fetch and
     # compile held `swift build` for 16 to 35 s and which no step here runs. A pull
     # request that changes bindings/swift still builds with the plugin, so a plugin
@@ -5791,13 +5843,37 @@ jobs:
       # which toolchain the build and tests below ran on.
       - name: Print Swift toolchain version
         run: swift --version
-      - name: Download XCFramework and generated bindings
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      # No entry has the key `none`, so this restores the newest entry job xcframework
+      # saved on `main`, whatever its inputs were.
+      - name: Restore the XCFramework of the last run on main
+        id: previous
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          name: swift-xcframework-dev
-          path: bindings/swift
+          path: |
+            bindings/swift/ScpFFI.xcframework
+            bindings/swift/Headers
+            bindings/swift/Sources/SCP/Internal/ScpBindings.swift
+          key: bridge-artifact-v1-xcframework-${{ runner.os }}-${{ runner.arch }}-none
+          restore-keys: bridge-artifact-v1-xcframework-${{ runner.os }}-${{ runner.arch }}-
       # `--build-tests` compiles the library and the test bundle in one pass. A plain
       # `swift build` first left `swift test` to plan again and recompile the module.
+      #
+      # A failure here says nothing about this change: the bindings are another
+      # commit's. The build after the wait is the one that decides.
+      - name: Compile against the last run's XCFramework while this run's is built
+        if: steps.previous.outputs.cache-matched-key != ''
+        working-directory: bindings/swift
+        run: swift build --build-tests || echo "::notice::this change does not compile against the bindings main last built"
+      - name: Wait for this run's XCFramework and generated bindings
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The linked bundles go, so the build below must link this run's library
+          # whether or not SwiftPM tracks the static library as an input of the link.
+          find bindings/swift/.build -name '*.xctest' -prune -exec rm -rf {} + 2>/dev/null || true
+          python3 scripts/ci-await-artifact.py --name swift-xcframework-dev \
+            --producer "Bridge artifact / Swift XCFramework (macOS)" --into bindings/swift \
+            --exact ScpFFI.xcframework --exact Headers
       - name: Build Swift package
         working-directory: bindings/swift
         run: swift build --build-tests
@@ -6235,7 +6311,11 @@ jobs:
     # The installDist step passes `-Pscp.uniffi.prebuiltBindings=true`, which skips
     # `generateUniffiBindings` in bindings/kotlin/scp-kt/build.gradle.kts; without it
     # that task would rebuild the crate whatever the download placed in `target/debug`.
-    needs: [changes, pyo3-module, uniffi-cdylib-linux]
+    #
+    # It names only `changes` in `needs`, so it starts together with both producers.
+    # Until they end it compiles against the bindings the last run on `main` saved; job
+    # swift-build-test's comment describes the arrangement.
+    needs: changes
     if: >-
       github.event_name != 'push' &&
       (needs.changes.outputs.python == 'true' ||
@@ -6244,6 +6324,10 @@ jobs:
     name: Cross-bridge runtime parity (UniFFI Kotlin)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
+      actions: read
     # cache-warm.yml's `gradle` job writes the Gradle home this job restores; its
     # comment says why every Kotlin job shares this key.
     env:
@@ -6261,44 +6345,44 @@ jobs:
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
         with:
           cache-read-only: true
-      - name: Download PyO3 native module
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      # No entry has the key `none`, so this restores the newest entry job
+      # uniffi-cdylib-linux saved on `main`, whatever its inputs were.
+      - name: Restore the Kotlin bindings of the last run on main
+        id: previous
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          name: pyo3-module-linux
-          path: bindings/python/scp_sdk
-      # The artifact root is the workspace (see the upload in uniffi-cdylib-linux), so
-      # `.` restores `target/debug/libscp_ffi_uniffi.so` and the generated `scp.kt` to
-      # the paths the producer wrote them at. A missing artifact fails this step.
-      - name: Download UniFFI cdylib and Kotlin bindings
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: uniffi-kotlin-linux
-          path: .
+          path: |
+            target/debug/libscp_ffi_uniffi.so
+            bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal/uniffi/scp/scp.kt
+          key: bridge-artifact-v1-uniffi-cdylib-linux-${{ runner.os }}-${{ runner.arch }}-none
+          restore-keys: bridge-artifact-v1-uniffi-cdylib-linux-${{ runner.os }}-${{ runner.arch }}-
       - name: Python deps
         run: |
           python -m venv .venv
           source .venv/bin/activate
           pip install --require-hashes -r .github/requirements/python-test.txt
-      # See the step of this name in job python-test for the skip-on-absence defect it
-      # closes.
-      - name: Assert the downloaded extension imports, constructs, and carries the gated methods
+      # A failure here says nothing about this change: the bindings are another
+      # commit's. The installDist step below compiles again, against this run's.
+      - name: Compile the runner against the last run's bindings while this run's are built
+        if: steps.previous.outputs.cache-matched-key != ''
+        run: >-
+          bindings/kotlin/gradlew
+          -p bindings/python/tests/bridge_parity/helpers/kotlin_bridge_runner
+          installDist
+          -Pscp.uniffi.prebuiltBindings=true
+          || echo "::notice::this change does not compile against the bindings main last built"
+      # The artifact root is the workspace (see the upload in uniffi-cdylib-linux), so
+      # `.` writes `target/debug/libscp_ffi_uniffi.so` and the generated `scp.kt` to
+      # the paths the producer wrote them at. A missing artifact fails this step.
+      - name: Wait for this run's UniFFI cdylib and Kotlin bindings
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          source .venv/bin/activate
-          cd bindings/python
-          PYTHONPATH=. python -c "import scp_sdk._scp_core as module; print(module.__file__)"
-          PYTHONPATH=. python -c "from scp_sdk import SCP; print(SCP(storage={'type': 'in_memory'}).instance_id)"
-          PYTHONPATH=. python -c "
-          from scp_sdk import _scp_core
-          probe = _scp_core.SCP({'type': 'in_memory'})
-          gated = (
-              'relay_start_in_memory',
-              'fullstack_create_node',
-          )
-          missing = [name for name in gated if not callable(getattr(probe, name, None))]
-          if missing:
-              raise SystemExit('the native SCP class is missing ' + ', '.join(missing) + ', so this extension was built without the feature that method needs')
-          print('PyO3 extension carries the gated methods')
-          "
+          # Without this a cdylib the producer left out would load as main's.
+          rm -f target/debug/libscp_ffi_uniffi.so
+          python3 scripts/ci-await-artifact.py --name uniffi-kotlin-linux \
+            --producer "Bridge artifact / UniFFI cdylib + Kotlin bindings (linux)" --into . \
+            --exact bindings/kotlin/scp-kt/src/main/kotlin/works/limn/scp/internal/uniffi/scp
       # A download that left either file out or empty fails here, naming the file,
       # rather than as a Gradle compile error or a JNA load error in a later step.
       - name: Assert the downloaded cdylib and bindings are present
@@ -6331,8 +6415,34 @@ jobs:
         run: |
           bindings/kotlin/gradlew \
             -p bindings/python/tests/bridge_parity/helpers/kotlin_bridge_runner \
-            installDist --no-daemon \
+            installDist \
             -Pscp.uniffi.prebuiltBindings=true
+      - name: Wait for this run's PyO3 native module
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/ci-await-artifact.py --name pyo3-module-linux
+          --producer "Bridge artifact / PyO3 module (linux)" --into bindings/python/scp_sdk
+      # See the step of this name in job python-test for the skip-on-absence defect it
+      # closes.
+      - name: Assert the downloaded extension imports, constructs, and carries the gated methods
+        run: |
+          source .venv/bin/activate
+          cd bindings/python
+          PYTHONPATH=. python -c "import scp_sdk._scp_core as module; print(module.__file__)"
+          PYTHONPATH=. python -c "from scp_sdk import SCP; print(SCP(storage={'type': 'in_memory'}).instance_id)"
+          PYTHONPATH=. python -c "
+          from scp_sdk import _scp_core
+          probe = _scp_core.SCP({'type': 'in_memory'})
+          gated = (
+              'relay_start_in_memory',
+              'fullstack_create_node',
+          )
+          missing = [name for name in gated if not callable(getattr(probe, name, None))]
+          if missing:
+              raise SystemExit('the native SCP class is missing ' + ', '.join(missing) + ', so this extension was built without the feature that method needs')
+          print('PyO3 extension carries the gated methods')
+          "
       - name: Run parity tests (UniFFI Kotlin only)
         env:
           # JNA loads the UniFFI cdylib via the system library path.
@@ -6355,11 +6465,12 @@ jobs:
   # as an .xcframework that targets Apple platforms.
   bridge-parity-swift:
     # Jobs pyo3-module-macos and xcframework build the two bridges this harness
-    # drives, and they run concurrently, so this job starts when the slower of the two
-    # ends. Both producers are macOS jobs: an ELF `.so` and an aarch64-apple-darwin
+    # drives. This job names only `changes` in `needs`, so it starts together with both
+    # and compiles against the XCFramework the last run on `main` saved until they end;
+    # job swift-build-test's comment describes the arrangement. Both producers are macOS jobs: an ELF `.so` and an aarch64-apple-darwin
     # static library are not interchangeable. This job runs no cargo command, so it
     # installs no Rust toolchain and reads no cargo cache.
-    needs: [changes, pyo3-module-macos, xcframework]
+    needs: changes
     if: >-
       github.event_name != 'push' &&
       (needs.changes.outputs.python == 'true' ||
@@ -6369,6 +6480,10 @@ jobs:
     name: Cross-bridge runtime parity (UniFFI Swift)
     runs-on: macos-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      # scripts/ci-await-artifact.py lists this run's artifacts and jobs.
+      actions: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup
@@ -6378,21 +6493,53 @@ jobs:
       # The Swift toolchain is the one the runner image ships; see job swift-build-test.
       - name: Print Swift toolchain version
         run: swift --version
-      - name: Download PyO3 native module
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      # No entry has the key `none`, so this restores the newest entry job xcframework
+      # saved on `main`, whatever its inputs were.
+      - name: Restore the XCFramework of the last run on main
+        id: previous
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          name: pyo3-module-macos
-          path: bindings/python/scp_sdk
-      - name: Download XCFramework and generated bindings
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: swift-xcframework-dev
-          path: bindings/swift
+          path: |
+            bindings/swift/ScpFFI.xcframework
+            bindings/swift/Headers
+            bindings/swift/Sources/SCP/Internal/ScpBindings.swift
+          key: bridge-artifact-v1-xcframework-${{ runner.os }}-${{ runner.arch }}-none
+          restore-keys: bridge-artifact-v1-xcframework-${{ runner.os }}-${{ runner.arch }}-
       - name: Python deps
         run: |
           python -m venv .venv
           source .venv/bin/activate
           pip install --require-hashes -r .github/requirements/python-test.txt
+      # A failure here says nothing about this change: the bindings are another
+      # commit's. The build after the wait is the one that decides.
+      - name: Compile the runner against the last run's XCFramework while this run's is built
+        if: steps.previous.outputs.cache-matched-key != ''
+        working-directory: bindings/python/tests/bridge_parity/helpers/swift_bridge_runner
+        run: swift build || echo "::notice::this change does not compile against the bindings main last built"
+      - name: Wait for this run's XCFramework and generated bindings
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The linked runner goes, so the build below must link this run's library
+          # whether or not SwiftPM tracks the static library as an input of the link.
+          rm -f bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/.build/debug/swift-bridge-runner
+          python3 scripts/ci-await-artifact.py --name swift-xcframework-dev \
+            --producer "Bridge artifact / Swift XCFramework (macOS)" --into bindings/swift \
+            --exact ScpFFI.xcframework --exact Headers
+      # Debug, not release: the runner only decodes JSON-RPC frames and calls the UniFFI
+      # bindings, whose work runs in the prebuilt Rust static library, and no parity
+      # case asserts on timing, so an optimized Swift build buys nothing for its
+      # compile time.
+      - name: Build Swift parity runner
+        run: |
+          cd bindings/python/tests/bridge_parity/helpers/swift_bridge_runner
+          swift build
+      - name: Wait for this run's PyO3 native module
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/ci-await-artifact.py --name pyo3-module-macos
+          --producer "Bridge artifact / PyO3 module (macOS)" --into bindings/python/scp_sdk
       # See the step of this name in job python-test for the skip-on-absence defect it
       # closes.
       - name: Assert the downloaded extension imports, constructs, and carries the gated methods
@@ -6413,14 +6560,6 @@ jobs:
               raise SystemExit('the native SCP class is missing ' + ', '.join(missing) + ', so this extension was built without the feature that method needs')
           print('PyO3 extension carries the gated methods')
           "
-      # Debug, not release: the runner only decodes JSON-RPC frames and calls the UniFFI
-      # bindings, whose work runs in the prebuilt Rust static library, and no parity
-      # case asserts on timing, so an optimized Swift build buys nothing for its
-      # compile time.
-      - name: Build Swift parity runner
-        run: |
-          cd bindings/python/tests/bridge_parity/helpers/swift_bridge_runner
-          swift build
       - name: Run parity tests (UniFFI Swift only)
         env:
           SCP_PARITY_SWIFT_RUNNER: ${{ github.workspace }}/bindings/python/tests/bridge_parity/helpers/swift_bridge_runner/.build/debug/swift-bridge-runner
@@ -6504,6 +6643,7 @@ jobs:
       - run: bash scripts/tests/prune-superseded-caches/run-tests.sh
       # The criterion that decides whether the native-c-* jobs run.
       - run: bash scripts/tests/native-c-lock-change/run-tests.sh
+      - run: bash scripts/tests/ci-await-artifact/run-tests.sh
       # Jobs rust-build, python-wheels, python-wheels-linux, typescript-napi,
       # swift-xcframework, kotlin-aar and cbindgen of build-matrix.yml upload each
       # client library through .github/actions/upload-client-artifact, which runs

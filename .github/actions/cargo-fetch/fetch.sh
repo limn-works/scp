@@ -15,6 +15,16 @@
 # with `CARGO_NET_RETRY=10`, and a failed attempt is retried with backoff, four attempts in
 # all.
 #
+# WHY OFFLINE FIRST. When rust-cache restored every package the lockfile names, an offline
+# `cargo fetch` unpacks them and exits 0, and the step makes no network request at all. When
+# one is missing it fails in under a second, and the attempts above follow.
+#
+# WHY AN ATTEMPT HAS A TIME LIMIT. A connection that opens and then sends nothing ends no
+# request, so cargo's own retries never start: on 2026-12-27 the clone of openmls held job
+# `Rust / fmt` for 311 s. The first attempt is stopped after 90 s, the second after 180 s
+# and the third after 360 s. The last has no limit, so a slow network still finishes. A
+# stopped attempt keeps the packages it downloaded.
+#
 # WHY OFFLINE AFTERWARDS. After the fetch, every package the lockfile names is on disk, and
 # `CARGO_NET_OFFLINE=true` makes cargo read only that copy. The variable goes to
 # `$GITHUB_ENV`, so it reaches every later step of the job and every cargo command a script
@@ -61,6 +71,8 @@
 #   GITHUB_OUTPUT                       the file the runner reads this step's outputs from.
 #   CARGO_FETCH_RETRY_DELAY_SECONDS     seconds before the second attempt, doubling before
 #                                       each later one (default 10, so 10, 20, 40).
+#   CARGO_FETCH_ATTEMPT_SECONDS         seconds the first attempt may take, doubling for the
+#                                       second and third (default 90, so 90, 180, 360).
 set -euo pipefail
 
 ATTEMPTS=4
@@ -120,6 +132,24 @@ if [[ ! $delay =~ ^[0-9]+$ ]]; then
     error "CARGO_FETCH_RETRY_DELAY_SECONDS=$delay is not a whole number of seconds, so this step fetched nothing."
     exit 2
 fi
+limit=${CARGO_FETCH_ATTEMPT_SECONDS:-90}
+if [[ ! $limit =~ ^[1-9][0-9]*$ ]]; then
+    error "CARGO_FETCH_ATTEMPT_SECONDS=$limit is not a positive whole number of seconds, so this step fetched nothing."
+    exit 2
+fi
+
+# Runs a command and stops it after a number of seconds. macOS runners have no `timeout`;
+# perl's alarm survives its exec, and the signal ends the command. On Windows perl's exec
+# starts a second process the alarm would miss, and Git Bash has `timeout`.
+run_for() {
+    local seconds=$1
+    shift
+    if [[ $(uname -s) == Darwin ]]; then
+        perl -e 'alarm shift; exec @ARGV or die "exec: $!\n"' "$seconds" "$@"
+    else
+        timeout "$seconds" "$@"
+    fi
+}
 
 cargo_cmd=(cargo)
 if [[ -n $toolchain ]]; then cargo_cmd+=("+$toolchain"); fi
@@ -137,12 +167,18 @@ trap 'rm -f "$log"' EXIT
 
 attempt=1
 status=0
-while :; do
+fetched="attempt"
+if CARGO_NET_OFFLINE=true "${cargo_cmd[@]}" fetch --locked >"$log" 2>&1; then
+    fetched=""
+fi
+while [[ -n $fetched ]]; do
     printf 'cargo-fetch: attempt %d of %d: %s fetch --locked in %s (%s)\n' \
         "$attempt" "$ATTEMPTS" "${cargo_cmd[*]}" "$directory" "$version"
     # cargo writes its progress and its error chain to stderr; tee keeps both in the job log
     # and in $log, and pipefail makes the pipeline's status cargo's.
-    if CARGO_NET_RETRY=$NET_RETRY "${cargo_cmd[@]}" fetch --locked 2>&1 | tee "$log"; then
+    limited=()
+    if (( attempt < ATTEMPTS )); then limited=(run_for "$(( limit * (1 << (attempt - 1)) ))"); fi
+    if CARGO_NET_RETRY=$NET_RETRY ${limited[@]+"${limited[@]}"} "${cargo_cmd[@]}" fetch --locked 2>&1 | tee "$log"; then
         status=0
         break
     else
@@ -169,5 +205,10 @@ fi
 
 printf 'cargo-home=%s\n' "$cargo_home" >> "$GITHUB_OUTPUT"
 printf 'CARGO_NET_OFFLINE=true\n' >> "$GITHUB_ENV"
-printf 'cargo-fetch: %s fetched on attempt %d of %d; every later step of this job runs cargo with CARGO_NET_OFFLINE=true\n' \
-    "$directory" "$attempt" "$ATTEMPTS"
+if [[ -n $fetched ]]; then
+    source="fetched on attempt $attempt of $ATTEMPTS"
+else
+    source="unpacked from the restored cargo home, with no network request"
+fi
+printf 'cargo-fetch: %s %s; every later step of this job runs cargo with CARGO_NET_OFFLINE=true\n' \
+    "$directory" "$source"
