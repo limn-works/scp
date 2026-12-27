@@ -154,7 +154,7 @@
       "gate": "gate-rctx-6",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         "crates/scp-runtime-governance/src/handler.rs",
         "crates/scp-runtime-governance/src/helpers.rs",
@@ -166,7 +166,6 @@
         "crates/scp-runtime-core/src/context/ttl.rs",
         "crates/scp-runtime-core/src/context/supervisor/supervisor.rs",
         "crates/scp-protocol/src/context/membership.rs",
-        "crates/scp-protocol/src/economy/pricing.rs",
         "crates/scp-event-log/src/lib.rs",
         "crates/scp-ffi/common/src/context_event.rs",
         "crates/scp-ffi/src/context.rs",
@@ -231,7 +230,15 @@
         "bindings/swift/Sources/SCP/Governance.swift",
         "bindings/swift/Sources/SCP/Internal/ScpBindings.swift",
         ".docs/standards/sdk-common.md",
-        ".docs/adrs/ADR-049-actor-per-context.md"
+        ".docs/adrs/ADR-049-actor-per-context.md",
+        "bindings/kotlin/scp-kt-android/src/test/kotlin/works/limn/scp/android/ScpViewModelTest.kt",
+        "bindings/kotlin/scp-kt/src/test/kotlin/works/limn/scp/bridge/CoroutineBridgeTest.kt",
+        "bindings/kotlin/scp-kt/src/test/kotlin/works/limn/scp/conformance/ConformanceStubBindings.kt",
+        "bindings/swift/Package.swift",
+        "crates/scp-ffi/napi/src/error.rs",
+        "crates/scp-ffi/src/error.rs",
+        "crates/scp-protocol/src/economy/types.rs",
+        "crates/scp-runtime-core/src/context/builder.rs"
       ],
       "description": "ADR-066 decisions 18 and 19 retire the 72-hour ceiling timer of §5.3.2 and the 24-hour economic-policy timer of `19-economic-governance.md` §19.3, and §5.10 retires the TTL-extension consent mode, `reset_ttl_timer` and the `TtlExtensionRejected` leaf: an extension executes only as an `ExtendTtl` Commit carrying every member's approval. SCP-329 held these deletions; they move here unchanged (its criteria 11, 12, 13, 16 and 17), because SCP-329 now builds governance execution in the running context. The tests that record and then execute a `ModifyCeiling` or a `SetEconomicPolicy` moved to SCP-329, which sends the recording and executing Commits; until it does, both executors refuse with `ContextError::ProposalNotRecorded`. The deletions reach the actor handler and its `pipeline_wiring.rs` assertion, the `context_reset_ttl_timer` and `apply_pending_ceiling_modification` exports of every bridge, and their SDK wrappers. The change that deletes an operation also deletes each `scripts/bridge-aliases.json` entry, `scripts/check-sdk-coverage.py` row and `.docs/standards/sdk-capability-matrix.json` row whose only subject is that operation. Module and file locations named here are indicators. An `ExtendTtl` or `PromoteContext` proposal is decided by one rule, outside the model engines, that counts an approval from every current member (spec 07 §7.3.1.1, the approvals table; spec 05 §5.10.1 step 2; ADR-066 decision 15). Approval by a member on another device needs SCP-331, SCP-332, SCP-333 and SCP-329; this story builds the rule for the engine that holds the proposal.",
       "acceptanceCriteria": [
