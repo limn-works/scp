@@ -1999,15 +1999,6 @@ public protocol ScpProtocol: AnyObject, Sendable {
     func aggregateTrustInput(contextId: String, subjectDid: String, inputs: TrustAggregationInputs) async throws  -> String
     
     /**
-     * Per-instance equivalent of the free-function
-     * `apply_pending_ceiling_modification`.
-     *
-     * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
-     * `instance_id` does not match this `SCP`'s.
-     */
-    func applyPendingCeilingModification(handle: ContextHandle, currentTimestamp: UInt64) async throws  -> Bool
-    
-    /**
      * Per-instance equivalent of the free-function `broadcast_admission`.
      *
      * Routes through `&*self.inner`. Returns `None` when the handle's
@@ -4177,30 +4168,6 @@ open func aggregateTrustInput(contextId: String, subjectDid: String, inputs: Tru
             completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_scp_ffi_uniffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeScpError_lift
-        )
-}
-    
-    /**
-     * Per-instance equivalent of the free-function
-     * `apply_pending_ceiling_modification`.
-     *
-     * Routes through `&*self.inner`. Rejects any `ContextHandle` whose
-     * `instance_id` does not match this `SCP`'s.
-     */
-open func applyPendingCeilingModification(handle: ContextHandle, currentTimestamp: UInt64)async throws  -> Bool  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_scp_ffi_uniffi_fn_method_scp_apply_pending_ceiling_modification(
-                    self.uniffiClonePointer(),
-                    FfiConverterTypeContextHandle_lower(handle),FfiConverterUInt64.lower(currentTimestamp)
-                )
-            },
-            pollFunc: ffi_scp_ffi_uniffi_rust_future_poll_i8,
-            completeFunc: ffi_scp_ffi_uniffi_rust_future_complete_i8,
-            freeFunc: ffi_scp_ffi_uniffi_rust_future_free_i8,
-            liftFunc: FfiConverterBool.lift,
             errorHandler: FfiConverterTypeScpError_lift
         )
 }
@@ -22829,9 +22796,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_aggregate_trust_input() != 58051) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_scp_ffi_uniffi_checksum_method_scp_apply_pending_ceiling_modification() != 41792) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_scp_ffi_uniffi_checksum_method_scp_broadcast_admission() != 47745) {

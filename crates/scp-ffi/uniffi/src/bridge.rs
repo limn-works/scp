@@ -7733,7 +7733,7 @@ fn parse_uniffi_proposal_id(hex_str: &str) -> Result<[u8; 32], ScpError> {
 }
 
 // ---------------------------------------------------------------------------
-// Free functions — ceiling modification, close, checkpoint, restore (#559)
+// Free functions — close, checkpoint, restore (#559)
 // ---------------------------------------------------------------------------
 
 /// Parses a hex string into a 32-byte array for the `UniFFI` bridge.
@@ -12400,11 +12400,11 @@ impl Scp {
 
     // ===== UniFFI sub-slice D — governance + close/restore/migration =====
     //
-    // Migrates the 15 governance / ceiling / close / checkpoint / restore /
+    // Migrates the 14 governance / close / checkpoint / restore /
     // migration free functions (`governance_execute`, `governance_propose`,
     // `governance_approve`, `governance_reject`, `governance_withdraw`,
     // `governance_get_proposal`, `governance_list_proposals`,
-    // `apply_pending_ceiling_modification`, `finalize_close`,
+    // `finalize_close`,
     // `create_governance_checkpoint`, `add_checkpoint_cosignature`,
     // `restore_context`, `restore_all_contexts`,
     // `tombstone_migrated_context`, `migration_state`) to
@@ -12749,52 +12749,6 @@ impl Scp {
             .map_err(|e| ScpError::Context {
                 msg: format!("tokio task join error during list proposals: {e}"),
                 code: codes::CTX_2046.to_owned(),
-            })?
-    }
-
-    /// Per-instance equivalent of the free-function
-    /// `apply_pending_ceiling_modification`.
-    ///
-    /// Routes through `&*self.inner`. Rejects any `ContextHandle` whose
-    /// `instance_id` does not match this `SCP`'s.
-    pub async fn apply_pending_ceiling_modification(
-        &self,
-        handle: Arc<ContextHandle>,
-        current_timestamp: u64,
-    ) -> Result<bool, ScpError> {
-        self.inner
-            .core
-            .check_handle(handle.instance_id())
-            .map_err(ScpError::from)?;
-        let bi = Arc::clone(&self.inner);
-        let context_id = handle.context_id.clone();
-
-        runtime()
-            .spawn(async move {
-                let sup = bi.context_manager_or_error()?;
-                use scp_core::context::actor::commands::GovernanceCommand;
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let cmd = GovernanceCommand::ApplyPendingCeilingModification {
-                    context_id: context_id.clone(),
-                    current_timestamp,
-                    reply: tx,
-                };
-                sup.dispatch_governance_command(cmd)
-                    .await
-                    .map_err(ScpError::from)?;
-                rx.await
-                    .map_err(|e| ScpError::Context {
-                        msg: format!("apply_pending_ceiling_modification shim reply dropped: {e}"),
-                        code: codes::CTX_2060.to_owned(),
-                    })?
-                    .map_err(ScpError::from)
-            })
-            .await
-            .map_err(|e| ScpError::Context {
-                msg: format!(
-                    "tokio task join error during apply_pending_ceiling_modification: {e}"
-                ),
-                code: codes::CTX_2060.to_owned(),
             })?
     }
 

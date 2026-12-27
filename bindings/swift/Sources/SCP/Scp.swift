@@ -324,11 +324,6 @@ public extension SCP {
 
     // swiftlint:enable function_parameter_count
 
-    /// Forwards to ``Scp/applyPendingCeilingModification`` on ``inner``.
-    func applyPendingCeilingModification(handle: ContextHandle, currentTimestamp: UInt64) async throws -> Bool {
-        try await inner.applyPendingCeilingModification(handle: handle, currentTimestamp: currentTimestamp)
-    }
-
     /// Forwards to ``Scp/broadcastAdmission`` on ``inner``.
     func broadcastAdmission(handle: ContextHandle) async -> String? {
         await inner.broadcastAdmission(handle: handle)

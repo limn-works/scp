@@ -3849,8 +3849,9 @@ impl crate::scp::PyScp {
     /// (§19.3, #728).
     ///
     /// Economic policy changes MUST go through the governance proposal flow
-    /// (`SetEconomicPolicy` action) to ensure event logging and the mandatory
-    /// 24-hour notification period. Direct setters bypass these controls.
+    /// (`SetEconomicPolicy` action), which §19.3 records in one Commit and
+    /// executes in a later one, so every member holds the proposed policy
+    /// before it takes effect. Direct setters bypass these controls.
     ///
     /// # Errors
     ///
@@ -4585,61 +4586,6 @@ impl crate::scp::PyScp {
             serde_json::to_string(&proposals).map_err(|e| {
                 PyRuntimeError::new_err(format!("SCP-CTX-2046: serialization failed: {e}"))
             })
-        })?
-    }
-
-    /// Applies a pending ceiling modification if the notification period has elapsed.
-    ///
-    /// Delegates to `ContextManager::apply_pending_ceiling_modification`.
-    /// Returns `true` if the modification was applied, `false` if no pending
-    /// modification exists or the notification period has not elapsed.
-    ///
-    /// # Arguments
-    ///
-    /// * `handle` -- The context handle.
-    /// * `current_timestamp` -- Current Unix timestamp in seconds.
-    ///
-    /// # Returns
-    ///
-    /// `true` if the ceiling modification was applied, `false` otherwise.
-    ///
-    /// # Errors
-    ///
-    /// Returns `RuntimeError` (SCP-CTX-2060) if the operation fails.
-    #[pyo3(signature = (handle, current_timestamp))]
-    pub fn apply_pending_ceiling_modification(
-        &self,
-        py: Python<'_>,
-        handle: &PyContextHandle,
-        current_timestamp: u64,
-    ) -> PyResult<bool> {
-        let bi = &*self.inner;
-        crate::pyscp_check_handle!(&bi.core, handle);
-        let sup =
-            crate::runtime::supervisor(bi).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let sup = sup.clone();
-        let context_id = handle.context_id.clone();
-
-        crate::actor_wait::block_on_released(py, async move {
-            use scp_core::context::actor::commands::GovernanceCommand;
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let cmd = GovernanceCommand::ApplyPendingCeilingModification {
-                context_id,
-                current_timestamp,
-                reply: tx,
-            };
-            sup.dispatch_governance_command(cmd).await.map_err(|e| {
-                typed_supervisor_failure("SCP-CTX-2060: supervisor dispatch_governance_command", &e)
-            })?;
-            rx.await
-                .map_err(|e| {
-                    PyRuntimeError::new_err(format!(
-                        "SCP-CTX-2060: apply ceiling shim reply dropped: {e}"
-                    ))
-                })?
-                .map_err(|e| {
-                    typed_supervisor_failure("SCP-CTX-2060: apply_pending_ceiling_modification", &e)
-                })
         })?
     }
 

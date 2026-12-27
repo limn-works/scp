@@ -490,7 +490,6 @@ class SCP:
     def add_checkpoint_cosignature(
         self, handle: Any, checkpoint_json: Any, signer_did: Any, signature_hex: Any
     ) -> Any: ...
-    def apply_pending_ceiling_modification(self, handle: Any, current_timestamp: Any) -> Any: ...
     def create_governance_checkpoint(
         self,
         handle: Any,

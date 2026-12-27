@@ -1565,19 +1565,6 @@
       ]
     },
     {
-      "canonical": "context_apply_pending_ceiling_modification",
-      "category": "context",
-      "pyo3": [
-        "apply_pending_ceiling_modification"
-      ],
-      "uniffi": [
-        "apply_pending_ceiling_modification"
-      ],
-      "napi": [
-        "context_apply_pending_ceiling_modification"
-      ]
-    },
-    {
       "canonical": "context_get_economic_policy",
       "category": "economy",
       "pyo3": [

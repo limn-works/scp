@@ -946,13 +946,6 @@
           "swift": true
         },
         {
-          "name": "apply_pending_ceiling_modification",
-          "python": true,
-          "typescript": true,
-          "kotlin": true,
-          "swift": true
-        },
-        {
           "name": "finalize_close",
           "python": true,
           "typescript": true,

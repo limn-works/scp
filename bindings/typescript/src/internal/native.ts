@@ -678,18 +678,6 @@ export function createNativeBridge(scp: SCP): Bridge {
     },
 
     // Governance lifecycle (#559)
-    async contextApplyPendingCeilingModification(
-      handle: BridgeContextHandle,
-      currentTimestamp: number,
-    ): Promise<boolean> {
-      return await (
-        native.contextApplyPendingCeilingModification as (
-          h: BridgeContextHandle,
-          t: number,
-        ) => Promise<boolean>
-      )(handle, currentTimestamp);
-    },
-
     async contextFinalizeClose(handle: BridgeContextHandle): Promise<void> {
       await (native.contextFinalizeClose as (h: BridgeContextHandle) => Promise<void>)(handle);
     },
