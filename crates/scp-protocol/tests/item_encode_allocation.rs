@@ -11,10 +11,15 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use scp_crypto::p256::{P256SecretKey, SIGNATURE_LEN};
 use scp_did::Identifier;
+use scp_protocol::context::genesis::OperatorSet;
+use scp_protocol::context::governance::state::GovernanceStateValue;
+use scp_protocol::context::host_assignment::{CompressedPoint, HostAssignment};
 use scp_protocol::context::{
-    CommitClass, ContextCommitItem, ContextRecord, ContextRecordError, MAX_ITEM_BYTES, PhaseBody,
-    PhasePayload, Submission, SubmissionError, SubmissionKind,
+    AssignmentList, BaselineBody, BaselineBodyConfig, BaselineError, BaselineFields, CommitClass,
+    ContextCommitItem, ContextRecord, ContextRecordError, MAX_ITEM_BYTES, PhaseBody, PhasePayload,
+    Submission, SubmissionError, SubmissionKind,
 };
 
 /// Forwards to `System`, recording the largest block size requested while
@@ -130,6 +135,48 @@ fn phase_record_encode_refuses_before_allocating() {
     let (result, largest) = largest_during(|| record.encode());
     assert!(matches!(result, Err(ContextRecordError::TooLong(_))));
     assert!(largest < MAX_ITEM_BYTES, "allocated {largest} bytes");
+}
+
+/// A baseline body whose `open_proposals` alone is `MAX_ITEM_BYTES` bytes
+/// is refused with no block as large as that field allocated: the body
+/// checks its kind-0x11 item length from the field lengths, before any
+/// encoding.
+///
+/// Mutant (run, then restored): `BaselineBody::new` encodes the body to
+/// measure it.
+#[test]
+fn baseline_body_new_refuses_before_allocating() -> Result<(), Box<dyn std::error::Error>> {
+    let operator = Identifier::from_bytes([0x10; 32]);
+    let fields = BaselineFields {
+        genesis_record: Vec::new(),
+        governance_state: GovernanceStateValue::decode(
+            br#"{"members":[],"memory_scope":"Full","outlet_policy":{"rules":[]},"outlets":[],"pseudonym_rotation":null,"roles":[],"ttl_deadline":1700003600,"ucan_revocations":[],"voters":[]}"#,
+        )?,
+        governance_policy: Vec::new(),
+        capability_ceiling: Vec::new(),
+        economic_policy: Vec::new(),
+        key_positions: Vec::new(),
+        open_proposals: vec![0u8; MAX_ITEM_BYTES],
+        host_assignments: AssignmentList::new(vec![HostAssignment {
+            operator,
+            assign_seq: 0,
+            host_key: CompressedPoint::from(&P256SecretKey::from_scalar_bytes(&[2; 32])?.public_key()),
+            host_wrap_key: CompressedPoint::from(&P256SecretKey::from_scalar_bytes(&[3; 32])?.public_key()),
+            key_state_head: [0x10; 32],
+            signature: [0x11; SIGNATURE_LEN],
+        }])?,
+        operator_set: OperatorSet::new(1, &[operator], operator)?,
+    };
+    let (result, largest) = largest_during(|| {
+        BaselineBody::new(BaselineBodyConfig {
+            p_add: 2,
+            entry_digest: [0xe2; 32],
+            fields,
+        })
+    });
+    assert!(matches!(result, Err(BaselineError::TooLong(_))));
+    assert!(largest < MAX_ITEM_BYTES, "allocated {largest} bytes");
+    Ok(())
 }
 
 /// Positive control: an encoding under the bound allocates its output, so

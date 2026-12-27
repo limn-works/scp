@@ -1,0 +1,608 @@
+//! Tests of the baseline body, `baseline_digest` and the signed baseline
+//! (`05-contexts.md` §5.16.6 "Join bundle").
+
+use scp_crypto::p256::{P256SecretKey, SIGNATURE_LEN};
+use scp_did::Identifier;
+
+use super::*;
+use crate::context::chain::RECORD_SIG_LEN;
+use crate::context::context_record::{ContextRecord, ContextRecordError};
+use crate::context::host_assignment::HostAssignment;
+use crate::context::submission::{ItemBytes, MAX_ITEM_BYTES};
+use crate::context::test_fixtures::{spec_block, vector_101_genesis_hash, vector_111_signers};
+use crate::test_kel::{TestResult, host_point};
+
+/// The nine body fields, in order.
+const FIELDS: [BaselineField; 9] = [
+    BaselineField::GenesisRecord,
+    BaselineField::GovernanceState,
+    BaselineField::GovernancePolicy,
+    BaselineField::CapabilityCeiling,
+    BaselineField::EconomicPolicy,
+    BaselineField::KeyPositions,
+    BaselineField::OpenProposals,
+    BaselineField::HostAssignments,
+    BaselineField::OperatorSet,
+];
+
+const P_ADD: u64 = 2;
+const ENTRY_DIGEST: [u8; 32] = [0xe2; 32];
+
+/// Vector 111's governance state value, read from spec 25.
+fn governance_state() -> TestResult<GovernanceStateValue> {
+    Ok(GovernanceStateValue::decode(
+        spec_block("governance_state:")?.as_bytes(),
+    )?)
+}
+
+/// Vector 111's two assignments, their host keys, and the operator set of
+/// their two operators, threshold 2, the admin the leaf operator.
+fn operators() -> TestResult<([(HostAssignment, P256SecretKey); 2], OperatorSet)> {
+    let signers = vector_111_signers()?;
+    let set = OperatorSet::new(
+        2,
+        &[signers[0].0.operator, signers[1].0.operator],
+        signers[1].0.operator,
+    )?;
+    Ok((signers, set))
+}
+
+/// Fields whose six byte fields are distinct short strings.
+fn fields() -> TestResult<BaselineFields> {
+    let (signers, operator_set) = operators()?;
+    Ok(BaselineFields {
+        genesis_record: b"genesis record".to_vec(),
+        governance_state: governance_state()?,
+        governance_policy: b"{\"policy\":1}".to_vec(),
+        capability_ceiling: b"[\"messages:read\"]".to_vec(),
+        economic_policy: b"null".to_vec(),
+        key_positions: b"{\"positions\":[]}".to_vec(),
+        open_proposals: b"[]".to_vec(),
+        host_assignments: AssignmentList::new(vec![signers[0].0, signers[1].0])?,
+        operator_set,
+    })
+}
+
+fn body_of(fields: BaselineFields) -> Result<BaselineBody, BaselineError> {
+    BaselineBody::new(BaselineBodyConfig {
+        p_add: P_ADD,
+        entry_digest: ENTRY_DIGEST,
+        fields,
+    })
+}
+
+/// A body of `fields()`, for the record tests too.
+pub fn body() -> TestResult<BaselineBody> {
+    Ok(body_of(fields()?)?)
+}
+
+/// `BE64(P_ADD) ‖ ENTRY_DIGEST ‖ BE32(count) ‖ each field length-prefixed`,
+/// whatever the fields hold.
+fn raw_body(count: u32, fields: &[&[u8]]) -> TestResult<Vec<u8>> {
+    let mut out = P_ADD.to_be_bytes().to_vec();
+    out.extend_from_slice(&ENTRY_DIGEST);
+    out.extend_from_slice(&count.to_be_bytes());
+    for field in fields {
+        out.extend_from_slice(&u32::try_from(field.len())?.to_be_bytes());
+        out.extend_from_slice(field);
+    }
+    Ok(out)
+}
+
+/// The nine fields' bytes of `fields()`.
+fn field_bytes() -> TestResult<Vec<Vec<u8>>> {
+    Ok(fields()?.bytes().iter().map(|f| f.to_vec()).collect())
+}
+
+/// `raw_body` of `fields()` with field `at` replaced by `value`.
+fn body_with(at: usize, value: &[u8]) -> TestResult<Vec<u8>> {
+    let mut fields = field_bytes()?;
+    fields[at] = value.to_vec();
+    raw_body(9, &fields.iter().map(Vec::as_slice).collect::<Vec<_>>())
+}
+
+/// A body read both ways it reaches a reader: alone, and as a 0x04 record.
+fn decode_both(bytes: &[u8]) -> Result<BaselineBody, BaselineError> {
+    let body = BaselineBody::decode(bytes);
+    let mut item = vec![0x04];
+    item.extend_from_slice(bytes);
+    let record = ItemBytes::new(&item)
+        .map_err(|error| BaselineError::TooLong(error.0))
+        .and_then(|item| match ContextRecord::decode(item) {
+            Ok(ContextRecord::Baseline(body)) => Ok(*body),
+            Err(ContextRecordError::Baseline(error)) => Err(error),
+            Ok(_) | Err(_) => Err(BaselineError::TooLong(0)),
+        });
+    assert_eq!(
+        body, record,
+        "the record reader agrees with the body reader"
+    );
+    body
+}
+
+/// `fields()`'s body signed by both of Vector 111's operators.
+fn signed_frame() -> TestResult<BaselineFrame> {
+    let (signers, _) = operators()?;
+    let mut frame = BaselineFrame::new(vector_101_genesis_hash()?, body()?);
+    for (assignment, host) in &signers {
+        let sig = RecordSig::sign_for_testing(
+            &frame,
+            assignment.operator,
+            host,
+            assignment.key_state_head,
+        )?;
+        frame.push_signature(sig)?;
+    }
+    Ok(frame)
+}
+
+/// A record signature over `frame` by the operator of 32 bytes `operator`,
+/// under Vector 111's admin host key.
+fn sig_by(frame: &BaselineFrame, operator: u8) -> TestResult<RecordSig> {
+    let (signers, _) = operators()?;
+    Ok(RecordSig::sign_for_testing(
+        frame,
+        Identifier::from_bytes([operator; 32]),
+        &signers[1].1,
+        [0x5e; 32],
+    )?)
+}
+
+/// The body is `BE64(p_add) ‖ entry_digest ‖ BE32(9) ‖ 9 × (BE32(len(f)) ‖
+/// f)` with the fields in §5.16.6 order, and reads back as itself alone and
+/// as a 0x04 record, whose item is `0x04 ‖ body`.
+///
+/// Mutant (run, then restored): the writer swaps `governance_policy` and
+/// `capability_ceiling`.
+#[test]
+fn baseline_body_round_trips() -> TestResult {
+    let body = body()?;
+    let expected = raw_body(
+        9,
+        &[
+            b"genesis record",
+            governance_state()?.as_bytes(),
+            b"{\"policy\":1}",
+            b"[\"messages:read\"]",
+            b"null",
+            b"{\"positions\":[]}",
+            b"[]",
+            &fields()?.host_assignments.encode(),
+            &fields()?.operator_set.encode(),
+        ],
+    )?;
+    assert_eq!(body.encode(), expected);
+    assert_eq!(body.p_add(), P_ADD);
+    assert_eq!(body.entry_digest(), &ENTRY_DIGEST);
+    assert_eq!(decode_both(&expected)?, body);
+    let record = ContextRecord::Baseline(Box::new(body));
+    let item = record.encode()?;
+    assert_eq!(item.as_slice()[0], 0x04);
+    assert_eq!(&item.as_slice()[1..], &expected[..]);
+    assert_eq!(ContextRecord::decode(item.as_item())?, record);
+    Ok(())
+}
+
+/// Table 3.1: a field count of 8 or 10 is refused; 9 is accepted.
+///
+/// Mutant (run, then restored): the reader accepts `BE32(8)`.
+#[test]
+fn baseline_field_count_rejected() -> TestResult {
+    let fields = field_bytes()?;
+    let slices = fields.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    assert_eq!(decode_both(&raw_body(9, &slices)?)?, body()?);
+    assert_eq!(
+        decode_both(&raw_body(8, &slices[..8])?),
+        Err(BaselineError::FieldCount(8))
+    );
+    let mut ten = slices.clone();
+    ten.push(b"tenth");
+    assert_eq!(
+        decode_both(&raw_body(10, &ten)?),
+        Err(BaselineError::FieldCount(10))
+    );
+    Ok(())
+}
+
+/// `baseline_digest` is its §5.16.6 definition: the tag, `genesis_hash`,
+/// `BE64(p_add)`, `entry_digest`, `BE32(9)` and `SHA-256(f)` of each field,
+/// not of its length-prefixed form.
+///
+/// Mutants (run, then restored): a field hash covers `BE32(len(f)) ‖ f`;
+/// the digest omits `genesis_hash`.
+#[test]
+fn baseline_digest_is_its_definition() -> TestResult {
+    let genesis_hash = vector_101_genesis_hash()?;
+    let mut preimage = b"SCP-CONTEXT-BASELINE-V2:".to_vec();
+    preimage.extend_from_slice(&genesis_hash);
+    preimage.extend_from_slice(&P_ADD.to_be_bytes());
+    preimage.extend_from_slice(&ENTRY_DIGEST);
+    preimage.extend_from_slice(&9u32.to_be_bytes());
+    for field in field_bytes()? {
+        preimage.extend_from_slice(&Sha256::digest(&field));
+    }
+    let expected: [u8; 32] = Sha256::digest(&preimage).into();
+    assert_eq!(body()?.baseline_digest(&genesis_hash), expected);
+    assert_eq!(
+        BaselineFrame::new(genesis_hash, body()?).baseline_digest(),
+        expected
+    );
+    Ok(())
+}
+
+/// The free function over the nine field hashes, as the hash form `bh`
+/// carries them, equals the body's digest.
+#[test]
+fn baseline_digest_from_hashes_equals_body_digest() -> TestResult {
+    let genesis_hash = vector_101_genesis_hash()?;
+    let body = body()?;
+    let hashes: Vec<[u8; 32]> = field_bytes()?
+        .iter()
+        .map(|field| Sha256::digest(field).into())
+        .collect();
+    assert_eq!(body.field_hashes().to_vec(), hashes);
+    assert_eq!(
+        baseline_digest(&genesis_hash, P_ADD, &ENTRY_DIGEST, &body.field_hashes()),
+        body.baseline_digest(&genesis_hash)
+    );
+    Ok(())
+}
+
+/// The signed baseline is `body ‖ BE32(k) ‖ k × record_sig`, ascending by
+/// operator, and reads back as itself; both frames sign under the
+/// assignments in force at `p_add`.
+///
+/// Mutant (run, then restored): the frame writes `k` as `BE8`.
+#[test]
+fn baseline_frame_round_trips() -> TestResult {
+    let frame = signed_frame()?;
+    let mut expected = body()?.encode();
+    expected.extend_from_slice(&2u32.to_be_bytes());
+    for sig in frame.signatures() {
+        expected.extend_from_slice(&sig.encode());
+    }
+    assert_eq!(frame.encode(), expected);
+    assert!(
+        frame.signatures()[0].operator().as_bytes() < frame.signatures()[1].operator().as_bytes()
+    );
+    let read = ReceivedBaselineFrame::decode(vector_101_genesis_hash()?, &expected)?;
+    assert_eq!(read.encode(), expected);
+    assert_eq!(read.body(), frame.body());
+    assert_eq!(read.baseline_digest(), frame.baseline_digest());
+    assert_eq!(read.record_digest(), frame.record_digest());
+    assert_eq!(read.genesis_hash(), frame.genesis_hash());
+    assert_eq!(read.signatures().len(), 2);
+    assert_eq!(frame.signer_rule(), SignerRule::InForceAt(P_ADD));
+    assert_eq!(read.signer_rule(), SignerRule::InForceAt(P_ADD));
+    Ok(())
+}
+
+/// A record signature over another record's digest, here a baseline at
+/// another `p_add`, is refused.
+///
+/// Mutant (run, then restored): `push_record_sig` skips the digest
+/// comparison.
+#[test]
+fn baseline_signature_for_other_record_rejected() -> TestResult {
+    let mut frame = BaselineFrame::new(vector_101_genesis_hash()?, body()?);
+    let other = BaselineFrame::new(
+        vector_101_genesis_hash()?,
+        BaselineBody::new(BaselineBodyConfig {
+            p_add: P_ADD + 1,
+            entry_digest: ENTRY_DIGEST,
+            fields: fields()?,
+        })?,
+    );
+    assert_eq!(
+        frame.push_signature(sig_by(&other, 0x10)?),
+        Err(BaselineError::SignatureForOtherRecord)
+    );
+    frame.push_signature(sig_by(&frame, 0x10)?)?;
+    Ok(())
+}
+
+/// Record signatures out of ascending operator order are refused by the
+/// reader; the writer puts each in its place.
+#[test]
+fn baseline_signature_order_rejected() -> TestResult {
+    let mut frame = BaselineFrame::new(vector_101_genesis_hash()?, body()?);
+    let (high, low) = (sig_by(&frame, 0x20)?, sig_by(&frame, 0x10)?);
+    frame.push_signature(high)?;
+    frame.push_signature(low)?;
+    assert_eq!(frame.signatures(), [low, high]);
+    let mut bytes = body()?.encode();
+    bytes.extend_from_slice(&2u32.to_be_bytes());
+    bytes.extend_from_slice(&high.encode());
+    bytes.extend_from_slice(&low.encode());
+    assert_eq!(
+        ReceivedBaselineFrame::decode(vector_101_genesis_hash()?, &bytes),
+        Err(BaselineError::SignatureOrder)
+    );
+    Ok(())
+}
+
+/// One operator twice is refused by the writer and by the reader.
+#[test]
+fn baseline_operator_twice_rejected() -> TestResult {
+    let mut frame = BaselineFrame::new(vector_101_genesis_hash()?, body()?);
+    let sig = sig_by(&frame, 0x10)?;
+    frame.push_signature(sig)?;
+    assert_eq!(
+        frame.push_signature(sig),
+        Err(BaselineError::DuplicateOperator)
+    );
+    let mut bytes = body()?.encode();
+    bytes.extend_from_slice(&2u32.to_be_bytes());
+    bytes.extend_from_slice(&sig.encode());
+    bytes.extend_from_slice(&sig.encode());
+    assert_eq!(
+        ReceivedBaselineFrame::decode(vector_101_genesis_hash()?, &bytes),
+        Err(BaselineError::DuplicateOperator)
+    );
+    Ok(())
+}
+
+/// Table 3.1, `k` against `MAX_OPERATORS`: 15 and 16 signatures accepted by
+/// the writer and the reader; a 17th refused as `TooManySignatures(17)` by
+/// the writer, and by the reader given only the count.
+///
+/// Mutant (run, then restored): `push_record_sig` refuses only past 16
+/// held signatures.
+#[test]
+fn baseline_signature_count_at_max_operators() -> TestResult {
+    let genesis_hash = vector_101_genesis_hash()?;
+    let mut frame = BaselineFrame::new(genesis_hash, body()?);
+    for operator in 1..=16 {
+        frame.push_signature(sig_by(&frame, operator)?)?;
+        if operator >= 15 {
+            let bytes = frame.encode();
+            let read = ReceivedBaselineFrame::decode(genesis_hash, &bytes)?;
+            assert_eq!(read.signatures().len(), usize::from(operator));
+            assert_eq!(read.encode(), bytes);
+        }
+    }
+    assert_eq!(
+        frame.push_signature(sig_by(&frame, 17)?),
+        Err(BaselineError::TooManySignatures(17))
+    );
+    let mut bytes = body()?.encode();
+    bytes.extend_from_slice(&17u32.to_be_bytes());
+    assert_eq!(
+        ReceivedBaselineFrame::decode(genesis_hash, &bytes),
+        Err(BaselineError::TooManySignatures(17))
+    );
+    Ok(())
+}
+
+/// `host_assignments` must name exactly `operator_set`'s operators: one
+/// missing, one extra, and one foreign operator in place of a listed one
+/// are each refused through `new` and through the readers.
+///
+/// Mutant (run, then restored): the check compares the lists' lengths
+/// only.
+#[test]
+fn baseline_assignments_not_operator_set_rejected() -> TestResult {
+    let (signers, _) = operators()?;
+    let (member, admin) = (signers[0].0, signers[1].0);
+    let mut extra = admin;
+    extra.operator = Identifier::from_bytes([0xff; 32]);
+    let mut foreign = member;
+    foreign.operator = Identifier::from_bytes([0x01; 32]);
+    for (name, assignments) in [
+        ("missing", vec![member]),
+        ("extra", vec![member, admin, extra]),
+        ("foreign", vec![foreign, admin]),
+    ] {
+        let list = AssignmentList::new(assignments)?;
+        let mut wrong = fields()?;
+        wrong.host_assignments = list.clone();
+        assert_eq!(
+            body_of(wrong),
+            Err(BaselineError::AssignmentsNotOperatorSet),
+            "{name}"
+        );
+        assert_eq!(
+            decode_both(&body_with(7, &list.encode())?),
+            Err(BaselineError::AssignmentsNotOperatorSet),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+/// Table 3.1, `host_assignments` count: refused at 0 and at 17 with only
+/// the count present; 15 and 16 accepted, each under an operator set of as
+/// many operators.
+#[test]
+fn baseline_host_assignment_count_bounds() -> TestResult {
+    for (count, expected) in [
+        (0u32, AssignmentListError::Empty),
+        (17, AssignmentListError::TooMany(17)),
+    ] {
+        assert_eq!(
+            decode_both(&body_with(7, &count.to_be_bytes())?),
+            Err(BaselineError::HostAssignments(expected)),
+            "m = {count}"
+        );
+    }
+    for count in [15u8, 16] {
+        let assignments: Vec<HostAssignment> = (1..=count)
+            .map(|operator| HostAssignment {
+                operator: Identifier::from_bytes([operator; 32]),
+                assign_seq: 0,
+                host_key: host_point(1),
+                host_wrap_key: host_point(2),
+                key_state_head: [operator; 32],
+                signature: [0x11; SIGNATURE_LEN],
+            })
+            .collect();
+        let ids: Vec<Identifier> = assignments.iter().map(|a| a.operator).collect();
+        let mut wide = fields()?;
+        wide.host_assignments = AssignmentList::new(assignments)?;
+        wide.operator_set = OperatorSet::new(1, &ids, ids[0])?;
+        let body = body_of(wide)?;
+        assert_eq!(decode_both(&body.encode())?, body, "m = {count}");
+    }
+    Ok(())
+}
+
+/// Field 1 is a §5.13.3 value: one with a space added after it is no RFC
+/// 8785 form and is refused by both readers.
+///
+/// Mutant (run, then restored): the reader decodes field 1 with its
+/// surrounding whitespace trimmed.
+#[test]
+fn baseline_governance_state_non_canonical_rejected() -> TestResult {
+    let mut spaced = governance_state()?.as_bytes().to_vec();
+    spaced.push(b' ');
+    let refused = decode_both(&body_with(1, &spaced)?);
+    assert!(
+        matches!(refused, Err(BaselineError::GovernanceState(_))),
+        "{refused:?}"
+    );
+    assert_eq!(
+        decode_both(&body_with(1, governance_state()?.as_bytes())?)?,
+        body()?
+    );
+    Ok(())
+}
+
+/// Field 8 that is no operator set is refused.
+#[test]
+fn baseline_operator_set_refused() -> TestResult {
+    let mut set = fields()?.operator_set.encode();
+    set.push(0);
+    assert!(matches!(
+        decode_both(&body_with(8, &set)?),
+        Err(BaselineError::OperatorSet(_))
+    ));
+    Ok(())
+}
+
+/// A body or frame cut inside each part names that part, and a byte after
+/// either is refused.
+#[test]
+fn baseline_truncated_in_each_part() -> TestResult {
+    let bytes = body()?.encode();
+    assert_eq!(
+        decode_both(&bytes[..7]),
+        Err(BaselineError::Truncated(BaselineField::PAdd))
+    );
+    assert_eq!(
+        decode_both(&bytes[..39]),
+        Err(BaselineError::Truncated(BaselineField::EntryDigest))
+    );
+    assert_eq!(
+        decode_both(&bytes[..43]),
+        Err(BaselineError::Truncated(BaselineField::FieldCount))
+    );
+    let mut at = 44;
+    for (field, value) in FIELDS.iter().zip(field_bytes()?) {
+        assert_eq!(
+            decode_both(&bytes[..at + 2]),
+            Err(BaselineError::Truncated(*field)),
+            "{field:?} length"
+        );
+        if !value.is_empty() {
+            assert_eq!(
+                decode_both(&bytes[..at + 4 + value.len() - 1]),
+                Err(BaselineError::Truncated(*field)),
+                "{field:?} bytes"
+            );
+        }
+        at += 4 + value.len();
+    }
+    assert_eq!(at, bytes.len());
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert_eq!(
+        BaselineBody::decode(&trailing),
+        Err(BaselineError::TrailingBytes(1))
+    );
+    let genesis_hash = vector_101_genesis_hash()?;
+    let frame = signed_frame()?.encode();
+    assert_eq!(
+        ReceivedBaselineFrame::decode(genesis_hash, &bytes),
+        Err(BaselineError::Truncated(BaselineField::SignatureCount))
+    );
+    assert_eq!(
+        ReceivedBaselineFrame::decode(genesis_hash, &frame[..frame.len() - 1]),
+        Err(BaselineError::Truncated(BaselineField::RecordSignature))
+    );
+    let mut trailing = frame.clone();
+    trailing.push(0);
+    assert_eq!(
+        ReceivedBaselineFrame::decode(genesis_hash, &trailing),
+        Err(BaselineError::TrailingBytes(1))
+    );
+    assert_eq!(frame.len(), bytes.len() + 4 + 2 * RECORD_SIG_LEN);
+    Ok(())
+}
+
+/// Table 3.2, the nine field prefixes: a body valid up to field `i` whose
+/// `BE32(len)` at field `i` is one under, at and one past `MAX_ITEM_BYTES`,
+/// then 10 bytes, through the body reader and the record reader (each row
+/// checks both), and field 0 through the frame reader. Past the bound is
+/// refused before any byte of the field is read.
+///
+/// Mutant (run, then restored): the field prefix check removed, so
+/// `MAX + 1` reads as `Truncated`.
+#[test]
+fn baseline_field_length_checked_before_read() -> TestResult {
+    let fields = field_bytes()?;
+    for (i, field) in FIELDS.iter().enumerate() {
+        let before = fields[..i].iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let mut prefix = raw_body(9, &before)?;
+        let at = prefix.len();
+        prefix.extend_from_slice(&[0u8; 4 + 10]);
+        for (len, expected) in [
+            (MAX_ITEM_BYTES - 1, BaselineError::Truncated(*field)),
+            (MAX_ITEM_BYTES, BaselineError::Truncated(*field)),
+            (
+                MAX_ITEM_BYTES + 1,
+                BaselineError::FieldTooLong {
+                    field: *field,
+                    len: MAX_ITEM_BYTES + 1,
+                },
+            ),
+        ] {
+            prefix[at..at + 4].copy_from_slice(&u32::try_from(len)?.to_be_bytes());
+            assert_eq!(
+                decode_both(&prefix),
+                Err(expected.clone()),
+                "{field:?} {len}"
+            );
+            if i == 0 {
+                assert_eq!(
+                    ReceivedBaselineFrame::decode(vector_101_genesis_hash()?, &prefix),
+                    Err(expected),
+                    "frame {len}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Table 3.2, `BaselineBody::new`: `open_proposals` sized so the 0x04 item
+/// is one under, at and one past `MAX_ITEM_BYTES`; the last is refused as
+/// `TooLong(MAX + 1)`. The zeroed field is never written or copied.
+///
+/// Mutant (run, then restored): the check leaves out the record-type byte.
+#[test]
+fn baseline_new_over_max_item_bytes_refused() -> TestResult {
+    let mut small = fields()?;
+    small.open_proposals = Vec::new();
+    let base = body_of(small)?.encoded_len() + 1;
+    for item_len in [MAX_ITEM_BYTES - 1, MAX_ITEM_BYTES, MAX_ITEM_BYTES + 1] {
+        let mut big = fields()?;
+        big.open_proposals = vec![0u8; item_len - base];
+        let built = body_of(big);
+        if item_len > MAX_ITEM_BYTES {
+            assert_eq!(built.err(), Some(BaselineError::TooLong(item_len)));
+        } else {
+            assert_eq!(built?.encoded_len() + 1, item_len);
+        }
+    }
+    Ok(())
+}

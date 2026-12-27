@@ -342,27 +342,12 @@ impl ChainEntry {
     /// `sig`'s operator; and [`ChainError::TooManySignatures`] when it holds
     /// [`MAX_OPERATORS`].
     pub fn push_signature(&mut self, sig: RecordSig) -> Result<(), ChainError> {
-        if sig.record_digest != self.entry_digest() {
-            return Err(ChainError::SignatureForOtherRecord);
-        }
-        let Err(at) = self
-            .signatures
-            .binary_search_by(|held| held.operator.as_bytes().cmp(sig.operator.as_bytes()))
-        else {
-            return Err(ChainError::DuplicateOperator);
-        };
-        let count = self.count();
-        if self.signatures.len() >= MAX_OPERATORS {
-            return Err(ChainError::TooManySignatures(count + 1));
-        }
-        self.signatures.insert(at, sig);
-        Ok(())
-    }
-
-    /// The number of record signatures, which [`Self::push_signature`] holds
-    /// at or below [`MAX_OPERATORS`].
-    fn count(&self) -> u32 {
-        u32::try_from(self.signatures.len()).unwrap_or(u32::MAX)
+        let digest = self.entry_digest();
+        push_record_sig(&mut self.signatures, &digest, sig).map_err(|error| match error {
+            PushRecordSigError::OtherRecord => ChainError::SignatureForOtherRecord,
+            PushRecordSigError::DuplicateOperator => ChainError::DuplicateOperator,
+            PushRecordSigError::TooMany(count) => ChainError::TooManySignatures(count),
+        })
     }
 
     /// The entry's bytes: header, `BE32(k)` and the `k` record signatures.
@@ -864,11 +849,57 @@ pub(crate) enum RecordSigListError {
     DuplicateOperator,
 }
 
+/// Why [`push_record_sig`] refused a record signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PushRecordSigError {
+    /// The signature covers another `record_digest` than the record's.
+    OtherRecord,
+    /// The list already holds a signature of the signature's operator.
+    DuplicateOperator,
+    /// The list would hold this many signatures, more than
+    /// [`MAX_OPERATORS`].
+    TooMany(u32),
+}
+
+/// Adds `sig` over `digest` to `signatures` in its place in ascending byte
+/// order of operators (`05-contexts.md` §5.16.5 "Record signature"), the
+/// one writer-side rule of every record a running context signs: a chain
+/// entry's, a receipt's, a refusal's and a signed baseline's.
+///
+/// # Errors
+///
+/// [`PushRecordSigError::OtherRecord`] when `sig` covers another digest,
+/// [`PushRecordSigError::DuplicateOperator`] when its operator already
+/// signed, and [`PushRecordSigError::TooMany`] when `signatures` already
+/// holds [`MAX_OPERATORS`]; checked in that order, before anything changes.
+pub(crate) fn push_record_sig(
+    signatures: &mut Vec<RecordSig>,
+    digest: &[u8; 32],
+    sig: RecordSig,
+) -> Result<(), PushRecordSigError> {
+    if sig.record_digest != *digest {
+        return Err(PushRecordSigError::OtherRecord);
+    }
+    let Err(at) =
+        signatures.binary_search_by(|held| held.operator.as_bytes().cmp(sig.operator.as_bytes()))
+    else {
+        return Err(PushRecordSigError::DuplicateOperator);
+    };
+    if signatures.len() >= MAX_OPERATORS {
+        return Err(PushRecordSigError::TooMany(
+            u32::try_from(signatures.len() + 1).unwrap_or(u32::MAX),
+        ));
+    }
+    signatures.insert(at, sig);
+    Ok(())
+}
+
 /// Reads `BE32(k) ‖ k × record_sig` (`05-contexts.md` §5.16.5 "Record
 /// signature"), the one reader of every such list: a chain entry's, a
-/// node-list record's, a receipt's, a refusal's, and an address record's. `k` is checked against
-/// [`MAX_OPERATORS`] before any signature byte is read, and the signatures
-/// must stand in strictly ascending byte order of operators.
+/// node-list record's, a receipt's, a refusal's, an address record's, and
+/// a signed baseline's. `k` is checked against [`MAX_OPERATORS`] before any
+/// signature byte is read, and the signatures must stand in strictly
+/// ascending byte order of operators.
 ///
 /// # Errors
 ///

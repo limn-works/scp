@@ -25,10 +25,10 @@
 use sha2::{Digest, Sha256};
 
 use super::chain::{
-    ChainEntry, RECORD_SIG_LEN, ReceivedRecordSig, RecordSig, RecordSigError, RecordSigListError,
-    SignedRecord, SignerRule, read_record_sigs, sealed, write_record_sigs,
+    ChainEntry, PushRecordSigError, RECORD_SIG_LEN, ReceivedRecordSig, RecordSig, RecordSigError,
+    RecordSigListError, SignedRecord, SignerRule, push_record_sig, read_record_sigs, sealed,
+    write_record_sigs,
 };
-use super::genesis::MAX_OPERATORS;
 use super::refusal_reason::{RefusalReason, UnknownRefusalReason};
 use crate::bytes::Reader;
 
@@ -174,7 +174,7 @@ pub enum AnswerError {
     /// This many bytes follow the last record signature.
     #[error("{0} bytes follow the last record signature")]
     TrailingBytes(usize),
-    /// The answer carries more than [`MAX_OPERATORS`] record signatures.
+    /// The answer carries more than [`MAX_OPERATORS`](super::genesis::MAX_OPERATORS) record signatures.
     #[error("{0} record signatures exceed MAX_OPERATORS")]
     TooManySignatures(u32),
     /// A record signature's operator sorts before the one ahead of it.
@@ -218,28 +218,18 @@ const fn list_error(e: RecordSigListError) -> AnswerError {
     }
 }
 
-/// Adds `sig` over `digest` in its place in ascending byte order of
-/// operators.
+/// Adds `sig` over `digest` through the one record-signature writer rule,
+/// mapped into the answer's errors.
 fn push_sorted(
     signatures: &mut Vec<RecordSig>,
     digest: &[u8; 32],
     sig: RecordSig,
 ) -> Result<(), AnswerError> {
-    if sig.record_digest() != digest {
-        return Err(AnswerError::SignatureForOtherRecord);
-    }
-    let Err(at) = signatures
-        .binary_search_by(|held| held.operator().as_bytes().cmp(sig.operator().as_bytes()))
-    else {
-        return Err(AnswerError::DuplicateOperator);
-    };
-    if signatures.len() >= MAX_OPERATORS {
-        return Err(AnswerError::TooManySignatures(
-            u32::try_from(signatures.len() + 1).unwrap_or(u32::MAX),
-        ));
-    }
-    signatures.insert(at, sig);
-    Ok(())
+    push_record_sig(signatures, digest, sig).map_err(|error| match error {
+        PushRecordSigError::OtherRecord => AnswerError::SignatureForOtherRecord,
+        PushRecordSigError::DuplicateOperator => AnswerError::DuplicateOperator,
+        PushRecordSigError::TooMany(count) => AnswerError::TooManySignatures(count),
+    })
 }
 
 /// Refuses bytes left after the last record signature.
@@ -399,7 +389,7 @@ impl Receipt {
     /// `record_digest` than [`Self::receipt_digest`];
     /// [`AnswerError::DuplicateOperator`] when the receipt holds a signature
     /// of `sig`'s operator; and [`AnswerError::TooManySignatures`] when it
-    /// holds [`MAX_OPERATORS`].
+    /// holds [`MAX_OPERATORS`](super::genesis::MAX_OPERATORS).
     pub fn push_signature(&mut self, sig: RecordSig) -> Result<(), AnswerError> {
         let digest = self.receipt_digest();
         push_sorted(&mut self.signatures, &digest, sig)
@@ -517,7 +507,7 @@ pub struct ReceivedReceipt {
 impl ReceivedReceipt {
     /// Reads a frame 0x02 body. `genesis_hash` is the link's context's,
     /// because the body carries none. The count of record signatures is
-    /// checked against [`MAX_OPERATORS`] before any signature byte is read.
+    /// checked against [`MAX_OPERATORS`](super::genesis::MAX_OPERATORS) before any signature byte is read.
     ///
     /// RCTX-031 criterion 6 has the member client read every receipt body here.
     ///
@@ -590,7 +580,7 @@ impl ReceivedRefusal {
     /// Reads a frame 0x03 body. `genesis_hash` is the link's context's.
     /// `len(detail)` is checked against the reason before any `detail`
     /// byte is read, and the count of record signatures against
-    /// [`MAX_OPERATORS`] before any signature byte.
+    /// [`MAX_OPERATORS`](super::genesis::MAX_OPERATORS) before any signature byte.
     ///
     /// RCTX-031 criterion 6 has the member client read every refusal body here.
     ///
