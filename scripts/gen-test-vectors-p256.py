@@ -4799,7 +4799,8 @@ def emit_founding_region_and_close() -> dict:
     (`05-contexts.md` §5.16.5 to §5.16.7; `07-trust-validation-and-
     capabilities.md` §7.3.1.1). Returns Vector 112's `genesis_hash`, its
     position-3 chain entry and that entry's `entry_digest_3`, which Vector
-    121's head record carries."""
+    121's head record carries, and the start item `si` with the assignments
+    it lists, which Vector 122's context records carry."""
     section("§25.37 Vectors 111-113 founding region, close notice and founding evidence")
     admin_key = REF_KEY_1
     admin, member = identifier_bytes(CTX_ADMIN), identifier_bytes(CTX_MEMBER)
@@ -5168,7 +5169,13 @@ def emit_founding_region_and_close() -> dict:
     emit_hex("vector_112.chunk_seal_key", chunk_seal_key)
     emit("vector_112.sealed_len", len(sealed))
     emit_hex("vector_112.sealed_sha256", sha256(sealed))
-    return {"genesis_hash": genesis_hash, "entry": entry, "entry_digest_3": entry_digest_3}
+    return {
+        "genesis_hash": genesis_hash,
+        "entry": entry,
+        "entry_digest_3": entry_digest_3,
+        "si": si,
+        "assignments": [assignments[op] for op in order],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -5965,6 +5972,121 @@ def emit_head_route_records(close: dict) -> None:
     emit_hex("vector_121.divergence_sealed", divergence_sealed)
 
 
+def context_item_hash(item: bytes) -> bytes:
+    """The `item_hash` of a context record (kind 0x11), `05-contexts.md`
+    §5.16.5."""
+    return sha256(b"SCP-CONTEXT-ITEM-V1:", b"\x11", item)
+
+
+def chain_entry_digest(genesis_hash: bytes, position: int, item: bytes, previous: bytes) -> bytes:
+    """The `entry_digest` of the entry at `position` that orders the
+    context record `item` after the entry whose digest is `previous`."""
+    return sha256(
+        b"SCP-CONTEXT-CHAIN-V2:", genesis_hash, u64(position), context_item_hash(item), previous
+    )
+
+
+def phase_record(
+    saga_id: bytes,
+    phase: int,
+    from_genesis_hash: bytes,
+    to_genesis_hash: bytes,
+    from_position: int,
+    from_entry_digest: bytes,
+    previous_phase_digest: bytes,
+    payload: bytes,
+) -> tuple[bytes, bytes]:
+    """A phase record item `0x05 ‖ phase_body` and its `phase_digest`
+    (`05-contexts.md` §5.16.3)."""
+    body = (
+        saga_id
+        + u8(phase)
+        + to_genesis_hash
+        + u64(from_position)
+        + from_entry_digest
+        + previous_phase_digest
+        + u32(len(payload))
+        + payload
+    )
+    assert len(body) == 141 + len(payload)
+    digest = sha256(
+        b"SCP-SAGA-PHASE-V1:",
+        saga_id,
+        u8(phase),
+        from_genesis_hash,
+        to_genesis_hash,
+        u64(from_position),
+        from_entry_digest,
+        previous_phase_digest,
+        sha256(payload),
+    )
+    return b"\x05" + body, digest
+
+
+def emit_context_records(founding: dict) -> None:
+    """Vector 122: the context records of Vector 111's context, kind 0x11
+    (`05-contexts.md` §5.16.3), and the move record's digest (§5.16.2)."""
+    section("§25.39 Vector 122 Context records")
+    genesis_hash = vector_101_genesis()["genesis_hash"]
+    assert founding["genesis_hash"] == genesis_hash
+    (member_digest, member), (admin_digest, admin) = founding["assignments"]
+    assert member[:32] < admin[:32]
+    all_assignments = member + admin
+    si = founding["si"]
+    assert si == b"\x01" + u32(2) + all_assignments
+    emit("vector_122.start_item_len", len(si))
+    emit_hex("vector_122.start_item", si)
+    emit_hex("vector_122.start_item_hash", context_item_hash(si))
+    host_change = b"\x02" + member
+    assert len(host_change) == 203
+    emit_hex("vector_122.host_change_item", host_change)
+    emit_hex("vector_122.host_change_item_hash", context_item_hash(host_change))
+    move = b"\x03" + u32(2) + all_assignments
+    move_digest = sha256(
+        b"SCP-CONTEXT-MOVE-RECORD-V1:", genesis_hash, u64(3), u32(2), member_digest, admin_digest
+    )
+    emit_hex("vector_122.move_item_hash", context_item_hash(move))
+    emit_hex("vector_122.move_record_digest", move_digest)
+
+    # One saga from Vector 111's context (a) to a peer (b) through all four
+    # phases of a commit, then a second saga that a aborts after its own
+    # Prepare. Each sender names the entry before its phase record; the
+    # first entry of each chain is a fixture, and each later one is the
+    # entry that orders the sender's previous phase record.
+    peer = fixture_digest("vector 122 peer genesis")
+    saga, abort_saga = fixture_digest("vector 122 saga id"), fixture_digest("vector 122 abort saga id")
+    envelope = fixture_digest("vector 122 invocation envelope")
+    receipt = fixture_digest("vector 122 receipt")
+    a_entry = (10, fixture_digest("vector 122 entry digest 10"))
+    b_entry = (20, fixture_digest("vector 122 peer entry digest 20"))
+    steps = [
+        ("prepare", saga, 0x01, "a", envelope, bytes(32)),
+        ("prepared", saga, 0x02, "b", b"", None),
+        ("commit", saga, 0x03, "a", b"", None),
+        ("committed", saga, 0x04, "b", receipt, None),
+        ("abort_prepare", abort_saga, 0x01, "a", envelope, bytes(32)),
+        ("abort", abort_saga, 0x05, "a", u16(1), None),
+    ]
+    entries = {"a": a_entry, "b": b_entry}
+    genesis = {"a": genesis_hash, "b": peer}
+    previous = bytes(32)
+    for name, saga_id, phase, sender, payload, first in steps:
+        receiver = "b" if sender == "a" else "a"
+        if first is not None:
+            previous = first
+        position, entry_digest = entries[sender]
+        item, digest = phase_record(
+            saga_id, phase, genesis[sender], genesis[receiver], position, entry_digest, previous, payload
+        )
+        emit_hex(f"vector_122.phase_{name}_item", item)
+        emit_hex(f"vector_122.phase_{name}_digest", digest)
+        entries[sender] = (
+            position + 1,
+            chain_entry_digest(genesis[sender], position + 1, item, entry_digest),
+        )
+        previous = digest
+
+
 def main() -> int:
     self_test()
     _LINES.append("SCP §25 test vectors — ECDSA on NIST P-256, RFC 6979, SHA-256")
@@ -6006,6 +6128,7 @@ def main() -> int:
     emit_context_leaf_leaf()
     emit_join_key_and_carrier()
     emit_head_route_records(close)
+    emit_context_records(close)
     emit_submissions()
     emit_answers_and_address_records()
     emit_headless_backups()

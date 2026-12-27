@@ -536,3 +536,5 @@ pub fn move_record_digest(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vector_tests;

@@ -3581,6 +3581,72 @@ divergence post sealed under DIVERGENCE (483 bytes):
   2df0a32ca92a41fdc5a7a416f1e89055ef4b0eb6e32a374eb4f89d91138883eb879202
 ```
 
+### Vector 122: context records
+
+The context records (kind 0x11) of Vector 111's context (`05-contexts.md` §5.16.3) and the move record's digest (§5.16.2). The start record `si` is the one Vector 113 orders at position 1: `0x01 ‖ BE32(2) ‖` Vector 111's member and admin assignments, in that order, because the member operator's identifier sorts first. The host-change record is `0x02 ‖` the member assignment, 203 bytes. The move record is `0x03 ‖ BE32(2) ‖` the same two assignments, so its bytes are the start record's with the first byte 0x03; its `move_record_digest` is SHA-256(`"SCP-CONTEXT-MOVE-RECORD-V1:"` ‖ `genesis_hash` ‖ BE64(3) ‖ BE32(2) ‖ the member's `assignment_digest` ‖ the admin's), at position 3. Each `item_hash` is SHA-256(`"SCP-CONTEXT-ITEM-V1:"` ‖ 0x11 ‖ item).
+
+The phase records are two sagas between Vector 111's context, `a`, whose `genesis_hash` is Vector 101's, and a peer `b`, whose `genesis_hash` is the fixture "vector 122 peer genesis". The first saga, `saga_id` the fixture "vector 122 saga id", runs Prepare from `a`, Prepared from `b`, Commit from `a` and Committed from `b`. The second, `saga_id` the fixture "vector 122 abort saga id", runs Prepare from `a` and then an Abort from `a` with `reason` 1, which a sender may send after its own Prepare. Each record's `to_genesis_hash` is the other context's, and `from_genesis_hash`, which only `phase_digest` covers, is its sender's. A sender's first record names position 10 of `a` with `from_entry_digest` the fixture "vector 122 entry digest 10", or position 20 of `b` with the fixture "vector 122 peer entry digest 20"; each later record of that sender names the next position, whose `entry_digest` is SHA-256(`"SCP-CONTEXT-CHAIN-V2:"` ‖ the sender's `genesis_hash` ‖ BE64(position) ‖ the sender's previous phase record's `item_hash` ‖ the `entry_digest` before it). `previous_phase_digest` is 32 zero bytes for each saga's first record and the `phase_digest` of the record before it otherwise. Both Prepares carry the fixture "vector 122 invocation envelope" and the Committed the fixture "vector 122 receipt", 32 bytes each: at this layer the envelope and the receipt are opaque bytes. These chain positions are fixtures, not Vector 112's chain, which closes at position 3; the vector fixes the records' bytes and digests, not a saga's acceptance.
+
+```
+start record si (409 bytes):
+  0100000002142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40000000000000000003ccb236e0f043a6490ac0c8463ee3cd2cb150
+  fbca60753164151f72f2b449b5c9026a67d189fe170b3b647b4102d77cddcafeacd1a3f56b8a24f6a3297c8966e55b7baa60666438799244bdc285f830059f41
+  9b35a0918eb77771e493217b2fbc08e4030b7046169ab4cd6a835630281eeeac7842bededfe53b5bd21becdccb4096583038f4a880f7569c996e89fe10861205
+  2604c30e40575d6fbec4f2731956f8441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d2391000000000000000003c68778428c14523e
+  6b1ee0a0e46dfb3097cbcb385e485ce12908de822877d25e03fdeba79445f14f211706b10c1fd7e7124f7fd8cfbd21860a20183f2238f9d5d69ab5bf02a10a44
+  54e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db148e4748316caee7e63b038e9afec7feb6091b1c045560b6e0014365a6e24b6c1135f8ddab79801
+  500edf361a7db54b59ff4f667e46f4dec61f62e52a0b6a55c9
+start record si item_hash:
+  0xfc0d15840191cf9c5fc8586bc295ad21648b927852345f1c7bcd566e422e35a5
+host-change record, member (203 bytes):
+  02142516f4db11b332ec8b26c5c241726e66993f9e473589bcd0bfff073143cd40000000000000000003ccb236e0f043a6490ac0c8463ee3cd2cb150fbca6075
+  3164151f72f2b449b5c9026a67d189fe170b3b647b4102d77cddcafeacd1a3f56b8a24f6a3297c8966e55b7baa60666438799244bdc285f830059f419b35a091
+  8eb77771e493217b2fbc08e4030b7046169ab4cd6a835630281eeeac7842bededfe53b5bd21becdccb4096583038f4a880f7569c996e89fe108612052604c30e
+  40575d6fbec4f2731956f8
+host-change record item_hash:
+  0x8c3e951849fe61c9ea944910a449c3a191c1f922da261cae52d79e5b3c26ee24
+move record item_hash:
+  0x030000bebb1f0db191a006b8e9c460b3147e2bf7e4925e29080e43e451250ad1
+move_record_digest, position 3:
+  0xbee0eaa5f2467c648ac1efba7148cd27b3480e69474b8f3ed16e1b1a76db5648
+phase record, Prepare (174 bytes):
+  05a724b93e64348bdf824abddf468ee6378afd17809552fbf28acf43ddc3aa8716016bc0facc032420ec20c14563f38fe91e046de6c2a44172fd332ea6b1920d
+  5458000000000000000ae36a7567c8045f9d408aa1b72f73386bbf2d99cf7eadc46ef645ec2b893b589300000000000000000000000000000000000000000000
+  0000000000000000000000000020b3f955f29a4ee766d9b094ad3ca5bd455af546e5dbc36b930c55ac9048b6a161
+phase_digest, Prepare:
+  0x89746f58d6730d18d7f9cec0d91119c72893fd9e19f7dea1203d468da679cf4f
+phase record, Prepared (142 bytes):
+  05a724b93e64348bdf824abddf468ee6378afd17809552fbf28acf43ddc3aa87160236fdc5571e7567818d59a3dec5de6ba1465f22322c24af575034b61fd04b
+  e9cd00000000000000140fc80f6c5895bdddca287ec23738f4eb89047685668539678c0fbf6f174fe03689746f58d6730d18d7f9cec0d91119c72893fd9e19f7
+  dea1203d468da679cf4f00000000
+phase_digest, Prepared:
+  0xf52a1b4361c7e36a5f5444d3401fe6fe39166c412abc0a808167caf2ca35b464
+phase record, Commit (142 bytes):
+  05a724b93e64348bdf824abddf468ee6378afd17809552fbf28acf43ddc3aa8716036bc0facc032420ec20c14563f38fe91e046de6c2a44172fd332ea6b1920d
+  5458000000000000000bb007728962217464138aa58e6bdff427fe3b451f1210b32f79903a3a28ea475ef52a1b4361c7e36a5f5444d3401fe6fe39166c412abc
+  0a808167caf2ca35b46400000000
+phase_digest, Commit:
+  0xc2a58c6de7eae458f65911d360f153fb67deb43a45871f26892135a1a947ed91
+phase record, Committed (174 bytes):
+  05a724b93e64348bdf824abddf468ee6378afd17809552fbf28acf43ddc3aa87160436fdc5571e7567818d59a3dec5de6ba1465f22322c24af575034b61fd04b
+  e9cd000000000000001523b416decdde5ba2991e81ee8adfd09c381545a24c7b20198474e33d83deaeccc2a58c6de7eae458f65911d360f153fb67deb43a4587
+  1f26892135a1a947ed91000000208fc17b4483b9e3b55907828cc18b5c5df976693f26d2703f2fe5c69c4fcdbbe2
+phase_digest, Committed:
+  0x158520884bebc5f49fac69267e0f2ee35e58f938c66c3f8521e79161c4eee35f
+phase record, second saga Prepare (174 bytes):
+  05cf38866e289096977566b603010d0600d0c939c52fa440b61338d888dfbdb55b016bc0facc032420ec20c14563f38fe91e046de6c2a44172fd332ea6b1920d
+  5458000000000000000c0931f1ead06df5a6390a4e6785dfccfcaad8bea7bb9e5e7bfee8c35d6159c33f00000000000000000000000000000000000000000000
+  0000000000000000000000000020b3f955f29a4ee766d9b094ad3ca5bd455af546e5dbc36b930c55ac9048b6a161
+phase_digest, second saga Prepare:
+  0x5805467349b6c8a792b90815ccd8a3ab19fe055dc9fffb33a2b99e248faa047a
+phase record, second saga Abort (144 bytes):
+  05cf38866e289096977566b603010d0600d0c939c52fa440b61338d888dfbdb55b056bc0facc032420ec20c14563f38fe91e046de6c2a44172fd332ea6b1920d
+  5458000000000000000d480d6ee08e3de82ad96af1906de739b369f16411a103f4a9b020e4af212b51685805467349b6c8a792b90815ccd8a3ab19fe055dc9ff
+  fb33a2b99e248faa047a000000020001
+phase_digest, second saga Abort:
+  0x9a6d6889daf6d7a7cc261c6222868435198cd4acf05bfbd1445b0caea255de2c
+```
+
 ## 25.38 Submissions, Record Signatures, Answers and Address Records (`05-contexts.md` §5.16.5, §5.16.7)
 
 Every identifier is a fixture identifier (§25.1), named by its label, and every other 32-byte input named "fixture" is SHA-256 of `"SCP test vector "` followed by the label in quotes, as in §25.37.
