@@ -3180,11 +3180,11 @@ chain_entry e1: 430 bytes, SHA-256
 entry_digest e2:
   0x3eb939e655463218fab7dc79f71a744ffcd8e469d7d9d3db8a08ae1247a4bb63
 chain_entry e2: 430 bytes, SHA-256
-  0x48b3bce8fb3277c9c8bd786081a6f800f6ee9f055f053a753b7b0f88798919de
+  0xeea343d9ce21c1991b43f38d4e1733e413efadf60f1a43994b10415df0f241bc
 evidence (tag 0x01): 1277 bytes, SHA-256
-  0xba59a1ac3d679f9b79f8260c931242d39ab0ef02a10537405f0b8f83e4e3c955
+  0xf24548fa1d824c0fe7000ed950bcbf9740fc49ff18699ba2733110d63351ee1b
 evidence_core: 869 bytes, SHA-256
-  0xd6793c488a94053820e894aae7f27f4494ade5d3d6cd29dc0a1cb4be7d3abf68
+  0x0d0c1583eac8eb022ddcc2a43ca678c6be097a7fdec0237dd7e4cabca464f06d
 evidence_hash:
   0x9653081c201107b0a9bb8d1f67f3b5fdd57eb0963b7f8239eff965df19575924
 ```
@@ -3526,7 +3526,7 @@ join_key_seal (113 bytes):
 
 ### Vector 120: founding evidence one byte past one chunk
 
-The record `R` is founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) of 261121 bytes, `MAX_RECORD_CHUNK_BYTES` + 1. Its `g` is Vector 101's genesis record and its `c` is the `c` Vector 111 prints. `si` is the fixture "carrier start item", and `bh` is a baseline hash form (`09-security-model.md` §9.9.3 step 1) at `p_add` 2 whose entry digest is the fixture "carrier baseline entry", whose nine field hashes are the fixtures "carrier baseline field 0" to "carrier baseline field 8", and which carries no record signature, 336 bytes: a reader parses `bh`, and counting its signatures against a threshold is the verifier's. `se` is empty, which the second condition allows; a non-empty `se` is a `chain_entry` that a reader decodes. `v` holds field 1, the fixture "carrier governance state", field 7, the fixture "carrier host assignments", and field 8, 257937 bytes of 0x6f. `A` is BE32-length-prefixed `tag` (the one byte 0x04), `g`, `c`, `si`, `se` and `bh`, 3092 bytes (`05-contexts.md` §5.16.7, "Records larger than one blob"). `R` is longer than `MAX_RECORD_CHUNK_BYTES`, so it travels as a first blob and splits into two chunks of 261,120 bytes and 1 byte. Each chunk is sealed under the EVIDENCE-CHUNK seal (`SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1`) and the first blob under the EVIDENCE seal, each with a fixed salt: the fixtures "carrier chunk 0 salt", "carrier chunk 1 salt" and "carrier first blob salt".
+The record `R` is founding evidence (`09-security-model.md` §9.9.3 step 1, tag 0x04) of 261121 bytes, `MAX_RECORD_CHUNK_BYTES` + 1. Its `g` is Vector 101's genesis record and its `c` is the `c` Vector 111 prints. `si` is the fixture "carrier start item", and `bh` is a baseline hash form (`09-security-model.md` §9.9.3 step 1) at `p_add` 2 whose entry digest is the fixture "carrier baseline entry", whose nine field hashes are the fixtures "carrier baseline field 0" to "carrier baseline field 8", and which carries no record signature, 336 bytes: a reader parses `bh`, and counting its signatures against a threshold is the verifier's. `se` is empty, which the second condition allows; a non-empty `se` is a `chain_entry` that a reader decodes. `v` holds field 1, the fixture "carrier governance state", field 7, the fixture "carrier host assignments", and field 8, 257920 bytes of 0x6f. `A` is BE32-length-prefixed `tag` (the one byte 0x04), `g`, `c`, `si`, `se` and `bh`, 3109 bytes (`05-contexts.md` §5.16.7, "Records larger than one blob"). `R` is longer than `MAX_RECORD_CHUNK_BYTES`, so it travels as a first blob and splits into two chunks of 261,120 bytes and 1 byte. Each chunk is sealed under the EVIDENCE-CHUNK seal (`SCP-CONTEXT-EVIDENCE-CHUNK-SEAL-V1`) and the first blob under the EVIDENCE seal, each with a fixed salt: the fixtures "carrier chunk 0 salt", "carrier chunk 1 salt" and "carrier first blob salt".
 
 ```
 genesis record (g, 446 bytes):
@@ -3538,24 +3538,24 @@ genesis record (g, 446 bytes):
   e63e8171671f933c3d94f703d88197c1fbbe6289eeb3120a639503ac267068334908f54e8068ae88c3350f07df492a3500a385ed42db2e4aad559326899051af
   b2002a81917348c026cede8b945f99fe12696c27741df13b84e137644fdc1a20cf96d7770d395d3fc25e0c7f955d0fd8f563a149d57a4d28f39c96cd890b
 evidence_hash of R:
-  0x3f79c339299475f8222f1e19b088eeed0fe5ca99a157849f185dac88418b97d1
+  0x2d98417b49818df50d965aaae77a85a361fa6968e61078caaa8ff8187dc38624
 manifest (76 bytes):
-  000000000003fc0100000002cd415c501939964f01f0ac8ee3a7aac1fddaef3974a517acad754fde2bee6b5d20578162ed575b928071a0600de4a91220d2df42
-  058d97bffb1e91a865e4ef34
+  000000000003fc01000000020e9b14a95bbee4a85ff6f9e45dc63312c6dd6f1b2916690150c9640e502e20d6ad55da4fef7fbb7b05bc4a0bc03629ffab9f3a0b
+  81fd1b5d51cfeff4c0960946
 manifest_hash:
-  0x30139e1e4f6640aaceb0f298980603df14f1f3be3fce0e121f3c82e02b28154b
+  0x7e9929a18aa17751344e41c15aebc83d396b394f65d82183006dde7137b5711e
 chunk_route_0:
-  0x92b6aff49679f58d5c7d7c3538393f5a36fc7f9d1a29785f440756d13f8f6dc3
+  0x7ffe932da5e8a9149224c75ed1fa25d53983cf6e3462e5352eef0e3b5ba7e281
 chunk_route_1:
-  0xd4bb913576a6d7bae7e96e61eb0972eacd35700841856800cccb41e714679714
+  0x40d62661bc212bac37e1ee6871059c6a537f2d2340cb5385ba296471246105c5
 sealed chunk 0: 261168 bytes, SHA-256
-  0xcd415c501939964f01f0ac8ee3a7aac1fddaef3974a517acad754fde2bee6b5d
+  0x0e9b14a95bbee4a85ff6f9e45dc63312c6dd6f1b2916690150c9640e502e20d6
 sealed chunk 1: 49 bytes, SHA-256
-  0x20578162ed575b928071a0600de4a91220d2df42058d97bffb1e91a865e4ef34
-first blob 0x01 ‖ BE32(len A) ‖ A ‖ manifest: 3173 bytes, SHA-256
-  0xa9d072ea442268bffbf45b2f087c6ccd551c8825b5929a3b6d2e3237e1f78207
-sealed first blob: 3221 bytes, SHA-256
-  0x9999e0ac68fba5d1c6f64cbc48152ea1c18b752d5a47b77ae485d48c8ee5161e
+  0xad55da4fef7fbb7b05bc4a0bc03629ffab9f3a0b81fd1b5d51cfeff4c0960946
+first blob 0x01 ‖ BE32(len A) ‖ A ‖ manifest: 3190 bytes, SHA-256
+  0x860a9eb5cbb8b9408808fad108581db0ec19fcf867275ddc36bfc66ac5708144
+sealed first blob: 3238 bytes, SHA-256
+  0x67dd65a81ccd0fa1e39f5fc9904b86dd52c9c752d72d69e3c1739367c33519bf
 ```
 
 ### Vector 121: a head record and a divergence post
@@ -3793,42 +3793,42 @@ host key, admin 2:
 host wrapping key, admin 2:
   0x02fd5cb68fafa195ca78abd7e3a26b080d2b9fa71e9c7133931c1298ce3bb6de3d
 assignment_digest:
-  0xf1584242c9fa53f24fe4d2603583e20081a46d928aabdb4e92f62ccf488ef4f5
+  0xd8055d28195483d679d4d8cd69441d86dd179bca828538c28b1fbc90ebcc5a14
 host-change item (203 bytes):
   02441ce1330047569fe7460b348820a07bdd40aadd97f543c5a99b00e9f65d23910000000000000001025e8bbe95768b0ded98723d81bb3ace36eee698c10cf5
   95cabed6d9c9d333da5002fd5cb68fafa195ca78abd7e3a26b080d2b9fa71e9c7133931c1298ce3bb6de3d9ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd
-  3bb550d50418c4012d6db16d12e255b5dabd95ae49f3f43b87105746a7a1d5b675661602fc7ee84b0abb1456dbdedf430f4476b018497dba78afa25016c9e528
-  560155ec81550e2ae31592
+  3bb550d50418c4012d6db1e0a08c624dfbcea758f84a4faa2eb33c478735451dc97cf5b4d5789ae87ec75a389150d36171d1ae74d59c559620df3cd264f87c9f
+  6087aa676d4aa9d4506e4c
 entry_digest_3:
-  0xdea04bda9724ec48de8d3f66baf27c34cd06293d9bb535dd48b6d631aa37302d
+  0x15dd97cdec1f34f11cd71310384061df4087a92f5e6659ce05751869813a3511
 reattest_digest, member:
-  0x05a5f5b30a2348308dfd7383d32594e7c239b0a249e6c2733bc54bc331a2c3c8
+  0x3df75aa644ca999231f7e12851ef309ee56a57740de5529c6f7b5f4364c000a0
 signature, member:
-  0x802fab345d0a4b69755ba0fc727487aa2645165b82814853efa27be483b289676f2a4401e3b1a3132baae1b0a4cff376cdbdab7ec89f901831ff98712cb80cb3
+  0x6881f7c6f0d8b166d670eaf8b1187986fc0846430239a6fd7fd5fc7cee0cd88b4825a26f0394b598452e2b9d680fe6e62991548e8abb07a985a4f86e8eb6090d
 reattest_digest, admin:
-  0x8941c903af191c604729a4370880085b44461a8678ead311e6f7003398929b5c
+  0x538899e00e6a51109ed0c0d548dfe4e950160fad0478b9b61042575752fc7865
 signature, admin:
-  0x76ce79c5b091a791f796c565346802038f113818da97647276961e6411a59b5b438779a45f2dba6e8e58c91a0065549abef4477eda78a612d68430c97b37a52a
+  0xe4d1d9255e9819d92a472cd63177815fa23eb435570f0825a79aa9322c49a44066189dabf7ca61629501e291234dae8c70f04e499e0576acaff2ab5d6c845071
 head_reattestation (300 bytes):
-  0000000000000003dea04bda9724ec48de8d3f66baf27c34cd06293d9bb535dd48b6d631aa37302d00000002142516f4db11b332ec8b26c5c241726e66993f9e
-  473589bcd0bfff073143cd407baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc08802fab345d0a4b69755ba0fc727487aa2645165b
-  82814853efa27be483b289676f2a4401e3b1a3132baae1b0a4cff376cdbdab7ec89f901831ff98712cb80cb3441ce1330047569fe7460b348820a07bdd40aadd
-  97f543c5a99b00e9f65d23919ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db176ce79c5b091a791f796c565346802038f113818
-  da97647276961e6411a59b5b438779a45f2dba6e8e58c91a0065549abef4477eda78a612d68430c97b37a52a
+  000000000000000315dd97cdec1f34f11cd71310384061df4087a92f5e6659ce05751869813a351100000002142516f4db11b332ec8b26c5c241726e66993f9e
+  473589bcd0bfff073143cd407baa60666438799244bdc285f830059f419b35a0918eb77771e493217b2fbc086881f7c6f0d8b166d670eaf8b1187986fc084643
+  0239a6fd7fd5fc7cee0cd88b4825a26f0394b598452e2b9d680fe6e62991548e8abb07a985a4f86e8eb6090d441ce1330047569fe7460b348820a07bdd40aadd
+  97f543c5a99b00e9f65d23919ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d50418c4012d6db1e4d1d9255e9819d92a472cd63177815fa23eb435
+  570f0825a79aa9322c49a44066189dabf7ca61629501e291234dae8c70f04e499e0576acaff2ab5d6c845071
 ```
 
 (b) A drop proof (`09-security-model.md` §9.9.3, tag 0x02). `r` is Vector 117's receipt at position 10 of Vector 115's application message, which both operators signed; `s` is that submission. `e` is a chain entry at position 10 with `item_hash` the fixture "drop item" and `previous_hash` the fixture "drop previous entry", signed by both operators under Vector 109's host keys at their genesis key-state heads. The tail is `BE32(2)` and Vector 111's two host assignments.
 
 ```
 entry_digest of e:
-  0x9ad18ee9f19d3c32816520dc65fea181a68d3daa0c67c7bc08572f3238201b3c
+  0x6ce5c3a9bbae17c4f1caed726d3e81587007dfcce4e7999809036d1fbb5b7d2c
 e: 430 bytes, SHA-256
-  0xebf443d7232da5b1f5e85186922875aad8e6e4d8797ff3da79f131f908385eab
+  0x34937e6019388250e37fc2d2d7e87702f0957151cf0c00ce33f91b62eb03e4cf
 evidence (tag 0x02): 1550 bytes, SHA-256
-  0xa1e2cb426db34400511631bd90f9bdc387cc5578914e19a97c7c107da8eb57da
+  0x6619f79b96ba846060608b95f9e07ae7d45ede0a04d944fce31aef1eaf6bd5fd
 evidence_core: the first 1142 bytes
 evidence_hash:
-  0xc7666879a78d6a2e486adf8742c25889a6dbe1317787570cb25f8e56c6d53970
+  0x45e721d371599889a3c0e8c9c89a9fe3d1ee6aa09a307a2c9a8d603fe58d61cb
 ```
 
 The proof names both operators.
