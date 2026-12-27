@@ -43,7 +43,7 @@ env:
   # file and in compile-timings.yml.
   CARGO_PROFILE_DEV_DEBUG: "0"
   # rustc threads for our own crates. ./.github/actions/rust-toolchain reads it, and
-  # rustc-threads.sh beside that action states what it does and why. No workflow that
+  # rustc-threads.pl beside that action states what it does and why. No workflow that
   # builds a published artifact sets it. crate-snapshot.yml and cache-warm.yml set it too.
   CI_RUSTC_THREADS: "4"
   # bindings/typescript-wasm/scripts/build-wasm.ts reads it and states what it saves.

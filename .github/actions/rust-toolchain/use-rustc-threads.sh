@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Makes cargo run `rustc-threads.sh` in place of rustc for the rest of the job, through the
+# Makes cargo run `rustc-threads.pl` in place of rustc for the rest of the job, through the
 # `build.rustc-wrapper` key of cargo's own home configuration. RUSTC_WRAPPER would do the
 # same, but rust-cache hashes each RUST* variable into its key, and the program changes
 # nothing an entry holds.
@@ -7,7 +7,7 @@
 # CARGO_INCREMENTAL, profiles and linkers stay where they are: this file writes one key.
 set -euo pipefail
 
-wrapper="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/rustc-threads.sh"
+wrapper="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/rustc-threads.pl"
 if [[ ! ${CI_RUSTC_THREADS:-} =~ ^[1-9][0-9]*$ ]]; then
     printf '::error::CI_RUSTC_THREADS is %q, not a number of threads.\n' "${CI_RUSTC_THREADS:-}"
     exit 1

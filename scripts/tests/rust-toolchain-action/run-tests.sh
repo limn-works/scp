@@ -21,7 +21,7 @@
 # After installing, it uninstalls every toolchain it did not install in this job (a
 # second call shares the job's RUNNER_TEMP record), makes the first one the default, and
 # fails the step when rustup refuses an uninstall. The cases at the end cover
-# `rustc-threads.sh` and `use-rustc-threads.sh` beside install.sh.
+# `rustc-threads.pl` and `use-rustc-threads.sh` beside install.sh.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -265,8 +265,8 @@ run_install "$PIN" "" "" STUB_UNINSTALL_STATUS=1
 [[ $RC -ne 0 && $OUT == *"::error"*"rustup toolchain uninstall stable-x86_64-unknown-linux-gnu failed"* ]]
 report "an uninstall rustup refuses fails the step" $? "rc=$RC out: $OUT"
 
-# rustc-threads.sh, run by a real cargo configuration but a stub compiler.
-THREADS="$REPO_ROOT/.github/actions/rust-toolchain/rustc-threads.sh"
+# rustc-threads.pl, run by a real cargo configuration but a stub compiler.
+THREADS="$REPO_ROOT/.github/actions/rust-toolchain/rustc-threads.pl"
 COMPILER="$TMP_PARENT/compiler"
 printf '#!/bin/sh\necho "${RUSTC_BOOTSTRAP:-unset} $*"\nexit 3\n' > "$COMPILER"
 chmod +x "$COMPILER"
@@ -279,6 +279,29 @@ for directory in /home/r/.cargo/registry/src/x /wide/crates/a ""; do
     [[ $RC -eq 3 && $OUT == "unset --crate-name a b" ]]
     report "a compile for '$directory' passes through unchanged" $? "rc=$RC out: $OUT"
 done
+
+# A compiler that breaks on threads and works without them.
+broken() {
+    printf '#!/usr/bin/env bash\necho run >> "%s"\n[[ $* == *-Zthreads=* ]] || { echo "one thread $RUSTC_BOOTSTRAP."; exit 0; }\n%s\n' "$TMP_PARENT/runs" "$1" > "$COMPILER"
+    rm -f "$TMP_PARENT/runs"
+}
+while IFS='|' read -r name body runs; do
+    broken "$body"
+    OUT=$(compile CARGO_MANIFEST_DIR=/w/crates/a CARGO_CRATE_NAME=a CI_RUSTC_THREADS_LIMIT=1 2>&1); RC=$?
+    [[ $(wc -l < "$TMP_PARENT/runs" | tr -d ' ') == "$runs" ]] &&
+        if [[ $runs == 2 ]]; then [[ $RC -eq 0 && $OUT == "::warning title=rustc-threads::rustc "*" on a with 4 threads"*"one thread ." ]]; else [[ $RC -eq 1 && -z $OUT ]]; fi
+    report "$name" $? "rc=$RC out: $OUT"
+done <<'CASES'
+a compiler that hangs on threads is stopped and runs again on one|exec sleep 30|2
+a compiler that panics on threads runs again on one|exit 101|2
+a compiler that a signal ends on threads runs again on one|kill -SEGV $$|2
+an ordinary compile error is reported once|exit 1|1
+CASES
+# The stub is a program and not a shell script, because a shell can drop the variable itself.
+printf '#!/usr/bin/env python3\nimport os\nprint(os.environ.get("CARGO_BIN_EXE_a-b"))\n' > "$COMPILER"
+OUT=$(compile CARGO_MANIFEST_DIR=/w/crates/a CARGO_BIN_EXE_a-b=/w/target/a-b); RC=$?
+[[ $RC -eq 0 && $OUT == /w/target/a-b ]]
+report "a variable whose name no shell can assign reaches the compiler" $? "rc=$RC out: $OUT"
 
 USE="$REPO_ROOT/.github/actions/rust-toolchain/use-rustc-threads.sh"
 CARGO_DIR="$TMP_PARENT/cargo-home"
