@@ -168,6 +168,32 @@ pub enum GenesisRecordError {
         /// The signer's position in `signers`, from 0.
         index: usize,
     },
+    /// The assignments given number other than the operators.
+    #[error("{got} assignments in force for {expected} operators")]
+    AssignmentCount {
+        /// The operators the operator set lists.
+        expected: usize,
+        /// The assignments given.
+        got: usize,
+    },
+    /// Assignment `index` is not operator `index`'s.
+    #[error("assignment {index} is not operator {index}'s")]
+    AssignmentOperator {
+        /// The assignment's position, from 0.
+        index: usize,
+    },
+    /// Assignment `index` verified for another context than assignment 0.
+    #[error("assignment {index} is for another context than assignment 0")]
+    AssignmentContext {
+        /// The assignment's position, from 0.
+        index: usize,
+    },
+    /// Assignment `index` is in force at another position than assignment 0.
+    #[error("assignment {index} is in force at another position than assignment 0")]
+    AssignmentPosition {
+        /// The assignment's position, from 0.
+        index: usize,
+    },
     /// Under `Threshold`, `threshold` exceeds the number of signers.
     #[error("Threshold threshold {threshold} exceeds the {signers} signers")]
     ThresholdAboveSigners {
