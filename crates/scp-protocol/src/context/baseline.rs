@@ -260,8 +260,11 @@ impl BaselineBody {
     ///
     /// # Errors
     ///
-    /// The errors of [`Self::read`], and [`BaselineError::TrailingBytes`]
-    /// for any byte after the body.
+    /// The errors the body reader returns: [`BaselineError::Truncated`],
+    /// [`BaselineError::FieldCount`], [`BaselineError::FieldTooLong`],
+    /// [`BaselineError::GovernanceState`], [`BaselineError::HostAssignments`],
+    /// [`BaselineError::OperatorSet`] and the errors of [`Self::new`]; and
+    /// [`BaselineError::TrailingBytes`] for any byte after the body.
     pub fn decode(bytes: &[u8]) -> Result<Self, BaselineError> {
         let mut reader = Reader::new(bytes);
         let body = Self::read(&mut reader)?;
