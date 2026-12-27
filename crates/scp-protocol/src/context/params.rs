@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use super::governance::GovernanceModelConfig;
 use super::outlets::{OutletRegistrationHeader, OutletRegistrationPolicy};
 use crate::economy::EconomicPolicy;
+use crate::node::governed_list::NodeList;
 use crate::provenance::CounterpartyPolicy;
 use crate::trust::{CapabilityRequirements, RequireParticipation};
 
@@ -831,6 +832,14 @@ pub struct ContextParams {
     /// bypass a vote.
     pub outlet_registration_policy: OutletRegistrationPolicy,
 
+    /// The genesis node list (spec 05 §5.12.3.5 `node_list`, spec 09
+    /// §9.6.3 "The list and its change"): `Some` only for a node-list
+    /// context, whose running context publishes it as record 1, and `None`
+    /// for every other context. [`NodeList`] keeps the URL rules of §9.6.3
+    /// "The record", so creation refuses a list that breaks one. The
+    /// governance-state field `node_list` starts from it.
+    pub node_list: Option<NodeList>,
+
     /// The protocol extension URIs the context uses (spec 05 §5.12.3.5,
     /// spec 13 §13.7.1), fixed at genesis.
     pub extensions: Vec<String>,
@@ -1065,7 +1074,7 @@ pub const fn default_stream_max_duration_secs() -> u32 {
 /// peer set how many epoch secrets the other keeps.
 pub const STANDING_PAIR_EPOCH_RETENTION: NonZeroU32 = NonZeroU32::MIN.saturating_add(7);
 
-/// Spec 25 Vector 111's `c`, 2253 bytes, with one genesis outlet, for
+/// Spec 25 Vector 111's `c`, 2270 bytes, with one genesis outlet, for
 /// tests in this crate and in crates that store or carry a `c`. Compiled
 /// only under `test` or the `testing` feature.
 #[cfg(any(test, feature = "testing"))]
@@ -1082,20 +1091,20 @@ pub const VECTOR_111_C: &str = concat!(
     r#"tadata_visibility":{"child_context_info":"PreJoin","context_age":"PreJoin","creator_identi"#,
     r#"ty":"PreJoin","description":"PreJoin","economic_policy":"PreJoin","member_count":"PreJoin""#,
     r#","name":"PreJoin","outlet_interface_count":"PreJoin"},"min_protocol_version":null,"mode":""#,
-    r#"Encrypted","outlet_registration_policy":{"rules":[]},"outlets":["9faa6b61742d6f75746c65740"#,
-    r#"00190aa4b4154206f75746c6574c420b65ee975384f57bf2b393f2a06d36b9b3255a248e5daef9b98eacd3165f"#,
-    r#"d9a87d9387363703a69716f6f636d796169356c6a377a3267626d32697169666170706f75626b7735733732756"#,
-    r#"8726e6a746d616f74357335656f6971c420eb5636a040c9238c5cbe265793ee6ef75072f37e95db0188f8b30b9"#,
-    r#"adde7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c988b8c4209e076ceaf"#,
-    r#"246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdc0c4209e076ceaf246b6003d9c2680a2b4c"#,
-    r#"f0bffd069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a4454e75b4ae46e36190d456fb0e4b"#,
-    r#"d3bb550d50418c4012d6db1c440ff125e9259273fe9d2b1f7287bba7338045914776dd8b30a7568b5383b4daf4"#,
-    r#"d7a0f38c5d07dd0bd0f48b874788866b8f9fe9dab0eb2127b2061949efd915610"],"parents":[],"particip"#,
-    r#"ation_requirements":[],"predecessor_root":null,"projection_policy":null,"promotion_policy""#,
-    r#":"NoPromotion","pseudonym_rotation":null,"roles":[],"session_cap":null,"stream_cancel_ack_"#,
-    r#"secs":5,"stream_credit_stall_secs":30,"stream_max_duration_secs":900,"stream_seal_idle_sec"#,
-    r#"s":45,"stream_ucan_recheck_secs":10,"stream_window_default":32,"template_id":null,"ttl":36"#,
-    r#"00}"#,
+    r#"Encrypted","node_list":null,"outlet_registration_policy":{"rules":[]},"outlets":["9faa6b61"#,
+    r#"742d6f75746c6574000190aa4b4154206f75746c6574c420b65ee975384f57bf2b393f2a06d36b9b3255a248e5"#,
+    r#"daef9b98eacd3165fd9a87d9387363703a69716f6f636d796169356c6a377a3267626d32697169666170706f75"#,
+    r#"626b77357337327568726e6a746d616f74357335656f6971c420eb5636a040c9238c5cbe265793ee6ef75072f3"#,
+    r#"7e95db0188f8b30b9adde7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c9"#,
+    r#"88b8c4209e076ceaf246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdc0c4209e076ceaf246"#,
+    r#"b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a4454e75b4ae4"#,
+    r#"6e36190d456fb0e4bd3bb550d50418c4012d6db1c44063b2a1163e0253627a3a5a40c2b0c9fbcc4ed9c4eb1aaf"#,
+    r#"a84135034688892a8252f13c2d841beaa53508bcbc8d4e8ae0b99776d6767bc369ccd4002ce2231404"],"pare"#,
+    r#"nts":[],"participation_requirements":[],"predecessor_root":null,"projection_policy":null,""#,
+    r#"promotion_policy":"NoPromotion","pseudonym_rotation":null,"roles":[],"session_cap":null,"s"#,
+    r#"tream_cancel_ack_secs":5,"stream_credit_stall_secs":30,"stream_max_duration_secs":900,"str"#,
+    r#"eam_seal_idle_secs":45,"stream_ucan_recheck_secs":10,"stream_window_default":32,"template_"#,
+    r#"id":null,"ttl":3600}"#,
 );
 
 #[cfg(any(test, feature = "testing"))]
@@ -1173,6 +1182,7 @@ impl ContextParams {
             epoch_retention: Self::TEST_EPOCH_RETENTION,
             context_metadata_key: Self::TEST_METADATA_KEY,
             predecessor_root: None,
+            node_list: None,
             parents: Vec::new(),
         }
     }
@@ -1435,6 +1445,7 @@ mod tests {
             epoch_retention: NonZeroU32::MIN,
             context_metadata_key: ContextMetadataKey::from_bytes([7; 32]),
             predecessor_root: Some(PredecessorRoot([9; 32])),
+            node_list: None,
             parents: Vec::new(),
         };
 

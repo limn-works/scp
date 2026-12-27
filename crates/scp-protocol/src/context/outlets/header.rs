@@ -517,12 +517,12 @@ mod tests {
     /// Vector 111's `rest_digest_0`: `rest_digest` over `c_0`, the genesis
     /// `ContextParams` with the outlet's signature zeroed.
     const VECTOR_111_REST_DIGEST_0: &str =
-        "f22f6d000869a2f32769ac0557d0d77d6945676a2e9a4c1235018181edde6578";
+        "28f98dc94b84ba2db74befb9aafbb4bf70f2068cfe60cfecb84a41c665670aa9";
 
     /// The `rest_digest_0` of Vector 111's sibling record, whose `outlets`
     /// list adds `kat-outlet-sibling`.
     const VECTOR_111_SIBLING_REST_DIGEST_0: &str =
-        "56ca05796e3ee13442d803fd4d49ab6f94cf770124cad65efdc2f1266d5087c1";
+        "25b0b3760971f91f243886b6b57d466fa1754cded129e6ba8b09d04ad3898938";
 
     fn hash32(text: &str) -> [u8; 32] {
         hex::decode(text).unwrap().try_into().unwrap()
@@ -548,8 +548,8 @@ mod tests {
         "f8b30b9adde7bf2ec42038a09a6a8f4f8ee81afb5caabc21e2767ce86e317b64b31cd91ca00259c988b8c4209e076cea",
         "f246b6003d9c2680a2b4cf0bffd069805902b0b5edeebf49039fe4bdc0c4209e076ceaf246b6003d9c2680a2b4cf0bff",
         "d069805902b0b5edeebf49039fe4bdce6553f100c4209ab5bf02a10a4454e75b4ae46e36190d456fb0e4bd3bb550d504",
-        "18c4012d6db1c440ff125e9259273fe9d2b1f7287bba7338045914776dd8b30a7568b5383b4daf4d7a0f38c5d07dd0bd",
-        "0f48b874788866b8f9fe9dab0eb2127b2061949efd915610",
+        "18c4012d6db1c44063b2a1163e0253627a3a5a40c2b0c9fbcc4ed9c4eb1aafa84135034688892a8252f13c2d841beaa5",
+        "3508bcbc8d4e8ae0b99776d6767bc369ccd4002ce2231404",
     ];
 
     fn vector_111_header() -> Vec<u8> {
@@ -616,11 +616,11 @@ mod tests {
         let genesis = genesis_context(VECTOR_111_REST_DIGEST_0);
         assert_eq!(
             hex::encode(genesis.term()),
-            "6a99dd40f8997de3870706538dccd71ff895d2534a09fffa9cdb4ddb78d4edf1"
+            "c2565810987fa2731794e9a9f001f1ee0f62a9c668dabab1cb610f7c5225cd16"
         );
         assert_eq!(
             hex::encode(header.digest(&genesis)),
-            "f619c5139bb9086f6b2a5f0c4dc8694a3b27fc5671ecf7a4bc3f0122928dfda6"
+            "5a6427abd31c9a92beb837c37e58dc6391ffcbc684a3823930a751295d71d9e3"
         );
     }
 
@@ -643,18 +643,18 @@ mod tests {
         )));
         assert_eq!(
             hex::encode(committed),
-            "1293d4570445fc57509b1ba6a61e35dd0ed724efc453f332b7303653c22b3935"
+            "8882206bd294c2f6c9ee164849979f56ce829a7abefc81515a811453c383483d"
         );
         assert!(verify_prehash_strict(&public, &committed, header.signature()).is_err());
         let sibling_context = genesis_context(VECTOR_111_SIBLING_REST_DIGEST_0);
         assert_eq!(
             hex::encode(sibling_context.term()),
-            "fa021fe84d69b9c72ae378b20fe0304e975760b97a7e589b78d9b5ce283f7b20"
+            "e2fbc777acddbcba576c6457c174b3b7e900415e159ab83ae162974cfa30d0e9"
         );
         let sibling = header.digest(&sibling_context);
         assert_eq!(
             hex::encode(sibling),
-            "d9048f390bcecedc29130d046c85d3a5b33066aeee8f02097075e23f3f5456d1"
+            "9aef0e0a7eb42c857350a4f3def76eba464bdcc6fe6caf7c917577e1cf08c21c"
         );
         assert!(verify_prehash_strict(&public, &sibling, header.signature()).is_err());
         Ok(())

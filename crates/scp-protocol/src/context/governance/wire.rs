@@ -999,6 +999,8 @@ fn params_identifiers<'a>(params: &'a ContextParams, out: &mut Found<'a>) {
         // `operator_not_in` holds `scp_did::Identifier` values, which
         // parse in the §3.1 form already.
         outlet_registration_policy: _,
+        // A node URL names a node, never an identity.
+        node_list: _,
         extensions: _,
         stream_seal_idle_secs: _,
         stream_max_duration_secs: _,

@@ -1397,10 +1397,22 @@ mod tests {
         Ok(())
     }
 
+    /// An IPv4-mapped loopback literal has no node URL (`09-security-model.md`
+    /// §9.18.2 step 5), so no dial can name it; the NAT64 spelling of
+    /// loopback, which has one, is refused at dial time.
     #[tokio::test]
     async fn dial_refuses_ipv4_mapped_loopback() -> TestResult {
+        assert!(matches!(
+            NodeUrl::new("ws://[::ffff:127.0.0.1]/scp/v1"),
+            Err(scp_did::DidError::InvalidNodeUrl {
+                reason: scp_did::NodeEntryUrlError::Canonical(
+                    scp_did::NodeUrlError::Ipv4MappedHost
+                ),
+                ..
+            })
+        ));
         let (client, connector) = unconfigured();
-        let refused = refusal(&client, "ws://[::ffff:127.0.0.1]/scp/v1").await?;
+        let refused = refusal(&client, "ws://[64:ff9b::7f00:1]/scp/v1").await?;
         assert_eq!(
             refused,
             DialError::Refused(AddressRefusal::NotGloballyReachable)
@@ -1604,11 +1616,13 @@ mod tests {
         Ok(())
     }
 
-    /// Only a URL byte-equal to a configured one skips the refusal: the same
-    /// host with a trailing dot, or on another port, is judged.
+    /// Only a URL whose canonical form equals a configured one skips the
+    /// refusal: the host with one trailing dot is that URL (§9.18.2 step 5),
+    /// and the same host on another port is judged.
     #[tokio::test]
     async fn configured_exemption_is_exact_canonical_equality() -> TestResult {
         let configured = url("wss://node.example/scp/v1")?;
+        assert_eq!(url("wss://node.example./scp/v1")?, configured);
         let resolver = ScriptedResolver::new(vec![vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]]);
         let (client, connector) = recording(vec![configured.clone()], resolver);
         assert_eq!(
@@ -1619,16 +1633,10 @@ mod tests {
             connector.seen(),
             vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 443))]
         );
-        for other in [
-            "wss://node.example./scp/v1",
-            "wss://node.example:8443/scp/v1",
-        ] {
-            assert_eq!(
-                refusal(&client, other).await?,
-                DialError::Refused(AddressRefusal::NotGloballyReachable),
-                "{other}"
-            );
-        }
+        assert_eq!(
+            refusal(&client, "wss://node.example:8443/scp/v1").await?,
+            DialError::Refused(AddressRefusal::NotGloballyReachable)
+        );
         assert_eq!(connector.seen().len(), 1);
         Ok(())
     }

@@ -7,9 +7,12 @@ use scp_did::Identifier;
 use super::*;
 use crate::context::chain::RECORD_SIG_LEN;
 use crate::context::context_record::{ContextRecord, ContextRecordError};
+use crate::context::governance::state::{GenesisGovernance, GovernanceState};
 use crate::context::host_assignment::{CompressedPoint, HostAssignment};
+use crate::context::params::ContextParams;
 use crate::context::submission::{ItemBytes, MAX_ITEM_BYTES};
 use crate::context::test_fixtures::{spec_block, vector_101_genesis_hash, vector_111_signers};
+use crate::node::governed_list::NodeList;
 use crate::test_kel::{TestResult, host_point};
 
 /// The nine body fields, in order.
@@ -208,6 +211,36 @@ fn baseline_body_round_trips() -> TestResult {
     assert_eq!(item.as_slice()[0], 0x04);
     assert_eq!(&item.as_slice()[1..], &expected[..]);
     assert_eq!(ContextRecord::decode(item.as_item())?, record);
+    Ok(())
+}
+
+/// A joiner takes the node list in force from its baseline: a body whose
+/// `governance_state` is the genesis state of parameters naming a node list
+/// decodes to a value that carries that list (spec 05 §5.12.3.5 `node_list`
+/// row, §5.13.3).
+#[test]
+fn the_baseline_carries_the_genesis_node_list() -> TestResult {
+    let list = NodeList::new(
+        &[
+            "wss://1.1.1.1/scp/v1".to_owned(),
+            "wss://node1.example.com/scp/v1".to_owned(),
+            "wss://node2.example.com/scp/v1".to_owned(),
+        ],
+        &["ws://8.8.8.8/scp/v1".to_owned()],
+    )?;
+    let params = ContextParams {
+        node_list: Some(list.clone()),
+        ..ContextParams::for_test()
+    };
+    let state = GovernanceState::genesis(GenesisGovernance::of(&params, 0)?)?;
+    let mut with_list = fields()?;
+    with_list.governance_state = GovernanceStateValue::decode(state.governance_state_value())?;
+    let listed = body_of(with_list)?;
+    let read = decode_both(&listed.encode())?;
+    assert_eq!(read.fields().governance_state.node_list(), Some(&list));
+    // Vector 111's state, a context that is not a node-list context, carries
+    // none.
+    assert_eq!(body()?.fields().governance_state.node_list(), None);
     Ok(())
 }
 

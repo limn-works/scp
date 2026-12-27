@@ -1,6 +1,6 @@
 {
   "project": "SCP: post-quantum cryptography",
-  "description": "Build stories for ADR-073, post-quantum cryptography and algorithm replacement. The first gate writes the parts of the decision that the specs do not state yet. The other two build the parts they state.",
+  "description": "Build stories for ADR-073, post-quantum cryptography and algorithm replacement. The first gate writes the parts of the decision that the specs did not state. The others build the parts they state.",
   "gates": [
     {
       "id": "gate-pq-spec",
@@ -20,7 +20,8 @@
       "stories": [
         "PQ-003",
         "PQ-004",
-        "PQ-005"
+        "PQ-005",
+        "PQ-010"
       ]
     },
     {
@@ -34,6 +35,19 @@
         "PQ-008",
         "PQ-009"
       ]
+    },
+    {
+      "id": "gate-pq-identity",
+      "name": "Identity keys and signatures",
+      "priority": "P0",
+      "status": "pending",
+      "stories": [
+        "PQ-011",
+        "PQ-012",
+        "PQ-013",
+        "PQ-014",
+        "PQ-015"
+      ]
     }
   ],
   "stories": [
@@ -43,7 +57,7 @@
       "gate": "gate-pq-spec",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "done",
       "files": [
         ".docs/specs/09-security-model.md",
         ".docs/specs/05-contexts.md",
@@ -58,12 +72,12 @@
       "description": "Step 2 of ADR-073, post-quantum cryptography and algorithm replacement. The specs state ECDSA on P-256 for every identity, host, envelope and UCAN signature. This story writes decisions 1, 2, 12 and 13 into the specs for those keys. It changes documents only. The identity stories that build key types, the root, recovery, custody and host keys wait on it, because their key and signature layouts change. It then rewrites the criteria of the pending stories that name a P-256 identity key.",
       "acceptanceCriteria": [
         "`09-security-model.md` §9.5 states that the root member, `#active`, service and host keys sign with `id-MLDSA87-ECDSA-P384-SHA512` over the full §9.5.1 preimage with a named context string, and that a recovery key signs with SLH-DSA-SHA2-192s",
-        "`09-security-model.md` §9.7.4.2 gives the byte layout of a key event that carries composite and SLH-DSA keys and signatures, a length prefix before each composite signature, and a bound under which every signer set the spec admits fits `MAX_EVENT_BYTES`",
+        "`09-security-model.md` §9.7.4.2 gives the byte layout of a key event that carries composite and SLH-DSA keys and signatures, a length prefix inside each composite signature field, and a bound under which every signer set the spec admits fits `MAX_EVENT_BYTES`",
         "`09-security-model.md` §9.7.4.2 defines the key-state entry for a device's wrapping key, which §9.7.4 and `10-infrastructure-and-self-hosting.md` §10.7.1 cite",
         "The specs state the passkey unlock byte for byte: the PRF input, the key derivation, the AEAD and its bound identifiers, required user verification, where the encrypted seed is stored and who can fetch it, and the least entropy of a second unlock method",
         "The specs give a layout and a bound for each structure that repeats identity signatures: a checkpoint's cosignatures, a governance leaf, a context record's operator signatures, and a node-list change's approvals",
         "The `0xFF03` attestation body omits the keys that its KeyPackage or leaf already carries, and `09-security-model.md` §9.18.17 shows by arithmetic that a KeyPackage fits its share of a KeyPackage set of `MAX_PUBLISHED_KEY_PACKAGES`",
-        "Every object that carries an HPKE public key carries the KEM identifier beside it",
+        "`09-security-model.md` §9.5 states how a reader learns the KEM of every HPKE public key an object carries",
         "The specs state whether an application message keeps its `#active` inner signature beside the leaf signature, and whether one host-key signature covers several chain entries",
         "Each pending story that names a P-256 identity key, a passkey signer or a 64-byte identity signature has criteria that match the amended specs",
         "`python3.12 scripts/check-doc-citations.py`, `python3.12 scripts/check-doc-includes.py` and `python3.12 scripts/validate-prd.py` pass"
@@ -115,9 +129,7 @@
         "Amend §13.8 and the running-context sections it touches",
         "Add the build stories for the move"
       ],
-      "blockedBy": [
-        "PQ-001"
-      ],
+      "blockedBy": [],
       "sources": [
         {
           "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
@@ -298,9 +310,9 @@
         "A group of three members under `0xF014` creates, adds, updates, removes and exchanges messages, and a member that offers any other suite is refused",
         "`grep -rn 'MLS_128_DHKEMP256' crates/ bindings/` returns 0",
         "A leaf's `signature_key` is 2,689 bytes, and a Commit, a LeafNode and a KeyPackage whose signature is changed to high-`s` form are each refused: one test each",
-        "The `0xFF01` extension carries 1,665 bytes and the `0xFF03` body follows `09-security-model.md` §9.5.2 with a 2,689-byte `leaf_signature_key` and three 1,665-byte HPKE keys; a vector fixes the body",
+        "The `0xFF01` extension carries 1,665 bytes and the `0xFF03` body is the 7,482 bytes `09-security-model.md` §9.5.2 fixes, which repeat no key the leaf or KeyPackage carries, and its preimage holds `init_key_hash`; a vector fixes the preimage and the body",
         "The governance leaf block is AES-256-GCM under a 32-byte `SCP-GOVERNANCE-LEAF-V1` exporter key, and the block stays 32,805 bytes",
-        "A generated KeyPackage encodes in at most 26,193 bytes, so `MAX_PUBLISHED_KEY_PACKAGES` (10) fit one set frame",
+        "A generated KeyPackage encodes in at most 25,726 bytes, so `MAX_PUBLISHED_KEY_PACKAGES` (10) fit one set frame",
         "The browser client in `scp-client-wasm` joins a group under `0xF014`",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
@@ -312,7 +324,8 @@
       ],
       "blockedBy": [
         "PQ-003",
-        "PQ-004"
+        "PQ-004",
+        "PQ-010"
       ],
       "sources": [
         {
@@ -390,7 +403,7 @@
     },
     {
       "id": "PQ-008",
-      "title": "Carry vote digests in the governance block and the vote records beside it",
+      "title": "Carry vote and signature digests in the governance block and the signatures beside it",
       "gate": "gate-pq-groups",
       "priority": "P0",
       "severity": "critical",
@@ -398,27 +411,30 @@
       "files": [
         "crates/scp-protocol/src/context/governance/wire.rs",
         "crates/scp-protocol/src/context/governance/tests/wire.rs",
-        "crates/scp-mls/src/governance_votes.rs",
+        "crates/scp-mls/src/governance_signatures.rs",
         "crates/scp-mls/src/lib.rs",
-        ".docs/specs/25-test-vectors.md"
+        ".docs/specs/25-test-vectors.md",
+        "crates/scp-event-log/src/leaf.rs"
       ],
-      "description": "ADR-073 decision 11 and `07-trust-validation-and-capabilities.md` §7.3.1.1 \"Votes beside the block\". SCP-331 built the proposal and vote records with 64-byte P-256 signatures and put whole vote records in the block. This story changes those records to composite signatures over the full §9.5.1 preimage, changes the body's `votes` array to 32-byte digests, and adds the encrypted `votes` field of a Commit's `side`. RCTX-007 places the field in `side`, and SCP-335 runs the receiver's checks on it. File locations and type names are indicators.",
+      "description": "ADR-073 decision 11 and `07-trust-validation-and-capabilities.md` §7.3.1.1 \"Signatures beside the block\". SCP-331 built the proposal and vote records with 64-byte P-256 signatures and put whole vote records in the block. This story changes those records to composite signatures over the full §9.5.1 preimage, changes the body's `votes` array and every leaf, checkpoint, cosignature and reset-request signature to 32-byte digests, and adds the encrypted `signatures` field of a Commit's `side`. RCTX-007 places the field in `side`, and SCP-335 runs the receiver's checks on it. File locations and type names are indicators.",
       "acceptanceCriteria": [
         "A proposal and a vote sign the full §9.5.1 preimage under the context string `SCP-LEAF-SIGNATURE-V1`, and a signature over the preimage's SHA-256 hash, or with an empty context string, fails to verify",
         "A maximum vote record encodes in 4,836 bytes, a maximum block proposal record in 4,844 and a maximum proposal record in 4,847 plus `action_bytes`",
         "A body holding a block proposal record, 96 digests and a 15,616-byte leaves array encodes in 23,729 bytes and fits the 32,764-byte body",
-        "The `votes` field holds the records in digest order and opens under the block's key with the `SCPV` magic, and the block's ciphertext does not open as the field or the field as the block",
-        "Decoding refuses, one test each: a field present with no digest, a field absent with one digest, a record count other than the digest count, a record whose SHA-256 differs from its digest, a byte left over, a non-minimal MessagePack header, and a field above 464,672 bytes, which is refused before decryption",
-        "Vectors fix one vote record, its digest and one encrypted field",
+        "The `signatures` field holds the vote records in digest order, then the 4,732-byte signature fields in the order the body names them, and opens under the block's key with the `SCPV` magic, and the block's ciphertext does not open as the field or the field as the block",
+        "Decoding refuses, one test each: a field present with no digest, a field absent with one digest, a vote-record or signature count other than the number of digests named, a record or signature whose SHA-256 differs from its digest, a byte left over, a non-minimal MessagePack header, and a field above 502,532 bytes, which is refused before decryption",
+        "`Event`, `CheckpointPayload` and each cosignature hold a 32-byte `signature_digest`, a leaf whose `signing_key_id` is `\"#ctx\"` holds 32 zero bytes that name no signature, and a checkpoint with 95 cosignatures encodes in at most 12,505 leaf bytes",
+        "Vectors fix one vote record, one signature field, their digests and one encrypted `signatures` field",
         "CI-feature `cargo clippy` over the touched crates and their tests passes"
       ],
       "actionItems": [
         "Change the records, the preimage signing and the body codec",
-        "Add the encrypted `votes` field",
+        "Add the encrypted `signatures` field and the digests that name its signatures",
         "Replace the vectors"
       ],
       "blockedBy": [
-        "PQ-006"
+        "PQ-006",
+        "PQ-010"
       ],
       "sources": [
         {
@@ -469,6 +485,323 @@
         {
           "file": ".docs/specs/09-security-model.md",
           "section": "## 9.13 Transport Security Requirements"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PQ-010",
+      "title": "Build SLH-DSA-SHA2-192s, the seed derivations, key_id and the signature field in scp-crypto",
+      "gate": "gate-pq-primitives",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-crypto/src/slh_dsa.rs",
+        "crates/scp-crypto/src/seed.rs",
+        "crates/scp-crypto/src/key_id.rs",
+        "crates/scp-crypto/src/signature_field.rs",
+        "crates/scp-crypto/src/lib.rs",
+        "crates/scp-crypto/Cargo.toml",
+        "deny.toml",
+        ".docs/specs/25-test-vectors.md"
+      ],
+      "description": "`09-security-model.md` §9.5: recovery-key signatures (FIPS 205 SLH-DSA-SHA2-192s), the derivation of each signing key from a 32-byte seed, the 32-byte `key_id`, and the 4,732-byte signature field that holds a composite signature with its length. PQ-003 builds the composite this story wraps. A human approves the `deny.toml` entry for the SLH-DSA library before it merges. File locations and type names are indicators.",
+      "acceptanceCriteria": [
+        "An SLH-DSA-SHA2-192s public key is 48 bytes and a signature 16,224 bytes, and verification passes on a NIST ACVP vector for the parameter set",
+        "SLH-DSA verification fails when one byte of the message, the signature, the public key or the context string changes: one test each",
+        "A composite keypair and an SLH-DSA keypair each derive from a 32-byte seed under the labels §9.5 names, and vectors in `25-test-vectors.md` fix one of each",
+        "`key_id` equals `SHA-256(\"SCP-KEY-ID-V1:\" ‖ BE8(key_algorithm) ‖ public_key)`, asserted against a vector for each algorithm",
+        "The signature field is `BE16(len) ‖ sig ‖ zero fill`, 4,732 bytes, and decoding refuses, one test each: a length above 4,730, a nonzero fill byte, and a field of another length",
+        "Every signing function takes one of the context strings §9.5 registers as a typed value, and a signature under one of them fails to verify under each of the others",
+        "Each seed type zeroizes on drop and implements neither `Debug` nor `Serialize`",
+        "The crate builds for `wasm32-unknown-unknown`",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Add the SLH-DSA, seed, key-id and signature-field modules",
+        "Add the dependency and the `deny.toml` entry",
+        "Add the vectors"
+      ],
+      "blockedBy": [
+        "PQ-003"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "## 9.5 Cryptographic Primitive Specification"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PQ-011",
+      "title": "Hold signing keys as composite seeds in every custody and bridge",
+      "gate": "gate-pq-identity",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-platform/src/traits.rs",
+        "crates/scp-platform/src/file.rs",
+        "crates/scp-platform/src/sqlite/key_custody.rs",
+        "crates/scp-platform/src/custody_record.rs",
+        "crates/scp-ffi/common/src/callback_custody.rs",
+        "crates/scp-ffi/src/custody.rs",
+        "crates/scp-ffi/napi/src/custody.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "crates/scp-testing/src/conformance/key_custody.rs"
+      ],
+      "description": "ADR-073 decisions 1 and 12. `KeyType::CompositeSigning` replaces `P256Signing` and `KeyType::CompositeKeyEvent` replaces `P256KeyEvent`. A custody holds each as a 32-byte seed that the platform store encrypts, because no platform signer supports the composite (`17-persistence-and-storage.md` §17.8). `sign` takes the full preimage and a context string and returns the signature field. A host-callback custody that has no composite signer calls one Rust function the bridge exports with the seed it opened. PQ-005 makes the same change for HPKE keys, and this story follows its shape. File locations and type names are indicators.",
+      "acceptanceCriteria": [
+        "`KeyType` declares `CompositeSigning` and `CompositeKeyEvent`, and `grep -rnw 'P256Signing\\|P256KeyEvent' crates/ bindings/` returns 0",
+        "`sign` under a `CompositeSigning` handle returns a 4,732-byte field that verifies over the message and context string given, on each shipped custody",
+        "`sign` refuses a `CompositeKeyEvent` handle, and `sign_change` refuses a `CompositeSigning` handle, each with the wrong-key-type error",
+        "The encrypted key file writes `0x07` and `0x08` and refuses `0x02` to `0x05`, and the custody record writes `6` and `7` and refuses `2`, `3` and `4` (`17-persistence-and-storage.md` §17.8 and §17.3)",
+        "`derive_pseudonym` keys the HMAC from the `#active` key's seed, matches the vectors `25-test-vectors.md` prints for it, and refuses a `CompositeKeyEvent` handle (`09-security-model.md` §9.10.4.A)",
+        "The Swift and Kotlin adapters store each seed encrypted as `17-persistence-and-storage.md` §17.8 states, and the browser client under a non-extractable AES-256-GCM key: a unit test per adapter reads the stored bytes and finds no seed",
+        "PyO3, napi and UniFFI each expose the callback under the method name their naming rule gives, and a test per bridge drives it through a host fake",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Change the trait, the type codes and the Rust custodies",
+        "Change the three bridges, the generated bindings and the platform adapters",
+        "Change the conformance suite"
+      ],
+      "blockedBy": [
+        "PQ-005",
+        "PQ-010"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "## 9.5 Cryptographic Primitive Specification"
+        },
+        {
+          "file": ".docs/specs/17-persistence-and-storage.md",
+          "section": "## 17.8 Platform-Specific Key Custody"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PQ-012",
+      "title": "Seal root and recovery seeds in envelopes that a passkey or a second method opens",
+      "gate": "gate-pq-identity",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-platform/src/seed_envelope.rs",
+        "crates/scp-platform/src/unlock.rs",
+        "crates/scp-platform/src/headless_backup.rs",
+        "crates/scp-platform/src/lib.rs",
+        "crates/scp-ffi/uniffi/src/lib.rs",
+        "crates/scp-protocol/src/service_record.rs",
+        ".docs/specs/25-test-vectors.md"
+      ],
+      "description": "`09-security-model.md` §9.7.4.1 \"The seed envelope\" and \"A root member's unlock methods\". The 95-byte envelope, the unlock secret of each method, the two tested methods a root member needs, and the `ScpSeedEnvelopes` entry of the service record. This story declares `PasskeyUnlockProvider` and its fake; SCP-392 implements it on each platform and SCP-393 the FIDO2 token. File locations and type names are indicators.",
+      "acceptanceCriteria": [
+        "An envelope encodes in 95 bytes and a vector in `25-test-vectors.md` fixes one for a given seed, unlock secret and nonce",
+        "Opening refuses, one test each: another version byte, another length, a changed `key_algorithm`, `unlock_method` or `key_id`, a wrong unlock secret, and a seed whose derived `key_id` differs from the envelope's",
+        "`Identity::create` and `Recovery::begin` return `IdentityError::SecondUnlockRequired` (SCP-IDENT-1137) and sign nothing when a root member has one envelope, when the second method depends on the first passkey, or when a reachability test did not run: one test each",
+        "`PaperBackup` shows 24 BIP39 words for a random 32-byte secret, and the words alone derive no key: a test opens the envelope with them and shows that the secret differs from the seed",
+        "The adapter refuses a PRF output whose authenticator data has the user-verification flag clear, and one whose length is not 32 bytes: one test each",
+        "Two members of one identity receive credentials whose `user.id` values differ and equal `identifier ‖ key_id`",
+        "The service record carries at most one `ScpSeedEnvelopes` entry in the form `03-identity.md` §3.10.13 fixes, holds no envelope whose unlock method is `EncryptedOfflineBackup`, and a reader that meets a malformed one keeps the record",
+        "A next-set custody seals an SLH-DSA seed, reveals a 48-byte public key and signs `sign_change` and `sign_probe` under `SCP-RECOVERY-SIGNATURE-V1`; `next_set_custody_conformance!()` passes on it",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Add the envelope and the unlock methods",
+        "Add the service-record entry",
+        "Move the headless copyable custody to SLH-DSA seeds"
+      ],
+      "blockedBy": [
+        "PQ-011"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.7.4.1 Pre-Rotation Key Custody"
+        },
+        {
+          "file": ".docs/specs/17-persistence-and-storage.md",
+          "section": "## 17.8 Platform-Specific Key Custody"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PQ-013",
+      "title": "Encode and validate key events with key ids, composite and SLH-DSA signatures",
+      "gate": "gate-pq-identity",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-kel/src/event.rs",
+        "crates/scp-kel/src/event_codec.rs",
+        "crates/scp-kel/src/preimage.rs",
+        "crates/scp-kel/src/signature.rs",
+        "crates/scp-kel/src/client_data.rs",
+        "crates/scp-kel/src/constants.rs",
+        "crates/scp-kel/src/key_event_signer.rs",
+        "crates/scp-kel/src/validate.rs",
+        "crates/scp-protocol/src/crypto/kel_frame.rs",
+        ".docs/specs/25-test-vectors.md"
+      ],
+      "description": "`09-security-model.md` §9.7.4.2 definitions, R2, R3 and R9, and the constants of §9.18.17. The snapshot lists each key by `key_id`, an event carries the full key only when it installs it, each signer group names its signature algorithms, the `Device` role joins the key state, and the WebAuthn assertion form goes. SCP-309 built the P-256 form this story replaces. File locations and type names are indicators.",
+      "acceptanceCriteria": [
+        "The preimage holds the 13 fields of §9.7.4.2 in order, and vectors in `25-test-vectors.md` fix an inception, a `KeyState`, a `CommitmentRollover` and a `RootRecovery`",
+        "`grep -rnw 'SignatureForm\\|WebAuthnAssertion\\|key_event_challenge' crates/ bindings/` returns 0",
+        "Validation refuses, one test each: a composite signature with either part wrong, a root signature that names `SlhDsaSha2_192s`, a reveal signature that names the composite, an algorithm list shorter than its index list, an installed key whose `key_id` differs from its snapshot entry, a key entry no event on the chain installed, and a signature made under another context string",
+        "`MAX_ROOT_SET_SIZE` is 12, `MAX_NEXT_SET_SIZE` 5, `MAX_EVENT_BYTES` 245,760, `MAX_EVENTS_PER_SUFFIX_RETAINED` 256 and `MAX_EVENTS_PER_FRAME` 16, and a test encodes the largest `RootRecovery` those set sizes admit and shows that it fits `MAX_EVENT_BYTES`",
+        "A `Device` entry names a wrapping key by `wrapping_key_id`, and a `Host` entry names a host key and its host wrapping key by id: a test decodes one of each",
+        "`KeyEventSigner` hands a signer the preimage and a context string, never a digest, and `HostKeyFingerprint` hashes `host_key_id ‖ host_wrap_key_id`",
+        "The crate builds for `wasm32-unknown-unknown`",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Change the event types, the codec and the preimage",
+        "Change signature verification and delete the assertion form",
+        "Change the constants and the vectors"
+      ],
+      "blockedBy": [
+        "PQ-010"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.7.4.2 Root-Authority Recovery and Fork Precedence"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "#### 9.18.17 Key-Event Log"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PQ-014",
+      "title": "Sign every identity, envelope and UCAN artifact with the composite and delete P-256 signing",
+      "gate": "gate-pq-identity",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/crypto/",
+        "crates/scp-protocol/src/trust/",
+        "crates/scp-protocol/src/service_record.rs",
+        "crates/scp-runtime-core/src/",
+        "crates/scp-transport/src/relay/",
+        "crates/scp-client/src/",
+        "crates/scp-crypto/src/p256.rs",
+        ".docs/specs/25-test-vectors.md"
+      ],
+      "description": "ADR-073 decisions 12 and 13. SCP-407 builds a P-256 signer and a verifier for each family of artifact the `#active` key signs. This story moves each to the composite over the full §9.5.1 preimage with the context string §9.5 names, and widens each wire field to the 4,732-byte signature field. It covers the inner envelope, the service record, attestations, participation profiles, UCANs, key requests, push registrations, bridge registrations, handle requests and DID-auth responses. RCTX-061 defines its own attestation; PQ-013 owns key events, PQ-015 host-key records and PQ-008 governance records. File locations and type names are indicators.",
+      "acceptanceCriteria": [
+        "Each family the description names signs and verifies under the composite, and its verifier refuses a signature over the SHA-256 of the preimage, one made under another context string, and one whose P-384 part alone verifies: three tests per family",
+        "A UCAN's header carries `alg` `SCP-MLDSA87-ES384`, and a token with `ES256` or `EdDSA` is refused before its signature is read",
+        "A UCAN's identifier does not cover its signature: two valid signatures over one token give one identifier",
+        "The participation signer derives a composite key from the 32-byte `signer_seed` of `07-trust-validation-and-capabilities.md` §7.3.2.1, and a vector fixes it",
+        "`BRIDGE_REGISTER` carries a 2,689-byte public key and a 4,732-byte signature over the 2,784-byte preimage of `10-infrastructure-and-self-hosting.md` §10.12.4",
+        "P-256 signing remains only in the VAPID token: `grep -rn 'sign_bounded_p256\\|verify_prehash_strict' crates/` returns 0",
+        "Each vector of `25-test-vectors.md` that carried a P-256 signature of these families prints a composite one, and `test_vectors.rs` asserts it",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Move each family's signer, verifier and wire field",
+        "Delete the P-256 signing functions but the one VAPID uses",
+        "Replace the vectors"
+      ],
+      "blockedBy": [
+        "PQ-011",
+        "PQ-013",
+        "SCP-407"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "## 9.5 Cryptographic Primitive Specification"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.5.2 Signed Structure Definitions"
+        }
+      ],
+      "details": {}
+    },
+    {
+      "id": "PQ-015",
+      "title": "Sign running-context records with composite host keys",
+      "gate": "gate-pq-identity",
+      "priority": "P0",
+      "severity": "critical",
+      "status": "pending",
+      "files": [
+        "crates/scp-protocol/src/context/host_assignment.rs",
+        "crates/scp-protocol/src/context/chain.rs",
+        "crates/scp-protocol/src/context/acceptance.rs",
+        "crates/scp-protocol/src/context/reattestation.rs",
+        "crates/scp-protocol/src/context/address_record.rs",
+        "crates/scp-protocol/src/context/context_record.rs",
+        "crates/scp-protocol/src/context/evidence.rs",
+        "crates/scp-protocol/src/context/baseline.rs",
+        "crates/scp-protocol/src/context/genesis.rs",
+        ".docs/specs/25-test-vectors.md"
+      ],
+      "description": "`05-contexts.md` §5.16.5 to §5.16.7 and `09-security-model.md` §9.9.3. A host assignment names its host key and host wrapping key by id, a record signature is a composite signature field, the address record carries the leaf operator's `host_wrap_key`, and an operator set holds at most `MAX_OPERATORS` (8). A reader takes each public host key from the operator's key-event log. RCTX-008, RCTX-009, RCTX-010 and RCTX-011 built the P-256 form. File locations and type names are indicators.",
+      "acceptanceCriteria": [
+        "A host assignment encodes in 4,868 bytes and a record signature in 4,828, and a decoder refuses another length: one test each",
+        "A `chain_entry` with 8 record signatures encodes in at most 38,732 bytes and a receipt in at most 38,668, asserted at the maximum",
+        "Verifying a record signature under a public key whose `key_id` differs from the assignment's `host_key_id`, or that the operator's key state does not list in the `Host` role, is refused: one test each",
+        "The address record signs under `SCP-CONTEXT-ADDRESS-V4:` and carries the 1,665-byte `host_wrap_key`, whose `wrapping_key_id` a reader compares with the assignment before it uses the key",
+        "An operator set of 9 is refused at genesis and at an operator change",
+        "The evidence bounds of `09-security-model.md` §9.18.12 hold for the largest proof of each kind, asserted by encoding one",
+        "`context_leaf_key` is a 32-byte key id in every record that carries it",
+        "CI-feature `cargo clippy` over the touched crates and their tests passes"
+      ],
+      "actionItems": [
+        "Change the assignment, chain, receipt, address and evidence codecs",
+        "Change the constants",
+        "Replace the vectors"
+      ],
+      "blockedBy": [
+        "PQ-013"
+      ],
+      "sources": [
+        {
+          "file": ".docs/adrs/ADR-073-post-quantum-cryptography.md",
+          "section": "## Decision"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.5 Host Keys, Host Assignments, Records, and Record Signatures"
+        },
+        {
+          "file": ".docs/specs/09-security-model.md",
+          "section": "### 9.9.3 Equivocation Detection — Context Chain Proofs"
         }
       ],
       "details": {}

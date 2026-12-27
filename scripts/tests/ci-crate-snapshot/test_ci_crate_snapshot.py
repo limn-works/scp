@@ -83,7 +83,9 @@ class CompileOnly(unittest.TestCase):
             "cargo build -p a": ["cargo", "build", "-p", "a"],
             "cargo metadata": None,
             "maturin build --release": ["maturin", "build", "--release"],
-            "maturin develop --features a": ["maturin", "build", "--compatibility", "linux", "--auditwheel", "skip", "--features", "a"],
+            "maturin develop --features a": ["maturin", "develop", "--features", "a"],
+            "./scripts/uniffi-bindgen.sh --version > /dev/null 2>&1 &": ["scripts/uniffi-bindgen.sh", "--version"],
+            "  ./scripts/uniffi-bindgen.sh generate --language kotlin": ["scripts/uniffi-bindgen.sh", "--version"],
             "bun run build:wasm:test": ["bun", "run", "build:wasm:test"],
             "bun run build": ["bun", "run", "build:wasm"],
             "bun run build:bundle": None,
@@ -100,6 +102,12 @@ class CompileOnly(unittest.TestCase):
         }.items():
             with self.subTest(line=line):
                 self.assertEqual(snapshot.compile_only(line), expected)
+
+    def test_a_repeated_build_names_only_the_last_interpreter(self):
+        built = ["maturin", "build", "-i", "python3.10", "python3.12", "--locked"]
+        self.assertEqual(snapshot.last_interpreter(built), ["maturin", "build", "-i", "python3.12", "--locked"])
+        self.assertEqual(snapshot.last_interpreter(built[:5]), built[:3] + ["python3.12"])
+        self.assertEqual(snapshot.last_interpreter(["cargo", "build"]), ["cargo", "build"])
 
     def test_an_unresolved_variable_is_refused(self):
         with self.assertRaises(SystemExit):
@@ -187,15 +195,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(200, json.dumps({"head": self.server.head}).encode())
         elif self.path.startswith("/repos/o/r/actions/workflows/ci.yml/runs?branch=topic%2Fx&event=pull_request&"):
             runs = [
-                {"id": run, "head_sha": "abc", "conclusion": conclusion, "head_repository": {"full_name": owner}}
+                {"id": run, "head_sha": "abc", "conclusion": conclusion, "head_repository": {"full_name": owner}, "created_at": f"2026-01-{run}"}
                 for run, conclusion, owner in ((23, None, "fork/r"), (22, "success", "o/r"), (21, "failure", "o/r"))
             ]
             self.answer(200, json.dumps({"workflow_runs": runs}).encode())
-        elif match := re.match(r"/repos/o/r/actions/runs/(2[123])/artifacts\?", self.path):
-            legs = {"21": {"test-app": 211, "slow": 212}, "22": {"test-app": 221}, "23": {"test-app": 231}}[match[1]]
+        elif self.path.startswith("/repos/o/r/actions/workflows/crate-snapshot.yml/runs?branch=topic%2Fx&event=pull_request&"):
+            own = {"id": 24, "head_sha": "abc", "conclusion": "success", "head_repository": {"full_name": "o/r"}}
+            self.answer(200, json.dumps({"workflow_runs": [own | {"created_at": "2026-01-24"}]}).encode())
+        elif match := re.match(r"/repos/o/r/actions/runs/(2[1234])/artifacts\?", self.path):
+            legs = {"21": {"test-app": 211, "slow": 212}, "22": {"test-app": 221}, "23": {"test-app": 231}, "24": {"mac": 241}}[match[1]]
             uploaded = [{"name": f"crate-snapshot-{leg}", "id": id_, "expired": False} for leg, id_ in legs.items()]
             self.answer(200, json.dumps({"artifacts": uploaded}).encode())
-        elif self.path.startswith("/repos/o/r/actions/workflows/crate-snapshot.yml/runs?"):
+        elif self.path.startswith("/repos/o/r/actions/workflows/crate-snapshot.yml/runs?branch=main&event=push&"):
             runs = [
                 {"id": 5, "head_sha": "def", "conclusion": "cancelled"},
                 {"id": 4, "head_sha": "abc", "conclusion": None},
@@ -266,7 +277,7 @@ class Locate(unittest.TestCase):
         for ref in ("refs/pull/12/merge", "refs/heads/gh-readonly-queue/main/pr-12-0123abcd"):
             with self.subTest(ref=ref):
                 answer = run_script(GitHub(None), ROOT, "locate", ref=ref)
-                self.assertEqual(json.loads(answer.stdout)["pull request"], {"test-app": 221, "slow": 212})
+                self.assertEqual(json.loads(answer.stdout)["pull request"], {"test-app": 221, "slow": 212, "mac": 241})
                 self.assertIn("skipped workflow run 23", answer.stderr)
 
     def test_a_forks_pull_request_finds_only_mains(self):
@@ -385,6 +396,14 @@ class SaveAndRestore(unittest.TestCase):
         git(self.checkout, "add", "clippy.toml")
         self.assertIn("every crate compiles", self.restore())
         self.assertEqual(self.rebuilt() - ALWAYS_BUILT, {"base", "middle"})
+
+    def test_a_third_party_unit_from_an_older_cache_leaves_ours_compiled(self):
+        # A cache group restored after the archive, whose entry is newer than the archive.
+        written = self.archive.stat().st_mtime + 0.01
+        self.restore()
+        units = [path for path in (self.checkout / "target").rglob("*base*") if path.is_file()]
+        self.assertTrue(units)
+        self.assertEqual([path for path in units if path.stat().st_mtime <= written], [])
 
     def test_a_retargeted_link_a_crate_includes_compiles_that_crate(self):
         (self.checkout / "link.txt").unlink()
@@ -566,6 +585,12 @@ class CompleteArchive(unittest.TestCase):
         self.assertIn(MAIN_HAS_ALL, self.variables.read_text())
         self.assertEqual(self.edited_library(), [False])
 
+    def test_a_changed_lockfile_is_not_what_main_compiled(self):
+        lock = self.checkout / "Cargo.lock"
+        lock.write_text(lock.read_text() + "\n")
+        self.fresh_after((self.checkout / "app/src/lib.rs").read_text(), "0 package(s) differ from the build of main")
+        self.assertNotIn(MAIN_HAS_ALL, self.variables.read_text())
+
     def edited_library(self) -> list[bool]:
         """Whether each compiled library of `app` holds the text only the edit has."""
         return [b"edited text" in path.read_bytes() for path in (self.checkout / "target").rglob("libapp-*.rlib")]
@@ -583,6 +608,65 @@ class CompleteArchive(unittest.TestCase):
         self.assertIn("::warning::", self.script("finish", "--limit", "0.2"))
         self.assertFalse(self.variables.exists())
         self.assertEqual(sleeper.wait(timeout=10), -signal.SIGKILL)
+
+
+class ScriptedLeg(unittest.TestCase):
+    """A leg whose cargo commands a script starts, one of them for the bindings generator's own workspace."""
+
+    def test_its_archive_holds_the_units_of_both_workspaces(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = pathlib.Path(scratch).resolve()
+            package = '[package]\nname = "{}"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n'
+            for name, content in {
+                ".gitignore": "target\n",
+                "Cargo.toml": package.format("app"),
+                "src/lib.rs": "",
+                "src/main.rs": 'fn main() { println!("printed by the program"); }\n',
+                "tools/uniffi-bindgen/Cargo.toml": package.format("generator"),
+                "tools/uniffi-bindgen/src/lib.rs": "",
+                "tools/uniffi-bindgen/src/main.rs": "fn main() {}\n",
+                "scripts/check-examples-compile.sh": "set -e\ncargo run --offline > printed\n"
+                "cargo build --offline --message-format=json > messages\n"
+                "cargo --version > version\n"
+                "wasm-opt version -o copied -O3\n",
+                "scripts/uniffi-bindgen.sh": "#!/bin/sh\nset -e\ncd tools/uniffi-bindgen\ncargo build --offline --quiet\n",
+                "ci.yml": WORKFLOW.replace("crate-snapshot\n", 'crate-snapshot\n        with: {background: "true"}\n').replace(
+                    "echo ready", "bash scripts/check-examples-compile.sh\n          ./scripts/uniffi-bindgen.sh --version"
+                ),
+            }.items():
+                path = base / "origin" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+            (base / "origin/scripts/uniffi-bindgen.sh").chmod(0o755)
+            git(base / "origin", "init", "-q")
+            git(base / "origin", "add", "-A")
+            git(base / "origin", "commit", "-qm", "one")
+            checkout, archive = base / "checkout", base / "one.tar.zst"
+            git(base, "clone", "-q", "origin", "checkout")
+            command = [sys.executable, SCRIPT, "save", "--workflow", "ci.yml", "--name", "test-app", "--archive", archive]
+            saved = subprocess.run(command, cwd=checkout, capture_output=True, text=True, check=False)
+            self.assertEqual(saved.returncode, 0, saved.stderr)
+            # The script reads what its program prints, and the messages only where it asked.
+            self.assertEqual((checkout / "printed").read_text(), "printed by the program\n")
+            self.assertIn('"compiler-artifact"', (checkout / "messages").read_text())
+            self.assertTrue((checkout / "version").read_text().startswith("cargo "))
+            self.assertEqual((checkout / "copied").read_text(), (checkout / "version").read_text())
+
+            shutil.rmtree(checkout)
+            git(base, "clone", "-q", "origin", "checkout")
+            restored = run_script(GitHub(archive), checkout, "restore", "--name", "test-app", "--artifacts", '{"main": {"test-app": 5}}')
+            self.assertIn("0 package(s) differ", restored.stdout)
+            built = subprocess.run(
+                ["cargo", "build", "--offline", "--message-format=json"],
+                cwd=checkout / "tools/uniffi-bindgen",
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            messages = [json.loads(line) for line in built.stdout.splitlines() if '"compiler-artifact"' in line]
+            # The generator's program links again; cargo's message gives its path without a hash.
+            fresh = {message["target"]["kind"][0]: message["fresh"] for message in messages}
+            self.assertEqual(fresh, {"lib": True, "bin": False})
 
 
 class Workflows(unittest.TestCase):

@@ -1119,12 +1119,12 @@ fn match_hash_matches_vector_146() -> TestResult {
         leaf_operator: admin(),
     })?;
     let bytes = child.as_bytes();
-    assert_eq!(bytes.len(), 2_406);
-    assert_eq!(bytes.get(..4), Some(&2_253_u32.to_be_bytes()[..]));
-    assert_eq!(bytes.get(4..2_257), Some(VECTOR_111_C.as_bytes()));
+    assert_eq!(bytes.len(), 2_423);
+    assert_eq!(bytes.get(..4), Some(&2_270_u32.to_be_bytes()[..]));
+    assert_eq!(bytes.get(4..2_274), Some(VECTOR_111_C.as_bytes()));
     assert_eq!(
-        bytes.get(2_257..),
-        Some(&spec_bytes("child_params (2406 bytes), after BE32(2253) ‖ c:")?[..])
+        bytes.get(2_274..),
+        Some(&spec_bytes("child_params (2423 bytes), after BE32(2270) ‖ c:")?[..])
     );
     assert_eq!(
         Sha256::digest(bytes).to_vec(),

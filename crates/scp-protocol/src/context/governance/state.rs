@@ -35,7 +35,7 @@ use crate::context::outlets::{
     OutletUpdateError,
 };
 use crate::context::params::{
-    ContextMode, MemoryScope, PseudonymRotationPolicy, PseudonymRotationPolicyError,
+    ContextMode, ContextParams, MemoryScope, PseudonymRotationPolicy, PseudonymRotationPolicyError,
 };
 use crate::context::roles::{
     Capability, CapabilityCeiling, ContextRoleState, CustomRoleName, HeldCapabilities,
@@ -47,6 +47,7 @@ use crate::economy::types::{
     CostSchedule, EconomicPolicy, PricingFormula, PricingVariable, SubscriptionCost,
 };
 use crate::jcs;
+use crate::node::governed_list::NodeList;
 
 // ---------------------------------------------------------------------------
 // Conflict keys
@@ -389,6 +390,15 @@ pub enum GovernanceStateError {
     /// (`05-contexts.md` §5.4).
     #[error(transparent)]
     OutletUpdate(#[from] OutletUpdateError),
+    /// A context's creation time plus its `ttl` exceeds `u64::MAX`, so its
+    /// TTL deadline has no value (`05-contexts.md` §5.13.3 rules 9 and 10).
+    #[error("creation time {creation_timestamp_secs} plus ttl {ttl_secs} exceeds u64::MAX")]
+    TtlDeadlineOverflow {
+        /// The genesis record's `created_at_secs`.
+        creation_timestamp_secs: u64,
+        /// The genesis `ttl` in seconds.
+        ttl_secs: u64,
+    },
     /// After the leaf, the state's `05-contexts.md` §5.13.3 value has no RFC
     /// 8785 form, so no `governance_state_hash` exists for it.
     #[error("governance state value: {0}")]
@@ -419,11 +429,12 @@ pub enum ValueList {
 /// received bytes, so an error built from hostile input carries none of it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GovernanceStateValueError {
-    /// The bytes are not JSON of the nine-member object, or a member holds a
-    /// value of another type; the outlet policy's own decoder and
-    /// [`PseudonymRotationPolicy`]'s validity criterion refuse here.
+    /// The bytes are not JSON of the ten-member object, or a member holds a
+    /// value of another type; the outlet policy's own decoder,
+    /// [`PseudonymRotationPolicy`]'s validity criterion and [`NodeList`]'s
+    /// rules (`09-security-model.md` §9.6.3 "The record") refuse here.
     #[error(
-        "not the nine-member governance state object: {category:?} error at line {line}, column {column}"
+        "not the ten-member governance state object: {category:?} error at line {line}, column {column}"
     )]
     Json {
         /// serde's line of the error.
@@ -737,6 +748,50 @@ pub struct GenesisGovernance {
     /// "Registration and its policy"). It has no default, because a default
     /// would choose for the creator which outlets bypass a vote.
     pub outlet_policy: OutletRegistrationPolicy,
+    /// The genesis `node_list` (`05-contexts.md` §5.12.3.5): `Some` for a
+    /// node-list context and `None` for every other (`09-security-model.md`
+    /// §9.6.3, "The list and its change").
+    pub node_list: Option<NodeList>,
+}
+
+impl GenesisGovernance {
+    /// The genesis values `params` holds, for a context whose genesis
+    /// record's `created_at_secs` is `creation_timestamp_secs`: each value
+    /// taken from its `ContextParams` member, and `ttl_deadline` that time
+    /// plus `ttl` (`05-contexts.md` §5.13.3 rules 9 and 10).
+    ///
+    /// # Errors
+    ///
+    /// [`GovernanceStateError::TtlDeadlineOverflow`] when the time plus
+    /// `ttl` exceeds `u64::MAX`.
+    pub fn of(
+        params: &ContextParams,
+        creation_timestamp_secs: u64,
+    ) -> Result<Self, GovernanceStateError> {
+        let ttl_deadline = params
+            .ttl
+            .map(|ttl| {
+                creation_timestamp_secs.checked_add(ttl.as_secs()).ok_or(
+                    GovernanceStateError::TtlDeadlineOverflow {
+                        creation_timestamp_secs,
+                        ttl_secs: ttl.as_secs(),
+                    },
+                )
+            })
+            .transpose()?;
+        Ok(Self {
+            mode: params.mode,
+            custom_roles: params.roles.clone(),
+            ceiling: CapabilityCeiling::new(params.ceiling.iter().cloned()),
+            model: params.governance.clone(),
+            economic_policy: params.economic_policy.clone(),
+            pseudonym_rotation: params.pseudonym_rotation,
+            memory_scope: params.memory_scope,
+            ttl_deadline,
+            outlet_policy: params.outlet_registration_policy.clone(),
+            node_list: params.node_list.clone(),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -844,6 +899,9 @@ pub struct GovernanceState {
     pseudonym_rotation: Option<PseudonymRotationPolicy>,
     /// The memory scope in effect.
     memory_scope: MemoryScope,
+    /// The node list in force (`09-security-model.md` §9.6.3, "The list and
+    /// its change"); `None` for every context but a node-list context.
+    node_list: Option<NodeList>,
     /// The revoked UCAN token CIDs, each its base32lower text form (`b`
     /// followed by the unpadded base32lower of the 36 `CIDv1` bytes), so the
     /// set's order is the value's order of the strings' UTF-8 bytes.
@@ -888,6 +946,7 @@ impl GovernanceState {
             memory_scope,
             ttl_deadline,
             outlet_policy,
+            node_list,
         } = genesis;
         let custom_names = custom_roles.iter().map(|role| role.name.clone()).collect();
         let role_definitions = genesis_role_definitions(mode, &ceiling, custom_roles)?;
@@ -913,6 +972,7 @@ impl GovernanceState {
             recorded_proposals: BTreeMap::new(),
             pseudonym_rotation,
             memory_scope,
+            node_list,
             ucan_revocations: BTreeSet::new(),
             custom_roles: custom_names,
             outlet_policy,
@@ -1215,6 +1275,14 @@ impl GovernanceState {
     #[must_use]
     pub const fn memory_scope(&self) -> MemoryScope {
         self.memory_scope
+    }
+
+    /// The node list in force (`09-security-model.md` §9.6.3, "The list and
+    /// its change"), or `None` for a context that is not a node-list
+    /// context.
+    #[must_use]
+    pub const fn node_list(&self) -> Option<&NodeList> {
+        self.node_list.as_ref()
     }
 
     const fn held(&self) -> HeldCapabilities<'_, GovernanceRoster<'_>> {
@@ -1773,6 +1841,7 @@ fn leaf_header(
 struct GovernanceStateWire {
     members: Vec<(String, String)>,
     memory_scope: MemoryScope,
+    node_list: Option<NodeList>,
     outlet_policy: OutletRegistrationPolicy,
     outlets: Vec<String>,
     pseudonym_rotation: Option<PseudonymRotationPolicy>,
@@ -1802,6 +1871,7 @@ fn governance_state_form(state: &GovernanceState) -> Result<Vec<u8>, GovernanceS
             .map(|(member, role)| (member.clone(), role.clone()))
             .collect(),
         memory_scope: state.memory_scope,
+        node_list: state.node_list.clone(),
         outlet_policy: state.outlet_policy.clone(),
         outlets: state
             .outlets
@@ -1860,6 +1930,8 @@ pub struct GovernanceStateValue {
     memory_scope: MemoryScope,
     /// The identifiers `members` lists, in their text form.
     members: BTreeSet<String>,
+    /// The value's `node_list`, read from `bytes`.
+    node_list: Option<NodeList>,
 }
 
 impl GovernanceStateValue {
@@ -1868,7 +1940,7 @@ impl GovernanceStateValue {
     /// # Errors
     ///
     /// [`GovernanceStateValueError::Json`] when the bytes are not the
-    /// nine-member object or its outlet policy does not decode;
+    /// ten-member object, or its outlet policy or node list does not decode;
     /// [`GovernanceStateValueError::Identifier`],
     /// [`GovernanceStateValueError::Capability`],
     /// [`GovernanceStateValueError::OutletHex`],
@@ -1966,6 +2038,7 @@ impl GovernanceStateValue {
             ttl_deadline: wire.ttl_deadline,
             memory_scope: wire.memory_scope,
             members: wire.members.into_iter().map(|(member, _)| member).collect(),
+            node_list: wire.node_list,
         })
     }
 
@@ -1982,6 +2055,15 @@ impl GovernanceStateValue {
     #[must_use]
     pub const fn memory_scope(&self) -> MemoryScope {
         self.memory_scope
+    }
+
+    /// The value's `node_list`: the node list in force, or `None` for a
+    /// context that is not a node-list context (`05-contexts.md` §5.13.3
+    /// "Governance state"; §5.12.3.5 `node_list` row). A joiner takes the
+    /// list from its baseline's value through this.
+    #[must_use]
+    pub const fn node_list(&self) -> Option<&NodeList> {
+        self.node_list.as_ref()
     }
 
     /// The value's RFC 8785 bytes.

@@ -878,9 +878,11 @@ mod tests {
         // Regenerated again when the bundle gained `governed`, the values
         // governance changed since genesis, bound by `governed_hash` (spec 05
         // §5.12.3.1).
+        // Regenerated again when `ContextParams` gained `node_list` (spec 05
+        // §5.12.3.5), `null` in this fixture's `c`.
         assert_eq!(
             hex::encode(hash),
-            "8ff7f2bd767734564acab5373877b5a770af9e64ff42ec1a5b60b4597ec3025c",
+            "b8eb100f380c39976e0e6271705d30c949fd07c8d18bcf4b331cf8cedcdc492b",
             "invitation bundle signing-hash KAT"
         );
     }
