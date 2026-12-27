@@ -3,6 +3,7 @@
 //! platform proof is altered.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use scp_crypto::SigAlg;
 use scp_platform::signer::CustodySigner;
@@ -41,14 +42,24 @@ async fn key_destruction_p256_signer_round_trips() -> TestResult {
     .await?;
     let state = alice.resolved()?;
     assert_eq!(
-        record.verify_log_anchored(&alice.identifier, &state, FirstSeen::NotRecorded),
+        record.verify_log_anchored(
+            &alice.identifier,
+            &state,
+            SystemTime::now(),
+            FirstSeen::NOT_RECORDED
+        ),
         Ok(())
     );
 
     let mut forged = record;
     forged.platform_attestation = None;
     assert_eq!(
-        forged.verify_log_anchored(&alice.identifier, &state, FirstSeen::NotRecorded),
+        forged.verify_log_anchored(
+            &alice.identifier,
+            &state,
+            SystemTime::now(),
+            FirstSeen::NOT_RECORDED
+        ),
         Err(ClassArmError::SignatureInvalid)
     );
     Ok(())

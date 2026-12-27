@@ -1,6 +1,8 @@
 //! SCP-407 criterion 6: a trust attestation verifies under the issuer's
 //! current key and not under a retired one.
 
+use std::time::SystemTime;
+
 use scp_crypto::p256::sign_prehash_rfc6979;
 
 use super::*;
@@ -35,7 +37,11 @@ fn attestation(issuer: &Identity, seed: u8) -> TestResult<Attestation> {
 fn attestation_current_key_accepted() -> TestResult {
     let issuer = issuer()?;
     assert_eq!(
-        verify_attestation_p256(&attestation(&issuer, 4)?, &issuer.resolved()?),
+        verify_attestation_p256(
+            &attestation(&issuer, 4)?,
+            &issuer.resolved()?,
+            SystemTime::now()
+        ),
         Ok(())
     );
     Ok(())
@@ -45,7 +51,11 @@ fn attestation_current_key_accepted() -> TestResult {
 fn attestation_retired_key_rejected() -> TestResult {
     let issuer = issuer()?;
     assert_eq!(
-        verify_attestation_p256(&attestation(&issuer, 2)?, &issuer.resolved()?),
+        verify_attestation_p256(
+            &attestation(&issuer, 2)?,
+            &issuer.resolved()?,
+            SystemTime::now()
+        ),
         Err(ClassArmError::SignatureInvalid)
     );
     Ok(())
@@ -57,7 +67,7 @@ fn attestation_altered_claim_rejected() -> TestResult {
     let mut altered = attestation(&issuer, 4)?;
     altered.claim = serde_json::json!({"skill": "go"});
     assert_eq!(
-        verify_attestation_p256(&altered, &issuer.resolved()?),
+        verify_attestation_p256(&altered, &issuer.resolved()?, SystemTime::now()),
         Err(ClassArmError::SignatureInvalid)
     );
     Ok(())
@@ -68,7 +78,11 @@ fn attestation_from_another_issuer_state_refused() -> TestResult {
     let issuer = issuer()?;
     let other = incept(5, 6, 7)?;
     assert_eq!(
-        verify_attestation_p256(&attestation(&issuer, 4)?, &other.resolved()?),
+        verify_attestation_p256(
+            &attestation(&issuer, 4)?,
+            &other.resolved()?,
+            SystemTime::now()
+        ),
         Err(ClassArmError::Key(AnchoredKeyError::IdentityMismatch))
     );
     Ok(())

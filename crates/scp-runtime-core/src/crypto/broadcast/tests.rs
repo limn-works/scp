@@ -1,16 +1,17 @@
 //! SCP-407 criterion 5: a broadcast envelope signed through a custody-backed
-//! P-256 [`CommandSigner`] verifies under the content arm against a key
+//! P-256 [`CommandSigner`] verifies under the broadcast arm against a key
 //! state whose `#active` key is the custody's, and fails once its
 //! ciphertext is swapped.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use scp_crypto::SigAlg;
 use scp_platform::signer::CustodySigner;
 use scp_platform::testing::InMemoryKeyCustody;
 use scp_platform::traits::{KeyCustody, KeyType};
 use scp_protocol::crypto::class_arm::{ContentInvalidCause, ContentVerdict};
-use scp_protocol::crypto::sender_keys::broadcast_arm::verify_broadcast_envelope_content;
+use scp_protocol::crypto::sender_keys::broadcast_arm::verify_broadcast_envelope;
 use scp_protocol::crypto::sender_keys::{
     SealBroadcastParams, encrypt_broadcast, generate_broadcast_key, generate_broadcast_nonce,
     seal_broadcast,
@@ -66,13 +67,13 @@ async fn broadcast_envelope_p256_signer_round_trips() -> TestResult {
     )?;
     let state = alice.resolved()?;
     assert_eq!(
-        verify_broadcast_envelope_content(&envelope, &alice.identifier, &state, &[], 0),
+        verify_broadcast_envelope(&envelope, &alice.identifier, &state, SystemTime::now(), &[]),
         Ok(ContentVerdict::Valid)
     );
 
     envelope.encrypted_content = encrypt_broadcast(&broadcast, b"swapped", &nonce, CONTEXT, 1)?;
     assert_eq!(
-        verify_broadcast_envelope_content(&envelope, &alice.identifier, &state, &[], 0),
+        verify_broadcast_envelope(&envelope, &alice.identifier, &state, SystemTime::now(), &[]),
         Ok(ContentVerdict::Invalid {
             cause: ContentInvalidCause::NoBoundary
         })

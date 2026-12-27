@@ -515,13 +515,14 @@ pub struct SealedBroadcastKey {
 
 /// Metadata needed to construct the broadcast signing payload for a message.
 ///
-/// Returned by [`BroadcastContext::publish_metadata`]. Callers use these
-/// fields with [`build_broadcast_signing_payload`] and [`compute_provenance_hash`]
-/// to produce the signing payload, sign it via their key custody provider,
-/// and then pass the signature to [`BroadcastContext::publish`].
+/// Returned by [`BroadcastContext::publish_metadata`]. A caller fills a
+/// [`SigningPayloadFields`] with these values, the nonce, the ciphertext and
+/// the provenance, signs [`broadcast_envelope_digest`] of the ten §9.5.2
+/// fields under its P-256 `#active` key through its key custody, and then
+/// passes the signature to [`BroadcastContext::publish`].
 ///
-/// [`build_broadcast_signing_payload`]: crate::crypto::sender_keys::build_broadcast_signing_payload
-/// [`compute_provenance_hash`]: crate::crypto::sender_keys::compute_provenance_hash
+/// [`SigningPayloadFields`]: crate::crypto::sender_keys::SigningPayloadFields
+/// [`broadcast_envelope_digest`]: crate::crypto::sender_keys::broadcast_envelope_digest
 #[derive(Debug)]
 pub struct BroadcastPublishMetadata<'a> {
     /// The context ID for this broadcast message.

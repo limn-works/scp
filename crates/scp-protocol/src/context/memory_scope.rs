@@ -384,7 +384,7 @@ impl PublishableKeyDestructionAttestation {
 
     /// Verifies the record's signature under the log-anchored arm: the
     /// `#active` key of `member`'s chain at `key_state_head`, from `state`,
-    /// `member`'s resolved key state.
+    /// `member`'s resolved key state, fresh at `now`.
     ///
     /// # Errors
     ///
@@ -402,6 +402,7 @@ impl PublishableKeyDestructionAttestation {
         &self,
         member: &scp_did::Identifier,
         state: &scp_kel::ResolvedState,
+        now: std::time::SystemTime,
         first_seen: crate::crypto::class_arm::FirstSeen,
     ) -> Result<(), crate::crypto::class_arm::ClassArmError> {
         use crate::crypto::anchored_key::AnchoredKeyError;
@@ -421,6 +422,7 @@ impl PublishableKeyDestructionAttestation {
         verify_log_anchored_arm(
             member,
             state,
+            now,
             &self.key_state_head,
             first_seen,
             &digest,

@@ -429,12 +429,6 @@ pub enum MlsError {
     /// failed (`09-security-model.md` §9.7.1, "The leaf map").
     #[error("leaf map: {0}")]
     LeafMap(crate::leaf_map_store::LeafMapError),
-
-    /// A signature was rejected under a class arm that reads the signer's
-    /// key state (`09-security-model.md` §9.7.1: attestation, log-anchored,
-    /// or content outside the group).
-    #[error("class arm: {0}")]
-    ClassArm(#[from] scp_protocol::crypto::class_arm::ClassArmError),
 }
 
 /// Why a governance leaf block failed to seal or open

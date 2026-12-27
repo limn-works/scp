@@ -4,7 +4,7 @@
 //! The author signs [`broadcast_envelope_digest`] over the ciphertext under
 //! its `#active` key through the command's [`CommandSigner`] within the
 //! custody budget. A subscriber verifies the result with
-//! `scp_protocol::crypto::sender_keys::broadcast_arm::verify_broadcast_envelope_content`.
+//! `scp_protocol::crypto::sender_keys::broadcast_arm::verify_broadcast_envelope`.
 
 use scp_protocol::context::ContextError;
 use scp_protocol::crypto::sender_keys::{SigningPayloadFields, broadcast_envelope_digest};

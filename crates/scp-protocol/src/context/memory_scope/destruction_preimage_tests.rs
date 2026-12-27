@@ -1,6 +1,8 @@
 //! SCP-407: the `"SCP-KEY-DESTRUCTION-V1:"` signature covers the six fields
 //! of `09-security-model.md` §9.5.2 and verifies under the log-anchored arm.
 
+use std::time::SystemTime;
+
 use scp_crypto::p256::sign_prehash_rfc6979;
 
 use super::{DestructionMethod, PlatformAttestation, PublishableKeyDestructionAttestation};
@@ -44,7 +46,8 @@ fn a_signed_record_verifies_at_its_key_state_head() -> TestResult {
         record.verify_log_anchored(
             &alice.identifier,
             &alice.resolved()?,
-            FirstSeen::NotRecorded
+            SystemTime::now(),
+            FirstSeen::NOT_RECORDED
         ),
         Ok(())
     );
@@ -59,7 +62,12 @@ fn altering_the_platform_attestation_fails_the_signature() -> TestResult {
         let mut forged = record.clone();
         forged.platform_attestation = altered;
         assert_eq!(
-            forged.verify_log_anchored(&alice.identifier, &state, FirstSeen::NotRecorded),
+            forged.verify_log_anchored(
+                &alice.identifier,
+                &state,
+                SystemTime::now(),
+                FirstSeen::NOT_RECORDED
+            ),
             Err(ClassArmError::SignatureInvalid)
         );
     }
@@ -67,7 +75,12 @@ fn altering_the_platform_attestation_fails_the_signature() -> TestResult {
     let mut attached = bare;
     attached.platform_attestation = Some(proof(0xCD));
     assert_eq!(
-        attached.verify_log_anchored(&alice.identifier, &state, FirstSeen::NotRecorded),
+        attached.verify_log_anchored(
+            &alice.identifier,
+            &state,
+            SystemTime::now(),
+            FirstSeen::NOT_RECORDED
+        ),
         Err(ClassArmError::SignatureInvalid)
     );
     Ok(())
@@ -80,15 +93,38 @@ fn altering_the_method_or_the_head_fails_the_signature() -> TestResult {
     let mut method = record.clone();
     method.method = DestructionMethod::HardwareBacked;
     assert_eq!(
-        method.verify_log_anchored(&alice.identifier, &state, FirstSeen::NotRecorded),
+        method.verify_log_anchored(
+            &alice.identifier,
+            &state,
+            SystemTime::now(),
+            FirstSeen::NOT_RECORDED
+        ),
         Err(ClassArmError::SignatureInvalid)
     );
-    // At the rotation's head key 4 is `#active`, so key 2's signature fails.
+    // Anchored at the rotation's head, where key 4 is `#active`: the record
+    // signed by key 2 over that head fails, and signed by key 4 verifies, so
+    // the verifier reads the key at the head the record names.
     let mut head = record;
     head.key_state_head = alice.head;
+    head.signature = sign_prehash_rfc6979(&key(2), head.signing_digest()?.as_bytes())?.to_vec();
     assert_eq!(
-        head.verify_log_anchored(&alice.identifier, &state, FirstSeen::NotRecorded),
+        head.verify_log_anchored(
+            &alice.identifier,
+            &state,
+            SystemTime::now(),
+            FirstSeen::NOT_RECORDED
+        ),
         Err(ClassArmError::SignatureInvalid)
+    );
+    head.signature = sign_prehash_rfc6979(&key(4), head.signing_digest()?.as_bytes())?.to_vec();
+    assert_eq!(
+        head.verify_log_anchored(
+            &alice.identifier,
+            &state,
+            SystemTime::now(),
+            FirstSeen::NOT_RECORDED
+        ),
+        Ok(())
     );
     Ok(())
 }
@@ -101,7 +137,8 @@ fn a_record_naming_another_member_is_refused() -> TestResult {
         record.verify_log_anchored(
             &alice.identifier,
             &alice.resolved()?,
-            FirstSeen::NotRecorded
+            SystemTime::now(),
+            FirstSeen::NOT_RECORDED
         ),
         Err(ClassArmError::Key(AnchoredKeyError::IdentityMismatch))
     );

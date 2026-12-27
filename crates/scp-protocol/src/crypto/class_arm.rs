@@ -7,7 +7,9 @@
 //! classifier constructs, through [`active_at`] and [`current_active`], and
 //! verifies a §9.5.1 signature over a [`PreimageDigest`] with
 //! [`verify_prehash_strict`]. No arm takes a resolver: the caller resolves
-//! the signer first and hands the state in.
+//! the signer first and hands the state in. Each arm checks that state's
+//! freshness against `now` itself (§9.7.1, "four arms"; §9.18.7
+//! `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS`).
 //!
 //! - Attestation (§9.7.1, "reads the `Current` key of the named role at the
 //!   latest state-carrying event"): [`verify_attestation_arm`].
@@ -18,7 +20,9 @@
 //!   "No boundary here"): [`verify_content_arm`].
 
 use scp_crypto::p256::{P256PublicKey, verify_prehash_strict};
-use scp_did::{EntryRole, Identifier, KeyCondition};
+use std::time::SystemTime;
+
+use scp_did::{EntryRole, Identifier, KeyCondition, KeyEntry};
 use scp_kel::{ChainView, InconclusiveCause, ResolvedState};
 
 use crate::crypto::anchored_key::{AnchoredKey, AnchoredKeyError, active_at, current_active};
@@ -79,18 +83,43 @@ pub struct WatchedKey {
     /// The `key_state_head` of the attestation the history verified under
     /// the key.
     pub attested_at: [u8; 32],
-    /// The epoch of the Commit that recorded the key's retirement here.
+    /// The epoch of the Commit that recorded the key's retirement here;
+    /// `None` when the history recorded none, which leaves content outside
+    /// the group under the key `Invalid{NoBoundary}`.
     pub boundary: Option<u64>,
 }
 
 /// Whether the verifier holds a first-seen record for a log-anchored
 /// artifact, from before the key's compromise position (§9.7.1).
+///
+/// Only the code that reads a first-seen record may construct the value that
+/// admits a `Compromised` key, so outside this module there is only
+/// [`FirstSeen::NOT_RECORDED`]. The member-client first-seen reader is story
+/// RCTX-032; until it lands the admitting value exists for this module's
+/// tests alone:
+///
+/// ```compile_fail,E0451
+/// use scp_protocol::crypto::class_arm::FirstSeen;
+/// let _ = FirstSeen { recorded_before_compromise: true };
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FirstSeen {
+pub struct FirstSeen {
+    recorded_before_compromise: bool,
+}
+
+impl FirstSeen {
     /// The verifier holds no first-seen record for the artifact.
-    NotRecorded,
+    pub const NOT_RECORDED: Self = Self {
+        recorded_before_compromise: false,
+    };
+
     /// The verifier first saw the artifact before the compromise position.
-    RecordedBeforeCompromise,
+    #[cfg(test)]
+    pub(crate) const fn recorded_before_compromise() -> Self {
+        Self {
+            recorded_before_compromise: true,
+        }
+    }
 }
 
 /// Why a signature is rejected under its class arm. No variant carries
@@ -107,6 +136,11 @@ pub enum ClassArmError {
     /// The signature does not verify under the key the arm reads.
     #[error("the signature does not verify under the class arm's key")]
     SignatureInvalid,
+    /// The key state was resolved longer ago than
+    /// `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS` (§9.18.7) before the
+    /// verification, so it can list as `Current` a key a later event dropped.
+    #[error("the signer's key state is not fresh")]
+    StaleKeyState,
     /// The key is listed `Compromised` and the verifier holds no first-seen
     /// record for the artifact.
     #[error("the key is compromised from position {from} and no first-seen record admits it")]
@@ -127,21 +161,33 @@ fn verifies(key: &P256PublicKey, digest: &PreimageDigest, signature: &[u8; 64]) 
     verify_prehash_strict(key, digest.as_bytes(), signature).is_ok()
 }
 
+/// [`ClassArmError::StaleKeyState`] unless `state` is fresh at `now`.
+fn fresh(state: &ResolvedState, now: SystemTime) -> Result<(), ClassArmError> {
+    if state.is_fresh(now) {
+        Ok(())
+    } else {
+        Err(ClassArmError::StaleKeyState)
+    }
+}
+
 /// The attestation arm: the signature verifies under the `Current` `#active`
-/// key at the head of `state`, which must be `signer`'s.
+/// key at the head of `state`, which must be `signer`'s and fresh at `now`.
 ///
 /// # Errors
 ///
 /// [`ClassArmError::Key`] when `state` is another identity's or lists no
-/// single P-256 `#active` key; [`ClassArmError::SignatureInvalid`] when the
-/// signature does not verify under it.
+/// single P-256 `#active` key; [`ClassArmError::StaleKeyState`] when
+/// `state` is not fresh at `now`; [`ClassArmError::SignatureInvalid`] when
+/// the signature does not verify under the key.
 pub fn verify_attestation_arm(
     signer: &Identifier,
     state: &ResolvedState,
+    now: SystemTime,
     digest: &PreimageDigest,
     signature: &[u8; 64],
 ) -> Result<(), ClassArmError> {
     let key = current_active(state, signer)?;
+    fresh(state, now)?;
     if verifies(&key, digest, signature) {
         Ok(())
     } else {
@@ -156,25 +202,27 @@ pub fn verify_attestation_arm(
 ///
 /// [`ClassArmError::Key`] for another identity's state or a head off the
 /// chain (`HeadNotOnChain`, the spec's `NotOnChain`);
+/// [`ClassArmError::StaleKeyState`] when `state` is not fresh at `now`;
 /// [`ClassArmError::CompromisedWithoutFirstSeen`] when the chain lists the
-/// key `Compromised` and `first_seen` is [`FirstSeen::NotRecorded`];
+/// key `Compromised` and `first_seen` is [`FirstSeen::NOT_RECORDED`];
 /// [`ClassArmError::SignatureInvalid`] when the signature does not verify.
 pub fn verify_log_anchored_arm(
     signer: &Identifier,
     state: &ResolvedState,
+    now: SystemTime,
     key_state_head: &[u8; 32],
     first_seen: FirstSeen,
     digest: &PreimageDigest,
     signature: &[u8; 64],
 ) -> Result<(), ClassArmError> {
-    let key = match active_at(state, signer, key_state_head)? {
+    let anchored = active_at(state, signer, key_state_head)?;
+    fresh(state, now)?;
+    let key = match anchored {
         AnchoredKey::Uncompromised(key) => key,
-        AnchoredKey::Compromised { key, from } => match first_seen {
-            FirstSeen::RecordedBeforeCompromise => key,
-            FirstSeen::NotRecorded => {
-                return Err(ClassArmError::CompromisedWithoutFirstSeen { from });
-            }
-        },
+        AnchoredKey::Compromised { key, .. } if first_seen.recorded_before_compromise => key,
+        AnchoredKey::Compromised { from, .. } => {
+            return Err(ClassArmError::CompromisedWithoutFirstSeen { from });
+        }
     };
     if verifies(&key, digest, signature) {
         Ok(())
@@ -183,41 +231,79 @@ pub fn verify_log_anchored_arm(
     }
 }
 
-/// The watched key of `watched` whose key verifies the signature, checked to
-/// be the `Current` `#active` key of the state's chain at the position it
-/// names, as it was when the history verified a leaf attestation under it.
+/// Whether a `Current` `#active` entry of `keys` verifies the signature.
+///
+/// A list with no such entry verifies nothing, so a head that lists no
+/// current key sends the caller on to its other keys instead of failing.
+pub(crate) fn current_active_verifies(
+    keys: &[KeyEntry],
+    digest: &PreimageDigest,
+    signature: &[u8; 64],
+) -> bool {
+    keys.iter()
+        .filter(|entry| entry.role == EntryRole::Active && entry.condition == KeyCondition::Current)
+        .any(|entry| {
+            P256PublicKey::from_sec1(&entry.key).is_ok_and(|key| verifies(&key, digest, signature))
+        })
+}
+
+/// The first of `candidates` whose key verifies the signature and is the
+/// `Current` `#active` key of the state's chain at the position it names,
+/// as it was when the caller's evidence verified it there. `place` reads a
+/// candidate's key and position.
+///
+/// A candidate that verifies but fails that check, its position off the
+/// chain included, is skipped.
 ///
 /// # Errors
 ///
-/// [`ClassArmError::Key`] (`HeadNotOnChain`) or [`ClassArmError::KeyNotHeld`]
-/// for the first watched key that verifies but is not on the chain as
-/// `#active` at its position.
-pub(crate) fn watched_key_verifying<'a>(
+/// [`ClassArmError::KeyNotHeld`] when some candidate's key verifies the
+/// signature and none of those passes the check.
+pub(crate) fn held_key_verifying<'a, T>(
     state: &ResolvedState,
-    watched: &'a [WatchedKey],
+    candidates: &'a [T],
+    place: impl Fn(&T) -> (&[u8; 33], &[u8; 32]),
     digest: &PreimageDigest,
     signature: &[u8; 64],
-) -> Result<Option<&'a WatchedKey>, ClassArmError> {
-    for candidate in watched {
-        let Ok(key) = P256PublicKey::from_sec1(&candidate.key) else {
+) -> Result<Option<&'a T>, ClassArmError> {
+    let mut verified_unheld = false;
+    for candidate in candidates {
+        let (key_bytes, position) = place(candidate);
+        let Ok(key) = P256PublicKey::from_sec1(key_bytes) else {
             continue;
         };
         if !verifies(&key, digest, signature) {
             continue;
         }
-        let keys = state
-            .keys_at(&candidate.attested_at)
-            .map_err(|_| AnchoredKeyError::HeadNotOnChain)?;
-        if keys.iter().any(|entry| {
-            entry.key == candidate.key
-                && entry.role == EntryRole::Active
-                && entry.condition == KeyCondition::Current
-        }) {
+        let held = state.keys_at(position).is_ok_and(|keys| {
+            keys.iter().any(|entry| {
+                entry.key == *key_bytes
+                    && entry.role == EntryRole::Active
+                    && entry.condition == KeyCondition::Current
+            })
+        });
+        if held {
             return Ok(Some(candidate));
         }
-        return Err(ClassArmError::KeyNotHeld);
+        verified_unheld = true;
     }
-    Ok(None)
+    if verified_unheld {
+        Err(ClassArmError::KeyNotHeld)
+    } else {
+        Ok(None)
+    }
+}
+
+/// [`ClassArmError::Key`] (`IdentityMismatch`) unless `state` is `signer`'s.
+pub(crate) fn same_identity(
+    signer: &Identifier,
+    state: &ResolvedState,
+) -> Result<(), ClassArmError> {
+    if state.identifier() == signer {
+        Ok(())
+    } else {
+        Err(ClassArmError::Key(AnchoredKeyError::IdentityMismatch))
+    }
 }
 
 /// The content arm for content outside the group (§9.7.1, "Content outside
@@ -225,38 +311,57 @@ pub(crate) fn watched_key_verifying<'a>(
 ///
 /// The signer's current `#active` key first; then each key the context's
 /// Commit history shows the signer attesting a leaf under, with its boundary
-/// there; content no such key verifies is `Invalid{NoBoundary}`.
+/// there. Content no such key verifies, and content under a watched key the
+/// history recorded no boundary for, is `Invalid{NoBoundary}`: content
+/// outside the group carries no epoch, so the history's silence about a
+/// key's retirement says nothing about when the content was signed. A
+/// broadcast envelope is judged by
+/// [`verify_broadcast_envelope`](crate::crypto::sender_keys::broadcast_arm::verify_broadcast_envelope),
+/// never here.
 ///
 /// `reached_epoch` is the epoch under which the content reached the party,
 /// which the caller reads from its own evidence and never from a field the
-/// signer wrote. It never returns `Unverified` or `NoPreforkBasis`: those are
-/// verdicts of the resolution, which the caller reaches before it holds a
-/// `ResolvedState`.
+/// signer wrote. A `state` that is not fresh at `now` gives
+/// `Unverified{NoFreshKeyState}`. It never returns `ResolutionInconclusive`
+/// or `NoPreforkBasis`: those are verdicts of the resolution, which the
+/// caller reaches before it holds a `ResolvedState`.
 ///
 /// # Errors
 ///
-/// [`ClassArmError::Key`] for another identity's state or a watched key's
-/// position off the chain; [`ClassArmError::KeyNotHeld`] for a watched key
-/// that is not `#active` at its position; [`ClassArmError::AfterBoundary`]
-/// for content under a retired key that reached the party at or after its
-/// boundary.
+/// [`ClassArmError::Key`] for another identity's state;
+/// [`ClassArmError::KeyNotHeld`] when only watched keys that are not
+/// `#active` at their positions verify the signature;
+/// [`ClassArmError::AfterBoundary`] for content under a retired key that
+/// reached the party at or after its boundary.
 pub fn verify_content_arm(
     signer: &Identifier,
     state: &ResolvedState,
+    now: SystemTime,
     watched: &[WatchedKey],
     reached_epoch: u64,
     digest: &PreimageDigest,
     signature: &[u8; 64],
 ) -> Result<ContentVerdict, ClassArmError> {
-    let current = current_active(state, signer)?;
-    if verifies(&current, digest, signature) {
+    same_identity(signer, state)?;
+    if !state.is_fresh(now) {
+        return Ok(ContentVerdict::Unverified {
+            reason: UnverifiedReason::NoFreshKeyState,
+        });
+    }
+    if current_active_verifies(state.head_keys(), digest, signature) {
         return Ok(ContentVerdict::Valid);
     }
-    match watched_key_verifying(state, watched, digest, signature)? {
-        None => Ok(ContentVerdict::Invalid {
-            cause: ContentInvalidCause::NoBoundary,
-        }),
-        Some(WatchedKey { boundary: None, .. }) => Ok(ContentVerdict::Valid),
+    let no_boundary = ContentVerdict::Invalid {
+        cause: ContentInvalidCause::NoBoundary,
+    };
+    match held_key_verifying(
+        state,
+        watched,
+        |w| (&w.key, &w.attested_at),
+        digest,
+        signature,
+    )? {
+        None | Some(WatchedKey { boundary: None, .. }) => Ok(no_boundary),
         Some(WatchedKey {
             boundary: Some(boundary),
             ..

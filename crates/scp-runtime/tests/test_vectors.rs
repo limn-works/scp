@@ -2022,3 +2022,104 @@ fn vector_49_node_list_record() {
         Some(NodeRecordKind::NodeList)
     );
 }
+
+/// Spec 25 Vector 148: the ten-field `"SCP-BROADCAST-ENVELOPE-V1:"` preimage
+/// (`09-security-model.md` §9.5.2) through `broadcast_envelope_digest`.
+#[test]
+fn vector_148_broadcast_envelope_signature() {
+    use scp_protocol::crypto::sender_keys::{SigningPayloadFields, broadcast_envelope_digest};
+
+    let encrypted_content: Vec<u8> = (0x20..0x48).collect();
+    let nonce: [u8; 12] = core::array::from_fn(|i| u8::try_from(i).unwrap());
+    let digest = broadcast_envelope_digest(&SigningPayloadFields {
+        version: 0x0100,
+        context_id: "ctx:broadcast-vector",
+        author_did: ID_ISSUER,
+        sequence: 7,
+        key_epoch: 2,
+        timestamp: 1_700_000_000_000,
+        nonce: &nonce,
+        encrypted_content: &encrypted_content,
+        provenance: None,
+    })
+    .unwrap();
+    assert_eq!(
+        hex::encode(digest.as_bytes()),
+        "57eb4d8046621b946c80f166265a244a905eb11b27e600f6ac0d7cf36de16e05"
+    );
+    assert_spec_preimage(
+        "vector 148",
+        "5343502d42524f4144434153542d454e56454c4f50452d56313a0100000000146374783a62726f6164636173742d766563746f72000000387363703a6d6865366e6d70696a37347772676234366e6772616b6565746e6c79636d6e666d636770706b6671717566796c376b6b6c3369610000000723616374697665000000000000000700000000000000020000018bcfe56800000102030405060708090a0b5f383a6d28ddb122a6588dd244ff7400aa94b869fe217b06a0a90930d762de2f6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+        223,
+        digest.as_bytes(),
+    );
+    assert_reference_signature(
+        "vector 148",
+        digest.as_bytes(),
+        "13bccf1be56b030592c4f69e0016504d3b317372e8e0e878b37f519170b9adba7ce476df7c24f8be7c22f9706a6bd2222a364bd7eebc4478ab9d5323dbdd1bc1",
+    );
+}
+
+/// Spec 25 Vector 149: the six-field `"SCP-KEY-DESTRUCTION-V1:"` preimage
+/// (`09-security-model.md` §9.5.2), with and without a platform proof,
+/// through `PublishableKeyDestructionAttestation::signing_digest`.
+#[test]
+fn vector_149_key_destruction_signature() {
+    use scp_protocol::context::memory_scope::{
+        DestructionMethod, PlatformAttestation, PublishableKeyDestructionAttestation,
+    };
+
+    let key_state_head = sha256(b"SCP test vector key_state_head");
+    let record = |method, platform_attestation| {
+        PublishableKeyDestructionAttestation::new(
+            "ctx:destroyed".to_owned(),
+            ID_SUBJECT.to_owned(),
+            1_700_000_000,
+            key_state_head,
+            platform_attestation,
+            method,
+            Vec::new(),
+        )
+        .signing_digest()
+        .unwrap()
+    };
+    let present = record(
+        DestructionMethod::HardwareBacked,
+        Some(PlatformAttestation {
+            attestation_data: vec![0xCD; 16],
+            platform: "android-keystore".to_owned(),
+        }),
+    );
+    assert_eq!(
+        hex::encode(present.as_bytes()),
+        "b0e5b4e2bb3833fd873102fb404747ee15a179a05cc0d6ff602bc465892dd458"
+    );
+    assert_spec_preimage(
+        "vector 149",
+        "5343502d4b45592d4445535452554354494f4e2d56313a0000000d6374783a64657374726f796564000000387363703a6b7461726736617174736a75366d6832777333686b3774356b6d73766d636b71376435657177736d617735646933653370347461000000006553f100b967915d4364da02813abd28cb93a2f0e9c85d70da0d89f980c9ed382b58a361010000002400000010616e64726f69642d6b657973746f7265cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        181,
+        present.as_bytes(),
+    );
+    assert_reference_signature(
+        "vector 149",
+        present.as_bytes(),
+        "fc9547346767dfe655b6e5040b7a826bfbcbbdfdaaefe6251aab9e0fc0fb771c312d20dea9ead1326b97f4a977dfe867097ec4dd8dcd40f1911ffc2500227884",
+    );
+
+    let absent = record(DestructionMethod::SoftwareOnly, None);
+    assert_eq!(
+        hex::encode(absent.as_bytes()),
+        "a2dad99e62fae0a8d43e3d24207060945930176d1bb4116895351517013b35a1"
+    );
+    assert_spec_preimage(
+        "vector 149 absent",
+        "5343502d4b45592d4445535452554354494f4e2d56313a0000000d6374783a64657374726f796564000000387363703a6b7461726736617174736a75366d6832777333686b3774356b6d73766d636b71376435657177736d617735646933653370347461000000006553f100b967915d4364da02813abd28cb93a2f0e9c85d70da0d89f980c9ed382b58a36100000000206e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+        177,
+        absent.as_bytes(),
+    );
+    assert_reference_signature(
+        "vector 149 absent",
+        absent.as_bytes(),
+        "149b719da7b9ad6d1ccbed6a0bc6fac19bf2ff7ca991f81750d032478811d5860cc093a186c29f8ee93b78fb7080af82978cc932c94b926294c9e26c38f33a0d",
+    );
+}

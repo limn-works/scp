@@ -153,15 +153,18 @@ pub struct BroadcastKeyEpochAdvance {
 /// Tampering with any of these fields causes AEAD tag verification to fail on
 /// decryption. See issue #228, #396.
 ///
-/// The `signature` field is an `Ed25519` signature over the canonical hash
-/// `SHA-256("SCP-BROADCAST-ENVELOPE-V1:" || version || len(context_id) || context_id || len(author_did) || author_did || sequence || key_epoch || timestamp || nonce || provenance_hash)`.
-/// The nonce is included to prevent content substitution by broadcast key
-/// holders. The `provenance_hash` binds provenance metadata to the signature.
-/// `content_hash` is intentionally omitted. Content integrity is provided by the
-/// AES-256-GCM authentication tag, and omitting it allows signature verification
-/// before decryption (reject forgeries without touching the key material).
-/// Verified BEFORE decryption in [`open_broadcast`] to reject forgeries early.
-/// See issue #352, §5.14.5.
+/// The `signature` field is the author's signature over the ten-field
+/// `"SCP-BROADCAST-ENVELOPE-V1:"` preimage of `09-security-model.md` §9.5.2
+/// that [`build_broadcast_signing_payload`] hashes: `version`, `context_id`,
+/// `author_did`, `signing_key_id` (`#active`), `sequence`, `key_epoch`,
+/// `timestamp`, `nonce`, `content_hash = SHA-256(encrypted_content)` and
+/// `provenance_hash`. `content_hash` covers the carried ciphertext, so a
+/// broadcast-key holder cannot re-encrypt chosen plaintext under the
+/// author's signature, and a subscriber still verifies before decrypting
+/// (§5.14.5). [`open_broadcast`] verifies it as an `Ed25519` signature until
+/// SCP-406 moves its call sites, and
+/// [`verify_broadcast_envelope`](super::broadcast_arm::verify_broadcast_envelope)
+/// as the author's `#active` P-256 signature over [`broadcast_envelope_digest`].
 ///
 /// [`encrypt_sender_layer`]: super::encrypt::encrypt_sender_layer
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,9 +185,9 @@ pub struct BroadcastEnvelope {
     pub key_epoch: u64,
     /// Optional provenance metadata for cross-context data flows (§7.7.1).
     pub provenance: Option<crate::provenance::DataProvenance>,
-    /// `Ed25519` signature over `canonical_hash("SCP-BROADCAST-ENVELOPE-V1:", ...)`
-    /// with fields: `version`, `context_id`, `author_did`, `sequence`,
-    /// `key_epoch`, `timestamp`, `nonce`, `provenance_hash`.
+    /// The author's signature over the ten §9.5.2 fields
+    /// [`build_broadcast_signing_payload`] hashes: `Ed25519` under
+    /// [`open_broadcast`], raw `r || s` P-256 under the broadcast arm.
     #[serde(with = "crate::serde_util::serde_signature_64")]
     pub signature: [u8; 64],
     /// AES-256-GCM nonce (12 bytes), stored as a top-level field per §5.14.5.
@@ -359,9 +362,9 @@ pub struct SealBroadcastParams<'a> {
 /// `.docs/specs/24-provenance-system.md` §24.3.3 for the normative rule, and
 /// `.docs/specs/25-test-vectors.md` Vector 35 for the KAT.
 ///
-/// Public so callers can compute the provenance hash externally for use in
-/// [`SigningPayloadFields::provenance_hash`] when constructing the signing
-/// payload via [`build_broadcast_signing_payload`].
+/// [`build_broadcast_signing_payload`] calls it on
+/// [`SigningPayloadFields::provenance`]; the absent case is the bare
+/// sentinel.
 ///
 /// # Errors
 ///
@@ -484,7 +487,7 @@ pub fn build_broadcast_signing_payload(
 }
 
 /// [`build_broadcast_signing_payload`] as the [`PreimageDigest`] a P-256
-/// signer signs and the content arm verifies.
+/// signer signs and the broadcast arm verifies.
 ///
 /// # Errors
 ///

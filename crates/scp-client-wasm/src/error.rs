@@ -96,7 +96,7 @@ pub const fn error_code(err: &ClientError) -> &'static str {
         ClientError::Mls(MlsError::LeafMap(_)) => "SCP-CRYPTO-4073",
         // A signature a class arm that reads the signer's key state rejects
         // (spec 09 §9.7.1); the native bridges report the same code.
-        ClientError::Mls(MlsError::ClassArm(_)) => "SCP-CRYPTO-4074",
+        ClientError::ClassArm(_) => "SCP-CRYPTO-4074",
         // Generic MLS group operation catch-all (create/add/join/encrypt/decrypt/
         // commit). A browser-owned crypto code, distinct from the native registry's
         // CRYPTO-4010 ("MLS group create error"), whose narrower meaning this
@@ -231,7 +231,7 @@ mod tests {
             ClientError::Mls(MlsError::OwnLeafNotAttested) => "SCP-CRYPTO-4071",
             ClientError::Mls(MlsError::TreeKey(_)) => "SCP-CRYPTO-4072",
             ClientError::Mls(MlsError::LeafMap(_)) => "SCP-CRYPTO-4073",
-            ClientError::Mls(MlsError::ClassArm(_)) => "SCP-CRYPTO-4074",
+            ClientError::ClassArm(_) => "SCP-CRYPTO-4074",
             ClientError::Mls(_) => "SCP-CRYPTO-4041",
             ClientError::SenderKey(_) => "SCP-CRYPTO-4020",
             ClientError::EventLog(_) => "SCP-CRYPTO-4030",
@@ -265,6 +265,7 @@ mod tests {
             ClientError::Mls(_)
             | ClientError::SenderKey(_)
             | ClientError::EventLog(_)
+            | ClientError::ClassArm(_)
             | ClientError::Codec(_)
             | ClientError::UnknownContext(_)
             | ClientError::ContextAlreadyExists(_)
@@ -296,6 +297,7 @@ mod tests {
                 scp_protocol::crypto::sender_keys::SenderKeyError::EpochOverflow,
             ),
             ClientError::EventLog(scp_event_log::EventLogError::EmptyLog),
+            ClientError::ClassArm(scp_protocol::crypto::class_arm::ClassArmError::AfterBoundary),
             ClientError::Codec("wire".to_owned()),
             ClientError::UnknownContext("c".to_owned()),
             ClientError::ContextAlreadyExists("c".to_owned()),
@@ -502,17 +504,49 @@ mod tests {
         }
     }
 
-    /// Every signature a class arm rejects, one value of each
-    /// `ClassArmError` variant, is `SCP-CRYPTO-4074`, the code the native
-    /// bridges report, and does not fall through to `SCP-CRYPTO-4041`.
+    /// A signature a class arm rejects is `SCP-CRYPTO-4074`, the code the
+    /// native bridges report, and does not fall through to a generic code:
+    /// first a rejection the participation verifier returns, then one value of
+    /// each `ClassArmError` variant.
     #[test]
     fn class_arm_error_maps_to_crypto_4074() {
         use scp_protocol::crypto::anchored_key::AnchoredKeyError;
         use scp_protocol::crypto::class_arm::ClassArmError;
+        use scp_protocol::trust::participation_p256::{
+            ParticipationProfileP256, sign_participation_p256, verify_participation_p256,
+        };
+        let mut profile = ParticipationProfileP256 {
+            subject_did: scp_did::DID::from("scp:subject"),
+            signer_public_key: [0; 33],
+            participation_duration_secs: 1,
+            governance_actions_against: 0,
+            governance_actions_by: 0,
+            outlet_invocation_count: 0,
+            context_creation_count: 0,
+            role_progression_count: 0,
+            attestation_count: 0,
+            updated_at: 1_700_000_000,
+            event_log_root: [0; 32],
+            signature: [0; 64],
+        };
+        assert_eq!(
+            sign_participation_p256(&mut profile, &[7; 32], "ctx:a"),
+            Ok(())
+        );
+        let key = profile.signer_public_key;
+        profile.participation_duration_secs += 1;
+        let rejected = verify_participation_p256(&profile, &key);
+        assert_eq!(rejected, Err(ClassArmError::SignatureInvalid));
+        assert_eq!(
+            rejected.map_err(|e| error_code(&ClientError::from(e))),
+            Err("SCP-CRYPTO-4074")
+        );
+
         let variants = [
             ClassArmError::Key(AnchoredKeyError::HeadNotOnChain),
             ClassArmError::KeyNotHeld,
             ClassArmError::SignatureInvalid,
+            ClassArmError::StaleKeyState,
             ClassArmError::CompromisedWithoutFirstSeen { from: 1 },
             ClassArmError::AfterBoundary,
             ClassArmError::PreimageUnencodable,
@@ -524,12 +558,13 @@ mod tests {
                 ClassArmError::Key(_)
                 | ClassArmError::KeyNotHeld
                 | ClassArmError::SignatureInvalid
+                | ClassArmError::StaleKeyState
                 | ClassArmError::CompromisedWithoutFirstSeen { .. }
                 | ClassArmError::AfterBoundary
                 | ClassArmError::PreimageUnencodable => {}
             }
             assert_eq!(
-                error_code(&ClientError::Mls(MlsError::ClassArm(error))),
+                error_code(&ClientError::ClassArm(error)),
                 "SCP-CRYPTO-4074",
                 "{error}"
             );

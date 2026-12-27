@@ -2,6 +2,7 @@
 //! P-256 [`CommandSigner`] verifies under the issuer's current key.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use scp_crypto::SigAlg;
 use scp_platform::signer::CustodySigner;
@@ -42,7 +43,7 @@ async fn attestation_p256_signer_round_trips() -> TestResult {
     )
     .await?;
     assert_eq!(
-        verify_attestation_p256(&attestation, &issuer.resolved()?),
+        verify_attestation_p256(&attestation, &issuer.resolved()?, SystemTime::now()),
         Ok(())
     );
     Ok(())

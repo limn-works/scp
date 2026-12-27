@@ -5,6 +5,7 @@
 //! current `#active` key, read from the issuer's [`ResolvedState`].
 
 use std::str::FromStr;
+use std::time::SystemTime;
 
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
@@ -31,18 +32,20 @@ pub fn attestation_digest(attestation: &Attestation) -> Result<PreimageDigest, T
 }
 
 /// Verifies `attestation`'s P-256 signature under the attestation arm,
-/// against `issuer`, the issuer's resolved key state.
+/// against `issuer`, the issuer's resolved key state, fresh at `now`.
 ///
 /// # Errors
 ///
 /// [`ClassArmError::Key`] (`IdentityMismatch`) when `issuer` is not the
 /// identifier the attestation names; [`ClassArmError::PreimageUnencodable`]
-/// when the preimage cannot be built; [`ClassArmError::SignatureInvalid`]
+/// when the preimage cannot be built; [`ClassArmError::StaleKeyState`] when
+/// `issuer` is not fresh at `now`; [`ClassArmError::SignatureInvalid`]
 /// when the signature is not 64 bytes or does not verify under the issuer's
 /// current `#active` key.
 pub fn verify_attestation_p256(
     attestation: &Attestation,
     issuer: &ResolvedState,
+    now: SystemTime,
 ) -> Result<(), ClassArmError> {
     let named = Identifier::from_str(attestation.issuer.as_ref())
         .map_err(|_| ClassArmError::Key(AnchoredKeyError::IdentityMismatch))?;
@@ -52,7 +55,7 @@ pub fn verify_attestation_p256(
         .as_slice()
         .try_into()
         .map_err(|_| ClassArmError::SignatureInvalid)?;
-    verify_attestation_arm(&named, issuer, &digest, signature)
+    verify_attestation_arm(&named, issuer, now, &digest, signature)
 }
 
 #[cfg(test)]
