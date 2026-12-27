@@ -87,6 +87,8 @@ jobs:
           - { name: rust-clippy-workspace, group: workspace-check, os: ubuntu-latest }
           - { name: rust-doctest, group: workspace-debug, os: ubuntu-latest }
           - { name: rust-clippy-examples, group: clippy-examples, os: ubuntu-latest }
+          - { name: rust-clippy-examples-2, group: clippy-examples, os: ubuntu-latest }
+          - { name: rust-clippy-examples-3, group: clippy-examples, os: ubuntu-latest }
           - { name: rust-clippy-packages-network, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-clippy-packages-node-network, group: clippy-packages, os: ubuntu-latest }
           - { name: rust-clippy-packages-platform, group: clippy-packages, os: ubuntu-latest }
@@ -296,8 +298,10 @@ jobs:
       matrix:
         include:
           - { name: standalone-crates-lint }
-          - { name: standalone-crates-test-1-of-2 }
-          - { name: standalone-crates-test-2-of-2 }
+          - { name: standalone-crates-test-1-of-4 }
+          - { name: standalone-crates-test-2-of-4 }
+          - { name: standalone-crates-test-3-of-4 }
+          - { name: standalone-crates-test-4-of-4 }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/toolcache-setup

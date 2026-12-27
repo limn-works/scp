@@ -10129,7 +10129,9 @@ LEG_COMMANDS: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ..
                 f"cargo clippy --workspace --all-targets --features {CLIPPY_WORKSPACE_FEATURES} "
                 "-- -D warnings"
             ),
-            "bash scripts/check-examples-compile.sh",
+            "bash scripts/check-examples-compile.sh --part 1/3",
+            "bash scripts/check-examples-compile.sh --part 2/3",
+            "bash scripts/check-examples-compile.sh --part 3/3",
             "bash scripts/tests/examples-compile/run-tests.sh",
             (
                 f"cargo clippy -p scp-transport --features {TRANSPORT_FEATURES},push-store "
@@ -10621,12 +10623,15 @@ def push_writer_shape(source: dict) -> dict:
         if rest.startswith("(") and rest.endswith(")"):
             rest = rest[1:-1]
         job["if"] = rest
+        # A group has one writer, so a second step that reads it stays a reader.
+        unwritten = set(groups)
         for step in job["steps"]:
             if (
                 isinstance(step, dict)
                 and str(step.get("uses", "")) == RUST_CACHE_ACTION
-                and (step.get("with") or {}).get("shared-key") in groups
+                and (step.get("with") or {}).get("shared-key") in unwritten
             ):
+                unwritten.remove(step["with"]["shared-key"])
                 step["with"]["save-if"] = "${{ github.ref == 'refs/heads/main' }}"
     return rebuilt
 
@@ -16832,8 +16837,7 @@ def run_matrix_axis(inputs: Inputs) -> None:
 STANDALONE_COMMANDS = {
     "bash scripts/tests/standalone-crates/run-tests.sh",
     "bash scripts/check-standalone-crates.sh --only lint",
-    "bash scripts/check-standalone-crates.sh --only test --part 1/2",
-    "bash scripts/check-standalone-crates.sh --only test --part 2/2",
+    *(f"bash scripts/check-standalone-crates.sh --only test --part {part}/4" for part in (1, 2, 3, 4)),
 }
 
 
@@ -16853,13 +16857,13 @@ def standalone_leg_gaps(doc: dict) -> list[str]:
 
 def check_standalone_legs(doc: dict) -> None:
     gaps = standalone_leg_gaps(doc)
-    check("the standalone-crates legs lint every root and test both parts", not gaps, f"{gaps}")
+    check("the standalone-crates legs lint every root and test every part", not gaps, f"{gaps}")
     mutant = copy.deepcopy(doc)
-    mutant["jobs"]["standalone-crates"]["strategy"]["matrix"]["half"].remove("test-2-of-2")
+    mutant["jobs"]["standalone-crates"]["strategy"]["matrix"]["half"].remove("test-2-of-4")
     gaps = standalone_leg_gaps(mutant)
     check(
         "a standalone-crates job without its second test leg is reported",
-        gaps == ["bash scripts/check-standalone-crates.sh --only test --part 2/2"],
+        gaps == ["bash scripts/check-standalone-crates.sh --only test --part 2/4"],
         f"{gaps}",
     )
 

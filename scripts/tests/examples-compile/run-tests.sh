@@ -98,7 +98,8 @@ add_member() {
 # expect NAME WS WANT_EXIT WANT_LINE
 expect() {
     local out code=0
-    out="$(bash "$2/scripts/check-examples-compile.sh" 2>&1)" || code=$?
+    # PART passes the gate `--part $PART`.
+    out="$(bash "$2/scripts/check-examples-compile.sh" ${PART:+--part "$PART"} 2>&1)" || code=$?
     if [ "$code" = "$3" ] && grep -qF -- "$4" <<< "$out"; then
         PASSED=$((PASSED + 1)); echo "ok   $1"
     else
@@ -131,6 +132,17 @@ mkdir -p "$ws/demo/examples/site"
 echo 'fn main() {}' > "$ws/demo/examples/site/main.rs"
 printf 'autoexamples = false\n[[example]]\nname = "good"\npath = "examples/good.rs"\n' >> "$ws/demo/Cargo.toml"
 expect "orphan in the examples/NAME/main.rs layout" "$ws" 1 "FAIL: demo publishes 'examples/site/main.rs'"
+
+# `demo` is the first package with an example, `zeta` the second and broken.
+ws="$(new_ws parts)"
+add_member "$ws" zeta
+echo 'fn main() { undefined_fn(); }' > "$ws/zeta/examples/ex.rs"
+PART=1/2 expect "a part compiles its own packages" "$ws" 0 "OK: 1 example target(s) compile in part 1/2"
+PART=2/2 expect "a broken example fails its part" "$ws" 1 "FAIL: zeta example 'ex' does not compile."
+PART=3/3 expect "a part with no package fails" "$ws" 1 "FAIL: no example target was checked"
+PART=3/2 expect "a part out of range is refused" "$ws" 2 "with I from 1 to N, not '--part 3/2'"
+echo '#[cfg(feature = "x")] fn main() {} #[cfg(not(feature = "x"))] fn main() {}' > "$ws/zeta/examples/ex.rs"
+PART=1/2 expect "each part scans every package's sources" "$ws" 1 "cfg(feature = \"x\")"
 
 ws="$(new_ws badmanifest 'readme = "MISSING.md"')"
 expect "cargo package --list failure" "$ws" 1 "FAIL: 'cargo package --list -p demo' failed"

@@ -1138,8 +1138,9 @@ jobs:
         with:
           tool: python
           version: "3.12"
-      - name: Install jq
-        run: sudo apt-get update && sudo apt-get install -y jq
+      # The runner image ships jq; this fails the job by name if an image drops it.
+      - name: Require jq
+        run: command -v jq || { echo "::error::jq is not on PATH"; exit 1; }
       - name: Run bridge-symmetry CI check
         run: bash scripts/check-bridge-symmetry.sh
       - name: Run bridge-symmetry fixture tests
@@ -1232,18 +1233,9 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/rust-toolchain
-      # cargo-shear's source, checked against the checksum pinned-tool pins and built
-      # against the Cargo.lock it ships. The install runs before cargo-fetch, after
-      # which every cargo command in this job runs offline.
-      - name: Download the cargo-shear source
-        id: cargo-shear
-        uses: ./.github/actions/pinned-tool
+      - uses: ./.github/actions/pinned-tool
         with:
           tool: cargo-shear
-      - name: Install cargo-shear
-        env:
-          CRATE: ${{ steps.cargo-shear.outputs.path }}
-        run: cargo install --locked --path "$CRATE"
       - uses: ./.github/actions/cargo-fetch
       # check-protocol-deps.sh parses `cargo metadata` with `python3.12`, which
       # the runner image does not ship.
@@ -1463,14 +1455,14 @@ jobs:
   fix-round-check-selftest:
     needs: changes
     if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
-    name: enforcement / fix-round-check runner (${{ matrix.shard }}/3)
+    name: enforcement / fix-round-check runner (${{ matrix.shard }}/6)
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # Each case runs the script's whole gate list, and all of them on one runner took 160 s.
+    # Each case runs the script's whole gate list, and a third of them on one runner took 134 s.
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -1500,8 +1492,9 @@ jobs:
       - name: Install TypeScript dependencies
         working-directory: bindings/typescript
         run: bun install --frozen-lockfile
-      - name: Install jq
-        run: sudo apt-get update && sudo apt-get install -y jq
+      # The runner image ships jq; this fails the job by name if an image drops it.
+      - name: Require jq
+        run: command -v jq || { echo "::error::jq is not on PATH"; exit 1; }
       - uses: ./.github/actions/rust-toolchain
       # No cargo cache: the `cargo tree` resolutions the suite drives read only the
       # index and the `.crate` files the cargo-fetch step downloads, and no step
@@ -1512,7 +1505,7 @@ jobs:
           GITHUB_BASE_REF: ${{ github.base_ref }}
           PR_BODY: ${{ github.event.pull_request.body }}
           FIX_ROUND_CHECK_EVIDENCE_DIR: ${{runner.temp}}/fix-round-check-evidence
-        run: bash scripts/tests/fix-round-check/run-tests.sh --shard ${{ matrix.shard }}/3
+        run: bash scripts/tests/fix-round-check/run-tests.sh --shard ${{ matrix.shard }}/6
       # The suite deletes its working directory on exit, so the runner output a
       # failed case read survives only in the copy the step above writes to
       # FIX_ROUND_CHECK_EVIDENCE_DIR. That directory sits outside the checkout,
@@ -1953,7 +1946,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: ["workspace", "examples", "packages-network", "packages-node-network", "packages-platform", "packages-testing", "packages-runtime-core", "packages-blob", "packages-push", "packages-storage", "packages-cloud", "packages-relay-cloud", "packages-node-lib", "packages-node-lib-tests"]
+        leg: ["workspace", "examples", "examples-2", "examples-3", "packages-network", "packages-node-network", "packages-platform", "packages-testing", "packages-runtime-core", "packages-blob", "packages-push", "packages-storage", "packages-cloud", "packages-relay-cloud", "packages-node-lib", "packages-node-lib-tests"]
     steps:
       - name: Free disk space when the runner is short of it
         run: |
@@ -1973,7 +1966,7 @@ jobs:
       # scripts/check-examples-compile.sh parses cargo metadata with jq, which
       # the runner image ships. This step fails the job by name if an image drops it.
       - name: Require jq
-        if: matrix.leg == 'examples'
+        if: matrix.leg == 'examples' || matrix.leg == 'examples-2' || matrix.leg == 'examples-3'
         run: command -v jq || { echo "::error::jq is not on PATH; scripts/check-examples-compile.sh needs it"; exit 1; }
       - uses: ./.github/actions/toolcache-setup
         with:
@@ -2008,6 +2001,11 @@ jobs:
         with:
           shared-key: clippy-examples
           save-if: false
+      - uses: ./.github/actions/rust-cache
+        if: matrix.leg == 'examples-2' || matrix.leg == 'examples-3'
+        with:
+          shared-key: clippy-examples
+          save-if: false
       # Restores the `clippy-packages` group, which cache-warm.yml writes: each `-p` command below resolves features
       # over one package's subgraph under the features it names.
       - uses: ./.github/actions/rust-cache
@@ -2026,7 +2024,7 @@ jobs:
           # builds (iOS XCFramework, Android .aar) MUST NOT enable this
           # feature. See GitHub issue #88.
           cargo clippy --workspace --all-targets --features scp-ffi-uniffi/testing,scp-ffi/testing,scp-ffi-napi/testing,scp-core/testing,scp-runtime/testing,scp-runtime/saga-witness-test-mint,scp-ffi/testing,scp-ffi/outlet-capability-test-grant,scp-ffi-napi/testing,scp-ffi-napi/outlet-capability-test-grant,scp-ffi-uniffi/testing,scp-ffi-uniffi/outlet-capability-test-grant -- -D warnings
-      - name: Run the examples gate
+      - name: Run the examples gate, part 1 of 3
         if: matrix.leg == 'examples'
         run: |
           PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
@@ -2035,7 +2033,19 @@ jobs:
           # source holds no construct the script's source scan rejects, and every
           # published examples/*.rs is some target's source. The script header
           # states what the check cannot prove; do not restate it here.
-          bash scripts/check-examples-compile.sh
+          bash scripts/check-examples-compile.sh --part 1/3
+      - name: Run the examples gate, part 2 of 3
+        if: matrix.leg == 'examples-2'
+        run: |
+          PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          bash scripts/check-examples-compile.sh --part 2/3
+      - name: Run the examples gate, part 3 of 3
+        if: matrix.leg == 'examples-3'
+        run: |
+          PY_LIBDIR="$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          export LD_LIBRARY_PATH="$PY_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          bash scripts/check-examples-compile.sh --part 3/3
       - name: Run clippy over the optional network transports
         if: matrix.leg == 'packages-network'
         run: |
@@ -3970,11 +3980,12 @@ jobs:
       actions: read
     # The lint and the test build share no compiled unit, so one job compiled every
     # dependency twice in a row: 117 s, then 176 s. The test build of every root took 200 s
-    # on one runner (run 52154818541), so two legs share the roots.
+    # on one runner (run 52154818541), and each of the four roots took 37 to 131 s in run
+    # 52188921631, so each has a leg. A fifth root would share the first leg.
     strategy:
       fail-fast: false
       matrix:
-        half: [lint, test-1-of-2, test-2-of-2]
+        half: [lint, test-1-of-4, test-2-of-4, test-3-of-4, test-4-of-4]
     env:
       RUSTFLAGS: -D warnings
     steps:
@@ -3993,12 +4004,18 @@ jobs:
       - name: Lint every standalone template and scaffold crate
         if: matrix.half == 'lint'
         run: bash scripts/check-standalone-crates.sh --only lint
-      - name: Test the first part of the standalone template and scaffold crates
-        if: matrix.half == 'test-1-of-2'
-        run: bash scripts/check-standalone-crates.sh --only test --part 1/2
-      - name: Test the standalone template and scaffold crates the first part leaves out
-        if: matrix.half == 'test-2-of-2'
-        run: bash scripts/check-standalone-crates.sh --only test --part 2/2
+      - name: Test the standalone template and scaffold crates, part 1 of 4
+        if: matrix.half == 'test-1-of-4'
+        run: bash scripts/check-standalone-crates.sh --only test --part 1/4
+      - name: Test the standalone template and scaffold crates, part 2 of 4
+        if: matrix.half == 'test-2-of-4'
+        run: bash scripts/check-standalone-crates.sh --only test --part 2/4
+      - name: Test the standalone template and scaffold crates, part 3 of 4
+        if: matrix.half == 'test-3-of-4'
+        run: bash scripts/check-standalone-crates.sh --only test --part 3/4
+      - name: Test the standalone template and scaffold crates, part 4 of 4
+        if: matrix.half == 'test-4-of-4'
+        run: bash scripts/check-standalone-crates.sh --only test --part 4/4
 
   # ── Container image ─────────────────────────────────────────────────
   # Builds the `Dockerfile` that ships `scp-relay` and `scp-node`, and that

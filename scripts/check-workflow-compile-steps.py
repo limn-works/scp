@@ -1736,6 +1736,17 @@ def twin_signatures(signatures: set[str]) -> set[str]:
     return covered
 
 
+def without_part(signature: str) -> str:
+    """A gate script's signature with its `--part I/N` removed.
+
+    A part compiles some of what the whole script does, so a writer that covers the script
+    covers each part.
+    """
+    if run_file_path(signature) not in SCRIPT_TWINS:
+        return signature
+    return re.sub(r" --part [0-9]+/[0-9]+(?= |$)", "", signature)
+
+
 SCRIPT_DIR_EXPRESSIONS = (
     '$(dirname "${BASH_SOURCE[0]}")',
     '$(dirname "$BASH_SOURCE")',
@@ -2081,7 +2092,7 @@ def check_group_coverage(workflows_dir: Path, repo_root: Path) -> list[str]:
                         continue
                     covered |= twin_signatures(writer.extraction.signatures)
             compared_signatures = {
-                s
+                without_part(s)
                 for s in reader.extraction.signatures
                 if run_file_path(s) not in SCRIPTS_COMPILING_ELSEWHERE
             }
