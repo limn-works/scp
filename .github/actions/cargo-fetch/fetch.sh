@@ -20,7 +20,8 @@
 # other platforms' included, before the job compiles anything: 12 to 14 s on a macOS runner.
 # So this script first checks that each archive is on disk, and that cargo resolves the
 # lockfile offline from the index and the git dependencies (`cargo update --workspace
-# --locked --dry-run`, which changes nothing and unpacks nothing). When both hold it stops
+# --locked`, which unpacks nothing and fails when the lockfile is out of date; with
+# `--dry-run` it would exit 0 there). When both hold it stops
 # there, and each later cargo command unpacks only the packages it uses. A job whose later
 # commands cannot write the cargo home sets CARGO_FETCH_UNPACK=all and gets every package
 # unpacked. When something is missing, an offline `cargo fetch` and then the attempts above
@@ -199,7 +200,7 @@ status=0
 fetched="attempt"
 proven=""
 if [[ -z $unpack ]] && archives_present &&
-    CARGO_NET_OFFLINE=true "${cargo_cmd[@]}" update --workspace --locked --dry-run >"$log" 2>&1; then
+    CARGO_NET_OFFLINE=true "${cargo_cmd[@]}" update --workspace --locked >"$log" 2>&1; then
     fetched=""
     proven="yes"
 elif CARGO_NET_OFFLINE=true "${cargo_cmd[@]}" fetch --locked >"$log" 2>&1; then

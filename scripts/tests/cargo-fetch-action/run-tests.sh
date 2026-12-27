@@ -12,7 +12,7 @@
 # was asked to wait.
 #
 # WHAT EACH CASE PROVES. When the cargo home holds an archive of every registry package the
-# Cargo.lock names and `cargo update --dry-run` resolves it offline, the step ends without a
+# Cargo.lock names and `cargo update --workspace --locked` resolves it offline, the step ends without a
 # fetch or a metadata call, unless `CARGO_FETCH_UNPACK=all` asks for every package unpacked;
 # an absent or empty archive or a failed resolve leads to the fetch below.
 # An offline `cargo fetch --locked` runs first, and when it succeeds
@@ -344,7 +344,7 @@ run_locked
 rc=1
 if [[ $RC -eq 0 ]] && ! any_fetch && ! command grep -q metadata "$STATE/calls" && env_written &&
     output_is "$TMP_PARENT/home" &&
-    command grep -qx '|true|update --workspace --locked --dry-run' "$STATE/calls" &&
+    command grep -qx '|true|update --workspace --locked' "$STATE/calls" &&
     command grep -q 'nothing unpacked yet' <<<"$OUT"; then
     rc=0
 fi
@@ -375,6 +375,29 @@ report "an absent archive leads to a fetch" $rc "rc=$RC calls=$(tr '\n' ';' < "$
 
 run_fetch . "" CARGO_FETCH_UNPACK=some
 refusal "an unknown CARGO_FETCH_UNPACK is refused" "is neither empty nor 'all'"
+
+# 26. The stub cannot show what cargo itself does with a lockfile that no longer matches its
+#     manifests, so this case runs the installed one on a workspace that names no registry.
+STALE="$TMP_PARENT/stale"
+mkdir -p "$STALE/src" "$STALE/home/registry/cache/none"
+printf '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n' > "$STALE/Cargo.toml"
+: > "$STALE/src/lib.rs"
+real_fetch() {
+    : > "$STALE/env"
+    OUT=$(cd "$STALE" && env -u CARGO_NET_OFFLINE -u CARGO_FETCH_UNPACK CARGO_HOME="$STALE/home" \
+        CARGO_FETCH_RETRY_DELAY_SECONDS=0 GITHUB_ENV="$STALE/env" GITHUB_OUTPUT="$STALE/env" bash "$FETCH" . "" 2>&1)
+    RC=$?
+}
+(cd "$STALE" && CARGO_HOME="$STALE/home" cargo generate-lockfile --offline 2>/dev/null)
+real_fetch
+rc=1
+[[ $RC -eq 0 ]] && command grep -q 'nothing unpacked yet' <<<"$OUT" && rc=0
+report "the installed cargo accepts a lockfile that matches" $rc "rc=$RC out=$OUT"
+sed -i.bak 's/0\.1\.0/0.2.0/' "$STALE/Cargo.toml"
+real_fetch
+rc=1
+[[ $RC -ne 0 && ! -s $STALE/env ]] && command grep -q 'version = "0.1.0"' "$STALE/Cargo.lock" && rc=0
+report "the installed cargo refuses a stale lockfile and leaves it as it was" $rc "rc=$RC out=$OUT"
 
 echo
 echo "$passed passed, $failed failed"
