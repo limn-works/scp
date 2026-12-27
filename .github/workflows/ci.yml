@@ -6116,10 +6116,18 @@ jobs:
       - uses: ./.github/actions/cargo-fetch
       # pwsh for the reason build-matrix.yml's Build wheel step states: under Git
       # Bash, MSYS perl comes first on PATH and openssl-src's Configure exits 2.
+      # native-c-manylinux-aarch64's comment on its own build says why the C sources
+      # compile at level 1 and Rust code at level 0; at the release level this job took
+      # 24 minutes.
       - name: Build wheel
         working-directory: bindings/python
         shell: pwsh
-        run: maturin build --release --out dist --target x86_64-pc-windows-msvc -i python3.12
+        run: >-
+          maturin build --release --out dist --target x86_64-pc-windows-msvc -i python3.12
+          --config profile.release.opt-level=0
+          --config profile.release.package.libsqlite3-sys.opt-level=1
+          --config profile.release.package.openssl-sys.opt-level=1
+          --config profile.release.package.ring.opt-level=1
 
   native-c-universal2:
     needs: changes
@@ -6143,11 +6151,17 @@ jobs:
         with:
           targets: x86_64-apple-darwin,aarch64-apple-darwin
       - uses: ./.github/actions/cargo-fetch
+      # The optimization levels are native-c-windows's, for the same reason.
       - name: Build wheel
         working-directory: bindings/python
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: maturin build --release --out dist --target universal2-apple-darwin -i python3.12
+        run: >-
+          maturin build --release --out dist --target universal2-apple-darwin -i python3.12
+          --config profile.release.opt-level=0
+          --config profile.release.package.libsqlite3-sys.opt-level=1
+          --config profile.release.package.openssl-sys.opt-level=1
+          --config profile.release.package.ring.opt-level=1
 
   # Builds in the pypa manylinux_2_28 aarch64 image build-matrix.yml's
   # python-wheels-linux job names, with the same mounts; that job's comment states
