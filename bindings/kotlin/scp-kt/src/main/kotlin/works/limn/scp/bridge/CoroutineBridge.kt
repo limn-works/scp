@@ -1134,9 +1134,10 @@ interface InfraBindings {
      *   `"absence"`), `leaf_index` (for inclusion proofs), or
      *   `event_hash` (hex-encoded, for absence proofs).
      * @return `true` if the Merkle proof is valid.
-     * @throws BridgeException with `SCP-CTX-2025` if the claim JSON is
-     *   invalid, or with `SCP-CTX-2026` if verification fails (empty
-     *   log, invalid index, etc.).
+     * @throws BridgeException with `SCP-VALID-7022` if the claim JSON is
+     *   invalid or names a leaf index past the end of the log, with
+     *   `SCP-CTX-2150` if an absence claim names a hash the log holds, or
+     *   with `SCP-CTX-2151` if the log is empty.
      */
     fun eventLogVerify(
         contextHandle: Long,
@@ -1160,8 +1161,8 @@ interface InfraBindings {
      *   `sender_did`, `event_count`, `merkle_root`, `epoch`,
      *   `signature`, and `timestamp`.
      * @throws BridgeException with `SCP-IDENT-1017` if the identity
-     *   retains no signing custody (externally loaded), or with
-     *   `SCP-CTX-2027` if checkpoint generation fails.
+     *   retains no signing custody (externally loaded), or with the key
+     *   custody code of a signing call that fails.
      */
     fun eventLogCheckpoint(
         contextHandle: Long,

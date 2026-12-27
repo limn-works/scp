@@ -155,10 +155,10 @@ pub(crate) fn event_log_query_on(
         let mut events: Vec<NapiEvent> = Vec::with_capacity(filtered.len());
         for (seq, entry) in filtered {
             let leaf_hash = scp_event_log::tree::leaf_hash(entry).map_err(|e| {
-                napi::Error::from(ScpNapiError::Context {
-                    message: format!("event leaf hash failed: {e}"),
-                    code: codes::CTX_2000.to_owned(),
-                })
+                napi::Error::from(ScpNapiError::event_log_failure(
+                    format!("event leaf hash failed: {e}"),
+                    &e,
+                ))
             })?;
             // Project the typed payload's bridge-facing fields (e.g.
             // `target_did` for governance/access-revocation events,
@@ -285,9 +285,8 @@ pub(crate) fn event_log_verify_on(
     if let Some(entries) = manager_entries {
         crate::runtime::with_context(bi, &context_id, |rt| {
             scp_ffi_common::event_log::sync_leaves_from_entries(&mut rt.core.event_log, &entries)
-                .map_err(|e| ScpNapiError::Context {
-                    message: format!("event leaf hash failed: {e}"),
-                    code: codes::CTX_2000.to_owned(),
+                .map_err(|e| {
+                    ScpNapiError::event_log_failure(format!("event leaf hash failed: {e}"), &e)
                 })
         })
         .map_err(napi::Error::from)?;
@@ -306,9 +305,8 @@ pub(crate) fn event_log_verify_on(
 
             let (verified, details_json) = crate::runtime::with_context(bi, &context_id, |rt| {
                 let proof = scp_event_log::proof::prove_inclusion(&rt.core.event_log, leaf_index)
-                    .map_err(|e| ScpNapiError::Context {
-                    message: format!("inclusion proof failed: {e}"),
-                    code: codes::CTX_2025.to_owned(),
+                    .map_err(|e| {
+                    ScpNapiError::event_log_failure(format!("inclusion proof failed: {e}"), &e)
                 })?;
                 let verified = scp_event_log::proof::verify_inclusion(&proof);
 
@@ -364,9 +362,8 @@ pub(crate) fn event_log_verify_on(
 
             let (verified, details_json) = crate::runtime::with_context(bi, &context_id, |rt| {
                 let proof = scp_event_log::proof::prove_absence(&rt.core.event_log, &event_hash)
-                    .map_err(|e| ScpNapiError::Context {
-                        message: format!("absence proof failed: {e}"),
-                        code: codes::CTX_2025.to_owned(),
+                    .map_err(|e| {
+                        ScpNapiError::event_log_failure(format!("absence proof failed: {e}"), &e)
                     })?;
 
                 let lower = proof.lower.as_ref().map(|lwp| {

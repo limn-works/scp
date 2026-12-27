@@ -124,9 +124,11 @@ fn append_media_session_event(
 
         scp_event_log::tree::append_unsigned_event(&mut state.core.event_log, &event)
             .map(|_| ())
-            .map_err(|e| ScpNapiError::Context {
-                message: format!("failed to append media session event: {e}"),
-                code: codes::CTX_2500.to_owned(),
+            .map_err(|e| {
+                ScpNapiError::event_log_failure(
+                    format!("failed to append media session event: {e}"),
+                    &e,
+                )
             })
     })?;
 
@@ -247,10 +249,10 @@ pub(crate) fn media_activate_session_on(
         },
     )
     .map_err(|e| {
-        napi::Error::from(ScpNapiError::Context {
-            message: format!("failed to encode MediaSessionStarted payload: {e}"),
-            code: codes::CTX_2500.to_owned(),
-        })
+        napi::Error::from(ScpNapiError::event_log_failure(
+            format!("failed to encode MediaSessionStarted payload: {e}"),
+            &e,
+        ))
     })?;
 
     let actor_did = session.participants.first().map_or("", |d| d.as_ref());
@@ -332,10 +334,10 @@ pub(crate) fn media_end_session_on(
             ended_at: metadata.ended_at,
         })
         .map_err(|e| {
-            napi::Error::from(ScpNapiError::Context {
-                message: format!("failed to encode MediaSessionEnded payload: {e}"),
-                code: codes::CTX_2500.to_owned(),
-            })
+            napi::Error::from(ScpNapiError::event_log_failure(
+                format!("failed to encode MediaSessionEnded payload: {e}"),
+                &e,
+            ))
         })?;
 
     let actor_did = metadata.participants.first().map_or("", |d| d.as_ref());

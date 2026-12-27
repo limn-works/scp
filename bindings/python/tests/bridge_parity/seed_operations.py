@@ -1301,15 +1301,14 @@ OP_OUTLET_CAPABILITY_PARSE = OpSpec(
 #    and a 32-byte leaf hash and root. Hashes are not compared, because each
 #    run creates a different context.
 # 2. Absence of the leaf hash that the inclusion proof names, a leaf the
-#    log holds. Every bridge must refuse the claim with the same error code.
-#    `crates/scp-ffi/common/src/error_codes.rs` defines SCP-CTX-2001 as
-#    "Context operation failed"; SCP-CTX-2025, which the NAPI and UniFFI
-#    verify paths raise here, it defines as "Context broadcast unsubscribe
-#    error". The op pins SCP-CTX-2001.
+#    log holds. Every bridge must refuse the claim with SCP-CTX-2150, the
+#    code the native registry (`CTX_2150`) defines as an absence claim
+#    refused because the event log holds the claimed hash. Every bridge takes
+#    it from `scp_ffi_common::event_log::classify_event_log_error`.
 # ---------------------------------------------------------------------------
 
 
-EXPECTED_ABSENCE_OF_PRESENT_LEAF_CODE = "SCP-CTX-2001"
+EXPECTED_ABSENCE_OF_PRESENT_LEAF_CODE = "SCP-CTX-2150"
 
 
 def _py_event_log_verify(ctx: OpContext) -> dict[str, Any]:
