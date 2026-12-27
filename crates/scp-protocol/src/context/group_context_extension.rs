@@ -1306,7 +1306,18 @@ mod tests {
     /// string, or an omitted member is refused.
     #[test]
     fn the_policy_hashes_decode_only_from_lowercase_hex() {
-        let child = child_fixture();
+        // Bytes whose hexadecimal form holds letters, so the upper-case form
+        // differs from the lower-case one.
+        let child = ScpContextExtension {
+            governance_policy_hash: [0xab; 32],
+            ceiling_hash: [0xcd; 32],
+            parent_governance_hash: Some([0xef; 32]),
+            ..child_fixture()
+        };
+        assert_eq!(
+            ScpContextExtension::from_canonical_bytes(&child.to_canonical_bytes().unwrap()),
+            Ok(child.clone())
+        );
         let written = serde_json::to_value(&child).unwrap();
         let with = |member: &str, value: Option<serde_json::Value>| {
             let mut json = written.clone();
@@ -1320,9 +1331,9 @@ mod tests {
             )
         };
         for (member, byte) in [
-            ("governance_policy_hash", 0x33_u8),
-            ("ceiling_hash", 0x44),
-            ("parent_governance_hash", 0x55),
+            ("governance_policy_hash", 0xab_u8),
+            ("ceiling_hash", 0xcd),
+            ("parent_governance_hash", 0xef),
         ] {
             assert_eq!(
                 written[member],
