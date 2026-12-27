@@ -523,6 +523,7 @@
         "crates/scp-protocol/src/context/nesting.rs",
         "crates/scp-protocol/src/context/roles.rs",
         "crates/scp-protocol/src/context/genesis/record.rs",
+        "crates/scp-protocol/src/context/genesis.rs",
         "crates/scp-protocol/src/context/governance/mod.rs",
         "crates/scp-protocol/src/context/governance/wire.rs",
         "crates/scp-protocol/src/context/governance/child_params.rs",
