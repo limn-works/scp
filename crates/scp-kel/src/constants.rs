@@ -65,6 +65,13 @@ pub const MAX_SERVICE_RECORD_ENTRIES: u32 = 64;
 /// head. Sync policy may raise it, never lower it.
 pub const FIRST_CONTACT_FLOOR: u32 = 3;
 
+/// The seconds a resolver waits for one source to answer one QUERY page
+/// (§9.18.17; `03-identity.md` §3.10.4 step 4).
+///
+/// A source that leaves a page unanswered past it counts as failed for that
+/// resolution. R9's fetch bound, not this constant, bounds the walk.
+pub const RESOLUTION_SOURCE_DEADLINE_SECS: u64 = 30;
+
 /// The fewest bytes an assertion's `authenticatorData` may carry: the
 /// 32-byte `rpIdHash`, the flags byte at byte 32, and the 4-byte counter
 /// (§9.18.17; Web Authentication Level 2 §6.1).

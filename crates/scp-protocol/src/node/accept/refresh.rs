@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::context::genesis::{CommittedGenesis, OperatorSet, ReaderGenesis};
 use crate::context::host_assignment::HostAssignment;
-use crate::node::key_events::decode_key_event_frame;
+use crate::node::key_events::units_of;
 use crate::node::list::{MAX_NODE_LIST_RECORDS_PER_SOURCE, ReceivedNodeListRecord};
 
 /// The most refused records a refresh report keeps per source.
@@ -257,22 +257,6 @@ fn short_read<E>(
         exhaustion,
         failure,
     })
-}
-
-/// The event units every key-event frame `blobs` carries for `operator`, in
-/// served order. A blob that is no key-event frame of `operator` adds none.
-fn units_of(operator: &Identifier, blobs: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    blobs
-        .iter()
-        .filter_map(|blob| decode_key_event_frame(blob).ok())
-        .filter(|frame| frame.identifier() == *operator)
-        .flat_map(|frame| {
-            frame
-                .events()
-                .map(|event| event.unit().to_vec())
-                .collect::<Vec<_>>()
-        })
-        .collect()
 }
 
 /// The page a [`RefreshRun`] reads next: `query` on the node `url` names.

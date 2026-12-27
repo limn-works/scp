@@ -352,6 +352,26 @@ pub fn encode_key_event_frame(
     ))
 }
 
+/// The event units every key-event frame among `blobs` carries for
+/// `identifier`, in served order (`03-identity.md` §3.10.4 step 3(a)). A
+/// blob that fails [`decode_key_event_frame`], and a frame whose unsigned
+/// `identifier` field names another identifier, add none: the field binds
+/// the frame to its routing id (§9.10.12), and R2's recompute in
+/// [`scp_kel::validate_entry`] still runs on every unit returned.
+pub(crate) fn units_of(identifier: &Identifier, blobs: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    blobs
+        .iter()
+        .filter_map(|blob| decode_key_event_frame(blob).ok())
+        .filter(|frame| frame.identifier() == *identifier)
+        .flat_map(|frame| {
+            frame
+                .events()
+                .map(|event| event.unit().to_vec())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

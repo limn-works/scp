@@ -8,6 +8,8 @@
 //!   (§9.6.3).
 //! - [`accept`]: a party's acceptance of that record under §9.6.3's three
 //!   steps, over a port to the nodes it reads.
+//! - [`resolve`]: the settlement of one identity resolution over the
+//!   walks of every node it queries (`03-identity.md` §3.10.4).
 //! - [`address`]: the ADR-004 **Endpoint refusal** judgement of one
 //!   address, which every node dial and the `WebPush` endpoint check run
 //!   (§9.13).
@@ -22,6 +24,7 @@ pub mod frame;
 pub mod key_events;
 pub mod kind;
 pub mod list;
+pub mod resolve;
 pub mod service;
 
 pub use accept::{
@@ -44,6 +47,10 @@ pub use kind::{
 pub use list::{
     MAX_ADDRESS_BRANCHES_PER_OPERATOR, MAX_NODE_LIST_RECORDS_PER_SOURCE, NodeListConfig,
     NodeListError, NodeListField, NodeListRecord, ReceivedNodeListRecord,
+};
+pub use resolve::{
+    HeadProvenance, ResolutionOutcome, ResolutionQuery, ResolutionSources, ResolveCoreError,
+    Settled,
 };
 pub use service::{
     AdmittedServiceRecord, EncodedServiceRecord, IDENTITY_PRIVATE_STATE_TYPE, SCP_NODE_TYPE,
