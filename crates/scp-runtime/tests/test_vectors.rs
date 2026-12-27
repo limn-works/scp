@@ -998,13 +998,16 @@ fn trust_attestation_verify_round_trip_rule_b_ed25519() {
 // ---------------------------------------------------------------------------
 
 /// §25.23 Vector 37, asserted over the spec bytes with primitives: the four
-/// bound keys derive from their stated seeds, the preimage assembles from the
-/// stated fields, and the signature and `0xFF03` extension body match.
+/// bound keys derive from their stated seeds, the ten-field preimage
+/// (411 bytes) assembles from the stated fields, with the reference key's
+/// compressed point as `active_key` and `0x01` as `active_key_algorithm`,
+/// and the hash, the signature and the 445-byte `0xFF03` extension body
+/// match the spec.
 ///
-/// `scp-mls` asserts the same preimage, hash and body through the production
-/// `KeyPackageAttestation` (`keypackage_attestation.rs`,
-/// `spec_vector37_matches`); this test pins the key derivations from their
-/// seeds.
+/// `scp-mls` asserts the same preimage, hash and body through
+/// `LeafAttestation` (`leaf_attestation/tests.rs`,
+/// `vector37_ten_field_matches`); this test pins the key derivations from
+/// their seeds.
 #[test]
 fn vector37_keypackage_attestation() {
     let derived = |seed: u8| {
@@ -1042,34 +1045,38 @@ fn vector37_keypackage_attestation() {
     fields.extend_from_slice(&wrapping_key);
     fields.extend_from_slice(&7u32.to_be_bytes());
     fields.extend_from_slice(b"#active");
+    let active_key = reference_key().public_key().to_compressed();
+    assert_eq!(hex::encode(active_key), REFERENCE_KEYS[0].2);
+    fields.extend_from_slice(&active_key);
+    fields.push(0x01);
     fields.extend_from_slice(&1_700_000_000u64.to_be_bytes());
     fields.extend_from_slice(&1_700_086_400u64.to_be_bytes());
     let mut preimage = b"SCP-KEYPACKAGE-ATTESTATION-V1:".to_vec();
     preimage.extend_from_slice(&fields);
 
-    assert_eq!(preimage.len(), 377);
+    assert_eq!(preimage.len(), 411);
     assert_eq!(
         hex::encode(&preimage),
-        "5343502d4b45595041434b4147452d4154544553544154494f4e2d56313a000000387363703a676f6d6a786c786a74346b6573623566676862367470796b727668737864647577776c6f337577676d7668326a686f71766a79710423702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aead0992a08064d996d9268dc511c7430f3a4e614871d4a888b52a8dbecb56d6da604bb9fe4749210aad657fb3937fa97a0d79c976c442c54176ccce88477e1b32f304661cb77defd365843a4d43584afc760fed0d9a889d9cb3dd155986b446f4550041f75a6a31cc4516a2eb0b28511c45160b976b44e8c31ec377b0c2cb67b05f0ad3195794c4fc38b105bd5f5e1239a3c73feb58bd815cbfd2fe049c084f7f88a8a04ff08966117691da4f3f0a3bbc4a63cab7193008d316127821b1e09b9e2aef925eaa5de2932cc294a2cc58f36e31a9a245f67404ad14d142d0e423901aa44cac30000000723616374697665000000006553f1000000000065554280"
+        "5343502d4b45595041434b4147452d4154544553544154494f4e2d56313a000000387363703a676f6d6a786c786a74346b6573623566676862367470796b727668737864647577776c6f337577676d7668326a686f71766a79710423702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aead0992a08064d996d9268dc511c7430f3a4e614871d4a888b52a8dbecb56d6da604bb9fe4749210aad657fb3937fa97a0d79c976c442c54176ccce88477e1b32f304661cb77defd365843a4d43584afc760fed0d9a889d9cb3dd155986b446f4550041f75a6a31cc4516a2eb0b28511c45160b976b44e8c31ec377b0c2cb67b05f0ad3195794c4fc38b105bd5f5e1239a3c73feb58bd815cbfd2fe049c084f7f88a8a04ff08966117691da4f3f0a3bbc4a63cab7193008d316127821b1e09b9e2aef925eaa5de2932cc294a2cc58f36e31a9a245f67404ad14d142d0e423901aa44cac30000000723616374697665033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f302701000000006553f1000000000065554280"
     );
     let hash = sha256(&preimage);
     assert_eq!(
         hex::encode(hash),
-        "f3e2825b6d0534827fec7a6b196b729578ef47be0c0847f6e8879cf5242aa4ad"
+        "905f5919a0949568521c739c2c1eb0db86667fbcabf07b0e154fb60c7d6611fd"
     );
     assert_reference_signature(
         "vector 37",
         &hash,
-        "e84f59744b0fba5ebc162f26a59d027694c1fae7c73dcdeb8d776e357bbf12632abea2a97205d75ca50e3914eec8af68f7315e27dd6f9296136e75ecb044ff24",
+        "07b4dd953e21ef014867b39e032cb3b6580239475da6f98692a8cb2445c8b4ed79639b807851d279256498ea4653122d38c2c4caa3bd6553cc9c4ad7c9b48418",
     );
 
     let signature = sign_prehash_rfc6979(&reference_key(), &hash).unwrap();
     let mut body = fields;
     body.extend_from_slice(&signature);
-    assert_eq!(body.len(), 411);
+    assert_eq!(body.len(), 445);
     assert_eq!(
         hex::encode(body),
-        "000000387363703a676f6d6a786c786a74346b6573623566676862367470796b727668737864647577776c6f337577676d7668326a686f71766a79710423702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aead0992a08064d996d9268dc511c7430f3a4e614871d4a888b52a8dbecb56d6da604bb9fe4749210aad657fb3937fa97a0d79c976c442c54176ccce88477e1b32f304661cb77defd365843a4d43584afc760fed0d9a889d9cb3dd155986b446f4550041f75a6a31cc4516a2eb0b28511c45160b976b44e8c31ec377b0c2cb67b05f0ad3195794c4fc38b105bd5f5e1239a3c73feb58bd815cbfd2fe049c084f7f88a8a04ff08966117691da4f3f0a3bbc4a63cab7193008d316127821b1e09b9e2aef925eaa5de2932cc294a2cc58f36e31a9a245f67404ad14d142d0e423901aa44cac30000000723616374697665000000006553f1000000000065554280e84f59744b0fba5ebc162f26a59d027694c1fae7c73dcdeb8d776e357bbf12632abea2a97205d75ca50e3914eec8af68f7315e27dd6f9296136e75ecb044ff24"
+        "000000387363703a676f6d6a786c786a74346b6573623566676862367470796b727668737864647577776c6f337577676d7668326a686f71766a79710423702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aead0992a08064d996d9268dc511c7430f3a4e614871d4a888b52a8dbecb56d6da604bb9fe4749210aad657fb3937fa97a0d79c976c442c54176ccce88477e1b32f304661cb77defd365843a4d43584afc760fed0d9a889d9cb3dd155986b446f4550041f75a6a31cc4516a2eb0b28511c45160b976b44e8c31ec377b0c2cb67b05f0ad3195794c4fc38b105bd5f5e1239a3c73feb58bd815cbfd2fe049c084f7f88a8a04ff08966117691da4f3f0a3bbc4a63cab7193008d316127821b1e09b9e2aef925eaa5de2932cc294a2cc58f36e31a9a245f67404ad14d142d0e423901aa44cac30000000723616374697665033b1cac23f45cf1cdfdf0b32f8f777b99166c1b69649c2295b1517883d47f302701000000006553f100000000006555428007b4dd953e21ef014867b39e032cb3b6580239475da6f98692a8cb2445c8b4ed79639b807851d279256498ea4653122d38c2c4caa3bd6553cc9c4ad7c9b48418"
     );
 }
 

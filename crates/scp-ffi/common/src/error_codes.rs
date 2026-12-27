@@ -912,6 +912,22 @@ pub const CRYPTO_4066: &str = "SCP-CRYPTO-4066";
 ///
 /// Maps from `ContextError::InvalidKeyPackage`.
 pub const CRYPTO_4067: &str = "SCP-CRYPTO-4067";
+/// A leaf's `0xFF03` attestation body does not decode (spec 09 §9.5.2).
+///
+/// Maps from `MlsError::LeafAttestationDecode`.
+pub const CRYPTO_4068: &str = "SCP-CRYPTO-4068";
+/// The signer handed to an attested leaf mint does not hold a compressed
+/// P-256 key (spec 09 §9.5.2 fields 7 and 8); nothing was minted.
+///
+/// Maps from `MlsError::AttestationSignerNotP256`.
+pub const CRYPTO_4069: &str = "SCP-CRYPTO-4069";
+/// The signer handed to an attested leaf mint failed to sign the leaf's
+/// attestation for a reason other than a custody failure, which keeps its
+/// custody code; nothing was minted.
+///
+/// Maps from `MlsError::AttestationSign` with a `SignError` other than
+/// `SignError::Custody`.
+pub const CRYPTO_4070: &str = "SCP-CRYPTO-4070";
 
 // -------------------------------------------------------------------------
 // Transport (SCP-TRANS- 5000--5999)

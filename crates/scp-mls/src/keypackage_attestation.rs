@@ -27,15 +27,15 @@
 //!
 //! The **only** signable output is [`signing_hash`]: the 32-byte
 //! `SHA-256(signing_preimage())` prehash. The signer MUST compute the
-//! signature over that 32-byte hash — and over **nothing else**. §9.5.2 and
-//! Vector 37 specify a P-256 signature; this module still verifies an Ed25519
+//! signature over that 32-byte hash — and over **nothing else**. §9.5.2
+//! specifies a P-256 signature; this module still verifies an Ed25519
 //! signature from the attester's `#active` key until identity signing
 //! moves to P-256 (SCP-315), and treats the 64 signature bytes as
 //! opaque when it serializes them. It MUST NOT sign the raw `signing_preimage()` bytes, and it MUST NOT
 //! sign the [`to_extension_body`] output. `signing_preimage()` is
 //! module-private: it exists only to build the hash and to
-//! reproduce the §25.23 Vector 37 known-answer test. Signing the wrong bytes
-//! would silently diverge from Vector 37 and from every other binding.
+//! reproduce the frozen eight-field fixture below. Signing the wrong bytes
+//! would silently diverge from that fixture and from every other binding.
 //!
 //! [`signing_hash`]: KeyPackageAttestation::signing_hash
 //! [`to_extension_body`]: KeyPackageAttestation::to_extension_body
@@ -49,8 +49,11 @@
 //! The **signing hash** is `SHA-256(preimage)`; the signature covers that 32-byte
 //! hash. The **`0xFF03` extension body** is the same eight fields in the same
 //! order **without** the domain separator, followed by the raw 64-byte
-//! signature. A byte-exact known-answer vector is §25.23 Vector 37 (377-byte
-//! preimage, 411-byte body), pinned by `tests::spec_vector37_matches` below.
+//! signature. A byte-exact fixture of this eight-field form (377-byte
+//! preimage, 411-byte body) is pinned by `tests::eight_field_fixture_matches`
+//! below. Spec 25 §25.23 Vector 37 no longer prints these bytes: it is the
+//! ten-field form of `crate::leaf_attestation`, and SCP-406 deletes this
+//! module.
 //!
 //! See spec §9.5.2 (field table + wire format) and §9.7.1 (the full model).
 
@@ -230,11 +233,11 @@ impl KeyPackageAttestation {
     /// Returns the §9.5.1 canonical **signing preimage**: the domain separator
     /// followed by the eight fields (§9.5.2). This is the byte string whose
     /// SHA-256 is the [`signing_hash`](Self::signing_hash) that the signature
-    /// covers. For §25.23 Vector 37 this is exactly 377 bytes.
+    /// covers. For the eight-field fixture this is exactly 377 bytes.
     ///
     /// Module-private: the only external signable output is
     /// [`signing_hash`](Self::signing_hash). This method exists to build that
-    /// hash and to reproduce the §25.23 Vector 37 known-answer test.
+    /// hash and to reproduce the eight-field fixture.
     ///
     /// Infallible: the shared builder only errors on a >`u32::MAX` `VarBytes`
     /// field (`did`/`signing_key_id` are orders of magnitude smaller), so
@@ -247,7 +250,8 @@ impl KeyPackageAttestation {
 
     /// Returns the 32-byte signing hash `SHA-256(signing_preimage())` (§9.5.1).
     ///
-    /// The signature is computed over this hash. For §25.23 Vector 37 this is
+    /// The signature is computed over this hash. For the eight-field fixture
+    /// this is
     /// `f3e2825b6d0534827fec7a6b196b729578ef47be0c0847f6e8879cf5242aa4ad`.
     #[must_use]
     pub fn signing_hash(&self) -> [u8; 32] {
@@ -258,7 +262,7 @@ impl KeyPackageAttestation {
     /// eight fields in signing-preimage order (§9.5.2) — **without** the domain
     /// separator — followed by the raw 64-byte signature. A deterministic
     /// length-prefixed binary encoding (explicitly NOT MessagePack/JCS) so all
-    /// bindings produce byte-identical bytes. For §25.23 Vector 37 this is exactly
+    /// bindings produce byte-identical bytes. For the eight-field fixture this is exactly
     /// 411 bytes (347 field bytes + 64 signature bytes).
     ///
     /// This is NOT a signable input: the signature is computed over
@@ -776,7 +780,9 @@ pub(crate) fn leaf_public_key(bytes: &[u8]) -> Result<[u8; 65], MlsError> {
 ///
 /// `openmls` exposes no public byte accessor for an `EncryptionKey`, so this
 /// re-encodes it: its TLS encoding is the key as one variable-length vector.
-fn leaf_encryption_key(key: &openmls::treesync::EncryptionKey) -> Result<[u8; 65], MlsError> {
+pub(crate) fn leaf_encryption_key(
+    key: &openmls::treesync::EncryptionKey,
+) -> Result<[u8; 65], MlsError> {
     use tls_codec::{DeserializeBytes as _, Serialize as _};
     let encoded = key
         .tls_serialize_detached()
@@ -887,22 +893,24 @@ mod tests {
             .collect()
     }
 
-    /// The §25.23 Vector 37 preimage (377 bytes), spec line 1255.
-    const V37_PREIMAGE: &str = "5343502d4b45595041434b4147452d4154544553544154494f4e2d56313a000000387363703a676f6d6a786c786a74346b6573623566676862367470796b727668737864647577776c6f337577676d7668326a686f71766a79710423702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aead0992a08064d996d9268dc511c7430f3a4e614871d4a888b52a8dbecb56d6da604bb9fe4749210aad657fb3937fa97a0d79c976c442c54176ccce88477e1b32f304661cb77defd365843a4d43584afc760fed0d9a889d9cb3dd155986b446f4550041f75a6a31cc4516a2eb0b28511c45160b976b44e8c31ec377b0c2cb67b05f0ad3195794c4fc38b105bd5f5e1239a3c73feb58bd815cbfd2fe049c084f7f88a8a04ff08966117691da4f3f0a3bbc4a63cab7193008d316127821b1e09b9e2aef925eaa5de2932cc294a2cc58f36e31a9a245f67404ad14d142d0e423901aa44cac30000000723616374697665000000006553f1000000000065554280";
+    /// The eight-field fixture's preimage (377 bytes). Spec 25 printed these
+    /// bytes as Vector 37 before ADR-066 decision 40 added fields 7 and 8.
+    const EIGHT_FIELD_PREIMAGE: &str = "5343502d4b45595041434b4147452d4154544553544154494f4e2d56313a000000387363703a676f6d6a786c786a74346b6573623566676862367470796b727668737864647577776c6f337577676d7668326a686f71766a79710423702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aead0992a08064d996d9268dc511c7430f3a4e614871d4a888b52a8dbecb56d6da604bb9fe4749210aad657fb3937fa97a0d79c976c442c54176ccce88477e1b32f304661cb77defd365843a4d43584afc760fed0d9a889d9cb3dd155986b446f4550041f75a6a31cc4516a2eb0b28511c45160b976b44e8c31ec377b0c2cb67b05f0ad3195794c4fc38b105bd5f5e1239a3c73feb58bd815cbfd2fe049c084f7f88a8a04ff08966117691da4f3f0a3bbc4a63cab7193008d316127821b1e09b9e2aef925eaa5de2932cc294a2cc58f36e31a9a245f67404ad14d142d0e423901aa44cac30000000723616374697665000000006553f1000000000065554280";
 
-    /// The §25.23 Vector 37 `0xFF03` extension body (411 bytes), spec line 1265.
-    const V37_BODY: &str = "000000387363703a676f6d6a786c786a74346b6573623566676862367470796b727668737864647577776c6f337577676d7668326a686f71766a79710423702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aead0992a08064d996d9268dc511c7430f3a4e614871d4a888b52a8dbecb56d6da604bb9fe4749210aad657fb3937fa97a0d79c976c442c54176ccce88477e1b32f304661cb77defd365843a4d43584afc760fed0d9a889d9cb3dd155986b446f4550041f75a6a31cc4516a2eb0b28511c45160b976b44e8c31ec377b0c2cb67b05f0ad3195794c4fc38b105bd5f5e1239a3c73feb58bd815cbfd2fe049c084f7f88a8a04ff08966117691da4f3f0a3bbc4a63cab7193008d316127821b1e09b9e2aef925eaa5de2932cc294a2cc58f36e31a9a245f67404ad14d142d0e423901aa44cac30000000723616374697665000000006553f1000000000065554280e84f59744b0fba5ebc162f26a59d027694c1fae7c73dcdeb8d776e357bbf12632abea2a97205d75ca50e3914eec8af68f7315e27dd6f9296136e75ecb044ff24";
+    /// The eight-field fixture's `0xFF03` extension body (411 bytes).
+    const EIGHT_FIELD_BODY: &str = "000000387363703a676f6d6a786c786a74346b6573623566676862367470796b727668737864647577776c6f337577676d7668326a686f71766a79710423702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aead0992a08064d996d9268dc511c7430f3a4e614871d4a888b52a8dbecb56d6da604bb9fe4749210aad657fb3937fa97a0d79c976c442c54176ccce88477e1b32f304661cb77defd365843a4d43584afc760fed0d9a889d9cb3dd155986b446f4550041f75a6a31cc4516a2eb0b28511c45160b976b44e8c31ec377b0c2cb67b05f0ad3195794c4fc38b105bd5f5e1239a3c73feb58bd815cbfd2fe049c084f7f88a8a04ff08966117691da4f3f0a3bbc4a63cab7193008d316127821b1e09b9e2aef925eaa5de2932cc294a2cc58f36e31a9a245f67404ad14d142d0e423901aa44cac30000000723616374697665000000006553f1000000000065554280e84f59744b0fba5ebc162f26a59d027694c1fae7c73dcdeb8d776e357bbf12632abea2a97205d75ca50e3914eec8af68f7315e27dd6f9296136e75ecb044ff24";
 
-    /// The §25.23 Vector 37 DID: 56 bytes.
-    const V37_DID: &str = "scp:gomjxlxjt4kesb5fghb6tpykrvhsxdduwwlo3uwgmvh2jhoqvjyq";
+    /// The eight-field fixture's identifier text: 56 bytes.
+    const EIGHT_FIELD_DID: &str = "scp:gomjxlxjt4kesb5fghb6tpykrvhsxdduwwlo3uwgmvh2jhoqvjyq";
 
-    /// Builds the §25.23 Vector 37 attestation from the spec's input values
-    /// (spec lines 1229-1239). The four keys are the spec's 65-byte points; the
-    /// signature is the spec's 64-byte P-256 `r || s`, carried as opaque bytes.
-    fn v37_attestation() -> KeyPackageAttestation {
+    /// Builds the eight-field fixture's attestation from Vector 37's input
+    /// values, which the ten-field form keeps: the four keys are its 65-byte
+    /// points. The signature is the fixture's 64-byte P-256 `r || s`, carried
+    /// as opaque bytes.
+    fn eight_field_attestation() -> KeyPackageAttestation {
         let key = |s: &str| -> [u8; LEAF_PUBLIC_KEY_SIZE] { hex(s).try_into().expect("65 bytes") };
         KeyPackageAttestation {
-            did: V37_DID.to_owned(),
+            did: EIGHT_FIELD_DID.to_owned(),
             leaf_signature_key: key(
                 "0423702a648232f2d00713de9289753c2fbd4c4efa7e1e33905e3723a412b20aead0992a08064d996d9268dc511c7430f3a4e614871d4a888b52a8dbecb56d6da6",
             ),
@@ -926,18 +934,18 @@ mod tests {
         }
     }
 
-    /// §25.23 Vector 37 (spec lines 1220-1265). The preimage is the 377-byte
-    /// hex, the hash is the spec's SHA-256, the body is the 411-byte hex, and
-    /// parsing the spec body returns the same struct. The spec's P-256 signature
-    /// verifies over the hash under the §25.2 reference key, which proves the
-    /// hash this module computes is the one the spec signed. Production
+    /// The frozen eight-field fixture, which spec 25 no longer prints: the
+    /// preimage is the 377-byte hex, the hash is its SHA-256, the body is the
+    /// 411-byte hex, and parsing the body returns the same struct. The
+    /// fixture's P-256 signature verifies over the hash under the §25.2
+    /// reference key. Production
     /// attestation signing stays Ed25519 until SCP-315 moves it to P-256.
     #[test]
-    fn spec_vector37_matches() {
-        let att = v37_attestation();
+    fn eight_field_fixture_matches() {
+        let att = eight_field_attestation();
         let preimage = att.signing_preimage();
         assert_eq!(preimage.len(), 377);
-        assert_eq!(preimage, hex(V37_PREIMAGE));
+        assert_eq!(preimage, hex(EIGHT_FIELD_PREIMAGE));
 
         let hash = att.signing_hash();
         let expected_hash: [u8; 32] =
@@ -948,9 +956,9 @@ mod tests {
 
         let body = att.to_extension_body();
         assert_eq!(body.len(), 411);
-        assert_eq!(body, hex(V37_BODY));
+        assert_eq!(body, hex(EIGHT_FIELD_BODY));
         assert_eq!(
-            KeyPackageAttestation::from_extension_body(&hex(V37_BODY)).unwrap(),
+            KeyPackageAttestation::from_extension_body(&hex(EIGHT_FIELD_BODY)).unwrap(),
             att
         );
 
@@ -964,7 +972,7 @@ mod tests {
     /// A 65-byte-key attestation round-trips through the extension body.
     #[test]
     fn attestation_extension_body_roundtrips() {
-        let att = v37_attestation();
+        let att = eight_field_attestation();
         let parsed = KeyPackageAttestation::from_extension_body(&att.to_extension_body()).unwrap();
         assert_eq!(parsed, att);
     }
@@ -984,9 +992,9 @@ mod tests {
     #[test]
     fn from_extension_body_rejects_invalid_point_at_each_key_position() {
         const P: &str = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff";
-        let valid = v37_attestation().to_extension_body();
+        let valid = eight_field_attestation().to_extension_body();
         // did occupies 4 + 56 bytes; the four keys follow back to back.
-        let key_offset = |i: usize| 4 + V37_DID.len() + i * LEAF_PUBLIC_KEY_SIZE;
+        let key_offset = |i: usize| 4 + EIGHT_FIELD_DID.len() + i * LEAF_PUBLIC_KEY_SIZE;
         let mut off_curve = [0u8; LEAF_PUBLIC_KEY_SIZE];
         off_curve[0] = 0x04;
         off_curve[LEAF_PUBLIC_KEY_SIZE - 1] = 1;
@@ -1031,7 +1039,7 @@ mod tests {
     /// separator, plus the 64-byte signature (§9.5.2 wire-format invariant).
     #[test]
     fn extension_body_is_preimage_minus_domain_plus_signature() {
-        let att = v37_attestation();
+        let att = eight_field_attestation();
         let preimage = att.signing_preimage();
         let body = att.to_extension_body();
         // Body's field portion == preimage without the domain prefix.
@@ -1048,7 +1056,7 @@ mod tests {
     /// signed by `#active` only (§9.7.1 check 1).
     #[test]
     fn from_extension_body_rejects_an_agent_signing_key_id() {
-        let mut att = v37_attestation();
+        let mut att = eight_field_attestation();
         att.signing_key_id = SigningKeyId::Agent;
         let body = att.to_extension_body();
         let err = KeyPackageAttestation::from_extension_body(&body).unwrap_err();
@@ -1062,7 +1070,7 @@ mod tests {
 
     #[test]
     fn from_extension_body_rejects_truncated() {
-        let body = v37_attestation().to_extension_body();
+        let body = eight_field_attestation().to_extension_body();
         // Drop the final signature byte.
         let truncated = &body[..body.len() - 1];
         assert!(KeyPackageAttestation::from_extension_body(truncated).is_err());
@@ -1075,14 +1083,14 @@ mod tests {
 
     #[test]
     fn from_extension_body_rejects_trailing_byte() {
-        let mut body = v37_attestation().to_extension_body();
+        let mut body = eight_field_attestation().to_extension_body();
         body.push(0x00); // one extra trailing byte after the signature
         assert!(KeyPackageAttestation::from_extension_body(&body).is_err());
     }
 
     #[test]
     fn from_extension_body_rejects_oversized_length_prefix() {
-        let mut body = v37_attestation().to_extension_body();
+        let mut body = eight_field_attestation().to_extension_body();
         // The first 4 bytes are the `did` length prefix. Set it to a value that
         // overruns the remaining bytes.
         body[0] = 0xFF;
@@ -1106,7 +1114,7 @@ mod tests {
         body.extend_from_slice(&did_len_prefix);
         body.extend_from_slice(did);
         // Four valid points, so the parse reaches the field under test.
-        let key = v37_attestation().leaf_signature_key;
+        let key = eight_field_attestation().leaf_signature_key;
         for _ in 0..4 {
             body.extend_from_slice(&key);
         }
@@ -1139,7 +1147,7 @@ mod tests {
         // signing_key_id bytes 0xFF 0xFE are not valid UTF-8 (rejected at the
         // UTF-8 check, before the "#active" fragment check).
         let bad_skid: &[u8] = &[0xFF, 0xFE];
-        let did = V37_DID.as_bytes();
+        let did = EIGHT_FIELD_DID.as_bytes();
         let body = build_body(
             u32::try_from(did.len()).unwrap().to_be_bytes(),
             did,
@@ -1156,7 +1164,7 @@ mod tests {
     fn from_extension_body_rejects_oversized_signing_key_id_length_prefix() {
         // Oversized length prefix on the signing_key_id field specifically
         // (the `did` field parses cleanly first, isolating the skid overrun).
-        let did = V37_DID.as_bytes();
+        let did = EIGHT_FIELD_DID.as_bytes();
         let body = build_body(
             u32::try_from(did.len()).unwrap().to_be_bytes(),
             did,
@@ -1173,11 +1181,11 @@ mod tests {
     fn from_extension_body_rejects_unknown_signing_key_id() {
         // Hand-build a body with a bogus signing_key_id fragment ("#0").
         let mut body = Vec::new();
-        let did = V37_DID.as_bytes();
+        let did = EIGHT_FIELD_DID.as_bytes();
         body.extend_from_slice(&u32::try_from(did.len()).unwrap().to_be_bytes());
         body.extend_from_slice(did);
         // Four valid points, so the parse reaches the field under test.
-        let key = v37_attestation().leaf_signature_key;
+        let key = eight_field_attestation().leaf_signature_key;
         for _ in 0..4 {
             body.extend_from_slice(&key);
         }
@@ -1194,7 +1202,7 @@ mod tests {
 
     #[test]
     fn make_and_extract_attestation_roundtrip() {
-        let att = v37_attestation();
+        let att = eight_field_attestation();
         let ext = att.make_attestation_extension();
         assert_eq!(
             ext.extension_type(),

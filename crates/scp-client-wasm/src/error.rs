@@ -76,6 +76,15 @@ pub const fn error_code(err: &ClientError) -> &'static str {
         ClientError::Mls(
             MlsError::ConvergentTimestampMissing | MlsError::ConvergentTimestampMalformed(_),
         ) => "SCP-CRYPTO-4040",
+        // A leaf's `0xFF03` attestation body does not decode (spec 09
+        // §9.5.2). The native bridges report the same condition under the
+        // same code.
+        ClientError::Mls(MlsError::LeafAttestationDecode(_)) => "SCP-CRYPTO-4068",
+        // The signer handed to an attested leaf mint holds no P-256 key, or
+        // failed to sign. The browser has no custody-failure code family, so
+        // every sign failure, a custody refusal included, is 4070.
+        ClientError::Mls(MlsError::AttestationSignerNotP256) => "SCP-CRYPTO-4069",
+        ClientError::Mls(MlsError::AttestationSign(_)) => "SCP-CRYPTO-4070",
         // Generic MLS group operation catch-all (create/add/join/encrypt/decrypt/
         // commit). A browser-owned crypto code, distinct from the native registry's
         // CRYPTO-4010 ("MLS group create error"), whose narrower meaning this
@@ -204,6 +213,9 @@ mod tests {
             ClientError::Mls(
                 MlsError::ConvergentTimestampMissing | MlsError::ConvergentTimestampMalformed(_),
             ) => "SCP-CRYPTO-4040",
+            ClientError::Mls(MlsError::LeafAttestationDecode(_)) => "SCP-CRYPTO-4068",
+            ClientError::Mls(MlsError::AttestationSignerNotP256) => "SCP-CRYPTO-4069",
+            ClientError::Mls(MlsError::AttestationSign(_)) => "SCP-CRYPTO-4070",
             ClientError::Mls(_) => "SCP-CRYPTO-4041",
             ClientError::SenderKey(_) => "SCP-CRYPTO-4020",
             ClientError::EventLog(_) => "SCP-CRYPTO-4030",
@@ -256,6 +268,13 @@ mod tests {
             ClientError::Mls(MlsError::ConvergentTimestampMissing),
             ClientError::Mls(MlsError::ConvergentTimestampMalformed("bad len".to_owned())),
             ClientError::Mls(MlsError::GroupDestroyed),
+            ClientError::Mls(MlsError::LeafAttestationDecode(
+                scp_mls::LeafAttestationDecodeError::RoleUnknown,
+            )),
+            ClientError::Mls(MlsError::AttestationSignerNotP256),
+            ClientError::Mls(MlsError::AttestationSign(scp_crypto::SignError::Backend(
+                "enclave".to_owned(),
+            ))),
             ClientError::SenderKey(
                 scp_protocol::crypto::sender_keys::SenderKeyError::EpochOverflow,
             ),
@@ -359,6 +378,48 @@ mod tests {
             error_code(&ClientError::Mls(MlsError::GroupDestroyed)),
             "SCP-CRYPTO-4041"
         );
+    }
+
+    /// A leaf attestation body that does not decode reports
+    /// `SCP-CRYPTO-4068` (spec 09 §9.5.2), the code the native bridges
+    /// report, and does not fall through to the generic `SCP-CRYPTO-4041`.
+    #[test]
+    fn leaf_attestation_decode_maps_to_crypto_4068() {
+        assert_eq!(
+            error_code(&ClientError::Mls(MlsError::LeafAttestationDecode(
+                scp_mls::LeafAttestationDecodeError::RoleUnknown
+            ))),
+            "SCP-CRYPTO-4068"
+        );
+        assert_eq!(
+            error_code(&ClientError::Mls(MlsError::GroupNotActive)),
+            "SCP-CRYPTO-4041"
+        );
+    }
+
+    /// The attested-mint errors: a signer without a P-256 key is
+    /// `SCP-CRYPTO-4069`, and every sign failure, a custody refusal
+    /// included, is `SCP-CRYPTO-4070`.
+    #[test]
+    fn attested_mint_errors_map_to_their_codes() {
+        use scp_crypto::{CustodyFailure, CustodyFailureKind, SignError};
+        assert_eq!(
+            error_code(&ClientError::Mls(MlsError::AttestationSignerNotP256)),
+            "SCP-CRYPTO-4069"
+        );
+        for failure in [
+            SignError::Backend("enclave".to_owned()),
+            SignError::KeyUnavailable("gone".to_owned()),
+            SignError::Custody(CustodyFailure {
+                kind: CustodyFailureKind::KeyNotFound,
+                detail: "destroyed".to_owned(),
+            }),
+        ] {
+            assert_eq!(
+                error_code(&ClientError::Mls(MlsError::AttestationSign(failure))),
+                "SCP-CRYPTO-4070"
+            );
+        }
     }
 
     #[test]

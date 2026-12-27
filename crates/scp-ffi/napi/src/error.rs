@@ -421,11 +421,22 @@ impl From<scp_core::context::outlets::schema::SchemaValidationError> for ScpNapi
 
 impl From<scp_core::crypto::mls::error::MlsError> for ScpNapiError {
     fn from(e: scp_core::crypto::mls::error::MlsError) -> Self {
+        use scp_core::crypto::mls::error::MlsError as E;
+        let code = match &e {
+            E::LeafAttestationDecode(_) => codes::CRYPTO_4068,
+            E::AttestationSignerNotP256 => codes::CRYPTO_4069,
+            // A custody refusal keeps the custody failure's own code.
+            E::AttestationSign(scp_crypto::SignError::Custody(failure)) => {
+                return Self::custody_failure(format!("attested leaf mint failed: {e}"), failure);
+            }
+            E::AttestationSign(_) => codes::CRYPTO_4070,
+            _ => codes::CRYPTO_4001,
+        };
         Self::Crypto {
             message: format!(
                 "MLS operation failed: {e} — check group state and member key packages"
             ),
-            code: codes::CRYPTO_4001.to_owned(),
+            code: code.to_owned(),
         }
     }
 }
@@ -1219,5 +1230,68 @@ mod tests {
             message.contains("protocol.context-closed-mid-stream"),
             "{message}"
         );
+    }
+
+    /// A leaf attestation body that does not decode reports
+    /// `SCP-CRYPTO-4068` (spec 09 §9.5.2), and every other MLS error keeps
+    /// `SCP-CRYPTO-4001`.
+    #[test]
+    fn leaf_attestation_decode_maps_to_crypto_4068() {
+        use scp_core::crypto::mls::error::MlsError;
+        use scp_core::crypto::mls::leaf_attestation::LeafAttestationDecodeError;
+        let crypto_code = |e: ScpNapiError| match e {
+            ScpNapiError::Crypto { code, .. } => code,
+            other => panic!("expected ScpNapiError::Crypto, got {other:?}"),
+        };
+        assert_eq!(
+            crypto_code(
+                MlsError::LeafAttestationDecode(LeafAttestationDecodeError::RoleUnknown).into()
+            ),
+            "SCP-CRYPTO-4068"
+        );
+        assert_eq!(
+            crypto_code(MlsError::GroupNotActive.into()),
+            "SCP-CRYPTO-4001"
+        );
+    }
+
+    /// The attested-mint errors (spec 09 §9.7.1): a signer without a P-256
+    /// key reports `SCP-CRYPTO-4069`, a custody refusal to sign reports the
+    /// custody failure's own code and class, and any other sign failure
+    /// reports `SCP-CRYPTO-4070`.
+    #[test]
+    fn attested_mint_errors_map_to_their_codes() {
+        use scp_core::crypto::mls::error::MlsError;
+        use scp_crypto::{CustodyFailure, CustodyFailureKind, SignError};
+        let failure = CustodyFailure {
+            kind: CustodyFailureKind::KeyNotFound,
+            detail: "destroyed".to_owned(),
+        };
+        let crypto_code = |e: ScpNapiError| match e {
+            ScpNapiError::Crypto { code, .. } => code,
+            other => panic!("expected ScpNapiError::Crypto, got {other:?}"),
+        };
+        assert_eq!(
+            crypto_code(MlsError::AttestationSignerNotP256.into()),
+            "SCP-CRYPTO-4069"
+        );
+        assert_eq!(
+            crypto_code(MlsError::AttestationSign(SignError::Backend("enclave".to_owned())).into()),
+            "SCP-CRYPTO-4070"
+        );
+        assert_eq!(
+            crypto_code(
+                MlsError::AttestationSign(SignError::KeyUnavailable("gone".to_owned())).into()
+            ),
+            "SCP-CRYPTO-4070"
+        );
+        let refused = MlsError::AttestationSign(SignError::Custody(failure.clone()));
+        let expected = ScpNapiError::custody_failure(
+            format!("attested leaf mint failed: {refused}"),
+            &failure,
+        );
+        let custody: ScpNapiError = refused.into();
+        assert_eq!(format!("{custody:?}"), format!("{expected:?}"));
+        assert!(!format!("{custody:?}").contains("SCP-CRYPTO-4070"));
     }
 }

@@ -173,6 +173,91 @@ impl ScpCredential {
     }
 }
 
+/// The credential of a leaf SCP-405's mint functions build: the identity
+/// the leaf belongs to and the role that attests it (`09-security-model.md`
+/// §9.7.1 checks 9 and 10).
+///
+/// It encodes in the `MessagePack` shape of [`ScpCredential`], the
+/// three-element array `[did, ucan_token, signing_key_id]`, with the
+/// identifier's `scp:` text form as `did`, no UCAN token, and `#active` or
+/// `#host` as `signing_key_id`. It sits beside [`ScpCredential`], which main's
+/// runtime still builds and SCP-406 deletes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeafCredential {
+    /// The identity the leaf belongs to (check 9).
+    pub identifier: scp_did::Identifier,
+    /// The role that attests the leaf: `#active` on a member's leaf,
+    /// `#host` on a context leaf (check 10).
+    pub role: scp_protocol::context::key_positions::LeafRole,
+}
+
+/// The wire form [`LeafCredential`] shares with [`ScpCredential`].
+#[derive(Serialize, Deserialize)]
+struct LeafCredentialWire {
+    did: String,
+    ucan_token: Option<String>,
+    signing_key_id: String,
+}
+
+impl LeafCredential {
+    /// Serializes the credential to the `MessagePack` bytes a leaf's
+    /// `BasicCredential` identity carries.
+    ///
+    /// # Errors
+    ///
+    /// [`MlsError::CredentialSerializationFailed`] when `MessagePack`
+    /// serialization fails.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, MlsError> {
+        let role = core::str::from_utf8(crate::leaf_attestation::role_text(self.role))
+            .map_err(|e| MlsError::CredentialSerializationFailed(e.to_string()))?;
+        rmp_serde::to_vec(&LeafCredentialWire {
+            did: self.identifier.to_string(),
+            ucan_token: None,
+            signing_key_id: role.to_owned(),
+        })
+        .map_err(|e| MlsError::CredentialSerializationFailed(e.to_string()))
+    }
+
+    /// Decodes a leaf credential from `MessagePack` bytes.
+    ///
+    /// # Errors
+    ///
+    /// - [`MlsError::CredentialSerializationFailed`] when the bytes are not
+    ///   the three-element credential array.
+    /// - [`MlsError::InvalidCredential`] when `did` is not the canonical
+    ///   text form of an identifier, a UCAN token is present,
+    ///   `signing_key_id` is neither `#active` nor `#host`, or the bytes are
+    ///   not exactly the bytes [`to_bytes`](Self::to_bytes) writes for the
+    ///   decoded credential (a trailing byte, the map form, a `bin` string,
+    ///   a non-minimal length header), so one credential has one encoding.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlsError> {
+        let wire: LeafCredentialWire = rmp_serde::from_slice(bytes)
+            .map_err(|e| MlsError::CredentialSerializationFailed(e.to_string()))?;
+        if wire.ucan_token.is_some() {
+            return Err(MlsError::InvalidCredential(
+                "a leaf credential carries no UCAN token".to_owned(),
+            ));
+        }
+        let identifier = wire
+            .did
+            .parse::<scp_did::Identifier>()
+            .map_err(|e| MlsError::InvalidCredential(format!("leaf credential identifier: {e}")))?;
+        let role = crate::leaf_attestation::role_from_text(wire.signing_key_id.as_bytes())
+            .ok_or_else(|| {
+                MlsError::InvalidCredential(
+                    "leaf credential signing_key_id is neither #active nor #host".to_owned(),
+                )
+            })?;
+        let credential = Self { identifier, role };
+        if credential.to_bytes()? != bytes {
+            return Err(MlsError::InvalidCredential(
+                "leaf credential bytes are not its canonical encoding".to_owned(),
+            ));
+        }
+        Ok(credential)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,5 +530,151 @@ mod tests {
         let resolved = cred.resolve_signing_key(&doc).unwrap();
         assert_eq!(resolved, active_key);
         assert_ne!(resolved, agent_key);
+    }
+
+    // -----------------------------------------------------------------------
+    // LeafCredential
+    // -----------------------------------------------------------------------
+
+    use scp_protocol::context::key_positions::LeafRole;
+
+    const LEAF_IDENTIFIER: &str = "scp:gomjxlxjt4kesb5fghb6tpykrvhsxdduwwlo3uwgmvh2jhoqvjyq";
+
+    /// A leaf credential of each role decodes to itself, and an `#active`
+    /// one encodes to the bytes of an `ScpCredential` naming the same text
+    /// and `#active`.
+    #[test]
+    fn leaf_credential_round_trips_in_the_scp_credential_shape() -> Result<(), MlsError> {
+        let identifier = LEAF_IDENTIFIER
+            .parse::<scp_did::Identifier>()
+            .map_err(|e| MlsError::InvalidCredential(e.to_string()))?;
+        for role in [LeafRole::Active, LeafRole::Host] {
+            let credential = LeafCredential { identifier, role };
+            assert_eq!(
+                LeafCredential::from_bytes(&credential.to_bytes()?)?,
+                credential
+            );
+        }
+        let active = LeafCredential {
+            identifier,
+            role: LeafRole::Active,
+        };
+        let same_shape = ScpCredential {
+            did: LEAF_IDENTIFIER.to_owned(),
+            ucan_token: None,
+            signing_key_id: SigningKeyId::Active,
+        };
+        assert_eq!(active.to_bytes()?, same_shape.to_bytes()?);
+        Ok(())
+    }
+
+    /// A credential naming a DID, carrying a UCAN token, or naming `#agent`
+    /// is not a leaf credential.
+    #[test]
+    fn leaf_credential_refuses_a_did_a_token_and_another_role() -> Result<(), MlsError> {
+        for (did, token, role) in [
+            (
+                "did:dht:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+                None,
+                "#active",
+            ),
+            (LEAF_IDENTIFIER, Some("ucan".to_owned()), "#active"),
+            (LEAF_IDENTIFIER, None, "#agent"),
+            (LEAF_IDENTIFIER, None, "#Host"),
+        ] {
+            let bytes = rmp_serde::to_vec(&LeafCredentialWire {
+                did: did.to_owned(),
+                ucan_token: token,
+                signing_key_id: role.to_owned(),
+            })
+            .map_err(|e| MlsError::CredentialSerializationFailed(e.to_string()))?;
+            assert!(
+                matches!(
+                    LeafCredential::from_bytes(&bytes),
+                    Err(MlsError::InvalidCredential(_))
+                ),
+                "{did} {role}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A credential that decodes but is not the encoding `to_bytes` writes
+    /// is refused: one trailing byte, the map form, `did` as a `bin`
+    /// string, and `did` and `signing_key_id` under non-minimal length
+    /// headers. Each decodes to the canonical credential without the
+    /// re-encoding comparison.
+    #[test]
+    fn leaf_credential_refuses_every_non_canonical_encoding() -> Result<(), MlsError> {
+        let ser =
+            |e: rmp_serde::encode::Error| MlsError::CredentialSerializationFailed(e.to_string());
+        let identifier = LEAF_IDENTIFIER
+            .parse::<scp_did::Identifier>()
+            .map_err(|e| MlsError::InvalidCredential(e.to_string()))?;
+        let credential = LeafCredential {
+            identifier,
+            role: LeafRole::Active,
+        };
+        let canonical = credential.to_bytes()?;
+        let did = LEAF_IDENTIFIER.as_bytes();
+        let did_len =
+            u8::try_from(did.len()).map_err(|e| MlsError::InvalidCredential(e.to_string()))?;
+
+        let mut trailing = canonical.clone();
+        trailing.push(0xC0);
+
+        let map = rmp_serde::encode::to_vec_named(&LeafCredentialWire {
+            did: LEAF_IDENTIFIER.to_owned(),
+            ucan_token: None,
+            signing_key_id: "#active".to_owned(),
+        })
+        .map_err(ser)?;
+
+        // `[bin8 did, nil, fixstr "#active"]`.
+        let mut bin_did = vec![0x93, 0xC4, did_len];
+        bin_did.extend_from_slice(did);
+        bin_did.push(0xC0);
+        bin_did.push(0xA7);
+        bin_did.extend_from_slice(b"#active");
+
+        // `[str16 did, nil, fixstr "#active"]`: `did` fits `str8`.
+        let mut long_did_header = vec![0x93, 0xDA, 0x00, did_len];
+        long_did_header.extend_from_slice(did);
+        long_did_header.push(0xC0);
+        long_did_header.push(0xA7);
+        long_did_header.extend_from_slice(b"#active");
+
+        // `[str8 did, nil, str8 "#active"]`: the role fits a `fixstr`.
+        let mut long_role_header = vec![0x93, 0xD9, did_len];
+        long_role_header.extend_from_slice(did);
+        long_role_header.push(0xC0);
+        long_role_header.extend_from_slice(&[0xD9, 0x07]);
+        long_role_header.extend_from_slice(b"#active");
+
+        let mut canonical_by_hand = vec![0x93, 0xD9, did_len];
+        canonical_by_hand.extend_from_slice(did);
+        canonical_by_hand.push(0xC0);
+        canonical_by_hand.push(0xA7);
+        canonical_by_hand.extend_from_slice(b"#active");
+        assert_eq!(canonical_by_hand, canonical);
+        assert_eq!(LeafCredential::from_bytes(&canonical)?, credential);
+
+        let mut accepted = Vec::new();
+        for (name, bytes) in [
+            ("one trailing byte", trailing),
+            ("map form", map),
+            ("bin did", bin_did),
+            ("str16 did", long_did_header),
+            ("str8 role", long_role_header),
+        ] {
+            if !matches!(
+                LeafCredential::from_bytes(&bytes),
+                Err(MlsError::InvalidCredential(_))
+            ) {
+                accepted.push(name);
+            }
+        }
+        assert!(accepted.is_empty(), "not refused: {accepted:?}");
+        Ok(())
     }
 }
