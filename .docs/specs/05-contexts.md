@@ -896,7 +896,7 @@ MetadataRecord {
 }
 
 Signature formula:
-P256_ECDSA_sign(active_signing_key, SHA-256(
+composite_sign(active_signing_key, SHA-256(
     context_id || sequence || signer_did || timestamp || serialize(structural) || serialize(operational)
 ))
 ```
@@ -2301,7 +2301,7 @@ Where `context_id` and `author_did` are UTF-8 bytes (4-byte BE length prefix + b
 
 **Signature formula:**
 ```
-P256_ECDSA_sign(active_signing_key, SHA-256(
+composite_sign(active_signing_key, SHA-256(
     "SCP-BROADCAST-ENVELOPE-V1:" || version || len(context_id) || context_id || len(author_did) || author_did || len(signing_key_id) || signing_key_id || sequence || key_epoch || timestamp || nonce || content_hash || provenance_hash
 ))
 ```

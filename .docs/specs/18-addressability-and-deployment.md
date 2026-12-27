@@ -56,6 +56,7 @@ When a peer resolves an identity, the `SCPNode` entries and the fallback set tog
 | `ParticipationStatements` | Where a verifier fetches the identity's participation statements | Participation Admission | §7.3.2.1 |
 | `AttestationRevocations` | Where a verifier checks attestation revocation status | Attestation Verification | §7.4.4 |
 | `ScpIdentityLinkAttestation` | Identity-link attestation entries for platform verification | Attestation Verification | §3.5.3 |
+| `ScpSeedEnvelopes` | The identity's encrypted seed envelopes, in one entry | The owner's own SDK, on a new device | `09-security-model.md` §9.7.4.1; `03-identity.md` §3.10.13 |
 | `ScpDeviceAttestation` | One App Attest or Play Integrity token bound to the identifier and one context's challenge | Sybil-resistance evaluation | `09-security-model.md` §9.3.1 |
 | `PlayIntegrityVerifier` | A Play Integrity verifier's package name, Google Cloud project number, and HTTPS verdict URL, space-separated | Owner's SDK, before it requests a Play Integrity token | `09-security-model.md` §9.3.1 |
 
