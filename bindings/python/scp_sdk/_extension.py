@@ -203,7 +203,12 @@ class _NativeExports:
                 "it with `maturin develop --release` from bindings/python.",
                 code=EXTENSION_LOAD_FAILED_CODE,
             ) from exc
-        return _translating(value, self._module.ScpError)
+        root = getattr(self._module, "ScpError", None)
+        # A module with no root exception class raises no native SDK error,
+        # so there is nothing to translate and its exports come back as they are.
+        if not (isinstance(root, type) and issubclass(root, Exception)):
+            return value
+        return _translating(value, root)
 
 
 def mapped_native(target: Any) -> MappedNative:

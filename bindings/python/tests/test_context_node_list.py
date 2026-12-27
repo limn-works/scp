@@ -88,9 +88,10 @@ def test_a_node_list_of_another_type_is_refused_before_the_bridge() -> None:
     native.context_create.assert_not_called()
 
 
-def test_the_documented_example_list_passes_every_rule() -> None:
-    """The example in the ``ContextNodeList`` docstring evaluates to a list
-    whose wire form the template check takes as a well-formed member."""
+def test_the_documented_example_is_the_list_a_create_commits() -> None:
+    """The example in the ``ContextNodeList`` docstring evaluates to the list
+    ``test_a_supplied_node_list_is_committed_and_read_back`` founds a context
+    with, so the documented example passes every rule."""
     doc = ContextNodeList.__doc__ or ""
     example = doc.split("Example of a list that passes::", 1)[1].split("Attributes:", 1)[0]
     built = eval(example.strip(), {"ContextNodeList": ContextNodeList})
