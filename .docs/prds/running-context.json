@@ -517,22 +517,60 @@
       "gate": "gate-rctx-7",
       "priority": "P0",
       "severity": "critical",
-      "status": "pending",
+      "status": "in-progress",
       "files": [
-        "crates/scp-protocol/src/context/governance/action.rs",
-        "crates/scp-protocol/src/context/governance/proposal.rs",
+        "crates/scp-protocol/src/context/mod.rs",
+        "crates/scp-protocol/src/context/nesting.rs",
+        "crates/scp-protocol/src/context/roles.rs",
+        "crates/scp-protocol/src/context/genesis/record.rs",
+        "crates/scp-protocol/src/context/governance/mod.rs",
+        "crates/scp-protocol/src/context/governance/wire.rs",
+        "crates/scp-protocol/src/context/governance/child_params.rs",
+        "crates/scp-protocol/src/context/governance/tests/child_params.rs",
+        "crates/scp-protocol/src/context/governance/tests/wire.rs",
+        "crates/scp-protocol/src/context/governance/every_member.rs",
+        "crates/scp-protocol/src/context/governance/majority.rs",
+        "crates/scp-protocol/src/context/governance/multisig.rs",
+        "crates/scp-protocol/src/context/governance/unanimity.rs",
+        "crates/scp-protocol/src/context/governance/mls_integration.rs",
+        "crates/scp-protocol/src/context/governance/state.rs",
+        "crates/scp-runtime-core/src/context/actor/commands.rs",
+        "crates/scp-runtime-core/src/context/actor/outcome.rs",
+        "crates/scp-runtime-core/src/context/supervisor/supervisor.rs",
+        "crates/scp-runtime-core/src/context/export_import.rs",
         "crates/scp-runtime-governance/src/handler.rs",
         "crates/scp-runtime-governance/src/helpers.rs",
-        "crates/scp-testing/tests/integration/pipeline_wiring.rs"
+        "crates/scp-runtime-governance/src/helpers/class_s_tests.rs",
+        "crates/scp-runtime-broadcast/src/handler.rs",
+        "crates/scp-runtime-lifecycle/src/helpers.rs",
+        "crates/scp-ffi/common/src/validate.rs",
+        "crates/scp-ffi/common/src/context_error_class.rs",
+        "crates/scp-ffi/common/src/error_codes.rs",
+        "crates/scp-ffi/common/src/reconnect.rs",
+        "crates/scp-ffi/common/src/test_helpers.rs",
+        "crates/scp-ffi/src/context.rs",
+        "crates/scp-ffi/src/error.rs",
+        "crates/scp-ffi/napi/src/context.rs",
+        "crates/scp-ffi/napi/src/error.rs",
+        "crates/scp-ffi/uniffi/src/bridge.rs",
+        "crates/scp-runtime/tests/governance_integration.rs",
+        "crates/scp-testing/tests/integration/pipeline_wiring.rs",
+        "crates/scp-testing/tests/integration/governance.rs",
+        "templates/cross-context-bridge/src/main.rs",
+        "bindings/python/tests/test_real_ffi.py",
+        "bindings/typescript/tests/real-napi.test.ts",
+        ".docs/standards/sdk-common.md",
+        ".docs/specs/25-test-vectors.md",
+        "scripts/gen-test-vectors-p256.py"
       ],
       "description": "`05-contexts.md` §5.9.1 gives a `CreateChildContext` proposal record a seventh item, `child_params`, and §5.13.3 has the action carry only `match_hash` = SHA-256(`\"SCP-CHILD-MATCH-V1:\"` ‖ `child_params`), so the executing Commit carries the action once and no Commit carries `child_params`. A receiver rejects a `CreateChildContext` proposal without item 7 or with a mismatched hash. The proposal record bound for 16 operators, 64-byte roles and a 65,536-byte `c_child` is 67,453 bytes (§5.9.1). The parent's running context checks the child ceiling against `c_child` before it executes. Done story SCP-269 in `governance-integration.json` built the action with its earlier fields and records RCTX-005 in `details.superseded_by`. Module and file locations named here are indicators.",
       "acceptanceCriteria": [
         "`CreateChildContext` holds `match_hash` only.",
         "The proposal record's seventh item `child_params` encodes as the §5.9.1 `child_params` grammar, and `match_hash` = SHA-256(`\"SCP-CHILD-MATCH-V1:\"` ‖ `child_params`).",
-        "The receive path rejects a `CreateChildContext` proposal without item 7, and one whose recomputed `match_hash` differs from the action's.",
+        "`ProposalRecord::decode`, the decoder every receive path calls, rejects a `CreateChildContext` proposal without item 7, one whose recomputed `match_hash` differs from the action's, one whose `child_params` do not decode canonically with no byte left over, one whose `c_child` fails §5.12.3.5's acceptance rule, and one whose operators, `operator_threshold`, `creator`, `leaf_operator` or roles fail §5.16.6 check 3 with `c_child`'s `roles`, one test each.",
         "A record with 16 operators and a 65,536-byte `c_child` encodes in at most 67,453 bytes.",
         "`ChildCreationProposal` carries `match_hash` and no `child_params`.",
-        "The parent's running context checks the child ceiling against `c_child` before it executes, through the governance domain handler, and `pipeline_wiring.rs` asserts that step."
+        "The parent's running context checks the child ceiling against `c_child` before it executes, through the governance domain handler, and `pipeline_wiring.rs` asserts that step; it refuses a proposal whose stored `child_params` are absent or hash to another `match_hash`, and one whose `c_child` does not list it among `parents` (§5.13.2 item 2 (a)), one test each."
       ],
       "actionItems": [
         "Replace the action's child parameters with `match_hash`, and add item 7 to the proposal record codec.",
@@ -540,6 +578,8 @@
         "Check the child ceiling against `c_child` in the governance domain before execution, and add the `pipeline_wiring.rs` assertion."
       ],
       "blockedBy": [
+        "RCTX-003",
+        "RCTX-004",
         "SCP-331"
       ],
       "sources": [
@@ -550,6 +590,18 @@
         {
           "file": ".docs/specs/05-contexts.md",
           "section": "### 5.13.3 Creation"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.13.2 Membership Eligibility"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "#### 5.12.3.5 ContextParams Wire Form"
+        },
+        {
+          "file": ".docs/specs/05-contexts.md",
+          "section": "### 5.16.6 Genesis Record"
         }
       ],
       "details": {}
