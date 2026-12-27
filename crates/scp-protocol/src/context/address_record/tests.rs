@@ -2,8 +2,10 @@
 //! known answers from spec 25 Vector 118 (`.docs/specs/25-test-vectors.md`
 //! §25.38), which reads Vectors 70c, 101, 109 and 111.
 
+use crate::crypto::anchored_key::{AnchoredKeyError, FreshState};
 use scp_crypto::p256::P256PublicKey;
 use scp_did::{BridgeEndpoint, BridgeTarget, KeyCondition};
+use std::time::SystemTime;
 
 use super::*;
 use crate::context::chain::ENTRY0_PREVIOUS;
@@ -431,6 +433,7 @@ impl Ctx {
                 held,
                 accepted,
                 operator_states: states,
+                now: SystemTime::now(),
                 last_accepted_heads: &[],
             },
         )
@@ -448,6 +451,7 @@ impl Ctx {
                 operator_set: &self.set,
                 held: &[],
                 operator_states: states,
+                now: SystemTime::now(),
             },
         )
     }
@@ -507,9 +511,10 @@ fn address_record_with_void_assignment_rejected() -> TestResult {
 #[test]
 fn address_record_rejects_superseded_assignment() -> TestResult {
     let c = ctx()?;
-    let higher = c.ops[0]
-        .assignment(&c.genesis_hash, 2)?
-        .accept_current(ReaderGenesis::Held(&c.genesis), &c.ops[0].state()?)?;
+    let higher = c.ops[0].assignment(&c.genesis_hash, 2)?.accept_current(
+        ReaderGenesis::Held(&c.genesis),
+        &FreshState::check(&c.ops[0].state()?, SystemTime::now())?,
+    )?;
     assert_eq!(
         c.accept(c.honest(1)?, &c.states()?, &[higher], &[]),
         Err(AddressRecordError::NotCurrent)
@@ -703,7 +708,10 @@ fn address_record_carrying_a_held_assignment_signed_again_accepted() -> TestResu
     let c = ctx()?;
     let states = c.states()?;
     let held_copy = c.ops[0].assignment(&c.genesis_hash, 1)?;
-    let held = [held_copy.accept_current(ReaderGenesis::Held(&c.genesis), &c.ops[0].state()?)?];
+    let held = [held_copy.accept_current(
+        ReaderGenesis::Held(&c.genesis),
+        &FreshState::check(&c.ops[0].state()?, SystemTime::now())?,
+    )?];
     let again = HostAssignment {
         signature: scp_crypto::p256::testing::sign_prehash_hedged(
             &key(c.ops[0].active),
@@ -728,6 +736,7 @@ fn address_record_carrying_a_held_assignment_signed_again_accepted() -> TestResu
                 operator_set: &c.set,
                 held: &held,
                 operator_states: &states,
+                now: SystemTime::now(),
             },
         ),
         Some(&accepted[0])
@@ -789,6 +798,7 @@ fn record_naming_a_removed_operator_not_selected() -> TestResult {
                 held: &[],
                 accepted,
                 operator_states: &states,
+                now: SystemTime::now(),
                 last_accepted_heads: &[],
             },
         )
@@ -804,6 +814,7 @@ fn record_naming_a_removed_operator_not_selected() -> TestResult {
                 operator_set: set,
                 held: &[],
                 operator_states: &states,
+                now: SystemTime::now(),
             },
         )
         .map(|record| record.record().sequence())
@@ -941,6 +952,7 @@ fn assignment_in_rejected_record_counts_for_nothing() -> TestResult {
             operator_set: &c.set,
             signers: SignerAssignments::Current(&current),
             operator_states: &states,
+            now: SystemTime::now(),
             last_accepted_heads: &[],
         },
     )?;
@@ -1147,5 +1159,59 @@ fn address_record_nodes_refuse_a_non_operators_service_record() -> TestResult {
         address_record_nodes(&c.set, &twice, &[]),
         Err(AddressNodesError::DuplicateServiceRecord)
     );
+    Ok(())
+}
+
+/// `09-security-model.md` §9.7.1: a reader accepts and selects an address
+/// record only over operator states fresh at its own time. Over states
+/// exactly `MAX_ATTESTATION_KEY_RESOLUTION_STALENESS` old, acceptance
+/// refuses with the stale-state refusal before any assignment is read, and
+/// the selection keeps no record, because a host key an older state lists
+/// `Current` may be one a later event dropped; at the last instant inside
+/// the bound both pass.
+#[test]
+fn address_record_refused_and_unselected_under_stale_states() -> TestResult {
+    let c = ctx()?;
+    let at = SystemTime::now();
+    let (inside, past) = crate::test_kel::freshness_edges(at);
+    let states = OperatorStates::new(vec![
+        c.ops[0].id.resolved_at(at)?,
+        c.ops[1].id.resolved_at(at)?,
+    ])?;
+    let accept = |record, now| {
+        accept_address_record(
+            record,
+            AddressAcceptanceInput {
+                genesis: &c.genesis,
+                operator_set: &c.set,
+                held: &[],
+                accepted: &[],
+                operator_states: &states,
+                now,
+                last_accepted_heads: &[],
+            },
+        )
+    };
+    assert_eq!(
+        accept(c.honest(1)?, past).err(),
+        Some(AddressRecordError::Assignment(HostAssignmentError::Key(
+            AnchoredKeyError::StaleKeyState
+        )))
+    );
+    let accepted = [accept(c.honest(1)?, inside)?];
+    let select = |now| {
+        select_address_record(
+            &accepted,
+            AddressSelectionInput {
+                genesis: &c.genesis,
+                operator_set: &c.set,
+                held: &[],
+                operator_states: &states,
+                now,
+            },
+        )
+    };
+    assert_eq!(select(inside), Some(&accepted[0]));
+    assert_eq!(select(past), None);
     Ok(())
 }

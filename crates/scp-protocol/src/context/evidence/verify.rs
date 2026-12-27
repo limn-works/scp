@@ -3,6 +3,8 @@
 //! from evidence's bytes and its signers' key-event logs before it raises an
 //! alert or re-founds.
 
+use std::time::SystemTime;
+
 use scp_did::Identifier;
 use scp_kel::ResolvedState;
 use sha2::{Digest, Sha256};
@@ -19,7 +21,7 @@ use crate::context::chain::{
     item_hash,
 };
 use crate::context::context_record::ContextRecord;
-use crate::context::first_seen::FirstSeenSet;
+use crate::context::first_seen::{FirstSeenMark, FirstSeenSet};
 use crate::context::founding_region::{
     FoundingRegionError, FoundingRegionInput, founding_region_fields,
 };
@@ -43,6 +45,9 @@ pub struct EvidenceCheck<'a> {
     pub operator_set: &'a OperatorSet,
     /// The member's adopted key state of each signer.
     pub operator_states: &'a OperatorStates,
+    /// The verifier's current time, at which each operator state must be
+    /// fresh (`09-security-model.md` §9.7.1, log-anchored class).
+    pub now: SystemTime,
     /// The member's first-seen records, one per signature
     /// (`09-security-model.md` §9.7.1, §9.9.3): each record signature of
     /// the evidence, and each signature of `g`, is read under the member's
@@ -53,13 +58,46 @@ pub struct EvidenceCheck<'a> {
     pub pair: PairCheck<'a>,
 }
 
+/// Domain separator of `act_id`.
+const ACT_SEPARATOR: &[u8] = b"SCP-CONTEXT-ACT-V1:";
+
+/// The identity of the act evidence proves (`09-security-model.md` §9.9.3
+/// step 1, "The act").
+///
+/// It is `SHA-256("SCP-CONTEXT-ACT-V1:" ‖ act)` over the
+/// act's position and record digests, with no record signature and no
+/// assignment, so evidence of one act that carries other signatures has
+/// one `ActId`. Only the evidence verifier builds one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ActId([u8; 32]);
+
+impl ActId {
+    /// `act_id`'s 32 bytes.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// `act_id` over `act`'s parts in order.
+    fn over(parts: &[&[u8]]) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(ACT_SEPARATOR);
+        for part in parts {
+            hasher.update(part);
+        }
+        Self(hasher.finalize().into())
+    }
+}
+
 /// Evidence that verified, with the operators it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedEvidence {
     tag: EvidenceTag,
+    act_id: ActId,
     evidence_hash: [u8; 32],
     genesis_hash: [u8; 32],
     named: Vec<Identifier>,
+    marks: Vec<FirstSeenMark>,
 }
 
 impl VerifiedEvidence {
@@ -67,6 +105,13 @@ impl VerifiedEvidence {
     #[must_use]
     pub const fn tag(&self) -> EvidenceTag {
         self.tag
+    }
+
+    /// The identity of the act the evidence proves, the same for every
+    /// signature set its records carry.
+    #[must_use]
+    pub const fn act_id(&self) -> &ActId {
+        &self.act_id
     }
 
     /// `evidence_hash`, over `evidence_core`.
@@ -90,7 +135,22 @@ impl VerifiedEvidence {
     pub fn named(&self) -> &[Identifier] {
         &self.named
     }
+
+    /// The first-seen mark of each signature the verification counted
+    /// under a key its signer's log does not list `Compromised`: each
+    /// counted record signature, and under founding evidence each
+    /// signature of `g` (`09-security-model.md` §9.7.1). A member that
+    /// verifies the evidence at first sight records these in its
+    /// [`FirstSeenSet`].
+    #[must_use]
+    pub fn first_seen_marks(&self) -> &[FirstSeenMark] {
+        &self.marks
+    }
 }
+
+/// What a verification returns before [`VerifiedEvidence`] wraps it: the
+/// named operators and the first-seen marks of the signatures it counted.
+type Outcome = (Vec<Identifier>, Vec<FirstSeenMark>);
 
 /// Which signed record of the evidence a count is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,7 +298,7 @@ impl Evidence {
         &self,
         check: EvidenceCheck<'_>,
     ) -> Result<VerifiedEvidence, EvidenceVerifyError> {
-        let named = match self {
+        let (named, marks) = match self {
             Self::Equivocation(equivocation) => verify_equivocation(equivocation, &check)?,
             Self::Drop(drop) => verify_drop(drop, &check)?,
             Self::Observation(_) => return Err(EvidenceVerifyError::ObservationNotVerifiable),
@@ -246,9 +306,57 @@ impl Evidence {
         };
         Ok(VerifiedEvidence {
             tag: self.tag(),
+            act_id: self.act_id(check.genesis.genesis_hash())?,
             evidence_hash: self.hash()?,
             genesis_hash: *check.genesis.genesis_hash(),
             named,
+            marks,
+        })
+    }
+}
+
+impl Evidence {
+    /// `act_id` (`09-security-model.md` §9.9.3 step 1, "The act"). The
+    /// records are read again through their decoders, which the verifier
+    /// already ran on them.
+    fn act_id(&self, genesis_hash: &[u8; 32]) -> Result<ActId, EvidenceError> {
+        let tag = [self.tag() as u8];
+        Ok(match self {
+            Self::Equivocation(equivocation) => {
+                let (e1, e2) = (
+                    read_chain_entry(equivocation.e1())?,
+                    read_chain_entry(equivocation.e2())?,
+                );
+                ActId::over(&[
+                    &tag,
+                    &e1.fields().position.to_be_bytes(),
+                    &e1.entry_digest(),
+                    &e2.entry_digest(),
+                ])
+            }
+            Self::Drop(drop) => {
+                let entry = read_chain_entry(drop.e())?;
+                let receipt = read_receipt(entry.fields().genesis_hash, drop.r())?;
+                ActId::over(&[
+                    &tag,
+                    &receipt.fields().position.to_be_bytes(),
+                    &receipt.fields().submission_hash,
+                    &entry.entry_digest(),
+                ])
+            }
+            Self::Observation(observation) => {
+                let entry = read_chain_entry(observation.e())?;
+                ActId::over(&[
+                    &tag,
+                    &entry.fields().position.to_be_bytes(),
+                    &entry.entry_digest(),
+                ])
+            }
+            Self::Founding(founding) => ActId::over(&[
+                &tag,
+                genesis_hash,
+                &read_baseline_hash(founding.bh())?.baseline_digest(genesis_hash),
+            ]),
         })
     }
 }
@@ -267,6 +375,7 @@ struct Counter<'c> {
     assignments: &'c [HostAssignment],
     valid: Vec<bool>,
     used: Vec<bool>,
+    marks: Vec<FirstSeenMark>,
 }
 
 impl<'c> Counter<'c> {
@@ -283,7 +392,9 @@ impl<'c> Counter<'c> {
                         .operator_states
                         .get(&assignment.operator)
                         .is_some_and(|state| {
-                            assignment.verify_anchored(check.genesis, state).is_ok()
+                            assignment
+                                .verify_anchored(check.genesis, state, check.now)
+                                .is_ok()
                         })
             })
             .collect();
@@ -293,6 +404,7 @@ impl<'c> Counter<'c> {
             assignments,
             valid,
             used: vec![false; assignments.len()],
+            marks: Vec::new(),
         }
     }
 
@@ -314,10 +426,11 @@ impl<'c> Counter<'c> {
             let Some(state) = self.check.operator_states.get(&sig.operator) else {
                 continue;
             };
-            let Ok(verified) = sig.verify_log_anchored(record, state) else {
+            let Ok(verified) = sig.verify_log_anchored(record, state, self.check.now) else {
                 continue;
             };
             self.used[at] = true;
+            self.marks.extend(verified.first_seen_mark());
             let attributes = verified.standing() == HostKeyStanding::Uncompromised
                 || self.check.first_seen.standing(&verified.first_seen_key())
                     == FirstSeen::Recorded;
@@ -382,7 +495,7 @@ fn count_proof(
     check: &EvidenceCheck<'_>,
     assignments: &[HostAssignment],
     records: [(EvidenceRecord, &dyn SignedRecord, &[ReceivedRecordSig]); 2],
-) -> Result<Vec<Identifier>, EvidenceVerifyError> {
+) -> Result<Outcome, EvidenceVerifyError> {
     let mut signers = Counter::new(check, check.operator_set.operators(), assignments);
     let counts = records.map(|(which, record, sigs)| (which, signers.count(record, sigs)));
     let threshold = check.operator_set.operator_threshold();
@@ -390,13 +503,13 @@ fn count_proof(
         check_threshold(*which, counted, threshold)?;
     }
     signers.check_used()?;
-    Ok(named_on_both(&counts[0].1, &counts[1].1))
+    Ok((named_on_both(&counts[0].1, &counts[1].1), signers.marks))
 }
 
 fn verify_equivocation(
     equivocation: &Equivocation,
     check: &EvidenceCheck<'_>,
-) -> Result<Vec<Identifier>, EvidenceVerifyError> {
+) -> Result<Outcome, EvidenceVerifyError> {
     let (e1, e2) = (
         read_chain_entry(&equivocation.e1)?,
         read_chain_entry(&equivocation.e2)?,
@@ -421,7 +534,7 @@ fn verify_equivocation(
 fn verify_drop(
     drop: &DropEvidence,
     check: &EvidenceCheck<'_>,
-) -> Result<Vec<Identifier>, EvidenceVerifyError> {
+) -> Result<Outcome, EvidenceVerifyError> {
     let entry = read_chain_entry(&drop.e)?;
     if entry.fields().genesis_hash != *check.genesis.genesis_hash() {
         return Err(EvidenceVerifyError::ContextMismatch);
@@ -451,6 +564,25 @@ fn verify_drop(
     )
 }
 
+/// The member's state of each genesis operator, in `operators`' order.
+fn genesis_states(
+    operators: &[Identifier],
+    check: &EvidenceCheck<'_>,
+) -> Result<Vec<ResolvedState>, EvidenceVerifyError> {
+    operators
+        .iter()
+        .map(|operator| {
+            check
+                .operator_states
+                .get(operator)
+                .cloned()
+                .ok_or(EvidenceVerifyError::MissingState {
+                    operator: *operator,
+                })
+        })
+        .collect()
+}
+
 /// Founding evidence's checks (`09-security-model.md` §9.9.3 step 1, the
 /// founding bullet), in this order: `c` reads as `ContextParams` and hashes
 /// to `g`'s `params_hash`; `g` passes check 3 and is of the held context;
@@ -463,7 +595,7 @@ fn verify_drop(
 fn verify_founding(
     founding: &FoundingEvidence,
     check: &EvidenceCheck<'_>,
-) -> Result<Vec<Identifier>, EvidenceVerifyError> {
+) -> Result<Outcome, EvidenceVerifyError> {
     let params =
         GenesisParams::from_wire(founding.c.clone()).map_err(|_| EvidenceVerifyError::Params)?;
     let genesis = GenesisRecord::decode(&founding.g, params).map_err(|error| match error {
@@ -475,25 +607,18 @@ fn verify_founding(
         return Err(EvidenceVerifyError::ContextMismatch);
     }
     let operators = genesis.operator_set().operators();
-    let states =
-        operators
-            .iter()
-            .map(|operator| {
-                check.operator_states.get(operator).cloned().ok_or(
-                    EvidenceVerifyError::MissingState {
-                        operator: *operator,
-                    },
-                )
-            })
-            .collect::<Result<Vec<ResolvedState>, _>>()?;
-    genesis
+    let states = genesis_states(operators, check)?;
+    let mut marks = genesis
         .clone()
         .verify(GenesisCheck {
             operator_states: &states,
             first_seen: check.first_seen,
+            now: check.now,
             pair: check.pair,
         })
-        .map_err(EvidenceVerifyError::Genesis)?;
+        .map_err(EvidenceVerifyError::Genesis)?
+        .first_seen_marks()
+        .to_vec();
     let bh = read_baseline_hash(&founding.bh)?;
     let g_hash: [u8; 32] = Sha256::digest(&founding.g).into();
     if bh.field_hashes()[0] != g_hash {
@@ -513,7 +638,9 @@ fn verify_founding(
     let start = if founding.si.is_empty() && founding.se.is_empty() {
         None
     } else {
-        Some(verify_start(founding, &genesis, check)?)
+        let (start, start_marks) = verify_start(founding, &genesis, check)?;
+        marks.extend(start_marks);
+        Some(start)
     };
     let bh_assignments = match (&v, &start) {
         (Some(fields), _) => fields.host_assignments.as_slice(),
@@ -560,7 +687,8 @@ fn verify_founding(
         .map(|(operator, _)| operator)
         .collect();
     named.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-    Ok(named)
+    marks.extend(signers.marks);
+    Ok((named, marks))
 }
 
 /// The second condition's fields, decoded after their hash checks.
@@ -603,7 +731,7 @@ fn verify_start(
     founding: &FoundingEvidence,
     genesis: &GenesisRecord,
     check: &EvidenceCheck<'_>,
-) -> Result<AssignmentList, EvidenceVerifyError> {
+) -> Result<(AssignmentList, Vec<FirstSeenMark>), EvidenceVerifyError> {
     let genesis_hash = genesis.genesis_hash();
     let se = read_chain_entry(&founding.se)?;
     let si = ItemBytes::new(&founding.si).map_err(|_| EvidenceVerifyError::StartItem)?;
@@ -641,7 +769,11 @@ fn verify_start(
         let verified = check
             .operator_states
             .get(&assignment.operator)
-            .is_some_and(|state| assignment.verify_anchored(check.genesis, state).is_ok());
+            .is_some_and(|state| {
+                assignment
+                    .verify_anchored(check.genesis, state, check.now)
+                    .is_ok()
+            });
         if !verified {
             return Err(EvidenceVerifyError::StartAssignment {
                 operator: assignment.operator,
@@ -659,7 +791,8 @@ fn verify_start(
         &counted,
         genesis.operator_set().operator_threshold(),
     )?;
-    Ok(start)
+    let marks = signers.marks;
+    Ok((start, marks))
 }
 
 #[cfg(test)]

@@ -115,6 +115,7 @@ mod with_test_kel {
     use scp_protocol::context::submission::HeldGenesis;
     use scp_protocol::context::{BaselineError, BaselineFrame, SignedRecord};
     use scp_protocol::test_kel::{Identity, incept, key};
+    use std::time::SystemTime;
 
     const GENESIS_HASH: [u8; 32] = [0x41; 32];
     const P_ADD: u64 = 2;
@@ -152,13 +153,17 @@ mod with_test_kel {
         position: u64,
     ) -> Result<scp_protocol::context::RecordSig, Box<dyn std::error::Error>> {
         let state = operator.resolved()?;
-        let anchored = signed_assignment(operator)?
-            .verify_anchored(&HeldGenesis::for_testing(GENESIS_HASH), &state)?;
+        let anchored = signed_assignment(operator)?.verify_anchored(
+            &HeldGenesis::for_testing(GENESIS_HASH),
+            &state,
+            SystemTime::now(),
+        )?;
         let in_force = AssignmentInForce::for_testing(anchored, position);
         let request = RecordSigRequest::new(RecordSigRequestConfig {
             record,
             assignment: SigningAssignment::InForce(&in_force),
             operator_state: &state,
+            now: SystemTime::now(),
         })?;
         let signature = sign_prehash_rfc6979(&key(SEED + 3), &request.digest())?;
         Ok(request.signed(signature)?)

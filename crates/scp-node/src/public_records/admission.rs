@@ -10,11 +10,13 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::time::SystemTime;
 
 use scp_did::Identifier;
 use scp_kel::{HoldOutcome, RetainedChain};
 use scp_protocol::context::HostAssignment;
 use scp_protocol::context::genesis::CommittedGenesis;
+use scp_protocol::crypto::anchored_key::ReadChain;
 use scp_protocol::node::{
     NodeListRejection, ReceivedNodeListRecord, SignerCheck, check_own_signatures,
     decode_key_event_frame, decode_service_record_frame,
@@ -206,10 +208,26 @@ pub(super) async fn admit_node_list(
         let retained = held_log(storage, logs, pending.operator())
             .await?
             .retained();
-        check.offer(&pending, retained).map_err(refused)?;
+        // The node's read of a log it holds is its resolution of that log:
+        // the count reads each chain fresh from the instant of this read
+        // (`09-security-model.md` §9.6.3 "What a node keeps", §9.7.1).
+        let read_at = SystemTime::now();
+        let read = retained
+            .into_iter()
+            .map(|chain| ReadChain::new(chain, read_at))
+            .collect();
+        let now = SystemTime::now();
+        check.offer(&pending, read, now).map_err(refused)?;
     }
-    let mut chains: BTreeMap<Identifier, Vec<RetainedChain>> =
-        check.finish().map_err(refused)?.into_chains();
+    let accepted = check.finish().map_err(refused)?;
+    let mut chains: BTreeMap<Identifier, Vec<RetainedChain>> = accepted
+        .into_chains()
+        .into_iter()
+        .map(|(operator, read)| {
+            let retained = read.into_iter().map(ReadChain::into_retained).collect();
+            (operator, retained)
+        })
+        .collect();
     let admission = next_admission(&held)?;
     let held_branches = held_node_list_branches(&held)?;
     for branch in &held_branches {

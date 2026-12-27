@@ -9,6 +9,7 @@
 //! bytes in the codec tests.
 
 use scp_did::KeyCondition;
+use std::time::SystemTime;
 
 use super::*;
 use crate::context::answer::Receipt;
@@ -35,7 +36,10 @@ fn record_first_seen(
 ) -> TestResult {
     for sig in sigs {
         let state = states.get(&sig.operator).ok_or("no state for a signer")?;
-        if let Some(mark) = sig.verify_log_anchored(record, state)?.first_seen_mark() {
+        if let Some(mark) = sig
+            .verify_log_anchored(record, state, SystemTime::now())?
+            .first_seen_mark()
+        {
             set.record(mark);
         }
     }
@@ -222,6 +226,7 @@ impl Ctx {
         first_seen: &'a FirstSeenSet,
     ) -> EvidenceCheck<'a> {
         EvidenceCheck {
+            now: SystemTime::now(),
             genesis: &self.genesis,
             operator_set: &self.set,
             operator_states: states,
@@ -661,6 +666,47 @@ fn proof_signing_host_key_compromised_names_no_operator() -> TestResult {
     Ok(())
 }
 
+/// The marks a verification returns are the first-seen record a member
+/// keeps: one per counted signature, and after the first operator's host
+/// key is marked `Compromised` they name it again; a founding evidence's
+/// marks also hold each signature of `g`.
+#[test]
+fn verified_evidence_marks_are_the_members_first_seen_record() -> TestResult {
+    let mut c = ctx()?;
+    let proofs = [c.equivocation()?, c.drop_proof()?];
+    let before = c.states()?;
+    let seen: Vec<FirstSeenSet> = proofs
+        .iter()
+        .map(|evidence| -> TestResult<FirstSeenSet> {
+            let verified = evidence.verify(c.check(&before, NO_RECORDS))?;
+            assert_eq!(verified.first_seen_marks().len(), 4);
+            let mut set = FirstSeenSet::new();
+            for mark in verified.first_seen_marks() {
+                set.record(*mark);
+            }
+            Ok(set)
+        })
+        .collect::<TestResult<_>>()?;
+    let host = c.ops[0].host.0;
+    c.ops[0].id = c.ops[0]
+        .id
+        .clone()
+        .drop_host(host, KeyCondition::Compromised)?;
+    let states = c.states()?;
+    for (evidence, seen) in proofs.iter().zip(&seen) {
+        let verified = evidence.verify(c.check(&states, seen))?;
+        assert_eq!(verified.named(), c.both_named().as_slice());
+        // The compromised host key's signatures earn no new mark.
+        assert_eq!(verified.first_seen_marks().len(), 2);
+    }
+    let f = founding(1)?;
+    let off = f.hashes_with(&[(2, b"{}")]);
+    let verified = f.verify(&f.first(f.bh(2, &off, &[0, 1])?)?)??;
+    // Two of `g`, two of `se` and two of `bh`.
+    assert_eq!(verified.first_seen_marks().len(), 6);
+    Ok(())
+}
+
 /// Each record signature of a proof is read under the member's first-seen
 /// record of that signature alone: with the first operator's host key
 /// marked `Compromised`, a member that first saw only one record's
@@ -971,6 +1017,7 @@ impl Founding {
         first_seen: &FirstSeenSet,
     ) -> Result<VerifiedEvidence, EvidenceVerifyError> {
         evidence.verify(EvidenceCheck {
+            now: SystemTime::now(),
             genesis: held,
             operator_set: self.genesis.operator_set(),
             operator_states: states,
@@ -1328,6 +1375,7 @@ fn founding_genesis_checks_refuse() -> TestResult {
         .genesis
         .clone()
         .verify(GenesisCheck {
+            now: SystemTime::now(),
             operator_states: &before,
             first_seen: NO_RECORDS,
             pair: PairCheck::NotAPair,

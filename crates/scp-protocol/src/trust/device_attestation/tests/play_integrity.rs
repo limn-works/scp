@@ -33,6 +33,7 @@ use super::{
     parse_play_integrity_verifier_entry, read_play_integrity, run, run_play_integrity_checks,
     verify_under_current_active,
 };
+use crate::crypto::anchored_key::FreshState;
 use crate::trust::device_attestation::test_ca::{BoxResult, DAY, T0, TestResult};
 use crate::trust::device_attestation::{
     DeviceAttestationPlatform, DeviceAttestationRejection as R, DeviceAttestationUnverifiable as U,
@@ -946,20 +947,22 @@ fn generator_verdict_signature_verifies() -> TestResult {
         .try_into()
         .map_err(|_| "64 bytes")?;
     let verifier = *resolved.identifier();
+    let at = SystemTime::UNIX_EPOCH + Duration::from_secs(NOW);
+    let fresh = FreshState::check(&resolved, at)?;
     assert!(verify_under_current_active(
-        &resolved, &verifier, &digest, &signature
+        fresh, &verifier, &digest, &signature
     ));
 
     let mut high_s = signature;
     negate_s(&mut high_s);
     assert_ne!(high_s, signature);
     assert!(!verify_under_current_active(
-        &resolved, &verifier, &digest, &high_s
+        fresh, &verifier, &digest, &high_s
     ));
 
     let root_only = verifier_a()?.resolved(NOW)?;
     assert!(!verify_under_current_active(
-        &root_only,
+        FreshState::check(&root_only, at)?,
         root_only.identifier(),
         &digest,
         &signature
@@ -970,7 +973,7 @@ fn generator_verdict_signature_verifies() -> TestResult {
     let other = *root_only.identifier();
     assert_ne!(other, verifier);
     assert!(!verify_under_current_active(
-        &resolved, &other, &digest, &signature
+        fresh, &other, &digest, &signature
     ));
     Ok(())
 }

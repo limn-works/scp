@@ -22,6 +22,7 @@ use scp_protocol::context::genesis::{
 use scp_protocol::context::outlets::{HeldGenesisOutletTerm, OutletContext};
 use scp_protocol::context::params::{ContextParams, GenesisParams};
 use scp_protocol::test_kel;
+use std::time::SystemTime;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -57,6 +58,7 @@ fn outside_code_verifies_a_record_and_holds_its_values() -> TestResult {
     let states = [operator.resolved()?];
     let none = FirstSeenSet::new();
     let verified = record.verify(GenesisCheck {
+        now: SystemTime::now(),
         operator_states: &states,
         first_seen: &none,
         pair: PairCheck::NotAPair,
