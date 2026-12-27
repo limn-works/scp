@@ -6,6 +6,7 @@
 pub mod admission;
 pub mod aggregate;
 pub mod attestation;
+pub mod attestation_p256;
 pub mod capability_definition;
 pub mod capability_registry;
 pub mod capability_uri;
@@ -19,6 +20,7 @@ pub mod device_attestation;
 pub mod identifier;
 mod language_tag;
 pub mod participation;
+pub mod participation_p256;
 pub mod participation_seed;
 pub mod renewal;
 pub mod schema_gate;

@@ -11,6 +11,8 @@ pub mod mls;
 
 pub mod sender_keys;
 
+pub mod trust_sign;
+
 pub mod wrapping;
 
 #[cfg(test)]
