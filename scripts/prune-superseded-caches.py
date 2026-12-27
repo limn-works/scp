@@ -12,16 +12,19 @@ each change to Cargo.lock or cache-warm.yml writes another. A run that starts be
 new entries are all written restores old ones, which marks those as recently used, so
 GitHub can evict a current entry that no job has read yet.
 
-Two families of entry are judged, by key:
+The script judges the entries .github/actions/rust-cache names, whose keys read
+`v0-rust-<group>-<os>-<arch>-<digest>…`. Among entries that share everything before the
+digest, and share the cache version GitHub computes from the saved paths, it keeps the
+newest and deletes the rest. cache-warm.yml alone writes the groups, one run at a time,
+so the newest entry is the one its last compile saved. One case differs: a push that
+restores an earlier Cargo.lock before this script ran for the push between them finds
+its old entry and saves nothing, and the script then deletes that entry. Until the next
+push to `main`, jobs restore the kept entry through the action's fallback and compile
+what differs.
 
-  * `v0-rust-<group>-<os>-<arch>-<digest>…`, which .github/actions/rust-cache names;
-  * `bridge-artifact-v1-<job>-<os>-<arch>-<digest>…`, which ci.yml's bridge producers name.
-
-Entries of one family that share everything before the digest, and share the cache
-version GitHub computes from the saved paths, replace each other: the script keeps the
-newest and deletes the rest. A job whose exact entry is gone restores the newest rust
-entry through the action's fallback. The script leaves every other key alone, and every
-entry on a ref other than `refs/heads/main`.
+The script leaves every other key alone, and every entry on a ref other than
+`refs/heads/main`. That includes ci.yml's `bridge-artifact-v1-` entries: two pushes can
+save those out of order, and a job that misses one has no fallback.
 """
 
 from __future__ import annotations
@@ -34,21 +37,15 @@ import subprocess
 import sys
 
 MAIN = "refs/heads/main"
-PLATFORM = r"-(?:Linux|macOS|Windows)-(?:X64|ARM64)-"
-FAMILIES = (
-    re.compile(rf"(v0-rust-.+?{PLATFORM})[0-9a-f]{{16}}-"),
-    re.compile(rf"(bridge-artifact-v1-.+?{PLATFORM})[0-9a-f]{{64}}-"),
-)
+RUST_KEY = re.compile(r"(v0-rust-.+?-(?:Linux|macOS|Windows)-(?:X64|ARM64)-)[0-9a-f]{16}-")
 
 
 def group_of(entry: dict) -> tuple[str, str] | None:
     """What `entry` shares with the entries it replaces, or None to leave it alone."""
-    if entry["ref"] != MAIN:
+    match = RUST_KEY.match(entry["key"])
+    if match is None or entry["ref"] != MAIN:
         return None
-    for family in FAMILIES:
-        if match := family.match(entry["key"]):
-            return match.group(1), entry["version"]
-    return None
+    return match.group(1), entry["version"]
 
 
 def superseded(entries: list[dict]) -> list[dict]:
@@ -67,6 +64,16 @@ def superseded(entries: list[dict]) -> list[dict]:
 
 def gh(*args: str) -> str:
     return subprocess.run(["gh", "api", *args], check=True, stdout=subprocess.PIPE, text=True).stdout
+
+
+def delete(repository: str, entry: dict) -> bool:
+    """Delete `entry`. True when it is gone, by this call or by an earlier eviction."""
+    path = f"repos/{repository}/actions/caches/{entry['id']}"
+    done = subprocess.run(["gh", "api", "--method", "DELETE", path], capture_output=True, text=True)
+    if done.returncode == 0 or "HTTP 404" in done.stderr:
+        return True
+    print(f"::error::could not delete cache entry {entry['id']}: {done.stderr.strip()}")
+    return False
 
 
 def list_entries(repository: str) -> list[dict]:
@@ -98,20 +105,12 @@ def main() -> int:
     entries = list_entries(repository)
     old = superseded(entries)
     print(f"{len(entries)} entries, {megabytes(entries)} MB; replaced: {len(old)}, {megabytes(old)} MB")
-    failed = 0
+    failed = False
     for entry in old:
         print(f"{'delete' if args.delete else 'would delete'} {megabytes([entry]):>5} MB  {entry['key']}")
-        if not args.delete:
-            continue
-        try:
-            gh("--method", "DELETE", f"repos/{repository}/actions/caches/{entry['id']}")
-        except subprocess.CalledProcessError:
-            # GitHub may have evicted the entry since the listing; gh printed the reason.
-            failed += 1
-            print(f"::warning::could not delete cache entry {entry['id']}")
-    # One entry can vanish between the listing and its delete. When every delete fails,
-    # the token or the API is at fault.
-    return 1 if old and failed == len(old) else 0
+        if args.delete and not delete(repository, entry):
+            failed = True
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

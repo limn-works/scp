@@ -14,9 +14,12 @@ import json, os, re, sys
 
 work = os.environ["STUB_WORK"]
 if "DELETE" in sys.argv:
-    entry = sys.argv[-1].rsplit("/", 1)[1]
+    prefix, entry = sys.argv[-1].rsplit("/", 1)
+    assert prefix == "repos/o/r/actions/caches", sys.argv
     open(f"{work}/deleted", "a").write(entry + "\n")
-    sys.exit(1 if entry in os.environ.get("STUB_REFUSE", "").split() else 0)
+    if entry == os.environ.get("STUB_REFUSE"):
+        sys.exit(f"gh: refused (HTTP {os.environ['STUB_STATUS']})")
+    sys.exit(0)
 page = int(re.search(r"[?&]page=(\d+)", sys.argv[-1]).group(1))
 entries = json.load(open(f"{work}/entries.json"))
 print(json.dumps({"actions_caches": entries[(page - 1) * 100 : page * 100]}))
@@ -42,9 +45,9 @@ rows = [
     (7, f"v0-rust-wasm32-Linux-X64-{A}-wasm32-Linux-x64-1-1", MAIN, "v", 1),
     (8, f"v0-rust-wasm32-Linux-X64-{B}-wasm32-Linux-x64-1-1", MAIN, "w", 2),
     (9, f"v0-rust-wasm32-Linux-X64-{B}-wasm32-Linux-x64-1-1", "refs/pull/1/merge", "v", 3),
+    # Keys the script leaves alone.
     (10, f"bridge-artifact-v1-xcframework-macOS-ARM64-{LONG_A}-{LONG_A}", MAIN, "v", 1),
     (11, f"bridge-artifact-v1-xcframework-macOS-ARM64-{LONG_B}-{LONG_A}", MAIN, "v", 2),
-    # Keys of no judged family.
     (12, "gradle-dependencies-v1-" + A, MAIN, "v", 1),
     (13, "gradle-dependencies-v1-" + B, MAIN, "v", 2),
     (14, "corpus-parser-1", MAIN, "v", 1),
@@ -79,9 +82,9 @@ expect() { # expect <name> <want exit> <want deleted ids> <script arguments>...
   fi
 }
 
-expect "deletes each replaced entry and no other" 0 "1 3 10" --delete
+expect "deletes each replaced entry and no other" 0 "1 3" --delete
 expect "deletes nothing without --delete" 0 ""
-STUB_REFUSE="3" expect "goes on past an entry GitHub no longer holds" 0 "1 3 10" --delete
-STUB_REFUSE="1 3 10" expect "fails when every delete fails" 1 "1 3 10" --delete
+STUB_REFUSE=1 STUB_STATUS=404 expect "passes over an entry GitHub evicted" 0 "1 3" --delete
+STUB_REFUSE=1 STUB_STATUS=403 expect "fails on a refused delete, after the others" 1 "1 3" --delete
 
 exit "$FAILED"
